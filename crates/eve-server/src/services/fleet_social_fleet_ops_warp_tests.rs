@@ -2050,3 +2050,99 @@ async fn squad_wing_and_fleet_warp_reject_cloaked_scrambled_docked_and_too_close
     }
 }
 
+#[tokio::test]
+async fn fleet_warp_and_warp_to_member_fail_closed_when_system_actor_errors() {
+    let (ctx, _clock) = super::test_ctx_and_clock(1_800_070_000);
+    let (_fleet_id, mut fc_sess) = seed_multi_member_fleet(&ctx).await;
+    let kw = HashMap::new();
+    let sys_id = 30_000_142_u32;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+
+    // Place member 2 far enough for valid warp distance.
+    assert!(sys.set_ball_position(100_000_001, DVec3::ZERO).await);
+    assert!(
+        sys.set_ball_position(100_000_002, DVec3::new(3_000_000.0, 0.0, 0.0))
+            .await
+    );
+
+    // 1. Live warp scrambler fails closed on WarpToMember (WarpScrambled).
+    sys.set_warp_scramble_strength(100_000_001, 1)
+        .await
+        .unwrap();
+    let scram_err = handle_fleet_ops(
+        &ctx,
+        &mut fc_sess,
+        "fleetObjectHandler",
+        "WarpToMember",
+        &[PyRep::Integer(90_000_002)],
+        &kw,
+    )
+    .await
+    .expect("WarpToMember handled")
+    .unwrap_err();
+    assert_eq!(scram_err.code, "WarpScrambled");
+    sys.set_warp_scramble_strength(100_000_001, 0)
+        .await
+        .unwrap();
+
+    // 2. Actor command failure on target_ball lookup (#2) or validate_ship_movement (#3)
+    // fails closed and never initiates warp (AUTHZ-125).
+    // Command #1 is ensure_not_mjd_spooling; #2 is target get_ball_snapshot; #3 is caller get_ball_snapshot.
+    for countdown in [2_usize, 3_usize] {
+        sys.panic_on_command_countdown_for_test
+            .store(countdown, std::sync::atomic::Ordering::SeqCst);
+        let wtm_err = handle_fleet_ops(
+            &ctx,
+            &mut fc_sess,
+            "fleetObjectHandler",
+            "WarpToMember",
+            &[PyRep::Integer(90_000_002)],
+            &kw,
+        )
+        .await
+        .expect("WarpToMember handled")
+        .unwrap_err();
+        assert!(
+            matches!(wtm_err.code.as_str(), "DestinyQueryFailed" | "TargetNotInSpace"),
+            "WarpToMember must fail closed when actor command #{countdown} fails, got {wtm_err:?}"
+        );
+        assert!(
+            matches!(
+                sys.get_ball_snapshot(100_000_001)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, b)| b.mode),
+                Some(MovementMode::Stop) | None
+            ),
+            "failed WarpToMember must not place caller ship into Warp"
+        );
+    }
+
+    // 3. FleetWarp fails closed when the first member's movement validation actor query fails.
+    // Command #1 is caller_pos, #2 is ensure_not_mjd_spooling, #3 is validate_ship_movement get_ball_snapshot.
+    sys.panic_on_command_countdown_for_test
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+    let fw_res = handle_fleet_ops(
+        &ctx,
+        &mut fc_sess,
+        "fleetObjectHandler",
+        "FleetWarp",
+        &[PyRep::Real(5_000_000.0), PyRep::Real(0.0), PyRep::Real(0.0)],
+        &kw,
+    )
+    .await
+    .expect("FleetWarp handled")
+    .expect("FleetWarp returns KeyVal summary");
+    let PyRep::KeyVal(kv) = fw_res else {
+        panic!("expected KeyVal");
+    };
+    let PyRep::List(warped_ids) = kv.get("warpedMemberIDs").expect("warpedMemberIDs") else {
+        panic!("expected List");
+    };
+    assert!(
+        !warped_ids.contains(&PyRep::Integer(90_000_001)),
+        "FleetWarp must skip member whose actor validation query failed, got {warped_ids:?}"
+    );
+}
+

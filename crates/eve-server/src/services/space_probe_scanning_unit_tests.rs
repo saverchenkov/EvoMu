@@ -1323,10 +1323,11 @@ async fn no_solar_system_rejected_purely_across_probe_rpcs_and_multi_arg_unbound
     assert_eq!(ctx.db.state_epoch(), e0);
     assert_eq!(ctx.db.tx_commit_count(), c0);
 
-    // Unbound multi-arg RequestScans([Real, Real]) returns None so fleet_social_scanning handles fleet/scan fallback.
-    let (_, mut undocked) = make_scan_ctx_and_session();
+    // Unbound multi-arg RequestScans([Real, Real]) is handled directly by the single canonical
+    // space_probe_scanning handler (AUTHZ-116: no duplicate fallthrough).
+    let (ctx_space, mut undocked) = make_scan_ctx_and_session();
     let res = handle_scan_and_wormhole_extras(
-        &ctx,
+        &ctx_space,
         &mut undocked,
         None,
         svc_scan_mgr,
@@ -1334,8 +1335,10 @@ async fn no_solar_system_rejected_purely_across_probe_rpcs_and_multi_arg_unbound
         &[PyRep::Real(1.0), PyRep::Real(2.0)],
         &kw,
     )
-    .await;
-    assert!(res.is_none(), "unbound [Real, Real] RequestScans must fall through");
+    .await
+    .expect("unbound [Real, Real] RequestScans must be handled directly")
+    .expect("coordinate RequestScans succeeds");
+    assert!(matches!(res, PyRep::Rowset { .. }));
 }
 
 #[tokio::test]
@@ -4230,4 +4233,133 @@ async fn g3q_r6_p0_01_negative_reservations_ignored_by_expiry_recovery_and_count
     assert_eq!(apply_scanner_probe_snapshot_to_sp6_state(&ctx, persisted_seq + 10, false, HashMap::new()), (false, false));
     assert_eq!(ctx.systems.last_persisted_scanner_probe_seq.load(std::sync::atomic::Ordering::Acquire), persisted_seq);
     assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&990_202)));
+}
+
+#[tokio::test]
+async fn docked_and_shipless_get_anomalies_returns_empty_and_untrained_coord_scan_uses_level_zero() {
+    let (ctx, mut sess) = make_scan_ctx_and_session();
+    let sys_id = 30_000_144_u32;
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+
+    // 1. RT-107: Docked and shipless pilots in an unseeded system receive an empty anomaly list
+    // without fabricating phantom `ANO-*` rows or mutating DB state.
+    let e0 = ctx.db.state_epoch();
+    let c0 = ctx.db.tx_commit_count();
+    let mut docked = sess.clone();
+    docked.solar_system_id = Some(sys_id);
+    docked.station_id = Some(60_003_760);
+    let mut shipless = sess.clone();
+    shipless.solar_system_id = Some(sys_id);
+    shipless.station_id = None;
+    shipless.structure_id = None;
+    shipless.ship_id = None;
+
+    for pilot in [&mut docked, &mut shipless] {
+        let rep = handle_scan_and_wormhole_extras(&ctx, pilot, None, "scanMgr", "GetAnomalies", &[], &kw)
+            .await
+            .expect("GetAnomalies handled")
+            .expect("GetAnomalies succeeds");
+        assert_eq!(rep, PyRep::List(Vec::new()), "unseeded GetAnomalies must return empty list");
+    }
+    assert_eq!(ctx.db.state_epoch(), e0);
+    assert_eq!(ctx.db.tx_commit_count(), c0);
+    assert!(ctx.db.with_snapshot(|s| !s.cosmic_anomalies.contains_key(&sys_id)));
+
+    // 2. AUTHZ-118: Untrained Astrometrics (`3412` missing) in coordinate RequestScans uses level 0
+    // (10,000 ms scan duration and 1.0x skill multiplier, strictly lower than level 3).
+    let now = ctx.now_unix();
+    sess.solar_system_id = Some(sys_id);
+    let sig_pos = [100_000.0, 0.0, 0.0];
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(sk) = snap.skills.get_mut(&char_id) {
+            sk.remove(&3412);
+            sk.remove(&25_810);
+            sk.remove(&25_811);
+            sk.remove(&25_812);
+        }
+        snap.cosmic_signatures.insert(
+            sys_id,
+            vec![CosmicSignatureRecord {
+                signature_id: "UNT-001".into(),
+                solar_system_id: sys_id,
+                sig_group: "Data Site".into(),
+                type_name: "Untrained Test Site".into(),
+                position: sig_pos,
+                signal_strength: 0.0,
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                ..CosmicSignatureRecord::default()
+            }],
+        );
+    });
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, now)
+        .expect("online lock for scan notifications");
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let one_probe = PyRep::List(vec![PyRep::List(vec![
+        PyRep::Real(sig_pos[0]),
+        PyRep::Real(sig_pos[1]),
+        PyRep::Real(sig_pos[2]),
+    ])]);
+    let scan_lvl0 = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        None,
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::Real(4.0 * crate::services::space_destiny::AU_IN_METERS), PyRep::Real(40.0), one_probe.clone()],
+        &kw,
+    )
+    .await
+    .expect("RequestScans handled")
+    .expect("RequestScans level 0");
+    let strength_lvl0 = ctx.db.with_snapshot(|s| s.cosmic_signatures[&sys_id][0].signal_strength);
+    let started_lvl0 = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .find(|n| n.event == "OnSystemScanStarted")
+        .expect("OnSystemScanStarted emitted");
+    assert_eq!(
+        started_lvl0.args.get(1),
+        Some(&PyRep::Integer(10_000)),
+        "untrained Astrometrics scan duration must be 10,000 ms (level 0)"
+    );
+    assert!(matches!(scan_lvl0, PyRep::Rowset { .. }));
+
+    // Train Astrometrics III -> strictly higher signal gain and 8,500 ms scan duration.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(char_id).or_default().insert(
+            3412,
+            eve_db::TrainedSkillRecord {
+                type_id: 3412,
+                level: 3,
+                skill_points: 24_000.0,
+            },
+        );
+        snap.cosmic_signatures.get_mut(&sys_id).unwrap()[0].signal_strength = 0.0;
+    });
+    let _ = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        None,
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::Real(4.0 * crate::services::space_destiny::AU_IN_METERS), PyRep::Real(40.0), one_probe],
+        &kw,
+    )
+    .await
+    .expect("RequestScans handled")
+    .expect("RequestScans level 3");
+    let strength_lvl3 = ctx.db.with_snapshot(|s| s.cosmic_signatures[&sys_id][0].signal_strength);
+    let started_lvl3 = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .find(|n| n.event == "OnSystemScanStarted")
+        .expect("OnSystemScanStarted emitted");
+    assert_eq!(started_lvl3.args.get(1), Some(&PyRep::Integer(8_500)));
+    assert!(
+        strength_lvl3 > strength_lvl0,
+        "Astrometrics III ({strength_lvl3}) must strictly exceed untrained level 0 ({strength_lvl0})"
+    );
 }

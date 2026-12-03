@@ -54,7 +54,7 @@ async fn dscan_cone_angle_range_and_forbidden_systems() {
     let kw = HashMap::new();
 
     let mut no_sys = make_session(char_id, None, Some(ship_id));
-    let err = handle(&ctx, &mut no_sys, "scanMgr", "ConeScan", &[], &kw).await.unwrap().unwrap_err();
+    let err = handle(&ctx, &mut no_sys, "scanMgr", "DirectionalScan", &[], &kw).await.unwrap().unwrap_err();
     assert_eq!(err.code, "NoSolarSystem");
 
     // Forbidden systems: Zarzakh (30_100_000) and Abyssal (32_000_001)
@@ -84,7 +84,7 @@ async fn dscan_cone_angle_range_and_forbidden_systems() {
         &ctx,
         &mut sess,
         "scanMgr",
-        "ConeScan",
+        "DirectionalScan",
         &[PyRep::Real(30.0), PyRep::Real(20_000.0)],
         &kw,
     )
@@ -166,10 +166,11 @@ async fn launch_probes_formations_request_scans_and_wormhole_polarization() {
     .unwrap();
     assert_eq!(custom.dict_get("formationName").and_then(|v| v.as_str()), Some("Custom"));
 
-    // RequestScans using first arg as Real(radius) and active_probes fallback
-    let scan_res = handle(
+    // RequestScans using first arg as Real(radius) and active_probes fallback via canonical handler
+    let scan_res = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
+        None,
         "scanMgr",
         "RequestScans",
         &[PyRep::Real(2.0 * AU_IN_METERS), PyRep::Real(60.0)],
@@ -513,22 +514,38 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
         "NoSolarSystem"
     );
     assert_eq!(
-        handle(&ctx, &mut nosys_sess, "scanMgr", "RequestScans", &[PyRep::None, PyRep::None], &kw)
-            .await
-            .unwrap()
-            .unwrap_err()
-            .code,
+        crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
+            &ctx,
+            &mut nosys_sess,
+            None,
+            "scanMgr",
+            "RequestScans",
+            &[PyRep::None, PyRep::None],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .code,
         "NoSolarSystem"
     );
 
-    // RequestScans with empty/real single arg delegates to space_destiny (returns None), 2 args auto-populates signatures
+    // fleet_social_scanning returns None for RequestScans; canonical space_probe_scanning handles all shapes.
     let mut sess = make_session(char_id, Some(30_000_003), Some(ship_id));
     assert!(handle(&ctx, &mut sess, "scanMgr", "RequestScans", &[], &kw).await.is_none());
     assert!(
-        handle(&ctx, &mut sess, "scanMgr", "RequestScans", &[PyRep::None, PyRep::None], &kw)
-            .await
-            .unwrap()
-            .is_ok()
+        crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
+            &ctx,
+            &mut sess,
+            None,
+            "scanMgr",
+            "RequestScans",
+            &[PyRep::None, PyRep::None],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .is_ok()
     );
 
     // Seed structures + cosmic signatures (including Ghost & Wormhole) + exploration_sites
@@ -625,9 +642,10 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
 
     // RequestScans with 1 probe (0.05 mult), 2 probes (0.20 mult), then 4 probes (0.50 mult, resolving Ghost site L320-340)
     let p1 = PyRep::List(vec![PyRep::Real(100.0), PyRep::Real(0.0), PyRep::Real(0.0)]);
-    let _ = handle(
+    let _ = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
+        None,
         "scanMgr",
         "RequestScans",
         &[PyRep::List(vec![p1.clone()]), PyRep::Real(0.25)],
@@ -636,9 +654,10 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
     .await
     .unwrap()
     .unwrap();
-    let _ = handle(
+    let _ = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
+        None,
         "scanMgr",
         "RequestScans",
         &[PyRep::List(vec![p1.clone(), p1.clone()]), PyRep::Real(0.25)],
@@ -653,9 +672,10 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
             list[0].signal_strength = 0.99;
         }
     });
-    let scan4 = handle(
+    let scan4 = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
+        None,
         "scanMgr",
         "RequestScans",
         &[
@@ -683,7 +703,7 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
     .unwrap();
     assert_eq!(lp.dict_get("formationName"), Some(&PyRep::String("Pinpoint".into())));
 
-    // ConeScan: ship + distant covert beacon in another bubble (L413, L431-434)
+    // DirectionalScan: ship + distant covert beacon in another bubble
     let sys_h = ctx.systems.get_or_spawn(sys_id);
     let ship_ball = make_ball(ship_id, 587, DVec3::ZERO, DVec3::ZERO, 1_000_000.0);
     sys_h.spawn_ball(ship_ball).await.unwrap();
@@ -700,7 +720,7 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
         &ctx,
         &mut sess,
         "scanMgr",
-        "ConeScan",
+        "DirectionalScan",
         &[PyRep::Real(360.0), PyRep::Real(2_000_000_000.0), PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(1.0)],
         &kw,
     )

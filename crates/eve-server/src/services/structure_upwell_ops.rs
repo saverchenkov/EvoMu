@@ -294,7 +294,7 @@ pub(crate) fn require_structure_corp_member(snap: &WorldStateSnapshot, char_id: 
     let Some(st) = snap.structures.get(&structure_id).cloned() else {
         return Err(err("StructureNotFound", format!("Structure {structure_id} does not exist")));
     };
-    if st.state == "Destroyed" {
+    if st.is_destroyed() {
         return Err(err("StructureDestroyed", format!("Structure {structure_id} has been destroyed")));
     }
     let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
@@ -490,7 +490,7 @@ fn handle_move_assets_to_safety(ctx: &ServerContext, session: &mut SessionState,
     let now_unix = ctx.now_unix();
     let (wrap_id, owner_id, sys_id, count) = ctx.db.try_with_mut_snapshot(|snap| {
         let Some(st) = snap.structures.get(&structure_id).cloned() else { return Err(err("StructureNotFound", format!("Structure {structure_id} not found"))); };
-        if st.state == "Destroyed" { return Err(err("StructureDestroyed", format!("Structure {structure_id} has already been destroyed"))); }
+        if st.is_destroyed() { return Err(err("StructureDestroyed", format!("Structure {structure_id} has already been destroyed"))); }
         if super::structure_lifecycle::space_class(ctx, st.solar_system_id) == super::structure_lifecycle::SpaceClass::Wormhole {
             return Err(err("AssetSafetyUnavailableInWormhole", format!("Asset safety is unavailable in wormhole system {}", st.solar_system_id)));
         }
@@ -695,28 +695,38 @@ pub(crate) fn structure_destroyed_err(structure_id: i64) -> BridgeRpcError {
     )
 }
 
+/// Result of DB-authoritative corporation membership & role validation for structure/asset-safety RPCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorpRoleAuthOutcome {
+    Authorized,
+    NpcCorporation,
+    InsufficientRoles,
+}
+
 /// Resolves `(is_ceo, effective_roles)` for `char_id` inside registered player corporation
-/// `corp_id` strictly from DB state (`0` session role fallback), returning `None` for invalid/NPC
-/// corporations or characters excluded from `corp.members`.
-fn db_corp_roles_for_member(
+/// `corp_id` strictly from DB state (`0` session role fallback), classifying NPC corporations
+/// distinctly so callers never repeat NPC-corp range checks before checking roles.
+fn db_corp_roles_for_member_checked(
     ctx: &ServerContext,
     snap: &WorldStateSnapshot,
     char_id: i64,
     corp_id: i64,
     loc_id: Option<i64>,
     now_unix: u64,
-) -> Option<(bool, u64)> {
+) -> Result<(bool, u64), CorpRoleAuthOutcome> {
     if is_npc_corporation(&ctx.sde, corp_id) {
-        return None;
+        return Err(CorpRoleAuthOutcome::NpcCorporation);
     }
-    let corp = snap.corporations.get(&corp_id)?;
+    let Some(corp) = snap.corporations.get(&corp_id) else {
+        return Err(CorpRoleAuthOutcome::InsufficientRoles);
+    };
     let excluded_member = eve_db::corp_actor::is_excluded_corp_member(corp, char_id);
     if excluded_member {
-        return None;
+        return Err(CorpRoleAuthOutcome::InsufficientRoles);
     }
     let (is_ceo, eff_roles) =
         snap.effective_corp_roles_at_db(corp_id, char_id, loc_id, now_unix);
-    Some((corp.ceo_id == char_id || is_ceo, eff_roles))
+    Ok((corp.ceo_id == char_id || is_ceo, eff_roles))
 }
 
 /// Returns `true` when `char_id` belongs to `st.owner_corp_id` in DB (`character.corporation_id`
@@ -738,7 +748,7 @@ pub(crate) fn has_db_structure_corp_role(
     if caller_corp != st.owner_corp_id {
         return false;
     }
-    db_corp_roles_for_member(
+    db_corp_roles_for_member_checked(
         ctx,
         snap,
         char_id,
@@ -746,7 +756,30 @@ pub(crate) fn has_db_structure_corp_role(
         Some(st.structure_id),
         now_unix,
     )
-    .is_some_and(|(is_ceo, eff_roles)| is_ceo || (eff_roles & required_any_roles) != 0)
+    .is_ok_and(|(is_ceo, eff_roles)| is_ceo || (eff_roles & required_any_roles) != 0)
+}
+
+/// Evaluates whether `char_id` holds CEO status or `required_role` in registered player
+/// corporation `corp_id` strictly from DB state (`0` session fallback), performing the NPC-corp
+/// check once inside `db_corp_roles_for_member_checked`.
+fn check_db_corp_asset_safety_role(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    loc_id: Option<i64>,
+    required_role: u64,
+    now_unix: u64,
+) -> CorpRoleAuthOutcome {
+    match db_corp_roles_for_member_checked(ctx, snap, char_id, corp_id, loc_id, now_unix) {
+        Ok((is_ceo, eff_roles))
+            if is_ceo || eve_db::corp_roles::has_role(eff_roles, required_role) =>
+        {
+            CorpRoleAuthOutcome::Authorized
+        }
+        Ok(_) => CorpRoleAuthOutcome::InsufficientRoles,
+        Err(reason) => reason,
+    }
 }
 
 /// Returns `true` when `char_id` belongs to registered player corporation `corp_id` (not excluded
@@ -760,45 +793,15 @@ fn has_db_corp_asset_safety_role(
     required_role: u64,
     now_unix: u64,
 ) -> bool {
-    db_corp_roles_for_member(ctx, snap, char_id, corp_id, loc_id, now_unix).is_some_and(
-        |(is_ceo, eff_roles)| is_ceo || eve_db::corp_roles::has_role(eff_roles, required_role),
-    )
+    check_db_corp_asset_safety_role(ctx, snap, char_id, corp_id, loc_id, required_role, now_unix)
+        == CorpRoleAuthOutcome::Authorized
 }
 
 fn handle_get_items_in_safety(ctx: &ServerContext, session: &mut SessionState, is_corp: bool) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     let now_unix = ctx.now_unix();
-    if is_corp && !session.has_gm_role() {
-        ctx.db.with_snapshot(|snap| -> Result<(), BridgeRpcError> {
-            let owner_id = snap
-                .characters
-                .get(&char_id)
-                .map(|c| c.corporation_id)
-                .unwrap_or(0);
-            if is_npc_corporation(&ctx.sde, owner_id) {
-                return Err(err(
-                    "CorpRoleDenied",
-                    "Viewing corporate asset safety requires a player corporation",
-                ));
-            }
-            if !has_db_corp_asset_safety_role(
-                ctx,
-                snap,
-                char_id,
-                owner_id,
-                None,
-                eve_db::corp_roles::ROLE_ACCOUNTANT,
-                now_unix,
-            ) {
-                return Err(err(
-                    "CorpRoleDenied",
-                    "Viewing corporate asset safety requires Accountant or Director role",
-                ));
-            }
-            Ok(())
-        })?;
-    }
-    sync_auto_delivered_asset_safety_wraps(ctx);
+    // Pure snapshot read: 20-day auto-delivery transitions run on the server tick
+    // (`run_clock_advanced_sync_pipeline` -> `sync_all_structures`), never inside getters.
     ctx.db.with_snapshot(|snap| {
         let owner_id = if is_corp {
             snap.characters
@@ -808,6 +811,31 @@ fn handle_get_items_in_safety(ctx: &ServerContext, session: &mut SessionState, i
         } else {
             char_id
         };
+        if is_corp && !session.has_gm_role() {
+            match check_db_corp_asset_safety_role(
+                ctx,
+                snap,
+                char_id,
+                owner_id,
+                None,
+                eve_db::corp_roles::ROLE_ACCOUNTANT,
+                now_unix,
+            ) {
+                CorpRoleAuthOutcome::Authorized => {}
+                CorpRoleAuthOutcome::NpcCorporation => {
+                    return Err(err(
+                        "CorpRoleDenied",
+                        "Viewing corporate asset safety requires a player corporation",
+                    ));
+                }
+                CorpRoleAuthOutcome::InsufficientRoles => {
+                    return Err(err(
+                        "CorpRoleDenied",
+                        "Viewing corporate asset safety requires Accountant or Director role",
+                    ));
+                }
+            }
+        }
         let ext = load_ext_state(snap);
         let mut wraps: Vec<&AssetSafetyWrapRecord> = ext
             .asset_safety_wraps
@@ -828,13 +856,13 @@ fn handle_get_items_in_safety(ctx: &ServerContext, session: &mut SessionState, i
 
 fn handle_get_wrap_names(ctx: &ServerContext, session: &mut SessionState, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    sync_auto_delivered_asset_safety_wraps(ctx);
     let ids: Vec<i64> = match args.first() {
         Some(PyRep::List(items)) | Some(PyRep::Tuple(items)) => items.iter().filter_map(|x| x.as_i64()).collect(),
         Some(PyRep::Integer(id)) => vec![*id],
         _ => Vec::new(),
     };
     let now_unix = ctx.now_unix();
+    // Pure snapshot read: check ownership/corp roles on snapshot without triggering any writes.
     ctx.db.with_snapshot(|snap| {
         let caller_corp = snap
             .characters
@@ -876,7 +904,7 @@ fn handle_get_structures_i_can_deliver_to(ctx: &ServerContext, session: &mut Ses
     let mut rows: Vec<(i64, u32)> = ctx.db.with_snapshot(|snap| {
         snap.structures
             .values()
-            .filter(|s| s.solar_system_id == sys_id && s.state != "Destroyed" && evaluate_character_structure_access_in_snap(snap, s.structure_id, char_id))
+            .filter(|s| s.solar_system_id == sys_id && !s.is_destroyed() && evaluate_character_structure_access_in_snap(snap, s.structure_id, char_id))
             .map(|s| (s.structure_id, s.type_id))
             .collect()
     });
@@ -887,41 +915,88 @@ fn handle_get_structures_i_can_deliver_to(ctx: &ServerContext, session: &mut Ses
     Ok(PyRep::Tuple(vec![PyRep::List(items), first]))
 }
 
+/// Validates wrap existence, destination validity, ownership, and corporate Director/CEO role
+/// without mutating state so unauthorized callers never trigger auto-delivery writes (`AUTHZ-77`).
+fn validate_move_safety_wrap_access(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    ext: &StructureExtendedState,
+    session: &SessionState,
+    char_id: i64,
+    wrap_id: i64,
+    explicit_dest_id: Option<i64>,
+    now_unix: u64,
+) -> Result<(AssetSafetyWrapRecord, i64, bool), BridgeRpcError> {
+    let Some(wrap) = ext.asset_safety_wraps.get(&wrap_id).cloned() else {
+        return Err(err("AssetSafetyWrapNotFound", format!("Asset safety wrap {wrap_id} not found")));
+    };
+    let dest_id = explicit_dest_id
+        .or(wrap.delivered_to_id)
+        .or(wrap.nearest_npc_station_id)
+        .ok_or_else(|| err("MissingDestinationId", "MoveSafetyWrapToStructure requires destination ID"))?;
+    let dest_is_station = ctx.sde.stations.contains_key(&dest_id);
+    if !dest_is_station && !snap.structures.get(&dest_id).is_some_and(|s| !s.is_destroyed()) {
+        return Err(err("InvalidAssetSafetyDestination", format!("Destination {dest_id} is not a station or live structure")));
+    }
+    let caller_corp = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.corporation_id)
+        .unwrap_or(0);
+    if (wrap.is_corp && wrap.owner_id != caller_corp) || (!wrap.is_corp && wrap.owner_id != char_id) {
+        return Err(err("NotAssetSafetyWrapOwner", format!("Wrap {wrap_id} is not owned by the caller")));
+    }
+    if wrap.is_corp
+        && !session.has_gm_role()
+        && !has_db_corp_asset_safety_role(
+            ctx,
+            snap,
+            char_id,
+            caller_corp,
+            Some(dest_id),
+            eve_db::corp_roles::ROLE_DIRECTOR,
+            now_unix,
+        )
+    {
+        return Err(err("InsufficientCorpRoles", "Delivering corporate asset safety wrap requires Director or CEO role"));
+    }
+    Ok((wrap, dest_id, dest_is_station))
+}
+
 fn handle_move_safety_wrap_to_structure(ctx: &ServerContext, session: &mut SessionState, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    sync_auto_delivered_asset_safety_wraps(ctx);
     let wrap_id = arg_i64(args, 0).ok_or_else(|| err("MissingWrapId", "MoveSafetyWrapToStructure requires wrapID"))?;
     let explicit_dest_id = arg_i64(args, 1);
     let now_unix = ctx.now_unix();
+    // Authorize wrap ownership and destination before syncing any overdue auto-delivery writes
+    // so unauthenticated/unauthorized callers cannot trigger state mutations.
+    ctx.db.with_snapshot(|snap| {
+        let ext = load_ext_state(snap);
+        validate_move_safety_wrap_access(
+            ctx,
+            snap,
+            &ext,
+            session,
+            char_id,
+            wrap_id,
+            explicit_dest_id,
+            now_unix,
+        )
+        .map(|_| ())
+    })?;
+    sync_auto_delivered_asset_safety_wraps(ctx);
     let (owner_id, is_corp, resp) = ctx.db.try_with_mut_snapshot(|snap| {
         let mut ext = load_ext_state(snap);
-        let Some(wrap) = ext.asset_safety_wraps.get(&wrap_id).cloned() else { return Err(err("AssetSafetyWrapNotFound", format!("Asset safety wrap {wrap_id} not found"))); };
-        let dest_id = explicit_dest_id
-            .or(wrap.delivered_to_id)
-            .or(wrap.nearest_npc_station_id)
-            .ok_or_else(|| err("MissingDestinationId", "MoveSafetyWrapToStructure requires destination ID"))?;
-        let dest_is_station = ctx.sde.stations.contains_key(&dest_id);
-        if !dest_is_station && !snap.structures.get(&dest_id).map(|s| s.state != "Destroyed").unwrap_or(false) {
-            return Err(err("InvalidAssetSafetyDestination", format!("Destination {dest_id} is not a station or live structure")));
-        }
-        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
-        if (wrap.is_corp && wrap.owner_id != caller_corp) || (!wrap.is_corp && wrap.owner_id != char_id) {
-            return Err(err("NotAssetSafetyWrapOwner", format!("Wrap {wrap_id} is not owned by the caller")));
-        }
-        if wrap.is_corp
-            && !session.has_gm_role()
-            && !has_db_corp_asset_safety_role(
-                ctx,
-                snap,
-                char_id,
-                caller_corp,
-                Some(dest_id),
-                eve_db::corp_roles::ROLE_DIRECTOR,
-                now_unix,
-            )
-        {
-            return Err(err("InsufficientCorpRoles", "Delivering corporate asset safety wrap requires Director or CEO role"));
-        }
+        let (wrap, dest_id, dest_is_station) = validate_move_safety_wrap_access(
+            ctx,
+            snap,
+            &ext,
+            session,
+            char_id,
+            wrap_id,
+            explicit_dest_id,
+            now_unix,
+        )?;
         if wrap.delivered_to_id.is_some() && (!wrap.auto_delivered || wrap.retrieval_fee_paid) {
             return Err(err("AssetSafetyWrapAlreadyDelivered", format!("Asset safety wrap {wrap_id} has already been delivered")));
         }
@@ -1161,7 +1236,7 @@ fn handle_get_structure_description(ctx: &ServerContext, session: &mut SessionSt
     let _ = ServerContext::require_character(session)?;
     let structure_id = arg_i64(args, 0).ok_or_else(|| err("MissingStructureId", "GetStructureDescription requires structureID"))?;
     ctx.db.with_snapshot(|snap| {
-        if !snap.structures.get(&structure_id).is_some_and(|s| s.state != "Destroyed") {
+        if !snap.structures.get(&structure_id).is_some_and(|s| !s.is_destroyed()) {
             return Err(err("StructureNotFound", format!("Structure {structure_id} does not exist")));
         }
         Ok(load_ext_state(snap).descriptions.get(&structure_id).cloned().map(PyRep::String).unwrap_or(PyRep::None))
@@ -1208,7 +1283,7 @@ fn handle_structure_get_guests(
                 eve_proto::ClientError::user(eve_proto::UserErrorKey::AccessDenied),
             ));
         }
-        if st.state == "Destroyed" {
+        if st.is_destroyed() {
             return Err(structure_destroyed_err(structure_id));
         }
         let mut guests: Vec<(i64, i64, Option<i64>, Option<i64>)> = snap
@@ -1756,19 +1831,8 @@ pub(crate) fn transfer_structure_corp_ownership_in_snap(
         ));
     }
     let mut ext = load_ext_state(snap);
-    if matches!(
-        st.state.as_str(),
-        "ArmorReinforced"
-            | "ArmorReinforce"
-            | "HullReinforced"
-            | "HullReinforce"
-            | "Anchoring"
-            | "AnchorVulnerable"
-            | "Unanchoring"
-            | "Unanchored"
-            | "Destroyed"
-            | "Reinforced"
-    ) || ext.unanchoring_until_unix.contains_key(&structure_id)
+    if st.parsed_state().blocks_corp_transfer()
+        || ext.unanchoring_until_unix.contains_key(&structure_id)
     {
         return Err(err(
             "StructureTransferForbidden",
@@ -1877,12 +1941,25 @@ fn dispatch_rpc<'a>(
     kwargs: &'a HashMap<String, PyRep>,
 ) -> RpcBoxFuture<'a> {
     Box::pin(async move {
-        // Preserve station_structure::handle's lazy Upwell lifecycle sync pre-hook.
+        // Preserve station_structure::handle's lazy Upwell lifecycle sync pre-hook for lifecycle mutators.
         if service.starts_with("structure") {
             crate::services::station_structure::structure_lifecycle::sync_all_structures(ctx);
         }
         handle(ctx, session, service, method, args, kwargs).await
     })
+}
+
+/// Pure dispatch for asset-safety getters and pre-auth delivery checks: never triggers
+/// `sync_all_structures` or auto-delivery writes ahead of authentication/ownership validation.
+fn dispatch_asset_safety_no_prehook<'a>(
+    ctx: &'a ServerContext,
+    session: &'a mut SessionState,
+    service: &'a str,
+    method: &'a str,
+    args: &'a [PyRep],
+    kwargs: &'a HashMap<String, PyRep>,
+) -> RpcBoxFuture<'a> {
+    Box::pin(async move { handle(ctx, session, service, method, args, kwargs).await })
 }
 
 pub(crate) const RPCS: &[RpcEntry] = &[
@@ -1892,11 +1969,11 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("structureVulnerability", "UpdateReinforceTimesFromClient", RpcDispatchHandler::Async(dispatch_rpc)),
     rpc_entry("structureAssetSafety", "MovePersonalAssetsToSafety", RpcDispatchHandler::Async(dispatch_rpc)),
     rpc_entry("structureAssetSafety", "MoveCorpAssetsToSafety", RpcDispatchHandler::Async(dispatch_rpc)),
-    rpc_entry("structureAssetSafety", "GetItemsInSafetyForCharacter", RpcDispatchHandler::Async(dispatch_rpc)),
-    rpc_entry("structureAssetSafety", "GetItemsInSafetyForCorp", RpcDispatchHandler::Async(dispatch_rpc)),
-    rpc_entry("structureAssetSafety", "GetWrapNames", RpcDispatchHandler::Async(dispatch_rpc)),
-    rpc_entry("structureAssetSafety", "GetStructuresICanDeliverTo", RpcDispatchHandler::Async(dispatch_rpc)),
-    rpc_entry("structureAssetSafety", "MoveSafetyWrapToStructure", RpcDispatchHandler::Async(dispatch_rpc)),
+    rpc_entry("structureAssetSafety", "GetItemsInSafetyForCharacter", RpcDispatchHandler::Async(dispatch_asset_safety_no_prehook)),
+    rpc_entry("structureAssetSafety", "GetItemsInSafetyForCorp", RpcDispatchHandler::Async(dispatch_asset_safety_no_prehook)),
+    rpc_entry("structureAssetSafety", "GetWrapNames", RpcDispatchHandler::Async(dispatch_asset_safety_no_prehook)),
+    rpc_entry("structureAssetSafety", "GetStructuresICanDeliverTo", RpcDispatchHandler::Async(dispatch_asset_safety_no_prehook)),
+    rpc_entry("structureAssetSafety", "MoveSafetyWrapToStructure", RpcDispatchHandler::Async(dispatch_asset_safety_no_prehook)),
     rpc_entry("structureAssetSafety", "MoveEjectTimeGM", RpcDispatchHandler::Async(dispatch_rpc)),
     rpc_entry("structureControl", "TakeControl", RpcDispatchHandler::Async(dispatch_rpc)),
     rpc_entry("structureControl", "ReleaseControl", RpcDispatchHandler::Async(dispatch_rpc)),

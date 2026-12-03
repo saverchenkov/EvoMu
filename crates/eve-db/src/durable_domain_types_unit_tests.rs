@@ -283,6 +283,9 @@ fn empty_collections_negative_sorting_and_remaining_durable_domain_roundtrips() 
     let mut sov_state = PersistedSovState::default();
     sov_state.skyhook_active.insert(1_000_000_001, false);
     sov_state.sov_upgrade_combat_npcs.insert(200_000_005);
+    sov_state
+        .sov_upgrade_site_entities
+        .insert("SOV-6001-81623".into(), vec![200_000_005, 200_000_006]);
     sov_state.mercenary_dens.insert(
         50,
         PersistedMercenaryDen {

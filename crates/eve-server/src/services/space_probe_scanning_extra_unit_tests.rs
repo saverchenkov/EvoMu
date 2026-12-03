@@ -449,8 +449,8 @@ async fn request_scans_dict_modes_combat_probes_and_launcher_clip_recovery() {
     let sys_h = ctx.systems.get_or_spawn(sys_id);
     let kw = HashMap::new();
 
-    // 1. RequestScans with no tracked probes, no bound entry, empty args -> returns None
-    assert!(handle_scan_and_wormhole_extras(
+    // 1. RequestScans with no tracked probes, no bound entry, empty args -> handled directly (NoActiveProbes, AUTHZ-116)
+    let empty_err = handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
         None,
@@ -460,7 +460,9 @@ async fn request_scans_dict_modes_combat_probes_and_launcher_clip_recovery() {
         &kw,
     )
     .await
-    .is_none());
+    .expect("RequestScans is handled exclusively by space_probe_scanning")
+    .unwrap_err();
+    assert_eq!(empty_err.code, "NoActiveProbes");
 
     let bound = BoundObjectEntry {
         bound_id: 21,

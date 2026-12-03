@@ -1408,6 +1408,21 @@ pub struct ChatMessageRecord {
     pub timestamp_ft: i64,
 }
 
+/// Typed origin classification for [`CosmicSignatureRecord`].
+///
+/// Centralizes how scanning read paths distinguish native probe-scannable system signatures from
+/// cross-system wormhole mirrors (`K162`), dungeon mirrors, phased asteroid fields, and
+/// exploration-provider sites so no caller relies on divergent ad-hoc prefix checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CosmicSignatureKind {
+    #[default]
+    Native,
+    WormholeMirror,
+    DungeonSite,
+    PhasedAsteroid,
+    ExplorationSite,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CosmicSignatureRecord {
@@ -1427,6 +1442,52 @@ pub struct CosmicSignatureRecord {
     pub collapsed: bool,
 }
 
+impl CosmicSignatureRecord {
+    /// Returns `true` when this signature has not collapsed and has not reached its lifetime deadline.
+    pub const fn is_active(&self, now_unix: u64) -> bool {
+        !self.collapsed
+            && (self.lifetime_seconds == 0
+                || now_unix < self.created_unix.saturating_add(self.lifetime_seconds))
+    }
+
+    /// Classifies this signature's origin using one canonical rule across all scanning modules.
+    pub fn classify_kind(&self) -> CosmicSignatureKind {
+        let id = self.signature_id.as_str();
+        if id.starts_with("K162-") {
+            return CosmicSignatureKind::WormholeMirror;
+        }
+        if id.starts_with("DNG-") {
+            return CosmicSignatureKind::DungeonSite;
+        }
+        if id.starts_with("PHS-") {
+            return CosmicSignatureKind::PhasedAsteroid;
+        }
+        if id.starts_with("DED-")
+            || id.starts_with("DSG-")
+            || id.starts_with("GHO-")
+            || id.starts_with("SLC-")
+            || id
+                .strip_prefix("DAT-")
+                .or_else(|| id.strip_prefix("REL-"))
+                .is_some_and(|rest| {
+                    rest.split('-')
+                        .next()
+                        .and_then(|head| head.parse::<SolarSystemId>().ok())
+                        == Some(self.solar_system_id)
+                })
+        {
+            return CosmicSignatureKind::ExplorationSite;
+        }
+        CosmicSignatureKind::Native
+    }
+
+    /// Returns `true` when this signature is a native system signature seeded for probe scanning
+    /// (excluding mirrors, dungeon proxies, phased fields, and exploration-provider overlays).
+    pub fn is_native_scan_signature(&self) -> bool {
+        self.classify_kind() == CosmicSignatureKind::Native
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CosmicAnomalyRecord {
@@ -1441,6 +1502,15 @@ pub struct CosmicAnomalyRecord {
     pub created_unix: u64,
     pub lifetime_seconds: u64,
     pub cleared: bool,
+}
+
+impl CosmicAnomalyRecord {
+    /// Returns `true` when this anomaly has not been cleared and has not passed its lifetime deadline.
+    pub const fn is_active(&self, now_unix: u64) -> bool {
+        !self.cleared
+            && (self.lifetime_seconds == 0
+                || now_unix < self.created_unix.saturating_add(self.lifetime_seconds))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -1520,6 +1590,136 @@ fn default_structure_hp() -> f64 {
     5_000.0
 }
 
+/// Canonical typed lifecycle state for [`UpwellStructureRecord`].
+///
+/// Parsing is ASCII case-insensitive so any persisted or legacy casing (such as `"destroyed"` vs
+/// `"Destroyed"`) resolves identically across structure, sovereignty, and combat handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StructureState {
+    Unanchored,
+    Unanchoring,
+    AnchorVulnerable,
+    Anchoring,
+    OnlineDeprecated,
+    NoCore,
+    Onlining,
+    OnliningVulnerable,
+    Online,
+    ShieldVulnerable,
+    ArmorReinforced,
+    ArmorVulnerable,
+    HullReinforced,
+    HullVulnerable,
+    DeployVulnerable,
+    FobInvulnerable,
+    LowPower,
+    Abandoned,
+    Reinforced,
+    Destroyed,
+    Unknown,
+}
+
+impl StructureState {
+    /// Parses a persisted or wire structure state string case-insensitively into a typed state.
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("Unanchored") {
+            Self::Unanchored
+        } else if trimmed.eq_ignore_ascii_case("Unanchoring") {
+            Self::Unanchoring
+        } else if trimmed.eq_ignore_ascii_case("AnchorVulnerable") {
+            Self::AnchorVulnerable
+        } else if trimmed.eq_ignore_ascii_case("Anchoring") {
+            Self::Anchoring
+        } else if trimmed.eq_ignore_ascii_case("OnlineDeprecated") {
+            Self::OnlineDeprecated
+        } else if trimmed.eq_ignore_ascii_case("NoCore") {
+            Self::NoCore
+        } else if trimmed.eq_ignore_ascii_case("Onlining") {
+            Self::Onlining
+        } else if trimmed.eq_ignore_ascii_case("OnliningVulnerable") {
+            Self::OnliningVulnerable
+        } else if trimmed.eq_ignore_ascii_case("Online") {
+            Self::Online
+        } else if trimmed.eq_ignore_ascii_case("ShieldVulnerable") {
+            Self::ShieldVulnerable
+        } else if trimmed.eq_ignore_ascii_case("ArmorReinforced")
+            || trimmed.eq_ignore_ascii_case("ArmorReinforce")
+        {
+            Self::ArmorReinforced
+        } else if trimmed.eq_ignore_ascii_case("ArmorVulnerable") {
+            Self::ArmorVulnerable
+        } else if trimmed.eq_ignore_ascii_case("HullReinforced")
+            || trimmed.eq_ignore_ascii_case("HullReinforce")
+        {
+            Self::HullReinforced
+        } else if trimmed.eq_ignore_ascii_case("HullVulnerable") {
+            Self::HullVulnerable
+        } else if trimmed.eq_ignore_ascii_case("DeployVulnerable") {
+            Self::DeployVulnerable
+        } else if trimmed.eq_ignore_ascii_case("FobInvulnerable") {
+            Self::FobInvulnerable
+        } else if trimmed.eq_ignore_ascii_case("LowPower") {
+            Self::LowPower
+        } else if trimmed.eq_ignore_ascii_case("Abandoned") {
+            Self::Abandoned
+        } else if trimmed.eq_ignore_ascii_case("Reinforced") {
+            Self::Reinforced
+        } else if trimmed.eq_ignore_ascii_case("Destroyed") {
+            Self::Destroyed
+        } else {
+            Self::Unknown
+        }
+    }
+
+    /// Returns the canonical PascalCase wire string for this structure state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unanchored => "Unanchored",
+            Self::Unanchoring => "Unanchoring",
+            Self::AnchorVulnerable => "AnchorVulnerable",
+            Self::Anchoring => "Anchoring",
+            Self::OnlineDeprecated => "OnlineDeprecated",
+            Self::NoCore => "NoCore",
+            Self::Onlining => "Onlining",
+            Self::OnliningVulnerable => "OnliningVulnerable",
+            Self::Online => "Online",
+            Self::ShieldVulnerable => "ShieldVulnerable",
+            Self::ArmorReinforced => "ArmorReinforced",
+            Self::ArmorVulnerable => "ArmorVulnerable",
+            Self::HullReinforced => "HullReinforced",
+            Self::HullVulnerable => "HullVulnerable",
+            Self::DeployVulnerable => "DeployVulnerable",
+            Self::FobInvulnerable => "FobInvulnerable",
+            Self::LowPower => "LowPower",
+            Self::Abandoned => "Abandoned",
+            Self::Reinforced => "Reinforced",
+            Self::Destroyed => "Destroyed",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    /// Returns `true` when the structure has been destroyed.
+    pub const fn is_destroyed(self) -> bool {
+        matches!(self, Self::Destroyed)
+    }
+
+    /// Returns `true` when the structure is in a lifecycle state that forbids corporation ownership transfer.
+    pub const fn blocks_corp_transfer(self) -> bool {
+        matches!(
+            self,
+            Self::ArmorReinforced
+                | Self::HullReinforced
+                | Self::Reinforced
+                | Self::Anchoring
+                | Self::AnchorVulnerable
+                | Self::Unanchoring
+                | Self::Unanchored
+                | Self::Destroyed
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct UpwellStructureRecord {
@@ -1529,7 +1729,7 @@ pub struct UpwellStructureRecord {
     pub solar_system_id: SolarSystemId,
     pub name: String,
     pub position: [f64; 3],
-    pub state: String, // "Anchoring", "OnliningVulnerable", "ShieldVulnerable", "ArmorReinforced", "HullReinforced", "Destroyed"
+    pub state: String, // Canonical values defined by `StructureState`
     pub quantum_core_installed: bool,
     pub fuel_blocks: u32,
     #[serde(default = "default_structure_hp")]
@@ -1546,6 +1746,23 @@ pub struct UpwellStructureRecord {
     pub last_damage_unix: u64,
     #[serde(default)]
     pub self_destruct_at_unix: Option<u64>,
+}
+
+impl UpwellStructureRecord {
+    /// Parses `self.state` case-insensitively into a typed [`StructureState`].
+    pub fn parsed_state(&self) -> StructureState {
+        StructureState::parse(&self.state)
+    }
+
+    /// Returns `true` if the structure is destroyed regardless of stored state casing.
+    pub fn is_destroyed(&self) -> bool {
+        self.parsed_state().is_destroyed()
+    }
+
+    /// Writes the canonical wire representation of `state` into `self.state`.
+    pub fn set_state(&mut self, state: StructureState) {
+        self.state = state.as_str().to_string();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

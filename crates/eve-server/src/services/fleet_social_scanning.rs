@@ -12,39 +12,6 @@ use std::collections::HashMap;
 
 const AU_IN_METERS: f64 = 149_597_870_700.0;
 
-/// Reads cached cosmic signatures and anomaly IDs purely from snapshot when native signatures
-/// are already seeded and none have expired (`None` triggers one-shot seeding/expiry).
-fn read_system_signatures_ready(
-    ctx: &ServerContext,
-    sys_id: u32,
-    now_unix: u64,
-) -> Option<(Vec<CosmicSignatureRecord>, Vec<String>)> {
-    ctx.db.with_snapshot(|snap| {
-        let sigs = snap.cosmic_signatures.get(&sys_id)?;
-        let has_native = sigs.iter().any(|s| {
-            !s.signature_id.starts_with("K162-") && !s.signature_id.starts_with("DNG-")
-        });
-        if !has_native {
-            return None;
-        }
-        let any_expired = sigs.iter().any(|s| {
-            !s.collapsed
-                && s.lifetime_seconds > 0
-                && now_unix >= s.created_unix.saturating_add(s.lifetime_seconds)
-        });
-        if any_expired {
-            return None;
-        }
-        let anom_ids = snap
-            .cosmic_anomalies
-            .get(&sys_id)
-            .map(|l| l.iter().map(|a| a.anomaly_id.clone()).collect())
-            .unwrap_or_default();
-        let active = sigs.iter().filter(|s| !s.collapsed).cloned().collect();
-        Some((active, anom_ids))
-    })
-}
-
 fn scan_rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     let msg = message.into();
     BridgeRpcError::with_client_error(
@@ -139,32 +106,6 @@ fn validate_coords_triple(rep: &PyRep) -> Option<[f64; 3]> {
     (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
 }
 
-fn validate_scan_probe_entry(rep: &PyRep) -> Option<[f64; 3]> {
-    if let Some(coords) = validate_coords_triple(rep) {
-        return Some(coords);
-    }
-    if !matches!(rep, PyRep::Dict(_) | PyRep::KeyVal(_)) {
-        return None;
-    }
-    let find_key = |key: &str| -> Option<&PyRep> {
-        match rep {
-            PyRep::KeyVal(kv) => kv.iter().find(|(k, _)| *k == key).map(|(_, v)| v),
-            PyRep::Dict(kv) => kv
-                .iter()
-                .find(|(k, _)| k.as_str() == Some(key))
-                .map(|(_, v)| v),
-            _ => None,
-        }
-    };
-    if let Some(pos) = find_key("pos").or_else(|| find_key("destination")) {
-        return validate_coords_triple(pos);
-    }
-    let x = find_key("x").and_then(exact_float_arg).filter(|v| v.is_finite())?;
-    let y = find_key("y").and_then(exact_float_arg).filter(|v| v.is_finite())?;
-    let z = find_key("z").and_then(exact_float_arg).filter(|v| v.is_finite())?;
-    Some([x, y, z])
-}
-
 pub(crate) async fn handle_scanning_and_wormholes(
     ctx: &ServerContext,
     session: &mut SessionState,
@@ -198,29 +139,20 @@ pub(crate) async fn handle_scanning_and_wormholes(
             };
             let now_unix = ctx.now_unix();
             let is_docked = session.station_id.is_some() || session.structure_id.is_some();
-            let sigs = if is_docked {
-                ctx.db.with_snapshot(|snap| {
-                    snap.cosmic_signatures
-                        .get(&sys_id)
-                        .map(|list| {
-                            list.iter()
-                                .filter(|s| {
-                                    !s.collapsed
-                                        && (s.lifetime_seconds == 0
-                                            || now_unix
-                                                < s.created_unix.saturating_add(s.lifetime_seconds))
-                                })
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-            } else {
-                match read_system_signatures_ready(ctx, sys_id, now_unix) {
-                    Some((ready_sigs, _)) => ready_sigs,
-                    _ => ensure_system_signatures(ctx, sys_id).await,
-                }
-            };
+            if !is_docked
+                && !crate::services::space_probe_scanning::system_signatures_ready(
+                    ctx, sys_id, now_unix,
+                )
+            {
+                let _ = crate::services::space_probe_scanning::tick_seed_and_expire_system_signatures(
+                    ctx, sys_id,
+                )
+                .await;
+            }
+            let (sigs, _) =
+                crate::services::space_probe_scanning::read_active_signatures_and_anomaly_ids_readonly(
+                    ctx, sys_id, now_unix,
+                );
             let (anom_count, anom_rows, struct_rows, sig_count) = ctx.db.with_snapshot(|snap| {
                 let anom_ids: std::collections::HashSet<&str> = snap
                     .cosmic_anomalies
@@ -232,11 +164,7 @@ pub(crate) async fn handle_scanning_and_wormholes(
                     .get(&sys_id)
                     .map(|l| {
                         l.iter()
-                            .filter(|a| {
-                                !a.cleared
-                                    && (a.lifetime_seconds == 0
-                                        || now_unix < a.created_unix.saturating_add(a.lifetime_seconds))
-                            })
+                            .filter(|a| a.is_active(now_unix))
                             .map(|a| {
                                 vec![
                                     PyRep::String(a.anomaly_id.clone()),
@@ -270,7 +198,7 @@ pub(crate) async fn handle_scanning_and_wormholes(
                     .collect();
                 let sc = sigs
                     .iter()
-                    .filter(|s| !s.collapsed && !is_anomaly_colliding_signature(s, &anom_ids))
+                    .filter(|s| s.is_active(now_unix) && !is_anomaly_colliding_signature(s, &anom_ids))
                     .count();
                 (ac, a_rows, st_rows, sc)
             });
@@ -338,93 +266,22 @@ pub(crate) async fn handle_scanning_and_wormholes(
             };
             let now_unix = ctx.now_unix();
             let is_docked = session.station_id.is_some() || session.structure_id.is_some();
+            // Single shared readiness check (transitional until Track 2 wires
+            // `tick_seed_and_expire_system_signatures` into `sp6_lifecycle`/`system_actor`).
+            if !is_docked
+                && !crate::services::space_probe_scanning::system_signatures_ready(
+                    ctx, sys_id, now_unix,
+                )
+            {
+                let _ = crate::services::space_probe_scanning::tick_seed_and_expire_system_signatures(
+                    ctx, sys_id,
+                )
+                .await;
+            }
             let (signatures, anom_ids_owned) =
-                if let Some((ready_sigs, ready_anoms)) = read_system_signatures_ready(ctx, sys_id, now_unix) {
-                    (ready_sigs, ready_anoms)
-                } else if is_docked {
-                    ctx.db.with_snapshot(|snap| {
-                        let anom_ids: Vec<String> = snap
-                            .cosmic_anomalies
-                            .get(&sys_id)
-                            .map(|l| l.iter().map(|a| a.anomaly_id.clone()).collect())
-                            .unwrap_or_default();
-                        let sigs = snap
-                            .cosmic_signatures
-                            .get(&sys_id)
-                            .map(|l| {
-                                l.iter()
-                                    .filter(|sig| {
-                                        !sig.collapsed
-                                            && (sig.lifetime_seconds == 0
-                                                || now_unix
-                                                    < sig
-                                                        .created_unix
-                                                        .saturating_add(sig.lifetime_seconds))
-                                    })
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        (sigs, anom_ids)
-                    })
-                } else {
-                    let _ = ensure_system_signatures(ctx, sys_id).await;
-                    let any_expired = ctx.db.with_snapshot(|snap| {
-                        snap.cosmic_signatures.get(&sys_id).is_some_and(|sigs| {
-                            sigs.iter().any(|sig| {
-                                sig.collapsed
-                                    || (sig.lifetime_seconds > 0
-                                        && now_unix
-                                            >= sig.created_unix.saturating_add(sig.lifetime_seconds))
-                            })
-                        })
-                    });
-                    if any_expired {
-                        ctx.db
-                            .try_with_mut_snapshot(|snap| {
-                                let anom_ids: Vec<String> = snap
-                                    .cosmic_anomalies
-                                    .get(&sys_id)
-                                    .map(|l| l.iter().map(|a| a.anomaly_id.clone()).collect())
-                                    .unwrap_or_default();
-                                let sigs = snap.cosmic_signatures.entry(sys_id).or_default();
-                                sigs.retain(|sig| {
-                                    !sig.collapsed
-                                        && (sig.lifetime_seconds == 0
-                                            || now_unix
-                                                < sig.created_unix.saturating_add(sig.lifetime_seconds))
-                                });
-                                Ok::<_, BridgeRpcError>((sigs.clone(), anom_ids))
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        ctx.db.with_snapshot(|snap| {
-                            let anom_ids: Vec<String> = snap
-                                .cosmic_anomalies
-                                .get(&sys_id)
-                                .map(|l| l.iter().map(|a| a.anomaly_id.clone()).collect())
-                                .unwrap_or_default();
-                            let sigs = snap
-                                .cosmic_signatures
-                                .get(&sys_id)
-                                .map(|l| {
-                                    l.iter()
-                                        .filter(|sig| {
-                                            !sig.collapsed
-                                                && (sig.lifetime_seconds == 0
-                                                    || now_unix
-                                                        < sig
-                                                            .created_unix
-                                                            .saturating_add(sig.lifetime_seconds))
-                                        })
-                                        .cloned()
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            (sigs, anom_ids)
-                        })
-                    }
-                };
+                crate::services::space_probe_scanning::read_active_signatures_and_anomaly_ids_readonly(
+                    ctx, sys_id, now_unix,
+                );
             let anom_ids: std::collections::HashSet<&str> =
                 anom_ids_owned.iter().map(String::as_str).collect();
             let is_gm = session.has_gm_role();
@@ -461,314 +318,7 @@ pub(crate) async fn handle_scanning_and_wormholes(
             )))
         }
 
-        ("scanMgr", "RequestScans") => {
-            if args.len() <= 1 && (args.is_empty() || matches!(args.first(), Some(PyRep::Real(_)))) {
-                return None;
-            }
-            let (char_id, sys_id, _) = match ctx.require_undocked_space_ship(
-                session,
-                "NotInSpace",
-                "Cannot request probe scans while docked",
-                false,
-                false,
-            ) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            if args.len() > 3 {
-                let msg = "RequestScans accepts at most 3 arguments";
-                return Some(Err(BridgeRpcError::with_client_error(
-                    "InvalidArguments",
-                    msg,
-                    eve_proto::ClientError::CustomInfo(msg.into()),
-                )));
-            }
-            let (probe_positions_rep, scan_radius_meters, base_probe_strength) =
-                if matches!(args.first(), Some(PyRep::Real(_))) {
-                    let Some(r) = exact_float_arg(&args[0]).filter(|v| v.is_finite() && *v > 0.0) else {
-                        let msg = "Invalid scan radius argument";
-                        return Some(Err(BridgeRpcError::with_client_error(
-                            "InvalidProbeCoordinates",
-                            msg,
-                            eve_proto::ClientError::CustomInfo(msg.into()),
-                        )));
-                    };
-                    let s = match args.get(1) {
-                        None | Some(PyRep::None) => 40.0,
-                        Some(a) => match exact_float_arg(a).filter(|v| v.is_finite() && *v > 0.0) {
-                            Some(v) => v,
-                            None => {
-                                let msg = "Invalid probe sensor strength argument";
-                                return Some(Err(BridgeRpcError::with_client_error(
-                                    "InvalidProbeCoordinates",
-                                    msg,
-                                    eve_proto::ClientError::CustomInfo(msg.into()),
-                                )));
-                            }
-                        },
-                    };
-                    if let Some(pos_rep) = args.get(2).filter(|a| !matches!(a, PyRep::None)) {
-                        if !matches!(pos_rep, PyRep::List(_) | PyRep::Tuple(_)) {
-                            let msg = "Probe coordinates must be a list or tuple";
-                            return Some(Err(BridgeRpcError::with_client_error(
-                                "InvalidProbeCoordinates",
-                                msg,
-                                eve_proto::ClientError::CustomInfo(msg.into()),
-                            )));
-                        }
-                    }
-                    (args.get(2), r.max(0.25 * AU_IN_METERS), s)
-                } else {
-                    if let Some(first) = args.first().filter(|a| !matches!(a, PyRep::None)) {
-                        if !matches!(first, PyRep::List(_) | PyRep::Tuple(_)) {
-                            let msg = "Invalid scan request target argument";
-                            return Some(Err(BridgeRpcError::with_client_error(
-                                "InvalidProbeCoordinates",
-                                msg,
-                                eve_proto::ClientError::CustomInfo(msg.into()),
-                            )));
-                        }
-                    }
-                    let r = match args.get(1) {
-                        None | Some(PyRep::None) => 4.0 * AU_IN_METERS,
-                        Some(a) => match exact_float_arg(a).filter(|v| v.is_finite() && *v > 0.0) {
-                            Some(v) => v,
-                            None => {
-                                let msg = "Invalid scan radius argument";
-                                return Some(Err(BridgeRpcError::with_client_error(
-                                    "InvalidProbeCoordinates",
-                                    msg,
-                                    eve_proto::ClientError::CustomInfo(msg.into()),
-                                )));
-                            }
-                        },
-                    }
-                    .max(0.25 * AU_IN_METERS);
-                    let s = match args.get(2) {
-                        None | Some(PyRep::None) => 40.0,
-                        Some(a) => match exact_float_arg(a).filter(|v| v.is_finite() && *v > 0.0) {
-                            Some(v) => v,
-                            None => {
-                                let msg = "Invalid probe sensor strength argument";
-                                return Some(Err(BridgeRpcError::with_client_error(
-                                    "InvalidProbeCoordinates",
-                                    msg,
-                                    eve_proto::ClientError::CustomInfo(msg.into()),
-                                )));
-                            }
-                        },
-                    };
-                    (args.first(), r, s)
-                };
-
-            let mut probes = Vec::new();
-            if let Some(rep) = probe_positions_rep.filter(|a| !matches!(a, PyRep::None)) {
-                let (PyRep::List(list) | PyRep::Tuple(list)) = rep else {
-                    let msg = "Probe coordinates must be a list or tuple";
-                    return Some(Err(BridgeRpcError::with_client_error(
-                        "InvalidProbeCoordinates",
-                        msg,
-                        eve_proto::ClientError::CustomInfo(msg.into()),
-                    )));
-                };
-                for item in list {
-                    let Some(coords) = validate_scan_probe_entry(item) else {
-                        let msg = "Probe coordinate entry must contain 3 finite numbers";
-                        return Some(Err(BridgeRpcError::with_client_error(
-                            "InvalidProbeCoordinates",
-                            msg,
-                            eve_proto::ClientError::CustomInfo(msg.into()),
-                        )));
-                    };
-                    probes.push(DVec3::new(coords[0], coords[1], coords[2]));
-                }
-            }
-
-            let now_unix = ctx.now_unix();
-            if read_system_signatures_ready(ctx, sys_id, now_unix).is_none() {
-                let _ = ensure_system_signatures(ctx, sys_id).await;
-            }
-            if probes.is_empty() {
-                if let Some(launched) = ctx.social_extras.lock().unwrap().active_probes.get(&char_id) {
-                    for (_, pos, _, exp) in launched {
-                        if *exp > now_unix {
-                            probes.push(DVec3::new(pos[0], pos[1], pos[2]));
-                        }
-                    }
-                }
-            }
-            if probes.is_empty() {
-                let center = DVec3::new(12.0 * AU_IN_METERS, 2.5 * AU_IN_METERS, -4.0 * AU_IN_METERS);
-                let d = scan_radius_meters * 0.5;
-                probes = vec![
-                    center,
-                    center + DVec3::new(d, 0.0, 0.0),
-                    center + DVec3::new(-d, 0.0, 0.0),
-                    center + DVec3::new(0.0, d, 0.0),
-                    center + DVec3::new(0.0, -d, 0.0),
-                    center + DVec3::new(0.0, 0.0, d),
-                    center + DVec3::new(0.0, 0.0, -d),
-                    center + DVec3::new(d * 0.5, d * 0.5, d * 0.5),
-                ];
-            }
-
-            let (astrometrics_lvl, rangefinding_lvl, pinpointing_lvl, acquisition_lvl) = ctx.db.with_snapshot(|snap| {
-                let sk = snap.skills.get(&char_id);
-                (
-                    sk.and_then(|m| m.get(&3412)).map(|s| s.level).unwrap_or(3),
-                    sk.and_then(|m| m.get(&25810)).map(|s| s.level).unwrap_or(0),
-                    sk.and_then(|m| m.get(&25811)).map(|s| s.level).unwrap_or(0),
-                    sk.and_then(|m| m.get(&25812)).map(|s| s.level).unwrap_or(0),
-                )
-            });
-            let skill_mult = 1.0
-                + (astrometrics_lvl as f64 * 0.05)
-                + (rangefinding_lvl as f64 * 0.05)
-                + (pinpointing_lvl as f64 * 0.02);
-            let scan_time_ms = (10_000.0
-                * (1.0 - 0.05 * astrometrics_lvl as f64).max(0.5)
-                * (1.0 - 0.10 * acquisition_lvl as f64).max(0.5))
-            .round() as i64;
-            let radius_au = scan_radius_meters / AU_IN_METERS;
-            let now_ft = ctx.now_system_sim_filetime(Some(sys_id));
-            let probe_entries: Vec<(i64, [f64; 3])> = probes
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (900_000 + i as i64, [p.x, p.y, p.z]))
-                .collect();
-
-            let updated_results = ctx.db.try_with_mut_snapshot(|snap| {
-                let anom_ids_owned: Vec<String> = snap
-                    .cosmic_anomalies
-                    .get(&sys_id)
-                    .map(|l| l.iter().map(|a| a.anomaly_id.clone()).collect())
-                    .unwrap_or_default();
-                let anom_ids: std::collections::HashSet<&str> =
-                    anom_ids_owned.iter().map(String::as_str).collect();
-                let Some(sigs) = snap.cosmic_signatures.get_mut(&sys_id) else {
-                    return Err(BridgeRpcError {
-                        code: "NoSignaturesInSystem".into(),
-                        message: format!("No cosmic signatures initialized in solar system {sys_id}"),
-                        client_error: None,
-                    });
-                };
-                sigs.retain(|sig| {
-                    !sig.collapsed
-                        && (sig.lifetime_seconds == 0
-                            || now_unix < sig.created_unix.saturating_add(sig.lifetime_seconds))
-                });
-                let mut out = Vec::new();
-                for sig in sigs.iter_mut() {
-                    if is_anomaly_colliding_signature(sig, &anom_ids) {
-                        continue;
-                    }
-                    let sig_pos = DVec3::new(sig.position[0], sig.position[1], sig.position[2]);
-                    let mut probes_in_range = 0;
-                    let mut total_probe_contrib = 0.0;
-                    for probe in &probes {
-                        let dist = probe.distance(sig_pos);
-                        if dist <= scan_radius_meters {
-                            probes_in_range += 1;
-                            let dist_factor = (1.0_f64 - (dist / scan_radius_meters)).max(0.0);
-                            let probe_signal =
-                                dist_factor * (1.0 / radius_au) * (base_probe_strength / 40.0) * skill_mult;
-                            total_probe_contrib += probe_signal;
-                        }
-                    }
-                    let coverage_mult = if probes_in_range >= 4 {
-                        0.50
-                    } else if probes_in_range >= 2 {
-                        0.20
-                    } else if probes_in_range == 1 {
-                        0.05
-                    } else {
-                        0.0
-                    };
-                    let signal_gain = total_probe_contrib * coverage_mult;
-                    sig.signal_strength = (sig.signal_strength + signal_gain).clamp(0.0, 1.0);
-                    let resolved = sig.signal_strength >= 1.0;
-                    out.push((
-                        sig.signature_id.clone(),
-                        sig.sig_group.clone(),
-                        sig.type_name.clone(),
-                        sig.signal_strength,
-                        resolved,
-                        sig.position,
-                    ));
-                }
-                Ok(out)
-            });
-
-            match updated_results {
-                Ok(results) => {
-                    ctx.emit_typed(
-                        NotificationTarget::Character(char_id),
-                        crate::router::notify_registry::OnSystemScanStarted {
-                            start_time: now_ft,
-                            duration_ms: scan_time_ms,
-                            probes: crate::services::space_probe_scanning::probe_scan_started_probes_dict(
-                                &probe_entries,
-                            ),
-                        },
-                    );
-                    crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
-                        let now = crate::services::pve_exploration::now_sec(reg);
-                        if let Some(sites) = reg.sites_by_system.get_mut(&sys_id) {
-                            for (sid, _, _, strn, _, _) in &results {
-                                if let Some(site) = sites.iter_mut().find(|s| &s.site_id == sid) {
-                                    site.signal_strength = *strn;
-                                    if site.signal_strength >= 1.0
-                                        && site.site_category == "Ghost"
-                                        && site.ghost_timer_started_at.is_none()
-                                    {
-                                        site.ghost_timer_started_at = Some(now);
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    let rows: Vec<Vec<PyRep>> = results
-                        .into_iter()
-                        .map(|(id, grp, tname, strn, resolved, pos)| {
-                            vec![
-                                PyRep::String(id),
-                                PyRep::String(if strn >= 0.25 { grp } else { "Unknown".into() }),
-                                PyRep::String(if resolved {
-                                    tname
-                                } else {
-                                    "Unidentified Signature".into()
-                                }),
-                                PyRep::Real(strn),
-                                PyRep::Bool(resolved),
-                                if resolved { PyRep::Real(pos[0]) } else { PyRep::None },
-                                if resolved { PyRep::Real(pos[1]) } else { PyRep::None },
-                                if resolved { PyRep::Real(pos[2]) } else { PyRep::None },
-                            ]
-                        })
-                        .collect();
-                    ctx.emit_typed(
-                        NotificationTarget::Character(char_id),
-                        crate::router::notify_registry::OnSystemScanDone {},
-                    );
-                    Some(Ok(PyRep::rowset(
-                        vec![
-                            "signatureID",
-                            "group",
-                            "type",
-                            "signalStrength",
-                            "resolved",
-                            "x",
-                            "y",
-                            "z",
-                        ],
-                        rows,
-                    )))
-                }
-                Err(e) => Some(Err(e)),
-            }
-        }
-
-        ("scanMgr", "ConeScan") | ("scanMgr", "DirectionalScan") => {
+        ("scanMgr", "DirectionalScan") => {
             let (char_id, sys_id) = match ctx.require_undocked_space_system(
                 session,
                 "CannotDirectionalScanWhileDocked",
@@ -968,11 +518,14 @@ pub(crate) async fn handle_scanning_and_wormholes(
                 )));
             }
             let max_probes = ctx.db.with_snapshot(|snap| {
-                snap.skills
+                // Untrained Astrometrics (`3412`) defaults strictly to level 0 (base 4 probes).
+                let astro_lvl = snap
+                    .skills
                     .get(&char_id)
                     .and_then(|m| m.get(&3412))
-                    .map(|s| (4 + s.level as i64).min(8))
-                    .unwrap_or(8)
+                    .map(|s| s.level)
+                    .unwrap_or(0);
+                (4 + i64::from(astro_lvl)).min(8)
             });
             let requested = match args.first() {
                 None | Some(PyRep::None) => max_probes,
@@ -1546,12 +1099,6 @@ pub(crate) async fn handle_scanning_and_wormholes(
 
         _ => None,
     }
-}
-
-/// Signatures for a system come from the shared space-layer seeding/lifetime path so the scanner,
-/// signal tracker and probe results always agree.
-async fn ensure_system_signatures(ctx: &ServerContext, sys_id: u32) -> Vec<CosmicSignatureRecord> {
-    crate::services::space_destiny::ensure_system_signatures_and_anomalies(ctx, sys_id).await.0
 }
 
 pub(crate) fn register_signal_tracker_subscriber(ctx: &ServerContext, sys_id: u32, char_id: i64) {

@@ -9,7 +9,7 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::attr_ids;
 use eve_sde::classification::{
-    classify_system, is_abyssal_system, is_station_id, is_structure_id, SystemClass,
+    classify_system, is_abyssal_system, is_station_id, is_zarzakh_system, SystemClass,
 };
 use glam::DVec3;
 use std::collections::HashMap;
@@ -36,6 +36,16 @@ fn is_mobile_cyno_inhibitor_restricted_space(sde: &eve_sde::SdeRegistry, sys_id:
             | SystemClass::Void
             | SystemClass::Zarzakh
     ) || !sde.solar_systems.contains_key(&sys_id)
+}
+
+/// Canonical single predicate distinguishing Upwell structures from NPC stations across Dock/Undock.
+///
+/// Relies strictly on the authoritative `structures` table rather than service-name or ID-threshold drift.
+pub(crate) fn is_structure_location_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    location_id: i64,
+) -> bool {
+    snap.structures.contains_key(&location_id)
 }
 
 /// Restores shield and capacitor to maximum on dock while preserving armor, hull, and module damage (`#1082`).
@@ -430,61 +440,136 @@ pub async fn handle(
             }) {
                 return Some(Err(e));
             }
-            let controlled_sid = session.structure_id.and_then(|sid| {
-                crate::services::structure_control_ops::prepare_ship_for_undock_while_controlling(
-                    ctx, sid, char_id,
-                )
-                .map(|_| sid)
-            });
-            let (station_id, ch, ship) = match ctx.db.undock_character(user_id, char_id) {
-                Ok(t) => {
-                    crate::sp6_lifecycle::clear_safe_logoff(&ctx.db, char_id);
-                    t
+            // Validate docked status, ship ownership/lock state, SDE ship type, and system-actor
+            // availability BEFORE committing any DB mutation (structure control, undock, or modules).
+            enum UndockFault {
+                UndockFailed(String),
+                UnknownShipType(u32),
+            }
+            impl UndockFault {
+                fn into_rpc_error(self) -> BridgeRpcError {
+                    match self {
+                        Self::UndockFailed(message) => BridgeRpcError {
+                            code: "UndockFailed".into(),
+                            message,
+                            client_error: None,
+                        },
+                        Self::UnknownShipType(type_id) => BridgeRpcError {
+                            code: "UnknownShipType".into(),
+                            message: format!("Active ship type {type_id} not found in SDE"),
+                            client_error: None,
+                        },
+                    }
                 }
+            }
+            let (preflight_sys_id, preflight_is_controlling) = match ctx.db.with_snapshot(|snap| -> Result<(u32, bool), UndockFault> {
+                let Some(ch) = snap.characters.get(&char_id) else {
+                    return Err(UndockFault::UndockFailed(format!("character {char_id} not found")));
+                };
+                if ch.user_id != user_id {
+                    return Err(UndockFault::UndockFailed(format!(
+                        "character {char_id} does not belong to user {user_id}"
+                    )));
+                }
+                let Some(docked_id) = ch.station_id.or(ch.structure_id) else {
+                    return Err(UndockFault::UndockFailed(format!("character {char_id} is not docked")));
+                };
+                let is_controlling = session.structure_id.is_some_and(|sid| {
+                    structure_upwell_ops::load_ext_state(snap)
+                        .active_pilot_by_structure
+                        .get(&sid)
+                        == Some(&char_id)
+                });
+                if !is_controlling {
+                    let Some(ship_item) = snap.items.get(&ch.active_ship_id) else {
+                        return Err(UndockFault::UndockFailed(format!(
+                            "active ship {} not found",
+                            ch.active_ship_id
+                        )));
+                    };
+                    if ship_item.owner_id != char_id {
+                        return Err(UndockFault::UndockFailed(format!(
+                            "item {} is not owned by character {char_id}",
+                            ship_item.item_id
+                        )));
+                    }
+                    if ship_item.location_id != docked_id {
+                        return Err(UndockFault::UndockFailed(format!(
+                            "ship {} is at {} rather than docked location {docked_id}",
+                            ship_item.item_id, ship_item.location_id
+                        )));
+                    }
+                    if !ship_item.singleton
+                        || matches!(ship_item.flag, InventoryFlag::Locked | InventoryFlag::Deliveries)
+                        || snap.is_item_locked_in_contract_or_job(ship_item.item_id)
+                    {
+                        return Err(UndockFault::UndockFailed(format!(
+                            "item {} is locked",
+                            ship_item.item_id
+                        )));
+                    }
+                    if !ctx.sde.types.contains_key(&ship_item.type_id) {
+                        return Err(UndockFault::UnknownShipType(ship_item.type_id));
+                    }
+                } else {
+                    let ext = structure_upwell_ops::load_ext_state(snap);
+                    let preview_type_id = ext
+                        .previous_ship_by_structure
+                        .get(&docked_id)
+                        .and_then(|prev_sid| snap.items.get(prev_sid))
+                        .filter(|it| it.owner_id == char_id && it.location_id == docked_id)
+                        .map(|it| it.type_id)
+                        .unwrap_or(670);
+                    if !ctx.sde.types.contains_key(&preview_type_id) {
+                        return Err(UndockFault::UnknownShipType(preview_type_id));
+                    }
+                }
+                Ok((ch.solar_system_id, is_controlling))
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e.into_rpc_error())),
+            };
+            let sys_handle = match ctx
+                .systems
+                .wake_for_session_arrival_async(
+                    preflight_sys_id,
+                    crate::system_actor::SessionArrivalWakeReason::Undock,
+                )
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    return Some(Err(BridgeRpcError {
+                        code: "SystemActorError".into(),
+                        message: e.to_string(),
+                        client_error: None,
+                    }));
+                }
+            };
+
+            let controlled_sid = if preflight_is_controlling {
+                session.structure_id.and_then(|sid| {
+                    crate::services::structure_control_ops::prepare_ship_for_undock_while_controlling(
+                        ctx, sid, char_id,
+                    )
+                    .map(|_| sid)
+                })
+            } else {
+                None
+            };
+            let (station_id, ch, ship) = match ctx.db.undock_character(user_id, char_id) {
+                Ok(t) => t,
                 Err(e) => {
                     if let Some(sid) = controlled_sid {
                         crate::services::structure_control_ops::rollback_ship_after_failed_undock(
                             ctx, sid, char_id,
                         );
                     }
-                    return Some(Err(BridgeRpcError {
-                        code: "UndockFailed".into(),
-                        message: e.to_string(),
-                        client_error: None,
-                    }));
+                    return Some(Err(UndockFault::UndockFailed(e.to_string()).into_rpc_error()));
                 }
             };
             let is_structure =
-                ctx.db.with_snapshot(|snap| snap.structures.contains_key(&station_id))
-                    || is_structure_id(station_id);
-            crate::services::space_navigation_advanced::deactivate_ship_modules_on_leave_space(
-                ctx,
-                char_id,
-                ship.item_id,
-            );
-
-            if kwargs
-                .get("onlineModules")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                ctx.db.with_mut_snapshot(|snap| {
-                    let mod_ids: Vec<i64> = snap
-                        .items
-                        .values()
-                        .filter(|it| {
-                            it.location_id == ship.item_id
-                                && it.owner_id == char_id
-                                && (11..=34).contains(&(it.flag as i32))
-                        })
-                        .map(|it| it.item_id)
-                        .collect();
-                    for mid in mod_ids {
-                        snap.module_online_states.insert(mid, true);
-                    }
-                });
-            }
-            ctx.invalidate_ship_fitting_cache_only(ship.item_id);
+                ctx.db.with_snapshot(|snap| is_structure_location_in_snap(snap, station_id));
             let Some(ship_type) = ctx.sde.types.get(&ship.type_id) else {
                 ctx.db
                     .rollback_undock_at(char_id, station_id, ship.item_id, is_structure);
@@ -493,11 +578,7 @@ pub async fn handle(
                         ctx, sid, char_id,
                     );
                 }
-                return Some(Err(BridgeRpcError {
-                    code: "UnknownShipType".into(),
-                    message: format!("Active ship type {} not found in SDE", ship.type_id),
-                    client_error: None,
-                }));
+                return Some(Err(UndockFault::UnknownShipType(ship.type_id).into_rpc_error()));
             };
 
             let (spawn_pos, undock_dir) = if is_structure {
@@ -555,6 +636,39 @@ pub async fn handle(
                     .unwrap_or_else(|| (DVec3::new(100_000.0, 0.0, 0.0), DVec3::X))
             };
 
+            let online_modules = kwargs
+                .get("onlineModules")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            // Apply module deactivation, optional onlineModules, item position, and space entry in
+            // one snapshot transaction, recording prior module/position state for full rollback if
+            // `spawn_ball_with_meta` fails.
+            let (deact, prev_online_states, prev_item_pos) = ctx.db.with_mut_snapshot(|snap| {
+                let deact = crate::services::space_navigation_advanced::deactivate_ship_modules_in_snap(
+                    snap,
+                    ship.item_id,
+                );
+                let mut prev_online = Vec::new();
+                if online_modules {
+                    let mod_ids: Vec<i64> = snap
+                        .items
+                        .items_in_location(ship.item_id)
+                        .filter(|it| it.owner_id == char_id && (11..=34).contains(&(it.flag as i32)))
+                        .map(|it| it.item_id)
+                        .collect();
+                    for mid in mod_ids {
+                        let prior = snap.module_online_states.insert(mid, true);
+                        prev_online.push((mid, prior));
+                    }
+                }
+                let prev_pos = snap
+                    .item_positions
+                    .insert(ship.item_id, spawn_pos.to_array());
+                crate::sp6_lifecycle::enter_space_in_snap(snap, ship.item_id, ch.solar_system_id);
+                (deact, prev_online, prev_pos)
+            });
+            ctx.invalidate_ship_fitting_cache_only(ship.item_id);
+
             let mut combat_state = ctx.build_ship_combat_state(char_id, ship.item_id, ship.type_id);
             combat_state.shield_hp = combat_state.max_shield_hp;
             combat_state.capacitor = combat_state.max_capacitor;
@@ -572,7 +686,7 @@ pub async fn handle(
                 .base_inertia
                 .or_else(|| ship_type.default_attributes.get(&attr_ids::AGILITY).copied())
                 .unwrap_or(1.0);
-            if station_id == 60_015_187 || ch.solar_system_id == 30_100_000 {
+            if station_id == 60_015_187 || is_zarzakh_system(&ctx.sde, ch.solar_system_id) {
                 let mult = ctx.db.with_snapshot(|s| {
                     crate::services::station_structure_handlers::fulcrum_alignment_inertia_multiplier(
                         s,
@@ -608,37 +722,6 @@ pub async fn handle(
             };
 
             let slim_meta = ctx.build_ship_slim_meta(char_id, ship.type_id);
-            let sys_handle = match ctx
-                .systems
-                .wake_for_session_arrival_async(
-                    ch.solar_system_id,
-                    crate::system_actor::SessionArrivalWakeReason::Undock,
-                )
-                .await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    ctx.db
-                        .rollback_undock_at(char_id, station_id, ship.item_id, is_structure);
-                    if let Some(sid) = controlled_sid {
-                        crate::services::structure_control_ops::rollback_ship_after_failed_undock(
-                            ctx, sid, char_id,
-                        );
-                    }
-                    return Some(Err(BridgeRpcError {
-                        code: "SystemActorError".into(),
-                        message: e.to_string(),
-                        client_error: None,
-                    }));
-                }
-            };
-            let prev_item_pos = ctx.db.with_mut_snapshot(|snap| {
-                let prev = snap
-                    .item_positions
-                    .insert(ship.item_id, spawn_pos.to_array());
-                crate::sp6_lifecycle::enter_space_in_snap(snap, ship.item_id, ch.solar_system_id);
-                prev
-            });
             let tick = match sys_handle
                 .spawn_ball_with_meta(ball, combat_state, slim_meta)
                 .await
@@ -658,6 +741,26 @@ pub async fn handle(
                             None,
                             None,
                         );
+                        for (mid, prior_online) in prev_online_states {
+                            if let Some(was_online) = prior_online {
+                                snap.module_online_states.insert(mid, was_online);
+                            } else {
+                                snap.module_online_states.remove(&mid);
+                            }
+                        }
+                        for mid in &deact.active_mods {
+                            snap.module_active_states.insert(*mid);
+                        }
+                        for (mid, charge_tid) in &deact.prev_active_charges {
+                            snap.module_active_charges.insert(*mid, *charge_tid);
+                        }
+                        if deact.cleared_overloads {
+                            if let Some(prev_inputs) = deact.prev_ship_fit_inputs {
+                                snap.ship_fit_inputs.insert(ship.item_id, prev_inputs);
+                            } else {
+                                snap.ship_fit_inputs.remove(&ship.item_id);
+                            }
+                        }
                     });
                     ctx.db
                         .rollback_undock_at(char_id, station_id, ship.item_id, is_structure);
@@ -666,6 +769,7 @@ pub async fn handle(
                             ctx, sid, char_id,
                         );
                     }
+                    ctx.invalidate_ship_fitting_cache_only(ship.item_id);
                     return Some(Err(BridgeRpcError {
                         code: "SystemActorError".into(),
                         message: e,
@@ -673,6 +777,16 @@ pub async fn handle(
                     }));
                 }
             };
+            crate::sp6_lifecycle::clear_safe_logoff(&ctx.db, char_id);
+            crate::services::space_navigation_advanced::finish_deactivate_ship_modules_effects(
+                ctx,
+                char_id,
+                Some(ch.solar_system_id),
+                ship.item_id,
+                deact.active_mods,
+                deact.cleared_overloads,
+                false,
+            );
             if let Some(proj) =
                 ctx.build_fit_projection(char_id, ship.item_id, ctx.bump_fit_rev(ship.item_id))
             {
@@ -835,9 +949,8 @@ pub async fn handle(
                     client_error: None,
                 }));
             };
-            let is_structure = service == "structureDocking"
-                || is_structure_id(dock_id)
-                || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&dock_id));
+            let is_structure =
+                ctx.db.with_snapshot(|snap| is_structure_location_in_snap(snap, dock_id));
 
             let Some(handle) = ctx.systems.get_handle(sys_id) else {
                 return Some(Err(BridgeRpcError::ship_not_in_space(
@@ -998,7 +1111,7 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if is_structure && handle.is_ball_scrambled(ship_id).await.unwrap_or(false) {
+            if is_structure && handle.is_ball_scrambled(ship_id).await.unwrap_or(true) {
                 return Some(Err(BridgeRpcError { code: "ShipWarpScrambled".into(), message: "Cannot dock at an Upwell structure while ship is warp scrambled".into(), client_error: None }));
             }
             if arrived_at_warp_dest {
@@ -1036,17 +1149,15 @@ pub async fn handle(
                             }
                         }
                         snap.item_positions.remove(&ship_id);
+                        let active_states = &mut snap.module_active_states;
                         let mods: Vec<i64> = snap
                             .items
-                            .values()
-                            .filter(|it| {
-                                it.location_id == ship_id
-                                    && snap.module_active_states.contains(&it.item_id)
-                            })
+                            .items_in_location(ship_id)
+                            .filter(|it| active_states.contains(&it.item_id))
                             .map(|it| it.item_id)
                             .collect();
                         for mid in &mods {
-                            snap.module_active_states.remove(mid);
+                            active_states.remove(mid);
                         }
                         mods
                     });
@@ -1347,7 +1458,7 @@ pub async fn handle(
                     client_error: None,
                 }));
             }
-            if sys_id == 30_100_000
+            if is_zarzakh_system(&ctx.sde, sys_id)
                 && (matches!(item_type.category_id, 22 | 23)
                     || item_type.default_attributes.get(&5561).copied().unwrap_or(0.0) > 0.0)
             {

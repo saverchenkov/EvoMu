@@ -463,7 +463,7 @@ async fn probe_expiry_cargo_return_vs_overflow_lost_reconnect_recover_destroy_an
         }).await;
     }
 
-    let narrow_rep = fleet_social::handle(&ctx, &mut session, "scanMgr", "ConeScan", &[PyRep::Real(15.0), PyRep::Real(100_000.0)], &kw)
+    let narrow_rep = fleet_social::handle(&ctx, &mut session, "scanMgr", "DirectionalScan", &[PyRep::Real(15.0), PyRep::Real(100_000.0)], &kw)
         .await.unwrap().unwrap();
     let PyRep::Rowset { rows: narrow_lines, .. } = narrow_rep else { panic!("expected rowset") };
     let narrow_ids: Vec<i64> = narrow_lines.iter().filter_map(|cols| cols.first().and_then(|v| v.as_i64())).collect();
@@ -471,7 +471,7 @@ async fn probe_expiry_cargo_return_vs_overflow_lost_reconnect_recover_destroy_an
     assert!(!narrow_ids.contains(&side_ball_id));
 
     let mut abyss_sess = make_space_session(char_id, 32_000_001, ship_id);
-    let abyss_err = fleet_social::handle(&ctx, &mut abyss_sess, "scanMgr", "ConeScan", &[PyRep::Real(360.0), PyRep::Real(100_000.0)], &kw)
+    let abyss_err = fleet_social::handle(&ctx, &mut abyss_sess, "scanMgr", "DirectionalScan", &[PyRep::Real(360.0), PyRep::Real(100_000.0)], &kw)
         .await.unwrap().unwrap_err();
     assert_eq!(abyss_err.code, "CannotDscanInThisSystem");
 }

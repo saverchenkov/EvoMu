@@ -1897,3 +1897,322 @@ fn indexed_upwell_market_safety_and_ownership_transfer_avoid_full_table_walks() 
         assert_eq!(snap.full_table_walk_counts().0, 0);
     });
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn asset_safety_getters_are_read_only_and_tick_drives_auto_delivery() {
+    let ctx = test_ctx();
+    let owner_id = 7901i64;
+    let outsider_id = 7902i64;
+    let npc_char_id = 7903i64;
+    let corp_id = 98_790i64;
+    let sid = 10_000_929_001i64;
+    let wrap_id = 940_790_001i64;
+    let corp_wrap_id = 940_790_002i64;
+    seed_upwell_fixture(&ctx, owner_id, corp_id, sid);
+    let now = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut outsider = snap.characters[&owner_id].clone();
+        outsider.character_id = outsider_id;
+        outsider.corporation_id = 98_791;
+        outsider.structure_id = None;
+        snap.characters.insert(outsider_id, outsider);
+        let mut npc_char = snap.characters[&owner_id].clone();
+        npc_char.character_id = npc_char_id;
+        npc_char.corporation_id = 1_000_044;
+        npc_char.structure_id = None;
+        snap.characters.insert(npc_char_id, npc_char);
+        let mut ext = load_ext_state(snap);
+        ext.asset_safety_wraps.insert(
+            wrap_id,
+            AssetSafetyWrapRecord {
+                wrap_id,
+                owner_id,
+                is_corp: false,
+                source_structure_id: sid,
+                source_structure_name: "Overdue Personal Citadel".into(),
+                solar_system_id: 30_000_142,
+                created_unix: now.saturating_sub(ASSET_SAFETY_AUTO_DELIVERY_SECS + 60),
+                deliverable_after_unix: now.saturating_sub(ASSET_SAFETY_DELIVERY_DELAY_SECS),
+                delivered_to_id: None,
+                item_ids: vec![89101],
+                estimated_value_isk: 1_000_000.0,
+                nearest_npc_station_id: Some(60_003_760),
+                auto_delivered: false,
+                retrieval_fee_paid: false,
+            },
+        );
+        ext.asset_safety_wraps.insert(
+            corp_wrap_id,
+            AssetSafetyWrapRecord {
+                wrap_id: corp_wrap_id,
+                owner_id: corp_id,
+                is_corp: true,
+                source_structure_id: sid,
+                source_structure_name: "Overdue Corp Citadel".into(),
+                solar_system_id: 30_000_142,
+                created_unix: now.saturating_sub(ASSET_SAFETY_AUTO_DELIVERY_SECS + 60),
+                deliverable_after_unix: now.saturating_sub(ASSET_SAFETY_DELIVERY_DELAY_SECS),
+                delivered_to_id: None,
+                item_ids: vec![89102],
+                estimated_value_isk: 2_000_000.0,
+                nearest_npc_station_id: Some(60_003_760),
+                auto_delivered: false,
+                retrieval_fee_paid: false,
+            },
+        );
+        save_ext_state(snap, &ext);
+    });
+
+    let mut owner_sess = make_session(owner_id, corp_id, None, 1);
+    let mut outsider_sess = make_session(outsider_id, 98_791, None, 2);
+    let mut npc_sess = make_session(npc_char_id, 1_000_044, None, 3);
+    let kw = HashMap::new();
+    let epoch_before = ctx.db.state_epoch();
+    let commits_before = ctx.db.tx_commit_count();
+
+    // Unauthorized GetWrapNames & MoveSafetyWrapToStructure must never mutate overdue wraps.
+    let unauth_names = ctx
+        .dispatch_rpc(
+            &mut outsider_sess,
+            "structureAssetSafety",
+            None,
+            "GetWrapNames",
+            &[PyRep::List(vec![PyRep::Integer(wrap_id), PyRep::Integer(corp_wrap_id)])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("unauthorized GetWrapNames returns empty dict");
+    assert_eq!(unauth_names, PyRep::Dict(Vec::new()));
+    let unauth_move = ctx
+        .dispatch_rpc(
+            &mut outsider_sess,
+            "structureAssetSafety",
+            None,
+            "MoveSafetyWrapToStructure",
+            &[PyRep::Integer(wrap_id), PyRep::Integer(60_003_760)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("outsider MoveSafetyWrapToStructure must reject");
+    assert_eq!(unauth_move.code, "NotAssetSafetyWrapOwner");
+
+    // NPC corporation member gets player-corporation denial via single unified auth helper.
+    let npc_corp_err = ctx
+        .dispatch_rpc(
+            &mut npc_sess,
+            "structureAssetSafety",
+            None,
+            "GetItemsInSafetyForCorp",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("NPC corp member cannot read corp asset safety");
+    assert_eq!(npc_corp_err.code, "CorpRoleDenied");
+    assert!(npc_corp_err.message.contains("player corporation"));
+
+    // All four asset-safety getters must stay strictly read-only even when wraps are overdue.
+    let personal_before = ctx
+        .dispatch_rpc(
+            &mut owner_sess,
+            "structureAssetSafety",
+            None,
+            "GetItemsInSafetyForCharacter",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetItemsInSafetyForCharacter");
+    let PyRep::List(personal_rows) = personal_before else {
+        panic!("expected List");
+    };
+    assert_eq!(personal_rows.len(), 1);
+    assert_eq!(personal_rows[0].dict_get("autoDelivered"), Some(&PyRep::Bool(false)));
+    assert_eq!(personal_rows[0].dict_get("deliveredToID"), Some(&PyRep::None));
+
+    let corp_before = ctx
+        .dispatch_rpc(
+            &mut owner_sess,
+            "structureAssetSafety",
+            None,
+            "GetItemsInSafetyForCorp",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetItemsInSafetyForCorp");
+    let PyRep::List(corp_rows) = corp_before else {
+        panic!("expected List");
+    };
+    assert_eq!(corp_rows.len(), 1);
+    assert_eq!(corp_rows[0].dict_get("autoDelivered"), Some(&PyRep::Bool(false)));
+
+    let owner_names = ctx
+        .dispatch_rpc(
+            &mut owner_sess,
+            "structureAssetSafety",
+            None,
+            "GetWrapNames",
+            &[PyRep::List(vec![PyRep::Integer(wrap_id)])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetWrapNames");
+    assert_eq!(
+        owner_names,
+        PyRep::Dict(vec![(
+            PyRep::Integer(wrap_id),
+            PyRep::String("Overdue Personal Citadel".into())
+        )])
+    );
+    let _ = ctx
+        .dispatch_rpc(
+            &mut owner_sess,
+            "structureAssetSafety",
+            None,
+            "GetStructuresICanDeliverTo",
+            &[PyRep::Integer(30_000_142)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetStructuresICanDeliverTo");
+
+    assert_eq!(ctx.db.state_epoch(), epoch_before);
+    assert_eq!(ctx.db.tx_commit_count(), commits_before);
+    ctx.db.with_snapshot(|snap| {
+        let ext = load_ext_state(snap);
+        assert!(!ext.asset_safety_wraps[&wrap_id].auto_delivered);
+        assert!(!ext.asset_safety_wraps[&corp_wrap_id].auto_delivered);
+    });
+
+    // Server tick / clock pipeline runs auto-delivery; getters then reflect delivered state.
+    ctx.advance_virtual_clock(1);
+    let personal_after = ctx
+        .dispatch_rpc(
+            &mut owner_sess,
+            "structureAssetSafety",
+            None,
+            "GetItemsInSafetyForCharacter",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetItemsInSafetyForCharacter after tick");
+    let PyRep::List(after_rows) = personal_after else {
+        panic!("expected List");
+    };
+    assert_eq!(after_rows[0].dict_get("autoDelivered"), Some(&PyRep::Bool(true)));
+    assert_eq!(
+        after_rows[0].dict_get("deliveredToID"),
+        Some(&PyRep::Integer(60_003_760))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn structure_destroyed_state_enum_handles_mixed_case_consistently() {
+    let ctx = test_ctx();
+    let char_id = 7951i64;
+    let corp_id = 98_795i64;
+    let sid_lower = 10_000_929_501i64;
+    let sid_upper = 10_000_929_502i64;
+    seed_upwell_fixture(&ctx, char_id, corp_id, sid_lower);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.get_mut(&sid_lower).unwrap().state = "destroyed".into();
+        let mut upper = snap.structures[&sid_lower].clone();
+        upper.structure_id = sid_upper;
+        upper.state = "DESTROYED".into();
+        snap.structures.insert(sid_upper, upper);
+        snap.characters.get_mut(&char_id).unwrap().structure_id = None;
+    });
+
+    let mut sess = make_session(char_id, corp_id, None, 1);
+    let kw = HashMap::new();
+
+    for sid in [sid_lower, sid_upper] {
+        assert_eq!(
+            handle(
+                &ctx,
+                &mut sess,
+                "structureAssetSafety",
+                "MovePersonalAssetsToSafety",
+                &[PyRep::Integer(30_000_142), PyRep::Integer(sid)],
+                &kw,
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "StructureDestroyed"
+        );
+        assert_eq!(
+            handle(
+                &ctx,
+                &mut sess,
+                "structureDirectory",
+                "GetStructureDescription",
+                &[PyRep::Integer(sid)],
+                &kw,
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "StructureNotFound"
+        );
+        assert_eq!(
+            handle(
+                &ctx,
+                &mut sess,
+                "structureGuests",
+                "GetGuests",
+                &[PyRep::Integer(sid)],
+                &kw,
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "StructureDestroyed"
+        );
+        let transfer_err = ctx
+            .db
+            .try_with_mut_snapshot(|snap| {
+                transfer_structure_corp_ownership_in_snap(snap, sid, corp_id, 98_799, 30_000_142)
+            })
+            .expect_err("destroyed structure must reject ownership transfer regardless of casing");
+        assert_eq!(transfer_err.code, "StructureTransferForbidden");
+    }
+
+    let deliver = handle(
+        &ctx,
+        &mut sess,
+        "structureAssetSafety",
+        "GetStructuresICanDeliverTo",
+        &[PyRep::Integer(30_000_142)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("GetStructuresICanDeliverTo");
+    let PyRep::Tuple(parts) = deliver else {
+        panic!("expected tuple");
+    };
+    let PyRep::List(entries) = &parts[0] else {
+        panic!("expected list");
+    };
+    assert!(
+        !entries.iter().any(|e| matches!(
+            e.dict_get("itemID").and_then(PyRep::as_i64),
+            Some(id) if id == sid_lower || id == sid_upper
+        )),
+        "lowercase/uppercase destroyed structures must be excluded from delivery destinations"
+    );
+}

@@ -34,11 +34,13 @@ async fn signal_tracker_signatures_and_request_scans() {
         .unwrap();
     assert!(!matches!(sigs, PyRep::None));
 
+    // RequestScans is owned exclusively by space_probe_scanning (no duplicate arm in fleet_social_scanning).
     assert!(handle_scanning_and_wormholes(&ctx, &mut session, svc, "RequestScans", &[], &kw).await.is_none());
 
-    let scans = handle_scanning_and_wormholes(
+    let scans = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut session,
+        None,
         svc,
         "RequestScans",
         &[PyRep::List(vec![]), PyRep::Real(AU_IN_METERS), PyRep::Real(50.0)],
@@ -281,9 +283,10 @@ async fn scanning_cone_scan_launch_probes_and_signatures_strength_edges() {
             ],
         );
     });
-    let scan_res = handle_scanning_and_wormholes(
+    let scan_res = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
+        None,
         "scanMgr",
         "RequestScans",
         &[
@@ -307,11 +310,11 @@ async fn scanning_cone_scan_launch_probes_and_signatures_strength_edges() {
         assert!(g.signal_strength > 0.0);
     });
 
-    // ConeScan / DirectionalScan: Zarzakh prohibition, 360 vs narrow cone with velocity direction, range filtering
+    // DirectionalScan: Zarzakh prohibition, 360 vs narrow cone with velocity direction, range filtering
     let mut zarzakh = sess.clone();
     zarzakh.solar_system_id = Some(30_100_000);
     assert_eq!(
-        handle_scanning_and_wormholes(&ctx, &mut zarzakh, "scanMgr", "ConeScan", &[], &kw)
+        handle_scanning_and_wormholes(&ctx, &mut zarzakh, "scanMgr", "DirectionalScan", &[], &kw)
             .await
             .unwrap()
             .unwrap_err()
@@ -888,13 +891,16 @@ async fn scanning_and_wormhole_read_purity_and_docked_dscan_guard() {
     let e0 = ctx.db.state_epoch();
     let c0 = ctx.db.tx_commit_count();
 
-    for meth in ["ConeScan", "DirectionalScan"] {
-        let err = handle_scanning_and_wormholes(&ctx, &mut docked, "scanMgr", meth, &[], &kw)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(err.code, err_dscan_docked);
-    }
+    let err = handle_scanning_and_wormholes(&ctx, &mut docked, "scanMgr", "DirectionalScan", &[], &kw)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, err_dscan_docked);
+    let cone_err = ctx
+        .dispatch_rpc(&mut docked, "scanMgr", None, "ConeScan", &[], &kw, None)
+        .await
+        .unwrap_err();
+    assert_eq!(cone_err.code, err_dscan_docked);
     for wh_arg in [PyRep::String("NO-SUCH-WH".into()), PyRep::Integer(40_000_999)] {
         let err = handle_scanning_and_wormholes(&ctx, &mut docked, "wormholeMgr", "GetWormholePolarization", &[wh_arg], &kw)
             .await
@@ -1140,7 +1146,7 @@ async fn scan_mgr_get_signatures_expired_wormhole_runs_lifecycle_cleanup_in_seed
             crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake dest_sys before snapshot");
-    let _ = ensure_system_signatures(&ctx, sys_id).await;
+    let _ = crate::services::space_probe_scanning::tick_seed_and_expire_system_signatures(&ctx, sys_id).await;
     let dest_handle = ctx.systems.get_or_spawn(dest_sys);
     assert!(
         dest_handle.get_ball_snapshot(exit_ball_id).await.ok().flatten().is_some(),
@@ -1186,7 +1192,9 @@ async fn scan_mgr_get_signatures_expired_wormhole_runs_lifecycle_cleanup_in_seed
     let _ = ctx.drain_notifications_for_char(char_id);
     let _ = ctx.drain_notifications_for_char(dest_char_id);
 
-    // 3. Advance only the virtual clock so GetSignatures itself must run expiry lifecycle cleanup.
+    // 3. Advance the virtual clock and verify GetSignatures triggers lifecycle cleanup via
+    // the shared `tick_seed_and_expire_system_signatures` entrypoint (transitional until Track 2
+    // wires `sp6_lifecycle`/`system_actor` direct tick calls).
     clock.advance_secs(3_600);
     let rowset = handle_scanning_and_wormholes(&ctx, &mut sess, "scanMgr", "GetSignatures", &[], &kw)
         .await
@@ -1351,7 +1359,7 @@ async fn scan_and_wormhole_prechecks_and_docked_read_purity() {
     assert_eq!(ctx.db.state_epoch(), e0);
     assert_eq!(ctx.db.tx_commit_count(), c0);
 
-    // 3. Invalid RequestScans args reject before DB seeding or emitting OnSystemScanStarted.
+    // 3. Invalid RequestScans args reject via canonical space_probe_scanning handler before DB seeding or emitting OnSystemScanStarted.
     for bad_req in [
         vec![PyRep::Integer(60_003_761)],
         vec![PyRep::Bool(true)],
@@ -1359,10 +1367,18 @@ async fn scan_and_wormhole_prechecks_and_docked_read_purity() {
         vec![PyRep::Real(-1.0), PyRep::Real(40.0), PyRep::List(vec![])],
         vec![PyRep::List(vec![]), PyRep::Real(AU_IN_METERS), PyRep::Real(40.0), PyRep::Integer(9)],
     ] {
-        let err = handle_scanning_and_wormholes(&ctx, &mut undocked, "scanMgr", "RequestScans", &bad_req, &kw)
-            .await
-            .unwrap()
-            .expect_err("invalid RequestScans must fail");
+        let err = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
+            &ctx,
+            &mut undocked,
+            None,
+            "scanMgr",
+            "RequestScans",
+            &bad_req,
+            &kw,
+        )
+        .await
+        .unwrap()
+        .expect_err("invalid RequestScans must fail");
         assert!(!err.code.is_empty());
     }
     assert!(!ctx
@@ -1372,26 +1388,24 @@ async fn scan_and_wormhole_prechecks_and_docked_read_purity() {
     assert_eq!(ctx.db.state_epoch(), e0);
     assert_eq!(ctx.db.tx_commit_count(), c0);
 
-    // 4. ConeScan / DirectionalScan reject foreign IDs, out-of-range angles, negative ranges, and bad vectors.
+    // 4. DirectionalScan rejects foreign IDs, out-of-range angles, negative ranges, and bad vectors.
     let invalid_args_code = "InvalidArgs";
-    for meth in ["ConeScan", "DirectionalScan"] {
-        for bad_dscan in [
-            vec![PyRep::Integer(2_199_002)],
-            vec![PyRep::Integer(98_099_001)],
-            vec![PyRep::Integer(60_003_761)],
-            vec![PyRep::Real(-1.0)],
-            vec![PyRep::Real(361.0)],
-            vec![PyRep::Real(30.0), PyRep::Real(-1.0)],
-            vec![PyRep::Bool(true)],
-            vec![PyRep::Real(30.0), PyRep::Real(1000.0), PyRep::Tuple(vec![PyRep::String("bad".into()), PyRep::Real(0.0), PyRep::Real(0.0)])],
-            vec![PyRep::Real(30.0), PyRep::Real(1000.0), PyRep::Real(1.0), PyRep::Real(0.0)],
-        ] {
-            let err = handle_scanning_and_wormholes(&ctx, &mut undocked, "scanMgr", meth, &bad_dscan, &kw)
-                .await
-                .unwrap()
-                .expect_err("invalid directional scan args must fail");
-            assert_eq!(err.code, invalid_args_code);
-        }
+    for bad_dscan in [
+        vec![PyRep::Integer(2_199_002)],
+        vec![PyRep::Integer(98_099_001)],
+        vec![PyRep::Integer(60_003_761)],
+        vec![PyRep::Real(-1.0)],
+        vec![PyRep::Real(361.0)],
+        vec![PyRep::Real(30.0), PyRep::Real(-1.0)],
+        vec![PyRep::Bool(true)],
+        vec![PyRep::Real(30.0), PyRep::Real(1000.0), PyRep::Tuple(vec![PyRep::String("bad".into()), PyRep::Real(0.0), PyRep::Real(0.0)])],
+        vec![PyRep::Real(30.0), PyRep::Real(1000.0), PyRep::Real(1.0), PyRep::Real(0.0)],
+    ] {
+        let err = handle_scanning_and_wormholes(&ctx, &mut undocked, "scanMgr", "DirectionalScan", &bad_dscan, &kw)
+            .await
+            .unwrap()
+            .expect_err("invalid directional scan args must fail");
+        assert_eq!(err.code, invalid_args_code);
     }
     assert!(!ctx
         .drain_notifications_for_char(char_id)
@@ -1645,9 +1659,9 @@ async fn bf01_fleet_social_scanning_rejects_active_upwell_structure_control() {
         ("DirectionalScan", vec![], "CannotDirectionalScanWhileDocked"),
         ("LaunchProbes", vec![PyRep::Integer(4)], "NotInSpace"),
     ] {
-        let err = handle_scanning_and_wormholes(&ctx, &mut sess, "scanMgr", method, &args, &kw)
+        let err = ctx
+            .dispatch_rpc(&mut sess, "scanMgr", None, method, &args, &kw, None)
             .await
-            .expect("handled")
             .unwrap_err();
         assert_eq!(err.code, expected, "scanMgr.{method}");
     }
@@ -1687,19 +1701,19 @@ async fn cold_system_cone_scan_and_accel_gate_never_wake_actor() {
         &ctx,
         &mut sess,
         "scanMgr",
-        "ConeScan",
+        "DirectionalScan",
         &[PyRep::Real(90.0), PyRep::Real(100_000.0)],
         &kw,
     )
     .await
-    .expect("ConeScan handled")
-    .expect("ConeScan on cold system returns empty rowset");
+    .expect("DirectionalScan handled")
+    .expect("DirectionalScan on cold system returns empty rowset");
     match scan_rep {
         PyRep::Rowset { columns, rows } => {
             assert_eq!(columns, vec!["ballID", "typeID", "distance", "x", "y", "z"]);
             assert!(rows.is_empty());
         }
-        other => panic!("expected empty PyRep::Rowset from cold ConeScan, got {other:?}"),
+        other => panic!("expected empty PyRep::Rowset from cold DirectionalScan, got {other:?}"),
     }
     let dscan_notifs = ctx.drain_notifications_for_char(char_id);
     let dscan_done = dscan_notifs
@@ -1862,4 +1876,188 @@ async fn get_signatures_uses_per_pilot_strength_and_isolates_pilots() {
     );
     assert_eq!(row_b2, row_b0);
     assert_eq!(row_gm, row_a2);
+}
+
+#[tokio::test]
+async fn scanning_single_owner_handlers_untrained_astrometrics_and_read_pure_expiry() {
+    use crate::router::rpc_registry::{RpcRegistry, COMPILED_RPC_MODULES};
+
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let char_id = 90_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let ship_id = 100_000_001_i64;
+    let kw = HashMap::new();
+    let mut sess = make_session(char_id, sys_id);
+    sess.ship_id = Some(ship_id);
+
+    // 1. Single handler per RPC: fleet_social_scanning must not handle RequestScans or ConeScan,
+    // space_cyno_filaments must not handle DirectionalScan, and RpcRegistry has zero duplicates.
+    assert!(
+        handle_scanning_and_wormholes(
+            &ctx,
+            &mut sess,
+            "scanMgr",
+            "RequestScans",
+            &[PyRep::Real(2.0 * AU_IN_METERS), PyRep::Real(40.0)],
+            &kw,
+        )
+        .await
+        .is_none()
+    );
+    assert!(
+        handle_scanning_and_wormholes(&ctx, &mut sess, "scanMgr", "ConeScan", &[], &kw)
+            .await
+            .is_none()
+    );
+    assert!(
+        crate::services::space_destiny::space_cyno_filaments::handle(
+            &ctx,
+            &mut sess,
+            None,
+            "scanMgr",
+            "DirectionalScan",
+            &[],
+            &kw,
+        )
+        .await
+        .is_none()
+    );
+    let registry = RpcRegistry::try_from_modules(COMPILED_RPC_MODULES)
+        .expect("compiled RPC registry refuses duplicates");
+    for (svc, meth) in [
+        ("scanMgr", "RequestScans"),
+        ("scanMgr", "ConeScan"),
+        ("scanMgr", "DirectionalScan"),
+    ] {
+        assert!(registry.lookup(svc, meth).is_some(), "expected single entry for {svc}.{meth}");
+    }
+
+    // 2. Untrained Astrometrics (`3412` absent) defaults to level 0 (max 4 probes, NOT 8).
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(sk) = snap.skills.get_mut(&char_id) {
+            sk.remove(&3412);
+            sk.remove(&25_810);
+            sk.remove(&25_811);
+            sk.remove(&25_812);
+        }
+    });
+    let over_err = handle_scanning_and_wormholes(
+        &ctx,
+        &mut sess,
+        "scanMgr",
+        "LaunchProbes",
+        &[PyRep::Integer(5)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect_err("untrained Astrometrics must reject 5 probes");
+    assert_eq!(over_err.code, "MaxProbesExceeded");
+    let ok_launch = handle_scanning_and_wormholes(
+        &ctx,
+        &mut sess,
+        "scanMgr",
+        "LaunchProbes",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("untrained LaunchProbes default succeeds with 4 probes");
+    assert_eq!(ok_launch.dict_get("maxProbesAllowed"), Some(&PyRep::Integer(4)));
+    assert_eq!(ok_launch.dict_get("probeCount"), Some(&PyRep::Integer(4)));
+
+    // 3. Docked GetSignatures filters expired signatures purely from snapshot (0 DB writes),
+    // tick_seed_and_expire_system_signatures sweeps expired signatures cleanly, and ready
+    // undocked GetSignatures performs 0 DB writes.
+    let now = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cosmic_signatures.insert(
+            sys_id,
+            vec![
+                CosmicSignatureRecord {
+                    signature_id: "NAT-LIVE-1".into(),
+                    solar_system_id: sys_id,
+                    sig_group: "Data Site".into(),
+                    type_name: "Live Site".into(),
+                    signal_strength: 0.5,
+                    position: [1_000.0, 0.0, 0.0],
+                    created_unix: now,
+                    lifetime_seconds: 3_600,
+                    ..CosmicSignatureRecord::default()
+                },
+                CosmicSignatureRecord {
+                    signature_id: "NAT-EXPIRED-1".into(),
+                    solar_system_id: sys_id,
+                    sig_group: "Relic Site".into(),
+                    type_name: "Expired Site".into(),
+                    signal_strength: 0.5,
+                    position: [2_000.0, 0.0, 0.0],
+                    created_unix: now.saturating_sub(7_200),
+                    lifetime_seconds: 3_600,
+                    ..CosmicSignatureRecord::default()
+                },
+            ],
+        );
+    });
+    let mut docked_sess = sess.clone();
+    docked_sess.station_id = Some(60_003_760);
+    let epoch_before = ctx.db.state_epoch();
+    let commits_before = ctx.db.tx_commit_count();
+    let sigs_rep =
+        handle_scanning_and_wormholes(&ctx, &mut docked_sess, "scanMgr", "GetSignatures", &[], &kw)
+            .await
+            .unwrap()
+            .expect("docked GetSignatures");
+    let PyRep::Rowset { rows, .. } = sigs_rep else {
+        panic!("expected Rowset");
+    };
+    let ids: Vec<&str> = rows.iter().filter_map(|r| r.first().and_then(PyRep::as_str)).collect();
+    assert_eq!(ids, vec!["NAT-LIVE-1"]);
+    assert_eq!(ctx.db.state_epoch(), epoch_before, "docked GetSignatures must not mutate DB");
+    assert_eq!(ctx.db.tx_commit_count(), commits_before);
+    assert_eq!(ctx.db.with_snapshot(|s| s.cosmic_signatures[&sys_id].len()), 2);
+
+    // Tick collapses expired signature; subsequent undocked GetSignatures on ready system is 0-write.
+    let _ = crate::services::space_probe_scanning::tick_seed_and_expire_system_signatures(
+        &ctx, sys_id,
+    )
+    .await;
+    assert!(
+        ctx.db.with_snapshot(|s| s.cosmic_signatures[&sys_id]
+            .iter()
+            .find(|sig| sig.signature_id == "NAT-EXPIRED-1")
+            .is_none_or(|sig| sig.collapsed)),
+        "tick_seed_and_expire_system_signatures must collapse or remove expired signatures"
+    );
+    assert!(crate::services::space_probe_scanning::system_signatures_ready(&ctx, sys_id, now));
+    let ready_epoch = ctx.db.state_epoch();
+    let ready_commits = ctx.db.tx_commit_count();
+    let _ = handle_scanning_and_wormholes(&ctx, &mut sess, "scanMgr", "GetSignatures", &[], &kw)
+        .await
+        .unwrap()
+        .expect("ready undocked GetSignatures");
+    assert_eq!(ctx.db.state_epoch(), ready_epoch, "ready GetSignatures must be read-only");
+    assert_eq!(ctx.db.tx_commit_count(), ready_commits);
+
+    // 4. DSG- exploration signature alone is NOT misclassified as a native scan signature.
+    let dsg_sys = 30_000_144_u32;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cosmic_signatures.insert(
+            dsg_sys,
+            vec![CosmicSignatureRecord {
+                signature_id: format!("DSG-{dsg_sys}"),
+                solar_system_id: dsg_sys,
+                sig_group: "Combat Site".into(),
+                type_name: "DED Site".into(),
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                ..CosmicSignatureRecord::default()
+            }],
+        );
+    });
+    assert!(
+        !crate::services::space_probe_scanning::has_native_system_signatures(&ctx, dsg_sys),
+        "DSG- site must not count as native scan signature"
+    );
 }

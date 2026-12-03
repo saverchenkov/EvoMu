@@ -1169,6 +1169,10 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
         mto_site_balls: HashMap::from([(7002, "mto-beacon".to_string())]),
         command_node_scores: HashMap::from([(7001, vec![(99_000_001, 40.5)])]),
         sov_upgrade_combat_npcs: BTreeSet::from([80_001, 80_002]),
+        sov_upgrade_site_entities: HashMap::from([(
+            "SOV-6001-81623".to_string(),
+            vec![80_001, 80_002],
+        )]),
         sov_dev_decay_last_unix: HashMap::from([(30_000_142, 1_700_001_400)]),
         command_node_regen_last_unix: HashMap::from([(7001, 1_700_001_500)]),
         entosis_active_links: HashMap::from([(

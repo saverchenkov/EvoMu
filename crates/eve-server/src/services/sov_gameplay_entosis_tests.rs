@@ -1691,30 +1691,57 @@ async fn hacked_sov_hub_despawns_all_five_major_threat_detection_sites_and_gates
         Some(5)
     );
 
-    let base_id = 1_940_000_000
-        + (hub_id.unsigned_abs() as i64 % 100_000) * 100
-        + i64::from(threat_iii_tid % 100) * 10;
+    let site_entity_map: std::collections::BTreeMap<String, Vec<i64>> = ctx.db.with_snapshot(|snap| {
+        (0..5_usize)
+            .map(|s_idx| {
+                let sig = if s_idx == 0 {
+                    format!("SOV-{hub_id}-{threat_iii_tid}")
+                } else {
+                    format!("SOV-{hub_id}-{threat_iii_tid}-{s_idx}")
+                };
+                let ids = snap
+                    .sov_runtime
+                    .sov_upgrade_site_entities
+                    .get(&sig)
+                    .cloned()
+                    .unwrap_or_default();
+                assert_eq!(ids.len(), 6, "combat site {sig} should remember 1 anchor + 5 NPC IDs");
+                (sig, ids)
+            })
+            .collect()
+    });
+    let all_remembered_ids: std::collections::HashSet<i64> = site_entity_map
+        .values()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(
+        all_remembered_ids.len(),
+        30,
+        "all 5 combat sites must allocate 30 distinct non-colliding IDs"
+    );
+
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     tick_sov_gameplay(&ctx, now).await;
-    for s_idx in 0..5_i64 {
-        let site_base_id = base_id + s_idx * 10;
+    for (sig, ids) in &site_entity_map {
+        let anchor_id = ids[0];
         assert!(
-            sys_handle.get_ball_snapshot(site_base_id).await.unwrap().is_some(),
-            "site {s_idx} gate/anchor ball {site_base_id} must be spawned before hack"
+            sys_handle.get_ball_snapshot(anchor_id).await.unwrap().is_some(),
+            "site {sig} gate/anchor ball {anchor_id} must be spawned before hack"
         );
-        for off in 1..=5_i64 {
-            let npc_id = site_base_id + off;
+        for &npc_id in &ids[1..] {
             assert!(
                 sys_handle.get_ball_snapshot(npc_id).await.unwrap().is_some(),
-                "site {s_idx} NPC ball {npc_id} must be spawned before hack"
+                "site {sig} NPC ball {npc_id} must be spawned before hack"
             );
         }
     }
     ctx.db.with_snapshot(|snap| {
-        assert!(snap
-            .sov_runtime
-            .sov_upgrade_combat_npcs
-            .contains(&(base_id + 45)));
+        for ids in site_entity_map.values() {
+            for &npc_id in &ids[1..] {
+                assert!(snap.sov_runtime.sov_upgrade_combat_npcs.contains(&npc_id));
+            }
+        }
     });
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -1722,21 +1749,20 @@ async fn hacked_sov_hub_despawns_all_five_major_threat_detection_sites_and_gates
     });
     tick_sov_gameplay(&ctx, now + 1).await;
 
-    for s_idx in 0..5_i64 {
-        let site_base_id = base_id + s_idx * 10;
+    for (sig, ids) in &site_entity_map {
+        let anchor_id = ids[0];
         assert!(
-            sys_handle.get_ball_snapshot(site_base_id).await.unwrap().is_none(),
-            "site {s_idx} gate/anchor ball {site_base_id} must despawn on hub hack"
+            sys_handle.get_ball_snapshot(anchor_id).await.unwrap().is_none(),
+            "site {sig} gate/anchor ball {anchor_id} must despawn on hub hack"
         );
-        for off in 1..=5_i64 {
-            let npc_id = site_base_id + off;
+        for &npc_id in &ids[1..] {
             assert!(
                 sys_handle.get_ball_snapshot(npc_id).await.unwrap().is_none(),
-                "site {s_idx} NPC ball {npc_id} (including +41..=+45) must despawn on hub hack"
+                "site {sig} NPC ball {npc_id} must despawn on hub hack"
             );
             assert!(
                 !crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, npc_id),
-                "site {s_idx} combat NPC entity {npc_id} must be removed"
+                "site {sig} combat NPC entity {npc_id} must be removed"
             );
         }
     }
@@ -1750,12 +1776,16 @@ async fn hacked_sov_hub_despawns_all_five_major_threat_detection_sites_and_gates
                 .all(|a| !a.anomaly_id.starts_with(&prefix)),
             "hacked hub must remove all upgrade cosmic anomalies"
         );
-        for s_idx in 0..5_i64 {
-            for off in 1..=5_i64 {
-                assert!(!snap
-                    .sov_runtime
-                    .sov_upgrade_combat_npcs
-                    .contains(&(base_id + s_idx * 10 + off)));
+        assert!(
+            snap.sov_runtime
+                .sov_upgrade_site_entities
+                .keys()
+                .all(|k| !k.starts_with(&prefix)),
+            "hacked hub must remove all remembered upgrade site entity records"
+        );
+        for ids in site_entity_map.values() {
+            for &npc_id in &ids[1..] {
+                assert!(!snap.sov_runtime.sov_upgrade_combat_npcs.contains(&npc_id));
             }
         }
     });
@@ -1906,10 +1936,14 @@ async fn cold_system_tick_sov_gameplay_defers_upgrade_and_mto_balls_without_waki
     let upg_h = ctx.systems.get_or_spawn(cold_upg_sys);
     let mto_h = ctx.systems.get_or_spawn(cold_mto_sys);
     tick_sov_gameplay(&ctx, now).await;
-    let first_ore_aid = 1_940_000_000
-        + (hub_id.unsigned_abs() as i64 % 100_000) * 100
-        + i64::from(ore_def.type_id % 100) * 10
-        + 1;
+    let ore_sig = format!("SOV-{hub_id}-{}", ore_def.type_id);
+    let first_ore_aid = ctx.db.with_snapshot(|snap| {
+        snap.sov_runtime
+            .sov_upgrade_site_entities
+            .get(&ore_sig)
+            .and_then(|ids| ids.first().copied())
+            .expect("remembered Ore upgrade entity ID")
+    });
     assert!(upg_h.get_ball_snapshot(first_ore_aid).await.unwrap().is_some());
     assert!(mto_h.get_ball_snapshot(mto_ball_id).await.unwrap().is_some());
 }
@@ -2048,5 +2082,230 @@ async fn sov_gameplay_entosis_rejections_populate_v24_typed_client_errors() {
         UserErrorKey::DeniedActivateTargetCurrentlyInvulnerableToEntosis,
     );
 }
+
+#[tokio::test]
+async fn sov_upgrade_site_allocator_prevents_collisions_and_despawns_remembered_entities() {
+    use crate::services::quasar_sov_hub::all_upgrade_definitions;
+    use eve_db::durable_domain_types::PersistedSovHubData;
+    use eve_destiny::{Ball, MovementMode};
+    use glam::DVec3;
+
+    // 1. Allocator handles >9 units per site (14 units x 2 sites) AND colliding hub_id % 100_000
+    // with zero collisions.
+    let mut used = std::collections::HashSet::new();
+    let hub_a = 1_077_000_042_i64;
+    let hub_b = 1_077_100_042_i64; // identical `% 100_000`
+    let site_a0 = allocate_sov_upgrade_entity_ids(hub_a, 14, &mut used);
+    let site_a1 = allocate_sov_upgrade_entity_ids(hub_a, 14, &mut used);
+    let site_b0 = allocate_sov_upgrade_entity_ids(hub_b, 14, &mut used);
+    assert_eq!(site_a0.len(), 14);
+    assert_eq!(site_a1.len(), 14);
+    assert_eq!(site_b0.len(), 14);
+    assert_eq!(used.len(), 42, "42 allocated IDs across >9-unit sites and colliding hubs must all be distinct");
+
+    // 2. End-to-end: clearing a combat site with >9 NPCs (12 NPCs) uses remembered IDs, and
+    // despawning removes ALL remembered IDs (including prior-spec extras and mixed-case "destroyed" hubs).
+    let ctx = test_ctx();
+    let now = ctx.now_unix();
+    let threat_def = all_upgrade_definitions(&ctx.sde)
+        .into_iter()
+        .find(|d| d.type_id == UPGRADE_MAJOR_THREAT_DETECTION)
+        .expect("Major Threat Detection Array definition");
+    let (sys_id, planets): (u32, Vec<i64>) = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| s.solar_system_id < 31_000_000 && s.security_status <= -0.45)
+        .find_map(|s| {
+            let y = crate::services::quasar_sov_hub::system_yield(&ctx.sde, s.solar_system_id);
+            let mut tot_p: u64 = y.stars.iter().map(|(_, p)| *p).sum();
+            let mut tot_w: u64 = 0;
+            let mut pids = Vec::new();
+            for c in ctx.sde.celestials_in_system_slice(s.solar_system_id) {
+                if c.group_id == 7 {
+                    let (p, w) = crate::services::quasar_sov_hub::planet_yield_for_planet(c.type_id, c.radius);
+                    tot_p += p;
+                    tot_w += w;
+                    pids.push(c.celestial_id);
+                }
+            }
+            (tot_p >= threat_def.power_required && tot_w >= threat_def.workforce_required)
+                .then_some((s.solar_system_id, pids))
+        })
+        .expect("nullsec system with sufficient power/workforce for Major Threat Detection Array");
+    let hub_id = 1_077_222_042_i64;
+    let corp_id = 98_777_222_i64;
+    let mut fuel = std::collections::BTreeMap::new();
+    if threat_def.fuel_type > 0 {
+        fuel.insert(threat_def.fuel_type, threat_def.fuel_startup + threat_def.fuel_per_hour * 10);
+    }
+
+    let sig0 = format!("SOV-{hub_id}-{}", threat_def.type_id);
+    let extra_prior_spec_sig = format!("SOV-{hub_id}-{}-99", threat_def.type_id);
+    let extra_prior_spec_ball = 1_949_999_101_i64;
+    let large_site_anchor = 1_949_999_200_i64;
+    let large_site_npcs: Vec<i64> = (1..=12).map(|off| large_site_anchor + off).collect();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.system_states.entry(sys_id).or_default().sov_alliance_id = Some(99_077_222);
+        for (idx, pid) in planets.iter().copied().enumerate() {
+            let sh_id = 1_077_221_000 + idx as i64;
+            snap.structures.insert(
+                sh_id,
+                UpwellStructureRecord {
+                    structure_id: sh_id,
+                    type_id: crate::services::sov_services::TYPE_ORBITAL_SKYHOOK,
+                    owner_corp_id: corp_id,
+                    solar_system_id: sys_id,
+                    name: format!("Allocator Skyhook {idx}"),
+                    state: "ShieldVulnerable".into(),
+                    quantum_core_installed: true,
+                    ..Default::default()
+                },
+            );
+            snap.sov_runtime.skyhook_planets.insert(sh_id, pid);
+            snap.sov_runtime.skyhook_active.insert(sh_id, true);
+        }
+        snap.structures.insert(
+            hub_id,
+            UpwellStructureRecord {
+                structure_id: hub_id,
+                type_id: TYPE_SOVEREIGNTY_HUB,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Allocator Test Hub".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                ..Default::default()
+            },
+        );
+        snap.sov_runtime.sov_hubs.insert(
+            hub_id,
+            PersistedSovHubData {
+                hub_id,
+                fuel,
+                upgrades: vec![PersistedHubUpgrade {
+                    type_id: threat_def.type_id,
+                    online: true,
+                    low_power: false,
+                }],
+                last_updated_unix: now,
+                ..Default::default()
+            },
+        );
+        // Simulate a 12-NPC combat site (>9 units!) tracked in sov_upgrade_site_entities.
+        let large_sig = format!("SOV-{hub_id}-999999");
+        snap.cosmic_anomalies
+            .entry(sys_id)
+            .or_default()
+            .push(CosmicAnomalyRecord {
+                anomaly_id: large_sig.clone(),
+                solar_system_id: sys_id,
+                name: "Large 12-NPC Site".into(),
+                anomaly_type: "Combat".into(),
+                position: [0.0, 0.0, 0.0],
+                signal_strength: 1.0,
+                ore_types: Vec::new(),
+                remaining_volume: 0.0,
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                cleared: false,
+            });
+        let mut remembered = vec![large_site_anchor];
+        remembered.extend(&large_site_npcs);
+        snap.sov_runtime
+            .sov_upgrade_site_entities
+            .insert(large_sig, remembered);
+        for &nid in &large_site_npcs {
+            snap.sov_runtime.sov_upgrade_combat_npcs.insert(nid);
+        }
+    });
+
+    // Kill first 11 of 12 NPCs -> site must remain uncleared; killing 12th clears it.
+    let large_sig = format!("SOV-{hub_id}-999999");
+    for &nid in &large_site_npcs[..11] {
+        on_space_entity_destroyed(&ctx, sys_id, Some(90_000_001), nid, 37_453);
+    }
+    ctx.db.with_snapshot(|snap| {
+        let anom = snap.cosmic_anomalies[&sys_id]
+            .iter()
+            .find(|a| a.anomaly_id == large_sig)
+            .expect("12-NPC anomaly present");
+        assert!(!anom.cleared, "site must not clear while 12th NPC is alive");
+    });
+    on_space_entity_destroyed(&ctx, sys_id, Some(90_000_001), large_site_npcs[11], 37_453);
+    ctx.db.with_snapshot(|snap| {
+        let anom = snap.cosmic_anomalies[&sys_id]
+            .iter()
+            .find(|a| a.anomaly_id == large_sig)
+            .expect("12-NPC anomaly present");
+        assert!(anom.cleared, "killing all 12 remembered NPCs must clear the site");
+    });
+
+    // Wake system, spawn a prior-spec stale entity + tick normal upgrade sites, then verify
+    // prior-spec stale entity is despawned immediately, and mixed-case "destroyed" hub cleans up all sites.
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball(Ball {
+            id: extra_prior_spec_ball,
+            type_id: 28_730,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 0.0,
+            mass: 2_500.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        })
+        .await
+        .expect("spawn prior-spec ball");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.sov_runtime
+            .sov_upgrade_site_entities
+            .insert(extra_prior_spec_sig.clone(), vec![extra_prior_spec_ball]);
+    });
+
+    tick_sov_gameplay(&ctx, now).await;
+    assert!(
+        sys_handle
+            .get_ball_snapshot(extra_prior_spec_ball)
+            .await
+            .unwrap()
+            .is_none(),
+        "stale prior-spec entity ID not in current spec must be despawned from remembered list"
+    );
+    let spawned_sig0_ids = ctx.db.with_snapshot(|snap| {
+        assert!(!snap.sov_runtime.sov_upgrade_site_entities.contains_key(&extra_prior_spec_sig));
+        snap.sov_runtime
+            .sov_upgrade_site_entities
+            .get(&sig0)
+            .cloned()
+            .expect("active upgrade site entities recorded")
+    });
+    assert!(!spawned_sig0_ids.is_empty());
+    for &bid in &spawned_sig0_ids {
+        assert!(sys_handle.get_ball_snapshot(bid).await.unwrap().is_some());
+    }
+
+    // Mark hub destroyed using mixed-case "destroyed" (AUTHZ-120 + AUTHZ-123): tick must clean up all remembered entities.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.get_mut(&hub_id).unwrap().state = "destroyed".into();
+    });
+    tick_sov_gameplay(&ctx, now + 1).await;
+    for &bid in &spawned_sig0_ids {
+        assert!(
+            sys_handle.get_ball_snapshot(bid).await.unwrap().is_none(),
+            "remembered ball {bid} must despawn when hub state is mixed-case 'destroyed'"
+        );
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            snap.sov_runtime.sov_upgrade_site_entities.is_empty(),
+            "all remembered upgrade site entities must be cleared after hub destruction"
+        );
+    });
+}
+
 
 

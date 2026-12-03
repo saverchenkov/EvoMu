@@ -561,3 +561,60 @@ fn corporation_credit_division_sorting_and_record_serde_edges() {
     assert_eq!(UpwellStructureRecord::default().shield_hp, 0.0);
     assert_eq!(SystemDynamicState::default().sov_alliance_id, None);
 }
+
+#[test]
+fn structure_state_parses_case_insensitively_and_signature_helpers_classify_uniformly() {
+    for raw in ["Destroyed", "destroyed", "DESTROYED", " Destroyed "] {
+        let mut st = UpwellStructureRecord {
+            state: raw.into(),
+            ..UpwellStructureRecord::default()
+        };
+        assert_eq!(st.parsed_state(), StructureState::Destroyed);
+        assert!(st.is_destroyed());
+        assert!(st.parsed_state().blocks_corp_transfer());
+        st.set_state(StructureState::ShieldVulnerable);
+        assert_eq!(st.state, "ShieldVulnerable");
+        assert!(!st.is_destroyed());
+        assert!(!st.parsed_state().blocks_corp_transfer());
+    }
+    assert_eq!(StructureState::parse("armorreinforce"), StructureState::ArmorReinforced);
+    assert_eq!(StructureState::parse("hullreinforce"), StructureState::HullReinforced);
+    assert!(StructureState::ArmorReinforced.blocks_corp_transfer());
+    assert!(StructureState::HullReinforced.blocks_corp_transfer());
+    assert!(!StructureState::Online.blocks_corp_transfer());
+    assert_eq!(StructureState::parse("totally_custom_state"), StructureState::Unknown);
+
+    let mk_sig = |id: &str, collapsed: bool, created: u64, life: u64| CosmicSignatureRecord {
+        signature_id: id.into(),
+        solar_system_id: 30_000_142,
+        collapsed,
+        created_unix: created,
+        lifetime_seconds: life,
+        ..CosmicSignatureRecord::default()
+    };
+    assert_eq!(mk_sig("K162-WST-1", false, 100, 60).classify_kind(), CosmicSignatureKind::WormholeMirror);
+    assert_eq!(mk_sig("DNG-123-1", false, 100, 60).classify_kind(), CosmicSignatureKind::DungeonSite);
+    assert_eq!(mk_sig("PHS-77", false, 100, 60).classify_kind(), CosmicSignatureKind::PhasedAsteroid);
+    assert_eq!(mk_sig("DSG-30000142", false, 100, 60).classify_kind(), CosmicSignatureKind::ExplorationSite);
+    assert_eq!(mk_sig("DAT-30000142-1", false, 100, 60).classify_kind(), CosmicSignatureKind::ExplorationSite);
+    assert_eq!(mk_sig("REL-200", false, 100, 60).classify_kind(), CosmicSignatureKind::Native);
+    assert!(mk_sig("WST-101", false, 100, 60).is_native_scan_signature());
+    assert!(!mk_sig("DSG-30000142", false, 100, 60).is_native_scan_signature());
+    assert!(mk_sig("REL-200", false, 100, 60).is_active(159));
+    assert!(!mk_sig("REL-200", false, 100, 60).is_active(160));
+    assert!(!mk_sig("REL-200", true, 100, 60).is_active(110));
+    assert!(mk_sig("REL-200", false, 100, 0).is_active(999_999));
+
+    let anom = CosmicAnomalyRecord {
+        anomaly_id: "ANO-1".into(),
+        solar_system_id: 30_000_142,
+        created_unix: 100,
+        lifetime_seconds: 60,
+        cleared: false,
+        ..CosmicAnomalyRecord::default()
+    };
+    assert!(anom.is_active(159));
+    assert!(!anom.is_active(160));
+    let cleared_anom = CosmicAnomalyRecord { cleared: true, ..anom };
+    assert!(!cleared_anom.is_active(110));
+}

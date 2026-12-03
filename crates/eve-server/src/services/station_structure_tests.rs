@@ -641,13 +641,12 @@ async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
     .await;
 
     let sys_handle = ctx.systems.get_or_spawn(jita_sys);
-    // Drain startup stargate commands, then arm countdown=2 to skip `CancelShipNaniteRepairsSync`
-    // (#1, forwarded via `CtActorDriver` in 4D-4), failing `spawn_ball_with_meta` (#2)
-    // before `apply_fit_projection` runs.
+    // Drain startup stargate commands, then arm countdown=1 to fail `spawn_ball_with_meta` (#1)
+    // before `finish_deactivate_ship_modules_effects` or `apply_fit_projection` runs.
     let _ = sys_handle.get_ball_snapshot(0).await;
     sys_handle
         .panic_on_command_countdown_for_test
-        .store(2, std::sync::atomic::Ordering::SeqCst);
+        .store(1, std::sync::atomic::Ordering::SeqCst);
 
     let kw = HashMap::new();
     let err = handle(&ctx, &mut session, "structureDocking", "Undock", &[], &kw)
@@ -824,4 +823,165 @@ async fn cold_system_undock_wakes_actor_and_populates_fit_projection() {
         .expect("query combat state")
         .expect("undocked ship combat state must exist");
     assert_eq!(cs.undock_invulnerable_remaining_ticks, 30);
+}
+
+#[tokio::test]
+async fn undock_validates_sde_before_write_rolls_back_module_states_and_uses_one_structure_predicate() {
+    use eve_db::{CharacterRecord, InventoryFlag, InventoryItemRecord};
+
+    let ctx = test_ctx_with_clock(1_800_000_000);
+    let jita_sys = 30_000_142_u32;
+    let jita_station = 60_003_760_i64;
+    let char_id = 910_801_i64;
+    let corp_id = 98_600_801_i64;
+    let bad_ship_id = 910_802_i64;
+    let good_ship_id = 910_803_i64;
+    let mod_offline_id = 910_804_i64;
+    let mod_active_id = 910_805_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            CharacterRecord {
+                character_id: char_id,
+                user_id: char_id as u64,
+                name: "UndockAtomicityPilot".into(),
+                corporation_id: corp_id,
+                solar_system_id: jita_sys,
+                station_id: Some(jita_station),
+                home_station_id: jita_station,
+                active_ship_id: bad_ship_id,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            bad_ship_id,
+            InventoryItemRecord {
+                item_id: bad_ship_id,
+                type_id: 999_999_999,
+                owner_id: char_id,
+                location_id: jita_station,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            good_ship_id,
+            InventoryItemRecord {
+                item_id: good_ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: jita_station,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mod_offline_id,
+            InventoryItemRecord {
+                item_id: mod_offline_id,
+                type_id: 2889,
+                owner_id: char_id,
+                location_id: bad_ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mod_active_id,
+            InventoryItemRecord {
+                item_id: mod_active_id,
+                type_id: 2889,
+                owner_id: char_id,
+                location_id: bad_ship_id,
+                flag: InventoryFlag::HiSlot1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(mod_offline_id, false);
+        snap.module_active_states.insert(mod_active_id);
+    });
+
+    let mut session = SessionState::new(73);
+    session.user_id = Some(char_id as u64);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(corp_id);
+    session.solar_system_id = Some(jita_sys);
+    session.station_id = Some(jita_station);
+    session.ship_id = Some(bad_ship_id);
+
+    let mut online_kw = HashMap::new();
+    online_kw.insert("onlineModules".into(), PyRep::Bool(true));
+
+    // 1. Unknown ship type must reject BEFORE any DB commit or system wake.
+    let e0 = ctx.db.state_epoch();
+    let c0 = ctx.db.tx_commit_count();
+    let err_sde = handle(&ctx, &mut session, "stationSvc", "Undock", &[], &online_kw)
+        .await
+        .expect("handled")
+        .expect_err("unknown ship type must fail before any DB write");
+    assert_eq!(err_sde.code, "UnknownShipType");
+    assert_eq!(ctx.db.state_epoch(), e0, "UnknownShipType must commit zero DB mutations");
+    assert_eq!(ctx.db.tx_commit_count(), c0);
+    assert!(
+        ctx.systems.get_handle(jita_sys).is_none(),
+        "UnknownShipType must reject before waking cold system"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].station_id, Some(jita_station));
+        assert_eq!(snap.module_online_states.get(&mod_offline_id), Some(&false));
+        assert!(snap.module_active_states.contains(&mod_active_id));
+    });
+
+    // 2. Switch to valid ship, move modules onto it, and fail spawn_ball_with_meta:
+    //    both `module_online_states` and `module_active_states` must roll back cleanly.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().active_ship_id = good_ship_id;
+        snap.items.get_mut(&mod_offline_id).unwrap().location_id = good_ship_id;
+        snap.items.get_mut(&mod_active_id).unwrap().location_id = good_ship_id;
+    });
+    session.ship_id = Some(good_ship_id);
+
+    let sys_handle = ctx.systems.get_or_spawn(jita_sys);
+    let _ = sys_handle.get_ball_snapshot(0).await;
+    sys_handle
+        .panic_on_command_countdown_for_test
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    let err_spawn = handle(&ctx, &mut session, "stationSvc", "Undock", &[], &online_kw)
+        .await
+        .expect("handled")
+        .expect_err("spawn_ball_with_meta failure must fail Undock");
+    assert_eq!(err_spawn.code, "SystemActorError");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].station_id, Some(jita_station));
+        assert_eq!(snap.items[&good_ship_id].location_id, jita_station);
+        assert_eq!(
+            snap.module_online_states.get(&mod_offline_id),
+            Some(&false),
+            "failed undock spawn must restore module_online_states"
+        );
+        assert!(
+            snap.module_active_states.contains(&mod_active_id),
+            "failed undock spawn must restore module_active_states"
+        );
+        assert!(!snap.item_positions.contains_key(&good_ship_id));
+    });
+
+    // 3. AUTHZ-122: single structure predicate depends solely on `snap.structures` (no ID threshold or service-name drift).
+    ctx.db.with_snapshot(|snap| {
+        assert!(!is_structure_location_in_snap(snap, jita_station));
+        assert!(
+            !is_structure_location_in_snap(snap, 1_000_000_999_999),
+            "unregistered high ID must not be treated as a structure"
+        );
+    });
 }
