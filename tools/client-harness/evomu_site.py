@@ -33,6 +33,8 @@ _HOOKED_TYPELIST_PRELOAD = False
 _HOOKED_CAMERA_GUARD_TARGETS = set()
 _DRIVER_SCHEDULED = False
 _META_HOOK_INSTALLED = False
+_BG_COCOA_GUARD_INSTALLED = False
+_BG_COCOA_STATE = None
 _RECENT_EXCEPTIONS = []
 _EXC_SEQ = 0
 _EXC_LINE_RE = re.compile(
@@ -3491,8 +3493,136 @@ def _maybe_schedule_driver_on_main_thread():
         _log_exc_line("schedule_startup failed:\n%s" % traceback.format_exc())
 
 
+_DARWIN_BG_MODE_ENV = "EVOMU_BACKGROUND_MODE"
+
+
+def _is_darwin_background_mode_enabled():
+    """Return True when macOS zero-popup Cocoa background mode is requested."""
+    if sys.platform != "darwin":
+        return False
+    val = str(os.environ.get(_DARWIN_BG_MODE_ENV) or "").strip().lower()
+    return val in ("1", "true", "order_out", "background")
+
+
+def _apply_darwin_background_cocoa_state():
+    """Re-enforce NSApplicationActivationPolicyAccessory, deactivate, and window orderOut."""
+    state = _BG_COCOA_STATE
+    if not state or not _is_darwin_background_mode_enabled():
+        return False
+    try:
+        app = state["fn_ptr"](state["nsapp_cls"], state["s_shared"])
+        if not app:
+            return False
+        state["fn_set_long"](app, state["s_policy"], 1)
+        state["fn_ptr"](app, state["s_deact"])
+        wins = state["fn_ptr"](app, state["s_wins"])
+        if wins:
+            count = int(state["fn_ulong"](wins, state["s_count"]) or 0)
+            for idx in range(count):
+                win = state["fn_ptr_ulong"](wins, state["s_obj"], int(idx))
+                if win:
+                    state["fn_void_ptr"](win, state["s_order_out"], None)
+        return True
+    except Exception:
+        return False
+
+
+def _install_darwin_background_cocoa_guard(
+    libobjc=None,
+    appkit=None,
+    msg_factory=None,
+):
+    """Swizzle AppKit window ordering/activation IMPs before NSWindow creation on macOS."""
+    global _BG_COCOA_GUARD_INSTALLED, _BG_COCOA_STATE
+    if not _is_darwin_background_mode_enabled():
+        return False
+    if _BG_COCOA_GUARD_INSTALLED and _BG_COCOA_STATE is not None:
+        _apply_darwin_background_cocoa_state()
+        return True
+    try:
+        import ctypes
+
+        if libobjc is None:
+            libobjc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        if appkit is None:
+            ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+
+        objc_get_class = libobjc.objc_getClass
+        objc_get_class.restype = ctypes.c_void_p
+        objc_get_class.argtypes = [ctypes.c_char_p]
+        sel_reg = libobjc.sel_registerName
+        sel_reg.restype = ctypes.c_void_p
+        sel_reg.argtypes = [ctypes.c_char_p]
+        class_get_inst_m = libobjc.class_getInstanceMethod
+        class_get_inst_m.restype = ctypes.c_void_p
+        class_get_inst_m.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        method_get_imp = libobjc.method_getImplementation
+        method_get_imp.restype = ctypes.c_void_p
+        method_get_imp.argtypes = [ctypes.c_void_p]
+        method_set_imp = libobjc.method_setImplementation
+        method_set_imp.restype = ctypes.c_void_p
+        method_set_imp.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+        if msg_factory is None:
+            msg_addr = ctypes.cast(libobjc.objc_msgSend, ctypes.c_void_p).value
+
+            def _bind(restype, *argtypes):
+                return ctypes.CFUNCTYPE(restype, *argtypes)(msg_addr)
+        else:
+            _bind = msg_factory
+
+        nsapp_cls = objc_get_class(b"NSApplication")
+        nswin_cls = objc_get_class(b"NSWindow")
+        nsobj_cls = objc_get_class(b"NSObject")
+        if not nsapp_cls or not nswin_cls or not nsobj_cls:
+            return False
+
+        def _get_imp(cls_ptr, sel_name):
+            m = class_get_inst_m(cls_ptr, sel_reg(sel_name))
+            return method_get_imp(m) if m else None
+
+        def _set_imp(cls_ptr, sel_name, new_imp):
+            m = class_get_inst_m(cls_ptr, sel_reg(sel_name))
+            if m and new_imp:
+                return method_set_imp(m, new_imp)
+            return None
+
+        order_out_imp = _get_imp(nswin_cls, b"orderOut:")
+        noop_imp = _get_imp(nsobj_cls, b"self")
+        if order_out_imp:
+            _set_imp(nswin_cls, b"makeKeyAndOrderFront:", order_out_imp)
+            _set_imp(nswin_cls, b"orderFront:", order_out_imp)
+        if noop_imp:
+            for win_sel in (b"orderFrontRegardless", b"makeKeyWindow", b"makeMainWindow"):
+                _set_imp(nswin_cls, win_sel, noop_imp)
+            for app_sel in (b"activateIgnoringOtherApps:", b"activate"):
+                _set_imp(nsapp_cls, app_sel, noop_imp)
+
+        _BG_COCOA_STATE = {
+            "nsapp_cls": nsapp_cls,
+            "s_shared": sel_reg(b"sharedApplication"),
+            "s_policy": sel_reg(b"setActivationPolicy:"),
+            "s_deact": sel_reg(b"deactivate"),
+            "s_wins": sel_reg(b"windows"),
+            "s_count": sel_reg(b"count"),
+            "s_obj": sel_reg(b"objectAtIndex:"),
+            "s_order_out": sel_reg(b"orderOut:"),
+            "fn_ptr": _bind(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_set_long": _bind(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long),
+            "fn_void_ptr": _bind(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_ulong": _bind(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_ptr_ulong": _bind(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong),
+        }
+        _BG_COCOA_GUARD_INSTALLED = True
+        _apply_darwin_background_cocoa_state()
+        return True
+    except Exception:
+        return False
+
+
 class _EvomuMetaHook(object):
     def find_module(self, fullname, path=None):
+        _install_darwin_background_cocoa_guard()
         _install_logmodule_hook()
         _install_xmpp_plaintext_guard()
         _install_xmpp_port_guard()
@@ -3525,6 +3655,7 @@ class _EvomuMetaHook(object):
 
 def install():
     global _META_HOOK_INSTALLED
+    _install_darwin_background_cocoa_guard()
     if _META_HOOK_INSTALLED:
         return
     _META_HOOK_INSTALLED = True

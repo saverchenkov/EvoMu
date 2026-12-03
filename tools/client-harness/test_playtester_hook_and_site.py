@@ -10653,6 +10653,140 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertEqual(st_slim["ship_type_id"], 670)
         self.assertEqual(st_slim["ship_group_id"], 29)
 
+    def test_darwin_background_cocoa_guard_swizzles_and_enforces_accessory_order_out(self):
+        import importlib.util
+        import os
+
+        site_path = HARNESS_DIR / "evomu_site.py"
+        spec = importlib.util.spec_from_file_location("evomu_site_bg_cocoa_test", site_path)
+        evomu_site = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        with mock.patch.dict(sys.modules, {"__builtin__": builtins}):
+            spec.loader.exec_module(evomu_site)
+
+        # Disabled when EVOMU_BACKGROUND_MODE is unset or off-darwin
+        with mock.patch.object(evomu_site.sys, "platform", "darwin"), mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(evomu_site._is_darwin_background_mode_enabled())
+            self.assertFalse(evomu_site._install_darwin_background_cocoa_guard())
+        with mock.patch.object(evomu_site.sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
+        ):
+            self.assertFalse(evomu_site._is_darwin_background_mode_enabled())
+            self.assertFalse(evomu_site._install_darwin_background_cocoa_guard())
+
+        cls_ptrs = {b"NSApplication": 1001, b"NSWindow": 1002, b"NSObject": 1003}
+        sel_names = {}
+        next_sel = [2000]
+        methods = {}
+        for c_id, s_name, imp in (
+            (1002, b"orderOut:", 9001),
+            (1002, b"makeKeyAndOrderFront:", 9002),
+            (1002, b"orderFront:", 9003),
+            (1002, b"orderFrontRegardless", 9004),
+            (1002, b"makeKeyWindow", 9005),
+            (1002, b"makeMainWindow", 9006),
+            (1001, b"activateIgnoringOtherApps:", 9007),
+            (1001, b"activate", 9008),
+            (1003, b"self", 9009),
+        ):
+            m_id = len(methods) + 3000
+            methods[(c_id, s_name)] = [m_id, imp]
+
+        def _fake_objc_get_class(name):
+            return cls_ptrs.get(name, 0)
+
+        def _fake_sel_reg(name):
+            if name not in sel_names:
+                next_sel[0] += 1
+                sel_names[name] = next_sel[0]
+            return sel_names[name]
+
+        def _fake_class_get_inst_m(cls_p, sel_p):
+            for (c_id, s_name), info in methods.items():
+                if c_id == cls_p and sel_names.get(s_name) == sel_p:
+                    return info[0]
+            return 0
+
+        def _fake_method_get_imp(m_p):
+            for info in methods.values():
+                if info[0] == m_p:
+                    return info[1]
+            return 0
+
+        def _fake_method_set_imp(m_p, new_imp):
+            for info in methods.values():
+                if info[0] == m_p:
+                    old = info[1]
+                    info[1] = new_imp
+                    return old
+            return 0
+
+        class _FnStub:
+            def __init__(self):
+                self.restype = None
+                self.argtypes = None
+
+        fake_libobjc = types.SimpleNamespace(
+            objc_getClass=types.SimpleNamespace(side_effect=_fake_objc_get_class),
+            sel_registerName=types.SimpleNamespace(side_effect=_fake_sel_reg),
+            class_getInstanceMethod=types.SimpleNamespace(side_effect=_fake_class_get_inst_m),
+            method_getImplementation=types.SimpleNamespace(side_effect=_fake_method_get_imp),
+            method_setImplementation=types.SimpleNamespace(side_effect=_fake_method_set_imp),
+        )
+        # Wire real callable shims preserving ctypes argtypes/restype attribute assignment
+        for fname, fn in (
+            ("objc_getClass", _fake_objc_get_class),
+            ("sel_registerName", _fake_sel_reg),
+            ("class_getInstanceMethod", _fake_class_get_inst_m),
+            ("method_getImplementation", _fake_method_get_imp),
+            ("method_setImplementation", _fake_method_set_imp),
+        ):
+            setattr(fake_libobjc, fname, fn)
+
+        msg_calls = []
+        wins_list = [5001, 5002]
+
+        def _fake_msg(recv, sel_id, *extra):
+            sel_text = next((k for k, v in sel_names.items() if v == sel_id), None)
+            msg_calls.append((recv, sel_text, extra))
+            if sel_text == b"sharedApplication":
+                return 4001
+            if sel_text == b"setActivationPolicy:":
+                return True
+            if sel_text == b"windows":
+                return 4002
+            if sel_text == b"count":
+                return len(wins_list)
+            if sel_text == b"objectAtIndex:":
+                return wins_list[extra[0]]
+            return None
+
+        with mock.patch.object(evomu_site.sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
+        ):
+            ok = evomu_site._install_darwin_background_cocoa_guard(
+                libobjc=fake_libobjc,
+                appkit=object(),
+                msg_factory=lambda _res, *_args: _fake_msg,
+            )
+            self.assertTrue(ok)
+            # Re-invoke enforces state cleanly
+            self.assertTrue(evomu_site._apply_darwin_background_cocoa_state())
+
+        # Verify all 7 swizzles applied
+        self.assertEqual(methods[(1002, b"makeKeyAndOrderFront:")][1], 9001)
+        self.assertEqual(methods[(1002, b"orderFront:")][1], 9001)
+        self.assertEqual(methods[(1002, b"orderFrontRegardless")][1], 9009)
+        self.assertEqual(methods[(1002, b"makeKeyWindow")][1], 9009)
+        self.assertEqual(methods[(1002, b"makeMainWindow")][1], 9009)
+        self.assertEqual(methods[(1001, b"activateIgnoringOtherApps:")][1], 9009)
+        self.assertEqual(methods[(1001, b"activate")][1], 9009)
+        # Verify Accessory policy (1), deactivate, and orderOut on both windows
+        self.assertIn((4001, b"setActivationPolicy:", (1,)), msg_calls)
+        self.assertIn((4001, b"deactivate", ()), msg_calls)
+        self.assertIn((5001, b"orderOut:", (None,)), msg_calls)
+        self.assertIn((5002, b"orderOut:", (None,)), msg_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

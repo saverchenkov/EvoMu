@@ -2751,6 +2751,59 @@ ui:
     return stage_dir
 
 
+def build_client_launch_env_and_cmd(
+    exefile: Path,
+    stage_dir: Path,
+    inclient_cfg: Path,
+    client_logs_dir: Path,
+    *,
+    macho_port: int,
+    gateway_port: int,
+    rpc_port: int,
+    sso_token: str,
+    host_gm_port: int = 0,
+    server_guards_disabled: bool = False,
+    foreground: bool = False,
+    silent: bool = False,
+    base_env: Optional[Dict[str, str]] = None,
+    platform_name: Optional[str] = None,
+) -> Tuple[Dict[str, str], List[str]]:
+    """Build shared child environment and `exefile` argv with macOS zero-popup default."""
+    env = dict(base_env if base_env is not None else os.environ)
+    if server_guards_disabled:
+        env[guard_registry.DISABLE_SERVER_GUARDS_ENV] = "1"
+    else:
+        env.pop(guard_registry.DISABLE_SERVER_GUARDS_ENV, None)
+    env["EVE_PUBLIC_GATEWAY_ADDRESS"] = f"127.0.0.1:{gateway_port}"
+    env["EVOMU_HARNESS_DIR"] = str(HARNESS_DIR)
+    env["PYTHONPATH"] = str(stage_dir / "evomu_py_site")
+    env["EVOMU_INCLIENT_CFG"] = str(inclient_cfg)
+    env["EVOMU_PLAYTESTER_CFG"] = str(inclient_cfg)
+    env["EVOMU_PLAYTESTER_PORT"] = str(rpc_port)
+    if host_gm_port > 0:
+        env["EVOMU_HOST_GM_PORT"] = str(host_gm_port)
+    else:
+        env.pop("EVOMU_HOST_GM_PORT", None)
+    eff_platform = platform_name if platform_name is not None else sys.platform
+    if eff_platform == "darwin" and not foreground:
+        env["EVOMU_BACKGROUND_MODE"] = "order_out"
+    else:
+        env.pop("EVOMU_BACKGROUND_MODE", None)
+
+    cmd = [
+        str(exefile),
+        "/server:127.0.0.1",
+        f"/port:{macho_port}",
+        f"/fileLogDirectory:{client_logs_dir}",
+        "/localdevtools",
+        "/tools=evomu_playtester",
+    ]
+    if silent:
+        cmd.append("/silent")
+    cmd.append(f"/ssoToken={sso_token}")
+    return env, cmd
+
+
 # ---------------------------------------------------------------------------
 # Persistent Memory, Persona & Coverage Frontier Manager
 # ---------------------------------------------------------------------------
@@ -20421,31 +20474,21 @@ class PlaytesterRunner:
         client_logs_dir = self.current_run_dir / "client_logs"
         client_logs_dir.mkdir(parents=True, exist_ok=True)
 
-        env = os.environ.copy()
         # Continuous playtester keeps server-caused guards enabled so hits are recorded.
-        env.pop(guard_registry.DISABLE_SERVER_GUARDS_ENV, None)
-        env["EVE_PUBLIC_GATEWAY_ADDRESS"] = f"127.0.0.1:{self.ports['gateway']}"
-        env["EVOMU_HARNESS_DIR"] = str(HARNESS_DIR)
-        env["PYTHONPATH"] = str(stage_dir / "evomu_py_site")
-        env["EVOMU_INCLIENT_CFG"] = str(inclient_cfg)
-        env["EVOMU_PLAYTESTER_CFG"] = str(inclient_cfg)
-        env["EVOMU_PLAYTESTER_PORT"] = str(self.ports["rpc"])
-        if host_gm_port > 0:
-            env["EVOMU_HOST_GM_PORT"] = str(host_gm_port)
-        else:
-            env.pop("EVOMU_HOST_GM_PORT", None)
-
-        cmd = [
-            str(exefile),
-            "/server:127.0.0.1",
-            f"/port:{self.ports['macho']}",
-            f"/fileLogDirectory:{client_logs_dir}",
-            "/localdevtools",
-            "/tools=evomu_playtester",
-        ]
-        if getattr(self.args, "silent", False):
-            cmd.append("/silent")
-        cmd.append(f"/ssoToken={sso_token}")
+        env, cmd = build_client_launch_env_and_cmd(
+            exefile,
+            stage_dir,
+            inclient_cfg,
+            client_logs_dir,
+            macho_port=self.ports["macho"],
+            gateway_port=self.ports["gateway"],
+            rpc_port=self.ports["rpc"],
+            sso_token=sso_token,
+            host_gm_port=host_gm_port,
+            server_guards_disabled=False,
+            foreground=bool(getattr(self.args, "foreground", False)),
+            silent=bool(getattr(self.args, "silent", False)),
+        )
         self._pre_crashmon_pids = self._crashmon_pids()
         log_info(f"Launching live EVE.app client (RPC bridge port {self.ports['rpc']})...")
         self.client_proc = subprocess.Popen(
@@ -23644,31 +23687,21 @@ class ScenarioRunner(PlaytesterRunner):
         client_logs_dir = self.current_run_dir / "client_logs"
         client_logs_dir.mkdir(parents=True, exist_ok=True)
 
-        env = os.environ.copy()
         # Attestation scenarios disable all server-caused client guards so server bugs surface directly.
-        env[guard_registry.DISABLE_SERVER_GUARDS_ENV] = "1"
-        env["EVE_PUBLIC_GATEWAY_ADDRESS"] = f"127.0.0.1:{self.ports['gateway']}"
-        env["EVOMU_HARNESS_DIR"] = str(HARNESS_DIR)
-        env["PYTHONPATH"] = str(stage_dir / "evomu_py_site")
-        env["EVOMU_INCLIENT_CFG"] = str(inclient_cfg)
-        env["EVOMU_PLAYTESTER_CFG"] = str(inclient_cfg)
-        env["EVOMU_PLAYTESTER_PORT"] = str(self.ports["rpc"])
-        if host_gm_port > 0:
-            env["EVOMU_HOST_GM_PORT"] = str(host_gm_port)
-        else:
-            env.pop("EVOMU_HOST_GM_PORT", None)
-
-        cmd = [
-            str(exefile),
-            "/server:127.0.0.1",
-            f"/port:{self.ports['macho']}",
-            f"/fileLogDirectory:{client_logs_dir}",
-            "/localdevtools",
-            "/tools=evomu_playtester",
-        ]
-        if getattr(self.args, "silent", False):
-            cmd.append("/silent")
-        cmd.append(f"/ssoToken={sso_token}")
+        env, cmd = build_client_launch_env_and_cmd(
+            exefile,
+            stage_dir,
+            inclient_cfg,
+            client_logs_dir,
+            macho_port=self.ports["macho"],
+            gateway_port=self.ports["gateway"],
+            rpc_port=self.ports["rpc"],
+            sso_token=sso_token,
+            host_gm_port=host_gm_port,
+            server_guards_disabled=True,
+            foreground=bool(getattr(self.args, "foreground", False)),
+            silent=bool(getattr(self.args, "silent", False)),
+        )
         self._pre_crashmon_pids = self._crashmon_pids()
         self.client_proc = subprocess.Popen(
             cmd,
@@ -24804,13 +24837,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--foreground",
         action="store_true",
         default=False,
-        help="Allow bringing EVE.app to foreground for screenshots and input (default: False so EVE.app can run on a separate macOS Desktop Space without stealing focus)",
+        help="Show the visible EVE.app window and allow foreground focus (default: False on macOS so EVE.app runs ordered-out in Accessory mode with zero screen popup)",
     )
     p.add_argument(
         "--no-foreground",
         dest="foreground",
         action="store_false",
-        help="Do not bring EVE.app window to foreground before screenshots (default)",
+        help="Run EVE.app ordered-out in the background without stealing focus (default)",
     )
     p.add_argument(
         "--silent",

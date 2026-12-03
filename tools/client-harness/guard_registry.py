@@ -29,6 +29,7 @@ OUT_OF_SCOPE_ADAPTERS = (
     "_install_xmpp_port_guard",
     "_install_flatbuffer_cdn_http_guard",
     "_install_fsd_typelist_preload_hook",
+    "_install_darwin_background_cocoa_guard",
 )
 
 
