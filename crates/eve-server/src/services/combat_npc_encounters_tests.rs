@@ -1830,3 +1830,608 @@ async fn finalize_cycle_destroyed_npcs_commits_wreck_loot_and_lifetime_in_one_at
         assert!(snap.items.ids_in_location(wreck_id).next().is_some());
     });
 }
+
+#[test]
+fn flush_npc_bounty_tick_is_single_tx_atomic_writes_timestamps_and_delivers_auto_account_change() {
+    use crate::formulas::compute_dbs_and_ess_bounty_split;
+    use eve_db::{CorporationRecord, IskCents, ServerClock, VirtualServerClock};
+    use eve_sde::SolarSystem;
+
+    let (mut ctx, _session, char_id, _ship_id, _hs_sys) = make_fighter_ctx_and_session();
+    let fixed_now = 1_800_123_456_u64;
+    let clock = Arc::new(VirtualServerClock::with_fixed_base(fixed_now));
+    ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
+
+    let null_sys_id = 30_004_761_u32;
+    let corp_id = 98_770_001_i64;
+    let mut sde = (*ctx.sde).clone();
+    sde.solar_systems.insert(
+        null_sys_id,
+        SolarSystem {
+            solar_system_id: null_sys_id,
+            region_id: 10_000_060,
+            constellation_id: 20_000_700,
+            name: "AtomicNull".into(),
+            security_status: -0.6,
+            radius: 1.0e12,
+            galactic_pos_ly: [0.0; 3],
+            planet_ids: Vec::new(),
+            stations: Vec::new(),
+            wormhole_class_id: None,
+        },
+    );
+    ctx.sde = Arc::new(sde);
+
+    let initial_balance = IskCents::from_isk(500_000);
+    let uid = ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "Atomic Corp".into();
+        corp.ticker = "ATMC".into();
+        corp.ceo_id = char_id;
+        corp.tax_rate = 0.10;
+        corp.set_division_balance(1, IskCents::ZERO);
+        snap.corporations.insert(corp_id, corp);
+
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.corporation_id = corp_id;
+        ch.balance = initial_balance;
+        let uid = ch.user_id;
+
+        snap.system_states.remove(&null_sys_id);
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((null_sys_id, char_id), 1_000_000.0);
+        snap.combat_crimewatch_state
+            .pending_bounty_tick_started_unix
+            .insert((null_sys_id, char_id), fixed_now - 1_200);
+        snap.combat_crimewatch_state
+            .bounty_tick_next_flush_unix
+            .insert((null_sys_id, char_id), fixed_now);
+        uid
+    });
+
+    // Register online session so DeltaProjection delivers automatic OnAccountChange on commit.
+    ctx.db
+        .acquire_online_lock(uid, 91_484, Some(char_id), true, fixed_now)
+        .expect("register online session");
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 1. Negative: missing character fails closed inside the single TX without losing pending ticks
+    //    or minting phantom ESS/journal state.
+    let missing_char = 90_999_484_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((null_sys_id, missing_char), 500_000.0);
+        snap.combat_crimewatch_state
+            .pending_bounty_tick_started_unix
+            .insert((null_sys_id, missing_char), fixed_now - 1_200);
+        snap.combat_crimewatch_state
+            .bounty_tick_next_flush_unix
+            .insert((null_sys_id, missing_char), fixed_now);
+    });
+    let missing_payout = flush_npc_bounty_tick(&ctx, null_sys_id, missing_char, 0.0);
+    assert_eq!(missing_payout, NpcBountyTickPayout::default());
+    ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert_eq!(
+            cw.pending_bounty_ticks.get(&(null_sys_id, missing_char)).copied(),
+            Some(500_000.0),
+            "missing character rollback must preserve pending bounty tick"
+        );
+        assert!(cw.pending_bounty_tick_started_unix.contains_key(&(null_sys_id, missing_char)));
+        assert!(cw.bounty_tick_next_flush_unix.contains_key(&(null_sys_id, missing_char)));
+        assert!(
+            !snap.system_states.contains_key(&null_sys_id),
+            "rolled-back flush must not create phantom ESS state"
+        );
+        assert!(snap.wallet_journal.is_empty());
+    });
+
+    // 2. Negative: overflow during the wallet-credit phase rolls back pending-tick removal in the
+    //    same TX (killing the old 2-TX failure window where pending ticks were popped before credit).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().balance = IskCents(i64::MAX - 1);
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let tx_before_overflow = ctx.db.tx_commit_count();
+    let overflow_payout = flush_npc_bounty_tick(&ctx, null_sys_id, char_id, 0.0);
+    assert_eq!(overflow_payout, NpcBountyTickPayout::default());
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        tx_before_overflow,
+        "wallet overflow must roll back the single TX with zero commits"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.combat_crimewatch_state
+                .pending_bounty_ticks
+                .get(&(null_sys_id, char_id))
+                .copied(),
+            Some(1_000_000.0),
+            "credit-phase failure must preserve pending_bounty_ticks intact"
+        );
+        assert!(!snap.system_states.contains_key(&null_sys_id));
+        assert!(snap.wallet_journal.is_empty());
+    });
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().balance = initial_balance;
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 2b. Negative: player corporation division 1 overflow rolls back the entire single TX
+    //     (pending tick, pilot balance, corp balance, ESS banks, and journal stay untouched).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .unwrap()
+            .set_division_balance(1, IskCents(i64::MAX - 1));
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let tx_before_corp_overflow = ctx.db.tx_commit_count();
+    let corp_overflow_payout = flush_npc_bounty_tick(&ctx, null_sys_id, char_id, 0.0);
+    assert_eq!(corp_overflow_payout, NpcBountyTickPayout::default());
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        tx_before_corp_overflow,
+        "corp division 1 overflow must roll back the single TX with zero commits"
+    );
+    ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert_eq!(
+            cw.pending_bounty_ticks.get(&(null_sys_id, char_id)).copied(),
+            Some(1_000_000.0),
+            "corp wallet overflow must preserve pending_bounty_ticks intact"
+        );
+        assert!(cw.pending_bounty_tick_started_unix.contains_key(&(null_sys_id, char_id)));
+        assert!(cw.bounty_tick_next_flush_unix.contains_key(&(null_sys_id, char_id)));
+        assert_eq!(snap.characters[&char_id].balance, initial_balance);
+        assert_eq!(
+            snap.corporations[&corp_id].division_balance(1),
+            IskCents(i64::MAX - 1)
+        );
+        assert!(!snap.system_states.contains_key(&null_sys_id));
+        assert!(snap.wallet_journal.is_empty());
+        assert!(snap.wallet_journal_timestamps.is_empty());
+    });
+    assert!(
+        ctx.drain_notifications_for_char(char_id).is_empty(),
+        "corp overflow rollback must not emit OnAccountChange"
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .unwrap()
+            .set_division_balance(1, IskCents::ZERO);
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 3. Negative: SQLite commit fault rolls back pending-tick removal AND wallet/corp/ESS/journal
+    //    together so the 20m bounty tick is preserved intact for retry with zero notifications.
+    let tx_before_fault = ctx.db.tx_commit_count();
+    ctx.db.set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let failed_payout = flush_npc_bounty_tick(&ctx, null_sys_id, char_id, 0.0);
+    assert_eq!(failed_payout, NpcBountyTickPayout::default());
+    assert_eq!(ctx.db.tx_commit_count(), tx_before_fault);
+    ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert_eq!(
+            cw.pending_bounty_ticks.get(&(null_sys_id, char_id)).copied(),
+            Some(1_000_000.0),
+            "commit fault must preserve pending_bounty_ticks intact for retry"
+        );
+        assert_eq!(
+            cw.pending_bounty_tick_started_unix.get(&(null_sys_id, char_id)).copied(),
+            Some(fixed_now - 1_200)
+        );
+        assert_eq!(
+            cw.bounty_tick_next_flush_unix.get(&(null_sys_id, char_id)).copied(),
+            Some(fixed_now)
+        );
+        assert_eq!(snap.characters[&char_id].balance, initial_balance);
+        assert_eq!(snap.corporations[&corp_id].master_wallet_balance(), IskCents::ZERO);
+        assert!(!snap.system_states.contains_key(&null_sys_id));
+        assert!(snap.wallet_journal.is_empty());
+        assert!(snap.wallet_journal_timestamps.is_empty());
+    });
+    assert!(
+        ctx.drain_notifications_for_char(char_id).is_empty(),
+        "rolled-back bounty flush must not emit OnAccountChange"
+    );
+
+    // 4. Positive: the core commit TX applies pending-tick removal, pilot/corp/ESS credits, DBS
+    //    decay, and timestamped wallet journal entries in EXACTLY ONE DB commit (verified before
+    //    post-commit career-goal side effects), and DeltaProjection delivers automatic OnAccountChange.
+    let (exp_pilot, exp_tax, exp_main, exp_reserve) =
+        compute_dbs_and_ess_bounty_split(1_000_000.0, 1.35, 0.10);
+    let tx_before = ctx.db.tx_commit_count();
+    let (payout, dbs_transition) =
+        flush_npc_bounty_tick_commit_tx(&ctx, null_sys_id, char_id, 0.0, true, fixed_now)
+            .expect("single-TX bounty flush commit succeeds");
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        tx_before + 1,
+        "flush_npc_bounty_tick_commit_tx must commit pending pop + pilot/corp/ESS + journal + DBS in exactly one DB transaction"
+    );
+    assert!(dbs_transition.is_some());
+    assert!((payout.pilot_isk - exp_pilot).abs() < 1e-6);
+    assert!((payout.main_ess_isk - exp_main).abs() < 1e-6);
+    assert!((payout.reserve_ess_isk - exp_reserve).abs() < 1e-6);
+
+    let expected_bal = IskCents(initial_balance.0 + IskCents::from_f64_isk(exp_pilot).0);
+    ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert!(!cw.pending_bounty_ticks.contains_key(&(null_sys_id, char_id)));
+        assert!(!cw.pending_bounty_tick_started_unix.contains_key(&(null_sys_id, char_id)));
+        assert!(!cw.bounty_tick_next_flush_unix.contains_key(&(null_sys_id, char_id)));
+
+        assert_eq!(snap.characters[&char_id].balance, expected_bal);
+        assert_eq!(
+            snap.corporations[&corp_id].master_wallet_balance(),
+            IskCents::from_f64_isk(exp_tax)
+        );
+        let st = snap
+            .system_states
+            .get(&null_sys_id)
+            .expect("uninitialized null-sec system state created atomically");
+        assert_eq!(st.ess_main_bank, IskCents::from_f64_isk(exp_main));
+        assert_eq!(st.ess_reserve_bank, IskCents::from_f64_isk(exp_reserve));
+        assert_eq!(
+            st.ess_main_bank_contributors.get(&char_id).copied(),
+            Some(IskCents::from_f64_isk(exp_main).0)
+        );
+
+        let prize_entry = snap
+            .wallet_journal
+            .iter()
+            .find(|e| e.character_id == char_id && e.entry_type == "bounty_prizes")
+            .expect("bounty_prizes journal entry");
+        assert_eq!(prize_entry.amount, IskCents::from_f64_isk(exp_pilot));
+        assert_eq!(prize_entry.balance_after, expected_bal);
+        assert_eq!(
+            snap.wallet_journal_timestamps.get(&prize_entry.entry_id).copied(),
+            Some(fixed_now),
+            "bounty_prizes journal entry must record timestamp"
+        );
+
+        let tax_entry = snap
+            .wallet_journal
+            .iter()
+            .find(|e| e.character_id == char_id && e.entry_type == "bounty_prize_corporation_tax")
+            .expect("bounty_prize_corporation_tax journal entry");
+        assert_eq!(
+            tax_entry.amount,
+            IskCents::from_raw_cents(-IskCents::from_f64_isk(exp_tax).raw_cents())
+        );
+        assert_eq!(
+            snap.wallet_journal_timestamps.get(&tax_entry.entry_id).copied(),
+            Some(fixed_now),
+            "bounty_prize_corporation_tax journal entry must record timestamp"
+        );
+    });
+
+    let notifs = ctx.drain_notifications_for_char(char_id);
+    let acct_notif = notifs
+        .iter()
+        .find(|n| n.event == "OnAccountChange")
+        .expect("DeltaProjection must emit automatic OnAccountChange on bounty credit");
+    assert_eq!(
+        acct_notif.args.first(),
+        Some(&eve_proto::PyRep::String("cash".into()))
+    );
+    assert_eq!(
+        acct_notif.args.get(1),
+        Some(&eve_proto::PyRep::Integer(char_id))
+    );
+    let wire_bal = acct_notif
+        .args
+        .get(2)
+        .and_then(|v| v.as_f64())
+        .expect("OnAccountChange balance float");
+    assert!((wire_bal - expected_bal.to_wire_f64()).abs() < 1e-6);
+
+    // 5. Public `flush_npc_bounty_tick` entrypoint also delivers automatic `OnAccountChange` and
+    //    records timestamped journal entries end-to-end on a subsequent pending tick.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((null_sys_id, char_id), 200_000.0);
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let second = flush_npc_bounty_tick(&ctx, null_sys_id, char_id, 0.0);
+    assert!(second.pilot_isk > 0.0 && second.main_ess_isk > 0.0 && second.reserve_ess_isk > 0.0);
+    let second_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        second_notifs.iter().any(|n| n.event == "OnAccountChange"),
+        "public flush_npc_bounty_tick must deliver automatic OnAccountChange: {second_notifs:?}"
+    );
+}
+
+#[test]
+fn flush_npc_bounty_tick_initializes_missing_nullsec_system_state_without_dropping_ess_share() {
+    use crate::formulas::compute_dbs_and_ess_bounty_split;
+    use eve_db::{CorporationRecord, IskCents};
+    use eve_sde::SolarSystem;
+
+    let (mut ctx, _session, char_id, _ship_id, hs_sys_id) = make_fighter_ctx_and_session();
+    let null_sys_id = 30_004_762_u32;
+    let wh_sys_id = 31_000_042_u32;
+    let corp_id = 98_770_002_i64;
+
+    let mut sde = (*ctx.sde).clone();
+    for (sid, sec, name) in [
+        (null_sys_id, -0.9, "FreshNull"),
+        (wh_sys_id, -1.0, "WormholeSys"),
+    ] {
+        sde.solar_systems.insert(
+            sid,
+            SolarSystem {
+                solar_system_id: sid,
+                region_id: 10_000_060,
+                constellation_id: 20_000_700,
+                name: name.into(),
+                security_status: sec,
+                radius: 1.0e12,
+                galactic_pos_ly: [0.0; 3],
+                planet_ids: Vec::new(),
+                stations: Vec::new(),
+                wormhole_class_id: None,
+            },
+        );
+    }
+    ctx.sde = Arc::new(sde);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "EssCheck Corp".into();
+        corp.ticker = "ESSC".into();
+        corp.ceo_id = char_id;
+        corp.tax_rate = 0.15;
+        corp.set_division_balance(1, IskCents::ZERO);
+        snap.corporations.insert(corp_id, corp);
+
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.corporation_id = corp_id;
+        ch.balance = IskCents::ZERO;
+
+        snap.system_states.remove(&null_sys_id);
+        snap.system_states.remove(&wh_sys_id);
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((null_sys_id, char_id), 2_000_000.0);
+    });
+    assert!(ctx.db.with_snapshot(|s| !s.system_states.contains_key(&null_sys_id)));
+
+    // Flush first bounty tick in an uninitialized null-sec system: 30% Main + 10% Reserve ESS
+    // must be deposited with zero ISK destroyed, and DBS must decay cleanly from 1.35 (not 0.50).
+    let (exp_pilot, exp_tax, exp_main, exp_reserve) =
+        compute_dbs_and_ess_bounty_split(2_000_000.0, 1.35, 0.15);
+    let payout = flush_npc_bounty_tick(&ctx, null_sys_id, char_id, 0.0);
+    assert!((payout.pilot_isk - exp_pilot).abs() < 1e-6);
+    assert!((payout.main_ess_isk - exp_main).abs() < 1e-6);
+    assert!((payout.reserve_ess_isk - exp_reserve).abs() < 1e-6);
+
+    ctx.db.with_snapshot(|snap| {
+        let st = snap
+            .system_states
+            .get(&null_sys_id)
+            .expect("first null-sec bounty tick must initialize SystemDynamicState");
+        assert_eq!(st.solar_system_id, null_sys_id);
+        assert_eq!(st.ess_main_bank, IskCents::from_f64_isk(exp_main));
+        assert_eq!(st.ess_reserve_bank, IskCents::from_f64_isk(exp_reserve));
+        assert_eq!(
+            st.ess_main_bank_contributors.get(&char_id).copied(),
+            Some(IskCents::from_f64_isk(exp_main).0)
+        );
+        assert_eq!(
+            snap.corporations[&corp_id].master_wallet_balance(),
+            IskCents::from_f64_isk(exp_tax)
+        );
+        // Zero ISK destroyed: pilot + corp tax + Main ESS + Reserve ESS == 100% of gross (2M * 1.35 = 2.7M)
+        let total_cents = snap.characters[&char_id].balance.0
+            + snap.corporations[&corp_id].master_wallet_balance().0
+            + st.ess_main_bank.0
+            + st.ess_reserve_bank.0;
+        assert_eq!(total_cents, IskCents::from_isk(2_700_000).0);
+        // DBS decays from 1.35 by (2M / 50M) * 0.10 = 0.004 -> 1.346
+        assert!(
+            (st.dbs_multiplier - 1.346).abs() < 1e-6,
+            "uninitialized null-sec DBS must decay cleanly from 1.35, got {}",
+            st.dbs_multiplier
+        );
+    });
+
+    // Negative: high-sec and wormhole systems must not deposit into ESS banks.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((hs_sys_id, char_id), 100_000.0);
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((wh_sys_id, char_id), 100_000.0);
+    });
+    let hs_payout = flush_npc_bounty_tick(&ctx, hs_sys_id, char_id, 0.0);
+    let wh_payout = flush_npc_bounty_tick(&ctx, wh_sys_id, char_id, 0.0);
+    assert_eq!((hs_payout.main_ess_isk, hs_payout.reserve_ess_isk), (0.0, 0.0));
+    assert_eq!((wh_payout.main_ess_isk, wh_payout.reserve_ess_isk), (0.0, 0.0));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.system_states.contains_key(&wh_sys_id));
+    });
+}
+
+#[tokio::test]
+async fn bounty_tick_corp_tax_resolution_and_bounded_bounty_credited_balls() {
+    use eve_db::{CorporationRecord, IskCents, ServerClock, VirtualServerClock};
+
+    let (ctx, _session, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let fixed_now = 1_800_200_000_u64;
+    let clock = Arc::new(VirtualServerClock::with_fixed_base(fixed_now));
+    ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
+
+    let player_corp_15 = 98_770_015_i64;
+    let player_corp_11 = 98_770_011_i64;
+    let npc_corp = 1_000_006_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, rate, name) in [
+            (player_corp_15, 0.15, "Tax15 Corp"),
+            (player_corp_11, 0.11, "Tax11 Corp"),
+        ] {
+            let mut corp = CorporationRecord::default();
+            corp.corporation_id = cid;
+            corp.name = name.into();
+            corp.ticker = "TXC".into();
+            corp.ceo_id = char_id;
+            corp.tax_rate = rate;
+            corp.set_division_balance(1, IskCents::ZERO);
+            snap.corporations.insert(cid, corp);
+        }
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.corporation_id = player_corp_15;
+        ch.balance = IskCents::ZERO;
+    });
+
+    // 1. Player corp (15%) with <100k bounty flushed via `corp_tax_rate = 0.0` must NOT waive tax.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((sys_id, char_id), 50_000.0);
+    });
+    let p15 = flush_npc_bounty_tick(&ctx, sys_id, char_id, 0.0);
+    assert!((p15.pilot_isk - 42_500.0).abs() < 1e-6);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].balance, IskCents::from_isk(42_500));
+        assert_eq!(
+            snap.corporations[&player_corp_15].master_wallet_balance(),
+            IskCents::from_isk(7_500)
+        );
+        let tax_entry = snap
+            .wallet_journal
+            .iter()
+            .rev()
+            .find(|e| e.character_id == char_id && e.entry_type == "bounty_prize_corporation_tax")
+            .expect("player corp tax journal entry for <100k tick");
+        assert_eq!(tax_entry.amount, IskCents::from_isk(-7_500));
+        assert_eq!(
+            snap.wallet_journal_timestamps.get(&tax_entry.entry_id).copied(),
+            Some(fixed_now)
+        );
+    });
+
+    // 2. Player corp (11%) with <100k bounty must NOT waive tax whether called with 0.0 or 0.11.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = player_corp_11;
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((sys_id, char_id), 50_000.0);
+    });
+    let p11_auto = flush_npc_bounty_tick(&ctx, sys_id, char_id, 0.0);
+    assert!((p11_auto.pilot_isk - 44_500.0).abs() < 1e-6);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((sys_id, char_id), 50_000.0);
+    });
+    let p11_explicit = flush_npc_bounty_tick(&ctx, sys_id, char_id, 0.11);
+    assert!((p11_explicit.pilot_isk - 44_500.0).abs() < 1e-6);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.corporations[&player_corp_11].master_wallet_balance(),
+            IskCents::from_isk(11_000)
+        );
+    });
+
+    // 3. NPC corp (<100k tax-exempt, >=100k taxed at 11% with timestamped journal entry).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = npc_corp;
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((sys_id, char_id), 50_000.0);
+    });
+    let npc_small = flush_npc_bounty_tick(&ctx, sys_id, char_id, 0.0);
+    assert!((npc_small.pilot_isk - 50_000.0).abs() < 1e-6);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((sys_id, char_id), 200_000.0);
+    });
+    let npc_large = flush_npc_bounty_tick(&ctx, sys_id, char_id, 0.0);
+    assert!((npc_large.pilot_isk - 178_000.0).abs() < 1e-6);
+
+    // 4. `bounty_credited_balls` is bounded on kill and flush while preserving the just-killed ball.
+    ctx.db.with_mut_snapshot(|snap| {
+        let set = &mut snap.combat_crimewatch_state.as_inner_mut().bounty_credited_balls;
+        set.clear();
+        for i in 0..MAX_BOUNTY_CREDITED_BALLS as i64 {
+            set.insert(1_000_000 + i);
+        }
+    });
+    let low_fresh_ball = 500_i64;
+    let mut ent =
+        crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+            low_fresh_ball,
+            10_001,
+            sys_id,
+            "Pirate",
+        );
+    ent.bounty_isk = 25_000.0;
+    seed_npc_entity(&ctx, ent);
+    handle_npc_destroyed_in_space_for_ctx(&ctx, sys_id, low_fresh_ball, Some(char_id)).await;
+
+    ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert_eq!(cw.bounty_credited_balls.len(), BOUNTY_CREDITED_BALLS_TRIM_TARGET);
+        assert!(cw.bounty_credited_balls.len() <= MAX_BOUNTY_CREDITED_BALLS);
+        assert!(
+            cw.bounty_credited_balls.contains(&low_fresh_ball),
+            "just-killed ball ID must be retained for duplicate-kill deduplication"
+        );
+        assert!(
+            !cw.bounty_credited_balls.contains(&1_000_000),
+            "oldest ball IDs must be evicted when bounding bounty_credited_balls"
+        );
+        let newest_seeded = 1_000_000 + (MAX_BOUNTY_CREDITED_BALLS as i64) - 1;
+        assert!(cw.bounty_credited_balls.contains(&newest_seeded));
+        assert_eq!(cw.pending_bounty_ticks.get(&(sys_id, char_id)).copied(), Some(25_000.0));
+    });
+
+    // Duplicate kill on retained ball ID must not double-credit.
+    let mut dup_ent =
+        crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+            low_fresh_ball,
+            10_001,
+            sys_id,
+            "Pirate",
+        );
+    dup_ent.bounty_isk = 25_000.0;
+    seed_npc_entity(&ctx, dup_ent);
+    handle_npc_destroyed_in_space_for_ctx(&ctx, sys_id, low_fresh_ball, Some(char_id)).await;
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.combat_crimewatch_state
+                .pending_bounty_ticks
+                .get(&(sys_id, char_id))
+                .copied(),
+            Some(25_000.0),
+            "duplicate kill on retained ball ID must not double-queue bounty"
+        );
+    });
+
+    // Over-cap set populated by external paths is also trimmed on flush_npc_bounty_tick.
+    ctx.db.with_mut_snapshot(|snap| {
+        let set = &mut snap.combat_crimewatch_state.as_inner_mut().bounty_credited_balls;
+        for i in 0..(MAX_BOUNTY_CREDITED_BALLS as i64 + 128) {
+            set.insert(2_000_000 + i);
+        }
+    });
+    let _ = flush_npc_bounty_tick(&ctx, sys_id, char_id, 0.0);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.combat_crimewatch_state.bounty_credited_balls.len(),
+            BOUNTY_CREDITED_BALLS_TRIM_TARGET
+        );
+    });
+}

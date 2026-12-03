@@ -87,6 +87,80 @@ pub(crate) fn is_attackable_npc_type_sde(sde: &eve_sde::SdeRegistry, type_id: u3
         && eve_sde::classification::is_attackable_npc_type(sde, type_id)
 }
 
+/// Ensures a solar system's [`SystemDynamicState`] exists in `snap` with valid default DBS
+/// (`1.35`) and sovereignty indices (`1`) so first-tick ESS deposits and DBS steps in
+/// uninitialized null-sec systems never silently drop ISK or collapse DBS to `0.50`.
+pub(crate) fn ensure_system_dynamic_state_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    solar_system_id: u32,
+) -> &mut SystemDynamicState {
+    snap.system_states
+        .entry(solar_system_id)
+        .or_insert_with(|| SystemDynamicState {
+            solar_system_id,
+            dbs_multiplier: 1.35,
+            ess_main_bank: IskCents(0),
+            ess_reserve_bank: IskCents(0),
+            ess_linked_character_id: None,
+            ess_link_started_tick: None,
+            ess_cycle_started_unix: 0,
+            ess_main_bank_contributors: Default::default(),
+            sov_alliance_id: None,
+            military_index: 1,
+            industrial_index: 1,
+            strategic_index: 1,
+            fw_contested_pct: 0.0,
+            insurgency_corruption_stage: 0,
+            insurgency_suppression_stage: 0,
+            wormhole_remaining_mass_kg: 0.0,
+            wormhole_destination_system_id: None,
+            signature_position: None,
+            fw_complex_position: None,
+            fw_capture_seconds_elapsed: 0,
+            fw_capture_duration_seconds: 0,
+            last_fw_capture_tick: 0,
+            last_sov_claim_tick: 0,
+        })
+}
+
+/// Applies the Dynamic Bounty System (`dbs_multiplier`) decay/boost/equilibrium step inside an
+/// active database transaction, returning `(previous_rate, updated_rate)`.
+pub(crate) fn step_dynamic_bounty_multiplier_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    solar_system_id: u32,
+    ratting_isk_destroyed: f64,
+    pvp_isk_destroyed: f64,
+) -> (f64, f64) {
+    let st = ensure_system_dynamic_state_in_snap(snap, solar_system_id);
+    let raw_prev = st.dbs_multiplier;
+    let base_rate = if raw_prev.is_finite() && raw_prev > 0.0 {
+        raw_prev
+    } else {
+        1.35
+    };
+    let rat_isk = if ratting_isk_destroyed.is_finite() && ratting_isk_destroyed > 0.0 {
+        ratting_isk_destroyed
+    } else {
+        0.0
+    };
+    let pvp_isk = if pvp_isk_destroyed.is_finite() && pvp_isk_destroyed > 0.0 {
+        pvp_isk_destroyed
+    } else {
+        0.0
+    };
+    let rat_decay = (rat_isk / 50_000_000.0) * 0.10;
+    let pvp_boost = (pvp_isk / 25_000_000.0) * 0.15;
+    let eq_drift = if rat_isk == 0.0 && pvp_isk == 0.0 {
+        (1.35 - base_rate) * 0.05
+    } else {
+        0.0
+    };
+    st.dbs_multiplier = (base_rate - rat_decay + pvp_boost + eq_drift).clamp(0.50, 2.00);
+    // Normalize non-finite prior rates to 0.0 so notification change detection always fires on repair.
+    let reported_prev = if raw_prev.is_finite() { raw_prev } else { 0.0 };
+    (reported_prev, st.dbs_multiplier)
+}
+
 /// Updates a null-sec solar system's Dynamic Bounty System (`dbs_multiplier`) based on ratting
 /// volume (decays toward 0.50 floor) and capsuleer PvP ship losses (recovers toward 2.00 ceiling).
 /// (`feat:pve.dynamic-bounty`)
@@ -97,46 +171,14 @@ pub fn step_dynamic_bounty_multiplier(
     pvp_isk_destroyed: f64,
 ) -> f64 {
     let (old_rate, rate) = ctx.db.with_mut_snapshot(|snap| {
-        let st = snap
-            .system_states
-            .entry(solar_system_id)
-            .or_insert_with(|| SystemDynamicState {
-                solar_system_id,
-                dbs_multiplier: 1.35,
-                ess_main_bank: IskCents(0),
-                ess_reserve_bank: IskCents(0),
-                ess_linked_character_id: None,
-                ess_link_started_tick: None,
-                ess_cycle_started_unix: 0,
-                ess_main_bank_contributors: Default::default(),
-                sov_alliance_id: None,
-                military_index: 1,
-                industrial_index: 1,
-                strategic_index: 1,
-                fw_contested_pct: 0.0,
-                insurgency_corruption_stage: 0,
-                insurgency_suppression_stage: 0,
-                wormhole_remaining_mass_kg: 0.0,
-                wormhole_destination_system_id: None,
-                signature_position: None,
-                fw_complex_position: None,
-                fw_capture_seconds_elapsed: 0,
-                fw_capture_duration_seconds: 0,
-                last_fw_capture_tick: 0,
-                last_sov_claim_tick: 0,
-            });
-        let prev = st.dbs_multiplier;
-        let rat_decay = (ratting_isk_destroyed.max(0.0) / 50_000_000.0) * 0.10;
-        let pvp_boost = (pvp_isk_destroyed.max(0.0) / 25_000_000.0) * 0.15;
-        let eq_drift = if ratting_isk_destroyed == 0.0 && pvp_isk_destroyed == 0.0 {
-            (1.35 - st.dbs_multiplier) * 0.05
-        } else {
-            0.0
-        };
-        st.dbs_multiplier = (st.dbs_multiplier - rat_decay + pvp_boost + eq_drift).clamp(0.50, 2.00);
-        (prev, st.dbs_multiplier)
+        step_dynamic_bounty_multiplier_in_snap(
+            snap,
+            solar_system_id,
+            ratting_isk_destroyed,
+            pvp_isk_destroyed,
+        )
     });
-    if (rate - old_rate).abs() > 1e-9 {
+    if !old_rate.is_finite() || (rate - old_rate).abs() > 1e-9 {
         crate::services::notify_emitters_combat_ess_progression::emit_system_dynamic_bounty_state_changed(
             ctx,
             solar_system_id as i64,

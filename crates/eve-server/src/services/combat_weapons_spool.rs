@@ -760,25 +760,18 @@ pub async fn handle_ship_or_npc_destruction(
                 })
                 .unwrap_or(0.0)
         };
-        if bounty > 0.0 {
+        if bounty.is_finite() && bounty > 0.0 {
             let supp_mult = crate::services::security_mgr::insurgency_suppression_bounty_and_sec_multiplier(ctx, sys_id);
             let eff_bounty = bounty * supp_mult;
             let bounty_newly_credited = ctx.db.with_mut_snapshot(|snap| {
-                let cw = snap.combat_crimewatch_state.as_inner_mut();
-                if attacker_char_id > 0 && cw.bounty_credited_balls.insert(target_ball_id) {
-                    cw.pending_bounty_tick_started_unix
-                        .entry((sys_id, attacker_char_id))
-                        .or_insert(now_unix);
-                    *cw.pending_bounty_ticks
-                        .entry((sys_id, attacker_char_id))
-                        .or_insert(0.0) += eff_bounty;
-                    cw.bounty_tick_next_flush_unix
-                        .entry((sys_id, attacker_char_id))
-                        .or_insert_with(|| now_unix.saturating_add(1_200));
-                    true
-                } else {
-                    false
-                }
+                crate::services::combat_crimewatch::combat_npc_encounters::record_pending_npc_bounty_kill_in_snap(
+                    snap,
+                    sys_id,
+                    attacker_char_id,
+                    target_ball_id,
+                    eff_bounty,
+                    now_unix,
+                )
             });
             ctx.systems.mutate_npc_runtime_for_system_sync(sys_id, move |part| {
                 let _ = part.destroyed_npc_cache.remove(&target_ball_id);

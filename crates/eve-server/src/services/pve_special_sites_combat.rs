@@ -1413,9 +1413,13 @@ pub async fn on_special_site_npc_destroyed_core(
             if let Some(list) = snap.cosmic_anomalies.get_mut(&solar_system_id) {
                 list.retain(|a| a.anomaly_id != anom_key);
             }
-            let cw = snap.combat_crimewatch_state.as_inner_mut();
-            cw.record_destroyed_item_id(npc_ball_id);
-            cw.bounty_credited_balls.insert(npc_ball_id);
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .record_destroyed_item_id(npc_ball_id);
+            crate::services::combat_crimewatch::combat_npc_encounters::record_bounty_credited_ball_in_snap(
+                snap,
+                npc_ball_id,
+            );
             return Ok(Some(SeasonalKillOutcome::ExpiredCleanup { balls_to_remove }));
         }
 
@@ -1477,9 +1481,13 @@ pub async fn on_special_site_npc_destroyed_core(
             .all(|ebid| details.defeated_escort_ball_ids.contains(ebid));
         if !(details.boss_defeated && all_escorts_defeated) {
             try_save_seasonal_site_detail(snap, &details)?;
-            let cw = snap.combat_crimewatch_state.as_inner_mut();
-            cw.record_destroyed_item_id(npc_ball_id);
-            cw.bounty_credited_balls.insert(npc_ball_id);
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .record_destroyed_item_id(npc_ball_id);
+            crate::services::combat_crimewatch::combat_npc_encounters::record_bounty_credited_ball_in_snap(
+                snap,
+                npc_ball_id,
+            );
             return Ok(Some(SeasonalKillOutcome::PartialProgress));
         }
 
@@ -1498,9 +1506,13 @@ pub async fn on_special_site_npc_destroyed_core(
         sys_cd.until_sec = now_sec.saturating_add(SEASONAL_RESPAWN_COOLDOWN_SECS);
         try_save_seasonal_system_cooldown(snap, solar_system_id, &sys_cd)?;
         let _ = remove_seasonal_site_detail(snap, iid)?;
-        let cw = snap.combat_crimewatch_state.as_inner_mut();
-        cw.record_destroyed_item_id(npc_ball_id);
-        cw.bounty_credited_balls.insert(npc_ball_id);
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .record_destroyed_item_id(npc_ball_id);
+        crate::services::combat_crimewatch::combat_npc_encounters::record_bounty_credited_ball_in_snap(
+            snap,
+            npc_ball_id,
+        );
 
         let mut completed_exp_ids = vec![format!("SHK-{did}-{iid}")];
         if !details.exploration_site_id.is_empty()

@@ -145,8 +145,9 @@ fn persist_corruption_stage_diffs(
 ) {
     for (&sid, &stg) in new_stages {
         if orig_stages.get(&sid) != Some(&stg) {
-            let entry = snap.system_states.entry(sid).or_default();
-            entry.solar_system_id = sid;
+            let entry = crate::services::combat_crimewatch::combat_legacy_ess::ensure_system_dynamic_state_in_snap(
+                snap, sid,
+            );
             entry.insurgency_corruption_stage = stg;
         }
     }
@@ -931,25 +932,19 @@ pub fn credit_specialized_npc_bounty_and_sec_status(
     killer_char_id: i64,
     effective_bounty: f64,
 ) {
-    if effective_bounty <= 0.0 || killer_char_id <= 0 {
+    if !effective_bounty.is_finite() || effective_bounty <= 0.0 || killer_char_id <= 0 {
         return;
     }
     let now_unix = ctx.now_unix();
     let credited = ctx.db.with_mut_snapshot(|snap| {
-        let cw = snap.combat_crimewatch_state.as_inner_mut();
-        let is_new = cw.bounty_credited_balls.insert(npc_ball_id);
-        if is_new {
-            cw.pending_bounty_tick_started_unix
-                .entry((solar_system_id, killer_char_id))
-                .or_insert(now_unix);
-            *cw.pending_bounty_ticks
-                .entry((solar_system_id, killer_char_id))
-                .or_insert(0.0) += effective_bounty;
-            cw.bounty_tick_next_flush_unix
-                .entry((solar_system_id, killer_char_id))
-                .or_insert_with(|| now_unix.saturating_add(1_200));
-        }
-        is_new
+        crate::services::combat_crimewatch::combat_npc_encounters::record_pending_npc_bounty_kill_in_snap(
+            snap,
+            solar_system_id,
+            killer_char_id,
+            npc_ball_id,
+            effective_bounty,
+            now_unix,
+        )
     });
     if !credited {
         return;

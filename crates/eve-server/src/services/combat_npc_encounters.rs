@@ -34,6 +34,94 @@ use std::sync::Arc;
 const NPC_RESPAWN_INTERVAL_SECS: u64 = 1_200;
 const CLONE_SOLDIER_COOLDOWN_SECS: u64 = 1_200;
 const BOUNTY_TICK_FLUSH_INTERVAL_SECS: u64 = 1_200;
+/// Upper bound on persisted `bounty_credited_balls` IDs retained for duplicate-kill bounty
+/// deduplication so long-lived clusters never grow the set without bound.
+pub(crate) const MAX_BOUNTY_CREDITED_BALLS: usize = 8_192;
+/// Hysteresis trim target (75% of [`MAX_BOUNTY_CREDITED_BALLS`]) used when pruning so normal
+/// kills stay O(1) amortized instead of partitioning on every kill after reaching the cap.
+pub(crate) const BOUNTY_CREDITED_BALLS_TRIM_TARGET: usize = 6_144;
+
+/// Bounds `bounty_credited_balls` to at most `max_entries` by evicting the lowest (oldest
+/// monotonically allocated) ball IDs down to `target_entries`, while always preserving
+/// `keep_ball_id` when supplied so an in-flight duplicate kill cannot slip past deduplication.
+pub(crate) fn prune_bounty_credited_balls(
+    credited: &mut std::collections::HashSet<i64>,
+    max_entries: usize,
+    target_entries: usize,
+    keep_ball_id: Option<i64>,
+) {
+    if credited.len() <= max_entries {
+        return;
+    }
+    let target = target_entries.min(max_entries);
+    let keep_present = keep_ball_id.is_some_and(|id| credited.contains(&id));
+    let mut evictable: Vec<i64> = credited
+        .iter()
+        .copied()
+        .filter(|&id| keep_ball_id != Some(id))
+        .collect();
+    let keep_count = target.saturating_sub(usize::from(keep_present));
+    let to_evict = evictable.len().saturating_sub(keep_count);
+    if to_evict == 0 {
+        return;
+    }
+    if to_evict < evictable.len() {
+        evictable.select_nth_unstable(to_evict);
+    }
+    for id in evictable.into_iter().take(to_evict) {
+        credited.remove(&id);
+    }
+}
+
+/// Inserts `ball_id` into `bounty_credited_balls` and prunes the set to
+/// [`MAX_BOUNTY_CREDITED_BALLS`] / [`BOUNTY_CREDITED_BALLS_TRIM_TARGET`] while preserving `ball_id`
+/// so no live kill path lets `bounty_credited_balls` grow without bound between flushes.
+pub(crate) fn record_bounty_credited_ball_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    ball_id: i64,
+) -> bool {
+    let cw = snap.combat_crimewatch_state.as_inner_mut();
+    let inserted = cw.bounty_credited_balls.insert(ball_id);
+    if inserted {
+        prune_bounty_credited_balls(
+            &mut cw.bounty_credited_balls,
+            MAX_BOUNTY_CREDITED_BALLS,
+            BOUNTY_CREDITED_BALLS_TRIM_TARGET,
+            Some(ball_id),
+        );
+    }
+    inserted
+}
+
+/// Records an NPC kill in `bounty_credited_balls` (with bounded pruning preserving `ball_id`) and
+/// accumulates `effective_bounty` into the 20-minute pending bounty tick for `(solar_system_id,
+/// killer_char_id)`. Returns `true` only when `ball_id` was not previously credited.
+pub(crate) fn record_pending_npc_bounty_kill_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    solar_system_id: u32,
+    killer_char_id: i64,
+    ball_id: i64,
+    effective_bounty: f64,
+    now_unix: u64,
+) -> bool {
+    if killer_char_id <= 0 || !effective_bounty.is_finite() || effective_bounty <= 0.0 {
+        return false;
+    }
+    if !record_bounty_credited_ball_in_snap(snap, ball_id) {
+        return false;
+    }
+    let cw = snap.combat_crimewatch_state.as_inner_mut();
+    cw.pending_bounty_tick_started_unix
+        .entry((solar_system_id, killer_char_id))
+        .or_insert(now_unix);
+    *cw.pending_bounty_ticks
+        .entry((solar_system_id, killer_char_id))
+        .or_insert(0.0) += effective_bounty;
+    cw.bounty_tick_next_flush_unix
+        .entry((solar_system_id, killer_char_id))
+        .or_insert_with(|| now_unix.saturating_add(BOUNTY_TICK_FLUSH_INTERVAL_SECS));
+    true
+}
 const DRIFTER_WRECK_TYPE_ID: u32 = 37_531;
 const SLEEPER_WRECK_TYPE_ID: u32 = 30_495;
 const DEFAULT_WRECK_TYPE_ID: u32 = 26_557;
@@ -477,28 +565,21 @@ async fn handle_npc_destroyed_in_space_inner(
         let npc_faction_id = npc.faction_id;
         let should_credit_bounty = !is_unknown_space_system_id_range(solar_system_id)
             && NpcArchetypeKind::parse(&npc.archetype) != NpcArchetypeKind::Sleeper
+            && eff_bounty.is_finite()
             && eff_bounty > 0.0
             && killer > 0;
         if should_credit_bounty {
             db.with_mut_snapshot(|snap| {
-                let credited = snap
-                    .combat_crimewatch_state
-                    .as_inner_mut()
-                    .bounty_credited_balls
-                    .insert(killed_ball_id);
+                let clock_now = db.clock().now_unix_secs();
+                let credited = record_pending_npc_bounty_kill_in_snap(
+                    snap,
+                    solar_system_id,
+                    killer,
+                    killed_ball_id,
+                    eff_bounty,
+                    clock_now,
+                );
                 if credited {
-                    let clock_now = db.clock().now_unix_secs();
-                    let cw = &mut snap.combat_crimewatch_state;
-                    cw.pending_bounty_tick_started_unix
-                        .entry((solar_system_id, killer))
-                        .or_insert(clock_now);
-                    *cw.pending_bounty_ticks
-                        .entry((solar_system_id, killer))
-                        .or_insert(0.0) += eff_bounty;
-                    cw.bounty_tick_next_flush_unix
-                        .entry((solar_system_id, killer))
-                        .or_insert_with(|| clock_now.saturating_add(BOUNTY_TICK_FLUSH_INTERVAL_SECS));
-
                     let old_sec = snap
                         .characters
                         .get(&killer)
@@ -603,39 +684,222 @@ pub struct NpcBountyTickPayout {
     pub reserve_ess_isk: f64,
 }
 
+/// Executes the single atomic database commit for [`flush_npc_bounty_tick`]: removes pending
+/// bounty tick state, credits pilot/corporation/ESS balances, appends timestamped journal entries,
+/// prunes `bounty_credited_balls`, and updates K-space null-sec DBS multiplier in one transaction.
+fn flush_npc_bounty_tick_commit_tx(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    char_id: i64,
+    corp_tax_rate: f64,
+    is_kspace_nullsec: bool,
+    now_unix: u64,
+) -> Result<(NpcBountyTickPayout, Option<(f64, f64)>), eve_db::DbError> {
+    use crate::formulas::compute_dbs_and_ess_bounty_split;
+    use crate::services::combat_crimewatch::combat_legacy_ess::{
+        ensure_system_dynamic_state_in_snap, step_dynamic_bounty_multiplier_in_snap,
+    };
+    use eve_db::{DbError, IskCents};
+
+    let key = (solar_system_id, char_id);
+    ctx.db.try_with_mut_snapshot(
+        |snap| -> Result<(NpcBountyTickPayout, Option<(f64, f64)>), DbError> {
+            let has_any = snap
+                .combat_crimewatch_state
+                .pending_bounty_ticks
+                .contains_key(&key)
+                || snap
+                    .combat_crimewatch_state
+                    .bounty_tick_next_flush_unix
+                    .contains_key(&key)
+                || snap
+                    .combat_crimewatch_state
+                    .pending_bounty_tick_started_unix
+                    .contains_key(&key);
+            if !has_any {
+                return Ok((NpcBountyTickPayout::default(), None));
+            }
+
+            let raw_bounty = {
+                let cw = snap.combat_crimewatch_state.as_inner_mut();
+                cw.bounty_tick_next_flush_unix.remove(&key);
+                cw.pending_bounty_tick_started_unix.remove(&key);
+                let amt = cw.pending_bounty_ticks.remove(&key).unwrap_or(0.0);
+                prune_bounty_credited_balls(
+                    &mut cw.bounty_credited_balls,
+                    MAX_BOUNTY_CREDITED_BALLS,
+                    BOUNTY_CREDITED_BALLS_TRIM_TARGET,
+                    None,
+                );
+                amt
+            };
+            if !raw_bounty.is_finite() || raw_bounty <= 0.0 {
+                return Ok((NpcBountyTickPayout::default(), None));
+            }
+
+            // Fail closed before mutating wallets or ESS banks if the character record is missing
+            // so pending ticks are preserved instead of destroyed or turned into phantom ESS ISK.
+            let char_corp_id = snap
+                .characters
+                .get(&char_id)
+                .ok_or(DbError::CharacterNotFound(char_id))?
+                .corporation_id;
+
+            let dbs_mult = if is_kspace_nullsec {
+                snap.system_states
+                    .get(&solar_system_id)
+                    .map(|st| st.dbs_multiplier)
+                    .filter(|&m| m.is_finite() && m > 0.0)
+                    .unwrap_or(1.35)
+                    .clamp(0.35, 2.00)
+            } else {
+                1.0
+            };
+
+            let (is_player_corp, resolved_tax_rate) = match snap.corporations.get(&char_corp_id) {
+                Some(c) => (
+                    true,
+                    if c.tax_rate.is_finite() {
+                        c.tax_rate.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                ),
+                None => (false, 0.11),
+            };
+            let modified_gross = raw_bounty * dbs_mult;
+            if !modified_gross.is_finite() {
+                return Err(DbError::ValidationError("non-finite bounty payout".into()));
+            }
+            // Callers passing `0.0` (including the 20-minute scheduler and downtime flush)
+            // evaluate the corporation's stored tax rate. Only NPC corporations waive tax below
+            // 100,000 ISK (matching `credit_ballpark_npc_bounty_with_ess_split` and
+            // `lp_store::record_lp_reward_log`); player corporations always apply their rate.
+            let effective_tax_rate = if corp_tax_rate.is_finite() && corp_tax_rate > 0.0 {
+                if !is_player_corp
+                    && (corp_tax_rate - 0.11).abs() < 1e-6
+                    && modified_gross < 100_000.0
+                {
+                    0.0
+                } else {
+                    corp_tax_rate.clamp(0.0, 1.0)
+                }
+            } else if !is_player_corp && modified_gross < 100_000.0 {
+                0.0
+            } else {
+                resolved_tax_rate
+            };
+
+            let (pilot_isk, tax_isk, main_ess, reserve_ess) = if is_kspace_nullsec {
+                compute_dbs_and_ess_bounty_split(raw_bounty, dbs_mult, effective_tax_rate)
+            } else {
+                let tax = modified_gross * effective_tax_rate;
+                (modified_gross - tax, tax, 0.0, 0.0)
+            };
+            if !pilot_isk.is_finite()
+                || !tax_isk.is_finite()
+                || !main_ess.is_finite()
+                || !reserve_ess.is_finite()
+            {
+                return Err(DbError::ValidationError("non-finite bounty split".into()));
+            }
+
+            let pilot_cents = IskCents::from_f64_isk(pilot_isk);
+            let tax_cents = IskCents::from_f64_isk(tax_isk);
+            let main_cents = IskCents::from_f64_isk(main_ess);
+            let reserve_cents = IskCents::from_f64_isk(reserve_ess);
+
+            let bal_after = {
+                let ch = snap
+                    .characters
+                    .get_mut(&char_id)
+                    .ok_or(DbError::CharacterNotFound(char_id))?;
+                ch.balance = ch
+                    .balance
+                    .checked_add(pilot_cents)
+                    .ok_or_else(|| DbError::ValidationError("pilot wallet balance overflow".into()))?;
+                ch.balance
+            };
+            if is_player_corp && tax_cents.raw_cents() > 0 {
+                if let Some(corp) = snap.corporations.get_mut(&char_corp_id) {
+                    let cur = corp.division_balance(1);
+                    let next = cur.checked_add(tax_cents).ok_or_else(|| {
+                        DbError::ValidationError("corporation wallet balance overflow".into())
+                    })?;
+                    corp.set_division_balance(1, next);
+                }
+            }
+            let dbs_transition = if is_kspace_nullsec {
+                let st = ensure_system_dynamic_state_in_snap(snap, solar_system_id);
+                st.ess_main_bank = st.ess_main_bank.checked_add(main_cents).ok_or_else(|| {
+                    DbError::ValidationError("ESS main bank balance overflow".into())
+                })?;
+                crate::services::pve_ess_reserve_banks::record_ess_main_bank_contribution(
+                    st,
+                    char_id,
+                    main_cents.0,
+                    now_unix,
+                );
+                st.ess_reserve_bank =
+                    st.ess_reserve_bank
+                        .checked_add(reserve_cents)
+                        .ok_or_else(|| {
+                            DbError::ValidationError("ESS reserve bank balance overflow".into())
+                        })?;
+                Some(step_dynamic_bounty_multiplier_in_snap(
+                    snap,
+                    solar_system_id,
+                    raw_bounty,
+                    0.0,
+                ))
+            } else {
+                None
+            };
+
+            let jid = snap.append_journal(
+                char_id,
+                "bounty_prizes",
+                pilot_cents,
+                bal_after,
+                format!("20m Bounty Tick in system {solar_system_id} (DBS {dbs_mult:.2}x)"),
+            );
+            snap.wallet_journal_timestamps.insert(jid, now_unix);
+            if tax_cents.raw_cents() > 0 {
+                let tjid = snap.append_journal(
+                    char_id,
+                    "bounty_prize_corporation_tax",
+                    IskCents::from_raw_cents(-tax_cents.raw_cents()),
+                    bal_after,
+                    format!(
+                        "Corporation tax ({:.0}%) on bounty tick in {solar_system_id}",
+                        effective_tax_rate * 100.0
+                    ),
+                );
+                snap.wallet_journal_timestamps.insert(tjid, now_unix);
+            }
+
+            Ok((
+                NpcBountyTickPayout {
+                    pilot_isk,
+                    main_ess_isk: main_ess,
+                    reserve_ess_isk: reserve_ess,
+                },
+                dbs_transition,
+            ))
+        },
+    )
+}
+
 /// Flushes the 20-minute (`1,200s`) batched NPC bounty tick for `(solar_system_id, char_id)`
-/// applying the system's Dynamic Bounty System (`dbs_multiplier`), corporation tax, and K-space null-sec ESS split (`feat:combat.bounty-payout-npc`).
+/// applying the system's Dynamic Bounty System (`dbs_multiplier`), corporation tax, and K-space
+/// null-sec ESS split in a single atomic database transaction (`feat:combat.bounty-payout-npc`).
 pub fn flush_npc_bounty_tick(
     ctx: &ServerContext,
     solar_system_id: u32,
     char_id: i64,
     corp_tax_rate: f64,
 ) -> NpcBountyTickPayout {
-    use eve_db::{IskCents, WalletJournalEntry};
-    use crate::formulas::compute_dbs_and_ess_bounty_split;
-
     let key = (solar_system_id, char_id);
-    let raw_bounty = ctx.db.with_mut_snapshot(|snap| {
-        let has_any = snap.combat_crimewatch_state.pending_bounty_ticks.contains_key(&key)
-            || snap
-                .combat_crimewatch_state
-                .bounty_tick_next_flush_unix
-                .contains_key(&key)
-            || snap
-                .combat_crimewatch_state
-                .pending_bounty_tick_started_unix
-                .contains_key(&key);
-        if !has_any {
-            return 0.0;
-        }
-        let cw = &mut snap.combat_crimewatch_state;
-        cw.bounty_tick_next_flush_unix.remove(&key);
-        cw.pending_bounty_tick_started_unix.remove(&key);
-        cw.pending_bounty_ticks.remove(&key).unwrap_or(0.0)
-    });
-    if raw_bounty <= 0.0 {
-        return NpcBountyTickPayout::default();
-    }
     let sys_sec = ctx
         .sde
         .solar_systems
@@ -643,126 +907,64 @@ pub fn flush_npc_bounty_tick(
         .map(|s| s.security_status)
         .unwrap_or(0.5);
     let is_kspace_nullsec = sys_sec <= 0.0 && solar_system_id < 31_000_000;
-    let dbs_mult = if is_kspace_nullsec {
-        ctx.db
-            .with_snapshot(|s| {
-                s.system_states
-                    .get(&solar_system_id)
-                    .map(|st| st.dbs_multiplier)
-                    .filter(|&m| m > 0.0)
-            })
-            .unwrap_or(1.35)
-    } else {
-        1.0
-    };
+    let now_unix = ctx.now_unix();
 
-    let (char_corp_id, is_player_corp, resolved_tax_rate) = ctx.db.with_snapshot(|s| {
-        let cid = s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
-        match s.corporations.get(&cid) {
-            Some(c) => (cid, true, c.tax_rate.clamp(0.0, 1.0)),
-            None => (cid, false, 0.11),
-        }
+    // Fast read-only pre-check so an empty tick avoids opening a write transaction.
+    let has_any_pending = ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        cw.pending_bounty_ticks.contains_key(&key)
+            || cw.bounty_tick_next_flush_unix.contains_key(&key)
+            || cw.pending_bounty_tick_started_unix.contains_key(&key)
     });
-    let modified_gross = raw_bounty * dbs_mult;
-    let use_threshold = corp_tax_rate <= 0.0 || (corp_tax_rate - 0.11).abs() < 1e-6;
-    let effective_tax_rate = if use_threshold && modified_gross < 100_000.0 {
-        0.0
-    } else if corp_tax_rate > 0.0 {
-        corp_tax_rate.clamp(0.0, 1.0)
-    } else {
-        resolved_tax_rate
-    };
-
-    let (pilot_isk, tax_isk, main_ess, reserve_ess) = if is_kspace_nullsec {
-        compute_dbs_and_ess_bounty_split(raw_bounty, dbs_mult, effective_tax_rate)
-    } else {
-        let tax = modified_gross * effective_tax_rate;
-        (modified_gross - tax, tax, 0.0, 0.0)
-    };
-
-    ctx.db.with_mut_snapshot(|snap| {
-        let pilot_cents = IskCents::from_f64_isk(pilot_isk);
-        let tax_cents = IskCents::from_f64_isk(tax_isk);
-        let main_cents = IskCents::from_f64_isk(main_ess);
-        let reserve_cents = IskCents::from_f64_isk(reserve_ess);
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.balance = ch.balance.checked_add(pilot_cents).unwrap_or(ch.balance);
-        }
-        if is_player_corp && tax_cents.raw_cents() > 0 {
-            if let Some(corp) = snap.corporations.get_mut(&char_corp_id) {
-                corp.credit_division(1, tax_cents);
-            }
-        }
-        if is_kspace_nullsec {
-            if let Some(st) = snap.system_states.get_mut(&solar_system_id) {
-                st.ess_main_bank = st
-                    .ess_main_bank
-                    .checked_add(main_cents)
-                    .unwrap_or(st.ess_main_bank);
-                crate::services::pve_ess_reserve_banks::record_ess_main_bank_contribution(
-                    st,
-                    char_id,
-                    main_cents.0,
-                    ctx.now_unix(),
-                );
-                st.ess_reserve_bank = st
-                    .ess_reserve_bank
-                    .checked_add(reserve_cents)
-                    .unwrap_or(st.ess_reserve_bank);
-            }
-        }
-        let bal_after = snap
-            .characters
-            .get(&char_id)
-            .map(|c| c.balance)
-            .unwrap_or(pilot_cents);
-        snap.next_entity_id += 1;
-        let jid = snap.next_entity_id;
-        snap.wallet_journal.push(WalletJournalEntry {
-            entry_id: jid,
-            character_id: char_id,
-            entry_type: "bounty_prizes".to_string(),
-            amount: pilot_cents,
-            balance_after: bal_after,
-            reason: format!("20m Bounty Tick in system {solar_system_id} (DBS {dbs_mult:.2}x)"),
-        });
-        if tax_cents.raw_cents() > 0 {
-            snap.next_entity_id += 1;
-            let tjid = snap.next_entity_id;
-            snap.wallet_journal.push(WalletJournalEntry {
-                entry_id: tjid,
-                character_id: char_id,
-                entry_type: "bounty_prize_corporation_tax".to_string(),
-                amount: IskCents::from_raw_cents(-tax_cents.raw_cents()),
-                balance_after: bal_after,
-                reason: format!("Corporation tax ({:.0}%) on bounty tick in {solar_system_id}", effective_tax_rate * 100.0),
-            });
-        }
-    });
-    if is_kspace_nullsec && raw_bounty > 0.0 {
-        let _ = crate::services::combat_crimewatch::step_dynamic_bounty_multiplier(
-            ctx,
-            solar_system_id,
-            raw_bounty,
-            0.0,
-        );
+    if !has_any_pending {
+        return NpcBountyTickPayout::default();
     }
 
-    if pilot_isk >= 1.0 {
+    // Single atomic DB transaction (wallet `OnAccountChange` is delivered automatically by
+    // `DeltaProjection` upon `ch.balance` commit). On failure, the snapshot rolls back intact.
+    let commit_res = flush_npc_bounty_tick_commit_tx(
+        ctx,
+        solar_system_id,
+        char_id,
+        corp_tax_rate,
+        is_kspace_nullsec,
+        now_unix,
+    );
+
+    let (payout, dbs_transition) = match commit_res {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::warn!(
+                solar_system_id,
+                char_id,
+                error = %err,
+                "Failed to commit atomic NPC bounty tick flush; preserving pending_bounty_ticks for retry"
+            );
+            return NpcBountyTickPayout::default();
+        }
+    };
+
+    if let Some((old_rate, new_rate)) = dbs_transition {
+        if !old_rate.is_finite() || (new_rate - old_rate).abs() > 1e-9 {
+            crate::services::notify_emitters_combat_ess_progression::emit_system_dynamic_bounty_state_changed(
+                ctx,
+                solar_system_id as i64,
+                new_rate,
+            );
+        }
+    }
+
+    if payout.pilot_isk >= 1.0 {
         crate::quasar_gateway::isolate_side_effect("combat_npc_encounters.career_bounty", || {
             crate::services::quasar_career_goals::record_bounty_career_event(
                 ctx,
                 char_id,
-                pilot_isk.round() as u64,
+                payout.pilot_isk.round() as u64,
             );
         });
     }
 
-    NpcBountyTickPayout {
-        pilot_isk,
-        main_ess_isk: main_ess,
-        reserve_ess_isk: reserve_ess,
-    }
+    payout
 }
 
 /// Resolves SDE special module or BPC drop for Officer, Faction Commander, and Mordu's Legion NPCs (`feat:npc.officer-npc`, `feat:npc.belt-rats`).
