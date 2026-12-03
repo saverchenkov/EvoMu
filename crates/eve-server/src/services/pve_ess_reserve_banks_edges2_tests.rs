@@ -452,3 +452,132 @@ async fn cold_system_ensure_ess_intrusion_site_balls_stays_cold() {
     ensure_ess_intrusion_site_balls(&ctx, null_sys).await;
     assert!(ctx.systems.get_handle(null_sys).is_none());
 }
+
+#[test]
+fn ballpark_nullsec_bounty_split_preserves_dbs_135_timestamps_and_rolls_back_overflow() {
+    use crate::formulas::compute_dbs_and_ess_bounty_split;
+    use eve_db::SystemDynamicState;
+
+    let mut ctx = test_ctx();
+    let null_sys = 30_004_901_u32;
+    {
+        let reg = Arc::make_mut(&mut ctx.sde);
+        let mut null_info = reg.solar_systems.get(&30_000_142).unwrap().clone();
+        null_info.solar_system_id = null_sys;
+        null_info.security_status = -0.7;
+        reg.solar_systems.insert(null_sys, null_info);
+    }
+    let char_id = 90_000_001_i64;
+    let npc_corp_id = 1_000_006_i64;
+    let player_corp_id = 98_900_484_i64;
+    let now = 1_800_300_000_u64;
+
+    // 1. Uninitialized null-sec system: kill #1 creates SystemDynamicState with dbs_multiplier 1.35
+    //    and kill #2 continues applying 1.35x DBS + 11% NPC tax with timestamped journal entries.
+    let (exp_pilot, exp_tax, exp_main, exp_reserve) =
+        compute_dbs_and_ess_bounty_split(200_000.0, 1.35, 0.11);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.system_states.remove(&null_sys);
+        snap.wallet_journal.clear();
+        snap.wallet_journal_timestamps.clear();
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.corporation_id = npc_corp_id;
+        ch.balance = IskCents::ZERO;
+
+        credit_ballpark_npc_bounty_with_ess_split(
+            &ctx.sde, snap, null_sys, char_id, 200_000.0, 200_000.0, 1.0, 23_753, now,
+        );
+        let st = snap.system_states.get(&null_sys).unwrap();
+        assert!((st.dbs_multiplier - 1.35).abs() < 1e-9);
+        assert_eq!(st.military_index, 1);
+        assert_eq!(st.ess_main_bank, IskCents::from_f64_isk(exp_main));
+        assert_eq!(st.ess_reserve_bank, IskCents::from_f64_isk(exp_reserve));
+        assert_eq!(snap.characters[&char_id].balance, IskCents::from_f64_isk(exp_pilot));
+
+        // Kill #2 in the same system must NOT collapse to 0.35x DBS or waive 11% NPC tax.
+        credit_ballpark_npc_bounty_with_ess_split(
+            &ctx.sde, snap, null_sys, char_id, 200_000.0, 200_000.0, 1.0, 23_753, now + 5,
+        );
+        assert_eq!(
+            snap.characters[&char_id].balance,
+            IskCents(IskCents::from_f64_isk(exp_pilot).0 * 2)
+        );
+        assert_eq!(
+            snap.system_states[&null_sys].ess_main_bank,
+            IskCents(IskCents::from_f64_isk(exp_main).0 * 2)
+        );
+        let tax_entries: Vec<_> = snap
+            .wallet_journal
+            .iter()
+            .filter(|e| e.character_id == char_id && e.entry_type == "bounty_prize_corporation_tax")
+            .collect();
+        assert_eq!(tax_entries.len(), 2);
+        assert_eq!(
+            tax_entries[0].amount,
+            IskCents::from_raw_cents(-IskCents::from_f64_isk(exp_tax).raw_cents())
+        );
+        assert_eq!(
+            snap.wallet_journal_timestamps.get(&tax_entries[1].entry_id).copied(),
+            Some(now + 5)
+        );
+        let prize_entries: Vec<_> = snap
+            .wallet_journal
+            .iter()
+            .filter(|e| e.character_id == char_id && e.entry_type == "bounty_prizes")
+            .collect();
+        assert_eq!(prize_entries.len(), 2);
+        assert_eq!(
+            snap.wallet_journal_timestamps.get(&prize_entries[0].entry_id).copied(),
+            Some(now)
+        );
+        assert_eq!(
+            snap.wallet_journal_timestamps.get(&prize_entries[1].entry_id).copied(),
+            Some(now + 5)
+        );
+    });
+
+    // 2. Pre-existing `SystemDynamicState::default()` (`dbs_multiplier == 0.0`) is repaired to 1.35.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.system_states.insert(null_sys, SystemDynamicState::default());
+        snap.characters.get_mut(&char_id).unwrap().balance = IskCents::ZERO;
+        credit_ballpark_npc_bounty_with_ess_split(
+            &ctx.sde, snap, null_sys, char_id, 200_000.0, 200_000.0, 1.0, 23_753, now + 10,
+        );
+        assert_eq!(snap.characters[&char_id].balance, IskCents::from_f64_isk(exp_pilot));
+        assert!((snap.system_states[&null_sys].dbs_multiplier - 1.35).abs() < 1e-9);
+    });
+
+    // 3. Overflow on player corporation division 1 fails closed with zero partial snapshot mutations.
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = player_corp_id;
+        corp.name = "Overflow Corp".into();
+        corp.ticker = "OVFC".into();
+        corp.tax_rate = 0.15;
+        corp.set_division_balance(1, IskCents(i64::MAX - 1));
+        snap.corporations.insert(player_corp_id, corp);
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = player_corp_id;
+        snap.characters.get_mut(&char_id).unwrap().balance = IskCents::from_isk(1_000);
+        snap.system_states.remove(&null_sys);
+        snap.wallet_journal.clear();
+        snap.wallet_journal_timestamps.clear();
+    });
+    let err = ctx
+        .db
+        .try_with_mut_snapshot(|snap| {
+            try_credit_ballpark_npc_bounty_with_ess_split(
+                &ctx.sde, snap, null_sys, char_id, 500_000.0, 500_000.0, 1.0, 23_753, now + 20,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(err, eve_db::DbError::ValidationError(_)));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].balance, IskCents::from_isk(1_000));
+        assert_eq!(
+            snap.corporations[&player_corp_id].division_balance(1),
+            IskCents(i64::MAX - 1)
+        );
+        assert!(!snap.system_states.contains_key(&null_sys));
+        assert!(snap.wallet_journal.is_empty());
+    });
+}

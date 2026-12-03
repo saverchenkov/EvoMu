@@ -1960,6 +1960,53 @@ fn flush_npc_bounty_tick_is_single_tx_atomic_writes_timestamps_and_delivers_auto
     });
     let _ = ctx.drain_notifications_for_char(char_id);
 
+    // 2b. Negative: player corporation division 1 overflow rolls back the entire single TX
+    //     (pending tick, pilot balance, corp balance, ESS banks, and journal stay untouched).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .unwrap()
+            .set_division_balance(1, IskCents(i64::MAX - 1));
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let tx_before_corp_overflow = ctx.db.tx_commit_count();
+    let corp_overflow_payout = flush_npc_bounty_tick(&ctx, null_sys_id, char_id, 0.0);
+    assert_eq!(corp_overflow_payout, NpcBountyTickPayout::default());
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        tx_before_corp_overflow,
+        "corp division 1 overflow must roll back the single TX with zero commits"
+    );
+    ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert_eq!(
+            cw.pending_bounty_ticks.get(&(null_sys_id, char_id)).copied(),
+            Some(1_000_000.0),
+            "corp wallet overflow must preserve pending_bounty_ticks intact"
+        );
+        assert!(cw.pending_bounty_tick_started_unix.contains_key(&(null_sys_id, char_id)));
+        assert!(cw.bounty_tick_next_flush_unix.contains_key(&(null_sys_id, char_id)));
+        assert_eq!(snap.characters[&char_id].balance, initial_balance);
+        assert_eq!(
+            snap.corporations[&corp_id].division_balance(1),
+            IskCents(i64::MAX - 1)
+        );
+        assert!(!snap.system_states.contains_key(&null_sys_id));
+        assert!(snap.wallet_journal.is_empty());
+        assert!(snap.wallet_journal_timestamps.is_empty());
+    });
+    assert!(
+        ctx.drain_notifications_for_char(char_id).is_empty(),
+        "corp overflow rollback must not emit OnAccountChange"
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .unwrap()
+            .set_division_balance(1, IskCents::ZERO);
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+
     // 3. Negative: SQLite commit fault rolls back pending-tick removal AND wallet/corp/ESS/journal
     //    together so the 20m bounty tick is preserved intact for retry with zero notifications.
     let tx_before_fault = ctx.db.tx_commit_count();

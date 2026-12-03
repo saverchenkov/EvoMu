@@ -1137,9 +1137,9 @@ pub async fn tick_ess_reserve_bank_links(ctx: &ServerContext, now_unix: u64) -> 
     processed
 }
 
-/// Applies the canonical K-space null-sec DBS & ESS Main/Reserve Bank bounty split for 1 Hz
-/// `NpcSpawnManager` ballpark NPC kills while preserving direct full-bounty payout in non-nullsec space.
-pub fn credit_ballpark_npc_bounty_with_ess_split(
+/// Checked variant of [`credit_ballpark_npc_bounty_with_ess_split`] that validates all wallet and
+/// ESS additions before mutating `snap` so any overflow fails closed and rolls back cleanly.
+pub fn try_credit_ballpark_npc_bounty_with_ess_split(
     sde: &SdeRegistry,
     snap: &mut WorldStateSnapshot,
     sys_id: SolarSystemId,
@@ -1149,14 +1149,25 @@ pub fn credit_ballpark_npc_bounty_with_ess_split(
     supp_mult: f64,
     npc_type_id: TypeId,
     now_unix: u64,
-) {
+) -> Result<(), eve_db::DbError> {
+    use eve_db::DbError;
+
+    let Some(char_snap) = snap.characters.get(&killer_char_id) else {
+        return Ok(());
+    };
+    if !raw_bounty_isk.is_finite() || raw_bounty_isk <= 0.0 {
+        return Ok(());
+    }
+    let char_corp_id = char_snap.corporation_id;
+    let cur_char_bal = char_snap.balance;
+
     let apply_sec_gain = |snap: &mut WorldStateSnapshot| {
         let Some(old_sec) = snap.characters.get(&killer_char_id).map(|c| c.security_status) else {
             return;
         };
         if old_sec < 5.0 {
             let gain = crate::combat::compute_sec_status_gain(old_sec, base_entity_bounty_isk) * supp_mult;
-            if gain > 0.0 {
+            if gain.is_finite() && gain > 0.0 {
                 let new_sec = (old_sec + gain).min(5.0).clamp(-10.0, 10.0);
                 if let Some(ch) = snap.characters.get_mut(&killer_char_id) {
                     ch.security_status = new_sec;
@@ -1174,40 +1185,46 @@ pub fn credit_ballpark_npc_bounty_with_ess_split(
     let is_kspace_nullsec = is_kspace_nullsec(sde, sys_id);
     if !is_kspace_nullsec {
         let bounty_cents = IskCents::from_f64_isk(raw_bounty_isk);
+        let bal_after = cur_char_bal
+            .checked_add(bounty_cents)
+            .ok_or_else(|| DbError::ValidationError("pilot wallet balance overflow".into()))?;
         if let Some(ch) = snap.characters.get_mut(&killer_char_id) {
-            ch.balance = ch.balance.checked_add(bounty_cents).unwrap_or(ch.balance);
+            ch.balance = bal_after;
         }
         apply_sec_gain(snap);
-        let bal_after = snap
-            .characters
-            .get(&killer_char_id)
-            .map(|c| c.balance)
-            .unwrap_or(bounty_cents);
-        snap.append_journal(
+        let jid = snap.append_journal(
             killer_char_id,
             "bounty_payout",
             bounty_cents,
             bal_after,
             format!("NPC bounty award for destruction of {npc_type_id}"),
         );
-        return;
+        snap.wallet_journal_timestamps.insert(jid, now_unix);
+        return Ok(());
     }
 
     let dbs_mult = snap
         .system_states
         .get(&sys_id)
         .map(|st| st.dbs_multiplier)
-        .unwrap_or(1.35);
-    let char_corp_id = snap
-        .characters
-        .get(&killer_char_id)
-        .map(|c| c.corporation_id)
-        .unwrap_or(0);
+        .filter(|&m| m.is_finite() && m > 0.0)
+        .unwrap_or(1.35)
+        .clamp(0.35, 2.00);
     let (is_player_corp, resolved_tax_rate) = match snap.corporations.get(&char_corp_id) {
-        Some(c) => (true, c.tax_rate.clamp(0.0, 1.0)),
+        Some(c) => (
+            true,
+            if c.tax_rate.is_finite() {
+                c.tax_rate.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        ),
         None => (false, 0.11),
     };
     let modified_gross = raw_bounty_isk * dbs_mult;
+    if !modified_gross.is_finite() {
+        return Err(DbError::ValidationError("non-finite bounty payout".into()));
+    }
     let effective_tax_rate = if !is_player_corp && modified_gross < 100_000.0 {
         0.0
     } else {
@@ -1215,45 +1232,118 @@ pub fn credit_ballpark_npc_bounty_with_ess_split(
     };
     let (pilot_isk, tax_isk, main_ess, reserve_ess) =
         crate::formulas::compute_dbs_and_ess_bounty_split(raw_bounty_isk, dbs_mult, effective_tax_rate);
+    if !pilot_isk.is_finite()
+        || !tax_isk.is_finite()
+        || !main_ess.is_finite()
+        || !reserve_ess.is_finite()
+    {
+        return Err(DbError::ValidationError("non-finite bounty split".into()));
+    }
     let pilot_cents = IskCents::from_f64_isk(pilot_isk);
     let tax_cents = IskCents::from_f64_isk(tax_isk);
     let main_cents = IskCents::from_f64_isk(main_ess);
     let reserve_cents = IskCents::from_f64_isk(reserve_ess);
 
+    let bal_after = cur_char_bal
+        .checked_add(pilot_cents)
+        .ok_or_else(|| DbError::ValidationError("pilot wallet balance overflow".into()))?;
+    let next_corp_bal = if is_player_corp && tax_cents.raw_cents() > 0 {
+        if let Some(corp) = snap.corporations.get(&char_corp_id) {
+            Some(
+                corp.division_balance(1)
+                    .checked_add(tax_cents)
+                    .ok_or_else(|| {
+                        DbError::ValidationError("corporation wallet balance overflow".into())
+                    })?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (cur_main_bank, cur_reserve_bank) = snap
+        .system_states
+        .get(&sys_id)
+        .map(|st| (st.ess_main_bank, st.ess_reserve_bank))
+        .unwrap_or((IskCents::ZERO, IskCents::ZERO));
+    let next_main_bank = cur_main_bank
+        .checked_add(main_cents)
+        .ok_or_else(|| DbError::ValidationError("ESS main bank balance overflow".into()))?;
+    let next_reserve_bank = cur_reserve_bank
+        .checked_add(reserve_cents)
+        .ok_or_else(|| DbError::ValidationError("ESS reserve bank balance overflow".into()))?;
+
     if let Some(ch) = snap.characters.get_mut(&killer_char_id) {
-        ch.balance = ch.balance.checked_add(pilot_cents).unwrap_or(ch.balance);
+        ch.balance = bal_after;
     }
     apply_sec_gain(snap);
-    if is_player_corp && tax_cents.raw_cents() > 0 {
+    if let Some(next_corp) = next_corp_bal {
         if let Some(corp) = snap.corporations.get_mut(&char_corp_id) {
-            corp.credit_division(1, tax_cents);
+            corp.set_division_balance(1, next_corp);
         }
     }
-    let st = snap.system_states.entry(sys_id).or_default();
-    st.solar_system_id = sys_id;
-    st.ess_main_bank = st.ess_main_bank.checked_add(main_cents).unwrap_or(st.ess_main_bank);
+    let st = crate::services::combat_crimewatch::combat_legacy_ess::ensure_system_dynamic_state_in_snap(
+        snap, sys_id,
+    );
+    // Repair any pre-existing uninitialized entry whose dbs_multiplier defaulted to <= 0.0.
+    if !st.dbs_multiplier.is_finite() || st.dbs_multiplier <= 0.0 {
+        st.dbs_multiplier = dbs_mult;
+    }
+    st.ess_main_bank = next_main_bank;
     record_ess_main_bank_contribution(st, killer_char_id, main_cents.0, now_unix);
-    st.ess_reserve_bank = st.ess_reserve_bank.checked_add(reserve_cents).unwrap_or(st.ess_reserve_bank);
+    st.ess_reserve_bank = next_reserve_bank;
 
-    let bal_after = snap
-        .characters
-        .get(&killer_char_id)
-        .map(|c| c.balance)
-        .unwrap_or(pilot_cents);
-    snap.append_journal(
+    let jid = snap.append_journal(
         killer_char_id,
         "bounty_prizes",
         pilot_cents,
         bal_after,
         format!("NPC bounty award for destruction of {npc_type_id} in system {sys_id} (DBS {dbs_mult:.2}x)"),
     );
+    snap.wallet_journal_timestamps.insert(jid, now_unix);
     if tax_cents.raw_cents() > 0 {
-        snap.append_journal(
+        let tjid = snap.append_journal(
             killer_char_id,
             "bounty_prize_corporation_tax",
             IskCents::from_raw_cents(-tax_cents.raw_cents()),
             bal_after,
             format!("Corporation tax ({:.0}%) on NPC bounty in {sys_id}", effective_tax_rate * 100.0),
+        );
+        snap.wallet_journal_timestamps.insert(tjid, now_unix);
+    }
+    Ok(())
+}
+
+/// Applies the canonical K-space null-sec DBS & ESS Main/Reserve Bank bounty split for 1 Hz
+/// `NpcSpawnManager` ballpark NPC kills while preserving direct full-bounty payout in non-nullsec space.
+pub fn credit_ballpark_npc_bounty_with_ess_split(
+    sde: &SdeRegistry,
+    snap: &mut WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    killer_char_id: CharacterId,
+    raw_bounty_isk: f64,
+    base_entity_bounty_isk: f64,
+    supp_mult: f64,
+    npc_type_id: TypeId,
+    now_unix: u64,
+) {
+    if let Err(err) = try_credit_ballpark_npc_bounty_with_ess_split(
+        sde,
+        snap,
+        sys_id,
+        killer_char_id,
+        raw_bounty_isk,
+        base_entity_bounty_isk,
+        supp_mult,
+        npc_type_id,
+        now_unix,
+    ) {
+        tracing::warn!(
+            sys_id,
+            killer_char_id,
+            error = %err,
+            "Skipped ballpark NPC bounty credit due to validation/overflow"
         );
     }
 }

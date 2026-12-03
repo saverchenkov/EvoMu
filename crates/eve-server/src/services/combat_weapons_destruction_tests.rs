@@ -654,3 +654,92 @@ async fn weapon_activate_destroys_mobile_warp_disruptor_mobile_depot_and_fighter
     assert!(fighter_test_helpers::loaded_fighter_in_tube(&ctx, 200_000_002, 0).is_none());
     ctx.db.with_snapshot(|snap| assert!(!snap.items.contains_key(&fighter_id)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handle_ship_or_npc_destruction_bounds_bounty_credited_balls_on_kill() {
+    use crate::services::combat_crimewatch::combat_npc_encounters::{
+        BOUNTY_CREDITED_BALLS_TRIM_TARGET, MAX_BOUNTY_CREDITED_BALLS,
+    };
+
+    let (ctx, _, attacker_id, attacker_ship, sys_id) = make_spool_test_ctx();
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let now_unix = ctx.now_unix();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let set = &mut snap.combat_crimewatch_state.as_inner_mut().bounty_credited_balls;
+        set.clear();
+        for i in 0..MAX_BOUNTY_CREDITED_BALLS as i64 {
+            set.insert(10_000_000 + i);
+        }
+    });
+
+    let low_fresh_npc = 777_i64;
+    let npc_ball =
+        spawn_spool_ball(&ctx, sys_id, low_fresh_npc, 500_001, DVec3::new(1_000.0, 0.0, 0.0), 0.0, 0.0, 10.0, 0.0)
+            .await;
+    let res = handle_ship_or_npc_destruction(
+        &ctx,
+        &sys_handle,
+        attacker_id,
+        attacker_ship,
+        47_271,
+        47_240,
+        low_fresh_npc,
+        &npc_ball,
+        None,
+        sys_id,
+        1_250.0,
+        now_unix,
+    )
+    .await;
+    assert!(res.kill_id > 0);
+
+    let expected_bounty = ctx
+        .sde
+        .types
+        .get(&500_001)
+        .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::ENTITY_KILL_BOUNTY).copied())
+        .expect("NPC type 500_001 has ENTITY_KILL_BOUNTY");
+    ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert_eq!(cw.bounty_credited_balls.len(), BOUNTY_CREDITED_BALLS_TRIM_TARGET);
+        assert!(cw.bounty_credited_balls.contains(&low_fresh_npc));
+        assert!(!cw.bounty_credited_balls.contains(&10_000_000));
+        assert!(cw
+            .bounty_credited_balls
+            .contains(&(10_000_000 + MAX_BOUNTY_CREDITED_BALLS as i64 - 1)));
+        assert_eq!(
+            cw.pending_bounty_ticks.get(&(sys_id, attacker_id)).copied(),
+            Some(expected_bounty)
+        );
+    });
+
+    // Re-destroying the retained ball ID must not double-credit pending bounty ticks.
+    let dup_ball =
+        spawn_spool_ball(&ctx, sys_id, low_fresh_npc, 500_001, DVec3::new(1_000.0, 0.0, 0.0), 0.0, 0.0, 10.0, 0.0)
+            .await;
+    let _ = handle_ship_or_npc_destruction(
+        &ctx,
+        &sys_handle,
+        attacker_id,
+        attacker_ship,
+        47_271,
+        47_240,
+        low_fresh_npc,
+        &dup_ball,
+        None,
+        sys_id,
+        1_250.0,
+        now_unix,
+    )
+    .await;
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.combat_crimewatch_state
+                .pending_bounty_ticks
+                .get(&(sys_id, attacker_id))
+                .copied(),
+            Some(expected_bounty)
+        );
+    });
+}

@@ -2411,7 +2411,7 @@ fn finalize_destroyed_npc_side_effects(
     let wreck_pos = opts.live_pos_override.unwrap_or(entity.spawn_pos);
 
     let res = ctx.db.try_with_mut_snapshot(|snap| {
-            crate::services::pve_ess_reserve_banks::credit_ballpark_npc_bounty_with_ess_split(
+            crate::services::pve_ess_reserve_banks::try_credit_ballpark_npc_bounty_with_ess_split(
                 &ctx.sde,
                 snap,
                 sys_id,
@@ -2421,7 +2421,8 @@ fn finalize_destroyed_npc_side_effects(
                 supp_mult,
                 entity.type_id,
                 now_unix,
-            );
+            )
+            .map_err(|e| e.to_string())?;
 
             // Persist Killmail with dynamic bounty value (NOT flat 100k)
             let kid = snap.alloc_entity_id();

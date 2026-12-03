@@ -1313,3 +1313,51 @@ async fn concord_does_not_apply_sec_status_loss_twice_within_30_seconds() {
         2
     );
 }
+
+#[test]
+fn credit_specialized_npc_bounty_bounds_credited_balls_and_corruption_initializes_dbs_135() {
+    use crate::services::combat_crimewatch::combat_npc_encounters::{
+        BOUNTY_CREDITED_BALLS_TRIM_TARGET, MAX_BOUNTY_CREDITED_BALLS,
+    };
+
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let low_fresh_ball = 420_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let set = &mut snap.combat_crimewatch_state.as_inner_mut().bounty_credited_balls;
+        set.clear();
+        for i in 0..MAX_BOUNTY_CREDITED_BALLS as i64 {
+            set.insert(20_000_000 + i);
+        }
+        snap.system_states.remove(&sys_id);
+
+        let mut orig_stages = HashMap::new();
+        orig_stages.insert(sys_id, 0);
+        let mut new_stages = HashMap::new();
+        new_stages.insert(sys_id, 3);
+        persist_corruption_stage_diffs(snap, &orig_stages, &new_stages);
+    });
+
+    credit_specialized_npc_bounty_and_sec_status(&ctx, sys_id, low_fresh_ball, char_id, 75_000.0);
+    credit_specialized_npc_bounty_and_sec_status(&ctx, sys_id, low_fresh_ball, char_id, 75_000.0);
+
+    ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert_eq!(cw.bounty_credited_balls.len(), BOUNTY_CREDITED_BALLS_TRIM_TARGET);
+        assert!(cw.bounty_credited_balls.contains(&low_fresh_ball));
+        assert!(!cw.bounty_credited_balls.contains(&20_000_000));
+        assert_eq!(
+            cw.pending_bounty_ticks.get(&(sys_id, char_id)).copied(),
+            Some(75_000.0)
+        );
+        let st = snap
+            .system_states
+            .get(&sys_id)
+            .expect("corruption stage diff creates system_states entry");
+        assert_eq!(st.solar_system_id, sys_id);
+        assert_eq!(st.insurgency_corruption_stage, 3);
+        assert!((st.dbs_multiplier - 1.35).abs() < 1e-9);
+    });
+}
