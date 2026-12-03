@@ -1977,9 +1977,10 @@ def _load_public_denylist_tokens(
     """Load non-empty sensitive tokens from EVOMU_PUBLIC_DENYLIST_FILE or `~/.evomu_public_denylist.txt`."""
     candidates: List[Path] = []
     if denylist_path is not None:
-        raw_p = str(denylist_path).strip()
-        if raw_p:
-            candidates.append(Path(raw_p))
+        raw_p = str(os.fspath(denylist_path)).strip()
+        if not raw_p:
+            raise RuntimeError("Configured public denylist path is empty")
+        candidates.append(Path(raw_p))
     else:
         env_p = str(os.environ.get("EVOMU_PUBLIC_DENYLIST_FILE") or "").strip()
         if env_p:
@@ -3008,7 +3009,9 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
                 exc_cls, detail = _extract_rpc_error_class_and_detail(
                     title_after, fallback_class=fallback_cls
                 )
-            if exc_cls == fallback_cls or not detail:
+            best_cls = exc_cls
+            best_detail = detail
+            if best_cls == fallback_cls or not best_detail:
                 for cand_txt in ((title_after or title_clean_for_exc), action_err, desc_src, summary_src):
                     if not cand_txt:
                         continue
@@ -3016,11 +3019,17 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
                         cand_txt, fallback_class=""
                     )
                     if c_cls != "RPCError":
-                        exc_cls, detail = c_cls, c_detail
+                        if best_cls == fallback_cls:
+                            best_cls = c_cls
+                            if c_detail and not best_detail:
+                                best_detail = c_detail
+                        elif c_detail and not best_detail and (c_cls == best_cls or cand_txt is action_err):
+                            best_detail = c_detail
+                    elif not best_detail and c_detail and cand_txt in (action_err, desc_src):
+                        best_detail = _normalize_exception_message(cand_txt).lower()[:120]
+                    if best_cls != fallback_cls and best_detail:
                         break
-                    if not detail and c_detail and cand_txt is action_err:
-                        detail = _normalize_exception_message(action_err).lower()[:120]
-            return svc, meth, exc_cls, detail
+            return svc, meth, best_cls, best_detail
 
     return None
 
@@ -3841,7 +3850,12 @@ def find_existing_issue(
         search_specs.append((rank, f'"**Signature Hash:** `0x{h_unsigned:016x}`" in:body'))
         search_specs.append((rank, f'"(or `{h}`)" in:body'))
 
-    comp_hash = canonical_client_python_component_hash(bundle) if bundle is not None else None
+    bundle_env_fault = classify_environment_fault(bundle) if bundle is not None else None
+    comp_hash = (
+        canonical_client_python_component_hash(bundle)
+        if (bundle is not None and bundle_env_fault is None)
+        else None
+    )
     if comp_hash is not None and comp_hash != stack_hash:
         comp_u = comp_hash & 0xFFFFFFFFFFFFFFFF
         search_specs.append((1, f'"**Canonical Hash:** `0x{comp_u:016x}`" in:body'))
@@ -3879,6 +3893,15 @@ def find_existing_issue(
             state = str(issue.get("state", "OPEN")).upper()
             cand_title = str(issue.get("title") or "").strip()
             cand_body = str(issue.get("body") or "")
+            is_env_cand = (
+                "[environment]" in cand_title.lower()
+                or bool(re.search(r"^\*\*Environment Fault:\*\*", cand_body, re.MULTILINE))
+            )
+            if bundle is not None:
+                if bundle_env_fault is None and is_env_cand:
+                    continue
+                if bundle_env_fault is not None and not is_env_cand:
+                    continue
             if state == "OPEN":
                 found_open = True
             if num not in github_candidates:
@@ -3926,6 +3949,12 @@ def find_existing_issue(
     for num, (_, state, rank, cand_title) in cached_by_num.items():
         if num in seen_nums:
             continue
+        if bundle is not None:
+            is_env_cand = "[environment]" in cand_title.lower()
+            if bundle_env_fault is None and is_env_cand:
+                continue
+            if bundle_env_fault is not None and cand_title and not is_env_cand:
+                continue
         if state == "CLOSED" and bundle is not None:
             if not is_closed_issue_compatible(
                 bundle,
@@ -3972,6 +4001,8 @@ def _extract_trace_file_stem(location: str) -> str:
 
 def canonical_ui_error_signature(bundle: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
     """Canonical `(category, normalized_component_or_stack_frame, normalized_error)` for UI / client-python bugs."""
+    if classify_environment_fault(bundle) is not None:
+        return None
     trace = _get_bundle_trace(bundle).strip()
     stack_key = str(bundle.get("stack_key", ""))
     rpc_id = _bundle_matches_failing_rpc(bundle, _extract_failing_rpc_identity(bundle))
@@ -4031,15 +4062,32 @@ def _extract_failing_rpc_summary_from_rendered_body(cand_body: str) -> Tuple[Lis
     """Extract only structured failing RPC rows, Python tracebacks, and non-OK JSON lines from an issue body."""
     body = str(cand_body or "")
     failing_fr: List[Dict[str, str]] = []
+    has_fr_section = bool(re.search(r"<summary>\s*<b>[^<]*Flight Recorder\b", body, re.IGNORECASE))
+    in_fr_section = False
     for line in body.splitlines():
         s_line = line.strip()
+        if has_fr_section:
+            if re.search(r"<summary>\s*<b>[^<]*Flight Recorder\b", s_line, re.IGNORECASE):
+                in_fr_section = True
+                continue
+            if in_fr_section and s_line.startswith("</details>"):
+                in_fr_section = False
+                continue
+            if not in_fr_section:
+                continue
         if not (s_line.startswith("|") and s_line.endswith("|")):
             continue
         raw_cells = re.split(r"(?<!\\)\|", s_line[1:-1])
         if len(raw_cells) not in (5, 6):
             continue
         cells = [c.strip().strip("`").replace("\\|", "|").strip() for c in raw_cells]
+        if cells[0].lower() in ("time offset", "time") or (cells[1].lower() == "service" and cells[2].lower() == "method"):
+            continue
+        if all(re.fullmatch(r":?-{2,}:?", c or "") for c in cells):
+            continue
         row_svc, row_meth, row_status = cells[1], cells[2], cells[-2]
+        if not (re.search(r"[A-Za-z0-9]", row_svc) and re.search(r"[A-Za-z0-9]", row_meth)):
+            continue
         cand_row = {"service": row_svc, "method": row_meth, "status": row_status}
         if _is_failing_flight_call(cand_row):
             failing_fr.append(cand_row)
@@ -4118,7 +4166,20 @@ def _search_open_rpc_issue_fallback(
             continue
         meta = _extract_issue_raw_metadata(cand_body)
         if isinstance(meta, dict):
-            cand_bundle = meta
+            cand_bundle = dict(meta)
+            need_fr = not isinstance(cand_bundle.get("flight_recorder"), list)
+            cur_trace = _get_bundle_trace(cand_bundle).strip()
+            need_tb = (not cur_trace) or cur_trace.startswith("<omitted:")
+            if need_fr or need_tb:
+                rendered_fr, rendered_tb, rendered_json = _extract_failing_rpc_summary_from_rendered_body(cand_body)
+                if need_fr:
+                    cand_bundle["flight_recorder"] = rendered_fr
+                if need_tb and rendered_tb:
+                    cand_bundle["trace"] = rendered_tb
+                if not cand_bundle.get("summary") and rendered_json:
+                    cand_bundle["summary"] = rendered_json
+            if not cand_bundle.get("title"):
+                cand_bundle["title"] = cand_title
         else:
             failing_fr, cand_tb, failing_json = _extract_failing_rpc_summary_from_rendered_body(cand_body)
             cand_bundle = {
@@ -4230,6 +4291,8 @@ def _search_open_manual_semantic_issue(
 
 def canonical_client_python_component_hash(bundle: Dict[str, Any]) -> Optional[int]:
     """Canonical hash across methods in the same Python UI component sharing exception class + message (#1714/#1716)."""
+    if classify_environment_fault(bundle) is not None:
+        return None
     if not _is_client_python_exception_bundle(bundle):
         return None
     if _bundle_matches_failing_rpc(bundle, _extract_failing_rpc_identity(bundle)) is not None:

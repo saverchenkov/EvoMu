@@ -10605,6 +10605,19 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertIsNone(err_rev)
         self.assertEqual(bid_rev, 60003760)
 
+        # Empty-query dock resolves station via groupID=15 even when categoryID is None.
+        bp_empty_group15 = types.SimpleNamespace(
+            slimItems={
+                40009077: types.SimpleNamespace(groupID=7, categoryID=2, typeID=11, name="Jita I"),
+                60003760: types.SimpleNamespace(groupID=15, categoryID=None, typeID=57, name="Jita 4-4"),
+            },
+            GetBall=lambda bid: types.SimpleNamespace(surfaceDist=dists.get(int(bid), 0.0), mode=2),
+            GetSurfaceDist=lambda _sid, bid: dists.get(int(bid), 0.0),
+        )
+        bid_empty, err_empty = hook._resolve_space_command_item_id(bp_empty_group15, 1001, "dock", "")
+        self.assertIsNone(err_empty)
+        self.assertEqual(bid_empty, 60003760)
+
     def test_collect_ship_dogma_state_resolves_capsule_zero_target_range_and_dogma_fallback(self):
         """Regression test (#1743): post-ejection Capsule (670) populates ship_type_id and 0.0 max_target_range_m."""
         hook = _load_hook_with_py2_stubs()
@@ -10619,6 +10632,26 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertEqual(st["ship_group_id"], 29)
         self.assertEqual(st["max_target_range_m"], 0.0)
         self.assertEqual(st["max_locked_targets"], 0)
+
+        # Fallback to bp.slimItems.get(ship_id) when godma invItems, dogmaLocation, and GetBall lack ship typeID.
+        slim_cap = types.SimpleNamespace(typeID=670, groupID=29)
+        fake_bp_slims = types.SimpleNamespace(
+            GetBall=lambda _sid: types.SimpleNamespace(mode=2),
+            slimItems={1896915248: slim_cap},
+        )
+        fake_mic = types.SimpleNamespace(GetBallpark=lambda: fake_bp_slims)
+        sm_slim_fallback = types.SimpleNamespace(
+            services={
+                "godma": fake_godma,
+                "clientDogmaIM": types.SimpleNamespace(GetDogmaLocation=lambda: types.SimpleNamespace(dogmaItems={})),
+                "michelle": fake_mic,
+            }
+        )
+        st_slim = hook._collect_ship_dogma_state(
+            sm_slim_fallback, {"shipid": 1896915248, "charid": 90000001}, True
+        )
+        self.assertEqual(st_slim["ship_type_id"], 670)
+        self.assertEqual(st_slim["ship_group_id"], 29)
 
 
 if __name__ == "__main__":

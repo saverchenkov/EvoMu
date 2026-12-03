@@ -4870,7 +4870,7 @@ def _resolve_space_command_item_id(bp, sid, sub, query_target):
             bdist = _resolve_ball_surface_dist(bp, sid, bid)
             if sub == "warp_to" and bdist > 250000.0:
                 return int(bid), None
-            elif sub == "dock" and int(getattr(slim, "categoryID", 0) or 0) in (3, 65):
+            elif sub == "dock" and (int(getattr(slim, "categoryID", 0) or 0) in (3, 65) or int(getattr(slim, "groupID", 0) or 0) == 15):
                 return int(bid), None
             elif sub not in ("warp_to", "dock", "jump_gate") and bdist < 200000.0:
                 return int(bid), None
@@ -5293,6 +5293,13 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             _sb = _bp_s.GetBall(ship_id) if (_bp_s is not None and hasattr(_bp_s, "GetBall")) else None
             if _sb is not None:
                 ship_type_id = _coerce_optional_int(getattr(_sb, "typeID", None))
+            if ship_type_id is None or ship_type_id <= 0:
+                _bp_slims = getattr(_bp_s, "slimItems", None) if _bp_s is not None else None
+                _slim_s = _bp_slims.get(ship_id) if hasattr(_bp_slims, "get") else None
+                if _slim_s is not None:
+                    ship_type_id = _coerce_optional_int(getattr(_slim_s, "typeID", None))
+                    if ship_item is None:
+                        ship_item = _slim_s
         except Exception:
             pass
     if ship_type_id is not None and ship_type_id > 0:

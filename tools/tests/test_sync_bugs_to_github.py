@@ -4579,7 +4579,9 @@ class PlaytesterCanonicalDedupCooldownAndHygieneTests(unittest.TestCase):
         fake_gh_mixed = mock.MagicMock(side_effect=_fake_gh_mixed)
         with tempfile.TemporaryDirectory() as td:
             cache_p = Path(td) / "issue_cache.json"
-            with mock.patch.object(sync_mod.subprocess, "run", side_effect=fake_gh_mixed):
+            with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                sync_mod.subprocess, "run", side_effect=fake_gh_mixed
+            ):
                 self.assertIsNone(
                     sync_mod.find_existing_issue(
                         "saverchenkov/EvoMu",
@@ -4677,10 +4679,12 @@ class PlaytesterCanonicalDedupCooldownAndHygieneTests(unittest.TestCase):
             }
             self.assertIsNone(sync_mod._extract_failing_rpc_identity(non_rpc), bad_title)
 
-        # 4. P2: extra_files loop respects comment_cooldown_sec and explicit denylist fails closed when missing.
+        # 4. P2: extra_files loop respects comment_cooldown_sec and explicit denylist fails closed when missing or empty.
         with mock.patch.dict(os.environ, {"EVOMU_PUBLIC_DENYLIST_FILE": "/nonexistent/evomu_denylist_missing.txt"}):
             with self.assertRaises(RuntimeError):
                 sync_mod.find_public_denylist_violations("hello")
+        with self.assertRaises(RuntimeError):
+            sync_mod.find_public_denylist_violations("hello", denylist_path="   ")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -4701,6 +4705,211 @@ class PlaytesterCanonicalDedupCooldownAndHygieneTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(len(fake_gh_cd.created_issues), 1)
             self.assertEqual(len(fake_gh_cd.comments), 1)
+
+    def test_r3_environment_isolation_rendered_fr_hydration_and_empty_detail_title(self):
+        # 1. BF-R2-01: [Environment] bundles have no canonical client-python component hash/signature,
+        # and neither GitHub search nor persistent cache collides between [Environment] and real crashes.
+        env_bundle = _make_crash_bundle(
+            stack_hash=-77101,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "eve/client/script/ui/inflight/walletPanel.py", line 42, in Refresh\n'
+                "KeyError: 'balance'\n"
+            ),
+            session={},
+            extra={"server_request_count": 0},
+        )
+        real_bundle = _make_crash_bundle(
+            stack_hash=-77102,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "eve/client/script/ui/inflight/walletPanel.py", line 42, in Refresh\n'
+                "KeyError: 'balance'\n"
+            ),
+            extra={"server_request_count": 12},
+        )
+        self.assertIsNone(sync_mod.canonical_client_python_component_hash(env_bundle))
+        self.assertIsNone(sync_mod.canonical_ui_error_signature(env_bundle))
+        real_comp = sync_mod.canonical_client_python_component_hash(real_bundle)
+        self.assertIsNotNone(real_comp)
+        self.assertEqual(sync_mod.canonical_ui_error_signature(real_bundle)[0], "client-python")
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_p = Path(td) / "issue_cache.json"
+            # Persistent cache collision alone (same hash under opposite category) is rejected in both directions.
+            sync_mod._record_issue_cache(
+                cache_p,
+                "saverchenkov/EvoMu",
+                [-77102, real_comp],
+                811,
+                "OPEN",
+                title="[Environment] Zero server requests reached server",
+            )
+            sync_mod._record_issue_cache(
+                cache_p,
+                "saverchenkov/EvoMu",
+                [-77101],
+                812,
+                "OPEN",
+                title="[Client Python] KeyError in walletPanel.py",
+            )
+
+            def _fake_gh_env_collision(cmd, **kw):
+                if cmd[:3] == ["gh", "issue", "list"]:
+                    return mock.MagicMock(
+                        stdout=json.dumps([
+                            {
+                                "number": 911,
+                                "state": "OPEN",
+                                "title": "[Environment] Zero server requests reached server",
+                                "body": "**Environment Fault:** `zero_server_requests`",
+                            },
+                            {
+                                "number": 912,
+                                "state": "OPEN",
+                                "title": "[Client Python] KeyError in walletPanel.py",
+                                "body": "**Canonical Hash:** `0x0000000000000001`",
+                            },
+                        ])
+                    )
+                return mock.MagicMock(stdout="[]")
+
+            # GitHub search path isolates [Environment] <-> real crash in both directions.
+            with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                sync_mod.subprocess, "run", side_effect=_fake_gh_env_collision
+            ):
+                self.assertEqual(
+                    sync_mod.find_existing_issue("saverchenkov/EvoMu", -77102, bundle=real_bundle),
+                    (912, "OPEN"),
+                )
+                self.assertEqual(
+                    sync_mod.find_existing_issue("saverchenkov/EvoMu", -77101, bundle=env_bundle),
+                    (911, "OPEN"),
+                )
+
+            # Persistent cache-only path also isolates [Environment] <-> real crash in both directions.
+            with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                sync_mod.subprocess, "run", return_value=mock.MagicMock(stdout="[]")
+            ):
+                self.assertIsNone(
+                    sync_mod.find_existing_issue(
+                        "saverchenkov/EvoMu", -77102, cache_file=cache_p, bundle=real_bundle
+                    )
+                )
+                self.assertIsNone(
+                    sync_mod.find_existing_issue(
+                        "saverchenkov/EvoMu", -77101, cache_file=cache_p, bundle=env_bundle
+                    )
+                )
+                # Same-category cache hits STILL resolve cleanly.
+                sync_mod._record_issue_cache(
+                    cache_p,
+                    "saverchenkov/EvoMu",
+                    [-77101],
+                    811,
+                    "OPEN",
+                    title="[Environment] Zero server requests reached server",
+                )
+                sync_mod._record_issue_cache(
+                    cache_p,
+                    "saverchenkov/EvoMu",
+                    [-77102, real_comp],
+                    812,
+                    "OPEN",
+                    title="[Client Python] KeyError in walletPanel.py",
+                )
+                self.assertEqual(
+                    sync_mod.find_existing_issue(
+                        "saverchenkov/EvoMu", -77102, cache_file=cache_p, bundle=real_bundle
+                    ),
+                    (812, "OPEN"),
+                )
+                self.assertEqual(
+                    sync_mod.find_existing_issue(
+                        "saverchenkov/EvoMu", -77101, cache_file=cache_p, bundle=env_bundle
+                    ),
+                    (811, "OPEN"),
+                )
+
+        # 2. BF-R2-02: Rendered Flight Recorder table parser ignores headers/separators/other tables
+        # and hydrates compacted "<omitted: ...>" metadata in _search_open_rpc_issue_fallback.
+        long_trace = (
+            "Traceback (most recent call last):\n"
+            + "".join(f'  File "market/frame_{idx}.py", line {idx + 10}, in Step{idx}\n' for idx in range(14))
+            + "ServerException: OrderRejected\n"
+        )
+        rpc_bundle = _make_crash_bundle(
+            stack_hash=-77201,
+            trace=long_trace,
+            extra={
+                "report_source": "f12_manual",
+                "server_request_count": 5,
+                "gateway_request_count": 5,
+                "manual_report": {
+                    "category_id": "market",
+                    "category_name": "protocol_error",
+                    "title": "Market buy failed",
+                    "description": (
+                        "Summary table before flight recorder:\n"
+                        "| Key | Value |\n"
+                        "| --- | --- |\n"
+                        "| FakeSvc | FakeMethod |\n"
+                    ),
+                },
+                "flight_recorder": [
+                    {
+                        "offset_s": -0.5,
+                        "service": "marketProxy",
+                        "method": "PlaceBuyOrder",
+                        "latency_ms": 42.0,
+                        "status": "ERR(ServerException('OrderRejected'))",
+                    }
+                ],
+            },
+        )
+        rendered_compact = sync_mod._render_markdown_issue(
+            rpc_bundle, occurrences=1, compact_raw_json=True, sanitize=False
+        )
+        parsed_fr, parsed_tb, _ = sync_mod._extract_failing_rpc_summary_from_rendered_body(rendered_compact)
+        self.assertEqual(
+            [(r.get("service"), r.get("method")) for r in parsed_fr],
+            [("marketProxy", "PlaceBuyOrder")],
+        )
+        self.assertIn("OrderRejected", parsed_tb)
+        fallback_open = [
+            {
+                "number": 920,
+                "state": "OPEN",
+                "title": "[Bug Report][market] Market buy failed",
+                "body": rendered_compact,
+            }
+        ]
+        rpc_id = sync_mod._extract_failing_rpc_identity(rpc_bundle)
+        self.assertIsNotNone(rpc_id)
+        with mock.patch.object(sync_mod.subprocess, "run", return_value=mock.MagicMock(stdout=json.dumps(fallback_open))):
+            self.assertEqual(
+                sync_mod._search_open_rpc_issue_fallback("saverchenkov/EvoMu", rpc_id),
+                (920, "OPEN", "[Bug Report][market] Market buy failed"),
+            )
+
+        # 3. BF-R2-03: Title with concrete exception class but empty detail continues scanning action_error/summary.
+        empty_title_detail_bundle = {
+            "report_source": "f12_manual",
+            "subsystem": "station",
+            "kind": "protocol_error",
+            "title": "[Bug Report][station] stationSvc.Dock failed with ServerException('')",
+            "action_error": "stationSvc.Dock: ServerException('StationTooFarFromGate')",
+            "manual_report": {
+                "category_id": "station",
+                "category_name": "protocol_error",
+                "title": "[Bug Report][station] stationSvc.Dock failed with ServerException('')",
+            },
+        }
+        extracted_rpc = sync_mod._extract_failing_rpc_identity(empty_title_detail_bundle)
+        self.assertEqual(
+            extracted_rpc,
+            ("stationsvc", "dock", "ServerException", "stationtoofarfromgate"),
+        )
 
 
 if __name__ == "__main__":
