@@ -4843,6 +4843,23 @@ def _match_stargate_target_tier(slim, gname, q_lc, raw_lc=""):
     return None
 
 
+def _contains_bounded_phrase(haystack, needle):
+    if not haystack or not needle:
+        return False
+    nlen = len(needle)
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx < 0:
+            return False
+        before_ok = (idx == 0) or (not haystack[idx - 1].isalnum())
+        end_idx = idx + nlen
+        after_ok = (end_idx >= len(haystack)) or (not haystack[end_idx].isalnum())
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
 def _resolve_space_command_item_id(bp, sid, sub, query_target):
     q_raw = _to_utf8(query_target or "").strip()
     slims = getattr(bp, "slimItems", {}) or {}
@@ -4853,7 +4870,7 @@ def _resolve_space_command_item_id(bp, sid, sub, query_target):
             bdist = _resolve_ball_surface_dist(bp, sid, bid)
             if sub == "warp_to" and bdist > 250000.0:
                 return int(bid), None
-            elif sub == "dock" and int(getattr(slim, "categoryID", 0) or 0) in (3, 65):
+            elif sub == "dock" and (int(getattr(slim, "categoryID", 0) or 0) in (3, 65) or int(getattr(slim, "groupID", 0) or 0) == 15):
                 return int(bid), None
             elif sub not in ("warp_to", "dock", "jump_gate") and bdist < 200000.0:
                 return int(bid), None
@@ -4898,7 +4915,9 @@ def _resolve_space_command_item_id(bp, sid, sub, query_target):
             tier = 1
         elif bname_lc and q_lc in bname_lc:
             tier = 2
-        elif bname_lc and bname_lc in raw_lc:
+        elif bname_lc and _contains_bounded_phrase(raw_lc, bname_lc):
+            if sub == "dock" and bcat not in (3, 65) and bgroup != 15:
+                continue
             tier = 3
             is_weak_match = 1
         if tier is None:
@@ -4907,7 +4926,7 @@ def _resolve_space_command_item_id(bp, sid, sub, query_target):
         if sub == "warp_to":
             suitability = 0 if bdist > 150000.0 else 1
         elif sub == "dock":
-            suitability = 0 if bcat in (3, 65) else 1
+            suitability = 0 if (bcat in (3, 65) or bgroup == 15) else 1
         elif sub in ("lock_target", "approach", "orbit", "keep_at_range"):
             suitability = 0 if bdist < 200000.0 else 1
         else:
@@ -5255,6 +5274,34 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
 
     ship_item = inv_items.get(ship_id) if isinstance(inv_items, dict) else None
     ship_type_id = _coerce_optional_int(getattr(ship_item, "typeID", None)) if ship_item is not None else None
+    if (ship_type_id is None or ship_type_id <= 0) and dogma_loc is not None:
+        try:
+            d_items = getattr(dogma_loc, "dogmaItems", None)
+            d_ship = d_items.get(ship_id) if isinstance(d_items, dict) else None
+            if d_ship is None and hasattr(dogma_loc, "GetDogmaItem"):
+                d_ship = dogma_loc.GetDogmaItem(ship_id)
+            if d_ship is not None:
+                ship_type_id = _coerce_optional_int(getattr(d_ship, "typeID", None))
+                if ship_item is None:
+                    ship_item = d_ship
+        except Exception:
+            pass
+    if (ship_type_id is None or ship_type_id <= 0) and sm is not None:
+        try:
+            _mic_s = getattr(sm, "services", {}).get("michelle")
+            _bp_s = _mic_s.GetBallpark() if (_mic_s is not None and hasattr(_mic_s, "GetBallpark")) else None
+            _sb = _bp_s.GetBall(ship_id) if (_bp_s is not None and hasattr(_bp_s, "GetBall")) else None
+            if _sb is not None:
+                ship_type_id = _coerce_optional_int(getattr(_sb, "typeID", None))
+            if ship_type_id is None or ship_type_id <= 0:
+                _bp_slims = getattr(_bp_s, "slimItems", None) if _bp_s is not None else None
+                _slim_s = _bp_slims.get(ship_id) if hasattr(_bp_slims, "get") else None
+                if _slim_s is not None:
+                    ship_type_id = _coerce_optional_int(getattr(_slim_s, "typeID", None))
+                    if ship_item is None:
+                        ship_item = _slim_s
+        except Exception:
+            pass
     if ship_type_id is not None and ship_type_id > 0:
         ship_state["ship_type_id"] = ship_type_id
     ship_group_id = _coerce_optional_int(getattr(ship_item, "groupID", None)) if ship_item is not None else None
@@ -5371,7 +5418,7 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         ship_state["max_capacitor_gj"] = round(max_cap_gj, 3)
     if cap_pct is not None:
         ship_state["capacitor_pct"] = cap_pct
-    if max_tgt_range is not None and max_tgt_range > 0.0:
+    if max_tgt_range is not None and max_tgt_range >= 0.0:
         ship_state["max_target_range_m"] = round(max_tgt_range, 1)
     if cpu_out is not None and cpu_out >= 0.0:
         ship_state["cpu_output"] = round(cpu_out, 3)

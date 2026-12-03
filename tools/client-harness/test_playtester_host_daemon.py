@@ -9475,6 +9475,1048 @@ class TestVirtualClockDowntimeGuards(unittest.TestCase):
             self.assertEqual(len(srv_1), 1)
             self.assertEqual(len(srv_2), 1)
 
+    def test_state_verified_not_enough_money_module_fit_slot_overflow_cargo_cache_and_dock_wrong_system(self):
+        # Preserve #1539 invariant: zero blind text markers.
+        self.assertEqual(playtester.PlaytesterBugOracle.BENIGN_USER_ERROR_MARKERS, ())
+        self.assertEqual(playtester.guard_registry.MAX_BENIGN_USER_ERROR_MARKERS, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mem = playtester.PlaytesterMemory(root / "memory.json")
+            oracle = playtester.PlaytesterBugOracle(
+                worktree_dir=playtester.REPO_ROOT,
+                bug_queue_dir=root / "queue",
+                memory=mem,
+                sync_github=False,
+            )
+
+            # 1. NotEnoughMoney (#1712): exempt ONLY when live wallet_state confirms ISK shortfall.
+            buy_rpc = {
+                "service": "marketProxy",
+                "method": "PlaceBuyOrder",
+                "args_summary": "(60003760, 35825, 759600000.0, 1, -1, 1, 0, 0, None)",
+                "error": "UserError('NotEnoughMoney', {'amount': 759600000.0, 'balance': 609905487.37})",
+            }
+            self.assertTrue(
+                oracle.is_expected_user_error(
+                    buy_rpc, "", ui_state={"wallet_state": {"isk_balance": 609905487.37}}
+                )
+            )
+            self.assertFalse(oracle.is_expected_user_error(buy_rpc, "", ui_state={}))
+            self.assertFalse(
+                oracle.is_expected_user_error(
+                    buy_rpc, "", ui_state={"wallet_state": {"isk_balance": 900000000.0}}
+                )
+            )
+
+            # 2. ModuleFitFailed (#1699 vs #1696/#1700): slot overflow verified; contradictions fail closed.
+            slot_err = {
+                "service": "invbroker",
+                "method": "Add",
+                "kwargs": {"flag": 30},
+                "error": "UserError('ModuleFitFailed', {'moduleName': 'Mining Laser I', 'reason': 'Slot flag 30 (index 3) exceeds hull slot capacity (3) on Venture'})",
+            }
+            self.assertTrue(
+                oracle.is_expected_user_error(
+                    slot_err, "", ui_state={"ship_state": {"hi_slots": 3, "modules": []}}
+                )
+            )
+            self.assertFalse(
+                oracle.is_expected_user_error(
+                    slot_err, "", ui_state={"ship_state": {"hi_slots": 4, "modules": []}}
+                )
+            )
+            # BF-R2-06: fitting into valid occupied/different slot flag (27) or auto-fit (flag=None/0) on non-full rack fails closed.
+            self.assertFalse(
+                oracle.is_expected_user_error(
+                    {**slot_err, "kwargs": {"flag": 27}},
+                    "",
+                    ui_state={
+                        "ship_state": {
+                            "hi_slots": 3,
+                            "modules": [{"flag_id": 27}, {"flag_id": 28}, {"flag_id": 29}],
+                        }
+                    },
+                )
+            )
+            self.assertFalse(
+                oracle.is_expected_user_error(
+                    {**slot_err, "kwargs": {}},
+                    "",
+                    ui_state={"ship_state": {"hi_slots": 3, "modules": [{"flag_id": 27}]}},
+                )
+            )
+            self.assertFalse(
+                oracle.is_expected_user_error(
+                    {**slot_err, "kwargs": {"flag": 0}},
+                    "",
+                    ui_state={"ship_state": {"hi_slots": 3, "modules": [{"flag_id": 27}]}},
+                )
+            )
+            self.assertTrue(
+                oracle.is_expected_user_error(
+                    {**slot_err, "kwargs": {"flag": 0}},
+                    "",
+                    ui_state={
+                        "ship_state": {
+                            "hi_slots": 3,
+                            "modules": [{"flag_id": 27}, {"flag_id": 28}, {"flag_id": 29}],
+                        }
+                    },
+                )
+            )
+            turret_err = {
+                "service": "invbroker",
+                "method": "Add",
+                "error": "UserError('ModuleFitFailed', {'moduleName': 'Light Electron Blaster I', 'reason': 'Ship has no free turret hardpoints (1 fitted, hull limit is 1)'})",
+            }
+            self.assertFalse(
+                oracle.is_expected_user_error(
+                    turret_err, "", ui_state={"ship_state": {"turret_slots_left": 1, "modules": []}}
+                )
+            )
+            self.assertTrue(
+                oracle.is_expected_user_error(
+                    turret_err, "", ui_state={"ship_state": {"turret_slots_left": 0, "modules": []}}
+                )
+            )
+
+            # 3. NotEnoughCargoSpace across step N-1 metadata -> step N missing item_metadata_by_id.
+            tb_log = root / "tb.log"
+            srv_log = root / "srv.log"
+            tb_log.write_text("", encoding="utf-8")
+            srv_log.write_text("", encoding="utf-8")
+            shot = root / "shot.png"
+            shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+            prev_fr = {"log_exceptions": [], "quasar_errors": [], "macho_exceptions": []}
+            noop_dec = {"action": {"type": "wait"}, "bug_report": {"should_file": False}}
+
+            oracle.evaluate_step(
+                step_num=1,
+                git_head="abcd1234",
+                decision=noop_dec,
+                exec_res={"action_ok": True, "flight_recorder": dict(prev_fr)},
+                ui_snapshot={
+                    "inventory_state": {
+                        "cargo_free_m3": 40.0,
+                        "item_metadata_by_id": {
+                            "100000008": {"type_id": 34, "unit_volume_m3": 0.01, "quantity": 200000}
+                        },
+                    }
+                },
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb_log,
+                server_log=srv_log,
+                step_dir=root,
+                last_flight_recorder=prev_fr,
+            )
+            cargo_err_q = oracle.evaluate_step(
+                step_num=2,
+                git_head="abcd1234",
+                decision=noop_dec,
+                exec_res={
+                    "action_ok": False,
+                    "action_error": "invbroker.Add: UserError('NotEnoughCargoSpace', {'volume': 1000.0, 'available': 40.0})",
+                    "flight_recorder": {
+                        "log_exceptions": [],
+                        "quasar_errors": [],
+                        "macho_exceptions": [
+                            {
+                                "service": "invbroker",
+                                "method": "Add",
+                                "args_summary": "(100000008L, 60003760L)",
+                                "kwargs": {"flag": 5, "qty": 100000},
+                                "error": "UserError('NotEnoughCargoSpace', {'volume': 1000.0, 'available': 40.0})",
+                            }
+                        ],
+                    },
+                },
+                ui_snapshot={"inventory_state": {"cargo_free_m3": 40.0, "item_metadata_by_id": {}}},
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb_log,
+                server_log=srv_log,
+                step_dir=root,
+                last_flight_recorder=prev_fr,
+            )
+            self.assertEqual(cargo_err_q, [])
+
+            # 4. DockTargetWrongSystem (#1742): exempt when target is a planet in live system, fail closed for real station.
+            dock_err = {
+                "service": "stationSvc",
+                "method": "Dock",
+                "args_summary": "(40009077,)",
+                "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 40009077 does not exist in current solar system 30000142'})",
+            }
+            planet_space = {
+                "session": {"solarsystemid2": 30000142},
+                "space": {
+                    "solar_system_id": 30000142,
+                    "nearby_balls": [
+                        {"item_id": 40009077, "category_id": 2, "group_id": 7, "name": "Jita I"},
+                        {"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"},
+                    ],
+                },
+            }
+            self.assertTrue(oracle.is_expected_user_error(dock_err, "", ui_state=planet_space))
+            station_contradiction = {
+                "service": "stationSvc",
+                "method": "Dock",
+                "args_summary": "(60003760,)",
+                "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 60003760 does not exist in current solar system 30000142'})",
+            }
+            self.assertFalse(oracle.is_expected_user_error(station_contradiction, "", ui_state=planet_space))
+
+    def test_oracle_canonical_dedup_channel5_overlap_and_session_storm_brake(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mem = playtester.PlaytesterMemory(root / "memory.json")
+            oracle = playtester.PlaytesterBugOracle(
+                worktree_dir=playtester.REPO_ROOT,
+                bug_queue_dir=root / "queue",
+                memory=mem,
+                sync_github=False,
+            )
+            tb_log = root / "tb.log"
+            srv_log = root / "srv.log"
+            tb_log.write_text("", encoding="utf-8")
+            srv_log.write_text("", encoding="utf-8")
+            shot = root / "shot.png"
+            shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+            clean_fr = {"log_exceptions": [], "quasar_errors": [], "macho_exceptions": []}
+            ui_snap = {"session": {"charid": 90000001, "solarsystemid2": 30000142}}
+
+            # Step 1: Channel 2 MachoNet error files 1 bundle.
+            step1_fr = {
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [
+                    {
+                        "service": "fleetObjectHandler",
+                        "method": "UpdateMemberInfo",
+                        "args_summary": "(32880,)",
+                        "error": "UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10045 does not exist'})",
+                    }
+                ],
+                "macho_calls": [
+                    {
+                        "service": "fleetObjectHandler",
+                        "method": "UpdateMemberInfo",
+                        "args_summary": "(32880,)",
+                        "status": "ERR",
+                        "error": "UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10045 does not exist'})",
+                    },
+                    {"service": "marketProxy", "method": "GetRegionBest", "status": "OK"},
+                ],
+            }
+            q1 = oracle.evaluate_step(
+                step_num=10,
+                git_head="abcd1234",
+                decision={"action": {"type": "click_widget"}, "bug_report": {"should_file": False}},
+                exec_res={"action_ok": False, "flight_recorder": step1_fr},
+                ui_snapshot=ui_snap,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb_log,
+                server_log=srv_log,
+                step_dir=root,
+                last_flight_recorder=clean_fr,
+            )
+            self.assertEqual(len(q1), 1)
+            self.assertEqual(oracle._session_invalid_bound_hits, 1)
+
+            # Step 2: Follow-up AI `client_exception` naming fleetObjectHandler UnMachoDestination suppressed via Channel 5 overlap.
+            q2 = oracle.evaluate_step(
+                step_num=11,
+                git_head="abcd1234",
+                decision={
+                    "action": {"type": "click_widget", "target": "ok_dialog_button"},
+                    "bug_report": {
+                        "should_file": True,
+                        "category": "client_exception",
+                        "subsystem": "fleetSvc / fleetObjectHandler",
+                        "title": "Docking triggers fleetObjectHandler.UpdateMemberInfo UnMachoDestination (bound object 10045)",
+                        "severity": "high",
+                        "expected_behavior": "No modal",
+                        "actual_behavior": "UnMachoDestination modal",
+                        "reproduction_steps": ["Dock"],
+                    },
+                },
+                exec_res={"action_ok": True, "flight_recorder": clean_fr},
+                ui_snapshot=ui_snap,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb_log,
+                server_log=srv_log,
+                step_dir=root,
+                last_flight_recorder=step1_fr,
+            )
+            self.assertEqual(q2, [])
+
+            # Step 3: Even without prev_fr, canonical local dedup skips re-filing fleetObjectHandler with another arg (657).
+            q3 = oracle.evaluate_step(
+                step_num=12,
+                git_head="abcd1234",
+                decision={
+                    "action": {"type": "open_neocom"},
+                    "bug_report": {
+                        "should_file": True,
+                        "category": "client_exception",
+                        "subsystem": "fleet",
+                        "title": "fleetObjectHandler.UpdateMemberInfo(657,) raises UnMachoDestination (bound object 10045)",
+                        "severity": "high",
+                        "expected_behavior": "No error",
+                        "actual_behavior": "InvalidBoundObject",
+                        "reproduction_steps": ["Open fleet"],
+                    },
+                },
+                exec_res={"action_ok": True, "flight_recorder": clean_fr},
+                ui_snapshot=ui_snap,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb_log,
+                server_log=srv_log,
+                step_dir=root,
+                last_flight_recorder=clean_fr,
+            )
+            self.assertEqual(q3, [])
+            self.assertEqual(oracle._session_invalid_bound_hits, 2)
+            self.assertIsNone(oracle._session_storm_brake_reason)
+
+            # Step 4: 3rd InvalidBoundObject hit in session (even on different method skillMgr2) trips storm brake and suppresses filing!
+            step4_fr = {
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [
+                    {
+                        "service": "skillMgr2",
+                        "method": "GetSkillQueueAndFreePoints",
+                        "error": "UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10006 does not exist'})",
+                    }
+                ],
+                "macho_calls": [{"service": "skillMgr2", "method": "GetSkillQueueAndFreePoints", "status": "ERR", "error": "UserError('UnMachoDestination', {})"}],
+            }
+            q4 = oracle.evaluate_step(
+                step_num=13,
+                git_head="abcd1234",
+                decision={"action": {"type": "open_neocom"}, "bug_report": {"should_file": False}},
+                exec_res={"action_ok": False, "flight_recorder": step4_fr},
+                ui_snapshot=ui_snap,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb_log,
+                server_log=srv_log,
+                step_dir=root,
+                last_flight_recorder=clean_fr,
+            )
+            self.assertEqual(q4, [])
+            self.assertGreaterEqual(oracle._session_invalid_bound_hits, 3)
+            self.assertIsNotNone(oracle._session_storm_brake_reason)
+
+            # Runner clean relog invokes stop_client + start_client and resets session counters.
+            dummy_runner = types.SimpleNamespace(
+                oracle=oracle,
+                corrupted_viewstate_streak=0,
+                reset_batch_state=mock.Mock(),
+                start_client=mock.Mock(return_value=True),
+            )
+            dummy_runner.stop_client = lambda: oracle.reset_session_telemetry()
+            stop_spy = mock.Mock(side_effect=dummy_runner.stop_client)
+            dummy_runner.stop_client = stop_spy
+            reason = playtester.PlaytesterRunner.maybe_recover_session_error_storm(dummy_runner)
+            self.assertIsNotNone(reason)
+            stop_spy.assert_called_once()
+            dummy_runner.start_client.assert_called_once()
+            dummy_runner.reset_batch_state.assert_called_once()
+            self.assertEqual(oracle._session_invalid_bound_hits, 0)
+            self.assertEqual(oracle._session_canonical_sig_counts, {})
+            self.assertIsNone(oracle._session_storm_brake_reason)
+
+    def test_r2_bf01_bf02_p2_and_gh1743_precondition_verifiers(self):
+        oracle = playtester.PlaytesterBugOracle(
+            worktree_dir=playtester.REPO_ROOT,
+            bug_queue_dir=Path("/tmp"),
+            memory=None,
+            sync_github=False,
+        )
+
+        # 1. BF-01: _verify_dock_target_wrong_system checks wrapped structures_state, cross-checks m_st vs RPC target_id,
+        # and fails closed on truncated nearby_balls / ballpark_item_ids / overview_entries.
+        upwell_err = {
+            "service": "stationSvc",
+            "method": "Dock",
+            "args_summary": "(1000000000001,)",
+            "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 1000000000001 does not exist in current solar system 30000142'})",
+        }
+        upwell_wrapped_state = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {
+                "current_structure_id": None,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1000000000001],
+                "structures_by_id": {"1000000000001": {"item_id": 1000000000001, "docking_allowed": True}},
+            },
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": False,
+                "nearby_balls": [{"item_id": 40009077, "category_id": 2, "group_id": 7, "name": "Jita I"}],
+            },
+        }
+        self.assertFalse(oracle.is_expected_user_error(upwell_err, "", ui_state=upwell_wrapped_state))
+
+        # Absence-based exemption must FAIL CLOSED when nearby_balls is truncated or target is in ballpark_item_ids/overview_entries.
+        missing_dock_err = {
+            "service": "stationSvc",
+            "method": "Dock",
+            "args_summary": "(60003769,)",
+            "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 60003769 does not exist in current solar system 30000142'})",
+        }
+        truncated_grid_state = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {"structures_by_id": {}, "dockable_structure_ids": []},
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": True,
+                "ballpark_ids_truncated": False,
+                "ballpark_item_ids": [60003760, 60003769],
+                "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"}],
+            },
+        }
+        self.assertFalse(oracle.is_expected_user_error(missing_dock_err, "", ui_state=truncated_grid_state))
+        complete_grid_missing_target = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {"structures_by_id": {}, "dockable_structure_ids": []},
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": False,
+                "ballpark_ids_truncated": False,
+                "ballpark_item_ids": [60003760, 40009077],
+                "nearby_balls": [
+                    {"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"},
+                    {"item_id": 40009077, "category_id": 2, "group_id": 7, "name": "Jita I"},
+                ],
+            },
+        }
+        self.assertTrue(oracle.is_expected_user_error(missing_dock_err, "", ui_state=complete_grid_missing_target))
+
+        # Server Station <id> mismatch vs client RPC target_id fails closed.
+        mismatch_dock_err = {
+            "service": "stationSvc",
+            "method": "Dock",
+            "args_summary": "(60004423,)",
+            "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 60003769 does not exist in current solar system 30000142'})",
+        }
+        self.assertFalse(oracle.is_expected_user_error(mismatch_dock_err, "", ui_state=complete_grid_missing_target))
+
+        # 2. BF-02: _verify_not_enough_money fails closed without local client order cost, on useCorp=True,
+        # and does not multiply act['amount'] by qty.
+        unverified_cost_err = {
+            "service": "contractMgr",
+            "method": "AcceptContract",
+            "args_summary": "(555001,)",
+            "error": "UserError('NotEnoughMoney', {'amount': 50000000.0, 'balance': 1000.0})",
+        }
+        self.assertFalse(
+            oracle.is_expected_user_error(unverified_cost_err, "", ui_state={"wallet_state": {"isk_balance": 1000.0}})
+        )
+        corp_buy_err = {
+            "service": "marketProxy",
+            "method": "PlaceBuyOrder",
+            "args_summary": "(60003760, 35825, 759600000.0, 1, -1, 1, 0, 1, None)",
+            "error": "UserError('NotEnoughMoney', {'amount': 759600000.0, 'balance': 609905487.37})",
+        }
+        self.assertFalse(
+            oracle.is_expected_user_error(corp_buy_err, "", ui_state={"wallet_state": {"isk_balance": 609905487.37}})
+        )
+        amt_not_unit_price_err = {
+            "service": "marketProxy",
+            "method": "ModifyOrder",
+            "args_summary": "(9001,)",
+            "error": "UserError('NotEnoughMoney', {'amount': 500.0, 'balance': 1000.0})",
+        }
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                amt_not_unit_price_err,
+                "",
+                ui_state={"wallet_state": {"isk_balance": 1000.0}},
+                action={"type": "click_widget", "amount": 500.0, "quantity": 10},
+            )
+        )
+        # BF-R2-07: ModifyOrder / PlaceSellOrder & non-buy click_widget with price/quantity fail closed;
+        # corp wallet in kwargs fails closed; quantity=0 does NOT coerce to 1.0; explicit full-cost buy passes.
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                {
+                    "service": "marketProxy",
+                    "method": "ModifyOrder",
+                    "args_summary": "(9001,)",
+                    "error": "UserError('NotEnoughMoney', {'amount': 5000.0, 'balance': 1000.0})",
+                },
+                "",
+                ui_state={"wallet_state": {"isk_balance": 1000.0}},
+                action={"type": "click_widget", "price": 500.0, "quantity": 10},
+            )
+        )
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                {
+                    "service": "marketProxy",
+                    "method": "PlaceSellOrder",
+                    "args_summary": "(60003760, 34, 500.0, 10)",
+                    "error": "UserError('NotEnoughMoney', {'amount': 5000.0, 'balance': 1000.0})",
+                },
+                "",
+                ui_state={"wallet_state": {"isk_balance": 1000.0}},
+                action={"type": "market_sell", "price": 500.0, "quantity": 10},
+            )
+        )
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                {
+                    "service": "marketProxy",
+                    "method": "PlaceBuyOrder",
+                    "args_summary": "(60003760, 35825, 759600000.0, 1)",
+                    "kwargs": {"useCorp": True},
+                    "error": "UserError('NotEnoughMoney', {'amount': 759600000.0, 'balance': 609905487.37})",
+                },
+                "",
+                ui_state={"wallet_state": {"isk_balance": 609905487.37}},
+            )
+        )
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                {
+                    "service": "marketProxy",
+                    "method": "PlaceBuyOrder",
+                    "args_summary": "()",
+                    "error": "UserError('NotEnoughMoney', {'amount': 500.0, 'balance': 100.0})",
+                },
+                "",
+                ui_state={"wallet_state": {"isk_balance": 100.0}},
+                action={"type": "market_buy", "price": 500.0, "quantity": 0},
+            )
+        )
+        self.assertTrue(
+            oracle.is_expected_user_error(
+                {
+                    "service": "marketProxy",
+                    "method": "BuyMultipleItems",
+                    "args_summary": "()",
+                    "error": "UserError('NotEnoughMoney', {'amount': 5000.0, 'balance': 1000.0})",
+                },
+                "",
+                ui_state={"wallet_state": {"isk_balance": 1000.0}},
+                action={"type": "market_buy", "price": 500.0, "quantity": 10},
+            )
+        )
+
+        # BF-R2-04: DockTargetWrongSystem client-action alignment, empty/missing client target, cat=0/grp=0,
+        # and absent Upwell structure without dockable_structures_loaded all fail closed.
+        missing_client_id_err = {
+            "service": "stationSvc",
+            "method": "Dock",
+            "args_summary": "()",
+            "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 40009077 does not exist in current solar system 30000142'})",
+        }
+        planet_and_station_space = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {"dockable_structures_loaded": True, "dockable_structure_ids": [], "structures_by_id": {}},
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": False,
+                "ballpark_ids_truncated": False,
+                "ballpark_item_ids": [40009077, 60003760, 50000001],
+                "nearby_balls": [
+                    {"item_id": 40009077, "category_id": 2, "group_id": 7, "name": "Jita I"},
+                    {"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"},
+                    {"item_id": 50000001, "category_id": 0, "group_id": 0, "name": "Unknown Zero"},
+                ],
+            },
+        }
+        self.assertFalse(oracle.is_expected_user_error(missing_client_id_err, "", ui_state=planet_and_station_space))
+        self.assertTrue(
+            oracle.is_expected_user_error(
+                missing_client_id_err,
+                "",
+                ui_state=planet_and_station_space,
+                action={"type": "dock", "target": "40009077"},
+            )
+        )
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                missing_dock_err,
+                "",
+                ui_state=complete_grid_missing_target,
+                action={"type": "dock", "target_id": 60004423},
+            )
+        )
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                {
+                    "service": "stationSvc",
+                    "method": "Dock",
+                    "args_summary": "(50000001,)",
+                    "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 50000001 does not exist in current solar system 30000142'})",
+                },
+                "",
+                ui_state=planet_and_station_space,
+            )
+        )
+        upwell_unloaded_state = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {"dockable_structures_loaded": False, "dockable_structure_ids": [], "structures_by_id": {}},
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": False,
+                "ballpark_ids_truncated": False,
+                "ballpark_item_ids": [60003760],
+                "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"}],
+            },
+        }
+        absent_upwell_err = {
+            "service": "stationSvc",
+            "method": "Dock",
+            "args_summary": "(1000000000999,)",
+            "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 1000000000999 does not exist in current solar system 30000142'})",
+        }
+        self.assertFalse(oracle.is_expected_user_error(absent_upwell_err, "", ui_state=upwell_unloaded_state))
+        upwell_loaded_state = dict(upwell_unloaded_state)
+        upwell_loaded_state["structures_state"] = {
+            "dockable_structures_loaded": True,
+            "dockable_structure_ids": [],
+            "structures_by_id": {},
+        }
+        self.assertTrue(oracle.is_expected_user_error(absent_upwell_err, "", ui_state=upwell_loaded_state))
+
+        # BF-R2-05: _absorb_step_item_metadata isolates cache from ItemCannotBeContracted,
+        # prunes deleted items on complete scan, and clears cache on session switch.
+        sess_a = {"charid": 90000001, "shipid": 1001, "stationid": 60003760, "structureid": None}
+        sess_b = {"charid": 90000001, "shipid": 1002, "stationid": 60003760, "structureid": None}
+        step1_state = oracle._absorb_step_item_metadata({
+            "session": sess_a,
+            "inventory_state": {
+                "station_inventory_complete": False,
+                "cargo_free_m3": 40.0,
+                "item_metadata_by_id": {
+                    "888001": {"type_id": 34, "unit_volume_m3": 0.01, "quantity": 200000, "singleton": False}
+                },
+            },
+        })
+        self.assertEqual(sorted((step1_state["inventory_state"].get("item_metadata_by_id") or {}).keys()), ["888001"])
+        # Partial scan next step emits separate cached_item_metadata_by_id without polluting item_metadata_by_id.
+        step2_state = oracle._absorb_step_item_metadata({
+            "session": sess_a,
+            "inventory_state": {
+                "station_inventory_complete": False,
+                "cargo_free_m3": 40.0,
+                "item_metadata_by_id": {},
+            },
+        })
+        self.assertEqual(step2_state["inventory_state"]["item_metadata_by_id"], {})
+        self.assertIn("888001", step2_state["inventory_state"].get("cached_item_metadata_by_id") or {})
+        # ItemCannotBeContracted must NOT resurrect via cached_item_metadata_by_id,
+        # while NotEnoughCargoSpace unit-volume fallback DOES still pass with explicit qty.
+        self.assertTrue(
+            oracle.is_expected_user_error(
+                {
+                    "service": "invbroker",
+                    "method": "Add",
+                    "args_summary": "(888001, 60003760)",
+                    "kwargs": {"flag": 5, "qty": 100000},
+                    "error": "UserError('NotEnoughCargoSpace', {'volume': 1000.0, 'available': 40.0})",
+                },
+                "",
+                ui_state=step2_state,
+            )
+        )
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                {
+                    "service": "contractMgr",
+                    "method": "CreateContract",
+                    "args_summary": "(1, 0, None, 60003760, 0, 0, 0, 0, '', [(888001, 1)], '', 0)",
+                    "error": "UserError('ItemCannotBeContracted', {})",
+                },
+                "",
+                ui_state=step2_state,
+            )
+        )
+        # Complete scan without 888001 prunes it cleanly.
+        step3_pruned = oracle._absorb_step_item_metadata({
+            "session": sess_a,
+            "inventory_state": {
+                "station_inventory_complete": True,
+                "cargo_free_m3": 40.0,
+                "item_metadata_by_id": {},
+                "hangar_items": [],
+            },
+        })
+        self.assertNotIn("cached_item_metadata_by_id", step3_pruned["inventory_state"])
+        # Re-populate and verify session switch (shipid 1001 -> 1002) clears cache.
+        oracle._absorb_step_item_metadata(step1_state)
+        step4_switched = oracle._absorb_step_item_metadata({
+            "session": sess_b,
+            "inventory_state": {
+                "station_inventory_complete": False,
+                "cargo_free_m3": 40.0,
+                "item_metadata_by_id": {},
+            },
+        })
+        self.assertNotIn("cached_item_metadata_by_id", step4_switched["inventory_state"])
+
+        # 3. P2: NoActiveScannerProbes precondition verification.
+        probe_err = {
+            "service": "scanMgr",
+            "method": "ReconnectToLostProbes",
+            "args_summary": "()",
+            "error": "UserError('NoActiveScannerProbes', {})",
+        }
+        self.assertFalse(oracle.is_expected_user_error(probe_err, "", ui_state={}))
+        self.assertFalse(oracle.is_expected_user_error(probe_err, "", ui_state={"probe_state": {"active_probes": 2}}))
+        self.assertTrue(oracle.is_expected_user_error(probe_err, "", ui_state={"probe_state": {"active_probes": 0}}))
+
+        # 4. #1743: Venture destroyed during think window -> post-action Capsule (type_id=670) must never inherit stale Venture 16.5km range.
+        pre_venture = {
+            "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 1896914317},
+            "space": {
+                "in_space": True,
+                "ego": {"type_id": 32880, "group_id": 25},
+                "nearby_balls": [{"item_id": 1896914048, "distance_m": 1440.3}],
+            },
+            "ship_state": {
+                "ship_id": 1896914317,
+                "ship_type_id": None,
+                "max_target_range_m": 16500.0,
+                "max_locked_targets": 5,
+            },
+        }
+        post_capsule = {
+            "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 1896915248},
+            "space": {
+                "in_space": True,
+                "ego": {"type_id": 670, "group_id": 29},
+                "nearby_balls": [{"item_id": 1896914048, "distance_m": 1433.3}],
+            },
+            "ship_state": {
+                "ship_id": 1896915248,
+                "ship_type_id": None,
+                "max_target_range_m": None,
+                "max_locked_targets": 0,
+            },
+        }
+        merged_eval = playtester._select_live_skill_state(post_capsule, pre_venture)
+        self.assertIsNone((merged_eval.get("ship_state") or {}).get("max_target_range_m"))
+        cap_lock_err = {
+            "service": "dogmaIM",
+            "method": "AddTarget",
+            "args_summary": "(1896914048,)",
+            "error": "UserError('TargetTooFar', {'distance': 1432.97, 'targetname': 'Target', 'module': 670})",
+        }
+        self.assertTrue(
+            oracle.is_expected_user_error(
+                cap_lock_err,
+                "",
+                ui_state=merged_eval,
+                action={"type": "lock_target", "target": "1896914048"},
+            )
+        )
+        # Normal ship with 0.0 / None max_target_range_m still fails closed!
+        non_cap_zero = dict(post_capsule)
+        non_cap_zero["space"] = {
+            "in_space": True,
+            "ego": {"type_id": 32880, "group_id": 25},
+            "nearby_balls": [{"item_id": 1896914048, "distance_m": 1433.3}],
+        }
+        non_cap_zero["ship_state"] = {
+            "ship_id": 1896914317,
+            "ship_type_id": 32880,
+            "max_target_range_m": 0.0,
+            "max_locked_targets": 5,
+        }
+        self.assertFalse(oracle.is_expected_user_error(cap_lock_err, "", ui_state=non_cap_zero))
+
+        # 5. Polish: cat=0/grp=0 in nearby_balls without ballpark_item_ids AND Upwell groupID=1657 both fail closed.
+        cat_zero_not_in_bp_ids = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {"dockable_structures_loaded": True, "dockable_structure_ids": [], "structures_by_id": {}},
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": False,
+                "ballpark_ids_truncated": False,
+                "ballpark_item_ids": [60003760],
+                "nearby_balls": [
+                    {"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"},
+                    {"item_id": 40009077, "category_id": 2, "group_id": 7, "name": "Jita I"},
+                    {"item_id": 40009078, "category_id": 2, "group_id": 7, "name": "Jita II"},
+                    {"item_id": 50000002, "category_id": 0, "group_id": 0, "name": "Mystery Entity"},
+                ],
+            },
+        }
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                {
+                    "service": "stationSvc",
+                    "method": "Dock",
+                    "args_summary": "(50000002,)",
+                    "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 50000002 does not exist in current solar system 30000142'})",
+                },
+                "",
+                ui_state=cat_zero_not_in_bp_ids,
+            )
+        )
+        cat_zero_upwell_group = dict(cat_zero_not_in_bp_ids)
+        cat_zero_upwell_group["space"] = dict(cat_zero_not_in_bp_ids["space"])
+        cat_zero_upwell_group["space"]["nearby_balls"] = [
+            {"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"},
+            {"item_id": 1000000000888, "category_id": 0, "group_id": 1657, "name": "Fortizar"},
+        ]
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                {
+                    "service": "stationSvc",
+                    "method": "Dock",
+                    "args_summary": "(1000000000888,)",
+                    "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 1000000000888 does not exist in current solar system 30000142'})",
+                },
+                "",
+                ui_state=cat_zero_upwell_group,
+            )
+        )
+
+    def test_r4_flight_recorder_scoping_and_module_fit_tasklet_recovery(self):
+        sync_mod = playtester.sync_bugs_to_github
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tb_log = root / "tb.log"
+            srv_log = root / "srv.log"
+            tb_log.write_text("", encoding="utf-8")
+            srv_log.write_text("", encoding="utf-8")
+            shot = root / "shot.png"
+            shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+            clean_fr = {"log_exceptions": [], "quasar_errors": [], "macho_exceptions": []}
+            ui_snap = {
+                "session": {"charid": 90000001, "solarsystemid2": 30000142},
+                "wallet_state": {"isk_balance": 1000.0},
+            }
+            noop_dec = {"action": {"type": "wait"}, "bug_report": {"should_file": False}}
+
+            # (a) BF-R3-01: Same-step protocol_error + server_error do NOT share canon_dedup_key/storm_sig or drop server_error.
+            oracle_a = playtester.PlaytesterBugOracle(
+                worktree_dir=playtester.REPO_ROOT,
+                bug_queue_dir=root / "q_a",
+                memory=playtester.PlaytesterMemory(root / "mem_a.json"),
+                sync_github=False,
+            )
+            srv_log.write_text("PANIC main: unexpected state\n", encoding="utf-8")
+            q_both = oracle_a.evaluate_step(
+                step_num=1,
+                git_head="abcd1234",
+                decision=noop_dec,
+                exec_res={
+                    "action_ok": False,
+                    "flight_recorder": {
+                        "log_exceptions": [],
+                        "quasar_errors": [],
+                        "macho_exceptions": [
+                            {
+                                "service": "charMgr",
+                                "method": "GetPublicInfo",
+                                "args_summary": "(90000001,)",
+                                "error": "ServerException('AlphaBoom')",
+                            }
+                        ],
+                        "macho_calls": [
+                            {"service": "marketProxy", "method": "GetRegionBest", "status": "OK"},
+                            {
+                                "service": "charMgr",
+                                "method": "GetPublicInfo",
+                                "args_summary": "(90000001,)",
+                                "status": "ERR",
+                                "error": "ServerException('AlphaBoom')",
+                            },
+                        ],
+                    },
+                },
+                ui_snapshot=ui_snap,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb_log,
+                server_log=srv_log,
+                step_dir=root,
+                last_flight_recorder=clean_fr,
+            )
+            self.assertEqual(len(q_both), 2)
+            b_by_kind = {json.loads(p.read_text(encoding="utf-8"))["kind"]: json.loads(p.read_text(encoding="utf-8")) for p in q_both}
+            self.assertIn("protocol_error", b_by_kind)
+            self.assertIn("server_error", b_by_kind)
+            self.assertIsNone(sync_mod._extract_failing_rpc_identity(b_by_kind["server_error"]))
+            self.assertEqual(len(oracle_a._session_canonical_sig_counts), 2)
+
+            # (b) BF-R3-01: Exempted UserError in two steps + two distinct server_errors must NOT hijack or trip storm brake.
+            srv_log_b = root / "srv_b.log"
+            srv_log_b.write_text("", encoding="utf-8")
+            oracle_b = playtester.PlaytesterBugOracle(
+                worktree_dir=playtester.REPO_ROOT,
+                bug_queue_dir=root / "q_b",
+                memory=playtester.PlaytesterMemory(root / "mem_b.json"),
+                sync_github=False,
+                storm_brake_threshold=2,
+            )
+            exempt_buy = {
+                "service": "marketProxy",
+                "method": "PlaceBuyOrder",
+                "args_summary": "(60003760, 35825, 5000.0, 1, -1, 1, 0, 0, None)",
+                "error": "UserError('NotEnoughMoney', {'amount': 5000.0, 'balance': 1000.0})",
+            }
+            for idx, panic_msg in enumerate(("PANIC first_distinct_bug", "PANIC second_distinct_bug"), start=1):
+                srv_log_b.write_text(srv_log_b.read_text(encoding="utf-8") + f"{panic_msg}\n", encoding="utf-8")
+                q_srv = oracle_b.evaluate_step(
+                    step_num=idx,
+                    git_head="abcd1234",
+                    decision=noop_dec,
+                    exec_res={
+                        "action_ok": False,
+                        "flight_recorder": {
+                            "log_exceptions": [],
+                            "quasar_errors": [],
+                            "macho_exceptions": [exempt_buy],
+                            "macho_calls": [{**exempt_buy, "status": "ERR"}],
+                        },
+                    },
+                    ui_snapshot=ui_snap,
+                    screenshot_path=shot,
+                    burst_paths=[],
+                    traceback_log=tb_log,
+                    server_log=srv_log_b,
+                    step_dir=root,
+                    last_flight_recorder=clean_fr,
+                )
+                self.assertEqual(len(q_srv), 1)
+                srv_b = json.loads(q_srv[0].read_text(encoding="utf-8"))
+                self.assertEqual(srv_b["kind"], "server_error")
+                self.assertIsNone(sync_mod._extract_failing_rpc_identity(srv_b))
+            self.assertIsNone(oracle_b._session_storm_brake_reason)
+
+            # (c) BF-R3-01: Multiple macho_calls where [0] is non-exempt sample and [-1] is exempted -> scoped to [0].
+            srv_log_c = root / "srv_c.log"
+            srv_log_c.write_text("", encoding="utf-8")
+            oracle_c = playtester.PlaytesterBugOracle(
+                worktree_dir=playtester.REPO_ROOT,
+                bug_queue_dir=root / "q_c",
+                memory=playtester.PlaytesterMemory(root / "mem_c.json"),
+                sync_github=False,
+            )
+            sample_call = {
+                "service": "charMgr",
+                "method": "GetPublicInfo",
+                "args_summary": "(90000001,)",
+                "error": "ServerException('SampleFirst')",
+            }
+            q_multi = oracle_c.evaluate_step(
+                step_num=1,
+                git_head="abcd1234",
+                decision=noop_dec,
+                exec_res={
+                    "action_ok": False,
+                    "flight_recorder": {
+                        "log_exceptions": [],
+                        "quasar_errors": [],
+                        "macho_exceptions": [sample_call, exempt_buy],
+                        "macho_calls": [
+                            {**sample_call, "status": "ERR"},
+                            {**exempt_buy, "status": "ERR"},
+                        ],
+                    },
+                },
+                ui_snapshot=ui_snap,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb_log,
+                server_log=srv_log_c,
+                step_dir=root,
+                last_flight_recorder=clean_fr,
+            )
+            self.assertEqual(len(q_multi), 1)
+            multi_b = json.loads(q_multi[0].read_text(encoding="utf-8"))
+            self.assertEqual(
+                sync_mod._extract_failing_rpc_identity(multi_b),
+                ("charmgr", "getpublicinfo", "ServerException", "samplefirst"),
+            )
+
+            # (d) BF-R3-02: Tasklet traceback and string action_error recover ModuleFitFailed kwargs from flight_recorder;
+            # flag=27 on full rack & missing RPC metadata fail closed; recovered flag=0 passes on full rack.
+            full_hi_state = {
+                "ship_state": {
+                    "hi_slots": 3,
+                    "modules": [{"flag_id": 27}, {"flag_id": 28}, {"flag_id": 29}],
+                }
+            }
+            fit_reason = "Slot flag 30 (index 3) exceeds hull slot capacity (3) on Venture"
+            fit_err_str = f"invbroker.Add: UserError('ModuleFitFailed', {{'moduleName': 'Mining Laser I', 'reason': '{fit_reason}'}})"
+            fit_tb_hl = f"UserError: User error, msg=ModuleFitFailed, dict={{'reason': '{fit_reason}'}}"
+            fit_tb = (
+                "Traceback (most recent call last):\n"
+                '  File "packages/fitting/fittingslotcontroller.py", line 100, in TryFit\n'
+                "    invCache.Add()\n"
+                f"{fit_tb_hl}\n"
+            )
+            fr_fit_27 = {
+                "macho_exceptions": [],
+                "macho_calls": [
+                    {
+                        "service": "invbroker",
+                        "method": "Add",
+                        "args_summary": "(1001, 2002)",
+                        "kwargs": {"flag": 27},
+                        "status": "ERR",
+                        "error": f"UserError('ModuleFitFailed', {{'reason': '{fit_reason}'}})",
+                    }
+                ],
+            }
+            fr_fit_0 = {
+                "macho_exceptions": [],
+                "macho_calls": [
+                    {
+                        "service": "invbroker",
+                        "method": "Add",
+                        "args_summary": "(1001, 2002)",
+                        "kwargs": {"flag": 0},
+                        "status": "ERR",
+                        "error": f"UserError('ModuleFitFailed', {{'reason': '{fit_reason}'}})",
+                    }
+                ],
+            }
+            # String action_error channel
+            self.assertFalse(oracle_c.is_expected_user_error(fit_err_str, "", ui_state=full_hi_state, flight_recorder=fr_fit_27))
+            self.assertFalse(oracle_c.is_expected_user_error(fit_err_str, "", ui_state=full_hi_state, flight_recorder=None))
+            self.assertTrue(oracle_c.is_expected_user_error(fit_err_str, "", ui_state=full_hi_state, flight_recorder=fr_fit_0))
+            # Tasklet traceback channel (returns ignorable=False -> exemption exists; True -> not exempt / report bug)
+            self.assertTrue(
+                oracle_c.classify_ignorable_client_traceback(
+                    fit_tb_hl, fit_tb, "", ui_state=full_hi_state, flight_recorder=fr_fit_27
+                )[0]
+                is False
+            )
+            self.assertTrue(
+                oracle_c.classify_ignorable_client_traceback(
+                    fit_tb_hl, fit_tb, "", ui_state=full_hi_state, flight_recorder=None
+                )[0]
+                is False
+            )
+            self.assertTrue(
+                oracle_c.classify_ignorable_client_traceback(
+                    fit_tb_hl, fit_tb, "", ui_state=full_hi_state, flight_recorder=fr_fit_0
+                )[0]
+                is True
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

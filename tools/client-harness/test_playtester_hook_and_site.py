@@ -10558,6 +10558,101 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertNotIn("created_unix", cs_only_stale)
         self.assertNotIn("corp_age_s", cs_only_stale)
 
+    def test_dock_resolver_rejects_jita_i_planet_prefix_and_weak_non_dockables(self):
+        """Regression test (#1742): dock('Jita IV - Moon 4 - ...') must never resolve Planet Jita I (40009077)."""
+        hook = _load_hook_with_py2_stubs()
+        dists = {
+            40009077: 2.0e11,
+            40009002: 4.0e3,
+        }
+        bp_no_station = types.SimpleNamespace(
+            slimItems={
+                40009077: types.SimpleNamespace(groupID=7, categoryID=2, typeID=11, name="Jita I"),
+                40009002: types.SimpleNamespace(groupID=7, categoryID=2, typeID=11, name="Jita IV"),
+            },
+            GetBall=lambda bid: types.SimpleNamespace(surfaceDist=dists.get(int(bid), 0.0), mode=2),
+            GetSurfaceDist=lambda _sid, bid: dists.get(int(bid), 0.0),
+        )
+        bid, err = hook._resolve_space_command_item_id(
+            bp_no_station, 1001, "dock", "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+        )
+        self.assertEqual(bid, 0)
+        self.assertIsNotNone(err)
+
+        # When station 60003760 IS in slimItems (even via groupID=15 alone without categoryID), dock resolves it cleanly.
+        bp_no_station.slimItems[60003760] = types.SimpleNamespace(
+            groupID=15, categoryID=None, typeID=57, name="Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+        )
+        dists[60003760] = 5000.0
+        bid_ok, err_ok = hook._resolve_space_command_item_id(
+            bp_no_station, 1001, "dock", "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+        )
+        self.assertIsNone(err_ok)
+        self.assertEqual(bid_ok, 60003760)
+
+        # Reverse-substring match with groupID=15 and categoryID=None is also accepted for dock.
+        bp_group15_rev = types.SimpleNamespace(
+            slimItems={
+                40009077: types.SimpleNamespace(groupID=7, categoryID=2, typeID=11, name="Jita I"),
+                60003760: types.SimpleNamespace(groupID=15, categoryID=None, typeID=57, name="Jita IV"),
+            },
+            GetBall=lambda bid: types.SimpleNamespace(surfaceDist=dists.get(int(bid), 0.0), mode=2),
+            GetSurfaceDist=lambda _sid, bid: dists.get(int(bid), 0.0),
+        )
+        bid_rev, err_rev = hook._resolve_space_command_item_id(
+            bp_group15_rev, 1001, "dock", "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+        )
+        self.assertIsNone(err_rev)
+        self.assertEqual(bid_rev, 60003760)
+
+        # Empty-query dock resolves station via groupID=15 even when categoryID is None.
+        bp_empty_group15 = types.SimpleNamespace(
+            slimItems={
+                40009077: types.SimpleNamespace(groupID=7, categoryID=2, typeID=11, name="Jita I"),
+                60003760: types.SimpleNamespace(groupID=15, categoryID=None, typeID=57, name="Jita 4-4"),
+            },
+            GetBall=lambda bid: types.SimpleNamespace(surfaceDist=dists.get(int(bid), 0.0), mode=2),
+            GetSurfaceDist=lambda _sid, bid: dists.get(int(bid), 0.0),
+        )
+        bid_empty, err_empty = hook._resolve_space_command_item_id(bp_empty_group15, 1001, "dock", "")
+        self.assertIsNone(err_empty)
+        self.assertEqual(bid_empty, 60003760)
+
+    def test_collect_ship_dogma_state_resolves_capsule_zero_target_range_and_dogma_fallback(self):
+        """Regression test (#1743): post-ejection Capsule (670) populates ship_type_id and 0.0 max_target_range_m."""
+        hook = _load_hook_with_py2_stubs()
+        cap_item = types.SimpleNamespace(typeID=670, groupID=29, maxTargetRange=0.0, maxLockedTargets=0)
+        fake_dogma_loc = types.SimpleNamespace(dogmaItems={1896915248: cap_item})
+        fake_cdi = types.SimpleNamespace(GetDogmaLocation=lambda: fake_dogma_loc)
+        fake_godma = types.SimpleNamespace(stateManager=types.SimpleNamespace(invItems={}))
+        sm_obj = types.SimpleNamespace(services={"godma": fake_godma, "clientDogmaIM": fake_cdi})
+        st = hook._collect_ship_dogma_state(sm_obj, {"shipid": 1896915248, "charid": 90000001}, True)
+        self.assertEqual(st["ship_id"], 1896915248)
+        self.assertEqual(st["ship_type_id"], 670)
+        self.assertEqual(st["ship_group_id"], 29)
+        self.assertEqual(st["max_target_range_m"], 0.0)
+        self.assertEqual(st["max_locked_targets"], 0)
+
+        # Fallback to bp.slimItems.get(ship_id) when godma invItems, dogmaLocation, and GetBall lack ship typeID.
+        slim_cap = types.SimpleNamespace(typeID=670, groupID=29)
+        fake_bp_slims = types.SimpleNamespace(
+            GetBall=lambda _sid: types.SimpleNamespace(mode=2),
+            slimItems={1896915248: slim_cap},
+        )
+        fake_mic = types.SimpleNamespace(GetBallpark=lambda: fake_bp_slims)
+        sm_slim_fallback = types.SimpleNamespace(
+            services={
+                "godma": fake_godma,
+                "clientDogmaIM": types.SimpleNamespace(GetDogmaLocation=lambda: types.SimpleNamespace(dogmaItems={})),
+                "michelle": fake_mic,
+            }
+        )
+        st_slim = hook._collect_ship_dogma_state(
+            sm_slim_fallback, {"shipid": 1896915248, "charid": 90000001}, True
+        )
+        self.assertEqual(st_slim["ship_type_id"], 670)
+        self.assertEqual(st_slim["ship_group_id"], 29)
+
 
 if __name__ == "__main__":
     unittest.main()
