@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use crate::services::season_fsd::{
-    fsd_challenge_definitions, SeasonalChallengeDef, SeasonalChallengeDefExt,
+    fsd_challenge_definitions, merge_season_config_override, SeasonalChallengeDef,
+    SeasonalChallengeDefExt,
 };
 use crate::services::season_manager::{
     ensure_character_challenges_with_limit, get_current_activity_count, CharacterChallenge,
@@ -337,7 +338,7 @@ pub fn load_fsd_seasons_catalog_clean(
     if !snap.seasons_and_campaigns.seasons_catalog.is_empty() {
         let mut parsed = snap.seasons_and_campaigns.seasons_catalog.clone();
         if let Some(cfg) = &snap.seasons_and_campaigns.season_configuration {
-            apply_season_override(&mut parsed, cfg);
+            merge_season_config_override(&mut parsed, cfg, anchor_ft, false);
         }
         return parsed;
     }
@@ -453,30 +454,13 @@ pub fn load_fsd_seasons_catalog_clean(
     }
 
     if let Some(cfg) = &snap.seasons_and_campaigns.season_configuration {
-        apply_season_override(&mut out, cfg);
+        merge_season_config_override(&mut out, cfg, anchor_ft, false);
     }
     let multi = out.len() > 1;
     for cfg in out.values_mut() {
         cfg.multiple_season_running = multi;
     }
     out
-}
-
-fn apply_season_override(catalog: &mut BTreeMap<i64, SeasonConfig>, cfg: &SeasonConfig) {
-    let mut merged = catalog.get(&cfg.season_id).cloned().unwrap_or_default();
-    merged.season_id = cfg.season_id;
-    merged.max_active_challenges = cfg.max_active_challenges;
-    if cfg.max_season_points > 0 {
-        merged.max_season_points = cfg.max_season_points;
-    }
-    if !cfg.season_name.is_empty() {
-        merged.season_name = cfg.season_name.clone();
-    }
-    if cfg.end_time_ft > merged.end_time_ft {
-        merged.start_time_ft = cfg.start_time_ft;
-        merged.end_time_ft = cfg.end_time_ft;
-    }
-    catalog.insert(merged.season_id, merged);
 }
 
 /// Deterministic FSD season cadence epoch window `(start_ft, end_ft)` covering `now_ft`.

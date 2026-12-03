@@ -187,6 +187,54 @@ pub fn default_fsd_seasons(
     out
 }
 
+/// Merges an operator `season_configuration` override onto `catalog`.
+///
+/// When `cfg.season_id` is absent from `catalog` and `cfg.end_time_ft <= 0`, uses the active
+/// FSD cadence window for `anchor_ft` instead of `SeasonConfig::default()`'s stale 2024 epoch.
+pub(crate) fn merge_season_config_override(
+    catalog: &mut BTreeMap<i64, SeasonConfig>,
+    cfg: &SeasonConfig,
+    anchor_ft: i64,
+    alias_season_one: bool,
+) {
+    let mut merged = catalog.get(&cfg.season_id).cloned().unwrap_or_else(|| {
+        let (default_start_ft, default_end_ft) =
+            crate::services::season_manager::ops::active_fsd_epoch_window_ft(anchor_ft);
+        SeasonConfig {
+            season_id: cfg.season_id,
+            start_time_ft: if cfg.end_time_ft > 0 {
+                cfg.start_time_ft
+            } else {
+                default_start_ft
+            },
+            end_time_ft: if cfg.end_time_ft > 0 {
+                cfg.end_time_ft
+            } else {
+                default_end_ft
+            },
+            ..SeasonConfig::default()
+        }
+    });
+    merged.season_id = cfg.season_id;
+    merged.max_active_challenges = cfg.max_active_challenges;
+    if cfg.max_season_points > 0 {
+        merged.max_season_points = cfg.max_season_points;
+    }
+    if !cfg.season_name.is_empty() {
+        merged.season_name = cfg.season_name.clone();
+    }
+    if cfg.end_time_ft > merged.end_time_ft {
+        merged.start_time_ft = cfg.start_time_ft;
+        merged.end_time_ft = cfg.end_time_ft;
+    }
+    if alias_season_one {
+        catalog.insert(merged.season_id, merged.clone());
+        catalog.insert(1, merged);
+    } else {
+        catalog.insert(merged.season_id, merged);
+    }
+}
+
 pub fn load_seasons_catalog(
     snap: &eve_db::WorldStateSnapshot,
     sde: &eve_sde::SdeRegistry,
@@ -197,22 +245,8 @@ pub fn load_seasons_catalog(
     } else {
         default_fsd_seasons(sde, init_start_ft)
     };
-    if let Some(cfg) = snap.seasons_and_campaigns.season_configuration.clone() {
-        let mut merged = catalog.get(&cfg.season_id).cloned().unwrap_or_default();
-        merged.season_id = cfg.season_id;
-        merged.max_active_challenges = cfg.max_active_challenges;
-        if cfg.max_season_points > 0 {
-            merged.max_season_points = cfg.max_season_points;
-        }
-        if !cfg.season_name.is_empty() {
-            merged.season_name = cfg.season_name;
-        }
-        if cfg.end_time_ft > merged.end_time_ft {
-            merged.start_time_ft = cfg.start_time_ft;
-            merged.end_time_ft = cfg.end_time_ft;
-        }
-        catalog.insert(merged.season_id, merged.clone());
-        catalog.insert(1, merged);
+    if let Some(cfg) = &snap.seasons_and_campaigns.season_configuration {
+        merge_season_config_override(&mut catalog, cfg, init_start_ft, true);
     }
     catalog
 }
