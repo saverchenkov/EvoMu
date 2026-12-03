@@ -1355,6 +1355,28 @@ async fn issue_1073_set_module_online_and_activate_online_do_not_emit_effect_inf
         snap.module_online_states.insert(miner_id, false);
         snap.module_online_states.insert(mwd_id, false);
     });
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.spawn_ball_with_combat(
+        Ball {
+            id: ship_id,
+            type_id: 587,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1e6,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        },
+        CombatState {
+            capacitor: 400.0,
+            max_capacitor: 400.0,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("spawn in-space ship ball for issue_1073");
 
     let mut sess = SessionState::new(603);
     sess.user_id = Some(1);

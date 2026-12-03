@@ -1044,6 +1044,11 @@ async fn issue_1509_mercden_remote_repair_handles_missing_ball_stopped_actor_ove
         "max_capacitor must remain 100.0, got {}",
         cs_after_reinf.max_capacitor
     );
+    assert!(
+        (cs_after_reinf.capacitor - 180.0).abs() < 1e-6,
+        "overcharged capacitor must fully refund back to 180.0, got {}",
+        cs_after_reinf.capacitor
+    );
 
     // 3. Normal capacitor debit refunds back up to max_capacitor when repair fails.
     sys_h

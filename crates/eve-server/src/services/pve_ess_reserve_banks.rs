@@ -516,6 +516,16 @@ async fn force_decloak_on_ess_gate_activation(
     Ok(())
 }
 
+fn ess_system_unavailable_err(message: String) -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "SystemUnavailable",
+        message,
+        eve_proto::ClientError::CustomInfo(
+            "Solar system simulation is temporarily unavailable".to_owned(),
+        ),
+    )
+}
+
 pub async fn try_activate_ess_acceleration_gate(
     ctx: &ServerContext,
     char_id: CharacterId,
@@ -595,7 +605,14 @@ pub async fn try_activate_ess_acceleration_gate(
     {
         return Some(Err(err));
     }
-    let balls = sys_handle.list_balls().await.unwrap_or_default();
+    let balls = match sys_handle.list_balls().await {
+        Ok(balls) => balls,
+        Err(err) => {
+            return Some(Err(ess_system_unavailable_err(format!(
+                "Failed to inspect ESS gate grid balls for ship {ship_id}: {err}"
+            ))));
+        }
+    };
     let ess_pos = balls
         .iter()
         .find(|b| is_ess_beacon_ball(b, sys_id))
@@ -647,13 +664,9 @@ pub async fn try_activate_ess_acceleration_gate(
                     err,
                 )
             }
-            _ => BridgeRpcError::with_client_error(
-                "SystemUnavailable",
-                format!("Failed to initiate ESS gate warp for ship {ship_id}: {err}"),
-                eve_proto::ClientError::CustomInfo(
-                    "Solar system simulation is temporarily unavailable".to_owned(),
-                ),
-            ),
+            _ => ess_system_unavailable_err(format!(
+                "Failed to initiate ESS gate warp for ship {ship_id}: {err}"
+            )),
         };
         return Some(Err(mapped));
     }

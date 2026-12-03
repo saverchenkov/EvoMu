@@ -2430,30 +2430,18 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
             ));
         }
     }
+    let mut pre_debit_cap = 0.0_f64;
     if cap_need > 0.0 {
-        let debit_result = std::sync::Arc::new(std::sync::Mutex::new(Err(0.0_f64)));
-        let debit_slot = std::sync::Arc::clone(&debit_result);
-        let modified = sys
-            .modify_combat_state(ship_id, move |cs| {
-                if cs.capacitor + 1e-4 < cap_need {
-                    *debit_slot.lock().unwrap_or_else(|e| e.into_inner()) = Err(cs.capacitor);
-                } else {
-                    cs.capacitor = (cs.capacitor - cap_need).max(0.0);
-                    *debit_slot.lock().unwrap_or_else(|e| e.into_inner()) = Ok(());
-                }
-            })
-            .await;
-        match modified {
-            Ok(Some(_)) => {
-                if let Err(cur_cap) = *debit_result.lock().unwrap_or_else(|e| e.into_inner()) {
-                    return Err(BridgeRpcError::not_enough_capacitor(
-                        Some(ship_id),
-                        &mod_type.name,
-                        cap_need,
-                        cur_cap,
-                        "Not enough capacitor to activate module",
-                    ));
-                }
+        match sys.try_debit_capacitor_unclamped(ship_id, cap_need).await {
+            Ok(Some(Ok(prev_cap))) => pre_debit_cap = prev_cap,
+            Ok(Some(Err(cur_cap))) => {
+                return Err(BridgeRpcError::not_enough_capacitor(
+                    Some(ship_id),
+                    &mod_type.name,
+                    cap_need,
+                    cur_cap,
+                    "Not enough capacitor to activate module",
+                ));
             }
             Ok(None) => {
                 return Err(BridgeRpcError::ship_not_in_space(
@@ -2476,7 +2464,11 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
         Ok(res) => res,
         Err(err) => {
             if cap_need > 0.0 {
-                if let Err(refund_err) = sys.add_capacitor_clamped(ship_id, cap_need).await {
+                // Restore capacitor using `pre_debit_cap` as the ceiling floor so overcharged
+                // capacitor pools above `max_capacitor` are conserved on rollback.
+                if let Err(refund_err) =
+                    sys.add_capacitor_with_ceiling(ship_id, cap_need, pre_debit_cap).await
+                {
                     tracing::warn!(
                         char_id,
                         ship_id,

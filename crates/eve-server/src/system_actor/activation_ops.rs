@@ -1217,6 +1217,87 @@ fn handle_add_capacitor_clamped(
     Ok(updated_cap)
 }
 
+/// Shared non-recomputing capacitor mutation helper that preserves overcharged pools above
+/// `max_capacitor` (unlike `commit_combat_state_update`, which invokes `recompute_ball_attributes`).
+fn mutate_capacitor_preserving_overcharge<R, E>(
+    exec_ctx: &mut ActorExecCtx<'_>,
+    ball_id: BallId,
+    op: impl FnOnce(&mut eve_destiny::CombatState, f64) -> Result<(bool, R), E>,
+) -> Option<Result<R, E>> {
+    if !exec_ctx.ballpark.balls.contains_key(&ball_id) {
+        return None;
+    }
+    let eff_cap_max = exec_ctx
+        .ballpark
+        .combat_states
+        .get(&ball_id)
+        .and_then(|cs| effective_cap_max_for_ball(exec_ctx.actor_st, ball_id, cs));
+    let cs = exec_ctx.ballpark.combat_states.get_mut(&ball_id)?;
+    let (_, proj_max_cap) = cycles_tackle::projected_capacitor_values(cs, eff_cap_max);
+    if eff_cap_max.is_some() {
+        cs.max_capacitor = proj_max_cap;
+    }
+    match op(cs, proj_max_cap) {
+        Ok((persist, val)) => {
+            if persist && exec_ctx.actor_st.db_opt.is_some() {
+                exec_ctx.post_unlock_ops.push_ship_combat_hp(post_unlock::CombatHpDbUpdate {
+                    ball_id,
+                    combat_state: cs.clone(),
+                    expected_system: Some(exec_ctx.solar_system_id),
+                    require_persisted_entity: true,
+                });
+            }
+            Some(Ok(val))
+        }
+        Err(err_val) => Some(Err(err_val)),
+    }
+}
+
+fn handle_try_debit_capacitor_unclamped(
+    exec_ctx: &mut ActorExecCtx<'_>,
+    ball_id: BallId,
+    amount: f64,
+) -> Result<Option<Result<f64, f64>>, String> {
+    if !amount.is_finite() || amount < 0.0 {
+        return Err(format!("Invalid non-negative capacitor debit amount: {amount}"));
+    }
+    Ok(mutate_capacitor_preserving_overcharge(exec_ctx, ball_id, |cs, _| {
+        if cs.capacitor + 1e-4 < amount {
+            return Err(cs.capacitor);
+        }
+        let prev_cap = cs.capacitor;
+        if amount > 0.0 {
+            cs.capacitor = (prev_cap - amount).max(0.0);
+        }
+        Ok((amount > 0.0, prev_cap))
+    }))
+}
+
+fn handle_add_capacitor_with_ceiling(
+    exec_ctx: &mut ActorExecCtx<'_>,
+    ball_id: BallId,
+    delta: f64,
+    ceiling_floor: f64,
+) -> Result<f64, String> {
+    if !delta.is_finite() || delta < 0.0 {
+        return Err(format!("Invalid non-negative capacitor credit delta: {delta}"));
+    }
+    if !ceiling_floor.is_finite() {
+        return Err(format!("Invalid capacitor ceiling floor: {ceiling_floor}"));
+    }
+    match mutate_capacitor_preserving_overcharge(exec_ctx, ball_id, |cs, proj_max_cap| {
+        let ceiling = proj_max_cap.max(cs.capacitor).max(ceiling_floor).max(0.0);
+        if delta > 0.0 {
+            cs.capacitor = (cs.capacitor + delta).min(ceiling);
+        }
+        Ok::<_, ()>((delta > 0.0, cs.capacitor))
+    }) {
+        Some(Ok(updated)) => Ok(updated),
+        Some(Err(())) => unreachable!("capacitor ceiling addition does not return Err"),
+        None => Err(format!("Ball {ball_id} is not in space with combat state")),
+    }
+}
+
 pub(in crate::system_actor) fn handle_activation_and_movement_command(
     exec_ctx: &mut ActorExecCtx<'_>,
     cmd: SystemCommand,
@@ -1462,6 +1543,16 @@ pub(in crate::system_actor) fn handle_activation_and_movement_command(
         }
         SystemCommand::AddCapacitorClamped { ball_id, delta, reply } => {
             let res = handle_add_capacitor_clamped(exec_ctx, ball_id, delta);
+            defer_cmd_reply(exec_ctx, reply, res);
+            None
+        }
+        SystemCommand::TryDebitCapacitorUnclamped { ball_id, amount, reply } => {
+            let res = handle_try_debit_capacitor_unclamped(exec_ctx, ball_id, amount);
+            defer_cmd_reply(exec_ctx, reply, res);
+            None
+        }
+        SystemCommand::AddCapacitorWithCeiling { ball_id, delta, ceiling_floor, reply } => {
+            let res = handle_add_capacitor_with_ceiling(exec_ctx, ball_id, delta, ceiling_floor);
             defer_cmd_reply(exec_ctx, reply, res);
             None
         }
@@ -1761,6 +1852,32 @@ impl SystemHandle {
     pub async fn add_capacitor_clamped(&self, ball_id: BallId, delta: f64) -> Result<f64, String> {
         super::protection::call_actor_result(self, "AddCapacitorClamped", |reply| {
             SystemCommand::AddCapacitorClamped { ball_id, delta, reply }
+        })
+        .await
+    }
+
+    /// Checks and debits capacitor atomically without clamping overcharged pools down to `max_capacitor`.
+    pub async fn try_debit_capacitor_unclamped(
+        &self,
+        ball_id: BallId,
+        amount: f64,
+    ) -> Result<Option<Result<f64, f64>>, String> {
+        super::protection::call_actor_result(self, "TryDebitCapacitorUnclamped", |reply| {
+            SystemCommand::TryDebitCapacitorUnclamped { ball_id, amount, reply }
+        })
+        .await
+    }
+
+    /// Adds a capacitor delta bounded by `max(proj_max_cap, current_cap, ceiling_floor)` so failed
+    /// pre-debit operations can restore an overcharged pool without inflating `max_capacitor`.
+    pub async fn add_capacitor_with_ceiling(
+        &self,
+        ball_id: BallId,
+        delta: f64,
+        ceiling_floor: f64,
+    ) -> Result<f64, String> {
+        super::protection::call_actor_result(self, "AddCapacitorWithCeiling", |reply| {
+            SystemCommand::AddCapacitorWithCeiling { ball_id, delta, ceiling_floor, reply }
         })
         .await
     }

@@ -2059,4 +2059,109 @@ async fn issue_1509_gh1509_t1_03_validate_before_stopping_cycles_retry_and_canon
         !stopped_actors.contains(&(sys_id, cpu_a_id)),
         "failed remove_module_cycle must NOT record (sys_id, mid) in stopped_actor_mods"
     );
+
+    // GH1509-T1-R3-02 (1): Failing `mining_cycle::deactivate` must fail closed before recording
+    // `stopped_mining_mods` or committing DB `module_online_states[mid] = false`.
+    let race_sys = ctx.systems.get_or_spawn(sys_id);
+    let race_mid = 960_950_777_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            race_mid,
+            fitted_item(race_mid, 996_960, char_id, ship_id, InventoryFlag::LoSlot1, 1),
+        );
+        snap.module_online_states.insert(race_mid, true);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    let _ = race_sys.try_insert_mining_cycle_sync(crate::services::mining_cycle::ActiveMiningCycle {
+        char_id: char_id + 1,
+        ship_id,
+        module_id: race_mid,
+        target_id: 40_000_001,
+        solar_system_id: sys_id,
+        kind: crate::services::mining_cycle::MiningKind::Asteroid,
+        effect_name: "miningLaser".into(),
+        cycle_start_ms: 0,
+        duration_ms: 60_000,
+    });
+    let mut mining_fail_set = HashSet::new();
+    let mut actor_fail_set = HashSet::new();
+    let mut fail_rem = None;
+    let prep_mining_err =
+        prepare_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, race_mid)
+            .await
+            .expect("prepare mining fail-closed case");
+    let offline_mining_err =
+        commit_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, race_mid, prep_mining_err)
+            .await
+            .expect_err("failing mining deactivation must abort TakeModuleOffline before DB commit");
+    assert!(!offline_mining_err.code.is_empty());
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.module_online_states.get(&race_mid).copied()),
+        Some(true),
+        "DB online state must stay true when mining deactivation errors"
+    );
+    let direct_stop_err = stop_cycles_before_offline_commit(
+        &ctx,
+        Some(&race_sys),
+        char_id,
+        ship_id,
+        race_mid,
+        &[race_mid],
+        &mut mining_fail_set,
+        &mut actor_fail_set,
+        &mut fail_rem,
+    )
+    .await
+    .expect_err("direct stop_cycles_before_offline_commit must propagate mining error");
+    assert!(!direct_stop_err.code.is_empty());
+    assert!(
+        !mining_fail_set.contains(&race_mid),
+        "failed mining deactivation must NOT insert module into stopped_mining_mods"
+    );
+    let _ = race_sys.remove_mining_cycle_sync(race_mid);
+
+    // GH1509-T1-R3-02 (2): Concurrent cycle restart between pre-commit stop and DB commit must
+    // still be cleared by the post-commit sweep so no offline module keeps an active cycle.
+    for _ in 0..8 {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.module_online_states.insert(race_mid, true);
+        });
+        ctx.invalidate_ship_fitting(ship_id);
+        race_sys.add_module_cycle(add_cycle(race_mid)).await.unwrap();
+        let prep_race =
+            prepare_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, race_mid)
+                .await
+                .expect("prepare TOCTOU race");
+        let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_clone = std::sync::Arc::clone(&done_flag);
+        let racer_sys = race_sys.clone();
+        let racer_ctx = ctx.clone();
+        let race_cycle = add_cycle(race_mid);
+        let racer = tokio::spawn(async move {
+            while !done_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                let is_still_online = racer_ctx
+                    .db
+                    .with_snapshot(|s| s.module_online_states.get(&race_mid).copied().unwrap_or(false));
+                if is_still_online {
+                    let _ = racer_sys.add_module_cycle(race_cycle.clone()).await;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let res =
+            commit_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, race_mid, prep_race)
+                .await;
+        done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        racer.await.unwrap();
+        if res.is_ok() {
+            assert_eq!(
+                ctx.db.with_snapshot(|s| s.module_online_states.get(&race_mid).copied()),
+                Some(false)
+            );
+            assert!(
+                !race_sys.has_active_module_cycle_sync(ship_id, race_mid),
+                "post-commit sweep must leave zero active actor cycles on an offlined module"
+            );
+        }
+    }
 }

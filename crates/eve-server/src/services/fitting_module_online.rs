@@ -556,18 +556,14 @@ async fn stop_cycles_before_offline_commit(
     primary_rem_delay: &mut Option<f64>,
 ) -> Result<(), BridgeRpcError> {
     for &mid in module_ids {
-        if stopped_mining_mods.insert(mid) {
-            if let Some(Err(err)) =
-                crate::services::mining_cycle::deactivate(ctx, char_id, Some(ship_id), mid).await
+        if !stopped_mining_mods.contains(&mid) {
+            // Only mark stopped after mining deactivation succeeds; fail closed on `Some(Err)`.
+            match crate::services::mining_cycle::deactivate(ctx, char_id, Some(ship_id), mid).await
             {
-                tracing::warn!(
-                    char_id,
-                    ship_id,
-                    module_id = mid,
-                    code = %err.code,
-                    error = %err.message,
-                    "TakeModuleOffline failed to deactivate mining cycle before DB commit"
-                );
+                Some(Err(err)) => return Err(err),
+                None | Some(Ok(_)) => {
+                    stopped_mining_mods.insert(mid);
+                }
             }
         }
         if let Some(sys) = sys_opt {
@@ -591,6 +587,57 @@ async fn stop_cycles_before_offline_commit(
         }
     }
     Ok(())
+}
+
+/// Validates and derives the live cascade offline list from a read-only snapshot view.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn validate_and_derive_offline_cascade_in_snap(
+    snap: &WorldStateSnapshot,
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    ship_id: i64,
+    module_id: i64,
+    external: &crate::router::ShipFittingExternalInputs,
+) -> Result<
+    (
+        ValidatedShipModule,
+        eve_dogma::ShipFittingEngine,
+        BTreeMap<u16, f64>,
+        BTreeMap<u16, f64>,
+        Vec<i64>,
+        Option<u32>,
+    ),
+    BridgeRpcError,
+> {
+    let v =
+        validate_ship_module_online_offline_in_snap(snap, ctx, session, char_id, ship_id, module_id)?;
+    if v.is_burned && !v.is_docked {
+        return Err(module_burned_out_err(format!(
+            "Module {module_id} is burned out and cannot be offlined in space"
+        )));
+    }
+    let (live_fit, before_attrs, after_attrs, live_offline_ids) =
+        recompute_take_module_offline_in_snap(
+            snap,
+            ctx,
+            char_id,
+            ship_id,
+            module_id,
+            v.mod_type_id,
+            external,
+        )?;
+    let commit_sys_id = session
+        .solar_system_id
+        .or((v.solar_system_id > 0).then_some(v.solar_system_id));
+    Ok((
+        v,
+        live_fit,
+        before_attrs,
+        after_attrs,
+        live_offline_ids,
+        commit_sys_id,
+    ))
 }
 
 /// Persists a validated `TakeModuleOffline` transition and emits cycle/EWAR/Godma updates.
@@ -641,88 +688,90 @@ pub(crate) async fn commit_dogma_take_module_offline(
             fit.ship.type_id,
             &fit.gang_bursts,
         );
-        let outcome = ctx.db.try_with_mut_snapshot(
-            |snap| -> Result<OfflineCommitOutcome, BridgeRpcError> {
-                // ECO-94 / ECO-97: validate and recompute the live cascade BEFORE stopping any
-                // mining or actor cycles so failed commits and resolved cascades never kill live cycles.
-                let v = validate_ship_module_online_offline_in_snap(
-                    snap, ctx, session, char_id, ship_id, module_id,
-                )?;
-                if v.is_burned && !v.is_docked {
-                    return Err(module_burned_out_err(format!(
-                        "Module {module_id} is burned out and cannot be offlined in space"
-                    )));
-                }
-                let (live_fit, before_attrs, after_attrs, live_offline_ids) =
-                    recompute_take_module_offline_in_snap(
-                        snap,
-                        ctx,
-                        char_id,
-                        ship_id,
-                        module_id,
-                        v.mod_type_id,
-                        &external,
+        // Attempt 0 runs read-only without acquiring the DB writer mutex because no cycles have
+        // been stopped yet; subsequent attempts take `try_with_mut_snapshot` to commit atomically.
+        let outcome = if attempt == 0 {
+            ctx.db.with_snapshot(|snap| -> Result<OfflineCommitOutcome, BridgeRpcError> {
+                let (_, _, _, _, live_offline_ids, commit_sys_id) =
+                    validate_and_derive_offline_cascade_in_snap(
+                        snap, ctx, session, char_id, ship_id, module_id, &external,
                     )?;
-                let commit_sys_id = session
-                    .solar_system_id
-                    .or((v.solar_system_id > 0).then_some(v.solar_system_id));
-                let missing: Vec<i64> = std::iter::once(module_id)
-                    .chain(live_offline_ids.iter().copied())
-                    .filter(|mid| {
-                        !stopped_mining_mods.contains(mid)
+                let mut stop_mod_ids = Vec::with_capacity(1 + live_offline_ids.len());
+                stop_mod_ids.push(module_id);
+                stop_mod_ids.extend(live_offline_ids);
+                Ok(OfflineCommitOutcome::NeedsActorStop {
+                    stop_mod_ids,
+                    eff_sys_id: commit_sys_id,
+                })
+            })?
+        } else {
+            ctx.db.try_with_mut_snapshot(
+                |snap| -> Result<OfflineCommitOutcome, BridgeRpcError> {
+                    // ECO-94 / ECO-97: validate and recompute the live cascade BEFORE stopping any
+                    // mining or actor cycles so failed commits and resolved cascades never kill live cycles.
+                    let (v, live_fit, before_attrs, after_attrs, live_offline_ids, commit_sys_id) =
+                        validate_and_derive_offline_cascade_in_snap(
+                            snap, ctx, session, char_id, ship_id, module_id, &external,
+                        )?;
+                    let mut missing = Vec::new();
+                    for mid in std::iter::once(module_id).chain(live_offline_ids.iter().copied()) {
+                        if !stopped_mining_mods.contains(&mid)
                             || commit_sys_id.is_some_and(|sid| {
                                 last_checked_absent_sys_id != Some(sid)
-                                    && !stopped_actor_mods.contains(&(sid, *mid))
+                                    && !stopped_actor_mods.contains(&(sid, mid))
                             })
-                    })
-                    .collect();
-                if !missing.is_empty() {
-                    if attempt + 1 >= MAX_OFFLINE_COMMIT_ATTEMPTS {
-                        let msg = format!(
-                            "Ship {ship_id} fitting changed concurrently while stopping cycles for module {module_id}; please retry"
-                        );
-                        return Err(BridgeRpcError::with_client_error(
-                            "FittingConflictRetry",
-                            msg.clone(),
-                            ClientError::CustomInfo(msg),
-                        ));
+                        {
+                            missing.push(mid);
+                        }
                     }
-                    return Ok(OfflineCommitOutcome::NeedsActorStop {
-                        stop_mod_ids: missing,
-                        eff_sys_id: commit_sys_id,
-                    });
-                }
-                snap.module_online_states.insert(module_id, false);
-                snap.clear_module_active_state(module_id);
-                ServerContext::clear_persisted_module_overload(snap, ship_id, module_id);
-                for &mid in &live_offline_ids {
-                    snap.module_online_states.insert(mid, false);
-                    snap.clear_module_active_state(mid);
-                    ServerContext::clear_persisted_module_overload(snap, ship_id, mid);
-                }
-                if snap
-                    .sov_runtime
-                    .entosis_active_links
-                    .get(&ship_id)
-                    .is_some_and(|l| {
-                        l.module_id == module_id || live_offline_ids.contains(&l.module_id)
-                    })
-                {
-                    if let Some(link) = snap.sov_runtime.entosis_active_links.remove(&ship_id) {
-                        snap.sov_runtime
-                            .entosis_target_cycles
-                            .remove(&(link.target_id, ship_id));
+                    if !missing.is_empty() {
+                        if attempt + 1 >= MAX_OFFLINE_COMMIT_ATTEMPTS {
+                            let msg = format!(
+                                "Ship {ship_id} fitting changed concurrently while stopping cycles for module {module_id}; please retry"
+                            );
+                            return Err(BridgeRpcError::with_client_error(
+                                "FittingConflictRetry",
+                                msg.clone(),
+                                ClientError::CustomInfo(msg),
+                            ));
+                        }
+                        return Ok(OfflineCommitOutcome::NeedsActorStop {
+                            stop_mod_ids: missing,
+                            eff_sys_id: commit_sys_id,
+                        });
                     }
-                }
-                Ok(OfflineCommitOutcome::Committed {
-                    validated: v,
-                    live_fit,
-                    before_ship_attrs: before_attrs,
-                    after_ship_attrs: after_attrs,
-                    committed_offline_ids: live_offline_ids,
-                })
-            },
-        )?;
+                    snap.module_online_states.insert(module_id, false);
+                    snap.clear_module_active_state(module_id);
+                    ServerContext::clear_persisted_module_overload(snap, ship_id, module_id);
+                    for &mid in &live_offline_ids {
+                        snap.module_online_states.insert(mid, false);
+                        snap.clear_module_active_state(mid);
+                        ServerContext::clear_persisted_module_overload(snap, ship_id, mid);
+                    }
+                    if snap
+                        .sov_runtime
+                        .entosis_active_links
+                        .get(&ship_id)
+                        .is_some_and(|l| {
+                            l.module_id == module_id || live_offline_ids.contains(&l.module_id)
+                        })
+                    {
+                        if let Some(link) = snap.sov_runtime.entosis_active_links.remove(&ship_id) {
+                            snap.sov_runtime
+                                .entosis_target_cycles
+                                .remove(&(link.target_id, ship_id));
+                        }
+                    }
+                    Ok(OfflineCommitOutcome::Committed {
+                        validated: v,
+                        live_fit,
+                        before_ship_attrs: before_attrs,
+                        after_ship_attrs: after_attrs,
+                        committed_offline_ids: live_offline_ids,
+                    })
+                },
+            )?
+        };
         match outcome {
             OfflineCommitOutcome::NeedsActorStop {
                 stop_mod_ids,
@@ -756,6 +805,9 @@ pub(crate) async fn commit_dogma_take_module_offline(
         }
     };
 
+    // Immediately drop cached fit before post-commit sweeps so concurrent `Activate` sees offline state.
+    ctx.invalidate_ship_fitting_cache_only(ship_id);
+
     if let Some(m_tid) = was_active_type {
         let mod_state = live_fit.build_effective_module_state(module_id, m_tid, false, &ctx.sde);
         let react_delay_ms = mod_state.get_attribute(ATTR_REACTIVATION_DELAY, &ctx.sde);
@@ -769,7 +821,39 @@ pub(crate) async fn commit_dogma_take_module_offline(
     let eff_sys_id = session
         .solar_system_id
         .or((committed.solar_system_id > 0).then_some(committed.solar_system_id));
+    let eff_sys_handle = eff_sys_id.and_then(|sys_id| ctx.systems.get_handle(sys_id));
+    // Post-commit idempotent cycle cleanup closes any TOCTOU window where an `Activate` started a
+    // cycle between pre-commit stop and the DB commit (`GH1509-T1-R3-02`).
     for &mid in &cleanup_mods {
+        if let Some(Err(err)) =
+            crate::services::mining_cycle::deactivate(ctx, char_id, Some(ship_id), mid).await
+        {
+            tracing::warn!(
+                char_id,
+                ship_id,
+                module_id = mid,
+                code = %err.code,
+                error = %err.message,
+                "TakeModuleOffline post-commit mining cycle cleanup failed"
+            );
+        }
+        if let Some(ref sys) = eff_sys_handle {
+            match sys.remove_module_cycle(ship_id, mid).await {
+                Ok(Some(rem_delay)) if mid == module_id && primary_rem_delay.is_none() => {
+                    primary_rem_delay = Some(rem_delay);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        char_id,
+                        ship_id,
+                        module_id = mid,
+                        error = %err,
+                        "TakeModuleOffline post-commit actor cycle cleanup failed"
+                    );
+                }
+            }
+        }
         if let Some(sys_id) = eff_sys_id {
             ctx.systems
                 .unregister_external_active_module(sys_id, ship_id, mid);

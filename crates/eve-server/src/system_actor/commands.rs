@@ -487,6 +487,22 @@ pub enum SystemCommand {
         delta: f64,
         reply: oneshot::Sender<Result<f64, String>>,
     },
+    /// Atomically checks and debits `amount` capacitor without clamping an overcharged pool down
+    /// to `max_capacitor`, returning `Ok(None)` when the ship ball/combat state is absent,
+    /// `Ok(Some(Err(cur_cap)))` when short, or `Ok(Some(Ok(pre_debit_cap)))` on success.
+    TryDebitCapacitorUnclamped {
+        ball_id: BallId,
+        amount: f64,
+        reply: oneshot::Sender<Result<Option<Result<f64, f64>>, String>>,
+    },
+    /// Adds capacitor up to `max(proj_max_cap, current_cap, ceiling_floor)` without inflating
+    /// `max_capacitor` or clamping an overcharged ship down on rollback.
+    AddCapacitorWithCeiling {
+        ball_id: BallId,
+        delta: f64,
+        ceiling_floor: f64,
+        reply: oneshot::Sender<Result<f64, String>>,
+    },
     SetMovementModeBreakingProtection {
         ball_id: BallId,
         char_id: Option<CharacterId>,
@@ -1663,6 +1679,8 @@ impl SystemCommand {
             ActivateModuleCycleAtomic,
             CommitLancerActivationAtomic,
             AddCapacitorClamped,
+            TryDebitCapacitorUnclamped,
+            AddCapacitorWithCeiling,
             SetMovementModeBreakingProtection,
             SetWarpMovementModeBreakingProtection,
             SetSpeedFractionBreakingProtection,

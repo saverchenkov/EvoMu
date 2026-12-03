@@ -1255,7 +1255,14 @@ impl ServerContext {
             ) {
                 // Purge items left orphaned inside removed starter ship `100_000_001`
                 // across persistent SQLite `--seed-demo` restarts (GH `#1371`).
-                snap.items.retain(|_, item| item.location_id != 100_000_001);
+                let orphan_ids: Vec<i64> = snap
+                    .items
+                    .items_in_location(100_000_001)
+                    .map(|item| item.item_id)
+                    .collect();
+                for orphan_id in orphan_ids {
+                    snap.remove_system_cleanup_item(orphan_id);
+                }
                 snap.transient_items
                     .retain(|_, item| item.location_id != 100_000_001);
             }
@@ -1839,52 +1846,61 @@ impl ServerContext {
     fn decay_expired_jetcans_and_moon_extractions(&self, now: u64) {
         let mut balls_to_remove: Vec<(u32, i64)> = Vec::new();
         let has_space_decay = self.db.with_snapshot(|snap| {
-            snap.items.values().any(|it| {
-                it.type_id == 23
-                    && it.flag == eve_db::InventoryFlag::None
-                    && (30_000_000..=33_000_000).contains(&it.location_id)
-                    && !crate::services::pve_homefront_runtime::is_active_homefront_space_object_in_snap(
-                        snap,
-                        it.item_id,
-                    )
-                    && snap
-                        .sp6_lifecycle
-                        .space_object_meta
-                        .get(&it.item_id)
-                        .and_then(|m| m.created_unix)
+            snap.sp6_lifecycle
+                .space_object_meta
+                .iter()
+                .any(|(&obj_id, meta)| {
+                    meta.created_unix
                         .is_some_and(|c| now >= c.saturating_add(3600))
-            }) || snap.moon_extractions.values().any(|e| {
-                e.status != "Decayed" && e.status != "Cancelled" && now >= e.natural_decay_unix
-            })
+                        && snap.items.get(&obj_id).is_some_and(|it| {
+                            it.type_id == 23
+                                && it.flag == eve_db::InventoryFlag::None
+                                && (30_000_000..=33_000_000).contains(&it.location_id)
+                        })
+                        && !crate::services::pve_homefront_runtime::is_active_homefront_space_object_in_snap(
+                            snap,
+                            obj_id,
+                        )
+                })
+                || snap.moon_extractions.values().any(|e| {
+                    e.status != "Decayed" && e.status != "Cancelled" && now >= e.natural_decay_unix
+                })
         });
         if has_space_decay {
             self.db.with_mut_snapshot(|snap| {
                 // Despawn Cargo Containers (`type_id = 23`) in space (`InventoryFlag::None`) after 3600s (`feat:mining.jetcan-mining`).
                 let expired_jetcans: Vec<(i64, u32)> = snap
-                    .items
-                    .values()
-                    .filter(|item| {
-                        item.type_id == 23
+                    .sp6_lifecycle
+                    .space_object_meta
+                    .iter()
+                    .filter(|(_, meta)| {
+                        meta.created_unix
+                            .is_some_and(|created| now >= created.saturating_add(3600))
+                    })
+                    .filter_map(|(&obj_id, _)| {
+                        let item = snap.items.get(&obj_id)?;
+                        (item.type_id == 23
                             && item.flag == eve_db::InventoryFlag::None
                             && (30_000_000..=33_000_000).contains(&item.location_id)
                             && !crate::services::pve_homefront_runtime::is_active_homefront_space_object_in_snap(
                                 snap,
-                                item.item_id,
-                            )
-                            && snap
-                                .sp6_lifecycle
-                                .space_object_meta
-                                .get(&item.item_id)
-                                .and_then(|m| m.created_unix)
-                                .is_some_and(|created| now >= created.saturating_add(3600))
+                                obj_id,
+                            ))
+                        .then_some((obj_id, item.location_id as u32))
                     })
-                    .map(|item| (item.item_id, item.location_id as u32))
                     .collect();
 
                 for (jetcan_id, sys_id) in expired_jetcans {
-                    snap.items.remove(&jetcan_id);
+                    snap.remove_system_cleanup_item(jetcan_id);
                     snap.sp6_lifecycle.space_object_meta.remove(&jetcan_id);
-                    snap.items.retain(|_, item| item.location_id != jetcan_id);
+                    let child_ids: Vec<i64> = snap
+                        .items
+                        .items_in_location(jetcan_id)
+                        .map(|item| item.item_id)
+                        .collect();
+                    for child_id in child_ids {
+                        snap.remove_system_cleanup_item(child_id);
+                    }
                     balls_to_remove.push((sys_id, jetcan_id));
                 }
 
