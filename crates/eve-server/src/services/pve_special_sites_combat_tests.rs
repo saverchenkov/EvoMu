@@ -2729,6 +2729,152 @@ async fn seasonal_site_details_and_cooldowns_use_quasar_blobs_and_reject_corrupt
             "{corrupt-cd".to_string(),
         );
         assert!(try_load_seasonal_system_cooldown(snap, sys_id).is_err());
+
+        // R1517-02: Deleting site_1 when legacy owner_notes contains stale {site_1, site_2} must NOT
+        // overwrite newer quasar_state_blobs[site_2], and corrupt legacy notes must fail before mutating.
+        let mut old_site1 = detail.clone();
+        old_site1.instance_id = 888_001;
+        old_site1.relay_hacked = false;
+        let mut old_site2 = detail.clone();
+        old_site2.instance_id = 888_002;
+        old_site2.relay_hacked = false;
+        let mut new_site2 = old_site2.clone();
+        new_site2.relay_hacked = true;
+        new_site2.boss_defeated = true;
+
+        let legacy_details_json = serde_json::to_string(&BTreeMap::from([
+            (888_001_i64, old_site1.clone()),
+            (888_002_i64, old_site2),
+        ]))
+        .unwrap();
+        snap.owner_notes.insert(
+            LEGACY_SEASONAL_DETAILS_NOTE_ID,
+            eve_db::OwnerNoteRecord {
+                note_id: LEGACY_SEASONAL_DETAILS_NOTE_ID,
+                character_id: -1,
+                item_id: LEGACY_SEASONAL_DETAILS_NOTE_ID,
+                label: "legacy_details".to_string(),
+                note: legacy_details_json,
+                timestamp_unix: 0,
+            },
+        );
+        let site1_key = crate::services::pve_special_sites::quasar_blob_key(
+            SEASONAL_DETAILS_DOMAIN,
+            &888_001_i64,
+        );
+        let site2_key = crate::services::pve_special_sites::quasar_blob_key(
+            SEASONAL_DETAILS_DOMAIN,
+            &888_002_i64,
+        );
+        snap.quasar_state_blobs.insert(
+            site1_key.clone(),
+            serde_json::to_string(&old_site1).unwrap(),
+        );
+        snap.quasar_state_blobs.insert(
+            site2_key.clone(),
+            serde_json::to_string(&new_site2).unwrap(),
+        );
+        remove_seasonal_site_detail(snap, 888_001_i64).expect("remove site 1");
+        assert!(!snap.quasar_state_blobs.contains_key(&site1_key));
+        assert!(!snap.owner_notes.contains_key(&LEGACY_SEASONAL_DETAILS_NOTE_ID));
+        let surviving_site2 = try_load_seasonal_site_detail(snap, 888_002_i64)
+            .expect("read site 2")
+            .expect("site 2 preserved");
+        assert!(
+            surviving_site2.relay_hacked && surviving_site2.boss_defeated,
+            "legacy owner_notes migration must never clobber newer quasar_state_blobs details"
+        );
+
+        // If legacy details note is corrupt, remove_seasonal_site_detail errors BEFORE removing valid site2 blob.
+        snap.owner_notes.insert(
+            LEGACY_SEASONAL_DETAILS_NOTE_ID,
+            eve_db::OwnerNoteRecord {
+                note_id: LEGACY_SEASONAL_DETAILS_NOTE_ID,
+                character_id: -1,
+                item_id: LEGACY_SEASONAL_DETAILS_NOTE_ID,
+                label: "corrupt_details".to_string(),
+                note: "{corrupt-legacy-details".to_string(),
+                timestamp_unix: 0,
+            },
+        );
+        assert!(remove_seasonal_site_detail(snap, 888_002_i64).is_err());
+        assert!(
+            snap.quasar_state_blobs.contains_key(&site2_key),
+            "remove_seasonal_site_detail must validate legacy note before deleting target blob"
+        );
+
+        // Cooldown sibling preservation + fail-before-mutate test.
+        let other_sys: SolarSystemId = sys_id + 1;
+        let other_cd_key = crate::services::pve_special_sites::quasar_blob_key(
+            SEASONAL_COOLDOWN_DOMAIN,
+            &other_sys,
+        );
+        snap.quasar_state_blobs.insert(
+            other_cd_key.clone(),
+            serde_json::to_string(&SeasonalSystemCooldown {
+                until_sec: 9_999_999,
+                spawn_seq: 5,
+            })
+            .unwrap(),
+        );
+        let legacy_cd = SeasonalCooldownStore {
+            until_by_system: BTreeMap::from([(other_sys, 111)]),
+            spawn_seq_by_system: BTreeMap::from([(other_sys, 1)]),
+        };
+        snap.owner_notes.insert(
+            LEGACY_SEASONAL_COOLDOWN_NOTE_ID,
+            eve_db::OwnerNoteRecord {
+                note_id: LEGACY_SEASONAL_COOLDOWN_NOTE_ID,
+                character_id: -1,
+                item_id: LEGACY_SEASONAL_COOLDOWN_NOTE_ID,
+                label: "legacy_cd".to_string(),
+                note: serde_json::to_string(&legacy_cd).unwrap(),
+                timestamp_unix: 0,
+            },
+        );
+        try_save_seasonal_system_cooldown(
+            snap,
+            sys_id,
+            &SeasonalSystemCooldown {
+                until_sec: 4_444_444,
+                spawn_seq: 2,
+            },
+        )
+        .expect("save sys cooldown while preserving newer sibling");
+        assert_eq!(
+            try_load_seasonal_system_cooldown(snap, other_sys).unwrap().until_sec,
+            9_999_999,
+            "legacy cooldown migration must never overwrite newer sibling quasar_state_blobs entry"
+        );
+
+        // Corrupt legacy cooldown note must fail before mutating target system cooldown.
+        snap.owner_notes.insert(
+            LEGACY_SEASONAL_COOLDOWN_NOTE_ID,
+            eve_db::OwnerNoteRecord {
+                note_id: LEGACY_SEASONAL_COOLDOWN_NOTE_ID,
+                character_id: -1,
+                item_id: LEGACY_SEASONAL_COOLDOWN_NOTE_ID,
+                label: "corrupt_cd".to_string(),
+                note: "{corrupt-legacy-cd".to_string(),
+                timestamp_unix: 0,
+            },
+        );
+        assert!(
+            try_save_seasonal_system_cooldown(
+                snap,
+                sys_id,
+                &SeasonalSystemCooldown {
+                    until_sec: 5_555_555,
+                    spawn_seq: 3,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(
+            try_load_seasonal_system_cooldown(snap, sys_id).unwrap().until_sec,
+            4_444_444,
+            "corrupt legacy cooldown must abort before mutating target cooldown"
+        );
     });
 }
 

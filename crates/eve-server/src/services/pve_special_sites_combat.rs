@@ -135,28 +135,33 @@ pub(crate) fn try_save_seasonal_system_cooldown(
     entry: &SeasonalSystemCooldown,
 ) -> Result<(), String> {
     let key = quasar_blob_key(SEASONAL_COOLDOWN_DOMAIN, &sys_id);
-    if entry.until_sec == 0 && entry.spawn_seq == 0 {
-        snap.quasar_state_blobs.remove(&key);
+    let entry_json = if entry.until_sec == 0 && entry.spawn_seq == 0 {
+        None
     } else {
-        let json = serde_json::to_string(entry)
-            .map_err(|err| format!("failed serializing seasonal cooldown for system {sys_id}: {err}"))?;
-        snap.quasar_state_blobs.insert(key, json);
-    }
-    // Migrate legacy single-row owner_notes map to per-system quasar_state_blobs rows when touched.
-    if snap.owner_notes.contains_key(&LEGACY_SEASONAL_COOLDOWN_NOTE_ID) {
-        if let Some(mut legacy) = try_load_legacy_seasonal_cooldown_store(snap)? {
-            legacy.until_by_system.remove(&sys_id);
-            legacy.spawn_seq_by_system.remove(&sys_id);
-            snap.owner_notes.remove(&LEGACY_SEASONAL_COOLDOWN_NOTE_ID);
+        Some(serde_json::to_string(entry).map_err(|err| {
+            format!("failed serializing seasonal cooldown for system {sys_id}: {err}")
+        })?)
+    };
+
+    // Parse and serialize any legacy owner_note siblings BEFORE mutating `snap.quasar_state_blobs`.
+    let mut migrated_siblings: Vec<(String, String)> = Vec::new();
+    let has_legacy_note = snap.owner_notes.contains_key(&LEGACY_SEASONAL_COOLDOWN_NOTE_ID);
+    if has_legacy_note {
+        if let Some(legacy) = try_load_legacy_seasonal_cooldown_store(snap)? {
             let mut systems: Vec<SolarSystemId> = legacy
                 .until_by_system
                 .keys()
                 .chain(legacy.spawn_seq_by_system.keys())
                 .copied()
+                .filter(|&rem_sys| rem_sys != sys_id)
                 .collect();
             systems.sort_unstable();
             systems.dedup();
             for rem_sys in systems {
+                let rem_key = quasar_blob_key(SEASONAL_COOLDOWN_DOMAIN, &rem_sys);
+                if snap.quasar_state_blobs.contains_key(&rem_key) {
+                    continue;
+                }
                 let rem_entry = SeasonalSystemCooldown {
                     until_sec: legacy.until_by_system.get(&rem_sys).copied().unwrap_or(0),
                     spawn_seq: legacy.spawn_seq_by_system.get(&rem_sys).copied().unwrap_or(0),
@@ -165,12 +170,24 @@ pub(crate) fn try_save_seasonal_system_cooldown(
                     let rem_json = serde_json::to_string(&rem_entry).map_err(|err| {
                         format!("failed migrating seasonal cooldown for system {rem_sys}: {err}")
                     })?;
-                    snap.quasar_state_blobs.insert(
-                        quasar_blob_key(SEASONAL_COOLDOWN_DOMAIN, &rem_sys),
-                        rem_json,
-                    );
+                    migrated_siblings.push((rem_key, rem_json));
                 }
             }
+        }
+    }
+
+    match entry_json {
+        Some(json) => {
+            snap.quasar_state_blobs.insert(key, json);
+        }
+        None => {
+            snap.quasar_state_blobs.remove(&key);
+        }
+    }
+    if has_legacy_note {
+        snap.owner_notes.remove(&LEGACY_SEASONAL_COOLDOWN_NOTE_ID);
+        for (sib_key, sib_json) in migrated_siblings {
+            snap.quasar_state_blobs.entry(sib_key).or_insert(sib_json);
         }
     }
     Ok(())
@@ -260,6 +277,39 @@ pub(crate) fn try_load_seasonal_site_detail(
     Ok(None)
 }
 
+fn prepare_legacy_seasonal_details_migration(
+    snap: &eve_db::WorldStateSnapshot,
+    exclude_instance_id: Option<i64>,
+) -> Result<(bool, Vec<(String, String)>), String> {
+    if !snap.owner_notes.contains_key(&LEGACY_SEASONAL_DETAILS_NOTE_ID) {
+        return Ok((false, Vec::new()));
+    }
+    let Some(legacy) = crate::services::pve_special_sites::try_load_json_owner_note::<
+        BTreeMap<i64, SeasonalSiteDetails>,
+    >(snap, LEGACY_SEASONAL_DETAILS_NOTE_ID)?
+    else {
+        return Ok((true, Vec::new()));
+    };
+    let mut migrated = Vec::new();
+    for d in legacy.values() {
+        if exclude_instance_id == Some(d.instance_id) {
+            continue;
+        }
+        let sib_key = quasar_blob_key(SEASONAL_DETAILS_DOMAIN, &d.instance_id);
+        // Never overwrite newer per-site quasar_state_blobs rows with older legacy owner_notes entries.
+        if !snap.quasar_state_blobs.contains_key(&sib_key) {
+            let sib_json = serde_json::to_string(d).map_err(|err| {
+                format!(
+                    "failed migrating seasonal details for instance {}: {err}",
+                    d.instance_id
+                )
+            })?;
+            migrated.push((sib_key, sib_json));
+        }
+    }
+    Ok((true, migrated))
+}
+
 pub(crate) fn try_save_seasonal_site_detail(
     snap: &mut eve_db::WorldStateSnapshot,
     details: &SeasonalSiteDetails,
@@ -270,6 +320,14 @@ pub(crate) fn try_save_seasonal_site_detail(
             details.instance_id
         )
     })?;
+    let (has_legacy, migrated) =
+        prepare_legacy_seasonal_details_migration(snap, Some(details.instance_id))?;
+    if has_legacy {
+        snap.owner_notes.remove(&LEGACY_SEASONAL_DETAILS_NOTE_ID);
+        for (sib_key, sib_json) in migrated {
+            snap.quasar_state_blobs.entry(sib_key).or_insert(sib_json);
+        }
+    }
     snap.quasar_state_blobs.insert(
         quasar_blob_key(SEASONAL_DETAILS_DOMAIN, &details.instance_id),
         json,
@@ -282,18 +340,14 @@ pub(crate) fn remove_seasonal_site_detail(
     instance_id: i64,
 ) -> Result<Option<SeasonalSiteDetails>, String> {
     let existing = try_load_seasonal_site_detail(snap, instance_id)?;
+    let (has_legacy, migrated) =
+        prepare_legacy_seasonal_details_migration(snap, Some(instance_id))?;
     snap.quasar_state_blobs
         .remove(&quasar_blob_key(SEASONAL_DETAILS_DOMAIN, &instance_id));
-    if snap.owner_notes.contains_key(&LEGACY_SEASONAL_DETAILS_NOTE_ID) {
-        if let Some(mut legacy) = crate::services::pve_special_sites::try_load_json_owner_note::<
-            BTreeMap<i64, SeasonalSiteDetails>,
-        >(snap, LEGACY_SEASONAL_DETAILS_NOTE_ID)?
-        {
-            legacy.remove(&instance_id);
-            snap.owner_notes.remove(&LEGACY_SEASONAL_DETAILS_NOTE_ID);
-            for d in legacy.values() {
-                try_save_seasonal_site_detail(snap, d)?;
-            }
+    if has_legacy {
+        snap.owner_notes.remove(&LEGACY_SEASONAL_DETAILS_NOTE_ID);
+        for (sib_key, sib_json) in migrated {
+            snap.quasar_state_blobs.entry(sib_key).or_insert(sib_json);
         }
     }
     Ok(existing)
@@ -1649,7 +1703,7 @@ pub async fn on_special_site_npc_destroyed_core(
 
 /// Live `hackingMgr` win callback for seasonal `SHK-*` Data relays.
 /// Validates `char_id` in-system in space, marks `relay_hacked = true` once per valid, non-expired
-/// seasonal site inside an atomic transaction, and suppresses boss shield capacity directly (~45%)
+/// seasonal site inside an atomic transaction, and suppresses boss `shield_hp` directly (~45%)
 /// without EM-resistance distortion or unattributed damage events.
 pub(crate) async fn on_seasonal_relay_hacked(
     ctx: &ServerContext,

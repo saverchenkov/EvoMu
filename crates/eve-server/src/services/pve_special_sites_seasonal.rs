@@ -991,7 +991,6 @@ fn reserve_seasonal_site_in_snap(
         let pos = DVec3::from_array(pos_arr);
         let relay_pos = pos + DVec3::new(0.0, 2_200.0, 0.0);
 
-        snap.pve_special_sites.next_seq += 1;
         let inst_id = snap.alloc_entity_id();
         let boss_bid = snap.alloc_entity_id();
         let escort_bid_1 = snap.alloc_entity_id();
@@ -1155,6 +1154,11 @@ fn rollback_failed_seasonal_reservation(
         }
         let can_ids = if relay_bid != 0 { vec![relay_bid] } else { Vec::new() };
         remove_seasonal_exploration_sites_in_snap(snap, sys_id, now_sec, &exp_ids, &can_ids)?;
+        let mut sys_cd = try_load_seasonal_system_cooldown(snap, sys_id)?;
+        if sys_cd.spawn_seq > 0 {
+            sys_cd.spawn_seq -= 1;
+            try_save_seasonal_system_cooldown(snap, sys_id, &sys_cd)?;
+        }
         Ok(())
     });
     if let Err(err) = res {

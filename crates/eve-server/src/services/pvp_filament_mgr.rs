@@ -150,10 +150,12 @@ pub fn seed_pvp_filament_events_if_needed(ctx: &ServerContext) {
 }
 
 pub fn lookup_sde_event_ids(sde: &eve_sde::SdeRegistry, event_id: i64) -> Option<(i64, i64)> {
-    load_sde_pvp_events(sde)
-        .into_iter()
-        .find(|e| e.event_id == event_id)
-        .map(|e| (e.match_type_id, e.schedule_id))
+    with_sde_pvp_events_slice(sde, |events| {
+        events
+            .iter()
+            .find(|e| e.event_id == event_id)
+            .map(|e| (e.match_type_id, e.schedule_id))
+    })
 }
 
 #[derive(Debug, Clone)]

@@ -225,14 +225,20 @@ fn resolve_fw_or_special_warp_target_all_site_types_and_filters() {
         None
     );
 
-    // Triglavian match by instance_id and dungeon_id
+    // Triglavian match by instance_id and dungeon_id using system-derived site coordinates
+    let expected_trig_pos = crate::services::pve_special_sites::read_pve_special_reg(&ctx, |reg| {
+        crate::services::pve_special_sites::triglavian_site_position(
+            &ctx.sde,
+            &reg.triglavian_sites[&sys_id][0],
+        )
+    });
     assert_eq!(
         resolve_fw_or_special_warp_target(&ctx, sys_id, 810_005, None),
-        Some(DVec3::new(22_500.0, 0.0, 0.0))
+        Some(expected_trig_pos)
     );
     assert_eq!(
         resolve_fw_or_special_warp_target(&ctx, sys_id, 6100, None),
-        Some(DVec3::new(22_500.0, 0.0, 0.0))
+        Some(expected_trig_pos)
     );
 
     // Incursion match by site_id string and dungeon_id; Ended incursion ignored

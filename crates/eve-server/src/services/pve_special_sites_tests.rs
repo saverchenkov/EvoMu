@@ -1760,6 +1760,55 @@ fn json_owner_note_corruption_is_reported_and_triglavian_escorts_use_quasar_blob
         );
         let loaded = load_triglavian_destroyed_escorts(snap);
         assert!(loaded.contains(&777_001) && loaded.contains(&777_002));
+
+        // R1517-01: Mixing legacy owner_notes destroyed escorts with newer quasar_state_blobs entries
+        // must preserve non-pruned escorts across sibling sites and never wipe on corrupt legacy JSON.
+        snap.owner_notes.insert(
+            LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+            eve_db::OwnerNoteRecord {
+                note_id: LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+                character_id: -1,
+                item_id: LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+                label: "legacy_escorts".to_string(),
+                note: "[101, 202]".to_string(),
+                timestamp_unix: 0,
+            },
+        );
+        prune_triglavian_destroyed_escorts(snap, &[101, 777_001]);
+        assert!(
+            !snap
+                .owner_notes
+                .contains_key(&LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID),
+            "valid legacy destroyed escorts note must migrate on prune"
+        );
+        let merged_after_prune = load_triglavian_destroyed_escorts(snap);
+        assert!(merged_after_prune.contains(&202));
+        assert!(merged_after_prune.contains(&777_002));
+        assert!(!merged_after_prune.contains(&101) && !merged_after_prune.contains(&777_001));
+
+        // Corrupt legacy owner note must be preserved (never silently deleted/reset) and must not wipe 777_002.
+        snap.owner_notes.insert(
+            LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+            eve_db::OwnerNoteRecord {
+                note_id: LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+                character_id: -1,
+                item_id: LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+                label: "corrupt_escorts".to_string(),
+                note: "{corrupt".to_string(),
+                timestamp_unix: 0,
+            },
+        );
+        record_triglavian_destroyed_escort(snap, 777_003);
+        prune_triglavian_destroyed_escorts(snap, &[777_003]);
+        assert_eq!(
+            snap.owner_notes
+                .get(&LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID)
+                .map(|r| r.note.as_str()),
+            Some("{corrupt")
+        );
+        let after_corrupt_prune = load_triglavian_destroyed_escorts(snap);
+        assert!(after_corrupt_prune.contains(&777_002));
+        assert!(!after_corrupt_prune.contains(&777_003));
     });
 }
 
@@ -1878,6 +1927,50 @@ fn triglavian_sites_use_system_derived_positions_and_sde_name_resolved_loot() {
         resolve_triglavian_loot_types(&tiny_sde),
         (Some(9_900_001), Some(9_900_002))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn triglavian_warp_target_and_rigid_beacon_align_with_site_spawn_coords() {
+    let sde = shared_sde();
+    let pochven_sys = find_pochven_or_lowsec_system(&sde);
+    let (ctx, mut session, _char_id, _ship_id) = make_ctx_and_pilot(pochven_sys, true);
+
+    let sys_handle = ctx.systems.get_or_spawn(pochven_sys);
+    let _ = handle_pve_special_sites(
+        &ctx,
+        &mut session,
+        "dungeonInstanceCacheMgr",
+        "GetTriglavianSiteInstances",
+        &[PyRep::Integer(i64::from(pochven_sys))],
+        &HashMap::new(),
+    )
+    .await
+    .expect("handled")
+    .expect("trig instances");
+
+    let site0 = read_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&pochven_sys][0].clone());
+    let expected_pos = triglavian_site_position(&ctx.sde, &site0);
+    assert_eq!(
+        crate::services::pve_dungeon_runtime::ops::resolve_fw_or_special_warp_target(
+            &ctx,
+            pochven_sys,
+            site0.instance_id,
+            None,
+        ),
+        Some(expected_pos),
+        "dungeon warp target must align with spawned Triglavian site coordinates"
+    );
+    let (_, beacon_ball) = sys_handle
+        .get_ball_snapshot(site0.beacon_ball_id)
+        .await
+        .expect("beacon query")
+        .expect("Triglavian beacon ball must spawn in space");
+    assert_eq!(
+        beacon_ball.mode,
+        eve_destiny::MovementMode::Rigid,
+        "Triglavian 42_538 beacon must use MovementMode::Rigid for item warps"
+    );
+    assert!((beacon_ball.position - expected_pos).length() <= 1_000.0);
 }
 
 #[cfg(test)]

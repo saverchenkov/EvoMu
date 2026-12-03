@@ -263,6 +263,7 @@ pub(crate) fn iter_quasar_domain_blobs<'a>(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn clear_quasar_domain_blobs(snap: &mut eve_db::WorldStateSnapshot, domain: &str) {
     let prefix = format!("{domain}:");
     snap.quasar_state_blobs.retain(|k, _| !k.starts_with(&prefix));
@@ -307,18 +308,6 @@ pub(crate) fn load_triglavian_destroyed_escorts(
     destroyed
 }
 
-pub(crate) fn save_triglavian_destroyed_escorts(
-    snap: &mut eve_db::WorldStateSnapshot,
-    destroyed: &std::collections::BTreeSet<i64>,
-) {
-    snap.owner_notes
-        .remove(&LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID);
-    clear_quasar_domain_blobs(snap, TRIGLAVIAN_DESTROYED_ESCORT_DOMAIN);
-    for &bid in destroyed {
-        record_triglavian_destroyed_escort(snap, bid);
-    }
-}
-
 pub(crate) fn prune_triglavian_destroyed_escorts(
     snap: &mut eve_db::WorldStateSnapshot,
     escort_ball_ids: &[i64],
@@ -330,14 +319,28 @@ pub(crate) fn prune_triglavian_destroyed_escorts(
         snap.quasar_state_blobs
             .remove(&quasar_blob_key(TRIGLAVIAN_DESTROYED_ESCORT_DOMAIN, &ebid));
     }
-    if let Ok(Some(mut legacy)) = try_load_json_owner_note::<std::collections::BTreeSet<i64>>(
+    // Migrate surviving entries from any legacy owner_note without clearing newer quasar_state_blobs rows.
+    match try_load_json_owner_note::<std::collections::BTreeSet<i64>>(
         snap,
         LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
     ) {
-        for &ebid in escort_ball_ids {
-            legacy.remove(&ebid);
+        Ok(Some(legacy)) => {
+            snap.owner_notes
+                .remove(&LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID);
+            for bid in legacy {
+                if !escort_ball_ids.contains(&bid) {
+                    record_triglavian_destroyed_escort(snap, bid);
+                }
+            }
         }
-        save_triglavian_destroyed_escorts(snap, &legacy);
+        Ok(None) => {}
+        Err(err) => {
+            tracing::error!(
+                note_id = LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+                error = %err,
+                "Failed decoding legacy Triglavian destroyed escorts note during prune; preserving legacy payload"
+            );
+        }
     }
 }
 
@@ -733,8 +736,9 @@ pub(crate) fn seed_special_sites_in_activation(
         if target.has_ball(bid) {
             continue;
         }
-        let ball = make_site_npc_ball(bid, tid, pos);
+        let mut ball = make_site_npc_ball(bid, tid, pos);
         if tid == 42_538 {
+            ball.mode = eve_destiny::MovementMode::Rigid;
             target.spawn_ball(ball);
         } else {
             let cs = build_special_site_npc_combat_state(sde, tid);
@@ -1115,13 +1119,13 @@ async fn spawn_special_site_balls(
             ))
         })?;
         if snapshot.is_none() {
+            let mut ball = make_site_npc_ball(bid, tid, pos);
             let spawn_res = if tid == 42_538 {
-                sys_handle.spawn_ball(make_site_npc_ball(bid, tid, pos)).await
+                ball.mode = eve_destiny::MovementMode::Rigid;
+                sys_handle.spawn_ball(ball).await
             } else {
                 let cs = build_special_site_npc_combat_state(&ctx.sde, tid);
-                sys_handle
-                    .spawn_ball_with_combat(make_site_npc_ball(bid, tid, pos), cs)
-                    .await
+                sys_handle.spawn_ball_with_combat(ball, cs).await
             };
             spawn_res.map_err(|err| {
                 SpecialSiteRpcErrorCode::BallparkSpawnFailed.build(format!(

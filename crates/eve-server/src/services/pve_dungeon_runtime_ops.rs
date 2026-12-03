@@ -5,7 +5,7 @@
 
 use super::*;
 
-pub(super) fn resolve_fw_or_special_warp_target(
+pub(crate) fn resolve_fw_or_special_warp_target(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
     target_id: i64,
@@ -49,10 +49,8 @@ pub(super) fn resolve_fw_or_special_warp_target(
             v.iter()
                 .find(|s| !s.completed && (s.instance_id == target_id || i64::from(s.dungeon_id) == target_id))
         }) {
-            return Some(DVec3::new(
-                10_000.0 + ((tr.instance_id % 100) as f64) * 2_500.0,
-                0.0,
-                0.0,
+            return Some(crate::services::pve_special_sites::triglavian_site_position(
+                &ctx.sde, tr,
             ));
         }
         for inc in reg
