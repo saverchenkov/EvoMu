@@ -2172,14 +2172,50 @@ use glam::DVec3;
 
 fn pick_active_node(ctx: &ServerContext, hub_id: i64) -> (i64, u32, [f64; 3]) {
     ctx.db.with_snapshot(|s| {
-        let (&nid, &(_, nsys, _)) = s
+        let mut nodes: Vec<(i64, u32)> = s
             .sov_runtime
             .command_nodes
             .iter()
-            .find(|(_, &(hid, _, _))| hid == hub_id)
-            .expect("active command node");
+            .filter(|(_, &(hid, _, _))| hid == hub_id)
+            .map(|(&nid, &(_, nsys, _))| (nid, nsys))
+            .collect();
+        nodes.sort_unstable_by_key(|&(nid, _)| nid);
+        let (nid, nsys) = nodes.into_iter().next().expect("active command node");
         (nid, nsys, s.item_positions[&nid])
     })
+}
+
+async fn suppress_ambient_npcs_in_system(ctx: &ServerContext, sys_id: u32) {
+    let suppress_until = ctx.now_unix().saturating_add(365 * 86_400);
+    let mut npc_ball_ids = eve_server::combat::npc_ai::npc_test_helpers::with_or_insert_npc_spawn_manager(
+        ctx,
+        sys_id,
+        |mgr| {
+            let ids: Vec<i64> = mgr.entities.keys().copied().collect();
+            mgr.entities.clear();
+            for &gid in ctx.sde.npc_spawn_groups.keys() {
+                mgr.respawn_timers.insert((sys_id, gid), suppress_until);
+            }
+            // Suppress rare Faction Commander (`900_050`) and Named Officer (`900_099`) belt spawns.
+            mgr.respawn_timers.insert((sys_id, 900_050), suppress_until);
+            mgr.respawn_timers.insert((sys_id, 900_099), suppress_until);
+            ids
+        },
+    );
+    npc_ball_ids.extend(
+        eve_server::combat::npc_ai::npc_test_helpers::remove_npc_entities_in_system_where(
+            ctx,
+            sys_id,
+            |_| true,
+        ),
+    );
+    if !npc_ball_ids.is_empty() {
+        if let Some(sys_h) = ctx.systems.get_handle(sys_id) {
+            for npc_id in npc_ball_ids {
+                let _ = sys_h.remove_ball(npc_id).await;
+            }
+        }
+    }
 }
 
 async fn entosis_node(
@@ -2209,10 +2245,11 @@ async fn entosis_node(
             it.location_id = nsys as i64;
         }
     });
+    let sys_h = ctx.systems.get_or_spawn(nsys);
+    suppress_ambient_npcs_in_system(ctx, nsys).await;
+    let _ = sys_h.remove_ball(ship_id).await;
     let cs = ctx.build_ship_combat_state(cid, ship_id, ship_type);
-    let _ = ctx
-        .systems
-        .get_or_spawn(nsys)
+    let _ = sys_h
         .spawn_ball_with_combat(make_ball(ship_id, ship_type, DVec3::from_array(npos) + DVec3::new(4_000.0, 0.0, 0.0)), cs)
         .await;
     lock_target_via_rpc(ctx, sess, nsys, ship_id, node_id).await;
@@ -2227,6 +2264,8 @@ async fn entosis_node(
     .expect("activate Entosis Link on Command Node");
     ctx.advance_secs(wait_secs);
     eve_server::sp6_lifecycle::tick_background_cluster(ctx).await;
+    // Leave grid once the node capture completes so idle ships are never left parked in constellation systems.
+    let _ = sys_h.remove_ball(ship_id).await;
 }
 
 #[tokio::test]
@@ -2592,6 +2631,7 @@ async fn test_sov_dev_indices_adm_vulnerability_live_entosis_and_command_nodes()
     });
     ctx.invalidate_ship_fitting(def_ship);
     ctx.invalidate_ship_fitting(atk_ship);
+    suppress_ambient_npcs_in_system(&ctx, null_sys).await;
     lock_target_via_rpc(&ctx, &mut s_atk, null_sys, atk_ship, hub_id).await;
 
     assert_eq!(
@@ -2668,13 +2708,32 @@ async fn test_sov_dev_indices_adm_vulnerability_live_entosis_and_command_nodes()
     assert_eq!(ctx.db.with_snapshot(|s| s.sov_runtime.command_nodes.len()), 0, "all command nodes despawned on resolution");
 
     // 4. Attackers re-entosis Sov Hub and capture 9 nodes unified under Attacker side to destroy hub & clear sovereignty!
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.characters[&atk_cid].active_ship_id),
+        atk_ship,
+        "attacker ship must remain intact without stray NPC capsule replacement during defender captures"
+    );
+    let prev_atk_sys = s_atk.solar_system_id.unwrap_or(null_sys);
+    if prev_atk_sys != null_sys {
+        let _ = ctx.systems.get_or_spawn(prev_atk_sys).remove_ball(atk_ship).await;
+    }
     s_atk.solar_system_id = Some(null_sys);
+    s_atk.ship_id = Some(atk_ship);
     ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&atk_cid) { ch.solar_system_id = null_sys; }
-        if let Some(it) = snap.items.get_mut(&atk_ship) { it.location_id = null_sys as i64; }
+        if let Some(ch) = snap.characters.get_mut(&atk_cid) {
+            ch.solar_system_id = null_sys;
+            ch.active_ship_id = atk_ship;
+        }
+        if let Some(it) = snap.items.get_mut(&atk_ship) {
+            it.location_id = null_sys as i64;
+        }
     });
     let cs_atk_re = ctx.build_ship_combat_state(atk_cid, atk_ship, 621);
-    let _ = ctx.systems.get_or_spawn(null_sys).spawn_ball_with_combat(make_ball(atk_ship, 621, hub_pos + DVec3::new(5_000.0, 0.0, 0.0)), cs_atk_re).await;
+    let null_sys_h = ctx.systems.get_or_spawn(null_sys);
+    let _ = null_sys_h.remove_ball(atk_ship).await;
+    let _ = null_sys_h
+        .spawn_ball_with_combat(make_ball(atk_ship, 621, hub_pos + DVec3::new(5_000.0, 0.0, 0.0)), cs_atk_re)
+        .await;
     lock_target_via_rpc(&ctx, &mut s_atk, null_sys, atk_ship, hub_id).await;
     let cur_sec = ctx.now_unix() % 86_400;
     ctx.advance_secs((86_400 + 23 * 3_600 - cur_sec) % 86_400);
