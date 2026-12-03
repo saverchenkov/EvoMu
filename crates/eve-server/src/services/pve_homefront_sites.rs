@@ -2969,7 +2969,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
     let sys_id = rec.solar_system_id;
     let pos = DVec3::from_array(rec.pocket_position);
     let bp = record_to_bp(&rec.blueprint);
-    let mut spawned = vec![rec.outer_beacon_ball_id, rec.outer_gate_ball_id];
 
     crate::services::pve_homefront_lifecycle::spawn_homefront_outer_entry_into_handle(
         &ctx.systems,
@@ -3016,7 +3015,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                 25_000.0,
             );
         }
-        spawned.push(boss_id);
     }
 
     // 2. Escort wave NPCs inside pocket (counter-allocated IDs from `PocketSpawnPlan`)
@@ -3074,7 +3072,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                     HOMEFRONT_AAR_ESCORT_OPTIMAL_M,
                 );
             }
-            spawned.push(esc_id);
             escort_ids.push(esc_id);
         }
     }
@@ -3122,7 +3119,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                         ctx.build_type_combat_state(hauler_tid),
                     );
                 }
-                spawned.push(hauler_id);
             }
             if !view.balls.contains_key(freighter_ball_id) {
                 let freighter_tid = resolve_homefront_type_id_or_fallback(
@@ -3161,7 +3157,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                     },
                 );
             }
-            spawned.push(*freighter_ball_id);
 
             let depot_id = *delivery_depot_ball_id;
             let depot_pos = pos + DVec3::new(-4_000.0, -5_500.0, 0.0);
@@ -3197,7 +3192,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                     cs.max_structure_hp = 5_000.0;
                 });
             }
-            spawned.push(depot_id);
 
             for (cid, cpos) in raid_crates {
                 if !view.balls.contains_key(&cid) {
@@ -3226,7 +3220,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                 } else {
                     ctx.systems.claim_special_site_ball(sys_id, cid);
                 }
-                spawned.push(cid);
             }
         }
         HomefrontProgressRecord::EmergencyAid {
@@ -3280,7 +3273,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                     },
                 );
             }
-            spawned.push(*protectee_ball_id);
         }
         HomefrontProgressRecord::MetaliminalMeteoroid {
             meteoroid_ball_id,
@@ -3309,7 +3301,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                         450.0,
                     );
                 }
-                spawned.push(*meteoroid_ball_id);
             }
         }
         HomefrontProgressRecord::DreadAssault {
@@ -3363,7 +3354,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                     },
                 );
             }
-            spawned.push(*dread_ball_id);
 
             if *enemy_base_hp > 0.0 {
                 if !view.balls.contains_key(base_ball_id) {
@@ -3410,7 +3400,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                         },
                     );
                 }
-                spawned.push(*base_ball_id);
             }
         }
         HomefrontProgressRecord::AbyssalArtifactRecovery {
@@ -3437,7 +3426,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                         120.0,
                     );
                 }
-                spawned.push(rock_id);
             }
             if already_spawned {
                 for (idx, &eid) in wave_hostile_ball_ids.iter().enumerate() {
@@ -3481,19 +3469,16 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                             HOMEFRONT_AAR_ESCORT_OPTIMAL_M,
                         );
                     }
-                    spawned.push(eid);
                 }
                 if let Some(bid) = *basileus_ball_id {
                     if !view.balls.contains_key(&bid) {
                         spawn_aar_basileus_in_space(ctx, sys_h, sys_id, bid, pos);
                     }
-                    spawned.push(bid);
                 }
                 if let Some(cid) = *cache_ball_id {
                     if !view.balls.contains_key(&cid) {
                         spawn_aar_cache_in_space(ctx, sys_h, sys_id, cid, pos);
                     }
-                    spawned.push(cid);
                 }
             }
         }
@@ -3556,7 +3541,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                         },
                     );
                 }
-                spawned.push(*relay_ball_id);
             }
 
             let arr_tid = resolve_homefront_type_id_or_fallback(
@@ -3597,7 +3581,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                         },
                     );
                 }
-                spawned.push(arr_id);
             }
         }
         HomefrontProgressRecord::SalvageResearch {
@@ -3632,7 +3615,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                     },
                 );
             }
-            spawned.push(*werpost_ball_id);
 
             for (wid, wpos) in salvage_wrecks {
                 if !view.balls.contains_key(&wid) {
@@ -3661,7 +3643,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                 } else {
                     ctx.systems.claim_special_site_ball(sys_id, wid);
                 }
-                spawned.push(wid);
             }
         }
         HomefrontProgressRecord::StabilizeRift {
@@ -3721,7 +3702,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                         },
                     );
                 }
-                spawned.push(arr_id);
             }
         }
         HomefrontProgressRecord::TrafficStop {
@@ -3765,7 +3745,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                     },
                 );
             }
-            spawned.push(*station_ball_id);
 
             for (idx, &hid) in active_hauler_ball_ids.iter().enumerate() {
                 if !view.balls.contains_key(&hid) {
@@ -3798,7 +3777,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                         },
                     );
                 }
-                spawned.push(hid);
             }
         }
     }
@@ -3811,11 +3789,6 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_writeback_hook<F: FnOnce()
                 return Ok(());
             }
             live.pocket_spawned = true;
-            for bid in spawned {
-                if !live.spawned_ball_ids.contains(&bid) {
-                    live.spawned_ball_ids.push(bid);
-                }
-            }
             if let Some(esc_sec) = seeded_raid_escape_at {
                 if let HomefrontProgressRecord::Raid {
                     active_hauler_ball_id: Some(_),
@@ -4230,6 +4203,7 @@ where
                         "Homefront {} exceeded {}-second operation timer",
                         rec.blueprint.dungeon_name, rec.blueprint.time_limit_secs
                     ));
+                    sanitize_homefront_runtime_record_floats(rec);
                     mark_homefront_finished_grace_in_snap(rec, now);
                     let sys_id = rec.solar_system_id;
                     let err = failed_site_err(rec);
@@ -5569,47 +5543,58 @@ pub fn salvage_research_process_wreck(
     if activate_werpost {
         validate_fitted_online_data_analyzer(ctx, session, char_id)?;
     }
-    with_verified_active_pilot(ctx, session, instance_id, |snap, char_id, _| {
-        let rec = snap
-            .dungeon_runtime
-            .homefront_runtimes
-            .get_mut(&instance_id)
-            .ok_or_else(|| hf_err("HomefrontSiteNotFound", "Site missing"))?;
-        let drained_wrecks: Vec<i64>;
-        let delta;
-        match &mut rec.progress {
-            HomefrontProgressRecord::SalvageResearch {
-                wreck_ball_ids,
-                wrecks_salvaged,
-                total_wrecks,
-                werpost_activated,
-                ..
-            } => {
-                delta = wrecks_count.min(total_wrecks.saturating_sub(*wrecks_salvaged));
-                *wrecks_salvaged = wrecks_salvaged.saturating_add(delta);
-                let drop_n = usize::from(delta).min(wreck_ball_ids.len());
-                drained_wrecks = wreck_ball_ids.drain(0..drop_n).collect();
-                if activate_werpost {
-                    *werpost_activated = true;
+    with_verified_active_pilot_outcome(ctx, session, instance_id, |snap, char_id, _| {
+        let (sys_id, drained_wrecks, state) = {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&instance_id)
+                .ok_or_else(|| hf_err("HomefrontSiteNotFound", "Site missing"))?;
+            let sys_id = rec.solar_system_id;
+            let drained_wrecks: Vec<i64>;
+            let delta;
+            match &mut rec.progress {
+                HomefrontProgressRecord::SalvageResearch {
+                    wreck_ball_ids,
+                    wrecks_salvaged,
+                    total_wrecks,
+                    werpost_activated,
+                    ..
+                } => {
+                    delta = wrecks_count.min(total_wrecks.saturating_sub(*wrecks_salvaged));
+                    *wrecks_salvaged = wrecks_salvaged.saturating_add(delta);
+                    let drop_n = usize::from(delta).min(wreck_ball_ids.len());
+                    drained_wrecks = wreck_ball_ids.drain(0..drop_n).collect();
+                    if activate_werpost {
+                        *werpost_activated = true;
+                    }
+                }
+                _ => {
+                    return Err(hf_err(
+                        "InvalidArchetypeAction",
+                        "Wreck salvage applies only to Salvage Research operations",
+                    ));
                 }
             }
-            _ => {
-                return Err(hf_err(
-                    "InvalidArchetypeAction",
-                    "Wreck salvage applies only to Salvage Research operations",
-                ));
+            if !drained_wrecks.is_empty() {
+                rec.spawned_ball_ids
+                    .retain(|id| !drained_wrecks.contains(id));
             }
+            let c = ensure_contribution(rec, char_id);
+            c.objective_actions += u32::from(delta);
+            if activate_werpost {
+                c.arrays_hacked += 1;
+            }
+            (sys_id, drained_wrecks, record_to_runtime_state(rec))
+        };
+        for &wid in &drained_wrecks {
+            snap.remove_system_cleanup_item(wid);
+            snap.sp6_lifecycle.space_object_meta.remove(&wid);
         }
-        if !drained_wrecks.is_empty() {
-            rec.spawned_ball_ids
-                .retain(|id| !drained_wrecks.contains(id));
-        }
-        let c = ensure_contribution(rec, char_id);
-        c.objective_actions += u32::from(delta);
-        if activate_werpost {
-            c.arrays_hacked += 1;
-        }
-        Ok(record_to_runtime_state(rec))
+        Ok(PilotActionOutcome::OkWithDespawn(
+            state,
+            (!drained_wrecks.is_empty()).then_some((sys_id, drained_wrecks)),
+        ))
     })
 }
 
@@ -5701,7 +5686,7 @@ pub fn traffic_stop_scan_and_intercept(
     with_verified_active_pilot_outcome(ctx, session, instance_id, |snap, char_id, now| {
         let mut collateral_failed = false;
         let sys_id;
-        {
+        let (drained, ok_state) = {
             let rec = snap
                 .dungeon_runtime
                 .homefront_runtimes
@@ -5741,22 +5726,39 @@ pub fn traffic_stop_scan_and_intercept(
                     ));
                 }
             };
-            if !collateral_failed {
+            let ok_state = if !collateral_failed {
                 if !drained.is_empty() {
                     rec.spawned_ball_ids.retain(|id| !drained.contains(id));
                 }
                 let c = ensure_contribution(rec, char_id);
                 c.damage_dealt += damage_dealt;
                 c.objective_actions += u32::from(smugglers_caught);
-                return Ok(PilotActionOutcome::Ok(record_to_runtime_state(rec)));
-            }
+                Some(record_to_runtime_state(rec))
+            } else {
+                None
+            };
+            (drained, ok_state)
+        };
+        for &hid in &drained {
+            remove_children_in_location_in_snap(snap, hid);
         }
-        let balls = mark_homefront_failed_and_cleanup_in_snap(
+        if let Some(state) = ok_state {
+            return Ok(PilotActionOutcome::OkWithDespawn(
+                state,
+                (!drained.is_empty()).then_some((sys_id, drained)),
+            ));
+        }
+        let mut balls = mark_homefront_failed_and_cleanup_in_snap(
             snap,
             instance_id,
             now,
             "Traffic Stop failed due to excessive civilian collateral damage",
         );
+        for hid in drained {
+            if !balls.contains(&hid) {
+                balls.push(hid);
+            }
+        }
         Ok(PilotActionOutcome::CommitFailure(
             HomefrontPilotActionFailure {
                 err: hf_err(
@@ -6997,20 +6999,9 @@ pub async fn on_homefront_entity_destroyed_with_tackle_core(
                     .homefront_runtimes
                     .get_mut(&inst_id)
                     .expect("checked above");
-                let loot_tid = resolve_homefront_type_id_or_fallback(
-                    rec.blueprint.loot_commodity_type_id,
-                    HOMEFRONT_RAID_CRATE_TYPE_ID,
-                    "raid_crate",
-                    inst_id,
-                    rec.blueprint.dungeon_id,
-                );
-                let hauler_tid = resolve_homefront_type_id_or_fallback(
-                    rec.blueprint.objective_structure_type_id,
-                    HOMEFRONT_FALLBACK_RAID_HAULER_TYPE_ID,
-                    "raid_hauler",
-                    inst_id,
-                    rec.blueprint.dungeon_id,
-                );
+                let bp_loot_tid = rec.blueprint.loot_commodity_type_id;
+                let bp_obj_tid = rec.blueprint.objective_structure_type_id;
+                let bp_dungeon_id = rec.blueprint.dungeon_id;
                 let pocket_pos = DVec3::from_array(rec.pocket_position);
 
                 let mut prune_killed_ball = true;
@@ -7029,6 +7020,20 @@ pub async fn on_homefront_entity_destroyed_with_tackle_core(
                         required_deliveries,
                         ..
                     } if *active_hauler_ball_id == Some(ball_id) => {
+                        let loot_tid = resolve_homefront_type_id_or_fallback(
+                            bp_loot_tid,
+                            HOMEFRONT_RAID_CRATE_TYPE_ID,
+                            "raid_crate",
+                            inst_id,
+                            bp_dungeon_id,
+                        );
+                        let hauler_tid = resolve_homefront_type_id_or_fallback(
+                            bp_obj_tid,
+                            HOMEFRONT_FALLBACK_RAID_HAULER_TYPE_ID,
+                            "raid_hauler",
+                            inst_id,
+                            bp_dungeon_id,
+                        );
                         spawned_ball_ids.retain(|&id| id != ball_id);
                         let was_tackled = was_tackled_at_death.unwrap_or(false)
                             || *active_hauler_tackled

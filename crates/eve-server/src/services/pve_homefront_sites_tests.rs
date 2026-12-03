@@ -5921,6 +5921,291 @@ mod multi_role_unit_tests {
             _ => unreachable!(),
         }
     }
+
+    #[tokio::test]
+    async fn homefront_salvage_wreck_and_traffic_smuggler_cleanup_despawns_items_and_balls() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let coercer =
+            seed_hf_pilot(&ctx, 8301, 992_301, 892_301, 16_236, sys_id, &[25_861, 22_175]).await;
+        let punisher =
+            seed_hf_pilot(&ctx, 8302, 992_302, 892_302, 597, sys_id, &[3586, 529, 442]).await;
+
+        // 1. SalvageResearch (`10_713`): `salvage_research_process_wreck` must remove drained wreck
+        //    items, positions, `space_object_meta`, and live space balls immediately and leave zero leaks
+        //    after site completion (`BF-R3-01`).
+        let sal = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_713).expect("spawn Salvage");
+        enter_hf_gate_at_site(&ctx, &coercer, sal.instance_id)
+            .await
+            .expect("enter Salvage");
+        let sal_rec = get_homefront_runtime_record(&ctx, sal.instance_id).unwrap();
+        let initial_wrecks = match &sal_rec.progress {
+            HomefrontProgressRecord::SalvageResearch { wreck_ball_ids, .. } => {
+                wreck_ball_ids.clone()
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(initial_wrecks.len(), 30);
+        let first_five: Vec<i64> = initial_wrecks[..5].to_vec();
+        let view_before_sal = sys_h.view();
+        ctx.db.with_snapshot(|snap| {
+            for &wid in &initial_wrecks {
+                assert!(snap.items.contains_key(&wid));
+                assert!(snap.item_positions.contains_key(&wid));
+                assert!(snap.sp6_lifecycle.space_object_meta.contains_key(&wid));
+                assert!(view_before_sal.balls.contains_key(&wid));
+            }
+        });
+
+        salvage_research_process_wreck(&ctx, &coercer, sal.instance_id, 5, false)
+            .expect("salvage first 5 wrecks");
+        let _ = sys_h.get_ball_snapshot(coercer.ship_id.unwrap()).await;
+        let view_mid_sal = sys_h.view();
+        ctx.db.with_snapshot(|snap| {
+            for &wid in &first_five {
+                assert!(
+                    !snap.items.contains_key(&wid),
+                    "drained wreck {wid} item must be removed immediately"
+                );
+                assert!(
+                    !snap.item_positions.contains_key(&wid),
+                    "drained wreck {wid} item_position must be removed immediately"
+                );
+                assert!(
+                    !snap.sp6_lifecycle.space_object_meta.contains_key(&wid),
+                    "drained wreck {wid} space_object_meta must be removed immediately"
+                );
+                assert!(
+                    !view_mid_sal.balls.contains_key(&wid),
+                    "drained wreck {wid} space ball must be despawned immediately"
+                );
+            }
+            for &wid in &initial_wrecks[5..] {
+                assert!(snap.items.contains_key(&wid));
+                assert!(view_mid_sal.balls.contains_key(&wid));
+            }
+        });
+
+        salvage_research_process_wreck(&ctx, &coercer, sal.instance_id, 25, true)
+            .expect("salvage remaining 25 wrecks and activate werpost");
+        complete_homefront_operation_and_pay(&ctx, &coercer, sal.instance_id)
+            .await
+            .expect("complete Salvage");
+        let _ = sys_h.get_ball_snapshot(coercer.ship_id.unwrap()).await;
+        let view_after_sal = sys_h.view();
+        ctx.db.with_snapshot(|snap| {
+            for &wid in &initial_wrecks {
+                assert!(!snap.items.contains_key(&wid));
+                assert!(!snap.item_positions.contains_key(&wid));
+                assert!(!snap.sp6_lifecycle.space_object_meta.contains_key(&wid));
+                assert!(!view_after_sal.balls.contains_key(&wid));
+            }
+        });
+
+        // 2. TrafficStop (`10_705`): `traffic_stop_scan_and_intercept` must clean up smuggler cargo
+        //    and despawn smuggler space balls on both normal intercept and collateral failure.
+        let traf = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_705).expect("spawn Traffic");
+        enter_hf_gate_at_site(&ctx, &punisher, traf.instance_id)
+            .await
+            .expect("enter Traffic");
+        let traf_rec = get_homefront_runtime_record(&ctx, traf.instance_id).unwrap();
+        let (first_smuggler, second_smuggler, remaining_haulers) = match &traf_rec.progress {
+            HomefrontProgressRecord::TrafficStop {
+                smuggler_ball_ids,
+                active_hauler_ball_ids,
+                ..
+            } => (
+                smuggler_ball_ids[0],
+                smuggler_ball_ids[1],
+                active_hauler_ball_ids.clone(),
+            ),
+            _ => unreachable!(),
+        };
+        let smuggler0_cargo: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            snap.items
+                .items_in_location(first_smuggler)
+                .map(|it| it.item_id)
+                .collect()
+        });
+        assert!(!smuggler0_cargo.is_empty());
+
+        traffic_stop_scan_and_intercept(&ctx, &punisher, traf.instance_id, 1, 0, 1_000.0)
+            .expect("intercept first smuggler");
+        let _ = sys_h.get_ball_snapshot(punisher.ship_id.unwrap()).await;
+        let view_mid_traf = sys_h.view();
+        ctx.db.with_snapshot(|snap| {
+            assert!(
+                !view_mid_traf.balls.contains_key(&first_smuggler),
+                "intercepted smuggler ball {first_smuggler} must be despawned immediately"
+            );
+            for cid in &smuggler0_cargo {
+                assert!(
+                    !snap.items.contains_key(cid),
+                    "intercepted smuggler cargo item {cid} must be deleted immediately"
+                );
+            }
+        });
+
+        let smuggler1_cargo: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            snap.items
+                .items_in_location(second_smuggler)
+                .map(|it| it.item_id)
+                .collect()
+        });
+        assert!(!smuggler1_cargo.is_empty());
+        let fail_err =
+            traffic_stop_scan_and_intercept(&ctx, &punisher, traf.instance_id, 1, 3, 1_000.0)
+                .unwrap_err();
+        assert_eq!(fail_err.code, "OperationFailed");
+        let _ = sys_h.get_ball_snapshot(punisher.ship_id.unwrap()).await;
+        let view_after_traf = sys_h.view();
+        ctx.db.with_snapshot(|snap| {
+            for hid in &remaining_haulers {
+                assert!(
+                    !view_after_traf.balls.contains_key(hid),
+                    "failed TrafficStop hauler {hid} must be despawned"
+                );
+                assert_eq!(snap.items.items_in_location(*hid).count(), 0);
+            }
+            for cid in &smuggler1_cargo {
+                assert!(!snap.items.contains_key(cid));
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn homefront_pocket_spawn_writeback_never_re_inserts_concurrently_pruned_balls() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_303_i64;
+        let ship_id = 892_303_i64;
+        let _pilot = seed_hf_pilot(&ctx, 8303, pilot_id, ship_id, 621, sys_id, &[]).await;
+
+        // 1. Raid (`10_347`): simulate concurrent hauler replacement + boss kill between
+        //    `claim_res` and `writeback_res`; `writeback_res` must not resurrect pruned IDs
+        //    into `live.spawned_ball_ids` (`BF-R3-02`).
+        let raid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_347).expect("spawn Raid");
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&raid.instance_id)
+                .unwrap();
+            rec.started = true;
+            rec.started_at_sec = ctx.now_unix();
+            rec.last_tick_sec = ctx.now_unix();
+            rec.entered_pilots.insert(pilot_id, HomefrontShipEligibilityRecord::default());
+        });
+
+        let mut pruned_old_hauler = 0_i64;
+        let mut pruned_boss = 0_i64;
+        let mut replacement_hauler = 0_i64;
+        spawn_or_reconcile_pocket_entities_with_writeback_hook(
+            &ctx,
+            &sys_h,
+            raid.instance_id,
+            false,
+            || {
+                ctx.db.with_mut_snapshot(|snap| {
+                    snap.next_entity_id += 1;
+                    let new_hid = snap.next_entity_id;
+                    let rec = snap
+                        .dungeon_runtime
+                        .homefront_runtimes
+                        .get_mut(&raid.instance_id)
+                        .unwrap();
+                    pruned_boss = rec.dispatch_boss_ball_id;
+                    rec.spawned_ball_ids.retain(|&id| id != pruned_boss);
+                    if let HomefrontProgressRecord::Raid {
+                        active_hauler_ball_id,
+                        haulers_spawned,
+                        ..
+                    } = &mut rec.progress
+                    {
+                        pruned_old_hauler = active_hauler_ball_id.expect("initial Raid hauler");
+                        rec.spawned_ball_ids.retain(|&id| id != pruned_old_hauler);
+                        *active_hauler_ball_id = Some(new_hid);
+                        *haulers_spawned = haulers_spawned.saturating_add(1);
+                        rec.spawned_ball_ids.push(new_hid);
+                        replacement_hauler = new_hid;
+                    }
+                });
+            },
+        );
+        let _ = sys_h.get_ball_snapshot(raid.beacon_ball_id).await;
+
+        let raid_after = get_homefront_runtime_record(&ctx, raid.instance_id).unwrap();
+        assert!(raid_after.pocket_spawned && !raid_after.pocket_spawn_in_flight);
+        assert!(
+            !raid_after.spawned_ball_ids.contains(&pruned_old_hauler),
+            "writeback_res must not resurrect superseded Raid hauler {pruned_old_hauler}"
+        );
+        assert!(
+            !raid_after.spawned_ball_ids.contains(&pruned_boss),
+            "writeback_res must not resurrect concurrently killed boss {pruned_boss}"
+        );
+        assert!(raid_after.spawned_ball_ids.contains(&replacement_hauler));
+        let escorts_after_raid = pocket_escort_ball_ids_of(&raid_after, None, None);
+        assert!(!escorts_after_raid.contains(&pruned_old_hauler));
+        assert!(!escorts_after_raid.contains(&pruned_boss));
+
+        // 2. SalvageResearch (`10_713`): concurrent wreck salvage before `writeback_res` must not
+        //    re-insert the salvaged wreck ID into `live.spawned_ball_ids` (which would turn it into
+        //    a ghost escort once its item row was deleted).
+        let sal = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_713).expect("spawn Salvage");
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&sal.instance_id)
+                .unwrap();
+            rec.started = true;
+            rec.started_at_sec = ctx.now_unix();
+            rec.last_tick_sec = ctx.now_unix();
+            rec.entered_pilots.insert(pilot_id, HomefrontShipEligibilityRecord::default());
+        });
+        let mut salvaged_wreck = 0_i64;
+        spawn_or_reconcile_pocket_entities_with_writeback_hook(
+            &ctx,
+            &sys_h,
+            sal.instance_id,
+            false,
+            || {
+                ctx.db.with_mut_snapshot(|snap| {
+                    if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&sal.instance_id) {
+                        if let HomefrontProgressRecord::SalvageResearch {
+                            wreck_ball_ids,
+                            wrecks_salvaged,
+                            ..
+                        } = &mut rec.progress
+                        {
+                            salvaged_wreck = wreck_ball_ids.remove(0);
+                            *wrecks_salvaged = 1;
+                        }
+                        rec.spawned_ball_ids.retain(|&id| id != salvaged_wreck);
+                    }
+                    if salvaged_wreck > 0 {
+                        snap.remove_system_cleanup_item(salvaged_wreck);
+                        snap.sp6_lifecycle.space_object_meta.remove(&salvaged_wreck);
+                    }
+                });
+            },
+        );
+        let _ = sys_h.get_ball_snapshot(sal.beacon_ball_id).await;
+        let sal_after = get_homefront_runtime_record(&ctx, sal.instance_id).unwrap();
+        assert!(
+            !sal_after.spawned_ball_ids.contains(&salvaged_wreck),
+            "writeback_res must not resurrect concurrently salvaged wreck {salvaged_wreck}"
+        );
+        let sal_escorts = pocket_escort_ball_ids_of(&sal_after, None, None);
+        assert_eq!(sal_escorts.len(), sal_after.blueprint.escort_wave_type_ids.len());
+        assert!(
+            !sal_escorts.contains(&salvaged_wreck),
+            "SalvageResearch must never classify a pruned wreck as a pocket escort"
+        );
+    }
 }
 
 #[test]
