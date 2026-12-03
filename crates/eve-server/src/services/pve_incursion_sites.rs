@@ -23,12 +23,137 @@ use std::sync::Arc;
 type CharacterId = i64;
 pub type ConstellationId = u32;
 
-fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
-    BridgeRpcError {
-        code: code.into(),
-        message: message.into(),
-        client_error: None,
-    }
+use crate::services::pve_exploration::{pve_custom_info_err, PveRpcErrorCode};
+
+/// Role slot selecting which constellation system hosts an incursion site template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IncursionSiteRoleSlot {
+    Staging,
+    VanguardPrimary,
+    VanguardSecondary,
+    AssaultPrimary,
+    AssaultSecondary,
+    Headquarters,
+}
+
+/// Canonical Sansha Incursion site blueprint shared between seeding and uninitialized gate lookup (`PVE-067`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IncursionSiteTemplate {
+    pub(crate) dungeon_id: u32,
+    pub(crate) default_name: &'static str,
+    pub(crate) tier: &'static str,
+    pub(crate) role_slot: IncursionSiteRoleSlot,
+    pub(crate) influence_delta: f64,
+    pub(crate) locked_until_low_influence: bool,
+}
+
+pub(crate) const INCURSION_SITE_TEMPLATES: &[IncursionSiteTemplate] = &[
+    IncursionSiteTemplate {
+        dungeon_id: 5164,
+        default_name: "Override Transfer Array (Staging)",
+        tier: "Staging",
+        role_slot: IncursionSiteRoleSlot::Staging,
+        influence_delta: 0.05,
+        locked_until_low_influence: false,
+    },
+    IncursionSiteTemplate {
+        dungeon_id: 5165,
+        default_name: "Nation Mining Colony",
+        tier: "Vanguard",
+        role_slot: IncursionSiteRoleSlot::VanguardPrimary,
+        influence_delta: 0.05,
+        locked_until_low_influence: false,
+    },
+    IncursionSiteTemplate {
+        dungeon_id: 5168,
+        default_name: "Nation Commander Stronghold",
+        tier: "Assault",
+        role_slot: IncursionSiteRoleSlot::AssaultPrimary,
+        influence_delta: 0.20,
+        locked_until_low_influence: false,
+    },
+    IncursionSiteTemplate {
+        dungeon_id: 5175,
+        default_name: "True Creations Research Center",
+        tier: "Headquarters",
+        role_slot: IncursionSiteRoleSlot::Headquarters,
+        influence_delta: 0.25,
+        locked_until_low_influence: false,
+    },
+    IncursionSiteTemplate {
+        dungeon_id: 5158,
+        default_name: "The Kundalini Manifest",
+        tier: "Mothership",
+        role_slot: IncursionSiteRoleSlot::Headquarters,
+        influence_delta: 1.0,
+        locked_until_low_influence: true,
+    },
+    IncursionSiteTemplate {
+        dungeon_id: 5166,
+        default_name: "Nation Commander Outpost",
+        tier: "Vanguard",
+        role_slot: IncursionSiteRoleSlot::VanguardSecondary,
+        influence_delta: 0.05,
+        locked_until_low_influence: false,
+    },
+    IncursionSiteTemplate {
+        dungeon_id: 5167,
+        default_name: "Overwhelmed Civilian Facility",
+        tier: "Assault",
+        role_slot: IncursionSiteRoleSlot::AssaultSecondary,
+        influence_delta: 0.20,
+        locked_until_low_influence: false,
+    },
+    IncursionSiteTemplate {
+        dungeon_id: 5171,
+        default_name: "Nation Rebirth Facility",
+        tier: "Headquarters",
+        role_slot: IncursionSiteRoleSlot::Headquarters,
+        influence_delta: 0.25,
+        locked_until_low_influence: false,
+    },
+];
+
+/// Single source of truth computing constellation role assignments and planned incursion sites (`PVE-067`, `PVE-068`).
+/// Returns `None` when `constellation_id` contains no SDE solar systems instead of panicking or fabricating IDs.
+pub(crate) fn planned_incursion_sites_for_constellation(
+    sde: &SdeRegistry,
+    constellation_id: ConstellationId,
+) -> Option<(
+    crate::services::pve_incursion_lifecycle::ConstellationSystemRoles,
+    Vec<(SolarSystemId, &'static IncursionSiteTemplate)>,
+)> {
+    let mut sys_list: Vec<SolarSystemId> = sde
+        .solar_systems
+        .values()
+        .filter(|s| s.constellation_id == constellation_id)
+        .map(|s| s.solar_system_id)
+        .collect();
+    sys_list.sort_unstable();
+    let roles = crate::services::pve_incursion_lifecycle::try_assign_constellation_system_roles(
+        sde,
+        constellation_id,
+        &sys_list,
+    )?;
+    let vg1 = roles.vanguard.first().copied().unwrap_or(roles.staging);
+    let vg2 = roles.vanguard.get(1).copied().unwrap_or(vg1);
+    let as1 = roles.assault.first().copied().unwrap_or(roles.hq);
+    let as2 = roles.assault.get(1).copied().unwrap_or(as1);
+    let planned = INCURSION_SITE_TEMPLATES
+        .iter()
+        .map(|tpl| {
+            let sys_id = match tpl.role_slot {
+                IncursionSiteRoleSlot::Staging => roles.staging,
+                IncursionSiteRoleSlot::VanguardPrimary => vg1,
+                IncursionSiteRoleSlot::VanguardSecondary => vg2,
+                IncursionSiteRoleSlot::AssaultPrimary => as1,
+                IncursionSiteRoleSlot::AssaultSecondary => as2,
+                IncursionSiteRoleSlot::Headquarters => roles.hq,
+            };
+            (sys_id, tpl)
+        })
+        .collect();
+    Some((roles, planned))
 }
 
 pub fn make_site_npc_ball(id: i64, type_id: u32, position: DVec3) -> Ball {
@@ -236,71 +361,35 @@ pub fn seed_incursion_for_constellation(
         .map(|c| c.name.clone())
         .unwrap_or_else(|| format!("Constellation-{constellation_id}"));
 
-    let mut sys_list: Vec<SolarSystemId> = ctx
-        .sde
-        .solar_systems
-        .values()
-        .filter(|s| s.constellation_id == constellation_id)
-        .map(|s| s.solar_system_id)
-        .collect();
-    sys_list.sort_unstable();
-
-    let (staging_solar_system_id, vanguard_solar_system_ids, assault_solar_system_ids, hq_solar_system_id) =
-        crate::services::pve_incursion_lifecycle::assign_constellation_system_roles(
-            &ctx.sde,
-            constellation_id,
-            &sys_list,
-        );
-
-    let vg_sys = vanguard_solar_system_ids[0];
-    let vg_sys2 = vanguard_solar_system_ids.get(1).copied().unwrap_or(vg_sys);
-    let as_sys = assault_solar_system_ids[0];
-    let as_sys2 = assault_solar_system_ids.get(1).copied().unwrap_or(as_sys);
+    let Some((roles, planned_sites)) =
+        planned_incursion_sites_for_constellation(&ctx.sde, constellation_id)
+    else {
+        return;
+    };
+    let staging_solar_system_id = roles.staging;
+    let vanguard_solar_system_ids = roles.vanguard;
+    let assault_solar_system_ids = roles.assault;
+    let hq_solar_system_id = roles.hq;
 
     // Site payouts and pilot bands per wiki:Incursion_sites (high-sec vs low/null-sec); influence deltas DERIVED.
     let band = |sys: SolarSystemId, tier: &str| incursion_site_payout_band(&ctx.sde, sys, tier);
-    let mut sites = vec![
-        make_incursion_site(
-            constellation_id, 5164, "Override Transfer Array (Staging)", staging_solar_system_id,
-            "Staging", band(staging_solar_system_id, "Staging"), 0.05, false,
-            derive_incursion_site_position(&ctx.sde, staging_solar_system_id, 0),
-        ),
-        make_incursion_site(
-            constellation_id, 5165, "Nation Mining Colony", vg_sys,
-            "Vanguard", band(vg_sys, "Vanguard"), 0.05, false,
-            derive_incursion_site_position(&ctx.sde, vg_sys, 1),
-        ),
-        make_incursion_site(
-            constellation_id, 5168, "Nation Commander Stronghold", as_sys,
-            "Assault", band(as_sys, "Assault"), 0.20, false,
-            derive_incursion_site_position(&ctx.sde, as_sys, 2),
-        ),
-        make_incursion_site(
-            constellation_id, 5175, "True Creations Research Center", hq_solar_system_id,
-            "Headquarters", band(hq_solar_system_id, "Headquarters"), 0.25, false,
-            derive_incursion_site_position(&ctx.sde, hq_solar_system_id, 3),
-        ),
-        make_incursion_site(
-            constellation_id, 5158, "The Kundalini Manifest", hq_solar_system_id,
-            "Mothership", band(hq_solar_system_id, "Mothership"), 1.0, true,
-            derive_incursion_site_position(&ctx.sde, hq_solar_system_id, 4),
-        ),
-        make_incursion_site(
-            constellation_id, 5166, "Nation Commander Outpost", vg_sys2,
-            "Vanguard", band(vg_sys2, "Vanguard"), 0.05, false,
-            derive_incursion_site_position(&ctx.sde, vg_sys2, 5),
-        ),
-        make_incursion_site(
-            constellation_id, 5167, "Overwhelmed Civilian Facility", as_sys2,
-            "Assault", band(as_sys2, "Assault"), 0.20, false,
-            derive_incursion_site_position(&ctx.sde, as_sys2, 6),
-        ),
-        make_incursion_site(
-            constellation_id, 5171, "Nation Rebirth Facility", hq_solar_system_id,
-            "Headquarters", band(hq_solar_system_id, "Headquarters"), 0.25, false,
-            derive_incursion_site_position(&ctx.sde, hq_solar_system_id, 7),
-        ),
-    ];
+    let mut sites: Vec<IncursionSiteEntry> = planned_sites
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (sys_id, tpl))| {
+            make_incursion_site(
+                constellation_id,
+                tpl.dungeon_id,
+                tpl.default_name,
+                sys_id,
+                tpl.tier,
+                band(sys_id, tpl.tier),
+                tpl.influence_delta,
+                tpl.locked_until_low_influence,
+                derive_incursion_site_position(&ctx.sde, sys_id, idx),
+            )
+        })
+        .collect();
     for s in &mut sites {
         if let Some((btid, esc)) = crate::services::pve_incursion_sites_ops::resolve_sansha_encounter_from_sde(
             &ctx.sde,
@@ -422,8 +511,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
 ) -> Result<IncursionCompletionResult, BridgeRpcError> {
     let site_id = site_id.trim();
     if site_id.is_empty() {
-        return Err(rpc_err(
-            "IncursionSiteNotFound",
+        return Err(pve_custom_info_err(PveRpcErrorCode::IncursionSiteNotFound,
             "Incursion site_id cannot be empty",
         ));
     }
@@ -439,15 +527,11 @@ pub async fn process_incursion_site_completion_and_payout_core(
                 continue;
             }
             for site in &mut inc.sites {
-                let matches_id = site.site_id == site_id
-                    || (!site_id.is_empty() && site.site_id.ends_with(site_id))
-                    || site_id.ends_with(&format!("-{}", site.dungeon_id))
-                    || site_id == site.dungeon_id.to_string();
-                if site.solar_system_id == site_sys && matches_id {
+                // Exact canonical site_id match only (PVE-071: no fuzzy suffix matching).
+                if site.solar_system_id == site_sys && site.site_id == site_id {
                     if site.locked_until_low_influence {
                         if !inc.mothership_spawned || inc.influence > 0.10 {
-                            return Err(rpc_err(
-                                "MothershipSiteLocked",
+                            return Err(pve_custom_info_err(PveRpcErrorCode::MothershipSiteLocked,
                                 format!(
                                     "Mothership HQ site {} is locked while Sansha influence ({:.2}) > 0.0",
                                     site.dungeon_name, inc.influence
@@ -457,8 +541,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
                         if let Some(lockout) = inc.lockout_until_filetime {
                             if now_ft > lockout && !inc.mothership_defeated {
                                 inc.state = "Withdrawing".into();
-                                return Err(rpc_err(
-                                    "MothershipSiteLocked",
+                                return Err(pve_custom_info_err(PveRpcErrorCode::MothershipSiteLocked,
                                     "Mothership HQ site is locked: lockout window has expired",
                                 ));
                             }
@@ -466,8 +549,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
                     }
                     if let Some(wm) = reg.incursion_site_waves.get(&site.site_id) {
                         if wm.current_wave < wm.total_waves {
-                            return Err(rpc_err(
-                                "IncursionSiteNpcsRemaining",
+                            return Err(pve_custom_info_err(PveRpcErrorCode::IncursionSiteNpcsRemaining,
                                 format!(
                                     "Incursion site {} is on wave {}/{}; clear all waves before site completion",
                                     site.site_id, wm.current_wave, wm.total_waves
@@ -476,14 +558,12 @@ pub async fn process_incursion_site_completion_and_payout_core(
                         }
                     }
                     if site.escort_spawns.iter().any(|e| !e.destroyed) {
-                        return Err(rpc_err(
-                            "IncursionSiteNpcsRemaining",
+                        return Err(pve_custom_info_err(PveRpcErrorCode::IncursionSiteNpcsRemaining,
                             format!("Incursion site {} escort NPCs are still alive", site.site_id),
                         ));
                     }
                     if !site.boss_destroyed {
-                        return Err(rpc_err(
-                            "IncursionSiteNpcsRemaining",
+                        return Err(pve_custom_info_err(PveRpcErrorCode::IncursionSiteNpcsRemaining,
                             format!("Incursion site {site_id} boss wave NPC has not been destroyed"),
                         ));
                     }
@@ -500,8 +580,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
                                 && site.killer_fleet_id == eff_caller_fleet_id)
                             || participant_allowed;
                         if !allowed {
-                            return Err(rpc_err(
-                                "KillerAttributionMismatch",
+                            return Err(pve_custom_info_err(PveRpcErrorCode::KillerAttributionMismatch,
                                 format!("Character is not attributed killer or killer fleet for {site_id}"),
                             ));
                         }
@@ -523,8 +602,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
                 }
             }
         }
-        Err(rpc_err(
-            "IncursionSiteNotFound",
+        Err(pve_custom_info_err(PveRpcErrorCode::IncursionSiteNotFound,
             format!("Incursion site {site_id} not found in system {site_sys}"),
         ))
     })?;
@@ -540,11 +618,8 @@ pub async fn process_incursion_site_completion_and_payout_core(
     ) = incursion_found;
 
     let sys_handle = systems.get_handle(target_sys).ok_or_else(|| {
-        let msg = format!("Incursion site {site_id} system {target_sys} is not loaded");
-        BridgeRpcError::with_client_error(
-            "IncursionSystemNotLoaded",
-            msg.clone(),
-            eve_proto::ClientError::CustomInfo(msg),
+        pve_custom_info_err(PveRpcErrorCode::IncursionSystemNotLoaded,
+            format!("Incursion site {site_id} system {target_sys} is not loaded"),
         )
     })?;
     let ball_alive = sys_handle
@@ -554,8 +629,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
         .flatten()
         .is_some();
     if ball_alive {
-        return Err(rpc_err(
-            "IncursionSiteNpcsRemaining",
+        return Err(pve_custom_info_err(PveRpcErrorCode::IncursionSiteNpcsRemaining,
             format!("Incursion site {site_id} boss wave NPC {boss_ball_id} is still alive in system"),
         ));
     }
@@ -673,22 +747,16 @@ pub async fn process_incursion_site_completion_and_payout_core(
         ) = {
             let reg: &mut PveSpecialSitesRegistry = &mut *snap.pve_special_sites;
             let inc = reg.incursions.get_mut(&target_cid).ok_or_else(|| {
-                let msg = format!("Incursion constellation {target_cid} no longer exists");
-                BridgeRpcError::with_client_error(
-                    "IncursionNotFound",
-                    msg.clone(),
-                    eve_proto::ClientError::CustomInfo(msg),
+                pve_custom_info_err(PveRpcErrorCode::IncursionNotFound,
+                    format!("Incursion constellation {target_cid} no longer exists"),
                 )
             })?;
             if inc.state == "Ended" || inc.state == "Withdrawing" {
-                let msg = format!(
-                    "Incursion in constellation {target_cid} is already {}",
-                    inc.state
-                );
-                return Err(BridgeRpcError::with_client_error(
-                    "IncursionEnded",
-                    msg.clone(),
-                    eve_proto::ClientError::CustomInfo(msg),
+                return Err(pve_custom_info_err(PveRpcErrorCode::IncursionEnded,
+                    format!(
+                        "Incursion in constellation {target_cid} is already {}",
+                        inc.state
+                    ),
                 ));
             }
             let site_idx = inc
@@ -696,13 +764,10 @@ pub async fn process_incursion_site_completion_and_payout_core(
                 .iter()
                 .position(|s| s.site_id == matched_site_id)
                 .ok_or_else(|| {
-                    let msg = format!(
-                        "Incursion site {matched_site_id} not found in constellation {target_cid}"
-                    );
-                    BridgeRpcError::with_client_error(
-                        "IncursionSiteNotFound",
-                        msg.clone(),
-                        eve_proto::ClientError::CustomInfo(msg),
+                    pve_custom_info_err(PveRpcErrorCode::IncursionSiteNotFound,
+                        format!(
+                            "Incursion site {matched_site_id} not found in constellation {target_cid}"
+                        ),
                     )
                 })?;
             if !inc.sites[site_idx].boss_destroyed
@@ -712,13 +777,10 @@ pub async fn process_incursion_site_completion_and_payout_core(
                     .is_some_and(|w| w.current_wave < w.total_waves)
                 || inc.sites[site_idx].escort_spawns.iter().any(|e| !e.destroyed)
             {
-                let msg = format!(
-                    "Incursion site {site_id} boss wave already completed or NPC still alive"
-                );
-                return Err(BridgeRpcError::with_client_error(
-                    "IncursionSiteNpcsRemaining",
-                    msg.clone(),
-                    eve_proto::ClientError::CustomInfo(msg),
+                return Err(pve_custom_info_err(PveRpcErrorCode::IncursionSiteNpcsRemaining,
+                    format!(
+                        "Incursion site {site_id} boss wave already completed or NPC still alive"
+                    ),
                 ));
             }
             inc.sites[site_idx].boss_destroyed = false;
@@ -1385,14 +1447,12 @@ async fn on_incursion_boss_destroyed_core_inner(
         });
     }
     if is_locked {
-        return Some(Err(rpc_err(
-            "MothershipSiteLocked",
+        return Some(Err(pve_custom_info_err(PveRpcErrorCode::MothershipSiteLocked,
             "Mothership HQ site is locked while Sansha influence > 0.0",
         )));
     }
     if waves_pending {
-        return Some(Err(rpc_err(
-            "IncursionSiteNpcsRemaining",
+        return Some(Err(pve_custom_info_err(PveRpcErrorCode::IncursionSiteNpcsRemaining,
             format!("Incursion site {site_id} escort waves must be cleared before boss kill"),
         )));
     }
@@ -1511,6 +1571,24 @@ fn handle_get_incursion_lp_log(
     Some(Ok(PyRep::List(logs_py)))
 }
 
+/// Explicit migration helper that back-fills historic `IncursionLPLogEntry` rows carrying
+/// `timestamp_filetime <= 0`. Kept off read RPC paths (`PVE-149`).
+pub fn backfill_incursion_lp_log_timestamps_in_reg(
+    reg: &mut PveSpecialSitesRegistry,
+    now_ft: i64,
+) -> usize {
+    let mut updated = 0;
+    for entries in reg.incursion_lp_logs.values_mut() {
+        for entry in entries.iter_mut() {
+            if entry.timestamp_filetime <= 0 {
+                entry.timestamp_filetime = now_ft;
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
 fn handle_update_incursion_lp_log(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1521,11 +1599,8 @@ fn handle_update_incursion_lp_log(
         Err(e) => return Some(Err(e)),
     };
     if args.len() > 1 {
-        let msg = "UpdateIncursionLPLog accepts at most one filter argument";
-        return Some(Err(BridgeRpcError::with_client_error(
-            "InvalidArgument",
-            msg,
-            eve_proto::ClientError::CustomInfo(msg.into()),
+        return Some(Err(pve_custom_info_err(PveRpcErrorCode::InvalidArgument,
+            "UpdateIncursionLPLog accepts at most one filter argument",
         )));
     }
     let (site_filter, cid_filter) = match args.first() {
@@ -1535,40 +1610,34 @@ fn handle_update_incursion_lp_log(
                 .ok()
                 .filter(|id| ctx.sde.constellations.contains_key(id))
             else {
-                let msg = format!("Unknown incursion constellation {raw}");
-                return Some(Err(BridgeRpcError::with_client_error(
-                    "InvalidConstellation",
-                    msg.clone(),
-                    eve_proto::ClientError::CustomInfo(msg),
+                return Some(Err(pve_custom_info_err(PveRpcErrorCode::InvalidConstellation,
+                    format!("Unknown incursion constellation {raw}"),
                 )));
             };
             (None, Some(cid))
         }
         Some(first) => {
             let Some(site) = first.as_str() else {
-                let msg = "Invalid incursion LP log filter argument";
-                return Some(Err(BridgeRpcError::with_client_error(
-                    "InvalidArgument",
-                    msg,
-                    eve_proto::ClientError::CustomInfo(msg.into()),
+                return Some(Err(pve_custom_info_err(PveRpcErrorCode::InvalidArgument,
+                    "Invalid incursion LP log filter argument",
                 )));
             };
             if site.trim().is_empty() || site.len() > 128 {
-                let msg = "Invalid incursion site identifier";
-                return Some(Err(BridgeRpcError::with_client_error(
-                    "InvalidArgument",
-                    msg,
-                    eve_proto::ClientError::CustomInfo(msg.into()),
+                return Some(Err(pve_custom_info_err(PveRpcErrorCode::InvalidArgument,
+                    "Invalid incursion site identifier",
                 )));
             }
             (Some(site.to_string()), None)
         }
     };
-    let (needs_ts_backfill, readonly_rows) = read_pve_special_reg(ctx, |reg| {
+    // Strictly read-only: historic timestamp back-fill belongs in migrations
+    // (`backfill_incursion_lp_log_timestamps_in_reg`), never in a read RPC (`PVE-149`).
+    let now_ft = ctx.now_blueos_filetime_ticks();
+    let synced_rows = read_pve_special_reg(ctx, |reg| {
         let Some(entries) = reg.incursion_lp_logs.get(&char_id) else {
-            return (false, Vec::new());
+            return Vec::new();
         };
-        let matching = entries
+        entries
             .iter()
             .filter(|e| {
                 if let Some(ref sf) = site_filter {
@@ -1579,26 +1648,17 @@ fn handle_update_incursion_lp_log(
                     true
                 }
             })
-            .collect::<Vec<_>>();
-        if matching.iter().any(|e| e.timestamp_filetime <= 0) {
-            return (true, Vec::new());
-        }
-        let rows = matching
-            .into_iter()
-            .map(crate::services::pve_incursion_sites_ops::encode_incursion_lp_log_row)
-            .collect::<Vec<_>>();
-        (false, rows)
+            .map(|e| {
+                if e.timestamp_filetime <= 0 {
+                    let mut normalized = e.clone();
+                    normalized.timestamp_filetime = now_ft;
+                    crate::services::pve_incursion_sites_ops::encode_incursion_lp_log_row(&normalized)
+                } else {
+                    crate::services::pve_incursion_sites_ops::encode_incursion_lp_log_row(e)
+                }
+            })
+            .collect::<Vec<_>>()
     });
-    let synced_rows = if needs_ts_backfill {
-        let now_ft = ctx.now_blueos_filetime_ticks();
-        with_pve_special_reg(ctx, |reg| {
-            crate::services::pve_incursion_sites_ops::sync_incursion_lp_log_rows(
-                reg, char_id, args, now_ft,
-            )
-        })
-    } else {
-        readonly_rows
-    };
     if synced_rows.is_empty() {
         Some(Ok(PyRep::None))
     } else {

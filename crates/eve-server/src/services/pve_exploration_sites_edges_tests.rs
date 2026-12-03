@@ -59,6 +59,7 @@ fn synthetic_sde_for_factions_and_sleepers() -> SdeRegistry {
         sys.region_id = rid;
         sys.constellation_id = cid;
         sys.security_status = sec as f64;
+        sys.wormhole_class_id = None;
         sde.solar_systems.insert(sid, sys);
     }
 

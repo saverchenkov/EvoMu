@@ -13,9 +13,9 @@ use crate::services::pve_content_providers::{
 };
 use crate::system_actor::SystemRegistry;
 use crate::services::pve_exploration::{
-    is_site_expired_in_reg, read_pve_exploration_reg, read_pve_exploration_reg_db,
+    is_site_expired_in_reg, now_sec, read_pve_exploration_reg, read_pve_exploration_reg_db,
     with_pve_exploration_reg_snap_db, wormhole_class_for_system, ExplorationSiteId, ItemId,
-    PveSiteInstance,
+    PveExplorationRegistry, PveSiteInstance, PveSiteKind,
 };
 use eve_db::{
     CosmicAnomalyRecord, CosmicSignatureRecord, DungeonInstanceId, DungeonObjectiveStatus,
@@ -583,6 +583,36 @@ fn prepare_kspace_or_wh_exploration_plan(
     }
 }
 
+/// Determines whether an existing site record should survive a system re-seed (`PVE-155`).
+///
+/// Uses typed site classification ([`PveSiteKind`]) and live state (`!cleared`, not expired)
+/// instead of brittle `"SHK-"` / `"GHK-"` string-prefix heuristics so active/in-progress
+/// non-expedition sites (anomalies, DED complexes, Data/Relic/Ghost/SleeperCache, seasonal
+/// sites, and expeditions) are never wiped or duplicated on re-seed.
+fn should_retain_site_on_reseed(
+    reg: &PveExplorationRegistry,
+    site: &PveSiteInstance,
+    now: u64,
+) -> bool {
+    if site.cleared || is_site_expired_in_reg(reg, site, now) {
+        return false;
+    }
+    match site.site_kind() {
+        PveSiteKind::Expedition
+        | PveSiteKind::Ghost
+        | PveSiteKind::CombatAnomaly
+        | PveSiteKind::CombatSignature
+        | PveSiteKind::WormholeCombat
+        | PveSiteKind::DedComplex
+        | PveSiteKind::Deadspace
+        | PveSiteKind::Data
+        | PveSiteKind::Relic
+        | PveSiteKind::SleeperCache
+        | PveSiteKind::ShatteredDebris
+        | PveSiteKind::Other => true,
+    }
+}
+
 fn commit_kspace_or_wh_exploration_db(
     db: &Arc<WorldRepository>,
     sde: &SdeRegistry,
@@ -596,6 +626,22 @@ fn commit_kspace_or_wh_exploration_db(
         }
         reg.seeded_systems.insert(solar_system_id, true);
 
+        let effective_now = now_sec(reg);
+        let retained_existing: Vec<PveSiteInstance> = reg
+            .sites_by_system
+            .get(&solar_system_id)
+            .map(|list| {
+                list.iter()
+                    .filter(|s| should_retain_site_on_reseed(reg, s, effective_now))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let retained_ids: HashSet<String> = retained_existing
+            .iter()
+            .map(|s| s.site_id.clone())
+            .collect();
+
         let mut sites = Vec::new();
         let mut site_instance_ids: Vec<(String, ExplorationSiteId)> = Vec::new();
         let mut new_anoms = Vec::new();
@@ -604,7 +650,50 @@ fn commit_kspace_or_wh_exploration_db(
         let mut balls_to_spawn = Vec::new();
         let mut sleeper_waves = Vec::new();
 
+        // If a retained anomaly's CosmicAnomalyRecord is missing from `snap.cosmic_anomalies`
+        // (e.g. removed or desynced prior to re-seeding), restore its record so signal tracker
+        // delta notifications and UI anomaly lists stay consistent with `sites_by_system`.
+        for retained in &retained_existing {
+            if !retained.probe_required
+                && matches!(
+                    retained.site_kind(),
+                    PveSiteKind::CombatAnomaly | PveSiteKind::WormholeCombat
+                )
+            {
+                let has_anom_row = snap
+                    .cosmic_anomalies
+                    .get(&solar_system_id)
+                    .is_some_and(|list| {
+                        list.iter().any(|a| a.anomaly_id == retained.site_id && !a.cleared)
+                    });
+                if !has_anom_row {
+                    new_anoms.push(CosmicAnomalyRecord {
+                        anomaly_id: retained.site_id.clone(),
+                        solar_system_id,
+                        anomaly_type: "Combat".into(),
+                        name: retained.dungeon_name.clone(),
+                        position: retained.position,
+                        signal_strength: 1.0,
+                        ore_types: Vec::new(),
+                        remaining_volume: 0.0,
+                        created_unix: retained.created_unix,
+                        lifetime_seconds: retained.lifetime_seconds,
+                        cleared: false,
+                    });
+                    if !reg.site_instance_ids.contains_key(&retained.site_id) {
+                        site_instance_ids.push((
+                            retained.site_id.clone(),
+                            ExplorationSiteId::new(snap.alloc_entity_id()),
+                        ));
+                    }
+                }
+            }
+        }
+
         for spec in plan.anom_specs {
+            if retained_ids.contains(&spec.site_id) {
+                continue;
+            }
             let site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
             let npc_ids = if let Some(wh_c) = spec.wh_class {
                 let wave_plan = crate::services::pve_exploration_sites::plan_sleeper_wave_in_snap(
@@ -667,91 +756,101 @@ fn commit_kspace_or_wh_exploration_db(
             });
         }
 
-        let ded_site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
-        let ded_room1_npcs =
-            build_wave_npc_balls_in_snap(sde, snap, solar_system_id, 1, plan.ded_pos, None);
-        let ded_gate_ball_id = plan.ded_gate_type_id.map(|_| snap.alloc_entity_id());
-        if let (Some(gid), Some(gtid)) = (ded_gate_ball_id, plan.ded_gate_type_id) {
-            balls_to_spawn.push(Ball {
-                id: gid,
-                type_id: gtid,
-                position: DVec3::from_array(plan.ded_pos),
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: 100_000_000.0,
-                radius: 200.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
+        if !retained_ids.contains(&plan.ded_sig_id) {
+            let ded_site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
+            let ded_room1_npcs =
+                build_wave_npc_balls_in_snap(sde, snap, solar_system_id, 1, plan.ded_pos, None);
+            let ded_gate_ball_id = plan.ded_gate_type_id.map(|_| snap.alloc_entity_id());
+            if let (Some(gid), Some(gtid)) = (ded_gate_ball_id, plan.ded_gate_type_id) {
+                balls_to_spawn.push(Ball {
+                    id: gid,
+                    type_id: gtid,
+                    position: DVec3::from_array(plan.ded_pos),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 0.0,
+                    inertia: 1.0,
+                    mass: 100_000_000.0,
+                    radius: 200.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                });
+            }
+            let ded_npc_ids: Vec<i64> = ded_room1_npcs.iter().map(|b| b.id).collect();
+            balls_to_spawn.extend(ded_room1_npcs);
+            new_sigs.push(make_sig_record(
+                plan.ded_sig_id.clone(),
+                solar_system_id,
+                "Combat",
+                plan.ded_name.clone(),
+                plan.ded_pos,
+                now,
+            ));
+            site_instance_ids.push((plan.ded_sig_id.clone(), ded_site_inst_id));
+            sites.push(PveSiteInstance {
+                site_id: plan.ded_sig_id,
+                dungeon_id: plan.ded_did,
+                dungeon_name: plan.ded_name,
+                solar_system_id,
+                site_category: "DED".into(),
+                ded_rating: Some(plan.ded_rating),
+                position: plan.ded_pos,
+                probe_required: true,
+                current_room: 1,
+                total_rooms: 3,
+                current_wave: 1,
+                total_waves: 3,
+                active_npc_ball_ids: ded_npc_ids,
+                gate_ball_id: ded_gate_ball_id,
+                npc_guards_spawned: true,
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                ..Default::default()
             });
         }
-        let ded_npc_ids: Vec<i64> = ded_room1_npcs.iter().map(|b| b.id).collect();
-        balls_to_spawn.extend(ded_room1_npcs);
-        new_sigs.push(make_sig_record(
-            plan.ded_sig_id.clone(),
-            solar_system_id,
-            "Combat",
-            plan.ded_name.clone(),
-            plan.ded_pos,
-            now,
-        ));
-        site_instance_ids.push((plan.ded_sig_id.clone(), ded_site_inst_id));
-        sites.push(PveSiteInstance {
-            site_id: plan.ded_sig_id,
-            dungeon_id: plan.ded_did,
-            dungeon_name: plan.ded_name,
-            solar_system_id,
-            site_category: "DED".into(),
-            ded_rating: Some(plan.ded_rating),
-            position: plan.ded_pos,
-            probe_required: true,
-            current_room: 1,
-            total_rooms: 3,
-            current_wave: 1,
-            total_waves: 3,
-            active_npc_ball_ids: ded_npc_ids,
-            gate_ball_id: ded_gate_ball_id,
-            npc_guards_spawned: true,
-            created_unix: now,
-            lifetime_seconds: 86_400,
-            ..Default::default()
-        });
 
-        let dsg_dungeon_id = plan.dsg_plan.dungeon_id;
-        let dsg_name = plan.dsg_plan.dungeon_name.clone();
-        let dsg_pos = plan.dsg_plan.base_pos;
-        let (dsg_instance_id, dsg_gates, dsg_objs, dsg_npcs) =
-            commit_deadspace_dungeon_plan_in_snap(snap, solar_system_id, now, plan.dsg_plan);
-        new_sigs.push(make_sig_record(
-            plan.dsg_sig_id.clone(),
-            solar_system_id,
-            "Combat",
-            dsg_name.clone(),
-            dsg_pos,
-            now,
-        ));
-        let dsg_site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
-        site_instance_ids.push((plan.dsg_sig_id.clone(), dsg_site_inst_id));
-        sites.push(PveSiteInstance {
-            site_id: plan.dsg_sig_id,
-            dungeon_id: dsg_dungeon_id,
-            dungeon_name: dsg_name,
-            solar_system_id,
-            site_category: "Deadspace".into(),
-            position: dsg_pos,
-            probe_required: true,
-            current_room: 1,
-            total_rooms: 2,
-            current_wave: 1,
-            total_waves: 2,
-            npc_guards_spawned: true,
-            created_unix: now,
-            lifetime_seconds: 86_400,
-            expedition_instance_id: Some(dsg_instance_id),
-            ..Default::default()
-        });
+        let (dsg_gates, dsg_objs, dsg_npcs) = if !retained_ids.contains(&plan.dsg_sig_id) {
+            let dsg_dungeon_id = plan.dsg_plan.dungeon_id;
+            let dsg_name = plan.dsg_plan.dungeon_name.clone();
+            let dsg_pos = plan.dsg_plan.base_pos;
+            let (dsg_instance_id, gates, objs, npcs) =
+                commit_deadspace_dungeon_plan_in_snap(snap, solar_system_id, now, plan.dsg_plan);
+            new_sigs.push(make_sig_record(
+                plan.dsg_sig_id.clone(),
+                solar_system_id,
+                "Combat",
+                dsg_name.clone(),
+                dsg_pos,
+                now,
+            ));
+            let dsg_site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
+            site_instance_ids.push((plan.dsg_sig_id.clone(), dsg_site_inst_id));
+            sites.push(PveSiteInstance {
+                site_id: plan.dsg_sig_id,
+                dungeon_id: dsg_dungeon_id,
+                dungeon_name: dsg_name,
+                solar_system_id,
+                site_category: "Deadspace".into(),
+                position: dsg_pos,
+                probe_required: true,
+                current_room: 1,
+                total_rooms: 2,
+                current_wave: 1,
+                total_waves: 2,
+                npc_guards_spawned: true,
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                expedition_instance_id: Some(dsg_instance_id),
+                ..Default::default()
+            });
+            (gates, objs, npcs)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
         for spec in plan.sig_specs {
+            if retained_ids.contains(&spec.sig_id) {
+                continue;
+            }
             let site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
             let can_ids: Vec<i64> = (0..3).map(|_| snap.alloc_entity_id()).collect();
             for &cid in &can_ids {
@@ -845,11 +944,7 @@ fn commit_kspace_or_wh_exploration_db(
         }
 
         let existing = reg.sites_by_system.entry(solar_system_id).or_default();
-        existing.retain(|s| {
-            s.site_category == "Expedition"
-                || s.site_id.starts_with("SHK-")
-                || s.site_id.starts_with("GHK-")
-        });
+        *existing = retained_existing;
         for site in sites {
             if !existing.iter().any(|x| x.site_id == site.site_id) {
                 existing.push(site);

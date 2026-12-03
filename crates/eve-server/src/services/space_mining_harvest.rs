@@ -825,27 +825,86 @@ pub fn resolve_wormhole_ore_site(
     resolve_wormhole_ore_site_with_dungeon(sde, def).map(|(_, rocks)| rocks)
 }
 
+/// SDE type ID of the "Shattered Planet" celestial marking shattered wormhole systems.
+pub const SHATTERED_PLANET_TYPE_ID: u32 = 30_889;
+/// Default wormhole class used when a synthetic J-space system lacks SDE `wormhole_class_id`.
+const DEFAULT_UNCLASSIFIED_WH_CLASS: u8 = 3;
+
+/// Resolves the wormhole mining class (`1..=6 | 12..=18`) for `sys_id` from SDE (`PVE-067`).
+///
+/// Unclassified J-space systems (`31_000_000..32_000_000` without `wormhole_class_id`) default to
+/// `DEFAULT_UNCLASSIFIED_WH_CLASS` (3) consistently across both seeding and unseeded prediction.
+pub fn resolve_wormhole_ore_class_for_system(
+    sde: &eve_sde::SdeRegistry,
+    sys_id: u32,
+) -> Option<u8> {
+    let sys = sde.solar_systems.get(&sys_id)?;
+    let wh_class_opt = sys
+        .wormhole_class_id
+        .or_else(|| {
+            sde.constellations
+                .get(&sys.constellation_id)
+                .and_then(|c| c.wormhole_class_id)
+        })
+        .or_else(|| {
+            sde.regions
+                .get(&sys.region_id)
+                .and_then(|r| r.wormhole_class_id)
+        })
+        .map(|c| c as u8);
+    if eve_sde::classification::is_wormhole_system(sde, sys_id)
+        || wh_class_opt.is_some_and(|c| matches!(c, 1..=6 | 12..=18))
+    {
+        Some(
+            wh_class_opt
+                .filter(|&c| matches!(c, 1..=6 | 12..=18))
+                .unwrap_or(DEFAULT_UNCLASSIFIED_WH_CLASS),
+        )
+    } else {
+        None
+    }
+}
+
+/// Shared single-source-of-truth wormhole ore anomaly candidate pool used by both live seeding
+/// (`sample_wormhole_ore_sites_for_system`) and unseeded Agency/cache prediction (`PVE-067`).
+///
+/// Shattered status is determined from wormhole class (`12..=18`) or a `SHATTERED_PLANET_TYPE_ID`
+/// (`30_889`) celestial in SDE, matching all moonless shattered wormholes as well as shattered
+/// systems that also contain moons (e.g. `31001159`, `31002177`).
+pub fn wormhole_ore_candidate_pool_for_system(
+    sde: &eve_sde::SdeRegistry,
+    sys_id: u32,
+    wh_class: u8,
+) -> (bool, Vec<&'static WormholeOreSiteDef>) {
+    let has_shattered_celestial = sde
+        .celestials_in_system_slice(sys_id)
+        .iter()
+        .any(|c| c.type_id == SHATTERED_PLANET_TYPE_ID);
+    let is_shattered = matches!(wh_class, 12..=18) || has_shattered_celestial;
+    let candidates = if (1..=6).contains(&wh_class) && has_shattered_celestial {
+        let lo = wh_class.saturating_sub(1).max(1);
+        let hi = (wh_class + 1).min(6);
+        WORMHOLE_ORE_SITES
+            .iter()
+            .filter(|d| {
+                (d.wh_class_min <= hi && d.wh_class_max >= lo)
+                    || d.dungeon_name == "Shattered Debris Field"
+            })
+            .collect()
+    } else {
+        wormhole_ore_sites_for_class(wh_class)
+    };
+    (is_shattered, candidates)
+}
+
 pub fn sample_wormhole_ore_sites_for_system(
     sde: &eve_sde::SdeRegistry,
     rng: &crate::rng::MechanicRng,
     sys_id: u32,
     wh_class: u8,
 ) -> Vec<&'static WormholeOreSiteDef> {
-    let has_shattered_celestial = sde
-        .celestials_in_system_slice(sys_id)
-        .iter()
-        .any(|c| c.type_id == 30889);
-    let is_shattered = matches!(wh_class, 12..=18) || has_shattered_celestial;
-    let mut candidates: Vec<&'static WormholeOreSiteDef> = if (1..=6).contains(&wh_class) && has_shattered_celestial {
-        let lo = wh_class.saturating_sub(1).max(1);
-        let hi = (wh_class + 1).min(6);
-        WORMHOLE_ORE_SITES
-            .iter()
-            .filter(|d| (d.wh_class_min <= hi && d.wh_class_max >= lo) || d.dungeon_name == "Shattered Debris Field")
-            .collect()
-    } else {
-        wormhole_ore_sites_for_class(wh_class)
-    };
+    let (is_shattered, mut candidates) =
+        wormhole_ore_candidate_pool_for_system(sde, sys_id, wh_class);
     let target_count = candidates.len().min(4);
     let start_idx = if is_shattered {
         if let Some(pos) = candidates.iter().position(|d| d.dungeon_name == "Shattered Debris Field") {

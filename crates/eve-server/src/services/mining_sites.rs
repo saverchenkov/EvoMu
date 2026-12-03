@@ -620,12 +620,13 @@ pub fn resolve_wormhole_gas_site(
 }
 
 pub use super::space_mining_harvest::{
-    PhasedAsteroidFieldState, WORMHOLE_GUARD_TYPE_IDS, WORMHOLE_ORE_SITES, WhOreAnomalyGuardState,
-    WormholeOreSiteDef, build_wormhole_guard_wave, collect_persisted_wormhole_guard_sites,
+    PhasedAsteroidFieldState, SHATTERED_PLANET_TYPE_ID, WORMHOLE_GUARD_TYPE_IDS,
+    WORMHOLE_ORE_SITES, WhOreAnomalyGuardState, WormholeOreSiteDef, build_wormhole_guard_wave, collect_persisted_wormhole_guard_sites,
     hydrate_wormhole_ore_guards_if_needed, on_wormhole_ore_guard_destroyed_db,
-    record_initial_wormhole_guard_wave, resolve_wormhole_ore_site,
-    resolve_wormhole_ore_site_with_dungeon, respawn_wormhole_ore_guards_if_missing,
-    sample_wormhole_ore_sites_for_system, spawn_seeded_site_entities, spawn_wormhole_ore_guards,
+    record_initial_wormhole_guard_wave, resolve_wormhole_ore_class_for_system,
+    resolve_wormhole_ore_site, resolve_wormhole_ore_site_with_dungeon,
+    respawn_wormhole_ore_guards_if_missing, sample_wormhole_ore_sites_for_system,
+    spawn_seeded_site_entities, spawn_wormhole_ore_guards, wormhole_ore_candidate_pool_for_system,
     wormhole_ore_sites_for_class,
 };
 
@@ -1117,18 +1118,8 @@ fn plan_and_seed_mining_sites_in_db(
             }
         }
     }
-    let wh_class_opt = sys
-        .wormhole_class_id
-        .or_else(|| sde.constellations.get(&sys.constellation_id).and_then(|c| c.wormhole_class_id))
-        .or_else(|| sde.regions.get(&sys.region_id).and_then(|r| r.wormhole_class_id))
-        .map(|c| c as u8);
-    if (31_000_000..32_000_000).contains(&sys_id) || wh_class_opt.is_some_and(|c| matches!(c, 1..=6 | 12..=18)) {
-        for ore_def in sample_wormhole_ore_sites_for_system(
-            sde,
-            mechanic_rng,
-            sys_id,
-            wh_class_opt.unwrap_or(3),
-        ) {
+    if let Some(wh_class) = resolve_wormhole_ore_class_for_system(sde, sys_id) {
+        for ore_def in sample_wormhole_ore_sites_for_system(sde, mechanic_rng, sys_id, wh_class) {
             if let Ok((did, rocks)) = resolve_wormhole_ore_site_with_dungeon(sde, ore_def) {
                 planned.push(Planned::WhOre(did, ore_def, rocks));
             }

@@ -14,48 +14,23 @@ use eve_proto::{BridgeRpcError, ItemQty, PyRep};
 use eve_sde::{InvType, SdeRegistry};
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{
-    insert_extended_npcs, insert_extended_npcs_with_locks, remove_extended_npcs_with_locks,
-    ExtendedNpcEntity,
+    insert_extended_npcs_with_locks, ExtendedNpcEntity,
 };
 use crate::services::pve_exploration::{
     drop_site_loot_into_space, drop_site_loot_into_space_core,
     expire_and_prune_site_in_reg, finalize_expired_site_prune_core, find_site_by_canonical_id,
     find_site_by_canonical_id_mut, find_site_by_canonical_key_any_state_in_reg,
-    is_site_expired_in_reg,
-    now_sec, ExplorationSiteKeyRef,
-    read_pve_exploration_reg, reject_expired_site_prune, try_with_pve_exploration_reg_snap,
-    with_pve_exploration_reg, with_pve_exploration_reg_db, with_pve_exploration_reg_snap_db,
-    EscalatingPathEntry, ExpiredSitePruneResult, PveExplorationRegistry, PveSiteInstance,
-    SpewedLootCan, PVE_EXPLORATION_NOTE_ID,
+    is_site_expired_in_reg, now_sec, pve_custom_info_err, PveRpcErrorCode, read_pve_exploration_reg,
+    read_pve_exploration_reg_db, reject_expired_site_prune, try_with_pve_exploration_reg_snap,
+    with_pve_exploration_reg, with_pve_exploration_reg_snap_db, EscalatingPathEntry,
+    ExpiredSitePruneResult, ExplorationSiteKeyRef, PveExplorationRegistry, PveSiteInstance,
+    SpewedLootCan,
 };
 use crate::services::pve_exploration_seeding::{
     build_type_combat_state_from_sde, build_wave_npc_balls_in_snap, pirate_faction_for_system,
     PirateFaction,
 };
 use crate::system_actor::SystemRegistry;
-
-/// Typed RPC error codes emitted by `pve_exploration_sites` operations (`#1195`, `#1538`).
-#[derive(Clone, Copy)]
-enum ExplorationSiteRpcErrorCode {
-    SystemNotActive,
-}
-
-impl ExplorationSiteRpcErrorCode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::SystemNotActive => "SystemNotActive",
-        }
-    }
-
-    fn build(self, message: impl Into<String>) -> BridgeRpcError {
-        let msg = message.into();
-        BridgeRpcError::with_client_error(
-            self.as_str(),
-            msg.clone(),
-            eve_proto::ClientError::CustomInfo(msg),
-        )
-    }
-}
 
 /// Narrows an internal site-loot `i64` count into a valid `1..=i32::MAX` stack quantity without wrapping.
 fn clamp_loot_stack_qty(qty: i64) -> i32 {
@@ -110,7 +85,7 @@ pub fn generate_exploration_container_loot(
     is_relic: bool,
 ) -> Vec<(TypeId, i64, String)> {
     let true_sec = sde.solar_systems.get(&solar_system_id).map(|s| s.security_status).unwrap_or(0.5);
-    let is_jspace = (31_000_000..32_000_000).contains(&solar_system_id);
+    let is_jspace = eve_sde::classification::is_wormhole_system(sde, solar_system_id);
     let deep_space = is_jspace || true_sec <= 0.0;
     let (sec_mult, extra): (i64, usize) = if deep_space {
         (4, 2)
@@ -242,19 +217,15 @@ pub fn check_ded_gate_ship_allowed(
 ) -> Result<(), BridgeRpcError> {
     let (max_mass, label, allowed_groups) = ded_ship_restriction_for_rating(ded_rating);
     let Some(ship_type) = sde.types.get(&ship_type_id) else {
-        return Err(BridgeRpcError {
-            code: "ShipSizeRestricted".into(),
-            message: format!("Acceleration gate cannot classify hull type {ship_type_id}: {label}"),
-            client_error: None,
-        });
+        return Err(pve_custom_info_err(PveRpcErrorCode::ShipSizeRestricted,
+            format!("Acceleration gate cannot classify hull type {ship_type_id}: {label}"),
+        ));
     };
     let grp = ship_type.group_id;
     if !allowed_groups.contains(&grp) || ship_mass > max_mass {
-        return Err(BridgeRpcError {
-            code: "ShipSizeRestricted".into(),
-            message: format!("Acceleration gate rejects ship hull {} (group {grp}, mass {ship_mass:.0} kg): {label}", ship_type.name),
-            client_error: None,
-        });
+        return Err(pve_custom_info_err(PveRpcErrorCode::ShipSizeRestricted,
+            format!("Acceleration gate rejects ship hull {} (group {grp}, mass {ship_mass:.0} kg): {label}", ship_type.name),
+        ));
     }
     Ok(())
 }
@@ -528,16 +499,17 @@ pub(crate) fn spawn_prepared_sleeper_waves_in_activation(
     }
 }
 
-/// Async counterpart to [`spawn_prepared_sleeper_waves_in_activation`] (`BF-06`).
-pub(crate) async fn spawn_prepared_sleeper_waves_in_system(
-    ctx: &ServerContext,
+/// Async counterpart to [`spawn_prepared_sleeper_waves_in_activation`] operating directly on a
+/// `SystemRegistry` (`BF-06`, `PVE-072`).
+pub(crate) async fn spawn_prepared_sleeper_waves_core(
+    systems: &SystemRegistry,
     solar_system_id: SolarSystemId,
     waves: Vec<PreparedSleeperWavePlan>,
 ) {
     if waves.is_empty() {
         return;
     }
-    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+    let Some(sys_handle) = systems.get_handle(solar_system_id) else {
         return;
     };
     let mut all_entities = Vec::new();
@@ -552,8 +524,17 @@ pub(crate) async fn spawn_prepared_sleeper_waves_in_system(
         all_entities.extend(plan.entities);
     }
     if !all_entities.is_empty() {
-        insert_extended_npcs(ctx, solar_system_id, all_entities);
+        insert_extended_npcs_with_locks(systems, solar_system_id, all_entities);
     }
+}
+
+/// Async counterpart to [`spawn_prepared_sleeper_waves_in_activation`] (`BF-06`).
+pub(crate) async fn spawn_prepared_sleeper_waves_in_system(
+    ctx: &ServerContext,
+    solar_system_id: SolarSystemId,
+    waves: Vec<PreparedSleeperWavePlan>,
+) {
+    spawn_prepared_sleeper_waves_core(&ctx.systems, solar_system_id, waves).await;
 }
 
 /// Spawns one wave of Sleeper NPCs (trigger NPC first) into the ballpark and registers them with the
@@ -769,71 +750,7 @@ fn site_has_unhacked_cans(
 }
 
 fn site_wave_changed_err(message: impl Into<String>) -> BridgeRpcError {
-    BridgeRpcError {
-        code: "SiteWaveChanged".into(),
-        message: message.into(),
-        client_error: None,
-    }
-}
-
-fn claim_wave_transition_in_reg(
-    db: &Arc<WorldRepository>,
-    solar_system_id: SolarSystemId,
-    site_id: &str,
-    expected_wave: u8,
-    next_wave: u8,
-    new_ids: &[i64],
-    keep_leftovers: bool,
-) -> bool {
-    let now_unix = db.clock().now_unix_secs();
-    with_pve_exploration_reg_db(db, now_unix, |reg| {
-        let now = now_sec(reg);
-        let can_claim = reg
-            .sites_by_system
-            .get(&solar_system_id)
-            .and_then(|sites| find_site_by_canonical_id(sites, site_id))
-            .is_some_and(|site| {
-                !site.cleared
-                    && !is_site_expired_in_reg(reg, site, now)
-                    && site.current_wave == expected_wave
-            });
-        if !can_claim {
-            return false;
-        }
-        let Some(sites) = reg.sites_by_system.get_mut(&solar_system_id) else {
-            return false;
-        };
-        let Some(site) = find_site_by_canonical_id_mut(sites, site_id) else {
-            return false;
-        };
-        site.current_wave = next_wave;
-        site.active_npc_ball_ids = if keep_leftovers {
-            let leftovers = std::mem::take(&mut site.active_npc_ball_ids);
-            new_ids.iter().copied().chain(leftovers).collect()
-        } else {
-            new_ids.to_vec()
-        };
-        true
-    })
-}
-
-async fn cleanup_unclaimed_wave_balls(
-    systems: &Arc<SystemRegistry>,
-    solar_system_id: SolarSystemId,
-    balls: &[i64],
-    remove_from_combat_rt: bool,
-) {
-    if balls.is_empty() {
-        return;
-    }
-    if let Some(sys_handle) = systems.get_handle(solar_system_id) {
-        for &bid in balls {
-            let _ = sys_handle.remove_ball(bid).await;
-        }
-    }
-    if remove_from_combat_rt {
-        remove_extended_npcs_with_locks(systems, solar_system_id, balls);
-    }
+    pve_custom_info_err(PveRpcErrorCode::SiteWaveChanged, message)
 }
 
 /// Authoritative real in-space NPC destruction hook for PvE exploration sites (`feat:pve.escalations`,
@@ -844,7 +761,7 @@ async fn cleanup_unclaimed_wave_balls(
 /// wreck with SDE Blue Loot per kill (when `drop_npc_wreck`) and spawn the next wave as soon as the wave
 /// trigger NPC (first active ball) dies. DED rooms only unlock their acceleration gate when cleared; the
 /// final-room kill spawns the Overseer wreck. Other sites auto-advance waves. Site completion rolls
-/// escalations (15-20%) and advances expeditions without invented client RPCs.
+/// per-site escalations and advances expeditions without invented client RPCs.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_pve_site_npc_destruction_core(
     systems: &Arc<SystemRegistry>,
@@ -881,6 +798,12 @@ async fn handle_pve_site_npc_destruction_core_inner(
     drop_npc_wreck: bool,
 ) -> (Option<String>, Option<EscalatingPathEntry>, Option<EscalatingPathEntry>) {
     let now_unix = db.clock().now_unix_secs();
+    enum NpcKillTransition {
+        None,
+        SpawnSleeperWave(PreparedSleeperWavePlan),
+        SpawnNormalWave(Vec<Ball>),
+        SiteCompleted,
+    }
     enum NpcKillLookupOutcome {
         NotFound,
         ExpiredSite(ExpiredSitePruneResult),
@@ -892,12 +815,8 @@ async fn handle_pve_site_npc_destruction_core_inner(
             ded_rating: Option<u8>,
             wormhole_class: Option<u8>,
             position: [f64; 3],
-            current_wave: u8,
-            total_waves: u8,
-            wave_cleared: bool,
-            was_wave_trigger: bool,
             expedition_instance_id: Option<i64>,
-            normal_wave_balls: Vec<Ball>,
+            transition: NpcKillTransition,
             spawn_guard: Option<WaveSpawnGuard>,
         },
     }
@@ -924,6 +843,11 @@ async fn handle_pve_site_npc_destruction_core_inner(
                 None => NpcKillLookupOutcome::NotFound,
             };
         }
+        let has_unhacked_cans = reg
+            .sites_by_system
+            .get(&solar_system_id)
+            .and_then(|sites| sites.iter().find(|s| !s.cleared && s.site_id == matched_site_id))
+            .is_some_and(|site| site_has_unhacked_cans(reg, solar_system_id, site, false));
         let Some(site) = reg.sites_by_system.get_mut(&solar_system_id).and_then(|sites| {
             sites
                 .iter_mut()
@@ -933,35 +857,75 @@ async fn handle_pve_site_npc_destruction_core_inner(
         };
         site.active_npc_ball_ids.remove(pos);
         let wave_cleared = site.active_npc_ball_ids.is_empty();
-        let prev_wave = site.current_wave;
-        let is_sleeper = site.site_category == "WormholeCombat" && site.wormhole_class.is_some();
-        let mut normal_wave_balls = Vec::new();
+        let was_wave_trigger = pos == 0;
+        let sleeper_class = site
+            .wormhole_class
+            .filter(|_| site.site_category == "WormholeCombat");
         let mut spawn_guard = None;
-        if wave_cleared && site.ded_rating.is_none() && site.current_wave < site.total_waves {
-            if is_sleeper {
+        let transition = if let Some(wh) = sleeper_class.filter(|_| {
+            (was_wave_trigger || wave_cleared)
+                && site.ded_rating.is_none()
+                && site.current_wave < site.total_waves
+        }) {
+            site.current_wave += 1;
+            let plan = plan_sleeper_wave_in_snap(
+                sde,
+                snap,
+                solar_system_id,
+                wh,
+                site.current_wave,
+                DVec3::from_array(site.position),
+            );
+            if was_wave_trigger && !wave_cleared {
+                let leftovers = std::mem::take(&mut site.active_npc_ball_ids);
+                site.active_npc_ball_ids =
+                    plan.npc_ids.iter().copied().chain(leftovers).collect();
+            } else {
+                site.active_npc_ball_ids = plan.npc_ids.clone();
+            }
+            if !plan.balls.is_empty() {
                 spawn_guard = Some(register_wave_spawn_guard(
                     &inflight_slot,
                     (solar_system_id, site.site_id.clone()),
                 ));
-            } else {
-                site.current_wave += 1;
-                normal_wave_balls = build_wave_npc_balls_in_snap(
-                    sde,
-                    snap,
-                    solar_system_id,
-                    site.current_wave,
-                    site.position,
-                    site.wormhole_class,
-                );
-                site.active_npc_ball_ids = normal_wave_balls.iter().map(|b| b.id).collect();
-                if !normal_wave_balls.is_empty() {
-                    spawn_guard = Some(register_wave_spawn_guard(
-                        &inflight_slot,
-                        (solar_system_id, site.site_id.clone()),
-                    ));
+            }
+            NpcKillTransition::SpawnSleeperWave(plan)
+        } else if wave_cleared && site.ded_rating.is_none() && site.current_wave < site.total_waves {
+            site.current_wave += 1;
+            let normal_wave_balls = build_wave_npc_balls_in_snap(
+                sde,
+                snap,
+                solar_system_id,
+                site.current_wave,
+                site.position,
+                site.wormhole_class,
+            );
+            site.active_npc_ball_ids = normal_wave_balls.iter().map(|b| b.id).collect();
+            if !normal_wave_balls.is_empty() {
+                spawn_guard = Some(register_wave_spawn_guard(
+                    &inflight_slot,
+                    (solar_system_id, site.site_id.clone()),
+                ));
+            }
+            NpcKillTransition::SpawnNormalWave(normal_wave_balls)
+        } else if wave_cleared && site.current_wave >= site.total_waves && !has_unhacked_cans {
+            // Atomically claim final site completion and anomaly/signature collapse in the same
+            // write transaction so concurrent final-NPC kills cannot double-drop loot or escalations.
+            site.cleared = true;
+            if let Some(anoms) = snap.cosmic_anomalies.get_mut(&solar_system_id) {
+                if let Some(a) = anoms.iter_mut().find(|a| a.anomaly_id == site.site_id && !a.cleared) {
+                    a.cleared = true;
                 }
             }
-        }
+            if let Some(sigs) = snap.cosmic_signatures.get_mut(&solar_system_id) {
+                if let Some(s) = sigs.iter_mut().find(|s| s.signature_id == site.site_id && !s.collapsed) {
+                    s.collapsed = true;
+                }
+            }
+            NpcKillTransition::SiteCompleted
+        } else {
+            NpcKillTransition::None
+        };
         NpcKillLookupOutcome::ActiveHit {
             site_id: site.site_id.clone(),
             dungeon_id: site.dungeon_id,
@@ -970,12 +934,8 @@ async fn handle_pve_site_npc_destruction_core_inner(
             ded_rating: site.ded_rating,
             wormhole_class: site.wormhole_class,
             position: site.position,
-            current_wave: prev_wave,
-            total_waves: site.total_waves,
-            wave_cleared,
-            was_wave_trigger: pos == 0,
             expedition_instance_id: site.expedition_instance_id,
-            normal_wave_balls,
+            transition,
             spawn_guard,
         }
     });
@@ -988,11 +948,8 @@ async fn handle_pve_site_npc_destruction_core_inner(
         ded_rating,
         wh_class,
         pos,
-        (current_wave, total_waves),
-        wave_cleared,
-        was_wave_trigger,
         expedition_instance_id,
-        normal_wave_balls,
+        transition,
         spawn_guard,
     ) = match lookup {
         NpcKillLookupOutcome::NotFound => return (None, None, None),
@@ -1008,12 +965,8 @@ async fn handle_pve_site_npc_destruction_core_inner(
             ded_rating,
             wormhole_class,
             position,
-            current_wave,
-            total_waves,
-            wave_cleared,
-            was_wave_trigger,
             expedition_instance_id,
-            normal_wave_balls,
+            transition,
             spawn_guard,
         } => (
             site_id,
@@ -1023,79 +976,36 @@ async fn handle_pve_site_npc_destruction_core_inner(
             ded_rating,
             wormhole_class,
             position,
-            (current_wave, total_waves),
-            wave_cleared,
-            was_wave_trigger,
             expedition_instance_id,
-            normal_wave_balls,
+            transition,
             spawn_guard,
         ),
     };
 
-    let sleeper_class = wh_class.filter(|_| site_category == "WormholeCombat");
-    if let Some(wh) = sleeper_class {
-        if drop_npc_wreck {
-            let wreck_pos = DVec3::from_array(pos) + DVec3::new(0.0, 0.0, 1_000.0);
-            Box::pin(drop_sleeper_wreck_core(
-                db, systems, sde, solar_system_id, killer_char_id, wreck_pos, wh,
-            )).await;
-        }
-        if was_wave_trigger && current_wave < total_waves {
-            let next_wave = current_wave + 1;
-            let new_ids = Box::pin(spawn_sleeper_wave_core(
-                systems, db, sde, systems, solar_system_id, wh, next_wave, DVec3::from_array(pos),
-            )).await;
-            let claimed = claim_wave_transition_in_reg(
-                db,
-                solar_system_id,
-                &site_id,
-                current_wave,
-                next_wave,
-                &new_ids,
-                true,
-            );
-            if !claimed {
-                Box::pin(cleanup_unclaimed_wave_balls(
-                    systems, solar_system_id, &new_ids, true,
-                )).await;
-            }
-            drop(spawn_guard);
-            return (None, None, None);
-        }
+    if let Some(wh) = wh_class.filter(|_| site_category == "WormholeCombat" && drop_npc_wreck) {
+        let wreck_pos = DVec3::from_array(pos) + DVec3::new(0.0, 0.0, 1_000.0);
+        Box::pin(drop_sleeper_wreck_core(
+            db, systems, sde, solar_system_id, killer_char_id, wreck_pos, wh,
+        ))
+        .await;
     }
 
-    if !wave_cleared {
-        drop(spawn_guard);
-        return (None, None, None);
-    }
-    // DED rooms advance through `keeper.ActivateAccelerationGate`; clearing a room only unlocks its gate.
-    if ded_rating.is_some() && current_wave < total_waves {
-        drop(spawn_guard);
-        return (None, None, None);
-    }
-
-    if current_wave < total_waves {
-        if let Some(wh) = sleeper_class {
-            let next_wave = current_wave + 1;
-            let spawned_ids = Box::pin(spawn_sleeper_wave_core(
-                systems, db, sde, systems, solar_system_id, wh, next_wave, DVec3::from_array(pos),
-            )).await;
-            let claimed = claim_wave_transition_in_reg(
-                db,
-                solar_system_id,
-                &site_id,
-                current_wave,
-                next_wave,
-                &spawned_ids,
-                false,
-            );
-            if !claimed {
-                Box::pin(cleanup_unclaimed_wave_balls(
-                    systems, solar_system_id, &spawned_ids, true,
-                )).await;
-            }
+    match transition {
+        NpcKillTransition::None => {
             drop(spawn_guard);
-        } else {
+            (None, None, None)
+        }
+        NpcKillTransition::SpawnSleeperWave(plan) => {
+            Box::pin(spawn_prepared_sleeper_waves_core(
+                systems,
+                solar_system_id,
+                vec![plan],
+            ))
+            .await;
+            drop(spawn_guard);
+            (None, None, None)
+        }
+        NpcKillTransition::SpawnNormalWave(normal_wave_balls) => {
             if let Some(sys_handle) = systems.get_handle(solar_system_id) {
                 for b in normal_wave_balls {
                     let cs = build_type_combat_state_from_sde(sde, b.type_id);
@@ -1103,128 +1013,102 @@ async fn handle_pve_site_npc_destruction_core_inner(
                 }
             }
             drop(spawn_guard);
+            (None, None, None)
         }
-        (None, None, None)
-    } else {
-        drop(spawn_guard);
-        enum FinalClearClaim {
-            Claimed,
-            NotClaimed,
-            Expired(ExpiredSitePruneResult),
-        }
-        let post_now_unix = db.clock().now_unix_secs();
-        let claim = with_pve_exploration_reg_db(db, post_now_unix, |reg| {
-            let now = now_sec(reg);
-            let expired = {
-                let Some(sites) = reg.sites_by_system.get(&solar_system_id) else {
-                    return FinalClearClaim::NotClaimed;
-                };
-                let Some(site) = sites.iter().find(|s| !s.cleared && s.site_id == site_id) else {
-                    return FinalClearClaim::NotClaimed;
-                };
-                if site.current_wave != current_wave
-                    || !site.active_npc_ball_ids.is_empty()
-                    || site_has_unhacked_cans(reg, solar_system_id, site, false)
-                {
-                    return FinalClearClaim::NotClaimed;
-                }
-                is_site_expired_in_reg(reg, site, now)
-            };
-            if expired {
-                return match expire_and_prune_site_in_reg(reg, solar_system_id, &site_id, now) {
-                    Some(pruned) => FinalClearClaim::Expired(pruned),
-                    None => FinalClearClaim::NotClaimed,
-                };
-            }
-            let Some(site) = reg
-                .sites_by_system
-                .get_mut(&solar_system_id)
-                .and_then(|l| find_site_by_canonical_id_mut(l, &site_id))
-            else {
-                return FinalClearClaim::NotClaimed;
-            };
-            if site.cleared || site.current_wave != current_wave || !site.active_npc_ball_ids.is_empty() {
-                return FinalClearClaim::NotClaimed;
-            }
-            site.cleared = true;
-            FinalClearClaim::Claimed
-        });
-        match claim {
-            FinalClearClaim::NotClaimed => return (None, None, None),
-            FinalClearClaim::Expired(pruned) => {
-                let _ = Box::pin(finalize_expired_site_prune_core(db, systems, pruned)).await;
-                return (None, None, None);
-            }
-            FinalClearClaim::Claimed => {}
-        }
-
-        db.with_mut_snapshot(|snap| {
-            if let Some(anoms) = snap.cosmic_anomalies.get_mut(&solar_system_id) {
-                if let Some(a) = anoms.iter_mut().find(|a| a.anomaly_id == site_id && !a.cleared) {
-                    a.cleared = true;
-                }
-            }
-            if let Some(sigs) = snap.cosmic_signatures.get_mut(&solar_system_id) {
-                if let Some(s) = sigs.iter_mut().find(|s| s.signature_id == site_id && !s.collapsed) {
-                    s.collapsed = true;
-                }
-            }
-        });
-
-        if let Some(rating) = ded_rating {
-            Box::pin(spawn_ded_overseer_wreck_core(
-                db,
-                systems,
-                sde,
-                solar_system_id,
-                killer_char_id,
-                DVec3::from_array(pos),
-                rating,
-            )).await;
-        } else if let Some(wh_c) = wh_class {
-            // Site-completion Blue Loot from SDE group 880 "Sleeper Components" (class-scaled pick).
-            if let Some((blue_tid, _)) = sleeper_blue_loot_for_class(sde, wh_c) {
-                Box::pin(drop_site_loot_into_space_core(db, systems, solar_system_id, killer_char_id, pos, blue_tid, (wh_c as i64) * 3)).await;
-            }
-            if matches!(wh_c, 5 | 6)
-                && matches!(site_category.as_str(), "WormholeCombat" | "Data" | "Relic")
-            {
-                let _ = Box::pin(crate::services::wormhole_pve_escalations::spawn_decloaked_transmission_relay_core(
-                    systems, db, sde, solar_system_id, &site_id, pos,
-                )).await;
-            }
-        } else if site_category == "CombatAnomaly" || site_category == "CombatSignature" {
-            let (cmd_tid, _) = crate::services::pve_exploration_seeding::pirate_commander_loot_for_system(sde, solar_system_id);
-            Box::pin(drop_site_loot_into_space_core(db, systems, solar_system_id, killer_char_id, pos, cmd_tid, 1)).await;
-        }
-
-        let mut new_escalation = None;
-        let mut advanced_step = None;
-
-        if let Some(inst_id) = expedition_instance_id {
-            advanced_step = Box::pin(crate::services::pve_expeditions::advance_expedition_step_core(
-                db,
-                sde,
-                systems,
-                killer_char_id,
-                inst_id,
-            )).await.ok().flatten();
-        } else if matches!(site_category.as_str(), "CombatAnomaly" | "CombatSignature" | "DED") {
-            let should_escalate = rng.roll(0.20);
-            if should_escalate {
-                new_escalation = Box::pin(crate::services::pve_expeditions::create_escalation_expedition_core(
+        NpcKillTransition::SiteCompleted => {
+            drop(spawn_guard);
+            if let Some(rating) = ded_rating {
+                Box::pin(spawn_ded_overseer_wreck_core(
                     db,
-                    sde,
                     systems,
-                    killer_char_id,
+                    sde,
                     solar_system_id,
-                    dungeon_id,
-                    &dungeon_name,
+                    killer_char_id,
+                    DVec3::from_array(pos),
+                    rating,
+                ))
+                .await;
+            } else if let Some(wh_c) = wh_class {
+                // Site-completion Blue Loot from SDE group 880 "Sleeper Components" (class-scaled pick).
+                if let Some((blue_tid, _)) = sleeper_blue_loot_for_class(sde, wh_c) {
+                    Box::pin(drop_site_loot_into_space_core(
+                        db,
+                        systems,
+                        solar_system_id,
+                        killer_char_id,
+                        pos,
+                        blue_tid,
+                        (wh_c as i64) * 3,
+                    ))
+                    .await;
+                }
+                if matches!(wh_c, 5 | 6)
+                    && matches!(site_category.as_str(), "WormholeCombat" | "Data" | "Relic")
+                {
+                    let _ = Box::pin(
+                        crate::services::wormhole_pve_escalations::spawn_decloaked_transmission_relay_core(
+                            systems, db, sde, solar_system_id, &site_id, pos,
+                        ),
+                    )
+                    .await;
+                }
+            } else if site_category == "CombatAnomaly" || site_category == "CombatSignature" {
+                let (cmd_tid, _) =
+                    crate::services::pve_exploration_seeding::pirate_commander_loot_for_system(
+                        sde,
+                        solar_system_id,
+                    );
+                Box::pin(drop_site_loot_into_space_core(
+                    db,
+                    systems,
+                    solar_system_id,
+                    killer_char_id,
                     pos,
-                )).await;
+                    cmd_tid,
+                    1,
+                ))
+                .await;
             }
+
+            let mut new_escalation = None;
+            let mut advanced_step = None;
+
+            if let Some(inst_id) = expedition_instance_id {
+                advanced_step =
+                    Box::pin(crate::services::pve_expeditions::advance_expedition_step_core(
+                        db,
+                        sde,
+                        systems,
+                        killer_char_id,
+                        inst_id,
+                    ))
+                    .await
+                    .ok()
+                    .flatten();
+            } else if matches!(site_category.as_str(), "CombatAnomaly" | "CombatSignature" | "DED")
+                && crate::services::pve_expeditions::roll_escalation_chance_for_site(
+                    rng,
+                    sde,
+                    &site_category,
+                    dungeon_id,
+                    ded_rating,
+                )
+            {
+                new_escalation =
+                    Box::pin(crate::services::pve_expeditions::create_escalation_expedition_core(
+                        db,
+                        sde,
+                        systems,
+                        killer_char_id,
+                        solar_system_id,
+                        dungeon_id,
+                        &dungeon_name,
+                        pos,
+                    ))
+                    .await;
+            }
+            (Some(site_id), new_escalation, advanced_step)
         }
-        (Some(site_id), new_escalation, advanced_step)
     }
 }
 
@@ -1247,17 +1131,12 @@ pub fn notify_pve_destruction_events(
     );
 
     let cleared_sys_did_opt = cleared_site_id.as_ref().and_then(|site_id| {
-        db.with_snapshot(|snap| {
-            snap.owner_notes
-                .get(&PVE_EXPLORATION_NOTE_ID)
-                .and_then(|note| serde_json::from_str::<PveExplorationRegistry>(&note.note).ok())
-                .and_then(|reg| {
-                    reg.sites_by_system
-                        .values()
-                        .flatten()
-                        .find(|s| s.site_id == *site_id)
-                        .map(|s| (s.solar_system_id, s.dungeon_id))
-                })
+        read_pve_exploration_reg_db(db, db.clock().now_unix_secs(), |reg| {
+            reg.sites_by_system
+                .values()
+                .flatten()
+                .find(|s| s.site_id == *site_id)
+                .map(|s| (s.solar_system_id, s.dungeon_id))
         })
     });
 
@@ -1418,6 +1297,21 @@ pub async fn handle_pve_site_npc_destruction(
     .await;
 }
 
+/// Snapshot of the site's post-transition progression metadata returned alongside
+/// [`advance_site_wave_or_complete_with_meta`] so callers avoid a second registry read (`PVE-066`).
+pub(crate) struct SiteProgressionMeta {
+    pub(crate) dungeon_id: u32,
+    pub(crate) site_category: String,
+    pub(crate) dungeon_name: String,
+    pub(crate) position: [f64; 3],
+    pub(crate) current_wave: u8,
+    pub(crate) total_waves: u8,
+    pub(crate) cleared: bool,
+    pub(crate) created_unix: u64,
+    pub(crate) lifetime_seconds: u64,
+    pub(crate) expedition_instance_id: Option<i64>,
+}
+
 // parity: feat:pve.combat-anomalies, feat:pve.ded-complexes, feat:pve.escalations, feat:pve.expeditions, feat:pve.wormhole-sites
 pub async fn advance_site_wave_or_complete(
     ctx: &ServerContext,
@@ -1425,6 +1319,17 @@ pub async fn advance_site_wave_or_complete(
     solar_system_id: SolarSystemId,
     site_id: &str,
 ) -> Result<PyRep, BridgeRpcError> {
+    advance_site_wave_or_complete_impl(ctx, session, solar_system_id, site_id, || async {})
+        .await
+        .map(|(rep, _)| rep)
+}
+
+pub(crate) async fn advance_site_wave_or_complete_with_meta(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    solar_system_id: SolarSystemId,
+    site_id: &str,
+) -> Result<(PyRep, SiteProgressionMeta), BridgeRpcError> {
     advance_site_wave_or_complete_impl(ctx, session, solar_system_id, site_id, || async {}).await
 }
 
@@ -1448,6 +1353,7 @@ where
         after_ball_snapshot_await,
     )
     .await
+    .map(|(rep, _)| rep)
 }
 
 async fn advance_site_wave_or_complete_impl<F, Fut>(
@@ -1456,25 +1362,21 @@ async fn advance_site_wave_or_complete_impl<F, Fut>(
     solar_system_id: SolarSystemId,
     site_id: &str,
     after_ball_snapshot_await: F,
-) -> Result<PyRep, BridgeRpcError>
+) -> Result<(PyRep, SiteProgressionMeta), BridgeRpcError>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let (_, char_id) = ServerContext::require_character(session)?;
     if session.station_id.is_some() || session.structure_id.is_some() {
-        return Err(BridgeRpcError {
-            code: "ShipDocked".into(),
-            message: format!("Cannot advance PvE site {site_id} while docked"),
-            client_error: None,
-        });
+        return Err(pve_custom_info_err(PveRpcErrorCode::ShipDocked,
+            format!("Cannot advance PvE site {site_id} while docked"),
+        ));
     }
     if session.solar_system_id != Some(solar_system_id) {
-        return Err(BridgeRpcError {
-            code: "NotInSiteSystem".into(),
-            message: format!("Caller must be in solar system {solar_system_id} to advance site {site_id}"),
-            client_error: None,
-        });
+        return Err(pve_custom_info_err(PveRpcErrorCode::NotInSiteSystem,
+            format!("Caller must be in solar system {solar_system_id} to advance site {site_id}"),
+        ));
     }
 
     enum AdvancePrecheck {
@@ -1493,20 +1395,16 @@ where
         let precheck = read_pve_exploration_reg(ctx, |reg| -> Result<AdvancePrecheck, BridgeRpcError> {
             let now = now_sec(reg);
             let Some(sites) = reg.sites_by_system.get(&solar_system_id) else {
-                return Err(BridgeRpcError {
-                    code: "SiteNotFound".into(),
-                    message: format!("PvE site {site_id} not found in system {solar_system_id}"),
-                    client_error: None,
-                });
+                return Err(pve_custom_info_err(PveRpcErrorCode::SiteNotFound,
+                    format!("PvE site {site_id} not found in system {solar_system_id}"),
+                ));
             };
             let site_key = ExplorationSiteKeyRef(site_id);
             let Some(site) = find_site_by_canonical_key_any_state_in_reg(reg, sites, site_key, now)
             else {
-                return Err(BridgeRpcError {
-                    code: "SiteNotFound".into(),
-                    message: format!("PvE site {site_id} not found in system {solar_system_id}"),
-                    client_error: None,
-                });
+                return Err(pve_custom_info_err(PveRpcErrorCode::SiteNotFound,
+                    format!("PvE site {site_id} not found in system {solar_system_id}"),
+                ));
             };
             if let Some(rx) =
                 current_wave_spawn_rx(&inflight_slot, &(solar_system_id, site.site_id.clone()))
@@ -1514,24 +1412,20 @@ where
                 return Ok(AdvancePrecheck::WaitingForSpawn(rx));
             }
             if site.cleared {
-                return Err(BridgeRpcError {
-                    code: "SiteAlreadyCleared".into(),
-                    message: format!("PvE site {} is already cleared", site.site_id),
-                    client_error: None,
-                });
+                return Err(pve_custom_info_err(PveRpcErrorCode::SiteAlreadyCleared,
+                    format!("PvE site {} is already cleared", site.site_id),
+                ));
             }
             if is_site_expired_in_reg(reg, site, now) {
                 return Ok(AdvancePrecheck::NeedsExpiryPrune(site.site_id.clone()));
             }
             if site_has_unhacked_cans(reg, solar_system_id, site, true) {
-                return Err(BridgeRpcError {
-                    code: "SiteContainersUnhacked".into(),
-                    message: format!(
+                return Err(pve_custom_info_err(PveRpcErrorCode::SiteContainersUnhacked,
+                    format!(
                         "Cannot complete exploration site {} while hackable containers remain unhacked",
                         site.site_id
                     ),
-                    client_error: None,
-                });
+                ));
             }
             Ok(AdvancePrecheck::Ready {
                 canonical_site_id: site.site_id.clone(),
@@ -1554,11 +1448,7 @@ where
                 if let Some(pruned) = pruned_opt {
                     return Err(reject_expired_site_prune(ctx, pruned).await);
                 }
-                return Err(BridgeRpcError {
-                    code: "SiteNotFound".into(),
-                    message: format!("PvE site {site_id} not found in system {solar_system_id}"),
-                    client_error: None,
-                });
+                // Re-read if the expired site changed or was concurrently re-seeded (`BF-1516-02`).
             }
             AdvancePrecheck::Ready {
                 canonical_site_id,
@@ -1573,17 +1463,15 @@ where
         if let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) {
             for &bid in &current_balls {
                 if sys_handle.get_ball_snapshot(bid).await.ok().flatten().is_some() {
-                    return Err(BridgeRpcError {
-                        code: "WaveNpcsRemaining".into(),
-                        message: format!("Cannot advance site {canonical_site_id}: wave NPC ball {bid} has not been destroyed"),
-                        client_error: None,
-                    });
+                    return Err(pve_custom_info_err(PveRpcErrorCode::WaveNpcsRemaining,
+                        format!("Cannot advance site {canonical_site_id}: wave NPC ball {bid} has not been destroyed"),
+                    ));
                 }
             }
         } else if !current_balls.is_empty() {
-            return Err(ExplorationSiteRpcErrorCode::SystemNotActive.build(format!(
-                "Solar system {solar_system_id} is not active"
-            )));
+            return Err(pve_custom_info_err(PveRpcErrorCode::SystemNotActive,
+                format!("Solar system {solar_system_id} is not active"),
+            ));
         }
     }
     after_ball_snapshot_await().await;
@@ -1600,10 +1488,14 @@ where
             pos: [f64; 3],
             new_wave: u8,
             total_waves: u8,
+            created_unix: u64,
+            lifetime_seconds: u64,
             old_balls: Vec<i64>,
             next_balls: Vec<Ball>,
             spawned_npc_ids: Vec<i64>,
             completed_now: bool,
+            was_anom: bool,
+            was_sig: bool,
             exp_inst_id: Option<i64>,
             spawn_guard: Option<WaveSpawnGuard>,
         },
@@ -1613,25 +1505,19 @@ where
         let now = now_sec(reg);
         let (resolved_site_id, expired_now) = {
             let Some(sites) = reg.sites_by_system.get(&solar_system_id) else {
-                return Err(BridgeRpcError {
-                    code: "SiteNotFound".into(),
-                    message: format!("PvE site {canonical_site_id} not found in system {solar_system_id}"),
-                    client_error: None,
-                });
+                return Err(pve_custom_info_err(PveRpcErrorCode::SiteNotFound,
+                    format!("PvE site {canonical_site_id} not found in system {solar_system_id}"),
+                ));
             };
             let Some(site) = find_site_by_canonical_id(sites, &canonical_site_id) else {
-                return Err(BridgeRpcError {
-                    code: "SiteNotFound".into(),
-                    message: format!("PvE site {canonical_site_id} not found in system {solar_system_id}"),
-                    client_error: None,
-                });
+                return Err(pve_custom_info_err(PveRpcErrorCode::SiteNotFound,
+                    format!("PvE site {canonical_site_id} not found in system {solar_system_id}"),
+                ));
             };
             if site.cleared {
-                return Err(BridgeRpcError {
-                    code: "SiteAlreadyCleared".into(),
-                    message: format!("PvE site {} is already cleared", site.site_id),
-                    client_error: None,
-                });
+                return Err(pve_custom_info_err(PveRpcErrorCode::SiteAlreadyCleared,
+                    format!("PvE site {} is already cleared", site.site_id),
+                ));
             }
             (
                 site.site_id.clone(),
@@ -1644,11 +1530,9 @@ where
             {
                 return Ok(AdvanceCommitOutcome::Expired(pruned));
             }
-            return Err(BridgeRpcError {
-                code: "SiteNotFound".into(),
-                message: format!("PvE site {resolved_site_id} not found in system {solar_system_id}"),
-                client_error: None,
-            });
+            return Err(pve_custom_info_err(PveRpcErrorCode::SiteNotFound,
+                format!("PvE site {resolved_site_id} not found in system {solar_system_id}"),
+            ));
         }
         let has_unhacked_cans = reg
             .sites_by_system
@@ -1656,21 +1540,17 @@ where
             .and_then(|sites| find_site_by_canonical_id(sites, &resolved_site_id))
             .is_some_and(|site| site_has_unhacked_cans(reg, solar_system_id, site, true));
         if has_unhacked_cans {
-            return Err(BridgeRpcError {
-                code: "SiteContainersUnhacked".into(),
-                message: format!(
+            return Err(pve_custom_info_err(PveRpcErrorCode::SiteContainersUnhacked,
+                format!(
                     "Cannot complete exploration site {resolved_site_id} while hackable containers remain unhacked"
                 ),
-                client_error: None,
-            });
+            ));
         }
         let sites = reg.sites_by_system.entry(solar_system_id).or_default();
         let Some(site) = find_site_by_canonical_id_mut(sites, &resolved_site_id) else {
-            return Err(BridgeRpcError {
-                code: "SiteNotFound".into(),
-                message: format!("PvE site {resolved_site_id} not found in system {solar_system_id}"),
-                client_error: None,
-            });
+            return Err(pve_custom_info_err(PveRpcErrorCode::SiteNotFound,
+                format!("PvE site {resolved_site_id} not found in system {solar_system_id}"),
+            ));
         };
         if site.current_wave != checked_wave {
             return Err(site_wave_changed_err(format!(
@@ -1680,13 +1560,11 @@ where
         }
         if site.active_npc_ball_ids != current_balls {
             if let Some(&remaining_bid) = site.active_npc_ball_ids.first() {
-                return Err(BridgeRpcError {
-                    code: "WaveNpcsRemaining".into(),
-                    message: format!(
+                return Err(pve_custom_info_err(PveRpcErrorCode::WaveNpcsRemaining,
+                    format!(
                         "Cannot advance site {resolved_site_id}: active wave NPCs changed ({remaining_bid} remaining)"
                     ),
-                    client_error: None,
-                });
+                ));
             }
             return Err(site_wave_changed_err(format!(
                 "PvE site {resolved_site_id} wave NPCs changed while advancing"
@@ -1694,8 +1572,22 @@ where
         }
         let old = std::mem::take(&mut site.active_npc_ball_ids);
         let done = site.current_wave >= site.total_waves;
+        let mut was_anom = false;
+        let mut was_sig = false;
         let next_balls = if done {
             site.cleared = true;
+            if let Some(anoms) = snap.cosmic_anomalies.get_mut(&solar_system_id) {
+                if let Some(a) = anoms.iter_mut().find(|a| a.anomaly_id == site.site_id && !a.cleared) {
+                    a.cleared = true;
+                    was_anom = true;
+                }
+            }
+            if let Some(sigs) = snap.cosmic_signatures.get_mut(&solar_system_id) {
+                if let Some(s) = sigs.iter_mut().find(|s| s.signature_id == site.site_id && !s.collapsed) {
+                    s.collapsed = true;
+                    was_sig = true;
+                }
+            }
             Vec::new()
         } else {
             site.current_wave += 1;
@@ -1733,10 +1625,14 @@ where
             pos: site.position,
             new_wave: site.current_wave,
             total_waves: site.total_waves,
+            created_unix: site.created_unix,
+            lifetime_seconds: site.lifetime_seconds,
             old_balls: old,
             next_balls,
             spawned_npc_ids,
             completed_now: done,
+            was_anom,
+            was_sig,
             exp_inst_id: site.expedition_instance_id,
             spawn_guard,
         })
@@ -1752,10 +1648,14 @@ where
         pos,
         new_wave,
         total_waves,
+        created_unix,
+        lifetime_seconds,
         old_balls,
         next_balls,
         spawned_npc_ids,
         completed_now,
+        was_anom,
+        was_sig,
         exp_inst_id,
         spawn_guard,
     ) = match commit_outcome {
@@ -1772,10 +1672,14 @@ where
             pos,
             new_wave,
             total_waves,
+            created_unix,
+            lifetime_seconds,
             old_balls,
             next_balls,
             spawned_npc_ids,
             completed_now,
+            was_anom,
+            was_sig,
             exp_inst_id,
             spawn_guard,
         } => (
@@ -1788,10 +1692,14 @@ where
             pos,
             new_wave,
             total_waves,
+            created_unix,
+            lifetime_seconds,
             old_balls,
             next_balls,
             spawned_npc_ids,
             completed_now,
+            was_anom,
+            was_sig,
             exp_inst_id,
             spawn_guard,
         ),
@@ -1853,7 +1761,13 @@ where
         }
 
         let should_escalate = matches!(site_category.as_str(), "CombatAnomaly" | "CombatSignature" | "DED")
-            && crate::services::pve_expeditions::roll_escalation_chance(ctx);
+            && crate::services::pve_expeditions::roll_escalation_chance_for_site(
+                &ctx.mechanic_rng,
+                &ctx.sde,
+                &site_category,
+                dungeon_id,
+                ded_rating,
+            );
 
         if let Some(inst_id) = exp_inst_id {
             let _ = crate::services::pve_expeditions::advance_expedition_step(ctx, char_id, inst_id).await;
@@ -1868,23 +1782,6 @@ where
             ).await;
         }
 
-        let (was_anom, was_sig) = ctx.db.with_mut_snapshot(|snap| {
-            let mut a_hit = false;
-            let mut s_hit = false;
-            if let Some(anoms) = snap.cosmic_anomalies.get_mut(&solar_system_id) {
-                if let Some(a) = anoms.iter_mut().find(|a| a.anomaly_id == canonical_site_id && !a.cleared) {
-                    a.cleared = true;
-                    a_hit = true;
-                }
-            }
-            if let Some(sigs) = snap.cosmic_signatures.get_mut(&solar_system_id) {
-                if let Some(s) = sigs.iter_mut().find(|s| s.signature_id == canonical_site_id && !s.collapsed) {
-                    s.collapsed = true;
-                    s_hit = true;
-                }
-            }
-            (a_hit, s_hit)
-        });
         if was_anom {
             crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(ctx, solar_system_id, &[], &[canonical_site_id.clone()]);
         }
@@ -1930,21 +1827,37 @@ where
         })
         .collect();
 
-    Ok(PyRep::keyval([
-        ("siteID", PyRep::String(canonical_site_id)),
-        ("dungeonID", PyRep::Integer(dungeon_id as i64)),
-        ("dungeonName", PyRep::String(dungeon_name)),
-        ("currentWave", PyRep::Integer(new_wave as i64)),
-        ("totalWaves", PyRep::Integer(total_waves as i64)),
-        ("completed", PyRep::Bool(completed_now)),
-        ("activeNpcBallIDs", PyRep::List(spawned_npc_ids.into_iter().map(PyRep::Integer).collect())),
-        ("droppedLoot", PyRep::List(loot_py)),
-        ("escalated", PyRep::Bool(escalation_created.is_some())),
-        (
-            "escalationInstanceID",
-            escalation_created.as_ref().map(|e| PyRep::Integer(e.instance_id)).unwrap_or(PyRep::None),
-        ),
-    ]))
+    let meta = SiteProgressionMeta {
+        dungeon_id,
+        site_category,
+        dungeon_name: dungeon_name.clone(),
+        position: pos,
+        current_wave: new_wave,
+        total_waves,
+        cleared: completed_now,
+        created_unix,
+        lifetime_seconds,
+        expedition_instance_id: exp_inst_id,
+    };
+
+    Ok((
+        PyRep::keyval([
+            ("siteID", PyRep::String(canonical_site_id)),
+            ("dungeonID", PyRep::Integer(dungeon_id as i64)),
+            ("dungeonName", PyRep::String(dungeon_name)),
+            ("currentWave", PyRep::Integer(new_wave as i64)),
+            ("totalWaves", PyRep::Integer(total_waves as i64)),
+            ("completed", PyRep::Bool(completed_now)),
+            ("activeNpcBallIDs", PyRep::List(spawned_npc_ids.into_iter().map(PyRep::Integer).collect())),
+            ("droppedLoot", PyRep::List(loot_py)),
+            ("escalated", PyRep::Bool(escalation_created.is_some())),
+            (
+                "escalationInstanceID",
+                escalation_created.as_ref().map(|e| PyRep::Integer(e.instance_id)).unwrap_or(PyRep::None),
+            ),
+        ]),
+        meta,
+    ))
 }
 
 #[cfg(test)]

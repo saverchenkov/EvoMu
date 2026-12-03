@@ -2253,8 +2253,7 @@ async fn exploration_sites_cold_system_operations_fail_closed_without_waking() {
     assert!(overseer_wid > 0);
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 
-    let unreg_bid = 9_991_234_i64;
-    let _ = cleanup_unclaimed_wave_balls(&ctx.systems, cold_sys, &[unreg_bid], true).await;
+    spawn_prepared_sleeper_waves_core(&ctx.systems, cold_sys, Vec::new()).await;
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 
     with_pve_exploration_reg(&ctx, |reg| {
@@ -2284,4 +2283,182 @@ async fn exploration_sites_cold_system_operations_fail_closed_without_waking() {
         .expect_err("cold system with active wave NPCs must reject without waking");
     assert_eq!(err.code, "SystemNotActive");
     assert!(ctx.systems.get_handle(cold_sys).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_sleeper_trigger_and_final_kills_never_double_spawn_or_double_complete() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(sde, db));
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_776_300_000)));
+    let sys_id: SolarSystemId = 31_000_100;
+    let char_id: i64 = 90_000_001;
+    let _sys_handle = ctx.systems.get_or_spawn(sys_id);
+
+    // 1. PVE-072: concurrent kills of Sleeper wave-1 trigger + non-trigger must advance to wave 2
+    // strictly once (never double-spawn wave 2 or skip to wave 3).
+    let (w1_trigger, w1_other) = (88_100_001_i64, 88_100_002_i64);
+    with_pve_exploration_reg(&ctx, |reg| {
+        let now = now_sec(reg);
+        reg.seeded_systems.insert(sys_id, true);
+        reg.sites_by_system.entry(sys_id).or_default().push(PveSiteInstance {
+            site_id: "WH-ATOMIC-1".into(),
+            dungeon_id: 3707,
+            dungeon_name: "Perimeter Hangar".into(),
+            solar_system_id: sys_id,
+            site_category: "WormholeCombat".into(),
+            wormhole_class: Some(3),
+            position: [50_000.0, 0.0, 0.0],
+            current_room: 1,
+            total_rooms: 1,
+            current_wave: 1,
+            total_waves: 3,
+            active_npc_ball_ids: vec![w1_trigger, w1_other],
+            created_unix: now,
+            lifetime_seconds: 86_400,
+            ..Default::default()
+        });
+    });
+
+    let (r1, r2) = tokio::join!(
+        handle_pve_site_npc_destruction_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            &ctx.mechanic_rng,
+            sys_id,
+            w1_trigger,
+            char_id,
+            false,
+        ),
+        handle_pve_site_npc_destruction_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            &ctx.mechanic_rng,
+            sys_id,
+            w1_other,
+            char_id,
+            false,
+        ),
+    );
+    assert!(r1.0.is_none() && r2.0.is_none());
+    let (wave_after, active_after) = read_pve_exploration_reg(&ctx, |reg| {
+        let s = reg.sites_by_system[&sys_id]
+            .iter()
+            .find(|s| s.site_id == "WH-ATOMIC-1")
+            .expect("sleeper site");
+        (s.current_wave, s.active_npc_ball_ids.clone())
+    });
+    assert_eq!(wave_after, 2, "concurrent wave-1 kills must advance to wave 2 exactly once");
+    let expected_w2_count = {
+        let (_, others) = sleeper_npc_types_for_class_and_wave(3, 2);
+        1 + others.len()
+    };
+    assert_eq!(
+        active_after.len(),
+        expected_w2_count,
+        "wave 2 must contain exactly one spawned wave (no duplicate balls)"
+    );
+
+    // 2. PVE-072: concurrent duplicate final-NPC kills must claim completion strictly once.
+    let final_sys: SolarSystemId = 30_000_142;
+    let _final_h = ctx.systems.get_or_spawn(final_sys);
+    let final_npc_a = 88_200_001_i64;
+    let final_npc_b = 88_200_002_i64;
+    with_pve_exploration_reg(&ctx, |reg| {
+        let now = now_sec(reg);
+        reg.seeded_systems.insert(final_sys, true);
+        reg.sites_by_system.entry(final_sys).or_default().push(PveSiteInstance {
+            site_id: "ANOM-FINAL-ATOMIC".into(),
+            dungeon_id: 2134,
+            dungeon_name: "Guristas Hideaway".into(),
+            solar_system_id: final_sys,
+            site_category: "CombatAnomaly".into(),
+            position: [80_000.0, 0.0, 0.0],
+            current_room: 1,
+            total_rooms: 1,
+            current_wave: 2,
+            total_waves: 2,
+            active_npc_ball_ids: vec![final_npc_a, final_npc_b],
+            created_unix: now,
+            lifetime_seconds: 86_400,
+            ..Default::default()
+        });
+    });
+    let items_before = ctx.db.with_snapshot(|s| s.items.len());
+    let (f1, f2) = tokio::join!(
+        handle_pve_site_npc_destruction_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            &ctx.mechanic_rng,
+            final_sys,
+            final_npc_a,
+            char_id,
+            false,
+        ),
+        handle_pve_site_npc_destruction_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            &ctx.mechanic_rng,
+            final_sys,
+            final_npc_b,
+            char_id,
+            false,
+        ),
+    );
+    let completed_winners = usize::from(f1.0.is_some()) + usize::from(f2.0.is_some());
+    assert_eq!(completed_winners, 1, "strictly one final-wave killer may claim completion");
+    let items_added = ctx.db.with_snapshot(|s| s.items.len().saturating_sub(items_before));
+    assert_eq!(items_added, 2, "completion loot container + single commander stack dropped once");
+}
+
+#[test]
+fn per_site_escalation_chance_varies_by_category_tier_and_ded_rating() {
+    use crate::services::pve_expeditions::escalation_chance_for_site;
+    use eve_sde::DungeonTemplate;
+
+    let mut sde = SdeRegistry::default();
+    for (did, name, diff) in [
+        (1001, "Guristas Hideaway", Some(1)),
+        (1002, "Guristas Den", Some(3)),
+        (1003, "Guristas Rally Point", Some(4)),
+        (1004, "Guristas Haven", Some(6)),
+        (1005, "Guristas Sanctum", Some(8)),
+        (2001, "Guristas Watch", Some(3)),
+        (2002, "Guristas Chemical Yard", Some(6)),
+    ] {
+        sde.dungeons.insert(
+            did,
+            DungeonTemplate {
+                dungeon_id: did,
+                name: name.into(),
+                archetype_id: None,
+                faction_id: None,
+                difficulty: diff,
+            },
+        );
+    }
+
+    let c_hideaway = escalation_chance_for_site(&sde, "CombatAnomaly", 1001, None);
+    let c_den = escalation_chance_for_site(&sde, "CombatAnomaly", 1002, None);
+    let c_rally = escalation_chance_for_site(&sde, "CombatAnomaly", 1003, None);
+    let c_haven = escalation_chance_for_site(&sde, "CombatAnomaly", 1004, None);
+    let c_sanctum = escalation_chance_for_site(&sde, "CombatAnomaly", 1005, None);
+    assert!(c_hideaway >= 0.15 && c_hideaway < c_den);
+    assert!(c_den < c_rally && c_rally < c_haven && c_haven < c_sanctum);
+
+    let c_ded2 = escalation_chance_for_site(&sde, "DED", 0, Some(2));
+    let c_ded5 = escalation_chance_for_site(&sde, "DED", 0, Some(5));
+    let c_ded9 = escalation_chance_for_site(&sde, "DED", 0, Some(9));
+    assert!(c_ded2 < c_ded5 && c_ded5 < c_ded9);
+
+    let c_sig_low = escalation_chance_for_site(&sde, "CombatSignature", 2001, None);
+    let c_sig_high = escalation_chance_for_site(&sde, "CombatSignature", 2002, None);
+    assert!(c_sig_low < c_sig_high);
+
+    assert_eq!(escalation_chance_for_site(&sde, "Data", 1001, None), 0.0);
+    assert_eq!(escalation_chance_for_site(&sde, "Relic", 1001, None), 0.0);
 }

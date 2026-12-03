@@ -58,12 +58,15 @@ pub(crate) fn build_incursion_npc_combat_state(
 
 pub use eve_db::WorldEventTaleRecord;
 
-fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
-    BridgeRpcError {
-        code: code.into(),
-        message: message.into(),
-        client_error: None,
-    }
+use crate::services::pve_exploration::{pve_custom_info_err, PveRpcErrorCode};
+
+/// Role-assigned solar systems within a Sansha Incursion constellation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstellationSystemRoles {
+    pub staging: SolarSystemId,
+    pub vanguard: Vec<SolarSystemId>,
+    pub assault: Vec<SolarSystemId>,
+    pub hq: SolarSystemId,
 }
 
 /// Returns SDE constellations eligible for Sansha Incursions:
@@ -137,19 +140,14 @@ pub fn eligible_incursion_constellations(ctx: &ServerContext) -> Vec<(Constellat
 }
 
 /// Assigns distinct Staging, Vanguard, Assault, and HQ solar system roles within a constellation
-/// by traversing the SDE intra-constellation stargate graph (`sde.jumps`):
-/// - Staging: entry/border system with external constellation gates (maximizing external gates).
-/// - HQ: deepest interior / dead-end pocket (maximizing BFS hop distance from Staging, preferring degree-1 pockets).
-/// - Vanguard: systems nearest to Staging by stargate hop distance.
-/// - Assault: intermediate deeper systems between Vanguard and HQ.
-pub fn assign_constellation_system_roles(
+/// by traversing the SDE intra-constellation stargate graph (`sde.jumps`), returning `None` when
+/// `sys_list` is empty instead of fabricating a sentinel solar system ID (`PVE-068`).
+pub fn try_assign_constellation_system_roles(
     sde: &SdeRegistry,
     constellation_id: ConstellationId,
     sys_list: &[SolarSystemId],
-) -> (SolarSystemId, Vec<SolarSystemId>, Vec<SolarSystemId>, SolarSystemId) {
-    if sys_list.is_empty() {
-        return (30_000_140, vec![30_000_140], vec![30_000_140], 30_000_140);
-    }
+) -> Option<ConstellationSystemRoles> {
+    let first_sys = *sys_list.first()?;
     let sys_set: HashSet<SolarSystemId> = sys_list.iter().copied().collect();
     let mut intra_adj: HashMap<SolarSystemId, std::collections::BTreeSet<SolarSystemId>> = HashMap::new();
     let mut external_gates: HashMap<SolarSystemId, usize> = HashMap::new();
@@ -185,7 +183,7 @@ pub fn assign_constellation_system_roles(
             let deg = intra_adj.get(&sid).map(|n| n.len()).unwrap_or(0);
             (ext > 0, ext, std::cmp::Reverse(deg), std::cmp::Reverse(sid))
         })
-        .unwrap_or(sys_list[0]);
+        .unwrap_or(first_sys);
 
     let mut dist: HashMap<SolarSystemId, usize> = HashMap::with_capacity(sys_list.len());
     dist.insert(stg, 0);
@@ -232,16 +230,40 @@ pub fn assign_constellation_system_roles(
         (d, std::cmp::Reverse(ext), sid)
     });
 
-    if remaining.is_empty() {
-        (stg, vec![stg], vec![hq], hq)
-    } else if remaining.len() == 1 {
-        (stg, vec![remaining[0]], vec![remaining[0]], hq)
-    } else {
-        let assault_count = (remaining.len() / 2).clamp(1, 2);
-        let split_at = remaining.len() - assault_count;
-        let vg = remaining[..split_at].to_vec();
-        let as_s = remaining[split_at..].to_vec();
-        (stg, vg, as_s, hq)
+    let (vanguard, assault) = match remaining.as_slice() {
+        [] => (vec![stg], vec![hq]),
+        [only] => (vec![*only], vec![*only]),
+        _ => {
+            let assault_count = (remaining.len() / 2).clamp(1, 2);
+            let split_at = remaining.len() - assault_count;
+            (remaining[..split_at].to_vec(), remaining[split_at..].to_vec())
+        }
+    };
+    Some(ConstellationSystemRoles {
+        staging: stg,
+        vanguard,
+        assault,
+        hq,
+    })
+}
+
+/// Assigns distinct Staging, Vanguard, Assault, and HQ solar system roles within a constellation
+/// by traversing the SDE intra-constellation stargate graph (`sde.jumps`):
+/// - Staging: entry/border system with external constellation gates (maximizing external gates).
+/// - HQ: deepest interior / dead-end pocket (maximizing BFS hop distance from Staging, preferring degree-1 pockets).
+/// - Vanguard: systems nearest to Staging by stargate hop distance.
+/// - Assault: intermediate deeper systems between Vanguard and HQ.
+///
+/// For an empty `sys_list`, returns `(0, Vec::new(), Vec::new(), 0)` without fabricating a hardcoded
+/// solar system ID (`PVE-068`). Prefer [`try_assign_constellation_system_roles`] for new callers.
+pub fn assign_constellation_system_roles(
+    sde: &SdeRegistry,
+    constellation_id: ConstellationId,
+    sys_list: &[SolarSystemId],
+) -> (SolarSystemId, Vec<SolarSystemId>, Vec<SolarSystemId>, SolarSystemId) {
+    match try_assign_constellation_system_roles(sde, constellation_id, sys_list) {
+        Some(roles) => (roles.staging, roles.vanguard, roles.assault, roles.hq),
+        None => (0, Vec::new(), Vec::new(), 0),
     }
 }
 
@@ -261,8 +283,7 @@ pub fn validate_site_role_for_system(
     if valid {
         Ok(())
     } else {
-        Err(rpc_err(
-            "InvalidIncursionSiteSystem",
+        Err(pve_custom_info_err(PveRpcErrorCode::InvalidIncursionSiteSystem,
             format!(
                 "Incursion site class {tier} cannot spawn in system {solar_system_id} for constellation {}",
                 inc.constellation_id
@@ -286,16 +307,14 @@ pub fn spawn_incursion_site_in_role_system(
         "Headquarters" => (0.25, false),
         "Mothership" => (1.0, true),
         _ => {
-            return Err(rpc_err(
-                "InvalidIncursionSiteClass",
+            return Err(pve_custom_info_err(PveRpcErrorCode::InvalidIncursionSiteClass,
                 format!("Unknown incursion site class: {tier}"),
             ));
         }
     };
     with_pve_special_reg(ctx, |reg| {
         let inc = reg.incursions.get_mut(&constellation_id).ok_or_else(|| {
-            rpc_err(
-                "IncursionNotFound",
+            pve_custom_info_err(PveRpcErrorCode::IncursionNotFound,
                 format!("No active incursion in constellation {constellation_id}"),
             )
         })?;

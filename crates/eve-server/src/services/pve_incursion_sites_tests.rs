@@ -638,8 +638,9 @@ async fn incursion_update_lp_log_validates_args_and_avoids_spurious_writes() {
     assert_eq!(ctx.db.state_epoch(), epoch_before);
     assert_eq!(ctx.db.tx_commit_count(), commits_before);
 
-    // Matching entry with timestamp_filetime == 0 backfills once, then subsequent calls stay pure
-    let PyRep::List(backfilled) = handle_incursion_rpc(
+    // Matching entry with timestamp_filetime == 0 stays strictly read-only (`PVE-149`):
+    // normalizes the reply timestamp in-memory without writing to the DB.
+    let PyRep::List(normalized_readonly) = handle_incursion_rpc(
         &ctx,
         &mut sess,
         "incursion",
@@ -650,10 +651,29 @@ async fn incursion_update_lp_log_validates_args_and_avoids_spurious_writes() {
     .await
     .unwrap()
     .unwrap() else {
-        panic!("expected list for constellation needing backfill");
+        panic!("expected list for constellation with legacy zero timestamp");
     };
-    assert_eq!(backfilled.len(), 1);
-    assert!(ctx.db.tx_commit_count() > commits_before);
+    assert_eq!(normalized_readonly.len(), 1);
+    assert!(
+        normalized_readonly[0]
+            .dict_get("timestamp")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|ft| ft > 0),
+        "in-memory reply should normalize legacy zero timestamp"
+    );
+    assert_eq!(ctx.db.state_epoch(), epoch_before);
+    assert_eq!(ctx.db.tx_commit_count(), commits_before);
+
+    // Explicit migration helper persists the backfill when intentionally invoked (`PVE-149`).
+    let now_ft = ctx.now_blueos_filetime_ticks();
+    let backfilled_count = with_pve_special_reg(&ctx, |reg| {
+        backfill_incursion_lp_log_timestamps_in_reg(reg, now_ft)
+    });
+    assert_eq!(backfilled_count, 1);
+    let second_pass = with_pve_special_reg(&ctx, |reg| {
+        backfill_incursion_lp_log_timestamps_in_reg(reg, now_ft)
+    });
+    assert_eq!(second_pass, 0);
 
     let epoch_after = ctx.db.state_epoch();
     let commits_after = ctx.db.tx_commit_count();
@@ -1562,4 +1582,72 @@ async fn test_incursion_cross_fleet_escort_kill_cannot_hijack_or_overstack_winni
             assert!(snap.characters[&rpid].loyalty_points.is_empty());
         }
     });
+}
+
+#[tokio::test]
+async fn incursion_exact_site_id_and_small_constellation_planning_regressions() {
+    let ctx = build_test_ctx();
+    let cid = eligible_incursion_constellations(&ctx)[0].0;
+
+    // PVE-067 / PVE-068: planned_incursion_sites_for_constellation handles 0/1/2-system constellations
+    // without panicking on vg[0]/as_s[0] and stays consistent with seed_incursion_for_constellation.
+    let empty_sde = SdeRegistry::default();
+    assert!(planned_incursion_sites_for_constellation(&empty_sde, cid).is_none());
+
+    let sample_sys = ctx.sde.solar_systems.values().next().cloned().expect("sample sys");
+    let mut one_sde = SdeRegistry::default();
+    let mut s1 = sample_sys.clone();
+    s1.solar_system_id = 30_000_140;
+    s1.constellation_id = cid;
+    one_sde.solar_systems.insert(s1.solar_system_id, s1.clone());
+    let (roles_1, planned_1) =
+        planned_incursion_sites_for_constellation(&one_sde, cid).expect("1-system plan");
+    assert_eq!(roles_1.staging, 30_000_140);
+    assert_eq!(planned_1.len(), INCURSION_SITE_TEMPLATES.len());
+    assert!(planned_1.iter().all(|(sys, _)| *sys == 30_000_140));
+
+    let mut two_sde = one_sde;
+    let mut s2 = sample_sys;
+    s2.solar_system_id = 30_000_141;
+    s2.constellation_id = cid;
+    two_sde.solar_systems.insert(s2.solar_system_id, s2);
+    let (roles_2, planned_2) =
+        planned_incursion_sites_for_constellation(&two_sde, cid).expect("2-system plan");
+    assert_eq!(roles_2.staging, 30_000_140);
+    assert_eq!(roles_2.hq, 30_000_141);
+    assert_eq!(planned_2.len(), INCURSION_SITE_TEMPLATES.len());
+    assert!(planned_2
+        .iter()
+        .all(|(sys, _)| *sys == 30_000_140 || *sys == 30_000_141));
+
+    // PVE-071: process_incursion_site_completion_and_payout requires exact canonical site_id,
+    // rejecting fuzzy suffix aliases like "INC-5164" or "INC-VG-5165".
+    let (vg_sid, vg_sys, vg_did) = with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        let site = reg.incursions[&cid]
+            .sites
+            .iter()
+            .find(|s| s.tier == "Vanguard")
+            .expect("vanguard site");
+        (site.site_id.clone(), site.solar_system_id, site.dungeon_id)
+    });
+    for fuzzy in [format!("INC-{vg_did}"), format!("INC-VG-{vg_did}"), format!("{vg_did}")] {
+        let err = process_incursion_site_completion_and_payout(
+            &ctx,
+            Some(90_000_001),
+            None,
+            vg_sys,
+            &fuzzy,
+            Some(&[90_000_001]),
+        )
+        .await
+        .expect_err("fuzzy incursion site_id alias must be rejected");
+        assert_eq!(err.code, "IncursionSiteNotFound", "fuzzy={fuzzy}");
+        assert!(
+            matches!(err.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))),
+            "PVE-085: error must carry CustomInfo"
+        );
+    }
+    assert!(vg_sid.starts_with(&format!("INC-{cid}-")));
 }

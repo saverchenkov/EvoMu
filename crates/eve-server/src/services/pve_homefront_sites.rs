@@ -6069,94 +6069,141 @@ pub fn is_homefront_hackable_structure(
     })
 }
 
-/// Live hacking completion hook called by `pve_hacking_sites` when minigame ends with `Won`.
-pub async fn on_homefront_structure_hacked(
+/// Untethers a Suspicious Signal relay in Ballpark after its vulnerability window opens.
+pub(crate) async fn untether_homefront_relay(
     ctx: &ServerContext,
+    sys_id: SolarSystemId,
+    relay_id: i64,
+) {
+    if let Some(sys_h) = ctx.systems.get_handle(sys_id) {
+        let _ = sys_h
+            .modify_combat_state(relay_id, |cs| {
+                cs.is_tethered = false;
+            })
+            .await;
+    }
+}
+
+/// Atomically claims and completes a Homefront hacking objective inside an open
+/// `WorldStateSnapshot` transaction (`PVE-145`, `PVE-186`).
+///
+/// When `require_entered` is `true` (used by live `hackingMgr` RPCs), rejects unentered pilots
+/// (`GateNotEntered`), already-hacked arrays/werposts (`HackingGameAlreadyFinished`), and inactive
+/// targets (`TargetNotFound`). Returns `Ok(clear_relay)` on success so the caller untethers the
+/// Suspicious Signal relay post-commit.
+pub(crate) fn claim_homefront_structure_hacked_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
     char_id: i64,
     sys_id: SolarSystemId,
     container_id: i64,
-) -> bool {
-    let target_inst = ctx.db.with_snapshot(|snap| {
-        snap.dungeon_runtime
-            .homefront_runtimes
-            .values()
-            .find(|rec| {
-                rec.solar_system_id == sys_id
-                    && !rec.completed
-                    && !rec.failed
-                    && match &rec.progress {
-                        HomefrontProgressRecord::SuspiciousSignal { array_ball_ids, .. } => {
-                            array_ball_ids.contains(&container_id)
-                        }
-                        HomefrontProgressRecord::SalvageResearch {
-                            werpost_ball_id, ..
-                        } => *werpost_ball_id == container_id,
-                        _ => false,
-                    }
-            })
-            .map(|rec| rec.instance_id)
-    });
-    let Some(inst_id) = target_inst else {
-        return false;
-    };
-
-    let mut clear_relay: Option<(SolarSystemId, i64)> = None;
-    let handled = ctx.db.try_with_mut_snapshot(|snap| -> Result<bool, BridgeRpcError> {
-        let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&inst_id) else {
-            return Ok(false);
-        };
+    require_entered: bool,
+) -> Result<Option<(SolarSystemId, i64)>, BridgeRpcError> {
+    for rec in snap.dungeon_runtime.homefront_runtimes.values_mut() {
         if rec.solar_system_id != sys_id || rec.completed || rec.failed {
-            return Ok(false);
+            continue;
+        }
+        enum MatchKind {
+            SignalArray(usize),
+            SalvageWerpost,
+        }
+        let matched = match &rec.progress {
+            HomefrontProgressRecord::SuspiciousSignal { array_ball_ids, .. } => array_ball_ids
+                .iter()
+                .position(|&id| id == container_id)
+                .map(MatchKind::SignalArray),
+            HomefrontProgressRecord::SalvageResearch {
+                werpost_ball_id, ..
+            } if *werpost_ball_id == container_id => Some(MatchKind::SalvageWerpost),
+            _ => None,
+        };
+        let Some(kind) = matched else {
+            continue;
+        };
+        if require_entered && (!rec.started || !rec.entered_pilots.contains_key(&char_id)) {
+            return Err(crate::services::pve_exploration::pve_custom_info_err(
+                crate::services::pve_exploration::PveRpcErrorCode::GateNotEntered,
+                "Pilot has not entered the Homefront acceleration gate",
+            ));
         }
         let char_entered = rec.entered_pilots.contains_key(&char_id);
-        match &mut rec.progress {
-            HomefrontProgressRecord::SuspiciousSignal {
-                relay_ball_id,
-                array_ball_ids,
-                arrays_hacked,
-                vulnerability_window_secs,
-                ..
-            } => {
-                if let Some(idx) = array_ball_ids.iter().position(|&id| id == container_id) {
-                    if idx < 3 {
-                        arrays_hacked[idx] = true;
-                    }
-                    if arrays_hacked.iter().all(|&h| h) {
-                        *vulnerability_window_secs = HOMEFRONT_SIGNAL_VULN_WINDOW_SECS;
-                        clear_relay = Some((sys_id, *relay_ball_id));
-                    }
-                    if char_entered {
-                        ensure_contribution(rec, char_id).arrays_hacked += 1;
-                    }
-                    return Ok(true);
+        let mut clear_relay: Option<(SolarSystemId, i64)> = None;
+        match (&mut rec.progress, kind) {
+            (
+                HomefrontProgressRecord::SuspiciousSignal {
+                    relay_ball_id,
+                    arrays_hacked,
+                    vulnerability_window_secs,
+                    ..
+                },
+                MatchKind::SignalArray(idx),
+            ) => {
+                if arrays_hacked.get(idx).copied().unwrap_or(false) {
+                    return Err(crate::services::pve_exploration::pve_custom_info_err(
+                        crate::services::pve_exploration::PveRpcErrorCode::HackingGameAlreadyFinished,
+                        "Homefront hacking target has already been hacked",
+                    ));
                 }
+                if idx < 3 {
+                    arrays_hacked[idx] = true;
+                }
+                if arrays_hacked.iter().all(|&h| h) {
+                    *vulnerability_window_secs = HOMEFRONT_SIGNAL_VULN_WINDOW_SECS;
+                    clear_relay = Some((sys_id, *relay_ball_id));
+                }
+                if char_entered {
+                    ensure_contribution(rec, char_id).arrays_hacked += 1;
+                }
+                return Ok(clear_relay);
             }
-            HomefrontProgressRecord::SalvageResearch {
-                werpost_ball_id,
-                werpost_activated,
-                ..
-            } if *werpost_ball_id == container_id => {
+            (
+                HomefrontProgressRecord::SalvageResearch {
+                    werpost_activated, ..
+                },
+                MatchKind::SalvageWerpost,
+            ) => {
+                if *werpost_activated {
+                    return Err(crate::services::pve_exploration::pve_custom_info_err(
+                        crate::services::pve_exploration::PveRpcErrorCode::HackingGameAlreadyFinished,
+                        "Homefront hacking target has already been hacked",
+                    ));
+                }
                 *werpost_activated = true;
                 if char_entered {
                     let c = ensure_contribution(rec, char_id);
                     c.arrays_hacked += 1;
                     c.objective_actions += 1;
                 }
-                return Ok(true);
+                return Ok(None);
             }
             _ => {}
         }
-        Ok(false)
+    }
+    Err(crate::services::pve_exploration::pve_custom_info_err(
+        crate::services::pve_exploration::PveRpcErrorCode::TargetNotFound,
+        "Homefront hacking target is no longer active",
+    ))
+}
+
+/// Live hacking completion hook called by direct Homefront integration callers/tests.
+pub async fn on_homefront_structure_hacked(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    container_id: i64,
+) -> bool {
+    let mut clear_relay: Option<(SolarSystemId, i64)> = None;
+    let handled = ctx.db.try_with_mut_snapshot(|snap| -> Result<bool, BridgeRpcError> {
+        match claim_homefront_structure_hacked_in_snap(snap, char_id, sys_id, container_id, false) {
+            Ok(relay) => {
+                clear_relay = relay;
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
     });
 
     if let Some((sid, relay_id)) = clear_relay {
-        if let Some(sys_h) = ctx.systems.get_handle(sid) {
-            let _ = sys_h
-                .modify_combat_state(relay_id, |cs| {
-                    cs.is_tethered = false;
-                })
-                .await;
-        }
+        untether_homefront_relay(ctx, sid, relay_id).await;
     }
     handled.unwrap_or(false)
 }

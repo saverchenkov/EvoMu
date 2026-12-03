@@ -854,3 +854,151 @@ async fn spawn_expedition_site_instance_core_persists_site_without_waking_cold_d
         .expect_err("cannot advance past Wave 1 before hydrated expedition NPCs are destroyed");
     assert_eq!(err_skip.code, "WaveNpcsRemaining");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn validate_and_advance_pve_site_room_handles_concurrent_reseed_without_pruning_or_bypassing_ded_gate() {
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_051_801;
+    let ship_id: i64 = 1_051_800_001;
+    let (mut ctx, mut session) = setup_expedition_ctx(sys_id, char_id, ship_id);
+    // Use an actual cruiser hull so DED-1 restriction fails if checked and proximity fails if far.
+    let cruiser_tid = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| t.group_id == 26 && t.published)
+        .map(|t| t.type_id)
+        .unwrap_or(620);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: cruiser_tid,
+                owner_id: char_id,
+                location_id: sys_id as i64,
+                flag: eve_db::InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let _ = sys_handle
+        .spawn_ball(eve_destiny::Ball {
+            id: ship_id,
+            type_id: cruiser_tid,
+            position: glam::DVec3::ZERO,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 250.0,
+            inertia: 2.0,
+            mass: 10_000_000.0,
+            radius: 150.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await;
+
+    let site_id = "DED-TOCTOU-REUSE-1".to_string();
+    let old_created = crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        let now = crate::services::pve_exploration::now_sec(reg);
+        let stale_created = now.saturating_sub(120);
+        reg.seeded_systems.insert(sys_id, true);
+        reg.sites_by_system.entry(sys_id).or_default().push(
+            crate::services::pve_exploration::PveSiteInstance {
+                site_id: site_id.clone(),
+                dungeon_id: 1012,
+                dungeon_name: "Guristas Pithi Invaded Station".into(),
+                solar_system_id: sys_id,
+                site_category: "DED".into(),
+                ded_rating: Some(1),
+                position: [1_000.0, 0.0, 0.0],
+                current_wave: 1,
+                total_waves: 1,
+                created_unix: stale_created,
+                lifetime_seconds: 60,
+                ..Default::default()
+            },
+        );
+        stale_created
+    });
+
+    // 1. Direct guard check on expire_and_prune_site_in_reg: non-expired site must not be pruned.
+    let guard_ctx = &mut ctx;
+    let non_expired_pruned = crate::services::pve_exploration::with_pve_exploration_reg(guard_ctx, |reg| {
+        let mut fresh = reg.sites_by_system[&sys_id][0].clone();
+        fresh.site_id = "LIVE-NON-EXPIRED".into();
+        fresh.created_unix = crate::services::pve_exploration::now_sec(reg);
+        fresh.lifetime_seconds = 3_600;
+        reg.sites_by_system.entry(sys_id).or_default().push(fresh);
+        let now = crate::services::pve_exploration::now_sec(reg);
+        let res = crate::services::pve_exploration::expire_and_prune_site_in_reg(
+            reg,
+            sys_id,
+            "LIVE-NON-EXPIRED",
+            now,
+        );
+        assert!(res.is_none(), "BF-1516-02: non-expired site must never be pruned");
+        let kept = reg.sites_by_system[&sys_id]
+            .iter()
+            .find(|s| s.site_id == "LIVE-NON-EXPIRED")
+            .unwrap();
+        assert!(!kept.cleared, "BF-1516-02: non-expired site must stay !cleared");
+        reg.sites_by_system
+            .get_mut(&sys_id)
+            .unwrap()
+            .retain(|s| s.site_id != "LIVE-NON-EXPIRED");
+        res
+    });
+    assert!(non_expired_pruned.is_none());
+
+    // 2. Race window between read_lookup (NeedsExpiryPrune) and write lock:
+    // replace the expired site with a fresh active DED-1 site reusing the same site_id.
+    let hook_ctx = ctx.clone();
+    let hook_site_id = site_id.clone();
+    let err = validate_and_advance_pve_site_room_with_pre_prune_hook(
+        &ctx,
+        &mut session,
+        sys_id,
+        &site_id,
+        || async move {
+            crate::services::pve_exploration::with_pve_exploration_reg(&hook_ctx, |reg| {
+                let now = crate::services::pve_exploration::now_sec(reg);
+                let sites = reg.sites_by_system.get_mut(&sys_id).unwrap();
+                let s = sites.iter_mut().find(|s| s.site_id == hook_site_id).unwrap();
+                assert_eq!(s.created_unix, old_created);
+                s.created_unix = now;
+                s.lifetime_seconds = 3_600;
+                s.cleared = false;
+                s.position = [500_000.0, 0.0, 0.0];
+            });
+        },
+    )
+    .await
+    .expect_err("BF-1516-02: freshly re-seeded DED-1 site must reject cruiser instead of bypassing validation");
+    assert_ne!(
+        err.code, "SiteExpired",
+        "BF-1516-02: re-seeded non-expired site must not be erroneously pruned as expired"
+    );
+    assert_ne!(
+        err.code, "SiteNotFound",
+        "BF-1516-02: re-seeded active site must be re-evaluated"
+    );
+    assert_eq!(
+        err.code, "ShipSizeRestricted",
+        "BF-1516-02: DED-1 ship restriction must still run against re-seeded site"
+    );
+    let still_alive = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+        reg.sites_by_system[&sys_id]
+            .iter()
+            .find(|s| s.site_id == site_id)
+            .map(|s| (!s.cleared, s.current_wave))
+    });
+    assert_eq!(
+        still_alive,
+        Some((true, 1)),
+        "BF-1516-02: re-seeded active site must remain intact and unadvanced"
+    );
+}

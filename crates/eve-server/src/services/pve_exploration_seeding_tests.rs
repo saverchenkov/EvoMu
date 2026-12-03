@@ -759,3 +759,80 @@ async fn bf06_unified_claim_serializes_async_and_sync_seeders_and_live_reentrant
         .await.expect("must not self-deadlock on special WH");
     with_pve_exploration_reg(&ctx, |reg| assert_eq!(reg.seeded_systems.get(&shat_sys), Some(&true)));
 }
+
+#[tokio::test]
+async fn reseed_preserves_active_non_expedition_sites_without_prefix_sniffing_or_duplication() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::new_empty());
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(1_776_500_000)));
+    let sys_id: SolarSystemId = 30_000_142;
+    let _sys_h = ctx.systems.get_or_spawn(sys_id);
+
+    ensure_system_pve_sites_seeded(&ctx, sys_id).await;
+
+    // Advance one seeded CombatAnomaly to Wave 2, add a custom non-SHK/non-GHK live site,
+    // plus a cleared site and an expired site, then clear `seeded_systems` and re-seed (`PVE-155`).
+    let (active_anom_id, active_anom_npcs) = with_pve_exploration_reg(&ctx, |reg| {
+        let now = crate::services::pve_exploration::now_sec(reg);
+        let sites = reg.sites_by_system.get_mut(&sys_id).expect("seeded sites");
+        let anom = sites
+            .iter_mut()
+            .find(|s| s.site_category == "CombatAnomaly")
+            .expect("combat anomaly");
+        anom.current_wave = 2;
+        let saved = (anom.site_id.clone(), anom.active_npc_ball_ids.clone());
+        sites.push(PveSiteInstance {
+            site_id: "CUSTOM-LIVE-NONPREFIX".into(),
+            dungeon_id: 2134,
+            dungeon_name: "Active Custom Site".into(),
+            solar_system_id: sys_id,
+            site_category: "CombatSignature".into(),
+            position: [12_000_000_000.0, 0.0, 0.0],
+            current_wave: 2,
+            total_waves: 3,
+            created_unix: now,
+            lifetime_seconds: 86_400,
+            ..Default::default()
+        });
+        sites.push(PveSiteInstance {
+            site_id: "CUSTOM-CLEARED".into(),
+            dungeon_id: 2134,
+            dungeon_name: "Already Cleared".into(),
+            solar_system_id: sys_id,
+            site_category: "CombatAnomaly".into(),
+            cleared: true,
+            created_unix: now,
+            lifetime_seconds: 86_400,
+            ..Default::default()
+        });
+        sites.push(PveSiteInstance {
+            site_id: "CUSTOM-EXPIRED".into(),
+            dungeon_id: 2134,
+            dungeon_name: "Expired Site".into(),
+            solar_system_id: sys_id,
+            site_category: "CombatAnomaly".into(),
+            created_unix: now.saturating_sub(100_000),
+            lifetime_seconds: 3_600,
+            ..Default::default()
+        });
+        reg.seeded_systems.remove(&sys_id);
+        saved
+    });
+
+    ensure_system_pve_sites_seeded(&ctx, sys_id).await;
+
+    read_pve_exploration_reg(&ctx, |reg| {
+        let sites = reg.sites_by_system.get(&sys_id).expect("re-seeded sites");
+        let matching_anoms: Vec<_> = sites.iter().filter(|s| s.site_id == active_anom_id).collect();
+        assert_eq!(matching_anoms.len(), 1, "active anomaly must not be duplicated on re-seed");
+        assert_eq!(matching_anoms[0].current_wave, 2, "in-progress wave must survive re-seed");
+        assert_eq!(matching_anoms[0].active_npc_ball_ids, active_anom_npcs);
+        assert!(
+            sites.iter().any(|s| s.site_id == "CUSTOM-LIVE-NONPREFIX"),
+            "active non-expedition site without SHK-/GHK- prefix must survive re-seed"
+        );
+        assert!(!sites.iter().any(|s| s.site_id == "CUSTOM-CLEARED"), "cleared sites pruned on re-seed");
+        assert!(!sites.iter().any(|s| s.site_id == "CUSTOM-EXPIRED"), "expired sites pruned on re-seed");
+    });
+}

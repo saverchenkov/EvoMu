@@ -385,13 +385,13 @@ async fn test_incursion_completion_errors_solo_offgrid_boss_first_and_lockout() 
         site_pos,
         0.0,
     );
-    let did_str = stg_site.dungeon_id.to_string();
+    let canonical_sid = stg_site.site_id.clone();
     let solo_res = process_incursion_site_completion_and_payout(
         &ctx,
         Some(solo_killer),
         None,
         stg_site.solar_system_id,
-        &did_str,
+        &canonical_sid,
         Some(&[]), // empty slice uses caller_char_id
     )
     .await

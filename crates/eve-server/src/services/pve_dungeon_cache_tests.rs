@@ -2645,3 +2645,285 @@ async fn get_combat_anomaly_instances_seasonal_cooldown_and_readonly_purity() {
         "docked read-only GetCombatAnomalyInstances must hide expired seasonal anomalies"
     );
 }
+
+#[tokio::test]
+async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_paths() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let kw = HashMap::new();
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_000_001;
+    let ship_id: i64 = 100_000_001;
+
+    // 1. PVE-084 / PVE-085: warp_to_content player-facing rejections carry ClientError::CustomInfo.
+    let expected_ship_not_in_space = "ShipNotInSpace";
+    let mut sess = SessionState::new(71_517);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = None;
+    let err_no_sys = handle(&ctx, &mut sess, "custom_agency_provider", "warp_to_content", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("missing system");
+    assert_eq!(err_no_sys.code, PveRpcErrorCode::UnknownSolarSystem.as_str());
+    assert!(matches!(err_no_sys.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
+
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = None;
+    let err_no_ship = handle(&ctx, &mut sess, "custom_agency_provider", "warp_to_content", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("missing ship");
+    assert_eq!(err_no_ship.code, PveRpcErrorCode::NoActiveShip.as_str());
+    assert!(matches!(err_no_ship.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
+
+    sess.ship_id = Some(ship_id);
+    let err_bad_arg = handle(&ctx, &mut sess, "custom_agency_provider", "warp_to_content", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("missing arg");
+    assert_eq!(err_bad_arg.code, PveRpcErrorCode::InvalidArgument.as_str());
+    assert!(matches!(err_bad_arg.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
+
+    // Unscanned cosmic signature rejects with SignatureNotScanned + CustomInfo.
+    let sig_iid = crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        let now = crate::services::pve_exploration::now_sec(reg);
+        let site = crate::services::pve_exploration::PveSiteInstance {
+            site_id: "SIG-UNSCANNED-1".into(),
+            dungeon_id: 2134,
+            dungeon_name: "Unscanned Relic".into(),
+            solar_system_id: sys_id,
+            site_category: "Relic".into(),
+            position: [500_000_000.0, 0.0, 0.0],
+            probe_required: true,
+            created_unix: now,
+            lifetime_seconds: 86_400,
+            ..Default::default()
+        };
+        let iid = reg.exploration_site_id(&site).as_i64();
+        reg.sites_by_system.entry(sys_id).or_default().push(site);
+        iid
+    });
+    let err_unscanned = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::Integer(sig_iid)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("unscanned signature");
+    assert_eq!(err_unscanned.code, PveRpcErrorCode::SignatureNotScanned.as_str());
+    assert!(matches!(
+        err_unscanned.client_error.as_deref(),
+        Some(eve_proto::ClientError::CustomInfo(_))
+    ));
+
+    // 2. PVE-086: Both already-seeded and unseeded cold-mining warp paths fail with ShipNotInSpace
+    // when the ship ball is absent from Ballpark (never bypassing ship-in-space check).
+    let (cold_ore_sys, cold_ore_did) = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .find_map(|sid| {
+            deterministic_unseeded_ore_anomaly_dungeons(&ctx.sde, sid)
+                .into_iter()
+                .next()
+                .map(|did| (sid, did))
+        })
+        .expect("SDE has at least one system with deterministic ore anomaly");
+    sess.solar_system_id = Some(cold_ore_sys);
+    let cold_ore_iid = deterministic_mining_instance_id(cold_ore_did, cold_ore_sys);
+    let err_unseeded_no_ball = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::Integer(cold_ore_iid)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("unseeded warp without ship ball must fail closed");
+    assert_eq!(err_unseeded_no_ball.code, expected_ship_not_in_space);
+    sess.solar_system_id = Some(sys_id);
+
+    // Seed an exploration anomaly -> already-seeded branch also fails closed with ShipNotInSpace.
+    crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        let now = crate::services::pve_exploration::now_sec(reg);
+        reg.seeded_systems.insert(sys_id, true);
+        reg.sites_by_system.entry(sys_id).or_default().push(
+            crate::services::pve_exploration::PveSiteInstance {
+                site_id: "SEEDED-WARP-CHK".into(),
+                dungeon_id: 2134,
+                dungeon_name: "Guristas Hideaway".into(),
+                solar_system_id: sys_id,
+                site_category: "CombatAnomaly".into(),
+                position: [500_000_000.0, 0.0, 0.0],
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                ..Default::default()
+            },
+        );
+    });
+    let seeded_iid = registry_instance_id("SEEDED-WARP-CHK");
+    let err_seeded_no_ball = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::Integer(seeded_iid)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("seeded warp without ship ball must fail closed");
+    assert_eq!(err_seeded_no_ball.code, expected_ship_not_in_space);
+}
+
+#[test]
+fn differential_sde_sweep_unseeded_wh_ore_predictions_always_seeded() {
+    use crate::services::mining_sites::{
+        resolve_wormhole_ore_class_for_system, resolve_wormhole_ore_site_with_dungeon,
+        sample_wormhole_ore_sites_for_system, SHATTERED_PLANET_TYPE_ID,
+    };
+
+    let sde = super::location_classification_regression_tests::real_v24_sde();
+    let mut wh_count = 0usize;
+    let mut checked_shattered_with_moons = false;
+
+    for &sys_id in sde.solar_systems.keys() {
+        let Some(wh_c) = resolve_wormhole_ore_class_for_system(&sde, sys_id) else {
+            continue;
+        };
+        wh_count += 1;
+        let predicted: std::collections::BTreeSet<u32> =
+            deterministic_unseeded_ore_anomaly_dungeons(&sde, sys_id)
+                .into_iter()
+                .collect();
+        if matches!(sys_id, 31_001_159 | 31_002_177) {
+            assert_eq!(
+                predicted.len(),
+                1,
+                "shattered moon-bearing system {sys_id} must predict Shattered Debris Field"
+            );
+            checked_shattered_with_moons = true;
+        }
+        for seed in [0_u64, 1, 7, 42, 0xDEAD_BEEF] {
+            let rng = crate::rng::MechanicRng::seeded(seed);
+            let sampled_dids: std::collections::BTreeSet<u32> =
+                sample_wormhole_ore_sites_for_system(&sde, &rng, sys_id, wh_c)
+                    .into_iter()
+                    .filter_map(|d| resolve_wormhole_ore_site_with_dungeon(&sde, d).ok().map(|(id, _)| id))
+                    .collect();
+            for did in &predicted {
+                assert!(
+                    sampled_dids.contains(did),
+                    "BF-1516-03: predicted WH ore dungeon {did} in sys {sys_id} (C{wh_c}) missing from real seeder (seed={seed})"
+                );
+            }
+        }
+    }
+    assert!(wh_count >= 2600, "expected full V24 wormhole SDE sweep, got {wh_count}");
+    assert!(checked_shattered_with_moons);
+
+    // Synthetic edge cases: (1) moonless C3 without type 30889 -> normal C3,
+    // (2) C3 with moon + type 30889 -> Shattered Debris Field, (3) unclassified J-space -> C3.
+    let mut synth = sde;
+    let template_sys = synth.solar_systems[&31_000_007].clone();
+    let mut c3_moonless_no_shat = template_sys.clone();
+    c3_moonless_no_shat.solar_system_id = 31_990_001;
+    c3_moonless_no_shat.wormhole_class_id = Some(3);
+    let mut c3_moon_plus_shat = template_sys.clone();
+    c3_moon_plus_shat.solar_system_id = 31_990_002;
+    c3_moon_plus_shat.wormhole_class_id = Some(3);
+    let mut unclassified_wh = template_sys;
+    unclassified_wh.solar_system_id = 31_990_003;
+    unclassified_wh.wormhole_class_id = None;
+
+    synth.solar_systems.insert(31_990_001, c3_moonless_no_shat);
+    synth.solar_systems.insert(31_990_002, c3_moon_plus_shat);
+    synth.solar_systems.insert(31_990_003, unclassified_wh);
+    let mut by_sys = (*synth.celestials_by_system).clone();
+    by_sys.insert(
+        31_990_001,
+        vec![eve_sde::CelestialInfo {
+            celestial_id: 49_990_001,
+            solar_system_id: 31_990_001,
+            type_id: 14,
+            group_id: 7,
+            name: "Planet".into(),
+            radius: 1_000_000.0,
+            position: glam::DVec3::ZERO,
+            orbit_id: None,
+            orbit_index: None,
+            celestial_index: None,
+        }],
+    );
+    by_sys.insert(
+        31_990_002,
+        vec![
+            eve_sde::CelestialInfo {
+                celestial_id: 49_990_002,
+                solar_system_id: 31_990_002,
+                type_id: 14,
+                group_id: 8,
+                name: "Moon".into(),
+                radius: 500_000.0,
+                position: glam::DVec3::ZERO,
+                orbit_id: None,
+                orbit_index: None,
+                celestial_index: None,
+            },
+            eve_sde::CelestialInfo {
+                celestial_id: 49_990_003,
+                solar_system_id: 31_990_002,
+                type_id: SHATTERED_PLANET_TYPE_ID,
+                group_id: 7,
+                name: "Shattered Planet".into(),
+                radius: 1_000_000.0,
+                position: glam::DVec3::ZERO,
+                orbit_id: None,
+                orbit_index: None,
+                celestial_index: None,
+            },
+        ],
+    );
+    synth.celestials_by_system = std::sync::Arc::new(by_sys);
+
+    let shat_debris_did = crate::services::mining_sites::WORMHOLE_ORE_SITES
+        .iter()
+        .find(|d| d.dungeon_name == "Shattered Debris Field")
+        .and_then(|d| resolve_wormhole_ore_site_with_dungeon(&synth, d).ok())
+        .map(|(did, _)| did)
+        .unwrap();
+    for syn_id in [31_990_001_u32, 31_990_002, 31_990_003] {
+        let wh_c = resolve_wormhole_ore_class_for_system(&synth, syn_id).unwrap();
+        let pred: std::collections::BTreeSet<u32> =
+            deterministic_unseeded_ore_anomaly_dungeons(&synth, syn_id)
+                .into_iter()
+                .collect();
+        if syn_id == 31_990_002 {
+            assert_eq!(pred, std::collections::BTreeSet::from([shat_debris_did]));
+        } else {
+            assert_eq!(pred.len(), 4);
+            assert!(!pred.contains(&shat_debris_did));
+        }
+        let rng = crate::rng::MechanicRng::seeded(99);
+        let seeded: std::collections::BTreeSet<u32> =
+            sample_wormhole_ore_sites_for_system(&synth, &rng, syn_id, wh_c)
+                .into_iter()
+                .filter_map(|d| resolve_wormhole_ore_site_with_dungeon(&synth, d).ok().map(|(id, _)| id))
+                .collect();
+        for did in &pred {
+            assert!(
+                seeded.contains(did),
+                "synthetic sys {syn_id} predicted {did} must be seeded"
+            );
+        }
+    }
+}

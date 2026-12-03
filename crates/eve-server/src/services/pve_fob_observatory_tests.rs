@@ -845,3 +845,18 @@ async fn cold_fob_and_observatory_spawns_persist_db_without_waking_systems() {
     assert_ne!(gate_err.code, "GateNotInSpace");
     assert_eq!(gate_err.code, "InsufficientFleetComposition");
 }
+
+#[test]
+fn fob_observatory_named_capsule_and_grid_constants_enforced() {
+    let sde = shared_sde();
+    assert_eq!(CAPSULE_TYPE_ID, 670);
+    assert_eq!(CAPSULE_GENOLUTION_TYPE_ID, 33_328);
+    assert_eq!(CAPSULE_GROUP_ID, 29);
+    assert_eq!(FOB_GRID_RADIUS_M, 250_000.0);
+    assert_eq!(OBSERVATORY_GATE_GRID_RADIUS_M, 250_000.0);
+    assert_eq!(OBSERVATORY_POCKET_GRID_RADIUS_M, 150_000.0);
+
+    assert!(is_capsule_type(&sde, CAPSULE_TYPE_ID));
+    assert!(is_capsule_type(&sde, CAPSULE_GENOLUTION_TYPE_ID));
+    assert!(!is_capsule_type(&sde, 587)); // Rifter
+}
