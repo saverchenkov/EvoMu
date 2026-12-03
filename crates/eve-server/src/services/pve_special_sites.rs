@@ -909,6 +909,9 @@ pub(crate) fn deposit_loot_allocating_in_snapshot(
     ship_id: i64,
     items_to_award: &[(u32, i32)],
 ) -> (Option<i64>, u32, Vec<i64>) {
+    if items_to_award.is_empty() {
+        return (None, 0, Vec::new());
+    }
     let loot_vol: f64 = items_to_award
         .iter()
         .map(|&(tid, qty)| {

@@ -1492,7 +1492,9 @@ pub fn handle_season_manager(
             });
             match res {
                 Ok((rep, season_id, prev_pts, pts, is_omega, expired, _new_balance_cents, enqueued_redeem, season_active)) => {
-                    if season_active && is_season_session_initialized(ctx, char_id, session.session_id) {
+                    if !season_active {
+                        clear_season_session_initialized(ctx, char_id);
+                    } else if is_season_session_initialized(ctx, char_id, session.session_id) {
                         emit_expired_challenges(ctx, char_id, pts, &expired);
                     }
                     if enqueued_redeem {

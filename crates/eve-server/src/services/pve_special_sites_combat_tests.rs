@@ -3284,6 +3284,40 @@ async fn expire_restores_legacy_seasonal_site_position_consistently_with_spawns(
             ),
             legacy_details_json,
         );
+        // Pre-existing legacy `[1.5e11, 2.0e10, -1.0e11]` relay position, anomaly, and exploration site.
+        snap.item_positions.insert(
+            relay_active,
+            [
+                LEGACY_FIXED_SEASONAL_SITE_POSITION[0],
+                LEGACY_FIXED_SEASONAL_SITE_POSITION[1] + 2_200.0,
+                LEGACY_FIXED_SEASONAL_SITE_POSITION[2],
+            ],
+        );
+        mutate_seasonal_exploration_reg_in_snap(snap, now_sec, |reg| {
+            reg.sites_by_system.entry(sys_id).or_default().push(
+                crate::services::pve_exploration::PveSiteInstance {
+                    site_id: active_exp_id.clone(),
+                    dungeon_id: spec.dungeon_id,
+                    dungeon_name: spec.dungeon_name.clone(),
+                    solar_system_id: sys_id,
+                    site_category: "Data".into(),
+                    position: LEGACY_FIXED_SEASONAL_SITE_POSITION,
+                    probe_required: true,
+                    signal_strength: 1.0,
+                    current_room: 1,
+                    total_rooms: 1,
+                    current_wave: 1,
+                    total_waves: 1,
+                    hackable_can_ids: vec![relay_active],
+                    npc_guards_spawned: true,
+                    created_unix: now_sec,
+                    lifetime_seconds: 86_400,
+                    ..Default::default()
+                },
+            );
+            true
+        })
+        .expect("seed legacy exploration site");
         snap.cosmic_anomalies.insert(
             sys_id,
             vec![eve_db::CosmicAnomalyRecord {
@@ -3291,7 +3325,7 @@ async fn expire_restores_legacy_seasonal_site_position_consistently_with_spawns(
                 solar_system_id: sys_id,
                 anomaly_type: "SeasonalEventSite".to_string(),
                 name: spec.dungeon_name.clone(),
-                position: [1.5e11, 2.0e10, -1.0e11],
+                position: LEGACY_FIXED_SEASONAL_SITE_POSITION,
                 signal_strength: 1.0,
                 ore_types: Vec::new(),
                 remaining_volume: 0.0,
@@ -3315,18 +3349,32 @@ async fn expire_restores_legacy_seasonal_site_position_consistently_with_spawns(
         let details = try_load_seasonal_site_detail(snap, inst_active)
             .unwrap()
             .expect("legacy active details");
-        assert_eq!(details.site_position, [0.0, 0.0, 0.0]);
-        let resolved =
-            resolve_seasonal_site_position(&sde, sys_id, inst_active, Some(&details));
+        let expected_fallback =
+            derive_fallback_seasonal_site_position(&sde, sys_id, inst_active);
+        assert_eq!(details.site_position, expected_fallback);
+        let resolved = resolve_canonical_seasonal_site_position(
+            &sde,
+            sys_id,
+            inst_active,
+            Some(&details),
+            find_seasonal_anomaly_position_in_snap(snap, sys_id, spec.dungeon_id, inst_active),
+        );
+        assert_eq!(resolved, expected_fallback);
         assert_ne!(resolved, [0.0, 0.0, 0.0]);
+        assert_ne!(resolved, LEGACY_FIXED_SEASONAL_SITE_POSITION);
         assert!(resolved.iter().all(|v| v.is_finite()));
         let active = &snap.pve_special_sites.seasonal_event_sites[&sys_id];
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].instance_id, inst_active);
         assert_eq!(
+            find_seasonal_anomaly_position_in_snap(snap, sys_id, spec.dungeon_id, inst_active),
+            Some(resolved),
+            "expire must atomically migrate dng-* cosmic anomaly warp position away from legacy fixed coords"
+        );
+        assert_eq!(
             snap.item_positions.get(&relay_active).copied(),
             Some([resolved[0], resolved[1] + 2_200.0, resolved[2]]),
-            "expire must restore relay item_positions using resolve_seasonal_site_position, not star origin"
+            "expire must repair legacy relay item_positions to canonical site coordinate"
         );
         resolved
     });
@@ -3340,7 +3388,7 @@ async fn expire_restores_legacy_seasonal_site_position_consistently_with_spawns(
     assert_eq!(
         exp_pos,
         Some(expected_site_pos),
-        "expire must restore SHK-* exploration site position to resolve_seasonal_site_position"
+        "expire must repair SHK-* exploration site position to canonical resolved coordinate"
     );
 
     let live = ensure_seasonal_event_sites_for_system(&ctx, sys_id).await;
@@ -3370,5 +3418,74 @@ async fn expire_restores_legacy_seasonal_site_position_consistently_with_spawns(
             expected_site_pos[1] + 2_200.0,
             expected_site_pos[2],
         ]
+    );
+
+    // Part 2: When details row is missing (`None`), preserve existing non-legacy `dng-*` anomaly coordinate
+    // (such as the original `spawn_slot` coordinate) across missing-spawn materialization.
+    let inst_missing_details = 220_065_020_i64;
+    let boss_missing = 220_065_021_i64;
+    let preserved_anom_pos = [4.2e10, -1.1e10, 8.7e9];
+    assert_ne!(
+        preserved_anom_pos,
+        derive_fallback_seasonal_site_position(&sde, sys_id, inst_missing_details)
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.pve_special_sites
+            .seasonal_event_sites
+            .entry(sys_id)
+            .or_default()
+            .push(eve_db::SeasonalEventSiteRecord {
+                instance_id: inst_missing_details,
+                season_id: season_cfg.season_id,
+                dungeon_id: spec.dungeon_id,
+                dungeon_name: spec.dungeon_name.clone(),
+                solar_system_id: sys_id,
+                window_start_ft: season_cfg.start_time_ft,
+                window_end_ft: season_cfg.end_time_ft,
+                boss_npc_ball_id: boss_missing,
+                boss_type_id: spec.boss_type_id,
+                escort_ball_ids: Vec::new(),
+                reward_isk: spec.reward_isk,
+                reward_points: spec.reward_points,
+                loot_type_id: spec.crate_type_id,
+                completed: false,
+            });
+        snap.cosmic_anomalies
+            .entry(sys_id)
+            .or_default()
+            .push(eve_db::CosmicAnomalyRecord {
+                anomaly_id: format!("dng-{}-{inst_missing_details}", spec.dungeon_id),
+                solar_system_id: sys_id,
+                anomaly_type: "SeasonalEventSite".to_string(),
+                name: spec.dungeon_name.clone(),
+                position: preserved_anom_pos,
+                signal_strength: 1.0,
+                ore_types: Vec::new(),
+                remaining_volume: 0.0,
+                created_unix: now_sec,
+                lifetime_seconds: 86_400,
+                cleared: false,
+            });
+    });
+
+    let live_after_missing = ensure_seasonal_event_sites_for_system(&ctx, sys_id).await;
+    assert_eq!(live_after_missing.len(), 2);
+    let (_, missing_boss_ball) = sys_handle
+        .get_ball_snapshot(boss_missing)
+        .await
+        .unwrap()
+        .expect("boss ball spawned for site with missing details");
+    assert_eq!(
+        [
+            missing_boss_ball.position.x,
+            missing_boss_ball.position.y,
+            missing_boss_ball.position.z,
+        ],
+        [
+            preserved_anom_pos[0] + 2_500.0,
+            preserved_anom_pos[1],
+            preserved_anom_pos[2],
+        ],
+        "missing details must preserve valid non-legacy dng-* cosmic anomaly coordinates"
     );
 }

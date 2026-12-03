@@ -34,6 +34,27 @@ const SEASONAL_DETAILS_DOMAIN: &str = "seasonal_site_details";
 const SEASONAL_COOLDOWN_DOMAIN: &str = "seasonal_site_cooldown";
 pub const SEASONAL_RESPAWN_COOLDOWN_SECS: u64 = 1_800;
 
+pub(crate) const LEGACY_FIXED_SEASONAL_SITE_POSITION: [f64; 3] = [1.5e11, 2.0e10, -1.0e11];
+
+pub(crate) fn is_unmigrated_seasonal_site_position(pos: [f64; 3]) -> bool {
+    !pos.iter().all(|v| v.is_finite())
+        || pos == [0.0, 0.0, 0.0]
+        || pos == LEGACY_FIXED_SEASONAL_SITE_POSITION
+}
+
+pub(crate) fn find_seasonal_anomaly_position_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    dungeon_id: u32,
+    instance_id: i64,
+) -> Option<[f64; 3]> {
+    let anom_id = format!("dng-{dungeon_id}-{instance_id}");
+    snap.cosmic_anomalies
+        .get(&sys_id)
+        .and_then(|list| list.iter().find(|a| a.anomaly_id == anom_id))
+        .map(|a| a.position)
+}
+
 pub(crate) fn derive_fallback_seasonal_site_position(
     sde: &eve_sde::SdeRegistry,
     sys_id: SolarSystemId,
@@ -44,15 +65,17 @@ pub(crate) fn derive_fallback_seasonal_site_position(
     crate::services::sov_fw_insurgency::derive_system_site_position(sde, sys_id, slot, au_scale)
 }
 
-pub(crate) fn resolve_seasonal_site_position(
+pub(crate) fn resolve_canonical_seasonal_site_position(
     sde: &eve_sde::SdeRegistry,
     sys_id: SolarSystemId,
     instance_id: i64,
     details: Option<&SeasonalSiteDetails>,
+    anom_position: Option<[f64; 3]>,
 ) -> [f64; 3] {
     details
         .map(|d| d.site_position)
-        .filter(|pos| pos.iter().all(|v| v.is_finite()) && *pos != [0.0, 0.0, 0.0])
+        .filter(|pos| !is_unmigrated_seasonal_site_position(*pos))
+        .or_else(|| anom_position.filter(|pos| !is_unmigrated_seasonal_site_position(*pos)))
         .unwrap_or_else(|| derive_fallback_seasonal_site_position(sde, sys_id, instance_id))
 }
 
@@ -1396,13 +1419,28 @@ pub async fn on_special_site_npc_destroyed_core(
             return Ok(Some(SeasonalKillOutcome::ExpiredCleanup { balls_to_remove }));
         }
 
-        let site_iid = snap
-            .pve_special_sites
-            .seasonal_event_sites
-            .get(&solar_system_id)
-            .ok_or_else(|| "missing seasonal site list".to_string())?[idx]
-            .instance_id;
+        let (site_iid, site_did) = {
+            let site_ref = &snap
+                .pve_special_sites
+                .seasonal_event_sites
+                .get(&solar_system_id)
+                .ok_or_else(|| "missing seasonal site list".to_string())?[idx];
+            (site_ref.instance_id, site_ref.dungeon_id)
+        };
+        let anom_pos = find_seasonal_anomaly_position_in_snap(
+            snap,
+            solar_system_id,
+            site_did,
+            site_iid,
+        );
         let existing_details = try_load_seasonal_site_detail(snap, site_iid)?;
+        let canonical_site_pos = resolve_canonical_seasonal_site_position(
+            _sde,
+            solar_system_id,
+            site_iid,
+            existing_details.as_ref(),
+            anom_pos,
+        );
         let site = &mut snap
             .pve_special_sites
             .seasonal_event_sites
@@ -1414,13 +1452,12 @@ pub async fn on_special_site_npc_destroyed_core(
             dungeon_name: site.dungeon_name.clone(),
             boss_type_id: site.boss_type_id,
             crate_type_id: site.loot_type_id,
-            site_position: derive_fallback_seasonal_site_position(
-                _sde,
-                solar_system_id,
-                site.instance_id,
-            ),
+            site_position: canonical_site_pos,
             ..Default::default()
         });
+        if details.site_position != canonical_site_pos {
+            details.site_position = canonical_site_pos;
+        }
 
         if site.boss_npc_ball_id == npc_ball_id {
             if details.boss_defeated {
@@ -1454,7 +1491,7 @@ pub async fn on_special_site_npc_destroyed_core(
         let reward_isk = site.reward_isk.max(0);
         let reward_points = site.reward_points.max(0);
         let loot_tid = site.loot_type_id;
-        let site_position = resolve_seasonal_site_position(_sde, solar_system_id, iid, Some(&details));
+        let site_position = canonical_site_pos;
         site.completed = true;
 
         let mut sys_cd = try_load_seasonal_system_cooldown(snap, solar_system_id)?;
