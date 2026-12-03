@@ -1016,22 +1016,33 @@ pub fn handle_project_discovery(
                     return Some(Err(invalid_task_url_error()));
                 }
                 if rel.starts_with("assets/") {
-                    let asset_prefix = format!("assets/{ACTIVE_PROJECT_ID}/");
-                    is_offline_asset = rel
-                        .strip_prefix(&asset_prefix)
-                        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".png"));
-                    if !is_offline_asset {
-                        return Some(Err(invalid_task_url_error()));
-                    }
-                    let has_live_char_task = ctx.db.with_snapshot(|snap| {
-                        let store = load_discovery_store(snap);
+                    let (player_pid, has_live_char_task) = ctx.db.with_snapshot(|snap| {
+                        let pid = snap
+                            .seasons_and_campaigns
+                            .project_discovery_players
+                            .get(&char_id)
+                            .map_or(ACTIVE_PROJECT_ID, |st| st.project_id.as_str())
+                            .to_string();
+                        let store = &snap.seasons_and_campaigns.project_discovery_store;
                         let prefix = format!("{char_id}:");
-                        store.char_tasks.iter().any(|(k, v)| {
+                        let has_live = store.char_tasks.iter().any(|(k, v)| {
                             k.starts_with(&prefix)
                                 && (v.url == url
                                     || ops::sample_uuid_for_index(v.task_number) == task_seg)
-                        })
+                        });
+                        (pid, has_live)
                     });
+                    let matches_project_asset = [player_pid.as_str(), ACTIVE_PROJECT_ID]
+                        .into_iter()
+                        .any(|pid| {
+                            let asset_prefix = format!("assets/{pid}/");
+                            rel.strip_prefix(&asset_prefix)
+                                .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".png"))
+                        });
+                    is_offline_asset = matches_project_asset;
+                    if !is_offline_asset {
+                        return Some(Err(invalid_task_url_error()));
+                    }
                     if !has_live_char_task {
                         if let Some((task_num, matched_uuid)) =
                             ops::resolve_offline_training_slot(task_seg)

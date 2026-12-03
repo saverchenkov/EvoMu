@@ -1039,20 +1039,34 @@ fn parse_crowd_consensus_polygons_from_task(
     if total_verts > MAX_TOTAL_VERTICES_PER_SUBMISSION {
         return None;
     }
-    raw_polys
+    let cleaned = raw_polys
         .iter()
         .map(|poly| clean_single_polygon(poly))
-        .collect()
+        .collect::<Option<Vec<_>>>()?;
+    if cleaned.iter().any(|poly| polygon_has_self_intersection(poly)) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn task_has_current_dataset_source(task: &ProjectDiscoveryTaskData) -> bool {
+    task.payload_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .is_some_and(|v| {
+            v.get("dataset_source").and_then(|d| d.as_str()) == Some(OFFLINE_DATASET_SOURCE)
+        })
 }
 
 pub(crate) fn load_crowd_consensus_polygons(
     store: &ProjectDiscoveryStore,
     req_task_index: i64,
 ) -> Option<Vec<Vec<[f64; 2]>>> {
-    store
-        .tasks
-        .get(&req_task_index)
-        .and_then(parse_crowd_consensus_polygons_from_task)
+    let task = store.tasks.get(&req_task_index)?;
+    if !task_has_current_dataset_source(task) {
+        return None;
+    }
+    parse_crowd_consensus_polygons_from_task(task)
 }
 
 fn task_has_raw_crowd_consensus_key(task: &ProjectDiscoveryTaskData) -> bool {
@@ -1063,7 +1077,7 @@ fn task_has_raw_crowd_consensus_key(task: &ProjectDiscoveryTaskData) -> bool {
 }
 
 fn task_has_crowd_consensus(task: &ProjectDiscoveryTaskData) -> bool {
-    parse_crowd_consensus_polygons_from_task(task).is_some()
+    task_has_current_dataset_source(task) && parse_crowd_consensus_polygons_from_task(task).is_some()
 }
 
 fn remove_crowd_consensus_polygons(store: &mut ProjectDiscoveryStore, req_task_index: i64) {
@@ -1146,6 +1160,8 @@ fn save_crowd_consensus_polygons(
         .unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert(CROWD_CONSENSUS_POLYGONS_KEY.into(), serde_json::json!(polys));
+        obj.insert("dataset_source".into(), serde_json::json!(OFFLINE_DATASET_SOURCE));
+        obj.insert("offline_mock_dataset".into(), serde_json::json!(true));
         task.payload_json = Some(val.to_string());
     }
 }
@@ -1428,19 +1444,11 @@ pub(crate) fn snapshot_unconfirmed_legacy_crowd_parts(
             if !votes.contains_key(&req_task_index) {
                 return UnconfirmedLegacyCrowd::Absent;
             }
-            let confirmed_votes = votes.get(&req_task_index).is_some_and(|b| {
+            let is_current_confirmed = votes.get(&req_task_index).is_some_and(|b| {
                 distinct_accurate_account_count(b, characters) >= CROWD_CONSENSUS_MIN_VOTES
-            });
-            if confirmed_votes {
-                let has_corrupt_key = store.tasks.get(&req_task_index).is_some_and(|task| {
-                    parse_crowd_consensus_polygons_from_task(task).is_none()
-                        && task_has_raw_crowd_consensus_key(task)
-                });
-                return if has_corrupt_key {
-                    UnconfirmedLegacyCrowd::InvalidOrUnowned
-                } else {
-                    UnconfirmedLegacyCrowd::Absent
-                };
+            }) && load_crowd_consensus_polygons(store, req_task_index).is_some();
+            if is_current_confirmed {
+                return UnconfirmedLegacyCrowd::Absent;
             }
         }
         None => {}
@@ -1638,9 +1646,11 @@ pub(crate) fn record_graded_submission(
                     LegacyCrowdResolution::Noop => {}
                     LegacyCrowdResolution::DropFromStore => {
                         remove_crowd_consensus_polygons(store, req_task_index);
+                        store.task_consensus_by_index.remove(&req_task_index);
                     }
                     LegacyCrowdResolution::MigrateToPending(cand) => {
                         remove_crowd_consensus_polygons(store, req_task_index);
+                        store.task_consensus_by_index.remove(&req_task_index);
                         upsert_pending_candidate(
                             bucket,
                             cand.voter_key,

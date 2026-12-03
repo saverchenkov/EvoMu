@@ -993,12 +993,15 @@ pub fn sample_uuid_for_index(task_idx: i64) -> String {
 /// slot number directly under a dedicated `7f000000-` namespace disjoint from `OFFLINE_FLOW_CYTOMETRY_DATASET`
 /// so live tasks (`sample_uuid_for_index`) never collide with training descriptors or assets.
 pub fn training_sample_uuid(task_num: i64) -> String {
-    if let Ok(idx) = usize::try_from(task_num.saturating_sub(1)) {
+    if task_num <= 0 {
+        return V24_TRAINING_SAMPLES[0].sample_uuid.to_string();
+    }
+    if let Ok(idx) = usize::try_from(task_num - 1) {
         if let Some(sample) = V24_TRAINING_SAMPLES.get(idx) {
             return sample.sample_uuid.to_string();
         }
     }
-    let slot = task_num.max(1) as u64;
+    let slot = task_num as u64;
     format!(
         "7f000000-{:04x}-4000-8000-{:012x}",
         (slot >> 48) & 0xFFFF,
@@ -1016,6 +1019,7 @@ pub fn decode_training_sample_uuid(training_uuid: &str) -> Option<(i64, String)>
         return Some(((idx + 1) as i64, s.sample_uuid.to_string()));
     }
     if training_uuid.len() != 36
+        || !training_uuid.is_ascii()
         || !training_uuid.starts_with("7f000000-")
         || &training_uuid[13..24] != "-4000-8000-"
     {

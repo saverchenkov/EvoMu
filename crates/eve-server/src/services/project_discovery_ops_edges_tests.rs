@@ -1184,6 +1184,152 @@ fn pve_102_account_dedup_and_pairwise_iou_consensus_lock() {
         assert_eq!(store.task_consensus_by_index.get(&std_legacy_corrupt), Some(&true));
         assert_eq!(load_crowd_consensus_polygons(&store, std_legacy_corrupt), Some(gt1.clone()));
 
+        // 2f. PD-R4-02: Pre-upgrade CONFIRMED task (task_consensus_by_index == Some(true), >= 2 old
+        // accounts, crowd_consensus_polygons lacking OFFLINE_DATASET_SOURCE) on task_idx = 6 where the
+        // pre-upgrade panel center [0.29, 0.41] is disjoint from curated OFFLINE_FLOW_CYTOMETRY_DATASET[5]
+        // [0.62..0.86, 0.60..0.84] must NOT lock out exact curated GT; it must drop stale consensus and
+        // re-establish consensus through pending_candidates with OFFLINE_DATASET_SOURCE stamped.
+        let upgraded_task_6 = 6_i64;
+        let pre_upgrade_disjoint_6 = vec![square_polygon(0.29, 0.41, 0.10)];
+        let legacy_payload_6 = serde_json::json!({
+            "task_id": "task_6",
+            "task_number": 6,
+            "project_id": ACTIVE_PROJECT_ID,
+            "crowd_consensus_polygons": pre_upgrade_disjoint_6,
+        })
+        .to_string();
+        store.tasks.insert(
+            upgraded_task_6,
+            crate::services::project_discovery::ProjectDiscoveryTaskData {
+                task_id: "task_6".into(),
+                task_number: 6,
+                project_id: ACTIVE_PROJECT_ID.into(),
+                url: "https://projectdiscovery.eveonline.com/tasks/task_6".into(),
+                samples: 10,
+                fetch_count: 1,
+                task_type: Some("standard".into()),
+                payload_json: Some(legacy_payload_6),
+            },
+        );
+        store.task_consensus_by_index.insert(upgraded_task_6, true);
+        snap.seasons_and_campaigns.project_discovery_votes.insert(
+            upgraded_task_6,
+            TaskVoteBucket {
+                submissions: vec![
+                    (91_000_001, [0.29, 0.41], true),
+                    (91_000_003, [0.29, 0.41], true),
+                ],
+                consensus_centroid: Some([0.29, 0.41]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            snapshot_grading_reference_parts(
+                &store,
+                &snap.seasons_and_campaigns.project_discovery_votes,
+                &snap.characters,
+                upgraded_task_6,
+            ),
+            GradingReference::StandardWithGroundTruth(None),
+            "pre-upgrade confirmed task lacking OFFLINE_DATASET_SOURCE must not be trusted"
+        );
+        let gt6 = dataset_reference_polygons(upgraded_task_6);
+        let gt6_rep = polygons_to_pyrep(&gt6);
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 80_001, upgraded_task_6, &gt6_rep),
+            (1.0, true)
+        );
+        assert!(
+            !store.task_consensus_by_index.contains_key(&upgraded_task_6),
+            "stale pre-upgrade task_consensus_by_index must be cleared when dropping disjoint legacy consensus"
+        );
+        let after_drop_json: serde_json::Value = serde_json::from_str(
+            store
+                .tasks
+                .get(&upgraded_task_6)
+                .and_then(|t| t.payload_json.as_deref())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            after_drop_json.get("crowd_consensus_polygons").is_none(),
+            "disjoint pre-upgrade crowd_consensus_polygons must be removed from store.tasks"
+        );
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 80_002, upgraded_task_6, &gt6_rep),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&upgraded_task_6), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, upgraded_task_6), Some(gt6.clone()));
+        let locked_json: serde_json::Value = serde_json::from_str(
+            store
+                .tasks
+                .get(&upgraded_task_6)
+                .and_then(|t| t.payload_json.as_deref())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            locked_json.get("dataset_source").and_then(|v| v.as_str()),
+            Some(crate::services::project_discovery::dataset::OFFLINE_DATASET_SOURCE)
+        );
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 80_003, upgraded_task_6, &gt6_rep),
+            (1.0, true)
+        );
+
+        // Pre-upgrade confirmed task lacking dataset_source whose polygons STILL overlap curated GT
+        // (IoU >= 0.50) upgrades cleanly to the higher-iou_gt submission and stamps OFFLINE_DATASET_SOURCE.
+        let upgraded_task_7 = 7_i64;
+        let [c7x, c7y] = sample_target_center_norm(upgraded_task_7);
+        let legacy_overlap_7 = vec![square_polygon(c7x, c7y, 0.10)];
+        let gt7 = dataset_reference_polygons(upgraded_task_7);
+        assert!(compute_polygons_iou(&legacy_overlap_7, &gt7) >= STANDARD_IOU_ACCURACY_THRESHOLD);
+        let legacy_payload_7 = serde_json::json!({
+            "task_id": "task_7",
+            "task_number": 7,
+            "project_id": ACTIVE_PROJECT_ID,
+            "crowd_consensus_polygons": legacy_overlap_7,
+        })
+        .to_string();
+        store.tasks.insert(
+            upgraded_task_7,
+            crate::services::project_discovery::ProjectDiscoveryTaskData {
+                task_id: "task_7".into(),
+                task_number: 7,
+                project_id: ACTIVE_PROJECT_ID.into(),
+                url: "https://projectdiscovery.eveonline.com/tasks/task_7".into(),
+                samples: 10,
+                fetch_count: 1,
+                task_type: Some("standard".into()),
+                payload_json: Some(legacy_payload_7),
+            },
+        );
+        store.task_consensus_by_index.insert(upgraded_task_7, true);
+        snap.seasons_and_campaigns.project_discovery_votes.insert(
+            upgraded_task_7,
+            TaskVoteBucket {
+                submissions: vec![
+                    (91_000_001, [c7x, c7y], true),
+                    (91_000_003, [c7x, c7y], true),
+                ],
+                consensus_centroid: Some([c7x, c7y]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            grade_and_record_classification(
+                snap,
+                &mut store,
+                80_001,
+                upgraded_task_7,
+                &polygons_to_pyrep(&gt7),
+            ),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&upgraded_task_7), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, upgraded_task_7), Some(gt7));
+
         // 3. PD-02 arrival order independence: lower-IoU Pilot 1 followed by exact-GT Pilot 2 locks exact GT,
         // AND exact-GT Pilot 1 followed by lower-IoU Pilot 2 also locks exact GT, so Pilot 3 gets 1.0!
         let [c1x, c1y] = sample_target_center_norm(1);

@@ -644,6 +644,28 @@ fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_o
             dataset::OFFLINE_URI_PREFIX,
             dataset::V24_TRAINING_SAMPLES[0].sample_uuid
         ),
+        // PD-R4-01: Multi-byte 36-byte UTF-8 UUID strings straddling byte boundaries 13 and 24 must
+        // cleanly return InvalidTaskUrl without panicking on both /training/ and /assets/ paths.
+        format!(
+            "{}{}/training/7f000000-a\u{00e9}\u{00e9}0000000000000000000000",
+            dataset::OFFLINE_URI_PREFIX,
+            ACTIVE_PROJECT_ID
+        ),
+        format!(
+            "{}{}/training/7f000000-0000-4000-8000\u{00e9}0000000000",
+            dataset::OFFLINE_URI_PREFIX,
+            ACTIVE_PROJECT_ID
+        ),
+        format!(
+            "{}assets/{}/7f000000-a\u{00e9}\u{00e9}0000000000000000000000.png",
+            dataset::OFFLINE_URI_PREFIX,
+            ACTIVE_PROJECT_ID
+        ),
+        format!(
+            "{}assets/{}/7f000000-0000-4000-8000\u{00e9}0000000000_thumb.png",
+            dataset::OFFLINE_URI_PREFIX,
+            ACTIVE_PROJECT_ID
+        ),
     ] {
         let bad_tr_err = handle_project_discovery(
             &ctx,
@@ -657,6 +679,14 @@ fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_o
         .unwrap_err();
         assert_eq!(bad_tr_err.code, err_invalid_task_url);
     }
+    assert_eq!(
+        dataset::decode_training_sample_uuid(&dataset::training_sample_uuid(0)),
+        Some((1, dataset::V24_TRAINING_SAMPLES[0].sample_uuid.to_string()))
+    );
+    assert_eq!(
+        dataset::decode_training_sample_uuid(&dataset::training_sample_uuid(-5)),
+        Some((1, dataset::V24_TRAINING_SAMPLES[0].sample_uuid.to_string()))
+    );
 
     // Live task at task_idx = 10_006 must resolve its offline asset URIs as live "standard",
     // never colliding with wrapped training slot 6.
