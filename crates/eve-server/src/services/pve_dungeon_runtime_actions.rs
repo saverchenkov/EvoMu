@@ -4,9 +4,10 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    insert_container_and_loot_in_snap, instance_is_finished, plan_npc_group_spawns_in_snap,
-    resolve_room_recipient, spawn_dungeon_object_order, spawn_dungeon_object_order_sync,
-    spawn_gate_ball, spawn_gate_ball_sync, NpcSpawnOrder, DEFAULT_CONTAINER_TYPE_ID,
+    collect_dungeon_event_recipients_in_snap, insert_container_and_loot_in_snap,
+    instance_is_finished, plan_npc_group_spawns_in_snap, resolve_room_recipient,
+    spawn_dungeon_object_order, spawn_dungeon_object_order_sync, spawn_gate_ball,
+    spawn_gate_ball_sync, NpcSpawnOrder, DEFAULT_CONTAINER_TYPE_ID,
 };
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::build_specialized_npc_spawn_item;
@@ -79,8 +80,8 @@ impl<'a> DungeonRuntimeDeps<'a> {
 
 #[derive(Clone, Debug)]
 pub(crate) enum ProgressionNotice {
-    TaskEvents(i64, Vec<(i64, i64)>),
-    AdvancedOnly(i64, i64, i64),
+    TaskEvents(Vec<i64>, Vec<(i64, i64)>),
+    AdvancedOnly(Vec<i64>, i64, i64),
 }
 
 #[derive(Default)]
@@ -90,10 +91,10 @@ pub(crate) struct TriggerTxEffects {
     pub(crate) spawn_gates: Vec<(i64, [f64; 3], Option<u32>)>,
     pub(crate) spawn_objects: Vec<ObjectSpawnOrder>,
     pub(crate) spawn_npcs: Vec<NpcSpawnOrder>,
-    pub(crate) notify_actions: Vec<(i64, u32, Vec<i64>, Vec<DungeonTriggerAction>)>,
+    pub(crate) notify_actions: Vec<(Vec<i64>, u32, Vec<i64>, Vec<DungeonTriggerAction>)>,
     pub(crate) progression_notices: Vec<ProgressionNotice>,
-    pub(crate) completed_sites: Vec<(i64, u32, i64, bool)>,
-    pub(crate) failed_notices: Vec<(i64, u32, i64)>,
+    pub(crate) completed_sites: Vec<(i64, u32, Vec<i64>, bool)>,
+    pub(crate) failed_notices: Vec<(Vec<i64>, u32, i64)>,
     pub(crate) escalation_requests: Vec<(i64, u32, Option<u32>, u16, Option<String>, [f64; 3], i64)>,
     pub(crate) locked_rooms: HashSet<usize>,
     pub(crate) affected_clear_rooms: Vec<usize>,
@@ -246,9 +247,9 @@ pub(crate) fn finish_instance_entities_in_snap(
     effects.despawn_other_balls.extend(done.non_npc_balls_to_remove);
     effects.despawn_npc_ids.extend(done.npc_balls_to_remove);
     if done.emit_failed {
-        effects.failed_notices.push((done.recipient_char_id, done.dungeon_id, instance_id));
+        effects.failed_notices.push((done.recipient_char_ids, done.dungeon_id, instance_id));
     } else if done.emit_completed {
-        effects.completed_sites.push((instance_id, done.dungeon_id, done.recipient_char_id, !done.is_mission));
+        effects.completed_sites.push((instance_id, done.dungeon_id, done.recipient_char_ids, !done.is_mission));
         if done.is_mission {
             crate::services::agents_missions::agents_missions_dungeon::sync_mission_from_dungeon_in_snap(snap, instance_id);
         }
@@ -352,7 +353,7 @@ fn grant_loot_in_snap(
 
 fn apply_set_objective_in_inst(
     inst: &mut DungeonRuntimeInstance, r_idx: usize, obj_id: i64, key: &str, title: &str,
-    completed: bool, recip: i64, effects: &mut TriggerTxEffects,
+    completed: bool, recips: &[i64], effects: &mut TriggerTxEffects,
 ) -> i64 {
     let room_idx_val = inst.rooms.get(r_idx).map(|r| r.room_index);
     let mut resolved = obj_id;
@@ -374,11 +375,11 @@ fn apply_set_objective_in_inst(
         }
         inst.last_completed_task_id = Some(resolved);
     }
-    if recip > 0 {
+    if !recips.is_empty() {
         if completed {
-            effects.progression_notices.push(ProgressionNotice::TaskEvents(recip, vec![(resolved, resolved)]));
+            effects.progression_notices.push(ProgressionNotice::TaskEvents(recips.to_vec(), vec![(resolved, resolved)]));
         } else {
-            effects.progression_notices.push(ProgressionNotice::AdvancedOnly(recip, resolved, inst.last_completed_task_id.unwrap_or(0)));
+            effects.progression_notices.push(ProgressionNotice::AdvancedOnly(recips.to_vec(), resolved, inst.last_completed_task_id.unwrap_or(0)));
         }
     }
     resolved
@@ -397,6 +398,7 @@ pub(crate) fn apply_single_action_in_inst(
     };
     let room_id = inst.rooms.get(r_idx).map(|r| r.room_id).unwrap_or(0);
     let recip = resolve_room_recipient(inst, Some(r_idx), actor);
+    let recips = collect_dungeon_event_recipients_in_snap(snap, inst, Some(r_idx), actor);
     let default_oid = room_id * 10 + i64::from(trig_id);
     let mut explicit_obj = false;
     let oid = match act {
@@ -544,7 +546,7 @@ pub(crate) fn apply_single_action_in_inst(
         }
         DungeonTriggerAction::SetObjective { objective_id, objective_key, title, completed } => {
             explicit_obj = true;
-            apply_set_objective_in_inst(inst, r_idx, *objective_id, objective_key, title, *completed, recip, effects)
+            apply_set_objective_in_inst(inst, r_idx, *objective_id, objective_key, title, *completed, &recips, effects)
         }
         DungeonTriggerAction::StartEscalation { target_dungeon_id, chance_bps, target_title } => {
             if recip > 0 {
@@ -555,9 +557,9 @@ pub(crate) fn apply_single_action_in_inst(
         }
         n @ (DungeonTriggerAction::CameraInterest { .. } | DungeonTriggerAction::TriggerAmbientSound { .. }
         | DungeonTriggerAction::TriggerAudio { .. } | DungeonTriggerAction::TriggerMessage { .. } | DungeonTriggerAction::TriggerMusic { .. }) => {
-            if recip > 0 {
+            if !recips.is_empty() {
                 let oids = inst.rooms.get(r_idx).map(|r| r.objects.iter().map(|o| o.ball_id).collect()).unwrap_or_default();
-                effects.notify_actions.push((recip, inst.dungeon_id, oids, vec![n.clone()]));
+                effects.notify_actions.push((recips, inst.dungeon_id, oids, vec![n.clone()]));
             }
             default_oid
         }
@@ -567,7 +569,7 @@ pub(crate) fn apply_single_action_in_inst(
 
 /// Evaluates room clear, gate unlocks, and dungeon auto-complete STRICTLY AFTER triggers execute (`OWN-R5-02`).
 pub(crate) fn unlock_room_gates_on_clear_in_inst(
-    inst: &mut DungeonRuntimeInstance, r_idx: usize, actor: i64,
+    snap: &WorldStateSnapshot, inst: &mut DungeonRuntimeInstance, r_idx: usize, actor: i64,
     had_room_actions: bool, allow_empty_groups_clear: bool, effects: &mut TriggerTxEffects,
 ) {
     if effects.complete_now || effects.fail_reason.is_some() || instance_is_finished(inst) { return; }
@@ -589,9 +591,9 @@ pub(crate) fn unlock_room_gates_on_clear_in_inst(
         let oid = if r_idx + 1 < total_rooms { room.room_id * 10 + 9 } else { room.room_id * 10 + 99 };
         let evs = vec![(room.room_id * 100 + 99, oid)];
         crate::services::pve_dungeon_runtime_rpc::record_dungeon_progression_events(inst, &evs);
-        let recip = resolve_room_recipient(inst, Some(r_idx), actor);
-        if recip > 0 {
-            effects.progression_notices.push(ProgressionNotice::TaskEvents(recip, evs));
+        let recips = collect_dungeon_event_recipients_in_snap(snap, inst, Some(r_idx), actor);
+        if !recips.is_empty() {
+            effects.progression_notices.push(ProgressionNotice::TaskEvents(recips, evs));
         }
     }
     if r_idx + 1 == total_rooms
@@ -604,14 +606,14 @@ pub(crate) fn unlock_room_gates_on_clear_in_inst(
 }
 
 pub(crate) fn finish_room_clear_checks_in_inst(
-    inst: &mut DungeonRuntimeInstance, primary_r_idx: usize, actor: i64,
+    snap: &WorldStateSnapshot, inst: &mut DungeonRuntimeInstance, primary_r_idx: usize, actor: i64,
     had_room_actions: bool, allow_empty_groups_clear: bool, effects: &mut TriggerTxEffects,
 ) {
-    unlock_room_gates_on_clear_in_inst(inst, primary_r_idx, actor, had_room_actions, allow_empty_groups_clear, effects);
+    unlock_room_gates_on_clear_in_inst(snap, inst, primary_r_idx, actor, had_room_actions, allow_empty_groups_clear, effects);
     let cross_rooms = std::mem::take(&mut effects.affected_clear_rooms);
     for cr_idx in cross_rooms {
         if cr_idx != primary_r_idx {
-            unlock_room_gates_on_clear_in_inst(inst, cr_idx, actor, true, false, effects);
+            unlock_room_gates_on_clear_in_inst(snap, inst, cr_idx, actor, true, false, effects);
         }
     }
 }
@@ -629,7 +631,7 @@ pub(crate) fn run_trigger_batch_in_inst(
         if actions.is_empty() { continue; }
         executed_triggers += 1;
         let eff_actor = if trig_actor > 0 { trig_actor } else { fallback_actor };
-        let recip = resolve_room_recipient(inst, Some(r_idx), eff_actor);
+        let recips = collect_dungeon_event_recipients_in_snap(snap, inst, Some(r_idx), eff_actor);
         let (mut primary_oid, mut had_explicit_objective) = (None, false);
         for (idx, act) in actions.into_iter().enumerate() {
             let Some((oid, is_exp)) = apply_single_action_in_inst(
@@ -646,8 +648,8 @@ pub(crate) fn run_trigger_batch_in_inst(
             if let Some(oid) = primary_oid {
                 let evs = vec![(source_room_id * 100 + i64::from(trig_id), oid)];
                 crate::services::pve_dungeon_runtime_rpc::record_dungeon_progression_events(inst, &evs);
-                if recip > 0 {
-                    effects.progression_notices.push(ProgressionNotice::TaskEvents(recip, evs));
+                if !recips.is_empty() {
+                    effects.progression_notices.push(ProgressionNotice::TaskEvents(recips, evs));
                 }
             }
         }
@@ -714,38 +716,50 @@ pub(crate) fn merge_effects(dst: &mut TriggerTxEffects, mut src: TriggerTxEffect
 fn flush_trigger_notifications_and_completion_sync(
     deps: DungeonRuntimeDeps<'_>,
     sys_id: SolarSystemId,
-    notify_actions: Vec<(i64, u32, Vec<i64>, Vec<DungeonTriggerAction>)>,
+    notify_actions: Vec<(Vec<i64>, u32, Vec<i64>, Vec<DungeonTriggerAction>)>,
     progression_notices: Vec<ProgressionNotice>,
-    failed_notices: Vec<(i64, u32, i64)>,
-    completed_sites: Vec<(i64, u32, i64, bool)>,
+    failed_notices: Vec<(Vec<i64>, u32, i64)>,
+    completed_sites: Vec<(i64, u32, Vec<i64>, bool)>,
 ) {
-    for (recip, did, obj_ids, acts) in notify_actions {
-        if recip > 0 && !acts.is_empty() {
-            crate::services::notify_emitters_channel_events::dispatch_dungeon_trigger_notify_actions(deps.db, deps.pending_notifications, deps.notify_tx, recip, i64::from(did), &obj_ids, acts);
+    for (recips, did, obj_ids, acts) in notify_actions {
+        if !acts.is_empty() {
+            for recip in recips {
+                if recip > 0 {
+                    crate::services::notify_emitters_channel_events::dispatch_dungeon_trigger_notify_actions(deps.db, deps.pending_notifications, deps.notify_tx, recip, i64::from(did), &obj_ids, acts.clone());
+                }
+            }
         }
     }
     for notice in progression_notices {
         match notice {
-            ProgressionNotice::TaskEvents(recip, evs) => {
-                if recip > 0 && !evs.is_empty() {
-                    crate::services::pve_dungeon_runtime_rpc::dispatch_dungeon_notify_actions(deps.db, deps.pending_notifications, deps.notify_tx, recip, &evs);
+            ProgressionNotice::TaskEvents(recips, evs) => {
+                if !evs.is_empty() {
+                    for recip in recips {
+                        if recip > 0 {
+                            crate::services::pve_dungeon_runtime_rpc::dispatch_dungeon_notify_actions(deps.db, deps.pending_notifications, deps.notify_tx, recip, &evs);
+                        }
+                    }
                 }
             }
-            ProgressionNotice::AdvancedOnly(recip, oid, tid) => {
-                if recip > 0 {
-                    crate::services::notify_emitters_ess_bounties::emit_progression_advanced_with_db(deps.db, deps.pending_notifications, deps.notify_tx, recip, oid, tid);
+            ProgressionNotice::AdvancedOnly(recips, oid, tid) => {
+                for recip in recips {
+                    if recip > 0 {
+                        crate::services::notify_emitters_ess_bounties::emit_progression_advanced_with_db(deps.db, deps.pending_notifications, deps.notify_tx, recip, oid, tid);
+                    }
                 }
             }
         }
     }
-    for (cid, did, iid) in failed_notices {
-        if cid > 0 {
-            crate::router::notify_registry::emit_typed_char_with_db(deps.db, deps.pending_notifications, deps.notify_tx, cid, crate::router::notify_registry::OnDungeonExited { dungeon_id: i64::from(did), instance_id: iid });
+    for (recips, did, iid) in failed_notices {
+        for cid in recips {
+            if cid > 0 {
+                crate::router::notify_registry::emit_typed_char_with_db(deps.db, deps.pending_notifications, deps.notify_tx, cid, crate::router::notify_registry::OnDungeonExited { dungeon_id: i64::from(did), instance_id: iid });
+            }
         }
     }
     let now_unix = deps.db.clock().now_unix_secs();
-    for (_, did, recip, clear_exploration) in completed_sites {
-        super::ops::finalize_completed_dungeon_effects_sync(deps.db, deps.pending_notifications, deps.notify_tx, sys_id, did, recip, true, clear_exploration, now_unix);
+    for (_, did, recips, clear_exploration) in completed_sites {
+        super::ops::finalize_completed_dungeon_effects_sync(deps.db, deps.pending_notifications, deps.notify_tx, sys_id, did, &recips, true, clear_exploration, now_unix);
     }
 }
 

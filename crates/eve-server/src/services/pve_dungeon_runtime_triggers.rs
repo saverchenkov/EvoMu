@@ -363,7 +363,11 @@ fn eval_leaf_outcome(
             } else {
                 (None, *anchor_pos)
             };
-            let effective_radius = radius_m.max(2_500.0);
+            let effective_radius = if radius_m.is_finite() && *radius_m > 0.0 {
+                *radius_m
+            } else {
+                2_500.0
+            };
             let dist = dist3(*ship_pos, pos_arr);
             let in_pocket_or_near = room_contains_pocket_pos(inst, room_vec_idx, room, *ship_pos, POCKET_RADIUS_M)
                 || dist <= effective_radius.max(5_000.0);
@@ -1229,7 +1233,7 @@ pub(crate) fn evaluate_room_triggers_in_inst(
         0
     };
     if had_actions || run_clear_check_even_if_empty {
-        finish_room_clear_checks_in_inst(inst, r_idx, actor_char_id, had_actions, allow_empty_groups_clear, effects);
+        finish_room_clear_checks_in_inst(snap, inst, r_idx, actor_char_id, had_actions, allow_empty_groups_clear, effects);
     }
     armed_count + executed
 }
@@ -1847,7 +1851,7 @@ pub(crate) async fn tick_due_delayed_dungeon_triggers_impl(deps: DungeonRuntimeD
                     fired_total += run_trigger_batch_in_inst(
                         snap, inst_sys, &mut inst, deps.sde, r_idx, last_actor, now_unix, batch, &mut ie,
                     ).0;
-                    finish_room_clear_checks_in_inst(&mut inst, r_idx, last_actor, true, false, &mut ie);
+                    finish_room_clear_checks_in_inst(snap, &mut inst, r_idx, last_actor, true, false, &mut ie);
                 }
             }
             finalize_terminal_in_snap(snap, inst, last_actor, now_unix, &mut ie);

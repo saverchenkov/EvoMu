@@ -278,17 +278,21 @@ fn resolve_fw_or_special_warp_target_all_site_types_and_filters() {
         resolve_fw_or_special_warp_target(&ctx, sys_id, 999_999, None),
         None
     );
-    assert_eq!(
-        resolve_fw_or_special_warp_target(&ctx, sys_id, 7001, None),
-        Some(DVec3::new(10_000.0, 0.0, 0.0))
+    let hive_pos_by_did = resolve_fw_or_special_warp_target(&ctx, sys_id, 7001, None)
+        .expect("active drifter hive resolves by dungeon_id");
+    assert_ne!(
+        hive_pos_by_did,
+        DVec3::new(10_000.0, 0.0, 0.0),
+        "PVE-097: unmaterialized Drifter hive must not return hardcoded (10_000, 0, 0)"
     );
+    assert!(hive_pos_by_did.is_finite());
     assert_eq!(
         resolve_fw_or_special_warp_target(&ctx, sys_id, i64::from(sys_id), None),
-        Some(DVec3::new(10_000.0, 0.0, 0.0))
+        Some(hive_pos_by_did)
     );
     assert_eq!(
         resolve_fw_or_special_warp_target(&ctx, sys_id, 0, Some("HIVE-1")),
-        Some(DVec3::new(10_000.0, 0.0, 0.0))
+        Some(hive_pos_by_did)
     );
     with_pve_special_reg(&ctx, |reg| {
         reg.drifter_hives.get_mut(&sys_id).unwrap().cleared = true;
