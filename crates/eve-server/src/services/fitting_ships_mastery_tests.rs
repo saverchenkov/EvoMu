@@ -2473,3 +2473,364 @@ async fn indexed_ships_mastery_corvette_eject_board_and_trash_zero_item_walks() 
     });
 }
 
+#[test]
+fn cmb62_racial_corvette_lookup_is_o1_and_handles_unknown_or_unpublished_races() {
+    let sde = shared_sde();
+    assert_eq!(resolve_racial_corvette_type_id(&sde, 1), Some(601)); // Caldari -> Ibis
+    assert_eq!(resolve_racial_corvette_type_id(&sde, 2), Some(588)); // Minmatar -> Reaper
+    assert_eq!(resolve_racial_corvette_type_id(&sde, 4), Some(596)); // Amarr -> Impairor
+    assert_eq!(resolve_racial_corvette_type_id(&sde, 8), Some(606)); // Gallente -> Velator
+    assert_eq!(resolve_racial_corvette_type_id(&sde, 999), None);
+
+    let mut custom_sde = (*sde).clone();
+    if let Some(reaper) = custom_sde.types.get_mut(&588) {
+        reaper.published = false;
+    }
+    assert_eq!(
+        resolve_racial_corvette_type_id(&custom_sde, 2),
+        None,
+        "unpublished racial corvette must not be returned"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cmb65_create_newbie_ship_mismatched_ship_id_returns_distinct_error() {
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let char_id = 96_599_101_i64;
+    let station_id = 60_003_760_i64;
+    let rifter_id = 96_599_110_i64;
+    let capsule_id = 96_599_111_i64;
+    let wrong_ship_id = 96_599_199_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = char_id;
+        ch.user_id = 1;
+        ch.name = "MismatchPilot".into();
+        ch.corporation_id = 1_000_009;
+        ch.race_id = 2;
+        ch.station_id = Some(station_id);
+        ch.structure_id = None;
+        ch.solar_system_id = 30_000_142;
+        ch.active_ship_id = rifter_id;
+        snap.characters.insert(char_id, ch);
+        for (item_id, type_id) in [(rifter_id, 587), (capsule_id, 670)] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id: char_id,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let mut session = SessionState::new(9_801);
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(1_000_009);
+    session.station_id = Some(station_id);
+    session.solar_system_id = Some(30_000_142);
+    session.ship_id = Some(rifter_id);
+
+    // Mismatched shipID while in a regular ship -> ShipMismatch (NOT AlreadyInNewbieShip).
+    let err_regular = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut session,
+        None,
+        "dogmaIM",
+        "CreateNewbieShip",
+        &[PyRep::Integer(wrong_ship_id), PyRep::Integer(station_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("mismatched shipID must fail");
+    assert_eq!(err_regular.code, "ShipMismatch");
+    assert_eq!(
+        err_regular.to_client_error("dogmaIM", "CreateNewbieShip"),
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent)
+    );
+
+    // Same distinct error when active ship is a capsule.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().active_ship_id = capsule_id;
+    });
+    session.ship_id = Some(capsule_id);
+    let err_capsule = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut session,
+        None,
+        "dogmaIM",
+        "CreateNewbieShip",
+        &[PyRep::Integer(wrong_ship_id), PyRep::Integer(station_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("mismatched shipID in capsule must fail");
+    assert_eq!(err_capsule.code, "ShipMismatch");
+    assert_eq!(
+        err_capsule.to_client_error("dogmaIM", "CreateNewbieShip"),
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent)
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(read_newbie_ship_claim_unix(snap, char_id), None);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cmb61_cmb106_failed_character_transition_rolls_back_newbie_eject_and_board() {
+    // Use a zero-prereq test ship type so Board reaches `apply_character_transition_in_snap`
+    // without inserting a `skills` row for the intentionally-missing character (SQLite FK).
+    let mut sde = (*shared_sde()).clone();
+    let mut no_prereq_ship = sde.types.get(&587).expect("Rifter").clone();
+    let no_prereq_ship_tid = 99_987_u32;
+    no_prereq_ship.type_id = no_prereq_ship_tid;
+    for aid in [182_u16, 183, 184, 1285, 1289, 1290, 277, 278, 279, 1286, 1287, 1288] {
+        no_prereq_ship.default_attributes.remove(&aid);
+    }
+    sde.types.insert(no_prereq_ship_tid, no_prereq_ship);
+
+    let ctx = ServerContext::with_sde_and_repository(
+        Arc::new(sde),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let missing_char_id = 96_599_201_i64;
+    let station_id = 60_003_760_i64;
+    let sys_id = 30_000_142_u32;
+    let ship_id = 96_599_210_i64;
+    let capsule_id = 96_599_211_i64;
+    let kw = HashMap::new();
+
+    // Seed ship owned by `missing_char_id`, intentionally omitting `missing_char_id` from
+    // `snap.characters` so `apply_character_transition_in_snap` returns `CharacterNotFound`.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: no_prereq_ship_tid,
+                owner_id: missing_char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    let item_count_before = ctx.db.with_snapshot(|snap| snap.items.len());
+    let next_id_before = ctx.db.with_snapshot(|snap| snap.next_entity_id);
+
+    let mut session = SessionState::new(9_802);
+    session.user_id = Some(1);
+    session.character_id = Some(missing_char_id);
+    session.corporation_id = Some(1_000_009);
+    session.station_id = Some(station_id);
+    session.solar_system_id = Some(sys_id);
+    session.ship_id = Some(ship_id);
+
+    // 1. CreateNewbieShip fails cleanly without minting items or recording cooldown.
+    let err_newbie = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut session,
+        None,
+        "dogmaIM",
+        "CreateNewbieShip",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("CreateNewbieShip must fail when character record is missing");
+    assert!(
+        err_newbie.message.contains("CreateNewbieShip"),
+        "expected transition failure detail, got: {err_newbie:?}"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items.len(), item_count_before);
+        assert_eq!(snap.next_entity_id, next_id_before);
+        assert_eq!(read_newbie_ship_claim_unix(snap, missing_char_id), None);
+    });
+
+    // 2. LeaveShip / Eject mints a fresh capsule inside the tx, then fails at
+    //    `apply_character_transition_in_snap` and rolls back the minted capsule and `next_entity_id`.
+    let err_leave = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut session,
+        None,
+        "ship",
+        "LeaveShip",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("LeaveShip must fail when apply_character_transition_in_snap fails");
+    assert!(
+        err_leave.message.contains("LeaveShip"),
+        "expected LeaveShip transition error, got: {err_leave:?}"
+    );
+    assert_eq!(session.ship_id, Some(ship_id));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items.len(), item_count_before);
+        assert_eq!(snap.next_entity_id, next_id_before);
+    });
+
+    // 3. Docked Board from capsule onto ship deletes `capsule_id` inside the tx, then fails at
+    //    `apply_character_transition_in_snap` and MUST roll back the capsule deletion!
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            capsule_id,
+            InventoryItemRecord {
+                item_id: capsule_id,
+                type_id: 670,
+                owner_id: missing_char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let item_count_with_capsule = ctx.db.with_snapshot(|snap| snap.items.len());
+    session.ship_id = Some(capsule_id);
+    let err_board = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut session,
+        None,
+        "ship",
+        "Board",
+        &[PyRep::Integer(ship_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("Board must fail when apply_character_transition_in_snap fails");
+    assert!(
+        err_board.message.contains("Board"),
+        "expected Board transition error, got: {err_board:?}"
+    );
+    assert_eq!(session.ship_id, Some(capsule_id));
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            snap.items.contains_key(&capsule_id),
+            "rolled-back Board transaction must preserve the previous capsule"
+        );
+        assert_eq!(snap.items.len(), item_count_with_capsule);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cmb108_board_in_space_missing_ball_does_not_spawn_ball_as_side_effect() {
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let char_id = 96_599_301_i64;
+    let sys_id = 30_000_142_u32;
+    let cur_ship_id = 96_599_310_i64;
+    let target_ship_id = 96_599_311_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = char_id;
+        ch.user_id = 1;
+        ch.name = "MissingBallPilot".into();
+        ch.corporation_id = 1_000_009;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.solar_system_id = sys_id;
+        ch.active_ship_id = cur_ship_id;
+        snap.characters.insert(char_id, ch);
+        for (sid, tid, pos) in [
+            (cur_ship_id, 670, [10_000.0, 0.0, 0.0]),
+            (target_ship_id, 587, [10_500.0, 0.0, 0.0]),
+        ] {
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: tid,
+                    owner_id: char_id,
+                    location_id: i64::from(sys_id),
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            snap.item_positions.insert(sid, pos);
+        }
+    });
+
+    // Spawn ONLY target_ship_id in Ballpark; leave cur_ship_id missing from Ballpark
+    // despite having an `item_positions` entry in DB.
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let mut target_meta = ctx.build_ship_slim_meta(char_id, 587);
+    target_meta.char_id = None;
+    sys.try_spawn_ball_with_meta(
+        eve_destiny::Ball {
+            id: target_ship_id,
+            type_id: 587,
+            position: glam::DVec3::new(10_500.0, 0.0, 0.0),
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 2.0,
+            mass: 1_100_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        },
+        eve_destiny::CombatState::default(),
+        target_meta,
+    );
+
+    let mut session = SessionState::new(9_803);
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(1_000_009);
+    session.solar_system_id = Some(sys_id);
+    session.ship_id = Some(cur_ship_id);
+
+    let err = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut session,
+        None,
+        "ship",
+        "Board",
+        &[PyRep::Integer(target_ship_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("Board must reject when active ship ball is missing from Ballpark");
+    assert_eq!(err.code, "ShipNotInSpace");
+    assert!(
+        sys.get_ball_snapshot(cur_ship_id)
+            .await
+            .expect("ballpark query")
+            .is_none(),
+        "CMB-108: Board precondition check must NOT silently spawn a missing ship ball"
+    );
+}
+
+

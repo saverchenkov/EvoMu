@@ -623,12 +623,26 @@ impl DogmaItemState {
     /// in strict EVE Dogma operator precedence and stacking-penalty order.
     pub fn get_attribute(&self, attribute_id: AttributeId, sde: &SdeRegistry) -> f64 {
         let attr_schema = sde.attributes.get(&attribute_id);
-        let mut val = self
+        let base_val = self
             .base_attributes
             .get(&attribute_id)
             .copied()
             .or_else(|| attr_schema.map(|a| a.default_value))
             .unwrap_or(0.0);
+        self.evaluate_attribute_with_base(attribute_id, base_val, sde)
+    }
+
+    /// Evaluates `attribute_id` against an explicit `base_val` after applying all active
+    /// modifiers in strict EVE Dogma operator precedence and stacking-penalty order,
+    /// without mutating or cloning `self` (`CMB-60`).
+    pub fn evaluate_attribute_with_base(
+        &self,
+        attribute_id: AttributeId,
+        base_val: f64,
+        sde: &SdeRegistry,
+    ) -> f64 {
+        let attr_schema = sde.attributes.get(&attribute_id);
+        let mut val = base_val;
 
         let attr_allows_free_stacking = attr_schema.map(|a| a.stackable).unwrap_or(true);
         let high_is_good = attr_schema.map(|a| a.high_is_good).unwrap_or(true);

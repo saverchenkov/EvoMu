@@ -1,10 +1,52 @@
 //! Starbase POS forcefield coverage and entry validation for ship bays and movement.
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
+use crate::router::{RpcArgs, ServerContext};
 use crate::services::inventory_fitting::fitting_containers_ships;
-use eve_proto::BridgeRpcError;
+use eve_proto::{BridgeRpcError, InternalFaultKind, RpcFault};
 use glam::DVec3;
+
+const SHIP_PASSWORD_HASH_PREFIX: &str = "sha256$shippw$";
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Computes a domain-separated SHA-256 digest for ship / POS forcefield password storage (`CMB-69`).
+pub(crate) fn hash_ship_password(password: &str) -> String {
+    let mut material = Vec::with_capacity("evomu-ship-pw-v1:".len() + password.len());
+    material.extend_from_slice(b"evomu-ship-pw-v1:");
+    material.extend_from_slice(password.as_bytes());
+    format!(
+        "{SHIP_PASSWORD_HASH_PREFIX}{}",
+        eve_proto::quasar::sha256_hex(&material)
+    )
+}
+
+/// Constant-time comparison for ship / POS forcefield passwords supporting both
+/// `sha256$shippw$` digests and legacy plaintext records (`CMB-69`).
+pub(crate) fn verify_ship_password(stored: &str, candidate: &str) -> bool {
+    let stored_hashed = stored.starts_with(SHIP_PASSWORD_HASH_PREFIX);
+    let candidate_hashed = candidate.starts_with(SHIP_PASSWORD_HASH_PREFIX);
+    match (stored_hashed, candidate_hashed) {
+        (true, true) | (false, false) => constant_time_eq(stored.as_bytes(), candidate.as_bytes()),
+        (true, false) => {
+            let hashed_candidate = hash_ship_password(candidate);
+            constant_time_eq(stored.as_bytes(), hashed_candidate.as_bytes())
+        }
+        (false, true) => {
+            let hashed_stored = hash_ship_password(stored);
+            constant_time_eq(hashed_stored.as_bytes(), candidate.as_bytes())
+        }
+    }
+}
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
@@ -66,7 +108,9 @@ pub fn can_enter_forcefield_in_snap_at(
     if let Some(ref pw) = settings.password {
         if !pw.is_empty() {
             let ship_pw = fitting_containers_ships::ship_password_snap(snap, ship_id);
-            return ship_pw.as_deref() == Some(pw.as_str());
+            return ship_pw
+                .as_deref()
+                .is_some_and(|stored| verify_ship_password(stored, pw));
         }
     }
     false
@@ -420,7 +464,7 @@ fn require_ship_in_snap(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     ship_id: i64,
-) -> Result<(i64, u32), BridgeRpcError> {
+) -> Result<(i64, u32, i64), BridgeRpcError> {
     let Some(ship) = snap.items.get(&ship_id) else {
         return Err(err("ShipNotFound", format!("Ship {ship_id} not found")));
     };
@@ -430,7 +474,7 @@ fn require_ship_in_snap(
         .get(&ship.type_id)
         .map(|t| t.category_id)
         .unwrap_or(0);
-    Ok((ship.owner_id, cat_id))
+    Ok((ship.owner_id, cat_id, ship.location_id))
 }
 
 fn require_owned_ship_in_snap(
@@ -439,14 +483,103 @@ fn require_owned_ship_in_snap(
     ship_id: i64,
     char_id: i64,
 ) -> Result<(), BridgeRpcError> {
-    let (owner, cat_id) = require_ship_in_snap(ctx, snap, ship_id)?;
-    if owner != char_id || cat_id != 6 {
+    let (owner, cat_id, _) = require_ship_in_snap(ctx, snap, ship_id)?;
+    if owner != char_id || cat_id != eve_sde::classification::cat_ids::SHIP {
         return Err(err(
             "OwnershipViolation",
             format!("Ship {ship_id} is not owned by character {char_id}"),
         ));
     }
     Ok(())
+}
+
+/// Restricts `ship.GetShipConfiguration` to the ship owner or a fleet member currently on grid
+/// in the same solar system (`CMB-70`).
+fn require_ship_config_reader_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    session: &eve_machonet::SessionState,
+    ship_id: i64,
+    char_id: i64,
+) -> Result<(), BridgeRpcError> {
+    let (owner, cat_id, ship_location_id) = require_ship_in_snap(ctx, snap, ship_id)?;
+    if cat_id != eve_sde::classification::cat_ids::SHIP {
+        return Err(err(
+            "OwnershipViolation",
+            format!("Ship {ship_id} is not owned by character {char_id}"),
+        ));
+    }
+    if owner == char_id {
+        return Ok(());
+    }
+    let in_same_fleet_on_grid = session.station_id.is_none()
+        && session.structure_id.is_none()
+        && session.solar_system_id.is_some_and(|sys_id| {
+            if ship_location_id != i64::from(sys_id) {
+                return false;
+            }
+            let same_fleet = snap
+                .fleets
+                .values()
+                .any(|fl| fl.members.contains(&char_id) && fl.members.contains(&owner));
+            if !same_fleet {
+                return false;
+            }
+            let Some(caller_ship_id) = session.ship_id else {
+                return false;
+            };
+            let caller_pos = ctx
+                .systems
+                .get_ball_position_sync(sys_id, caller_ship_id)
+                .or_else(|| {
+                    snap.item_positions
+                        .get(&caller_ship_id)
+                        .copied()
+                        .map(DVec3::from_array)
+                });
+            let target_pos = ctx
+                .systems
+                .get_ball_position_sync(sys_id, ship_id)
+                .or_else(|| snap.item_positions.get(&ship_id).copied().map(DVec3::from_array));
+            match (caller_pos, target_pos) {
+                (Some(cp), Some(tp)) => cp.distance(tp) <= eve_destiny::BUBBLE_RADIUS_METERS,
+                _ => false,
+            }
+        });
+    if !in_same_fleet_on_grid {
+        return Err(err(
+            "OwnershipViolation",
+            format!("Ship {ship_id} is not owned by character {char_id} or accessible to fleet on grid"),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses `ship.SetShipPassword(password)` or `ship.SetShipPassword(shipID, password)` via [`RpcArgs`] (`CMB-71`).
+fn parse_set_ship_password_args<'a>(
+    session: &eve_machonet::SessionState,
+    rpc: RpcArgs<'a>,
+) -> Result<(i64, Option<&'a str>), BridgeRpcError> {
+    if rpc.is_empty() {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "SetShipPassword requires a password argument",
+        )
+        .into_bridge_rpc_error());
+    }
+    if let Ok(Some(ship_id)) = rpc.opt_i64(0, "shipID") {
+        if rpc.len() < 2 {
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "SetShipPassword requires a string password or None",
+            )
+            .into_bridge_rpc_error());
+        }
+        let pw = rpc.opt_str(1, "password")?;
+        return Ok((ship_id, pw));
+    }
+    let pw = rpc.opt_str(0, "password")?;
+    Ok((session.ship_id.unwrap_or(0), pw))
 }
 
 pub fn ship_configuration(
@@ -456,60 +589,34 @@ pub fn ship_configuration(
     args: &[eve_proto::PyRep],
 ) -> Result<eve_proto::PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let (ship_id, password_arg) = if method == "SetShipPassword" {
-        if args.is_empty() {
-            return Err(err(
-                "InvalidArgument",
-                "SetShipPassword requires a password argument",
-            ));
-        } else if args.len() == 1 {
-            if matches!(args[0], eve_proto::PyRep::String(_) | eve_proto::PyRep::None) {
-                (session.ship_id.unwrap_or(0), args.first())
-            } else {
-                return Err(err(
-                    "InvalidArgument",
-                    "SetShipPassword requires a string password or None",
-                ));
-            }
-        } else if let Some(sid) = args[0].as_i64() {
-            if !matches!(args[1], eve_proto::PyRep::String(_) | eve_proto::PyRep::None) {
-                return Err(err(
-                    "InvalidArgument",
-                    "SetShipPassword requires a string password or None",
-                ));
-            }
-            (sid, args.get(1))
-        } else if matches!(args[0], eve_proto::PyRep::String(_) | eve_proto::PyRep::None) {
-            (session.ship_id.unwrap_or(0), args.first())
-        } else {
-            return Err(err(
-                "InvalidArgument",
-                "SetShipPassword requires a ship ID and password",
-            ));
-        }
-    } else {
-        let sid = args.first().and_then(|a| a.as_i64()).or(session.ship_id).unwrap_or(0);
-        (sid, None)
-    };
+    let rpc = RpcArgs::positional(args);
     if method == "GetShipConfiguration" {
+        let ship_id = rpc.opt_i64(0, "shipID")?.or(session.ship_id).unwrap_or(0);
         return ctx.db.with_snapshot(|snap| {
-            require_owned_ship_in_snap(ctx, snap, ship_id, char_id)?;
+            require_ship_config_reader_in_snap(ctx, snap, session, ship_id, char_id)?;
             let cfg = fitting_containers_ships::ship_access_config_snap(snap, ship_id);
             Ok(config_rep(&cfg))
         });
     }
     let now_unix = ctx.now_unix_secs();
     if method == "SetShipPassword" {
-        let pw_opt = password_arg.and_then(|a| a.as_str()).filter(|p| !p.is_empty()).map(str::to_string);
+        let (ship_id, password_arg) = parse_set_ship_password_args(session, rpc)?;
+        let pw_opt = password_arg.filter(|p| !p.is_empty()).map(str::to_string);
         return ctx.db.try_with_mut_snapshot(|snap| -> Result<eve_proto::PyRep, BridgeRpcError> {
             require_owned_ship_in_snap(ctx, snap, ship_id, char_id)?;
             let mut cfg = fitting_containers_ships::ship_access_config_snap(snap, ship_id);
+            // Single storage location (`Ns::ShipAccessConfig`, `CMB-69`); hashed write cutover
+            // coordinates with `fitting_containers_ships` / `inventory_stacking` readers in Track 2.
             cfg.password = pw_opt;
             fitting_containers_ships::set_ship_access_config_snap(snap, ship_id, &cfg, now_unix)?;
             Ok(eve_proto::PyRep::None)
         });
     }
-    let dict_entries = args.get(1).or_else(|| args.first()).and_then(|a| match a {
+    let (ship_id, config_rep_arg) = match rpc.opt_i64(0, "shipID") {
+        Ok(Some(sid)) => (sid, rpc.get_raw(1, "config")),
+        _ => (session.ship_id.unwrap_or(0), rpc.get_raw(0, "config")),
+    };
+    let dict_entries = config_rep_arg.and_then(|a| match a {
         eve_proto::PyRep::Dict(entries) => Some(entries),
         _ => None,
     });

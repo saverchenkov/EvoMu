@@ -2,6 +2,425 @@ use crate::*;
 use eve_sde::{AttributeId, SdeRegistry, TypeId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
+use std::ops::RangeInclusive;
+
+/// Low-power rack fitting slot flag range (`LoSlot0..=LoSlot7`).
+pub const LOW_SLOT_FLAG_RANGE: RangeInclusive<u16> = 11..=18;
+/// Medium-power rack fitting slot flag range (`MedSlot0..=MedSlot7`).
+pub const MED_SLOT_FLAG_RANGE: RangeInclusive<u16> = 19..=26;
+/// High-power rack fitting slot flag range (`HiSlot0..=HiSlot7`).
+pub const HIGH_SLOT_FLAG_RANGE: RangeInclusive<u16> = 27..=34;
+/// Ship rig fitting slot flag range (`RigSlot0..=RigSlot2`).
+pub const RIG_SLOT_FLAG_RANGE: RangeInclusive<u16> = 92..=94;
+/// Tech 3 Strategic Cruiser subsystem slot flag range (`SubSystem0..=SubSystem7`, `CMB-59`).
+pub const SUBSYSTEM_SLOT_FLAG_RANGE: RangeInclusive<u16> = 125..=132;
+/// Default module structural hitpoints when no prior module entry supplies `max_hp` (`CMB-59`).
+pub const DEFAULT_MODULE_MAX_HP: f64 = 40.0;
+/// EVE Dogma attribute ID for `subSystemSlot` (`1366`).
+pub const ATTR_SUBSYSTEM_SLOT: AttributeId = 1366;
+/// EVE Dogma attribute ID for `stanceSwitchTime` (`1985`).
+pub const ATTR_STANCE_SWITCH_TIME: AttributeId = 1985;
+/// SDE group ID for Tech 3 Strategic Cruisers (`963`).
+pub const GROUP_STRATEGIC_CRUISER: u32 = 963;
+/// SDE group ID for Tactical Destroyers (`1305`).
+pub const GROUP_TACTICAL_DESTROYER: u32 = 1305;
+/// SDE group ID for Tactical Destroyer stances (`1306`).
+pub const GROUP_TACTICAL_DESTROYER_STANCE: u32 = 1306;
+
+/// Typed outcome returned by [`ShipFittingEngine::unfit_module_typed`] (`CMB-59`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnfitModuleOutcome {
+    /// The unfitted module entry that was removed from the ship.
+    pub removed: FittedModule,
+    /// Item IDs of any remaining online modules automatically forced offline due to
+    /// post-unfit CPU or Powergrid shortfalls.
+    pub forced_offline: Vec<i64>,
+}
+
+/// Typed fitting and module state-machine validation error (`CMB-58`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FittingError {
+    UnknownModuleType {
+        type_id: TypeId,
+    },
+    UnknownShipHullType {
+        type_id: TypeId,
+    },
+    NotFittable {
+        name: String,
+        type_id: TypeId,
+        category_id: u32,
+    },
+    NoFittingSlotEffects {
+        name: String,
+        type_id: TypeId,
+    },
+    SlotOccupied {
+        flag_id: u16,
+    },
+    SubsystemSlotMismatch {
+        name: String,
+        type_id: TypeId,
+        required_flag: u16,
+        actual_flag: u16,
+    },
+    InvalidSlotFlag {
+        flag_id: u16,
+    },
+    MissingSlotEffect {
+        name: String,
+        type_id: TypeId,
+        required_effect_id: u16,
+        effect_name: &'static str,
+        flag_id: u16,
+    },
+    SlotCapacityExceeded {
+        flag_id: u16,
+        slot_index: u16,
+        max_slots: u16,
+        hull_name: String,
+    },
+    InsufficientTurretHardpoints {
+        hull_name: String,
+        fitted: usize,
+        limit: usize,
+    },
+    InsufficientLauncherHardpoints {
+        hull_name: String,
+        fitted: usize,
+        limit: usize,
+    },
+    MaxGroupFittedExceeded {
+        name: String,
+        group_id: u32,
+        limit: usize,
+        fitted: usize,
+    },
+    MaxTypeFittedExceeded {
+        name: String,
+        type_id: TypeId,
+        limit: usize,
+        fitted: usize,
+    },
+    MaxGroupOnlineExceeded {
+        name: String,
+        group_id: u32,
+        limit: f64,
+    },
+    ShipHullRestriction {
+        name: String,
+        type_id: TypeId,
+        hull_name: String,
+        hull_type_id: TypeId,
+        hull_group_id: u32,
+        allowed_groups: Vec<u32>,
+        allowed_types: Vec<TypeId>,
+    },
+    RigSizeMismatch {
+        name: String,
+        module_rig_size: u32,
+        hull_rig_size: u32,
+        hull_name: String,
+    },
+    MissingRequiredSkill {
+        skill_type_id: TypeId,
+        required_level: u8,
+        trained_level: u8,
+        module_name: String,
+        module_type_id: TypeId,
+    },
+    InsufficientCalibration {
+        need: f64,
+        available: f64,
+    },
+    InsufficientCpu {
+        need: f64,
+        available: f64,
+    },
+    InsufficientPowergrid {
+        need: f64,
+        available: f64,
+    },
+    ModuleBurnedOut {
+        item_id: i64,
+    },
+    ModuleNotFitted {
+        item_id: i64,
+    },
+    NonToggleableSlot {
+        item_id: i64,
+        flag_id: u16,
+        taking_offline: bool,
+    },
+    SubsystemHasFittedModules,
+    ModuleOffline {
+        activating: bool,
+    },
+    NotInHeatRack {
+        flag_id: u16,
+    },
+    NotTacticalDestroyer {
+        hull_name: String,
+        type_id: TypeId,
+        group_id: u32,
+    },
+    UnknownStanceType {
+        stance_type_id: TypeId,
+    },
+    NotTacticalDestroyerStance {
+        name: String,
+        stance_type_id: TypeId,
+        group_id: u32,
+    },
+    StanceHullMismatch {
+        stance_name: String,
+        stance_type_id: TypeId,
+        hull_name: String,
+        hull_type_id: TypeId,
+    },
+    StanceSwitchCooldownActive {
+        remaining_ms: u64,
+    },
+}
+
+impl FittingError {
+    /// Returns a stable canonical machine-readable error code for RPC / `UserErrorKey` mapping (`CMB-58`).
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::UnknownModuleType { .. } => "UnknownModuleType",
+            Self::UnknownShipHullType { .. } => "UnknownShipHullType",
+            Self::NotFittable { .. } => "ItemNotFittable",
+            Self::NoFittingSlotEffects { .. } => "NoFittingSlotEffects",
+            Self::SlotOccupied { .. } => "SlotAlreadyOccupied",
+            Self::SubsystemSlotMismatch { .. } => "SubsystemSlotMismatch",
+            Self::InvalidSlotFlag { .. } => "InvalidSlotFlag",
+            Self::MissingSlotEffect { .. } => "MissingSlotEffect",
+            Self::SlotCapacityExceeded { .. } => "NotEnoughSlots",
+            Self::InsufficientTurretHardpoints { .. } => "NotEnoughTurretSlots",
+            Self::InsufficientLauncherHardpoints { .. } => "NotEnoughLauncherSlots",
+            Self::MaxGroupFittedExceeded { .. } => "MaxGroupFittedExceeded",
+            Self::MaxTypeFittedExceeded { .. } => "MaxTypeFittedExceeded",
+            Self::MaxGroupOnlineExceeded { .. } => "MaxGroupOnlineExceeded",
+            Self::ShipHullRestriction { .. } => "CantFitToShip",
+            Self::RigSizeMismatch { .. } => "RigWrongSize",
+            Self::MissingRequiredSkill { .. } => "MissingRequiredSkill",
+            Self::InsufficientCalibration { .. } => "NotEnoughUpgradeCapacity",
+            Self::InsufficientCpu { .. } => "NotEnoughCpu",
+            Self::InsufficientPowergrid { .. } => "NotEnoughPower",
+            Self::ModuleBurnedOut { .. } => "ModuleBurnedOut",
+            Self::ModuleNotFitted { .. } => "ModuleNotFitted",
+            Self::NonToggleableSlot { .. } => "NonToggleableSlot",
+            Self::SubsystemHasFittedModules => "SubsystemHasFittedModules",
+            Self::ModuleOffline { .. } => "ModuleIsOffline",
+            Self::NotInHeatRack { .. } => "NotInHeatRack",
+            Self::NotTacticalDestroyer { .. } => "NotTacticalDestroyer",
+            Self::UnknownStanceType { .. } => "UnknownStanceType",
+            Self::NotTacticalDestroyerStance { .. } => "NotTacticalDestroyerStance",
+            Self::StanceHullMismatch { .. } => "StanceHullMismatch",
+            Self::StanceSwitchCooldownActive { .. } => "StanceSwitchCooldownActive",
+        }
+    }
+}
+
+impl fmt::Display for FittingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownModuleType { type_id } => write!(f, "Unknown module type {type_id}"),
+            Self::UnknownShipHullType { type_id } => write!(f, "Unknown ship hull type {type_id}"),
+            Self::NotFittable {
+                name,
+                type_id,
+                category_id,
+            } => write!(
+                f,
+                "Item {name} (type {type_id}, category {category_id}) is not a fittable module or subsystem"
+            ),
+            Self::NoFittingSlotEffects { name, type_id } => {
+                write!(f, "Module {name} (type {type_id}) has no fitting slot effect_ids defined")
+            }
+            Self::SlotOccupied { flag_id } => {
+                write!(f, "Fitting slot {flag_id} is already occupied")
+            }
+            Self::SubsystemSlotMismatch {
+                name,
+                type_id,
+                required_flag,
+                actual_flag,
+            } => write!(
+                f,
+                "SubsystemSlotMismatch: subsystem {name} (type {type_id}) requires slot {required_flag}, cannot fit to flag {actual_flag}"
+            ),
+            Self::InvalidSlotFlag { flag_id } => write!(f, "Invalid fitting slot flag {flag_id}"),
+            Self::MissingSlotEffect {
+                name,
+                type_id,
+                required_effect_id,
+                effect_name,
+                flag_id,
+            } => write!(
+                f,
+                "Module {name} (type {type_id}) lacks required slot effect {required_effect_id} ({effect_name}) for flag {flag_id}"
+            ),
+            Self::SlotCapacityExceeded {
+                flag_id,
+                slot_index,
+                max_slots,
+                hull_name,
+            } => write!(
+                f,
+                "Slot flag {flag_id} (index {slot_index}) exceeds hull slot capacity ({max_slots}) on {hull_name}"
+            ),
+            Self::InsufficientTurretHardpoints {
+                hull_name,
+                fitted,
+                limit,
+            } => write!(
+                f,
+                "Insufficient turret hardpoints on {hull_name}: {fitted} fitted, hull limit is {limit}"
+            ),
+            Self::InsufficientLauncherHardpoints {
+                hull_name,
+                fitted,
+                limit,
+            } => write!(
+                f,
+                "Insufficient launcher hardpoints on {hull_name}: {fitted} fitted, hull limit is {limit}"
+            ),
+            Self::MaxGroupFittedExceeded {
+                name,
+                group_id,
+                limit,
+                fitted,
+            } => write!(
+                f,
+                "MaxGroupFittedExceeded: module {name} (group {group_id}) limit is {limit}, already fitted {fitted}"
+            ),
+            Self::MaxTypeFittedExceeded {
+                name,
+                type_id,
+                limit,
+                fitted,
+            } => write!(
+                f,
+                "MaxTypeFittedExceeded: module {name} (type {type_id}) limit is {limit}, already fitted {fitted}"
+            ),
+            Self::MaxGroupOnlineExceeded {
+                name,
+                group_id,
+                limit,
+            } => write!(
+                f,
+                "MaxGroupOnlineExceeded: module {name} (group {group_id}) limit is {limit}"
+            ),
+            Self::ShipHullRestriction {
+                name,
+                type_id,
+                hull_name,
+                hull_type_id,
+                hull_group_id,
+                allowed_groups,
+                allowed_types,
+            } => write!(
+                f,
+                "Module {name} (type {type_id}) cannot be fitted to hull {hull_name} (type {hull_type_id}, group {hull_group_id}): restricted to groups {allowed_groups:?} or types {allowed_types:?}"
+            ),
+            Self::RigSizeMismatch {
+                name,
+                module_rig_size,
+                hull_rig_size,
+                hull_name,
+            } => write!(
+                f,
+                "Rig size mismatch for {name}: module rigSize {module_rig_size} != hull rigSize {hull_rig_size} on {hull_name}"
+            ),
+            Self::MissingRequiredSkill {
+                skill_type_id,
+                required_level,
+                trained_level,
+                module_name,
+                module_type_id,
+            } => write!(
+                f,
+                "Missing required skill {skill_type_id} level {required_level} (trained: {trained_level}) for module {module_name} (type {module_type_id})"
+            ),
+            Self::InsufficientCalibration { need, available } => {
+                write!(f, "Insufficient Calibration: need {need}, available {available}")
+            }
+            Self::InsufficientCpu { need, available } => {
+                write!(f, "Insufficient CPU: need {need}, available {available}")
+            }
+            Self::InsufficientPowergrid { need, available } => {
+                write!(f, "Insufficient Powergrid: need {need}, available {available}")
+            }
+            Self::ModuleBurnedOut { item_id } => write!(
+                f,
+                "ModuleBurnedOut: module {item_id} is burned out (100% heat damage) and must be repaired before onlining"
+            ),
+            Self::ModuleNotFitted { item_id } => write!(f, "Module {item_id} is not fitted"),
+            Self::NonToggleableSlot {
+                item_id,
+                flag_id,
+                taking_offline: true,
+            } => write!(
+                f,
+                "Cannot take module {item_id} in non-rack slot {flag_id} offline: rigs and subsystems cannot be toggled online or offline"
+            ),
+            Self::NonToggleableSlot {
+                item_id,
+                flag_id,
+                taking_offline: false,
+            } => write!(
+                f,
+                "Cannot toggle online state for module {item_id} in non-rack slot {flag_id}: rigs and subsystems cannot be toggled online or offline"
+            ),
+            Self::SubsystemHasFittedModules => f.write_str(
+                "SubsystemHasFittedModules: Cannot unfit subsystem while modules occupy its slots",
+            ),
+            Self::ModuleOffline { activating: true } => {
+                f.write_str("Cannot activate an offline module")
+            }
+            Self::ModuleOffline { activating: false } => f.write_str("Module is offline"),
+            Self::NotInHeatRack { flag_id } => {
+                write!(f, "Module on flag {flag_id} is not in a heat rack")
+            }
+            Self::NotTacticalDestroyer {
+                hull_name,
+                type_id,
+                group_id,
+            } => write!(
+                f,
+                "Ship {hull_name} (type {type_id}, group {group_id}) is not a Tactical Destroyer (group 1305)"
+            ),
+            Self::UnknownStanceType { stance_type_id } => {
+                write!(f, "Unknown stance type {stance_type_id}")
+            }
+            Self::NotTacticalDestroyerStance {
+                name,
+                stance_type_id,
+                group_id,
+            } => write!(
+                f,
+                "Type {name} ({stance_type_id}, group {group_id}) is not a Tactical Destroyer stance (group 1306)"
+            ),
+            Self::StanceHullMismatch {
+                stance_name,
+                stance_type_id,
+                hull_name,
+                hull_type_id,
+            } => write!(
+                f,
+                "Stance {stance_name} ({stance_type_id}) does not belong to hull {hull_name} ({hull_type_id})"
+            ),
+            Self::StanceSwitchCooldownActive { remaining_ms } => write!(
+                f,
+                "StanceSwitchCooldownActive: {remaining_ms}ms remaining before next stance switch"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FittingError {}
 
 /// Returns `true` iff `flag_id` is a low/med/high rack module slot (`11..=34`) that
 /// supports online/offline toggling (`#1675`). Rigs (`92..=99`), T3C subsystems
@@ -17,6 +436,81 @@ pub const fn is_toggleable_module_slot_flag(flag_id: u16) -> bool {
 }
 
 impl ShipFittingEngine {
+    /// Returns the ship's remaining available calibration (`UPGRADE_CAPACITY`), accounting for
+    /// hull/skill/implant/subsystem/module modifiers (`CMB-81`) while avoiding double-counting
+    /// fitted rigs already subtracted by dogma effect `2663` (`rigSlot`) and excluding
+    /// `exclude_item_id` for in-place refits.
+    fn evaluated_available_calibration_excluding(
+        &self,
+        exclude_item_id: i64,
+        sde: &SdeRegistry,
+    ) -> f64 {
+        let eval_ctx;
+        let ship_state = if self.has_fresh_evaluation() || !self.ship.modifiers.is_empty() {
+            &self.ship
+        } else {
+            eval_ctx = self.evaluated_context(sde);
+            &eval_ctx.ship
+        };
+        let evaluated_remaining = ship_state.get_attribute(attr_ids::UPGRADE_CAPACITY, sde);
+        let excluded_already_deducted: f64 = ship_state
+            .modifiers
+            .iter()
+            .filter(|md| {
+                md.source_item_id == exclude_item_id
+                    && md.target_attribute_id == attr_ids::UPGRADE_CAPACITY
+                    && md.effect_id == Some(2663)
+                    && md.operator == ModifierOperator::ModSub
+            })
+            .map(|md| md.value)
+            .sum();
+        let uncounted_rig_load: f64 = self
+            .modules
+            .values()
+            .filter(|m| {
+                m.item_id != exclude_item_id
+                    && RIG_SLOT_FLAG_RANGE.contains(&m.flag_id)
+                    && !ship_state.modifiers.iter().any(|md| {
+                        md.source_item_id == m.item_id
+                            && md.target_attribute_id == attr_ids::UPGRADE_CAPACITY
+                            && md.effect_id == Some(2663)
+                    })
+            })
+            .filter_map(|m| {
+                m.dynamic_attribute_overrides
+                    .get(&attr_ids::UPGRADE_COST)
+                    .copied()
+                    .or_else(|| {
+                        sde.types
+                            .get(&m.type_id)?
+                            .default_attributes
+                            .get(&attr_ids::UPGRADE_COST)
+                            .copied()
+                    })
+            })
+            .sum();
+        evaluated_remaining + excluded_already_deducted - uncounted_rig_load
+    }
+
+    /// Typed counterpart to [`Self::fit_module_with_state`] returning [`FittingError`] (`CMB-58`).
+    pub fn fit_module_with_state_typed(
+        &mut self,
+        module_item_id: i64,
+        module_type_id: TypeId,
+        flag_id: u16,
+        online: bool,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        self.fit_module_with_state_and_overrides_typed(
+            module_item_id,
+            module_type_id,
+            flag_id,
+            online,
+            &HashMap::new(),
+            sde,
+        )
+    }
+
     /// Fits a module into a slot with the specified online state (`online == true` checks CPU & PG,
     /// `online == false` fits into `ModuleState::Offline` without CPU/PG checks).
     pub fn fit_module_with_state(
@@ -27,17 +521,11 @@ impl ShipFittingEngine {
         online: bool,
         sde: &SdeRegistry,
     ) -> Result<(), String> {
-        self.fit_module_with_state_and_overrides(
-            module_item_id,
-            module_type_id,
-            flag_id,
-            online,
-            &HashMap::new(),
-            sde,
-        )
+        self.fit_module_with_state_typed(module_item_id, module_type_id, flag_id, online, sde)
+            .map_err(|e| e.to_string())
     }
 
-    fn fit_module_with_state_and_overrides(
+    fn fit_module_with_state_and_overrides_typed(
         &mut self,
         module_item_id: i64,
         module_type_id: TypeId,
@@ -45,27 +533,32 @@ impl ShipFittingEngine {
         online: bool,
         dynamic_attributes: &HashMap<AttributeId, f64>,
         sde: &SdeRegistry,
-    ) -> Result<(), String> {
+    ) -> Result<(), FittingError> {
         let mod_type = sde
             .types
             .get(&module_type_id)
-            .ok_or_else(|| format!("Unknown module type {module_type_id}"))?;
+            .ok_or(FittingError::UnknownModuleType {
+                type_id: module_type_id,
+            })?;
         let hull_type = sde
             .types
             .get(&self.ship.type_id)
-            .ok_or_else(|| format!("Unknown ship hull type {}", self.ship.type_id))?;
+            .ok_or(FittingError::UnknownShipHullType {
+                type_id: self.ship.type_id,
+            })?;
 
         if mod_type.category_id != 7 && mod_type.category_id != 32 {
-            return Err(format!(
-                "Item {} (type {}, category {}) is not a fittable module or subsystem",
-                mod_type.name, module_type_id, mod_type.category_id
-            ));
+            return Err(FittingError::NotFittable {
+                name: mod_type.name.clone(),
+                type_id: module_type_id,
+                category_id: mod_type.category_id,
+            });
         }
         if mod_type.effect_ids.is_empty() {
-            return Err(format!(
-                "Module {} (type {}) has no fitting slot effect_ids defined",
-                mod_type.name, module_type_id
-            ));
+            return Err(FittingError::NoFittingSlotEffects {
+                name: mod_type.name.clone(),
+                type_id: module_type_id,
+            });
         }
 
         if self
@@ -73,65 +566,84 @@ impl ShipFittingEngine {
             .values()
             .any(|m| m.flag_id == flag_id && m.item_id != module_item_id)
         {
-            return Err(format!("Fitting slot {flag_id} is already occupied"));
+            return Err(FittingError::SlotOccupied { flag_id });
         }
 
         // Validate subsystem slot (attribute 1366: subSystemSlot)
-        if let Some(&req_slot_f) = mod_type.default_attributes.get(&1366) {
+        if let Some(&req_slot_f) = mod_type.default_attributes.get(&ATTR_SUBSYSTEM_SLOT) {
             let req_slot = req_slot_f as u16;
             if flag_id != req_slot {
-                return Err(format!(
-                    "SubsystemSlotMismatch: subsystem {} (type {}) requires slot {req_slot}, cannot fit to flag {flag_id}",
-                    mod_type.name, module_type_id
-                ));
+                return Err(FittingError::SubsystemSlotMismatch {
+                    name: mod_type.name.clone(),
+                    type_id: module_type_id,
+                    required_flag: req_slot,
+                    actual_flag: flag_id,
+                });
             }
         }
 
         // Unconditionally validate module slot-type effect against target flag range
-        let (req_eff, eff_name) = match flag_id {
-            11..=18 => (11_u16, "loPower"),
-            19..=26 => (13_u16, "medPower"),
-            27..=34 => (12_u16, "hiPower"),
-            92..=94 => (2663_u16, "rigSlot"),
-            125..=132 => (3772_u16, "subSystem"),
-            _ => return Err(format!("Invalid fitting slot flag {flag_id}")),
+        let (req_eff, eff_name) = if LOW_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (11_u16, "loPower")
+        } else if MED_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (13_u16, "medPower")
+        } else if HIGH_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (12_u16, "hiPower")
+        } else if RIG_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (2663_u16, "rigSlot")
+        } else if SUBSYSTEM_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (3772_u16, "subSystem")
+        } else {
+            return Err(FittingError::InvalidSlotFlag { flag_id });
         };
         if !mod_type.effect_ids.contains(&req_eff) {
-            return Err(format!(
-                "Module {} (type {}) lacks required slot effect {} ({eff_name}) for flag {flag_id}",
-                mod_type.name, module_type_id, req_eff
-            ));
+            return Err(FittingError::MissingSlotEffect {
+                name: mod_type.name.clone(),
+                type_id: module_type_id,
+                required_effect_id: req_eff,
+                effect_name: eff_name,
+                flag_id,
+            });
         }
 
         // Unconditionally validate slot index against ship low/med/high/rig/subsystem slot capacity on the hull
-        let (slot_idx, max_slots) = match flag_id {
-            11..=18 => (
-                flag_id - 11,
+        let (slot_idx, max_slots) = if LOW_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (
+                flag_id - *LOW_SLOT_FLAG_RANGE.start(),
                 self.ship.get_attribute(attr_ids::LOW_SLOTS, sde).max(0.0) as u16,
-            ),
-            19..=26 => (
-                flag_id - 19,
+            )
+        } else if MED_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (
+                flag_id - *MED_SLOT_FLAG_RANGE.start(),
                 self.ship.get_attribute(attr_ids::MED_SLOTS, sde).max(0.0) as u16,
-            ),
-            27..=34 => (
-                flag_id - 27,
+            )
+        } else if HIGH_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (
+                flag_id - *HIGH_SLOT_FLAG_RANGE.start(),
                 self.ship.get_attribute(attr_ids::HI_SLOTS, sde).max(0.0) as u16,
-            ),
-            92..=94 => (
-                flag_id - 92,
+            )
+        } else if RIG_SLOT_FLAG_RANGE.contains(&flag_id) {
+            (
+                flag_id - *RIG_SLOT_FLAG_RANGE.start(),
                 self.ship.get_attribute(attr_ids::RIG_SLOTS, sde).max(0.0) as u16,
-            ),
-            125..=132 => (
-                flag_id - 125,
-                if hull_type.group_id == 963 { 4 } else { 0 },
-            ),
-            _ => unreachable!(),
+            )
+        } else {
+            (
+                flag_id - *SUBSYSTEM_SLOT_FLAG_RANGE.start(),
+                if hull_type.group_id == GROUP_STRATEGIC_CRUISER {
+                    4
+                } else {
+                    0
+                },
+            )
         };
         if slot_idx >= max_slots {
-            return Err(format!(
-                "Slot flag {flag_id} (index {slot_idx}) exceeds hull slot capacity ({max_slots}) on {}",
-                hull_type.name
-            ));
+            return Err(FittingError::SlotCapacityExceeded {
+                flag_id,
+                slot_index: slot_idx,
+                max_slots,
+                hull_name: hull_type.name.clone(),
+            });
         }
 
         // Unconditionally validate turret (effect 42) and launcher (effect 40) hardpoint limits on the ship hull
@@ -153,10 +665,11 @@ impl ShipFittingEngine {
                 })
                 .count();
             if fitted_turrets >= max_turrets {
-                return Err(format!(
-                    "Insufficient turret hardpoints on {}: {fitted_turrets} fitted, hull limit is {max_turrets}",
-                    hull_type.name
-                ));
+                return Err(FittingError::InsufficientTurretHardpoints {
+                    hull_name: hull_type.name.clone(),
+                    fitted: fitted_turrets,
+                    limit: max_turrets,
+                });
             }
         }
         if mod_type.effect_ids.contains(&40) {
@@ -177,10 +690,11 @@ impl ShipFittingEngine {
                 })
                 .count();
             if fitted_launchers >= max_launchers {
-                return Err(format!(
-                    "Insufficient launcher hardpoints on {}: {fitted_launchers} fitted, hull limit is {max_launchers}",
-                    hull_type.name
-                ));
+                return Err(FittingError::InsufficientLauncherHardpoints {
+                    hull_name: hull_type.name.clone(),
+                    fitted: fitted_launchers,
+                    limit: max_launchers,
+                });
             }
         }
 
@@ -203,10 +717,12 @@ impl ShipFittingEngine {
                 })
                 .count();
             if group_fitted >= limit {
-                return Err(format!(
-                    "MaxGroupFittedExceeded: module {} (group {}) limit is {limit}, already fitted {group_fitted}",
-                    mod_type.name, mod_type.group_id
-                ));
+                return Err(FittingError::MaxGroupFittedExceeded {
+                    name: mod_type.name.clone(),
+                    group_id: mod_type.group_id,
+                    limit,
+                    fitted: group_fitted,
+                });
             }
         }
 
@@ -229,61 +745,18 @@ impl ShipFittingEngine {
                 .filter(|m| m.item_id != module_item_id && m.type_id == module_type_id)
                 .count();
             if type_fitted >= limit {
-                return Err(format!(
-                    "MaxTypeFittedExceeded: module {} (type {}) limit is {limit}, already fitted {type_fitted}",
-                    mod_type.name, module_type_id
-                ));
+                return Err(FittingError::MaxTypeFittedExceeded {
+                    name: mod_type.name.clone(),
+                    type_id: module_type_id,
+                    limit,
+                    fitted: type_fitted,
+                });
             }
         }
 
         // Validate maxGroupOnline (attribute 978 or attribute 763 for propulsion) if online
         if online {
-            let mut max_group_online = mod_type
-                .default_attributes
-                .get(&978)
-                .copied()
-                .or_else(|| {
-                    if mod_type.group_id == 46 {
-                        mod_type.default_attributes.get(&763).copied().or(Some(1.0))
-                    } else {
-                        None
-                    }
-                })
-                .filter(|&limit| limit > 0.0);
-            if mod_type.group_id == 1770 {
-                if let Some(ref mut limit) = max_group_online {
-                    let rig_bonus: f64 = self
-                        .modules
-                        .values()
-                        .filter(|m| m.item_id != module_item_id && m.state != ModuleState::Offline)
-                        .filter_map(|m| sde.types.get(&m.type_id))
-                        .filter(|t| t.effect_ids.contains(&6766))
-                        .map(|t| t.default_attributes.get(&2542).copied().unwrap_or(1.0))
-                        .sum();
-                    *limit += rig_bonus;
-                }
-            }
-            if let Some(limit) = max_group_online {
-                if limit > 0.0 {
-                    let online_count = self
-                        .modules
-                        .values()
-                        .filter(|m| m.item_id != module_item_id && m.state != ModuleState::Offline)
-                        .filter(|m| {
-                            sde.types
-                                .get(&m.type_id)
-                                .map(|t| t.group_id == mod_type.group_id)
-                                .unwrap_or(false)
-                        })
-                        .count();
-                    if (online_count as f64) >= limit {
-                        return Err(format!(
-                            "MaxGroupOnlineExceeded: module {} (group {}) limit is {limit}",
-                            mod_type.name, mod_type.group_id
-                        ));
-                    }
-                }
-            }
+            self.check_max_group_online_typed(module_item_id, mod_type, sde)?;
         }
 
         // Validate hull group/type restrictions (canFitShipGroup01..20, canFitShipType1..12)
@@ -310,16 +783,15 @@ impl ShipFittingEngine {
             && !allowed_groups.contains(&hull_type.group_id)
             && !allowed_types.contains(&self.ship.type_id)
         {
-            return Err(format!(
-                "Module {} (type {}) cannot be fitted to hull {} (type {}, group {}): restricted to groups {:?} or types {:?}",
-                mod_type.name,
-                module_type_id,
-                hull_type.name,
-                self.ship.type_id,
-                hull_type.group_id,
+            return Err(FittingError::ShipHullRestriction {
+                name: mod_type.name.clone(),
+                type_id: module_type_id,
+                hull_name: hull_type.name.clone(),
+                hull_type_id: self.ship.type_id,
+                hull_group_id: hull_type.group_id,
                 allowed_groups,
-                allowed_types
-            ));
+                allowed_types,
+            });
         }
 
         // Validate rigSize (1547) on rigs against hull rigSize
@@ -333,85 +805,67 @@ impl ShipFittingEngine {
                 .copied()
                 .unwrap_or(0.0) as u32;
             if mod_rig_size == 0 || mod_rig_size != hull_rig_size {
-                return Err(format!(
-                    "Rig size mismatch for {}: module rigSize {mod_rig_size} != hull rigSize {hull_rig_size} on {}",
-                    mod_type.name, hull_type.name
-                ));
+                return Err(FittingError::RigSizeMismatch {
+                    name: mod_type.name.clone(),
+                    module_rig_size: mod_rig_size,
+                    hull_rig_size,
+                    hull_name: hull_type.name.clone(),
+                });
             }
         }
 
         // Validate required character skills only when bringing/fitting online
         if online {
-            self.check_required_skills(module_type_id, &mod_type.name, &mod_type.default_attributes)?;
+            self.check_required_skills_typed(
+                module_type_id,
+                &mod_type.name,
+                &mod_type.default_attributes,
+            )?;
         }
 
-        // Validate calibration (for rigs)
+        // Validate calibration (for rigs) using evaluated UPGRADE_CAPACITY (`CMB-81`)
         let cal_need = dynamic_attributes
             .get(&attr_ids::UPGRADE_COST)
             .copied()
             .or_else(|| mod_type.default_attributes.get(&attr_ids::UPGRADE_COST).copied())
             .unwrap_or(0.0);
         if cal_need > 0.0 {
-            let current_cal_used: f64 = self
-                .modules
-                .values()
-                .filter(|m| m.item_id != module_item_id && (92..=94).contains(&m.flag_id))
-                .filter_map(|m| {
-                    m.dynamic_attribute_overrides
-                        .get(&attr_ids::UPGRADE_COST)
-                        .copied()
-                        .or_else(|| {
-                            sde.types
-                                .get(&m.type_id)?
-                                .default_attributes
-                                .get(&attr_ids::UPGRADE_COST)
-                                .copied()
-                        })
-                })
-                .sum();
-            let cal_capacity = self
-                .ship
-                .base_attributes
-                .get(&attr_ids::UPGRADE_CAPACITY)
-                .copied()
-                .or_else(|| {
-                    hull_type
-                        .default_attributes
-                        .get(&attr_ids::UPGRADE_CAPACITY)
-                        .copied()
-                })
-                .unwrap_or(0.0);
-            if current_cal_used + cal_need > cal_capacity + 1e-6 {
-                return Err(format!(
-                    "Insufficient Calibration: need {cal_need}, available {}",
-                    cal_capacity - current_cal_used
-                ));
+            let available = self.evaluated_available_calibration_excluding(module_item_id, sde);
+            if cal_need > available + 1e-6 {
+                return Err(FittingError::InsufficientCalibration {
+                    need: cal_need,
+                    available,
+                });
             }
         }
 
-        // Prevent duplicate modifiers if already fitted
+        // Reject onlining burned-out fitted modules before mutating
         if online {
             if let Some(existing) = self.modules.get(&module_item_id) {
                 if existing.max_hp > 0.0 && existing.damage_hp >= existing.max_hp - 1e-6 {
-                    return Err(format!(
-                        "ModuleBurnedOut: module {module_item_id} is burned out (100% heat damage) and must be repaired before onlining"
-                    ));
+                    return Err(FittingError::ModuleBurnedOut {
+                        item_id: module_item_id,
+                    });
                 }
             }
         }
-        let prev_entry = self.modules.remove(&module_item_id);
-        let prev_pending_overload = self.pending_overload_modules.contains(&module_item_id);
-        let prev_damage_hp = prev_entry.as_ref().map(|p| p.damage_hp).unwrap_or(0.0);
-        let prev_max_hp = prev_entry.as_ref().map(|p| p.max_hp).unwrap_or(40.0);
-        let prev_load_cpu = {
-            self.recalculate_stats(sde);
-            self.ship.get_attribute(attr_ids::CPU_LOAD, sde)
-        };
-        let prev_load_pg = self.ship.get_attribute(attr_ids::POWER_LOAD, sde);
-        let cpu_avail = self.ship.get_attribute(attr_ids::CPU_OUTPUT, sde) - prev_load_cpu;
-        let pg_avail = self.ship.get_attribute(attr_ids::POWER_OUTPUT, sde) - prev_load_pg;
 
-        self.modules.insert(
+        // Atomic trial-clone & swap validation (`CMB-57`): failed CPU/PG checks never mutate `self`.
+        let mut trial = self.clone_for_trial();
+        let prev_entry = trial.modules.remove(&module_item_id);
+        trial.pending_overload_modules.remove(&module_item_id);
+        let prev_damage_hp = prev_entry.as_ref().map(|p| p.damage_hp).unwrap_or(0.0);
+        let prev_max_hp = prev_entry
+            .as_ref()
+            .map(|p| p.max_hp)
+            .unwrap_or(DEFAULT_MODULE_MAX_HP);
+        trial.recalculate_stats(sde);
+        let prev_load_cpu = trial.ship.get_attribute(attr_ids::CPU_LOAD, sde);
+        let prev_load_pg = trial.ship.get_attribute(attr_ids::POWER_LOAD, sde);
+        let cpu_avail = trial.ship.get_attribute(attr_ids::CPU_OUTPUT, sde) - prev_load_cpu;
+        let pg_avail = trial.ship.get_attribute(attr_ids::POWER_OUTPUT, sde) - prev_load_pg;
+
+        trial.modules.insert(
             module_item_id,
             FittedModule {
                 item_id: module_item_id,
@@ -429,284 +883,21 @@ impl ShipFittingEngine {
                 dynamic_attribute_overrides: dynamic_attributes.clone(),
             },
         );
-        self.recalculate_stats(sde);
+        trial.recalculate_stats(sde);
 
         if online {
-            if let Err(err) =
-                self.check_cpu_pg_load(prev_load_cpu, prev_load_pg, cpu_avail, pg_avail, sde)
-            {
-                self.modules.remove(&module_item_id);
-                if let Some(prev) = prev_entry {
-                    self.modules.insert(module_item_id, prev);
-                }
-                // Restore queued pre-overload state stripped by `recalculate_stats` during validation (#1387).
-                if prev_pending_overload {
-                    self.pending_overload_modules.insert(module_item_id);
-                }
-                self.recalculate_stats(sde);
-                return Err(err);
-            }
+            trial.check_cpu_pg_load_typed(prev_load_cpu, prev_load_pg, cpu_avail, pg_avail, sde)?;
         }
+        *self = trial;
         Ok(())
     }
 
-    fn check_cpu_pg_load(
+    fn check_max_group_online_typed(
         &self,
-        prev_load_cpu: f64,
-        prev_load_pg: f64,
-        cpu_avail: f64,
-        pg_avail: f64,
-        sde: &SdeRegistry,
-    ) -> Result<(), String> {
-        let cpu_load = self.ship.get_attribute(attr_ids::CPU_LOAD, sde);
-        let cpu_out = self.ship.get_attribute(attr_ids::CPU_OUTPUT, sde);
-        if cpu_load > cpu_out + 1e-6 {
-            let cpu_need = cpu_load - prev_load_cpu;
-            return Err(format!("Insufficient CPU: need {cpu_need}, available {cpu_avail}"));
-        }
-        let pg_load = self.ship.get_attribute(attr_ids::POWER_LOAD, sde);
-        let pg_out = self.ship.get_attribute(attr_ids::POWER_OUTPUT, sde);
-        if pg_load > pg_out + 1e-6 {
-            let pg_need = pg_load - prev_load_pg;
-            return Err(format!(
-                "Insufficient Powergrid: need {pg_need}, available {pg_avail}"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Fits and brings a module online, validating slot effects, hull slot counts, turret/launcher
-    /// hardpoints, hull/group restrictions, rig/charge size classes, character skills, and CPU/PG/Calibration.
-    pub fn fit_and_online_module(
-        &mut self,
         module_item_id: i64,
-        module_type_id: TypeId,
-        flag_id: u16,
+        mod_type: &eve_sde::InvType,
         sde: &SdeRegistry,
-    ) -> Result<(), String> {
-        self.fit_module_with_state(module_item_id, module_type_id, flag_id, true, sde)
-    }
-
-    /// Alias for `fit_and_online_module`.
-    pub fn fit_module(
-        &mut self,
-        module_item_id: i64,
-        module_type_id: TypeId,
-        flag_id: u16,
-        sde: &SdeRegistry,
-    ) -> Result<(), String> {
-        self.fit_and_online_module(module_item_id, module_type_id, flag_id, sde)
-    }
-
-    /// Fits a module with dynamic attributes (e.g. Abyssal Mutaplasmid roll) and brings it online,
-    /// validating slot effects, hull restrictions, CPU/PG, and calibration against mutated attributes.
-    pub fn fit_module_with_dynamic_attributes(
-        &mut self,
-        module_item_id: i64,
-        module_type_id: TypeId,
-        flag_id: u16,
-        online: bool,
-        dynamic_attributes: HashMap<AttributeId, f64>,
-        sde: &SdeRegistry,
-    ) -> Result<(), String> {
-        let prev_modules = self.modules.clone();
-        let prev_pending_overload = self.pending_overload_modules.clone();
-        let attempt = (|| -> Result<(), String> {
-            self.fit_module_with_state_and_overrides(
-                module_item_id,
-                module_type_id,
-                flag_id,
-                false,
-                &dynamic_attributes,
-                sde,
-            )?;
-            if !dynamic_attributes.is_empty() {
-                self.set_module_dynamic_attributes(module_item_id, dynamic_attributes.clone());
-            }
-
-            // Validate calibration against any UPGRADE_COST override in dynamic_attributes
-            if (92..=94).contains(&flag_id) {
-                let hull_type = sde
-                    .types
-                    .get(&self.ship.type_id)
-                    .ok_or_else(|| format!("Unknown ship hull type {}", self.ship.type_id))?;
-                let mod_type = sde
-                    .types
-                    .get(&module_type_id)
-                    .ok_or_else(|| format!("Unknown module type {module_type_id}"))?;
-                let cal_need = dynamic_attributes
-                    .get(&attr_ids::UPGRADE_COST)
-                    .copied()
-                    .or_else(|| mod_type.default_attributes.get(&attr_ids::UPGRADE_COST).copied())
-                    .unwrap_or(0.0);
-                if cal_need > 0.0 {
-                    let current_cal_used: f64 = self
-                        .modules
-                        .values()
-                        .filter(|m| m.item_id != module_item_id && (92..=94).contains(&m.flag_id))
-                        .filter_map(|m| {
-                            m.dynamic_attribute_overrides
-                                .get(&attr_ids::UPGRADE_COST)
-                                .copied()
-                                .or_else(|| {
-                                    sde.types
-                                        .get(&m.type_id)?
-                                        .default_attributes
-                                        .get(&attr_ids::UPGRADE_COST)
-                                        .copied()
-                                })
-                        })
-                        .sum();
-                    let cal_capacity = self
-                        .ship
-                        .base_attributes
-                        .get(&attr_ids::UPGRADE_CAPACITY)
-                        .copied()
-                        .or_else(|| {
-                            hull_type
-                                .default_attributes
-                                .get(&attr_ids::UPGRADE_CAPACITY)
-                                .copied()
-                        })
-                        .unwrap_or(0.0);
-                    if current_cal_used + cal_need > cal_capacity + 1e-6 {
-                        return Err(format!(
-                            "Insufficient Calibration: need {cal_need}, available {}",
-                            cal_capacity - current_cal_used
-                        ));
-                    }
-                }
-            }
-
-            if online {
-                self.online_fitted_slot_for_fit_or_rebuild(module_item_id, true, sde)?;
-            }
-            Ok(())
-        })();
-
-        if let Err(e) = attempt {
-            self.modules = prev_modules;
-            // Restore queued pre-overload state stripped during offline refit/onlining attempts (#1387).
-            self.pending_overload_modules = prev_pending_overload;
-            self.recalculate_stats(sde);
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    /// Brings an offline fitted module online, checking maxGroupOnline and CPU/PG.
-    fn check_required_skills(
-        &self,
-        module_type_id: TypeId,
-        mod_name: &str,
-        default_attributes: &HashMap<u16, f64>,
-    ) -> Result<(), String> {
-        for (skill_attr, level_attr) in [
-            (attr_ids::REQUIRED_SKILL_1, attr_ids::REQUIRED_SKILL_1_LEVEL),
-            (attr_ids::REQUIRED_SKILL_2, attr_ids::REQUIRED_SKILL_2_LEVEL),
-            (attr_ids::REQUIRED_SKILL_3, attr_ids::REQUIRED_SKILL_3_LEVEL),
-            (1285, 1286),
-            (1289, 1287),
-            (1290, 1288),
-        ] {
-            if let Some(&req_skill_f) = default_attributes.get(&skill_attr) {
-                let req_skill_id = req_skill_f as TypeId;
-                if req_skill_id > 0 {
-                    let req_level = default_attributes
-                        .get(&level_attr)
-                        .copied()
-                        .unwrap_or(1.0)
-                        .max(1.0) as u8;
-                    let trained_level = self
-                        .character_skills
-                        .get(&req_skill_id)
-                        .copied()
-                        .unwrap_or(0);
-                    if trained_level < req_level {
-                        return Err(format!(
-                            "Missing required skill {req_skill_id} level {req_level} (trained: {trained_level}) for module {mod_name} (type {module_type_id})"
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns true if the pilot satisfies `requiredSkill1..6` on `module_type_id`.
-    pub fn has_required_skills_for_type(&self, module_type_id: TypeId, sde: &SdeRegistry) -> bool {
-        let Some(mod_type) = sde.types.get(&module_type_id) else {
-            return false;
-        };
-        self.check_required_skills(module_type_id, &mod_type.name, &mod_type.default_attributes)
-            .is_ok()
-    }
-
-    /// Brings a fitted low/med/high rack module (`11..=34`) online, checking skills, burnout,
-    /// `maxGroupOnline`, and ship CPU/PG load (`#1675`). Rejects rigs and T3C subsystems.
-    pub fn set_module_online(
-        &mut self,
-        module_item_id: i64,
-        sde: &SdeRegistry,
-    ) -> Result<(), String> {
-        self.set_module_online_inner(module_item_id, sde, true, false)
-    }
-
-    /// Brings a fitted low/med/high rack module (`11..=34`) online without re-checking skills
-    /// while still enforcing burnout, `maxGroupOnline`, and CPU/PG (`#1675`). Rejects rigs
-    /// and T3C subsystems.
-    pub fn set_module_online_skip_skills(
-        &mut self,
-        module_item_id: i64,
-        sde: &SdeRegistry,
-    ) -> Result<(), String> {
-        self.set_module_online_inner(module_item_id, sde, false, false)
-    }
-
-    /// Brings an already-fitted ship slot online during snapshot rebuild or item fitting,
-    /// including passive rigs and T3C subsystems whose online state cannot be toggled by players.
-    pub fn online_fitted_slot_for_fit_or_rebuild(
-        &mut self,
-        module_item_id: i64,
-        check_skills: bool,
-        sde: &SdeRegistry,
-    ) -> Result<(), String> {
-        self.set_module_online_inner(module_item_id, sde, check_skills, true)
-    }
-
-    fn set_module_online_inner(
-        &mut self,
-        module_item_id: i64,
-        sde: &SdeRegistry,
-        check_skills: bool,
-        allow_passive_slots: bool,
-    ) -> Result<(), String> {
-        let mod_type_id = {
-            let m = self
-                .modules
-                .get(&module_item_id)
-                .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?;
-            if !allow_passive_slots && !is_toggleable_module_slot_flag(m.flag_id) {
-                return Err(format!(
-                    "Cannot toggle online state for module {module_item_id} in non-rack slot {}: rigs and subsystems cannot be toggled online or offline",
-                    m.flag_id
-                ));
-            }
-            if m.max_hp > 0.0 && m.damage_hp >= m.max_hp - 1e-6 {
-                return Err(format!(
-                    "ModuleBurnedOut: module {module_item_id} is burned out (100% heat damage) and must be repaired before onlining"
-                ));
-            }
-            m.type_id
-        };
-        let mod_type = sde
-            .types
-            .get(&mod_type_id)
-            .ok_or_else(|| format!("Unknown module type {mod_type_id}"))?;
-        if check_skills {
-            self.check_required_skills(mod_type_id, &mod_type.name, &mod_type.default_attributes)?;
-        }
-
+    ) -> Result<(), FittingError> {
         let mut max_group_online = mod_type
             .default_attributes
             .get(&978)
@@ -746,40 +937,305 @@ impl ShipFittingEngine {
                     })
                     .count();
                 if (online_count as f64) >= limit {
-                    return Err(format!(
-                        "MaxGroupOnlineExceeded: module {} (group {}) limit is {limit}",
-                        mod_type.name, mod_type.group_id
-                    ));
+                    return Err(FittingError::MaxGroupOnlineExceeded {
+                        name: mod_type.name.clone(),
+                        group_id: mod_type.group_id,
+                        limit,
+                    });
                 }
             }
         }
+        Ok(())
+    }
+
+    fn check_cpu_pg_load_typed(
+        &self,
+        prev_load_cpu: f64,
+        prev_load_pg: f64,
+        cpu_avail: f64,
+        pg_avail: f64,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        let cpu_load = self.ship.get_attribute(attr_ids::CPU_LOAD, sde);
+        let cpu_out = self.ship.get_attribute(attr_ids::CPU_OUTPUT, sde);
+        if cpu_load > cpu_out + 1e-6 {
+            let cpu_need = cpu_load - prev_load_cpu;
+            return Err(FittingError::InsufficientCpu {
+                need: cpu_need,
+                available: cpu_avail,
+            });
+        }
+        let pg_load = self.ship.get_attribute(attr_ids::POWER_LOAD, sde);
+        let pg_out = self.ship.get_attribute(attr_ids::POWER_OUTPUT, sde);
+        if pg_load > pg_out + 1e-6 {
+            let pg_need = pg_load - prev_load_pg;
+            return Err(FittingError::InsufficientPowergrid {
+                need: pg_need,
+                available: pg_avail,
+            });
+        }
+        Ok(())
+    }
+
+    /// Typed counterpart to [`Self::fit_and_online_module`] returning [`FittingError`] (`CMB-58`).
+    pub fn fit_and_online_module_typed(
+        &mut self,
+        module_item_id: i64,
+        module_type_id: TypeId,
+        flag_id: u16,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        self.fit_module_with_state_typed(module_item_id, module_type_id, flag_id, true, sde)
+    }
+
+    /// Fits and brings a module online, validating slot effects, hull slot counts, turret/launcher
+    /// hardpoints, hull/group restrictions, rig/charge size classes, character skills, and CPU/PG/Calibration.
+    pub fn fit_and_online_module(
+        &mut self,
+        module_item_id: i64,
+        module_type_id: TypeId,
+        flag_id: u16,
+        sde: &SdeRegistry,
+    ) -> Result<(), String> {
+        self.fit_and_online_module_typed(module_item_id, module_type_id, flag_id, sde)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed alias for [`Self::fit_and_online_module_typed`] (`CMB-58`).
+    pub fn fit_module_typed(
+        &mut self,
+        module_item_id: i64,
+        module_type_id: TypeId,
+        flag_id: u16,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        self.fit_and_online_module_typed(module_item_id, module_type_id, flag_id, sde)
+    }
+
+    /// Alias for `fit_and_online_module`.
+    pub fn fit_module(
+        &mut self,
+        module_item_id: i64,
+        module_type_id: TypeId,
+        flag_id: u16,
+        sde: &SdeRegistry,
+    ) -> Result<(), String> {
+        self.fit_and_online_module(module_item_id, module_type_id, flag_id, sde)
+    }
+
+    /// Typed counterpart to [`Self::fit_module_with_dynamic_attributes`] returning [`FittingError`] (`CMB-57`, `CMB-58`).
+    pub fn fit_module_with_dynamic_attributes_typed(
+        &mut self,
+        module_item_id: i64,
+        module_type_id: TypeId,
+        flag_id: u16,
+        online: bool,
+        dynamic_attributes: HashMap<AttributeId, f64>,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        self.fit_module_with_state_and_overrides_typed(
+            module_item_id,
+            module_type_id,
+            flag_id,
+            online,
+            &dynamic_attributes,
+            sde,
+        )
+    }
+
+    /// Fits a module with dynamic attributes (e.g. Abyssal Mutaplasmid roll) and brings it online,
+    /// validating slot effects, hull restrictions, CPU/PG, and calibration against mutated attributes.
+    pub fn fit_module_with_dynamic_attributes(
+        &mut self,
+        module_item_id: i64,
+        module_type_id: TypeId,
+        flag_id: u16,
+        online: bool,
+        dynamic_attributes: HashMap<AttributeId, f64>,
+        sde: &SdeRegistry,
+    ) -> Result<(), String> {
+        self.fit_module_with_dynamic_attributes_typed(
+            module_item_id,
+            module_type_id,
+            flag_id,
+            online,
+            dynamic_attributes,
+            sde,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Validates required character skills (`requiredSkill1..6`) for fitting/onlining a module.
+    fn check_required_skills_typed(
+        &self,
+        module_type_id: TypeId,
+        mod_name: &str,
+        default_attributes: &HashMap<u16, f64>,
+    ) -> Result<(), FittingError> {
+        for i in 0..REQUIRED_SKILL_ATTR_IDS.len() {
+            let skill_attr = REQUIRED_SKILL_ATTR_IDS[i];
+            let level_attr = REQUIRED_SKILL_LEVEL_ATTR_IDS[i];
+            if let Some(&req_skill_f) = default_attributes.get(&skill_attr) {
+                let req_skill_id = req_skill_f as TypeId;
+                if req_skill_id > 0 {
+                    let req_level = default_attributes
+                        .get(&level_attr)
+                        .copied()
+                        .unwrap_or(1.0)
+                        .max(1.0) as u8;
+                    let trained_level = self
+                        .character_skills
+                        .get(&req_skill_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if trained_level < req_level {
+                        return Err(FittingError::MissingRequiredSkill {
+                            skill_type_id: req_skill_id,
+                            required_level: req_level,
+                            trained_level,
+                            module_name: mod_name.to_string(),
+                            module_type_id,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns true if the pilot satisfies `requiredSkill1..6` on `module_type_id`.
+    pub fn has_required_skills_for_type(&self, module_type_id: TypeId, sde: &SdeRegistry) -> bool {
+        let Some(mod_type) = sde.types.get(&module_type_id) else {
+            return false;
+        };
+        self.check_required_skills_typed(
+            module_type_id,
+            &mod_type.name,
+            &mod_type.default_attributes,
+        )
+        .is_ok()
+    }
+
+    /// Typed counterpart to [`Self::set_module_online`] returning [`FittingError`] (`CMB-58`).
+    pub fn set_module_online_typed(
+        &mut self,
+        module_item_id: i64,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        self.set_module_online_inner_typed(module_item_id, sde, true, false)
+    }
+
+    /// Brings a fitted low/med/high rack module (`11..=34`) online, checking skills, burnout,
+    /// `maxGroupOnline`, and ship CPU/PG load (`#1675`). Rejects rigs and T3C subsystems.
+    pub fn set_module_online(
+        &mut self,
+        module_item_id: i64,
+        sde: &SdeRegistry,
+    ) -> Result<(), String> {
+        self.set_module_online_typed(module_item_id, sde)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed counterpart to [`Self::set_module_online_skip_skills`] returning [`FittingError`] (`CMB-58`).
+    pub fn set_module_online_skip_skills_typed(
+        &mut self,
+        module_item_id: i64,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        self.set_module_online_inner_typed(module_item_id, sde, false, false)
+    }
+
+    /// Brings a fitted low/med/high rack module (`11..=34`) online without re-checking skills
+    /// while still enforcing burnout, `maxGroupOnline`, and CPU/PG (`#1675`). Rejects rigs
+    /// and T3C subsystems.
+    pub fn set_module_online_skip_skills(
+        &mut self,
+        module_item_id: i64,
+        sde: &SdeRegistry,
+    ) -> Result<(), String> {
+        self.set_module_online_skip_skills_typed(module_item_id, sde)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed counterpart to [`Self::online_fitted_slot_for_fit_or_rebuild`] returning [`FittingError`] (`CMB-58`).
+    pub fn online_fitted_slot_for_fit_or_rebuild_typed(
+        &mut self,
+        module_item_id: i64,
+        check_skills: bool,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        self.set_module_online_inner_typed(module_item_id, sde, check_skills, true)
+    }
+
+    /// Brings an already-fitted ship slot online during snapshot rebuild or item fitting,
+    /// including passive rigs and T3C subsystems whose online state cannot be toggled by players.
+    pub fn online_fitted_slot_for_fit_or_rebuild(
+        &mut self,
+        module_item_id: i64,
+        check_skills: bool,
+        sde: &SdeRegistry,
+    ) -> Result<(), String> {
+        self.online_fitted_slot_for_fit_or_rebuild_typed(module_item_id, check_skills, sde)
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_module_online_inner_typed(
+        &mut self,
+        module_item_id: i64,
+        sde: &SdeRegistry,
+        check_skills: bool,
+        allow_passive_slots: bool,
+    ) -> Result<(), FittingError> {
+        let mod_type_id = {
+            let m = self
+                .modules
+                .get(&module_item_id)
+                .ok_or(FittingError::ModuleNotFitted {
+                    item_id: module_item_id,
+                })?;
+            if !allow_passive_slots && !is_toggleable_module_slot_flag(m.flag_id) {
+                return Err(FittingError::NonToggleableSlot {
+                    item_id: module_item_id,
+                    flag_id: m.flag_id,
+                    taking_offline: false,
+                });
+            }
+            if m.max_hp > 0.0 && m.damage_hp >= m.max_hp - 1e-6 {
+                return Err(FittingError::ModuleBurnedOut {
+                    item_id: module_item_id,
+                });
+            }
+            m.type_id
+        };
+        let mod_type = sde
+            .types
+            .get(&mod_type_id)
+            .ok_or(FittingError::UnknownModuleType {
+                type_id: mod_type_id,
+            })?;
+        if check_skills {
+            self.check_required_skills_typed(
+                mod_type_id,
+                &mod_type.name,
+                &mod_type.default_attributes,
+            )?;
+        }
+        self.check_max_group_online_typed(module_item_id, mod_type, sde)?;
 
         let prev_load_cpu = self.ship.get_attribute(attr_ids::CPU_LOAD, sde);
         let prev_load_pg = self.ship.get_attribute(attr_ids::POWER_LOAD, sde);
         let cpu_avail = self.ship.get_attribute(attr_ids::CPU_OUTPUT, sde) - prev_load_cpu;
         let pg_avail = self.ship.get_attribute(attr_ids::POWER_OUTPUT, sde) - prev_load_pg;
 
-        let prev_state = self.modules.get(&module_item_id).map(|m| m.state);
-        let prev_pending_overload = self.pending_overload_modules.contains(&module_item_id);
-        if let Some(m) = self.modules.get_mut(&module_item_id) {
+        // Atomic trial-clone & swap validation (`CMB-57`).
+        let mut trial = self.clone_for_trial();
+        if let Some(m) = trial.modules.get_mut(&module_item_id) {
             m.state = ModuleState::Online;
         }
-        self.recalculate_stats(sde);
-
-        if let Err(err) =
-            self.check_cpu_pg_load(prev_load_cpu, prev_load_pg, cpu_avail, pg_avail, sde)
-        {
-            if let (Some(m), Some(st)) = (self.modules.get_mut(&module_item_id), prev_state) {
-                m.state = st;
-            }
-            // Restore queued pre-overload state stripped by `recalculate_stats` during validation (#1387).
-            if prev_pending_overload {
-                self.pending_overload_modules.insert(module_item_id);
-            }
-            self.recalculate_stats(sde);
-            return Err(err);
-        }
-
+        trial.pending_overload_modules.remove(&module_item_id);
+        trial.recalculate_stats(sde);
+        trial.check_cpu_pg_load_typed(prev_load_cpu, prev_load_pg, cpu_avail, pg_avail, sde)?;
+        *self = trial;
         Ok(())
     }
 
@@ -833,11 +1289,45 @@ impl ShipFittingEngine {
             let victim_id = candidates[0].0;
             if let Some(m) = self.modules.get_mut(&victim_id) {
                 m.state = ModuleState::Offline;
+                self.pending_overload_modules.remove(&victim_id);
                 forced_offline.push(victim_id);
             }
             self.recalculate_stats(sde);
         }
         forced_offline
+    }
+
+    /// Typed counterpart to [`Self::take_module_offline`] returning the item IDs of any
+    /// additional online modules forced offline due to post-offline CPU/PG shortfalls (`CMB-58`, `CMB-59`).
+    pub fn take_module_offline_typed(
+        &mut self,
+        module_item_id: i64,
+        sde: &SdeRegistry,
+    ) -> Result<Vec<i64>, FittingError> {
+        let flag_id = self
+            .modules
+            .get(&module_item_id)
+            .ok_or(FittingError::ModuleNotFitted {
+                item_id: module_item_id,
+            })?
+            .flag_id;
+        if !is_toggleable_module_slot_flag(flag_id) {
+            return Err(FittingError::NonToggleableSlot {
+                item_id: module_item_id,
+                flag_id,
+                taking_offline: true,
+            });
+        }
+        let m = self
+            .modules
+            .get_mut(&module_item_id)
+            .ok_or(FittingError::ModuleNotFitted {
+                item_id: module_item_id,
+            })?;
+        m.state = ModuleState::Offline;
+        self.pending_overload_modules.remove(&module_item_id);
+        self.recalculate_stats(sde);
+        Ok(self.enforce_post_unfit_or_offline_constraints(sde))
     }
 
     /// Takes an online fitted low/med/high rack module (`11..=34`) offline, removing its CPU/PG
@@ -847,25 +1337,58 @@ impl ShipFittingEngine {
         module_item_id: i64,
         sde: &SdeRegistry,
     ) -> Result<(), String> {
-        let flag_id = self
-            .modules
-            .get(&module_item_id)
-            .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?
-            .flag_id;
-        if !is_toggleable_module_slot_flag(flag_id) {
-            return Err(format!(
-                "Cannot take module {module_item_id} in non-rack slot {flag_id} offline: rigs and subsystems cannot be toggled online or offline"
-            ));
+        self.take_module_offline_typed(module_item_id, sde)
+            .map(|_forced_offline| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed counterpart to [`Self::unfit_module`] using atomic trial-clone & swap validation
+    /// (`CMB-57`, `CMB-58`, `CMB-59`) and returning both the removed module and any modules forced
+    /// offline due to post-unfit CPU/PG shortfalls.
+    pub fn unfit_module_typed(
+        &mut self,
+        module_item_id: i64,
+        sde: &SdeRegistry,
+    ) -> Result<UnfitModuleOutcome, FittingError> {
+        if !self.modules.contains_key(&module_item_id) {
+            return Err(FittingError::ModuleNotFitted {
+                item_id: module_item_id,
+            });
         }
-        let m = self
+        let mut trial = self.clone_for_trial();
+        let removed = trial
             .modules
-            .get_mut(&module_item_id)
-            .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?;
-        m.state = ModuleState::Offline;
-        self.pending_overload_modules.remove(&module_item_id);
-        self.recalculate_stats(sde);
-        let _ = self.enforce_post_unfit_or_offline_constraints(sde);
-        Ok(())
+            .remove(&module_item_id)
+            .ok_or(FittingError::ModuleNotFitted {
+                item_id: module_item_id,
+            })?;
+        trial.pending_overload_modules.remove(&module_item_id);
+        trial.recalculate_stats(sde);
+        if SUBSYSTEM_SLOT_FLAG_RANGE.contains(&removed.flag_id) {
+            let max_lo = trial.ship.get_attribute(attr_ids::LOW_SLOTS, sde).max(0.0) as u16;
+            let max_med = trial.ship.get_attribute(attr_ids::MED_SLOTS, sde).max(0.0) as u16;
+            let max_hi = trial.ship.get_attribute(attr_ids::HI_SLOTS, sde).max(0.0) as u16;
+            let slot_overflow = trial.modules.values().any(|m| {
+                if LOW_SLOT_FLAG_RANGE.contains(&m.flag_id) {
+                    (m.flag_id - *LOW_SLOT_FLAG_RANGE.start()) >= max_lo
+                } else if MED_SLOT_FLAG_RANGE.contains(&m.flag_id) {
+                    (m.flag_id - *MED_SLOT_FLAG_RANGE.start()) >= max_med
+                } else if HIGH_SLOT_FLAG_RANGE.contains(&m.flag_id) {
+                    (m.flag_id - *HIGH_SLOT_FLAG_RANGE.start()) >= max_hi
+                } else {
+                    false
+                }
+            });
+            if slot_overflow {
+                return Err(FittingError::SubsystemHasFittedModules);
+            }
+        }
+        let forced_offline = trial.enforce_post_unfit_or_offline_constraints(sde);
+        *self = trial;
+        Ok(UnfitModuleOutcome {
+            removed,
+            forced_offline,
+        })
     }
 
     /// Unfits a module from the ship and recalculates stats.
@@ -874,36 +1397,29 @@ impl ShipFittingEngine {
         module_item_id: i64,
         sde: &SdeRegistry,
     ) -> Result<FittedModule, String> {
-        let removed = self
+        self.unfit_module_typed(module_item_id, sde)
+            .map(|outcome| outcome.removed)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed counterpart to [`Self::load_charge`] returning [`FittingError`] (`CMB-58`).
+    pub fn load_charge_typed(
+        &mut self,
+        module_item_id: i64,
+        charge_type_id: TypeId,
+        quantity: u32,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        let m = self
             .modules
-            .remove(&module_item_id)
-            .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?;
-        let had_pending_overload = self.pending_overload_modules.remove(&module_item_id);
+            .get_mut(&module_item_id)
+            .ok_or(FittingError::ModuleNotFitted {
+                item_id: module_item_id,
+            })?;
+        m.charge_type_id = Some(charge_type_id);
+        m.charge_quantity = quantity;
         self.recalculate_stats(sde);
-        if (125..=129).contains(&removed.flag_id) {
-            let max_lo = self.ship.get_attribute(attr_ids::LOW_SLOTS, sde).max(0.0) as u16;
-            let max_med = self.ship.get_attribute(attr_ids::MED_SLOTS, sde).max(0.0) as u16;
-            let max_hi = self.ship.get_attribute(attr_ids::HI_SLOTS, sde).max(0.0) as u16;
-            let slot_overflow = self.modules.values().any(|m| match m.flag_id {
-                11..=18 => (m.flag_id - 11) >= max_lo,
-                19..=26 => (m.flag_id - 19) >= max_med,
-                27..=34 => (m.flag_id - 27) >= max_hi,
-                _ => false,
-            });
-            if slot_overflow {
-                self.modules.insert(module_item_id, removed);
-                if had_pending_overload {
-                    self.pending_overload_modules.insert(module_item_id);
-                }
-                self.recalculate_stats(sde);
-                return Err(
-                    "SubsystemHasFittedModules: Cannot unfit subsystem while modules occupy its slots"
-                        .to_string(),
-                );
-            }
-        }
-        let _ = self.enforce_post_unfit_or_offline_constraints(sde);
-        Ok(removed)
+        Ok(())
     }
 
     /// Loads a charge or script into a fitted module and recalculates stats.
@@ -914,12 +1430,29 @@ impl ShipFittingEngine {
         quantity: u32,
         sde: &SdeRegistry,
     ) -> Result<(), String> {
-        let m = self
-            .modules
-            .get_mut(&module_item_id)
-            .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?;
-        m.charge_type_id = Some(charge_type_id);
-        m.charge_quantity = quantity;
+        self.load_charge_typed(module_item_id, charge_type_id, quantity, sde)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed counterpart to [`Self::deactivate_module`] returning [`FittingError`] (`CMB-58`).
+    pub fn deactivate_module_typed(
+        &mut self,
+        module_item_id: i64,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        {
+            let mod_entry = self
+                .modules
+                .get_mut(&module_item_id)
+                .ok_or(FittingError::ModuleNotFitted {
+                    item_id: module_item_id,
+                })?;
+            if mod_entry.state == ModuleState::Offline {
+                return Err(FittingError::ModuleOffline { activating: false });
+            }
+            mod_entry.state = ModuleState::Online;
+        }
+        self.pending_overload_modules.remove(&module_item_id);
         self.recalculate_stats(sde);
         Ok(())
     }
@@ -930,39 +1463,31 @@ impl ShipFittingEngine {
         module_item_id: i64,
         sde: &SdeRegistry,
     ) -> Result<(), String> {
-        {
-            let mod_entry = self
-                .modules
-                .get_mut(&module_item_id)
-                .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?;
-            if mod_entry.state == ModuleState::Offline {
-                return Err("Module is offline".into());
-            }
-            mod_entry.state = ModuleState::Online;
-        }
-        self.pending_overload_modules.remove(&module_item_id);
-        self.recalculate_stats(sde);
-        Ok(())
+        self.deactivate_module_typed(module_item_id, sde)
+            .map_err(|e| e.to_string())
     }
 
-    /// Activates or overloads an online module (e.g. 1MN Afterburner II), applying its active modifiers
-    /// idempotently without stacking duplicates if called repeatedly.
-    pub fn activate_module(
+    /// Typed counterpart to [`Self::activate_module`] returning [`FittingError`] (`CMB-58`).
+    pub fn activate_module_typed(
         &mut self,
         module_item_id: i64,
         overload: bool,
         sde: &SdeRegistry,
-    ) -> Result<(), String> {
+    ) -> Result<(), FittingError> {
         {
             let mod_entry = self
                 .modules
                 .get_mut(&module_item_id)
-                .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?;
+                .ok_or(FittingError::ModuleNotFitted {
+                    item_id: module_item_id,
+                })?;
             if mod_entry.state == ModuleState::Offline {
-                return Err("Cannot activate an offline module".into());
+                return Err(FittingError::ModuleOffline { activating: true });
             }
             if mod_entry.damage_hp >= mod_entry.max_hp {
-                return Err("Module is burned out (100% heat damage)".into());
+                return Err(FittingError::ModuleBurnedOut {
+                    item_id: module_item_id,
+                });
             }
             mod_entry.state = if overload {
                 ModuleState::Overloaded
@@ -976,10 +1501,20 @@ impl ShipFittingEngine {
         Ok(())
     }
 
-    /// Steps thermodynamics for an overloaded module cycle in a rack (`0 = High, 1 = Med, 2 = Low`).
-    /// Generates heat, applies heat damage to the module, rolls damage probability to adjacent modules
-    /// in the same rack, and sets burned modules to `ModuleState::Offline` (`feat:fitting.overheat`, `DG-4`).
-    pub fn apply_heat_cycle(
+    /// Activates or overloads an online module (e.g. 1MN Afterburner II), applying its active modifiers
+    /// idempotently without stacking duplicates if called repeatedly.
+    pub fn activate_module(
+        &mut self,
+        module_item_id: i64,
+        overload: bool,
+        sde: &SdeRegistry,
+    ) -> Result<(), String> {
+        self.activate_module_typed(module_item_id, overload, sde)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed counterpart to [`Self::apply_heat_cycle`] returning [`FittingError`] (`CMB-58`).
+    pub fn apply_heat_cycle_typed(
         &mut self,
         module_id: i64,
         heat_gen_rate: f64,
@@ -987,17 +1522,20 @@ impl ShipFittingEngine {
         cycle_duration_s: f64,
         roll_u: f64,
         sde: &SdeRegistry,
-    ) -> Result<HeatDamageReport, String> {
+    ) -> Result<HeatDamageReport, FittingError> {
         let (flag_id, rack_idx, base_heat_dmg, has_thermo_mod) = {
             let m = self
                 .modules
                 .get(&module_id)
-                .ok_or_else(|| format!("Module {module_id} not found"))?;
-            let r_idx = match m.flag_id {
-                27..=34 => 0, // High
-                19..=26 => 1, // Med
-                11..=18 => 2, // Low
-                _ => return Err(format!("Module on flag {} is not in a heat rack", m.flag_id)),
+                .ok_or(FittingError::ModuleNotFitted { item_id: module_id })?;
+            let r_idx = if HIGH_SLOT_FLAG_RANGE.contains(&m.flag_id) {
+                0 // High
+            } else if MED_SLOT_FLAG_RANGE.contains(&m.flag_id) {
+                1 // Med
+            } else if LOW_SLOT_FLAG_RANGE.contains(&m.flag_id) {
+                2 // Low
+            } else {
+                return Err(FittingError::NotInHeatRack { flag_id: m.flag_id });
             };
             let mod_state = self.module_state(module_id, sde).unwrap_or_else(|| {
                 let mut st = DogmaItemState::from_sde(module_id, m.type_id, sde);
@@ -1041,6 +1579,7 @@ impl ShipFittingEngine {
             if m.damage_hp >= m.max_hp {
                 m.damage_hp = m.max_hp;
                 m.state = ModuleState::Offline;
+                self.pending_overload_modules.remove(&module_id);
                 module_burned = true;
             }
         }
@@ -1051,10 +1590,10 @@ impl ShipFittingEngine {
             .modules
             .values()
             .filter(|m| m.item_id != module_id)
-            .filter(|m| match (rack_idx, m.flag_id) {
-                (0, 27..=34) => true,
-                (1, 19..=26) => true,
-                (2, 11..=18) => true,
+            .filter(|m| match rack_idx {
+                0 => HIGH_SLOT_FLAG_RANGE.contains(&m.flag_id),
+                1 => MED_SLOT_FLAG_RANGE.contains(&m.flag_id),
+                2 => LOW_SLOT_FLAG_RANGE.contains(&m.flag_id),
                 _ => false,
             })
             .map(|m| (m.item_id, m.flag_id))
@@ -1072,6 +1611,7 @@ impl ShipFittingEngine {
                     if am.damage_hp >= am.max_hp {
                         am.damage_hp = am.max_hp;
                         am.state = ModuleState::Offline;
+                        self.pending_overload_modules.remove(&adj_id);
                         adj_burned = true;
                     }
                 }
@@ -1087,6 +1627,29 @@ impl ShipFittingEngine {
             module_burned,
             adjacent_damaged_modules: adjacent_reports,
         })
+    }
+
+    /// Steps thermodynamics for an overloaded module cycle in a rack (`0 = High, 1 = Med, 2 = Low`).
+    /// Generates heat, applies heat damage to the module, rolls damage probability to adjacent modules
+    /// in the same rack, and sets burned modules to `ModuleState::Offline` (`feat:fitting.overheat`, `DG-4`).
+    pub fn apply_heat_cycle(
+        &mut self,
+        module_id: i64,
+        heat_gen_rate: f64,
+        dissipation_rate: f64,
+        cycle_duration_s: f64,
+        roll_u: f64,
+        sde: &SdeRegistry,
+    ) -> Result<HeatDamageReport, String> {
+        self.apply_heat_cycle_typed(
+            module_id,
+            heat_gen_rate,
+            dissipation_rate,
+            cycle_duration_s,
+            roll_u,
+            sde,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -1320,41 +1883,93 @@ impl ShipFittingEngine {
             })
     }
 
+    fn validate_t3d_stance_typed(
+        &self,
+        stance_type_id: TypeId,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        let hull_type = sde
+            .types
+            .get(&self.ship.type_id)
+            .ok_or(FittingError::UnknownShipHullType {
+                type_id: self.ship.type_id,
+            })?;
+        if hull_type.group_id != GROUP_TACTICAL_DESTROYER {
+            return Err(FittingError::NotTacticalDestroyer {
+                hull_name: hull_type.name.clone(),
+                type_id: self.ship.type_id,
+                group_id: hull_type.group_id,
+            });
+        }
+        let stance_type = sde
+            .types
+            .get(&stance_type_id)
+            .ok_or(FittingError::UnknownStanceType { stance_type_id })?;
+        if stance_type.group_id != GROUP_TACTICAL_DESTROYER_STANCE {
+            return Err(FittingError::NotTacticalDestroyerStance {
+                name: stance_type.name.clone(),
+                stance_type_id,
+                group_id: stance_type.group_id,
+            });
+        }
+        if !Self::t3d_stance_belongs_to_hull(self.ship.type_id, stance_type_id) {
+            return Err(FittingError::StanceHullMismatch {
+                stance_name: stance_type.name.clone(),
+                stance_type_id,
+                hull_name: hull_type.name.clone(),
+                hull_type_id: self.ship.type_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Typed counterpart to [`Self::set_ship_stance`] returning [`FittingError`] (`CMB-58`).
+    pub fn set_ship_stance_typed(
+        &mut self,
+        stance_type_id: TypeId,
+        sde: &SdeRegistry,
+    ) -> Result<(), FittingError> {
+        self.validate_t3d_stance_typed(stance_type_id, sde)?;
+        self.active_stance_type_id = Some(stance_type_id);
+        self.recalculate_stats(sde);
+        Ok(())
+    }
+
     /// Sets the active Tactical Destroyer stance (`group_id == 1306`) without cooldown check and recalculates ship stats (`feat:ships.ship-stance`).
     pub fn set_ship_stance(
         &mut self,
         stance_type_id: TypeId,
         sde: &SdeRegistry,
     ) -> Result<(), String> {
-        let hull_type = sde
-            .types
-            .get(&self.ship.type_id)
-            .ok_or_else(|| format!("Unknown ship hull type {}", self.ship.type_id))?;
-        if hull_type.group_id != 1305 {
-            return Err(format!(
-                "Ship {} (type {}, group {}) is not a Tactical Destroyer (group 1305)",
-                hull_type.name, self.ship.type_id, hull_type.group_id
-            ));
-        }
-        let stance_type = sde
-            .types
-            .get(&stance_type_id)
-            .ok_or_else(|| format!("Unknown stance type {stance_type_id}"))?;
-        if stance_type.group_id != 1306 {
-            return Err(format!(
-                "Type {} ({}, group {}) is not a Tactical Destroyer stance (group 1306)",
-                stance_type.name, stance_type_id, stance_type.group_id
-            ));
-        }
-        if !Self::t3d_stance_belongs_to_hull(self.ship.type_id, stance_type_id) {
-            return Err(format!(
-                "Stance {} ({stance_type_id}) does not belong to hull {} ({})",
-                stance_type.name, hull_type.name, self.ship.type_id
-            ));
+        self.set_ship_stance_typed(stance_type_id, sde)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Typed counterpart to [`Self::switch_ship_stance`] returning [`FittingError`] (`CMB-58`).
+    pub fn switch_ship_stance_typed(
+        &mut self,
+        stance_type_id: TypeId,
+        now_ms: u64,
+        sde: &SdeRegistry,
+    ) -> Result<TypeId, FittingError> {
+        self.validate_t3d_stance_typed(stance_type_id, sde)?;
+        let cooldown_ms = self.ship.get_attribute(ATTR_STANCE_SWITCH_TIME, sde).max(0.0) as u64;
+        if self.active_stance_type_id.is_some()
+            && self.active_stance_type_id != Some(stance_type_id)
+        {
+            if let Some(last_ms) = self.last_stance_switch_ms {
+                let elapsed = now_ms.saturating_sub(last_ms);
+                if elapsed < cooldown_ms {
+                    return Err(FittingError::StanceSwitchCooldownActive {
+                        remaining_ms: cooldown_ms - elapsed,
+                    });
+                }
+            }
         }
         self.active_stance_type_id = Some(stance_type_id);
+        self.last_stance_switch_ms = Some(now_ms);
         self.recalculate_stats(sde);
-        Ok(())
+        Ok(stance_type_id)
     }
 
     /// Switches the active Tactical Destroyer stance (`group_id == 1306`), enforcing the hull's `stanceSwitchTime` (`1985`, 10,000 ms) cooldown (`feat:ships.ship-stance`).
@@ -1364,50 +1979,8 @@ impl ShipFittingEngine {
         now_ms: u64,
         sde: &SdeRegistry,
     ) -> Result<TypeId, String> {
-        let hull_type = sde
-            .types
-            .get(&self.ship.type_id)
-            .ok_or_else(|| format!("Unknown ship hull type {}", self.ship.type_id))?;
-        if hull_type.group_id != 1305 {
-            return Err(format!(
-                "Ship {} (type {}, group {}) is not a Tactical Destroyer (group 1305)",
-                hull_type.name, self.ship.type_id, hull_type.group_id
-            ));
-        }
-        let stance_type = sde
-            .types
-            .get(&stance_type_id)
-            .ok_or_else(|| format!("Unknown stance type {stance_type_id}"))?;
-        if stance_type.group_id != 1306 {
-            return Err(format!(
-                "Type {} ({}, group {}) is not a Tactical Destroyer stance (group 1306)",
-                stance_type.name, stance_type_id, stance_type.group_id
-            ));
-        }
-        if !Self::t3d_stance_belongs_to_hull(self.ship.type_id, stance_type_id) {
-            return Err(format!(
-                "Stance {} ({stance_type_id}) does not belong to hull {} ({})",
-                stance_type.name, hull_type.name, self.ship.type_id
-            ));
-        }
-        let cooldown_ms = self.ship.get_attribute(1985, sde).max(0.0) as u64;
-        if self.active_stance_type_id.is_some()
-            && self.active_stance_type_id != Some(stance_type_id)
-        {
-            if let Some(last_ms) = self.last_stance_switch_ms {
-                let elapsed = now_ms.saturating_sub(last_ms);
-                if elapsed < cooldown_ms {
-                    return Err(format!(
-                        "StanceSwitchCooldownActive: {}ms remaining before next stance switch",
-                        cooldown_ms - elapsed
-                    ));
-                }
-            }
-        }
-        self.active_stance_type_id = Some(stance_type_id);
-        self.last_stance_switch_ms = Some(now_ms);
-        self.recalculate_stats(sde);
-        Ok(stance_type_id)
+        self.switch_ship_stance_typed(stance_type_id, now_ms, sde)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1524,6 +2097,286 @@ mod tests {
                 .get(&attr_ids::UPGRADE_COST),
             Some(&40.0)
         );
+    }
+
+    #[test]
+    fn cmb57_recalculate_stats_is_pure_on_pending_overload_and_unfit_rolls_back_atomically() {
+        let mut sde = SdeRegistry::with_canonical_seed();
+        let template = sde.types.get(&587).unwrap().clone();
+        let make_t = |tid: u32, gid: u32, cid: u32, attrs: &[(u16, f64)], effs: &[u16]| {
+            let mut t = template.clone();
+            t.type_id = tid;
+            t.group_id = gid;
+            t.category_id = cid;
+            t.name = format!("TestType{tid}");
+            t.default_attributes = attrs.iter().copied().collect();
+            t.effect_ids = effs.to_vec();
+            t
+        };
+        // T3C hull (group 963) + subsystem granting 2 high slots + high-slot module
+        sde.types.insert(
+            99_100,
+            make_t(
+                99_100,
+                GROUP_STRATEGIC_CRUISER,
+                6,
+                &[
+                    (attr_ids::CPU_OUTPUT, 500.0),
+                    (attr_ids::POWER_OUTPUT, 500.0),
+                ],
+                &[],
+            ),
+        );
+        sde.types.insert(
+            99_101,
+            make_t(
+                99_101,
+                956,
+                32,
+                &[(ATTR_SUBSYSTEM_SLOT, 125.0), (1374, 2.0)],
+                &[3772],
+            ),
+        );
+        sde.types.insert(
+            99_102,
+            make_t(
+                99_102,
+                55,
+                7,
+                &[(attr_ids::CPU, 10.0), (attr_ids::POWER, 10.0)],
+                &[16, 12],
+            ),
+        );
+
+        let mut eng = ShipFittingEngine::from_sde(1, 99_100, &sde);
+        eng.fit_and_online_module_typed(10, 99_101, 125, &sde).unwrap();
+        eng.fit_and_online_module_typed(11, 99_102, 27, &sde).unwrap();
+        assert_eq!(eng.modules[&11].max_hp, DEFAULT_MODULE_MAX_HP);
+
+        // Queue pre-overload on module 11 and add a sentinel ID; recalculate_stats must NOT mutate pending_overload_modules.
+        eng.modules.get_mut(&11).unwrap().state = ModuleState::Overloaded;
+        eng.pending_overload_modules.insert(11);
+        eng.pending_overload_modules.insert(999_999);
+        eng.recalculate_stats(&sde);
+        assert!(eng.pending_overload_modules.contains(&11));
+        assert!(eng.pending_overload_modules.contains(&999_999));
+
+        // Unfitting subsystem 10 while module 11 occupies its high slot must fail with typed SubsystemHasFittedModules
+        // and leave the entire engine state (including pending_overload_modules and subsystem 10) untouched.
+        let err = eng.unfit_module_typed(10, &sde).unwrap_err();
+        assert_eq!(err, FittingError::SubsystemHasFittedModules);
+        assert_eq!(err.error_code(), "SubsystemHasFittedModules");
+        assert!(eng.modules.contains_key(&10));
+        assert!(eng.pending_overload_modules.contains(&11));
+        assert!(eng.pending_overload_modules.contains(&999_999));
+    }
+
+    #[test]
+    fn cmb58_cmb59_typed_fitting_errors_and_forced_offline_reporting() {
+        let mut sde = SdeRegistry::with_canonical_seed();
+        let template = sde.types.get(&587).unwrap().clone();
+        let make_t = |tid: u32, gid: u32, cid: u32, attrs: &[(u16, f64)], effs: &[u16]| {
+            let mut t = template.clone();
+            t.type_id = tid;
+            t.group_id = gid;
+            t.category_id = cid;
+            t.name = format!("TestType{tid}");
+            t.default_attributes = attrs.iter().copied().collect();
+            t.effect_ids = effs.to_vec();
+            t
+        };
+        let cpu_boost_eff = 9981_u16;
+        sde.effects.insert(
+            cpu_boost_eff,
+            eve_sde::DogmaEffectType {
+                effect_id: cpu_boost_eff,
+                name: "testCpuOutputBoost".into(),
+                effect_category: 4,
+                modifiers: vec![EffectModifierSpec {
+                    domain: "shipID".into(),
+                    func: "ItemModifier".into(),
+                    modified_attribute_id: attr_ids::CPU_OUTPUT,
+                    modifying_attribute_id: 202,
+                    operator: 6,
+                    group_id: None,
+                    skill_type_id: None,
+                    effect_id: Some(cpu_boost_eff),
+                }],
+                ..eve_sde::DogmaEffectType::default()
+            },
+        );
+        sde.types.insert(
+            99_200,
+            make_t(
+                99_200,
+                25,
+                6,
+                &[
+                    (attr_ids::LOW_SLOTS, 2.0),
+                    (attr_ids::HI_SLOTS, 2.0),
+                    (attr_ids::CPU_OUTPUT, 100.0),
+                    (attr_ids::POWER_OUTPUT, 100.0),
+                ],
+                &[],
+            ),
+        );
+        sde.types.insert(
+            99_201,
+            make_t(
+                99_201,
+                765,
+                7,
+                &[(attr_ids::CPU, 0.0), (attr_ids::POWER, 1.0), (202, 50.0)],
+                &[16, 11, cpu_boost_eff],
+            ),
+        );
+        sde.types.insert(
+            99_202,
+            make_t(
+                99_202,
+                55,
+                7,
+                &[(attr_ids::CPU, 120.0), (attr_ids::POWER, 10.0)],
+                &[16, 12],
+            ),
+        );
+
+        let mut eng = ShipFittingEngine::from_sde(1, 99_200, &sde);
+        // Without co-processor, 120 CPU > 100 output -> typed InsufficientCpu error
+        let cpu_err = eng.fit_module_typed(202, 99_202, 27, &sde).unwrap_err();
+        assert!(matches!(cpu_err, FittingError::InsufficientCpu { .. }));
+        assert_eq!(cpu_err.error_code(), "NotEnoughCpu");
+        assert!(cpu_err.to_string().contains("Insufficient CPU"));
+
+        // Fit co-processor (+50% CPU => 150 CPU), then fit 120 CPU high-slot module
+        eng.fit_module_typed(201, 99_201, 11, &sde).unwrap();
+        eng.fit_module_typed(202, 99_202, 27, &sde).unwrap();
+
+        // Offlining co-processor forces module 202 offline and returns its ID (CMB-59)
+        let forced = eng.take_module_offline_typed(201, &sde).unwrap();
+        assert_eq!(forced, vec![202]);
+        assert_eq!(eng.modules[&202].state, ModuleState::Offline);
+
+        // Bring both back online, then unfit co-processor -> UnfitModuleOutcome reports forced_offline
+        eng.set_module_online_typed(201, &sde).unwrap();
+        eng.set_module_online_typed(202, &sde).unwrap();
+        let outcome = eng.unfit_module_typed(201, &sde).unwrap();
+        assert_eq!(outcome.removed.item_id, 201);
+        assert_eq!(outcome.forced_offline, vec![202]);
+        assert_eq!(eng.modules[&202].state, ModuleState::Offline);
+    }
+
+    #[test]
+    fn cmb81_rig_calibration_uses_evaluated_upgrade_capacity() {
+        let mut sde = SdeRegistry::with_canonical_seed();
+        let template = sde.types.get(&587).unwrap().clone();
+        let make_t = |tid: u32, gid: u32, cid: u32, attrs: &[(u16, f64)], effs: &[u16]| {
+            let mut t = template.clone();
+            t.type_id = tid;
+            t.group_id = gid;
+            t.category_id = cid;
+            t.name = format!("TestType{tid}");
+            t.default_attributes = attrs.iter().copied().collect();
+            t.effect_ids = effs.to_vec();
+            t
+        };
+        let cal_boost_eff = 9982_u16;
+        sde.effects.insert(
+            cal_boost_eff,
+            eve_sde::DogmaEffectType {
+                effect_id: cal_boost_eff,
+                name: "testCalibrationBonus".into(),
+                effect_category: 0,
+                modifiers: vec![EffectModifierSpec {
+                    domain: "shipID".into(),
+                    func: "ItemModifier".into(),
+                    modified_attribute_id: attr_ids::UPGRADE_CAPACITY,
+                    modifying_attribute_id: 9983,
+                    operator: 2, // ModAdd
+                    group_id: None,
+                    skill_type_id: None,
+                    effect_id: Some(cal_boost_eff),
+                }],
+                ..eve_sde::DogmaEffectType::default()
+            },
+        );
+        // Hull has base UPGRADE_CAPACITY = 300, passive effect adds +150 => evaluated 450
+        sde.types.insert(
+            99_300,
+            make_t(
+                99_300,
+                25,
+                6,
+                &[
+                    (attr_ids::RIG_SLOTS, 3.0),
+                    (attr_ids::RIG_SIZE, 1.0),
+                    (attr_ids::UPGRADE_CAPACITY, 300.0),
+                    (9983, 150.0),
+                ],
+                &[cal_boost_eff],
+            ),
+        );
+        sde.types.insert(
+            99_301,
+            make_t(
+                99_301,
+                773,
+                7,
+                &[
+                    (attr_ids::RIG_SIZE, 1.0),
+                    (attr_ids::UPGRADE_COST, 400.0),
+                ],
+                &[2663],
+            ),
+        );
+        sde.types.insert(
+            99_302,
+            make_t(
+                99_302,
+                773,
+                7,
+                &[
+                    (attr_ids::RIG_SIZE, 1.0),
+                    (attr_ids::UPGRADE_COST, 100.0),
+                ],
+                &[2663],
+            ),
+        );
+
+        sde.types.insert(
+            99_303,
+            make_t(
+                99_303,
+                773,
+                7,
+                &[
+                    (attr_ids::RIG_SIZE, 1.0),
+                    (attr_ids::UPGRADE_COST, 40.0),
+                ],
+                &[2663],
+            ),
+        );
+
+        let mut eng = ShipFittingEngine::from_sde(1, 99_300, &sde);
+        // 400 calibration exceeds base 300, but fits within evaluated 450!
+        eng.fit_module_with_state_typed(301, 99_301, 92, true, &sde)
+            .expect("rig must fit within evaluated UPGRADE_CAPACITY (450)");
+        // Fitting a second online 40-cal rig fits in remaining 50 without double-counting rig 301!
+        eng.fit_module_with_state_typed(303, 99_303, 93, true, &sde)
+            .expect("second rig must fit in remaining 50 calibration");
+
+        // Adding another 100 calibration exceeds remaining 10 -> typed InsufficientCalibration
+        let err = eng
+            .fit_module_with_state_typed(302, 99_302, 94, true, &sde)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FittingError::InsufficientCalibration {
+                need: 100.0,
+                available: 10.0,
+            }
+        );
+        assert_eq!(err.error_code(), "NotEnoughUpgradeCapacity");
     }
 }
 

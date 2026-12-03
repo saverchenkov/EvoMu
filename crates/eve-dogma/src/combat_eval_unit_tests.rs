@@ -940,10 +940,18 @@ fn get_module_falloff_applies_dogma_modifiers_and_td_disruption() {
     neut.modifiers.push(AttributeModifier {
         source_item_id: 9003,
         effect_id: None,
-        target_attribute_id: 2044,
+        target_attribute_id: ATTR_FALLOFF_EFFECTIVENESS,
         operator: ModifierOperator::PostPercent,
         value: -25.0,
         stacking_penalized: false,
     });
     assert!((get_module_falloff(&neut, &sde) - 6000.0).abs() < 1e-9);
+    // Direct evaluate_attribute_with_base evaluates modifiers without mutating base_attributes (CMB-60).
+    assert!(!neut.base_attributes.contains_key(&ATTR_FALLOFF_EFFECTIVENESS));
+    assert!(
+        (neut.evaluate_attribute_with_base(ATTR_FALLOFF_EFFECTIVENESS, 10_000.0, &sde) - 7500.0)
+            .abs()
+            < 1e-9
+    );
+    assert!(!neut.base_attributes.contains_key(&ATTR_FALLOFF_EFFECTIVENESS));
 }
