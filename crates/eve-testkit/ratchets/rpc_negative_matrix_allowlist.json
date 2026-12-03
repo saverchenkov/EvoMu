@@ -404,7 +404,7 @@
     "certificateMgr.GetAllShipCertificateRecommendations": "AuthRead",
     "certificateMgr.GetCertificateCategories": "AuthRead",
     "certificateMgr.GetCertificateClasses": "AuthRead",
-    "certificateMgr.GetCertificatesByCharacter": "DockedProtected",
+    "certificateMgr.GetCertificatesByCharacter": "AuthRead",
     "certificateMgr.GetMyCertificates": "AuthRead",
     "certificateMgr.GrantCertificate": "StrictProtected",
     "certificateMgr.UpdateCertificateFlags": "SelfScopedMutation",
