@@ -5399,21 +5399,28 @@ mod multi_role_unit_tests {
             1_200,
             0.0,
             Some(f64::NEG_INFINITY),
-            10.0,
+            Some(10.0),
         ));
         assert!(!is_pre_relocation_sim_timer_expired(
             true,
             1_200,
             0.0,
             Some(f64::NAN),
-            10.0,
+            Some(10.0),
+        ));
+        assert!(!is_pre_relocation_sim_timer_expired(
+            true,
+            1_200,
+            0.0,
+            Some(10.0),
+            Some(f64::NAN),
         ));
         assert!(is_pre_relocation_sim_timer_expired(
             true,
             1_200,
             0.0,
             Some(10.0),
-            1_210.0,
+            Some(1_210.0),
         ));
 
         ctx.db.with_mut_snapshot(|snap| {
@@ -5458,7 +5465,7 @@ mod multi_role_unit_tests {
                 &ctx.sde,
                 aid_done.instance_id,
                 now,
-                50.0,
+                Some(50.0),
             )
             .expect_err("completed runtime record must return SiteAlreadyCompleted");
             assert_eq!(err.code, "SiteAlreadyCompleted");
@@ -5490,7 +5497,7 @@ mod multi_role_unit_tests {
                 &ctx.sde,
                 aid_site_done.instance_id,
                 now,
-                50.0,
+                Some(50.0),
             )
             .expect_err("completed site record must return SiteAlreadyCompleted");
             assert_eq!(err.code, "SiteAlreadyCompleted");
@@ -5516,7 +5523,7 @@ mod multi_role_unit_tests {
                 &ctx.sde,
                 aid_failed.instance_id,
                 now,
-                50.0,
+                Some(50.0),
             )
             .expect_err("already failed site must preserve original failure");
             assert!(
@@ -5547,7 +5554,7 @@ mod multi_role_unit_tests {
                 &ctx.sde,
                 aid_not_expired.instance_id,
                 now,
-                15.0,
+                Some(15.0),
             )
             .expect("unexpired live record must return Ok(None)");
             assert!(outcome.is_none());
@@ -5725,6 +5732,194 @@ mod multi_role_unit_tests {
                 );
             }
         });
+    }
+
+    #[tokio::test]
+    async fn homefront_pocket_spawn_claim_commits_objective_balls_even_when_writeback_fails() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_161_i64;
+        let ship_id = 892_161_i64;
+        let _pilot = seed_hf_pilot(&ctx, 8261, pilot_id, ship_id, 621, sys_id, &[]).await;
+        let baseline_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+
+        // 1. EmergencyAid (`10_238`): fault `writeback_res` via `TxFaultPlan::FailAtCommit`.
+        //    `claim_res` must have atomically committed protectee + boss + escorts + outer balls
+        //    so damage/kill hooks and terminal despawn work cleanly with zero leaked balls.
+        let aid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238).expect("spawn Aid");
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aid.instance_id)
+                .unwrap();
+            rec.started = true;
+            rec.started_at_sec = ctx.now_unix();
+            rec.last_tick_sec = ctx.now_unix();
+            rec.entered_pilots.insert(pilot_id, HomefrontShipEligibilityRecord::default());
+        });
+        spawn_or_reconcile_pocket_entities_with_writeback_hook(
+            &ctx,
+            &sys_h,
+            aid.instance_id,
+            false,
+            || {
+                ctx.db
+                    .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+            },
+        );
+        let _ = sys_h.get_ball_snapshot(aid.beacon_ball_id).await;
+
+        let aid_rec = get_homefront_runtime_record(&ctx, aid.instance_id).unwrap();
+        assert!(aid_rec.pocket_spawned);
+        assert!(
+            !aid_rec.pocket_spawn_in_flight,
+            "Drop guard must release pocket_spawn_in_flight when writeback_res fails"
+        );
+        let protectee_id = match aid_rec.progress {
+            HomefrontProgressRecord::EmergencyAid {
+                protectee_ball_id, ..
+            } => protectee_ball_id,
+            _ => unreachable!(),
+        };
+        assert!(aid_rec.spawned_ball_ids.contains(&aid_rec.outer_beacon_ball_id));
+        assert!(aid_rec.spawned_ball_ids.contains(&aid_rec.outer_gate_ball_id));
+        assert!(aid_rec.spawned_ball_ids.contains(&aid_rec.dispatch_boss_ball_id));
+        assert!(
+            aid_rec.spawned_ball_ids.contains(&protectee_id),
+            "claim_res must commit protectee_ball_id into spawned_ball_ids before writeback"
+        );
+
+        let view_after_aid = sys_h.view();
+        assert!(
+            crate::services::pve_homefront_runtime::pocket_anchor_balls_present_in_view(
+                &aid_rec,
+                &view_after_aid
+            )
+        );
+        let mut partial_missing_protectee = aid_rec.clone();
+        partial_missing_protectee
+            .spawned_ball_ids
+            .retain(|&id| id != protectee_id);
+        assert!(
+            !crate::services::pve_homefront_runtime::pocket_anchor_balls_present_in_view(
+                &partial_missing_protectee,
+                &view_after_aid
+            ),
+            "pocket_anchor_balls_present_in_view must detect anchors missing from spawned_ball_ids"
+        );
+
+        let destroyed_aid = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            protectee_id,
+            Some(pilot_id),
+        )
+        .await;
+        assert!(
+            destroyed_aid.is_some(),
+            "protectee destruction must be handled even when writeback_res failed"
+        );
+        let _ = sys_h.get_ball_snapshot(protectee_id).await;
+        assert!(get_homefront_runtime_record(&ctx, aid.instance_id).unwrap().failed);
+        let after_aid_cleanup: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+        assert_eq!(
+            after_aid_cleanup, baseline_balls,
+            "failed EmergencyAid must despawn all outer + pocket balls with zero leaks"
+        );
+
+        // 2. TrafficStop (`10_705`): fault `writeback_res` via `TxFaultPlan::FailAtCommit`.
+        //    `claim_res` must commit station + all 6 smugglers + 3 civilians in `spawned_ball_ids`.
+        let traf = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_705).expect("spawn Traffic");
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&traf.instance_id)
+                .unwrap();
+            rec.started = true;
+            rec.started_at_sec = ctx.now_unix();
+            rec.last_tick_sec = ctx.now_unix();
+            rec.entered_pilots.insert(pilot_id, HomefrontShipEligibilityRecord::default());
+        });
+        spawn_or_reconcile_pocket_entities_with_writeback_hook(
+            &ctx,
+            &sys_h,
+            traf.instance_id,
+            false,
+            || {
+                ctx.db
+                    .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+            },
+        );
+        let _ = sys_h.get_ball_snapshot(traf.beacon_ball_id).await;
+
+        let traf_rec = get_homefront_runtime_record(&ctx, traf.instance_id).unwrap();
+        assert!(traf_rec.pocket_spawned && !traf_rec.pocket_spawn_in_flight);
+        let (station_id, smugglers, civilians) = match &traf_rec.progress {
+            HomefrontProgressRecord::TrafficStop {
+                station_ball_id,
+                smuggler_ball_ids,
+                civilian_ball_ids,
+                ..
+            } => (
+                *station_ball_id,
+                smuggler_ball_ids.clone(),
+                civilian_ball_ids.clone(),
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(smugglers.len(), 6);
+        assert_eq!(civilians.len(), 3);
+        assert!(traf_rec.spawned_ball_ids.contains(&station_id));
+        for &sid in &smugglers {
+            assert!(traf_rec.spawned_ball_ids.contains(&sid));
+        }
+        for &cid in &civilians {
+            assert!(traf_rec.spawned_ball_ids.contains(&cid));
+        }
+
+        let killed_smuggler = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            smugglers[0],
+            Some(pilot_id),
+        )
+        .await;
+        assert!(killed_smuggler.is_some());
+        let traf_mid = get_homefront_runtime_record(&ctx, traf.instance_id).unwrap();
+        assert!(matches!(
+            traf_mid.progress,
+            HomefrontProgressRecord::TrafficStop {
+                smugglers_destroyed: 1,
+                ..
+            }
+        ));
+
+        // 3. `collect_homefront_all_balls_for_despawn` includes non-Raid objective balls uniformly.
+        let sal = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_713).expect("spawn Salvage");
+        let sal_rec = get_homefront_runtime_record(&ctx, sal.instance_id).unwrap();
+        let sal_despawn = collect_homefront_all_balls_for_despawn(&sal_rec);
+        match &sal_rec.progress {
+            HomefrontProgressRecord::SalvageResearch {
+                werpost_ball_id,
+                wreck_ball_ids,
+                ..
+            } => {
+                assert!(sal_despawn.contains(werpost_ball_id));
+                for wid in wreck_ball_ids {
+                    assert!(sal_despawn.contains(wid));
+                }
+            }
+            _ => unreachable!(),
+        }
     }
 }
 

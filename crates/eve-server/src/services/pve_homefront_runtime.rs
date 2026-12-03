@@ -137,9 +137,8 @@ pub(super) fn pocket_anchor_balls_present_in_view(
     if rec.spawned_ball_ids.is_empty() {
         return false;
     }
-    if !view.balls.contains_key(&rec.outer_beacon_ball_id)
-        || !view.balls.contains_key(&rec.outer_gate_ball_id)
-    {
+    let has_anchor = |id: i64| view.balls.contains_key(&id) && rec.spawned_ball_ids.contains(&id);
+    if !has_anchor(rec.outer_beacon_ball_id) || !has_anchor(rec.outer_gate_ball_id) {
         return false;
     }
     if rec.spawned_ball_ids.contains(&rec.dispatch_boss_ball_id)
@@ -159,27 +158,24 @@ pub(super) fn pocket_anchor_balls_present_in_view(
             active_hauler_ball_id,
             ..
         } => {
-            view.balls.contains_key(freighter_ball_id)
-                && view.balls.contains_key(delivery_depot_ball_id)
-                && active_hauler_ball_id.is_none_or(|hid| view.balls.contains_key(&hid))
+            has_anchor(*freighter_ball_id)
+                && has_anchor(*delivery_depot_ball_id)
+                && active_hauler_ball_id.is_none_or(has_anchor)
         }
         HomefrontProgressRecord::EmergencyAid {
             protectee_ball_id, ..
-        } => view.balls.contains_key(protectee_ball_id),
+        } => has_anchor(*protectee_ball_id),
         HomefrontProgressRecord::MetaliminalMeteoroid {
             meteoroid_ball_id,
             remaining_units,
             ..
-        } => *remaining_units == 0 || view.balls.contains_key(meteoroid_ball_id),
+        } => *remaining_units == 0 || has_anchor(*meteoroid_ball_id),
         HomefrontProgressRecord::DreadAssault {
             dread_ball_id,
             base_ball_id,
             enemy_base_hp,
             ..
-        } => {
-            view.balls.contains_key(dread_ball_id)
-                && (*enemy_base_hp <= 0.0 || view.balls.contains_key(base_ball_id))
-        }
+        } => has_anchor(*dread_ball_id) && (*enemy_base_hp <= 0.0 || has_anchor(*base_ball_id)),
         HomefrontProgressRecord::AbyssalArtifactRecovery {
             rock_ball_ids,
             wave_hostile_ball_ids,
@@ -187,10 +183,10 @@ pub(super) fn pocket_anchor_balls_present_in_view(
             cache_ball_id,
             ..
         } => {
-            rock_ball_ids.iter().all(|id| view.balls.contains_key(id))
-                && wave_hostile_ball_ids.iter().all(|id| view.balls.contains_key(id))
-                && basileus_ball_id.is_none_or(|bid| view.balls.contains_key(&bid))
-                && cache_ball_id.is_none_or(|cid| view.balls.contains_key(&cid))
+            rock_ball_ids.iter().copied().all(has_anchor)
+                && wave_hostile_ball_ids.iter().copied().all(has_anchor)
+                && basileus_ball_id.is_none_or(has_anchor)
+                && cache_ball_id.is_none_or(has_anchor)
         }
         HomefrontProgressRecord::SuspiciousSignal {
             relay_ball_id,
@@ -198,22 +194,22 @@ pub(super) fn pocket_anchor_balls_present_in_view(
             relay_hp,
             ..
         } => {
-            (*relay_hp <= 0.0 || view.balls.contains_key(relay_ball_id))
-                && array_ball_ids.iter().all(|id| view.balls.contains_key(id))
+            (*relay_hp <= 0.0 || has_anchor(*relay_ball_id))
+                && array_ball_ids.iter().copied().all(has_anchor)
         }
         HomefrontProgressRecord::SalvageResearch {
             werpost_ball_id, ..
-        } => view.balls.contains_key(werpost_ball_id),
+        } => has_anchor(*werpost_ball_id),
         HomefrontProgressRecord::StabilizeRift { array_ball_ids, .. } => {
-            array_ball_ids.iter().all(|id| view.balls.contains_key(id))
+            array_ball_ids.iter().copied().all(has_anchor)
         }
         HomefrontProgressRecord::TrafficStop {
             station_ball_id,
             active_hauler_ball_ids,
             ..
         } => {
-            view.balls.contains_key(station_ball_id)
-                && active_hauler_ball_ids.iter().all(|id| view.balls.contains_key(id))
+            has_anchor(*station_ball_id)
+                && active_hauler_ball_ids.iter().copied().all(has_anchor)
         }
     }
 }
