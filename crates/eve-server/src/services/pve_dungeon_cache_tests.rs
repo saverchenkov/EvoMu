@@ -2645,3 +2645,141 @@ async fn get_combat_anomaly_instances_seasonal_cooldown_and_readonly_purity() {
         "docked read-only GetCombatAnomalyInstances must hide expired seasonal anomalies"
     );
 }
+
+#[tokio::test]
+async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_paths() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let kw = HashMap::new();
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_000_001;
+    let ship_id: i64 = 100_000_001;
+
+    // 1. PVE-084 / PVE-085: warp_to_content player-facing rejections carry ClientError::CustomInfo.
+    let mut sess = SessionState::new(71_517);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = None;
+    let err_no_sys = handle(&ctx, &mut sess, "custom_agency_provider", "warp_to_content", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("missing system");
+    assert_eq!(err_no_sys.code, "UnknownSolarSystem");
+    assert!(matches!(err_no_sys.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
+
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = None;
+    let err_no_ship = handle(&ctx, &mut sess, "custom_agency_provider", "warp_to_content", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("missing ship");
+    assert_eq!(err_no_ship.code, "NoActiveShip");
+    assert!(matches!(err_no_ship.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
+
+    sess.ship_id = Some(ship_id);
+    let err_bad_arg = handle(&ctx, &mut sess, "custom_agency_provider", "warp_to_content", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("missing arg");
+    assert_eq!(err_bad_arg.code, "InvalidArgument");
+    assert!(matches!(err_bad_arg.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
+
+    // Unscanned cosmic signature rejects with SignatureNotScanned + CustomInfo.
+    let sig_iid = crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        let now = crate::services::pve_exploration::now_sec(reg);
+        let site = crate::services::pve_exploration::PveSiteInstance {
+            site_id: "SIG-UNSCANNED-1".into(),
+            dungeon_id: 2134,
+            dungeon_name: "Unscanned Relic".into(),
+            solar_system_id: sys_id,
+            site_category: "Relic".into(),
+            position: [500_000_000.0, 0.0, 0.0],
+            probe_required: true,
+            created_unix: now,
+            lifetime_seconds: 86_400,
+            ..Default::default()
+        };
+        let iid = reg.exploration_site_id(&site).as_i64();
+        reg.sites_by_system.entry(sys_id).or_default().push(site);
+        iid
+    });
+    let err_unscanned = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::Integer(sig_iid)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("unscanned signature");
+    assert_eq!(err_unscanned.code, "SignatureNotScanned");
+    assert!(matches!(
+        err_unscanned.client_error.as_deref(),
+        Some(eve_proto::ClientError::CustomInfo(_))
+    ));
+
+    // 2. PVE-086: Both already-seeded and unseeded cold-mining warp paths fail with ShipNotInSpace
+    // when the ship ball is absent from Ballpark (never bypassing ship-in-space check).
+    let (cold_ore_sys, cold_ore_did) = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .find_map(|sid| {
+            deterministic_unseeded_ore_anomaly_dungeons(&ctx.sde, sid)
+                .into_iter()
+                .next()
+                .map(|did| (sid, did))
+        })
+        .expect("SDE has at least one system with deterministic ore anomaly");
+    sess.solar_system_id = Some(cold_ore_sys);
+    let cold_ore_iid = deterministic_mining_instance_id(cold_ore_did, cold_ore_sys);
+    let err_unseeded_no_ball = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::Integer(cold_ore_iid)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("unseeded warp without ship ball must fail closed");
+    assert_eq!(err_unseeded_no_ball.code, "ShipNotInSpace");
+    sess.solar_system_id = Some(sys_id);
+
+    // Seed an exploration anomaly -> already-seeded branch also fails closed with ShipNotInSpace.
+    crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        let now = crate::services::pve_exploration::now_sec(reg);
+        reg.seeded_systems.insert(sys_id, true);
+        reg.sites_by_system.entry(sys_id).or_default().push(
+            crate::services::pve_exploration::PveSiteInstance {
+                site_id: "SEEDED-WARP-CHK".into(),
+                dungeon_id: 2134,
+                dungeon_name: "Guristas Hideaway".into(),
+                solar_system_id: sys_id,
+                site_category: "CombatAnomaly".into(),
+                position: [500_000_000.0, 0.0, 0.0],
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                ..Default::default()
+            },
+        );
+    });
+    let seeded_iid = registry_instance_id("SEEDED-WARP-CHK");
+    let err_seeded_no_ball = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::Integer(seeded_iid)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("seeded warp without ship ball must fail closed");
+    assert_eq!(err_seeded_no_ball.code, "ShipNotInSpace");
+}

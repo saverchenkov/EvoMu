@@ -234,9 +234,18 @@ async fn ensure_seeded_covers_all_factions_special_wh_unknown_sys_and_preexistin
             ..Default::default()
         });
         reg.sites_by_system.entry(first_sys).or_default().push(PveSiteInstance {
+            site_id: "ACTIVE-NON-EXP".into(),
+            site_category: "CombatAnomaly".into(),
+            solar_system_id: first_sys,
+            current_wave: 2,
+            total_waves: 3,
+            ..Default::default()
+        });
+        reg.sites_by_system.entry(first_sys).or_default().push(PveSiteInstance {
             site_id: "OLD-NON-EXP".into(),
             site_category: "CombatAnomaly".into(),
             solar_system_id: first_sys,
+            cleared: true,
             ..Default::default()
         });
     });
@@ -245,10 +254,12 @@ async fn ensure_seeded_covers_all_factions_special_wh_unknown_sys_and_preexistin
         ensure_system_pve_sites_seeded(&ctx, sys_id).await;
     }
 
-    // Verify Expedition site kept and non-Expedition replaced; pre-existing anom/sig not duplicated
+    // Verify Expedition and live non-Expedition sites are preserved (`PVE-155`) while cleared sites
+    // are pruned; pre-existing anom/sig are not duplicated.
     with_pve_exploration_reg(&ctx, |reg| {
         let sites = &reg.sites_by_system[&first_sys];
         assert!(sites.iter().any(|s| s.site_id == "EXP-KEEP"));
+        assert!(sites.iter().any(|s| s.site_id == "ACTIVE-NON-EXP"));
         assert!(!sites.iter().any(|s| s.site_id == "OLD-NON-EXP"));
     });
     ctx.db.with_snapshot(|snap| {

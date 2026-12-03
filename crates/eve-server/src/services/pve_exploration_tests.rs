@@ -665,7 +665,8 @@ async fn anomaly_query_incursion_seeding_and_dungeon_id_gate_alias() {
     }
     if eligible_const != 0 {
         assert!(!is_naturally_seedable_incursion_site(&ctx, eligible_inc_sys, "INC-bogus-5164"));
-        assert!(is_naturally_seedable_incursion_site(&ctx, eligible_inc_sys, "INC-5164"));
+        assert!(!is_naturally_seedable_incursion_site(&ctx, eligible_inc_sys, "INC-5164"));
+        assert!(!is_naturally_seedable_incursion_site(&ctx, eligible_inc_sys, "INC-VG-5165"));
         assert!(is_naturally_seedable_incursion_site(
             &ctx,
             eligible_inc_sys,
@@ -1889,5 +1890,305 @@ async fn bf01_pve_exploration_rejects_active_upwell_structure_control() {
             .expect("handled")
             .unwrap_err();
         assert_eq!(err.code, "NotInSpace", "{svc}.{method}");
+    }
+}
+
+#[tokio::test]
+async fn track1_pve_exploration_cache_restrictions_ids_redaction_and_exact_incursion() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_776_200_000)));
+    let kw = HashMap::new();
+
+    let jita: SolarSystemId = 30_000_142;
+    let perimeter: SolarSystemId = 30_000_144;
+    let char_id: i64 = 90_000_001;
+    let ship_id: i64 = 100_000_001;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = jita;
+            ch.active_ship_id = ship_id;
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = jita as i64;
+        }
+    });
+    let mut sess = SessionState::new(71_516);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(jita);
+    sess.ship_id = Some(ship_id);
+
+    // Seed Perimeter with a public CombatAnomaly and a private Expedition site.
+    with_pve_exploration_reg(&ctx, |reg| {
+        let now = now_sec(reg);
+        reg.seeded_systems.insert(perimeter, true);
+        reg.sites_by_system.insert(
+            perimeter,
+            vec![
+                PveSiteInstance {
+                    site_id: "PVE-REMOTE-ANOM".into(),
+                    dungeon_id: 2134,
+                    dungeon_name: "Guristas Hideaway".into(),
+                    solar_system_id: perimeter,
+                    site_category: "CombatAnomaly".into(),
+                    position: [50_000_000_000.0, 0.0, 0.0],
+                    current_room: 1,
+                    total_rooms: 1,
+                    current_wave: 2,
+                    total_waves: 3,
+                    active_npc_ball_ids: vec![77_001, 77_002],
+                    created_unix: now,
+                    lifetime_seconds: 86_400,
+                    ..Default::default()
+                },
+                PveSiteInstance {
+                    site_id: "EXP-999-1".into(),
+                    dungeon_id: 1420,
+                    dungeon_name: "Private Escalation".into(),
+                    solar_system_id: perimeter,
+                    site_category: "Expedition".into(),
+                    position: [60_000_000_000.0, 0.0, 0.0],
+                    current_room: 1,
+                    total_rooms: 1,
+                    current_wave: 1,
+                    total_waves: 2,
+                    active_npc_ball_ids: vec![77_003],
+                    created_unix: now,
+                    lifetime_seconds: 86_400,
+                    expedition_instance_id: Some(999),
+                    ..Default::default()
+                },
+            ],
+        );
+        reg.escalations_by_char.entry(char_id).or_default().push(
+            crate::services::pve_expeditions::EscalatingPathEntry {
+                instance_id: 999,
+                character_id: char_id,
+                source_dungeon_id: 2134,
+                expedition_dungeon_id: 1420,
+                expedition_name: "Private Escalation".into(),
+                destination_solar_system_id: perimeter,
+                step_index: 1,
+                total_steps: 2,
+                journal_text: String::new(),
+                created_at_sec: now,
+                expires_at_sec: now + 86_400,
+                dungeons_entered: Vec::new(),
+                journal_entry_template_id: 0,
+            },
+        );
+    });
+
+    // PVE-066 / PVE-156: repeated read-only calls hit the snapshot-verified registry cache with 0 re-parses.
+    let _ = handle_pve_exploration(
+        &ctx,
+        &mut sess,
+        "scanSvc",
+        "GetCombatAnomalyInstances",
+        &[PyRep::Integer(i64::from(perimeter))],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("first remote read");
+    let parses_after_warm = pve_exploration_reg_deser_count(&ctx.db);
+    let PyRep::List(remote_rows) = handle_pve_exploration(
+        &ctx,
+        &mut sess,
+        "scanSvc",
+        "GetCombatAnomalyInstances",
+        &[PyRep::Integer(i64::from(perimeter))],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("cached remote read") else {
+        panic!("expected list");
+    };
+    let _ = crate::services::pve_expeditions::get_my_escalating_path_details_rowset(&ctx, char_id);
+    assert_eq!(
+        pve_exploration_reg_deser_count(&ctx.db),
+        parses_after_warm,
+        "PVE-066/PVE-156: repeated reads on unchanged snapshot must perform zero JSON re-parses"
+    );
+
+    // PVE-073: remote non-GM caller gets redacted live wave/NPC fields and no private Expedition rows.
+    assert_eq!(remote_rows.len(), 1, "remote non-GM must not see private Expeditions");
+    assert_eq!(remote_rows[0].dict_get("siteID"), Some(&PyRep::String("PVE-REMOTE-ANOM".into())));
+    assert_eq!(remote_rows[0].dict_get("currentWave"), Some(&PyRep::None));
+    assert_eq!(remote_rows[0].dict_get("totalWaves"), Some(&PyRep::None));
+    assert_eq!(remote_rows[0].dict_get("activeNpcBallIDs"), Some(&PyRep::List(Vec::new())));
+
+    // Same-system caller sees full live wave/NPC state.
+    sess.solar_system_id = Some(perimeter);
+    let PyRep::List(local_rows) = handle_pve_exploration(
+        &ctx,
+        &mut sess,
+        "scanSvc",
+        "GetCombatAnomalyInstances",
+        &[PyRep::Integer(i64::from(perimeter))],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("local read") else {
+        panic!("expected list");
+    };
+    assert_eq!(local_rows.len(), 2);
+    let local_anom = local_rows
+        .iter()
+        .find(|r| r.dict_get("siteID") == Some(&PyRep::String("PVE-REMOTE-ANOM".into())))
+        .expect("local anom");
+    assert_eq!(local_anom.dict_get("currentWave"), Some(&PyRep::Integer(2)));
+    assert_eq!(local_anom.dict_get("totalWaves"), Some(&PyRep::Integer(3)));
+    assert_eq!(
+        local_anom.dict_get("activeNpcBallIDs"),
+        Some(&PyRep::List(vec![PyRep::Integer(77_001), PyRep::Integer(77_002)]))
+    );
+
+    // PVE-069: shipless GetDungeonShipRestrictions never fabricates a Rifter (587),
+    // CanEnterDungeonInCurrentShip rejects missing ship item with ShipNotFound,
+    // and non-DED SDE dungeons return Unrestricted instead of DED-3.
+    sess.solar_system_id = Some(jita);
+    sess.ship_id = None;
+    let shipless_reply = handle_pve_exploration(
+        &ctx,
+        &mut sess,
+        "keeper",
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(3)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("shipless restrictions query");
+    assert_eq!(shipless_reply.dict_get("shipTypeID"), Some(&PyRep::None));
+    assert_eq!(shipless_reply.dict_get("canEnter"), Some(&PyRep::Bool(false)));
+
+    let no_ship_err = handle_pve_exploration(
+        &ctx,
+        &mut sess,
+        "keeper",
+        "CanEnterDungeonInCurrentShip",
+        &[PyRep::Integer(3)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("shipless CanEnterDungeonInCurrentShip must fail closed");
+    assert_eq!(no_ship_err.code, "NoActiveShip");
+
+    sess.ship_id = Some(999_888_777);
+    let missing_ship_err = handle_pve_exploration(
+        &ctx,
+        &mut sess,
+        "keeper",
+        "CanEnterDungeonInCurrentShip",
+        &[PyRep::Integer(3)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("missing ship item CanEnterDungeonInCurrentShip must fail closed");
+    assert_eq!(missing_ship_err.code, "ShipNotFound");
+
+    sess.ship_id = Some(ship_id);
+    // Dungeon 2134 ("Guristas Hideaway") is a non-DED combat anomaly -> must be Unrestricted, not DED-3.
+    let non_ded_reply = handle_pve_exploration(
+        &ctx,
+        &mut sess,
+        "keeper",
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(2134)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("non-DED dungeon restrictions");
+    assert_eq!(non_ded_reply.dict_get("dedRating"), Some(&PyRep::Integer(0)));
+    assert_eq!(non_ded_reply.dict_get("maxShipMass"), Some(&PyRep::None));
+    assert_eq!(
+        non_ded_reply.dict_get("restrictionDescription"),
+        Some(&PyRep::String("No ship class restrictions".into()))
+    );
+    assert_eq!(non_ded_reply.dict_get("canEnter"), Some(&PyRep::Bool(true)));
+
+    // PVE-070: ordinary in-space ball/item colliding with legacy 710_000..720_000 / 720_000..730_000
+    // range must fall through (None) rather than misclassifying as special dungeon completion.
+    let colliding_ball_id: i64 = 715_432;
+    let jita_handle = ctx.systems.get_or_spawn(jita);
+    let _ = jita_handle
+        .spawn_ball(eve_destiny::Ball {
+            id: colliding_ball_id,
+            type_id: 23,
+            position: glam::DVec3::new(500.0, 0.0, 0.0),
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1_000.0,
+            radius: 10.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await;
+    assert!(
+        handle_pve_exploration(
+            &ctx,
+            &mut sess,
+            "keeper",
+            "ActivateAccelerationGate",
+            &[PyRep::Integer(colliding_ball_id)],
+            &kw,
+        )
+        .await
+        .is_none(),
+        "PVE-070: ordinary in-space ball in legacy numeric range must not be hijacked as a special site"
+    );
+
+    // PVE-071: ActivateAccelerationGate rejects fuzzy suffix INC-* even when the incursion is seeded.
+    let const_id = crate::services::pve_incursion_lifecycle::eligible_incursion_constellations(&ctx)[0].0;
+    let (vg_sys, vg_did) = crate::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        crate::services::pve_incursion_sites::seed_incursion_for_constellation(&ctx, reg, const_id);
+        let vg = reg.incursions[&const_id]
+            .sites
+            .iter()
+            .find(|s| s.tier == "Vanguard")
+            .expect("vanguard site");
+        (vg.solar_system_id, vg.dungeon_id)
+    });
+    sess.solar_system_id = Some(vg_sys);
+    let vg_h = ctx.systems.get_or_spawn(vg_sys);
+    let _ = vg_h
+        .spawn_ball(eve_destiny::Ball {
+            id: ship_id,
+            type_id: 587,
+            position: glam::DVec3::ZERO,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await;
+    for fuzzy in [format!("INC-{vg_did}"), format!("INC-VG-{vg_did}")] {
+        let err = handle_pve_exploration(
+            &ctx,
+            &mut sess,
+            "keeper",
+            "ActivateAccelerationGate",
+            &[PyRep::String(fuzzy.clone())],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect_err("PVE-071: fuzzy INC-* suffix must reject on ActivateAccelerationGate");
+        assert_eq!(err.code, "DungeonNotFound", "fuzzy={fuzzy}");
     }
 }

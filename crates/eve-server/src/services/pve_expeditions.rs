@@ -15,8 +15,8 @@ use crate::router::ServerContext;
 use eve_db::lock_rank::AnyRwLock;
 use eve_machonet::SessionState;
 use crate::services::pve_exploration::{
-    build_wave_npc_balls_in_snap, next_pve_seq, now_sec, with_pve_exploration_reg_snap_db,
-    ExplorationSiteId, PveExplorationRegistry, PveSiteInstance,
+    build_wave_npc_balls_in_snap, next_pve_seq, now_sec, pve_custom_info_err, PveRpcErrorCode,
+    with_pve_exploration_reg_snap_db, ExplorationSiteId, PveExplorationRegistry, PveSiteInstance,
 };
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::SolarSystemId;
@@ -128,9 +128,93 @@ pub fn expedition_dungeon_for_step(base_dungeon_id: u32, step_index: u8) -> u32 
     base_dungeon_id + (step_index.saturating_sub(1) as u32)
 }
 
+/// Per-site escalation probability derived from site category, DED rating, and SDE dungeon
+/// metadata (`PVE-075`).
+///
+/// Replaces the flat `0.20` roll with differentiated rates across combat anomaly tiers,
+/// combat signatures, and DED complexes while returning `0.0` for non-escalating site kinds.
+pub fn escalation_chance_for_site(
+    sde: &eve_sde::SdeRegistry,
+    site_category: &str,
+    dungeon_id: u32,
+    ded_rating: Option<u8>,
+) -> f64 {
+    const DED_LOW_CHANCE: f64 = 0.12;
+    const DED_MID_CHANCE: f64 = 0.18;
+    const DED_HIGH_CHANCE: f64 = 0.25;
+    const ANOM_HIDEAWAY_CHANCE: f64 = 0.15;
+    const ANOM_BURROW_REFUGE_DEN_CHANCE: f64 = 0.18;
+    const ANOM_RALLY_PORT_HUB_CHANCE: f64 = 0.20;
+    const ANOM_HAVEN_CHANCE: f64 = 0.22;
+    const ANOM_SANCTUM_CHANCE: f64 = 0.25;
+    const COMBAT_SIGNATURE_BASE_CHANCE: f64 = 0.20;
+    const COMBAT_SIGNATURE_HIGH_CHANCE: f64 = 0.24;
+
+    if let Some(rating) = ded_rating.filter(|_| site_category == "DED") {
+        return match rating {
+            1..=3 => DED_LOW_CHANCE,
+            4..=6 => DED_MID_CHANCE,
+            _ => DED_HIGH_CHANCE,
+        };
+    }
+    match site_category {
+        "DED" => DED_MID_CHANCE,
+        "CombatAnomaly" => {
+            let lower = sde
+                .dungeons
+                .get(&dungeon_id)
+                .map(|d| d.name.to_ascii_lowercase())
+                .unwrap_or_default();
+            if lower.contains("sanctum") {
+                ANOM_SANCTUM_CHANCE
+            } else if lower.contains("haven") {
+                ANOM_HAVEN_CHANCE
+            } else if lower.contains("rally point")
+                || lower.contains("port")
+                || lower.contains("hub")
+                || lower.contains("vigil")
+            {
+                ANOM_RALLY_PORT_HUB_CHANCE
+            } else if lower.contains("burrow")
+                || lower.contains("refuge")
+                || lower.contains("den")
+                || lower.contains("yard")
+                || lower.contains("watch")
+            {
+                ANOM_BURROW_REFUGE_DEN_CHANCE
+            } else {
+                ANOM_HIDEAWAY_CHANCE
+            }
+        }
+        "CombatSignature" => {
+            let diff = sde
+                .dungeons
+                .get(&dungeon_id)
+                .and_then(|d| d.difficulty)
+                .unwrap_or(0);
+            if diff >= 5 {
+                COMBAT_SIGNATURE_HIGH_CHANCE
+            } else {
+                COMBAT_SIGNATURE_BASE_CHANCE
+            }
+        }
+        _ => 0.0,
+    }
+}
+
+pub fn roll_escalation_chance_for_site(
+    rng: &crate::rng::MechanicRng,
+    sde: &eve_sde::SdeRegistry,
+    site_category: &str,
+    dungeon_id: u32,
+    ded_rating: Option<u8>,
+) -> bool {
+    let chance = escalation_chance_for_site(sde, site_category, dungeon_id, ded_rating);
+    chance > 0.0 && rng.roll(chance)
+}
+
 pub fn roll_escalation_chance(ctx: &ServerContext) -> bool {
-    // DERIVED: 20% escalation roll on completion of combat anomaly/signature/DED complex.
-    ctx.mechanic_rng.roll(0.20)
+    roll_escalation_chance_for_site(&ctx.mechanic_rng, &ctx.sde, "CombatSignature", 0, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1272,8 +1356,8 @@ pub async fn validate_and_advance_pve_site_room(
         )
         .await?;
     }
-    enum ValidateRoomLookup {
-        Expired(crate::services::pve_exploration::ExpiredSitePruneResult),
+    enum ValidateRoomRead {
+        NeedsExpiryPrune(String),
         Ready {
             rating_to_check: Option<u8>,
             sleeper_info: Option<(
@@ -1286,7 +1370,7 @@ pub async fn validate_and_advance_pve_site_room(
         },
     }
     let mut site_id = raw_site_id.to_string();
-    let lookup = crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
+    let read_lookup = crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
         let now = now_sec(reg);
         let key = crate::services::pve_exploration::ExplorationSiteKeyRef(&site_id);
         let live_site = reg.sites_by_system.get(&sys_id).and_then(|l| {
@@ -1305,20 +1389,11 @@ pub async fn validate_and_advance_pve_site_room(
                 })
                 .map(|s| s.site_id.clone());
             if let Some(exp_sid) = expired_sid {
-                if let Some(pruned) =
-                    crate::services::pve_exploration::expire_and_prune_site_in_reg(
-                        reg, sys_id, &exp_sid, now,
-                    )
-                {
-                    return ValidateRoomLookup::Expired(pruned);
-                }
+                return ValidateRoomRead::NeedsExpiryPrune(exp_sid);
             }
         }
-        let site = reg.sites_by_system.get(&sys_id).and_then(|l| {
-            crate::services::pve_exploration::find_site_by_canonical_key_in_reg(reg, l, key, now)
-        });
-        let r = site.and_then(|s| s.ded_rating);
-        let s_info = site.and_then(|s| {
+        let r = live_site.and_then(|s| s.ded_rating);
+        let s_info = live_site.and_then(|s| {
             if s.site_category == "SleeperCache" {
                 let tier = crate::services::pve_sleeper_caches::sleeper_cache_tier_for_dungeon(
                     s.dungeon_id,
@@ -1329,21 +1404,30 @@ pub async fn validate_and_advance_pve_site_room(
                 None
             }
         });
-        let pos = site.map(|s| s.position);
-        ValidateRoomLookup::Ready {
+        let pos = live_site.map(|s| s.position);
+        ValidateRoomRead::Ready {
             rating_to_check: r,
             sleeper_info: s_info,
             site_pos_opt: pos,
-            canonical_site_id: site.map(|s| s.site_id.clone()),
+            canonical_site_id: live_site.map(|s| s.site_id.clone()),
         }
     });
-    let (rating_to_check, sleeper_info, site_pos_opt, canonical_site_id) = match lookup {
-        ValidateRoomLookup::Expired(pruned) => {
-            return Err(
-                crate::services::pve_exploration::reject_expired_site_prune(ctx, pruned).await,
-            );
+    let (rating_to_check, sleeper_info, site_pos_opt, canonical_site_id) = match read_lookup {
+        ValidateRoomRead::NeedsExpiryPrune(exp_sid) => {
+            let pruned_opt = crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
+                let now = now_sec(reg);
+                crate::services::pve_exploration::expire_and_prune_site_in_reg(
+                    reg, sys_id, &exp_sid, now,
+                )
+            });
+            if let Some(pruned) = pruned_opt {
+                return Err(
+                    crate::services::pve_exploration::reject_expired_site_prune(ctx, pruned).await,
+                );
+            }
+            (None, None, None, None)
         }
-        ValidateRoomLookup::Ready {
+        ValidateRoomRead::Ready {
             rating_to_check,
             sleeper_info,
             site_pos_opt,
@@ -1366,48 +1450,44 @@ pub async fn validate_and_advance_pve_site_room(
             })
         });
         let Some((ship_tid, mass)) = ship else {
-            return Err(BridgeRpcError {
-                code: "ShipNotFound".into(),
-                message: "Acceleration gate activation requires an active ship item with an SDE hull type".into(),
-                client_error: None,
-            });
+            return Err(pve_custom_info_err(PveRpcErrorCode::ShipNotFound,
+                "Acceleration gate activation requires an active ship item with an SDE hull type",
+            ));
         };
         crate::services::pve_exploration_sites::check_ded_gate_ship_allowed(
             &ctx.sde, rating, ship_tid, mass,
         )?;
     }
 
+    let mut cached_ship_ball_type: Option<u32> = None;
     if let Some(site_pos) = site_pos_opt {
-        let ship_pos = match session.ship_id {
+        let ship_ball = match session.ship_id {
             Some(sid) => match ctx.systems.get_handle(sys_id) {
-                Some(h) => h.get_ball_snapshot(sid).await.ok().flatten().map(|(_, b)| b.position),
+                Some(h) => h.get_ball_snapshot(sid).await.ok().flatten().map(|(_, b)| b),
                 None => None,
             },
             None => None,
         };
-        if let Some(ship_pos) = ship_pos {
-            let dist = ship_pos.distance(glam::DVec3::from_array(site_pos));
+        if let Some(ball) = ship_ball {
+            cached_ship_ball_type = Some(ball.type_id);
+            let dist = ball.position.distance(glam::DVec3::from_array(site_pos));
             if dist > 2_500.0 {
-                return Err(BridgeRpcError {
-                    code: "GateOutOfRange".into(),
-                    message: format!(
+                return Err(pve_custom_info_err(PveRpcErrorCode::GateOutOfRange,
+                    format!(
                         "Pilot is {dist:.1}m from acceleration gate; must be within 2,500m to activate"
                     ),
-                    client_error: None,
-                });
+                ));
             }
         } else if session.ship_id.is_none() || rating_to_check.is_some() || sleeper_info.is_some()
         {
-            return Err(BridgeRpcError {
-                code: "NotInSpace".into(),
-                message: "Acceleration gate activation requires the pilot's ship in space".into(),
-                client_error: None,
-            });
+            return Err(pve_custom_info_err(PveRpcErrorCode::NotInSpace,
+                "Acceleration gate activation requires the pilot's ship in space",
+            ));
         }
     }
 
     if let Some((tier, stabilized, site_clone)) = sleeper_info {
-        let (grp, mass) = session
+        let hull = session
             .ship_id
             .and_then(|sid| {
                 ctx.db.with_snapshot(|snap| {
@@ -1417,7 +1497,16 @@ pub async fn validate_and_advance_pve_site_room(
                         .map(|t| (t.group_id, t.mass))
                 })
             })
-            .unwrap_or((25, 1_000_000.0));
+            .or_else(|| {
+                cached_ship_ball_type
+                    .and_then(|tid| ctx.sde.types.get(&tid))
+                    .map(|t| (t.group_id, t.mass))
+            });
+        let Some((grp, mass)) = hull else {
+            return Err(pve_custom_info_err(PveRpcErrorCode::ShipNotFound,
+                "Sleeper Cache gate activation requires an active ship with an SDE hull type",
+            ));
+        };
         crate::services::pve_sleeper_caches::validate_sleeper_cache_passage(
             tier, stabilized, grp, mass,
         )?;
@@ -1430,51 +1519,34 @@ pub async fn validate_and_advance_pve_site_room(
         .await;
     }
 
-    let out = crate::services::pve_exploration::advance_site_wave_or_complete(
+    let (out, meta) = crate::services::pve_exploration_sites::advance_site_wave_or_complete_with_meta(
         ctx, session, sys_id, &site_id,
     )
     .await?;
 
     if let Some(char_id) = session.character_id {
-        let info = crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
-            reg.sites_by_system
-                .get(&sys_id)
-                .and_then(|l| l.iter().find(|s| s.site_id == site_id))
-                .map(|s| {
-                    (
-                        s.dungeon_id,
-                        s.site_category.clone(),
-                        s.dungeon_name.clone(),
-                        s.position,
-                        s.current_wave,
-                        s.total_waves,
-                        s.cleared,
-                        s.created_unix,
-                        s.lifetime_seconds,
-                        s.expedition_instance_id,
-                    )
-                })
-        });
-        if let Some((did, cat, dname, spos, cw, tw, clr, cu, ls, exp_inst)) = info {
-            let life = if ls == 0 { 86_400 } else { ls };
-            let exp_ft = ((cu.saturating_add(life) as i64) + 11_644_473_600) * 10_000_000;
-            let fallback_room_id = i64::from(did.max(1)) * 100 + i64::from(cw);
-            crate::services::notify_emitters_space_dungeons::emit_dungeon_progression_notifications(
-                ctx,
-                char_id,
-                sys_id,
-                &cat,
-                &dname,
-                i64::from(did),
-                exp_inst.unwrap_or(fallback_room_id),
-                fallback_room_id,
-                spos,
-                cw,
-                tw,
-                clr,
-                exp_ft,
-            );
-        }
+        let life = if meta.lifetime_seconds == 0 {
+            86_400
+        } else {
+            meta.lifetime_seconds
+        };
+        let exp_ft = ((meta.created_unix.saturating_add(life) as i64) + 11_644_473_600) * 10_000_000;
+        let fallback_room_id = i64::from(meta.dungeon_id.max(1)) * 100 + i64::from(meta.current_wave);
+        crate::services::notify_emitters_space_dungeons::emit_dungeon_progression_notifications(
+            ctx,
+            char_id,
+            sys_id,
+            &meta.site_category,
+            &meta.dungeon_name,
+            i64::from(meta.dungeon_id),
+            meta.expedition_instance_id.unwrap_or(fallback_room_id),
+            fallback_room_id,
+            meta.position,
+            meta.current_wave,
+            meta.total_waves,
+            meta.cleared,
+            exp_ft,
+        );
     }
     Ok(out)
 }
@@ -1485,86 +1557,124 @@ pub fn enter_combat_anomaly_site(
     sys_id: SolarSystemId,
     site_id: &str,
 ) -> Result<PyRep, BridgeRpcError> {
+    enum EnterSiteRead {
+        NotFound,
+        Cleared,
+        NeedsWrite,
+        Active(PveSiteInstance),
+    }
     enum EnterSiteLookup {
         NotFound,
         Cleared,
         Expired(crate::services::pve_exploration::ExpiredSitePruneResult),
         Active(PveSiteInstance),
     }
-    let lookup = crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
+    let read_res = crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
         let now = now_sec(reg);
-        let matched = reg.sites_by_system.get(&sys_id).and_then(|l| {
+        let Some(site) = reg.sites_by_system.get(&sys_id).and_then(|l| {
             crate::services::pve_exploration::find_site_by_canonical_key_any_state_in_reg(
                 reg,
                 l,
                 crate::services::pve_exploration::ExplorationSiteKeyRef(site_id),
                 now,
             )
-            .map(|s| {
-                (
-                    s.site_id.clone(),
-                    s.cleared,
-                    crate::services::pve_exploration::is_site_expired_in_reg(reg, s, now),
-                    s.clone(),
-                )
-            })
-        });
-        let Some((matched_sid, cleared, expired, site)) = matched else {
-            return EnterSiteLookup::NotFound;
+        }) else {
+            return EnterSiteRead::NotFound;
         };
-        if cleared {
-            return EnterSiteLookup::Cleared;
+        if site.cleared {
+            return EnterSiteRead::Cleared;
         }
-        if expired {
-            return match crate::services::pve_exploration::expire_and_prune_site_in_reg(
-                reg,
-                sys_id,
-                &matched_sid,
-                now,
-            ) {
-                Some(pruned) => EnterSiteLookup::Expired(pruned),
-                None => EnterSiteLookup::NotFound,
-            };
+        if crate::services::pve_exploration::is_site_expired_in_reg(reg, site, now) {
+            return EnterSiteRead::NeedsWrite;
         }
-        if let Some(list) = reg.escalations_by_char.get_mut(&char_id) {
-            for esc in list.iter_mut() {
-                if !is_escalation_entry_expired(esc, now)
+        let needs_esc_mark = reg.escalations_by_char.get(&char_id).is_some_and(|list| {
+            list.iter().any(|esc| {
+                !is_escalation_entry_expired(esc, now)
                     && (site.expedition_instance_id == Some(esc.instance_id)
                         || (esc.destination_solar_system_id == sys_id
                             && esc.expedition_dungeon_id == site.dungeon_id))
                     && !esc.dungeons_entered.contains(&site.dungeon_id)
-                {
-                    esc.dungeons_entered.push(site.dungeon_id);
+            })
+        });
+        if needs_esc_mark {
+            EnterSiteRead::NeedsWrite
+        } else {
+            EnterSiteRead::Active(site.clone())
+        }
+    });
+    let lookup = match read_res {
+        EnterSiteRead::NotFound => EnterSiteLookup::NotFound,
+        EnterSiteRead::Cleared => EnterSiteLookup::Cleared,
+        EnterSiteRead::Active(site) => EnterSiteLookup::Active(site),
+        EnterSiteRead::NeedsWrite => crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
+            let now = now_sec(reg);
+            let matched = reg.sites_by_system.get(&sys_id).and_then(|l| {
+                crate::services::pve_exploration::find_site_by_canonical_key_any_state_in_reg(
+                    reg,
+                    l,
+                    crate::services::pve_exploration::ExplorationSiteKeyRef(site_id),
+                    now,
+                )
+                .map(|s| {
+                    (
+                        s.site_id.clone(),
+                        s.cleared,
+                        crate::services::pve_exploration::is_site_expired_in_reg(reg, s, now),
+                        s.clone(),
+                    )
+                })
+            });
+            let Some((matched_sid, cleared, expired, site)) = matched else {
+                return EnterSiteLookup::NotFound;
+            };
+            if cleared {
+                return EnterSiteLookup::Cleared;
+            }
+            if expired {
+                return match crate::services::pve_exploration::expire_and_prune_site_in_reg(
+                    reg,
+                    sys_id,
+                    &matched_sid,
+                    now,
+                ) {
+                    Some(pruned) => EnterSiteLookup::Expired(pruned),
+                    None => EnterSiteLookup::NotFound,
+                };
+            }
+            if let Some(list) = reg.escalations_by_char.get_mut(&char_id) {
+                for esc in list.iter_mut() {
+                    if !is_escalation_entry_expired(esc, now)
+                        && (site.expedition_instance_id == Some(esc.instance_id)
+                            || (esc.destination_solar_system_id == sys_id
+                                && esc.expedition_dungeon_id == site.dungeon_id))
+                        && !esc.dungeons_entered.contains(&site.dungeon_id)
+                    {
+                        esc.dungeons_entered.push(site.dungeon_id);
+                    }
                 }
             }
-        }
-        EnterSiteLookup::Active(site)
-    });
+            EnterSiteLookup::Active(site)
+        }),
+    };
     let site = match lookup {
         EnterSiteLookup::NotFound => {
-            return Err(BridgeRpcError {
-                code: "AnomalyNotFound".into(),
-                message: format!("Combat anomaly {site_id} not found"),
-                client_error: None,
-            });
+            return Err(pve_custom_info_err(PveRpcErrorCode::AnomalyNotFound,
+                format!("Combat anomaly {site_id} not found"),
+            ));
         }
         EnterSiteLookup::Cleared => {
-            return Err(BridgeRpcError {
-                code: "SiteAlreadyCleared".into(),
-                message: format!("Combat anomaly {site_id} is already cleared"),
-                client_error: None,
-            });
+            return Err(pve_custom_info_err(PveRpcErrorCode::SiteAlreadyCleared,
+                format!("Combat anomaly {site_id} is already cleared"),
+            ));
         }
         EnterSiteLookup::Expired(pruned) => {
             let expired_sid = pruned.site_id.clone();
             let expired_chars =
                 crate::services::pve_exploration::finalize_expired_site_prune_sync(ctx, pruned);
             emit_pruned_escalation_notifications(ctx, &expired_chars);
-            return Err(BridgeRpcError {
-                code: "SiteExpired".into(),
-                message: format!("Combat anomaly {expired_sid} has expired"),
-                client_error: None,
-            });
+            return Err(pve_custom_info_err(PveRpcErrorCode::SiteExpired,
+                format!("Combat anomaly {expired_sid} has expired"),
+            ));
         }
         EnterSiteLookup::Active(site) => site,
     };

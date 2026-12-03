@@ -37,11 +37,62 @@ pub const FOB_COLLECTIVE_BOUNTY_ISK: f64 = 300_000_000.0;
 pub const MAX_ACTIVE_POCHVEN_OBSERVATORIES: usize = 3;
 pub const MAX_ACTIVE_PIRATE_FOBS: usize = 3;
 pub const GATE_ACTIVATION_RANGE_M: f64 = 2_500.0;
+/// SDE type ID for the standard Capsule (pod) (`PVE-157`).
+pub const CAPSULE_TYPE_ID: u32 = 670;
+/// SDE type ID for the Capsule - Genolution 'Auroral' 197-variant (`PVE-157`).
+pub const CAPSULE_GENOLUTION_TYPE_ID: u32 = 33_328;
+/// SDE group ID for Capsules (`PVE-157`).
+pub const CAPSULE_GROUP_ID: u32 = 29;
+/// On-grid eligibility radius around a Pirate FOB (250 km) (`PVE-157`).
+pub const FOB_GRID_RADIUS_M: f64 = 250_000.0;
+/// On-grid eligibility radius around an Observatory Flashpoint gate (250 km) (`PVE-157`).
+pub const OBSERVATORY_GATE_GRID_RADIUS_M: f64 = 250_000.0;
+/// On-grid eligibility radius inside an Observatory Flashpoint pocket (150 km) (`PVE-157`).
+pub const OBSERVATORY_POCKET_GRID_RADIUS_M: f64 = 150_000.0;
 
 pub use eve_db::ObservatorySiteState;
 
+/// Returns `true` if `type_id` is a Capsule (pod) by known SDE type ID or SDE group 29 (`PVE-157`).
+pub(crate) fn is_capsule_type(sde: &eve_sde::SdeRegistry, type_id: u32) -> bool {
+    matches!(type_id, CAPSULE_TYPE_ID | CAPSULE_GENOLUTION_TYPE_ID)
+        || sde
+            .types
+            .get(&type_id)
+            .is_some_and(|t| t.group_id == CAPSULE_GROUP_ID)
+}
+
+/// Classifies balls in `view` around `fob_pos` into `(eligible_on_grid, blocked, all_balls)`
+/// using [`FOB_GRID_RADIUS_M`] and [`is_capsule_type`] (`PVE-157`).
+fn collect_fob_on_grid_balls(
+    view: &crate::system_actor::SystemView,
+    sde: &eve_sde::SdeRegistry,
+    fob_pos: DVec3,
+) -> (BTreeSet<i64>, BTreeSet<i64>, BTreeSet<i64>) {
+    let mut eligible_balls = BTreeSet::new();
+    let mut blocked_balls = BTreeSet::new();
+    let mut all_balls = BTreeSet::new();
+    for (&bid, b) in &view.balls {
+        all_balls.insert(bid);
+        if b.position.distance(fob_pos) > FOB_GRID_RADIUS_M {
+            blocked_balls.insert(bid);
+            continue;
+        }
+        let is_cloaked = view.is_ball_cloaked(bid);
+        let is_dead = view
+            .combat_states
+            .get(&bid)
+            .is_some_and(|cs| cs.structure_hp <= 0.0);
+        if is_cloaked || is_dead || is_capsule_type(sde, b.type_id) {
+            blocked_balls.insert(bid);
+        } else {
+            eligible_balls.insert(bid);
+        }
+    }
+    (eligible_balls, blocked_balls, all_balls)
+}
+
 fn is_capital_or_disallowed_observatory_hull(ctx: &ServerContext, ship_type_id: u32) -> bool {
-    if matches!(ship_type_id, 0 | 670 | 33_328) {
+    if ship_type_id == 0 || is_capsule_type(&ctx.sde, ship_type_id) {
         return true;
     }
     let Some(t) = ctx.sde.types.get(&ship_type_id) else {
@@ -52,7 +103,7 @@ fn is_capital_or_disallowed_observatory_hull(ctx: &ServerContext, ship_type_id: 
     }
     matches!(
         t.group_id,
-        29 | 30 | 485 | 513 | 547 | 659 | 883 | 902 | 1538 | 4594
+        CAPSULE_GROUP_ID | 30 | 485 | 513 | 547 | 659 | 883 | 902 | 1538 | 4594
     )
 }
 
@@ -440,24 +491,7 @@ pub async fn destroy_pirate_fob_and_payout(
         let _ = sys.spawn_ball(cont_ball).await;
 
         let view = sys.view();
-        let mut eligible_balls = BTreeSet::new();
-        let mut blocked_balls = BTreeSet::new();
-        let mut any_balls = BTreeSet::new();
-        for (&bid, b) in &view.balls {
-            any_balls.insert(bid);
-            if b.position.distance(fob_pos) > 250_000.0 {
-                blocked_balls.insert(bid);
-                continue;
-            }
-            let is_cloaked = view.is_ball_cloaked(bid);
-            let is_dead = view.combat_states.get(&bid).is_some_and(|cs| cs.structure_hp <= 0.0);
-            if is_cloaked || is_dead || b.type_id == 670 {
-                blocked_balls.insert(bid);
-            } else {
-                eligible_balls.insert(bid);
-            }
-        }
-        (eligible_balls, blocked_balls, any_balls)
+        collect_fob_on_grid_balls(&view, &ctx.sde, fob_pos)
     } else {
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
     };
@@ -481,12 +515,7 @@ pub async fn destroy_pirate_fob_and_payout(
                         return false;
                     }
                     if let Some(it) = snap.items.get(&sid) {
-                        let is_capsule = it.type_id == 670
-                            || ctx
-                                .sde
-                                .types
-                                .get(&it.type_id)
-                                .is_some_and(|t| t.group_id == 29);
+                        let is_capsule = is_capsule_type(&ctx.sde, it.type_id);
                         let offgrid_in_other_system = ch.solar_system_id != sys_id
                             && it.location_id != i64::from(sys_id)
                             && it.location_id < 60_000_000;
@@ -622,7 +651,7 @@ pub async fn spawn_observatory_flashpoint(
     }
 
     let site_vec = sample_celestial_offset_pos(ctx, sys_id, 600_000.0);
-    let gate_vec = site_vec + DVec3::new(-250_000.0, 0.0, 0.0);
+    let gate_vec = site_vec + DVec3::new(-OBSERVATORY_GATE_GRID_RADIUS_M, 0.0, 0.0);
     let gate_id = site_id + 2;
     let world_ark_id = site_id + 1;
     // Persist the Observatory state and DungeonRuntimeInstance in DB; materialize space balls only
@@ -1009,8 +1038,8 @@ pub async fn try_activate_observatory_gate(
         .iter()
         .filter(|b| {
             !is_capital_or_disallowed_observatory_hull(ctx, b.type_id)
-                && (b.position.distance(gate_pos) <= 250_000.0
-                    || b.position.distance(site_pos) <= 150_000.0)
+                && (b.position.distance(gate_pos) <= OBSERVATORY_GATE_GRID_RADIUS_M
+                    || b.position.distance(site_pos) <= OBSERVATORY_POCKET_GRID_RADIUS_M)
         })
         .map(|b| b.id)
         .collect();
@@ -1074,7 +1103,7 @@ pub async fn on_world_ark_boss_killed(ctx: &ServerContext, sys_id: u32, killer_c
         .iter()
         .filter(|b| {
             !is_capital_or_disallowed_observatory_hull(ctx, b.type_id)
-                && b.position.distance(site_pos) <= 150_000.0
+                && b.position.distance(site_pos) <= OBSERVATORY_POCKET_GRID_RADIUS_M
         })
         .map(|b| b.id)
         .collect();
@@ -1264,7 +1293,7 @@ pub async fn apply_live_combat_damage_to_pirate_fob(
     if total_dmg > 0.0 && attacker_char_id > 0 {
         record_fob_combat_participant(ctx, target_ball_id, attacker_char_id);
     }
-    let (on_grid_combat_ships, ineligible_balls) = {
+    let (on_grid_combat_ships, ineligible_balls, _) = {
         let view = sys_handle.view();
         let fob_pos = ctx.db.with_snapshot(|snap| {
             snap.structures
@@ -1272,21 +1301,7 @@ pub async fn apply_live_combat_damage_to_pirate_fob(
                 .map(|s| eve_destiny::DVec3::from_array(s.position))
                 .unwrap_or(eve_destiny::DVec3::ZERO)
         });
-        let mut combat_ships = std::collections::HashSet::new();
-        let mut blocked_balls = std::collections::HashSet::new();
-        for (&bid, b) in &view.balls {
-            if b.position.distance(fob_pos) > 250_000.0 {
-                continue;
-            }
-            let is_cloaked = view.is_ball_cloaked(bid);
-            let is_dead = view.combat_states.get(&bid).is_some_and(|cs| cs.structure_hp <= 0.0);
-            if is_cloaked || is_dead || b.type_id == 670 {
-                blocked_balls.insert(bid);
-            } else {
-                combat_ships.insert(bid);
-            }
-        }
-        (combat_ships, blocked_balls)
+        collect_fob_on_grid_balls(&view, &ctx.sde, fob_pos)
     };
     let (should_trigger_def, dest, s_r, a_r, h_r, attacker_ships, attacker_chars) =
         ctx.db.with_mut_snapshot(|snap| {
@@ -1328,14 +1343,10 @@ pub async fn apply_live_combat_damage_to_pirate_fob(
                             && c.active_ship_id > 0
                             && on_grid_combat_ships.contains(&c.active_ship_id)
                             && !ineligible_balls.contains(&c.active_ship_id)
-                            && !snap.items.get(&c.active_ship_id).is_some_and(|it| {
-                                it.type_id == 670
-                                    || ctx
-                                        .sde
-                                        .types
-                                        .get(&it.type_id)
-                                        .is_some_and(|t| t.group_id == 29)
-                            })
+                            && !snap
+                                .items
+                                .get(&c.active_ship_id)
+                                .is_some_and(|it| is_capsule_type(&ctx.sde, it.type_id))
                     })
                     .map(|c| (c.character_id, c.active_ship_id))
                     .collect();

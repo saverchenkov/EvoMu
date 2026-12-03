@@ -1548,3 +1548,313 @@ async fn bf01_pve_hacking_rejects_active_upwell_structure_control() {
         assert_eq!(err.code, expected_code, "{method}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pve_hacking_track1_concurrency_position_homefront_lockout_and_rng_regressions() {
+    use crate::services::pve_homefront_sites::{
+        activate_homefront_acceleration_gate, get_homefront_runtime_state,
+        spawn_homefront_site_for_dungeon, HomefrontArchetypeProgress,
+    };
+
+    // 1. PVE-188: RNG failure propagates Err(RngUnavailable) instead of falling back to seed 0.
+    let rng_err = next_hacking_rng_u64_from_opt(None).expect_err("None RNG must fail closed");
+    assert_eq!(rng_err.code, "RngUnavailable");
+    assert_eq!(next_hacking_rng_u64_from_opt(Some(42)).unwrap(), 42);
+
+    let sys_id: SolarSystemId = 30_000_142;
+    let (char_a, ship_a) = (90_051_601_i64, 1_051_600_010_i64);
+    let (char_b, ship_b) = (90_051_602_i64, 1_051_600_020_i64);
+
+    let mut sde = (*shared_sde()).clone();
+    if !sde.types.contains_key(&22_586) {
+        if let Some(mut t) = sde.types.values().next().cloned() {
+            t.type_id = 22_586;
+            t.group_id = 538;
+            t.name = "Data Analyzer I".into();
+            t.published = true;
+            t.default_attributes.insert(1909, 60.0);
+            t.default_attributes.insert(1910, 30.0);
+            t.default_attributes.insert(1911, 2.0);
+            t.default_attributes.insert(54, 5_000.0);
+            sde.types.insert(22_586, t);
+        }
+    }
+    let db = Arc::new(WorldRepository::new_empty());
+    db.provision_gm_account("hf_t1_a", "pw", char_a, "HfT1A");
+    db.provision_gm_account("hf_t1_b", "pw", char_b, "HfT1B");
+    db.with_mut_snapshot(|snap| {
+        for (cid, sid) in [(char_a, ship_a), (char_b, ship_b)] {
+            if let Some(ch) = snap.characters.get_mut(&cid) {
+                ch.solar_system_id = sys_id;
+                ch.active_ship_id = sid;
+            }
+            for (id, tid, loc, flag) in [
+                (sid, 587_u32, sys_id as i64, eve_db::InventoryFlag::None),
+                (sid + 1, 22_586, sid, eve_db::InventoryFlag::MedSlot0),
+            ] {
+                snap.items.insert(
+                    id,
+                    eve_db::InventoryItemRecord {
+                        item_id: id,
+                        type_id: tid,
+                        owner_id: cid,
+                        location_id: loc,
+                        flag,
+                        quantity: 1,
+                        singleton: true,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    });
+
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::new(sde), db));
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_776_750_000)));
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let kw = HashMap::new();
+
+    // Spawn Suspicious Signal (10_367) and enter both pilots through its gate.
+    let ss = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_367).expect("spawn Suspicious Signal");
+    for sid in [ship_a, ship_b] {
+        let _ = sys_handle
+            .spawn_ball(Ball {
+                id: sid,
+                type_id: 587,
+                position: ss.site_position + DVec3::new(400.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await;
+    }
+    let mut sess_a = SessionState {
+        user_id: Some(1),
+        character_id: Some(char_a),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(ship_a),
+        ..Default::default()
+    };
+    let mut sess_b = SessionState {
+        user_id: Some(2),
+        character_id: Some(char_b),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(ship_b),
+        ..Default::default()
+    };
+    activate_homefront_acceleration_gate(&ctx, &sess_a, ss.instance_id)
+        .await
+        .expect("pilot A enters gate");
+    activate_homefront_acceleration_gate(&ctx, &sess_b, ss.instance_id)
+        .await
+        .expect("pilot B enters gate");
+
+    let array_ids = match get_homefront_runtime_state(&ctx, ss.instance_id)
+        .expect("runtime")
+        .progress
+    {
+        HomefrontArchetypeProgress::SuspiciousSignal { array_ball_ids, .. } => array_ball_ids,
+        other => panic!("expected SuspiciousSignal, got {other:?}"),
+    };
+
+    // 2. PVE-145 + PVE-189: concurrent StartNewGameInstance by two pilots on array 0 allows
+    // strictly one winner, rejects the other with HackingGameAlreadyInProgress, and stores typed kind.
+    let (_, arr0_ball) = sys_handle
+        .get_ball_snapshot(array_ids[0])
+        .await
+        .unwrap()
+        .expect("array 0 ball");
+    let near_arr0 = arr0_ball.position + DVec3::new(arr0_ball.radius + 300.0, 0.0, 0.0);
+    let _ = sys_handle.set_ball_position(ship_a, near_arr0).await;
+    let _ = sys_handle.set_ball_position(ship_b, near_arr0).await;
+
+    let ctx_a = Arc::clone(&ctx);
+    let ctx_b = Arc::clone(&ctx);
+    let kw_a = kw.clone();
+    let kw_b = kw.clone();
+    let arr0_args = vec![
+        PyRep::Integer(array_ids[0]),
+        PyRep::Integer(0),
+        PyRep::Integer(1),
+        PyRep::Integer(1),
+    ];
+    let (res_a, res_b) = tokio::join!(
+        handle_pve_hacking(&ctx_a, &mut sess_a, "hackingMgr", "StartNewGameInstance", &arr0_args, &kw_a),
+        handle_pve_hacking(&ctx_b, &mut sess_b, "hackingMgr", "StartNewGameInstance", &arr0_args, &kw_b),
+    );
+    let res_a = res_a.expect("handled A");
+    let res_b = res_b.expect("handled B");
+    assert_eq!(
+        usize::from(res_a.is_ok()) + usize::from(res_b.is_ok()),
+        1,
+        "PVE-145: strictly one concurrent pilot may start hacking array 0"
+    );
+    let (winner_char, loser_err) = if res_a.is_ok() {
+        (char_a, res_b.unwrap_err())
+    } else {
+        (char_b, res_a.unwrap_err())
+    };
+    assert_eq!(loser_err.code, "HackingGameAlreadyInProgress");
+    let stored_kind = read_pve_exploration_reg(&ctx, |reg| {
+        reg.hacking_target_kinds.get(&(winner_char, array_ids[0])).copied()
+    });
+    assert_eq!(stored_kind, Some(HackingTargetKind::HomefrontStructure));
+
+    // 3. PVE-186: Winning array 0 credits arrays_hacked strictly once; attempting to start again
+    // or replaying a click on an already-hacked Homefront array is rejected without double-credit!
+    let winner_sess = if winner_char == char_a { &mut sess_a } else { &mut sess_b };
+    with_pve_exploration_reg(&ctx, |reg| {
+        let g = reg.hacking_games.get_mut(&(winner_char, array_ids[0])).unwrap();
+        g.tiles[1].revealed = true;
+        g.tiles[1].kind = HackingNodeKind::SystemCore;
+        g.tiles[1].coherence = 10;
+    });
+    handle_pve_hacking(
+        &ctx,
+        winner_sess,
+        "hackingMgr",
+        "ClickedOnTile",
+        &[PyRep::Integer(array_ids[0]), PyRep::Integer(1)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("first win on array 0 succeeds");
+
+    let credited_once = ctx.db.with_snapshot(|snap| {
+        snap.dungeon_runtime
+            .homefront_runtimes
+            .get(&ss.instance_id)
+            .and_then(|r| r.contributions.get(&winner_char))
+            .map(|c| c.arrays_hacked)
+            .unwrap_or(0)
+    });
+    assert_eq!(credited_once, 1, "first hack must credit exactly 1 array");
+
+    // Re-hacking or replaying ClickedOnTile on the already-hacked array must reject and never double-credit!
+    let replay_start_err = handle_pve_hacking(
+        &ctx,
+        winner_sess,
+        "hackingMgr",
+        "StartNewGameInstance",
+        &arr0_args,
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("re-starting hack on already-hacked Homefront array must reject");
+    assert!(
+        matches!(replay_start_err.code.as_str(), "HackingGameAlreadyFinished" | "TargetNotFound"),
+        "unexpected code: {}",
+        replay_start_err.code
+    );
+
+    // Even if a stale InProgress game were injected on the already-hacked array, ClickedOnTile rejects!
+    with_pve_exploration_reg(&ctx, |reg| {
+        if let Some(g) = reg.hacking_games.get_mut(&(winner_char, array_ids[0])) {
+            g.set_status(HackingGameStatus::InProgress);
+            g.tiles[1].coherence = 10;
+        }
+    });
+    let replay_click_err = handle_pve_hacking(
+        &ctx,
+        winner_sess,
+        "hackingMgr",
+        "ClickedOnTile",
+        &[PyRep::Integer(array_ids[0]), PyRep::Integer(1)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("PVE-186: replaying win on already-hacked Homefront array must reject");
+    assert_eq!(replay_click_err.code, "HackingGameAlreadyFinished");
+    let credited_after_replay = ctx.db.with_snapshot(|snap| {
+        snap.dungeon_runtime
+            .homefront_runtimes
+            .get(&ss.instance_id)
+            .and_then(|r| r.contributions.get(&winner_char))
+            .map(|c| c.arrays_hacked)
+            .unwrap_or(0)
+    });
+    assert_eq!(credited_after_replay, 1, "PVE-186: arrays_hacked must never double-credit");
+
+    // 4. PVE-186: 3 failed/abandoned attempts on array 1 lock out pilot A, while fleetmate B can still hack it.
+    let (_, arr1_ball) = sys_handle
+        .get_ball_snapshot(array_ids[1])
+        .await
+        .unwrap()
+        .expect("array 1 ball");
+    let near_arr1 = arr1_ball.position + DVec3::new(arr1_ball.radius + 300.0, 0.0, 0.0);
+    let _ = sys_handle.set_ball_position(ship_a, near_arr1).await;
+    let _ = sys_handle.set_ball_position(ship_b, near_arr1).await;
+    let arr1_args = vec![
+        PyRep::Integer(array_ids[1]),
+        PyRep::Integer(0),
+        PyRep::Integer(1),
+        PyRep::Integer(1),
+    ];
+    for attempt in 0..HOMEFRONT_CHAR_LOCKOUT_FAILURES {
+        handle_pve_hacking(&ctx, &mut sess_a, "hackingMgr", "StartNewGameInstance", &arr1_args, &kw)
+            .await
+            .expect("handled")
+            .unwrap_or_else(|e| panic!("attempt {attempt} must start, got {e:?}"));
+        handle_pve_hacking(
+            &ctx,
+            &mut sess_a,
+            "hackingMgr",
+            "QuitHackingAttempt",
+            &[PyRep::Integer(array_ids[1])],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("quit succeeds");
+    }
+    // Typed target kind is cleaned up on quit (`PVE-189`).
+    assert!(read_pve_exploration_reg(&ctx, |reg| {
+        !reg.hacking_target_kinds.contains_key(&(char_a, array_ids[1]))
+    }));
+    let lockout_err = handle_pve_hacking(
+        &ctx,
+        &mut sess_a,
+        "hackingMgr",
+        "StartNewGameInstance",
+        &arr1_args,
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("PVE-186: 4th attempt after 3 failures must lock out pilot A");
+    assert_eq!(lockout_err.code, "HackingGameAlreadyFinished");
+
+    // Fleetmate B is NOT locked out and can start hacking array 1 cleanly.
+    handle_pve_hacking(&ctx, &mut sess_b, "hackingMgr", "StartNewGameInstance", &arr1_args, &kw)
+        .await
+        .expect("handled")
+        .expect("fleetmate B remains unblocked on array 1");
+
+    // 5. PVE-146: Homefront target with no ball and no item_positions fails closed with TargetNotFound
+    // even when pilot ship sits at [0.0, 0.0, 0.0] (never falls back to origin [0, 0, 0]).
+    let _ = sys_handle.remove_ball(array_ids[2]).await;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.remove(&array_ids[2]);
+    });
+    let _ = sys_handle.set_ball_position(ship_a, DVec3::ZERO).await;
+    let missing_pos_err = handle_pve_hacking(
+        &ctx,
+        &mut sess_a,
+        "hackingMgr",
+        "StartNewGameInstance",
+        &[PyRep::Integer(array_ids[2]), PyRep::Integer(0), PyRep::Integer(1), PyRep::Integer(1)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("PVE-146: missing Homefront target position must reject with TargetNotFound");
+    assert_eq!(missing_pos_err.code, "TargetNotFound");
+}

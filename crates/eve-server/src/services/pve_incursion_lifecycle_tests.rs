@@ -37,12 +37,26 @@ fn test_eligible_constellations_and_role_assignment() {
     assert!(first_cid < 21_000_000);
     assert!((-1.0..=0.85).contains(&avg_sec));
 
-    // Empty system slice fallback
+    // Empty system slice returns empty/zero sentinel instead of fabricating a system ID (`PVE-068`).
+    assert!(try_assign_constellation_system_roles(&ctx.sde, first_cid, &[]).is_none());
     let empty_roles = assign_constellation_system_roles(&ctx.sde, first_cid, &[]);
-    assert_eq!(
-        empty_roles,
-        (30_000_140, vec![30_000_140], vec![30_000_140], 30_000_140)
-    );
+    assert_eq!(empty_roles, (0, vec![], vec![], 0));
+
+    // 1-system and 2-system constellations assign staging/hq/vanguard/assault safely without panicking.
+    let one_roles = try_assign_constellation_system_roles(&ctx.sde, first_cid, &[30_000_140])
+        .expect("1-system constellation roles");
+    assert_eq!(one_roles.staging, 30_000_140);
+    assert_eq!(one_roles.hq, 30_000_140);
+    assert_eq!(one_roles.vanguard, vec![30_000_140]);
+    assert_eq!(one_roles.assault, vec![30_000_140]);
+
+    let two_roles =
+        try_assign_constellation_system_roles(&ctx.sde, first_cid, &[30_000_140, 30_000_141])
+            .expect("2-system constellation roles");
+    assert_eq!(two_roles.staging, 30_000_140);
+    assert_eq!(two_roles.hq, 30_000_141);
+    assert_eq!(two_roles.vanguard, vec![30_000_140]);
+    assert_eq!(two_roles.assault, vec![30_000_141]);
 
     // 3-system slice
     let small_roles =
