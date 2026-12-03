@@ -984,6 +984,23 @@ mod multi_role_edge_tests {
         assert!(on_homefront_wreck_salvaged(&ctx, 970_099, sys_id, sal_wreck0).await);
         on_homefront_cargo_scanned(&ctx, 970_099, sys_id, traf_smuggler0, &[(81_383, 1)]).await;
         on_homefront_item_moved(&ctx, 970_099, depot_id, loot_tid, 1).await;
+        // Mirror live module cycles updating ballpark CombatState before invoking Homefront hooks (`RT-38`).
+        let _ = sys_h
+            .modify_combat_state(dread_id, |cs| {
+                cs.capacitor = (cs.capacitor + 1_000.0).min(cs.max_capacitor);
+            })
+            .await;
+        let _ = sys_h
+            .modify_combat_state(rift_arr0, |cs| {
+                cs.capacitor = (cs.capacitor - 1_000.0).max(0.0);
+            })
+            .await;
+        let _ = sys_h
+            .modify_combat_state(aid_protectee, |cs| {
+                cs.shield_hp = (cs.shield_hp - 1_000.0).max(0.0);
+                cs.shield_hp = (cs.shield_hp + 1_000.0).min(cs.max_shield_hp);
+            })
+            .await;
         on_homefront_cap_warfare_event_sync(&ctx, 970_099, Some(sys_id), dread_id, 1_000.0, true);
         on_homefront_cap_warfare_event_sync(&ctx, 970_099, Some(sys_id), rift_arr0, 1_000.0, false);
         on_homefront_remote_repair_event_sync(&ctx, 970_099, Some(sys_id), aid_protectee, 1_000.0);
@@ -1174,14 +1191,18 @@ mod multi_role_edge_tests {
         .unwrap()
         .expect("Activate Remote Cap Transmitter on DreadAssault dreadnought");
         let cap_dur = cap_res.dict_get("duration").and_then(PyRep::as_f64).unwrap_or(6.0);
-        let (dread_cap_pre, contrib_cap_pre) = ctx.db.with_snapshot(|snap| {
-            let rec = &snap.dungeon_runtime.homefront_runtimes[&dread.instance_id];
-            let gj = match &rec.progress {
-                HomefrontProgressRecord::DreadAssault { capacitor_gj, .. } => *capacitor_gj,
-                _ => 0.0,
-            };
-            let cc = rec.contributions.get(&970_003).map_or(0.0, |c| c.cap_transferred);
-            (gj, cc)
+        let dread_cap_pre = match get_homefront_runtime_state(&ctx, dread.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontArchetypeProgress::DreadAssault { capacitor_gj, .. } => capacitor_gj,
+            _ => 0.0,
+        };
+        let contrib_cap_pre = ctx.db.with_snapshot(|snap| {
+            snap.dungeon_runtime.homefront_runtimes[&dread.instance_id]
+                .contributions
+                .get(&970_003)
+                .map_or(0.0, |c| c.cap_transferred)
         });
         sys_h.step_manual(cap_dur + 0.25).await.unwrap();
         execute_pending_cycle_actions(&ctx, sys_id).await;
@@ -1215,6 +1236,7 @@ mod multi_role_edge_tests {
         rift_cs.shield_hp = 50_000.0;
         rift_cs.max_capacitor = 5_000.0;
         rift_cs.capacitor = 2_000.0;
+        rift_cs.capacitor_recharge_time_ms = 1.0e12;
         sys_h.set_combat_state(rift_arr0, rift_cs).await.unwrap();
         let (_, rift_ball) = sys_h.get_ball_snapshot(rift_arr0).await.unwrap().unwrap();
         sys_h
@@ -1250,14 +1272,18 @@ mod multi_role_edge_tests {
         .unwrap()
         .expect("Activate Small Energy Neutralizer on StabilizeRift array");
         let neut_dur = neut_res.dict_get("duration").and_then(PyRep::as_f64).unwrap_or(6.0);
-        let (arr_pct_pre, rift_contrib_pre) = ctx.db.with_snapshot(|snap| {
-            let rec = &snap.dungeon_runtime.homefront_runtimes[&rift.instance_id];
-            let pct = match &rec.progress {
-                HomefrontProgressRecord::StabilizeRift { arrays_cap_pct, .. } => arrays_cap_pct[0],
-                _ => 1.0,
-            };
-            let cc = rec.contributions.get(&970_003).map_or(0.0, |c| c.cap_transferred);
-            (pct, cc)
+        let arr_pct_pre = match get_homefront_runtime_state(&ctx, rift.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontArchetypeProgress::StabilizeRift { arrays_cap_pct, .. } => arrays_cap_pct[0],
+            _ => 1.0,
+        };
+        let rift_contrib_pre = ctx.db.with_snapshot(|snap| {
+            snap.dungeon_runtime.homefront_runtimes[&rift.instance_id]
+                .contributions
+                .get(&970_003)
+                .map_or(0.0, |c| c.cap_transferred)
         });
         sys_h.step_manual(neut_dur + 0.25).await.unwrap();
         execute_pending_cycle_actions(&ctx, sys_id).await;
