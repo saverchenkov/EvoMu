@@ -541,7 +541,8 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         assert!(!ok2 && a2 == 0.0);
 
         // Third responder submits approximate 0.20x0.20 box covering curated gate -> real IoU (< 1.0),
-        // reaches 2nd accurate character -> locks task_consensus_by_index and persists crowd consensus.
+        // reaches 2nd accurate character -> locks task_consensus_by_index and persists Pilot 1's exact gt13
+        // (highest-accuracy agreeing candidate) rather than Pilot 3's lower-IoU box.
         let (a3, ok3) = grade_and_record_classification(
             snap,
             &mut store,
@@ -551,6 +552,7 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         );
         assert!(ok3 && a3 >= STANDARD_IOU_ACCURACY_THRESHOLD && a3 < 1.0, "got ({a3}, {ok3})");
         assert_eq!(store.task_consensus_by_index.get(&std_idx), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, std_idx), Some(gt13));
 
         // Fourth responder discordant MUST still fail IoU grading (no cached consensus bypass)
         let (a4, ok4) = grade_and_record_classification(
@@ -862,16 +864,18 @@ fn pve_106_107_161_163_control_rule_v24_schema_normalized_coords_and_prepared_io
     assert!((acc_c - compute_polygons_iou(&concave, &ctrl_ref)).abs() < 1e-12);
 
     // Overlapping duplicate polygons trigger grid fallback cleanly via PreparedSubmission
-    let overlap_polys = vec![ctrl_ref[0].clone(), ctrl_ref[0].clone()];
+    let std_ref = dataset_reference_polygons(14);
+    let overlap_polys = vec![std_ref[0].clone(), std_ref[0].clone()];
     let prep_overlap = prepare_submission(overlap_polys.clone());
     assert!(prep_overlap.disjoint_triangulation.is_none());
     let (acc_o, ok_o) = evaluate_prepared_against_reference(
         &prep_overlap,
         14,
-        &GradingReference::StandardWithGroundTruth(Some(dataset_reference_polygons(14))),
+        &GradingReference::StandardWithGroundTruth(Some(std_ref.clone())),
     );
-    assert!(!ok_o || acc_o >= STANDARD_IOU_ACCURACY_THRESHOLD);
-    let std_ref = dataset_reference_polygons(14);
+    assert!(ok_o);
+    assert!((acc_o - compute_polygons_iou(&overlap_polys, &std_ref)).abs() < 1e-12);
+    assert!(acc_o >= 0.95);
     let prep_single_std = prepare_submission(std_ref.clone());
     let (acc_s, ok_s) = evaluate_prepared_against_reference(
         &prep_single_std,
@@ -879,6 +883,164 @@ fn pve_106_107_161_163_control_rule_v24_schema_normalized_coords_and_prepared_io
         &GradingReference::StandardWithGroundTruth(Some(std_ref.clone())),
     );
     assert!(ok_s && (acc_s - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn pve_102_account_dedup_and_pairwise_iou_consensus_lock() {
+    let repo = WorldRepository::with_demo_seed();
+    repo.with_mut_snapshot(|snap| {
+        let mut store = ProjectDiscoveryStore::default();
+
+        // 1. PD-01: Two distinct characters belonging to the SAME account (user_id = 777)
+        // must count as only 1 account vote and MUST NOT lock crowd consensus on standard task 1.
+        let template = snap.characters.values().next().unwrap().clone();
+        for (cid, name) in [(91_000_001_i64, "AltOne"), (91_000_002_i64, "AltTwo")] {
+            let mut ch = template.clone();
+            ch.character_id = cid;
+            ch.user_id = 777;
+            ch.name = name.into();
+            snap.characters.insert(cid, ch);
+        }
+        let mut acc2_ch = template;
+        acc2_ch.character_id = 91_000_003;
+        acc2_ch.user_id = 778;
+        acc2_ch.name = "SecondAccount".into();
+        snap.characters.insert(91_000_003, acc2_ch);
+
+        let gt1 = dataset_reference_polygons(1);
+        let gt1_rep = polygons_to_pyrep(&gt1);
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 91_000_001, 1, &gt1_rep),
+            (1.0, true)
+        );
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 91_000_002, 1, &gt1_rep),
+            (1.0, true)
+        );
+        assert!(
+            !store.task_consensus_by_index.contains_key(&1),
+            "2 characters on same user_id must not lock consensus"
+        );
+        assert!(load_crowd_consensus_polygons(&store, 1).is_none());
+        assert_eq!(
+            snapshot_grading_reference_parts(
+                &store,
+                &snap.seasons_and_campaigns.project_discovery_votes,
+                1,
+            ),
+            GradingReference::StandardWithGroundTruth(None)
+        );
+        // Second distinct account locks consensus cleanly.
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 91_000_003, 1, &gt1_rep),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&1), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, 1), Some(gt1.clone()));
+
+        // 2. PD-02: Disagreeing borderline polygons from 2 distinct accounts (both passing gt IoU >= 0.50,
+        // but pairwise IoU < 0.35) MUST NOT lock crowd consensus.
+        let left_half = vec![vec![
+            [0.53, 0.27],
+            [0.65, 0.24],
+            [0.65, 0.47],
+            [0.61, 0.48],
+            [0.53, 0.39],
+        ]];
+        let right_half = vec![vec![
+            [0.63, 0.245],
+            [0.65, 0.24],
+            [0.75, 0.31],
+            [0.74, 0.45],
+            [0.63, 0.475],
+        ]];
+        assert!(compute_polygons_iou(&left_half, &gt1) >= STANDARD_IOU_ACCURACY_THRESHOLD);
+        assert!(compute_polygons_iou(&right_half, &gt1) >= STANDARD_IOU_ACCURACY_THRESHOLD);
+        assert!(
+            compute_polygons_iou(&left_half, &right_half) < CONTROL_IOU_ACCURACY_THRESHOLD,
+            "left_half and right_half must strongly disagree pairwise"
+        );
+
+        let std_disagree = 26; // wraps to Panel 1 (standard)
+        let (acc_l, ok_l) = grade_and_record_classification(
+            snap,
+            &mut store,
+            80_001,
+            std_disagree,
+            &polygons_to_pyrep(&left_half),
+        );
+        assert!(ok_l && acc_l >= STANDARD_IOU_ACCURACY_THRESHOLD);
+        let (acc_r, ok_r) = grade_and_record_classification(
+            snap,
+            &mut store,
+            80_002,
+            std_disagree,
+            &polygons_to_pyrep(&right_half),
+        );
+        assert!(ok_r && acc_r >= STANDARD_IOU_ACCURACY_THRESHOLD);
+        assert!(
+            !store.task_consensus_by_index.contains_key(&std_disagree),
+            "disagreeing borderline polygons must not lock consensus"
+        );
+        assert!(load_crowd_consensus_polygons(&store, std_disagree).is_none());
+
+        // Third account submitting exact GT agrees pairwise with left_half and right_half -> locks exact GT.
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 80_003, std_disagree, &gt1_rep),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&std_disagree), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, std_disagree), Some(gt1.clone()));
+
+        // 3. PD-02 arrival order independence: lower-IoU Pilot 1 followed by exact-GT Pilot 2 locks exact GT,
+        // AND exact-GT Pilot 1 followed by lower-IoU Pilot 2 also locks exact GT, so Pilot 3 gets 1.0!
+        let [c1x, c1y] = sample_target_center_norm(1);
+        let approx_box = vec![square_polygon(c1x, c1y, 0.10)];
+        assert!(compute_polygons_iou(&approx_box, &gt1) >= STANDARD_IOU_ACCURACY_THRESHOLD);
+        assert!(compute_polygons_iou(&approx_box, &gt1) < 0.90);
+
+        let std_exact_first = 51; // wraps to Panel 1
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 81_001, std_exact_first, &gt1_rep),
+            (1.0, true)
+        );
+        let (_, ok_box2) = grade_and_record_classification(
+            snap,
+            &mut store,
+            81_002,
+            std_exact_first,
+            &polygons_to_pyrep(&approx_box),
+        );
+        assert!(ok_box2);
+        assert_eq!(
+            load_crowd_consensus_polygons(&store, std_exact_first),
+            Some(gt1.clone()),
+            "exact GT Pilot 1 must beat lower-IoU Pilot 2"
+        );
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 81_003, std_exact_first, &gt1_rep),
+            (1.0, true)
+        );
+
+        let std_box_first = 76; // wraps to Panel 1
+        let (_, ok_box1) = grade_and_record_classification(
+            snap,
+            &mut store,
+            82_001,
+            std_box_first,
+            &polygons_to_pyrep(&approx_box),
+        );
+        assert!(ok_box1);
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 82_002, std_box_first, &gt1_rep),
+            (1.0, true)
+        );
+        assert_eq!(
+            load_crowd_consensus_polygons(&store, std_box_first),
+            Some(gt1),
+            "exact GT Pilot 2 must beat lower-IoU Pilot 1"
+        );
+    });
 }
 
 #[test]

@@ -477,10 +477,17 @@ fn project_discovery_tutorial_crates_url_classification_and_slash_edges() {
     assert!(p2_json1.get("crowd_consensus_polygons").is_none());
     assert!(p2_json1.get("reference_polygons").is_none());
     assert!(p2_json1.get("ground_truth_polygons").is_none());
+    let p2_clusters = p2_json1["clusters"].as_array().expect("clusters array");
+    assert!(p2_clusters.len() >= 2);
+    for c in p2_clusters {
+        assert!(c.get("center_norm").is_none());
+        assert!(c.get("center").is_none());
+        assert!(c.get("radius").is_none());
+    }
     assert_eq!(p2_json1["dataset_source"], dataset::OFFLINE_DATASET_SOURCE);
     assert_eq!(p2_json1["offline_mock_dataset"], true);
     // Offline URI resolution via get_data_from_url works too
-    let offline_url = format!("{}/mcgill-polyseg/tasks/1", dataset::OFFLINE_URI_PREFIX);
+    let offline_url = format!("{}mcgill-polyseg/tasks/1", dataset::OFFLINE_URI_PREFIX);
     let p2_offline = handle_project_discovery(
         &f03_ctx,
         &mut sess_p2,
@@ -627,8 +634,16 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         grading_ref: &stale_ref,
         grade: p1_grade,
     };
-    let p1_out = super::commit_precomputed_classification(&ctx, p1_cid, 1, &p1_pre, ctx.now_unix(), true)
-        .expect("pilot 1 commits first");
+    let p1_out = super::commit_precomputed_classification(
+        &ctx,
+        p1_cid,
+        Some(1),
+        1,
+        &p1_pre,
+        ctx.now_unix(),
+        true,
+    )
+    .expect("pilot 1 commits first");
     assert_eq!(p1_out.ak_gain, rewards::DEFAULT_CLASSIFICATION_AK_REWARD);
 
     let p2_ref = ctx
@@ -639,8 +654,16 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         grading_ref: &p2_ref,
         grade: ops::evaluate_prepared_against_reference(&p1_prepared, 1, &p2_ref),
     };
-    let p2_out = super::commit_precomputed_classification(&ctx, p2_cid, 1, &p2_pre, ctx.now_unix(), true)
-        .expect("pilot 2 reaches quorum");
+    let p2_out = super::commit_precomputed_classification(
+        &ctx,
+        p2_cid,
+        Some(2),
+        1,
+        &p2_pre,
+        ctx.now_unix(),
+        true,
+    )
+    .expect("pilot 2 reaches quorum");
     assert_eq!(p2_out.ak_gain, rewards::DEFAULT_CLASSIFICATION_AK_REWARD);
 
     // Pilot 3 attempts to commit with its stale StandardWithGroundTruth(None) reference -> must roll back with StaleReference.
@@ -653,6 +676,7 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
     let stale_err = super::commit_precomputed_classification(
         &ctx,
         p3_cid,
+        Some(3),
         1,
         &p3_stale_pre,
         ctx.now_unix(),
@@ -678,8 +702,15 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         grading_ref: &fresh_ref,
         grade: p3_fresh_grade,
     };
-    let p3_out =
-        super::commit_precomputed_classification(&ctx, p3_cid, 1, &p3_fresh_pre, ctx.now_unix(), true)
-            .expect("pilot 3 commits cleanly after refreshing reference");
+    let p3_out = super::commit_precomputed_classification(
+        &ctx,
+        p3_cid,
+        Some(3),
+        1,
+        &p3_fresh_pre,
+        ctx.now_unix(),
+        true,
+    )
+    .expect("pilot 3 commits cleanly after refreshing reference");
     assert_eq!(p3_out.ak_gain, 0);
 }

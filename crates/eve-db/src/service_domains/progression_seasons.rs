@@ -339,11 +339,36 @@ impl Default for PlayerProjectState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ProjectDiscoveryVoterKey {
+    Account(u64),
+    SyntheticChar(i64),
+}
+
+impl Default for ProjectDiscoveryVoterKey {
+    fn default() -> Self {
+        Self::SyntheticChar(0)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingConsensusCandidate {
+    pub voter_key: ProjectDiscoveryVoterKey,
+    pub char_id: i64,
+    pub polys: Vec<Vec<[f64; 2]>>,
+    pub iou_gt: f64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskVoteBucket {
     pub submissions: Vec<(i64, [f64; 2], bool)>,
     pub consensus_centroid: Option<[f64; 2]>,
+    #[serde(default)]
+    pub submission_voters: HashMap<i64, ProjectDiscoveryVoterKey>,
+    #[serde(default)]
+    pub pending_candidates: Vec<PendingConsensusCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

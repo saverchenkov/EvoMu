@@ -318,17 +318,23 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
     // 3. Omega clone gets 20 daily bonus samples vs Alpha 10
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(c) = snap.characters.get_mut(&cid_a) {
+            c.user_id = 1;
             c.clone_grade = 2;
         } else {
             let mut ch = snap.characters.values().next().unwrap().clone();
             ch.character_id = cid_a;
+            ch.user_id = 1;
             ch.clone_grade = 2;
             snap.characters.insert(cid_a, ch);
         }
-        for id in [cid_b, cid_c] {
-            if !snap.characters.contains_key(&id) {
+        for (uid, id) in [(2_u64, cid_b), (3_u64, cid_c)] {
+            if let Some(c) = snap.characters.get_mut(&id) {
+                c.user_id = uid;
+                c.clone_grade = 1;
+            } else {
                 let mut ch = snap.characters.values().next().unwrap().clone();
                 ch.character_id = id;
+                ch.user_id = uid;
                 ch.clone_grade = 1;
                 snap.characters.insert(id, ch);
             }

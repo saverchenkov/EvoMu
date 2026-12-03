@@ -10,12 +10,12 @@ use crate::services::project_discovery::{
 };
 use eve_db::WorldStateSnapshot;
 use eve_proto::PyRep;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use crate::services::project_discovery::dataset::{
     dataset_reference_polygons, sample_uuid_for_index,
 };
-pub use eve_db::TaskVoteBucket;
+pub use eve_db::{PendingConsensusCandidate, ProjectDiscoveryVoterKey, TaskVoteBucket};
 
 /// Control task cadence: every 5th sample (`task_idx % CONTROL_TASK_INTERVAL == 0`) is graded
 /// strictly against curated `control_solution_polygons(task_idx)` rather than crowd consensus.
@@ -154,8 +154,12 @@ pub const CONTROL_IOU_ACCURACY_THRESHOLD: f64 = 0.35;
 /// Stricter 2D polygon IoU threshold enforced on standard tasks against curated ground truth
 /// to block oversized/loose bounding-box farming.
 pub const STANDARD_IOU_ACCURACY_THRESHOLD: f64 = 0.50;
-/// Minimum distinct accurate characters required before locking crowd consensus on a standard task.
+/// Minimum pairwise polygon IoU required between agreeing distinct accounts before locking
+/// standard-task crowd consensus.
+pub const CROWD_CONSENSUS_PAIRWISE_IOU_THRESHOLD: f64 = STANDARD_IOU_ACCURACY_THRESHOLD;
+/// Minimum distinct accurate accounts required before locking crowd consensus on a standard task.
 pub const CROWD_CONSENSUS_MIN_VOTES: usize = 2;
+const MAX_PENDING_CONSENSUS_CANDIDATES: usize = 16;
 const MIN_POLYGON_AREA_NORM: f64 = 1e-7;
 /// Maximum normalized union area accepted for any valid flow-cytometry gate submission;
 /// blocks whole-canvas / oversized bounding-box farming before computing IoU.
@@ -978,7 +982,7 @@ pub(crate) enum GradingReference {
     StandardWithGroundTruth(Option<Vec<Vec<[f64; 2]>>>),
 }
 
-fn load_crowd_consensus_polygons(
+pub(crate) fn load_crowd_consensus_polygons(
     store: &ProjectDiscoveryStore,
     req_task_index: i64,
 ) -> Option<Vec<Vec<[f64; 2]>>> {
@@ -1070,19 +1074,60 @@ fn save_crowd_consensus_polygons(
     }
 }
 
-/// Record a vote in `bucket` with per-character deduplication and a bounded history cap
-/// (`MAX_VOTE_SUBMISSIONS_PER_TASK`), evicting the oldest inaccurate entry before accurate ones.
-/// Returns `true` when this vote adds a newly accurate character contribution to the bucket.
+/// Resolve the voter's account identity for crowd-consensus quorum deduplication.
+/// Authoritative character ownership (`characters`) takes precedence over `session_user_id`;
+/// synthetic unit tests without character records or sessions fall back to a per-character key.
+pub(crate) fn resolve_voter_account_key(
+    characters: &eve_db::IndexedCharacterTable,
+    session_user_id: Option<u64>,
+    char_id: i64,
+) -> ProjectDiscoveryVoterKey {
+    if let Some(ch) = characters.get(&char_id) {
+        ProjectDiscoveryVoterKey::Account(ch.user_id)
+    } else if let Some(uid) = session_user_id {
+        ProjectDiscoveryVoterKey::Account(uid)
+    } else {
+        ProjectDiscoveryVoterKey::SyntheticChar(char_id)
+    }
+}
+
+fn submission_voter_key(bucket: &TaskVoteBucket, char_id: i64) -> ProjectDiscoveryVoterKey {
+    bucket
+        .submission_voters
+        .get(&char_id)
+        .copied()
+        .unwrap_or(ProjectDiscoveryVoterKey::SyntheticChar(char_id))
+}
+
+fn distinct_accurate_account_count(bucket: &TaskVoteBucket) -> usize {
+    let mut seen = HashSet::new();
+    for &(cid, _, acc) in &bucket.submissions {
+        if acc {
+            seen.insert(submission_voter_key(bucket, cid));
+        }
+    }
+    seen.len()
+}
+
+/// Record a vote in `bucket` with per-character submission history, account-level voter
+/// attribution, and a bounded history cap (`MAX_VOTE_SUBMISSIONS_PER_TASK`), evicting the
+/// oldest inaccurate entry before accurate ones.
+/// Returns `true` when this vote adds a newly accurate account contribution to the bucket.
 fn record_bucket_vote(
     bucket: &mut TaskVoteBucket,
     char_id: i64,
+    voter_key: ProjectDiscoveryVoterKey,
     centroid: [f64; 2],
     accurate: bool,
 ) -> bool {
+    let had_accurate_for_account = bucket
+        .submissions
+        .iter()
+        .any(|&(cid, _, acc)| acc && submission_voter_key(bucket, cid) == voter_key);
     if let Some(existing) = bucket.submissions.iter_mut().find(|s| s.0 == char_id) {
-        let was_accurate = existing.2;
         *existing = (char_id, centroid, accurate);
-        return !was_accurate && accurate;
+        bucket.submission_voters.insert(char_id, voter_key);
+        return accurate && !had_accurate_for_account;
     }
     if bucket.submissions.len() >= MAX_VOTE_SUBMISSIONS_PER_TASK {
         let evict_pos = bucket
@@ -1090,10 +1135,98 @@ fn record_bucket_vote(
             .iter()
             .position(|s| !s.2)
             .unwrap_or(0);
-        bucket.submissions.remove(evict_pos);
+        let (evicted_cid, _, _) = bucket.submissions.remove(evict_pos);
+        if !bucket.submissions.iter().any(|s| s.0 == evicted_cid) {
+            bucket.submission_voters.remove(&evicted_cid);
+        }
     }
     bucket.submissions.push((char_id, centroid, accurate));
-    accurate
+    bucket.submission_voters.insert(char_id, voter_key);
+    accurate && !had_accurate_for_account
+}
+
+fn upsert_pending_candidate(
+    bucket: &mut TaskVoteBucket,
+    voter_key: ProjectDiscoveryVoterKey,
+    char_id: i64,
+    polys: &[Vec<[f64; 2]>],
+    iou_gt: f64,
+) {
+    if let Some(existing) = bucket
+        .pending_candidates
+        .iter_mut()
+        .find(|c| c.voter_key == voter_key)
+    {
+        if existing.char_id == char_id || iou_gt > existing.iou_gt {
+            *existing = PendingConsensusCandidate {
+                voter_key,
+                char_id,
+                polys: polys.to_vec(),
+                iou_gt,
+            };
+        }
+        return;
+    }
+    if bucket.pending_candidates.len() >= MAX_PENDING_CONSENSUS_CANDIDATES {
+        if let Some((worst_idx, _)) = bucket
+            .pending_candidates
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.iou_gt.total_cmp(&b.iou_gt))
+        {
+            if iou_gt > bucket.pending_candidates[worst_idx].iou_gt {
+                bucket.pending_candidates.remove(worst_idx);
+                bucket.pending_candidates.push(PendingConsensusCandidate {
+                    voter_key,
+                    char_id,
+                    polys: polys.to_vec(),
+                    iou_gt,
+                });
+            }
+        }
+        return;
+    }
+    bucket.pending_candidates.push(PendingConsensusCandidate {
+        voter_key,
+        char_id,
+        polys: polys.to_vec(),
+        iou_gt,
+    });
+}
+
+fn select_agreeing_consensus_winner(
+    candidates: &[PendingConsensusCandidate],
+    voter_key: ProjectDiscoveryVoterKey,
+    sub: &PreparedSubmission,
+    sub_iou_gt: f64,
+) -> Option<Vec<Vec<[f64; 2]>>> {
+    let mut best_polys: Option<&[Vec<[f64; 2]>]> = None;
+    let mut best_iou = f64::NEG_INFINITY;
+    let mut agreeing_peers = 0usize;
+
+    for cand in candidates {
+        if cand.voter_key == voter_key {
+            continue;
+        }
+        if compute_prepared_iou(sub, &cand.polys) >= CROWD_CONSENSUS_PAIRWISE_IOU_THRESHOLD {
+            agreeing_peers += 1;
+            if cand.iou_gt > best_iou {
+                best_iou = cand.iou_gt;
+                best_polys = Some(&cand.polys);
+            }
+        }
+    }
+
+    if agreeing_peers + 1 < CROWD_CONSENSUS_MIN_VOTES {
+        return None;
+    }
+
+    // Prefer strictly higher GT accuracy; ties favor earlier candidates already in `candidates`.
+    if sub_iou_gt > best_iou + 1e-12 {
+        Some(sub.polys.clone())
+    } else {
+        Some(best_polys.map_or_else(|| sub.polys.clone(), |p| p.to_vec()))
+    }
 }
 
 pub(crate) fn snapshot_grading_reference_parts(
@@ -1111,8 +1244,9 @@ pub(crate) fn snapshot_grading_reference_parts(
         return GradingReference::Control;
     }
     let confirmed_crowd = votes.get(&req_task_index).and_then(|b| {
-        let acc_count = b.submissions.iter().filter(|s| s.2).count();
-        if acc_count >= CROWD_CONSENSUS_MIN_VOTES {
+        if distinct_accurate_account_count(b) >= CROWD_CONSENSUS_MIN_VOTES
+            && store.task_consensus_by_index.get(&req_task_index) == Some(&true)
+        {
             load_crowd_consensus_polygons(store, req_task_index)
         } else {
             None
@@ -1187,12 +1321,14 @@ pub(crate) fn evaluate_prepared_against_reference(
     }
 }
 
-/// Commit a precomputed grade directly into `votes` and `store` in place (zero map clones,
-/// zero geometry computation inside the write transaction).
+/// Commit a precomputed grade directly into `votes` and `store` in place, enforcing
+/// account-level quorum deduplication and pairwise polygon IoU agreement before locking
+/// the highest-accuracy agreeing candidate as crowd consensus.
 pub(crate) fn record_graded_submission(
     votes: &mut HashMap<i64, TaskVoteBucket>,
     store: &mut ProjectDiscoveryStore,
     char_id: i64,
+    voter_key: ProjectDiscoveryVoterKey,
     req_task_index: i64,
     sub: &PreparedSubmission,
     grading_ref: &GradingReference,
@@ -1206,18 +1342,19 @@ pub(crate) fn record_graded_submission(
         GradingReference::Control => {
             let (iou, accurate) = grade;
             let bucket = votes.entry(req_task_index).or_default();
-            record_bucket_vote(bucket, char_id, sub.centroid, accurate);
+            record_bucket_vote(bucket, char_id, voter_key, sub.centroid, accurate);
             (iou, accurate)
         }
         GradingReference::StandardWithGroundTruth(_) => {
             let (iou, accurate) = grade;
             let bucket = votes.entry(req_task_index).or_default();
-            let newly_accurate = record_bucket_vote(bucket, char_id, sub.centroid, accurate);
+            let newly_accurate_account =
+                record_bucket_vote(bucket, char_id, voter_key, sub.centroid, accurate);
             if accurate {
-                let acc_count = bucket.submissions.iter().filter(|s| s.2).count().max(1);
-                if newly_accurate {
+                let acc_account_count = distinct_accurate_account_count(bucket).max(1);
+                if newly_accurate_account {
                     if let Some([cx, cy]) = bucket.consensus_centroid {
-                        let count_f = acc_count as f64;
+                        let count_f = acc_account_count as f64;
                         bucket.consensus_centroid = Some([
                             (cx * (count_f - 1.0) + sub.centroid[0]) / count_f,
                             (cy * (count_f - 1.0) + sub.centroid[1]) / count_f,
@@ -1226,18 +1363,36 @@ pub(crate) fn record_graded_submission(
                         bucket.consensus_centroid = Some(sub.centroid);
                     }
                 }
-                // Require at least CROWD_CONSENSUS_MIN_VOTES distinct accurate characters before
-                // persisting crowd consensus so a single player cannot lock or seed a task alone.
-                if acc_count >= CROWD_CONSENSUS_MIN_VOTES {
-                    let has_saved_crowd = store
-                        .tasks
-                        .get(&req_task_index)
-                        .is_some_and(task_has_crowd_consensus);
-                    if !has_saved_crowd {
-                        save_crowd_consensus_polygons(store, req_task_index, &sub.polys);
+                let has_saved_crowd = store
+                    .tasks
+                    .get(&req_task_index)
+                    .is_some_and(task_has_crowd_consensus);
+                if !has_saved_crowd {
+                    let iou_gt = match grading_ref {
+                        GradingReference::StandardWithGroundTruth(None) => iou,
+                        _ => compute_prepared_iou(sub, &dataset_reference_polygons(req_task_index)),
+                    };
+                    upsert_pending_candidate(bucket, voter_key, char_id, &sub.polys, iou_gt);
+                    // Require at least CROWD_CONSENSUS_MIN_VOTES distinct accounts with pairwise
+                    // polygon IoU >= CROWD_CONSENSUS_PAIRWISE_IOU_THRESHOLD before locking consensus.
+                    if acc_account_count >= CROWD_CONSENSUS_MIN_VOTES {
+                        if let Some(winner_polys) = select_agreeing_consensus_winner(
+                            &bucket.pending_candidates,
+                            voter_key,
+                            sub,
+                            iou_gt,
+                        ) {
+                            save_crowd_consensus_polygons(store, req_task_index, &winner_polys);
+                            store.task_consensus_by_index.insert(req_task_index, true);
+                            bucket.pending_candidates.clear();
+                        }
                     }
+                } else {
                     store.task_consensus_by_index.insert(req_task_index, true);
+                    bucket.pending_candidates.clear();
                 }
+            } else {
+                bucket.pending_candidates.retain(|c| c.char_id != char_id);
             }
             (iou, accurate)
         }
@@ -1325,6 +1480,7 @@ pub(crate) fn grade_and_record_classification_in_parts(
     votes: &mut HashMap<i64, TaskVoteBucket>,
     store: &mut ProjectDiscoveryStore,
     char_id: i64,
+    voter_key: ProjectDiscoveryVoterKey,
     req_task_index: i64,
     classification_arg: &PyRep,
 ) -> (f64, bool) {
@@ -1342,6 +1498,7 @@ pub(crate) fn grade_and_record_classification_in_parts(
         votes,
         store,
         char_id,
+        voter_key,
         req_task_index,
         &prepared,
         &grading_ref,
@@ -1350,9 +1507,10 @@ pub(crate) fn grade_and_record_classification_in_parts(
 }
 
 /// Evaluate accuracy of a player's gate polygon submission via 2D polygon IoU against
-/// `control_solution` (for control tasks) or persisted multi-player crowd consensus polygons
-/// (for standard tasks). Coordinate-free/malformed inputs return `(0.0, false)` unless an
-/// explicit admin `/pd consensus` override was seeded without prior votes.
+/// `control_solution` (for control tasks) or curated offline dataset ground truth plus
+/// pairwise-confirmed multi-account crowd consensus polygons (for standard tasks).
+/// Coordinate-free/malformed inputs return `(0.0, false)` unless an explicit admin
+/// `/pd consensus` override was seeded without prior votes.
 #[cfg(test)]
 pub fn grade_and_record_classification(
     snap: &mut WorldStateSnapshot,
@@ -1361,10 +1519,12 @@ pub fn grade_and_record_classification(
     req_task_index: i64,
     classification_arg: &PyRep,
 ) -> (f64, bool) {
+    let voter_key = resolve_voter_account_key(&snap.characters, None, char_id);
     grade_and_record_classification_in_parts(
         &mut snap.seasons_and_campaigns.project_discovery_votes,
         store,
         char_id,
+        voter_key,
         req_task_index,
         classification_arg,
     )

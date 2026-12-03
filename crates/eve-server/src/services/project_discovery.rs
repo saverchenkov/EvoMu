@@ -181,6 +181,10 @@ pub fn rank_for_xp(store: &ProjectDiscoveryStore, experience: f64, current_rank:
 
 pub use eve_db::PlayerProjectState;
 
+fn invalid_task_url_error() -> BridgeRpcError {
+    BridgeRpcError::user_error("InvalidTaskUrl")
+}
+
 fn invalid_classification_error() -> BridgeRpcError {
     BridgeRpcError::with_client_error(
         "InvalidClassification",
@@ -303,6 +307,7 @@ impl eve_db::FromWalError for ClassificationTxError {
 fn commit_precomputed_classification(
     ctx: &ServerContext,
     char_id: i64,
+    session_user_id: Option<u64>,
     req_task_index: i64,
     precomputed: &rewards::PrecomputedClassification<'_>,
     now_unix: u64,
@@ -323,6 +328,7 @@ fn commit_precomputed_classification(
                 snap,
                 &mut state,
                 char_id,
+                session_user_id,
                 req_task_index,
                 precomputed,
                 now_unix,
@@ -345,6 +351,7 @@ fn commit_precomputed_classification(
                 snap,
                 &mut state,
                 char_id,
+                session_user_id,
                 req_task_index,
                 &refreshed,
                 now_unix,
@@ -404,7 +411,7 @@ pub fn handle_project_discovery(
         return None;
     }
 
-    let (_, char_id) = match ServerContext::require_character(session) {
+    let (session_user_id, char_id) = match ServerContext::require_character(session) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -766,6 +773,7 @@ pub fn handle_project_discovery(
                 match commit_precomputed_classification(
                     ctx,
                     char_id,
+                    Some(session_user_id),
                     req_task_index,
                     &precomputed,
                     now_unix,
@@ -914,13 +922,58 @@ pub fn handle_project_discovery(
             if !url.starts_with("https://projectdiscovery.eveonline.com/")
                 && !url.starts_with(dataset::OFFLINE_URI_PREFIX)
             {
-                return Some(Err(BridgeRpcError::user_error("InvalidTaskUrl")));
+                return Some(Err(invalid_task_url_error()));
             }
-            let task_seg = url
+            if let Some(rel) = url.strip_prefix(dataset::OFFLINE_URI_PREFIX) {
+                if let Some((proj_part, uuid_part)) = rel.split_once("/training/") {
+                    let training_uuid = uuid_part.trim_end_matches('/');
+                    if !proj_part.is_empty() && !proj_part.contains('/') && !training_uuid.is_empty() {
+                        let matched_slot = dataset::V24_TRAINING_SAMPLES
+                            .iter()
+                            .enumerate()
+                            .find_map(|(idx, s)| {
+                                (s.sample_uuid == training_uuid).then_some(((idx + 1) as i64, s.sample_uuid))
+                            })
+                            .or_else(|| {
+                                (6_i64..=64).find_map(|slot| {
+                                    (ops::sample_uuid_for_index(slot.saturating_add(10_000))
+                                        == training_uuid)
+                                        .then_some((slot, training_uuid))
+                                })
+                            });
+                        if let Some((task_num, matched_uuid)) = matched_slot {
+                            let (image_url, thumbnail_url) =
+                                dataset::offline_asset_uris(proj_part, matched_uuid);
+                            let out = serde_json::json!({
+                                "task_id": matched_uuid,
+                                "task_number": task_num,
+                                "project_id": proj_part,
+                                "url": url,
+                                "task_type": "training",
+                                "dataset_source": dataset::OFFLINE_DATASET_SOURCE,
+                                "offline_mock_dataset": true,
+                                "assets": {
+                                    "image_url": image_url,
+                                    "thumbnail_url": thumbnail_url,
+                                },
+                                "fetch_count": 1,
+                            })
+                            .to_string();
+                            return Some(Ok(PyRep::String(out)));
+                        }
+                    }
+                    return Some(Err(invalid_task_url_error()));
+                }
+            }
+            let raw_seg = url
                 .trim_end_matches('/')
                 .rsplit('/')
                 .next()
                 .unwrap_or("");
+            let task_seg = raw_seg
+                .strip_suffix("_thumb.png")
+                .or_else(|| raw_seg.strip_suffix(".png"))
+                .unwrap_or(raw_seg);
             let parsed_num = task_seg
                 .strip_prefix("task_")
                 .unwrap_or(task_seg)
@@ -984,6 +1037,19 @@ pub fn handle_project_discovery(
                         obj.remove("control_solution");
                         obj.remove("reference_polygons");
                         obj.remove("ground_truth_polygons");
+                        // Strip cluster centers and radii so clients cannot scrape target gate
+                        // bounding geometry from task metadata while keeping cluster descriptors.
+                        if let Some(clusters) =
+                            obj.get_mut("clusters").and_then(|v| v.as_array_mut())
+                        {
+                            for cluster in clusters.iter_mut() {
+                                if let Some(cobj) = cluster.as_object_mut() {
+                                    cobj.remove("center_norm");
+                                    cobj.remove("center");
+                                    cobj.remove("radius");
+                                }
+                            }
+                        }
                         obj.insert("fetch_count".into(), serde_json::json!(fetch_cnt));
                         obj.insert("url".into(), serde_json::json!(entry.url));
                         obj.insert("task_id".into(), serde_json::json!(entry.task_id));

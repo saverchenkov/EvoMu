@@ -343,21 +343,26 @@ fn project_discovery_organic_flow_starts_at_zero_and_emits_ak_change() {
     let payload: serde_json::Value = serde_json::from_str(&payload_str).expect("valid task JSON");
     assert_eq!(payload["dataset_source"], dataset::OFFLINE_DATASET_SOURCE);
     assert_eq!(payload["offline_mock_dataset"], true);
-    let center = payload["clusters"][0]["center"]
-        .as_array()
-        .expect("clusters[0].center array");
-    let cx = center[0].as_f64().unwrap() / 512.0;
-    let cy = center[1].as_f64().unwrap() / 512.0;
-    // Scraping clusters[0].center for a tiny 0.10x0.10 farming box fails strict IoU grading.
-    let tiny_center_box = PyRep::List(vec![
-        PyRep::List(vec![PyRep::Real(cx - 0.05), PyRep::Real(cy - 0.05)]),
-        PyRep::List(vec![PyRep::Real(cx + 0.05), PyRep::Real(cy - 0.05)]),
-        PyRep::List(vec![PyRep::Real(cx + 0.05), PyRep::Real(cy + 0.05)]),
-        PyRep::List(vec![PyRep::Real(cx - 0.05), PyRep::Real(cy + 0.05)]),
+    let clusters = payload["clusters"].as_array().expect("clusters array");
+    assert!(clusters.len() >= 2);
+    for c in clusters {
+        assert!(c.get("id").is_some());
+        assert!(c.get("name").is_some());
+        assert!(c.get("events").is_some());
+        assert!(c.get("center_norm").is_none(), "must strip center_norm: {c}");
+        assert!(c.get("center").is_none(), "must strip center: {c}");
+        assert!(c.get("radius").is_none(), "must strip radius: {c}");
+    }
+    // Without leaked cluster geometry, a blind centered 0.20x0.20 guess fails strict IoU grading.
+    let blind_center_box = PyRep::List(vec![
+        PyRep::List(vec![PyRep::Real(0.40), PyRep::Real(0.40)]),
+        PyRep::List(vec![PyRep::Real(0.60), PyRep::Real(0.40)]),
+        PyRep::List(vec![PyRep::Real(0.60), PyRep::Real(0.60)]),
+        PyRep::List(vec![PyRep::Real(0.40), PyRep::Real(0.60)]),
     ]);
     let bad_cls = PyRep::Dict(vec![(
         PyRep::String("polygons".into()),
-        PyRep::List(vec![tiny_center_box]),
+        PyRep::List(vec![blind_center_box]),
     )]);
     let _ = ctx.drain_notifications_for_char(cid);
     let bad_res = handle_project_discovery(
@@ -504,4 +509,263 @@ fn project_discovery_bonus_getters_and_unentitled_tutorial_complete_experience()
         .code,
         tutorial_incomplete
     );
+}
+
+#[test]
+fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_offline_uris() {
+    let ctx = test_ctx();
+    let mut sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
+    let kw = HashMap::new();
+    let err_invalid_task_url = "InvalidTaskUrl";
+
+    // Spoofed authority matching the old prefix without trailing '/' must be rejected.
+    let spoofed = format!(
+        "{}.evil.com/tasks/1",
+        dataset::OFFLINE_URI_PREFIX.trim_end_matches('/')
+    );
+    let spoof_err = handle_project_discovery(
+        &ctx,
+        &mut sess,
+        "ProjectDiscovery",
+        "get_data_from_url",
+        &[PyRep::String(spoofed)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(spoof_err.code, err_invalid_task_url);
+
+    // Offline training URIs emitted by new_training_task resolve cleanly without leaking solutions.
+    for slot in 1..=6 {
+        let tr = handle_project_discovery(
+            &ctx,
+            &mut sess,
+            "ProjectDiscovery",
+            "new_training_task",
+            &[PyRep::Integer(slot)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        let tr_url = tr.dict_get("url").and_then(|v| v.as_str()).unwrap().to_string();
+        assert!(tr_url.starts_with(dataset::OFFLINE_URI_PREFIX));
+        let tr_data = handle_project_discovery(
+            &ctx,
+            &mut sess,
+            "ProjectDiscovery",
+            "get_data_from_url",
+            &[PyRep::String(tr_url)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        let tr_json: serde_json::Value =
+            serde_json::from_str(tr_data.as_str().unwrap()).expect("training JSON");
+        assert_eq!(tr_json["task_type"], "training");
+        assert_eq!(tr_json["task_number"], slot);
+        assert!(tr_json.get("solution").is_none());
+        assert!(tr_json.get("ground_truth_polygons").is_none());
+    }
+    let bad_tr_err = handle_project_discovery(
+        &ctx,
+        &mut sess,
+        "ProjectDiscovery",
+        "get_data_from_url",
+        &[PyRep::String(format!(
+            "{}{}/training/nonexistent-uuid",
+            dataset::OFFLINE_URI_PREFIX,
+            ACTIVE_PROJECT_ID
+        ))],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(bad_tr_err.code, err_invalid_task_url);
+
+    // Sweep all 25 curated panels: get_data_from_url must never leak clusters[*].{center_norm,center,radius}
+    // or answer polygon fields, while resolving task URL and offline .png / _thumb.png asset URIs.
+    for idx in 1..=25 {
+        let t = handle_project_discovery(&ctx, &mut sess, "ProjectDiscovery", "get_new_task", &[], &kw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.dict_get("task_number").and_then(|v| v.as_i64()), Some(idx));
+        let url = t.dict_get("url").and_then(|v| v.as_str()).unwrap().to_string();
+        let raw = handle_project_discovery(
+            &ctx,
+            &mut sess,
+            "ProjectDiscovery",
+            "get_data_from_url",
+            &[PyRep::String(url)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).expect("panel JSON");
+        assert!(val.get("control_solution").is_none(), "panel {idx} leaked control_solution");
+        assert!(val.get("crowd_consensus_polygons").is_none());
+        assert!(val.get("reference_polygons").is_none());
+        assert!(val.get("ground_truth_polygons").is_none());
+        let clusters = val["clusters"].as_array().expect("clusters array");
+        assert!(clusters.len() >= 2, "panel {idx} clusters len < 2");
+        for c in clusters {
+            assert!(c.get("id").is_some(), "panel {idx} missing cluster id");
+            assert!(c.get("name").is_some(), "panel {idx} missing cluster name");
+            assert!(c.get("events").is_some(), "panel {idx} missing cluster events");
+            assert!(c.get("center_norm").is_none(), "panel {idx} leaked center_norm");
+            assert!(c.get("center").is_none(), "panel {idx} leaked center");
+            assert!(c.get("radius").is_none(), "panel {idx} leaked radius");
+        }
+        let img_url = val["assets"]["image_url"].as_str().unwrap().to_string();
+        let thumb_url = val["assets"]["thumbnail_url"].as_str().unwrap().to_string();
+        for asset_url in [img_url, thumb_url] {
+            let asset_raw = handle_project_discovery(
+                &ctx,
+                &mut sess,
+                "ProjectDiscovery",
+                "get_data_from_url",
+                &[PyRep::String(asset_url)],
+                &kw,
+            )
+            .unwrap()
+            .unwrap();
+            let asset_val: serde_json::Value =
+                serde_json::from_str(asset_raw.as_str().unwrap()).expect("asset JSON");
+            assert_eq!(asset_val["task_number"], idx);
+            for c in asset_val["clusters"].as_array().unwrap() {
+                assert!(c.get("center_norm").is_none());
+                assert!(c.get("center").is_none());
+                assert!(c.get("radius").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn project_discovery_crowd_consensus_enforces_account_quorum_via_rpc() {
+    let ctx = test_ctx();
+    ctx.set_clock(std::sync::Arc::new(
+        eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000),
+    ));
+    let kw = HashMap::new();
+
+    // Account 1 owns two distinct characters (char_a, char_b); Account 2 owns char_c.
+    let uid1 = ctx.db.provision_player_account("pd_multi_char_acc1", "pw");
+    let uid2 = ctx.db.provision_player_account("pd_multi_char_acc2", "pw");
+    let char_a = ctx
+        .db
+        .create_character(uid1, "Analyst Alpha", 1, 1, 11, 17, &ctx.sde)
+        .expect("char_a")
+        .character_id;
+    let char_b = ctx
+        .db
+        .create_character(uid1, "Analyst Beta", 1, 1, 11, 17, &ctx.sde)
+        .expect("char_b")
+        .character_id;
+    let char_c = ctx
+        .db
+        .create_character(uid2, "Analyst Gamma", 1, 1, 11, 17, &ctx.sde)
+        .expect("char_c")
+        .character_id;
+
+    let mut sess_a = auth_session(uid1, char_a, 98_000_001, 30_000_142);
+    // Even if a synthetic caller supplied a different session user_id for char_b, DB ownership (uid1) wins.
+    let mut sess_b_spoofed_uid = auth_session(uid2 + 999, char_b, 98_000_001, 30_000_142);
+    let mut sess_c = auth_session(uid2, char_c, 98_000_001, 30_000_142);
+
+    let gt1 = PyRep::String(serde_json::json!({ "polygons": ops::dataset_reference_polygons(1) }).to_string());
+    for s in [&mut sess_a, &mut sess_b_spoofed_uid, &mut sess_c] {
+        handle_project_discovery(&ctx, s, "ProjectDiscovery", "get_new_task", &[], &kw)
+            .unwrap()
+            .unwrap();
+    }
+
+    // char_a and char_b (same account uid1) submit exact GT on task 1 -> neither locks crowd consensus.
+    let res_a = handle_project_discovery(
+        &ctx,
+        &mut sess_a,
+        "ProjectDiscovery",
+        "post_classification",
+        &[PyRep::Integer(1), gt1.clone()],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(res_a.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(20));
+
+    let res_b = handle_project_discovery(
+        &ctx,
+        &mut sess_b_spoofed_uid,
+        "ProjectDiscovery",
+        "post_classification",
+        &[PyRep::Integer(1), gt1.clone()],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(res_b.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(20));
+
+    ctx.db.with_snapshot(|snap| {
+        let store = load_discovery_store(snap);
+        assert!(
+            !store.task_consensus_by_index.contains_key(&1),
+            "2 characters on the same account must NOT lock crowd consensus"
+        );
+        assert!(ops::load_crowd_consensus_polygons(&store, 1).is_none());
+        assert_eq!(
+            ops::snapshot_grading_reference(snap, 1),
+            ops::GradingReference::StandardWithGroundTruth(None)
+        );
+    });
+
+    // Synthetic sessions without snap.characters entries sharing SessionState.user_id = 555 also count as 1 account on task 2.
+    ctx.advance_secs(MIN_SUBMISSION_INTERVAL_SECS);
+    let gt2 = PyRep::String(serde_json::json!({ "polygons": ops::dataset_reference_polygons(2) }).to_string());
+    let mut syn_1 = auth_session(555, 95_000_001, 98_000_001, 30_000_142);
+    let mut syn_2 = auth_session(555, 95_000_002, 98_000_001, 30_000_142);
+    for s in [&mut syn_1, &mut syn_2] {
+        handle_project_discovery(&ctx, s, "ProjectDiscovery", "get_new_task", &[], &kw)
+            .unwrap()
+            .unwrap();
+        handle_project_discovery(&ctx, s, "ProjectDiscovery", "get_new_task", &[], &kw)
+            .unwrap()
+            .unwrap();
+        handle_project_discovery(
+            &ctx,
+            s,
+            "ProjectDiscovery",
+            "post_classification",
+            &[PyRep::Integer(2), gt2.clone()],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    ctx.db.with_snapshot(|snap| {
+        let store = load_discovery_store(snap);
+        assert!(
+            !store.task_consensus_by_index.contains_key(&2),
+            "2 synthetic chars sharing SessionState.user_id must NOT lock crowd consensus"
+        );
+    });
+
+    // Second distinct account (uid2 / char_c) agrees -> consensus locks immediately!
+    let res_c = handle_project_discovery(
+        &ctx,
+        &mut sess_c,
+        "ProjectDiscovery",
+        "post_classification",
+        &[PyRep::Integer(1), gt1],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(res_c.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(20));
+    ctx.db.with_snapshot(|snap| {
+        let store = load_discovery_store(snap);
+        assert_eq!(store.task_consensus_by_index.get(&1), Some(&true));
+        assert_eq!(
+            ops::load_crowd_consensus_polygons(&store, 1),
+            Some(ops::dataset_reference_polygons(1))
+        );
+    });
 }

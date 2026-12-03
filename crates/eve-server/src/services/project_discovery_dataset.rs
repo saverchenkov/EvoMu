@@ -16,7 +16,8 @@ use crate::services::project_discovery::ACTIVE_PROJECT_ID;
 pub const OFFLINE_DATASET_SOURCE: &str = "evomu_offline_curated_flow_cytometry_v1";
 
 /// Offline URI scheme prefix used for local asset and training descriptors.
-pub const OFFLINE_URI_PREFIX: &str = "evomu-offline://projectdiscovery";
+/// Includes the trailing slash to prevent prefix-matching spoofed authorities.
+pub const OFFLINE_URI_PREFIX: &str = "evomu-offline://projectdiscovery/";
 
 /// V24 client pixel extent used when projecting normalized `[0.0..=1.0]` cluster metadata.
 pub const SAMPLE_IMAGE_PIXEL_EXTENT: f64 = 512.0;
@@ -458,7 +459,7 @@ pub const OFFLINE_FLOW_CYTOMETRY_DATASET: [OfflineCytometrySample; 25] = [
             [0.60, 0.58],
         ]],
     },
-    // 11 (standard): Dual-Gate Plasmablast & Memory B Panel
+    // 11 (standard): Circulating Plasmablast Panel
     OfflineCytometrySample {
         sample_uuid: "5d93e740-1c82-49b1-92a7-0e64f31b1111",
         panel_code: "PLASMA-B-11",
@@ -1004,13 +1005,13 @@ pub fn dataset_reference_polygons(task_idx: i64) -> Vec<Vec<[f64; 2]>> {
 
 /// Offline training URI for tutorial slot `task_num`.
 pub fn offline_training_uri(sample_uuid: &str) -> String {
-    format!("{OFFLINE_URI_PREFIX}/{ACTIVE_PROJECT_ID}/training/{sample_uuid}")
+    format!("{OFFLINE_URI_PREFIX}{ACTIVE_PROJECT_ID}/training/{sample_uuid}")
 }
 
 /// Offline asset URIs `(image_uri, thumbnail_uri)` for `sample_uuid` under `project_id`.
 pub fn offline_asset_uris(project_id: &str, sample_uuid: &str) -> (String, String) {
     (
-        format!("{OFFLINE_URI_PREFIX}/assets/{project_id}/{sample_uuid}.png"),
-        format!("{OFFLINE_URI_PREFIX}/assets/{project_id}/{sample_uuid}_thumb.png"),
+        format!("{OFFLINE_URI_PREFIX}assets/{project_id}/{sample_uuid}.png"),
+        format!("{OFFLINE_URI_PREFIX}assets/{project_id}/{sample_uuid}_thumb.png"),
     )
 }
