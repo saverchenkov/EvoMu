@@ -74,12 +74,45 @@ async fn create_item_as_gm(ctx: &ServerContext, sess: &mut SessionState, usernam
     item_id
 }
 
+async fn settle_ship_out_of_warp(ctx: &ServerContext, sys_id: u32, ship_id: i64) {
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    for _ in 0..120 {
+        if sys_h
+            .get_ball_snapshot(ship_id)
+            .await
+            .unwrap()
+            .is_some_and(|(_, b)| !matches!(b.mode, eve_destiny::MovementMode::Warp { .. }))
+        {
+            break;
+        }
+        sys_h.step_manual(1.0).await.unwrap();
+    }
+    let (_, ball) = sys_h
+        .get_ball_snapshot(ship_id)
+        .await
+        .unwrap()
+        .expect("ship ball present while settling out of warp");
+    assert!(
+        !matches!(ball.mode, eve_destiny::MovementMode::Warp { .. }),
+        "ship {ship_id} remained in warp after 120s: {:?}",
+        ball.mode
+    );
+    let _ = sys_h
+        .set_movement_mode(ship_id, eve_destiny::MovementMode::Stop)
+        .await;
+}
+
 async fn gm_tr_and_create(ctx: &ServerContext, sess: &mut SessionState, username: &str, char_id: i64, sys_id: u32, type_id: u32, qty: i32) -> i64 {
     relogin_with_role(ctx, sess, username, char_id, eve_db::service_roles::ROLE_GM_DEFAULT).await;
     slash(ctx, sess, &format!("/tr {sys_id}")).await;
     ctx.advance_secs(12);
     let item_id = create_item(ctx, sess, type_id, qty).await;
     relogin_with_role(ctx, sess, username, char_id, eve_db::service_roles::ROLE_PLAYER_DEFAULT).await;
+    // `relogin_with_role` in space leaves the ship in login emergency warp (`Aligning`), which
+    // `#1454` `WarpCommand::AnchorStructureOrOrbital` rejects with `ShipInWarp`.
+    if let Some(ship_id) = sess.ship_id {
+        settle_ship_out_of_warp(ctx, sys_id, ship_id).await;
+    }
     item_id
 }
 
@@ -414,13 +447,7 @@ async fn test_war_auth_ally_dispatch_hq_validation_and_duplicate_drain() {
     // Dock P2 at Target HQ and install its quantum core so defender owns an operational structure.
     let perim = ctx.systems.get_or_spawn(PERIMETER_SYS);
     let def_pos = ctx.db.with_snapshot(|s| DVec3::from_array(s.structures[&def_hq_id].position));
-    for _ in 0..120 {
-        perim.step_manual(1.0).await.unwrap();
-        if perim.get_ball_snapshot(s2.ship_id.unwrap()).await.unwrap().is_some_and(|(_, b)| !matches!(b.mode, eve_destiny::MovementMode::Warp { .. })) {
-            break;
-        }
-    }
-    let _ = perim.set_movement_mode(s2.ship_id.unwrap(), eve_destiny::MovementMode::Stop).await;
+    settle_ship_out_of_warp(&ctx, PERIMETER_SYS, s2.ship_id.unwrap()).await;
     perim.set_ball_position(s2.ship_id.unwrap(), def_pos).await;
     rpc(&ctx, &mut s2, "structureDocking", "Dock", &[PyRep::Integer(def_hq_id)]).await.expect("Dock def_hq_id");
     let def_core = create_item_as_gm(&ctx, &mut s2, "other", P2, 56_201, 1).await;
@@ -436,13 +463,7 @@ async fn test_war_auth_ally_dispatch_hq_validation_and_duplicate_drain() {
 
     // Dock P1 at Hawk HQ, install quantum core, bring online -> ShieldVulnerable.
     let hq_pos = ctx.db.with_snapshot(|s| DVec3::from_array(s.structures[&hq_id].position));
-    for _ in 0..120 {
-        perim.step_manual(1.0).await.unwrap();
-        if perim.get_ball_snapshot(s1.ship_id.unwrap()).await.unwrap().is_some_and(|(_, b)| !matches!(b.mode, eve_destiny::MovementMode::Warp { .. })) {
-            break;
-        }
-    }
-    let _ = perim.set_movement_mode(s1.ship_id.unwrap(), eve_destiny::MovementMode::Stop).await;
+    settle_ship_out_of_warp(&ctx, PERIMETER_SYS, s1.ship_id.unwrap()).await;
     perim.set_ball_position(s1.ship_id.unwrap(), hq_pos).await;
     rpc(&ctx, &mut s1, "structureDocking", "Dock", &[PyRep::Integer(hq_id)]).await.expect("Dock hq_id");
     let atk_core = create_item_as_gm(&ctx, &mut s1, "demo", P1, 56_201, 1).await;
