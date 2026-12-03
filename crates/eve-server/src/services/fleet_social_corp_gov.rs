@@ -1408,7 +1408,7 @@ pub(super) fn handle_corp_gov(
                         let new_eff = eve_db::CorpActor::resolve_for_corp(
                             snap, &ctx.sde, corp_id, mid, None, now_unix,
                         )
-                        .effective_roles;
+                        .wire_session_corp_role();
                         sync_updates.push((mid, (corp_id, corp_ally, new_eff)));
                     }
                 }
@@ -1497,7 +1497,7 @@ pub(super) fn handle_corp_gov(
                             let new_eff = eve_db::CorpActor::resolve_for_corp(
                                 snap, &ctx.sde, corp_id, mid, None, now_unix,
                             )
-                            .effective_roles;
+                            .wire_session_corp_role();
                             sync_updates.push((mid, (corp_id, corp_ally, new_eff)));
                         }
                     }
