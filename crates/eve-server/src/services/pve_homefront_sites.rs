@@ -345,7 +345,7 @@ pub(super) fn sample_live_homefront_ballpark_state(
 
 /// DERIVED (`RT-29`): Homefront payout eligibility rule enforced consistently across final
 /// settlement (`settle_homefront_completion_atomic_db`) and per-wave AAR payouts
-/// (`pay_aar_wave_in_snap`):
+/// (`pay_aar_wave_in_tx`):
 /// 1. The pilot must exist in `snap.characters` (unknown character IDs are never treated as
 ///    present or eligible).
 /// 2. The pilot must have entered this site through its acceleration gate
@@ -463,6 +463,14 @@ pub(super) fn pocket_escort_ball_ids_of(
     snap_opt: Option<&WorldStateSnapshot>,
     view_opt: Option<&SystemView>,
 ) -> Vec<i64> {
+    if matches!(
+        rec.progress,
+        HomefrontProgressRecord::AbyssalArtifactRecovery { .. }
+    ) {
+        // Wave 1+ AAR escorts are tracked explicitly in `wave_hostile_ball_ids`, whereas dropped
+        // cache wrecks in `spawned_ball_ids` are not escorts and must never respawn as NPCs.
+        return Vec::new();
+    }
     let max_escorts = rec.blueprint.escort_wave_type_ids.len();
     if max_escorts == 0 {
         return Vec::new();
@@ -1320,6 +1328,17 @@ pub(crate) fn build_runtime_record_in_snap(
     let outer_beacon_ball_id = alloc_id();
     let outer_gate_ball_id = alloc_id();
     let dispatch_boss_ball_id = alloc_id();
+    // Keep any already-inserted HomefrontSiteRecord synchronized across all callers (including
+    // `reseed_homefront_sites_for_system_in_snap`), preserving `site_rec.boss_npc_ball_id == rt_rec.dispatch_boss_ball_id`.
+    if let Some(list) = snap
+        .pve_special_sites
+        .homefront_sites
+        .get_mut(&site.solar_system_id)
+    {
+        if let Some(srec) = list.iter_mut().find(|s| s.instance_id == site.instance_id) {
+            srec.boss_npc_ball_id = dispatch_boss_ball_id;
+        }
+    }
     let progress = initial_progress_record(&bp, site.instance_id, &mut alloc_id);
     let mut rec = HomefrontRuntimeRecord {
         blueprint: bp_to_record(&bp),
@@ -1765,16 +1784,6 @@ pub(crate) fn resolve_runtime_record_in_snap<'a>(
             });
         if let Some((slot_idx, site_rec)) = found {
             let built = build_runtime_record_in_snap(snap, sde, &site_rec, slot_idx);
-            let boss_id = built.dispatch_boss_ball_id;
-            if let Some(list) = snap
-                .pve_special_sites
-                .homefront_sites
-                .get_mut(&site_rec.solar_system_id)
-            {
-                if let Some(srec) = list.iter_mut().find(|s| s.instance_id == instance_id) {
-                    srec.boss_npc_ball_id = boss_id;
-                }
-            }
             snap.dungeon_runtime
                 .homefront_runtimes
                 .insert(instance_id, built);
@@ -3769,6 +3778,82 @@ pub async fn activate_homefront_acceleration_gate(
     .await
 }
 
+pub(super) fn is_pre_relocation_sim_timer_expired(
+    started_pre: bool,
+    time_limit_pre: u64,
+    eff_sim_base: f64,
+    last_sim_pre: Option<f64>,
+    entry_sim_elapsed: f64,
+) -> bool {
+    if !started_pre || time_limit_pre == 0 {
+        return false;
+    }
+    let cur_sim = sanitize_non_negative_f64(entry_sim_elapsed, 0.0);
+    let dt_sim = match last_sim_pre {
+        Some(prev_sim) if prev_sim.is_finite() && prev_sim >= 0.0 && cur_sim >= prev_sim => {
+            sanitize_non_negative_f64(cur_sim - prev_sim, 0.0)
+        }
+        _ => 0.0,
+    };
+    (sanitize_non_negative_f64(eff_sim_base, 0.0) + dt_sim + 1e-9) >= time_limit_pre as f64
+}
+
+fn homefront_site_not_found_err(instance_id: i64) -> BridgeRpcError {
+    hf_err(
+        "HomefrontSiteNotFound",
+        format!("Unknown Homefront site instance {instance_id}"),
+    )
+}
+
+fn homefront_site_completed_err(instance_id: i64) -> BridgeRpcError {
+    hf_err(
+        "SiteAlreadyCompleted",
+        format!("Homefront operation {instance_id} is already completed"),
+    )
+}
+
+pub(super) fn try_fail_expired_homefront_before_relocation_in_snap(
+    snap: &mut WorldStateSnapshot,
+    sde: &SdeRegistry,
+    instance_id: i64,
+    now: u64,
+    entry_sim_elapsed: f64,
+) -> Result<Option<(BridgeRpcError, SolarSystemId, Vec<i64>)>, BridgeRpcError> {
+    let site_done = resolve_site_record_completed_in_snap(snap, instance_id);
+    let rec = resolve_runtime_record_in_snap(snap, sde, instance_id)
+        .ok_or_else(|| homefront_site_not_found_err(instance_id))?;
+    if rec.completed || site_done {
+        return Err(homefront_site_completed_err(instance_id));
+    }
+    if rec.failed {
+        return Err(failed_site_err(rec));
+    }
+    let live_eff_sim = super::pve_homefront_runtime::effective_elapsed_sim_secs(
+        rec,
+        Some(entry_sim_elapsed),
+    );
+    if !rec.started
+        || rec.blueprint.time_limit_secs == 0
+        || (live_eff_sim + 1e-9) < rec.blueprint.time_limit_secs as f64
+    {
+        return Ok(None);
+    }
+    rec.elapsed_sim_secs = rec.blueprint.time_limit_secs as f64;
+    let reason = format!(
+        "Homefront {} exceeded {}-second operation timer",
+        rec.blueprint.dungeon_name, rec.blueprint.time_limit_secs
+    );
+    let sys_id = rec.solar_system_id;
+    let balls = mark_homefront_failed_and_cleanup_in_snap(snap, instance_id, now, reason);
+    let err = snap
+        .dungeon_runtime
+        .homefront_runtimes
+        .get(&instance_id)
+        .map(failed_site_err)
+        .ok_or_else(|| homefront_site_not_found_err(instance_id))?;
+    Ok(Some((err, sys_id, balls)))
+}
+
 async fn activate_homefront_acceleration_gate_with_relocator<F, Fut>(
     ctx: &ServerContext,
     session: &SessionState,
@@ -3917,20 +4002,8 @@ where
         ));
     }
 
-    let make_site_not_found = || {
-        hf_err(
-            "HomefrontSiteNotFound",
-            format!("Unknown Homefront site instance {instance_id}"),
-        )
-    };
-    let make_site_completed = || {
-        hf_err(
-            "SiteAlreadyCompleted",
-            format!("Homefront operation {instance_id} is already completed"),
-        )
-    };
     if rec_completed_pre || site_done_pre {
-        return Err(make_site_completed());
+        return Err(homefront_site_completed_err(instance_id));
     }
     if let Some(err) = failed_err_pre {
         return Err(err);
@@ -3939,42 +4012,25 @@ where
 
     let now = ctx.now_unix();
     let entry_sim_elapsed = sanitize_non_negative_f64(sys_h.view().sim_elapsed_secs, 0.0);
-    if started_pre && time_limit_pre > 0 {
-        let dt_sim = match last_sim_pre {
-            Some(prev_sim) if entry_sim_elapsed >= prev_sim => (entry_sim_elapsed - prev_sim).max(0.0),
-            _ => 0.0,
-        };
-        if (sanitize_non_negative_f64(eff_sim_base, 0.0) + dt_sim + 1e-9) >= time_limit_pre as f64
-        {
-            let timeout_res = ctx.db.try_with_mut_snapshot(
-                |snap| -> Result<(BridgeRpcError, Option<(SolarSystemId, Vec<i64>)>), BridgeRpcError> {
-                    let rec = resolve_runtime_record_in_snap(snap, &ctx.sde, instance_id)
-                        .ok_or_else(&make_site_not_found)?;
-                    rec.elapsed_sim_secs = rec.blueprint.time_limit_secs as f64;
-                    let reason = format!(
-                        "Homefront {} exceeded {}-second operation timer",
-                        rec.blueprint.dungeon_name, rec.blueprint.time_limit_secs
-                    );
-                    let sys_id = rec.solar_system_id;
-                    let balls = mark_homefront_failed_and_cleanup_in_snap(
-                        snap,
-                        instance_id,
-                        now,
-                        reason,
-                    );
-                    let err = snap
-                        .dungeon_runtime
-                        .homefront_runtimes
-                        .get(&instance_id)
-                        .map(failed_site_err)
-                        .ok_or_else(&make_site_not_found)?;
-                    Ok((err, Some((sys_id, balls))))
-                },
-            )?;
-            if let Some((despawn_sys_id, balls)) = timeout_res.1 {
-                despawn_homefront_balls_sync(ctx, despawn_sys_id, instance_id, &balls);
-            }
-            return Err(timeout_res.0);
+    if is_pre_relocation_sim_timer_expired(
+        started_pre,
+        time_limit_pre,
+        eff_sim_base,
+        last_sim_pre,
+        entry_sim_elapsed,
+    ) {
+        let timeout_res = ctx.db.try_with_mut_snapshot(|snap| {
+            try_fail_expired_homefront_before_relocation_in_snap(
+                snap,
+                &ctx.sde,
+                instance_id,
+                now,
+                entry_sim_elapsed,
+            )
+        })?;
+        if let Some((err, despawn_sys_id, balls)) = timeout_res {
+            despawn_homefront_balls_sync(ctx, despawn_sys_id, instance_id, &balls);
+            return Err(err);
         }
     }
 
@@ -4008,9 +4064,9 @@ where
         |snap| -> Result<GateCommitOutcome, BridgeRpcError> {
             let site_done = resolve_site_record_completed_in_snap(snap, instance_id);
             let rec = resolve_runtime_record_in_snap(snap, &ctx.sde, instance_id)
-                .ok_or_else(&make_site_not_found)?;
+                .ok_or_else(|| homefront_site_not_found_err(instance_id))?;
             if rec.completed || site_done {
-                return Err(make_site_completed());
+                return Err(homefront_site_completed_err(instance_id));
             }
             if rec.failed {
                 return Err(failed_site_err(rec));
@@ -4054,7 +4110,7 @@ where
                 }
                 if rec
                     .last_sim_elapsed_secs
-                    .is_none_or(|prev| entry_sim_elapsed < prev)
+                    .is_none_or(|prev| !prev.is_finite() || prev < 0.0 || entry_sim_elapsed < prev)
                 {
                     rec.last_sim_elapsed_secs = Some(entry_sim_elapsed);
                     super::pve_homefront_runtime::update_homefront_expires_at_sec(rec, now);
@@ -4246,6 +4302,7 @@ struct HomefrontPilotActionFailure {
 /// untackled Raid hauler escape).
 enum PilotActionOutcome {
     Ok(HomefrontRuntimeState),
+    OkWithDespawn(HomefrontRuntimeState, Option<(SolarSystemId, Vec<i64>)>),
     CommitFailure(HomefrontPilotActionFailure),
 }
 
@@ -4385,6 +4442,17 @@ where
     )?;
     match outcome {
         PilotActionOutcome::Ok(state) => Ok(state),
+        PilotActionOutcome::OkWithDespawn(state, despawn) => {
+            if let Some((sys_id, balls)) = despawn {
+                remove_extended_npcs_with_locks(&ctx.systems, sys_id, &balls);
+                if let Some(sys_h) = ctx.systems.get_handle(sys_id) {
+                    for bid in balls {
+                        sys_h.try_remove_ball(bid);
+                    }
+                }
+            }
+            Ok(state)
+        }
         PilotActionOutcome::CommitFailure(failure) => {
             if let Some((sys_id, balls)) = failure.despawn {
                 despawn_homefront_balls_sync(ctx, sys_id, instance_id, &balls);
@@ -4632,6 +4700,9 @@ pub fn raid_tackle_and_destroy_hauler(
             .homefront_runtimes
             .get_mut(&instance_id)
             .ok_or_else(|| hf_err("HomefrontSiteNotFound", "Site missing"))?;
+        let rec_sys_id = rec.solar_system_id;
+        let old_hauler_id;
+        let spawned_ball_ids = &mut rec.spawned_ball_ids;
         match &mut rec.progress {
             HomefrontProgressRecord::Raid {
                 haulers_spawned,
@@ -4643,6 +4714,10 @@ pub fn raid_tackle_and_destroy_hauler(
                 required_deliveries,
                 ..
             } => {
+                old_hauler_id = *active_hauler_ball_id;
+                if let Some(old_hid) = old_hauler_id {
+                    spawned_ball_ids.retain(|&id| id != old_hid);
+                }
                 if !applied_tackle {
                     *haulers_escaped = haulers_escaped.saturating_add(1);
                     *active_hauler_tackled = false;
@@ -4651,14 +4726,18 @@ pub fn raid_tackle_and_destroy_hauler(
                     // so repeated escapes never overflow a fixed per-site stride into sibling site
                     // balls or duplicate an ID once `haulers_spawned` saturates at `u8::MAX`.
                     *next_entity_id += 1;
-                    *active_hauler_ball_id = Some(*next_entity_id);
+                    let new_hid = *next_entity_id;
+                    *active_hauler_ball_id = Some(new_hid);
+                    if !spawned_ball_ids.contains(&new_hid) {
+                        spawned_ball_ids.push(new_hid);
+                    }
                     return Ok(PilotActionOutcome::CommitFailure(
                         HomefrontPilotActionFailure {
                             err: hf_err(
                                 "TargetEscaped",
                                 "Untackled Raid industrial hauler warped out without dropping cargo",
                             ),
-                            despawn: None,
+                            despawn: old_hauler_id.map(|old_hid| (rec_sys_id, vec![old_hid])),
                         },
                     ));
                 }
@@ -4668,8 +4747,12 @@ pub fn raid_tackle_and_destroy_hauler(
                 if *haulers_destroyed < *required_deliveries {
                     *haulers_spawned = haulers_spawned.saturating_add(1);
                     *next_entity_id += 1;
-                    *active_hauler_ball_id = Some(*next_entity_id);
+                    let new_hid = *next_entity_id;
+                    *active_hauler_ball_id = Some(new_hid);
                     *active_hauler_tackled = false;
+                    if !spawned_ball_ids.contains(&new_hid) {
+                        spawned_ball_ids.push(new_hid);
+                    }
                 } else {
                     *active_hauler_ball_id = None;
                 }
@@ -4684,7 +4767,10 @@ pub fn raid_tackle_and_destroy_hauler(
         let c = ensure_contribution(rec, char_id);
         c.damage_dealt += damage_dealt;
         c.objective_actions += 1;
-        Ok(PilotActionOutcome::Ok(record_to_runtime_state(rec)))
+        Ok(PilotActionOutcome::OkWithDespawn(
+            record_to_runtime_state(rec),
+            old_hauler_id.map(|old_hid| (rec_sys_id, vec![old_hid])),
+        ))
     })
 }
 
@@ -5769,7 +5855,7 @@ fn settle_homefront_completion_atomic_db(
             };
             let _ = site_sys;
 
-            let summary = compute_homefront_fleet_payouts(
+            let mut summary = compute_homefront_fleet_payouts(
                 base_isk,
                 base_lp,
                 opt_fleet,
@@ -5824,10 +5910,36 @@ fn settle_homefront_completion_atomic_db(
                 unpaid_num,
                 unpaid_den,
             );
+            // RT-27: For sites settled at completion (`unpaid_num > 0`), propagate headroom-capped
+            // wallet credits back into `summary` so returned summaries and RPC totals never report
+            // phantom uncredited ISK. AAR (`unpaid_num == 0`) keeps its cumulative wave summary.
+            if unpaid_num > 0 {
+                let mut total_fleet_cents_raw: i64 = 0;
+                for p in &mut summary.payouts {
+                    if !p.eligible {
+                        continue;
+                    }
+                    if let Some((adj, _, _)) = emitted
+                        .iter()
+                        .find(|(row, _, _)| row.character_id == p.character_id)
+                    {
+                        p.isk_cents = adj.isk_cents;
+                        p.isk = adj.isk;
+                        total_fleet_cents_raw =
+                            total_fleet_cents_raw.saturating_add(adj.isk_cents.raw_cents());
+                    } else {
+                        p.isk_cents = IskCents::ZERO;
+                        p.isk = 0;
+                    }
+                }
+                summary.total_fleet_isk_cents = IskCents::from_raw_cents(total_fleet_cents_raw);
+                summary.total_fleet_isk = total_fleet_cents_raw / 100;
+            }
             let rep_per_pilot = emitted
                 .iter()
-                .find(|(p, _, _)| p.eligible)
+                .filter(|(p, _, _)| p.eligible)
                 .map(|(p, _, _)| p.isk)
+                .max()
                 .unwrap_or(0);
 
             if let Some(list) = snap.pve_special_sites.homefront_sites.get_mut(&sys_id) {
@@ -5871,15 +5983,14 @@ fn settle_homefront_completion_atomic_sync(
     ctx: &ServerContext,
     instance_id: i64,
     require_pilot_entered: Option<i64>,
-) -> Result<(HomefrontFleetPayoutSummary, SolarSystemId, Vec<i64>), BridgeRpcError> {
-    let (summary, sys_id, balls, _emitted) = settle_homefront_completion_atomic_db(
+) -> Result<(HomefrontFleetPayoutSummary, SolarSystemId, Vec<i64>, Vec<SettledPayoutRow>), BridgeRpcError> {
+    settle_homefront_completion_atomic_db(
         &ctx.db,
         &ctx.sde,
         &ctx.systems,
         instance_id,
         require_pilot_entered,
-    )?;
-    Ok((summary, sys_id, balls))
+    )
 }
 
 /// Verifies all multi-role operation objectives atomically inside one `WorldTx` transaction,
@@ -5890,7 +6001,8 @@ pub async fn complete_homefront_operation_and_pay(
     instance_id: i64,
 ) -> Result<HomefrontFleetPayoutSummary, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let (summary, _, _) = settle_homefront_completion_atomic_sync(ctx, instance_id, Some(char_id))?;
+    let (summary, _, _, _) =
+        settle_homefront_completion_atomic_sync(ctx, instance_id, Some(char_id))?;
     Ok(summary)
 }
 
@@ -6313,17 +6425,13 @@ pub fn complete_homefront_from_special_dungeon(
             format!("Must be in system {} to complete {}", site_check.0, site_check.1),
         ));
     }
-    let (summary, _, _) = settle_homefront_completion_atomic_sync(ctx, instance_id, Some(char_id))?;
-    let mut payouts = Vec::new();
-    ctx.db.with_snapshot(|snap| {
-        for p in &summary.payouts {
-            if p.eligible && p.isk_cents.raw_cents() > 0 {
-                if let Some(ch) = snap.characters.get(&p.character_id) {
-                    payouts.push((p.character_id, p.isk, ch.balance));
-                }
-            }
-        }
-    });
+    let (summary, _, _, emitted) =
+        settle_homefront_completion_atomic_sync(ctx, instance_id, Some(char_id))?;
+    let payouts: Vec<(i64, i64, IskCents)> = emitted
+        .into_iter()
+        .filter(|(p, _, _)| p.eligible && p.isk_cents.raw_cents() > 0)
+        .map(|(p, new_bal, _)| (p.character_id, p.isk, new_bal))
+        .collect();
     Ok((payouts, summary))
 }
 
@@ -7554,11 +7662,17 @@ pub async fn on_homefront_wreck_salvaged(
                 rec.solar_system_id == sys_id
                     && !rec.completed
                     && !rec.failed
-                    && matches!(
-                        &rec.progress,
-                        HomefrontProgressRecord::SalvageResearch { wreck_ball_ids, .. }
-                            if wreck_ball_ids.contains(&wreck_id)
-                    )
+                    && match &rec.progress {
+                        HomefrontProgressRecord::SalvageResearch { wreck_ball_ids, .. } => {
+                            wreck_ball_ids.contains(&wreck_id)
+                        }
+                        HomefrontProgressRecord::AbyssalArtifactRecovery { .. } => {
+                            rec.spawned_ball_ids.contains(&wreck_id)
+                                && !known_non_escort_ball_ids_of(rec).contains(&wreck_id)
+                                && !snap.asteroids.contains_key(&wreck_id)
+                        }
+                        _ => false,
+                    }
             })
             .map(|rec| rec.instance_id)
     });
@@ -7568,6 +7682,25 @@ pub async fn on_homefront_wreck_salvaged(
 
     let res = ctx.db.try_with_mut_snapshot(
         |snap| -> Result<(bool, Option<i64>), BridgeRpcError> {
+            let known_ids_opt = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get(&inst_id)
+                .map(known_non_escort_ball_ids_of);
+            let is_aar_wreck = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get(&inst_id)
+                .is_some_and(|rec| {
+                    matches!(
+                        rec.progress,
+                        HomefrontProgressRecord::AbyssalArtifactRecovery { .. }
+                    ) && rec.spawned_ball_ids.contains(&wreck_id)
+                        && known_ids_opt
+                            .as_ref()
+                            .is_some_and(|known| !known.contains(&wreck_id))
+                        && !snap.asteroids.contains_key(&wreck_id)
+                });
             let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&inst_id) else {
                 return Ok((false, None));
             };
@@ -7577,32 +7710,38 @@ pub async fn on_homefront_wreck_salvaged(
             let char_entered = rec.entered_pilots.contains_key(&char_id);
             let mut complete_inst = None;
             let mut salvaged = false;
-            if let HomefrontProgressRecord::SalvageResearch {
-                wreck_ball_ids,
-                wrecks_salvaged,
-                total_wrecks,
-                ..
-            } = &mut rec.progress
-            {
-                if wreck_ball_ids.contains(&wreck_id) {
-                    wreck_ball_ids.retain(|&id| id != wreck_id);
-                    *wrecks_salvaged = wrecks_salvaged.saturating_add(1).min(*total_wrecks);
-                    if char_entered {
-                        ensure_contribution_fields(
-                            &mut rec.contributions,
-                            &mut rec.next_entry_sequence,
-                            char_id,
-                        )
-                        .objective_actions += 1;
+            match &mut rec.progress {
+                HomefrontProgressRecord::SalvageResearch {
+                    wreck_ball_ids,
+                    wrecks_salvaged,
+                    total_wrecks,
+                    ..
+                } => {
+                    if wreck_ball_ids.contains(&wreck_id) {
+                        wreck_ball_ids.retain(|&id| id != wreck_id);
+                        *wrecks_salvaged = wrecks_salvaged.saturating_add(1).min(*total_wrecks);
+                        if char_entered {
+                            ensure_contribution_fields(
+                                &mut rec.contributions,
+                                &mut rec.next_entry_sequence,
+                                char_id,
+                            )
+                            .objective_actions += 1;
+                        }
+                        if *wrecks_salvaged >= *total_wrecks {
+                            complete_inst = Some(rec.instance_id);
+                        }
+                        salvaged = true;
                     }
-                    if *wrecks_salvaged >= *total_wrecks {
-                        complete_inst = Some(rec.instance_id);
-                    }
+                }
+                HomefrontProgressRecord::AbyssalArtifactRecovery { .. } if is_aar_wreck => {
                     salvaged = true;
                 }
+                _ => {}
             }
             if salvaged {
                 rec.spawned_ball_ids.retain(|&id| id != wreck_id);
+                snap.sp6_lifecycle.space_object_meta.remove(&wreck_id);
                 return Ok((true, complete_inst));
             }
             Ok((false, None))
