@@ -1011,6 +1011,23 @@ async fn test_wreck_take_item_add_multiadd_lootall_crimewatch() {
         snap.characters.get_mut(&victim_id).unwrap().corporation_id = 1_000_009;
         snap.characters.get_mut(&thief_id).unwrap().fleet_id = Some(77_001);
         snap.characters.get_mut(&victim_id).unwrap().fleet_id = Some(77_001);
+        snap.fleets.insert(
+            77_001,
+            eve_db::FleetRecord {
+                fleet_id: 77_001,
+                boss_id: victim_id,
+                members: vec![victim_id, thief_id],
+                wings: Default::default(),
+                squads: Default::default(),
+                free_move: true,
+                is_registered: false,
+                wing_details: Default::default(),
+                squad_details: Default::default(),
+                member_details: Default::default(),
+                invites: Default::default(),
+                motd: Default::default(),
+            },
+        );
     });
     let fleet_res = ctx.dispatch_rpc(
         &mut thief_sess, "invbroker", Some(ship_inv_bound), "Add",
@@ -1020,6 +1037,7 @@ async fn test_wreck_take_item_add_multiadd_lootall_crimewatch() {
     assert_eq!(ctx.crimewatch.read().unwrap().states.get(&thief_id).unwrap().suspect_flag_until_unix, 0);
 
     ctx.db.with_mut_snapshot(|snap| {
+        snap.fleets.remove(&77_001);
         snap.characters.get_mut(&thief_id).unwrap().fleet_id = None;
         snap.characters.get_mut(&victim_id).unwrap().fleet_id = None;
         snap.items.insert(286_100_516, item_rec(286_100_516, 34, victim_id, wreck_id, InventoryFlag::Cargo, 10, false));
