@@ -450,7 +450,7 @@ pub(in crate::system_actor) fn update_combat_state_in_ctx(
         let prev_scram = cs.warp_scramble_strength;
         let prev_core = cs.warp_core_strength;
         mutator(cs);
-        cycles_tackle::realign_scaled_combat_baselines(Some(&prev_cs), cs, recompute_attrs);
+        cycles_tackle::realign_scaled_combat_baselines(Some(&prev_cs), cs, recompute_attrs, true);
         super::activation_ops::update_provenance_for_combat_state_write(
             &mut ctx.actor_st.combat_baseline_provenance,
             ball_id,
@@ -562,14 +562,27 @@ pub(in crate::system_actor) fn sync_ship_ballpark_stats_in_ctx(ctx: &mut BallOps
     super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_structure_hp, cs.max_structure_hp, &mut prov.max_structure_hp, prev_b.map(|b| b.max_structure_hp), fresh.base_max_structure_hp, 0.0);
     super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_capacitor, cap_unscaled, &mut prov.max_capacitor, prev_b.map(|b| b.max_capacitor), fresh.base_max_capacitor, 0.0);
     cs.shield_recharge_time_ms = fresh.shield_recharge_time_ms;
-    super::activation_ops::apply_provenance_baseline_opt(
-        &mut cs.base_capacitor_recharge_time_ms,
-        cap_rech_unscaled,
-        &mut prov.capacitor_recharge_time_ms,
-        prev_b.map(|b| b.capacitor_recharge_time_ms),
-        fresh.base_capacitor_recharge_time_ms,
-        1.0,
-    );
+    let cap_regen_disabled = cs.capacitor_recharge_time_ms <= 0.0
+        || cs.base_capacitor_recharge_time_ms.is_some_and(|b| b <= 0.0)
+        || cs.capacitor_recharge_time_ms >= 1.0e12;
+    if !cap_regen_disabled {
+        let cap_rech_floor = if fresh
+            .base_capacitor_recharge_time_ms
+            .is_some_and(|b| b <= 0.0 || b >= 1.0e12)
+        {
+            0.0
+        } else {
+            1.0
+        };
+        super::activation_ops::apply_provenance_baseline_opt(
+            &mut cs.base_capacitor_recharge_time_ms,
+            cap_rech_unscaled,
+            &mut prov.capacitor_recharge_time_ms,
+            prev_b.map(|b| b.capacitor_recharge_time_ms),
+            fresh.base_capacitor_recharge_time_ms,
+            cap_rech_floor,
+        );
+    }
     cs.base_shield_resonance = fresh.base_shield_resonance;
     cs.base_armor_resonance = fresh.base_armor_resonance;
     cs.base_structure_resonance = fresh.base_structure_resonance;

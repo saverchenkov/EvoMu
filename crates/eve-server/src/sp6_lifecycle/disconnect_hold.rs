@@ -94,14 +94,20 @@ pub(super) fn collect_expired_disconnected_ships_filtered(
             .cloned()
             .collect()
     });
-    let mut extensions: Vec<(i64, i64, u64, u64)> = Vec::new();
+    let mut extensions: Vec<(i64, u32, i64, u64, u64)> = Vec::new();
     let mut expired: Vec<DisconnectedShipEntry> = Vec::new();
     for mut disc in active {
         let hold_until =
             compute_disconnect_hold_until_unix(ctx, disc.solar_system_id, disc.ship_id, now_unix);
         let eff_remove = disc.remove_at_unix.max(hold_until);
         if eff_remove > disc.remove_at_unix {
-            extensions.push((disc.char_id, disc.ship_id, disc.disconnected_at_unix, eff_remove));
+            extensions.push((
+                disc.char_id,
+                disc.solar_system_id,
+                disc.ship_id,
+                disc.disconnected_at_unix,
+                eff_remove,
+            ));
             disc.remove_at_unix = eff_remove;
         }
         if now_unix >= eff_remove {
@@ -110,9 +116,12 @@ pub(super) fn collect_expired_disconnected_ships_filtered(
     }
     if !extensions.is_empty() {
         with_mut_sp6_state(&ctx.db, |st| {
-            for (cid, sid, disconnected_at, eff_remove) in extensions {
+            for (cid, sys_id, sid, disconnected_at, eff_remove) in extensions {
                 if let Some(d) = st.disconnected_ships.get_mut(&cid) {
-                    if d.ship_id == sid && d.disconnected_at_unix == disconnected_at {
+                    if d.solar_system_id == sys_id
+                        && d.ship_id == sid
+                        && d.disconnected_at_unix == disconnected_at
+                    {
                         d.remove_at_unix = d.remove_at_unix.max(eff_remove);
                     }
                 }
@@ -363,12 +372,16 @@ pub(super) fn finalize_expired_disconnected_ship(
                             live_actor_mods.insert(c.module_id);
                         }
                     }
-                    let stale_mods: Vec<i64> = deact
-                        .active_mods
-                        .iter()
-                        .copied()
-                        .filter(|mid| !live_actor_mods.contains(mid))
-                        .collect();
+                    let stale_mods: Vec<i64> = ctx.db.with_snapshot(|snap| {
+                        deact
+                            .active_mods
+                            .iter()
+                            .copied()
+                            .filter(|mid| {
+                                !live_actor_mods.contains(mid) && !snap.is_module_active_state(*mid)
+                            })
+                            .collect()
+                    });
                     crate::services::space_navigation_advanced::cleanup_deactivated_module_effects(
                         ctx,
                         disc.char_id,

@@ -2954,6 +2954,12 @@ impl WorldStateSnapshot {
         }
     }
 
+    /// Returns `true` if `module_id` currently has persisted active state.
+    #[inline]
+    pub fn is_module_active_state(&self, module_id: i64) -> bool {
+        self.module_active_states.contains(&module_id)
+    }
+
     /// Returns `true` if `ship_id` has any persistent item with active state or active charge (`#1170`).
     #[inline]
     pub fn ship_has_any_active_module_or_charge(&self, ship_id: i64) -> bool {

@@ -255,29 +255,50 @@ fn realign_scaled_field(
     mult: f64,
     has_mult: bool,
     floor: f64,
+    recompute_floor: f64,
+    zero_stays_zero: bool,
+    in_place_mutation: bool,
     prev: Option<(f64, Option<f64>, f64)>,
 ) {
     let Some(cur_base) = *base else {
         return;
     };
+    let expected_cur =
+        super::activation_ops::scaled_combat_floor(cur_base, mult, recompute_floor, zero_stays_zero);
     let target = (scaled / mult.max(1e-6)).max(floor);
     match prev {
         None => {
-            if !has_mult && (scaled - cur_base).abs() > 1e-6 {
+            if !has_mult && (scaled - expected_cur).abs() > 1e-6 && (scaled - cur_base).abs() > 1e-6
+            {
                 *base = Some(scaled.max(floor));
             }
         }
         Some((prev_scaled, prev_base, prev_mult)) => {
             let base_unchanged = prev_base.is_some_and(|pb| (pb - cur_base).abs() <= 1e-6);
+            let prev_had_mult = (prev_mult - 1.0).abs() > 1e-9;
             if !base_unchanged {
+                // Full-struct `SetCombatState` callers commonly reuse an older snapshot after
+                // mutating scaled fields without re-syncing `base_*`. In-place `ModifyCombatState`
+                // closures mutate `prev_cs` directly, so a changed `base_*` is always intentional.
+                if !in_place_mutation
+                    && !has_mult
+                    && !prev_had_mult
+                    && (scaled - expected_cur).abs() > 1e-6
+                    && (scaled - cur_base).abs() > 1e-6
+                {
+                    *base = Some(scaled.max(floor));
+                }
                 return;
             }
-            let prev_had_mult = (prev_mult - 1.0).abs() > 1e-9;
             if (scaled - prev_scaled).abs() > 1e-6 {
-                if (cur_base - target).abs() > 1e-6 {
+                if (scaled - expected_cur).abs() > 1e-6 && (cur_base - target).abs() > 1e-6 {
                     *base = Some(target);
                 }
-            } else if !has_mult && !prev_had_mult && (scaled - cur_base).abs() > 1e-6 {
+            } else if !has_mult
+                && !prev_had_mult
+                && (scaled - expected_cur).abs() > 1e-6
+                && (scaled - cur_base).abs() > 1e-6
+            {
                 *base = Some(scaled.max(floor));
             }
         }
@@ -307,6 +328,7 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
     prev_opt: Option<&CombatState>,
     cs: &mut CombatState,
     recompute_attrs: bool,
+    in_place_mutation: bool,
 ) {
     if prev_opt.is_some() && recompute_attrs {
         return;
@@ -318,6 +340,9 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         shield_m,
         cs.env_max_shield_multiplier.is_some(),
         0.0,
+        0.0,
+        true,
+        in_place_mutation,
         prev_opt.map(|p| {
             (
                 p.max_shield_hp,
@@ -333,6 +358,9 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         armor_m,
         cs.env_max_armor_multiplier.is_some(),
         0.0,
+        0.0,
+        true,
+        in_place_mutation,
         prev_opt.map(|p| {
             (
                 p.max_armor_hp,
@@ -347,6 +375,9 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         1.0,
         false,
         0.0,
+        0.0,
+        true,
+        in_place_mutation,
         prev_opt.map(|p| (p.max_structure_hp, p.base_max_structure_hp, 1.0)),
     );
     let cap_m = cs.env_max_cap_multiplier.unwrap_or(1.0);
@@ -356,6 +387,9 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         cap_m,
         cs.env_max_cap_multiplier.is_some(),
         0.0,
+        0.0,
+        true,
+        in_place_mutation,
         prev_opt.map(|p| {
             (
                 p.max_capacitor,
@@ -371,6 +405,9 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         cap_rech_m,
         cs.cloud_cap_recharge_multiplier.is_some(),
         0.0,
+        1_000.0,
+        true,
+        in_place_mutation,
         prev_opt.map(|p| {
             (
                 p.capacitor_recharge_time_ms,
@@ -386,10 +423,14 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         sig_m,
         has_sig_mults,
         1.0,
+        1.0,
+        false,
+        in_place_mutation,
         prev_opt.map(|p| (p.signature_radius, p.base_signature_radius, sig_mult_total(p).1)),
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn set_combat_state_in_actor_collecting(
     solar_system_id: SolarSystemId, ballpark: &mut Ballpark,
@@ -401,6 +442,36 @@ pub(crate) fn set_combat_state_in_actor_collecting(
     deactivation_hook: Option<&ModuleDeactivationHook>,
     ball_id: BallId,
     combat_state: CombatState,
+    post_unlock: &mut super::post_unlock::PostUnlockOps,
+) {
+    set_combat_state_with_mode_in_actor_collecting(
+        solar_system_id,
+        ballpark,
+        active_module_cycles,
+        base_scramble_strengths,
+        base_core_strengths,
+        last_active_totals,
+        db_opt,
+        deactivation_hook,
+        ball_id,
+        combat_state,
+        false,
+        post_unlock,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::system_actor) fn set_combat_state_with_mode_in_actor_collecting(
+    solar_system_id: SolarSystemId, ballpark: &mut Ballpark,
+    active_module_cycles: &mut Vec<ActiveModuleCycle>,
+    base_scramble_strengths: &mut HashMap<BallId, i32>,
+    base_core_strengths: &mut HashMap<BallId, i32>,
+    last_active_totals: &mut HashMap<BallId, (Option<i32>, Option<i32>)>,
+    db_opt: &Option<Arc<eve_db::WorldRepository>>,
+    deactivation_hook: Option<&ModuleDeactivationHook>,
+    ball_id: BallId,
+    combat_state: CombatState,
+    in_place_mutation: bool,
     post_unlock: &mut super::post_unlock::PostUnlockOps,
 ) {
     let (scram_delta, core_delta) =
@@ -446,7 +517,7 @@ pub(crate) fn set_combat_state_in_actor_collecting(
     }
     let mut cs = combat_state;
     let prev_opt = ballpark.combat_states.get(&ball_id);
-    realign_scaled_combat_baselines(prev_opt, &mut cs, false);
+    realign_scaled_combat_baselines(prev_opt, &mut cs, false, in_place_mutation);
     if let Some(ball) = ballpark.balls.get(&ball_id) {
         cs.capture_missing_baselines(ball);
     }
