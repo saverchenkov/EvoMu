@@ -204,7 +204,7 @@ async fn read_and_write_bounded_frame_boundaries_and_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handle_bridge_client_handles_errors_notifications_ticks_and_kick() -> Result<()> {
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(
+    let ctx = Arc::new(test_server_context_with_sde_and_repository(
         Arc::new(eve_sde::SdeRegistry::default()),
         Arc::new(eve_db::WorldRepository::with_demo_seed()),
     ));
@@ -381,7 +381,7 @@ async fn handle_bridge_client_handles_errors_notifications_ticks_and_kick() -> R
 
 #[tokio::test]
 async fn xmpp_stream_times_out_idle_connections_and_discovers_player_channels() {
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(
+    let ctx = Arc::new(test_server_context_with_sde_and_repository(
         Arc::new(eve_sde::SdeRegistry::default()),
         Arc::new(eve_db::WorldRepository::with_demo_seed()),
     ));
@@ -646,7 +646,7 @@ async fn clean_shutdown_sequence_stops_accepting_drains_and_persists_clock_and_w
         apply_system_checkpoint_migration, load_clean_shutdown_marker, load_clock_offset_secs,
     };
 
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(
+    let ctx = Arc::new(test_server_context_with_sde_and_repository(
         Arc::new(eve_sde::SdeRegistry::default()),
         Arc::new(eve_db::WorldRepository::with_demo_seed()),
     ));
@@ -904,7 +904,7 @@ async fn read_xmpp_until(cli: &mut tokio::io::DuplexStream, marker: &str) -> Str
 
 #[tokio::test]
 async fn xmpp_unauthenticated_idle_stream_times_out_cleanly() {
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(
+    let ctx = Arc::new(test_server_context_with_sde_and_repository(
         Arc::new(eve_sde::SdeRegistry::default()),
         Arc::new(eve_db::WorldRepository::with_demo_seed()),
     ));
@@ -963,7 +963,7 @@ async fn xmpp_unauthenticated_idle_stream_times_out_cleanly() {
 
 #[tokio::test]
 async fn xmpp_authenticated_idle_stream_persists_past_idle_timeout_and_handles_leave_room() {
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(
+    let ctx = Arc::new(test_server_context_with_sde_and_repository(
         Arc::new(eve_sde::SdeRegistry::default()),
         Arc::new(eve_db::WorldRepository::with_demo_seed()),
     ));
@@ -1127,7 +1127,7 @@ fn xmpp_iq_result_and_error_stanzas_do_not_echo_reply() {
 async fn handle_bridge_client_collapses_unauthenticated_and_unknown_rpc_latency() -> Result<()> {
     use eve_server::flight_recorder::UNKNOWN_RPC_LABEL;
 
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(
+    let ctx = Arc::new(test_server_context_with_sde_and_repository(
         Arc::new(eve_sde::SdeRegistry::default()),
         Arc::new(eve_db::WorldRepository::with_demo_seed()),
     ));
@@ -1259,7 +1259,7 @@ async fn handle_bridge_client_collapses_forged_bound_id_and_kicked_session_probe
         srv.await.unwrap()
     }
 
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(
+    let ctx = Arc::new(test_server_context_with_sde_and_repository(
         Arc::new(eve_sde::SdeRegistry::with_canonical_seed()),
         Arc::new(eve_db::WorldRepository::with_demo_seed()),
     ));
@@ -1613,7 +1613,7 @@ fn test_1172_partition_bridge_sys_rx_with_watermark_continuity() {
 
 #[test]
 fn p2_02_bridge_scene_in_space_tracks_undocked_gunner_and_view_outside() {
-    let ctx = ServerContext::new();
+    let ctx = test_server_context_new();
     let sid = 77_701_u64;
     let char_id = 90_000_001_i64;
     let sys_id = 30_000_142_u32;
@@ -1772,7 +1772,7 @@ fn p2_02_filter_bridge_notifications_holds_future_epoch_drops_stale_and_clears_o
     assert!(held.is_empty());
 
     // Real ctx wrapper drops requires_in_space when structure-docked non-gunner without View Outside.
-    let ctx = ServerContext::new();
+    let ctx = test_server_context_new();
     sess.character_id = Some(char_id);
     sess.structure_id = Some(1_000_000_000_777);
     let docked_filtered = filter_bridge_notifications(

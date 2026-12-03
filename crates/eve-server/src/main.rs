@@ -1702,6 +1702,38 @@ fn build_session_changed_envelope(
     }
 }
 
+/// Builds a test `ServerContext` with explicit SDE and repository without requiring
+/// `eve-server/testkit` across the bin-to-lib crate boundary (`#1680`).
+#[cfg(test)]
+fn test_server_context_with_sde_and_repository(
+    sde: Arc<eve_sde::SdeRegistry>,
+    db: Arc<eve_db::WorldRepository>,
+) -> ServerContext {
+    ServerContext::with_sde_repository_and_descriptors(
+        sde,
+        db,
+        eve_proto::quasar::QuasarDescriptorRegistry::open_default_or_empty(),
+    )
+}
+
+/// Builds a canonical demo-seeded test `ServerContext` for `eve-server` binary unit tests
+/// without requiring a self-dev-dependency enabling `eve-server/demo-seed` + `testkit` (`#1680`).
+#[cfg(test)]
+fn test_server_context_new() -> ServerContext {
+    let _env_guard = eve_testkit::lock_test_env_read();
+    let sde = Arc::new(eve_testkit::TestSde::with_canonical_seed());
+    let disable_demo = std::env::var("EVOMU_DISABLE_DEMO_SEED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let db = if disable_demo {
+        Arc::new(eve_db::WorldRepository::new_empty())
+    } else {
+        Arc::new(eve_db::WorldRepository::with_demo_seed_for_sde(&sde))
+    };
+    test_server_context_with_sde_and_repository(sde, db)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1715,7 +1747,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_live_dual_protocol_tcp_listeners() -> Result<()> {
-        let ctx = Arc::new(ServerContext::new());
+        let ctx = Arc::new(test_server_context_new());
         let bridge_listener = TcpListener::bind("127.0.0.1:0").await?;
         let bridge_addr = bridge_listener.local_addr()?;
         let macho_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1903,7 +1935,7 @@ mod tests {
             }
         }
 
-        let ctx = Arc::new(ServerContext::new());
+        let ctx = Arc::new(test_server_context_new());
         let bridge_listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
         let bridge_addr = bridge_listener.local_addr()?;
 

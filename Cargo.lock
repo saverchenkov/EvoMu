@@ -354,7 +354,6 @@ dependencies = [
  "eve-machonet",
  "eve-proto",
  "eve-sde",
- "eve-server",
  "eve-testkit",
  "flate2",
  "getrandom 0.2.17",
