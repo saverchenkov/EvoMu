@@ -40,6 +40,143 @@ pub(crate) fn load_corp_rec_ads(ctx: &ServerContext) -> Vec<CorpRecruitmentAd> {
     ads
 }
 
+const V24_SEARCH_CORP_ADS_KWARGS: &[&str] = &[
+    "excludeAlliances",
+    "excludeFriendlyFire",
+    "spRestriction",
+    "maxISKTaxRate",
+    "maxLPTaxRate",
+    "searchTimeMask",
+    "otherMask",
+];
+
+struct SearchCorpAdsQuery {
+    is_v24: bool,
+    type_mask: u64,
+    lang_mask: u64,
+    exclude_alliances: bool,
+    exclude_friendly_fire: bool,
+    min_members: Option<i64>,
+    max_members: Option<i64>,
+    max_isk_tax_rate: Option<f64>,
+    max_lp_tax_rate: Option<f64>,
+}
+
+/// Converts Unix seconds to Windows FILETIME (100ns ticks since 1601-01-01 UTC) without
+/// wrapping `i64` for sentinel timestamps such as `u64::MAX`.
+fn safe_unix_to_filetime(unix_secs: u64) -> i64 {
+    let ticks = (u128::from(unix_secs) + 11_644_473_600_u128).saturating_mul(10_000_000_u128);
+    ticks.min(i64::MAX as u128) as i64
+}
+
+/// Extracts an optional non-negative integer filter/bound where Python `None` and `False`
+/// both mean "unset / no filter", while `True`, negative integers, and non-integer types
+/// fail cleanly via `RpcArgs::opt_u64` (`InvalidArgument`).
+fn opt_non_negative_filter_i64(
+    rpc: &RpcArgs<'_>,
+    idx: usize,
+    kw_names: &[&str],
+) -> Result<Option<i64>, BridgeRpcError> {
+    if matches!(
+        rpc.get_raw_any(idx, kw_names),
+        None | Some(PyRep::Bool(false))
+    ) {
+        return Ok(None);
+    }
+    let val = if rpc
+        .args()
+        .get(idx)
+        .is_some_and(|v| !matches!(v, PyRep::None))
+    {
+        let primary = kw_names.first().copied().unwrap_or("");
+        rpc.opt_u64(idx, primary)?
+    } else {
+        let mut found = None;
+        for &kw in kw_names {
+            if !kw.is_empty()
+                && rpc
+                    .kwargs()
+                    .get(kw)
+                    .is_some_and(|v| !matches!(v, PyRep::None))
+            {
+                found = rpc.opt_u64(idx, kw)?;
+                break;
+            }
+        }
+        found
+    };
+    Ok(val.map(|v| v as i64))
+}
+
+fn opt_non_negative_filter_u64(
+    rpc: &RpcArgs<'_>,
+    idx: usize,
+    kw_names: &[&str],
+) -> Result<Option<u64>, BridgeRpcError> {
+    opt_non_negative_filter_i64(rpc, idx, kw_names).map(|opt| opt.map(|v| v as u64))
+}
+
+/// Parses `corpRecProxy.SearchCorpAds` supporting both:
+/// - The live V24 11-argument wire signature from `Corporation.GetRecruitmentAdsByCriteria`
+///   (`eve/client/script/ui/services/corporation/base_corporation.pyj:826`):
+///   `(typeMask, langMask, excludeAlliances, excludeFriendlyFire, spRestriction,
+///     minMembers, maxMembers, maxISKTaxRate, maxLPTaxRate, searchTimeMask, otherMask)`
+/// - Legacy 1..=4-argument calls: `(typeMask, langMask, minMembers, maxMembers)`.
+fn parse_search_corp_ads_args(
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<SearchCorpAdsQuery, BridgeRpcError> {
+    let rpc = RpcArgs::new(args, kwargs);
+    let type_mask =
+        opt_non_negative_filter_u64(&rpc, 0, &["typeMask", "searchMask"])?.unwrap_or(0);
+    let lang_mask =
+        opt_non_negative_filter_u64(&rpc, 1, &["langMask", "languageMask", "searchLangMask"])?
+            .unwrap_or(0);
+    let has_v24_kwarg = V24_SEARCH_CORP_ADS_KWARGS
+        .iter()
+        .any(|k| kwargs.contains_key(*k));
+    let is_v24 = args.len() >= 5 || has_v24_kwarg;
+
+    if is_v24 {
+        let exclude_alliances = rpc.opt_boolish(2, "excludeAlliances")?.unwrap_or(false);
+        let exclude_friendly_fire = rpc.opt_boolish(3, "excludeFriendlyFire")?.unwrap_or(false);
+        // Validate wire types for spRestriction, searchTimeMask, and otherMask even though
+        // `CorpRecruitmentAd` does not yet persist per-ad `min_sp`, `hour_mask1`, or `other_mask`.
+        let _sp_restriction = opt_non_negative_filter_u64(&rpc, 4, &["spRestriction"])?;
+        let min_members = opt_non_negative_filter_i64(&rpc, 5, &["minMembers"])?;
+        let max_members = opt_non_negative_filter_i64(&rpc, 6, &["maxMembers"])?;
+        let max_isk_tax_rate = rpc.opt_non_negative_f64(7, "maxISKTaxRate")?;
+        let max_lp_tax_rate = rpc.opt_non_negative_f64(8, "maxLPTaxRate")?;
+        let _search_time_mask = opt_non_negative_filter_u64(&rpc, 9, &["searchTimeMask"])?;
+        let _other_mask = opt_non_negative_filter_u64(&rpc, 10, &["otherMask"])?;
+        Ok(SearchCorpAdsQuery {
+            is_v24: true,
+            type_mask,
+            lang_mask,
+            exclude_alliances,
+            exclude_friendly_fire,
+            min_members,
+            max_members,
+            max_isk_tax_rate,
+            max_lp_tax_rate,
+        })
+    } else {
+        let min_members = opt_non_negative_filter_i64(&rpc, 2, &["minMembers"])?;
+        let max_members = opt_non_negative_filter_i64(&rpc, 3, &["maxMembers"])?;
+        Ok(SearchCorpAdsQuery {
+            is_v24: false,
+            type_mask,
+            lang_mask,
+            exclude_alliances: false,
+            exclude_friendly_fire: false,
+            min_members,
+            max_members,
+            max_isk_tax_rate: None,
+            max_lp_tax_rate: None,
+        })
+    }
+}
+
 pub(crate) fn handle_corp_rec_queries(
     ctx: &ServerContext,
     corp_id: i64,
@@ -49,59 +186,152 @@ pub(crate) fn handle_corp_rec_queries(
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     let rpc = RpcArgs::new(args, kwargs);
-    let (filter_corp, filter_ad, filter_mask, filter_lang, min_members, max_members) =
-        match (|| -> Result<_, BridgeRpcError> {
-            let filter_corp = match method {
-                "GetRecruitmentAdsByCorpID" => rpc.opt_i64(0, "corporationID")?.or(Some(corp_id)),
-                "GetRecruitmentAdsForCorporation" => Some(corp_id),
-                _ => None,
-            };
-            let filter_ad = if method == "GetRecruitmentAd" {
-                rpc.opt_i64(0, "adID")?
-            } else {
-                None
-            };
-            let (mask, lang, min_m, max_m) = if method == "SearchCorpAds" {
-                (
-                    rpc.opt_u64(0, "typeMask")?.unwrap_or(0),
-                    match rpc.get_raw(1, "langMask") {
-                        Some(_) => rpc.opt_u64(1, "langMask")?,
-                        None => rpc.opt_u64(1, "languageMask")?,
-                    }
-                    .unwrap_or(0),
-                    rpc.opt_i64(2, "minMembers")?,
-                    rpc.opt_i64(3, "maxMembers")?,
-                )
-            } else {
-                (0, 0, None, None)
-            };
-            Ok((filter_corp, filter_ad, mask, lang, min_m, max_m))
-        })() {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
+    let (filter_corp, filter_ad, search_query) = match (|| -> Result<_, BridgeRpcError> {
+        let filter_corp = match method {
+            "GetRecruitmentAdsByCorpID" => rpc.opt_i64(0, "corporationID")?.or(Some(corp_id)),
+            "GetRecruitmentAdsForCorporation" => Some(corp_id),
+            _ => None,
         };
+        let filter_ad = if method == "GetRecruitmentAd" {
+            rpc.opt_i64(0, "adID")?
+        } else {
+            None
+        };
+        let search_query = if method == "SearchCorpAds" {
+            Some(parse_search_corp_ads_args(args, kwargs)?)
+        } else {
+            None
+        };
+        Ok((filter_corp, filter_ad, search_query))
+    })() {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
     let ads = load_corp_rec_ads(ctx);
+    if let Some(query) = search_query {
+        let mut legacy_rows = Vec::new();
+        let mut v24_entries = Vec::new();
+        ctx.db.with_snapshot(|snap| {
+            for ad in &ads {
+                if now_unix >= ad.expiry_unix
+                    || (query.type_mask != 0 && (ad.type_mask & query.type_mask) == 0)
+                    || (query.lang_mask != 0 && (ad.lang_mask & query.lang_mask) == 0)
+                {
+                    continue;
+                }
+                let corp = snap.corporations.get(&ad.corp_id);
+                let member_count = corp.map(|c| c.members.len()).unwrap_or(1) as i64;
+                let alliance_id = corp.and_then(|c| c.alliance_id);
+                let isk_tax_rate = corp.map(|c| c.tax_rate).unwrap_or(0.0);
+                let lp_tax_rate = corp.map(|c| c.effective_lp_tax_rate()).unwrap_or(0.0);
+                let friendly_fire_legal = snap.corp_governance.get(&ad.corp_id).is_some_and(|s| {
+                    if let Some((pending_ff, eff_unix)) = s.pending_friendly_fire {
+                        if now_unix >= eff_unix {
+                            pending_ff
+                        } else {
+                            s.friendly_fire_legal
+                        }
+                    } else {
+                        s.friendly_fire_legal
+                    }
+                });
+                if (query.exclude_alliances && alliance_id.is_some())
+                    || (query.exclude_friendly_fire && friendly_fire_legal)
+                    || query.min_members.is_some_and(|min_m| member_count < min_m)
+                    || query
+                        .max_members
+                        .is_some_and(|max_m| max_m > 0 && member_count > max_m)
+                    || query
+                        .max_isk_tax_rate
+                        .is_some_and(|max_tax| isk_tax_rate > max_tax)
+                    || query
+                        .max_lp_tax_rate
+                        .is_some_and(|max_tax| lp_tax_rate > max_tax)
+                {
+                    continue;
+                }
+                if query.is_v24 {
+                    // V24 `Corporation.GetRecruitementEntryDataList` unpacks each result as
+                    // `(grade, advert)` and reads advert attributes (`createDateTime`,
+                    // `expiryDateTime`, `corporationID`, `allianceID`, `channelID`, `minSP`,
+                    // `memberCount`, `adID`, `title`, `description`, `typeMask`, `langMask`,
+                    // `otherMask`, `hourMask1`).
+                    let requested_bits =
+                        query.type_mask.count_ones() + query.lang_mask.count_ones();
+                    let grade = if requested_bits == 0 {
+                        100_i64
+                    } else {
+                        let matched_bits = (ad.type_mask & query.type_mask).count_ones()
+                            + (ad.lang_mask & query.lang_mask).count_ones();
+                        ((u64::from(matched_bits) * 100) / u64::from(requested_bits)) as i64
+                    };
+                    let created_unix = if ad.created_unix > 0 {
+                        ad.created_unix
+                    } else {
+                        now_unix
+                    };
+                    let effective_expiry_unix = if ad.expiry_unix == u64::MAX {
+                        now_unix.saturating_add(u64::from(ad.days.max(1)).saturating_mul(86_400))
+                    } else {
+                        ad.expiry_unix
+                    };
+                    let advert = PyRep::keyval([
+                        ("adID", PyRep::Integer(ad.ad_id)),
+                        ("corporationID", PyRep::Integer(ad.corp_id)),
+                        (
+                            "allianceID",
+                            alliance_id.map(PyRep::Integer).unwrap_or(PyRep::None),
+                        ),
+                        ("channelID", PyRep::None),
+                        (
+                            "createDateTime",
+                            PyRep::Integer(safe_unix_to_filetime(created_unix)),
+                        ),
+                        (
+                            "expiryDateTime",
+                            PyRep::Integer(safe_unix_to_filetime(effective_expiry_unix)),
+                        ),
+                        ("minSP", PyRep::Integer(0)),
+                        ("memberCount", PyRep::Integer(member_count)),
+                        ("title", PyRep::String(ad.title.clone())),
+                        ("description", PyRep::String(ad.description.clone())),
+                        ("typeMask", PyRep::Integer(ad.type_mask as i64)),
+                        ("langMask", PyRep::Integer(ad.lang_mask as i64)),
+                        ("otherMask", PyRep::Integer(0)),
+                        ("hourMask1", PyRep::Integer(0)),
+                        ("recruiterID", PyRep::Integer(ad.recruiter_id)),
+                    ]);
+                    v24_entries.push(PyRep::Tuple(vec![PyRep::Integer(grade), advert]));
+                } else {
+                    legacy_rows.push(vec![
+                        PyRep::Integer(ad.ad_id),
+                        PyRep::Integer(ad.corp_id),
+                        PyRep::String(ad.title.clone()),
+                        PyRep::String(ad.description.clone()),
+                        PyRep::Integer(ad.type_mask as i64),
+                        PyRep::Integer(ad.recruiter_id),
+                    ]);
+                }
+            }
+        });
+        if query.is_v24 {
+            return Some(Ok(PyRep::List(v24_entries)));
+        }
+        return Some(Ok(PyRep::rowset(
+            vec![
+                "adID",
+                "corporationID",
+                "title",
+                "description",
+                "typeMask",
+                "recruiterID",
+            ],
+            legacy_rows,
+        )));
+    }
     let mut rows = Vec::new();
     for ad in &ads {
-        if method == "SearchCorpAds" {
-            if now_unix >= ad.expiry_unix
-                || (filter_mask != 0 && (ad.type_mask & filter_mask) == 0)
-                || (filter_lang != 0 && (ad.lang_mask & filter_lang) == 0)
-            {
-                continue;
-            }
-            let member_count = ctx.db.with_snapshot(|s| {
-                s.corporations
-                    .get(&ad.corp_id)
-                    .map(|c| c.members.len())
-                    .unwrap_or(1) as i64
-            });
-            if min_members.is_some_and(|min_m| member_count < min_m)
-                || max_members.is_some_and(|max_m| max_m > 0 && member_count > max_m)
-            {
-                continue;
-            }
-        } else if filter_corp.is_some_and(|fc| fc != ad.corp_id)
+        if filter_corp.is_some_and(|fc| fc != ad.corp_id)
             || filter_ad.is_some_and(|fa| fa != ad.ad_id)
         {
             continue;
@@ -1398,5 +1628,578 @@ mod tests {
             handle_get_prime_time_info(&ctx, &sess, None).unwrap_err().code,
             "NotInAlliance"
         );
+    }
+
+    fn seed_search_corp_ads_world() -> (ServerContext, i64, i64, i64, u64) {
+        let ctx = ServerContext::new();
+        let now = 1_750_000_000_u64;
+        let corp_small = 98_610_001_i64; // 3 members, no alliance, FF=false, ISK 5%, LP 5%
+        let corp_mid = 98_610_002_i64; // 10 members, in alliance, FF=true, ISK 10%, LP 15%
+        let corp_large = 98_610_003_i64; // 25 members, no alliance, FF pending->true at now+1000, ISK 2%, LP 2%
+        let alliance_id = 99_610_001_i64;
+
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.fleet_and_social_ops.corp_recruitment_ads.clear();
+            snap.corp_governance.clear();
+
+            let mut small = CorporationRecord::new(corp_small, "Small Corp", "SML", 90_610_001);
+            small.tax_rate = 0.05;
+            small.loyalty_point_tax_rate = Some(0.05);
+            small.members = (1..=3).map(|i| 90_610_000 + i).collect();
+            snap.corporations.insert(corp_small, small);
+
+            let mut mid = CorporationRecord::new(corp_mid, "Mid Alliance Corp", "MID", 90_620_001);
+            mid.alliance_id = Some(alliance_id);
+            mid.tax_rate = 0.10;
+            mid.loyalty_point_tax_rate = Some(0.15);
+            mid.members = (1..=10).map(|i| 90_620_000 + i).collect();
+            snap.corporations.insert(corp_mid, mid);
+            snap.corp_governance
+                .entry(corp_mid)
+                .or_default()
+                .friendly_fire_legal = true;
+
+            let mut large = CorporationRecord::new(corp_large, "Large Corp", "LRG", 90_630_001);
+            large.tax_rate = 0.02;
+            large.loyalty_point_tax_rate = Some(0.02);
+            large.members = (1..=25).map(|i| 90_630_000 + i).collect();
+            snap.corporations.insert(corp_large, large);
+            snap.corp_governance
+                .entry(corp_large)
+                .or_default()
+                .pending_friendly_fire = Some((true, now + 1_000));
+
+            snap.fleet_and_social_ops.corp_recruitment_ads.extend([
+                CorpRecruitmentAd {
+                    ad_id: 101,
+                    corp_id: corp_small,
+                    title: "Small Explorers".into(),
+                    description: "Highsec exploration".into(),
+                    type_mask: 301_993_984,
+                    recruiter_id: 90_610_001,
+                    recruiters: vec![90_610_001],
+                    created_unix: now - 3_600,
+                    expiry_unix: now + 86_400 * 14,
+                    days: 14,
+                    lang_mask: 128,
+                },
+                CorpRecruitmentAd {
+                    ad_id: 102,
+                    corp_id: corp_mid,
+                    title: "Mid Alliance PvP".into(),
+                    description: "Alliance fleets".into(),
+                    type_mask: 0x1000, // subset bit of 301_993_984 (0x1200_1000)
+                    recruiter_id: 90_620_001,
+                    recruiters: vec![90_620_001],
+                    created_unix: now - 1_800,
+                    expiry_unix: now + 86_400 * 7,
+                    days: 7,
+                    lang_mask: 128,
+                },
+                CorpRecruitmentAd {
+                    ad_id: 103,
+                    corp_id: corp_large,
+                    title: "Large Industry".into(),
+                    description: "Unlimited mining".into(),
+                    type_mask: 301_993_984,
+                    recruiter_id: 90_630_001,
+                    recruiters: vec![90_630_001],
+                    created_unix: 0,
+                    expiry_unix: u64::MAX, // legacy sentinel expiry must not wrap FILETIME
+                    days: 28,
+                    lang_mask: 128,
+                },
+                CorpRecruitmentAd {
+                    ad_id: 104,
+                    corp_id: corp_small,
+                    title: "Expired Ad".into(),
+                    description: "Old listing".into(),
+                    type_mask: 301_993_984,
+                    recruiter_id: 90_610_001,
+                    recruiters: vec![90_610_001],
+                    created_unix: now - 86_400 * 30,
+                    expiry_unix: now - 1,
+                    days: 14,
+                    lang_mask: 128,
+                },
+            ]);
+        });
+        (ctx, corp_small, corp_mid, corp_large, now)
+    }
+
+    fn v24_ad_ids_and_grades(rep: &PyRep) -> Vec<(i64, i64)> {
+        let PyRep::List(items) = rep else {
+            panic!("expected V24 List of (grade, KeyVal), got {rep:?}");
+        };
+        items
+            .iter()
+            .map(|item| {
+                let PyRep::Tuple(pair) = item else {
+                    panic!("expected (grade, advert) tuple, got {item:?}");
+                };
+                assert_eq!(pair.len(), 2);
+                let grade = pair[0].as_i64().expect("integer grade");
+                let ad_id = pair[1]
+                    .dict_get("adID")
+                    .and_then(PyRep::as_i64)
+                    .expect("advert.adID");
+                (ad_id, grade)
+            })
+            .collect()
+    }
+
+    fn rowset_ad_ids(rep: &PyRep) -> Vec<i64> {
+        let PyRep::Rowset { rows, .. } = rep else {
+            panic!("expected legacy Rowset, got {rep:?}");
+        };
+        rows.iter()
+            .map(|row| row[0].as_i64().expect("row adID"))
+            .collect()
+    }
+
+    #[test]
+    fn search_corp_ads_accepts_live_v24_11_arg_payload_and_returns_graded_adverts() {
+        let (ctx, corp_small, corp_mid, _, now) = seed_search_corp_ads_world();
+        let kw = HashMap::new();
+        // Exact live V24 client payload from #1729:
+        // (typeMask, langMask, excludeAlliances, excludeFriendlyFire, spRestriction,
+        //  minMembers, maxMembers, maxISKTaxRate, maxLPTaxRate, searchTimeMask, otherMask)
+        let live_v24_args = [
+            PyRep::Integer(301_993_984),
+            PyRep::Integer(128),
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::None,
+            PyRep::Integer(0),
+            PyRep::Integer(12_600),
+            PyRep::Real(1.0),
+            PyRep::Real(1.0),
+            PyRep::Integer(16_128),
+            PyRep::Integer(0),
+        ];
+
+        let rep = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &live_v24_args, &kw)
+            .unwrap()
+            .expect("live V24 SearchCorpAds payload must succeed");
+
+        let pairs = v24_ad_ids_and_grades(&rep);
+        assert_eq!(
+            pairs.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![101, 102, 103],
+            "active matching ads returned, expired ad 104 excluded"
+        );
+        // Full bitmask match (ad 101, 103) scores 100; partial typeMask match (ad 102) scores < 100.
+        assert_eq!(pairs[0], (101, 100));
+        assert!(pairs[1].1 > 0 && pairs[1].1 < 100);
+        assert_eq!(pairs[2], (103, 100));
+
+        // Verify all 15 V24 client-read attributes on KeyVal entries and non-wrapping FILETIME.
+        let PyRep::List(items) = &rep else {
+            unreachable!()
+        };
+        let now_ft = safe_unix_to_filetime(now);
+        for item in items {
+            let PyRep::Tuple(pair) = item else {
+                unreachable!()
+            };
+            let adv = &pair[1];
+            for required in [
+                "adID",
+                "corporationID",
+                "allianceID",
+                "channelID",
+                "createDateTime",
+                "expiryDateTime",
+                "minSP",
+                "memberCount",
+                "title",
+                "description",
+                "typeMask",
+                "langMask",
+                "otherMask",
+                "hourMask1",
+                "recruiterID",
+            ] {
+                assert!(
+                    adv.dict_get(required).is_some(),
+                    "missing required V24 advert field '{required}'"
+                );
+            }
+            let expiry_ft = adv
+                .dict_get("expiryDateTime")
+                .and_then(PyRep::as_i64)
+                .unwrap();
+            assert!(
+                expiry_ft > now_ft,
+                "active ad expiryDateTime ({expiry_ft}) must exceed now ({now_ft})"
+            );
+            let cid = adv.dict_get("corporationID").and_then(PyRep::as_i64).unwrap();
+            if cid == corp_mid {
+                assert_eq!(
+                    adv.dict_get("allianceID").and_then(PyRep::as_i64),
+                    Some(99_610_001)
+                );
+                assert_eq!(adv.dict_get("memberCount").and_then(PyRep::as_i64), Some(10));
+            }
+        }
+    }
+
+    #[test]
+    fn search_corp_ads_v24_filters_alliance_friendly_fire_members_taxes_and_false_unset() {
+        let (ctx, corp_small, _, _, now) = seed_search_corp_ads_world();
+        let kw = HashMap::new();
+
+        // excludeAlliances = true (and boolish Integer(1)) drops corp_mid (ad 102).
+        for excl_alliance in [PyRep::Bool(true), PyRep::Integer(1)] {
+            let args = [
+                PyRep::Integer(0),
+                PyRep::Integer(0),
+                excl_alliance,
+                PyRep::Bool(false),
+                PyRep::None,
+                PyRep::Integer(0),
+                PyRep::Integer(12_600),
+                PyRep::Real(1.0),
+                PyRep::Real(1.0),
+                PyRep::Integer(0),
+                PyRep::Integer(0),
+            ];
+            let rep = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &args, &kw)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                v24_ad_ids_and_grades(&rep)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect::<Vec<_>>(),
+                vec![101, 103]
+            );
+        }
+
+        // excludeFriendlyFire = true drops corp_mid immediately, and also drops corp_large once
+        // its pending_friendly_fire matures at now + 1000.
+        let ff_args = [
+            PyRep::Integer(0),
+            PyRep::Integer(0),
+            PyRep::Bool(false),
+            PyRep::Bool(true),
+            PyRep::None,
+            PyRep::Integer(0),
+            PyRep::Integer(12_600),
+            PyRep::Real(1.0),
+            PyRep::Real(1.0),
+            PyRep::Integer(0),
+            PyRep::Integer(0),
+        ];
+        let before_mature =
+            handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &ff_args, &kw)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            v24_ad_ids_and_grades(&before_mature)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![101, 103]
+        );
+        let after_mature = handle_corp_rec_queries(
+            &ctx,
+            corp_small,
+            now + 1_000,
+            "SearchCorpAds",
+            &ff_args,
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            v24_ad_ids_and_grades(&after_mature)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![101]
+        );
+
+        // minMembers = 5, maxMembers = 20 selects only corp_mid (10 members).
+        let member_args = [
+            PyRep::Integer(0),
+            PyRep::Integer(0),
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::None,
+            PyRep::Integer(5),
+            PyRep::Integer(20),
+            PyRep::Real(1.0),
+            PyRep::Real(1.0),
+            PyRep::Integer(0),
+            PyRep::Integer(0),
+        ];
+        let rep = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &member_args, &kw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v24_ad_ids_and_grades(&rep)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![102]
+        );
+
+        // Bool(false) / None across optional V24 filters acts as unset / no filter.
+        let unset_args = [
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::None,
+            PyRep::None,
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+        ];
+        let rep = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &unset_args, &kw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v24_ad_ids_and_grades(&rep)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![101, 102, 103]
+        );
+
+        // maxISKTaxRate = 0.05 keeps small (5%) and large (2%), excludes mid (10%).
+        let tax_args = [
+            PyRep::Integer(0),
+            PyRep::Integer(0),
+            PyRep::Bool(false),
+            PyRep::Bool(false),
+            PyRep::None,
+            PyRep::None,
+            PyRep::None,
+            PyRep::Real(0.05),
+            PyRep::Real(1.0),
+            PyRep::Integer(0),
+            PyRep::Integer(0),
+        ];
+        let rep = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &tax_args, &kw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v24_ad_ids_and_grades(&rep)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![101, 103]
+        );
+
+        // maxLPTaxRate = 0.04 keeps only large (2% LP tax).
+        let lp_kw = HashMap::from([
+            ("maxLPTaxRate".to_string(), PyRep::Real(0.04)),
+            ("minMembers".to_string(), PyRep::Bool(false)),
+        ]);
+        let rep = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &[], &lp_kw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v24_ad_ids_and_grades(&rep)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![103]
+        );
+    }
+
+    #[test]
+    fn search_corp_ads_legacy_4_arg_supports_bool_false_and_numeric_bounds() {
+        let (ctx, corp_small, _, _, now) = seed_search_corp_ads_world();
+        let kw = HashMap::new();
+
+        // Exact member window [5, 20] -> corp_mid (10 members) as legacy Rowset.
+        let rep = handle_corp_rec_queries(
+            &ctx,
+            corp_small,
+            now,
+            "SearchCorpAds",
+            &[
+                PyRep::Integer(0),
+                PyRep::Integer(0),
+                PyRep::Integer(5),
+                PyRep::Integer(20),
+            ],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rowset_ad_ids(&rep), vec![102]);
+
+        // minMembers = Bool(false) -> no lower bound, maxMembers = 20 -> small (3) & mid (10).
+        let rep = handle_corp_rec_queries(
+            &ctx,
+            corp_small,
+            now,
+            "SearchCorpAds",
+            &[
+                PyRep::Integer(0),
+                PyRep::Integer(0),
+                PyRep::Bool(false),
+                PyRep::Integer(20),
+            ],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rowset_ad_ids(&rep), vec![101, 102]);
+
+        // minMembers = 5, maxMembers = Bool(false) -> mid (10) & large (25).
+        let rep = handle_corp_rec_queries(
+            &ctx,
+            corp_small,
+            now,
+            "SearchCorpAds",
+            &[
+                PyRep::Integer(0),
+                PyRep::Integer(0),
+                PyRep::Integer(5),
+                PyRep::Bool(false),
+            ],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rowset_ad_ids(&rep), vec![102, 103]);
+
+        // Both Bool(false) -> all 3 active ads.
+        let rep = handle_corp_rec_queries(
+            &ctx,
+            corp_small,
+            now,
+            "SearchCorpAds",
+            &[
+                PyRep::Integer(0),
+                PyRep::Integer(0),
+                PyRep::Bool(false),
+                PyRep::Bool(false),
+            ],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rowset_ad_ids(&rep), vec![101, 102, 103]);
+    }
+
+    #[test]
+    fn search_corp_ads_rejects_malformed_types_and_bounds_in_v24_and_legacy_shapes() {
+        let (ctx, corp_small, _, _, now) = seed_search_corp_ads_world();
+        let kw = HashMap::new();
+
+        let base_v24 = || {
+            vec![
+                PyRep::Integer(301_993_984),
+                PyRep::Integer(128),
+                PyRep::Bool(false),
+                PyRep::Bool(false),
+                PyRep::None,
+                PyRep::Integer(0),
+                PyRep::Integer(12_600),
+                PyRep::Real(1.0),
+                PyRep::Real(1.0),
+                PyRep::Integer(16_128),
+                PyRep::Integer(0),
+            ]
+        };
+
+        // Invalid types on integer/mask slots (0, 1, 4, 5, 6, 9, 10)
+        for idx in [0usize, 1, 4, 5, 6, 9, 10] {
+            for bad in [
+                PyRep::String("garbage".into()),
+                PyRep::List(vec![]),
+                PyRep::Dict(vec![]),
+                PyRep::Bool(true),
+                PyRep::Integer(-1),
+            ] {
+                let mut args = base_v24();
+                args[idx] = bad.clone();
+                let err = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &args, &kw)
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(
+                    err.code, "InvalidArgument",
+                    "V24 arg[{idx}] with {bad:?} must reject"
+                );
+            }
+        }
+
+        // Invalid types on boolish slots (2 = excludeAlliances, 3 = excludeFriendlyFire)
+        for idx in [2usize, 3] {
+            for bad in [
+                PyRep::String("yes".into()),
+                PyRep::List(vec![]),
+                PyRep::Dict(vec![]),
+                PyRep::Integer(2),
+                PyRep::Integer(-1),
+            ] {
+                let mut args = base_v24();
+                args[idx] = bad.clone();
+                let err = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &args, &kw)
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(
+                    err.code, "InvalidArgument",
+                    "V24 bool arg[{idx}] with {bad:?} must reject"
+                );
+            }
+        }
+
+        // Invalid types / non-finite / negative values on tax rate slots (7, 8)
+        for idx in [7usize, 8] {
+            for bad in [
+                PyRep::Real(f64::NAN),
+                PyRep::Real(f64::INFINITY),
+                PyRep::Real(-0.01),
+                PyRep::String("0.5".into()),
+                PyRep::Bool(true),
+            ] {
+                let mut args = base_v24();
+                args[idx] = bad.clone();
+                let err = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &args, &kw)
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(
+                    err.code, "InvalidArgument",
+                    "V24 float arg[{idx}] with {bad:?} must reject"
+                );
+            }
+        }
+
+        // Legacy 4-arg invalid types for minMembers (arg[2]) and maxMembers (arg[3])
+        for (idx, bad) in [
+            (2usize, PyRep::String("five".into())),
+            (2, PyRep::List(vec![])),
+            (2, PyRep::Dict(vec![])),
+            (2, PyRep::Bool(true)),
+            (2, PyRep::Integer(-5)),
+            (3, PyRep::String("twenty".into())),
+            (3, PyRep::Dict(vec![])),
+            (3, PyRep::Bool(true)),
+            (3, PyRep::Integer(-1)),
+        ] {
+            let mut args = vec![
+                PyRep::Integer(0),
+                PyRep::Integer(0),
+                PyRep::Integer(0),
+                PyRep::Integer(100),
+            ];
+            args[idx] = bad.clone();
+            let err = handle_corp_rec_queries(&ctx, corp_small, now, "SearchCorpAds", &args, &kw)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                err.code, "InvalidArgument",
+                "legacy arg[{idx}] with {bad:?} must reject"
+            );
+        }
     }
 }
