@@ -363,7 +363,10 @@ pub(super) async fn handle_loot_all(
             let st = cw.get_or_create(char_id);
             st.suspect_flag_until_unix = now_unix.saturating_add(900);
         }
-        let _ = ctx.notify_system_criminal_flag_updates(sys_id, &[], &[char_id], &[]);
+        let emitted = ctx.notify_system_criminal_flag_updates(sys_id, &[], &[char_id], &[]);
+        if emitted.is_empty() {
+            tracing::debug!(sys_id, char_id, wreck_id, "No criminal/suspect notice emitted on wreck loot");
+        }
     }
 
     ctx.emit_typed(

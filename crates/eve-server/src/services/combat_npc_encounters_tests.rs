@@ -650,7 +650,8 @@ async fn finalize_cycle_destroyed_npcs_spawns_owner_slim_meta_and_allows_green_s
         }
     });
 
-    // Unknown killer (killer_char_id == 0) keeps DB owner_id == 0, maps wire ownerID -> 1, and marks abandoned.
+    // Unknown killer (killer_char_id == 0) attributes wreck and loot to the NPC's corporation
+    // rather than owner_id 0 while keeping `is_abandoned = true` so pilots can loot freely.
     ctx.systems
         .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
             let mut pithi_unknown =
@@ -676,7 +677,11 @@ async fn finalize_cycle_destroyed_npcs_spawns_owner_slim_meta_and_allows_green_s
                 .map(|i| (i.item_id, i.clone()))
         })
         .expect("unknown-killer wreck persisted");
-    assert_eq!(unknown_rec.owner_id, 0);
+    assert!(
+        eve_sde::classification::is_npc_corp_id_range(unknown_rec.owner_id),
+        "unknown killer wreck must use NPC corp owner rather than 0, got {}",
+        unknown_rec.owner_id
+    );
 
     let view2 = sys_handle.view();
     let unknown_ball = view2.ball(unknown_wreck_id).expect("unknown wreck ball");
@@ -685,15 +690,18 @@ async fn finalize_cycle_destroyed_npcs_spawns_owner_slim_meta_and_allows_green_s
         .expect("unknown wreck slim_meta");
     assert_eq!(unknown_meta.group_id, 186);
     assert_eq!(unknown_meta.category_id, 2);
-    assert_eq!(unknown_meta.owner_id, 0);
+    assert_eq!(unknown_meta.owner_id, unknown_rec.owner_id);
     assert_eq!(unknown_meta.corp_id, -1);
     assert_eq!(unknown_meta.alliance_id, -1);
     let unknown_wire = eve_destiny::wire::slim_item_dict(unknown_ball, unknown_meta);
-    assert_eq!(unknown_wire.dict_get("ownerID"), Some(&eve_proto::PyRep::Integer(1)));
+    assert_eq!(
+        unknown_wire.dict_get("ownerID"),
+        Some(&eve_proto::PyRep::Integer(unknown_rec.owner_id))
+    );
 
     let lifetime =
         get_container_lifetime(&ctx, unknown_wreck_id).expect("abandoned lifetime registered");
-    assert_eq!(lifetime.owner_id, 0);
+    assert_eq!(lifetime.owner_id, unknown_rec.owner_id);
     assert!(lifetime.is_abandoned);
 
     // Ensure at least one item in unknown_wreck_id and confirm Green-safety pilot can loot abandoned wreck cleanly.
@@ -1730,4 +1738,95 @@ async fn npc_destruction_paths_apply_faction_standing_loss_ticks_and_emit_client
     assert!(saw_wire_set && saw_wire_mod);
     drop(sock);
     accept_task.abort();
+}
+
+#[tokio::test]
+async fn finalize_cycle_destroyed_npcs_commits_wreck_loot_and_lifetime_in_one_atomic_tx() {
+    let (mut ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let mut sde = (*ctx.sde).clone();
+    let mut pithi = sde.types[&23_915].clone();
+    pithi.type_id = 16_997;
+    pithi.group_id = 552;
+    pithi.category_id = eve_sde::classification::cat_ids::ENTITY;
+    pithi.name = "Pithi Invader".into();
+    pithi.faction_id = Some(500_010);
+    sde.types.insert(16_997, pithi);
+    let mut wreck = sde.types[&23_915].clone();
+    wreck.type_id = 26_573;
+    wreck.group_id = 186;
+    wreck.category_id = 2;
+    wreck.name = "Guristas Small Wreck".into();
+    wreck.capacity = 5_000.0;
+    sde.types.insert(26_573, wreck);
+    let mut scraps = sde.types[&23_915].clone();
+    scraps.type_id = 15_331;
+    scraps.group_id = 18;
+    scraps.category_id = 4;
+    scraps.name = "Metal Scraps".into();
+    sde.types.insert(15_331, scraps);
+    sde.wrecks.insert(16_997, 26_573);
+    ctx.sde = Arc::new(sde);
+
+    let _sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let seed_destroyed = |npc_ball_id: i64| {
+        ctx.systems.mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+            let mut ent =
+                crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+                    npc_ball_id,
+                    16_997,
+                    sys_id,
+                    "Pirate",
+                );
+            ent.faction_id = 500_010;
+            ent.spawn_position = DVec3::new(1_000.0, 0.0, 0.0);
+            ent.threat_table.insert(ship_id, 500.0);
+            ent.aggression_threat.insert(ship_id, 500.0);
+            part.destroyed_npc_cache.insert(npc_ball_id, ent);
+        });
+    };
+
+    // 1. SQLite commit fault leaves zero orphaned wreck, lifetime, or loot rows, and preserves the
+    //    destroyed NPC in `destroyed_npc_cache` for retry without re-seeding.
+    seed_destroyed(952_001);
+    let item_count_pre = ctx.db.with_snapshot(|s| s.items.len());
+    ctx.db.set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    finalize_cycle_destroyed_npcs(&ctx, sys_id).await;
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items.len(), item_count_pre, "commit fault must roll back wreck and loot together");
+        assert!(snap.combat_crimewatch_state.container_lifetimes.is_empty());
+    });
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+        assert!(
+            part.destroyed_npc_cache.contains_key(&952_001),
+            "destroyed NPC must stay queued for retry after DB commit failure"
+        );
+    });
+
+    // 2. Retrying the same destroyed NPC commits wreck, position, slim meta (`is_npc_wreck`),
+    //    container lifetime, and loot atomically and drains `destroyed_npc_cache`.
+    let tx_before = ctx.db.tx_commit_count();
+    finalize_cycle_destroyed_npcs(&ctx, sys_id).await;
+    assert!(ctx.db.tx_commit_count() > tx_before);
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+        assert!(!part.destroyed_npc_cache.contains_key(&952_001));
+    });
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.combat_crimewatch_state.container_lifetimes.len(), 1);
+        let (&wreck_id, lt) = snap
+            .combat_crimewatch_state
+            .container_lifetimes
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(lt.owner_id, char_id);
+        assert!(snap.items.contains_key(&wreck_id));
+        assert!(
+            snap.sp6_lifecycle
+                .space_object_meta
+                .get(&wreck_id)
+                .is_some_and(|m| m.is_npc_wreck),
+            "NPC wreck metadata must mark `is_npc_wreck = true`"
+        );
+        assert!(snap.items.ids_in_location(wreck_id).next().is_some());
+    });
 }

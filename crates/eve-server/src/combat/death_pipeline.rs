@@ -6,8 +6,228 @@ use crate::router::notify_registry::{BallparkScene, OnDroneControlLost, OnDroneS
 use crate::router::{NotificationTarget, ServerContext};
 use eve_db::{InventoryFlag, InventoryItemRecord, KillmailRecord};
 use eve_destiny::{Ball, MovementMode, SlimItemMeta};
+use eve_sde::attr_ids::{AGILITY, MAX_VELOCITY};
+use eve_sde::classification::{cat_ids, group_ids, is_structure_id, type_ids, ZARZAKH_SYSTEM_ID};
 use glam::DVec3;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const CAPSULE_GROUP_ID: u32 = 29;
+const CAPSULE_CORPSE_TYPE_ID: u32 = 25;
+const CORPSE_DEFAULT_GROUP_ID: u32 = 14;
+const SHIP_WRECK_FALLBACK_TYPE_ID: u32 = 26557;
+const WRECK_GROUP_ID: u32 = 186;
+const ESCAPE_BAY_CAPACITY_ATTR_ID: u16 = 3020;
+const DEFAULT_NPC_CORP_ID: i64 = 1_000_009;
+const CONCORD_OWNER_CORP_ID: i64 = 1_000_125;
+const PEND_INSURANCE_CORP_ID: i64 = 1_000_132;
+const MIN_PLAYER_CHARACTER_ID: i64 = 90_000_000;
+const GODMA_EFFECT_ONLINE_SLOT: i32 = 10;
+const KILL_RIGHT_DURATION_SECS: u64 = 30 * 86_400;
+const FALLBACK_SHIP_BASE_ISK: f64 = 230_000.0;
+const FALLBACK_POD_BASE_ISK: f64 = 1_000.0;
+const UNPRICED_MODULE_BASE_ISK: f64 = 100.0;
+const PENDING_BALL_OP_CAP_PER_SYSTEM: usize = 1024;
+const ESCAPE_BAY_FRIGATE_GROUPS: &[u32] = &[25, 324, 830, 831, 834, 893, 1283, 1527, 2001];
+
+/// Deferred ballpark mutation recorded when a post-death actor command fails or hits a
+/// lock-held async fallback, replayed on the next `step_wreck_and_jetcan_decay` tick.
+#[derive(Debug, Clone)]
+pub(crate) enum PendingDeathBallOp {
+    RemoveDestroyedBall {
+        ball_id: i64,
+    },
+    SpawnBall {
+        ball: Ball,
+        combat_state: eve_destiny::CombatState,
+        slim_meta: SlimItemMeta,
+    },
+    HandoffObserver {
+        old_ball_id: i64,
+        new_ball_id: i64,
+        added_ball_ids: Vec<i64>,
+    },
+}
+
+pub(crate) fn enqueue_pending_death_ball_op(
+    ctx: &ServerContext,
+    sys_id: u32,
+    op: PendingDeathBallOp,
+) {
+    let mut guard = ctx
+        .pending_death_ball_ops
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let queue = guard.entry(sys_id).or_default();
+    if queue.len() < PENDING_BALL_OP_CAP_PER_SYSTEM {
+        queue.push(op);
+    }
+}
+
+/// Replays queued death ballpark mutations and prunes stale destroyed balls still in grid view.
+pub(crate) async fn reconcile_pending_death_ball_ops(
+    ctx: &ServerContext,
+    sys_id: u32,
+) {
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return;
+    };
+    let queued = {
+        let mut guard = ctx
+            .pending_death_ball_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&sys_id).unwrap_or_default()
+    };
+
+    let mut remaining = Vec::new();
+    for op in queued {
+        match op {
+            PendingDeathBallOp::RemoveDestroyedBall { ball_id } => {
+                if !sys_handle.view().balls.contains_key(&ball_id) {
+                    continue;
+                }
+                sys_handle.try_remove_destroyed_ball(ball_id);
+                if sys_handle.view().balls.contains_key(&ball_id) {
+                    let _ = sys_handle.remove_ball(ball_id).await;
+                }
+                if sys_handle.view().balls.contains_key(&ball_id) {
+                    tracing::warn!(sys_id, ball_id, "Failed to reconcile destroyed ball removal");
+                    remaining.push(PendingDeathBallOp::RemoveDestroyedBall { ball_id });
+                }
+            }
+            PendingDeathBallOp::SpawnBall {
+                ball,
+                combat_state,
+                slim_meta,
+            } => {
+                let bid = ball.id;
+                let still_in_sys = ctx.db.with_snapshot(|snap| {
+                    snap.items
+                        .get(&bid)
+                        .is_some_and(|it| it.location_id == i64::from(sys_id))
+                });
+                if !still_in_sys || sys_handle.view().balls.contains_key(&bid) {
+                    continue;
+                }
+                if let Err(err) = sys_handle
+                    .spawn_ball_with_meta(ball.clone(), combat_state.clone(), slim_meta.clone())
+                    .await
+                {
+                    tracing::warn!(sys_id, ball_id = bid, error = %err, "Failed to reconcile post-death ball spawn");
+                    remaining.push(PendingDeathBallOp::SpawnBall {
+                        ball,
+                        combat_state,
+                        slim_meta,
+                    });
+                }
+            }
+            PendingDeathBallOp::HandoffObserver {
+                old_ball_id,
+                new_ball_id,
+                added_ball_ids,
+            } => {
+                let still_in_sys = ctx.db.with_snapshot(|snap| {
+                    snap.items
+                        .get(&new_ball_id)
+                        .is_some_and(|it| it.location_id == i64::from(sys_id))
+                });
+                if !still_in_sys {
+                    continue;
+                }
+                if !sys_handle.view().balls.contains_key(&new_ball_id) {
+                    tracing::warn!(
+                        sys_id,
+                        old_ball_id,
+                        new_ball_id,
+                        "Observer handoff waiting for new ball spawn; requeuing"
+                    );
+                    remaining.push(PendingDeathBallOp::HandoffObserver {
+                        old_ball_id,
+                        new_ball_id,
+                        added_ball_ids,
+                    });
+                } else if !sys_handle.try_handoff_in_space_observer(
+                    old_ball_id,
+                    new_ball_id,
+                    &added_ball_ids,
+                ) {
+                    tracing::warn!(
+                        sys_id,
+                        old_ball_id,
+                        new_ball_id,
+                        "Observer handoff retry failed; requeuing"
+                    );
+                    remaining.push(PendingDeathBallOp::HandoffObserver {
+                        old_ball_id,
+                        new_ball_id,
+                        added_ball_ids,
+                    });
+                }
+            }
+        }
+    }
+
+    if !remaining.is_empty() {
+        let mut guard = ctx
+            .pending_death_ball_ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(sys_id).or_default();
+        for op in remaining {
+            if entry.len() < PENDING_BALL_OP_CAP_PER_SYSTEM {
+                entry.push(op);
+            }
+        }
+    }
+
+    // Reconcile any destroyed balls still visible on the grid despite DB deletion (e.g. mailbox
+    // drop under transient load or actor restart recovery).
+    let view = sys_handle.view();
+    if !view.balls.is_empty() {
+        let stale_balls: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            view.balls
+                .keys()
+                .copied()
+                .filter(|bid| {
+                    snap.combat_crimewatch_state
+                        .recently_destroyed_item_ids
+                        .contains(bid)
+                        && !snap.items.contains_key(bid)
+                })
+                .collect()
+        });
+        for bid in stale_balls {
+            let _ = sys_handle.remove_ball(bid).await;
+            if sys_handle.view().balls.contains_key(&bid) {
+                tracing::warn!(sys_id, ball_id = bid, "Failed to prune stale destroyed ball");
+            }
+        }
+    }
+}
+
+#[inline]
+const fn is_non_dropping_fit_slot(flag: InventoryFlag) -> bool {
+    matches!(
+        flag,
+        InventoryFlag::Implant
+            | InventoryFlag::RigSlot0
+            | InventoryFlag::RigSlot1
+            | InventoryFlag::RigSlot2
+            | InventoryFlag::SubSystemSlot0
+            | InventoryFlag::SubSystemSlot1
+            | InventoryFlag::SubSystemSlot2
+            | InventoryFlag::SubSystemSlot3
+            | InventoryFlag::SubSystemSlot4
+    )
+}
+
+#[inline]
+const fn is_escape_bay_flag(flag: InventoryFlag) -> bool {
+    matches!(
+        flag,
+        InventoryFlag::FrigateEscapeBay | InventoryFlag::SpecializedMobileDepotHold
+    )
+}
 
 /// Result summary of the completed death pipeline execution.
 #[derive(Debug, Clone)]
@@ -34,6 +254,46 @@ pub(crate) struct DestroyedShipLootOutcome {
 #[derive(Default)]
 struct DestroyedShipCleanupCapture {
     active_mod_ids: Vec<i64>,
+}
+
+/// Collects all item IDs rooted at `root_id` via `snap.items`'s location index and
+/// `snap.transient_items`, stopping safely at cycles.
+fn collect_subtree_ids_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    root_id: i64,
+) -> HashSet<i64> {
+    let mut visited = HashSet::new();
+    let mut queue = Vec::new();
+    for iid in snap.items.ids_in_location(root_id) {
+        if visited.insert(iid) {
+            queue.push(iid);
+        }
+    }
+    if !snap.transient_items.is_empty() {
+        for it in snap.transient_items.values() {
+            if it.location_id == root_id && visited.insert(it.item_id) {
+                queue.push(it.item_id);
+            }
+        }
+    }
+    let mut idx = 0usize;
+    while idx < queue.len() {
+        let parent_id = queue[idx];
+        idx += 1;
+        for cid in snap.items.ids_in_location(parent_id) {
+            if visited.insert(cid) {
+                queue.push(cid);
+            }
+        }
+        if !snap.transient_items.is_empty() {
+            for it in snap.transient_items.values() {
+                if it.location_id == parent_id && visited.insert(it.item_id) {
+                    queue.push(it.item_id);
+                }
+            }
+        }
+    }
+    visited
 }
 
 pub(crate) fn is_item_descendant_of_in_snap(
@@ -63,17 +323,31 @@ pub(crate) fn drain_nested_ship_fittings(
     exclude_escape_bay: bool,
 ) -> Vec<(i64, i64, u32, u16)> {
     let nested_ship_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
-        snap.items
-            .values()
-            .filter(|i| {
-                !(exclude_escape_bay
-                    && i.location_id == root_ship_id
-                    && matches!(i.flag as u16, 177 | 179))
-                    && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 6)
-                    && is_item_descendant_of_in_snap(snap, i.item_id, root_ship_id)
-            })
-            .map(|i| i.item_id)
-            .collect()
+        let mut out_ids = Vec::new();
+        let mut seen = HashSet::new();
+        let mut queue = Vec::new();
+        for it in snap.items.items_in_location(root_ship_id) {
+            if exclude_escape_bay && is_escape_bay_flag(it.flag) {
+                continue;
+            }
+            if seen.insert(it.item_id) {
+                queue.push((it.item_id, it.type_id));
+            }
+        }
+        let mut idx = 0usize;
+        while idx < queue.len() {
+            let (iid, tid) = queue[idx];
+            idx += 1;
+            if ctx.sde.types.get(&tid).is_some_and(|t| t.category_id == cat_ids::SHIP) {
+                out_ids.push(iid);
+            }
+            for child in snap.items.items_in_location(iid) {
+                if seen.insert(child.item_id) {
+                    queue.push((child.item_id, child.type_id));
+                }
+            }
+        }
+        out_ids
     });
     if nested_ship_ids.is_empty() {
         return Vec::new();
@@ -90,7 +364,6 @@ pub(crate) fn drain_nested_ship_fittings(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_destroyed_ship_contents_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,
     sde: &eve_sde::SdeRegistry,
@@ -103,105 +376,107 @@ pub(crate) fn resolve_destroyed_ship_contents_in_snap(
     direct_child_filter: impl Fn(&InventoryItemRecord) -> bool,
     mut roll_fn: impl FnMut(i64) -> f64,
 ) -> DestroyedShipLootOutcome {
+    // Gather direct children and the ship's subtree via `snap.items`'s location index
+    // (`O(subtree)`) instead of walking the full world `items` table.
     let mut root_children: Vec<i64> = snap
         .items
-        .values()
-        .chain(snap.transient_items.values())
-        .filter(|i| {
-            i.location_id == ship_id
-                && Some(i.item_id) != escape_frigate_id
-                && direct_child_filter(i)
-        })
+        .items_in_location(ship_id)
+        .chain(
+            snap.transient_items
+                .values()
+                .filter(|i| i.location_id == ship_id),
+        )
+        .filter(|i| Some(i.item_id) != escape_frigate_id && direct_child_filter(i))
         .map(|i| i.item_id)
         .collect();
     root_children.sort_unstable();
     root_children.dedup();
 
     let mut children_by_parent: HashMap<i64, Vec<i64>> = HashMap::new();
-    for it in snap.items.values().chain(snap.transient_items.values()) {
-        if it.location_id != ship_id
-            && Some(it.location_id) != escape_frigate_id
-            && (snap.items.contains_key(&it.location_id)
-                || snap.transient_items.contains_key(&it.location_id))
-        {
-            children_by_parent
-                .entry(it.location_id)
-                .or_default()
-                .push(it.item_id);
+    let mut bfs_queue: Vec<i64> = root_children.clone();
+    let mut queued: HashSet<i64> = root_children.iter().copied().collect();
+    let mut idx = 0usize;
+    while idx < bfs_queue.len() {
+        let pid = bfs_queue[idx];
+        idx += 1;
+        let mut kids: Vec<i64> = snap.items.ids_in_location(pid).collect();
+        if !snap.transient_items.is_empty() {
+            kids.extend(
+                snap.transient_items
+                    .values()
+                    .filter(|it| it.location_id == pid)
+                    .map(|it| it.item_id),
+            );
+        }
+        kids.retain(|&cid| Some(cid) != escape_frigate_id);
+        kids.sort_unstable();
+        kids.dedup();
+        for &cid in &kids {
+            if queued.insert(cid) {
+                bfs_queue.push(cid);
+            }
+        }
+        if !kids.is_empty() {
+            children_by_parent.insert(pid, kids);
         }
     }
-    for list in children_by_parent.values_mut() {
-        list.sort_unstable();
-        list.dedup();
-    }
 
-    let mut out = DestroyedShipLootOutcome::default();
-    let mut visited = std::collections::HashSet::new();
-
-    #[allow(clippy::too_many_arguments)]
-    fn visit_item(
-        iid: i64,
-        survive_loc_id: i64,
-        force_cargo_flag: bool,
-        parent_survived: bool,
-        snap: &mut eve_db::WorldStateSnapshot,
-        sde: &eve_sde::SdeRegistry,
-        children_by_parent: &HashMap<i64, Vec<i64>>,
-        visited: &mut std::collections::HashSet<i64>,
+    struct LootVisitCtx<'a> {
+        sde: &'a eve_sde::SdeRegistry,
+        children_by_parent: &'a HashMap<i64, Vec<i64>>,
+        visited: HashSet<i64>,
         wreck_id: i64,
         override_owner_id: Option<i64>,
         is_pod: bool,
         drop_threshold: f64,
-        roll_fn: &mut dyn FnMut(i64) -> f64,
-        out: &mut DestroyedShipLootOutcome,
+        roll_fn: &'a mut dyn FnMut(i64) -> f64,
+        out: DestroyedShipLootOutcome,
+    }
+
+    fn visit_item(
+        vctx: &mut LootVisitCtx<'_>,
+        snap: &mut eve_db::WorldStateSnapshot,
+        iid: i64,
+        survive_loc_id: i64,
+        force_cargo_flag: bool,
+        parent_survived: bool,
     ) {
-        if !visited.insert(iid) {
+        if !vctx.visited.insert(iid) {
             return;
         }
         let Some(item_snap) = snap.get_any_item(iid).cloned() else {
             return;
         };
-        if item_snap.type_id == 3468 {
+        if item_snap.type_id == type_ids::PLASTIC_WRAP {
             snap.items.remove(&iid);
             snap.transient_items.remove(&iid);
-            if let Some(kids) = children_by_parent.get(&iid) {
+            if let Some(kids) = vctx.children_by_parent.get(&iid) {
                 for &cid in kids {
-                    visit_item(
-                        cid,
-                        survive_loc_id,
-                        true,
-                        parent_survived,
-                        snap,
-                        sde,
-                        children_by_parent,
-                        visited,
-                        wreck_id,
-                        override_owner_id,
-                        is_pod,
-                        drop_threshold,
-                        roll_fn,
-                        out,
-                    );
+                    visit_item(vctx, snap, cid, survive_loc_id, true, parent_survived);
                 }
             }
             return;
         }
-        let sde_isk = sde
+        let sde_isk = vctx
+            .sde
             .types
             .get(&item_snap.type_id)
             .map(|t| t.base_price.max(0.0))
             .unwrap_or(0.0);
         let qty_f = item_snap.quantity.max(1) as f64;
-        out.fw_items_isk += sde_isk * qty_f;
-        let unit_isk = if sde_isk > 0.0 { sde_isk } else { 100.0 };
-        out.items_isk += unit_isk * qty_f;
+        vctx.out.fw_items_isk += sde_isk * qty_f;
+        let unit_isk = if sde_isk > 0.0 {
+            sde_isk
+        } else {
+            UNPRICED_MODULE_BASE_ISK
+        };
+        vctx.out.items_isk += unit_isk * qty_f;
 
-        let is_rig_or_sub = matches!(item_snap.flag as u16, 89 | 92..=94 | 125..=132);
         let survives = parent_survived
-            && wreck_id > 0
-            && !is_pod
-            && !is_rig_or_sub
-            && roll_fn(iid) < drop_threshold;
+            && vctx.wreck_id > 0
+            && !vctx.is_pod
+            && !is_non_dropping_fit_slot(item_snap.flag)
+            && (vctx.roll_fn)(iid) < vctx.drop_threshold;
 
         if survives {
             let was_transient = snap.is_transient_item(iid);
@@ -210,66 +485,36 @@ pub(crate) fn resolve_destroyed_ship_contents_in_snap(
                 if force_cargo_flag {
                     it_mut.flag = InventoryFlag::Cargo;
                 }
-                if let Some(oid) = override_owner_id {
+                if let Some(oid) = vctx.override_owner_id {
                     it_mut.owner_id = oid;
                 }
                 if !was_transient {
                     it_mut.version += 1;
                 }
             }
-            out.dropped_ids.push(iid);
-            out.dropped_km.push(eve_db::KillmailItemEntry {
+            vctx.out.dropped_ids.push(iid);
+            vctx.out.dropped_km.push(eve_db::KillmailItemEntry {
                 type_id: item_snap.type_id,
                 flag: item_snap.flag as u16,
                 qty_dropped: item_snap.quantity,
                 qty_destroyed: 0,
                 singleton: item_snap.singleton,
             });
-            if let Some(kids) = children_by_parent.get(&iid) {
+            if let Some(kids) = vctx.children_by_parent.get(&iid) {
                 for &cid in kids {
-                    visit_item(
-                        cid,
-                        iid,
-                        false,
-                        true,
-                        snap,
-                        sde,
-                        children_by_parent,
-                        visited,
-                        wreck_id,
-                        override_owner_id,
-                        is_pod,
-                        drop_threshold,
-                        roll_fn,
-                        out,
-                    );
+                    visit_item(vctx, snap, cid, iid, false, true);
                 }
             }
         } else {
             snap.items.remove(&iid);
             snap.transient_items.remove(&iid);
-            if let Some(kids) = children_by_parent.get(&iid) {
+            if let Some(kids) = vctx.children_by_parent.get(&iid) {
                 for &cid in kids {
-                    visit_item(
-                        cid,
-                        survive_loc_id,
-                        false,
-                        false,
-                        snap,
-                        sde,
-                        children_by_parent,
-                        visited,
-                        wreck_id,
-                        override_owner_id,
-                        is_pod,
-                        drop_threshold,
-                        roll_fn,
-                        out,
-                    );
+                    visit_item(vctx, snap, cid, survive_loc_id, false, false);
                 }
             }
-            out.destroyed_ids.push(iid);
-            out.destroyed_km.push(eve_db::KillmailItemEntry {
+            vctx.out.destroyed_ids.push(iid);
+            vctx.out.destroyed_km.push(eve_db::KillmailItemEntry {
                 type_id: item_snap.type_id,
                 flag: item_snap.flag as u16,
                 qty_dropped: 0,
@@ -279,25 +524,21 @@ pub(crate) fn resolve_destroyed_ship_contents_in_snap(
         }
     }
 
+    let mut vctx = LootVisitCtx {
+        sde,
+        children_by_parent: &children_by_parent,
+        visited: HashSet::new(),
+        wreck_id,
+        override_owner_id,
+        is_pod,
+        drop_threshold,
+        roll_fn: &mut roll_fn,
+        out: DestroyedShipLootOutcome::default(),
+    };
     for iid in root_children {
-        visit_item(
-            iid,
-            wreck_id,
-            true,
-            true,
-            snap,
-            sde,
-            &children_by_parent,
-            &mut visited,
-            wreck_id,
-            override_owner_id,
-            is_pod,
-            drop_threshold,
-            &mut roll_fn,
-            &mut out,
-        );
+        visit_item(&mut vctx, snap, iid, wreck_id, true, true);
     }
-    out
+    vctx.out
 }
 
 /// Synchronously executes the canonical EVE death pipeline (DB mutations, drone/fighter
@@ -414,22 +655,24 @@ pub fn execute_death_pipeline_sync_inner(
     rng_seed: u64,
     is_self_destruct: bool,
 ) -> Result<DeathPipelineResult, String> {
-    execute_death_pipeline_sync_with_guard(
+    execute_death_pipeline_core(
         ctx,
-        sys_id,
-        victim_char_id,
-        victim_ship_id,
-        attacker_char_id,
-        victim_pos,
-        rng_seed,
-        is_self_destruct,
-        None,
+        DeathExecutionRequest {
+            sys_id,
+            victim_char_id,
+            victim_ship_id,
+            attacker_char_id,
+            victim_pos,
+            rng_seed,
+            is_self_destruct,
+            live_sd_guard: None,
+        },
     )?
     .ok_or_else(|| format!("Ship {victim_ship_id} self-destruct guard unexpectedly skipped death pipeline"))
 }
 
-pub(crate) fn execute_death_pipeline_sync_with_guard(
-    ctx: &ServerContext,
+#[derive(Debug, Clone, Copy)]
+struct DeathExecutionRequest {
     sys_id: u32,
     victim_char_id: i64,
     victim_ship_id: i64,
@@ -438,24 +681,117 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
     rng_seed: u64,
     is_self_destruct: bool,
     live_sd_guard: Option<LiveSelfDestructGuard>,
+}
+
+struct DeathPlan {
+    req: DeathExecutionRequest,
+    victim_char_id: i64,
+    victim_corp_owner_id: Option<i64>,
+    wreck_owner_id: i64,
+    victim_ship_type_id: u32,
+    hull_base_isk: f64,
+    is_pod: bool,
+    wreck_type_id: u32,
+    wreck_lifetime_secs: u64,
+    now_unix: u64,
+    now_filetime: eve_db::clock::WallFileTime,
+    is_criminal: bool,
+    drop_threshold: f64,
+    loot_rng_seed: u64,
+    km_hash: String,
+    sys_sec: f64,
+    vic_cw_suspect_or_criminal: bool,
+    is_new_pvp_aggression: bool,
+    corr_stage5: bool,
+    active_fighter_item_ids: Vec<i64>,
+}
+
+struct CommittedDeath {
+    wreck_item_id: i64,
+    dropped_ids: Vec<i64>,
+    destroyed_ids: Vec<i64>,
+    total_value_isk: f64,
+    victim_damage_taken: f64,
+    ejected_cap_id: Option<i64>,
+    killmail_id: i64,
+    vic_all: Option<i64>,
+    calculated_insurance_payout: f64,
+    ins_notify: Option<(bool, i64, f64, Option<i64>, String)>,
+    bounty_claimed_isk: f64,
+    sec_status_updated: Option<f64>,
+    kill_right_created: Option<(i64, eve_db::clock::WallFileTime)>,
+    victim_piloting_ship: bool,
+    nested_ship_ids: Vec<i64>,
+    respawn_outcome: Option<PodRespawnOutcome>,
+    cleanup_capture: DestroyedShipCleanupCapture,
+}
+
+/// Core orchestrated death pipeline decomposed into `plan` -> `commit_in_snapshot` ->
+/// `apply_to_ballpark` -> `notify`.
+fn execute_death_pipeline_core(
+    ctx: &ServerContext,
+    req: DeathExecutionRequest,
 ) -> Result<Option<DeathPipelineResult>, String> {
+    let Some(plan) = plan_ship_death(ctx, req)? else {
+        return Ok(None);
+    };
+    let Some(committed) = commit_ship_death_in_snap(ctx, &plan)? else {
+        return Ok(None);
+    };
+    let cycled_mod_ids = apply_ship_death_to_ballpark(ctx, &plan, &committed);
+    notify_ship_death(ctx, &plan, &committed, &cycled_mod_ids);
+    Ok(Some(DeathPipelineResult {
+        wreck_item_id: committed.wreck_item_id,
+        wreck_type_id: plan.wreck_type_id,
+        loot_dropped_item_ids: committed.dropped_ids,
+        loot_destroyed_item_ids: committed.destroyed_ids,
+        ejected_capsule_id: committed.ejected_cap_id,
+        insurance_payout_isk: committed.calculated_insurance_payout,
+        killmail_id: committed.killmail_id,
+    }))
+}
+
+/// Draws one server RNG seed per ship destruction when caller omitted an explicit deterministic
+/// test seed, avoiding same-second timestamp collisions across concurrent kills.
+fn draw_death_loot_seed(ctx: &ServerContext, explicit_seed: u64, victim_ship_id: i64) -> u64 {
+    if explicit_seed != 0 {
+        return explicit_seed;
+    }
+    if let Some(draw) = ctx.mechanic_rng.try_next_u64() {
+        let mixed = draw ^ (victim_ship_id as u64).rotate_left(17);
+        if mixed != 0 {
+            return mixed;
+        }
+    }
+    let seq = ctx
+        .combat_rng_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fallback = (seq ^ (victim_ship_id as u64)).wrapping_mul(6364136223846793005);
+    fallback.max(1)
+}
+
+#[inline]
+fn deterministic_loot_roll(loot_seed: u64, item_id: i64) -> f64 {
+    let mixed = (loot_seed ^ (item_id as u64)).wrapping_mul(6364136223846793005);
+    ((mixed ^ (mixed >> 32)) >> 32) as f64 / 4294967296.0
+}
+
+fn plan_ship_death(
+    ctx: &ServerContext,
+    req: DeathExecutionRequest,
+) -> Result<Option<DeathPlan>, String> {
     enum DeathPrecheckErr {
         User(String),
         CancelledNoDestruct,
         PruneOrphanedOnly(LiveSelfDestructGuard),
     }
-    impl From<String> for DeathPrecheckErr {
-        fn from(err: String) -> Self {
-            Self::User(err)
-        }
-    }
 
     let precheck = ctx.db.with_snapshot(|snap| {
-        let ship_opt = snap.items.get(&victim_ship_id);
-        if let Some(guard) = live_sd_guard {
+        let ship_opt = snap.items.get(&req.victim_ship_id);
+        if let Some(guard) = req.live_sd_guard {
             match check_live_self_destruct_guard_in_snap(
                 snap,
-                victim_ship_id,
+                req.victim_ship_id,
                 ship_opt,
                 guard,
             ) {
@@ -469,11 +805,12 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             }
         }
         let Some(ship) = ship_opt else {
-            if live_sd_guard.is_some() {
+            if req.live_sd_guard.is_some() {
                 return Err(DeathPrecheckErr::CancelledNoDestruct);
             }
             return Err(DeathPrecheckErr::User(format!(
-                "Ship {victim_ship_id} not found in world repository"
+                "Ship {} not found in world repository",
+                req.victim_ship_id
             )));
         };
         let cat_id = ctx
@@ -481,11 +818,11 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             .types
             .get(&ship.type_id)
             .map(|t| t.category_id)
-            .unwrap_or(6);
-        if cat_id != 6 {
+            .unwrap_or(cat_ids::SHIP);
+        if cat_id != cat_ids::SHIP {
             return Err(DeathPrecheckErr::User(format!(
-                "Item {victim_ship_id} (type {}, category {cat_id}) is not a ship",
-                ship.type_id
+                "Item {} (type {}, category {cat_id}) is not a ship",
+                req.victim_ship_id, ship.type_id
             )));
         }
         let base = ctx
@@ -493,17 +830,16 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             .types
             .get(&ship.type_id)
             .map(|t| t.base_price)
-            .unwrap_or(230_000.0);
+            .unwrap_or(FALLBACK_SHIP_BASE_ISK);
         let resolved_pilot = snap
             .characters
-            .values()
-            .find(|c| c.active_ship_id == victim_ship_id)
+            .character_by_active_ship(req.victim_ship_id)
             .map(|c| c.character_id)
             .or_else(|| {
                 snap.sp6_lifecycle
                     .disconnected_ships
                     .values()
-                    .find(|d| d.ship_id == victim_ship_id)
+                    .find(|d| d.ship_id == req.victim_ship_id)
                     .map(|d| d.char_id)
             });
         let corp_owner_id = if resolved_pilot.is_none()
@@ -516,20 +852,20 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
         };
         let resolved_vic = if corp_owner_id.is_some() {
             0
-        } else if victim_char_id > 0 {
-            victim_char_id
+        } else if req.victim_char_id > 0 {
+            req.victim_char_id
         } else {
             resolved_pilot.unwrap_or(ship.owner_id)
         };
         let needs_structure_sync = corp_owner_id.is_none()
             && snap.characters.get(&resolved_vic).is_some_and(|c| {
-                c.home_station_id >= 1_000_000_000_000
-                    && (c.active_ship_id == victim_ship_id
+                is_structure_id(c.home_station_id)
+                    && (c.active_ship_id == req.victim_ship_id
                         || snap
                             .sp6_lifecycle
                             .disconnected_ships
                             .get(&resolved_vic)
-                            .is_some_and(|d| d.ship_id == victim_ship_id))
+                            .is_some_and(|d| d.ship_id == req.victim_ship_id))
             });
         Ok::<_, DeathPrecheckErr>((
             ship.type_id,
@@ -539,6 +875,7 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             needs_structure_sync,
         ))
     });
+
     let (victim_ship_type_id, base_price, victim_char_id, victim_corp_owner_id, needs_structure_sync) =
         match precheck {
             Ok(v) => v,
@@ -546,17 +883,17 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             Err(DeathPrecheckErr::PruneOrphanedOnly(guard)) => {
                 ctx.db
                     .tx("prune_orphaned_self_destruct", |wtx| {
-                        let ship_opt = wtx.snap.items.get(&victim_ship_id).cloned();
+                        let ship_opt = wtx.snap.items.get(&req.victim_ship_id).cloned();
                         if matches!(
                             check_live_self_destruct_guard_in_snap(
                                 wtx.snap,
-                                victim_ship_id,
+                                req.victim_ship_id,
                                 ship_opt.as_ref(),
                                 guard,
                             ),
                             LiveSelfDestructCheck::PruneOrphanedCountdown
                         ) {
-                            prune_orphaned_self_destruct_in_snap(wtx.snap, victim_ship_id);
+                            prune_orphaned_self_destruct_in_snap(wtx.snap, req.victim_ship_id);
                         }
                         Ok::<_, eve_db::TxError>(())
                     })
@@ -565,73 +902,134 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             }
             Err(DeathPrecheckErr::User(e)) => return Err(e),
         };
-    let wreck_owner_id = victim_corp_owner_id.unwrap_or(victim_char_id);
 
-    let is_pod = victim_ship_type_id == 670
-        || victim_ship_type_id == 33328
+    let wreck_owner_id = victim_corp_owner_id.unwrap_or(victim_char_id);
+    let is_pod = type_ids::is_capsule(victim_ship_type_id)
         || ctx
             .sde
             .types
             .get(&victim_ship_type_id)
-            .map(|t| t.group_id == 29)
-            .unwrap_or(false);
+            .is_some_and(|t| t.group_id == CAPSULE_GROUP_ID);
     if is_pod && needs_structure_sync {
         crate::services::station_structure::structure_lifecycle::sync_all_structures(ctx);
     }
     let wreck_type_id = if is_pod {
-        25
+        CAPSULE_CORPSE_TYPE_ID
     } else {
         ctx.sde
             .resolve_wreck_type_id(victim_ship_type_id, None)
-            .unwrap_or(26557)
+            .unwrap_or(SHIP_WRECK_FALLBACK_TYPE_ID)
+    };
+    let wreck_lifetime_secs =
+        crate::services::combat_crimewatch::combat_wrecks_killmails::compute_container_lifetime_secs(
+            ctx,
+            req.sys_id,
+            wreck_type_id,
+        );
+
+    let now_unix = ctx.now_unix();
+    let now_filetime = ctx.now_machonet_wall_filetime();
+    // Read crimewatch state strictly before entering the DB write tx to uphold lock hierarchy.
+    let (is_criminal, vic_cw_suspect_or_criminal, is_new_pvp_aggression) = {
+        let cw = ctx.crimewatch.read().unwrap_or_else(|e| e.into_inner());
+        let vic_st = (victim_char_id > 0)
+            .then(|| cw.states.get(&victim_char_id))
+            .flatten();
+        let is_crim = vic_st.is_some_and(|s| s.is_criminal(now_unix));
+        let is_susp_or_crim =
+            vic_st.is_some_and(|s| s.is_suspect(now_unix) || s.is_criminal(now_unix));
+        let is_new_agg = if !req.is_self_destruct
+            && req.attacker_char_id > 0
+            && victim_char_id > 0
+            && req.attacker_char_id != victim_char_id
+            && req.attacker_char_id != CONCORD_OWNER_CORP_ID
+        {
+            cw.get_aggression(req.attacker_char_id, victim_char_id, now_unix)
+                .is_none_or(|r| is_pod && !r.is_pod)
+        } else {
+            false
+        };
+        (is_crim, is_susp_or_crim, is_new_agg)
     };
 
-    let sys_handle_opt = ctx.systems.get_handle(sys_id);
-    let now_unix = ctx.now_unix();
-    let is_criminal = victim_char_id > 0
-        && ctx
-            .crimewatch
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .states
-            .get(&victim_char_id)
-            .map(|s| s.is_criminal(now_unix))
-            .unwrap_or(false);
-    let hull_cs = ctx.build_type_combat_state(victim_ship_type_id);
-    let hull_total_hp = (hull_cs.max_shield_hp + hull_cs.max_armor_hp + hull_cs.max_structure_hp).max(1.0);
+    let sys_sec = ctx
+        .sde
+        .solar_systems
+        .get(&req.sys_id)
+        .map(|s| s.security_status)
+        .unwrap_or(1.0);
+    let corr_stage5 = sys_sec > 0.0
+        && sys_sec < 0.45
+        && crate::services::insurgency_services::insurgency_system_corruption_stage(
+            ctx, req.sys_id,
+        ) >= 5;
+
     let hull_base_isk = if base_price > 0.0 {
         base_price
     } else if is_pod {
-        1_000.0
+        FALLBACK_POD_BASE_ISK
     } else {
-        230_000.0
+        FALLBACK_SHIP_BASE_ISK
     };
-
-    let drop_threshold = if is_self_destruct {
+    let drop_threshold = if req.is_self_destruct {
         0.0
     } else {
         crate::services::security_mgr::insurgency_pvp_loot_drop_threshold(
             ctx,
-            sys_id,
-            attacker_char_id,
+            req.sys_id,
+            req.attacker_char_id,
             victim_char_id,
-            is_self_destruct,
+            req.is_self_destruct,
         )
     };
-
     let active_fighter_item_ids: Vec<i64> = ctx
         .systems
-        .snapshot_fighters_for_system(sys_id)
+        .snapshot_fighters_for_system(req.sys_id)
         .active_fighters
         .values()
         .filter(|f| {
             ((victim_char_id > 0 && f.owner_char_id == victim_char_id)
-                || f.parent_ship_id == victim_ship_id)
+                || f.parent_ship_id == req.victim_ship_id)
                 && !f.is_abandoned
         })
         .map(|f| f.item_id)
         .collect();
+    let loot_rng_seed = draw_death_loot_seed(ctx, req.rng_seed, req.victim_ship_id);
+    let km_hash = crate::services::combat_crimewatch::compute_killmail_esi_hash(
+        victim_char_id,
+        req.attacker_char_id,
+        victim_ship_type_id,
+        now_unix,
+    );
 
+    Ok(Some(DeathPlan {
+        req,
+        victim_char_id,
+        victim_corp_owner_id,
+        wreck_owner_id,
+        victim_ship_type_id,
+        hull_base_isk,
+        is_pod,
+        wreck_type_id,
+        wreck_lifetime_secs,
+        now_unix,
+        now_filetime,
+        is_criminal,
+        drop_threshold,
+        loot_rng_seed,
+        km_hash,
+        sys_sec,
+        vic_cw_suspect_or_criminal,
+        is_new_pvp_aggression,
+        corr_stage5,
+        active_fighter_item_ids,
+    }))
+}
+
+fn commit_ship_death_in_snap(
+    ctx: &ServerContext,
+    plan: &DeathPlan,
+) -> Result<Option<CommittedDeath>, String> {
     enum DeathTxOutcome<T> {
         Committed(T),
         OrphanedPruned,
@@ -652,105 +1050,197 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
         }
     }
 
-    let tx_outcome = ctx
-        .db
-        .tx("execute_death_pipeline_sync", |wtx| {
-            let snap = &mut *wtx.snap;
-            let ship_opt = snap.items.get(&victim_ship_id).cloned();
-            if let Some(guard) = live_sd_guard {
-                match check_live_self_destruct_guard_in_snap(
-                    snap,
-                    victim_ship_id,
-                    ship_opt.as_ref(),
-                    guard,
-                ) {
-                    LiveSelfDestructCheck::Proceed => {}
-                    LiveSelfDestructCheck::AbortNoTouch => {
-                        return Err(DeathTxErr::CancelledNoDestruct);
-                    }
-                    LiveSelfDestructCheck::PruneOrphanedCountdown => {
-                        prune_orphaned_self_destruct_in_snap(snap, victim_ship_id);
-                        return Ok(DeathTxOutcome::OrphanedPruned);
-                    }
-                }
-            }
-            let Some(ship) = ship_opt else {
-                if live_sd_guard.is_some() {
+    let req = plan.req;
+    let tx_outcome = ctx.db.tx("execute_death_pipeline_sync", |wtx| {
+        let snap = &mut *wtx.snap;
+        let ship_opt = snap.items.get(&req.victim_ship_id).cloned();
+        if let Some(guard) = req.live_sd_guard {
+            match check_live_self_destruct_guard_in_snap(
+                snap,
+                req.victim_ship_id,
+                ship_opt.as_ref(),
+                guard,
+            ) {
+                LiveSelfDestructCheck::Proceed => {}
+                LiveSelfDestructCheck::AbortNoTouch => {
                     return Err(DeathTxErr::CancelledNoDestruct);
                 }
-                return Err(DeathTxErr::User(format!(
-                    "Ship {victim_ship_id} not found in world repository"
-                )));
-            };
-            let cat_id = ctx
-                .sde
-                .types
-                .get(&ship.type_id)
-                .map(|t| t.category_id)
-                .unwrap_or(6);
-            if cat_id != 6 {
-                return Err(DeathTxErr::User(format!(
-                    "Item {victim_ship_id} (type {}, category {cat_id}) is not a ship",
-                    ship.type_id
-                )));
+                LiveSelfDestructCheck::PruneOrphanedCountdown => {
+                    prune_orphaned_self_destruct_in_snap(snap, req.victim_ship_id);
+                    return Ok(DeathTxOutcome::OrphanedPruned);
+                }
             }
-            let ins_settlement = crate::services::combat_crimewatch::combat_wrecks_killmails::settle_ship_insurance_payout_in_snap(
+        }
+        let Some(ship) = ship_opt else {
+            if req.live_sd_guard.is_some() {
+                return Err(DeathTxErr::CancelledNoDestruct);
+            }
+            return Err(DeathTxErr::User(format!(
+                "Ship {} not found in world repository",
+                req.victim_ship_id
+            )));
+        };
+        let cat_id = ctx
+            .sde
+            .types
+            .get(&ship.type_id)
+            .map(|t| t.category_id)
+            .unwrap_or(cat_ids::SHIP);
+        if cat_id != cat_ids::SHIP {
+            return Err(DeathTxErr::User(format!(
+                "Item {} (type {}, category {cat_id}) is not a ship",
+                req.victim_ship_id, ship.type_id
+            )));
+        }
+        let ins_settlement =
+            crate::services::combat_crimewatch::combat_wrecks_killmails::settle_ship_insurance_payout_in_snap(
                 snap,
                 &ctx.sde,
-                victim_char_id,
-                victim_ship_id,
+                plan.victim_char_id,
+                req.victim_ship_id,
                 ship.type_id,
-                is_pod || is_criminal || is_self_destruct || attacker_char_id == 1_000_125,
+                plan.is_pod
+                    || plan.is_criminal
+                    || req.is_self_destruct
+                    || req.attacker_char_id == CONCORD_OWNER_CORP_ID,
                 true,
-                now_unix,
+                plan.now_unix,
             );
 
-        let victim_piloting_ship = victim_corp_owner_id.is_none()
+        let victim_piloting_ship = plan.victim_corp_owner_id.is_none()
             && (snap
                 .characters
-                .get(&victim_char_id)
+                .get(&plan.victim_char_id)
                 .is_some_and(|v| {
-                    v.active_ship_id == victim_ship_id
+                    v.active_ship_id == req.victim_ship_id
                         && !snap.structures.contains_key(&v.active_ship_id)
                 })
                 || snap
                     .sp6_lifecycle
                     .disconnected_ships
-                    .get(&victim_char_id)
-                    .is_some_and(|d| d.ship_id == victim_ship_id));
+                    .get(&plan.victim_char_id)
+                    .is_some_and(|d| d.ship_id == req.victim_ship_id));
 
-        for &fighter_iid in &active_fighter_item_ids {
+        for &fighter_iid in &plan.active_fighter_item_ids {
             if let Some(fit_it) = snap.items.get_mut(&fighter_iid) {
-                if fit_it.location_id == victim_ship_id {
-                    fit_it.location_id = sys_id as i64;
+                if fit_it.location_id == req.victim_ship_id {
+                    fit_it.location_id = i64::from(req.sys_id);
                     fit_it.flag = InventoryFlag::None;
                 }
             }
         }
 
-        let nested_ship_ids: Vec<i64> = snap
-            .items
+        // Single indexed subtree pass covers courier failure detection, active-module cleanup,
+        // transient attribute cleanup, and nested-ship fitting eviction.
+        let subtree_ids = collect_subtree_ids_in_snap(snap, req.victim_ship_id);
+        let courier_cids: Vec<i64> = snap
+            .contracts
             .values()
-            .filter(|i| {
-                i.location_id == victim_ship_id
-                    && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 6)
+            .filter(|c| {
+                c.contract_type == "Courier"
+                    && c.status == "InProgress"
+                    && c.item_ids.iter().any(|iid| subtree_ids.contains(iid))
             })
+            .map(|c| c.contract_id)
+            .collect();
+        for cid in courier_cids {
+            snap.fail_courier_contract(cid, plan.now_unix);
+        }
+
+        let wrap_ids: Vec<i64> = snap
+            .items
+            .items_in_location(req.victim_ship_id)
+            .filter(|i| i.type_id == type_ids::PLASTIC_WRAP)
             .map(|i| i.item_id)
             .collect();
+        for wid in wrap_ids {
+            let nested_ids: Vec<i64> = snap.items.ids_in_location(wid).collect();
+            for nid in nested_ids {
+                if let Some(nit) = snap.items.get_mut(&nid) {
+                    nit.location_id = req.victim_ship_id;
+                    nit.owner_id = plan.wreck_owner_id;
+                    nit.flag = InventoryFlag::Cargo;
+                }
+            }
+            snap.items.remove(&wid);
+        }
+
+        let escape_frigate_id: Option<i64> = if !plan.is_pod
+            && victim_piloting_ship
+            && snap.characters.contains_key(&plan.victim_char_id)
+        {
+            let has_feb = ctx
+                .sde
+                .types
+                .get(&plan.victim_ship_type_id)
+                .is_some_and(|t| {
+                    t.default_attributes
+                        .get(&ESCAPE_BAY_CAPACITY_ATTR_ID)
+                        .copied()
+                        .unwrap_or(0.0)
+                        > 0.0
+                        || matches!(
+                            t.group_id,
+                            group_ids::BATTLESHIP | group_ids::BLACK_OPS | group_ids::MARAUDER
+                        )
+                });
+            if has_feb {
+                snap.items
+                    .items_in_location(req.victim_ship_id)
+                    .find(|i| {
+                        i.singleton
+                            && is_escape_bay_flag(i.flag)
+                            && ctx.sde.types.get(&i.type_id).is_some_and(|t| {
+                                ESCAPE_BAY_FRIGATE_GROUPS.contains(&t.group_id)
+                            })
+                    })
+                    .map(|i| i.item_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut nested_ship_ids: Vec<i64> = Vec::new();
+        let mut active_mod_ids: Vec<i64> = Vec::new();
+        for &iid in &subtree_ids {
+            if Some(iid) != escape_frigate_id {
+                if let Some(it) = snap.items.get(&iid) {
+                    if ctx
+                        .sde
+                        .types
+                        .get(&it.type_id)
+                        .is_some_and(|t| t.category_id == cat_ids::SHIP)
+                    {
+                        nested_ship_ids.push(iid);
+                    }
+                    if it.location_id == req.victim_ship_id
+                        && snap.module_active_states.contains(&iid)
+                    {
+                        active_mod_ids.push(iid);
+                    }
+                }
+            }
+            snap.module_active_charges.remove(&iid);
+            snap.transient_item_attributes.remove(&iid);
+        }
+        active_mod_ids.sort_unstable();
+        for mid in &active_mod_ids {
+            snap.module_active_states.remove(mid);
+        }
+        snap.transient_item_attributes.remove(&req.victim_ship_id);
 
         let wreck_id = snap.alloc_entity_id();
-
-        crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(
-            snap, wreck_id, now_unix, is_criminal,
-        );
+        // Space objects (both ship wrecks and pod corpses) always use `InventoryFlag::None`.
         snap.items.insert(
             wreck_id,
             InventoryItemRecord {
                 item_id: wreck_id,
-                type_id: wreck_type_id,
-                owner_id: wreck_owner_id,
-                location_id: sys_id as i64,
-                flag: if is_pod { InventoryFlag::None } else { InventoryFlag::Cargo },
+                type_id: plan.wreck_type_id,
+                owner_id: plan.wreck_owner_id,
+                location_id: i64::from(req.sys_id),
+                flag: InventoryFlag::None,
                 quantity: 1,
                 singleton: true,
                 version: 1,
@@ -762,127 +1252,34 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             },
         );
         snap.item_positions
-            .insert(wreck_id, [victim_pos.x, victim_pos.y, victim_pos.z]);
+            .insert(wreck_id, [req.victim_pos.x, req.victim_pos.y, req.victim_pos.z]);
+        crate::services::combat_crimewatch::combat_wrecks_killmails::register_container_lifetime_in_snap(
+            snap,
+            crate::services::combat_crimewatch::combat_wrecks_killmails::ContainerLifetimeRegistration {
+                item_id: wreck_id,
+                solar_system_id: req.sys_id,
+                type_id: plan.wreck_type_id,
+                owner_id: plan.wreck_owner_id,
+                created_unix: plan.now_unix,
+                lifetime_secs: plan.wreck_lifetime_secs,
+                is_abandoned: plan.is_criminal,
+                is_npc_wreck: false,
+            },
+        );
 
-        let courier_cids: Vec<i64> = snap
-            .contracts
-            .values()
-            .filter(|c| {
-                c.contract_type == "Courier"
-                    && c.status == "InProgress"
-                    && c.item_ids
-                        .iter()
-                        .any(|iid| is_item_descendant_of_in_snap(snap, *iid, victim_ship_id))
-            })
-            .map(|c| c.contract_id)
-            .collect();
-        for cid in courier_cids {
-            snap.fail_courier_contract(cid, now_unix);
-        }
-        let wrap_ids: Vec<i64> = snap
-            .items
-            .values()
-            .filter(|i| i.location_id == victim_ship_id && i.type_id == 3468)
-            .map(|i| i.item_id)
-            .collect();
-        for wid in wrap_ids {
-            let nested_ids: Vec<i64> = snap
-                .items
-                .values()
-                .filter(|i| i.location_id == wid)
-                .map(|i| i.item_id)
-                .collect();
-            for nid in nested_ids {
-                if let Some(nit) = snap.items.get_mut(&nid) {
-                    nit.location_id = victim_ship_id;
-                    nit.owner_id = wreck_owner_id;
-                    nit.flag = InventoryFlag::Cargo;
-                }
-            }
-            snap.items.remove(&wid);
-        }
-
-        let mut pre_ship_items: HashMap<i64, InventoryItemRecord> = HashMap::new();
-        for it in snap.items.values() {
-            if is_item_descendant_of_in_snap(snap, it.item_id, victim_ship_id) {
-                pre_ship_items.insert(it.item_id, it.clone());
-            }
-        }
-        let mut active_mod_ids: Vec<i64> = pre_ship_items
-            .values()
-            .filter(|it| {
-                it.location_id == victim_ship_id && snap.module_active_states.contains(&it.item_id)
-            })
-            .map(|it| it.item_id)
-            .collect();
-        active_mod_ids.sort_unstable();
-        for mid in &active_mod_ids {
-            snap.module_active_states.remove(mid);
-        }
-        for iid in pre_ship_items.keys() {
-            snap.module_active_charges.remove(iid);
-            snap.transient_item_attributes.remove(iid);
-        }
-        snap.transient_item_attributes.remove(&victim_ship_id);
-
-        let escape_frigate_id: Option<i64> = if !is_pod && victim_piloting_ship {
-            let has_feb = ctx
-                .sde
-                .types
-                .get(&victim_ship_type_id)
-                .map(|t| {
-                    t.default_attributes.get(&3020).copied().unwrap_or(0.0) > 0.0
-                        || matches!(t.group_id, 27 | 898 | 900)
-                })
-                .unwrap_or(false);
-            if has_feb {
-                snap.items
-                    .values()
-                    .find(|i| {
-                        i.location_id == victim_ship_id
-                            && i.singleton
-                            && matches!(i.flag as u16, 177 | 179)
-                            && ctx.sde.types.get(&i.type_id).is_some_and(|t| {
-                                matches!(
-                                    t.group_id,
-                                    25 | 324 | 830 | 831 | 834 | 893 | 1283 | 1527 | 2001
-                                )
-                            })
-                    })
-                    .map(|i| i.item_id)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        // Process ALL remaining ship-located items regardless of inventory flag so custom holds
+        // or flags above 185 are never left orphaned pointing at the deleted ship hull.
         let loot_out = resolve_destroyed_ship_contents_in_snap(
             snap,
             &ctx.sde,
-            victim_ship_id,
+            req.victim_ship_id,
             wreck_id,
-            victim_corp_owner_id,
+            plan.victim_corp_owner_id,
             escape_frigate_id,
-            is_pod,
-            drop_threshold,
-            |i| {
-                matches!(
-                    i.flag as u16,
-                    4 | 5 | 11..=34 | 87 | 89 | 90 | 92..=94 | 125..=185
-                )
-            },
-            |iid| {
-                let entropy = if rng_seed != 0 {
-                    rng_seed
-                } else {
-                    let mut rng_buf = [0u8; 8];
-                    let _ = getrandom::getrandom(&mut rng_buf);
-                    u64::from_le_bytes(rng_buf)
-                };
-                let mixed = (entropy ^ (iid as u64)).wrapping_mul(6364136223846793005);
-                ((mixed ^ (mixed >> 32)) >> 32) as f64 / 4294967296.0
-            },
+            plan.is_pod,
+            plan.drop_threshold,
+            |_| true,
+            |iid| deterministic_loot_roll(plan.loot_rng_seed, iid),
         );
         let dropped = loot_out.dropped_ids;
         let destroyed = loot_out.destroyed_ids;
@@ -900,24 +1297,21 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
                 });
             }
         }
-        if is_pod && victim_piloting_ship {
+        if plan.is_pod && victim_piloting_ship {
             let char_booster_items: Vec<i64> = snap
                 .items
-                .values()
-                .filter(|i| i.location_id == victim_char_id && i.flag == InventoryFlag::Booster)
-                .map(|i| i.item_id)
+                .ids_in_location_with_flag(plan.victim_char_id, InventoryFlag::Booster)
                 .collect();
             for bid in char_booster_items {
                 snap.items.remove(&bid);
             }
             let mut imp_tids: Vec<u32> = snap
                 .active_implants
-                .remove(&victim_char_id)
+                .remove(&plan.victim_char_id)
                 .unwrap_or_default();
             let char_imp_items: Vec<(i64, u32)> = snap
                 .items
-                .values()
-                .filter(|i| i.location_id == victim_char_id && i.flag == InventoryFlag::Implant)
+                .items_in_location_with_flag(plan.victim_char_id, InventoryFlag::Implant)
                 .map(|i| (i.item_id, i.type_id))
                 .collect();
             for (iid, tid) in char_imp_items {
@@ -933,7 +1327,7 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
                     .get(&imp_tid)
                     .map(|t| t.base_price)
                     .filter(|&p| p > 0.0)
-                    .unwrap_or(1_000.0);
+                    .unwrap_or(FALLBACK_POD_BASE_ISK);
                 items_isk += imp_isk;
                 destroyed_km.push(eve_db::KillmailItemEntry {
                     type_id: imp_tid,
@@ -945,119 +1339,174 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             }
         }
 
-        snap.items.remove(&victim_ship_id);
-        snap.transient_items.remove(&victim_ship_id);
-        snap.item_positions.remove(&victim_ship_id);
-        snap.insurance_contracts.remove(&victim_ship_id);
-        snap.sp6_lifecycle.space_object_meta.remove(&victim_ship_id);
-        snap.sp6_lifecycle.ship_combat_hp.remove(&victim_ship_id);
-        snap.sp6_lifecycle.self_destructs.remove(&victim_ship_id);
+        snap.items.remove(&req.victim_ship_id);
+        snap.transient_items.remove(&req.victim_ship_id);
+        snap.item_positions.remove(&req.victim_ship_id);
+        snap.insurance_contracts.remove(&req.victim_ship_id);
+        snap.sp6_lifecycle.space_object_meta.remove(&req.victim_ship_id);
+        snap.sp6_lifecycle.ship_combat_hp.remove(&req.victim_ship_id);
+        snap.sp6_lifecycle.self_destructs.remove(&req.victim_ship_id);
         let _ = crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
             snap,
-            victim_ship_id,
+            req.victim_ship_id,
         );
 
-        let (cap_id, respawn_outcome) = if !is_pod && victim_piloting_ship {
-            let cid = if let Some(esc_id) = escape_frigate_id {
-                if let Some(esc_item) = snap.items.get_mut(&esc_id) {
-                    esc_item.location_id = sys_id as i64;
-                    esc_item.flag = InventoryFlag::None;
-                    esc_item.owner_id = victim_char_id;
-                    esc_item.version += 1;
+        let (cap_id, respawn_outcome) = if !plan.is_pod && victim_piloting_ship {
+            if snap.characters.contains_key(&plan.victim_char_id) {
+                let cid = if let Some(esc_id) = escape_frigate_id {
+                    if let Some(esc_item) = snap.items.get_mut(&esc_id) {
+                        esc_item.location_id = i64::from(req.sys_id);
+                        esc_item.flag = InventoryFlag::None;
+                        esc_item.owner_id = plan.victim_char_id;
+                        esc_item.version += 1;
+                    }
+                    snap.item_positions
+                        .insert(esc_id, [req.victim_pos.x, req.victim_pos.y, req.victim_pos.z]);
+                    crate::router::apply_character_transition_in_snap(
+                        snap,
+                        &ctx.sde,
+                        plan.victim_char_id,
+                        crate::router::TransitionLocation::KeepCurrent,
+                        Some(esc_id),
+                        false,
+                        false,
+                    )
+                    .map_err(|e| {
+                        DeathTxErr::User(format!(
+                            "Failed to transition character {} into escape frigate {esc_id}: {e}",
+                            plan.victim_char_id
+                        ))
+                    })?;
+                    esc_id
+                } else {
+                    let cid = snap.alloc_entity_id();
+                    snap.items.insert(
+                        cid,
+                        InventoryItemRecord {
+                            item_id: cid,
+                            type_id: type_ids::CAPSULE,
+                            owner_id: plan.victim_char_id,
+                            location_id: i64::from(req.sys_id),
+                            flag: InventoryFlag::None,
+                            quantity: 1,
+                            singleton: true,
+                            version: 1,
+                            dynamic_attributes: HashMap::new(),
+                            source_mutaplasmid_id: None,
+                            insured_payout_isk: 0.0,
+                            is_blueprint_copy: false,
+                            blueprint_runs_remaining: None,
+                        },
+                    );
+                    snap.item_positions
+                        .insert(cid, [req.victim_pos.x, req.victim_pos.y, req.victim_pos.z]);
+                    crate::router::apply_character_transition_in_snap(
+                        snap,
+                        &ctx.sde,
+                        plan.victim_char_id,
+                        crate::router::TransitionLocation::KeepCurrent,
+                        Some(cid),
+                        false,
+                        false,
+                    )
+                    .map_err(|e| {
+                        DeathTxErr::User(format!(
+                            "Failed to transition character {} into ejected capsule {cid}: {e}",
+                            plan.victim_char_id
+                        ))
+                    })?;
+                    cid
+                };
+                let esc_tid = snap
+                    .items
+                    .get(&cid)
+                    .map(|i| i.type_id)
+                    .unwrap_or(type_ids::CAPSULE);
+                if let Some(disc) = snap
+                    .sp6_lifecycle
+                    .disconnected_ships
+                    .get_mut(&plan.victim_char_id)
+                {
+                    if disc.ship_id == req.victim_ship_id {
+                        disc.ship_id = cid;
+                        disc.ship_type_id = esc_tid;
+                        disc.emergency_warp_dest = None;
+                    }
                 }
-                snap.item_positions
-                    .insert(esc_id, [victim_pos.x, victim_pos.y, victim_pos.z]);
-                let _ = crate::router::apply_character_transition_in_snap(
-                    snap,
-                    &ctx.sde,
-                    victim_char_id,
-                    crate::router::TransitionLocation::KeepCurrent,
-                    Some(esc_id),
-                    false,
-                    false,
-                );
-                esc_id
+                (Some(cid), None)
             } else {
-                let cid = snap.alloc_entity_id();
-                snap.items.insert(
-                    cid,
-                    InventoryItemRecord {
-                        item_id: cid,
-                        type_id: 670,
-                        owner_id: victim_char_id,
-                        location_id: sys_id as i64,
-                        flag: InventoryFlag::None,
-                        quantity: 1,
-                        singleton: true,
-                        version: 1,
-                        dynamic_attributes: HashMap::new(),
-                        source_mutaplasmid_id: None,
-                        insured_payout_isk: 0.0,
-                        is_blueprint_copy: false,
-                        blueprint_runs_remaining: None,
-                    },
+                // Orphaned disconnected non-pod ship without a surviving character row: skip
+                // escape/pod ejection and clear stale disconnected tracking so hull destruction
+                // still commits atomically.
+                tracing::warn!(
+                    victim_char_id = plan.victim_char_id,
+                    ship_id = req.victim_ship_id,
+                    "Non-pod ship death for missing character record; skipping capsule ejection"
                 );
-                snap.item_positions
-                    .insert(cid, [victim_pos.x, victim_pos.y, victim_pos.z]);
-                let _ = crate::router::apply_character_transition_in_snap(
-                    snap,
-                    &ctx.sde,
-                    victim_char_id,
-                    crate::router::TransitionLocation::KeepCurrent,
-                    Some(cid),
-                    false,
-                    false,
-                );
-                cid
-            };
-            let esc_tid = snap.items.get(&cid).map(|i| i.type_id).unwrap_or(670);
-            if let Some(disc) = snap.sp6_lifecycle.disconnected_ships.get_mut(&victim_char_id) {
-                if disc.ship_id == victim_ship_id {
-                    disc.ship_id = cid;
-                    disc.ship_type_id = esc_tid;
-                    disc.emergency_warp_dest = None;
-                }
+                snap.sp6_lifecycle
+                    .disconnected_ships
+                    .remove(&plan.victim_char_id);
+                (None, None)
             }
-            (Some(cid), None)
-        } else if is_pod && victim_piloting_ship {
-            if let Some(home_id) = snap.characters.get(&victim_char_id).map(|c| c.home_station_id) {
-                if home_id >= 1_000_000_000_000
+        } else if plan.is_pod && victim_piloting_ship {
+            if let Some(home_id) = snap
+                .characters
+                .get(&plan.victim_char_id)
+                .map(|c| c.home_station_id)
+            {
+                if is_structure_id(home_id)
                     && crate::services::station_structure::structure_lifecycle::validate_home_station_structure(
                         ctx,
                         snap,
-                        victim_char_id,
+                        plan.victim_char_id,
                         home_id,
                     )
                     .is_err()
                 {
-                    if let Some(ch) = snap.characters.get_mut(&victim_char_id) {
+                    if let Some(ch) = snap.characters.get_mut(&plan.victim_char_id) {
                         ch.home_station_id = 0;
                     }
                 }
             }
-            let (respawned_char, _respawn_capsule) =
-                eve_db::characters::respawn_character_at_home_station_in_snap(
-                    snap,
-                    victim_char_id,
-                    victim_ship_id,
-                    &ctx.sde,
-                )
-                .map_err(|e| {
-                    format!("Failed to respawn character {victim_char_id} at home station: {e}")
-                })?;
             let cleared_zarzakh_gate = snap
                 .zarzakh_gate_locks
-                .remove(&victim_char_id)
+                .remove(&plan.victim_char_id)
                 .map(|(gid, _)| gid);
-            snap.sp6_lifecycle.disconnected_ships.remove(&victim_char_id);
-            (
-                None,
-                Some(PodRespawnOutcome {
-                    solar_system_id: respawned_char.solar_system_id,
-                    dock_id: respawned_char.station_id.or(respawned_char.structure_id),
-                    cleared_zarzakh_gate,
-                }),
-            )
+            snap.sp6_lifecycle
+                .disconnected_ships
+                .remove(&plan.victim_char_id);
+            if snap.characters.contains_key(&plan.victim_char_id) {
+                let (respawned_char, _respawn_capsule) =
+                    eve_db::characters::respawn_character_at_home_station_in_snap(
+                        snap,
+                        plan.victim_char_id,
+                        req.victim_ship_id,
+                        &ctx.sde,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Failed to respawn character {} at home station: {e}",
+                            plan.victim_char_id
+                        )
+                    })?;
+                (
+                    None,
+                    Some(PodRespawnOutcome {
+                        solar_system_id: respawned_char.solar_system_id,
+                        dock_id: respawned_char.station_id.or(respawned_char.structure_id),
+                        cleared_zarzakh_gate,
+                    }),
+                )
+            } else {
+                // Orphaned disconnected pod without a surviving character row: still allow
+                // pod cleanup to commit so no 0-HP pod stays in space.
+                tracing::warn!(
+                    victim_char_id = plan.victim_char_id,
+                    pod_id = req.victim_ship_id,
+                    "Pod death for missing character record; skipping clone respawn"
+                );
+                (None, None)
+            }
         } else {
             (None, None)
         };
@@ -1074,43 +1523,253 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             None
         };
 
-        let total_val = hull_base_isk + items_isk;
-        let (vic_c, vic_a) = if let Some(corp_id) = victim_corp_owner_id {
+        // Bounty claim, security-status penalty, kill right, and detailed killmail commit
+        // atomically alongside hull removal and wreck creation.
+        let mut bounty_claimed_isk = 0.0;
+        let mut sec_status_updated = None;
+        let mut kill_right_created = None;
+        if !req.is_self_destruct
+            && req.attacker_char_id > 0
+            && plan.victim_char_id > 0
+            && req.attacker_char_id != plan.victim_char_id
+        {
+            bounty_claimed_isk =
+                crate::services::combat_crimewatch::claim_player_bounty_on_kill_in_snap(
+                    snap,
+                    &ctx.sde,
+                    req.attacker_char_id,
+                    plan.victim_char_id,
+                    plan.victim_ship_type_id,
+                )
+                .0;
+            if req.attacker_char_id != CONCORD_OWNER_CORP_ID && plan.sys_sec > 0.0 {
+                let is_legal = plan.vic_cw_suspect_or_criminal
+                    || crate::services::combat_crimewatch::is_legal_war_or_suspect_target(
+                        snap,
+                        req.attacker_char_id,
+                        plan.victim_char_id,
+                        plan.now_unix,
+                    )
+                    || crate::services::combat_crimewatch::has_limited_engagement_in_snap(
+                        snap,
+                        plan.victim_char_id,
+                        req.attacker_char_id,
+                        plan.now_unix,
+                    );
+                if !is_legal && !(plan.is_pod && plan.corr_stage5) {
+                    if plan.is_new_pvp_aggression {
+                        let old_sec = snap
+                            .characters
+                            .get(&req.attacker_char_id)
+                            .map(|c| c.security_status)
+                            .unwrap_or(0.0);
+                        let target_sec = snap
+                            .characters
+                            .get(&plan.victim_char_id)
+                            .map(|c| c.security_status)
+                            .unwrap_or(0.0);
+                        let loss = crate::combat::crimewatch::compute_sec_status_loss(
+                            old_sec,
+                            target_sec,
+                            plan.is_pod,
+                            plan.sys_sec,
+                        );
+                        let new_sec = (old_sec - loss).clamp(-10.0, 10.0);
+                        crate::services::combat_crimewatch::record_sec_status_change_in_snap(
+                            snap,
+                            req.attacker_char_id,
+                            crate::services::combat_crimewatch::SecStatusTransaction {
+                                timestamp_unix: plan.now_unix,
+                                old_sec,
+                                new_sec,
+                                delta: new_sec - old_sec,
+                                reason: if plan.is_pod {
+                                    "Illegal Capsule Aggression".into()
+                                } else {
+                                    "Illegal Ship Aggression".into()
+                                },
+                                solar_system_id: req.sys_id,
+                                event_type_id:
+                                    crate::services::combat_crimewatch::crimewatch_timers::EVENT_SEC_STATUS_ILLEGAL_AGGRESSION,
+                                other_owner_id: Some(plan.victim_char_id),
+                                other_type_id: None,
+                            },
+                        );
+                        sec_status_updated = Some(new_sec);
+                    }
+                    if plan.sys_sec >= 0.45 || plan.is_pod {
+                        let has_kr = snap.kill_rights.values().any(|kr| {
+                            kr.owner_id == plan.victim_char_id
+                                && kr.target_id == req.attacker_char_id
+                                && !kr.is_active_suspect
+                                && snap
+                                    .combat_crimewatch_state
+                                    .kill_right_expires_unix
+                                    .get(&kr.kill_right_id)
+                                    .is_some_and(|&exp| exp > plan.now_unix)
+                        });
+                        if !has_kr {
+                            let kr_id = snap.alloc_entity_id();
+                            let expires_unix = plan
+                                .now_unix
+                                .saturating_add(KILL_RIGHT_DURATION_SECS);
+                            crate::services::combat_crimewatch::create_kill_right_in_snap(
+                                snap,
+                                kr_id,
+                                plan.victim_char_id,
+                                req.attacker_char_id,
+                                0.0,
+                                expires_unix,
+                            );
+                            let expiry_ft = plan
+                                .now_filetime
+                                .saturating_add_secs(KILL_RIGHT_DURATION_SECS as i64);
+                            kill_right_created = Some((kr_id, expiry_ft));
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_val = plan.hull_base_isk + items_isk;
+        let (vic_c, vic_a) = if let Some(corp_id) = plan.victim_corp_owner_id {
             (corp_id, snap.alliances.alliance_of_corp(corp_id))
         } else {
             snap.characters
-                .get(&victim_char_id)
-                .map(|c| (c.corporation_id, snap.alliances.alliance_of_corp(c.corporation_id)))
-                .unwrap_or((1_000_009, None))
+                .get(&plan.victim_char_id)
+                .map(|c| {
+                    (
+                        c.corporation_id,
+                        snap.alliances.alliance_of_corp(c.corporation_id),
+                    )
+                })
+                .unwrap_or((DEFAULT_NPC_CORP_ID, None))
         };
-        let (att_c, att_a, att_stid) = snap
+        let (att_c, att_a, att_stid, att_sec) = snap
             .characters
-            .get(&attacker_char_id)
+            .get(&req.attacker_char_id)
             .map(|c| {
                 let st = snap
                     .items
                     .get(&c.active_ship_id)
                     .map(|i| i.type_id)
-                    .unwrap_or(victim_ship_type_id);
-                (c.corporation_id, snap.alliances.alliance_of_corp(c.corporation_id), st)
+                    .unwrap_or(0);
+                (
+                    c.corporation_id,
+                    snap.alliances.alliance_of_corp(c.corporation_id),
+                    st,
+                    c.security_status,
+                )
             })
-            .unwrap_or((vic_c, vic_a, victim_ship_type_id));
+            .unwrap_or_else(|| {
+                let c = if req.attacker_char_id == CONCORD_OWNER_CORP_ID {
+                    CONCORD_OWNER_CORP_ID
+                } else if snap.corporations.contains_key(&req.attacker_char_id) {
+                    req.attacker_char_id
+                } else {
+                    0
+                };
+                let a = if c > 0 {
+                    snap.alliances.alliance_of_corp(c)
+                } else {
+                    None
+                };
+                (c, a, 0, 0.0)
+            });
 
         let kid = snap.alloc_entity_id();
         snap.record_killmail(
             KillmailRecord {
                 kill_id: kid,
-                victim_character_id: victim_char_id,
-                attacker_character_id: attacker_char_id,
-                solar_system_id: sys_id,
-                ship_type_id: victim_ship_type_id,
+                victim_character_id: plan.victim_char_id,
+                attacker_character_id: req.attacker_char_id,
+                solar_system_id: req.sys_id,
+                ship_type_id: plan.victim_ship_type_id,
                 total_value_isk: total_val,
                 victim_corp_id: vic_c,
                 victim_alliance_id: vic_a,
                 ..Default::default()
             },
-            now_unix,
+            plan.now_unix,
         );
+
+        let assist_keys: &[i64] = if plan.victim_char_id > 0 {
+            &[req.victim_ship_id, plan.victim_char_id]
+        } else {
+            &[req.victim_ship_id]
+        };
+        let mut raw_assists = Vec::new();
+        {
+            let cw = snap.combat_crimewatch_state.as_inner_mut();
+            for &key in assist_keys {
+                if let Some(list) = cw.aggression_assist_log.remove(&key) {
+                    raw_assists.extend(list);
+                }
+            }
+        }
+        let mut km_attackers: Vec<eve_db::KillmailAttackerEntry> = Vec::new();
+        for a in raw_assists {
+            if plan.now_unix.saturating_sub(a.last_action_unix)
+                <= crate::services::combat_crimewatch::KILLMAIL_ASSIST_WINDOW_SECS
+                && !km_attackers
+                    .iter()
+                    .any(|x| x.character_id == a.attacker_char_id)
+            {
+                let a_sec = snap
+                    .characters
+                    .get(&a.attacker_char_id)
+                    .map(|c| c.security_status)
+                    .unwrap_or(0.0);
+                km_attackers.push(eve_db::KillmailAttackerEntry {
+                    character_id: a.attacker_char_id,
+                    corporation_id: a.corporation_id,
+                    alliance_id: a.alliance_id,
+                    ship_type_id: a.ship_type_id,
+                    weapon_type_id: a.weapon_type_id,
+                    damage_done: a.damage_done,
+                    final_blow: a.attacker_char_id == req.attacker_char_id,
+                    security_status: a_sec,
+                });
+            }
+        }
+        if !km_attackers
+            .iter()
+            .any(|a| a.character_id == req.attacker_char_id)
+        {
+            km_attackers.push(eve_db::KillmailAttackerEntry {
+                character_id: req.attacker_char_id,
+                corporation_id: att_c,
+                alliance_id: att_a,
+                ship_type_id: att_stid,
+                weapon_type_id: 0,
+                damage_done: 0.0,
+                final_blow: true,
+                security_status: att_sec,
+            });
+        }
+        let assist_dmg: f64 = km_attackers.iter().map(|a| a.damage_done).sum();
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .detailed_killmails
+            .insert(
+                kid,
+                eve_db::DetailedKillmail {
+                    kill_id: kid,
+                    kill_time_unix: plan.now_unix,
+                    solar_system_id: req.sys_id,
+                    victim_character_id: plan.victim_char_id,
+                    victim_corporation_id: vic_c,
+                    victim_alliance_id: vic_a,
+                    victim_ship_type_id: plan.victim_ship_type_id,
+                    victim_damage_taken: assist_dmg,
+                    victim_position: [req.victim_pos.x, req.victim_pos.y, req.victim_pos.z],
+                    attackers: km_attackers,
+                    dropped_items: dropped_km,
+                    destroyed_items: destroyed_km,
+                    total_value_isk: total_val,
+                    killmail_hash: plan.km_hash.clone(),
+                },
+            );
 
         let cleanup_capture = DestroyedShipCleanupCapture { active_mod_ids };
 
@@ -1118,7 +1777,9 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
         if let Some(fault) = take_post_insurance_tx_fault() {
             match fault {
                 PostInsuranceTxFault::Err => {
-                    return Err(DeathTxErr::User("injected post-insurance death tx failure".into()));
+                    return Err(DeathTxErr::User(
+                        "injected post-insurance death tx failure".into(),
+                    ));
                 }
                 PostInsuranceTxFault::Panic => {
                     panic!("injected post-insurance death tx panic");
@@ -1126,495 +1787,491 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             }
         }
         snap.combat_crimewatch_state
-            .record_destroyed_item_id(victim_ship_id);
+            .record_destroyed_item_id(req.victim_ship_id);
         wtx.effects.on_commit(|_| {});
-        Ok::<_, DeathTxErr>(DeathTxOutcome::Committed((
-            wreck_id,
-            dropped,
-            destroyed,
-            dropped_km,
-            destroyed_km,
-            total_val,
-            cap_id,
-            kid,
-            vic_c,
-            vic_a,
-            att_c,
-            att_a,
-            att_stid,
-            ins_settlement.payout_isk,
+        Ok::<_, DeathTxErr>(DeathTxOutcome::Committed(CommittedDeath {
+            wreck_item_id: wreck_id,
+            dropped_ids: dropped,
+            destroyed_ids: destroyed,
+            total_value_isk: total_val,
+            victim_damage_taken: assist_dmg,
+            ejected_cap_id: cap_id,
+            killmail_id: kid,
+            vic_all: vic_a,
+            calculated_insurance_payout: ins_settlement.payout_isk,
             ins_notify,
+            bounty_claimed_isk,
+            sec_status_updated,
+            kill_right_created,
             victim_piloting_ship,
             nested_ship_ids,
             respawn_outcome,
             cleanup_capture,
-        )))
+        }))
     });
-    let (
-        wreck_item_id,
-        dropped_ids,
-        destroyed_ids,
-        dropped_entries,
-        destroyed_entries,
-        total_value_isk,
-        ejected_cap_id,
-        killmail_id,
-        vic_corp,
-        vic_all,
-        att_corp,
-        att_all,
-        att_ship_type_id,
-        calculated_insurance_payout,
-        ins_notify,
-        victim_piloting_ship,
-        nested_ship_ids,
-        respawn_outcome,
-        cleanup_capture,
-    ) = match tx_outcome {
-        Ok(DeathTxOutcome::Committed(payload)) => payload,
-        Ok(DeathTxOutcome::OrphanedPruned) => return Ok(None),
-        Err(DeathTxErr::CancelledNoDestruct) => return Ok(None),
-        Err(DeathTxErr::User(msg)) => return Err(msg),
-        Err(DeathTxErr::Tx(tx)) => return Err(format!("death transaction failed: {tx:?}")),
-    };
 
+    match tx_outcome {
+        Ok(DeathTxOutcome::Committed(committed)) => Ok(Some(committed)),
+        Ok(DeathTxOutcome::OrphanedPruned) => Ok(None),
+        Err(DeathTxErr::CancelledNoDestruct) => Ok(None),
+        Err(DeathTxErr::User(msg)) => Err(msg),
+        Err(DeathTxErr::Tx(tx)) => Err(format!("death transaction failed: {tx:?}")),
+    }
+}
+
+fn apply_ship_death_to_ballpark(
+    ctx: &ServerContext,
+    plan: &DeathPlan,
+    committed: &CommittedDeath,
+) -> HashSet<i64> {
+    let req = plan.req;
     {
         let mut fittings = ctx
             .ship_fittings
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        fittings.remove(&victim_ship_id);
-        for nsid in &nested_ship_ids {
-            if Some(*nsid) != ejected_cap_id {
+        fittings.remove(&req.victim_ship_id);
+        for nsid in &committed.nested_ship_ids {
+            if Some(*nsid) != committed.ejected_cap_id {
                 fittings.remove(nsid);
             }
         }
     }
-    let _ = drain_nested_ship_fittings(ctx, victim_ship_id, !is_pod);
-    if victim_char_id > 0 {
+    if plan.victim_char_id > 0 {
         let _ = crate::services::notify_emitters_space_dungeons::flush_ship_all_ewar_sync(
             ctx,
-            victim_char_id,
-            Some(sys_id),
-            victim_ship_id,
+            plan.victim_char_id,
+            Some(req.sys_id),
+            req.victim_ship_id,
         );
     }
     crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(
         ctx,
-        victim_ship_id,
+        req.victim_ship_id,
     );
-    if victim_char_id > 0 {
+    if plan.victim_char_id > 0 {
         crate::sp6_lifecycle::abandon_drones_and_fighters_for_ship_sync(
             ctx,
-            victim_char_id,
-            victim_ship_id,
-            sys_id,
+            plan.victim_char_id,
+            req.victim_ship_id,
+            req.sys_id,
         );
     }
     crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(
         ctx,
-        victim_ship_id,
+        req.victim_ship_id,
     );
-    crate::services::doomsday_aoe_ops::cancel_aoe_superweapon_cycles_for_ship(ctx, victim_ship_id);
+    crate::services::doomsday_aoe_ops::cancel_aoe_superweapon_cycles_for_ship(
+        ctx,
+        req.victim_ship_id,
+    );
 
-    // Commit ballpark state (remove destroyed ship ball, spawn wreck ball, spawn capsule/escape
-    // ship ball, and queue incremental `RemoveBall` + `AddBalls2` handoff on `cid` without
-    // `SetState`) BEFORE emitting any notifications (`ctx.notify`), because `ctx.notify`
-    // immediately wakes `macho_listener`'s `notify_rx.recv()` loop (`#970`).
-    crate::services::quasar_cosmetics_live::strip_ship_cosmetics_for_ships(&ctx.db, &[victim_ship_id]);
-    crate::services::notify_emitters_seasons_tactical::on_deployable_deactivated(ctx, None, victim_ship_id);
-    let (wreck_grp, wreck_cat) = if is_pod {
+    // Commit ballpark state BEFORE emitting notifications (`ctx.notify` wakes `macho_listener`).
+    crate::services::quasar_cosmetics_live::strip_ship_cosmetics_for_ships(
+        &ctx.db,
+        &[req.victim_ship_id],
+    );
+    crate::services::notify_emitters_seasons_tactical::on_deployable_deactivated(
+        ctx,
+        None,
+        req.victim_ship_id,
+    );
+    let (wreck_grp, wreck_cat) = if plan.is_pod {
         ctx.sde
             .types
-            .get(&25)
+            .get(&CAPSULE_CORPSE_TYPE_ID)
             .map(|t| (t.group_id, t.category_id))
-            .unwrap_or((14, 2))
+            .unwrap_or((CORPSE_DEFAULT_GROUP_ID, cat_ids::CELESTIAL))
     } else {
-        (186, 2)
+        (WRECK_GROUP_ID, cat_ids::CELESTIAL)
     };
-    let cycled_mod_ids: std::collections::HashSet<i64> = if let Some(ref sys_handle) = sys_handle_opt {
-        let ids: std::collections::HashSet<i64> = sys_handle
-            .active_cycle_module_ids_for_ship(victim_ship_id)
-            .into_iter()
-            .collect();
-        sys_handle.try_remove_destroyed_ball(victim_ship_id);
-        sys_handle.try_spawn_ball_with_meta(
-            Ball {
-                id: wreck_item_id,
-                type_id: wreck_type_id,
-                position: victim_pos,
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: if is_pod { 80.0 } else { 10_000.0 },
-                radius: if is_pod { 5.0 } else { 50.0 },
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            },
-            eve_destiny::CombatState {
-                shield_hp: 0.0,
-                max_shield_hp: 0.0,
-                armor_hp: 0.0,
-                max_armor_hp: 0.0,
-                structure_hp: 500.0,
-                max_structure_hp: 500.0,
-                ..eve_destiny::CombatState::default()
-            },
-            SlimItemMeta {
-                group_id: wreck_grp,
-                category_id: wreck_cat,
-                owner_id: wreck_owner_id,
-                char_id: None,
-                corp_id: victim_corp_owner_id.unwrap_or(-1),
-                alliance_id: if victim_corp_owner_id.is_some() {
-                    vic_all.unwrap_or(-1)
-                } else {
-                    -1
-                },
-                security_status: 0.0,
-                is_cloaked: false,
-                name: ctx.sde.types.get(&wreck_type_id).map(|t| t.name.clone()),
-                ..Default::default()
-            },
-        );
-        if let Some(cid) = ejected_cap_id {
-            let esc_type_id = ctx
-                .db
-                .with_snapshot(|s| s.items.get(&cid).map(|i| i.type_id))
-                .unwrap_or(670);
-            let esc_sde = ctx.sde.types.get(&esc_type_id);
-            let esc_slim = ctx.build_ship_slim_meta(victim_char_id, esc_type_id);
-            sys_handle.try_spawn_ball_with_meta(
-                Ball {
-                    id: cid,
-                    type_id: esc_type_id,
-                    position: victim_pos,
-                    velocity: DVec3::ZERO,
-                    max_velocity: esc_sde
-                        .and_then(|t| t.default_attributes.get(&37).copied())
-                        .unwrap_or(335.0),
-                    inertia: esc_sde
-                        .and_then(|t| t.default_attributes.get(&70).copied())
-                        .unwrap_or(0.25),
-                    mass: esc_sde.map(|t| t.mass.max(1_000.0)).unwrap_or(16_000.0),
-                    radius: esc_sde.map(|t| t.radius.max(15.0)).unwrap_or(15.0),
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                ctx.build_ship_combat_state(victim_char_id, cid, esc_type_id),
-                esc_slim,
-            );
-            sys_handle.try_handoff_in_space_observer(victim_ship_id, cid, &[wreck_item_id, cid]);
-        }
-        ids
-    } else {
-        std::collections::HashSet::new()
+    let Some(sys_handle) = ctx.systems.get_handle(req.sys_id) else {
+        return HashSet::new();
     };
+    apply_ballpark_death_ops_with_handle(ctx, &sys_handle, plan, committed, wreck_grp, wreck_cat)
+}
 
-    if let Some((_ins_corp, _owner_id, _bal_wire, Some(mid), subject)) = ins_notify {
-        if victim_char_id > 0 {
-            let sent = crate::services::mail_notify::SentMail {
-                message_id: mid,
-                sender_id: 1_000_132,
-                to_character_ids: &[victim_char_id],
-                to_list_id: None,
-                to_corp_or_alliance_id: None,
-                title: &subject,
-                status_mask: crate::services::mail_notify::MAIL_STATUS_AUTOMATED,
-            };
-            crate::services::mail_notify::emit_mail_sent(ctx, &sent, &[victim_char_id]);
-        }
-    }
+fn apply_ballpark_death_ops_with_handle(
+    ctx: &ServerContext,
+    sys_handle: &crate::system_actor::SystemHandle,
+    plan: &DeathPlan,
+    committed: &CommittedDeath,
+    wreck_grp: u32,
+    wreck_cat: u32,
+) -> HashSet<i64> {
+    let req = plan.req;
+    let ids: HashSet<i64> = sys_handle
+        .active_cycle_module_ids_for_ship(req.victim_ship_id)
+        .into_iter()
+        .collect();
+    sys_handle.try_remove_destroyed_ball(req.victim_ship_id);
 
-    if !is_self_destruct && attacker_char_id > 0 && victim_char_id > 0 && attacker_char_id != victim_char_id {
-        let _ = crate::services::combat_crimewatch::claim_player_bounty_on_kill(
-            ctx,
-            attacker_char_id,
-            victim_char_id,
-            victim_ship_type_id,
-        );
-        // Security status penalty for illegal ship or pod kill (R-SECLOSS-PER-ACTIVATION)
-        if attacker_char_id != 1_000_125 {
-            let sys_sec = ctx.sde.solar_systems.get(&sys_id).map(|s| s.security_status).unwrap_or(1.0);
-            if sys_sec > 0.0 {
-                let is_legal = ctx.db.with_snapshot(|snap| {
-                    crate::services::combat_crimewatch::is_legal_war_or_suspect_target(snap, attacker_char_id, victim_char_id, now_unix)
-                        || crate::services::combat_crimewatch::has_limited_engagement_in_snap(snap, victim_char_id, attacker_char_id, now_unix)
-                }) || {
-                    let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
-                    let vst = cw.get_or_create(victim_char_id);
-                    vst.is_suspect(now_unix) || vst.is_criminal(now_unix)
-                };
-                if !is_legal {
-                    let is_pod_kill = matches!(victim_ship_type_id, 670 | 33_328);
-                    let corr_stage5 = sys_sec < 0.45
-                        && crate::services::insurgency_services::insurgency_system_corruption_stage(
-                            ctx, sys_id,
-                        ) >= 5;
-                    if !(is_pod_kill && corr_stage5) {
-                        let is_new_agg = crate::services::combat_crimewatch::crimewatch_timers::is_new_pvp_aggression(
-                            ctx,
-                            attacker_char_id,
-                            victim_char_id,
-                            is_pod_kill,
-                            now_unix,
-                        );
-                        if is_new_agg {
-                            crate::services::combat_crimewatch::crimewatch_timers::apply_illegal_pvp_sec_status_loss(
-                                ctx,
-                                attacker_char_id,
-                                victim_char_id,
-                                sys_id,
-                                sys_sec,
-                                is_pod_kill,
-                                now_unix,
-                            );
-                        }
-                        // Grant 30-day Kill Right on illegal Highsec ship/pod kills and Lowsec capsule kills
-                        if sys_sec >= 0.45 || is_pod_kill {
-                            let has_kr = ctx.db.with_snapshot(|snap| {
-                                snap.kill_rights.values().any(|kr| {
-                                    kr.owner_id == victim_char_id
-                                        && kr.target_id == attacker_char_id
-                                        && !kr.is_active_suspect
-                                        && snap
-                                            .combat_crimewatch_state
-                                            .kill_right_expires_unix
-                                            .get(&kr.kill_right_id)
-                                            .is_some_and(|&exp| exp > now_unix)
-                                })
-                            });
-                            if !has_kr {
-                                let kr_id = ctx.db.with_mut_snapshot(|snap| snap.alloc_entity_id());
-                                crate::services::combat_crimewatch::create_kill_right(
-                                    ctx,
-                                    kr_id,
-                                    victim_char_id,
-                                    attacker_char_id,
-                                    0.0,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let km_hash = crate::services::combat_crimewatch::compute_killmail_esi_hash(
-        victim_char_id,
-        attacker_char_id,
-        victim_ship_type_id,
-        now_unix,
-    );
-    ctx.db.with_mut_snapshot(|snap| {
-        let mut km_attackers: Vec<eve_db::KillmailAttackerEntry> = Vec::new();
-        let assist_keys: &[i64] = if victim_char_id > 0 {
-            &[victim_ship_id, victim_char_id]
+    let wreck_ball = Ball {
+        id: committed.wreck_item_id,
+        type_id: plan.wreck_type_id,
+        position: req.victim_pos,
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: if plan.is_pod { 80.0 } else { 10_000.0 },
+        radius: if plan.is_pod { 5.0 } else { 50.0 },
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let wreck_cs = eve_destiny::CombatState {
+        shield_hp: 0.0,
+        max_shield_hp: 0.0,
+        armor_hp: 0.0,
+        max_armor_hp: 0.0,
+        structure_hp: 500.0,
+        max_structure_hp: 500.0,
+        ..eve_destiny::CombatState::default()
+    };
+    let wreck_slim = SlimItemMeta {
+        group_id: wreck_grp,
+        category_id: wreck_cat,
+        owner_id: plan.wreck_owner_id,
+        char_id: None,
+        corp_id: plan.victim_corp_owner_id.unwrap_or(-1),
+        alliance_id: if plan.victim_corp_owner_id.is_some() {
+            committed.vic_all.unwrap_or(-1)
         } else {
-            &[victim_ship_id]
+            -1
+        },
+        security_status: 0.0,
+        is_cloaked: false,
+        name: ctx
+            .sde
+            .types
+            .get(&plan.wreck_type_id)
+            .map(|t| t.name.clone()),
+        ..Default::default()
+    };
+    sys_handle.try_spawn_ball_with_meta(wreck_ball.clone(), wreck_cs.clone(), wreck_slim.clone());
+
+    let pod_spawn_payload = committed.ejected_cap_id.map(|cid| {
+        let esc_type_id = ctx
+            .db
+            .with_snapshot(|s| s.items.get(&cid).map(|i| i.type_id))
+            .unwrap_or(type_ids::CAPSULE);
+        let esc_sde = ctx.sde.types.get(&esc_type_id);
+        let esc_slim = ctx.build_ship_slim_meta(plan.victim_char_id, esc_type_id);
+        let pod_ball = Ball {
+            id: cid,
+            type_id: esc_type_id,
+            position: req.victim_pos,
+            velocity: DVec3::ZERO,
+            max_velocity: esc_sde
+                .and_then(|t| t.default_attributes.get(&MAX_VELOCITY).copied())
+                .unwrap_or(335.0),
+            inertia: esc_sde
+                .and_then(|t| t.default_attributes.get(&AGILITY).copied())
+                .unwrap_or(0.25),
+            mass: esc_sde.map(|t| t.mass.max(1_000.0)).unwrap_or(16_000.0),
+            radius: esc_sde.map(|t| t.radius.max(15.0)).unwrap_or(15.0),
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
         };
-        let cw = snap.combat_crimewatch_state.as_inner_mut();
-        for &key in assist_keys {
-            if let Some(list) = cw.aggression_assist_log.remove(&key) {
-                for a in list {
-                    if now_unix.saturating_sub(a.last_action_unix)
-                        <= crate::services::combat_crimewatch::KILLMAIL_ASSIST_WINDOW_SECS
-                        && !km_attackers.iter().any(|x| x.character_id == a.attacker_char_id)
-                    {
-                        km_attackers.push(eve_db::KillmailAttackerEntry {
-                            character_id: a.attacker_char_id,
-                            corporation_id: a.corporation_id,
-                            alliance_id: a.alliance_id,
-                            ship_type_id: a.ship_type_id,
-                            weapon_type_id: a.weapon_type_id,
-                            damage_done: a.damage_done,
-                            final_blow: a.attacker_char_id == attacker_char_id,
-                            security_status: 0.0,
-                        });
-                    }
-                }
-            }
-        }
-        if !km_attackers.iter().any(|a| a.character_id == attacker_char_id) {
-            km_attackers.push(eve_db::KillmailAttackerEntry {
-                character_id: attacker_char_id,
-                corporation_id: att_corp,
-                alliance_id: att_all,
-                ship_type_id: att_ship_type_id,
-                weapon_type_id: att_ship_type_id,
-                damage_done: hull_total_hp,
-                final_blow: true,
-                security_status: 0.0,
-            });
-        }
-        let assist_dmg: f64 = km_attackers.iter().map(|a| a.damage_done).sum();
-        cw.detailed_killmails.insert(
-            killmail_id,
-            eve_db::DetailedKillmail {
-                kill_id: killmail_id,
-                kill_time_unix: now_unix,
-                solar_system_id: sys_id,
-                victim_character_id: victim_char_id,
-                victim_corporation_id: vic_corp,
-                victim_alliance_id: vic_all,
-                victim_ship_type_id,
-                victim_damage_taken: assist_dmg.max(hull_total_hp),
-                victim_position: [victim_pos.x, victim_pos.y, victim_pos.z],
-                attackers: km_attackers,
-                dropped_items: dropped_entries,
-                destroyed_items: destroyed_entries,
-                total_value_isk,
-                killmail_hash: km_hash,
-            },
+        let pod_cs = ctx.build_ship_combat_state(plan.victim_char_id, cid, esc_type_id);
+        sys_handle.try_spawn_ball_with_meta(pod_ball.clone(), pod_cs.clone(), esc_slim.clone());
+        let handoff_ok = sys_handle.try_handoff_in_space_observer(
+            req.victim_ship_id,
+            cid,
+            &[committed.wreck_item_id, cid],
         );
+        (cid, pod_ball, pod_cs, esc_slim, handoff_ok)
     });
 
-    crate::services::notify_emitters_combat_ess_progression::emit_kill_notification(ctx, victim_char_id);
-    crate::services::notify_emitters_combat_ess_progression::emit_kill_notification(ctx, attacker_char_id);
-    if !is_pod {
-        crate::services::notify_emitters_fleet_combat::emit_ship_death(ctx, victim_char_id);
+    // Verify ballpark view after fire-or-sync commands; queue retries if actor mailbox was
+    // congested, closed, or deferred due to caller locks.
+    let post_view = sys_handle.view();
+    if post_view.balls.contains_key(&req.victim_ship_id) {
+        tracing::warn!(
+            sys_id = req.sys_id,
+            ship_id = req.victim_ship_id,
+            "Destroyed ship ball still in ballpark view after removal; queueing tick reconciliation"
+        );
+        enqueue_pending_death_ball_op(
+            ctx,
+            req.sys_id,
+            PendingDeathBallOp::RemoveDestroyedBall {
+                ball_id: req.victim_ship_id,
+            },
+        );
+    }
+    if !post_view.balls.contains_key(&committed.wreck_item_id) {
+        tracing::warn!(
+            sys_id = req.sys_id,
+            wreck_id = committed.wreck_item_id,
+            "Wreck ball missing from ballpark view after death spawn; queueing tick reconciliation"
+        );
+        enqueue_pending_death_ball_op(
+            ctx,
+            req.sys_id,
+            PendingDeathBallOp::SpawnBall {
+                ball: wreck_ball,
+                combat_state: wreck_cs,
+                slim_meta: wreck_slim,
+            },
+        );
+    }
+    if let Some((cid, pod_ball, pod_cs, pod_slim, handoff_ok)) = pod_spawn_payload {
+        if !post_view.balls.contains_key(&cid) {
+            tracing::warn!(
+                sys_id = req.sys_id,
+                capsule_id = cid,
+                "Ejected pod/escape ball missing from ballpark view; queueing tick reconciliation"
+            );
+            enqueue_pending_death_ball_op(
+                ctx,
+                req.sys_id,
+                PendingDeathBallOp::SpawnBall {
+                    ball: pod_ball,
+                    combat_state: pod_cs,
+                    slim_meta: pod_slim,
+                },
+            );
+        }
+        // Queue `HandoffObserver` whenever the synchronous handoff did not complete, even if
+        // combat damage already removed `victim_ship_id` from `ballpark.balls` beforehand.
+        if !handoff_ok {
+            enqueue_pending_death_ball_op(
+                ctx,
+                req.sys_id,
+                PendingDeathBallOp::HandoffObserver {
+                    old_ball_id: req.victim_ship_id,
+                    new_ball_id: cid,
+                    added_ball_ids: vec![committed.wreck_item_id, cid],
+                },
+            );
+        }
+    }
+    ids
+}
+
+fn notify_ship_death(
+    ctx: &ServerContext,
+    plan: &DeathPlan,
+    committed: &CommittedDeath,
+    cycled_mod_ids: &HashSet<i64>,
+) {
+    let req = plan.req;
+    if let Some((is_corp, owner_id, _bal_wire, Some(mid), subject)) = &committed.ins_notify {
+        let mail_recipient_id = if !*is_corp && *owner_id > 0 {
+            *owner_id
+        } else {
+            plan.victim_char_id
+        };
+        if mail_recipient_id > 0 {
+            let recipients = [mail_recipient_id];
+            let sent = crate::services::mail_notify::SentMail {
+                message_id: *mid,
+                sender_id: PEND_INSURANCE_CORP_ID,
+                to_character_ids: &recipients,
+                to_list_id: None,
+                to_corp_or_alliance_id: None,
+                title: subject,
+                status_mask: crate::services::mail_notify::MAIL_STATUS_AUTOMATED,
+            };
+            crate::services::mail_notify::emit_mail_sent(ctx, &sent, &recipients);
+        }
+    }
+    if committed.bounty_claimed_isk > 0.0 {
+        let now_ft = ctx.now_blueos_filetime_ticks();
+        ctx.emit_typed(
+            NotificationTarget::Character(req.attacker_char_id),
+            crate::router::notify_registry::OnBountyAddedToPayout {
+                data_dict: eve_proto::PyRep::Dict(vec![
+                    (
+                        eve_proto::PyRep::String("amount".into()),
+                        eve_proto::PyRep::Real(committed.bounty_claimed_isk),
+                    ),
+                    (
+                        eve_proto::PyRep::String("payoutTime".into()),
+                        eve_proto::PyRep::Integer(now_ft),
+                    ),
+                    (
+                        eve_proto::PyRep::String("enemyTypeID".into()),
+                        eve_proto::PyRep::Integer(i64::from(plan.victim_ship_type_id)),
+                    ),
+                    (
+                        eve_proto::PyRep::String("isModified".into()),
+                        eve_proto::PyRep::Bool(false),
+                    ),
+                ]),
+            },
+        );
+    }
+    if let Some(new_sec) = committed.sec_status_updated {
+        ctx.emit_typed(
+            NotificationTarget::Character(req.attacker_char_id),
+            crate::router::notify_registry::OnSecurityStatusUpdate {
+                new_security_status: new_sec,
+            },
+        );
+    }
+    if let Some((kr_id, expiry_ft)) = committed.kill_right_created {
+        let kr_notif = crate::router::notify_registry::OnKillRightCreated {
+            kill_right_id: kr_id,
+            from_id: plan.victim_char_id,
+            to_id: req.attacker_char_id,
+            expiry_time: expiry_ft,
+        };
+        ctx.emit_typed(NotificationTarget::Character(plan.victim_char_id), kr_notif.clone());
+        ctx.emit_typed(NotificationTarget::Character(req.attacker_char_id), kr_notif);
     }
 
-    if let Some(respawn) = respawn_outcome {
+    crate::services::notify_emitters_combat_ess_progression::emit_kill_notification(
+        ctx,
+        plan.victim_char_id,
+    );
+    crate::services::notify_emitters_combat_ess_progression::emit_kill_notification(
+        ctx,
+        req.attacker_char_id,
+    );
+    if !plan.is_pod {
+        crate::services::notify_emitters_fleet_combat::emit_ship_death(ctx, plan.victim_char_id);
+    }
+
+    if let Some(respawn) = committed.respawn_outcome {
         let _ = crate::services::structure_control_ops::release_all_structure_control_for_character(
             ctx,
             None,
-            victim_char_id,
+            plan.victim_char_id,
         );
-        crate::services::notify_emitters_combat_ess_progression::emit_pod_death(ctx, victim_char_id);
-        crate::services::notify_emitters_combat_ess_progression::emit_player_pod_death(ctx, victim_char_id);
-        crate::services::notify_emitters_combat_ess_progression::emit_pod_killed(ctx, victim_char_id, victim_ship_id);
+        crate::services::notify_emitters_combat_ess_progression::emit_pod_death(
+            ctx,
+            plan.victim_char_id,
+        );
+        crate::services::notify_emitters_combat_ess_progression::emit_player_pod_death(
+            ctx,
+            plan.victim_char_id,
+        );
+        crate::services::notify_emitters_combat_ess_progression::emit_pod_killed(
+            ctx,
+            plan.victim_char_id,
+            req.victim_ship_id,
+        );
         if let Some(locked_gate_id) = respawn.cleared_zarzakh_gate {
             crate::services::quasar_sov_services::publish_stargate_lock_deactivated_notice(
                 &ctx.quasar_gateway,
-                victim_char_id,
-                30_100_000,
+                plan.victim_char_id,
+                ZARZAKH_SYSTEM_ID,
                 locked_gate_id,
-                now_unix,
+                plan.now_unix,
             );
         }
-        crate::services::notify_emitters_combat_ess_progression::emit_player_pod_respawn(ctx, victim_char_id);
+        crate::services::notify_emitters_combat_ess_progression::emit_player_pod_respawn(
+            ctx,
+            plan.victim_char_id,
+        );
     }
 
-    crate::services::combat_crimewatch::combat_wrecks_killmails::register_container_lifetime(
-        ctx,
-        wreck_item_id,
-        sys_id,
-        wreck_type_id,
-        wreck_owner_id,
-        now_unix,
-        is_criminal,
-    );
-
-    if let Some(cid) = ejected_cap_id {
+    if let Some(cid) = committed.ejected_cap_id {
         ctx.invalidate_ship_fitting(cid);
     }
 
-    for mid in &cleanup_capture.active_mod_ids {
+    for mid in &committed.cleanup_capture.active_mod_ids {
         crate::services::tactical_modules::remove_projected_remote_assistance(
             ctx,
-            victim_ship_id,
+            req.victim_ship_id,
             *mid,
         );
-        if !cycled_mod_ids.contains(mid) && victim_char_id > 0 && victim_piloting_ship {
+        if !cycled_mod_ids.contains(mid)
+            && plan.victim_char_id > 0
+            && committed.victim_piloting_ship
+        {
             let _ = crate::services::notify_emitters_space_dungeons::flush_module_ewar_end(
                 ctx,
-                victim_char_id,
-                Some(sys_id),
-                victim_ship_id,
+                plan.victim_char_id,
+                Some(req.sys_id),
+                req.victim_ship_id,
                 *mid,
             );
             ctx.notify_godma_ship_effect(
-                NotificationTarget::Character(victim_char_id),
+                NotificationTarget::Character(plan.victim_char_id),
                 *mid,
-                10,
+                GODMA_EFFECT_ONLINE_SLOT,
                 false,
                 0,
                 0,
             );
         }
     }
-    // Ship destruction (`victim_char_id > 0`) ejects the pilot into a pod (or respawns/teleports
-    // on pod loss), clearing old hull/module/cargo item notifications via client transition instead
-    // of emitting destroyed-item `OnItemChange` tombstones.
 
-    if victim_piloting_ship {
-        let (new_sys_id, new_dock_id) = respawn_outcome
+    if committed.victim_piloting_ship {
+        let (new_sys_id, new_dock_id) = committed
+            .respawn_outcome
             .map(|r| (r.solar_system_id, r.dock_id))
             .unwrap_or_else(|| {
                 ctx.db
                     .with_snapshot(|s| {
                         s.characters
-                            .get(&victim_char_id)
+                            .get(&plan.victim_char_id)
                             .map(|c| (c.solar_system_id, c.station_id.or(c.structure_id)))
                     })
-                    .unwrap_or((sys_id, None))
+                    .unwrap_or((req.sys_id, None))
             });
-        let death_reason = if is_pod { "podding" } else { "ship_loss" };
+        let death_reason = if plan.is_pod { "podding" } else { "ship_loss" };
         crate::services::space_destiny::record_session_change_timer(
             ctx,
-            victim_char_id,
-            now_unix,
+            plan.victim_char_id,
+            plan.now_unix,
             new_sys_id,
             0,
             death_reason,
         );
         ctx.invalidate_bound_objects_for_session_transition(
-            ctx_victim_for_invalidation(victim_char_id),
+            ctx_victim_for_invalidation(plan.victim_char_id),
             new_sys_id,
             new_dock_id,
             death_reason,
         );
 
-        if is_pod {
-            crate::services::map_service::record_solar_system_visit(ctx, victim_char_id, new_sys_id);
-        }
-    }
-
-    if victim_char_id > 0 {
-        let total_damage = base_price.max(1000.0);
-        crate::services::pvp_filament_mgr::record_proving_grounds_combat_result_if_queued(
-            ctx,
-            attacker_char_id,
-            victim_char_id,
-            sys_id,
-            total_damage,
-        );
-        let fw_net_isk = if is_pod {
-            0.0
-        } else {
-            (total_value_isk - calculated_insurance_payout).max(0.0)
-        };
-        crate::services::fw_gameplay::on_player_ship_destroyed_in_combat_detailed(
-            ctx,
-            sys_id,
-            attacker_char_id,
-            victim_char_id,
-            victim_ship_type_id,
-            fw_net_isk,
-            killmail_id,
-        );
-        if !is_pod && attacker_char_id > 0 && attacker_char_id != victim_char_id {
-            crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+        if plan.is_pod {
+            crate::services::map_service::record_solar_system_visit(
                 ctx,
-                attacker_char_id,
-                &["DestroyCapsuleerShips"],
-                1,
-                Some(sys_id as i64),
+                plan.victim_char_id,
+                new_sys_id,
             );
         }
     }
 
-    Ok(Some(DeathPipelineResult {
-        wreck_item_id,
-        wreck_type_id,
-        loot_dropped_item_ids: dropped_ids,
-        loot_destroyed_item_ids: destroyed_ids,
-        ejected_capsule_id: ejected_cap_id,
-        insurance_payout_isk: calculated_insurance_payout,
-        killmail_id,
-    }))
+    if plan.victim_char_id > 0 {
+        crate::services::pvp_filament_mgr::record_proving_grounds_combat_result_if_queued(
+            ctx,
+            req.attacker_char_id,
+            plan.victim_char_id,
+            req.sys_id,
+            committed.victim_damage_taken,
+        );
+        let fw_net_isk = if plan.is_pod {
+            0.0
+        } else {
+            (committed.total_value_isk - committed.calculated_insurance_payout).max(0.0)
+        };
+        crate::services::fw_gameplay::on_player_ship_destroyed_in_combat_detailed(
+            ctx,
+            req.sys_id,
+            req.attacker_char_id,
+            plan.victim_char_id,
+            plan.victim_ship_type_id,
+            fw_net_isk,
+            committed.killmail_id,
+        );
+        if !plan.is_pod
+            && req.attacker_char_id > 0
+            && req.attacker_char_id != plan.victim_char_id
+        {
+            crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+                ctx,
+                req.attacker_char_id,
+                &["DestroyCapsuleerShips"],
+                1,
+                Some(i64::from(req.sys_id)),
+            );
+        }
+    }
 }
 
 #[inline]
@@ -1639,13 +2296,12 @@ pub(crate) fn resolve_capsuleer_ship_char_in_snap(
     let is_ship = sde
         .types
         .get(&item.type_id)
-        .is_some_and(|t| t.category_id == 6);
+        .is_some_and(|t| t.category_id == cat_ids::SHIP);
     if !is_ship {
         return None;
     }
     snap.characters
-        .values()
-        .find(|c| c.active_ship_id == ball_id)
+        .character_by_active_ship(ball_id)
         .map(|c| c.character_id)
         .or_else(|| {
             snap.sp6_lifecycle
@@ -1678,7 +2334,7 @@ pub(crate) fn resolve_corp_ship_owner_in_snap(
     let is_ship = sde
         .types
         .get(&item.type_id)
-        .is_some_and(|t| t.category_id == 6);
+        .is_some_and(|t| t.category_id == cat_ids::SHIP);
     if !is_ship {
         return None;
     }
@@ -1761,15 +2417,15 @@ pub fn on_ball_destroyed_sync(
     }
 
     // 3. Capsuleer or unpiloted corporation ship (`category_id == 6` in `snap.items`)
-    let (ship_victim_and_killer_opt, mto_entity_opt, mto_killer_opt, resolved_killer_opt) = ctx.db.with_snapshot(|snap| {
+    let now_unix = ctx.now_unix();
+    let (ship_victim_and_fb_opt, mto_entity_opt, mto_killer_opt, resolved_killer_opt) = ctx.db.with_snapshot(|snap| {
         let resolved_killer = killer_id_opt.map(|kid| {
             snap.characters
                 .get(&kid)
                 .map(|c| c.character_id)
                 .or_else(|| {
                     snap.characters
-                        .values()
-                        .find(|c| c.active_ship_id == kid)
+                        .character_by_active_ship(kid)
                         .map(|c| c.character_id)
                 })
                 .unwrap_or(kid)
@@ -1779,47 +2435,23 @@ pub fn on_ball_destroyed_sync(
             let mto_killer = resolved_killer.filter(|k| snap.characters.contains_key(k));
             return (None, Some(mto_type_id), mto_killer, resolved_killer);
         }
-        if let Some(vic) = resolve_capsuleer_ship_char_in_snap(snap, &ctx.sde, ball_id) {
-            return (Some((vic, resolved_killer)), None, None, resolved_killer);
-        }
-        if resolve_corp_ship_owner_in_snap(snap, &ctx.sde, ball_id).is_some() {
-            return (Some((0, resolved_killer)), None, None, resolved_killer);
+        let victim_opt = resolve_capsuleer_ship_char_in_snap(snap, &ctx.sde, ball_id)
+            .or_else(|| resolve_corp_ship_owner_in_snap(snap, &ctx.sde, ball_id).map(|_| 0));
+        if let Some(vic) = victim_opt {
+            let assist_fb = latest_assist_aggressor_in_snap(snap, ball_id, vic, now_unix, false);
+            return (Some((vic, resolved_killer, assist_fb)), None, None, resolved_killer);
         }
         (None, None, None, resolved_killer)
     });
 
-    if let Some((victim_char_id, resolved_killer_opt)) = ship_victim_and_killer_opt {
-        let now_unix = ctx.now_unix();
+    if let Some((victim_char_id, resolved_killer_opt, assist_fb_opt)) = ship_victim_and_fb_opt {
         let direct_player_killer = resolved_killer_opt.filter(|&k| {
-            k >= 90_000_000
+            k >= MIN_PLAYER_CHARACTER_ID
                 && !crate::services::combat_crimewatch::has_extended_npc(ctx, sys_id, k)
         });
-        let final_blow_id = direct_player_killer.unwrap_or_else(|| {
-            ctx.db
-                .with_snapshot(|snap| {
-                    let mut latest: Option<(u64, i64)> = None;
-                    let assist_keys: &[i64] = if victim_char_id > 0 {
-                        &[ball_id, victim_char_id]
-                    } else {
-                        &[ball_id]
-                    };
-                    for &key in assist_keys {
-                        if let Some(list) = snap.combat_crimewatch_state.aggression_assist_log.get(&key) {
-                            for e in list {
-                                if now_unix.saturating_sub(e.last_action_unix)
-                                    <= crate::services::combat_crimewatch::KILLMAIL_ASSIST_WINDOW_SECS
-                                    && e.attacker_char_id != victim_char_id
-                                    && latest.is_none_or(|(ts, _)| e.last_action_unix >= ts)
-                                {
-                                    latest = Some((e.last_action_unix, e.attacker_char_id));
-                                }
-                            }
-                        }
-                    }
-                    latest.map(|(_, cid)| cid)
-                })
-                .unwrap_or_else(|| resolved_killer_opt.unwrap_or(0))
-        });
+        let final_blow_id = direct_player_killer
+            .or(assist_fb_opt)
+            .unwrap_or_else(|| resolved_killer_opt.unwrap_or(0));
 
         let death_res = execute_death_pipeline_sync(
             ctx,
@@ -1828,7 +2460,7 @@ pub fn on_ball_destroyed_sync(
             ball_id,
             final_blow_id,
             pos,
-            now_unix,
+            0,
         )?;
         return Ok(Some(death_res));
     }
@@ -1868,7 +2500,7 @@ pub fn on_ball_destroyed_sync(
                         .sde
                         .types
                         .get(&it.type_id)
-                        .is_some_and(|t| t.category_id == 11))
+                        .is_some_and(|t| t.category_id == cat_ids::ENTITY))
                 .then_some((it.type_id, it.owner_id))
             })
         })
@@ -2073,9 +2705,8 @@ pub(crate) fn cleanup_destroyed_item_tree_in_snap(
     while let Some(parent_id) = to_visit.pop() {
         let children: Vec<i64> = snap
             .items
-            .values()
-            .filter(|i| i.location_id == parent_id && i.item_id != parent_id)
-            .map(|i| i.item_id)
+            .ids_in_location(parent_id)
+            .filter(|&cid| cid != parent_id)
             .collect();
         for cid in children {
             if seen.insert(cid) {
@@ -2132,12 +2763,7 @@ fn remove_destroyed_space_item_and_ball_sync(
             .remove(&ball_id);
         snap.combat_crimewatch_state
             .record_destroyed_item_id(ball_id);
-        let child_ids: Vec<i64> = snap
-            .items
-            .values()
-            .filter(|it| it.location_id == ball_id)
-            .map(|it| it.item_id)
-            .collect();
+        let child_ids: Vec<i64> = snap.items.ids_in_location(ball_id).collect();
         for cid in child_ids {
             snap.items.remove(&cid);
             snap.item_positions.remove(&cid);
@@ -2182,33 +2808,45 @@ pub async fn execute_death_pipeline(
 }
 
 /// Triggers self-destruct for a ship or capsule in space, executing the canonical death pipeline
-/// with the character as their own attacker (or the most recent PvP attacker within the 15-minute
-/// assist window) (`feat:ships.self-destruct`).
-fn latest_self_destruct_assist_aggressor(
-    ctx: &ServerContext,
+/// Finds the latest assist-log aggressor inside `KILLMAIL_ASSIST_WINDOW_SECS`, excluding `victim_char_id`.
+fn latest_assist_aggressor_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
     ship_id: i64,
-    char_id: i64,
+    victim_char_id: i64,
     now_unix: u64,
     require_positive_attacker: bool,
 ) -> Option<i64> {
-    ctx.db.with_snapshot(|snap| {
-        let mut latest: Option<(u64, i64)> = None;
-        for key in [ship_id, char_id] {
-            if let Some(list) = snap.combat_crimewatch_state.aggression_assist_log.get(&key) {
-                for e in list {
-                    if now_unix.saturating_sub(e.last_action_unix)
-                        <= crate::services::combat_crimewatch::KILLMAIL_ASSIST_WINDOW_SECS
-                        && (!require_positive_attacker || e.attacker_char_id > 0)
-                        && e.attacker_char_id != char_id
-                        && latest.is_none_or(|(ts, _)| e.last_action_unix >= ts)
-                    {
-                        latest = Some((e.last_action_unix, e.attacker_char_id));
-                    }
+    let mut latest: Option<(u64, i64)> = None;
+    let keys: &[i64] = if victim_char_id > 0 {
+        &[ship_id, victim_char_id]
+    } else {
+        &[ship_id]
+    };
+    for &key in keys {
+        if let Some(list) = snap.combat_crimewatch_state.aggression_assist_log.get(&key) {
+            for e in list {
+                if now_unix.saturating_sub(e.last_action_unix)
+                    <= crate::services::combat_crimewatch::KILLMAIL_ASSIST_WINDOW_SECS
+                    && (!require_positive_attacker || e.attacker_char_id > 0)
+                    && e.attacker_char_id != victim_char_id
+                    && latest.is_none_or(|(ts, _)| e.last_action_unix >= ts)
+                {
+                    latest = Some((e.last_action_unix, e.attacker_char_id));
                 }
             }
         }
-        latest.map(|(_, cid)| cid)
-    })
+    }
+    latest.map(|(_, cid)| cid)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelfDestructExecRequest {
+    sys_id: u32,
+    char_id: i64,
+    ship_id: i64,
+    pos: DVec3,
+    rng_seed: u64,
+    live_sd_guard: Option<LiveSelfDestructGuard>,
 }
 
 /// Captures pre-detonation hull type and online grid observers before executing `run`,
@@ -2235,6 +2873,37 @@ fn run_self_destruct_with_immediate_notices(
     Ok(res)
 }
 
+/// Canonical unified self-destruct executor: all RPC, timer, and test entry points share one
+/// semantics rule (`is_self_destruct = true`, positive recent assist aggressor attribution,
+/// server RNG seeding when `rng_seed == 0`).
+fn execute_unified_self_destruct_sync(
+    ctx: &ServerContext,
+    req: SelfDestructExecRequest,
+    now_unix: u64,
+) -> Result<Option<DeathPipelineResult>, String> {
+    let final_blow_char_id = ctx
+        .db
+        .with_snapshot(|snap| {
+            latest_assist_aggressor_in_snap(snap, req.ship_id, req.char_id, now_unix, true)
+        })
+        .unwrap_or(req.char_id);
+    run_self_destruct_with_immediate_notices(ctx, req.char_id, req.ship_id, || {
+        execute_death_pipeline_core(
+            ctx,
+            DeathExecutionRequest {
+                sys_id: req.sys_id,
+                victim_char_id: req.char_id,
+                victim_ship_id: req.ship_id,
+                attacker_char_id: final_blow_char_id,
+                victim_pos: req.pos,
+                rng_seed: req.rng_seed,
+                is_self_destruct: true,
+                live_sd_guard: req.live_sd_guard,
+            },
+        )
+    })
+}
+
 pub async fn execute_self_destruct(
     ctx: &ServerContext,
     sys_id: u32,
@@ -2244,22 +2913,18 @@ pub async fn execute_self_destruct(
     rng_seed: u64,
 ) -> Result<DeathPipelineResult, String> {
     let now_unix = ctx.now_unix();
-    let final_blow_char_id =
-        latest_self_destruct_assist_aggressor(ctx, ship_id, char_id, now_unix, false)
-            .unwrap_or(char_id);
-    run_self_destruct_with_immediate_notices(ctx, char_id, ship_id, || {
-        execute_death_pipeline_sync_inner(
-            ctx,
+    execute_unified_self_destruct_sync(
+        ctx,
+        SelfDestructExecRequest {
             sys_id,
             char_id,
             ship_id,
-            final_blow_char_id,
             pos,
             rng_seed,
-            true,
-        )
-        .map(Some)
-    })?
+            live_sd_guard: None,
+        },
+        now_unix,
+    )?
     .ok_or_else(|| "Self-destruct did not commit".to_string())
 }
 
@@ -2273,33 +2938,28 @@ pub(crate) fn execute_self_destruct_guarded(
     now_unix: u64,
     expected_generation: Option<u64>,
 ) -> Result<Option<DeathPipelineResult>, String> {
-    let final_blow_char_id =
-        latest_self_destruct_assist_aggressor(ctx, ship_id, char_id, now_unix, false)
-            .unwrap_or(char_id);
-    run_self_destruct_with_immediate_notices(ctx, char_id, ship_id, || {
-        execute_death_pipeline_sync_with_guard(
-            ctx,
+    execute_unified_self_destruct_sync(
+        ctx,
+        SelfDestructExecRequest {
             sys_id,
             char_id,
             ship_id,
-            final_blow_char_id,
             pos,
             rng_seed,
-            true,
-            Some(LiveSelfDestructGuard {
+            live_sd_guard: Some(LiveSelfDestructGuard {
                 sys_id,
                 char_id,
                 now_unix,
                 expected_generation,
                 require_active_countdown: true,
             }),
-        )
-    })
+        },
+        now_unix,
+    )
 }
 
 /// Validates live ship ownership, active ship, undocked state, and system presence before
-/// executing a scheduled self-destruct, denying uncontested self-destruct insurance & loot
-/// while crediting recent PvP aggressors within the assist window (#539, #1174).
+/// executing a scheduled self-destruct while crediting positive recent PvP aggressors (`#539`, `#1174`).
 pub fn execute_live_self_destruct_sync(
     ctx: &ServerContext,
     sys_id: u32,
@@ -2323,30 +2983,24 @@ pub(crate) fn execute_guarded_self_destruct_sync(
     expected_generation: Option<u64>,
     require_active_countdown: bool,
 ) -> Result<Option<DeathPipelineResult>, String> {
-    let last_aggressor =
-        latest_self_destruct_assist_aggressor(ctx, ship_id, char_id, now_unix, true);
-    let effective_attacker = last_aggressor.unwrap_or(char_id);
-    let is_uncontested = last_aggressor.is_none();
-
-    run_self_destruct_with_immediate_notices(ctx, char_id, ship_id, || {
-        execute_death_pipeline_sync_with_guard(
-            ctx,
+    execute_unified_self_destruct_sync(
+        ctx,
+        SelfDestructExecRequest {
             sys_id,
             char_id,
             ship_id,
-            effective_attacker,
             pos,
-            now_unix,
-            is_uncontested,
-            Some(LiveSelfDestructGuard {
+            rng_seed: 0,
+            live_sd_guard: Some(LiveSelfDestructGuard {
                 sys_id,
                 char_id,
                 now_unix,
                 expected_generation,
                 require_active_countdown,
             }),
-        )
-    })
+        },
+        now_unix,
+    )
 }
 
 /// Tracks 2-minute self-destruct countdown timers and cancellations (`feat:ships.self-destruct`).

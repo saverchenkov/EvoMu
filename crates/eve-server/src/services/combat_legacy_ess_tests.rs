@@ -1758,3 +1758,37 @@ async fn legacy_activate_pvp_kill_skips_npc_death_hook_projects_and_achievements
         assert_eq!(snap.corp_projects[&damage_pid].current_quantity, 1);
     });
 }
+
+#[test]
+fn sde_backed_non_combat_npc_group_constants_and_attackability_predicates() {
+    let (mut ctx, _session, _char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();
+    let mut sde = (*ctx.sde).clone();
+
+    let billboard_group = *NON_COMBAT_NPC_PROP_GROUPS.iter().find(|&&g| g == 323).unwrap();
+    let concord_group = *INVULNERABLE_NPC_AUTHORITY_GROUPS.iter().find(|&&g| g == 301).unwrap();
+    let sleeper_group = *SLEEPER_OR_DRIFTER_NPC_GROUPS.iter().find(|&&g| g == 1310).unwrap();
+
+    let mut billboard_ty = make_fighter_type(99_323, billboard_group, 11, 1.0, vec![(9, 100.0)]);
+    billboard_ty.category_id = eve_sde::classification::cat_ids::ENTITY;
+    sde.types.insert(99_323, billboard_ty);
+
+    let mut concord_ty = make_fighter_type(99_301, concord_group, 11, 1.0, vec![(9, 1_000.0)]);
+    concord_ty.category_id = eve_sde::classification::cat_ids::ENTITY;
+    sde.types.insert(99_301, concord_ty);
+
+    let mut pirate_ty = make_fighter_type(99_552, 552, 11, 1.0, vec![(9, 1_000.0)]);
+    pirate_ty.category_id = eve_sde::classification::cat_ids::ENTITY;
+    sde.types.insert(99_552, pirate_ty);
+
+    ctx.sde = std::sync::Arc::new(sde);
+
+    assert!(is_non_combat_npc_prop_group(billboard_group));
+    assert!(is_invulnerable_npc_authority_group(concord_group));
+    assert!(is_sleeper_or_drifter_npc_group(sleeper_group));
+    assert!(!is_attackable_npc_type_sde(&ctx.sde, 99_323));
+    assert!(!is_attackable_npc_type_sde(&ctx.sde, 99_301));
+    assert!(!is_attackable_npc_group_sde(&ctx.sde, billboard_group));
+    assert!(!is_attackable_npc_group_sde(&ctx.sde, concord_group));
+    assert!(is_attackable_npc_group_sde(&ctx.sde, 552));
+    assert!(is_attackable_npc_type_sde(&ctx.sde, 99_552));
+}

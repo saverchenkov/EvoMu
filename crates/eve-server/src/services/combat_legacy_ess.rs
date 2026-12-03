@@ -4,68 +4,87 @@
 
 use super::*;
 
-/// Returns `true` when `group_id` is a canonical SDE Category 11 non-combatant prop, structure,
-/// container, billboard, cloud, capture/control point, or Homefront noncombatant rather than an
-/// attackable combat NPC.
+/// Canonical SDE Category 11 non-combatant props, structures, containers, billboards,
+/// clouds, capture/control points, and Homefront noncombatant group IDs.
+pub(crate) const NON_COMBAT_NPC_PROP_GROUPS: &[u32] = &[
+    306,  // Spawn Container
+    319,  // Large Collidable Structure
+    323,  // Billboard
+    335,  // Temporary Cloud
+    494,  // Deadspace Overseer's Structure
+    496,  // Deadspace Overseer's Belongings
+    784,  // Large Collidable Ship
+    922,  // Capture Point
+    925,  // FW Infrastructure Hub
+    952,  // Mission Container
+    1207, // Scatter Container
+    1872, // Structure Entities
+    1927, // Irregular Structure
+    1928, // Irregular Container
+    4073, // Temporary Collidable Structure
+    4494, // Control Point
+    4576, // Homefront Operations Structure
+    4771, // Homefront Operations Noncombatant
+];
+
+/// Canonical SDE group IDs for invulnerable law-enforcement/authority NPCs (excluding
+/// `693..=698` `Mission CONCORD *`, which are attackable mission enemies).
+pub(crate) const INVULNERABLE_NPC_AUTHORITY_GROUPS: &[u32] = &[
+    99,   // Sentry Gun
+    180,  // Protective Sentry Gun
+    182,  // Police Drone
+    300,  // Legacy/synthetic CONCORD fixture group ID
+    301,  // Concord Drone
+    446,  // Customs Official
+    4572, // Homefront Operations Allied Dreadnought
+];
+
+/// Canonical SDE group IDs / ranges for Sleeper, Autothysian Lancer, Seeker, Drifter, and
+/// Hidden Zenith Capital entities.
+pub(crate) const SLEEPER_OR_DRIFTER_NPC_GROUPS: &[u32] = &[
+    959, 960, 961, // Deadspace Sleeper Sentinel
+    982, 983, 984, 985, 986, 987, 988, 989, 990, 991, 992, 993, 994, 995, 996, 997, 998, 999,
+    1000, 1001, 1002, 1003, 1004, 1005, // Deadspace Sleeper Defender / Patroller
+    1307, // Roaming Sleepers Cruiser (Autothysian Lancer)
+    1310, // Drifter Battleship
+    1529, // Deadspace Sleeper Upgraded Avenger
+    1530, // Drifter Response Battleship
+    1768, // Seeker Scouts (Circadian Seeker)
+    1788, // Hidden Zenith Drifters
+    1804, 1805, 1806, 1807, // Hidden Zenith Empire Capitals
+    1956, // Drifter Reinforcements
+    4035, // Drifter Entities
+    4036, // Sleeper Entities
+];
+
 pub(crate) fn is_non_combat_npc_prop_group(group_id: u32) -> bool {
-    matches!(
-        group_id,
-        306      // Spawn Container
-            | 319  // Large Collidable Structure
-            | 323  // Billboard
-            | 335  // Temporary Cloud
-            | 494  // Deadspace Overseer's Structure
-            | 496  // Deadspace Overseer's Belongings
-            | 784  // Large Collidable Ship
-            | 922  // Capture Point
-            | 925  // FW Infrastructure Hub
-            | 952  // Mission Container
-            | 1207 // Scatter Container
-            | 1872 // Structure Entities
-            | 1927 // Irregular Structure
-            | 1928 // Irregular Container
-            | 4073 // Temporary Collidable Structure
-            | 4494 // Control Point
-            | 4576 // Homefront Operations Structure
-            | 4771 // Homefront Operations Noncombatant
-    )
+    NON_COMBAT_NPC_PROP_GROUPS.contains(&group_id)
 }
 
-/// Returns `true` when `group_id` identifies invulnerable law-enforcement/authority NPCs
-/// (CONCORD, Police Drone, Customs Official, ambient/protective Sentry Guns, Homefront Allied
-/// Dreadnoughts) rather than attackable mission/combat NPCs. Note: `693..=698` (`Mission CONCORD *`)
-/// are attackable mission enemies and are intentionally excluded.
 pub(crate) fn is_invulnerable_npc_authority_group(group_id: u32) -> bool {
-    matches!(
-        group_id,
-        99       // Sentry Gun
-            | 180  // Protective Sentry Gun
-            | 182  // Police Drone (CONCORD SWAT / surveillance police)
-            | 300  // Legacy/synthetic CONCORD fixture group ID
-            | 301  // Concord Drone (CONCORD Police / DED Special Operation)
-            | 446  // Customs Official
-            | 4572 // Homefront Operations Allied Dreadnought (all-zero damage resonances)
-    )
+    INVULNERABLE_NPC_AUTHORITY_GROUPS.contains(&group_id)
 }
 
-/// Returns `true` when `group_id` is a canonical SDE Sleeper, Autothysian Lancer, Seeker,
-/// Drifter, or Hidden Zenith Capital entity group.
 pub(crate) fn is_sleeper_or_drifter_npc_group(group_id: u32) -> bool {
-    matches!(
-        group_id,
-        959..=961       // Deadspace Sleeper Sentinel
-            | 982..=1005 // Deadspace Sleeper Defender / Patroller
-            | 1307       // Roaming Sleepers Cruiser (Autothysian Lancer)
-            | 1310       // Drifter Battleship
-            | 1529       // Deadspace Sleeper Upgraded Avenger
-            | 1530       // Drifter Response Battleship
-            | 1768       // Seeker Scouts (Circadian Seeker)
-            | 1788       // Hidden Zenith Drifters
-            | 1804..=1807 // Hidden Zenith Empire Capitals
-            | 1956       // Drifter Reinforcements
-            | 4035       // Drifter Entities
-            | 4036       // Sleeper Entities
-    )
+    SLEEPER_OR_DRIFTER_NPC_GROUPS.contains(&group_id)
+}
+
+/// SDE-derived NPC attackability check combining `eve_sde::classification` HP/name rules
+/// with non-combatant and invulnerable-authority group sets.
+#[cfg(test)]
+pub(crate) fn is_attackable_npc_group_sde(sde: &eve_sde::SdeRegistry, group_id: u32) -> bool {
+    eve_sde::classification::is_attackable_npc_group(sde, group_id)
+        && !is_non_combat_npc_prop_group(group_id)
+        && !is_invulnerable_npc_authority_group(group_id)
+}
+
+#[cfg(test)]
+pub(crate) fn is_attackable_npc_type_sde(sde: &eve_sde::SdeRegistry, type_id: u32) -> bool {
+    let Some(ty) = sde.types.get(&type_id) else {
+        return false;
+    };
+    is_attackable_npc_group_sde(sde, ty.group_id)
+        && eve_sde::classification::is_attackable_npc_type(sde, type_id)
 }
 
 /// Updates a null-sec solar system's Dynamic Bounty System (`dbs_multiplier`) based on ratting

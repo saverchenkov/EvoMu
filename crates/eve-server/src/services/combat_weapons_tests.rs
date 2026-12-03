@@ -4780,4 +4780,144 @@ async fn crystal_volatility_wear_sets_singleton_and_version_and_shatter_removes_
     });
 }
 
+#[tokio::test]
+async fn overload_ignores_args1_effect_id_and_preheats_safely_while_tethered_or_cloaked() {
+    let (mut ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let kwargs = HashMap::new();
+    let mut sde = (*ctx.sde).clone();
+    sde.types.insert(
+        53_098,
+        make_fighter_type(
+            53_098,
+            53,
+            7,
+            5.0,
+            vec![
+                (6, 5.0),
+                (51, 3_000.0),
+                (54, 15_000.0),
+                (64, 1.0),
+                (158, 5_000.0),
+                (160, 100.0),
+                (604, 86.0),
+            ],
+        ),
+    );
+    enable_test_overload(&mut sde, &ctx, char_id, &[53_098]);
+    ctx.sde = std::sync::Arc::new(sde);
+
+    let laser_id = 891_001i64;
+    let npc_id = 991_001i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            laser_id,
+            make_fighter_item(laser_id, 53_098, char_id, ship_id, InventoryFlag::HiSlot0, 1),
+        );
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    for (id, tid, pos) in [(ship_id, 23_915u32, DVec3::ZERO), (npc_id, 10_050u32, DVec3::new(3_000.0, 0.0, 0.0))] {
+        sys_handle
+            .spawn_ball_with_combat(
+                Ball {
+                    id,
+                    type_id: tid,
+                    position: pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 200.0,
+                    inertia: 1.0,
+                    mass: 1_000_000.0,
+                    radius: 50.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                CombatState {
+                    shield_hp: 5_000.0,
+                    max_shield_hp: 5_000.0,
+                    armor_hp: 5_000.0,
+                    max_armor_hp: 5_000.0,
+                    structure_hp: 5_000.0,
+                    max_structure_hp: 5_000.0,
+                    capacitor: 500.0,
+                    max_capacitor: 500.0,
+                    signature_radius: 100.0,
+                    ..CombatState::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    sys_handle
+        .add_target_lock(
+            ship_id,
+            TargetLock {
+                target_id: npc_id,
+                lock_time_ms: 0.0,
+                remaining_lock_ms: 0.0,
+                locked: true,
+                max_range_m: Some(100_000.0),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Unknown effectID in args[1] must NEVER be misinterpreted as targetID on Overload.
+    let unknown_effect_id = 777_777i64;
+    let preheat_res = handle_weapons(
+        &ctx,
+        &mut session,
+        "dogmaIM",
+        "Overload",
+        &[PyRep::Integer(laser_id), PyRep::Integer(unknown_effect_id)],
+        &kwargs,
+    )
+    .await
+    .expect("Overload handled")
+    .expect("Overload with unknown args[1] effectID must succeed as targetless pre-overload");
+    assert_ne!(preheat_res.dict_get("targetID"), Some(&PyRep::Integer(unknown_effect_id)));
+
+    // 2. Targetless pre-overload stays allowed while cloaked and while tethered without breaking either state.
+    let _ = sys_handle
+        .modify_combat_state(ship_id, |cs| {
+            cs.is_tethered = true;
+            cs.is_cloaked = true;
+        })
+        .await;
+    let tethered_pre = handle_weapons(
+        &ctx,
+        &mut session,
+        "dogmaIM",
+        "Overload",
+        &[PyRep::Integer(laser_id), PyRep::Integer(13)],
+        &kwargs,
+    )
+    .await
+    .unwrap();
+    assert!(tethered_pre.is_ok(), "targetless pre-overload allowed while tethered/cloaked: {tethered_pre:?}");
+    let cs_after = sys_handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(cs_after.is_tethered);
+    assert!(cs_after.is_cloaked);
+
+    // 3. Explicit locked target in args[2] while tethered (and uncloaked) IS rejected with CantActivateWhileTethered.
+    let _ = sys_handle
+        .modify_combat_state(ship_id, |cs| {
+            cs.is_cloaked = false;
+            cs.is_tethered = true;
+        })
+        .await;
+    let targeted_err = handle_weapons(
+        &ctx,
+        &mut session,
+        "dogmaIM",
+        "Overload",
+        &[PyRep::Integer(laser_id), PyRep::String("targetAttack".into()), PyRep::Integer(npc_id)],
+        &kwargs,
+    )
+    .await
+    .unwrap()
+    .expect_err("targeted Overload while tethered must reject");
+    assert_eq!(targeted_err.code, "CantActivateWhileTethered");
+}
+
 

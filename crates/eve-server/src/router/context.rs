@@ -155,6 +155,14 @@ pub struct ServerContext {
     pub(crate) cyno_portal_state: Arc<
         crate::services::inventory_fitting::fitting_cyno_portal::CynoPortalSlot,
     >,
+    /// Queued ballpark updates saved when post-death actor commands fail or
+    /// hit lock-held async dispatch, drained on the next `step_wreck_and_jetcan_decay` tick.
+    pub(crate) pending_death_ball_ops: Arc<
+        RankedMutex<
+            HashMap<u32, Vec<crate::combat::death_pipeline::PendingDeathBallOp>>,
+            RANK_LEAF,
+        >,
+    >,
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) fixture_census: Arc<super::fixture_census::FixtureCensusCollector>,
     #[cfg(any(test, feature = "testkit"))]
@@ -233,6 +241,12 @@ pub(crate) struct ServerContextWeak {
     cyno_portal_state: std::sync::Weak<
         crate::services::inventory_fitting::fitting_cyno_portal::CynoPortalSlot,
     >,
+    pending_death_ball_ops: std::sync::Weak<
+        RankedMutex<
+            HashMap<u32, Vec<crate::combat::death_pipeline::PendingDeathBallOp>>,
+            RANK_LEAF,
+        >,
+    >,
     #[cfg(any(test, feature = "testkit"))]
     fixture_census: std::sync::Weak<super::fixture_census::FixtureCensusCollector>,
     #[cfg(any(test, feature = "testkit"))]
@@ -301,6 +315,7 @@ impl ServerContextWeak {
             rpc_rate_limiter: self.rpc_rate_limiter.upgrade()?,
             scanners_superweapons: self.scanners_superweapons.upgrade()?,
             cyno_portal_state: self.cyno_portal_state.upgrade()?,
+            pending_death_ball_ops: self.pending_death_ball_ops.upgrade()?,
             #[cfg(any(test, feature = "testkit"))]
             fixture_census: self.fixture_census.upgrade()?,
             #[cfg(any(test, feature = "testkit"))]
@@ -549,6 +564,7 @@ impl ServerContext {
             rpc_rate_limiter: Arc::downgrade(&self.rpc_rate_limiter),
             scanners_superweapons: Arc::downgrade(&self.scanners_superweapons),
             cyno_portal_state: Arc::downgrade(&self.cyno_portal_state),
+            pending_death_ball_ops: Arc::downgrade(&self.pending_death_ball_ops),
             #[cfg(any(test, feature = "testkit"))]
             fixture_census: Arc::downgrade(&self.fixture_census),
             #[cfg(any(test, feature = "testkit"))]
@@ -740,6 +756,7 @@ impl ServerContext {
                 crate::services::inventory_fitting::fitting_scanners_superweapons::ScannersSuperweaponsRuntime::new(),
             ),
             cyno_portal_state,
+            pending_death_ball_ops: Arc::new(RankedMutex::new(HashMap::new())),
             #[cfg(any(test, feature = "testkit"))]
             fixture_census: Arc::new(super::fixture_census::FixtureCensusCollector::new()),
             #[cfg(any(test, feature = "testkit"))]
@@ -863,24 +880,30 @@ impl ServerContext {
                     crate::services::shipcaster_ops::on_landing_pad_ball_destroyed(&ctx, tid).await;
                     let _ = crate::services::notify_emitters_space_dungeons::flush_ship_all_ewar_sync(&ctx, 0, Some(sys_id), tid);
                     let _ = crate::services::wormhole_pve_escalations::on_decloaked_relay_attacked_sync(&ctx, sys_id, tid);
-                    if let Ok(Some(death_res)) = crate::combat::death_pipeline::on_ball_destroyed_sync(&ctx, sys_id, tid, killer_opt, glam::DVec3::ZERO) {
-                        if let Some(vcid) = ctx.db.with_snapshot(|s| {
-                            death_res
-                                .ejected_capsule_id
-                                .and_then(|cid_ship| s.items.get(&cid_ship).map(|it| it.owner_id))
-                                .or_else(|| {
-                                    s.killmails
-                                        .get(&death_res.killmail_id)
-                                        .map(|km| km.victim_character_id)
-                                })
-                        }) {
-                            crate::services::pve_abyssal_pylons::on_abyssal_boundary_death_hook(
-                                &ctx,
-                                sys_id,
-                                vcid,
-                                tid,
-                                death_res.ejected_capsule_id,
-                            );
+                    match crate::combat::death_pipeline::on_ball_destroyed_sync(&ctx, sys_id, tid, killer_opt, glam::DVec3::ZERO) {
+                        Ok(Some(death_res)) => {
+                            if let Some(vcid) = ctx.db.with_snapshot(|s| {
+                                death_res
+                                    .ejected_capsule_id
+                                    .and_then(|cid_ship| s.items.get(&cid_ship).map(|it| it.owner_id))
+                                    .or_else(|| {
+                                        s.killmails
+                                            .get(&death_res.killmail_id)
+                                            .map(|km| km.victim_character_id)
+                                    })
+                            }) {
+                                crate::services::pve_abyssal_pylons::on_abyssal_boundary_death_hook(
+                                    &ctx,
+                                    sys_id,
+                                    vcid,
+                                    tid,
+                                    death_res.ejected_capsule_id,
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(sys_id, ball_id = tid, error = %err, "Failed on_ball_destroyed_sync in system step hook");
                         }
                     }
                 }
@@ -900,8 +923,7 @@ impl ServerContext {
                                                     Some(kid)
                                                 } else {
                                                     s.characters
-                                                        .values()
-                                                        .find(|c| c.active_ship_id == kid)
+                                                        .character_by_active_ship(kid)
                                                         .map(|c| c.character_id)
                                                 }
                                             })

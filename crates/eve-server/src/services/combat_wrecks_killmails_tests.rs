@@ -2154,3 +2154,257 @@ async fn abort_self_destruct_try_with_mut_snapshot_rejects_and_rolls_back_atomic
         );
     });
 }
+
+#[test]
+fn ship_insurance_payout_honors_valid_holder_voids_traded_and_falls_back_orphaned() {
+    let (ctx, _session, char_id, ship_id, _sys_id) = make_fighter_ctx_and_session();
+    let insurer_char_id = char_id + 50;
+    let orphaned_owner_id = 999_888_777i64;
+    let traded_ship_id = ship_id + 1;
+    let orphaned_ship_id = ship_id + 2;
+    let now = ctx.now_unix();
+    let payout_isk = 1_250_000.0;
+    let ref_val = compute_ship_insurance_reference_value(&ctx.sde, 23_915);
+    let expected_basic = compute_insurance_quote(ref_val, 0.40).1;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut insurer = snap.characters[&char_id].clone();
+        insurer.character_id = insurer_char_id;
+        insurer.name = "Original Insurer".into();
+        insurer.balance = eve_db::IskCents::ZERO;
+        snap.characters.insert(insurer_char_id, insurer);
+
+        snap.characters.get_mut(&char_id).unwrap().balance = eve_db::IskCents::ZERO;
+        // Case 1: Valid un-traded ship owned by the contract holder (`insurer_char_id`) but
+        // piloted/lost by `char_id`.
+        {
+            let borrowed_ship = snap.items.get_mut(&ship_id).unwrap();
+            borrowed_ship.owner_id = insurer_char_id;
+            borrowed_ship.singleton = true;
+            borrowed_ship.insured_payout_isk = payout_isk;
+        }
+        snap.insurance_contracts.insert(
+            ship_id,
+            eve_db::PersistedInsuranceContractRecord {
+                ship_id,
+                ship_type_id: 23_915,
+                owner_id: insurer_char_id,
+                level_name: "Platinum".into(),
+                level_fraction: 1.0,
+                cost_isk: 300_000.0,
+                payout_isk,
+                start_unix: now.saturating_sub(100),
+                end_unix: now.saturating_add(10_000),
+            },
+        );
+
+        // Case 2: Ship traded to `char_id` before `sync_ship_insurance_contracts` ran.
+        let mut traded_ship = snap.items[&ship_id].clone();
+        traded_ship.item_id = traded_ship_id;
+        traded_ship.owner_id = char_id;
+        traded_ship.singleton = true;
+        traded_ship.insured_payout_isk = payout_isk;
+        snap.items.insert(traded_ship_id, traded_ship);
+        snap.insurance_contracts.insert(
+            traded_ship_id,
+            eve_db::PersistedInsuranceContractRecord {
+                ship_id: traded_ship_id,
+                ship_type_id: 23_915,
+                owner_id: insurer_char_id,
+                level_name: "Platinum".into(),
+                level_fraction: 1.0,
+                cost_isk: 300_000.0,
+                payout_isk,
+                start_unix: now.saturating_sub(100),
+                end_unix: now.saturating_add(10_000),
+            },
+        );
+
+        // Case 3: Contract whose holder no longer exists in characters/corporations.
+        let mut orphaned_ship = snap.items[&ship_id].clone();
+        orphaned_ship.item_id = orphaned_ship_id;
+        orphaned_ship.owner_id = orphaned_owner_id;
+        orphaned_ship.singleton = true;
+        orphaned_ship.insured_payout_isk = payout_isk;
+        snap.items.insert(orphaned_ship_id, orphaned_ship);
+        snap.insurance_contracts.insert(
+            orphaned_ship_id,
+            eve_db::PersistedInsuranceContractRecord {
+                ship_id: orphaned_ship_id,
+                ship_type_id: 23_915,
+                owner_id: orphaned_owner_id,
+                level_name: "Platinum".into(),
+                level_fraction: 1.0,
+                cost_isk: 300_000.0,
+                payout_isk,
+                start_unix: now.saturating_sub(100),
+                end_unix: now.saturating_add(10_000),
+            },
+        );
+    });
+
+    // 1. Valid un-traded ship pays the policy holder (`insurer_char_id`).
+    let paid_valid = process_ship_insurance_payout(&ctx, char_id, ship_id, 23_915, false);
+    assert!((paid_valid - payout_isk).abs() < 1e-2);
+    ctx.db.with_snapshot(|snap| {
+        assert!((snap.characters[&insurer_char_id].balance.to_f64_isk() - payout_isk).abs() < 1e-2);
+        assert_eq!(snap.characters[&char_id].balance, eve_db::IskCents::ZERO);
+        assert!(snap
+            .mails
+            .iter()
+            .any(|m| m.recipient_id == insurer_char_id && m.sender_id == 1_000_132));
+        assert!(!snap
+            .mails
+            .iter()
+            .any(|m| m.recipient_id == char_id && m.sender_id == 1_000_132));
+    });
+
+    // 2. Traded ship before sync voids stale contract and falls back to 40% Basic for the buyer.
+    let paid_traded = process_ship_insurance_payout(&ctx, char_id, traded_ship_id, 23_915, false);
+    assert!((paid_traded - expected_basic).abs() < 1e-2);
+    ctx.db.with_snapshot(|snap| {
+        assert!((snap.characters[&insurer_char_id].balance.to_f64_isk() - payout_isk).abs() < 1e-2);
+        assert!((snap.characters[&char_id].balance.to_f64_isk() - expected_basic).abs() < 1e-2);
+        assert!(snap
+            .mails
+            .iter()
+            .any(|m| m.recipient_id == char_id && m.sender_id == 1_000_132));
+    });
+
+    // 3. Orphaned contract holder also falls back cleanly to 40% Basic for the victim.
+    let paid_orphaned = process_ship_insurance_payout(&ctx, char_id, orphaned_ship_id, 23_915, false);
+    assert!((paid_orphaned - expected_basic).abs() < 1e-2);
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            (snap.characters[&char_id].balance.to_f64_isk() - expected_basic * 2.0).abs() < 1e-2
+        );
+        assert_eq!(snap.items[&orphaned_ship_id].insured_payout_isk, -1.0);
+    });
+}
+
+#[test]
+fn corporate_insurance_policy_voids_on_transfer_to_foreign_corp_or_non_member() {
+    let (ctx, _session, victim_char_id, ship_id, _sys_id) = make_fighter_ctx_and_session();
+    let now = ctx.now_unix();
+    let corp_a = 98_100_001i64;
+    let corp_b = 98_100_002i64;
+    let outsider_char_id = victim_char_id + 123;
+    let member_char_id = victim_char_id + 124;
+
+    let foreign_corp_death_ship = ship_id + 10;
+    let foreign_corp_sync_ship = ship_id + 11;
+    let outsider_death_ship = ship_id + 12;
+    let outsider_sync_ship = ship_id + 13;
+    let valid_corp_ship = ship_id + 14;
+    let ownerless_sync_ship = ship_id + 15;
+
+    let payout_isk = 1_500_000.0;
+    let ref_val = compute_ship_insurance_reference_value(&ctx.sde, 23_915);
+    let expected_basic = compute_insurance_quote(ref_val, 0.40).1;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_corp = snap.corporations.values().next().unwrap().clone();
+        let mut rec_a = base_corp.clone();
+        rec_a.corporation_id = corp_a;
+        rec_a.ceo_id = member_char_id;
+        rec_a.members = [member_char_id].into_iter().collect();
+        rec_a.set_division_balance(1, eve_db::IskCents::ZERO);
+        snap.corporations.insert(corp_a, rec_a);
+
+        let mut rec_b = base_corp;
+        rec_b.corporation_id = corp_b;
+        rec_b.ceo_id = outsider_char_id;
+        rec_b.members = [outsider_char_id].into_iter().collect();
+        rec_b.set_division_balance(1, eve_db::IskCents::ZERO);
+        snap.corporations.insert(corp_b, rec_b);
+
+        let base_ch = snap.characters[&victim_char_id].clone();
+        snap.characters.get_mut(&victim_char_id).unwrap().balance = eve_db::IskCents::ZERO;
+
+        let mut outsider = base_ch.clone();
+        outsider.character_id = outsider_char_id;
+        outsider.corporation_id = corp_b;
+        outsider.balance = eve_db::IskCents::ZERO;
+        snap.characters.insert(outsider_char_id, outsider);
+
+        let mut member = base_ch;
+        member.character_id = member_char_id;
+        member.corporation_id = corp_a;
+        member.balance = eve_db::IskCents::ZERO;
+        snap.characters.insert(member_char_id, member);
+
+        let ship_tmpl = snap.items[&ship_id].clone();
+        for (sid, hull_owner, policy_owner) in [
+            (foreign_corp_death_ship, corp_b, corp_a),
+            (foreign_corp_sync_ship, corp_b, corp_a),
+            (outsider_death_ship, outsider_char_id, corp_a),
+            (outsider_sync_ship, outsider_char_id, corp_a),
+            (valid_corp_ship, corp_a, corp_a),
+            (ownerless_sync_ship, victim_char_id, 0),
+        ] {
+            let mut it = ship_tmpl.clone();
+            it.item_id = sid;
+            it.owner_id = hull_owner;
+            it.singleton = true;
+            it.insured_payout_isk = payout_isk;
+            snap.items.insert(sid, it);
+            snap.insurance_contracts.insert(
+                sid,
+                eve_db::PersistedInsuranceContractRecord {
+                    ship_id: sid,
+                    ship_type_id: 23_915,
+                    owner_id: policy_owner,
+                    level_name: "Platinum".into(),
+                    level_fraction: 1.0,
+                    cost_isk: 300_000.0,
+                    payout_isk,
+                    start_unix: now.saturating_sub(100),
+                    end_unix: now.saturating_add(10_000),
+                },
+            );
+        }
+    });
+
+    // 1. Before sync runs, hulls transferred to foreign corp_b or non-member outsider void corp_a's
+    //    policy deterministically and pay 40% Basic fallback to the victim.
+    let paid_foreign_corp =
+        process_ship_insurance_payout(&ctx, victim_char_id, foreign_corp_death_ship, 23_915, false);
+    assert!((paid_foreign_corp - expected_basic).abs() < 1e-2);
+    let paid_outsider =
+        process_ship_insurance_payout(&ctx, outsider_char_id, outsider_death_ship, 23_915, false);
+    assert!((paid_outsider - expected_basic).abs() < 1e-2);
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.corporations[&corp_a].master_wallet_balance(), eve_db::IskCents::ZERO);
+        assert!(
+            (snap.characters[&victim_char_id].balance.to_f64_isk() - expected_basic).abs() < 1e-2
+        );
+        assert!(
+            (snap.characters[&outsider_char_id].balance.to_f64_isk() - expected_basic).abs() < 1e-2
+        );
+    });
+
+    // 2. Periodic sync voids transferred corporate policies (`corp_b` & outsider) and ownerless
+    //    contracts on owned hulls, while keeping the valid `corp_a` policy intact.
+    sync_ship_insurance_contracts(&ctx, 0);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.insurance_contracts.contains_key(&foreign_corp_sync_ship));
+        assert_eq!(snap.items[&foreign_corp_sync_ship].insured_payout_isk, 0.0);
+        assert!(!snap.insurance_contracts.contains_key(&outsider_sync_ship));
+        assert_eq!(snap.items[&outsider_sync_ship].insured_payout_isk, 0.0);
+        assert!(!snap.insurance_contracts.contains_key(&ownerless_sync_ship));
+        assert_eq!(snap.items[&ownerless_sync_ship].insured_payout_isk, 0.0);
+        assert!(snap.insurance_contracts.contains_key(&valid_corp_ship));
+    });
+
+    // 3. Valid `corp_a` ship settles Platinum payout to `corp_a` master wallet.
+    let paid_corp =
+        process_ship_insurance_payout(&ctx, member_char_id, valid_corp_ship, 23_915, false);
+    assert!((paid_corp - payout_isk).abs() < 1e-2);
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            (snap.corporations[&corp_a].master_wallet_balance().to_f64_isk() - payout_isk).abs()
+                < 1e-2
+        );
+    });
+}
