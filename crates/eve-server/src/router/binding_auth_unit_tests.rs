@@ -3,14 +3,16 @@
 use super::test_ctx;
 use crate::router::binding_auth::{
     authorize_service_binding, should_invalidate_bound_object, verify_service_binding_context,
-    BINDABLE_SERVICES,
+    BindableService, BINDABLE_SERVICES,
 };
 use crate::router::context::BoundObjectEntry;
 use eve_db::{
-    InventoryFlag, InventoryItemRecord, PlanetaryColonyRecord, UpwellStructureRecord, WarRecord,
+    CrabBeaconPhase, CrabBeaconRecord, InventoryFlag, InventoryItemRecord, PlanetaryColonyRecord,
+    UpwellStructureRecord, WarRecord,
 };
-use eve_machonet::service_roles::ROLE_GML;
+use eve_machonet::service_roles::{ROLE_GML, ROLE_PLAYER_DEFAULT};
 use eve_machonet::SessionState;
+use eve_proto::PyRep;
 
 fn make_entry(service: &str, object_id: i64, char_id: i64) -> BoundObjectEntry {
     BoundObjectEntry {
@@ -589,7 +591,8 @@ fn should_invalidate_bound_object_covers_all_reasons_and_services() {
         assert!(!should_invalidate_bound_object(&ctx, &make_entry("officeManager", corp_id, char_id), sys_id, Some(st_id), reason));
         assert!(should_invalidate_bound_object(&ctx, &make_entry("structure", struct_away, char_id), sys_id, None, reason));
         assert!(should_invalidate_bound_object(&ctx, &make_entry("beyonce", i64::from(other_sys), char_id), sys_id, None, reason));
-        assert!(!should_invalidate_bound_object(&ctx, &make_entry("agentMgr", 3_018_922, char_id), sys_id, None, reason));
+        let valid_agent = *ctx.sde.agents.keys().next().expect("SDE agent") as i64;
+        assert!(!should_invalidate_bound_object(&ctx, &make_entry("agentMgr", valid_agent, char_id), sys_id, None, reason));
     }
 
     // Space jumps & dock/podding/clone_jump transitions
@@ -608,7 +611,8 @@ fn should_invalidate_bound_object_covers_all_reasons_and_services() {
     assert!(should_invalidate_bound_object(&ctx, &make_entry("allianceRegistry", 99_000_002, char_id), sys_id, None, "undock"));
     assert!(should_invalidate_bound_object(&ctx, &make_entry("fleetObjectHandler", 77_000_002, char_id), sys_id, None, "undock"));
     assert!(should_invalidate_bound_object(&ctx, &make_entry("warRegistry", 123_456, char_id), sys_id, None, "undock"));
-    assert!(!should_invalidate_bound_object(&ctx, &make_entry("agentMgr", 3_018_922, char_id), sys_id, None, "undock"));
+    let valid_agent = *ctx.sde.agents.keys().next().expect("SDE agent") as i64;
+    assert!(!should_invalidate_bound_object(&ctx, &make_entry("agentMgr", valid_agent, char_id), sys_id, None, "undock"));
 }
 
 #[test]
@@ -896,7 +900,7 @@ fn binding_auth_1350_invbroker_office_war_keeper_agent_tourney_boundaries() {
         corp_roles, CorporationRecord, PersistedNegKind, PersistedWarNegotiation, TourneyArenaSystem,
         TourneyMatch, TourneyPilot,
     };
-    use eve_machonet::service_roles::{ROLE_GMH, ROLE_PLAYER_DEFAULT};
+    use eve_machonet::service_roles::ROLE_GMH;
 
     let ctx = test_ctx();
     let sys_id = 30_000_142_u32;
@@ -1551,9 +1555,8 @@ fn binding_auth_war_stat_resolves_alliance_wars_without_session_alliance_id() {
 
 #[tokio::test]
 async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
-    use eve_db::{corp_roles, CorporationRecord, CrabBeaconPhase, CrabBeaconRecord, FleetRecord};
-    use eve_machonet::service_roles::{ROLE_GMH, ROLE_PLAYER_DEFAULT};
-    use eve_proto::PyRep;
+    use eve_db::{corp_roles, CorporationRecord, FleetRecord};
+    use eve_machonet::service_roles::ROLE_GMH;
     use std::collections::HashMap;
 
     let ctx = test_ctx();
@@ -1810,6 +1813,20 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
                 inertia: 1.0,
                 mass: 100_000.0,
                 radius: 50.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await;
+        let _ = sys_handle
+            .spawn_ball(Ball {
+                id: jetcan_id,
+                type_id: 23,
+                position: DVec3::new(2_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 1_000.0,
+                radius: 10.0,
                 speed_fraction: 0.0,
                 mode: MovementMode::Stop,
             })
@@ -2232,40 +2249,6 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
     ));
 }
 
-fn extract_match_service_arms(fn_sig: &str, match_expr: &str) -> std::collections::BTreeSet<String> {
-    let src = include_str!("binding_auth.rs");
-    let fn_pos = src.find(fn_sig).expect("function present in binding_auth.rs");
-    let match_pos = fn_pos + src[fn_pos..].find(match_expr).expect("match expr present");
-    let open = match_pos + match_expr.len();
-    let bytes = src.as_bytes();
-    let mut depth = 1usize;
-    let mut i = open;
-    let mut arms = std::collections::BTreeSet::new();
-    while i < bytes.len() && depth > 0 {
-        match bytes[i] {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b'"' if depth == 1 => {
-                // Only capture top-level match pattern string literals before `=>`.
-                let line_start = src[..i].rfind('\n').map_or(0, |p| p + 1);
-                let line_end = src[i..].find('\n').map_or(src.len(), |p| i + p);
-                let line = &src[line_start..line_end];
-                let end_q = src[i + 1..].find('"').expect("closing quote");
-                let lit = &src[i + 1..i + 1 + end_q];
-                let arrow_after = line.contains("=>")
-                    || src[i + 1 + end_q..].split('\n').nth(1).is_some_and(|l| l.contains("=>"));
-                if !line.trim_start().starts_with("//") && arrow_after && !lit.is_empty() {
-                    arms.insert(lit.to_string());
-                }
-                i = i + 1 + end_q;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    arms
-}
-
 #[test]
 fn bindable_services_const_matches_authorize_and_verify_binding_one_to_one() {
     use std::collections::BTreeSet;
@@ -2274,18 +2257,23 @@ fn bindable_services_const_matches_authorize_and_verify_binding_one_to_one() {
     let const_set: BTreeSet<String> = BINDABLE_SERVICES.iter().map(|s| (*s).to_string()).collect();
     assert_eq!(const_set.len(), 36, "BINDABLE_SERVICES must not contain duplicates");
 
-    let auth_arms = extract_match_service_arms("fn authorize_service_binding", "match service {");
+    // AUTHZ-55: Single authoritative BindableService descriptor drives bind, verify, and invalidation.
+    let enum_set: BTreeSet<String> = BindableService::ALL
+        .iter()
+        .map(|s| s.name().to_string())
+        .collect();
     assert_eq!(
-        auth_arms, const_set,
-        "BINDABLE_SERVICES must match authorize_service_binding arms 1-to-1"
+        enum_set, const_set,
+        "BINDABLE_SERVICES must match BindableService::ALL 1-to-1"
     );
-
-    let verify_arms =
-        extract_match_service_arms("fn verify_service_binding_context", "match entry.service.as_str() {");
-    assert_eq!(
-        verify_arms, const_set,
-        "BINDABLE_SERVICES must match verify_service_binding_context arms 1-to-1"
-    );
+    for svc in BindableService::ALL {
+        assert_eq!(
+            BindableService::from_name(svc.name()),
+            Some(svc),
+            "BindableService::from_name must round-trip {}",
+            svc.name()
+        );
+    }
 
     let ctx = test_ctx();
     let char_id = 90_000_001_i64;
@@ -2306,7 +2294,17 @@ fn bindable_services_const_matches_authorize_and_verify_binding_one_to_one() {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.corporation_id = corp_id;
             ch.alliance_id = Some(alliance_id);
+            ch.fleet_id = Some(fleet_id);
         }
+        snap.fleets.insert(
+            fleet_id,
+            eve_db::FleetRecord {
+                fleet_id,
+                boss_id: char_id,
+                members: vec![char_id],
+                ..Default::default()
+            },
+        );
         snap.planetary_colonies.insert(
             (char_id, planet_id),
             PlanetaryColonyRecord {
@@ -2399,4 +2397,754 @@ fn bindable_services_const_matches_authorize_and_verify_binding_one_to_one() {
         assert!(!authorize_service_binding(&ctx, &sess, char_id, non_bindable, char_id));
         assert!(!verify_service_binding_context(&ctx, &sess, &make_entry(non_bindable, char_id, char_id)));
     }
+}
+
+#[test]
+fn authz_46_52_verify_foreign_ship_bay_rejects_revoked_fleet_and_disabled_access() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let st_id = 60_003_760_i64;
+    let owner_char = 90_000_001_i64;
+    let guest_char = 90_503_046_i64;
+    let fleet_id = 777_503_046_i64;
+    let orca_id = 890_503_046_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut gch = snap.characters[&owner_char].clone();
+        gch.character_id = guest_char;
+        gch.user_id = guest_char as u64;
+        gch.corporation_id = 98_503_046;
+        gch.station_id = Some(st_id);
+        gch.solar_system_id = sys_id;
+        gch.fleet_id = Some(fleet_id);
+        snap.characters.insert(guest_char, gch);
+        if let Some(och) = snap.characters.get_mut(&owner_char) {
+            och.station_id = Some(st_id);
+            och.solar_system_id = sys_id;
+            och.fleet_id = Some(fleet_id);
+        }
+        snap.fleets.insert(
+            fleet_id,
+            eve_db::FleetRecord {
+                fleet_id,
+                boss_id: owner_char,
+                members: vec![owner_char, guest_char],
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            orca_id,
+            InventoryItemRecord {
+                item_id: orca_id,
+                type_id: 28_606, // Orca (SMA + Fleet Hangar)
+                owner_id: owner_char,
+                location_id: st_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        crate::services::fitting_containers_ships::set_ship_access_config_snap(
+            snap,
+            orca_id,
+            &crate::services::fitting_containers_ships::ShipAccessConfig {
+                allow_fleet_hangar: true,
+                allow_fleet_smb: false,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    });
+
+    // Session carries stale fleet_id throughout to prove snap.fleets is authoritative (AUTHZ-52).
+    let guest_sess = SessionState {
+        session_id: 50_346,
+        user_id: Some(guest_char as u64),
+        character_id: Some(guest_char),
+        corporation_id: Some(98_503_046),
+        solar_system_id: Some(sys_id),
+        station_id: Some(st_id),
+        fleet_id: Some(fleet_id),
+        role: ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+
+    assert!(authorize_service_binding(&ctx, &guest_sess, guest_char, "invbroker", orca_id));
+    let inv_entry = make_entry("invbroker", orca_id, guest_char);
+    let flt_entry = make_entry("fleetObjectHandler", fleet_id, guest_char);
+    assert!(verify_service_binding_context(&ctx, &guest_sess, &inv_entry));
+    assert!(verify_service_binding_context(&ctx, &guest_sess, &flt_entry));
+
+    // Kick guest from snap.fleets while guest_sess.fleet_id stays stale -> BOTH invbroker verify
+    // AND fleetObjectHandler verify fail immediately (AUTHZ-46 + AUTHZ-52).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.fleets
+            .get_mut(&fleet_id)
+            .unwrap()
+            .members
+            .retain(|&m| m != guest_char);
+    });
+    assert!(
+        !verify_service_binding_context(&ctx, &guest_sess, &inv_entry),
+        "AUTHZ-46: verify must reject foreign ship bay after caller is removed from fleet"
+    );
+    assert!(
+        !verify_service_binding_context(&ctx, &guest_sess, &flt_entry),
+        "AUTHZ-52: fleetObjectHandler verify must reject kicked member even with stale session.fleet_id"
+    );
+    assert!(!authorize_service_binding(&ctx, &guest_sess, guest_char, "invbroker", orca_id));
+    assert!(!authorize_service_binding(&ctx, &guest_sess, guest_char, "fleetObjectHandler", fleet_id));
+
+    // Re-add guest to fleet -> verify passes again; then disable allow_fleet_hangar -> verify fails (AUTHZ-46).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.fleets.get_mut(&fleet_id).unwrap().members.push(guest_char);
+    });
+    assert!(verify_service_binding_context(&ctx, &guest_sess, &inv_entry));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::fitting_containers_ships::set_ship_access_config_snap(
+            snap,
+            orca_id,
+            &crate::services::fitting_containers_ships::ShipAccessConfig {
+                allow_fleet_hangar: false,
+                allow_fleet_smb: false,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    });
+    assert!(
+        !verify_service_binding_context(&ctx, &guest_sess, &inv_entry),
+        "AUTHZ-46: verify must reject foreign ship bay after owner disables fleet hangar access"
+    );
+}
+
+#[test]
+fn authz_47_verify_passworded_hangar_container_rejects_after_ownership_transfer() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let st_id = 60_003_760_i64;
+    let original_owner = 90_000_001_i64;
+    let new_owner = 90_503_047_i64;
+    let cont_id = 890_503_047_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            cont_id,
+            InventoryItemRecord {
+                item_id: cont_id,
+                type_id: 17_366, // Station Vault Container (ALSC)
+                owner_id: original_owner,
+                location_id: st_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        crate::services::fitting_containers_ships::set_container_password_snap(
+            snap,
+            cont_id,
+            1,
+            "hangar-pw",
+            0,
+        )
+        .unwrap();
+    });
+
+    let owner_sess = SessionState {
+        session_id: 50_347,
+        user_id: Some(1),
+        character_id: Some(original_owner),
+        corporation_id: Some(98_000_001),
+        solar_system_id: Some(sys_id),
+        station_id: Some(st_id),
+        role: ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+
+    assert!(authorize_service_binding(&ctx, &owner_sess, original_owner, "invbroker", cont_id));
+    let entry = make_entry("invbroker", cont_id, original_owner);
+    assert!(verify_service_binding_context(&ctx, &owner_sess, &entry));
+
+    // Transfer container ownership to another pilot -> verify MUST reject even though container has a password (AUTHZ-47).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.get_mut(&cont_id).unwrap().owner_id = new_owner;
+    });
+    assert!(
+        !authorize_service_binding(&ctx, &owner_sess, original_owner, "invbroker", cont_id),
+        "bind must reject transferred passworded hangar container"
+    );
+    assert!(
+        !verify_service_binding_context(&ctx, &owner_sess, &entry),
+        "AUTHZ-47: verify must reject passworded hangar container after ownership transfer"
+    );
+}
+
+#[test]
+fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let st_id = 60_003_760_i64;
+    let corp_id = 98_503_048_i64;
+    let ceo_id = 90_503_048_i64;
+    let div1_member = 90_503_148_i64;
+    let div7_member = 90_503_248_i64;
+    let roleless_member = 90_503_348_i64;
+
+    let office_id = 890_503_100_i64;
+    let sag1_cont = 890_503_101_i64;
+    let sag7_cont = 890_503_102_i64;
+    let sag7_nested = 890_503_103_i64;
+    let deliveries_cont = 890_503_104_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::new(corp_id, "PerDiv Corp", "PDIV", ceo_id);
+        corp.hq_station_id = Some(st_id);
+        for m in [ceo_id, div1_member, div7_member, roleless_member] {
+            corp.members.insert(m);
+        }
+        corp.member_roles
+            .insert(div1_member, eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[0]);
+        corp.member_roles
+            .insert(div7_member, eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[6]);
+        snap.corporations.insert(corp_id, corp);
+
+        for cid in [ceo_id, div1_member, div7_member, roleless_member] {
+            let mut ch = snap.characters[&90_000_001].clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = corp_id;
+            ch.station_id = Some(st_id);
+            ch.solar_system_id = sys_id;
+            snap.characters.insert(cid, ch);
+        }
+        for (iid, tid, loc, flag) in [
+            (office_id, 27_u32, st_id, InventoryFlag::Hangar),
+            (sag1_cont, 17_366, office_id, InventoryFlag::CorpSAG1),
+            (sag7_cont, 17_366, office_id, InventoryFlag::CorpSAG7),
+            (sag7_nested, 17_366, sag7_cont, InventoryFlag::Cargo),
+            (deliveries_cont, 17_366, st_id, InventoryFlag::CorpDeliveries),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: corp_id,
+                    location_id: loc,
+                    flag,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let make_sess = |cid: i64| SessionState {
+        session_id: cid as u64,
+        user_id: Some(cid as u64),
+        character_id: Some(cid),
+        corporation_id: Some(corp_id),
+        solar_system_id: Some(sys_id),
+        station_id: Some(st_id),
+        role: ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+    let div1_sess = make_sess(div1_member);
+    let div7_sess = make_sess(div7_member);
+    let roleless_sess = make_sess(roleless_member);
+    let ceo_sess = make_sess(ceo_id);
+
+    // Div 1 member: allowed on office + CorpSAG1; DENIED on CorpSAG7, nested CorpSAG7, and CorpDeliveries (AUTHZ-48).
+    assert!(authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", office_id));
+    assert!(authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag1_cont));
+    assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_cont));
+    assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_nested));
+    assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", deliveries_cont));
+
+    // Div 7 member: allowed on CorpSAG7 + nested CorpSAG7; DENIED on CorpSAG1 and CorpDeliveries.
+    assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_cont));
+    assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_nested));
+    assert!(!authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag1_cont));
+    assert!(!authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", deliveries_cont));
+
+    // Roleless member: DENIED on office and all division containers.
+    for target in [office_id, sag1_cont, sag7_cont, sag7_nested, deliveries_cont] {
+        assert!(!authorize_service_binding(&ctx, &roleless_sess, roleless_member, "invbroker", target));
+    }
+
+    // CEO: allowed across office, all divisions, and deliveries.
+    for target in [office_id, sag1_cont, sag7_cont, sag7_nested, deliveries_cont] {
+        assert!(authorize_service_binding(&ctx, &ceo_sess, ceo_id, "invbroker", target));
+    }
+
+    // `GetInventoryFromId` enforces the exact same per-division rule.
+    let st_bid = ctx.bind_object(&div1_sess, "invbroker", st_id).expect("bind station");
+    let st_entry = ctx.verify_bound_object(&div1_sess, st_bid).expect("verify station");
+    assert!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &div1_sess,
+            Some(&st_entry),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(sag1_cont), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .is_ok(),
+        "Div 1 member must open CorpSAG1 container via GetInventoryFromId"
+    );
+    assert_eq!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &div1_sess,
+            Some(&st_entry),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(sag7_cont), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InventoryNotAccessible",
+        "AUTHZ-48: Div 1 member must be rejected on CorpSAG7 via GetInventoryFromId"
+    );
+}
+
+#[test]
+fn authz_49_crab_beacon_single_clock_and_pve_crab_beacons_rule() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let deployer_id = 90_000_001_i64;
+    let outsider_id = 90_503_049_i64;
+    let beacon_id = 890_503_049_i64;
+    let now_u = ctx.now_unix();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            beacon_id,
+            InventoryItemRecord {
+                item_id: beacon_id,
+                type_id: crate::services::pve_crab_beacons::TYPE_CRAB_BEACON,
+                owner_id: deployer_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        // Scanning phase + huge sim_clock_sec: MUST NOT unlock loot based on sim_clock_sec (AUTHZ-49).
+        snap.pve_special_sites.sim_clock_sec = now_u + 100_000;
+        snap.crab_beacons.beacons.insert(
+            beacon_id,
+            CrabBeaconRecord {
+                beacon_id,
+                type_id: crate::services::pve_crab_beacons::TYPE_CRAB_BEACON,
+                deployer_char_id: deployer_id,
+                solar_system_id: sys_id,
+                position: [0.0; 3],
+                deployed_at_sec: now_u.saturating_sub(100),
+                phase: CrabBeaconPhase::Scanning,
+                linked_char_id: Some(deployer_id),
+                linked_ship_id: Some(100_000_001),
+                link_started_at_sec: 0,
+                link_completes_at_sec: 0,
+                scan_completes_at_sec: now_u + 60,
+                self_destruct_at_sec: now_u + 600,
+                waves_spawned: 1,
+                wave_npc_ball_ids: Vec::new(),
+                open_container_id: None,
+            },
+        );
+    });
+
+    let deployer_sess = SessionState {
+        session_id: 50_349,
+        user_id: Some(1),
+        character_id: Some(deployer_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(100_000_001),
+        role: ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+    let outsider_sess = SessionState {
+        session_id: 50_350,
+        user_id: Some(outsider_id as u64),
+        character_id: Some(outsider_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(100_000_002),
+        role: ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+
+    // During Scanning phase, neither deployer nor outsider may bind CRAB beacon (even with huge sim_clock_sec).
+    assert!(!authorize_service_binding(&ctx, &deployer_sess, deployer_id, "invbroker", beacon_id));
+    assert!(!authorize_service_binding(&ctx, &outsider_sess, outsider_id, "invbroker", beacon_id));
+
+    // In LootRestricted phase (now < self_destruct_at_sec), deployer is authorized read-pure; outsider is denied.
+    ctx.db.with_mut_snapshot(|snap| {
+        let b = snap.crab_beacons.beacons.get_mut(&beacon_id).unwrap();
+        b.phase = CrabBeaconPhase::LootRestricted;
+        b.scan_completes_at_sec = now_u.saturating_sub(10);
+        b.self_destruct_at_sec = now_u + 120;
+    });
+    let before = ctx.db.snapshot_tables();
+    assert!(authorize_service_binding(&ctx, &deployer_sess, deployer_id, "invbroker", beacon_id));
+    assert_eq!(ctx.db.snapshot_tables(), before, "CRAB auth check must stay read-pure");
+    assert!(!authorize_service_binding(&ctx, &outsider_sess, outsider_id, "invbroker", beacon_id));
+
+    // Once expired (self_destruct_at_sec <= now_unix), deployer is also denied.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.crab_beacons.beacons.get_mut(&beacon_id).unwrap().self_destruct_at_sec = now_u;
+    });
+    assert!(!authorize_service_binding(&ctx, &deployer_sess, deployer_id, "invbroker", beacon_id));
+}
+
+#[tokio::test]
+async fn authz_53_ownerless_type23_jetcan_enforces_2500m_range() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let jetcan_id = 890_503_053_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            jetcan_id,
+            InventoryItemRecord {
+                item_id: jetcan_id,
+                type_id: crate::services::fitting_containers_ships::TYPE_CARGO_CONTAINER_JETCAN,
+                owner_id: 0,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    let space_sess = SessionState {
+        session_id: 50_353,
+        user_id: Some(1),
+        character_id: Some(char_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(ship_id),
+        role: ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+    let sys_bid = ctx
+        .bind_object(&space_sess, "invbroker", i64::from(sys_id))
+        .expect("bind system invbroker");
+    let sys_entry = ctx.verify_bound_object(&space_sess, sys_bid).expect("verify sys");
+
+    // 1. No ball/position -> denied everywhere (bind, verify, GetInventoryFromId).
+    assert!(!authorize_service_binding(&ctx, &space_sess, char_id, "invbroker", jetcan_id));
+    assert_eq!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &space_sess,
+            Some(&sys_entry),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(jetcan_id), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InventoryNotAccessible"
+    );
+
+    // 2. Spawn ship at origin and jetcan at 1,000m -> within <= 2,500m allowed.
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    {
+        use eve_destiny::{Ball, DVec3, MovementMode};
+        let _ = sys_handle
+            .spawn_ball(Ball {
+                id: ship_id,
+                type_id: 587,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await;
+        let _ = sys_handle
+            .spawn_ball(Ball {
+                id: jetcan_id,
+                type_id: 23,
+                position: DVec3::new(1_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 1_000.0,
+                radius: 10.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await;
+    }
+    assert!(authorize_service_binding(&ctx, &space_sess, char_id, "invbroker", jetcan_id));
+    assert!(verify_service_binding_context(
+        &ctx,
+        &space_sess,
+        &make_entry("invbroker", jetcan_id, char_id)
+    ));
+    assert!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &space_sess,
+            Some(&sys_entry),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(jetcan_id), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .is_ok()
+    );
+
+    // 3. Move jetcan to 3,000m (edge > 2,500m) -> denied for bind, verify, and GetInventoryFromId (AUTHZ-53).
+    let _ = sys_handle
+        .set_ball_position(jetcan_id, eve_destiny::DVec3::new(3_000.0, 0.0, 0.0))
+        .await;
+    assert!(!authorize_service_binding(&ctx, &space_sess, char_id, "invbroker", jetcan_id));
+    assert!(!verify_service_binding_context(
+        &ctx,
+        &space_sess,
+        &make_entry("invbroker", jetcan_id, char_id)
+    ));
+    assert_eq!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &space_sess,
+            Some(&sys_entry),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(jetcan_id), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InventoryNotAccessible"
+    );
+}
+
+#[test]
+fn authz_55_all_36_bindable_services_invalidation_derived_from_descriptor() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let other_sys = 30_000_144_u32;
+    let st_id = 60_003_760_i64;
+    let other_st = 60_008_494_i64;
+    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let war_other = 777_503_055_i64;
+    let war_mine = 777_503_056_i64;
+    let valid_agent = *ctx.sde.agents.keys().next().expect("SDE agent") as i64;
+    let jita_planet = ctx.sde.solar_systems[&sys_id].planet_ids[0];
+    let other_planet = ctx.sde.solar_systems[&other_sys].planet_ids[0];
+    let colony_planet = 40_503_055_i64;
+    let tourney_match = 55_503_055_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.wars.insert(
+            war_other,
+            WarRecord {
+                war_id: war_other,
+                aggressor_corp_id: 98_999_001,
+                defender_corp_id: 98_999_002,
+                mutual: false,
+                started_unix: 1,
+                active: true,
+            },
+        );
+        snap.wars.insert(
+            war_mine,
+            WarRecord {
+                war_id: war_mine,
+                aggressor_corp_id: corp_id,
+                defender_corp_id: 98_999_002,
+                mutual: false,
+                started_unix: 1,
+                active: true,
+            },
+        );
+        snap.planetary_colonies.insert(
+            (char_id, colony_planet),
+            PlanetaryColonyRecord {
+                planet_id: colony_planet,
+                owner_id: char_id,
+                solar_system_id: other_sys,
+                command_center_level: 1,
+                pins_count: 0,
+                extracted_commodities: Default::default(),
+                last_extracted_unix: 0,
+            },
+        );
+        snap.tourney_state.matches.insert(
+            tourney_match,
+            eve_db::TourneyMatch::new(tourney_match, 1, i64::from(sys_id), 100, 600, 120, 1),
+        );
+    });
+
+    // Every one of the 10 previously omitted services now has explicit descriptor-driven invalidation:
+    // 1. skillMgr2 / charMgr / jumpCloneSvc: stale location invalidated on jump/dock; char_id & 0 preserved.
+    for svc in ["skillMgr2", "charMgr", "jumpCloneSvc"] {
+        assert!(should_invalidate_bound_object(
+            &ctx,
+            &make_entry(svc, i64::from(other_sys), char_id),
+            sys_id,
+            None,
+            "stargate_jump"
+        ));
+        assert!(should_invalidate_bound_object(
+            &ctx,
+            &make_entry(svc, other_st, char_id),
+            sys_id,
+            Some(st_id),
+            "dock"
+        ));
+        assert!(!should_invalidate_bound_object(
+            &ctx,
+            &make_entry(svc, char_id, char_id),
+            sys_id,
+            Some(st_id),
+            "dock"
+        ));
+        assert!(!should_invalidate_bound_object(
+            &ctx,
+            &make_entry(svc, 0, char_id),
+            sys_id,
+            None,
+            "stargate_jump"
+        ));
+    }
+    // 2. planetMgr: remote non-colony planet invalidated on jump; current-system planet & own colony preserved.
+    assert!(should_invalidate_bound_object(
+        &ctx,
+        &make_entry("planetMgr", other_planet, char_id),
+        sys_id,
+        None,
+        "stargate_jump"
+    ));
+    assert!(!should_invalidate_bound_object(
+        &ctx,
+        &make_entry("planetMgr", jita_planet, char_id),
+        sys_id,
+        None,
+        "stargate_jump"
+    ));
+    assert!(!should_invalidate_bound_object(
+        &ctx,
+        &make_entry("planetMgr", colony_planet, char_id),
+        sys_id,
+        None,
+        "stargate_jump"
+    ));
+    // 3. trademgr: stale remote station invalidated on jump/undock; current station preserved.
+    assert!(should_invalidate_bound_object(
+        &ctx,
+        &make_entry("trademgr", other_st, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
+    assert!(!should_invalidate_bound_object(
+        &ctx,
+        &make_entry("trademgr", st_id, char_id),
+        sys_id,
+        Some(st_id),
+        "dock"
+    ));
+    // 4. warStatisticMgr: war caller no longer participates in invalidated on corp_change; own war preserved.
+    assert!(should_invalidate_bound_object(
+        &ctx,
+        &make_entry("warStatisticMgr", war_other, char_id),
+        sys_id,
+        Some(st_id),
+        "corp_change"
+    ));
+    assert!(!should_invalidate_bound_object(
+        &ctx,
+        &make_entry("warStatisticMgr", war_mine, char_id),
+        sys_id,
+        Some(st_id),
+        "corp_change"
+    ));
+    // 5. populationCap: wrong char_id invalidated; own char_id preserved.
+    assert!(should_invalidate_bound_object(
+        &ctx,
+        &make_entry("populationCap", char_id + 1, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
+    assert!(!should_invalidate_bound_object(
+        &ctx,
+        &make_entry("populationCap", char_id, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
+    // 6. i2: non-positive invalidated; positive preserved.
+    assert!(should_invalidate_bound_object(
+        &ctx,
+        &make_entry("i2", 0, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
+    assert!(!should_invalidate_bound_object(
+        &ctx,
+        &make_entry("i2", 1, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
+    // 7. agentMgr: invalid agent ID invalidated; valid SDE agent preserved.
+    assert!(should_invalidate_bound_object(
+        &ctx,
+        &make_entry("agentMgr", 999_999_999, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
+    assert!(!should_invalidate_bound_object(
+        &ctx,
+        &make_entry("agentMgr", valid_agent, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
+    // 8. tourneyMgr: nonexistent match invalidated; existing match preserved.
+    assert!(should_invalidate_bound_object(
+        &ctx,
+        &make_entry("tourneyMgr", 99_999_999, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
+    assert!(!should_invalidate_bound_object(
+        &ctx,
+        &make_entry("tourneyMgr", tourney_match, char_id),
+        sys_id,
+        None,
+        "undock"
+    ));
 }

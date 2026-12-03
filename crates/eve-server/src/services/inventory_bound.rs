@@ -262,13 +262,10 @@ pub fn handle(
             // calls `sm.GetService('invCache').GetInventoryFromId(shipID).GetAvailableTurretSlots()`
             // and compares `numberOfFreeSlots >= 2`.
             if bound_entry.is_some_and(|b| b.is_simulated_stub)
-                || resolve_legacy_or_dynamic_ship_stub_type_id(
+                || crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
                     ctx,
                     char_id,
                     location_id,
-                    true,
-                    session.station_id.or(session.structure_id).is_some(),
-                    session.ship_id,
                 )
                 .is_some()
             {
@@ -328,54 +325,11 @@ pub fn handle(
                 && session.solar_system_id.map(i64::from) == Some(location_id);
             let at_location = docked == Some(location_id) || in_bound_system;
             let hangar_loc_id = docked.filter(|_| at_location).unwrap_or(location_id);
-            let is_storage_auth = if docked.is_none() && session.solar_system_id.is_some() {
-                let sys_id = session.solar_system_id.unwrap();
-                let (authorized, has_inv, live_ok) = ctx.db.with_snapshot(|snap| {
-                    let authorized = snap
-                        .combat_crimewatch_state
-                        .authorized_shipping_storage
-                        .contains(&(item_id, char_id));
-                    if !authorized {
-                        return (false, false, false);
-                    }
-                    let it = snap.items.get(&item_id);
-                    let has_cap = it.and_then(|it| ctx.sde.types.get(&it.type_id)).map(|t| t.capacity > 0.0).unwrap_or(false);
-                    let owner = it.map(|i| i.owner_id).unwrap_or(0);
-                    let auth = session.has_gm_role()
-                        || owner == char_id
-                        || owner == 0
-                        || snap.fleets.values().any(|f| f.members.contains(&char_id) && f.members.contains(&owner));
-                    (true, has_cap, auth)
-                });
-                if authorized && has_inv && live_ok {
-                    let ship_id = session.ship_id.unwrap_or(0);
-                    ctx.systems
-                        .get_handle(sys_id)
-                        .and_then(|sys_handle| {
-                            let ship_pos = sys_handle.get_ball_position_sync(ship_id)?;
-                            let unit_pos = sys_handle.get_ball_position_sync(item_id)?;
-                            Some(ship_pos.distance(unit_pos) <= 5_000.0)
-                        })
-                        .unwrap_or(false)
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+            let is_storage_auth = docked.is_none()
+                && is_authorized_shipping_storage_in_space(ctx, session, char_id, item_id);
             let is_missing_dynamic_ship_stub =
                 crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
                     ctx, char_id, item_id,
-                )
-                .is_some();
-            let is_missing_removed_starter_stub = !is_missing_dynamic_ship_stub
-                && resolve_legacy_or_dynamic_ship_stub_type_id(
-                    ctx,
-                    char_id,
-                    item_id,
-                    true,
-                    docked.is_some(),
-                    session.ship_id,
                 )
                 .is_some();
             let is_structure = ctx
@@ -391,7 +345,6 @@ pub fn handle(
             let is_live_simulated_stub = item_id != char_id
                 && !is_storage_auth
                 && !is_missing_dynamic_ship_stub
-                && !is_missing_removed_starter_stub
                 && !is_structure
                 && !is_station
                 && solar_system_id_opt.is_none()
@@ -400,7 +353,6 @@ pub fn handle(
             let item_exists = item_id == char_id
                 || is_storage_auth
                 || is_missing_dynamic_ship_stub
-                || is_missing_removed_starter_stub
                 || is_live_simulated_stub
                 || is_structure
                 || is_station
@@ -427,22 +379,7 @@ pub fn handle(
                 Err(e) => return Some(Err(e)),
             };
             let foreign_ship_pos_pair = if docked.is_none() {
-                session.solar_system_id.and_then(|sys_id| {
-                    let caller_ship = session.ship_id.unwrap_or(0);
-                    let ball_target = ctx
-                        .db
-                        .with_snapshot(|snap| {
-                            resolve_foreign_ship_bay_ball_target_in_snap(ctx, snap, char_id, item_id)
-                        })
-                        .unwrap_or(item_id);
-                    ctx.systems
-                        .get_handle(sys_id)
-                        .and_then(|sys_handle| {
-                            sys_handle
-                                .get_ball_position_sync(caller_ship)
-                                .zip(sys_handle.get_ball_position_sync(ball_target))
-                        })
-                })
+                resolve_foreign_ship_bay_pos_pair(ctx, session, char_id, item_id)
             } else {
                 None
             };
@@ -451,10 +388,10 @@ pub fn handle(
             let solar_system_accessible = session.station_id.is_none()
                 && solar_system_id_opt.is_some_and(|sid| session.solar_system_id == Some(sid))
                 && at_location;
+            let now_unix = ctx.now_unix();
             let accessible = item_id == char_id
                 || is_storage_auth
                 || is_missing_dynamic_ship_stub
-                || (is_missing_removed_starter_stub && at_location)
                 || (is_live_simulated_stub && at_location)
                 || station_accessible
                 || solar_system_accessible
@@ -475,8 +412,13 @@ pub fn handle(
                         }
                         let t_opt = ctx.sde.types.get(&it.type_id);
                         let has_inventory = crab_allowed
-                            || it.type_id == 27
-                            || t_opt.is_some_and(|t| t.capacity > 0.0 || matches!(t.category_id, 6 | 23));
+                            || it.type_id
+                                == crate::services::fitting_containers_ships::TYPE_CORP_OFFICE
+                            || t_opt.is_some_and(|t| {
+                                t.capacity > 0.0
+                                    || t.category_id == cat_ids::SHIP
+                                    || t.category_id == cat_ids::STARBASE
+                            });
                         if !has_inventory {
                             return false;
                         }
@@ -494,33 +436,22 @@ pub fn handle(
                         ) {
                             return true;
                         }
-                        let corp_office_authorized = snap
+                        let corp_item_authorized = snap
                             .characters
                             .get(&char_id)
                             .map(|c| c.corporation_id)
                             .is_some_and(|cid| {
                             cid > 0
                                 && it.owner_id == cid
-                                && (it.type_id != 27 || {
-                                    let (is_ceo, role_mask) =
-                                        get_effective_corp_roles_at_location_in_snap_at(
-                                            snap,
-                                            cid,
-                                            char_id,
-                                            docked.or(Some(it.location_id)),
-                                            ctx.now_unix(),
-                                        );
-                                    is_ceo
-                                        || crate::router::binding_auth::has_corp_hangar_or_director_role(
-                                            role_mask,
-                                        )
-                                })
+                                && crate::router::binding_auth::has_corp_role_for_inventory_item_in_snap(
+                                    ctx, snap, cid, char_id, it, docked, now_unix,
+                                )
                         });
                         let is_open_space_container =
-                            docked.is_none() && it.type_id == 23 && it.owner_id == 0;
+                            is_open_space_jetcan_in_range_in_snap(ctx, snap, session, it, docked);
                         if crab_allowed
                             || it.owner_id == char_id
-                            || corp_office_authorized
+                            || corp_item_authorized
                             || is_open_space_container
                             || session.has_gm_role()
                         {
@@ -627,6 +558,95 @@ pub fn handle(
     }
 }
 
+/// Authoritative shipping-storage range & ownership check shared by `inventory_bound` and
+/// `router::binding_auth` (`AUTHZ-52`, `AUTHZ-54`).
+pub(crate) fn is_authorized_shipping_storage_in_space(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    object_id: i64,
+) -> bool {
+    let Some(sys_id) = session.solar_system_id else {
+        return false;
+    };
+    let (authorized, has_cap, owner_ok) = ctx.db.with_snapshot(|snap| {
+        let authorized = snap
+            .combat_crimewatch_state
+            .authorized_shipping_storage
+            .contains(&(object_id, char_id));
+        if !authorized {
+            return (false, false, false);
+        }
+        let it = snap.items.get(&object_id);
+        let has_cap = it
+            .and_then(|item| ctx.sde.types.get(&item.type_id))
+            .is_some_and(|t| t.capacity > 0.0);
+        let owner = it.map(|i| i.owner_id).unwrap_or(0);
+        let auth = session.has_gm_role()
+            || owner == char_id
+            || owner == 0
+            || crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
+                snap,
+                Some(session),
+                char_id,
+                owner,
+            );
+        (true, has_cap, auth)
+    });
+    if !(authorized && has_cap && owner_ok) {
+        return false;
+    }
+    let ship_id = session.ship_id.unwrap_or(0);
+    ctx.systems
+        .get_handle(sys_id)
+        .and_then(|sys_handle| {
+            let ship_pos = sys_handle.get_ball_position_sync(ship_id)?;
+            let unit_pos = sys_handle.get_ball_position_sync(object_id)?;
+            Some(
+                ship_pos.distance(unit_pos)
+                    <= crate::services::fitting_containers_ships::MAX_SHIPPING_STORAGE_RANGE_M,
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Checks whether an ownerless in-space cargo container (`type_id == 23`, `owner_id == 0`) is in
+/// the caller's solar system and within `MAX_IN_SPACE_CONTAINER_RANGE_M` (`2,500m`, `AUTHZ-53`).
+pub(crate) fn is_open_space_jetcan_in_range_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    session: &SessionState,
+    it: &eve_db::InventoryItemRecord,
+    docked: Option<i64>,
+) -> bool {
+    if docked.is_some()
+        || it.type_id != crate::services::fitting_containers_ships::TYPE_CARGO_CONTAINER_JETCAN
+        || it.owner_id != 0
+    {
+        return false;
+    }
+    let Some(sys_id) = session.solar_system_id else {
+        return false;
+    };
+    if it.location_id != i64::from(sys_id) {
+        return false;
+    }
+    let Some(caller_ship) = session.ship_id.filter(|&id| id > 0) else {
+        return false;
+    };
+    crate::services::fitting_containers_ships::edge_distance_in_space_snap(
+        ctx,
+        snap,
+        sys_id,
+        caller_ship,
+        it.item_id,
+        it.type_id,
+    )
+    .is_some_and(|dist| {
+        dist <= crate::services::fitting_containers_ships::MAX_IN_SPACE_CONTAINER_RANGE_M
+    })
+}
+
 fn resolve_foreign_ship_bay_ball_target_in_snap(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
@@ -635,7 +655,7 @@ fn resolve_foreign_ship_bay_ball_target_in_snap(
 ) -> Option<i64> {
     let it = snap.items.get(&item_id)?;
     let t = ctx.sde.types.get(&it.type_id)?;
-    if t.category_id == 6 && it.owner_id != char_id {
+    if t.category_id == cat_ids::SHIP && it.owner_id != char_id {
         return Some(it.item_id);
     }
     if crate::services::fitting_containers_ships::is_container_group(t.group_id, it.type_id) {
@@ -647,8 +667,34 @@ fn resolve_foreign_ship_bay_ball_target_in_snap(
     None
 }
 
+/// Resolves `(caller_ship_pos, foreign_host_ship_pos)` in the active solar system (`AUTHZ-50`).
+pub(crate) fn resolve_foreign_ship_bay_pos_pair(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    object_id: i64,
+) -> Option<(glam::DVec3, glam::DVec3)> {
+    let sys_id = session.solar_system_id?;
+    let caller_ship = session.ship_id.unwrap_or(0);
+    let ball_target = ctx
+        .db
+        .with_snapshot(|snap| {
+            resolve_foreign_ship_bay_ball_target_in_snap(ctx, snap, char_id, object_id)
+        })
+        .unwrap_or(object_id);
+    ctx.systems
+        .get_handle(sys_id)
+        .and_then(|sys_handle| {
+            sys_handle
+                .get_ball_position_sync(caller_ship)
+                .zip(sys_handle.get_ball_position_sync(ball_target))
+        })
+}
+
+/// Single authoritative foreign ship bay (SMA / Fleet Hangar) and nested container reachability
+/// check shared by `inventory_bound` and `router::binding_auth` (`AUTHZ-46`, `AUTHZ-50`, `AUTHZ-52`, `AUTHZ-54`).
 #[allow(clippy::too_many_arguments)]
-fn is_foreign_ship_bay_or_nested_container_reachable_in_snap(
+pub(crate) fn is_foreign_ship_bay_or_nested_container_reachable_in_snap(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     session: &SessionState,
@@ -660,39 +706,68 @@ fn is_foreign_ship_bay_or_nested_container_reachable_in_snap(
     foreign_ship_pos_pair: Option<(glam::DVec3, glam::DVec3)>,
     allow_departed_location: bool,
 ) -> bool {
+    use crate::services::fitting_containers_ships::{
+        ATTR_FLEET_HANGAR_CAPACITY, ATTR_SHIP_MAINTENANCE_BAY_CAPACITY,
+        MAX_IN_SPACE_CONTAINER_RANGE_M,
+    };
     let Some(t) = ctx.sde.types.get(&it.type_id) else {
         return false;
     };
-    let (host_ship, host_type, check_sma, check_fh) = if t.category_id == 6 && it.owner_id != char_id {
-        let has_sma = t.default_attributes.get(&908).copied().unwrap_or(0.0) > 0.0;
-        let has_fh = t.default_attributes.get(&912).copied().unwrap_or(0.0) > 0.0;
-        if !has_sma && !has_fh {
-            return false;
-        }
-        (it, t, has_sma, has_fh)
-    } else if crate::services::fitting_containers_ships::is_container_group(t.group_id, it.type_id) {
-        let Some((host, entry_flag)) =
-            find_ship_bay_ancestor_in_snap(ctx, snap, it.location_id, it.flag as u16)
-        else {
+    let (host_ship, host_type, check_sma, check_fh) =
+        if t.category_id == cat_ids::SHIP && it.owner_id != char_id {
+            let has_sma = t
+                .default_attributes
+                .get(&ATTR_SHIP_MAINTENANCE_BAY_CAPACITY)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0;
+            let has_fh = t
+                .default_attributes
+                .get(&ATTR_FLEET_HANGAR_CAPACITY)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0;
+            if !has_sma && !has_fh {
+                return false;
+            }
+            (it, t, has_sma, has_fh)
+        } else if crate::services::fitting_containers_ships::is_container_group(t.group_id, it.type_id)
+        {
+            let Some((host, entry_flag)) =
+                find_ship_bay_ancestor_in_snap(ctx, snap, it.location_id, it.flag as u16)
+            else {
+                return false;
+            };
+            if host.owner_id == char_id {
+                return false;
+            }
+            let Some(ht) = ctx.sde.types.get(&host.type_id) else {
+                return false;
+            };
+            let is_sma = entry_flag == InventoryFlag::ShipHangar as u16
+                || entry_flag == InventoryFlag::SpecializedShipHold as u16;
+            let is_fh = entry_flag == InventoryFlag::FleetHangar as u16;
+            let has_sma = is_sma
+                && ht
+                    .default_attributes
+                    .get(&ATTR_SHIP_MAINTENANCE_BAY_CAPACITY)
+                    .copied()
+                    .unwrap_or(0.0)
+                    > 0.0;
+            let has_fh = is_fh
+                && ht
+                    .default_attributes
+                    .get(&ATTR_FLEET_HANGAR_CAPACITY)
+                    .copied()
+                    .unwrap_or(0.0)
+                    > 0.0;
+            if !has_sma && !has_fh {
+                return false;
+            }
+            (host, ht, has_sma, has_fh)
+        } else {
             return false;
         };
-        if host.owner_id == char_id {
-            return false;
-        }
-        let Some(ht) = ctx.sde.types.get(&host.type_id) else {
-            return false;
-        };
-        let is_sma = matches!(entry_flag, 90 | 138);
-        let is_fh = entry_flag == 155;
-        let has_sma = is_sma && ht.default_attributes.get(&908).copied().unwrap_or(0.0) > 0.0;
-        let has_fh = is_fh && ht.default_attributes.get(&912).copied().unwrap_or(0.0) > 0.0;
-        if !has_sma && !has_fh {
-            return false;
-        }
-        (host, ht, has_sma, has_fh)
-    } else {
-        return false;
-    };
 
     let acl_ok = session.has_gm_role()
         || (check_sma
@@ -704,22 +779,35 @@ fn is_foreign_ship_bay_or_nested_container_reachable_in_snap(
                 snap, char_id, host_ship.item_id, host_ship.owner_id, false, None,
             ))
         || (it.item_id == host_ship.item_id && {
-            let cfg = crate::services::fitting_containers_ships::ship_access_config_snap(snap, host_ship.item_id);
+            let cfg = crate::services::fitting_containers_ships::ship_access_config_snap(
+                snap,
+                host_ship.item_id,
+            );
             cfg.password.as_deref().is_some_and(|p| !p.is_empty()) && {
-                let in_same_fleet = snap
-                    .fleets
-                    .values()
-                    .any(|fl| fl.members.contains(&char_id) && fl.members.contains(&host_ship.owner_id));
+                let in_same_fleet = crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
+                    snap,
+                    Some(session),
+                    char_id,
+                    host_ship.owner_id,
+                );
                 let c1 = snap.characters.get(&char_id).map(|c| c.corporation_id);
-                let c2 = snap.characters.get(&host_ship.owner_id).map(|c| c.corporation_id).or_else(|| {
-                    snap.corporations
-                        .contains_key(&host_ship.owner_id)
-                        .then_some(host_ship.owner_id)
-                });
-                let same_corp = c1.is_some_and(|cid| cid > 0 && (cid == host_ship.owner_id || c2 == Some(cid)));
-                (check_sma && ((in_same_fleet && cfg.allow_fleet_smb) || (same_corp && cfg.allow_corp_smb)))
+                let c2 = snap
+                    .characters
+                    .get(&host_ship.owner_id)
+                    .map(|c| c.corporation_id)
+                    .or_else(|| {
+                        snap.corporations
+                            .contains_key(&host_ship.owner_id)
+                            .then_some(host_ship.owner_id)
+                    });
+                let same_corp = c1
+                    .is_some_and(|cid| cid > 0 && (cid == host_ship.owner_id || c2 == Some(cid)));
+                (check_sma
+                    && ((in_same_fleet && cfg.allow_fleet_smb)
+                        || (same_corp && cfg.allow_corp_smb)))
                     || (check_fh
-                        && ((in_same_fleet && cfg.allow_fleet_hangar) || (same_corp && cfg.allow_corp_hangar)))
+                        && ((in_same_fleet && cfg.allow_fleet_hangar)
+                            || (same_corp && cfg.allow_corp_hangar)))
             }
         });
     if !acl_ok {
@@ -749,7 +837,9 @@ fn is_foreign_ship_bay_or_nested_container_reachable_in_snap(
                 .map(|(&a, &b)| (glam::DVec3::from(a), glam::DVec3::from(b)))
         });
         pos_pair
-            .map(|(a, b)| (a.distance(b) - ship_r - caller_r).max(0.0) <= 2_500.0)
+            .map(|(a, b)| {
+                (a.distance(b) - ship_r - caller_r).max(0.0) <= MAX_IN_SPACE_CONTAINER_RANGE_M
+            })
             .unwrap_or(false)
     } else {
         false
@@ -764,12 +854,13 @@ fn build_ship_stub_self_inv_row(
     object_id: i64,
     stub_type_id: u32,
 ) -> Result<PyRep, BridgeRpcError> {
-    let (group_id, category_id, type_name) = ctx
-        .sde
-        .types
-        .get(&stub_type_id)
-        .map(|t| (i64::from(t.group_id), i64::from(t.category_id), t.name.clone()))
-        .unwrap_or((29, 6, String::new()));
+    let Some(t) = ctx.sde.types.get(&stub_type_id) else {
+        return Err(fake_item_not_found_err(format!(
+            "Stub ship typeID {stub_type_id} for inventory {object_id} not found in SDE"
+        )));
+    };
+    let (group_id, category_id, type_name) =
+        (i64::from(t.group_id), i64::from(t.category_id), t.name.clone());
     let loc_id_opt = session
         .station_id
         .or(session.structure_id)
@@ -838,22 +929,7 @@ fn self_inv_item(
         }
         let docked = session.station_id.or(session.structure_id);
         let foreign_ship_pos_pair = if docked.is_none() {
-            session.solar_system_id.and_then(|sys_id| {
-                let caller_ship = session.ship_id.unwrap_or(0);
-                let ball_target = ctx
-                    .db
-                    .with_snapshot(|snap| {
-                        resolve_foreign_ship_bay_ball_target_in_snap(ctx, snap, char_id, object_id)
-                    })
-                    .unwrap_or(object_id);
-                ctx.systems
-                    .get_handle(sys_id)
-                    .and_then(|sys_handle| {
-                        sys_handle
-                            .get_ball_position_sync(caller_ship)
-                            .zip(sys_handle.get_ball_position_sync(ball_target))
-                    })
-            })
+            resolve_foreign_ship_bay_pos_pair(ctx, session, char_id, object_id)
         } else {
             None
         };
@@ -977,14 +1053,11 @@ fn self_inv_item(
                 ]));
             }
         }
-        if let Some(stub_type_id) = resolve_legacy_or_dynamic_ship_stub_type_id(
-            ctx,
-            char_id,
-            object_id,
-            session.user_id.is_some() && Some(char_id) == session.character_id,
-            session.station_id.or(session.structure_id).is_some(),
-            session.ship_id,
-        ) {
+        if let Some(stub_type_id) =
+            crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+                ctx, char_id, object_id,
+            )
+        {
             return build_ship_stub_self_inv_row(ctx, session, &header, char_id, object_id, stub_type_id);
         }
     }
@@ -995,15 +1068,40 @@ fn self_inv_item(
     })
 }
 
-/// Returns `true` when `id` already identifies any live world entity in `snap`.
+/// Authoritative registry check returning `true` when `id` identifies any live world entity
+/// across all entity-ID tables in `WorldStateSnapshot` (`AUTHZ-31`).
 pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
     snap.items.contains_key(&id)
+        || snap.transient_items.contains_key(&id)
         || snap.structures.contains_key(&id)
         || snap.characters.contains_key(&id)
         || snap.corporations.contains_key(&id)
         || snap.alliances.contains_key(&id)
         || snap.wars.contains_key(&id)
         || snap.fleets.contains_key(&id)
+        || snap.bookmarks.contains_key(&id)
+        || snap.bookmark_folders.contains_key(&id)
+        || snap.contracts.contains_key(&id)
+        || snap.market_orders.contains_key(&id)
+        || snap.market_transactions.contains_key(&id)
+        || snap.industry_jobs.contains_key(&id)
+        || snap.saved_fittings.contains_key(&id)
+        || snap.corp_projects.contains_key(&id)
+        || snap.killmails.contains_key(&id)
+        || snap.kill_rights.contains_key(&id)
+        || snap.asteroids.contains_key(&id)
+        || snap.moon_extractions.contains_key(&id)
+        || snap.auto_moon_miners.contains_key(&id)
+        || snap.crab_beacons.beacons.contains_key(&id)
+        || snap.starbase_settings.contains_key(&id)
+        || snap.corp_vote_cases.contains_key(&id)
+        || snap.owner_notes.contains_key(&id)
+        || snap.mails.contains_id(id)
+        || snap.wallet_journal.contains_id(id)
+        || snap
+            .planetary_colonies
+            .keys()
+            .any(|&(_, planet_id)| planet_id == id)
 }
 
 /// Registered read-only synthetic ship/structure inventory handle (`GH #1631`).
@@ -1145,9 +1243,16 @@ fn is_stub_id_free_in_world_snap(snap: &eve_db::WorldStateSnapshot, item_id: i64
 
 fn is_stub_candidate_free_in_snap(ctx: &ServerContext, cand: i64) -> bool {
     let in_sde = ctx.sde.stations.contains_key(&cand)
-        || u32::try_from(cand)
-            .ok()
-            .is_some_and(|sid| ctx.sde.solar_systems.contains_key(&sid));
+        || ctx.sde.celestial_system_by_id.contains_key(&cand)
+        || ctx.sde.stars.contains_key(&cand)
+        || ctx.sde.jumps.contains_key(&cand)
+        || ctx.sde.npc_corporations.contains_key(&cand)
+        || ctx.sde.agents.contains_key(&cand)
+        || u32::try_from(cand).ok().is_some_and(|id| {
+            ctx.sde.solar_systems.contains_key(&id)
+                || ctx.sde.constellations.contains_key(&id)
+                || ctx.sde.regions.contains_key(&id)
+        });
     if in_sde {
         return false;
     }
@@ -1523,52 +1628,9 @@ pub(crate) fn is_live_simulated_ship_stub_for_session(
     lookup_simulated_ship_stub_type_id_for_session(ctx, session, char_id, item_id).is_some()
 }
 
-pub(crate) fn resolve_legacy_or_dynamic_ship_stub_type_id(
-    ctx: &ServerContext,
-    char_id: i64,
-    item_id: i64,
-    authenticated: bool,
-    is_docked: bool,
-    active_ship_id: Option<i64>,
-) -> Option<u32> {
-    if let Some(tid) =
-        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
-            ctx, char_id, item_id,
-        )
-    {
-        return Some(tid);
-    }
-    if !authenticated
-        || !ctx.feature_flags_snapshot().seed_demo
-        || !matches!(
-            (char_id, item_id),
-            (90_000_001, 100_000_001) | (90_000_002, 100_000_002)
-        )
-    {
-        return None;
-    }
-    ctx.db.with_snapshot(|snap| {
-        if snapshot_contains_entity_id(snap, item_id) {
-            return None;
-        }
-        if is_docked {
-            return Some(587);
-        }
-        let active_non_capsule = active_ship_id
-            .and_then(|sid| snap.items.get(&sid))
-            .is_some_and(|ship| ship.type_id != 670);
-        active_non_capsule.then_some(587)
-    })
-}
-
-/// Resolves a stub ship `type_id` for a missing ship inventory handle (`GH #803` dynamic ships,
-/// stale removed demo starter Rifter `100_000_001` / `100_000_002` `GH #1371`, and V24 simulated
-/// fitting stubs `GH #1631`).
-///
-/// For the legacy demo starter ships, only returns a Rifter (`587`) stub when `seed_demo` is
-/// enabled, `item_id` does not collide with any live world entity table, and the authenticated
-/// owner is either docked or piloting a different non-capsule hull so non-demo servers and
-/// in-space post-ship-loss capsule checks continue raising `FakeItemNotFound`.
+/// Resolves a stub ship `type_id` for a missing ship inventory handle (`GH #803` dynamically
+/// spawned destroyed ships and `GH #1631` V24 simulated fitting stubs; hardcoded demo starter ship
+/// fabrication removed per `AUTHZ-29`).
 #[cfg(test)]
 pub(crate) fn resolve_missing_ship_stub_type_id(
     ctx: &ServerContext,
@@ -1576,16 +1638,13 @@ pub(crate) fn resolve_missing_ship_stub_type_id(
     item_id: i64,
     authenticated: bool,
     is_docked: bool,
-    active_ship_id: Option<i64>,
+    _active_ship_id: Option<i64>,
 ) -> Option<u32> {
-    if let Some(tid) = resolve_legacy_or_dynamic_ship_stub_type_id(
-        ctx,
-        char_id,
-        item_id,
-        authenticated,
-        is_docked,
-        active_ship_id,
-    ) {
+    if let Some(tid) =
+        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+            ctx, char_id, item_id,
+        )
+    {
         return Some(tid);
     }
     if !authenticated {
@@ -1605,14 +1664,11 @@ pub(crate) fn resolve_missing_ship_stub_type_id_for_session(
 ) -> Option<u32> {
     let authenticated = session.user_id.is_some() && Some(char_id) == session.character_id;
     let is_docked = session.station_id.or(session.structure_id).is_some();
-    if let Some(tid) = resolve_legacy_or_dynamic_ship_stub_type_id(
-        ctx,
-        char_id,
-        item_id,
-        authenticated,
-        is_docked,
-        session.ship_id,
-    ) {
+    if let Some(tid) =
+        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+            ctx, char_id, item_id,
+        )
+    {
         return Some(tid);
     }
     if !authenticated {

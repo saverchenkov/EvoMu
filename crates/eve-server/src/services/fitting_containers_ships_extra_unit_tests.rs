@@ -777,18 +777,36 @@ async fn containers_ops_clear_charges_fit_fitting_alsc_retrieve_password_and_ite
         PyRep::List(vec![])
     );
 
-    // RetrievePassword + HasExistingPasswordSet
+    // RetrievePassword + HasExistingPasswordSet (bound wire shape, AUTHZ-23)
+    let bound_corp_cont = BoundObjectEntry {
+        bound_id: 701,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "invbroker".into(),
+        object_id: corp_cont_id,
+        oid_str: "N=1:701".into(),
+        ref_id: 701,
+        is_simulated_stub: false,
+    };
+    let bound_ship = BoundObjectEntry {
+        bound_id: 702,
+        object_id: ship_id,
+        oid_str: "N=1:702".into(),
+        ref_id: 702,
+        ..bound_corp_cont.clone()
+    };
     ctx.db.with_mut_snapshot(|snap| {
         set_container_password_snap(snap, corp_cont_id, 1, "genpw", 0).unwrap();
         set_container_password_snap(snap, corp_cont_id, 2, "cfgpw", 0).unwrap();
     });
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "HasExistingPasswordSet", &[PyRep::Integer(corp_cont_id), PyRep::Integer(2)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_corp_cont), "invbroker", "HasExistingPasswordSet", &[PyRep::Integer(2)], &kw)
             .await.unwrap().unwrap(),
         PyRep::Bool(true)
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[PyRep::Integer(corp_cont_id), PyRep::Integer(3)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_corp_cont), "invbroker", "RetrievePassword", &[PyRep::Integer(3)], &kw)
             .await.unwrap().unwrap_err().code,
         "InvalidPasswordType"
     );
@@ -802,7 +820,7 @@ async fn containers_ops_clear_charges_fit_fitting_alsc_retrieve_password_and_ite
         snap.corp_role_assignments.remove(&(corp_id, char_id));
     });
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[PyRep::Integer(corp_cont_id), PyRep::Integer(1)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_corp_cont), "invbroker", "RetrievePassword", &[PyRep::Integer(1)], &kw)
             .await.unwrap().unwrap_err().code,
         "CorpRoleRequired"
     );
@@ -812,17 +830,17 @@ async fn containers_ops_clear_charges_fit_fitting_alsc_retrieve_password_and_ite
     sess.corp_role = eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG;
     ctx.sync_session(&mut sess);
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[PyRep::Integer(corp_cont_id), PyRep::Integer(2)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_corp_cont), "invbroker", "RetrievePassword", &[PyRep::Integer(2)], &kw)
             .await.unwrap().unwrap(),
         PyRep::String("cfgpw".into())
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[PyRep::Integer(corp_cont_id), PyRep::Integer(1)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_corp_cont), "invbroker", "RetrievePassword", &[PyRep::Integer(1)], &kw)
             .await.unwrap().unwrap(),
         PyRep::String("genpw".into())
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[PyRep::Integer(ship_id), PyRep::Integer(1)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_ship), "invbroker", "RetrievePassword", &[PyRep::Integer(1)], &kw)
             .await.unwrap().unwrap_err().code,
         "ContainerDoesNotSupportPassword"
     );
@@ -1599,18 +1617,21 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
             .await.unwrap().unwrap(),
         PyRep::String("secret".into())
     );
+    let bound_zero = BoundObjectEntry { object_id: 0, ..bound_pw.clone() };
+    let bound_missing = BoundObjectEntry { object_id: 9_999_999, ..bound_pw.clone() };
+    let bound_other_depot = BoundObjectEntry { object_id: other_depot_id, ..bound_pw.clone() };
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[PyRep::Integer(0), PyRep::Integer(1)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_zero), "invbroker", "RetrievePassword", &[PyRep::Integer(1)], &kw)
             .await.unwrap().unwrap_err().code,
         "InvalidArguments"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[PyRep::Integer(9_999_999), PyRep::Integer(1)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_missing), "invbroker", "RetrievePassword", &[PyRep::Integer(1)], &kw)
             .await.unwrap().unwrap_err().code,
         "ItemNotFound"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[PyRep::Integer(other_depot_id), PyRep::Integer(1)], &kw)
+        handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_other_depot), "invbroker", "RetrievePassword", &[PyRep::Integer(1)], &kw)
             .await.unwrap().unwrap_err().code,
         "ItemNotFound"
     );
@@ -1949,7 +1970,7 @@ async fn container_ship_per_entity_concurrent_ops_and_sqlite_reload_preserve_all
     let task_b = tokio::spawn(async move {
         let kw = HashMap::new();
         b_b.wait().await;
-        super::notify_emitters_fleet_combat::handle_set_password(
+        handle_set_password(
             &ctx_b,
             &sess_b,
             None,
@@ -2048,7 +2069,7 @@ async fn alsc_30000_failed_password_attempts_stay_bounded_without_row_limit() {
             mk_item(container_a, 17_366, char_id, station_id, InventoryFlag::Hangar, 1, true),
         );
     });
-    super::notify_emitters_fleet_combat::handle_set_password(
+    handle_set_password(
         &ctx1,
         &sess,
         None,
@@ -2124,7 +2145,7 @@ async fn alsc_30000_failed_password_attempts_stay_bounded_without_row_limit() {
     });
 
     // Subsequent writes and authenticated reads succeed normally after 30,000 failed attempts.
-    super::notify_emitters_fleet_combat::handle_set_password(
+    handle_set_password(
         &ctx1,
         &sess,
         None,
@@ -2279,7 +2300,7 @@ async fn legacy_container_ship_owner_note_migrates_to_per_entity_kv_via_sqlite()
     assert_ne!(ok_logs, PyRep::None);
 
     let old_kw = HashMap::from([("oldPassword".to_string(), PyRep::String("legacy-pw".into()))]);
-    super::notify_emitters_fleet_combat::handle_set_password(
+    handle_set_password(
         &ctx2,
         &sess,
         None,
@@ -2442,7 +2463,7 @@ async fn bl01_concurrent_set_password_rotation_rejects_stale_open_list_and_move_
             let kw = HashMap::from([("oldPassword".to_string(), PyRep::String(old_b))]);
             b_b.wait().await;
             tokio::task::yield_now().await;
-            super::notify_emitters_fleet_combat::handle_set_password(
+            handle_set_password(
                 &ctx_b,
                 &mut sess_b,
                 None,
@@ -2481,7 +2502,7 @@ async fn bl01_concurrent_set_password_rotation_rejects_stale_open_list_and_move_
     let stale_pw = "new-pw-7";
     let fresh_pw = "rotated-final";
     let rot_kw = HashMap::from([("oldPassword".to_string(), PyRep::String(stale_pw.into()))]);
-    super::notify_emitters_fleet_combat::handle_set_password(
+    handle_set_password(
         &ctx,
         &mut sess_b,
         None,

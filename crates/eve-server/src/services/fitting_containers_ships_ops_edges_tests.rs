@@ -628,16 +628,40 @@ async fn retrieve_password_validates_type_roles_container_group_and_unlocks() {
     let (ctx, mut sess) = make_ctx_and_session(char_id, ship_id, sde);
     let kw = HashMap::new();
 
-    // Invalid password type which = 0
+    let cont_id = 97_300_410i64;
+    let plain_id = 97_300_411i64;
+    let bound_cont = BoundObjectEntry {
+        bound_id: 410,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "invbroker".into(),
+        object_id: cont_id,
+        oid_str: "N=1:410".into(),
+        ref_id: 410,
+        is_simulated_stub: false,
+    };
+    let bound_plain = BoundObjectEntry {
+        bound_id: 411,
+        object_id: plain_id,
+        oid_str: "N=1:411".into(),
+        ref_id: 411,
+        ..bound_cont.clone()
+    };
+
+    // Unbound rejected with InvalidBoundObject, invalid password type which = 0 rejected with InvalidPasswordType
     assert_eq!(
-        handle_retrieve_password(&ctx, &sess, None, &[PyRep::Integer(1), PyRep::Integer(0)], &kw)
+        handle_retrieve_password(&ctx, &sess, None, &[PyRep::Integer(1)], &kw)
+            .unwrap_err()
+            .code,
+        "InvalidBoundObject"
+    );
+    assert_eq!(
+        handle_retrieve_password(&ctx, &sess, Some(&bound_cont), &[PyRep::Integer(0)], &kw)
             .unwrap_err()
             .code,
         "InvalidPasswordType"
     );
-
-    let cont_id = 97_300_410i64;
-    let plain_id = 97_300_411i64;
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(corp) = snap.corporations.get_mut(&98_000_001) {
             corp.ceo_id = 90_000_099;
@@ -676,7 +700,7 @@ async fn retrieve_password_validates_type_roles_container_group_and_unlocks() {
     // Corp-owned container rejected without EquipmentConfig/Director role
     sess.corp_role = 0;
     assert_eq!(
-        handle_retrieve_password(&ctx, &sess, None, &[PyRep::Integer(cont_id), PyRep::Integer(1)], &kw)
+        handle_retrieve_password(&ctx, &sess, Some(&bound_cont), &[PyRep::Integer(1)], &kw)
             .unwrap_err()
             .code,
         "CorpRoleRequired"
@@ -684,7 +708,7 @@ async fn retrieve_password_validates_type_roles_container_group_and_unlocks() {
 
     // Non-password container group rejected
     assert_eq!(
-        handle_retrieve_password(&ctx, &sess, None, &[PyRep::Integer(plain_id), PyRep::Integer(1)], &kw)
+        handle_retrieve_password(&ctx, &sess, Some(&bound_plain), &[PyRep::Integer(1)], &kw)
             .unwrap_err()
             .code,
         "ContainerDoesNotSupportPassword"
@@ -693,7 +717,7 @@ async fn retrieve_password_validates_type_roles_container_group_and_unlocks() {
     // Stale session ROLE_EQUIPMENT_CONFIG without DB role must fail closed.
     sess.corp_role = corp_roles::ROLE_EQUIPMENT_CONFIG;
     assert_eq!(
-        handle_retrieve_password(&ctx, &sess, None, &[PyRep::Integer(cont_id), PyRep::Integer(1)], &kw)
+        handle_retrieve_password(&ctx, &sess, Some(&bound_cont), &[PyRep::Integer(1)], &kw)
             .unwrap_err()
             .code,
         "CorpRoleRequired"
@@ -708,8 +732,8 @@ async fn retrieve_password_validates_type_roles_container_group_and_unlocks() {
     let ok = handle_retrieve_password(
         &ctx,
         &sess,
-        None,
-        &[PyRep::Integer(cont_id), PyRep::Integer(1)],
+        Some(&bound_cont),
+        &[PyRep::Integer(1)],
         &kw,
     )
     .unwrap();
@@ -957,17 +981,28 @@ async fn import_by_item_id_multistack_by_type_id_retrieve_pw_or_role_and_clear_c
     });
 
     // 3. handle_retrieve_password bitwise OR vs AND/XOR:
+    let bound_or_cont = BoundObjectEntry {
+        bound_id: 503,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "invbroker".into(),
+        object_id: cont_id,
+        oid_str: "N=1:503".into(),
+        ref_id: 503,
+        is_simulated_stub: false,
+    };
     // Case A: sess.corp_role = 0 while DB corp_roles = ROLE_DIRECTOR -> kills `|` -> `&`
     sess.corp_role = 0;
     assert_eq!(
-        handle_retrieve_password(&ctx, &sess, None, &[PyRep::Integer(cont_id), PyRep::Integer(1)], &kw)
+        handle_retrieve_password(&ctx, &sess, Some(&bound_or_cont), &[PyRep::Integer(1)], &kw)
             .unwrap(),
         PyRep::String("pw_or_test".into())
     );
     // Case B: sess.corp_role = ROLE_DIRECTOR while DB corp_roles = ROLE_DIRECTOR -> kills `|` -> `^`
     sess.corp_role = corp_roles::ROLE_DIRECTOR;
     assert_eq!(
-        handle_retrieve_password(&ctx, &sess, None, &[PyRep::Integer(cont_id), PyRep::Integer(1)], &kw)
+        handle_retrieve_password(&ctx, &sess, Some(&bound_or_cont), &[PyRep::Integer(1)], &kw)
             .unwrap(),
         PyRep::String("pw_or_test".into())
     );

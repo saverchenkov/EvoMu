@@ -530,7 +530,6 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
         ("invbroker", "FitFitting", vec![PyRep::Integer(100_000_001)]),
         ("invbroker", "GetAssetWorth", vec![]),
         ("invbroker", "GetPriceForItems", vec![PyRep::List(vec![PyRep::Integer(100_000_001)])]),
-        ("invbroker", "HasExistingPasswordSet", vec![PyRep::Integer(880_103), PyRep::Integer(1)]),
         (
             "invbroker",
             "ImportExportWithPlanet",
@@ -545,7 +544,6 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
         ("invbroker", "ListStationItems", vec![PyRep::Integer(60_003_760)]),
         ("invbroker", "ListStations", vec![]),
         ("invbroker", "Reprocess", vec![]),
-        ("invbroker", "RetrievePassword", vec![PyRep::Integer(880_103), PyRep::Integer(1)]),
         ("encodedItems", "DecodeItem", vec![PyRep::String("100000001:587".into())]),
     ] {
         let res = handle_containers_ships_and_fitting(
@@ -560,6 +558,25 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
         .await
         .expect("handler matched");
         assert!(res.is_ok(), "{svc}.{method} failed: {:?}", res);
+    }
+
+    let bound_cont = BoundObjectEntry {
+        object_id: 880_103,
+        ..bound.clone()
+    };
+    for method in ["HasExistingPasswordSet", "RetrievePassword"] {
+        let res = handle_containers_ships_and_fitting(
+            &ctx,
+            &mut sess,
+            Some(&bound_cont),
+            "invbroker",
+            method,
+            &[PyRep::Integer(1)],
+            &kw,
+        )
+        .await
+        .expect("handler matched");
+        assert!(res.is_ok(), "invbroker.{method} failed: {:?}", res);
     }
 }
 
@@ -846,15 +863,33 @@ async fn alsc_config_log_and_password_check_reject_outsiders_non_containers_and_
     let kw = HashMap::new();
     let alsc_denied = "ALSCAccessDenied";
 
+    let make_bound_entry = |s: &SessionState, oid: i64| BoundObjectEntry {
+        bound_id: oid as u64,
+        session_id: s.session_id,
+        user_id: s.user_id.unwrap_or(1),
+        character_id: s.character_id.unwrap_or(owner_id),
+        service: "invbroker".into(),
+        object_id: oid,
+        oid_str: format!("N=1:{oid}"),
+        ref_id: 1,
+        is_simulated_stub: false,
+    };
+
     // Non-container Tritanium must reject even for owner across all three endpoints.
     for method in ["ALSCConfigGet", "ALSCLogGet", "HasExistingPasswordSet"] {
+        let bound_trit = make_bound_entry(&owner_sess, trit_id);
+        let (trit_b, trit_args) = if method == "HasExistingPasswordSet" {
+            (Some(&bound_trit), vec![PyRep::Integer(1)])
+        } else {
+            (None, vec![PyRep::Integer(trit_id)])
+        };
         let err = handle_containers_ships_and_fitting(
             &ctx,
             &mut owner_sess,
-            None,
+            trit_b,
             "invbroker",
             method,
-            &[PyRep::Integer(trit_id)],
+            &trit_args,
             &kw,
         )
         .await
@@ -862,13 +897,19 @@ async fn alsc_config_log_and_password_check_reject_outsiders_non_containers_and_
         .unwrap_err();
         assert_eq!(err.code, alsc_denied, "{method} must reject non-container");
 
+        let bound_personal = make_bound_entry(&outsider_sess, personal_alsc);
+        let (pers_b, pers_args) = if method == "HasExistingPasswordSet" {
+            (Some(&bound_personal), vec![PyRep::Integer(1)])
+        } else {
+            (None, vec![PyRep::Integer(personal_alsc)])
+        };
         let err_out = handle_containers_ships_and_fitting(
             &ctx,
             &mut outsider_sess,
-            None,
+            pers_b,
             "invbroker",
             method,
-            &[PyRep::Integer(personal_alsc)],
+            &pers_args,
             &kw,
         )
         .await
@@ -876,13 +917,19 @@ async fn alsc_config_log_and_password_check_reject_outsiders_non_containers_and_
         .unwrap_err();
         assert_eq!(err_out.code, alsc_denied, "{method} must reject outsider");
 
+        let bound_corp = make_bound_entry(&roleless_sess, corp_alsc);
+        let (corp_b, corp_args) = if method == "HasExistingPasswordSet" {
+            (Some(&bound_corp), vec![PyRep::Integer(1)])
+        } else {
+            (None, vec![PyRep::Integer(corp_alsc)])
+        };
         let err_corp = handle_containers_ships_and_fitting(
             &ctx,
             &mut roleless_sess,
-            None,
+            corp_b,
             "invbroker",
             method,
-            &[PyRep::Integer(corp_alsc)],
+            &corp_args,
             &kw,
         )
         .await
@@ -904,13 +951,14 @@ async fn alsc_config_log_and_password_check_reject_outsiders_non_containers_and_
     .await
     .unwrap()
     .is_ok());
+    let bound_dir_corp = make_bound_entry(&director_sess, corp_alsc);
     assert!(handle_containers_ships_and_fitting(
         &ctx,
         &mut director_sess,
-        None,
+        Some(&bound_dir_corp),
         "invbroker",
         "HasExistingPasswordSet",
-        &[PyRep::Integer(corp_alsc), PyRep::Integer(1)],
+        &[PyRep::Integer(1)],
         &kw,
     )
     .await
@@ -919,14 +967,20 @@ async fn alsc_config_log_and_password_check_reject_outsiders_non_containers_and_
 
     // Group 649 (Freight Container) is accepted and group 449 (Mobile Hybrid Sentry) is rejected.
     for method in ["ALSCConfigGet", "ALSCLogGet", "HasExistingPasswordSet"] {
+        let bound_freight = make_bound_entry(&owner_sess, freight_cont);
+        let (freight_b, freight_args) = if method == "HasExistingPasswordSet" {
+            (Some(&bound_freight), vec![PyRep::Integer(1)])
+        } else {
+            (None, vec![PyRep::Integer(freight_cont)])
+        };
         assert!(
             handle_containers_ships_and_fitting(
                 &ctx,
                 &mut owner_sess,
-                None,
+                freight_b,
                 "invbroker",
                 method,
-                &[PyRep::Integer(freight_cont)],
+                &freight_args,
                 &kw,
             )
             .await
@@ -934,13 +988,19 @@ async fn alsc_config_log_and_password_check_reject_outsiders_non_containers_and_
             .is_ok(),
             "{method} must accept group 649 freight container"
         );
+        let bound_sentry = make_bound_entry(&owner_sess, sentry_id);
+        let (sentry_b, sentry_args) = if method == "HasExistingPasswordSet" {
+            (Some(&bound_sentry), vec![PyRep::Integer(1)])
+        } else {
+            (None, vec![PyRep::Integer(sentry_id)])
+        };
         let sentry_err = handle_containers_ships_and_fitting(
             &ctx,
             &mut owner_sess,
-            None,
+            sentry_b,
             "invbroker",
             method,
-            &[PyRep::Integer(sentry_id)],
+            &sentry_args,
             &kw,
         )
         .await
@@ -1089,6 +1149,7 @@ async fn has_existing_password_set_bound_moniker_and_slot_validation() {
         .unwrap(),
         PyRep::Bool(true)
     );
+    // Unbound calls (positional or kwargs containerID) are rejected; bound calls accept kwargs["which"] (AUTHZ-23).
     assert_eq!(
         ctx.dispatch_rpc(
             &mut owner_sess,
@@ -1100,8 +1161,9 @@ async fn has_existing_password_set_bound_moniker_and_slot_validation() {
             trace,
         )
         .await
-        .unwrap(),
-        PyRep::Bool(true)
+        .expect_err("unbound HasExistingPasswordSet must be rejected")
+        .code,
+        "InvalidBoundObject"
     );
     let mut kw_id = std::collections::HashMap::new();
     kw_id.insert("containerID".to_string(), PyRep::Integer(alsc_id));
@@ -1114,6 +1176,23 @@ async fn has_existing_password_set_bound_moniker_and_slot_validation() {
             "HasExistingPasswordSet",
             &[],
             &kw_id,
+            trace,
+        )
+        .await
+        .expect_err("unbound kwargs HasExistingPasswordSet must be rejected")
+        .code,
+        "InvalidBoundObject"
+    );
+    let mut kw_which = std::collections::HashMap::new();
+    kw_which.insert("which".to_string(), PyRep::Integer(2));
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut owner_sess,
+            "invbroker",
+            Some(cont_bid),
+            "HasExistingPasswordSet",
+            &[],
+            &kw_which,
             trace,
         )
         .await
@@ -1209,7 +1288,7 @@ async fn has_existing_password_set_bound_moniker_and_slot_validation() {
         .expect_err("station-bound HasExistingPasswordSet(1) must reject");
     assert_eq!(station_err.code, "ContainerNotFound");
 
-    // 6. Outsider cannot probe HasExistingPasswordSet on another pilot's container.
+    // 6. Outsider cannot bind or probe HasExistingPasswordSet on another pilot's container.
     let mut outsider_sess = SessionState {
         session_id: 211,
         user_id: Some(outsider_id as u64),
@@ -1218,18 +1297,42 @@ async fn has_existing_password_set_bound_moniker_and_slot_validation() {
         station_id: Some(station_id),
         ..owner_sess.clone()
     };
-    let denied = ctx
+    let bind_denied = ctx
         .dispatch_rpc(
             &mut outsider_sess,
             "invbroker",
             None,
-            "HasExistingPasswordSet",
-            &[PyRep::Integer(alsc_id), PyRep::Integer(2)],
+            "MachoBindObject",
+            &[PyRep::Integer(alsc_id), PyRep::None],
             &kw,
             trace,
         )
         .await
-        .expect_err("outsider HasExistingPasswordSet must be denied");
+        .expect_err("outsider cannot bind another pilot's container");
+    assert_eq!(bind_denied.code, "BindAuthorizationDenied");
+    let forged_bound = BoundObjectEntry {
+        bound_id: 99_211,
+        session_id: outsider_sess.session_id,
+        user_id: outsider_sess.user_id.unwrap(),
+        character_id: outsider_id,
+        service: "invbroker".into(),
+        object_id: alsc_id,
+        oid_str: format!("N=1:{alsc_id}"),
+        ref_id: 1,
+        is_simulated_stub: false,
+    };
+    let denied = handle_containers_ships_and_fitting(
+        &ctx,
+        &mut outsider_sess,
+        Some(&forged_bound),
+        "invbroker",
+        "HasExistingPasswordSet",
+        &[PyRep::Integer(2)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect_err("outsider HasExistingPasswordSet must be denied");
     assert_eq!(denied.code, "ALSCAccessDenied");
 }
 
@@ -1377,14 +1480,32 @@ async fn alsc_log_get_rejects_same_corp_and_npc_corp_non_owner_without_mutating_
     .unwrap_err();
     assert_eq!(npc_unbound_err.code, "ALSCAccessDenied");
 
+    // AUTHZ-47: verify_bound_object rejects an NPC-corp non-owner on a passworded personal hangar
+    // container, and ALSCLogGet also enforces defense-in-depth ALSCAccessDenied on a forged entry.
     let npc_bound_id = ctx
         .bind_verified_sub_object(&npc_peer_sess, "invbroker", npc_personal_alsc)
         .expect("bind verified sub object");
-    let npc_bound_entry = ctx.verify_bound_object(&npc_peer_sess, npc_bound_id).unwrap();
+    assert_eq!(
+        ctx.verify_bound_object(&npc_peer_sess, npc_bound_id)
+            .unwrap_err()
+            .code,
+        "BoundObjectOwnershipViolation" // rpc-lint: allow error code assertion
+    );
+    let forged_npc_bound_entry = BoundObjectEntry {
+        bound_id: npc_bound_id,
+        session_id: npc_peer_sess.session_id,
+        user_id: npc_peer_sess.user_id.unwrap(),
+        character_id: npc_peer_id,
+        service: "invbroker".into(),
+        object_id: npc_personal_alsc,
+        oid_str: format!("N=1:{npc_personal_alsc}"),
+        ref_id: 1,
+        is_simulated_stub: false,
+    };
     let npc_bound_err = handle_containers_ships_and_fitting(
         &ctx,
         &mut npc_peer_sess,
-        Some(&npc_bound_entry),
+        Some(&forged_npc_bound_entry),
         "invbroker",
         "ALSCLogGet",
         &[],
@@ -1500,5 +1621,552 @@ async fn alsc_log_get_rejects_same_corp_and_npc_corp_non_owner_without_mutating_
         .unwrap()
         .is_ok(),
         "corp Director + EquipmentConfig with valid config password must read corp ALSC log"
+    );
+}
+
+#[tokio::test]
+async fn authz_15_18_alsc_log_get_read_only_and_passwordless_no_failure_or_repack_lock_extension() {
+    let (ctx, mut owner_sess) = make_ctx_and_session();
+    let owner_id = owner_sess.character_id.unwrap();
+    let station_id = owner_sess.station_id.unwrap();
+    let alsc_id = 880_501_i64;
+    let kw = HashMap::new();
+    let now_unix = ctx.now_unix_secs();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            alsc_id,
+            InventoryItemRecord {
+                item_id: alsc_id,
+                type_id: 17366,
+                owner_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    // 1. No password set: ALSCLogGet takes the read-only snapshot path (zero DB commits).
+    let commits_before = ctx.db.tx_commit_count();
+    let res = handle_containers_ships_and_fitting(
+        &ctx,
+        &mut owner_sess,
+        None,
+        "invbroker",
+        "ALSCLogGet",
+        &[PyRep::Integer(alsc_id)],
+        &kw,
+    )
+    .await
+    .unwrap();
+    assert!(res.is_ok(), "ALSCLogGet without password set must succeed");
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        commits_before,
+        "AUTHZ-15: ALSCLogGet with no password must not commit a write transaction"
+    );
+
+    // 2. Configure the general password (slot 1) and seed an expired (>21 days) ALSCActionAdd entry.
+    let expired_ts = now_unix.saturating_sub(22 * 86_400);
+    ctx.db.with_mut_snapshot(|snap| {
+        set_container_password_snap(snap, alsc_id, 1, "cfg-secret", now_unix).unwrap();
+        append_alsc_log_snap(
+            snap,
+            alsc_id,
+            AlscLogEntry {
+                timestamp_unix: expired_ts,
+                actor_id: owner_id,
+                action: "ALSCActionAdd".into(),
+                item_id: 34,
+                item_type_id: 34,
+                quantity: 10,
+            },
+            now_unix,
+        )
+        .unwrap();
+        assert!(
+            !container_has_active_audit_log_snap(snap, alsc_id, now_unix),
+            "expired >21d ALSCActionAdd must not keep container repack-locked"
+        );
+    });
+
+    // 3. Initial passwordless ALSCLogGet prompt returns ALSCPasswordNeededToViewAuditLog with ZERO
+    //    DB write commits and ZERO ALSCActionPasswordFailure entries (AUTHZ-15 + AUTHZ-18).
+    let commits_before_prompt = ctx.db.tx_commit_count();
+    let prompt_err = handle_containers_ships_and_fitting(
+        &ctx,
+        &mut owner_sess,
+        None,
+        "invbroker",
+        "ALSCLogGet",
+        &[PyRep::Integer(alsc_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect_err("passwordless ALSCLogGet must request password");
+    assert_eq!(prompt_err.code, "ALSCPasswordNeededToViewAuditLog");
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        commits_before_prompt,
+        "AUTHZ-15/18: passwordless ALSCLogGet prompt must stay read-only"
+    );
+    ctx.db.with_snapshot(|snap| {
+        let logs = container_alsc_logs_snap(snap, alsc_id);
+        assert_eq!(logs.len(), 1, "passwordless prompt must not append a failure log entry");
+        assert!(!container_has_active_audit_log_snap(snap, alsc_id, now_unix));
+    });
+
+    // 4. Wrong supplied password DOES log ALSCActionPasswordFailure, but must NOT extend 21d repack lock.
+    let bad_err = handle_containers_ships_and_fitting(
+        &ctx,
+        &mut owner_sess,
+        None,
+        "invbroker",
+        "ALSCLogGet",
+        &[PyRep::Integer(alsc_id), PyRep::String("wrong-pw".into())],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect_err("wrong password must be rejected");
+    assert_eq!(bad_err.code, "ALSCPasswordNeededToViewAuditLog");
+    ctx.db.with_snapshot(|snap| {
+        let logs = container_alsc_logs_snap(snap, alsc_id);
+        assert!(logs.iter().any(|e| e.action == "ALSCActionPasswordFailure"));
+        assert!(
+            !container_has_active_audit_log_snap(snap, alsc_id, now_unix),
+            "AUTHZ-18: ALSCActionPasswordFailure must not extend the 21-day repackage lock"
+        );
+    });
+
+    // 5. Valid password logs ALSCActionPasswordSuccess + unlocks container, still NOT extending repack lock.
+    let ok_res = handle_containers_ships_and_fitting(
+        &ctx,
+        &mut owner_sess,
+        None,
+        "invbroker",
+        "ALSCLogGet",
+        &[PyRep::Integer(alsc_id), PyRep::String("cfg-secret".into())],
+        &kw,
+    )
+    .await
+    .unwrap();
+    assert!(ok_res.is_ok(), "valid password ALSCLogGet must succeed");
+    ctx.db.with_snapshot(|snap| {
+        let logs = container_alsc_logs_snap(snap, alsc_id);
+        assert!(logs.iter().any(|e| e.action == "ALSCActionPasswordSuccess"));
+        assert!(
+            !container_has_active_audit_log_snap(snap, alsc_id, now_unix),
+            "AUTHZ-18: ALSCActionPasswordSuccess must not extend the 21-day repackage lock"
+        );
+    });
+
+    // 6. Subsequent ALSCLogGet after unlock is read-only (zero DB commits).
+    let commits_after_unlock = ctx.db.tx_commit_count();
+    assert!(
+        handle_containers_ships_and_fitting(
+            &ctx,
+            &mut owner_sess,
+            None,
+            "invbroker",
+            "ALSCLogGet",
+            &[PyRep::Integer(alsc_id)],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        commits_after_unlock,
+        "AUTHZ-15: already-unlocked ALSCLogGet must stay read-only"
+    );
+
+    // 7. A fresh mutating action (ALSCActionAdd) DOES activate the 21-day repack lock.
+    ctx.db.with_mut_snapshot(|snap| {
+        append_alsc_log_snap(
+            snap,
+            alsc_id,
+            AlscLogEntry {
+                timestamp_unix: now_unix,
+                actor_id: owner_id,
+                action: "ALSCActionAdd".into(),
+                item_id: 34,
+                item_type_id: 34,
+                quantity: 5,
+            },
+            now_unix,
+        )
+        .unwrap();
+        assert!(
+            container_has_active_audit_log_snap(snap, alsc_id, now_unix),
+            "fresh ALSCActionAdd must activate the 21-day repackage lock"
+        );
+    });
+}
+
+#[tokio::test]
+async fn authz_20_21_34_35_container_kind_root_location_roles_and_set_password() {
+    // 1. Unified ContainerKind predicate matrix (AUTHZ-20 + AUTHZ-34).
+    assert!(matches_container_kind(GROUP_CARGO_CONTAINER, 23, ContainerKind::AnyInventoryContainer));
+    assert!(matches_container_kind(GROUP_CARGO_CONTAINER, 23, ContainerKind::InspectableCargoContainer));
+    assert!(!matches_container_kind(GROUP_CARGO_CONTAINER, 23, ContainerKind::PasswordCapableSecureContainer));
+
+    assert!(matches_container_kind(GROUP_SECURE_CARGO_CONTAINER, 3465, ContainerKind::AnyInventoryContainer));
+    assert!(matches_container_kind(GROUP_SECURE_CARGO_CONTAINER, 3465, ContainerKind::InspectableCargoContainer));
+    assert!(matches_container_kind(GROUP_SECURE_CARGO_CONTAINER, 3465, ContainerKind::PasswordCapableSecureContainer));
+
+    assert!(matches_container_kind(GROUP_AUDIT_LOG_SECURE_CONTAINER, 17366, ContainerKind::AnyInventoryContainer));
+    assert!(matches_container_kind(GROUP_AUDIT_LOG_SECURE_CONTAINER, 17366, ContainerKind::InspectableCargoContainer));
+    assert!(matches_container_kind(GROUP_AUDIT_LOG_SECURE_CONTAINER, 17366, ContainerKind::PasswordCapableSecureContainer));
+
+    assert!(matches_container_kind(GROUP_FREIGHT_CONTAINER, 17360, ContainerKind::AnyInventoryContainer));
+    assert!(matches_container_kind(GROUP_FREIGHT_CONTAINER, 17360, ContainerKind::InspectableCargoContainer));
+    assert!(!matches_container_kind(GROUP_FREIGHT_CONTAINER, 17360, ContainerKind::PasswordCapableSecureContainer));
+
+    assert!(matches_container_kind(GROUP_MOBILE_SIPHON_UNIT, 0, ContainerKind::AnyInventoryContainer));
+    assert!(!matches_container_kind(GROUP_MOBILE_SIPHON_UNIT, 0, ContainerKind::InspectableCargoContainer));
+    assert!(!matches_container_kind(GROUP_MOBILE_SIPHON_UNIT, 0, ContainerKind::PasswordCapableSecureContainer));
+    assert!(!matches_container_kind(18, 34, ContainerKind::AnyInventoryContainer));
+
+    // 2. HQ-scoped ROLE_EQUIPMENT_CONFIG works for a corp container nested inside a TYPE_CORP_OFFICE
+    //    at HQ across ALSCConfigGet, ALSCLogGet, SetPassword (moved via AUTHZ-35), and RetrievePassword
+    //    (AUTHZ-21), while a container at a non-HQ station without roles is denied.
+    let (ctx, mut member_sess) = make_ctx_and_session();
+    let member_id = member_sess.character_id.unwrap();
+    let corp_id = 98_503_021_i64;
+    let ceo_id = 90_503_001_i64;
+    let hq_station = member_sess.station_id.unwrap();
+    let other_station = 60_008_494_i64;
+    let hq_office_id = 880_520_i64;
+    let hq_alsc_id = 880_521_i64;
+    let other_office_id = 880_522_i64;
+    let other_alsc_id = 880_523_i64;
+    let kw = HashMap::new();
+
+    member_sess.corporation_id = Some(corp_id);
+    member_sess.corp_role = 0;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::new(corp_id, "Scoped Roles Corp", "SRC", ceo_id);
+        corp.hq_station_id = Some(hq_station);
+        corp.members.insert(ceo_id);
+        corp.members.insert(member_id);
+        snap.corporations.insert(corp_id, corp);
+        snap.corp_role_assignments.insert(
+            (corp_id, member_id),
+            eve_db::CorpMemberRoleAssignment {
+                roles_at_hq: eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&member_id) {
+            ch.corporation_id = corp_id;
+            ch.station_id = Some(hq_station);
+        }
+        for (oid, loc) in [(hq_office_id, hq_station), (other_office_id, other_station)] {
+            snap.items.insert(
+                oid,
+                InventoryItemRecord {
+                    item_id: oid,
+                    type_id: TYPE_CORP_OFFICE,
+                    owner_id: corp_id,
+                    location_id: loc,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+        for (cid, office) in [(hq_alsc_id, hq_office_id), (other_alsc_id, other_office_id)] {
+            snap.items.insert(
+                cid,
+                InventoryItemRecord {
+                    item_id: cid,
+                    type_id: 17366,
+                    owner_id: corp_id,
+                    location_id: office,
+                    flag: InventoryFlag::CorpSAG1,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let bound_hq = BoundObjectEntry {
+        bound_id: 95_021,
+        session_id: member_sess.session_id,
+        user_id: member_sess.user_id.unwrap_or(1),
+        character_id: member_id,
+        service: "invbroker".into(),
+        object_id: hq_alsc_id,
+        oid_str: format!("N=1:{hq_alsc_id}"),
+        ref_id: 1,
+        is_simulated_stub: false,
+    };
+    let bound_other = BoundObjectEntry {
+        bound_id: 95_022,
+        object_id: other_alsc_id,
+        oid_str: format!("N=1:{other_alsc_id}"),
+        ..bound_hq.clone()
+    };
+
+    // At HQ, HQ-scoped EquipmentConfig role succeeds across all 4 endpoints.
+    assert!(handle_containers_ships_and_fitting(
+        &ctx,
+        &mut member_sess,
+        None,
+        "invbroker",
+        "ALSCConfigGet",
+        &[PyRep::Integer(hq_alsc_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .is_ok());
+    assert!(handle_containers_ships_and_fitting(
+        &ctx,
+        &mut member_sess,
+        None,
+        "invbroker",
+        "ALSCLogGet",
+        &[PyRep::Integer(hq_alsc_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .is_ok());
+    assert!(handle_set_password(
+        &ctx,
+        &member_sess,
+        Some(&bound_hq),
+        "SetPassword",
+        &[PyRep::Integer(1), PyRep::String("hq-pw".into())],
+        &kw,
+    )
+    .await
+    .is_ok());
+    assert_eq!(
+        handle_containers_ships_and_fitting(
+            &ctx,
+            &mut member_sess,
+            Some(&bound_hq),
+            "invbroker",
+            "RetrievePassword",
+            &[PyRep::Integer(1)],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .expect("HQ-scoped EquipmentConfig must retrieve HQ container password"),
+        PyRep::String("hq-pw".into())
+    );
+
+    // At a non-HQ station, the same HQ-scoped role MUST be denied everywhere.
+    member_sess.station_id = Some(other_station);
+    assert_eq!(
+        handle_containers_ships_and_fitting(
+            &ctx,
+            &mut member_sess,
+            None,
+            "invbroker",
+            "ALSCConfigGet",
+            &[PyRep::Integer(other_alsc_id)],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "ALSCAccessDenied"
+    );
+    assert_eq!(
+        handle_set_password(
+            &ctx,
+            &member_sess,
+            Some(&bound_other),
+            "SetPassword",
+            &[PyRep::Integer(1), PyRep::String("other-pw".into())],
+            &kw,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "CorpRoleRequired"
+    );
+    assert_eq!(
+        handle_containers_ships_and_fitting(
+            &ctx,
+            &mut member_sess,
+            Some(&bound_other),
+            "invbroker",
+            "RetrievePassword",
+            &[PyRep::Integer(1)],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleRequired"
+    );
+}
+
+#[tokio::test]
+async fn authz_23_has_existing_password_set_and_retrieve_password_strict_bound_wire_shape() {
+    let (ctx, mut sess) = make_ctx_and_session();
+    let char_id = sess.character_id.unwrap();
+    let station_id = sess.station_id.unwrap();
+    let alsc_id = 880_530_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            alsc_id,
+            InventoryItemRecord {
+                item_id: alsc_id,
+                type_id: 17366,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        set_container_password_snap(snap, alsc_id, 1, "pw-slot-1", 0).unwrap();
+    });
+
+    let bound_alsc = BoundObjectEntry {
+        bound_id: 95_030,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "invbroker".into(),
+        object_id: alsc_id,
+        oid_str: format!("N=1:{alsc_id}"),
+        ref_id: 1,
+        is_simulated_stub: false,
+    };
+    let bound_wrong_svc = BoundObjectEntry {
+        service: "ship".into(),
+        ..bound_alsc.clone()
+    };
+
+    for method in ["HasExistingPasswordSet", "RetrievePassword"] {
+        // Unbound receiver -> InvalidBoundObject
+        assert_eq!(
+            handle_containers_ships_and_fitting(
+                &ctx,
+                &mut sess,
+                None,
+                "invbroker",
+                method,
+                &[PyRep::Integer(alsc_id), PyRep::Integer(1)],
+                &kw,
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "InvalidBoundObject", // rpc-lint: allow error code assertion
+            "{method} unbound must fail"
+        );
+        // Wrong bound service -> InvalidBoundObject
+        assert_eq!(
+            handle_containers_ships_and_fitting(
+                &ctx,
+                &mut sess,
+                Some(&bound_wrong_svc),
+                "invbroker",
+                method,
+                &[PyRep::Integer(1)],
+                &kw,
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "InvalidBoundObject", // rpc-lint: allow error code assertion
+            "{method} non-invbroker receiver must fail"
+        );
+        // Two positional args -> InvalidArguments (no container_id heuristic)
+        assert_eq!(
+            handle_containers_ships_and_fitting(
+                &ctx,
+                &mut sess,
+                Some(&bound_alsc),
+                "invbroker",
+                method,
+                &[PyRep::Integer(alsc_id), PyRep::Integer(1)],
+                &kw,
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "InvalidArguments", // rpc-lint: allow error code assertion
+            "{method} two positional args must fail"
+        );
+        // Large integer (former container_id guess) or invalid slot -> InvalidPasswordType
+        for bad_slot in [0_i64, 3, 100_000_001] {
+            assert_eq!(
+                handle_containers_ships_and_fitting(
+                    &ctx,
+                    &mut sess,
+                    Some(&bound_alsc),
+                    "invbroker",
+                    method,
+                    &[PyRep::Integer(bad_slot)],
+                    &kw,
+                )
+                .await
+                .unwrap()
+                .unwrap_err()
+                .code,
+                "InvalidPasswordType", // rpc-lint: allow error code assertion
+                "{method} bad slot {bad_slot} must fail"
+            );
+        }
+    }
+
+    // Valid bound single-arg wire shape succeeds for both methods.
+    assert_eq!(
+        handle_containers_ships_and_fitting(
+            &ctx,
+            &mut sess,
+            Some(&bound_alsc),
+            "invbroker",
+            "HasExistingPasswordSet",
+            &[PyRep::Integer(1)],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        PyRep::Bool(true)
+    );
+    assert_eq!(
+        handle_containers_ships_and_fitting(
+            &ctx,
+            &mut sess,
+            Some(&bound_alsc),
+            "invbroker",
+            "RetrievePassword",
+            &[PyRep::Integer(1)],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        PyRep::String("pw-slot-1".into())
     );
 }

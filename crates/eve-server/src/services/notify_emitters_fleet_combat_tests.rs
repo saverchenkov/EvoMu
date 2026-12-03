@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::router::{BoundObjectEntry, NotificationTarget, ServerContext};
+use crate::services::fitting_containers_ships::{self, handle_set_password};
 use eve_db::clock::VirtualServerClock;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_machonet::SessionState;

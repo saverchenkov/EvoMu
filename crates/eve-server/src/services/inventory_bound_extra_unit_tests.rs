@@ -200,6 +200,13 @@ async fn invbroker_turret_slots_shipping_storage_open_can_and_corp_office_branch
         .unwrap_or(23);
 
     ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::new(corp_id, "Branch Corp", "BRCH", char_id);
+        corp.hq_station_id = Some(station_id);
+        corp.members.insert(char_id);
+        corp.member_roles
+            .insert(char_id, eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[0]);
+        snap.corporations.insert(corp_id, corp);
+
         let mut ch = snap.characters.values().next().cloned().unwrap();
         ch.character_id = char_id;
         ch.user_id = char_id as u64;
@@ -311,7 +318,7 @@ async fn invbroker_turret_slots_shipping_storage_open_can_and_corp_office_branch
         "UnimplementedRPC"
     );
 
-    // In-space GetInventoryFromId for open_space_can and authorized_shipping_storage within 5,000m
+    // In-space GetInventoryFromId for open_space_can (<=2,500m, AUTHZ-53) and authorized_shipping_storage (<=5,000m)
     let space_sess = SessionState {
         session_id: 1,
         user_id: Some(char_id as u64),
@@ -322,19 +329,9 @@ async fn invbroker_turret_slots_shipping_storage_open_can_and_corp_office_branch
         ..Default::default()
     };
     let b_sys = make_bound("invbroker", char_id, sys_id as i64);
-    assert!(call_invbroker(
-        &ctx,
-        &space_sess,
-        Some(&b_sys),
-        "GetInventoryFromId",
-        &[PyRep::Integer(open_space_can)],
-    )
-    .unwrap()
-    .is_ok());
-
     authorize_shipping_storage(&ctx, auth_storage_id, char_id);
     let sys_h = ctx.systems.get_or_spawn(sys_id);
-    for (id, x) in [(ship_id, 0.0), (auth_storage_id, 4_000.0)] {
+    for (id, x) in [(ship_id, 0.0), (open_space_can, 1_000.0), (auth_storage_id, 4_000.0)] {
         let _ = sys_h
             .spawn_ball(Ball {
                 id,
@@ -350,6 +347,15 @@ async fn invbroker_turret_slots_shipping_storage_open_can_and_corp_office_branch
             })
             .await;
     }
+    assert!(call_invbroker(
+        &ctx,
+        &space_sess,
+        Some(&b_sys),
+        "GetInventoryFromId",
+        &[PyRep::Integer(open_space_can)],
+    )
+    .unwrap()
+    .is_ok());
     assert!(call_invbroker(
         &ctx,
         &space_sess,

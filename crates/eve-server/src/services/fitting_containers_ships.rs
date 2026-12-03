@@ -19,6 +19,58 @@ pub(crate) use super::fitting_containers_ships_ops::{
 #[cfg(test)]
 pub(crate) use super::fitting_containers_ships_ops::MAX_ALSC_LOGS_PER_CONTAINER;
 
+/// Shared container, office, and ship-bay constants (`AUTHZ-20`, `AUTHZ-34`, `AUTHZ-54`).
+pub(crate) const TYPE_CARGO_CONTAINER_JETCAN: TypeId = 23;
+pub(crate) const TYPE_CORP_OFFICE: TypeId = 27;
+pub(crate) const GROUP_CARGO_CONTAINER: u32 = 12;
+pub(crate) const GROUP_WRECK: u32 = 186;
+pub(crate) const GROUP_SECURE_CARGO_CONTAINER: u32 = 340;
+pub(crate) const GROUP_AUDIT_LOG_SECURE_CONTAINER: u32 = 448;
+pub(crate) const GROUP_FREIGHT_CONTAINER: u32 = 649;
+pub(crate) const GROUP_MOBILE_SIPHON_UNIT: u32 = 1247;
+pub(crate) const ATTR_SHIP_MAINTENANCE_BAY_CAPACITY: u16 = 908;
+pub(crate) const ATTR_FLEET_HANGAR_CAPACITY: u16 = 912;
+pub(crate) const MAX_IN_SPACE_CONTAINER_RANGE_M: f64 = 2_500.0;
+pub(crate) const MAX_SHIPPING_STORAGE_RANGE_M: f64 = 5_000.0;
+
+/// Semantic classification of container item groups (`AUTHZ-20`, `AUTHZ-34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContainerKind {
+    /// Any inventory container or deployable storage item (`12, 340, 448, 649, 1247`,
+    /// Mobile Depot, CRAB beacon, or Jetcan type `23`).
+    AnyInventoryContainer,
+    /// Inspectable cargo/secure/ALSC/freight container (`12, 340, 448, 649`).
+    InspectableCargoContainer,
+    /// Password- and ALSC-capable secure container (`340, 448`).
+    PasswordCapableSecureContainer,
+}
+
+/// Authoritative container-group predicate with explicit semantic variant (`AUTHZ-20`, `AUTHZ-34`).
+pub(crate) fn matches_container_kind(group_id: u32, type_id: TypeId, kind: ContainerKind) -> bool {
+    match kind {
+        ContainerKind::PasswordCapableSecureContainer => {
+            group_id == GROUP_SECURE_CARGO_CONTAINER
+                || group_id == GROUP_AUDIT_LOG_SECURE_CONTAINER
+        }
+        ContainerKind::InspectableCargoContainer => {
+            group_id == GROUP_CARGO_CONTAINER
+                || group_id == GROUP_SECURE_CARGO_CONTAINER
+                || group_id == GROUP_AUDIT_LOG_SECURE_CONTAINER
+                || group_id == GROUP_FREIGHT_CONTAINER
+        }
+        ContainerKind::AnyInventoryContainer => {
+            type_id == TYPE_CARGO_CONTAINER_JETCAN
+                || group_id == GROUP_CARGO_CONTAINER
+                || group_id == GROUP_SECURE_CARGO_CONTAINER
+                || group_id == GROUP_AUDIT_LOG_SECURE_CONTAINER
+                || group_id == GROUP_FREIGHT_CONTAINER
+                || group_id == GROUP_MOBILE_SIPHON_UNIT
+                || group_id == crate::services::mobile_deployables::GROUP_MOBILE_DEPOT
+                || group_id == crate::services::mobile_deployables::GROUP_CRAB_BEACON
+        }
+    }
+}
+
 /// Resolves a fallback ship `type_id` (from the character's most recent killmail or `670` Capsule)
 /// when an authenticated session queries `invbroker.GetInventoryFromId` / `GetSelfInvItem` for a
 /// dynamically spawned ship entity (`200_000_000..1_000_000_000_000`) that was just destroyed in
@@ -32,14 +84,7 @@ pub(crate) fn resolve_missing_dynamic_ship_stub_type_id(
         return None;
     }
     ctx.db.with_snapshot(|snap| {
-        if snap.items.contains_key(&item_id)
-            || snap.structures.contains_key(&item_id)
-            || snap.characters.contains_key(&item_id)
-            || snap.corporations.contains_key(&item_id)
-            || snap.alliances.contains_key(&item_id)
-            || snap.wars.contains_key(&item_id)
-            || snap.fleets.contains_key(&item_id)
-        {
+        if crate::services::inventory_bound::snapshot_contains_entity_id(snap, item_id) {
             return None;
         }
         snap.killmails
@@ -52,16 +97,7 @@ pub(crate) fn resolve_missing_dynamic_ship_stub_type_id(
 }
 
 pub(crate) fn is_container_group(group_id: u32, type_id: TypeId) -> bool {
-    type_id == 23
-        || matches!(
-            group_id,
-            12 | 340
-                | 448
-                | 649
-                | 1247
-                | crate::services::mobile_deployables::GROUP_MOBILE_DEPOT
-                | crate::services::mobile_deployables::GROUP_CRAB_BEACON
-        )
+    matches_container_kind(group_id, type_id, ContainerKind::AnyInventoryContainer)
 }
 
 /// Computes unit volume of an inventory item, respecting packaged hull/container volumes when `!item.singleton`.
@@ -186,10 +222,12 @@ pub(crate) fn can_character_access_ship_bay_with_password_snap(
                 .contains_key(&host_owner_id)
                 .then_some(host_owner_id)
         });
-    let in_same_fleet = snap
-        .fleets
-        .values()
-        .any(|fl| fl.members.contains(&char_id) && fl.members.contains(&host_owner_id));
+    let in_same_fleet = crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
+        snap,
+        None,
+        char_id,
+        host_owner_id,
+    );
     let same_corp = c1.is_some_and(|cid| cid > 0 && (cid == host_owner_id || c2 == Some(cid)));
     let base_allowed = if is_sma {
         (in_same_fleet && cfg.allow_fleet_smb) || (same_corp && cfg.allow_corp_smb)
@@ -279,7 +317,7 @@ pub(crate) fn record_container_add_log_in_snap(
 ) -> Result<(), BridgeRpcError> {
     let is_alsc = snap.items.get(&container_id).is_some_and(|i| {
         let grp = sde.types.get(&i.type_id).map(|t| t.group_id).unwrap_or(0);
-        matches!(grp, 340 | 448)
+        matches_container_kind(grp, i.type_id, ContainerKind::PasswordCapableSecureContainer)
     });
     if !is_alsc {
         return Ok(());
@@ -374,7 +412,7 @@ pub(crate) fn record_container_take_log_in_snap(
 ) -> Result<(), BridgeRpcError> {
     let is_alsc = snap.items.get(&container_id).is_some_and(|i| {
         let grp = sde.types.get(&i.type_id).map(|t| t.group_id).unwrap_or(0);
-        matches!(grp, 340 | 448)
+        matches_container_kind(grp, i.type_id, ContainerKind::PasswordCapableSecureContainer)
     });
     if !is_alsc {
         return Ok(());
@@ -470,7 +508,11 @@ pub(crate) fn validate_src_container_access_in_snap(
             ),
         ));
     }
-    if matches!(src_grp, 340 | 448) || container_password_snap(snap, src_cont.item_id, 1).is_some()
+    if matches_container_kind(
+        src_grp,
+        src_cont.type_id,
+        ContainerKind::PasswordCapableSecureContainer,
+    ) || container_password_snap(snap, src_cont.item_id, 1).is_some()
     {
         validate_container_password_in_snap(snap, src_cont.item_id, char_id, supplied_pw, true)?;
     }
@@ -491,7 +533,7 @@ pub(crate) fn validate_src_container_access_in_snap(
             .authorized_shipping_storage
             .contains(&(src_cont.item_id, char_id));
     if cont_corp > 0 && cont_corp != char_corp {
-        if src_cont.type_id != 23 && !is_auth_space_storage {
+        if src_cont.type_id != TYPE_CARGO_CONTAINER_JETCAN && !is_auth_space_storage {
             let msg = format!(
                 "Character {char_id} is not in corporation {cont_corp} owning container {}",
                 src_cont.item_id
@@ -657,6 +699,20 @@ pub(crate) fn record_container_rename_log(
     }
 }
 
+/// Returns `true` when an ALSC audit action counts toward the 21-day repackage lock (`AUTHZ-18`).
+///
+/// Read-only / password-verification events (viewing the audit log, entering or failing a
+/// password, opening the container) never extend the 21-day repackage lock.
+pub(crate) fn is_alsc_repack_locking_action(action: &str) -> bool {
+    !matches!(
+        action,
+        "ALSCActionPasswordFailure"
+            | "ALSCActionPasswordSuccess"
+            | "ALSCActionEnterPassword"
+            | "ALSCActionOpen"
+    )
+}
+
 pub(crate) fn container_has_active_audit_log_snap(
     snap: &eve_db::WorldStateSnapshot,
     container_id: i64,
@@ -664,7 +720,10 @@ pub(crate) fn container_has_active_audit_log_snap(
 ) -> bool {
     container_alsc_logs_snap(snap, container_id)
         .iter()
-        .any(|e| now_unix.saturating_sub(e.timestamp_unix) < 21 * 86_400)
+        .any(|e| {
+            is_alsc_repack_locking_action(&e.action)
+                && now_unix.saturating_sub(e.timestamp_unix) < 21 * 86_400
+        })
 }
 
 /// Hard-refuses moves/takes/strips involving `Impounded` (72), `Locked` (63), contract/job-locked,
@@ -1248,9 +1307,9 @@ fn validate_container_and_bay_move_impl(
             0
         };
         let src_has_pw = container_password_snap(snap, src_loc, 1).is_some();
-        Some((src_loc, src_cont.flag as i64, src_cont.location_id, cont_corp, char_corp, src_grp, src_cont.owner_id, src_has_pw))
+        Some((src_loc, src_cont.flag as i64, src_cont.location_id, cont_corp, char_corp, src_grp, src_cont.type_id, src_cont.owner_id, src_has_pw))
     });
-    if let Some((src_loc, src_cont_flag, src_cont_station, cont_corp, char_corp, src_grp, src_cont_owner, src_has_pw)) = src_cont_info {
+    if let Some((src_loc, src_cont_flag, src_cont_station, cont_corp, char_corp, src_grp, src_tid, src_cont_owner, src_has_pw)) = src_cont_info {
         if src_grp == crate::services::mobile_deployables::GROUP_CRAB_BEACON {
             crate::services::pve_crab_beacons::check_crab_loot_access(ctx, src_loc, char_id, false)?;
         }
@@ -1259,7 +1318,7 @@ fn validate_container_and_bay_move_impl(
                 return Err(BridgeRpcError { code: "OwnershipViolation".into(), message: "Only the owner may take items from this Mobile Depot".into(), client_error: None });
             }
         }
-        if matches!(src_grp, 340 | 448) || src_has_pw {
+        if matches_container_kind(src_grp, src_tid, ContainerKind::PasswordCapableSecureContainer) || src_has_pw {
             let now_unix = ctx.now_unix_secs();
             ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
                 if let Some(req_pw) = container_password_snap(snap, src_loc, 1) {
@@ -1467,7 +1526,7 @@ pub async fn validate_single_item_can_be_opened(
     }
     let grp = ctx.sde.types.get(&item_type_id).map(|t| t.group_id).unwrap_or(0);
     let cat = ctx.sde.types.get(&item_type_id).map(|t| t.category_id).unwrap_or(0);
-    if !(is_container_group(grp, item_type_id) || grp == 186 || cat == 6 || cat == 2 || item_type_id == 23 || grp == 1246 || grp == 1250) {
+    if !(is_container_group(grp, item_type_id) || grp == GROUP_WRECK || cat == 6 || cat == 2 || grp == 1246 || grp == 1250) {
         return Err(BridgeRpcError {
             code: "NotAContainer".into(),
             message: format!("Item {item_id} (type {item_type_id}) is not a container"),
@@ -1898,7 +1957,7 @@ pub(crate) fn handle_alsc_log_get(
         PyRep::Integer(n) => Some(*n != 0),
         _ => None,
     });
-    let provided = kwargs
+    let supplied_pw: Option<&str> = kwargs
         .get("password")
         .and_then(|v| v.as_str())
         .or_else(|| {
@@ -1906,11 +1965,17 @@ pub(crate) fn handle_alsc_log_get(
                 .then(|| args.get(1).and_then(|a| a.as_str()))
                 .flatten()
         })
-        .unwrap_or("");
+        .filter(|s| !s.is_empty());
     let now_unix = ctx.now_unix_secs();
     const ALSC_PAGE_LIMIT: usize = 50;
-    let (raw_logs, flag_id, location_id, container_owner_id) = match ctx.db.try_with_mut_snapshot(
-        |snap| -> Result<Result<(Vec<AlscLogEntry>, i64, i64, i64), BridgeRpcError>, BridgeRpcError> {
+
+    enum AlscLogReadDecision {
+        Ready((Vec<AlscLogEntry>, i64, i64, i64)),
+        NeedsPasswordWrite,
+    }
+
+    let read_decision = match ctx.db.with_snapshot(
+        |snap| -> Result<AlscLogReadDecision, BridgeRpcError> {
             let cont = authorize_container_inspect_in_snap(
                 ctx,
                 session,
@@ -1921,86 +1986,114 @@ pub(crate) fn handle_alsc_log_get(
             )?;
             let flag_id = cont.flag as i64;
             let container_owner_id = if cont.owner_id > 0 { cont.owner_id } else { char_id };
-            let container_type_id = cont.type_id;
-            let mut loc = cont.location_id;
-            for _ in 0..16 {
-                if loc <= 0 {
-                    break;
-                }
-                if ctx.sde.stations.contains_key(&loc)
-                    || snap.structures.contains_key(&loc)
-                    || u32::try_from(loc).is_ok_and(|id| ctx.sde.solar_systems.contains_key(&id))
-                {
-                    break;
-                }
-                let Some(parent) = snap.items.get(&loc) else {
-                    break;
-                };
-                if parent.location_id <= 0 || parent.location_id == loc {
-                    break;
-                }
-                loc = parent.location_id;
-            }
-            if loc <= 0 {
-                loc = snap
-                    .characters
-                    .get(&char_id)
-                    .and_then(|c| c.station_id.or(Some(i64::from(c.solar_system_id))))
-                    .filter(|&v| v > 0)
-                    .unwrap_or_else(|| container_id.max(1));
-            }
+            let loc = resolve_alsc_log_location_in_snap(ctx, snap, char_id, container_id, cont.location_id);
             let cfg = container_config_snap(snap, container_id);
-            let need_check = cfg.password_per_action
-                || !is_container_unlocked_snap(snap, container_id, char_id);
-            if let Some(req_pw) = container_password_snap(snap, container_id, 1) {
-                if need_check {
-                    if provided != req_pw {
-                        append_alsc_log_snap(
-                            snap,
-                            container_id,
-                            AlscLogEntry {
-                                timestamp_unix: now_unix,
-                                actor_id: char_id,
-                                action: "ALSCActionPasswordFailure".into(),
-                                item_id: container_id,
-                                item_type_id: container_type_id,
-                                quantity: 1,
-                            },
-                            now_unix,
-                        )?;
-                        return Ok(Err(BridgeRpcError {
-                            code: "ALSCPasswordNeededToViewAuditLog".into(),
-                            message: "Container password required to view audit log".into(),
-                            client_error: None,
-                        }));
-                    }
-                    append_alsc_log_snap(
-                        snap,
-                        container_id,
-                        AlscLogEntry {
-                            timestamp_unix: now_unix,
-                            actor_id: char_id,
-                            action: "ALSCActionPasswordSuccess".into(),
-                            item_id: container_id,
-                            item_type_id: container_type_id,
-                            quantity: 1,
-                        },
-                        now_unix,
-                    )?;
-                    set_container_unlocked_snap(snap, container_id, char_id, true, now_unix)?;
-                }
+            let need_check = container_password_snap(snap, container_id, 1).is_some()
+                && (cfg.password_per_action || !is_container_unlocked_snap(snap, container_id, char_id));
+            if !need_check {
+                return Ok(AlscLogReadDecision::Ready((
+                    container_alsc_logs_snap(snap, container_id),
+                    flag_id,
+                    loc,
+                    container_owner_id,
+                )));
             }
-            Ok(Ok((
-                container_alsc_logs_snap(snap, container_id),
-                flag_id,
-                loc,
-                container_owner_id,
-            )))
+            // Client's initial ALSCLogGet carries no password: reject read-only without mutating
+            // the snapshot or appending a spurious ALSCActionPasswordFailure (AUTHZ-15, AUTHZ-18).
+            if supplied_pw.is_none() {
+                let msg = "Container password required to view audit log".to_owned();
+                return Err(BridgeRpcError::with_client_error(
+                    "ALSCPasswordNeededToViewAuditLog",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            }
+            Ok(AlscLogReadDecision::NeedsPasswordWrite)
         },
     ) {
-        Ok(Ok(logs)) => logs,
-        Ok(Err(e)) => return Some(Err(e)),
+        Ok(decision) => decision,
         Err(e) => return Some(Err(e)),
+    };
+
+    let (raw_logs, flag_id, location_id, container_owner_id) = match read_decision {
+        AlscLogReadDecision::Ready(data) => data,
+        AlscLogReadDecision::NeedsPasswordWrite => {
+            let provided = supplied_pw.unwrap_or("");
+            match ctx.db.try_with_mut_snapshot(
+                |snap| -> Result<Result<(Vec<AlscLogEntry>, i64, i64, i64), BridgeRpcError>, BridgeRpcError> {
+                    let cont = authorize_container_inspect_in_snap(
+                        ctx,
+                        session,
+                        snap,
+                        char_id,
+                        container_id,
+                        false,
+                    )?;
+                    let flag_id = cont.flag as i64;
+                    let container_owner_id = if cont.owner_id > 0 { cont.owner_id } else { char_id };
+                    let container_type_id = cont.type_id;
+                    let loc = resolve_alsc_log_location_in_snap(
+                        ctx,
+                        snap,
+                        char_id,
+                        container_id,
+                        cont.location_id,
+                    );
+                    let cfg = container_config_snap(snap, container_id);
+                    let need_check = cfg.password_per_action
+                        || !is_container_unlocked_snap(snap, container_id, char_id);
+                    if let Some(req_pw) = container_password_snap(snap, container_id, 1) {
+                        if need_check {
+                            if provided != req_pw {
+                                append_alsc_log_snap(
+                                    snap,
+                                    container_id,
+                                    AlscLogEntry {
+                                        timestamp_unix: now_unix,
+                                        actor_id: char_id,
+                                        action: "ALSCActionPasswordFailure".into(),
+                                        item_id: container_id,
+                                        item_type_id: container_type_id,
+                                        quantity: 1,
+                                    },
+                                    now_unix,
+                                )?;
+                                let msg = "Container password required to view audit log".to_owned();
+                                return Ok(Err(BridgeRpcError::with_client_error(
+                                    "ALSCPasswordNeededToViewAuditLog",
+                                    msg.clone(),
+                                    eve_proto::ClientError::CustomInfo(msg),
+                                )));
+                            }
+                            append_alsc_log_snap(
+                                snap,
+                                container_id,
+                                AlscLogEntry {
+                                    timestamp_unix: now_unix,
+                                    actor_id: char_id,
+                                    action: "ALSCActionPasswordSuccess".into(),
+                                    item_id: container_id,
+                                    item_type_id: container_type_id,
+                                    quantity: 1,
+                                },
+                                now_unix,
+                            )?;
+                            set_container_unlocked_snap(snap, container_id, char_id, true, now_unix)?;
+                        }
+                    }
+                    Ok(Ok((
+                        container_alsc_logs_snap(snap, container_id),
+                        flag_id,
+                        loc,
+                        container_owner_id,
+                    )))
+                },
+            ) {
+                Ok(Ok(logs)) => logs,
+                Ok(Err(e)) => return Some(Err(e)),
+                Err(e) => return Some(Err(e)),
+            }
+        }
     };
     let mut filtered: Vec<(i64, i64, AlscLogEntry)> = raw_logs
         .into_iter()
@@ -2267,6 +2360,439 @@ pub(crate) async fn validate_ship_module_unfit_auth(
     Ok(())
 }
 
+/// Walks up parent item containers in `snap` to resolve the root station, structure, or solar
+/// system location ID containing `start_loc` (`AUTHZ-21`).
+pub(crate) fn resolve_item_root_location_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    start_loc: i64,
+) -> i64 {
+    let mut loc = start_loc;
+    for _ in 0..16 {
+        if loc <= 0 {
+            break;
+        }
+        if ctx.sde.stations.contains_key(&loc)
+            || snap.structures.contains_key(&loc)
+            || u32::try_from(loc).is_ok_and(|id| ctx.sde.solar_systems.contains_key(&id))
+        {
+            break;
+        }
+        let Some(parent) = snap.items.get(&loc) else {
+            break;
+        };
+        if parent.location_id <= 0 || parent.location_id == loc {
+            break;
+        }
+        loc = parent.location_id;
+    }
+    loc
+}
+
+fn resolve_alsc_log_location_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    container_id: i64,
+    start_loc: i64,
+) -> i64 {
+    let loc = resolve_item_root_location_in_snap(ctx, snap, start_loc);
+    if loc > 0 {
+        return loc;
+    }
+    snap.characters
+        .get(&char_id)
+        .and_then(|c| c.station_id.or(Some(i64::from(c.solar_system_id))))
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| container_id.max(1))
+}
+
+fn parse_optional_password(
+    rep: Option<&PyRep>,
+    field: &str,
+) -> Result<Option<String>, BridgeRpcError> {
+    match rep {
+        None | Some(PyRep::None) => Ok(None),
+        Some(PyRep::String(s)) => Ok(Some(s.clone())),
+        Some(_) => {
+            let msg = format!("Container {field} must be a string or None");
+            Err(BridgeRpcError::with_client_error(
+                "InvalidPassword",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            ))
+        }
+    }
+}
+
+/// Validates and executes `invbroker.SetPassword` / `ALSCConfigSet` / `ConfigureALSC` (`BF-04`, `AUTHZ-35`).
+pub(crate) async fn handle_set_password(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&BoundObjectEntry>,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let caller_loc = session
+        .station_id
+        .or(session.structure_id)
+        .or_else(|| session.solar_system_id.map(i64::from));
+    let (a0, a1, a2, a3) = match args {
+        [p0, p1, p2, p3, ..] => (Some(p0), Some(p1), Some(p2), Some(p3)),
+        [p0, p1, p2] => (Some(p0), Some(p1), Some(p2), None),
+        [p0, p1] => (Some(p0), Some(p1), None, None),
+        [p0] => (Some(p0), None, None, None),
+        [] => (None, None, None, None),
+    };
+    let item_bound = bound_entry.filter(|b| {
+        !(Some(b.object_id) == caller_loc && a0.and_then(|a| a.as_i64()).is_some_and(|v| v > 2))
+    });
+    let (container_id, which, pw_arg, old_arg) = if let Some(b) = item_bound {
+        if a0.and_then(|a| a.as_i64()).is_some() || kwargs.contains_key("which") {
+            let w = a0
+                .and_then(|a| a.as_i64())
+                .or_else(|| kwargs.get("which").and_then(|v| v.as_i64()))
+                .unwrap_or(0);
+            (
+                b.object_id,
+                w,
+                a1.or_else(|| kwargs.get("password"))
+                    .or_else(|| kwargs.get("newPassword")),
+                a2.or_else(|| kwargs.get("oldPassword")),
+            )
+        } else if matches!(a0, Some(PyRep::String(_) | PyRep::None)) {
+            let w = kwargs.get("which").and_then(|v| v.as_i64()).unwrap_or(1);
+            (b.object_id, w, a0, a1.or_else(|| kwargs.get("oldPassword")))
+        } else {
+            (b.object_id, 0, None, None)
+        }
+    } else {
+        let cid = a0.and_then(|a| a.as_i64()).unwrap_or(0);
+        if a1.and_then(|a| a.as_i64()).is_some() || kwargs.contains_key("which") {
+            let w = a1
+                .and_then(|a| a.as_i64())
+                .or_else(|| kwargs.get("which").and_then(|v| v.as_i64()))
+                .unwrap_or(0);
+            (
+                cid,
+                w,
+                a2.or_else(|| kwargs.get("password"))
+                    .or_else(|| kwargs.get("newPassword")),
+                a3.or_else(|| kwargs.get("oldPassword")),
+            )
+        } else if matches!(a1, Some(PyRep::String(_) | PyRep::None)) {
+            let w = kwargs.get("which").and_then(|v| v.as_i64()).unwrap_or(1);
+            (cid, w, a1, a2.or_else(|| kwargs.get("oldPassword")))
+        } else {
+            (cid, 0, None, None)
+        }
+    };
+    if !matches!(which, 1 | 2) {
+        let msg = format!("Invalid container password slot {which}; expected 1 or 2");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidPasswordType",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    }
+    let password = parse_optional_password(pw_arg, "password")?.unwrap_or_default();
+    let old_password = parse_optional_password(old_arg, "oldPassword")?.filter(|s| !s.is_empty());
+
+    let in_space_balls = if session.station_id.is_none() && session.structure_id.is_none() {
+        if let Some(sys_id) = session.solar_system_id {
+            if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+                let sb = match session.ship_id {
+                    Some(sid) => sys_handle.get_ball_snapshot(sid).await.ok().flatten(),
+                    None => None,
+                };
+                let cloaked = session
+                    .ship_id
+                    .is_some_and(|sid| sys_handle.view().is_ball_cloaked(sid));
+                let cb = sys_handle.get_ball_snapshot(container_id).await.ok().flatten();
+                Some((sys_id, sb, cloaked, cb))
+            } else {
+                Some((sys_id, None, false, None))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let now_unix = ctx.now_unix_secs();
+    let pw_type_str = if which == 2 { "config" } else { "general" };
+
+    let tid = ctx.db.try_with_mut_snapshot(
+        |snap| -> Result<Result<u32, BridgeRpcError>, BridgeRpcError> {
+            let item = snap.items.get(&container_id).ok_or_else(|| {
+                let msg = format!("Secure container {container_id} not found or not owned");
+                BridgeRpcError::with_client_error(
+                    "ItemNotFound",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                )
+            })?;
+            if item.owner_id != char_id {
+                let root_loc = resolve_item_root_location_in_snap(ctx, snap, item.location_id);
+                let actor = eve_db::CorpActor::resolve_at(
+                    snap,
+                    &ctx.sde,
+                    char_id,
+                    (root_loc > 0).then_some(root_loc),
+                    now_unix,
+                );
+                if !actor.is_player_corp_member() || actor.corp_id != item.owner_id {
+                    let msg = format!("Secure container {container_id} not found or not owned");
+                    return Err(BridgeRpcError::with_client_error(
+                        "ItemNotFound",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
+                }
+                actor
+                    .require_any_role(
+                        eve_db::corp_roles::ROLE_DIRECTOR
+                            | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG,
+                    )
+                    .map_err(|_| {
+                        let msg = "Corporation role required to configure corp container password".to_owned();
+                        BridgeRpcError::with_client_error(
+                            "CorpRoleRequired",
+                            msg.clone(),
+                            eve_proto::ClientError::CustomInfo(msg),
+                        )
+                    })?;
+            }
+            let item_tid = item.type_id;
+            let grp_id = ctx.sde.types.get(&item_tid).map(|t| t.group_id).unwrap_or(0);
+            if !matches_container_kind(
+                grp_id,
+                item_tid,
+                ContainerKind::PasswordCapableSecureContainer,
+            ) {
+                let msg = format!("Container {container_id} (group {grp_id}) does not support passwords");
+                return Err(BridgeRpcError::with_client_error(
+                    "ContainerDoesNotSupportPassword",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            }
+            if let Some((sys_id, ref sb_opt, cloaked, ref cb_opt)) = in_space_balls {
+                if item.location_id == i64::from(sys_id) {
+                    let (_, sb) = sb_opt.as_ref().ok_or_else(|| {
+                        BridgeRpcError::ship_not_in_space(
+                            session.ship_id.unwrap_or(0),
+                            Some(char_id),
+                            Some(sys_id),
+                            "configure_container_password",
+                            "Active ship is not spawned in space",
+                        )
+                    })?;
+                    if cloaked {
+                        let msg = "Cannot configure container password while warping or cloaked".to_owned();
+                        return Err(BridgeRpcError::with_client_error(
+                            "CannotDoWhileWarpingOrCloaked",
+                            msg.clone(),
+                            eve_proto::ClientError::CustomInfo(msg),
+                        ));
+                    }
+                    crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                        None,
+                        sb,
+                        eve_proto::WarpCommand::SetContainerPassword,
+                        "configure_container_password",
+                        true,
+                    )?;
+                    let (_, cb) = cb_opt.as_ref().ok_or_else(|| {
+                        let msg = format!("Container {container_id} is not spawned in space");
+                        BridgeRpcError::with_client_error(
+                            "ContainerNotInSpace",
+                            msg.clone(),
+                            eve_proto::ClientError::CustomInfo(msg),
+                        )
+                    })?;
+                    let dist = (sb.position.distance(cb.position) - sb.radius - cb.radius).max(0.0);
+                    if dist > MAX_IN_SPACE_CONTAINER_RANGE_M {
+                        let msg = format!("Container {container_id} is {dist:.1} m away (must be <= 2500 m)");
+                        return Err(BridgeRpcError::with_client_error(
+                            "OutsideOperationalRange",
+                            msg.clone(),
+                            eve_proto::ClientError::CustomInfo(msg),
+                        ));
+                    }
+                } else if session.ship_id != Some(item.location_id) {
+                    let msg = "Character must be colocated with container to configure password".to_owned();
+                    return Err(BridgeRpcError::with_client_error(
+                        "ColocationRequired",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
+                }
+            } else if Some(item.location_id) != caller_loc
+                && session.ship_id != Some(item.location_id)
+                && !snap
+                    .items
+                    .get(&item.location_id)
+                    .is_some_and(|p| Some(p.location_id) == caller_loc)
+            {
+                let msg = "Character must be colocated with container to configure password".to_owned();
+                return Err(BridgeRpcError::with_client_error(
+                    "ColocationRequired",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            }
+
+            if let Some(existing_pw) = container_password_snap(snap, container_id, which) {
+                if old_password.as_deref() != Some(existing_pw.as_str()) {
+                    append_alsc_log_snap(
+                        snap,
+                        container_id,
+                        AlscLogEntry {
+                            timestamp_unix: now_unix,
+                            actor_id: char_id,
+                            action: "ALSCActionPasswordFailure".into(),
+                            item_id: container_id,
+                            item_type_id: item_tid,
+                            quantity: 1,
+                        },
+                        now_unix,
+                    )?;
+                    let msg = "Incorrect old container password".to_owned();
+                    return Ok(Err(BridgeRpcError::with_client_error(
+                        "InvalidPassword",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    )));
+                }
+                append_alsc_log_snap(
+                    snap,
+                    container_id,
+                    AlscLogEntry {
+                        timestamp_unix: now_unix,
+                        actor_id: char_id,
+                        action: "ALSCActionPasswordSuccess".into(),
+                        item_id: container_id,
+                        item_type_id: item_tid,
+                        quantity: 1,
+                    },
+                    now_unix,
+                )?;
+            }
+            set_container_password_snap(snap, container_id, which, &password, now_unix)?;
+            if which != 2 {
+                clear_container_unlocks_snap(snap, container_id);
+                if !password.is_empty() {
+                    set_container_unlocked_snap(snap, container_id, char_id, true, now_unix)?;
+                }
+            }
+            let is_cfg_method = method == "ALSCConfigSet" || method == "ConfigureALSC";
+            if is_cfg_method {
+                let mut cfg = container_config_snap(snap, container_id);
+                if let Some(v) = kwargs
+                    .get("lockByDefault")
+                    .or_else(|| kwargs.get("lock_by_default"))
+                    .and_then(|v| v.as_bool())
+                {
+                    cfg.lock_by_default = v;
+                }
+                if let Some(v) = kwargs
+                    .get("passwordPerAction")
+                    .or_else(|| kwargs.get("password_per_action"))
+                    .and_then(|v| v.as_bool())
+                {
+                    cfg.password_per_action = v;
+                }
+                if let Some(bm) = kwargs
+                    .get("configBitmask")
+                    .or_else(|| kwargs.get("bitmask"))
+                    .and_then(|v| v.as_i64())
+                {
+                    cfg.config_bitmask = bm as u32;
+                    if (bm & 1) != 0 {
+                        cfg.lock_by_default = true;
+                    }
+                    if (bm & 2) != 0 {
+                        cfg.password_per_action = true;
+                    }
+                }
+                set_container_config_snap(snap, container_id, &cfg, now_unix)?;
+                append_alsc_log_snap(
+                    snap,
+                    container_id,
+                    AlscLogEntry {
+                        timestamp_unix: now_unix,
+                        actor_id: char_id,
+                        action: "ALSCActionConfigChange".into(),
+                        item_id: container_id,
+                        item_type_id: item_tid,
+                        quantity: 1,
+                    },
+                    now_unix,
+                )?;
+            } else {
+                append_alsc_log_snap(
+                    snap,
+                    container_id,
+                    AlscLogEntry {
+                        timestamp_unix: now_unix,
+                        actor_id: char_id,
+                        action: "ALSCActionSetPassword".into(),
+                        item_id: container_id,
+                        item_type_id: item_tid,
+                        quantity: 1,
+                    },
+                    now_unix,
+                )?;
+            }
+            if let Some((log_corp_id, _, loc_id, loc_flag)) =
+                resolve_corp_container_log_target(snap, container_id)
+            {
+                snap.corp_container_logs
+                    .entry(log_corp_id)
+                    .or_default()
+                    .push(eve_db::CorpContainerLogEntry {
+                        logged_at_unix: now_unix,
+                        container_id,
+                        container_type_id: item_tid as i32,
+                        character_id: char_id,
+                        location_id: loc_id,
+                        location_flag: loc_flag,
+                        action: "set_password".into(),
+                        password_type: Some(pw_type_str.into()),
+                        type_id: None,
+                        quantity: None,
+                        old_config_bitmask: None,
+                        new_config_bitmask: None,
+                    });
+            }
+            Ok(Ok(item_tid))
+        },
+    )??;
+
+    if method == "SetPassword" {
+        crate::services::notify_emitters_fleet_combat::emit_password_changed(
+            ctx,
+            char_id,
+            which,
+            container_id,
+            tid,
+        );
+    }
+    crate::services::notify_emitters_fleet_combat::emit_invalidate_cache_for_locations(
+        ctx,
+        crate::router::NotificationTarget::Character(char_id),
+        &[container_id],
+    );
+    Ok(PyRep::keyval([
+        ("containerID", PyRep::Integer(container_id)),
+        ("passwordSet", PyRep::Bool(!password.is_empty())),
+    ]))
+}
+
 pub(crate) fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
         code: code.into(),
@@ -2299,7 +2825,11 @@ pub(super) fn authorize_container_inspect_in_snap<'a>(
     };
     let type_info = ctx.sde.types.get(&cont.type_id);
     let is_container = type_info.is_some_and(|t| {
-        matches!(t.group_id, 12 | 340 | 448 | 649) || (allow_ship && t.category_id == 6)
+        matches_container_kind(
+            t.group_id,
+            cont.type_id,
+            ContainerKind::InspectableCargoContainer,
+        ) || (allow_ship && t.category_id == eve_sde::classification::cat_ids::SHIP)
     });
     if !is_container {
         return Err(rpc_err(
@@ -2310,11 +2840,12 @@ pub(super) fn authorize_container_inspect_in_snap<'a>(
     if is_gm || cont.owner_id == char_id {
         return Ok(cont);
     }
+    let root_loc = resolve_item_root_location_in_snap(ctx, snap, cont.location_id);
     let actor = eve_db::CorpActor::resolve_at(
         snap,
         &ctx.sde,
         char_id,
-        Some(cont.location_id),
+        (root_loc > 0).then_some(root_loc),
         ctx.now_unix(),
     );
     if actor.is_player_corp_member() && cont.owner_id == actor.corp_id {
@@ -2326,13 +2857,12 @@ pub(super) fn authorize_container_inspect_in_snap<'a>(
             format!("Not authorized to access corporate container {container_id}"),
         ));
     }
-    Err(BridgeRpcError {
-        code: "ALSCAccessDenied".into(),
-        message: format!(
-            "Not authorized to view configuration or log for container {container_id}"
-        ),
-        client_error: None,
-    })
+    let msg = format!("Not authorized to view configuration or log for container {container_id}");
+    Err(BridgeRpcError::with_client_error(
+        "ALSCAccessDenied",
+        msg.clone(),
+        eve_proto::ClientError::CustomInfo(msg),
+    ))
 }
 
 #[cfg(test)]

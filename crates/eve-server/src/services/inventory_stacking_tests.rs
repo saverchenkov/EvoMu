@@ -6316,3 +6316,85 @@ async fn multi_add_direct_charge_unload_to_hangar_invalidates_ship_fit_1639() {
         "unloading only a charge must not offline or flush host Sensor Booster II: {notifs:?}"
     );
 }
+
+#[tokio::test]
+async fn authz_28_get_container_contents_rejects_positional_password_in_location_slot() {
+    let ctx = test_ctx();
+    let char_id = 92_503_028_i64;
+    let corp_id = 98_503_028_i64;
+    let station_id = 60_003_760_i64;
+    let ship_id = 1_503_028_001_i64;
+    let alsc_id = 1_503_028_002_i64;
+
+    ensure_char(&ctx, char_id, corp_id, Some(station_id), 30_000_142, ship_id);
+    insert_item(&ctx, ship_id, 587, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    insert_item(&ctx, alsc_id, 17366, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        set_container_password_snap(snap, alsc_id, 1, "secret-28", 0).unwrap();
+    });
+
+    let sess = make_session(char_id, corp_id, Some(station_id), Some(30_000_142), Some(ship_id));
+    let kw = HashMap::new();
+
+    // Passing password string in args[1] (the locationID slot) must be rejected with InvalidArgument
+    // rather than guessed as a password (AUTHZ-28).
+    let err = handle_get_container_contents(
+        &ctx,
+        &sess,
+        None,
+        &[PyRep::Integer(alsc_id), PyRep::String("secret-28".into())],
+        &kw,
+    )
+    .await
+    .expect_err("string password in args[1] locationID slot must be rejected");
+    assert_eq!(err.code, "InvalidArgument");
+
+    // Non-string in args[2] (password slot) must also fail typed parsing with InvalidArgument.
+    let err_bad_pw = handle_get_container_contents(
+        &ctx,
+        &sess,
+        None,
+        &[
+            PyRep::Integer(alsc_id),
+            PyRep::Integer(station_id),
+            PyRep::Integer(12345),
+        ],
+        &kw,
+    )
+    .await
+    .expect_err("integer in args[2] password slot must be rejected");
+    assert_eq!(err_bad_pw.code, "InvalidArgument");
+
+    // Canonical 3-arg wire shape (containerID, locationID, password) succeeds.
+    assert!(
+        handle_get_container_contents(
+            &ctx,
+            &sess,
+            None,
+            &[
+                PyRep::Integer(alsc_id),
+                PyRep::Integer(station_id),
+                PyRep::String("secret-28".into()),
+            ],
+            &kw,
+        )
+        .await
+        .is_ok(),
+        "canonical (containerID, locationID, password) must succeed"
+    );
+
+    // Kwargs password shape also succeeds (on a fresh locked container).
+    let alsc_id_2 = 1_503_028_003_i64;
+    insert_item(&ctx, alsc_id_2, 17366, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        set_container_password_snap(snap, alsc_id_2, 1, "secret-kw", 0).unwrap();
+    });
+    let mut kw_pw = HashMap::new();
+    kw_pw.insert("password".into(), PyRep::String("secret-kw".into()));
+    assert!(
+        handle_get_container_contents(&ctx, &sess, None, &[PyRep::Integer(alsc_id_2)], &kw_pw)
+            .await
+            .is_ok(),
+        "kwargs password shape must succeed"
+    );
+}

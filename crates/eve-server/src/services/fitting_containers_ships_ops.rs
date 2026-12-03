@@ -1383,6 +1383,45 @@ fn handle_import_export_with_planet(
     Ok(PyRep::None)
 }
 
+/// Parses the single V24 wire shape for bound container password-slot RPCs
+/// (`invbroker.HasExistingPasswordSet(which)` and `invbroker.RetrievePassword(which)`, `AUTHZ-23`).
+///
+/// The router always supplies the bound container moniker as the receiver (`bound_entry.object_id`);
+/// arguments are never inspected heuristically to guess whether `args[0]` is a container ID or slot.
+fn parse_bound_container_password_slot(
+    bound_entry: Option<&BoundObjectEntry>,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<(i64, i64), BridgeRpcError> {
+    let Some(b) = bound_entry.filter(|b| b.service == "invbroker") else {
+        return Err(super::fitting_containers_ships::rpc_err(
+            "InvalidBoundObject", // rpc-lint: allow error code literal
+            format!("invbroker.{method} must be called on a bound container inventory"),
+        ));
+    };
+    let which = match args {
+        [slot] => slot.as_i64().unwrap_or(0),
+        [] => match kwargs.get("which") {
+            Some(v) => v.as_i64().unwrap_or(0),
+            None => 1,
+        },
+        _ => {
+            return Err(super::fitting_containers_ships::rpc_err(
+                "InvalidArguments",
+                format!("invbroker.{method} expects a single password slot argument (which)"),
+            ));
+        }
+    };
+    if !matches!(which, 1 | 2) {
+        return Err(super::fitting_containers_ships::rpc_err(
+            "InvalidPasswordType",
+            format!("Invalid container password slot {which}; expected 1 or 2"),
+        ));
+    }
+    Ok((b.object_id, which))
+}
+
 fn handle_has_existing_password_set(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1391,49 +1430,8 @@ fn handle_has_existing_password_set(
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let caller_loc = session
-        .station_id
-        .or(session.structure_id)
-        .or_else(|| session.solar_system_id.map(i64::from));
-    let (arg0, arg1) = match args {
-        [a0, a1, ..] => (Some(a0), Some(a1)),
-        [a0] => (Some(a0), None),
-        [] => (None, None),
-    };
-    let explicit_container_arg = kwargs.contains_key("containerID")
-        || arg0.and_then(|a| a.as_i64()).is_some_and(|v| {
-            // Disambiguate bound 1-arg `HasExistingPasswordSet(which)` (including invalid slots
-            // like `3` or `99`) from explicit `(container_id, which)` or large entity-ID calls.
-            (args.len() >= 2 && v > 2) || v >= 1_000
-        });
-    let item_bound =
-        bound_entry.filter(|b| !explicit_container_arg && Some(b.object_id) != caller_loc);
-    let parse_which = |positional: Option<&PyRep>| -> i64 {
-        match positional {
-            Some(v) => v.as_i64().unwrap_or(0),
-            None => match kwargs.get("which") {
-                Some(kw_w) => kw_w.as_i64().unwrap_or(0),
-                None => 1,
-            },
-        }
-    };
-    let (container_id, which) = if let Some(b) = item_bound {
-        (b.object_id, parse_which(arg0))
-    } else {
-        let cid = kwargs
-            .get("containerID")
-            .and_then(|v| v.as_i64())
-            .or_else(|| arg0.and_then(|a| a.as_i64()))
-            .unwrap_or(0);
-        (cid, parse_which(arg1))
-    };
-    if !matches!(which, 1 | 2) {
-        return Err(BridgeRpcError {
-            code: "InvalidPasswordType".into(),
-            message: format!("Invalid container password slot {which}; expected 1 or 2"),
-            client_error: None,
-        });
-    }
+    let (container_id, which) =
+        parse_bound_container_password_slot(bound_entry, "HasExistingPasswordSet", args, kwargs)?;
     let has_pw = ctx.db.with_snapshot(|snap| -> Result<bool, BridgeRpcError> {
         super::fitting_containers_ships::authorize_container_inspect_in_snap(
             ctx,
@@ -1456,55 +1454,23 @@ fn handle_retrieve_password(
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let caller_loc = session
-        .station_id
-        .or(session.structure_id)
-        .or_else(|| session.solar_system_id.map(i64::from));
-    let explicit_container_arg = args.first().and_then(|a| a.as_i64()).is_some_and(|v| v > 2)
-        || kwargs.contains_key("containerID");
-    let item_bound = bound_entry.filter(|b| !explicit_container_arg && Some(b.object_id) != caller_loc);
-    let (container_id, which) = if let Some(b) = item_bound {
-        let w = args
-            .first()
-            .and_then(|a| a.as_i64())
-            .or_else(|| kwargs.get("which").and_then(|v| v.as_i64()))
-            .unwrap_or(1);
-        (b.object_id, w)
-    } else {
-        let cid = args
-            .first()
-            .and_then(|a| a.as_i64())
-            .or_else(|| kwargs.get("containerID").and_then(|v| v.as_i64()))
-            .unwrap_or(0);
-        let w = args
-            .get(1)
-            .and_then(|a| a.as_i64())
-            .or_else(|| kwargs.get("which").and_then(|v| v.as_i64()))
-            .unwrap_or(1);
-        (cid, w)
-    };
-    if !matches!(which, 1 | 2) {
-        return Err(BridgeRpcError {
-            code: "InvalidPasswordType".into(),
-            message: format!("Invalid container password slot {which}; expected 1 or 2"),
-            client_error: None,
-        });
-    }
+    let (container_id, which) =
+        parse_bound_container_password_slot(bound_entry, "RetrievePassword", args, kwargs)?;
     if container_id <= 0 {
-        return Err(BridgeRpcError {
-            code: "InvalidArguments".into(),
-            message: "RetrievePassword requires a valid containerID".into(),
-            client_error: None,
-        });
+        return Err(super::fitting_containers_ships::rpc_err(
+            "InvalidArguments",
+            "RetrievePassword requires a valid containerID",
+        ));
     }
 
     let now_unix = ctx.now_unix_secs();
     let pw_type_str = if which == 2 { "config" } else { "general" };
     let pw_opt = ctx.db.try_with_mut_snapshot(|snap| -> Result<Option<String>, BridgeRpcError> {
-        let item = snap.items.get(&container_id).ok_or_else(|| BridgeRpcError {
-            code: "ItemNotFound".into(),
-            message: format!("Secure container {container_id} not found or not owned"),
-            client_error: None,
+        let item = snap.items.get(&container_id).ok_or_else(|| {
+            super::fitting_containers_ships::rpc_err(
+                "ItemNotFound",
+                format!("Secure container {container_id} not found or not owned"),
+            )
         })?;
         let corp_id = session
             .corporation_id
@@ -1512,16 +1478,20 @@ fn handle_retrieve_password(
             .unwrap_or(0);
         if item.owner_id != char_id {
             if corp_id == 0 || item.owner_id != corp_id {
-                return Err(BridgeRpcError {
-                    code: "ItemNotFound".into(),
-                    message: format!("Secure container {container_id} not found or not owned"),
-                    client_error: None,
-                });
+                return Err(super::fitting_containers_ships::rpc_err(
+                    "ItemNotFound",
+                    format!("Secure container {container_id} not found or not owned"),
+                ));
             }
+            let root_loc = super::fitting_containers_ships::resolve_item_root_location_in_snap(
+                ctx,
+                snap,
+                item.location_id,
+            );
             let (is_ceo, eff_role) = snap.effective_corp_roles_at_db(
                 corp_id,
                 char_id,
-                Some(item.location_id),
+                (root_loc > 0).then_some(root_loc),
                 ctx.now_unix(),
             );
             if !is_ceo
@@ -1530,22 +1500,23 @@ fn handle_retrieve_password(
                         | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG))
                     == 0
             {
-                return Err(BridgeRpcError {
-                    code: "CorpRoleRequired".into(),
-                    message: "Corporation CEO/Director role required to retrieve container password"
-                        .into(),
-                    client_error: None,
-                });
+                return Err(super::fitting_containers_ships::rpc_err(
+                    "CorpRoleRequired",
+                    "Corporation CEO/Director role required to retrieve container password",
+                ));
             }
         }
         let item_tid = item.type_id;
         let grp_id = ctx.sde.types.get(&item_tid).map(|t| t.group_id).unwrap_or(0);
-        if !matches!(grp_id, 340 | 448) {
-            return Err(BridgeRpcError {
-                code: "ContainerDoesNotSupportPassword".into(),
-                message: format!("Container {container_id} (group {grp_id}) does not support passwords"),
-                client_error: None,
-            });
+        if !super::fitting_containers_ships::matches_container_kind(
+            grp_id,
+            item_tid,
+            super::fitting_containers_ships::ContainerKind::PasswordCapableSecureContainer,
+        ) {
+            return Err(super::fitting_containers_ships::rpc_err(
+                "ContainerDoesNotSupportPassword",
+                format!("Container {container_id} (group {grp_id}) does not support passwords"),
+            ));
         }
 
         let pw = container_password_snap(snap, container_id, which);
