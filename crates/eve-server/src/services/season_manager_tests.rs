@@ -1628,3 +1628,121 @@ fn sweep_expired_online_challenges_processes_multiple_chars_and_clears_ended_ses
         "process_client_event when no season is active must clear initialized session flag"
     );
 }
+
+#[test]
+fn reload_fsd_data_preserves_season_override_and_unscheduled_custom_season_stays_active() {
+    let ctx = test_ctx();
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let cid = 970_260_i64;
+    let kw = HashMap::new();
+    let mut gm_sess = season_session(cid, true);
+    let now_ft = ctx.now_blueos_filetime_ticks();
+
+    // 1. Unscheduled season_configuration override for an uncatalogued season ID must inherit
+    //    the active FSD window (> now_ft) instead of SeasonConfig::default()'s 2024 end_time_ft.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.seasons_and_campaigns.season_configuration = Some(eve_db::SeasonConfig {
+            season_id: 9_900_002,
+            max_active_challenges: 6,
+            max_season_points: 1_000,
+            start_time_ft: 0,
+            end_time_ft: 0,
+            ..Default::default()
+        });
+        let loaded = load_seasons_catalog(snap, &ctx.sde, now_ft);
+        assert!(
+            loaded[&9_900_002].end_time_ft > now_ft,
+            "unscheduled override in load_seasons_catalog must remain active (> now_ft)"
+        );
+        let loaded_clean = ops::load_fsd_seasons_catalog_clean(snap, &ctx.sde, now_ft);
+        assert!(
+            loaded_clean[&9_900_002].end_time_ft > now_ft,
+            "unscheduled override in load_fsd_seasons_catalog_clean must remain active (> now_ft)"
+        );
+
+        // Switch override to ordinal season 2 (as in rpc_discovery_seasons) for reload_fsd_data test.
+        snap.seasons_and_campaigns.season_configuration = Some(eve_db::SeasonConfig {
+            season_id: 2,
+            max_active_challenges: 6,
+            max_season_points: 1_000,
+            start_time_ft: 0,
+            end_time_ft: 0,
+            ..Default::default()
+        });
+    });
+
+    assert_eq!(
+        handle_season_manager(&ctx, &mut gm_sess, "seasonManager", "select_season", &[PyRep::Integer(2)], &kw)
+            .unwrap()
+            .unwrap(),
+        PyRep::Bool(true)
+    );
+    let _ = handle_season_manager(
+        &ctx,
+        &mut gm_sess,
+        "seasonManager",
+        "fill_up_and_return_challenges_for_character",
+        &[],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+
+    // 2. reload_fsd_data must keep season 2 and max_active_challenges=6 active so client events progress.
+    assert_eq!(
+        handle_season_manager(&ctx, &mut gm_sess, "seasonManager", "reload_fsd_data", &[], &kw)
+            .unwrap()
+            .unwrap(),
+        PyRep::Bool(true)
+    );
+    let max_ch = handle_season_manager(&ctx, &mut gm_sess, "seasonManager", "get_max_active_challenges", &[], &kw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(max_ch, PyRep::Integer(6));
+
+    let def274 = fsd_challenge_definitions(&ctx.sde)
+        .iter()
+        .find(|d| d.challenge_id == 274)
+        .cloned()
+        .expect("challenge 274");
+    let valid_ed: Vec<(PyRep, PyRep)> = def274
+        .event_conditions
+        .iter()
+        .filter_map(|(k, vals)| vals.first().map(|&v| (PyRep::String(k.clone()), PyRep::Integer(v))))
+        .collect();
+    let pce_kw = HashMap::from([
+        ("amount".into(), PyRep::Integer(1)),
+        ("extra_data".into(), PyRep::Dict(valid_ed)),
+    ]);
+    handle_season_manager(
+        &ctx,
+        &mut gm_sess,
+        "seasonManager",
+        "process_client_event",
+        &[PyRep::Integer(274), PyRep::Integer(1)],
+        &pce_kw,
+    )
+    .unwrap()
+    .expect("process_client_event by id after reload_fsd_data");
+    handle_season_manager(
+        &ctx,
+        &mut gm_sess,
+        "seasonManager",
+        "process_client_event",
+        &[PyRep::String(def274.event_type)],
+        &pce_kw,
+    )
+    .unwrap()
+    .expect("process_client_event by event_type after reload_fsd_data");
+    let ch274 = handle_season_manager(
+        &ctx,
+        &mut gm_sess,
+        "seasonManager",
+        "get_challenge",
+        &[PyRep::Integer(274)],
+        &kw,
+    )
+    .unwrap()
+    .expect("get_challenge 274");
+    assert_eq!(ch274.dict_get("progress").and_then(|v| v.as_i64()), Some(2));
+}

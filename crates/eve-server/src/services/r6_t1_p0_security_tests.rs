@@ -14,7 +14,7 @@ use crate::services::drone_test_helpers;
 use crate::services::inventory_stacking::handle_stack_ops;
 use crate::services::pve_exploration::handle_pve_exploration;
 use crate::services::pve_special_sites::{
-    with_pve_special_reg, HomefrontSiteRecord, TriglavianSiteRecord,
+    triglavian_site_position, with_pve_special_reg, HomefrontSiteRecord, TriglavianSiteRecord,
 };
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
     make_fighter_item, make_fighter_type,
@@ -686,27 +686,29 @@ async fn r6_t1_07_and_08_hacking_lockout_difficulty_and_keeper_on_grid_checks() 
     assert!(locked.is_err(), "2-strike QuitHackingAttempt must enforce Upwell structure lockout");
 
     sys.try_set_ball_position(ship_id, DVec3::new(500_000.0, 0.0, 0.0));
+    let trig_site = TriglavianSiteRecord {
+        instance_id: 720_700,
+        dungeon_id: 900_002,
+        dungeon_name: "Test Triglavian Conduit".to_string(),
+        solar_system_id: sys_id,
+        faction_owner_id: 500_026,
+        base_isk: 1_000_000,
+        survey_db_drop: 1,
+        completed: false,
+        boss_npc_ball_id: 9_888_777_667,
+        boss_type_id: 0,
+        escort_ball_ids: Vec::new(),
+        escort_type_ids: Vec::new(),
+        beacon_ball_id: 0,
+    };
+    let trig_pos = triglavian_site_position(&ctx.sde, &trig_site);
     with_pve_special_reg(&ctx, |reg| {
         reg.homefront_sites.entry(sys_id).or_default().push(HomefrontSiteRecord {
             instance_id: 710_700, dungeon_id: 900_001, dungeon_name: "Test Homefront Raid".to_string(),
             solar_system_id: sys_id, optimal_fleet_size: 5, base_pilot_isk: 1_000_000,
             completed: false, reward_paid_isk: 0, boss_npc_ball_id: 9_888_777_666, boss_type_id: 0,
         });
-        reg.triglavian_sites.entry(sys_id).or_default().push(TriglavianSiteRecord {
-            instance_id: 720_700,
-            dungeon_id: 900_002,
-            dungeon_name: "Test Triglavian Conduit".to_string(),
-            solar_system_id: sys_id,
-            faction_owner_id: 500_026,
-            base_isk: 1_000_000,
-            survey_db_drop: 1,
-            completed: false,
-            boss_npc_ball_id: 9_888_777_667,
-            boss_type_id: 0,
-            escort_ball_ids: Vec::new(),
-            escort_type_ids: Vec::new(),
-            beacon_ball_id: 0,
-        });
+        reg.triglavian_sites.entry(sys_id).or_default().push(trig_site);
     });
 
     // Off-grid caller (>100km) must fail both Homefront and Triglavian keeper gate checks.
@@ -715,13 +717,16 @@ async fn r6_t1_07_and_08_hacking_lockout_difficulty_and_keeper_on_grid_checks() 
     let trig_offgrid = handle_pve_exploration(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(720_700)], &kw).await.unwrap();
     assert!(trig_offgrid.is_err(), "off-grid caller (>100km) must not complete special site via keeper");
 
-    // Moving on-grid still must NOT allow bypassing a Homefront gate/archetype objective,
-    // while an on-grid Triglavian site completes cleanly.
+    // Moving to Homefront origin still must NOT allow bypassing a Homefront gate/archetype objective,
+    // and remains off-grid (>100km) from the system-derived Triglavian site coordinates until moved on-grid.
     let _ = sys.remove_ball(9_888_777_666).await;
     let _ = sys.remove_ball(9_888_777_667).await;
     sys.try_set_ball_position(ship_id, DVec3::new(15_000.0, 0.0, 0.0));
     let hf_unentered = handle_pve_exploration(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(710_700)], &kw).await.unwrap();
     assert_eq!(hf_unentered.as_ref().err().map(|e| e.code.as_str()), Some("GateNotEntered"), "Homefront keeper call without gate/objective must be rejected");
+    let trig_cleared_offgrid = handle_pve_exploration(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(720_700)], &kw).await.unwrap();
+    assert_eq!(trig_cleared_offgrid.as_ref().err().map(|e| e.code.as_str()), Some("TooFarFromSite"), "caller at system origin must remain rejected as TooFarFromSite for system-derived Triglavian coords");
+    sys.try_set_ball_position(ship_id, trig_pos + DVec3::new(5_000.0, 0.0, 0.0));
     let ongrid = handle_pve_exploration(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(720_700)], &kw).await.unwrap();
     assert!(ongrid.is_ok(), "on-grid caller should complete special site via keeper: {ongrid:?}");
     let done = with_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&sys_id].iter().any(|s| s.instance_id == 720_700 && s.completed));

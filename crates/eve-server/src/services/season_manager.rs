@@ -1773,13 +1773,21 @@ pub fn handle_season_manager(
                     ops::localize_challenge_def(def, &ctx.sde);
                 }
                 snap.seasons_and_campaigns.challenge_definitions = defs.clone();
-                let empty_snap = eve_db::WorldStateSnapshot::default();
-                let seasons = ops::load_fsd_seasons_catalog_clean(&empty_snap, &ctx.sde, now_ft);
+                // Rebuild the FSD season catalog from scratch while keeping any operator
+                // season_configuration override intact so active selections remain valid.
+                let mut reload_snap = eve_db::WorldStateSnapshot::default();
+                reload_snap.seasons_and_campaigns.season_configuration =
+                    snap.seasons_and_campaigns.season_configuration.clone();
+                let seasons = load_seasons_catalog(&reload_snap, &ctx.sde, now_ft);
                 let cfg = seasons.get(&st.selected_season_id).or_else(|| seasons.values().next());
                 let (_, default_end_ft) = ops::active_fsd_epoch_window_ft(now_ft);
                 let season_end_ft = cfg.map(|c| c.end_time_ft).unwrap_or(default_end_ft);
-                let max_active = cfg
+                let max_active = snap
+                    .seasons_and_campaigns
+                    .season_configuration
+                    .as_ref()
                     .map(|c| usize::try_from(c.max_active_challenges.max(1)).unwrap_or(4))
+                    .or_else(|| cfg.map(|c| usize::try_from(c.max_active_challenges.max(1)).unwrap_or(4)))
                     .unwrap_or(4);
                 snap.seasons_and_campaigns.seasons_catalog = seasons;
                 let _ = ops::fill_and_normalize_character_challenges(st, &defs, snap, char_id, now_ft, season_end_ft, max_active);
