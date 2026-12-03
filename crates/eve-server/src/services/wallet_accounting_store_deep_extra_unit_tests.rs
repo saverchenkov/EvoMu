@@ -579,7 +579,8 @@ async fn fast_checkout_activity_mgr_and_bounties_taxes_kill_mutations() {
     let cleared = bounty(&ctx, &mut sess1, "ClearBounty", &[PyRep::Integer(char2)]).await.unwrap();
     assert_eq!(cleared.dict_get("action"), Some(&PyRep::String("clear".into())));
 
-    // NPC Bounty Tick & Corp Tax threshold (< 100,000 ISK tax-free vs == 100,000 ISK taxed at 20%)
+    // NPC Bounty Tick & Corp Tax rules: player corp (20%) taxes even < 100,000 ISK ticks when
+    // callers pass 0.0, while NPC corporations waive 11% tax strictly below 100,000 ISK.
     let sys_id = 30_000_142_u32;
     let char1_before = ctx.db.with_snapshot(|s| s.characters[&char1].balance);
     let corp1_before = ctx.db.with_snapshot(|s| s.corporations[&corp1].master_wallet_balance());
@@ -590,8 +591,10 @@ async fn fast_checkout_activity_mgr_and_bounties_taxes_kill_mutations() {
             .insert((sys_id, char1), 99_999.0);
     });
     let pilot_sub = flush_npc_bounty_tick(&ctx, sys_id, char1, 0.0).pilot_isk;
-    assert!((pilot_sub - 99_999.0).abs() < 1e-6, "< 100k bounty tick must be untaxed");
-    assert_eq!(ctx.db.with_snapshot(|s| s.corporations[&corp1].master_wallet_balance()), corp1_before);
+    let sub_tax_cents = IskCents::from_f64_isk(99_999.0 * 0.20);
+    let sub_pilot_cents = IskCents::from_f64_isk(99_999.0 * 0.80);
+    assert!((pilot_sub - (99_999.0 * 0.80)).abs() < 1e-6, "player corp must tax < 100k bounty ticks at configured 20%");
+    assert_eq!(ctx.db.with_snapshot(|s| s.corporations[&corp1].master_wallet_balance().0), corp1_before.0 + sub_tax_cents.0);
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.combat_crimewatch_state
@@ -600,8 +603,28 @@ async fn fast_checkout_activity_mgr_and_bounties_taxes_kill_mutations() {
     });
     let pilot_taxed = flush_npc_bounty_tick(&ctx, sys_id, char1, 0.0).pilot_isk;
     assert!((pilot_taxed - 80_000.0).abs() < 1e-6, "== 100k bounty tick taxed at 20%");
-    assert_eq!(ctx.db.with_snapshot(|s| s.corporations[&corp1].master_wallet_balance().0), corp1_before.0 + IskCents::from_isk(20_000).0);
-    assert_eq!(ctx.db.with_snapshot(|s| s.characters[&char1].balance.0), char1_before.0 + IskCents::from_isk(99_999 + 80_000).0);
+    assert_eq!(ctx.db.with_snapshot(|s| s.corporations[&corp1].master_wallet_balance().0), corp1_before.0 + sub_tax_cents.0 + IskCents::from_isk(20_000).0);
+    assert_eq!(ctx.db.with_snapshot(|s| s.characters[&char1].balance.0), char1_before.0 + sub_pilot_cents.0 + IskCents::from_isk(80_000).0);
+
+    // NPC corporation (< 100,000 ISK tax-exempt vs == 100,000 ISK taxed at 11%)
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char1).unwrap().corporation_id = 1_000_006;
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((sys_id, char1), 99_999.0);
+    });
+    let npc_sub = flush_npc_bounty_tick(&ctx, sys_id, char1, 0.0).pilot_isk;
+    assert!((npc_sub - 99_999.0).abs() < 1e-6, "NPC corp < 100k bounty tick must be untaxed");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .pending_bounty_ticks
+            .insert((sys_id, char1), 100_000.0);
+    });
+    let npc_taxed = flush_npc_bounty_tick(&ctx, sys_id, char1, 0.0).pilot_isk;
+    assert!((npc_taxed - 89_000.0).abs() < 1e-6, "NPC corp == 100k bounty tick must be taxed at 11%");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char1).unwrap().corporation_id = corp1;
+    });
 
     // Lowsec CONCORD Security Office Clone Soldier Tag turn-in fee & sec status delta
     if let Some((&ls_st_id, _)) = ctx.sde.stations.iter().find(|(&sid, st)| {

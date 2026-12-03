@@ -1792,3 +1792,148 @@ fn sde_backed_non_combat_npc_group_constants_and_attackability_predicates() {
     assert!(is_attackable_npc_group_sde(&ctx.sde, 552));
     assert!(is_attackable_npc_type_sde(&ctx.sde, 99_552));
 }
+
+#[tokio::test]
+async fn activate_kill_and_bounty_flush_in_uninitialized_nullsec_system_deposits_full_ess_share() {
+    use crate::combat::npc_ai::npc_test_helpers::seed_npc_entity;
+    use crate::formulas::compute_dbs_and_ess_bounty_split;
+    use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
+    use crate::services::combat_crimewatch::combat_npc_encounters::flush_npc_bounty_tick;
+    use eve_db::IskCents;
+
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_standings_test_ctx_and_session(|sde| {
+        seed_standings_test_turret_sde(sde);
+        sde.solar_systems
+            .get_mut(&30_000_142)
+            .expect("canonical seed system 30_000_142")
+            .security_status = -0.5;
+        let mut npc_t = make_fighter_type(
+            90_676,
+            990_675,
+            11,
+            1_000.0,
+            vec![(eve_sde::attr_ids::ENTITY_KILL_BOUNTY, 500_000.0)],
+        );
+        npc_t.faction_id = Some(500_010);
+        npc_t.race_id = None;
+        sde.types.insert(90_676, npc_t);
+    });
+    let kwargs = HashMap::new();
+
+    // Ensure `sys_id` is absent from `snap.system_states` (uninitialized null-sec system).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            805_001,
+            make_fighter_item(805_001, 2_905, char_id, ship_id, InventoryFlag::HiSlot0, 1),
+        );
+        snap.items.insert(
+            805_002,
+            make_fighter_item(805_002, 192, char_id, ship_id, InventoryFlag::HiSlot0, 5),
+        );
+        snap.characters.get_mut(&char_id).unwrap().balance = IskCents::ZERO;
+        snap.system_states.remove(&sys_id);
+    });
+    prepare_standings_test_pilot(&ctx, char_id, ship_id);
+    assert!(ctx.db.with_snapshot(|s| !s.system_states.contains_key(&sys_id)));
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let npc_ball_id = 970_690_i64;
+    for (bid, tid, x, hp) in [
+        (ship_id, 23_915_u32, 0.0, 2_000.0),
+        (npc_ball_id, 90_676_u32, 1_000.0, 10.0),
+    ] {
+        sys_handle
+            .spawn_ball_with_combat(
+                Ball {
+                    id: bid,
+                    type_id: tid,
+                    position: DVec3::new(x, 0.0, 0.0),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 200.0,
+                    inertia: 1.0,
+                    mass: 1_000_000.0,
+                    radius: 50.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                CombatState {
+                    shield_hp: 0.0,
+                    max_shield_hp: hp,
+                    armor_hp: 0.0,
+                    max_armor_hp: hp,
+                    structure_hp: hp,
+                    max_structure_hp: hp,
+                    signature_radius: 50.0,
+                    ..CombatState::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let mut ent = make_test_npc_entity(npc_ball_id, 90_676, sys_id, "Pirate");
+    ent.bounty_isk = 500_000.0;
+    seed_npc_entity(&ctx, ent);
+    sys_handle
+        .add_target_lock(
+            ship_id,
+            eve_destiny::TargetLock {
+                target_id: npc_ball_id,
+                lock_time_ms: 0.0,
+                remaining_lock_ms: 0.0,
+                locked: true,
+                max_range_m: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let kill_res = ctx
+        .dispatch_rpc(
+            &mut session,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[
+                PyRep::Integer(805_001),
+                PyRep::String("projectileFired".into()),
+                PyRep::Integer(npc_ball_id),
+                PyRep::Integer(0),
+            ],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(kill_res.dict_get("destroyed"), Some(&PyRep::Bool(true)));
+
+    // Flush with `0.0` (NPC corp 11% tax >= 100k) on uninitialized null-sec system (default DBS 1.35).
+    let (exp_pilot, _exp_tax, exp_main, exp_reserve) =
+        compute_dbs_and_ess_bounty_split(500_000.0, 1.35, 0.11);
+    let payout = flush_npc_bounty_tick(&ctx, sys_id, char_id, 0.0);
+    assert!((payout.pilot_isk - exp_pilot).abs() < 1e-6);
+    assert!((payout.main_ess_isk - exp_main).abs() < 1e-6);
+    assert!((payout.reserve_ess_isk - exp_reserve).abs() < 1e-6);
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.characters[&char_id].balance,
+            IskCents::from_f64_isk(exp_pilot)
+        );
+        let st = snap
+            .system_states
+            .get(&sys_id)
+            .expect("uninitialized null-sec system_states entry must be created on bounty flush");
+        assert_eq!(st.solar_system_id, sys_id);
+        assert_eq!(st.ess_main_bank, IskCents::from_f64_isk(exp_main));
+        assert_eq!(st.ess_reserve_bank, IskCents::from_f64_isk(exp_reserve));
+        assert_eq!(
+            st.ess_main_bank_contributors.get(&char_id).copied(),
+            Some(IskCents::from_f64_isk(exp_main).0)
+        );
+        assert!(
+            (st.dbs_multiplier - 1.349).abs() < 1e-6,
+            "DBS must decay from 1.35 by 0.001 on 500k ratting, got {}",
+            st.dbs_multiplier
+        );
+    });
+}
