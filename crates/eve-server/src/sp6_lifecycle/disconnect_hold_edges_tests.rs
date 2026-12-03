@@ -801,7 +801,7 @@ async fn disconnect_hold_rejects_missing_character_and_finalizes_atomically_on_c
     ctx.db
         .acquire_online_lock(user_id, 99_401, Some(cid), true, now)
         .expect("reconnecting session claims pilot");
-    finalize_expired_disconnected_ship(&ctx, disc);
+    finalize_expired_disconnected_ship(&ctx, disc.clone());
     assert!(
         sys.get_ball_snapshot(ship_id).await.unwrap().is_some(),
         "concurrent login must abort despawn before ball removal (`RT-94`)"
@@ -809,5 +809,73 @@ async fn disconnect_hold_rejects_missing_character_and_finalizes_atomically_on_c
     assert!(
         ctx.db.with_snapshot(|s| !s.sp6_lifecycle.disconnected_ships.contains_key(&cid)),
         "reconnected session invalidates and removes hold entry in single TX"
+    );
+
+    // 3. `BF-02`: Re-check `disconnected_at_unix` and `remove_at_unix` inside the claim TX so an
+    // extended timer (e.g., NPC/PvP aggression) or a fresh reconnect-and-disconnect in the same
+    // ship is never despawned early using a stale `DisconnectedShipEntry`.
+    assert!(ctx.db.release_online_lock(user_id, 99_401));
+    let fresh_disc = DisconnectedShipEntry {
+        disconnected_at_unix: now - 10,
+        remove_at_unix: now + 300,
+        ..disc.clone()
+    };
+    with_mut_sp6_state(&ctx.db, |st| {
+        st.disconnected_ships.insert(cid, fresh_disc.clone());
+    });
+    finalize_expired_disconnected_ship(&ctx, disc.clone());
+    assert!(
+        sys.get_ball_snapshot(ship_id).await.unwrap().is_some(),
+        "stale disconnected_at_unix entry must not despawn newer disconnect session (`BF-02`)"
+    );
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.sp6_lifecycle.disconnected_ships.get(&cid).map(|d| d.remove_at_unix)),
+        Some(now + 300),
+        "live extended hold must remain intact in DB"
+    );
+
+    // 4. `BF-01`: Post-claim `removed_from_space = true` prevents reconnect from skipping `enter_space_in_snap`,
+    // and `try_remove_ball_if_despawn_epoch_sync` skips ball removal when `ship_despawn_epochs` bumped.
+    let pre_epoch = sys.get_ship_despawn_epoch_sync(ship_id);
+    let pre_entry_epoch = crate::sp6_lifecycle::current_ship_space_entry_epoch(&ctx.db, ship_id);
+    let module_id = 730_901_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            module_id,
+            InventoryItemRecord {
+                item_id: module_id,
+                type_id: 2048,
+                owner_id: cid,
+                location_id: ship_id,
+                flag: InventoryFlag::LoSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.module_active_states.insert(module_id);
+        snap.sp6_lifecycle.as_inner_mut().disconnected_ships.insert(
+            cid,
+            DisconnectedShipEntry {
+                removed_from_space: true,
+                ..fresh_disc
+            },
+        );
+    });
+    let reconnected = crate::sp6_lifecycle::try_reconnect_character_in_space_sync(&ctx, cid)
+        .expect("reconnect after claim TX must respawn cleanly")
+        .expect("reconnected in space");
+    assert_eq!(reconnected, (sys_id, ship_id, DVec3::new(20_000.0, 0.0, 0.0)));
+    assert!(
+        crate::sp6_lifecycle::current_ship_space_entry_epoch(&ctx.db, ship_id) > pre_entry_epoch,
+        "reconnect after removed_from_space claim must execute enter_space_in_snap (`BF-01`)"
+    );
+    assert!(
+        !sys.try_remove_ball_if_despawn_epoch_sync(ship_id, pre_epoch),
+        "stale pre-reconnect epoch must not remove newly spawned live ball (`BF-01`)"
+    );
+    assert!(
+        sys.get_ball_snapshot(ship_id).await.unwrap().is_some(),
+        "reconnected pilot's live ship ball must remain in space"
     );
 }

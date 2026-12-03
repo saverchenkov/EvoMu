@@ -105,6 +105,7 @@ pub(crate) fn spawn_ball_with_combat_in_actor_collecting(
     active_module_cycles: &mut Vec<ActiveModuleCycle>,
     base_scramble_strengths: &mut HashMap<BallId, i32>,
     base_core_strengths: &mut HashMap<BallId, i32>,
+    baseline_provenance: &mut HashMap<BallId, super::CombatBaselineProvenance>,
     sde_opt: &Option<Arc<eve_sde::SdeRegistry>>,
     db_opt: &Option<Arc<eve_db::WorldRepository>>,
     deactivation_hook: Option<&ModuleDeactivationHook>,
@@ -119,6 +120,11 @@ pub(crate) fn spawn_ball_with_combat_in_actor_collecting(
     if ballpark.balls.contains_key(&ball_id) {
         let _ = ballpark.remove_ball(ball_id);
     }
+    super::activation_ops::init_provenance_for_spawn_combat_state(
+        baseline_provenance,
+        ball_id,
+        &combat_state,
+    );
     if let Some(meta) = slim_meta_opt.or(existing_meta) {
         ballpark.set_ball_slim_meta(ball_id, meta);
     } else {
@@ -243,62 +249,12 @@ pub(crate) fn spawn_ball_with_combat_in_actor_collecting(
     ballpark.current_tick
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn set_combat_state_in_actor_collecting(
-    solar_system_id: SolarSystemId, ballpark: &mut Ballpark,
-    active_module_cycles: &mut Vec<ActiveModuleCycle>,
-    base_scramble_strengths: &mut HashMap<BallId, i32>,
-    base_core_strengths: &mut HashMap<BallId, i32>,
-    last_active_totals: &mut HashMap<BallId, (Option<i32>, Option<i32>)>,
-    db_opt: &Option<Arc<eve_db::WorldRepository>>,
-    deactivation_hook: Option<&ModuleDeactivationHook>,
-    ball_id: BallId,
-    combat_state: CombatState,
-    post_unlock: &mut super::post_unlock::PostUnlockOps,
+/// Realigns `cs.base_*` when a caller mutated scaled HP, capacitor, recharge, or signature radius
+/// without updating `base_*` (with no overriding multiplier shift relative to `prev_opt`) (`#584`, `BF-03`).
+pub(in crate::system_actor) fn realign_scaled_combat_baselines(
+    prev_opt: Option<&CombatState>,
+    cs: &mut CombatState,
 ) {
-    let (scram_delta, core_delta) =
-        active_tackle_and_core_deltas(ball_id, &combat_state, active_module_cycles);
-    match ballpark.combat_states.get(&ball_id) {
-        None => {
-            base_scramble_strengths
-                .insert(ball_id, (combat_state.warp_scramble_strength - scram_delta).max(0));
-            base_core_strengths.insert(ball_id, combat_state.warp_core_strength - core_delta);
-        }
-        Some(prev_cs) => {
-            if combat_state.warp_scramble_strength != prev_cs.warp_scramble_strength {
-                let stale_scram = scram_delta == 0
-                    && last_active_totals
-                        .get(&ball_id)
-                        .and_then(|t| t.0)
-                        == Some(combat_state.warp_scramble_strength);
-                if !stale_scram {
-                    base_scramble_strengths.insert(
-                        ball_id,
-                        (combat_state.warp_scramble_strength - scram_delta).max(0),
-                    );
-                }
-                if let Some(entry) = last_active_totals.get_mut(&ball_id) {
-                    entry.0 = None;
-                }
-            }
-            if combat_state.warp_core_strength != prev_cs.warp_core_strength {
-                let stale_core = core_delta == 0
-                    && last_active_totals
-                        .get(&ball_id)
-                        .and_then(|t| t.1)
-                        == Some(combat_state.warp_core_strength);
-                if !stale_core {
-                    base_core_strengths
-                        .insert(ball_id, combat_state.warp_core_strength - core_delta);
-                }
-                if let Some(entry) = last_active_totals.get_mut(&ball_id) {
-                    entry.1 = None;
-                }
-            }
-        }
-    }
-    let mut cs = combat_state;
-    let prev_opt = ballpark.combat_states.get(&ball_id);
     if cs.env_max_shield_multiplier.is_none()
         && cs.base_max_shield_hp.is_some_and(|b| (cs.max_shield_hp - b).abs() > 1e-6)
     {
@@ -378,6 +334,65 @@ pub(crate) fn set_combat_state_in_actor_collecting(
             cs.base_signature_radius = Some((cs.signature_radius / sig_m).max(1.0));
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_combat_state_in_actor_collecting(
+    solar_system_id: SolarSystemId, ballpark: &mut Ballpark,
+    active_module_cycles: &mut Vec<ActiveModuleCycle>,
+    base_scramble_strengths: &mut HashMap<BallId, i32>,
+    base_core_strengths: &mut HashMap<BallId, i32>,
+    last_active_totals: &mut HashMap<BallId, (Option<i32>, Option<i32>)>,
+    db_opt: &Option<Arc<eve_db::WorldRepository>>,
+    deactivation_hook: Option<&ModuleDeactivationHook>,
+    ball_id: BallId,
+    combat_state: CombatState,
+    post_unlock: &mut super::post_unlock::PostUnlockOps,
+) {
+    let (scram_delta, core_delta) =
+        active_tackle_and_core_deltas(ball_id, &combat_state, active_module_cycles);
+    match ballpark.combat_states.get(&ball_id) {
+        None => {
+            base_scramble_strengths
+                .insert(ball_id, (combat_state.warp_scramble_strength - scram_delta).max(0));
+            base_core_strengths.insert(ball_id, combat_state.warp_core_strength - core_delta);
+        }
+        Some(prev_cs) => {
+            if combat_state.warp_scramble_strength != prev_cs.warp_scramble_strength {
+                let stale_scram = scram_delta == 0
+                    && last_active_totals
+                        .get(&ball_id)
+                        .and_then(|t| t.0)
+                        == Some(combat_state.warp_scramble_strength);
+                if !stale_scram {
+                    base_scramble_strengths.insert(
+                        ball_id,
+                        (combat_state.warp_scramble_strength - scram_delta).max(0),
+                    );
+                }
+                if let Some(entry) = last_active_totals.get_mut(&ball_id) {
+                    entry.0 = None;
+                }
+            }
+            if combat_state.warp_core_strength != prev_cs.warp_core_strength {
+                let stale_core = core_delta == 0
+                    && last_active_totals
+                        .get(&ball_id)
+                        .and_then(|t| t.1)
+                        == Some(combat_state.warp_core_strength);
+                if !stale_core {
+                    base_core_strengths
+                        .insert(ball_id, combat_state.warp_core_strength - core_delta);
+                }
+                if let Some(entry) = last_active_totals.get_mut(&ball_id) {
+                    entry.1 = None;
+                }
+            }
+        }
+    }
+    let mut cs = combat_state;
+    let prev_opt = ballpark.combat_states.get(&ball_id);
+    realign_scaled_combat_baselines(prev_opt, &mut cs);
     if let Some(ball) = ballpark.balls.get(&ball_id) {
         cs.capture_missing_baselines(ball);
     }
@@ -1510,9 +1525,8 @@ pub(crate) use super::post_unlock_test_shims::{
 impl SystemHandle {
     pub fn is_ball_warping_sync(&self, ship_id: BallId) -> bool {
         self.view()
-            .balls
-            .get(&ship_id)
-            .is_some_and(|b| matches!(b.mode, MovementMode::Warp { .. }))
+            .movement_mode(ship_id)
+            .is_some_and(|m| matches!(m, MovementMode::Warp { .. }))
     }
 
     pub fn committed_warp_destination_sync(&self, ship_id: BallId) -> Option<DVec3> {
@@ -1550,7 +1564,7 @@ impl SystemHandle {
         let view = self.view();
         let mut max_exp = cyno_expiry_unix;
         for c in view
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| c.ship_id == ship_id && c.duration_s > 0.0)
         {

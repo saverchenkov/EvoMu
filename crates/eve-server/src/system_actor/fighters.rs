@@ -692,10 +692,14 @@ fn handle_launch_op(exec_ctx: &mut ActorExecCtx<'_>, op: FighterLaunchActorOp) -
             for s in spawns {
                 let bid = s.squadron.ball_id;
                 exec_ctx.actor_st.fighters.active_fighters.insert(bid, s.squadron);
-                exec_ctx.actor_st.combat_baseline_provenance.remove(&bid);
+                super::ball_ops::bump_ship_despawn_epoch(
+                    &mut exec_ctx.actor_st.ship_despawn_epochs,
+                    bid,
+                );
                 let token = cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
                     exec_ctx.solar_system_id, exec_ctx.ballpark, &mut exec_ctx.actor_st.active_module_cycles,
                     &mut exec_ctx.actor_st.base_scramble_strengths, &mut exec_ctx.actor_st.base_core_strengths,
+                    &mut exec_ctx.actor_st.combat_baseline_provenance,
                     &exec_ctx.actor_st.sde_opt, &exec_ctx.actor_st.db_opt, deact_guard.as_ref(),
                     s.ball, s.combat_state, s.slim_meta, exec_ctx.post_unlock_ops,
                 );

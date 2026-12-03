@@ -193,25 +193,44 @@ pub(super) fn is_disconnected_ship_valid(
 }
 
 fn disc_entry_matches(d: &DisconnectedShipEntry, disc: &DisconnectedShipEntry) -> bool {
-    d.solar_system_id == disc.solar_system_id && d.ship_id == disc.ship_id
+    d.solar_system_id == disc.solar_system_id
+        && d.ship_id == disc.ship_id
+        && d.disconnected_at_unix == disc.disconnected_at_unix
 }
 
 enum DespawnClaim {
     AlreadyConsumedOrMismatch,
+    ExtendedHold,
+    NotYetExpired,
     HeldForReconnect,
     PrunedStale(Option<(u64, u64)>),
-    Claimed(Option<(u64, u64)>),
+    Claimed {
+        prelogoff_session: Option<(u64, u64)>,
+        solar_system_id: Option<u32>,
+        deact: crate::services::space_navigation_advanced::DeactivatedShipModules,
+        claim_epoch: u64,
+    },
 }
 
-/// Atomically verifies `disc` in one DB transaction, marks `removed_from_space = true` plus
-/// `leave_space_in_snap`, and only despawns the ship and removes the actor ball if that claim succeeds (`RT-94`).
+/// Atomically verifies `disc` (including disconnect session identity, expiration timestamp, and
+/// active cycle/cyno/nav holds) in one DB transaction, marks `removed_from_space = true` plus
+/// `leave_space_in_snap` and `deactivate_ship_modules_in_snap`, and fences actor ball and
+/// post-claim cleanup against concurrent reconnect using `ship_despawn_epochs` and
+/// `ship_space_entry_epoch` (`RT-94`, `BF-01`, `BF-02`).
 pub(super) fn finalize_expired_disconnected_ship(
     ctx: &ServerContext,
     disc: DisconnectedShipEntry,
 ) {
-    // Capture last position and combat state before entering the write transaction (lock hierarchy:
-    // Systems -> Ballpark -> DB; `handle.view()` is lock-free).
+    // Capture live actor epoch, position, combat state, and active hold extensions BEFORE entering
+    // the DB write transaction (lock hierarchy: Systems -> Ballpark -> DB).
+    let now_unix = ctx.now_unix();
     let handle_opt = ctx.systems.get_handle(disc.solar_system_id);
+    let pre_despawn_epoch = handle_opt
+        .as_ref()
+        .map(|h| h.get_ship_despawn_epoch_sync(disc.ship_id))
+        .unwrap_or(0);
+    let hold_until =
+        compute_disconnect_hold_until_unix(ctx, disc.solar_system_id, disc.ship_id, now_unix);
     let final_pos = handle_opt
         .as_ref()
         .and_then(|h| h.get_ball_position_sync(disc.ship_id))
@@ -222,10 +241,10 @@ pub(super) fn finalize_expired_disconnected_ship(
         .and_then(|h| h.view().combat_state(disc.ship_id).cloned());
 
     let claim = ctx.db.try_with_mut_snapshot(|snap| -> Result<DespawnClaim, String> {
-        let Some(existing) = snap.sp6_lifecycle.disconnected_ships.get(&disc.char_id) else {
+        let Some(existing) = snap.sp6_lifecycle.disconnected_ships.get(&disc.char_id).cloned() else {
             return Ok(DespawnClaim::AlreadyConsumedOrMismatch);
         };
-        if !disc_entry_matches(existing, &disc) || existing.removed_from_space {
+        if !disc_entry_matches(&existing, &disc) || existing.removed_from_space {
             return Ok(DespawnClaim::AlreadyConsumedOrMismatch);
         }
         let prelogoff_session = ctx.prelogoff_hold_session(disc.char_id);
@@ -239,7 +258,7 @@ pub(super) fn finalize_expired_disconnected_ship(
             reconnecting_session,
             Some(ctx),
             disc.char_id,
-            &disc,
+            &existing,
         );
         if !still_valid {
             snap.sp6_lifecycle
@@ -251,31 +270,77 @@ pub(super) fn finalize_expired_disconnected_ship(
         if reconnecting_session.is_some() || ctx.reconnect_hold_session(disc.char_id).is_some() {
             return Ok(DespawnClaim::HeldForReconnect);
         }
+        let eff_remove = existing.remove_at_unix.max(hold_until);
+        if eff_remove > existing.remove_at_unix {
+            if let Some(d) = snap
+                .sp6_lifecycle
+                .as_inner_mut()
+                .disconnected_ships
+                .get_mut(&disc.char_id)
+            {
+                d.remove_at_unix = d.remove_at_unix.max(eff_remove);
+            }
+            return Ok(DespawnClaim::ExtendedHold);
+        }
+        if now_unix < eff_remove {
+            return Ok(DespawnClaim::NotYetExpired);
+        }
+        let solar_system_id = snap.characters.get(&disc.char_id).map(|c| c.solar_system_id);
         let st = snap.sp6_lifecycle.as_inner_mut();
         if let Some(d) = st.disconnected_ships.get_mut(&disc.char_id) {
             d.last_position = final_pos;
             d.removed_from_space = true;
         }
-        super::leave_space_in_snap(
+        let claim_epoch = super::leave_space_in_snap(
             snap,
             disc.ship_id,
             final_cs.as_ref(),
             None,
             Some(final_pos),
         );
-        Ok(DespawnClaim::Claimed(prelogoff_session))
+        let deact = crate::services::space_navigation_advanced::deactivate_ship_modules_in_snap(
+            snap,
+            disc.ship_id,
+        );
+        Ok(DespawnClaim::Claimed {
+            prelogoff_session,
+            solar_system_id,
+            deact,
+            claim_epoch,
+        })
     });
 
     match claim {
-        Ok(DespawnClaim::Claimed(prelogoff_session)) => {
-            cleanup_ship_modules_and_cyno_on_despawn(ctx, disc.char_id, disc.ship_id);
-            crate::router::clear_ship_cloak_and_warp_settle_for_ship(
-                ctx,
-                disc.solar_system_id,
-                disc.ship_id,
-            );
-            if let Some(handle) = handle_opt {
-                handle.try_remove_ball(disc.ship_id);
+        Ok(DespawnClaim::Claimed {
+            prelogoff_session,
+            solar_system_id,
+            deact,
+            claim_epoch,
+        }) => {
+            let actor_epoch_ok = handle_opt.as_ref().is_none_or(|handle| {
+                handle.try_remove_ball_if_despawn_epoch_sync(disc.ship_id, pre_despawn_epoch)
+            });
+            let db_epoch_unchanged =
+                super::current_ship_space_entry_epoch(&ctx.db, disc.ship_id) == claim_epoch;
+            if actor_epoch_ok && db_epoch_unchanged {
+                crate::services::space_navigation_advanced::finish_deactivate_ship_modules_effects(
+                    ctx,
+                    disc.char_id,
+                    solar_system_id,
+                    disc.ship_id,
+                    deact.active_mods,
+                    deact.cleared_overloads,
+                    true,
+                );
+                crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(
+                    ctx,
+                    disc.ship_id,
+                );
+                crate::router::clear_ship_cloak_and_warp_settle_for_ship(
+                    ctx,
+                    disc.solar_system_id,
+                    disc.ship_id,
+                );
             }
             if let Some(pair) = prelogoff_session {
                 ctx.clear_prelogoff_hold_session_if_matches(disc.char_id, pair);
@@ -284,7 +349,13 @@ pub(super) fn finalize_expired_disconnected_ship(
         Ok(DespawnClaim::PrunedStale(Some(pair))) => {
             ctx.clear_prelogoff_hold_session_if_matches(disc.char_id, pair);
         }
-        Ok(DespawnClaim::AlreadyConsumedOrMismatch | DespawnClaim::HeldForReconnect | DespawnClaim::PrunedStale(None))
+        Ok(
+            DespawnClaim::AlreadyConsumedOrMismatch
+            | DespawnClaim::ExtendedHold
+            | DespawnClaim::NotYetExpired
+            | DespawnClaim::HeldForReconnect
+            | DespawnClaim::PrunedStale(None),
+        )
         | Err(_) => {}
     }
 }

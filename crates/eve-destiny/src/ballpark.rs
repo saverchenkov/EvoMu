@@ -81,7 +81,7 @@ fn capital_ship_catalog_fallback_or_default_db() -> std::sync::Arc<CapitalShipCa
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnerGotoDelivery {
-    Suppress,
+    Coalesce,
     Push,
 }
 
@@ -980,10 +980,10 @@ impl Ballpark {
         false
     }
 
-    /// Queues or coalesces a `GotoDirection` event for grid observers (`#1078`, `#1169`):
-    /// - The ship's owner (`obs_id == ball_id`) honors [`OwnerGotoDelivery`] so an already-queued
-    ///   undelivered `GotoDirection` keeps the first owner echo while already-drained or post-barrier
-    ///   steers always reach the owner client even under sub-second TiDi steps.
+    /// Queues or coalesces a `GotoDirection` event for grid observers (`#1078`, `#1169`, `RT-105`):
+    /// - The ship's owner (`obs_id == ball_id`) honors [`OwnerGotoDelivery`] so when an
+    ///   un-drained `GotoDirection` is already pending ahead of a barrier, subsequent steers
+    ///   coalesce in place to the latest heading rather than emitting a second echo or leaving stale state.
     /// - Other observers replace any un-drained `GotoDirection` for `ball_id` in the current
     ///   queue with the latest heading, or append if none is pending.
     pub(crate) fn queue_or_coalesce_goto_for_grid_observers(
@@ -1007,7 +1007,10 @@ impl Ballpark {
             }
             if obs_id == ball_id {
                 match owner_delivery {
-                    OwnerGotoDelivery::Suppress => {}
+                    OwnerGotoDelivery::Coalesce => {
+                        let queue = observer_events.entry(obs_id).or_default();
+                        Self::coalesce_or_push_goto(queue, ball_id, event);
+                    }
                     OwnerGotoDelivery::Push => {
                         observer_events
                             .entry(obs_id)

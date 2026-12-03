@@ -296,20 +296,27 @@ pub(crate) fn apply_fit_projection_with_cycles_in_actor_collecting(
         let cap_regen_disabled = cs.capacitor_recharge_time_ms <= 0.0
             || cs.base_capacitor_recharge_time_ms.is_some_and(|b| b <= 0.0)
             || cs.capacitor_recharge_time_ms >= 1.0e12;
-        apply_provenance_baseline_opt(&mut cs.base_max_velocity, 0.0, &mut prov.max_velocity, Some(baseline.max_velocity), 0.0);
-        apply_provenance_baseline_opt(&mut cs.base_mass, 0.0, &mut prov.mass, Some(baseline.mass), 1.0);
-        apply_provenance_baseline_opt(&mut cs.base_inertia, 0.0, &mut prov.inertia, Some(baseline.agility), 0.001);
-        apply_provenance_baseline_opt(&mut cs.base_signature_radius, cs.signature_radius, &mut prov.signature_radius, Some(baseline.signature_radius), 0.0);
+        let prev_b = prev_proj.as_ref().map(|p| p.baseline);
+        let sig_unscaled = cs.signature_radius / sig_mult_product(cs);
+        let shield_unscaled = cs.max_shield_hp / cs.env_max_shield_multiplier.unwrap_or(1.0).max(1e-6);
+        let armor_unscaled = cs.max_armor_hp / cs.env_max_armor_multiplier.unwrap_or(1.0).max(1e-6);
+        let cap_unscaled = cs.max_capacitor / cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
+        let cap_rech_unscaled =
+            cs.capacitor_recharge_time_ms / cs.cloud_cap_recharge_multiplier.unwrap_or(1.0).max(1e-6);
+        apply_provenance_baseline_opt(&mut cs.base_max_velocity, 0.0, &mut prov.max_velocity, prev_b.map(|b| b.max_velocity), Some(baseline.max_velocity), 0.0);
+        apply_provenance_baseline_opt(&mut cs.base_mass, 0.0, &mut prov.mass, prev_b.map(|b| b.mass), Some(baseline.mass), 1.0);
+        apply_provenance_baseline_opt(&mut cs.base_inertia, 0.0, &mut prov.inertia, prev_b.map(|b| b.agility), Some(baseline.agility), 0.001);
+        apply_provenance_baseline_opt(&mut cs.base_signature_radius, sig_unscaled, &mut prov.signature_radius, prev_b.map(|b| b.signature_radius), Some(baseline.signature_radius), 0.0);
         if !shield_regen_disabled {
-            apply_provenance_baseline_opt(&mut cs.base_max_shield_hp, cs.max_shield_hp, &mut prov.max_shield_hp, Some(baseline.max_shield_hp), 0.0);
-            apply_provenance_baseline_opt(&mut cs.base_max_armor_hp, cs.max_armor_hp, &mut prov.max_armor_hp, Some(baseline.max_armor_hp), 0.0);
-            apply_provenance_baseline_opt(&mut cs.base_max_structure_hp, cs.max_structure_hp, &mut prov.max_structure_hp, Some(baseline.max_structure_hp), 0.0);
+            apply_provenance_baseline_opt(&mut cs.base_max_shield_hp, shield_unscaled, &mut prov.max_shield_hp, prev_b.map(|b| b.max_shield_hp), Some(baseline.max_shield_hp), 0.0);
+            apply_provenance_baseline_opt(&mut cs.base_max_armor_hp, armor_unscaled, &mut prov.max_armor_hp, prev_b.map(|b| b.max_armor_hp), Some(baseline.max_armor_hp), 0.0);
+            apply_provenance_baseline_opt(&mut cs.base_max_structure_hp, cs.max_structure_hp, &mut prov.max_structure_hp, prev_b.map(|b| b.max_structure_hp), Some(baseline.max_structure_hp), 0.0);
             cs.shield_recharge_time_ms = baseline.shield_recharge_time_ms.max(1.0);
         }
         if !cap_regen_disabled {
             let cap_floor = if hull_changed { cs.capacitor.max(0.0) } else { 0.0 };
-            apply_provenance_baseline_opt(&mut cs.base_max_capacitor, cs.max_capacitor, &mut prov.max_capacitor, Some(baseline.max_capacitor), cap_floor);
-            apply_provenance_baseline_opt(&mut cs.base_capacitor_recharge_time_ms, cs.capacitor_recharge_time_ms, &mut prov.capacitor_recharge_time_ms, Some(baseline.capacitor_recharge_time_ms), 1.0);
+            apply_provenance_baseline_opt(&mut cs.base_max_capacitor, cap_unscaled, &mut prov.max_capacitor, prev_b.map(|b| b.max_capacitor), Some(baseline.max_capacitor), cap_floor);
+            apply_provenance_baseline_opt(&mut cs.base_capacitor_recharge_time_ms, cap_rech_unscaled, &mut prov.capacitor_recharge_time_ms, prev_b.map(|b| b.capacitor_recharge_time_ms), Some(baseline.capacitor_recharge_time_ms), 1.0);
         }
         cs.base_shield_resonance = Some(baseline.shield_resonance);
         cs.base_armor_resonance = Some(baseline.armor_resonance);
@@ -546,12 +553,21 @@ fn unscaled_baseline_changed(
     next_base: Option<f64>,
     next_mult: f64,
 ) -> bool {
-    if prev_base != next_base {
-        return true;
+    let prev_eff_base = prev_base.unwrap_or_else(|| prev_val / prev_mult.max(1e-6));
+    match (prev_base, next_base) {
+        (None, Some(nb)) => {
+            // Ignore automatic `recompute_combat_attributes` baseline capture when `base_*`
+            // merely records the pre-existing unscaled value `prev_val / prev_mult`.
+            (nb - prev_eff_base).abs() > 1e-6
+        }
+        _ => {
+            if prev_base != next_base {
+                return true;
+            }
+            let next_u = next_val / next_mult.max(1e-6);
+            (next_val - prev_val).abs() > 1e-6 && (next_u - prev_eff_base).abs() > 1e-6
+        }
     }
-    let next_u = next_val / next_mult.max(1e-6);
-    let prev_u = prev_val / prev_mult.max(1e-6);
-    (next_val - prev_val).abs() > 1e-6 && (next_u - prev_u).abs() > 1e-6
 }
 
 fn is_default_combat_baselines(cs: &eve_destiny::CombatState) -> bool {
@@ -578,6 +594,7 @@ pub(in crate::system_actor) fn apply_provenance_baseline_opt(
     base_field: &mut Option<f64>,
     current_val: f64,
     field_prov: &mut BaselineProvenance,
+    prev_fit_val: Option<f64>,
     new_val: Option<f64>,
     floor: f64,
 ) {
@@ -586,7 +603,12 @@ pub(in crate::system_actor) fn apply_provenance_baseline_opt(
     };
     let clamped = v.max(floor);
     match *field_prov {
-        BaselineProvenance::ExternalOverride => {}
+        BaselineProvenance::ExternalOverride => {
+            if prev_fit_val.is_some_and(|pv| (clamped - pv).abs() > 1e-6) {
+                *base_field = Some(clamped);
+                *field_prov = BaselineProvenance::FitOrHull;
+            }
+        }
         BaselineProvenance::SpawnCustomMin => {
             let cur_base = base_field.unwrap_or(current_val);
             if clamped > cur_base {
@@ -717,54 +739,15 @@ pub(in crate::system_actor) fn update_provenance_for_combat_state_write(
     prev_opt: Option<&eve_destiny::CombatState>,
     incoming: &eve_destiny::CombatState,
 ) {
-    let prov = provenance_map.entry(ball_id).or_default();
     if is_default_combat_baselines(incoming) {
-        *prov = CombatBaselineProvenance::default();
+        provenance_map.remove(&ball_id);
         return;
     }
     let Some(prev) = prev_opt else {
-        let def = eve_destiny::CombatState::default();
-        if incoming.base_max_velocity.is_some() {
-            prov.max_velocity = BaselineProvenance::ExternalOverride;
-        }
-        if incoming.base_mass.is_some() {
-            prov.mass = BaselineProvenance::ExternalOverride;
-        }
-        if incoming.base_inertia.is_some() {
-            prov.inertia = BaselineProvenance::ExternalOverride;
-        }
-        if incoming.base_signature_radius.is_some()
-            || (incoming.signature_radius - def.signature_radius).abs() > 1e-6
-        {
-            prov.signature_radius = BaselineProvenance::ExternalOverride;
-        }
-        if incoming.base_max_shield_hp.is_some()
-            || (incoming.max_shield_hp - def.max_shield_hp).abs() > 1e-6
-        {
-            prov.max_shield_hp = BaselineProvenance::ExternalOverride;
-        }
-        if incoming.base_max_armor_hp.is_some()
-            || (incoming.max_armor_hp - def.max_armor_hp).abs() > 1e-6
-        {
-            prov.max_armor_hp = BaselineProvenance::ExternalOverride;
-        }
-        if incoming.base_max_structure_hp.is_some()
-            || (incoming.max_structure_hp - def.max_structure_hp).abs() > 1e-6
-        {
-            prov.max_structure_hp = BaselineProvenance::ExternalOverride;
-        }
-        if incoming.base_max_capacitor.is_some()
-            || (incoming.max_capacitor - def.max_capacitor).abs() > 1e-6
-        {
-            prov.max_capacitor = BaselineProvenance::ExternalOverride;
-        }
-        if incoming.base_capacitor_recharge_time_ms.is_some()
-            || (incoming.capacitor_recharge_time_ms - def.capacitor_recharge_time_ms).abs() > 1e-6
-        {
-            prov.capacitor_recharge_time_ms = BaselineProvenance::ExternalOverride;
-        }
+        init_provenance_for_spawn_combat_state(provenance_map, ball_id, incoming);
         return;
     };
+    let prov = provenance_map.entry(ball_id).or_default();
 
     if incoming.base_max_velocity != prev.base_max_velocity {
         prov.max_velocity = BaselineProvenance::ExternalOverride;

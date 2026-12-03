@@ -4045,7 +4045,7 @@ async fn fit_projection_baseline_provenance_handles_equal_refits_magic_overrides
     assert!((cs2.max_capacitor - 400.0).abs() < 1e-6);
 
     // 3. Explicit ExternalOverride (even lowering cap to magic 250.0 and recharge to 120_000.0)
-    // persists across refits on the same hull until hull changes.
+    // persists across equal-baseline refits on the same hull.
     handle
         .modify_combat_state(ship_id, |cs| {
             cs.env_max_cap_multiplier = None;
@@ -4061,9 +4061,36 @@ async fn fit_projection_baseline_provenance_handles_equal_refits_magic_overrides
     assert!((cs3.base_capacitor_recharge_time_ms.unwrap() - 120_000.0).abs() < 1e-6);
     assert!((cs3.base_max_shield_hp.unwrap() - 450.0).abs() < 1e-6);
 
+    // 3b. `BF-03`: Genuine same-hull refit delta updates the changed attribute while preserving
+    // unrelated `ExternalOverride`s, and `try_update_combat_state` scaled mutation realigns `base_*`.
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(4, 587, 420.0, 450.0, 90_000.0)).await);
+    let cs3b = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs3b.base_max_capacitor.unwrap() - 420.0).abs() < 1e-6);
+    assert!((cs3b.base_capacitor_recharge_time_ms.unwrap() - 120_000.0).abs() < 1e-6);
+    assert!(handle.try_update_combat_state(ship_id, |cs| cs.max_capacitor = 410.0));
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(5, 587, 420.0, 450.0, 90_000.0)).await);
+    let cs3c = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs3c.max_capacitor - 410.0).abs() < 1e-6);
+    assert!((cs3c.base_max_capacitor.unwrap() - 410.0).abs() < 1e-6);
+
     // 4. Hull change clears ExternalOverride provenance and adopts new hull baselines.
-    assert!(handle.apply_fit_projection(ship_id, mk_proj(4, 588, 700.0, 800.0, 80_000.0)).await);
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(6, 588, 700.0, 800.0, 80_000.0)).await);
     let cs4 = handle.get_combat_state(ship_id).await.unwrap().unwrap();
     assert!((cs4.base_max_capacitor.unwrap() - 700.0).abs() < 1e-6);
     assert!((cs4.base_capacitor_recharge_time_ms.unwrap() - 80_000.0).abs() < 1e-6);
+
+    // 5. `BF-03(3)`: Automatic `None -> Some(default)` capture via `recompute_combat_attributes()`
+    // on an unhydrated `CombatState::default()` must NOT lock baselines into `ExternalOverride`.
+    let ship_b: BallId = 920_102;
+    handle.spawn_ball(make_tackle_ball(ship_b, 587, DVec3::new(1_000.0, 0.0, 0.0))).await.unwrap();
+    handle.set_combat_state(ship_b, CombatState::default()).await.unwrap();
+    handle.modify_combat_state(ship_b, |cs| {
+        cs.env_max_shield_multiplier = Some(1.5);
+        cs.recompute_combat_attributes();
+    }).await.unwrap();
+    assert!(handle.apply_fit_projection(ship_b, mk_proj(1, 587, 360.0, 600.0, 85_000.0)).await);
+    let cs_b = handle.get_combat_state(ship_b).await.unwrap().unwrap();
+    assert!((cs_b.base_max_shield_hp.unwrap() - 600.0).abs() < 1e-6);
+    assert!((cs_b.max_shield_hp - 900.0).abs() < 1e-6);
+    assert!((cs_b.base_max_capacitor.unwrap() - 360.0).abs() < 1e-6);
 }

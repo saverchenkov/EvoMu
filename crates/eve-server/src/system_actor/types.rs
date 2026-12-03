@@ -1122,6 +1122,7 @@ pub(crate) struct SystemActorState {
     pub pending_notifications_opt: Option<Arc<RankedRwLock<HashMap<i64, Vec<crate::router::PendingMachoNotification>>, RANK_LEAF>>>,
     pub notify_tx_opt: Option<tokio::sync::broadcast::Sender<(i64, crate::router::PendingMachoNotification)>>,
     pub ball_space_entry_epochs: HashMap<BallId, u64>,
+    pub ship_despawn_epochs: HashMap<BallId, u64>,
     pub fit_projections: HashMap<BallId, eve_dogma::FitProjection>,
     pub(crate) combat_baseline_provenance: HashMap<BallId, CombatBaselineProvenance>,
     pub weapon_cycle_start_modules: std::collections::HashSet<(BallId, i64)>,

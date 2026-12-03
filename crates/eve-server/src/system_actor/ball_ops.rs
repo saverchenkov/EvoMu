@@ -11,7 +11,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    celestials, defer_barrier_cmd_reply, defer_cmd_reply, defer_reply, protection, ActorExecCtx,
+    celestials, defer_barrier_cmd_reply, defer_cmd_reply, defer_reply, post_unlock, protection,
+    ActorExecCtx,
     CooldownPersistGate, ExplicitUpdateStateGuard, ExtendedNpcAttackActorInput,
     ExtendedNpcAttackActorOutput, LogiSoakCycleActorInput, ModuleDeactivationHook,
     ReconnectLiveShipRequest, SpawnReconnectedShipRequest, StepDeadwarpsActorInput,
@@ -781,6 +782,15 @@ fn advance_tick_above_active_warp_if_solo(ballpark: &mut eve_destiny::Ballpark, 
     }
 }
 
+pub(in crate::system_actor) fn bump_ship_despawn_epoch(
+    epochs: &mut HashMap<BallId, u64>,
+    ball_id: BallId,
+) -> u64 {
+    let entry = epochs.entry(ball_id).or_insert(0);
+    *entry = entry.wrapping_add(1).max(1);
+    *entry
+}
+
 fn reconnect_live_ship_in_space_in_actor(
     ctx: &mut BallOpsCtx<'_>,
     req: &ReconnectLiveShipRequest,
@@ -789,6 +799,7 @@ fn reconnect_live_ship_in_space_in_actor(
     let Some(initial_pos) = ctx.ballpark.balls.get(&ship_id).map(|b| b.position) else {
         return Ok(None);
     };
+    bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ship_id);
     let existing_pos = initial_pos;
     if let Some(cs) = ctx.ballpark.combat_states.get_mut(&ship_id) {
         cs.is_emergency_warping = false;
@@ -865,6 +876,12 @@ fn spawn_reconnected_ship_in_space_in_actor(
     } = req;
     let ship_id = ball.id;
     let final_pos = ball.position;
+    bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ship_id);
+    super::activation_ops::init_provenance_for_spawn_combat_state(
+        &mut ctx.actor_st.combat_baseline_provenance,
+        ship_id,
+        &combat_state,
+    );
     if ctx.ballpark.balls.contains_key(&ship_id) {
         let _ = ctx.ballpark.remove_ball(ship_id);
     }
@@ -1605,6 +1622,44 @@ pub(in crate::system_actor) fn handle_ball_ops_command(
             defer_barrier_cmd_reply(exec_ctx, reply, removed);
             None
         }
+        SystemCommand::GetShipDespawnEpoch { ball_id, reply } => {
+            let epoch = exec_ctx
+                .actor_st
+                .ship_despawn_epochs
+                .get(&ball_id)
+                .copied()
+                .unwrap_or(0);
+            defer_reply(exec_ctx.deferred_replies, reply, epoch);
+            None
+        }
+        SystemCommand::RemoveBallIfDespawnEpoch {
+            ball_id,
+            expected_epoch,
+            wait_for_post_unlock,
+            reply,
+        } => {
+            let cur_epoch = exec_ctx
+                .actor_st
+                .ship_despawn_epochs
+                .get(&ball_id)
+                .copied()
+                .unwrap_or(0);
+            if cur_epoch != expected_epoch {
+                defer_reply(exec_ctx.deferred_replies, reply, false);
+                return None;
+            }
+            let rx_count = exec_ctx.event_tx_actor.receiver_count();
+            let mut ctx = BallOpsCtx::from_exec_ctx(exec_ctx);
+            super::handle_cmds::remove_ball_sync_in_ctx(&mut ctx, ball_id, false, rx_count);
+            if wait_for_post_unlock {
+                exec_ctx.deferred_db_replies.push(Box::new(move || {
+                    let _ = reply.send(true);
+                }));
+            } else {
+                defer_reply(exec_ctx.deferred_replies, reply, true);
+            }
+            None
+        }
         SystemCommand::EmitPackagedActions {
             ball_id,
             events,
@@ -2194,6 +2249,8 @@ impl SystemHandle {
 
 fn spawn_ball_in_actor(ctx: &mut BallOpsCtx<'_>, ball: Ball) -> Result<u64, String> {
     let ball_id = ball.id;
+    bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ball_id);
+    ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
     if let Some(tokens) = ctx.ball_spawn_tokens.as_deref_mut() {
         tokens.remove(&ball_id);
     }
@@ -2238,7 +2295,7 @@ fn spawn_ball_with_combat_meta_in_actor(
         Some(MovementMode::Warp { .. })
     );
     let is_warp = matches!(ball.mode, MovementMode::Warp { .. });
-    ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
+    bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ball_id);
     let deact_guard = ctx.read_deact_hook();
     let tick = super::cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
         ctx.solar_system_id,
@@ -2246,6 +2303,7 @@ fn spawn_ball_with_combat_meta_in_actor(
         &mut ctx.actor_st.active_module_cycles,
         &mut ctx.actor_st.base_scramble_strengths,
         &mut ctx.actor_st.base_core_strengths,
+        &mut ctx.actor_st.combat_baseline_provenance,
         &ctx.actor_st.sde_opt,
         &ctx.actor_st.db_opt,
         deact_guard.as_ref(),
@@ -2263,6 +2321,62 @@ fn spawn_ball_with_combat_meta_in_actor(
 }
 
 impl SystemHandle {
+    /// Returns the monotonic spawn/reconnect epoch tracked for `ball_id` (`RT-94`).
+    pub(crate) fn get_ship_despawn_epoch_sync(&self, ball_id: BallId) -> u64 {
+        dispatch_actor_sync_reply_with_deadline(
+            self,
+            "GetShipDespawnEpoch",
+            ACTOR_CMD_TIMEOUT,
+            ball_id,
+            |ball_id, reply| SystemCommand::GetShipDespawnEpoch { ball_id, reply },
+            |ctx, ball_id| {
+                ctx.actor_st
+                    .ship_despawn_epochs
+                    .get(&ball_id)
+                    .copied()
+                    .unwrap_or(0)
+            },
+        )
+        .unwrap_or(0)
+    }
+
+    /// Removes `ball_id` atomically only when its actor spawn/reconnect epoch matches
+    /// `expected_epoch`, returning `false` if a post-claim reconnect/respawn bumped it (`RT-94`).
+    pub(crate) fn try_remove_ball_if_despawn_epoch_sync(
+        &self,
+        ball_id: BallId,
+        expected_epoch: u64,
+    ) -> bool {
+        let can_wait = post_unlock::caller_can_wait_for_handle(self);
+        let rx_count = self.event_tx.receiver_count();
+        dispatch_actor_sync_reply_with_deadline(
+            self,
+            "RemoveBallIfDespawnEpoch",
+            ACTOR_CMD_TIMEOUT,
+            (ball_id, expected_epoch),
+            move |(ball_id, expected_epoch), reply| SystemCommand::RemoveBallIfDespawnEpoch {
+                ball_id,
+                expected_epoch,
+                wait_for_post_unlock: can_wait,
+                reply,
+            },
+            move |ctx, (ball_id, expected_epoch)| {
+                let cur_epoch = ctx
+                    .actor_st
+                    .ship_despawn_epochs
+                    .get(&ball_id)
+                    .copied()
+                    .unwrap_or(0);
+                if cur_epoch != expected_epoch {
+                    return false;
+                }
+                super::handle_cmds::remove_ball_sync_in_ctx(ctx, ball_id, false, rx_count);
+                true
+            },
+        )
+        .unwrap_or(false)
+    }
+
     /// Synchronously spawns a non-combat `ball` through the bounded actor mailbox (`#1496`).
     pub fn spawn_ball_sync(&self, ball: Ball) -> Result<u64, String> {
         dispatch_actor_sync_with_deadline(

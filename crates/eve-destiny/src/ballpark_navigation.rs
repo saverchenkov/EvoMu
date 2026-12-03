@@ -273,16 +273,14 @@ impl Ballpark {
                     ball_id,
                     direction: direction.to_array(),
                 };
-                // Push whenever the owner has no undelivered heading ahead of a barrier; suppress
-                // redundant echo if one is already pending delivery (`#1078`, `RT-105`).
+                // Push when the owner has no undelivered heading ahead of a barrier; coalesce in
+                // place to the latest heading when an earlier echo is still queued (`#1078`, `RT-105`).
                 let owner_delivery = if owner_has_undrained_goto {
-                    crate::ballpark::OwnerGotoDelivery::Suppress
+                    crate::ballpark::OwnerGotoDelivery::Coalesce
                 } else {
                     crate::ballpark::OwnerGotoDelivery::Push
                 };
-                if owner_delivery == crate::ballpark::OwnerGotoDelivery::Push {
-                    self.pending_events.push(ev.clone());
-                }
+                Self::coalesce_or_push_goto(&mut self.pending_events, ball_id, &ev);
                 goto_event = Some((ev, owner_delivery));
             }
             MovementMode::Follow { target_id, range } => {

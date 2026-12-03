@@ -652,6 +652,8 @@ fn system_command_all_variants_construct_and_match() {
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
             SystemCommand::QueuePostWarpAction { .. } => "QueuePostWarpAction",
+            SystemCommand::GetShipDespawnEpoch { .. } => "GetShipDespawnEpoch",
+            SystemCommand::RemoveBallIfDespawnEpoch { .. } => "RemoveBallIfDespawnEpoch",
         }
     }
 
@@ -2806,6 +2808,21 @@ fn system_view_from_ballpark_captures_kinematics_flags_damage_modules_and_grids(
     assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(4921), false), SpecialModuleKind::MicroJump);
     assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(6208), false), SpecialModuleKind::MicroJump);
     assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(12126), false), SpecialModuleKind::MicroJump);
+
+    let sde_path = eve_sde::SdeRegistry::default_db_path();
+    if sde_path.exists() {
+        let sde = eve_sde::SdeRegistry::open(&sde_path).expect("open real SDE for RT-50 check");
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&33400], false), SpecialModuleKind::Bastion);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&27951], false), SpecialModuleKind::Triage);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&4292], false), SpecialModuleKind::Siege);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&20280], false), SpecialModuleKind::Siege);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&28583], false), SpecialModuleKind::IndustrialCore);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&42890], false), SpecialModuleKind::IndustrialCore);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&58945], false), SpecialModuleKind::IndustrialCore);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&4383], false), SpecialModuleKind::MicroJump);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&37479], false), SpecialModuleKind::MicroJump);
+        assert_eq!(SpecialModuleKind::from_sde_type(&sde.types[&83485], false), SpecialModuleKind::MicroJump);
+    }
 
     let view = SystemView::from_ballpark(&bp, Some(&st), 0.5, None);
     assert_eq!(view.solar_system_id, 30_000_142);

@@ -1901,11 +1901,10 @@ pub fn try_reconnect_character_in_space_sync(
             let ship_name =
                 resolve_space_item_display_name(snap, &ctx.sde, ship_id, ship_type_id);
 
-            let disc_entry = snap
-                .sp6_lifecycle
-                .disconnected_ships
-                .remove(&char_id)
-                .filter(|d| d.ship_id == ship_id && snap.items.contains_key(&d.ship_id));
+            let raw_disc = snap.sp6_lifecycle.disconnected_ships.remove(&char_id);
+            let disc_removed_from_space = raw_disc.as_ref().is_some_and(|d| d.removed_from_space);
+            let disc_entry =
+                raw_disc.filter(|d| d.ship_id == ship_id && snap.items.contains_key(&d.ship_id));
             let pre_warp_pos_opt = disc_entry.as_ref().and_then(|d| d.pre_warp_position);
             let disc_warp_dest_opt = disc_entry.as_ref().and_then(|d| d.emergency_warp_dest);
             let disc_vel = disc_entry.as_ref().map(|d| d.last_velocity);
@@ -1997,6 +1996,7 @@ pub fn try_reconnect_character_in_space_sync(
                 pos_arr,
                 vel_arr,
                 disc_pos.is_some(),
+                disc_removed_from_space,
                 pre_warp_pos_opt,
                 disc_warp_dest_opt,
                 corp_id,
@@ -2026,6 +2026,7 @@ pub fn try_reconnect_character_in_space_sync(
         pos_arr,
         vel_arr,
         had_live_disc,
+        disc_removed_from_space,
         pre_warp_pos_opt,
         disc_warp_dest_opt,
         corp_id,
@@ -2049,34 +2050,36 @@ pub fn try_reconnect_character_in_space_sync(
     // If the ship emergency-warped off grid, automatically initiate a return warp back to the pre-disconnect grid spot.
     let pre_warp_eligible =
         crate::services::space_nav_movement_guard::check_sync_pre_warp_eligibility(ctx, ship_id);
-    match sys_handle.reconnect_live_ship_in_space_sync(
-        crate::system_actor::ReconnectLiveShipRequest {
-            ship_id,
-            char_id,
-            pre_warp_eligible,
-            pre_warp_pos_opt,
-            warp_speed,
-            keep_client_warp,
-        },
-    ) {
-        Ok(Some(existing_pos)) => {
-            let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
-                snap.item_positions
-                    .insert(ship_id, [existing_pos.x, existing_pos.y, existing_pos.z]);
-                Ok(())
-            });
-            return Ok(Some((sys_id, ship_id, existing_pos)));
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(
-                char_id,
+    if !disc_removed_from_space {
+        match sys_handle.reconnect_live_ship_in_space_sync(
+            crate::system_actor::ReconnectLiveShipRequest {
                 ship_id,
-                solar_system_id = sys_id,
-                error = %err,
-                "reconnect_character_in_space_sync: ReconnectLiveShipInSpace failed"
-            );
-            return Ok(None);
+                char_id,
+                pre_warp_eligible,
+                pre_warp_pos_opt,
+                warp_speed,
+                keep_client_warp,
+            },
+        ) {
+            Ok(Some(existing_pos)) => {
+                let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
+                    snap.item_positions
+                        .insert(ship_id, [existing_pos.x, existing_pos.y, existing_pos.z]);
+                    Ok(())
+                });
+                return Ok(Some((sys_id, ship_id, existing_pos)));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    char_id,
+                    ship_id,
+                    solar_system_id = sys_id,
+                    error = %err,
+                    "reconnect_character_in_space_sync: ReconnectLiveShipInSpace failed"
+                );
+                return Ok(None);
+            }
         }
     }
 

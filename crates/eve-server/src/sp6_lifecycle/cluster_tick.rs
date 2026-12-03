@@ -1203,10 +1203,6 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                         d.removed_from_space = true;
                     }
                 }
-            } else {
-                for (_, sid, final_pos) in expired_disconnected_chars {
-                    snap.item_positions.insert(sid, final_pos);
-                }
             }
             if !expired_item_ids.is_empty() {
                 remove_direct_children_of_expired_items(snap, expired_item_ids.iter().copied());

@@ -1869,7 +1869,7 @@ fn undrained_add_balls_across_step_and_queue_set_state_preserve_next_tick_remove
 }
 
 #[test]
-fn owner_receives_distinct_headings_when_prior_echo_was_drained_and_suppresses_only_while_undrained() {
+fn owner_receives_distinct_headings_when_prior_echo_was_drained_and_coalesces_undrained() {
     let mut bp = Ballpark::new(30_000_142);
     bp.add_ball(make_ship(101, DVec3::ZERO));
     bp.add_ball(make_ship(102, DVec3::new(1_000.0, 0.0, 0.0)));
@@ -1916,11 +1916,14 @@ fn owner_receives_distinct_headings_when_prior_echo_was_drained_and_suppresses_o
             if (DVec3::from_array(direction) - DVec3::Y).length() < 1e-9
     ));
 
-    // 2. While owner still has an un-drained GotoDirection, a second un-drained steer suppresses
-    // duplicate owner echoes (keeping the first queued heading) while other observers get latest.
+    // 2. While owner still has an un-drained GotoDirection, a second distinct steer (within the
+    // same tick or across ticks before drain) coalesces in place to the latest heading so owner
+    // and peer observers never drift onto a stale heading.
     let _ = bp.drain_observer_events(102);
+    bp.pending_events.clear();
     bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::X })
         .unwrap();
+    bp.step(0.5);
     bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::NEG_Y })
         .unwrap();
     let ev3 = bp.drain_observer_events(101);
@@ -1928,7 +1931,12 @@ fn owner_receives_distinct_headings_when_prior_echo_was_drained_and_suppresses_o
     assert!(matches!(
         ev3[0],
         DestinyEvent::GotoDirection { ball_id: 101, direction }
-            if (DVec3::from_array(direction) - DVec3::X).length() < 1e-9
+            if (DVec3::from_array(direction) - DVec3::NEG_Y).length() < 1e-9
+    ));
+    assert!(matches!(
+        bp.pending_events.last(),
+        Some(DestinyEvent::GotoDirection { ball_id: 101, direction })
+            if (DVec3::from_array(*direction) - DVec3::NEG_Y).length() < 1e-9
     ));
     let peer_ev3 = bp.drain_observer_events(102);
     let peer_goto: Vec<_> = peer_ev3
@@ -1940,6 +1948,24 @@ fn owner_receives_distinct_headings_when_prior_echo_was_drained_and_suppresses_o
         .collect();
     assert_eq!(peer_goto.len(), 1);
     assert!((DVec3::from_array(peer_goto[0]) - DVec3::NEG_Y).length() < 1e-9);
+
+    // Cross-tick un-drained coalesce: steer on tick T, step 1.0 to tick T+1, steer again before drain.
+    bp.pending_events.clear();
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::X })
+        .unwrap();
+    bp.step(1.0);
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::Z })
+        .unwrap();
+    let ev_cross_tick = bp.drain_observer_events(101);
+    let owner_cross_goto: Vec<_> = ev_cross_tick
+        .iter()
+        .filter_map(|e| match e {
+            DestinyEvent::GotoDirection { ball_id: 101, direction } => Some(*direction),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(owner_cross_goto.len(), 1);
+    assert!((DVec3::from_array(owner_cross_goto[0]) - DVec3::Z).length() < 1e-9);
 
     // Non-barrier events do not defeat undrained GotoDirection check.
     assert!(!Ballpark::is_goto_coalesce_barrier(

@@ -814,21 +814,21 @@ impl SystemHandle {
 
     pub fn has_active_module_cycle_sync(&self, ship_id: BallId, module_id: i64) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.module_id == module_id)
     }
 
     pub fn has_active_mjd_or_mjfg_spool_sync(&self, ship_id: BallId) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.mjd_jump_distance_m.is_some())
     }
 
     pub fn is_module_mjd_or_mjfg_spooling_sync(&self, ship_id: BallId, module_id: i64) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.module_id == module_id && c.mjd_jump_distance_m.is_some())
     }
