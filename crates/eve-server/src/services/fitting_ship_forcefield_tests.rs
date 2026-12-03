@@ -748,15 +748,29 @@ fn cmb69_cmb70_cmb71_password_hashing_fleet_on_grid_config_access_and_rpc_args()
     let outsider_ship = 1_512_100_003_i64;
     let tower_id = 1_512_100_010_i64;
 
-    // CMB-69: Domain-separated SHA-256 hashing & constant-time verification
+    // CMB-69: Domain-separated SHA-256 hashing & constant-time verification without pass-the-hash
     let hashed = hash_ship_password("top-secret-pw");
     assert!(hashed.starts_with(SHIP_PASSWORD_HASH_PREFIX));
     assert!(!hashed.contains("top-secret-pw"));
     assert!(verify_ship_password(&hashed, "top-secret-pw"));
-    assert!(verify_ship_password(&hashed, &hashed));
-    assert!(verify_ship_password("top-secret-pw", &hashed));
+    assert!(
+        !verify_ship_password(&hashed, &hashed),
+        "raw digest passed as candidate must be rejected (no pass-the-hash)"
+    );
+    assert!(
+        !verify_ship_password("top-secret-pw", &hashed),
+        "raw digest passed against legacy plaintext must be rejected"
+    );
+    let literal_prefix_pw = format!("{SHIP_PASSWORD_HASH_PREFIX}literal-plaintext-pass");
+    let literal_prefix_hashed = hash_ship_password(&literal_prefix_pw);
+    assert!(
+        verify_ship_password(&literal_prefix_hashed, &literal_prefix_pw),
+        "plaintext password literally starting with hash prefix must still verify"
+    );
+    assert!(!verify_ship_password(&literal_prefix_hashed, &literal_prefix_hashed));
     assert!(verify_ship_password("top-secret-pw", "top-secret-pw"));
     assert!(!verify_ship_password(&hashed, "wrong-pw"));
+    assert!(!verify_ship_password("top-secret-pw", "short"));
 
     ctx.db.with_mut_snapshot(|snap| {
         let base_ch = snap.characters.values().next().cloned().expect("seed char");
@@ -963,4 +977,60 @@ fn cmb69_cmb70_cmb71_password_hashing_fleet_on_grid_config_access_and_rpc_args()
         .unwrap(),
         PyRep::None
     );
+
+    // CMB-71: ConfigureShip(None, dict) updates active ship; malformed shipID or non-dict config -> InvalidArgument
+    let cfg_via_none = ship_configuration(
+        &ctx,
+        &owner_sess,
+        "ConfigureShip",
+        &[
+            PyRep::None,
+            PyRep::Dict(vec![(
+                PyRep::String(CFG_SMB_CORP.into()),
+                PyRep::Bool(true),
+            )]),
+        ],
+    )
+    .expect("ConfigureShip(None, dict) must apply dict to session ship");
+    assert_eq!(
+        cfg_via_none.dict_get(CFG_SMB_CORP).and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(ctx.db.with_snapshot(|snap| {
+        fitting_containers_ships::ship_access_config_snap(snap, owner_ship).allow_corp_smb
+    }));
+
+    for bad_args in [
+        vec![],
+        vec![
+            PyRep::Bool(true),
+            PyRep::Dict(vec![(
+                PyRep::String(CFG_SMB_CORP.into()),
+                PyRep::Bool(false),
+            )]),
+        ],
+        vec![
+            PyRep::String("bad-ship-id".into()),
+            PyRep::Dict(vec![(
+                PyRep::String(CFG_SMB_CORP.into()),
+                PyRep::Bool(false),
+            )]),
+        ],
+        vec![PyRep::Integer(owner_ship), PyRep::String("not-a-dict".into())],
+        vec![PyRep::None, PyRep::Integer(123)],
+        vec![PyRep::Integer(owner_ship)],
+        vec![PyRep::Bool(true)],
+    ] {
+        assert_eq!(
+            ship_configuration(&ctx, &owner_sess, "ConfigureShip", &bad_args)
+                .expect_err("malformed ConfigureShip args must return InvalidArgument")
+                .code,
+            "InvalidArgument",
+            "expected InvalidArgument for ConfigureShip args: {bad_args:?}"
+        );
+    }
+    // Verify malformed calls did not mutate persisted config
+    assert!(ctx.db.with_snapshot(|snap| {
+        fitting_containers_ships::ship_access_config_snap(snap, owner_ship).allow_corp_smb
+    }));
 }

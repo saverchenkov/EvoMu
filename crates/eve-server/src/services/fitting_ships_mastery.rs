@@ -292,12 +292,19 @@ async fn handle_dogma_create_newbie_ship(
         }
         if let Some(req_sid) = req_ship_id {
             if req_sid != active_ship_id {
-                return Err(BridgeRpcError::with_client_error(
+                return Err(BridgeRpcError::with_rejection(
                     "ShipMismatch",
                     format!(
                         "Requested ship {req_sid} does not match active ship {active_ship_id}"
                     ),
-                    eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent),
+                    eve_proto::UserErrorKey::CantShipNotPresent,
+                    [] as [(&str, eve_proto::UserErrorArg); 0],
+                    eve_proto::RejectionFacts::ShipNotInSpace {
+                        ship_id: req_sid,
+                        char_id: Some(char_id),
+                        solar_system_id: session.solar_system_id,
+                        action: "CreateNewbieShip".to_owned(),
+                    },
                 ));
             }
         } else if !in_capsule {
@@ -593,10 +600,17 @@ async fn handle_ship_eject_or_leave(
         ));
     }
     if old_ship_type_id.is_none() {
-        return Err(BridgeRpcError::with_client_error(
+        return Err(BridgeRpcError::with_rejection(
             "ShipNotFound",
             format!("Active ship {old_ship_id} not found"),
-            eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent),
+            eve_proto::UserErrorKey::CantShipNotPresent,
+            [] as [(&str, eve_proto::UserErrorArg); 0],
+            eve_proto::RejectionFacts::ShipNotInSpace {
+                ship_id: old_ship_id,
+                char_id: Some(char_id),
+                solar_system_id: sys_opt,
+                action: method.to_owned(),
+            },
         ));
     }
     if old_ship_owner_id != Some(char_id) {
@@ -719,10 +733,17 @@ async fn handle_ship_eject_or_leave(
 
     let capsule_id = ctx.db.try_with_mut_snapshot(|snap| {
         let Some(old_ship) = snap.items.get(&old_ship_id).cloned() else {
-            return Err(BridgeRpcError::with_client_error(
+            return Err(BridgeRpcError::with_rejection(
                 "ShipNotFound",
                 format!("Active ship {old_ship_id} not found"),
-                eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent),
+                eve_proto::UserErrorKey::CantShipNotPresent,
+                [] as [(&str, eve_proto::UserErrorArg); 0],
+                eve_proto::RejectionFacts::ShipNotInSpace {
+                    ship_id: old_ship_id,
+                    char_id: Some(char_id),
+                    solar_system_id: sys_opt,
+                    action: method.to_owned(),
+                },
             ));
         };
         if old_ship.owner_id != char_id {

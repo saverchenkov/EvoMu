@@ -2558,10 +2558,17 @@ async fn cmb65_create_newbie_ship_mismatched_ship_id_returns_distinct_error() {
     .expect("handled")
     .expect_err("mismatched shipID must fail");
     assert_eq!(err_regular.code, "ShipMismatch");
-    assert_eq!(
+    assert!(matches!(
         err_regular.to_client_error("dogmaIM", "CreateNewbieShip"),
-        eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent)
-    );
+        eve_proto::ClientError::Rejected {
+            key: eve_proto::UserErrorKey::CantShipNotPresent,
+            ..
+        }
+    ));
+    assert!(matches!(
+        err_regular.rejection_facts(),
+        Some(eve_proto::RejectionFacts::ShipNotInSpace { ship_id, .. }) if *ship_id == wrong_ship_id
+    ));
 
     // Same distinct error when active ship is a capsule.
     ctx.db.with_mut_snapshot(|snap| {
@@ -2581,10 +2588,17 @@ async fn cmb65_create_newbie_ship_mismatched_ship_id_returns_distinct_error() {
     .expect("handled")
     .expect_err("mismatched shipID in capsule must fail");
     assert_eq!(err_capsule.code, "ShipMismatch");
-    assert_eq!(
+    assert!(matches!(
         err_capsule.to_client_error("dogmaIM", "CreateNewbieShip"),
-        eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent)
-    );
+        eve_proto::ClientError::Rejected {
+            key: eve_proto::UserErrorKey::CantShipNotPresent,
+            ..
+        }
+    ));
+    assert!(matches!(
+        err_capsule.rejection_facts(),
+        Some(eve_proto::RejectionFacts::ShipNotInSpace { ship_id, .. }) if *ship_id == wrong_ship_id
+    ));
     ctx.db.with_snapshot(|snap| {
         assert_eq!(read_newbie_ship_claim_unix(snap, char_id), None);
     });

@@ -631,6 +631,11 @@ impl ShipFittingEngine {
                 .is_some_and(|snap| snap.matches(self))
     }
 
+    #[inline]
+    pub(crate) fn has_never_evaluated(&self) -> bool {
+        self.eval_inputs_snapshot.is_none() && self.evaluated_context_cache.is_none()
+    }
+
     /// Clones fitting inputs for atomic trial-and-swap validation (`CMB-57`) without
     /// duplicating derived evaluation caches that `recalculate_stats` immediately rebuilds.
     pub(crate) fn clone_for_trial(&self) -> Self {

@@ -9,11 +9,11 @@ use glam::DVec3;
 const SHIP_PASSWORD_HASH_PREFIX: &str = "sha256$shippw$";
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let len = a.len().max(b.len());
+    let mut diff = (a.len() != b.len()) as u8;
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
         diff |= x ^ y;
     }
     diff == 0
@@ -30,21 +30,19 @@ pub(crate) fn hash_ship_password(password: &str) -> String {
     )
 }
 
-/// Constant-time comparison for ship / POS forcefield passwords supporting both
-/// `sha256$shippw$` digests and legacy plaintext records (`CMB-69`).
+/// Constant-time verification of a raw plaintext `candidate` password against a stored
+/// ship / POS forcefield record (`sha256$shippw$` digest or legacy plaintext) (`CMB-69`).
+///
+/// Always hashes `candidate` and compares fixed-length digests without sniffing `candidate`
+/// for `SHIP_PASSWORD_HASH_PREFIX`, preventing pass-the-hash while supporting literal
+/// plaintext passwords that begin with the prefix.
 pub(crate) fn verify_ship_password(stored: &str, candidate: &str) -> bool {
-    let stored_hashed = stored.starts_with(SHIP_PASSWORD_HASH_PREFIX);
-    let candidate_hashed = candidate.starts_with(SHIP_PASSWORD_HASH_PREFIX);
-    match (stored_hashed, candidate_hashed) {
-        (true, true) | (false, false) => constant_time_eq(stored.as_bytes(), candidate.as_bytes()),
-        (true, false) => {
-            let hashed_candidate = hash_ship_password(candidate);
-            constant_time_eq(stored.as_bytes(), hashed_candidate.as_bytes())
-        }
-        (false, true) => {
-            let hashed_stored = hash_ship_password(stored);
-            constant_time_eq(hashed_stored.as_bytes(), candidate.as_bytes())
-        }
+    let candidate_digest = hash_ship_password(candidate);
+    if stored.starts_with(SHIP_PASSWORD_HASH_PREFIX) {
+        constant_time_eq(stored.as_bytes(), candidate_digest.as_bytes())
+    } else {
+        let stored_digest = hash_ship_password(stored);
+        constant_time_eq(stored_digest.as_bytes(), candidate_digest.as_bytes())
     }
 }
 
@@ -555,7 +553,8 @@ fn require_ship_config_reader_in_snap(
     Ok(())
 }
 
-/// Parses `ship.SetShipPassword(password)` or `ship.SetShipPassword(shipID, password)` via [`RpcArgs`] (`CMB-71`).
+/// Parses `ship.SetShipPassword(password)`, `ship.SetShipPassword(shipID, password)`, or
+/// `ship.SetShipPassword(None, password)` via [`RpcArgs`] (`CMB-71`).
 fn parse_set_ship_password_args<'a>(
     session: &eve_machonet::SessionState,
     rpc: RpcArgs<'a>,
@@ -566,6 +565,10 @@ fn parse_set_ship_password_args<'a>(
             "SetShipPassword requires a password argument",
         )
         .into_bridge_rpc_error());
+    }
+    if rpc.get_raw(0, "shipID").is_none() && rpc.len() >= 2 {
+        let pw = rpc.opt_str(1, "password")?;
+        return Ok((session.ship_id.unwrap_or(0), pw));
     }
     if let Ok(Some(ship_id)) = rpc.opt_i64(0, "shipID") {
         if rpc.len() < 2 {
@@ -580,6 +583,36 @@ fn parse_set_ship_password_args<'a>(
     }
     let pw = rpc.opt_str(0, "password")?;
     Ok((session.ship_id.unwrap_or(0), pw))
+}
+
+/// Parses `ship.ConfigureShip(config)`, `ship.ConfigureShip(shipID, config)`, or
+/// `ship.ConfigureShip(None, config)` via [`RpcArgs`] (`CMB-71`).
+fn parse_configure_ship_args<'a>(
+    session: &eve_machonet::SessionState,
+    rpc: RpcArgs<'a>,
+) -> Result<(i64, &'a [(eve_proto::PyRep, eve_proto::PyRep)]), BridgeRpcError> {
+    if rpc.is_empty() {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "ConfigureShip requires a configuration dict argument",
+        )
+        .into_bridge_rpc_error());
+    }
+    let (ship_id, config_arg) = match rpc.get_raw(0, "shipID") {
+        Some(eve_proto::PyRep::Dict(_)) => (session.ship_id.unwrap_or(0), rpc.get_raw(0, "config")),
+        _ => {
+            let sid = rpc.opt_i64(0, "shipID")?.or(session.ship_id).unwrap_or(0);
+            (sid, rpc.get_raw(1, "config"))
+        }
+    };
+    let Some(eve_proto::PyRep::Dict(entries)) = config_arg else {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "ConfigureShip requires a configuration dict",
+        )
+        .into_bridge_rpc_error());
+    };
+    Ok((ship_id, entries))
 }
 
 pub fn ship_configuration(
@@ -612,42 +645,33 @@ pub fn ship_configuration(
             Ok(eve_proto::PyRep::None)
         });
     }
-    let (ship_id, config_rep_arg) = match rpc.opt_i64(0, "shipID") {
-        Ok(Some(sid)) => (sid, rpc.get_raw(1, "config")),
-        _ => (session.ship_id.unwrap_or(0), rpc.get_raw(0, "config")),
-    };
-    let dict_entries = config_rep_arg.and_then(|a| match a {
-        eve_proto::PyRep::Dict(entries) => Some(entries),
-        _ => None,
-    });
+    let (ship_id, entries) = parse_configure_ship_args(session, rpc)?;
     ctx.db.try_with_mut_snapshot(|snap| -> Result<eve_proto::PyRep, BridgeRpcError> {
         require_owned_ship_in_snap(ctx, snap, ship_id, char_id)?;
         let mut cfg = fitting_containers_ships::ship_access_config_snap(snap, ship_id);
-        if let Some(entries) = dict_entries {
-            for (k, v) in entries {
-                let Some(key) = k.as_str() else {
-                    let msg = "Ship configuration keys must be strings".to_string();
-                    return Err(BridgeRpcError::with_client_error(
-                        "InvalidArgument",
-                        msg.clone(),
-                        eve_proto::ClientError::CustomInfo(msg),
-                    ));
-                };
-                let Some(val) = v.as_bool().or_else(|| v.as_i64().map(|i| i != 0)) else {
-                    let msg = format!("Ship configuration value for {key} must be bool or int");
-                    return Err(BridgeRpcError::with_client_error(
-                        "InvalidArgument",
-                        msg.clone(),
-                        eve_proto::ClientError::CustomInfo(msg),
-                    ));
-                };
-                match key {
-                    CFG_FLEET_HANGAR_FLEET => cfg.allow_fleet_hangar = val,
-                    CFG_FLEET_HANGAR_CORP => cfg.allow_corp_hangar = val,
-                    CFG_SMB_FLEET => cfg.allow_fleet_smb = val,
-                    CFG_SMB_CORP => cfg.allow_corp_smb = val,
-                    other => return Err(err("InvalidArgument", format!("Unknown ship configuration key {other}"))),
-                }
+        for (k, v) in entries {
+            let Some(key) = k.as_str() else {
+                let msg = "Ship configuration keys must be strings".to_string();
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidArgument",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            };
+            let Some(val) = v.as_bool().or_else(|| v.as_i64().map(|i| i != 0)) else {
+                let msg = format!("Ship configuration value for {key} must be bool or int");
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidArgument",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            };
+            match key {
+                CFG_FLEET_HANGAR_FLEET => cfg.allow_fleet_hangar = val,
+                CFG_FLEET_HANGAR_CORP => cfg.allow_corp_hangar = val,
+                CFG_SMB_FLEET => cfg.allow_fleet_smb = val,
+                CFG_SMB_CORP => cfg.allow_corp_smb = val,
+                other => return Err(err("InvalidArgument", format!("Unknown ship configuration key {other}"))),
             }
         }
         fitting_containers_ships::set_ship_access_config_snap(snap, ship_id, &cfg, now_unix)?;
