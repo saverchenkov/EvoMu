@@ -847,12 +847,24 @@ fn issue_950_load_ammo_primes_sublocation_and_emits_fitting_item_change_deltas()
     assert_eq!(ctx.db.get_item(antimatter_stack_id).unwrap().flag, InventoryFlag::Cargo);
 
     let notifs2 = ctx.drain_notifications_for_char(char_id);
-    // Split charge stack creation emits canonical creation change dict {3: 0}
-    assert!(notifs2.iter().any(|n| {
-        n.event == "OnItemChange"
-            && n.args.first().and_then(|r| r.dbrow_get("typeID")).and_then(PyRep::as_i64) == Some(215)
+    // Split charge stack creation emits canonical creation change dict {3: 0} (never {3: 0, 4: 5}),
+    // source Cargo stack emits {9: 500}, and expelled Antimatter stack emits {4: 27}.
+    let item_changes2: Vec<_> = notifs2.iter().filter(|n| n.event == "OnItemChange").collect();
+    assert_eq!(item_changes2.len(), 3, "expected exactly 3 OnItemChange notifications: {item_changes2:?}");
+    assert!(item_changes2.iter().any(|n| {
+        n.args.first().and_then(|r| r.dbrow_get("typeID")).and_then(PyRep::as_i64) == Some(215)
             && n.args.first().and_then(|r| r.dbrow_get("flagID")).and_then(PyRep::as_i64) == Some(27)
             && n.args.get(1) == Some(&PyRep::Dict(vec![(PyRep::Integer(3), PyRep::Integer(0))]))
+    }));
+    assert!(item_changes2.iter().any(|n| {
+        n.args.first().and_then(|r| r.dbrow_get("itemID")).and_then(PyRep::as_i64)
+            == Some(iron_oversized_id)
+            && n.args.get(1) == Some(&PyRep::Dict(vec![(PyRep::Integer(9), PyRep::Integer(500))]))
+    }));
+    assert!(item_changes2.iter().any(|n| {
+        n.args.first().and_then(|r| r.dbrow_get("itemID")).and_then(PyRep::as_i64)
+            == Some(antimatter_stack_id)
+            && n.args.get(1) == Some(&PyRep::Dict(vec![(PyRep::Integer(4), PyRep::Integer(27))]))
     }));
     // Expelled Antimatter sublocation emits OnModuleAttributeChanges with attributeQuantity (805) -> 0.0 (from 109.0)
     let mod_attr = notifs2

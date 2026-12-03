@@ -979,7 +979,6 @@ pub(crate) fn handle_load_ammo(
         let pre_source = snap.items.get(&first_charge_id).cloned().ok_or_else(|| {
             BridgeRpcError::from_user_key(eve_proto::UserErrorKey::ItemNotFound)
         })?;
-        let src_flag = pre_source.flag;
         let charge_owner = pre_source.owner_id;
         let charge_group = ctx.sde.types.get(&charge_type_id).map(|ct| ct.group_id);
         let is_crystal_type = matches!(charge_group, Some(86 | 374 | 375 | 482 | 663));
@@ -1061,19 +1060,13 @@ pub(crate) fn handle_load_ammo(
                     version: 1,
                     ..Default::default()
                 };
-                let pre_split = eve_db::InventoryItemRecord {
-                    item_id: new_charge_id,
-                    type_id: charge_type_id,
-                    owner_id: char_id,
-                    location_id: 0,
-                    flag: src_flag,
-                    quantity: alloc_qty,
-                    singleton: false,
-                    version: 0,
-                    ..Default::default()
-                };
+                // Newly split charge stacks are canonical creations `(None, Some(new_rec))`:
+                // post-commit delta projection emits `OnItemChange` with `{ixLocationID (3): 0}`.
+                // V24 `clientDogmaLocation.OnItemChange`/`IsFitted`, `godma.OnItemChange`, and
+                // `invCache._ProcessItemChange` resolve `wasFitted=False -> isFitted=True` from
+                // the new `itemID`, fitting `flagID`, and `{3: 0}` without synthetic `ixFlag`.
                 snap.items.insert(new_charge_id, new_rec.clone());
-                diffs.push((Some(pre_split), Some(new_rec)));
+                diffs.push((None, Some(new_rec)));
             }
         }
         Ok(diffs)
