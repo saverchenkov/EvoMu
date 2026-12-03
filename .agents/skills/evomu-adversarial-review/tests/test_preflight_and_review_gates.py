@@ -978,8 +978,9 @@ fn t() {
 
         with mock.patch.object(run_review, "sh", side_effect=fake_many_diff):
             cmds2 = run_review.derive_affected_test_commands(REPO_ROOT, "origin/main", "cargo", head="HEAD")
+        head_it_pkg = run_review.rl.resolve_server_it_layout(REPO_ROOT)["package"]
         for m in direct_its:
-            self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", m], cmds2)
+            self.assertIn(["cargo", "test", "-j", "4", "-p", head_it_pkg, "--test", "it", m], cmds2)
         for m in direct_libs:
             self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", m], cmds2)
         self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-proto", "--test", "marshal_roundtrip"], cmds2)

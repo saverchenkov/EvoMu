@@ -10,6 +10,7 @@ Exit codes: 0 PASS, 1 PASS_WITH_ISSUES, 2 FAIL, 3 INVALID / ERROR, 4 UNAVAILABLE
 quota/capacity; nothing was reviewed; see AGENTS.md "Reviewer unavailable").
 """
 import argparse
+import concurrent.futures
 import datetime
 import glob
 import json
@@ -20,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -588,6 +590,60 @@ SENTINEL_LIB_CANARY_TESTS = (
 # Tooling-dependent `it::system` tests (`cargo-fuzz`, `cargo-llvm-cov`, `cargo-mutants`) stay out of
 # review/Linux runs even when reverse-dependency selection picks the `system` IT module.
 SYSTEM_IT_SKIP_ARGS = ("--", "--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_")
+# Exact Linux-only host-tooling exceptions when running full `--test it` (including `system::`) on Linux.
+# ONLY these 2 exact test names are skipped on Linux; no game/ratchet test is ever skipped.
+LINUX_HOST_TOOLING_IT_SKIP_TESTS = (
+    "system::test_phase_t_t3_fuzz_targets_and_corpus_replay",
+    "system::test_phase_t_t5_coverage_and_mutation_tooling",
+)
+LINUX_HOST_TOOLING_IT_SKIP_ARGS = (
+    "--",
+    "--skip",
+    LINUX_HOST_TOOLING_IT_SKIP_TESTS[0],
+    "--skip",
+    LINUX_HOST_TOOLING_IT_SKIP_TESTS[1],
+)
+
+# Option 1 Tiered Stage 3 Gate: 20 core critical paths (17 exact files + 3 directory prefixes).
+# Any non-test production change (`A`, `M`, `D`, or modified rename `R<100`; byte-identical `R100`
+# crate-split moves are mechanically exempt) promotes Stage 3 to the full core suite on Linux and
+# fails closed on non-Linux hosts unless a SHA-verified Linux external test report is supplied.
+# Note: the 5 split sibling files (`ballpark_navigation.rs`, `ballpark_targeting.rs`,
+# `macho_listener_actor_asks.rs`, `dispatch_active_char.rs`, `binding_effects.rs`) are intentionally
+# excluded from this 20-path list unless explicitly opted in.
+CORE_CRITICAL_EXACT_PATHS = (
+    # Persistence, transactions & lock ordering (`eve-db`)
+    "crates/eve-db/src/tx_engine.rs",
+    "crates/eve-db/src/persistence.rs",
+    "crates/eve-db/src/inventory.rs",
+    "crates/eve-db/src/lock_rank.rs",
+    # Routing, auth, session binding & notification projection (`eve-server`)
+    "crates/eve-server/src/router/dispatch.rs",
+    "crates/eve-server/src/router/context.rs",
+    "crates/eve-server/src/router/binding.rs",
+    "crates/eve-server/src/router/binding_auth.rs",
+    "crates/eve-server/src/router/binding_transition_policy.rs",
+    "crates/eve-server/src/router/delta_commit_listener.rs",
+    "crates/eve-server/src/router/rpc_registry.rs",
+    "crates/eve-server/src/router/notify_registry.rs",
+    "crates/eve-server/src/router/context_runtime_persistence.rs",
+    "crates/eve-server/src/macho_listener.rs",
+    # Simulation actor, physics & wire framing
+    "crates/eve-server/src/system_actor.rs",
+    "crates/eve-destiny/src/ballpark.rs",
+    "crates/eve-proto/src/marshal.rs",
+)
+
+CORE_CRITICAL_DIR_PREFIXES = (
+    "crates/eve-db/src/sqlite_store/",
+    "crates/eve-server/src/system_actor/",
+    "crates/eve-server/src/domain/",
+)
+_CORE_CRITICAL_EXACT_SET = frozenset(CORE_CRITICAL_EXACT_PATHS)
+
+DEFAULT_STAGE3_PARALLEL_SHARDS_LINUX = 3
+MAX_STAGE3_PARALLEL_SHARDS = 6
+STAGE3_MIN_AVAILABLE_RAM_GIB = 32.0
 
 # Path-triggered surgical rules T1..T6 (user decision 2026-11-20)
 T1_CLIENT_CONTRACT_TEST = (
@@ -922,6 +978,362 @@ def _is_test_only_rs_path(rel):
     )
 
 
+def _is_core_critical_path(rel):
+    """Return True iff `rel` is a non-test production file matching one of the 20 core critical paths."""
+    rel_u = str(rel or "").replace("\\", "/").strip()
+    while rel_u.startswith("./"):
+        rel_u = rel_u[2:]
+    if not rel_u or _is_test_only_rs_path(rel_u):
+        return False
+    if rel_u in _CORE_CRITICAL_EXACT_SET:
+        return True
+    return any(rel_u.startswith(pfx) for pfx in CORE_CRITICAL_DIR_PREFIXES)
+
+
+def _parse_core_critical_name_status(name_status_out):
+    """Parse `git diff -M100% --name-status` output and return sorted core critical paths triggered.
+
+    - Byte-identical crate-split moves (`R100\\t<old>\\t<new>`) are mechanically exempt.
+    - Any `A`, `M`, `D`, `T`, `C*`, or modified rename (`R<100`) touching a non-test core path triggers.
+    - Test-only Rust files (`_is_test_only_rs_path`) are excluded.
+    """
+    triggered = set()
+    for raw_line in (name_status_out or "").splitlines():
+        if not raw_line.strip():
+            continue
+        parts = raw_line.rstrip("\r\n").split("\t")
+        if len(parts) < 2:
+            continue
+        status = parts[0].strip()
+        if status == "R100":
+            continue
+        for rel in parts[1:]:
+            rel_norm = rel.strip().replace("\\", "/")
+            if _is_core_critical_path(rel_norm):
+                triggered.add(rel_norm)
+    return sorted(triggered)
+
+
+def _resolve_diff_base(root, base, head="HEAD"):
+    diff_base = base
+    if head == "HEAD":
+        for trunk_ref in ("main", "origin/main"):
+            mb_proc = subprocess.run(["git", "merge-base", trunk_ref, "HEAD"], cwd=root, capture_output=True, text=True)
+            head_proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True)
+            if mb_proc.returncode == 0 and head_proc.returncode == 0:
+                mb_sha = mb_proc.stdout.strip()
+                head_sha = head_proc.stdout.strip()
+                if mb_sha and mb_sha != head_sha:
+                    if subprocess.run(["git", "merge-base", "--is-ancestor", diff_base, mb_sha], cwd=root).returncode == 0:
+                        diff_base = mb_sha
+                    break
+    return diff_base
+
+
+def _resolve_branch_diff_base(root, base, head="HEAD"):
+    """Resolve `base` to the full unmerged branch base against `head`:
+    - If `base` is ahead of `head` (e.g. `origin/main` moved ahead), clamp to `merge-base(base, head)`.
+    - If `head` is an unmerged branch ahead of trunk (`origin/main`/`main`) and `base` is an
+      intermediate unmerged branch commit (`mb_trunk` is a strict ancestor of `base`), widen to
+      `mb_trunk` so follow-up commits after an earlier failed review cannot bypass core-path detection.
+    """
+    diff_base = _resolve_diff_base(root, base, head=head)
+    if not diff_base or diff_base == head:
+        return diff_base
+    if not _git_is_ancestor(root, diff_base, head):
+        mb_proc = subprocess.run(
+            ["git", "merge-base", diff_base, head],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+            diff_base = mb_proc.stdout.strip()
+    trunk = _newest_trunk_ref(root)
+    if trunk:
+        mb_proc = subprocess.run(
+            ["git", "merge-base", trunk, head],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", str(head) + "^{commit}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if mb_proc.returncode == 0 and head_proc.returncode == 0:
+            mb_trunk = mb_proc.stdout.strip()
+            head_sha = head_proc.stdout.strip()
+            if (
+                mb_trunk
+                and head_sha
+                and mb_trunk != head_sha
+                and _git_is_ancestor(root, mb_trunk, diff_base)
+                and not _git_is_ancestor(root, diff_base, mb_trunk)
+            ):
+                diff_base = mb_trunk
+    return diff_base
+
+
+def detect_core_critical_triggers(root, base, head="HEAD"):
+    """Inspect `git diff -M100% --name-status <base> <head>` and return sorted core critical paths triggered.
+
+    Mechanically exempts exact `R100` byte-identical renames and test-only files (`_is_test_only_rs_path`).
+    Fails closed by raising `RuntimeError` if `git diff` fails on a non-trivial range.
+    """
+    if not base or base == head:
+        return []
+    diff_base = _resolve_branch_diff_base(root, base, head=head)
+    if not diff_base or diff_base == head:
+        return []
+    proc = subprocess.run(
+        [
+            "git",
+            "-c", "core.quotepath=false",
+            "-c", "diff.renameLimit=10000",
+            "diff", "-M100%", "--name-status", diff_base, head,
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "git diff -M100%% --name-status %s %s failed (rc=%d): %s"
+            % (diff_base, head, proc.returncode, (proc.stderr or proc.stdout or "").strip()[:300])
+        )
+    return _parse_core_critical_name_status(proc.stdout)
+
+
+def _format_linux_core_gate_required_error(core_triggers):
+    """Build an actionable fail-closed message when core critical paths are reviewed on non-Linux without
+    an external Linux Stage 3 report."""
+    shown = ", ".join(core_triggers[:10])
+    if len(core_triggers) > 10:
+        shown += ", ... (+%d more)" % (len(core_triggers) - 10)
+    return (
+        "Core critical path(s) were modified (%s); full-suite Stage 3 tests are required and will NOT run "
+        "locally on non-Linux hosts. Push the branch, run the Stage 3 test gate on the Linux build host, and "
+        "pass `--external-test-report <report.json>` to `run_review.py` (or run `run_review.py` on the Linux "
+        "build host). Only byte-identical `R100` moves and test-only files are exempt."
+        % shown
+    )
+
+
+def _resolve_head_it_package(root, head="HEAD"):
+    it_layout = rl.resolve_server_it_layout(root, require_exists=False, require_if_workspace=True)
+    head_it_pkg = it_layout["package"]
+    head_it_rel = it_layout["it_rel"]
+    if head != "HEAD":
+        has_ext_head = subprocess.run(
+            ["git", "cat-file", "-e", "%s:%s" % (head, rl.EXTRACTED_SERVER_IT_CARGO_REL)],
+            cwd=root,
+            capture_output=True,
+        ).returncode == 0
+        head_it_pkg = rl.EXTRACTED_SERVER_IT_PACKAGE if has_ext_head else rl.LEGACY_SERVER_IT_PACKAGE
+        head_it_rel = rl.EXTRACTED_SERVER_IT_REL if has_ext_head else rl.LEGACY_SERVER_IT_REL
+    return head_it_pkg, head_it_rel
+
+
+def _read_linux_available_ram_gib(meminfo_path="/proc/meminfo"):
+    """Parse Linux `MemAvailable` in GiB from `/proc/meminfo`, or return `None` when unavailable."""
+    try:
+        with open(meminfo_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) / (1024.0 * 1024.0)
+                    return None
+    except OSError:
+        return None
+    return None
+
+
+def _stage3_parallel_workers(meminfo_path="/proc/meminfo"):
+    """Return bounded Stage 3 parallel worker count (`1` on non-Linux or when Linux MemAvailable <= 32 GiB)."""
+    if not _is_linux():
+        return 1
+    raw = (os.environ.get("EVOMU_STAGE3_PARALLEL_SHARDS") or "").strip()
+    if raw:
+        try:
+            requested = int(raw)
+        except ValueError:
+            requested = DEFAULT_STAGE3_PARALLEL_SHARDS_LINUX
+    else:
+        requested = DEFAULT_STAGE3_PARALLEL_SHARDS_LINUX
+    if requested <= 1:
+        return 1
+    requested = min(MAX_STAGE3_PARALLEL_SHARDS, requested)
+    avail_gib = _read_linux_available_ram_gib(meminfo_path=meminfo_path)
+    if avail_gib is None or avail_gib <= STAGE3_MIN_AVAILABLE_RAM_GIB:
+        avail_desc = "unavailable" if avail_gib is None else "%.1f GiB" % avail_gib
+        print(
+            "[review] Linux Stage 3 parallel shards disabled (MemAvailable=%s <= %.0f GiB); "
+            "falling back to serial (1 worker)" % (avail_desc, STAGE3_MIN_AVAILABLE_RAM_GIB),
+            flush=True,
+        )
+        return 1
+    return requested
+
+
+def _scaled_parallel_test_threads(raw_threads, workers):
+    """Scale per-worker `RUST_TEST_THREADS` by active parallel worker count (floor 4)."""
+    try:
+        base_threads = int(str(raw_threads or "").strip())
+    except ValueError:
+        base_threads = 48
+    if base_threads <= 0:
+        base_threads = 48
+    return str(max(4, base_threads // max(1, int(workers))))
+
+
+def _extract_cargo_test_package(cmd):
+    """Return package name passed via `-p`/`--package` in a `cargo test` command, or `None`."""
+    if not cmd or len(cmd) < 4 or os.path.basename(cmd[0]) != "cargo" or cmd[1] != "test":
+        return None
+    i = 2
+    while i < len(cmd):
+        tok = cmd[i]
+        if tok == "--":
+            break
+        if tok in ("-p", "--package") and i + 1 < len(cmd):
+            return cmd[i + 1]
+        if tok.startswith(("-p=", "--package=")):
+            return tok.split("=", 1)[1]
+        i += 1
+    return None
+
+
+def _git_subprocess_sh(cmd, cwd, env=None, timeout=None):
+    """Run a read-only git metadata command via `subprocess.run` without colliding with `sh` test mocks."""
+    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    return proc.returncode, (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
+
+
+def derive_core_full_test_commands(root, base, cargo, head="HEAD", core_triggers=None, linux_tooling_skips=None):
+    """Build the Option 1 core full-suite Stage 3 command plan (intended for Linux execution).
+
+    Strict superset of scoped affected tests:
+      1. Full `-p eve-server --lib` (sharded in `run_tests`).
+      2. Full `-p eve-server --bins`.
+      3. Full `-p <head_it_pkg> --test it` (sharded in `run_tests`), skipping ONLY the 2 exact
+         Linux-only host-tooling tests on Linux (`LINUX_HOST_TOOLING_IT_SKIP_TESTS`).
+      4. `-p <head_it_pkg> --test abyssal_real_client_sync`.
+      5. `-p <crate> --lib --tests` for each touched non-server crate with a `Cargo.toml`
+         (e.g. `eve-db`, `eve-destiny`, `eve-proto`).
+      6. Cross-crate surgical targets from `derive_affected_test_commands` for crates not already
+         covered by `touched_non_server_crates` or `SERVER_IT_PACKAGE_NAMES` (e.g. `eve-testkit`
+         property suite on `router/` edits, `eve-destiny` differential on `system_actor/`, `T6` `eve-proto`).
+      7. Any matching Python `unittest` suites if `tools/` or `.agents/` also changed in the same diff.
+    """
+    diff_base = _resolve_branch_diff_base(root, base, head=head)
+    head_it_pkg, _ = _resolve_head_it_package(root, head=head)
+    changed_all = []
+    if diff_base and diff_base != head:
+        diff_proc = subprocess.run(
+            [
+                "git", "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", diff_base, head, "--",
+                "crates/", "client-bridge/", "tools/", "Cargo.toml", "Cargo.lock", ".cargo/",
+                ".agents/skills/evomu-adversarial-review/",
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if diff_proc.returncode == 0:
+            changed_all = [ln.strip() for ln in diff_proc.stdout.splitlines() if ln.strip()]
+    for trig in (core_triggers or ()):
+        t_norm = str(trig or "").replace("\\", "/").strip()
+        if t_norm and t_norm not in changed_all:
+            changed_all.append(t_norm)
+
+    def _crate_has_manifest(crate_name):
+        if head == "HEAD":
+            return os.path.isfile(os.path.join(root, "crates", crate_name, "Cargo.toml"))
+        return (
+            subprocess.run(
+                ["git", "cat-file", "-e", "%s:crates/%s/Cargo.toml" % (head, crate_name)],
+                cwd=root,
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+
+    touched_non_server_crates = set()
+    for rel in changed_all:
+        parts = rel.replace("\\", "/").split("/")
+        if len(parts) >= 3 and parts[0] == "crates":
+            crate = parts[1]
+            if crate in rl.SERVER_IT_PACKAGE_NAMES:
+                continue
+            if not _crate_has_manifest(crate):
+                continue
+            touched_non_server_crates.add(crate)
+
+    apply_linux_skips = _is_linux() if linux_tooling_skips is None else bool(linux_tooling_skips)
+    cmds = []
+    seen = set()
+
+    def _add(raw_cmd):
+        c = _ensure_cargo_j4(raw_cmd)
+        k = tuple(c)
+        if k not in seen:
+            seen.add(k)
+            cmds.append(c)
+
+    _add([cargo, "test", "-p", "eve-server", "--lib", "--no-fail-fast"])
+    _add([cargo, "test", "-p", "eve-server", "--bins", "--no-fail-fast"])
+    it_cmd = [cargo, "test", "-p", head_it_pkg, "--test", "it", "--no-fail-fast"]
+    if apply_linux_skips:
+        it_cmd.extend(LINUX_HOST_TOOLING_IT_SKIP_ARGS)
+    _add(it_cmd)
+    _add([cargo, "test", "-p", head_it_pkg, "--test", "abyssal_real_client_sync", "--no-fail-fast"])
+    for crate in sorted(touched_non_server_crates):
+        _add([cargo, "test", "-p", crate, "--lib", "--tests", "--no-fail-fast"])
+
+    # Keep `core_full` a strict superset of `scoped`: append any cross-crate surgical targets emitted
+    # by `derive_affected_test_commands` for crates not already covered above.
+    if diff_base and diff_base != head:
+        covered_crates = set(rl.SERVER_IT_PACKAGE_NAMES) | touched_non_server_crates
+        scoped_cmds = derive_affected_test_commands(
+            root,
+            diff_base,
+            cargo,
+            head=head,
+            git_runner=_git_subprocess_sh,
+        )
+        for scmd in scoped_cmds:
+            pkg = _extract_cargo_test_package(scmd)
+            if pkg and pkg not in covered_crates and _crate_has_manifest(pkg):
+                _add(scmd)
+
+    if any(f.startswith("tools/client-harness/") for f in changed_all) and os.path.isdir(
+        os.path.join(root, "tools", "client-harness")
+    ):
+        _add([sys.executable, "-m", "unittest", "discover", "-s", "tools/client-harness", "-p", "test_*.py", "-v"])
+    if any(f.startswith("tools/sde-import/") for f in changed_all) and os.path.isdir(
+        os.path.join(root, "tools", "sde-import")
+    ):
+        _add([sys.executable, "-m", "unittest", "discover", "-s", "tools/sde-import", "-p", "test_*.py", "-v"])
+    if any(
+        f.startswith("tools/tests/")
+        or (f.startswith("tools/") and "/" not in f[len("tools/"):] and f.endswith(".py"))
+        for f in changed_all
+    ) and os.path.isdir(os.path.join(root, "tools", "tests")):
+        _add([sys.executable, "-m", "unittest", "discover", "-s", "tools/tests", "-p", "test_*.py", "-v"])
+    if any(f.startswith(".agents/skills/evomu-adversarial-review/") for f in changed_all) and os.path.isdir(
+        os.path.join(root, ".agents", "skills", "evomu-adversarial-review", "tests")
+    ):
+        _add([
+            sys.executable, "-m", "unittest", "discover",
+            "-s", ".agents/skills/evomu-adversarial-review/tests", "-p", "test_*.py", "-v",
+        ])
+    return cmds
+
+
 def _is_central_router_auth_file(rel):
     """Return True for central production router/auth files whose blast radius covers
     bound-object auth, bridge dispatch, Quasar gateway pre-auth, and property routing (#1393)."""
@@ -1018,7 +1430,7 @@ def _sentinel_canaries_required_for_paths(changed_paths):
     )
 
 
-def derive_affected_test_commands(root, base, cargo, head="HEAD"):
+def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=None):
     """Derive targeted `cargo test -j 4` (and Python `unittest`) commands covering:
     1. Always-on wire/bootstrap sentinels (`rpc_client_contracts`, `login_space_bootstrap_sequence`,
        `client_harness`, `--lib macho_listener`) plus 20 always-on surgical historical/scanner canaries
@@ -1028,20 +1440,10 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
        modules) and crate `--lib` modules (including `crates/eve-quasar/`).
     3. Fast blast-radius & path-triggered surgical rules: central `router/` auth (`#1393`) plus `T1..T6`.
     4. Python `unittest` discovery suites for `tools/client-harness/`, `tools/sde-import/`, and `tools/`."""
-    diff_base = base
-    if head == "HEAD":
-        for trunk_ref in ("main", "origin/main"):
-            mb_proc = subprocess.run(["git", "merge-base", trunk_ref, "HEAD"], cwd=root, capture_output=True, text=True)
-            head_proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True)
-            if mb_proc.returncode == 0 and head_proc.returncode == 0:
-                mb_sha = mb_proc.stdout.strip()
-                head_sha = head_proc.stdout.strip()
-                if mb_sha and mb_sha != head_sha:
-                    if subprocess.run(["git", "merge-base", "--is-ancestor", diff_base, mb_sha], cwd=root).returncode == 0:
-                        diff_base = mb_sha
-                    break
+    run_git = git_runner or sh
+    diff_base = _resolve_diff_base(root, base, head=head)
 
-    _, diff_files_out = sh(
+    _, diff_files_out = run_git(
         [
             "git", "diff", "--name-only", diff_base, head, "--",
             "crates/", "client-bridge/", "tools/", "Cargo.toml", "Cargo.lock", ".cargo/",
@@ -1087,17 +1489,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     changed_server_stems = set()
     quasar_crate_touched = False
 
-    it_layout = rl.resolve_server_it_layout(root, require_exists=False, require_if_workspace=True)
-    head_it_pkg = it_layout["package"]
-    head_it_rel = it_layout["it_rel"]
-    if head != "HEAD":
-        has_ext_head = subprocess.run(
-            ["git", "cat-file", "-e", "%s:%s" % (head, rl.EXTRACTED_SERVER_IT_CARGO_REL)],
-            cwd=root,
-            capture_output=True,
-        ).returncode == 0
-        head_it_pkg = rl.EXTRACTED_SERVER_IT_PACKAGE if has_ext_head else rl.LEGACY_SERVER_IT_PACKAGE
-        head_it_rel = rl.EXTRACTED_SERVER_IT_REL if has_ext_head else rl.LEGACY_SERVER_IT_REL
+    head_it_pkg, head_it_rel = _resolve_head_it_package(root, head=head)
 
     skip_server_it = {"main", "mod", "common"} | set(SENTINEL_IT_FILTERS)
 
@@ -1188,7 +1580,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     direct_present_count = 0
     diff_src = ""
     if changed_server_stems or direct_server_it or quasar_crate_touched or "eve-server" in direct_lib_filters_by_crate:
-        _, diff_src = sh(["git", "diff", "-U0", diff_base, head, "--", "crates/eve-server/src/"], root)
+        _, diff_src = run_git(["git", "diff", "-U0", diff_base, head, "--", "crates/eve-server/src/"], root)
         all_added_src = "\n".join(
             ln[1:] for ln in diff_src.splitlines() if ln.startswith("+") and not ln.startswith("+++")
         )
@@ -1590,9 +1982,9 @@ def _extract_executed_rust_tests(out):
     return set(_RUST_EXECUTED_TEST_RE.findall(out))
 
 
-def _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=False):
+def _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=False, core_full=False):
     """Return the ordered list of always-on `SENTINEL_*_CANARY_TESTS` expected to execute for `raw_cmds`."""
-    if full_workspace:
+    if full_workspace or core_full:
         return list(SENTINEL_IT_CANARY_TESTS) + list(SENTINEL_LIB_CANARY_TESTS)
     it_set = set(SENTINEL_IT_CANARY_TESTS)
     lib_set = set(SENTINEL_LIB_CANARY_TESTS)
@@ -1758,12 +2150,19 @@ def _sanitize_external_host_label(raw_host):
     return label
 
 
-def _load_and_validate_external_test_report(path, review_commit_full, base_commit_full, expected_canaries=None):
+def _load_and_validate_external_test_report(
+    path,
+    review_commit_full,
+    base_commit_full,
+    expected_canaries=None,
+    require_core_full=False,
+    core_critical_triggers=(),
+):
     """Load and mechanically verify an external Stage 3 test-gate JSON report.
 
     Raises ValueError on any schema, SHA, Stage 2, infra-error, compile-error, missing-canary,
-    or host-label violation. Callers MUST exit 3 (INVALID / ERROR) and NEVER silently fall back
-    to local tests or record FAIL.
+    core-tier shortfall, or host-label violation. Callers MUST exit 3 (INVALID / ERROR) and NEVER
+    silently fall back to local tests or record FAIL.
     """
     if not path or not os.path.isfile(path):
         raise ValueError("external test report not found: %s" % path)
@@ -1870,7 +2269,30 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
         )
     if failed_cnt == 0 and re.search(r"^(?:test \S+ \.\.\. FAILED|(?:FAIL|ERROR): \S+)", raw_text, re.M):
         raise ValueError("external test report raw_text contains anchored FAILED/ERROR lines while meta.failed=0")
-    req_canaries = _expected_sentinel_canaries_for_external_report(raw_text, expected_canaries=expected_canaries)
+    if require_core_full:
+        tier_val = meta.get("test_tier")
+        is_full_tier = (
+            tier_val in ("core_full", "full_workspace")
+            or (tier_val is None and meta.get("scoped") is False)
+        )
+        if not is_full_tier:
+            trig_desc = ", ".join(list(core_critical_triggers)[:10]) or "core critical paths"
+            raise ValueError(
+                "external test report ran scoped tests (test_tier=%r, scoped=%r), but core critical path(s) "
+                "were modified (%s); re-run Stage 3 on the Linux build host with full core-tier tests"
+                % (tier_val, meta.get("scoped"), trig_desc)
+            )
+    if require_core_full:
+        eff_expected_canaries = list(SENTINEL_IT_CANARY_TESTS) + list(SENTINEL_LIB_CANARY_TESTS)
+        if expected_canaries:
+            seen_canaries = set(eff_expected_canaries)
+            for c in expected_canaries:
+                if c not in seen_canaries:
+                    seen_canaries.add(c)
+                    eff_expected_canaries.append(c)
+    else:
+        eff_expected_canaries = expected_canaries
+    req_canaries = _expected_sentinel_canaries_for_external_report(raw_text, expected_canaries=eff_expected_canaries)
     missing_canaries = _find_missing_sentinel_canaries(raw_text, req_canaries)
     if missing_canaries:
         raise ValueError(
@@ -1887,6 +2309,8 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
     ingested_meta.setdefault("compile_error", False)
     ingested_meta.setdefault("infra_error", False)
     ingested_meta.setdefault("scoped", True)
+    if require_core_full and "core_critical_triggers" not in ingested_meta:
+        ingested_meta["core_critical_triggers"] = list(core_critical_triggers)
     ingested_meta["executed"] = (passed_cnt + failed_cnt) > 0 and not ingested_meta.get("killed")
     ingested_meta["pending"] = False
     ingested_meta["external_host"] = host
@@ -2513,18 +2937,267 @@ def run_compile_precheck(root, sdir, timeout):
     }
 
 
+def _exec_one_test_cmd(cmd, root, env, timeout, log_label="affected test command", append_output=True, log_lock=None):
+    """Execute one Stage 3 command with 1-time cargo target/SIGKILL infra-error retry.
+
+    Thread-safe: does not mutate outer state; returns a structured result dict for deterministic
+    serial or parallel aggregation.
+    """
+    is_cargo = bool(cmd and os.path.basename(cmd[0]) == "cargo")
+    cmd_log = _fmt_cmd_for_log(cmd)
+
+    def _log(msg):
+        if log_lock is not None:
+            with log_lock:
+                print(msg, flush=True)
+        else:
+            print(msg, flush=True)
+
+    _log("[review] running %s: %s" % (log_label, cmd_log))
+    c_rc, c_out = sh(cmd, root, env=env, timeout=timeout)
+    _, c_failed = _parse_test_counts(c_out)
+    detail1 = _detect_cargo_target_infra_error(c_out, c_rc, failed=c_failed, target_dir=env["CARGO_TARGET_DIR"]) if is_cargo else ""
+    if detail1:
+        _log(
+            "[review] cargo infra error detected (exit=%d, 0 failed tests: %s); retrying once: %s"
+            % (c_rc, detail1, cmd_log)
+        )
+        os.makedirs(env["CARGO_TARGET_DIR"], exist_ok=True)
+        c_rc2, c_out2 = sh(cmd, root, env=env, timeout=timeout)
+        _, c_failed2 = _parse_test_counts(c_out2)
+        detail2 = _detect_cargo_target_infra_error(c_out2, c_rc2, failed=c_failed2, target_dir=env["CARGO_TARGET_DIR"])
+        if c_rc2 == 0:
+            return {
+                "rc": 0,
+                "raw_out": c_out2,
+                "log_block": (
+                    "$ %s\n[review] first attempt hit infra error (exit=%d, 0 failed tests); retried once -> exit=0\n%s"
+                    % (cmd_log, c_rc, c_out2)
+                ) if append_output else None,
+                "infra_retried": True,
+                "infra_error": False,
+                "infra_error_detail": "",
+                "non_test_failure": False,
+                "compile_error": False,
+            }
+        if detail2:
+            return {
+                "rc": c_rc2,
+                "raw_out": c_out2,
+                "log_block": (
+                    "$ %s\n[review] cargo infra error persisted on retry (exit=%d, 0 failed tests: %s)\n%s"
+                    % (cmd_log, c_rc2, detail2, c_out2)
+                ),
+                "infra_retried": True,
+                "infra_error": True,
+                "infra_error_detail": detail2,
+                "non_test_failure": False,
+                "compile_error": False,
+            }
+        is_ntf = c_failed2 == 0
+        is_ce = bool(
+            is_ntf and is_cargo and _is_cargo_compile_error(c_out2, c_rc2, failed=c_failed2, target_dir=env["CARGO_TARGET_DIR"])
+        )
+        return {
+            "rc": c_rc2,
+            "raw_out": c_out2,
+            "log_block": (
+                "$ %s\n[review] first attempt hit infra error; retry exited %d (non-infra failure)\n%s"
+                % (cmd_log, c_rc2, c_out2)
+            ),
+            "infra_retried": True,
+            "infra_error": False,
+            "infra_error_detail": "",
+            "non_test_failure": is_ntf,
+            "compile_error": is_ce,
+        }
+
+    is_ntf = bool(c_rc != 0 and c_failed == 0)
+    is_ce = bool(
+        is_ntf and is_cargo and _is_cargo_compile_error(c_out, c_rc, failed=c_failed, target_dir=env["CARGO_TARGET_DIR"])
+    )
+    return {
+        "rc": c_rc,
+        "raw_out": c_out,
+        "log_block": ("$ %s\n%s" % (cmd_log, c_out)) if (append_output or c_rc != 0) else None,
+        "infra_retried": False,
+        "infra_error": False,
+        "infra_error_detail": "",
+        "non_test_failure": is_ntf,
+        "compile_error": is_ce,
+    }
+
+
+def _expand_sharded_test_units(cmd, root, env, timeout, parallel_mode=False, log_lock=None):
+    """Expand shardable `eve-server` / `eve-server-it` test commands via `-- --list` into ordered units.
+
+    Returns `(list_res_or_None, [(unit_cmd, log_label), ...])`.
+    """
+    shard_spec = _parse_eve_server_shard_cmd(cmd)
+    if shard_spec is None:
+        return None, [(cmd, "affected test command")]
+    base_cmd, post_flags, filters, chunk_size = shard_spec
+    list_cmd = base_cmd + ["--"] + post_flags + filters + ["--list"]
+    list_res = _exec_one_test_cmd(
+        list_cmd,
+        root,
+        env,
+        timeout,
+        log_label="test list probe",
+        append_output=False,
+        log_lock=log_lock,
+    )
+    if list_res["rc"] != 0:
+        return list_res, []
+    names = _parse_listed_test_names(list_res["raw_out"])
+    # Belt-and-suspenders filter for exact Linux host-tooling skip names when `--skip` is present
+    # (real `libtest --list` already omits them; this also covers mocked `--list` outputs).
+    exact_linux_skips = set()
+    for i in range(len(post_flags) - 1):
+        if post_flags[i] == "--skip" and post_flags[i + 1] in LINUX_HOST_TOOLING_IT_SKIP_TESTS:
+            exact_linux_skips.add(post_flags[i + 1])
+    if exact_linux_skips:
+        names = [n for n in names if n not in exact_linux_skips]
+    if len(names) > chunk_size:
+        total_shards = (len(names) + chunk_size - 1) // chunk_size
+        mode_label = "parallel-eligible" if parallel_mode else "sequential"
+        msg = (
+            "[review] sharding %d listed eve-server tests into %d %s --exact chunks of <=%d"
+            % (len(names), total_shards, mode_label, chunk_size)
+        )
+        if log_lock is not None:
+            with log_lock:
+                print(msg, flush=True)
+        else:
+            print(msg, flush=True)
+        units = []
+        for s_idx in range(total_shards):
+            chunk = names[s_idx * chunk_size:(s_idx + 1) * chunk_size]
+            shard_cmd = base_cmd + ["--"] + post_flags + ["--exact"] + chunk
+            units.append((
+                shard_cmd,
+                "sharded test chunk %d/%d (%d tests)" % (s_idx + 1, total_shards, len(chunk)),
+            ))
+        return list_res, units
+    return list_res, [(cmd, "affected test command")]
+
+
+def _merge_worker_attest_dirs(attest_dir, unit_attest_dirs):
+    """Deterministically concatenate per-worker parity attest `.jsonl` files into `attest_dir`."""
+    if not attest_dir or not unit_attest_dirs:
+        return
+    for u_idx in sorted(unit_attest_dirs):
+        sub = unit_attest_dirs[u_idx]
+        if not os.path.isdir(sub):
+            continue
+        try:
+            for fname in sorted(os.listdir(sub)):
+                src = os.path.join(sub, fname)
+                if not os.path.isfile(src):
+                    continue
+                dst = os.path.join(attest_dir, fname)
+                with open(src, "rb") as sfh:
+                    data = sfh.read()
+                if not data:
+                    continue
+                if not data.endswith(b"\n"):
+                    data += b"\n"
+                with open(dst, "ab") as dfh:
+                    dfh.write(data)
+        finally:
+            shutil.rmtree(sub, ignore_errors=True)
+
+
 def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=False, compile_prechecked=False):
     env = _review_cargo_env(sdir, attest_dir=attest_dir)
     cargo = shutil.which("cargo", path=env.get("PATH")) or "/opt/homebrew/bin/cargo"
     jobs_s = str(_review_build_jobs())
     use_full = full_workspace or os.environ.get("EVOMU_FULL_WORKSPACE_TESTS") == "1"
-    raw_cmds = [[cargo, "test", "-j", jobs_s, "--workspace", "--no-fail-fast"]] if use_full else derive_affected_test_commands(root, base, cargo)
-    expected_canaries = _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=use_full)
+    core_triggers = []
+    if use_full:
+        test_tier = "full_workspace"
+        raw_cmds = [[cargo, "test", "-j", jobs_s, "--workspace", "--no-fail-fast"]]
+    else:
+        try:
+            core_triggers = detect_core_critical_triggers(root, base, head="HEAD")
+        except RuntimeError as exc:
+            err_msg = str(exc)
+            header = (
+                "ORCHESTRATOR SUMMARY: exit=3 santa_blocks=0 passed=0 failed=0 scoped=true "
+                "executed=INFRA_ERROR (core critical path diff check failed)\n"
+                "command: git diff -M100%% --name-status\n\n"
+            )
+            return header + err_msg + "\n", {
+                "exit": 3,
+                "santa_blocks": 0,
+                "passed": 0,
+                "failed": 0,
+                "killed": False,
+                "scoped": True,
+                "compile_error": False,
+                "infra_error": True,
+                "infra_retried": False,
+                "infra_error_detail": err_msg,
+                "missing_canaries": [],
+                "non_test_failure": False,
+                "test_tier": "error",
+                "core_critical_triggers": [],
+                "parallel_workers": 1,
+            }
+        if core_triggers and not _is_linux():
+            gate_msg = _format_linux_core_gate_required_error(core_triggers)
+            print("[review] BLOCKED (non-Linux core gate): %s" % gate_msg, flush=True)
+            header = (
+                "ORCHESTRATOR SUMMARY: exit=3 santa_blocks=0 passed=0 failed=0 scoped=true "
+                "executed=BLOCKED_LINUX_CORE_GATE_REQUIRED\n"
+                "command: (blocked on non-Linux; run Stage 3 on the Linux build host)\n\n"
+            )
+            return header + gate_msg + "\n", {
+                "exit": 3,
+                "santa_blocks": 0,
+                "passed": 0,
+                "failed": 0,
+                "killed": False,
+                "scoped": True,
+                "compile_error": False,
+                "infra_error": True,
+                "infra_retried": False,
+                "infra_error_detail": gate_msg,
+                "missing_canaries": [],
+                "non_test_failure": False,
+                "test_tier": "core_full_required_linux",
+                "linux_gate_required": True,
+                "core_critical_triggers": list(core_triggers),
+                "parallel_workers": 1,
+            }
+        if core_triggers:
+            test_tier = "core_full"
+            print(
+                "[review] core critical path(s) modified (%s); promoting Linux Stage 3 to core_full tier"
+                % ", ".join(core_triggers),
+                flush=True,
+            )
+            raw_cmds = derive_core_full_test_commands(root, base, cargo, head="HEAD", core_triggers=core_triggers)
+        else:
+            test_tier = "scoped"
+            raw_cmds = derive_affected_test_commands(root, base, cargo)
+    expected_canaries = _expected_sentinel_canaries_for_cmds(
+        raw_cmds,
+        full_workspace=use_full,
+        core_full=(test_tier == "core_full"),
+    )
     cmds = [_ensure_cargo_j4(c) for c in raw_cmds]
-    if not use_full and not compile_prechecked and any(c and os.path.basename(c[0]) == "cargo" and c[-1] in SENTINEL_IT_FILTERS for c in cmds):
+    if not compile_prechecked and (
+        (test_tier == "core_full" and any(c and os.path.basename(c[0]) == "cargo" for c in cmds))
+        or (
+            test_tier == "scoped"
+            and any(c and os.path.basename(c[0]) == "cargo" and c[-1] in SENTINEL_IT_FILTERS for c in cmds)
+        )
+    ):
         cmds.insert(0, [cargo, "check", "-j", jobs_s, "--workspace", "--bins"])
     cmds = _coalesce_cargo_test_commands(cmds)
     has_cargo = any(c and os.path.basename(c[0]) == "cargo" for c in cmds)
+    parallel_workers = _stage3_parallel_workers()
     slot_fh = _acquire_cargo_test_slot(root) if has_cargo else None
     outs = []
     rc = 0
@@ -2533,122 +3206,175 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
     infra_error_detail = ""
     non_test_failure = False
     compile_error = False
+    log_lock = threading.Lock() if parallel_workers > 1 else None
 
-    def _exec_one(cmd, log_label="affected test command", append_output=True):
-        nonlocal infra_retried, infra_error, infra_error_detail, non_test_failure, compile_error
-        is_cargo = bool(cmd and os.path.basename(cmd[0]) == "cargo")
-        cmd_log = _fmt_cmd_for_log(cmd)
-        print("[review] running %s: %s" % (log_label, cmd_log), flush=True)
-        c_rc, c_out = sh(cmd, root, env=env, timeout=timeout)
-        _, c_failed = _parse_test_counts(c_out)
-        detail1 = _detect_cargo_target_infra_error(c_out, c_rc, failed=c_failed, target_dir=env["CARGO_TARGET_DIR"]) if is_cargo else ""
-        if detail1:
+    def _absorb_res(res, record_rc=True):
+        nonlocal rc, infra_retried, infra_error, infra_error_detail, non_test_failure, compile_error
+        if res is None:
+            return
+        if res.get("infra_retried"):
             infra_retried = True
-            print(
-                "[review] cargo infra error detected (exit=%d, 0 failed tests: %s); retrying once: %s"
-                % (c_rc, detail1, cmd_log),
-                flush=True,
-            )
-            os.makedirs(env["CARGO_TARGET_DIR"], exist_ok=True)
-            c_rc2, c_out2 = sh(cmd, root, env=env, timeout=timeout)
-            _, c_failed2 = _parse_test_counts(c_out2)
-            detail2 = _detect_cargo_target_infra_error(c_out2, c_rc2, failed=c_failed2, target_dir=env["CARGO_TARGET_DIR"])
-            if c_rc2 == 0:
-                if append_output:
-                    outs.append(
-                        "$ %s\n[review] first attempt hit infra error (exit=%d, 0 failed tests); retried once -> exit=0\n%s"
-                        % (cmd_log, c_rc, c_out2)
-                    )
-                return 0, c_out2
-            if detail2:
-                infra_error = True
-                if not infra_error_detail:
-                    infra_error_detail = detail2
-                outs.append(
-                    "$ %s\n[review] cargo infra error persisted on retry (exit=%d, 0 failed tests: %s)\n%s"
-                    % (cmd_log, c_rc2, detail2, c_out2)
-                )
-                return c_rc2, c_out2
-            if c_failed2 == 0:
-                non_test_failure = True
-                if is_cargo and _is_cargo_compile_error(c_out2, c_rc2, failed=c_failed2, target_dir=env["CARGO_TARGET_DIR"]):
-                    compile_error = True
-            outs.append(
-                "$ %s\n[review] first attempt hit infra error; retry exited %d (non-infra failure)\n%s"
-                % (cmd_log, c_rc2, c_out2)
-            )
-            return c_rc2, c_out2
-        if c_rc != 0 and c_failed == 0:
+        if res.get("infra_error"):
+            infra_error = True
+            if not infra_error_detail and res.get("infra_error_detail"):
+                infra_error_detail = res["infra_error_detail"]
+        if res.get("non_test_failure"):
             non_test_failure = True
-            if is_cargo and _is_cargo_compile_error(c_out, c_rc, failed=c_failed, target_dir=env["CARGO_TARGET_DIR"]):
-                compile_error = True
-        if append_output or c_rc != 0:
-            outs.append("$ %s\n%s" % (cmd_log, c_out))
-        return c_rc, c_out
+        if res.get("compile_error"):
+            compile_error = True
+        if res.get("log_block"):
+            outs.append(res["log_block"])
+        if record_rc and res.get("rc", 0) != 0 and rc == 0:
+            rc = res["rc"]
 
-    def _run_one(cmd):
-        shard_spec = _parse_eve_server_shard_cmd(cmd)
-        if shard_spec is not None:
-            base_cmd, post_flags, filters, chunk_size = shard_spec
-            list_cmd = base_cmd + ["--"] + post_flags + filters + ["--list"]
-            list_rc, list_out = _exec_one(list_cmd, log_label="test list probe", append_output=False)
-            if list_rc != 0:
-                return list_rc
-            names = _parse_listed_test_names(list_out)
-            if len(names) > chunk_size:
-                total_shards = (len(names) + chunk_size - 1) // chunk_size
-                print(
-                    "[review] sharding %d listed eve-server tests into %d sequential --exact chunks of <=%d"
-                    % (len(names), total_shards, chunk_size),
-                    flush=True,
-                )
-                shard_rc = 0
-                for s_idx in range(total_shards):
-                    chunk = names[s_idx * chunk_size:(s_idx + 1) * chunk_size]
-                    shard_cmd = base_cmd + ["--"] + post_flags + ["--exact"] + chunk
-                    c_rc, _ = _exec_one(
-                        shard_cmd,
-                        log_label="sharded test chunk %d/%d (%d tests)" % (s_idx + 1, total_shards, len(chunk)),
-                        append_output=True,
-                    )
-                    if c_rc != 0 and shard_rc == 0:
-                        shard_rc = c_rc
-                    if compile_error:
-                        remaining_shards = total_shards - s_idx - 1
-                        if remaining_shards > 0:
-                            outs.append(
-                                "[review] DOES_NOT_COMPILE: aborting %d remaining shard(s) after cargo compile failure."
-                                % remaining_shards
-                            )
-                        break
-                return shard_rc
-        c_rc, _ = _exec_one(cmd, log_label="affected test command", append_output=True)
-        return c_rc
-
-    try:
-        for idx, cmd in enumerate(cmds):
-            c_rc = _run_one(cmd)
-            if c_rc != 0 and rc == 0:
-                rc = c_rc
+    def _run_serial_cmd(cmd):
+        list_res, units = _expand_sharded_test_units(cmd, root, env, timeout, parallel_mode=False)
+        _absorb_res(list_res, record_rc=True)
+        if list_res is not None and list_res["rc"] != 0:
+            return list_res["rc"]
+        cmd_rc = 0
+        for u_idx, (u_cmd, u_label) in enumerate(units):
+            u_res = _exec_one_test_cmd(u_cmd, root, env, timeout, log_label=u_label, append_output=True)
+            _absorb_res(u_res, record_rc=True)
+            if u_res["rc"] != 0 and cmd_rc == 0:
+                cmd_rc = u_res["rc"]
             if compile_error:
-                remaining = len(cmds) - idx - 1
-                if remaining > 0:
+                remaining_shards = len(units) - u_idx - 1
+                if remaining_shards > 0:
                     outs.append(
-                        "[review] DOES_NOT_COMPILE: aborting %d remaining test command(s) after cargo compile failure."
-                        % remaining
+                        "[review] DOES_NOT_COMPILE: aborting %d remaining shard(s) after cargo compile failure."
+                        % remaining_shards
                     )
                 break
+        return cmd_rc
+
+    try:
+        if parallel_workers <= 1:
+            for idx, cmd in enumerate(cmds):
+                _run_serial_cmd(cmd)
+                if compile_error:
+                    remaining = len(cmds) - idx - 1
+                    if remaining > 0:
+                        outs.append(
+                            "[review] DOES_NOT_COMPILE: aborting %d remaining test command(s) after cargo compile failure."
+                            % remaining
+                        )
+                    break
+        else:
+            # Phase 1: Run any leading `cargo check` precheck commands synchronously before parallel fanout.
+            work_cmds = []
+            for idx, cmd in enumerate(cmds):
+                if cmd and len(cmd) >= 2 and os.path.basename(cmd[0]) == "cargo" and cmd[1] == "check":
+                    chk_res = _exec_one_test_cmd(cmd, root, env, timeout, log_label="affected test command", append_output=True)
+                    _absorb_res(chk_res, record_rc=True)
+                    if compile_error:
+                        remaining = len(cmds) - idx - 1
+                        if remaining > 0:
+                            outs.append(
+                                "[review] DOES_NOT_COMPILE: aborting %d remaining test command(s) after cargo compile failure."
+                                % remaining
+                            )
+                        break
+                else:
+                    work_cmds.append(cmd)
+
+            # Phase 2: Expand shardable commands via `--list` sequentially so each shardable binary
+            # compiles once without `.cargo-lock` contention and compile errors abort before fanout.
+            work_units = []
+            if not compile_error:
+                for idx, cmd in enumerate(work_cmds):
+                    list_res, units = _expand_sharded_test_units(cmd, root, env, timeout, parallel_mode=True)
+                    _absorb_res(list_res, record_rc=True)
+                    if compile_error:
+                        remaining = len(work_cmds) - idx - 1
+                        if remaining > 0 or work_units:
+                            outs.append(
+                                "[review] DOES_NOT_COMPILE: aborting %d remaining test command(s) after cargo compile failure."
+                                % (remaining + (1 if work_units else 0))
+                            )
+                        work_units = []
+                        break
+                    if list_res is None or list_res["rc"] == 0:
+                        work_units.extend(units)
+
+            # Phase 3: Execute independent Stage 3 units in a bounded ThreadPoolExecutor on Linux,
+            # preserving deterministic log order, attest integrity, canary checks, and exit propagation.
+            if not compile_error and work_units:
+                eff_workers = min(parallel_workers, len(work_units))
+                if eff_workers <= 1:
+                    u_cmd, u_label = work_units[0]
+                    u_res = _exec_one_test_cmd(u_cmd, root, env, timeout, log_label=u_label, append_output=True)
+                    _absorb_res(u_res, record_rc=True)
+                else:
+                    worker_test_threads = _scaled_parallel_test_threads(
+                        env.get("RUST_TEST_THREADS", "48"),
+                        eff_workers,
+                    )
+                    print(
+                        "[review] executing %d Stage 3 test unit(s) with %d parallel worker(s) on Linux "
+                        "(RUST_TEST_THREADS=%s/worker)" % (len(work_units), eff_workers, worker_test_threads),
+                        flush=True,
+                    )
+                    abort_compile = threading.Event()
+                    unit_attest_dirs = {}
+                    if attest_dir:
+                        for u_idx in range(len(work_units)):
+                            sub_attest = os.path.join(attest_dir, "_stage3_unit_%d" % u_idx)
+                            os.makedirs(sub_attest, exist_ok=True)
+                            unit_attest_dirs[u_idx] = sub_attest
+                    unit_results = [None] * len(work_units)
+
+                    def _run_parallel_unit(u_idx, u_cmd, u_label):
+                        if abort_compile.is_set():
+                            return {"skipped_compile_abort": True}
+                        u_env = dict(env, RUST_TEST_THREADS=worker_test_threads)
+                        if attest_dir:
+                            u_env["EVOMU_PARITY_ATTEST_DIR"] = unit_attest_dirs[u_idx]
+                        res = _exec_one_test_cmd(
+                            u_cmd,
+                            root,
+                            u_env,
+                            timeout,
+                            log_label=u_label,
+                            append_output=True,
+                            log_lock=log_lock,
+                        )
+                        if res.get("compile_error"):
+                            abort_compile.set()
+                        return res
+
+                    try:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                            fut_map = {
+                                pool.submit(_run_parallel_unit, u_idx, u_cmd, u_label): u_idx
+                                for u_idx, (u_cmd, u_label) in enumerate(work_units)
+                            }
+                            for fut in concurrent.futures.as_completed(fut_map):
+                                unit_results[fut_map[fut]] = fut.result()
+                    finally:
+                        _merge_worker_attest_dirs(attest_dir, unit_attest_dirs)
+
+                    skipped_after_ce = 0
+                    for u_res in unit_results:
+                        if u_res and u_res.get("skipped_compile_abort"):
+                            skipped_after_ce += 1
+                            continue
+                        _absorb_res(u_res, record_rc=True)
+                    if skipped_after_ce > 0:
+                        outs.append(
+                            "[review] DOES_NOT_COMPILE: aborting %d remaining Stage 3 unit(s) after cargo compile failure."
+                            % skipped_after_ce
+                        )
+
         out = "\n\n".join(outs)
-        if not use_full and rc == 0:
+        if test_tier == "scoped" and rc == 0:
             passed_so_far, _ = _parse_test_counts(out)
             if passed_so_far == 0:
                 if slot_fh is None:
                     slot_fh = _acquire_cargo_test_slot(root)
                 fallback_cmd = _ensure_cargo_j4([cargo, "test", "-j", str(_review_build_jobs()), "-p", "eve-server", "--lib", "config::tests"])
-                c_rc = _run_one(fallback_cmd)
+                _run_serial_cmd(fallback_cmd)
                 out = "\n\n".join(outs)
-                if c_rc != 0:
-                    rc = c_rc
     finally:
         _release_cargo_test_slot(slot_fh)
     santa_banner = out.count("This application has been blocked from executing")
@@ -2678,6 +3404,11 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
     is_infra = bool(infra_error and failed == 0 and not non_test_failure and not killed)
     scoped = not use_full
     cmd_desc = " ; ".join(" ".join(c) for c in cmds)
+    tier_exec_label = (
+        "yes (full_workspace)"
+        if test_tier == "full_workspace"
+        else ("yes (core_full)" if test_tier == "core_full" else "yes (scoped)")
+    )
     exec_label = (
         "INCOMPLETE (test runner killed by signal %d; tests and parity are partial)" % -rc
         if killed
@@ -2691,7 +3422,7 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
             else (
                 "DOES_NOT_COMPILE (cargo compile failure; remaining targets aborted)"
                 if compile_error
-                else (("yes (scoped)" if scoped else "yes (full_workspace)") if (passed + failed) > 0 else "NO")
+                else (tier_exec_label if (passed + failed) > 0 else "NO")
             )
         )
     )
@@ -2712,6 +3443,9 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
         "infra_error_detail": infra_error_detail if is_infra else "",
         "missing_canaries": list(missing_canaries),
         "non_test_failure": bool(non_test_failure),
+        "test_tier": test_tier,
+        "core_critical_triggers": list(core_triggers),
+        "parallel_workers": parallel_workers,
     }
 
 
@@ -3773,6 +4507,13 @@ def main():
                 print("[review] FAST-FAIL [%s] %s (%s:%s)" % (cat, vmsg, fpath, lno), flush=True)
             return EXIT["FAIL"]
     base = pick_base(root, state, a.base)
+    core_triggers = []
+    if not a.skip_tests and not a.final:
+        try:
+            core_triggers = detect_core_critical_triggers(root, base, head=head or "HEAD")
+        except RuntimeError as exc:
+            print("[review] INVALID/ERROR: %s" % exc, flush=True)
+            return 3
     external_report = None
     if a.external_test_report:
         base_full = subprocess.run(
@@ -3797,9 +4538,18 @@ def main():
                 head,
                 base_full,
                 expected_canaries=ext_expected_canaries,
+                require_core_full=bool(core_triggers),
+                core_critical_triggers=core_triggers,
             )
         except ValueError as exc:
             print("[review] INVALID/ERROR: %s" % exc, flush=True)
+            return 3
+    elif core_triggers and not a.skip_tests and not a.final and not _is_linux():
+        gate_msg = _format_linux_core_gate_required_error(core_triggers)
+        if a.dry_run:
+            print("[review] NOTE (dry-run): %s" % gate_msg, flush=True)
+        else:
+            print("[review] INVALID/ERROR: %s" % gate_msg, flush=True)
             return 3
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = os.path.join(sdir, ts)
@@ -3930,7 +4680,11 @@ def main():
         # TT-02 / PROC-03: NEVER fabricate synthetic `test <fn> ... ok` lines or fake workspace pass counts.
         # Tests run concurrently alongside the LLM code review; write an honest PENDING notice into `tests.txt`,
         # which is overwritten with the real scoped (or `--final` full-workspace) test output once tests finish.
-        scope_label = "CONCURRENT_WORKSPACE_TEST_GATE" if a.final else "CONCURRENT_SCOPED_TEST_GATE"
+        scope_label = (
+            "CONCURRENT_WORKSPACE_TEST_GATE"
+            if a.final
+            else ("CONCURRENT_CORE_FULL_TEST_GATE" if core_triggers else "CONCURRENT_SCOPED_TEST_GATE")
+        )
         provisional_header = (
             "ORCHESTRATOR SUMMARY: status=PENDING exit=0 santa_blocks=0 passed=0 failed=0 scoped=%s executed=%s\n"
             "(%s are running concurrently while you review; no test pass count exists yet. "
@@ -3940,8 +4694,13 @@ def main():
             % (
                 "false" if a.final else "true",
                 scope_label,
-                "Full workspace tests (`cargo test --workspace --no-fail-fast`)" if a.final
-                else "Targeted affected tests (sentinels + surgical canaries + path/reverse-dep/Python suites)",
+                "Full workspace tests (`cargo test --workspace --no-fail-fast`)"
+                if a.final
+                else (
+                    "Core full-suite Linux Stage 3 tests (full sharded `eve-server --lib`, full sharded `<it_pkg> --test it`, `abyssal_real_client_sync`, and touched non-server crates)"
+                    if core_triggers
+                    else "Targeted affected tests (sentinels + surgical canaries + path/reverse-dep/Python suites)"
+                ),
             )
         )
         write(os.path.join(ctx, "tests.txt"), provisional_header)
@@ -4190,7 +4949,7 @@ def main():
                 carry = None
             if not a.skip_tests and external_report is None:
                 print("[review] starting %s tests now, alongside the code review..." % (
-                    "full workspace" if final_run else "affected"
+                    "full workspace" if final_run else ("core full-suite" if core_triggers else "affected")
                 ), flush=True)
                 test_run = TestRun(root, sdir, a.test_timeout, os.path.join(ctx, "attest"), base=base,
                                    full_workspace=final_run, compile_prechecked=compile_prechecked)
