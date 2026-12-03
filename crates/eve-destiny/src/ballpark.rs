@@ -79,6 +79,13 @@ fn capital_ship_catalog_fallback_or_default_db() -> std::sync::Arc<CapitalShipCa
     std::sync::Arc::new(catalog)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerGotoDelivery {
+    Suppress,
+    Push,
+    Coalesce,
+}
+
 impl Ballpark {
     pub fn new(solar_system_id: u32) -> Self {
         Self::with_bubble_radius(solar_system_id, BUBBLE_RADIUS_METERS)
@@ -127,6 +134,8 @@ impl Ballpark {
             zarzakh_tracking: BTreeMap::new(),
             sim_tick_accum: 0.0,
             capital_ship_catalog: None,
+            sim_step_seq: 0,
+            last_owner_goto_step_seq: BTreeMap::new(),
         }
     }
 
@@ -950,14 +959,42 @@ impl Ballpark {
         queue.push(event.clone());
     }
 
-    /// Queues or coalesces a `GotoDirection` event for grid observers (`#1078`, `#1169`, `RT-105`),
-    /// replacing any un-drained `GotoDirection` for `ball_id` ahead of a movement/teardown barrier
-    /// or appending when none is pending (uniformly for both the ship owner and other observers).
+    /// Returns `true` when `observer_id` currently has an un-drained `GotoDirection` event for
+    /// `ball_id` ahead of any movement/acquisition/teardown barrier (`BF-1169-03`).
+    pub(crate) fn has_undrained_goto_for_observer(
+        &self,
+        observer_id: BallId,
+        ball_id: BallId,
+    ) -> bool {
+        let Some(queue) = self.observer_events.get(&observer_id) else {
+            return false;
+        };
+        for ev in queue.iter().rev() {
+            match ev {
+                DestinyEvent::GotoDirection { ball_id: id, .. } if *id == ball_id => {
+                    return true;
+                }
+                other if Self::is_goto_coalesce_barrier(other, ball_id) => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Queues or coalesces a `GotoDirection` event for grid observers (`#1078`, `#1169`, `RT-105`):
+    /// - The ship's owner (`obs_id == ball_id`) honors [`OwnerGotoDelivery`] so distinct steers
+    ///   within the same un-stepped burst keep the `#1078` first-echo invariant while post-step
+    ///   un-drained or already-drained heading changes still reach the owner client.
+    /// - Other observers replace any un-drained `GotoDirection` for `ball_id` ahead of a barrier
+    ///   with the latest heading, or append when none is pending.
     pub(crate) fn queue_or_coalesce_goto_for_grid_observers(
         &mut self,
         grid_id: u64,
         ball_id: BallId,
         event: &DestinyEvent,
+        owner_delivery: OwnerGotoDelivery,
     ) {
         let Some(grid) = self.grids.get(&grid_id) else {
             return;
@@ -969,6 +1006,22 @@ impl Ballpark {
                 .as_ref()
                 .is_none_or(|set| set.contains(&obs_id))
             {
+                continue;
+            }
+            if obs_id == ball_id {
+                match owner_delivery {
+                    OwnerGotoDelivery::Suppress => {}
+                    OwnerGotoDelivery::Push => {
+                        observer_events
+                            .entry(obs_id)
+                            .or_default()
+                            .push(event.clone());
+                    }
+                    OwnerGotoDelivery::Coalesce => {
+                        let queue = observer_events.entry(obs_id).or_default();
+                        Self::coalesce_or_push_goto(queue, ball_id, event);
+                    }
+                }
                 continue;
             }
             let queue = observer_events.entry(obs_id).or_default();
@@ -1300,6 +1353,7 @@ impl Ballpark {
         self.observer_events.remove(&ball_id);
         self.observer_last_add_tick.remove(&ball_id);
         self.pending_handoff_observers.remove(&ball_id);
+        self.last_owner_goto_step_seq.remove(&ball_id);
         self.last_acquired_tick_by_ball.remove(&ball_id);
         self.warp_align_ticks.remove(&ball_id);
         self.warp_accel_entered_tick.remove(&ball_id);

@@ -1987,4 +1987,40 @@ fn owner_receives_distinct_headings_when_prior_echo_was_drained_and_coalesces_un
     ));
 }
 
+#[test]
+fn same_step_undrained_goto_keeps_first_owner_echo_while_observers_coalesce_latest() {
+    let mut bp = Ballpark::new(30_000_142);
+    bp.add_ball(make_ship(101, DVec3::ZERO));
+    bp.add_ball(make_ship(102, DVec3::new(1_000.0, 0.0, 0.0)));
+    let _ = bp.drain_all_observer_events();
+
+    // Two distinct steers within the exact same un-stepped burst (no drain, no step):
+    // owner retains the FIRST heading, while peer observers coalesce to the LATEST heading.
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::Y })
+        .unwrap();
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::Z })
+        .unwrap();
+
+    let owner_evs = bp.drain_observer_events(101);
+    let owner_dirs: Vec<[f64; 3]> = owner_evs
+        .iter()
+        .filter_map(|e| match e {
+            DestinyEvent::GotoDirection { ball_id: 101, direction } => Some(*direction),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(owner_dirs, vec![[0.0, 1.0, 0.0]]);
+
+    let peer_evs = bp.drain_observer_events(102);
+    let peer_dirs: Vec<[f64; 3]> = peer_evs
+        .iter()
+        .filter_map(|e| match e {
+            DestinyEvent::GotoDirection { ball_id: 101, direction } => Some(*direction),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(peer_dirs, vec![[0.0, 0.0, 1.0]]);
+}
+
+
 

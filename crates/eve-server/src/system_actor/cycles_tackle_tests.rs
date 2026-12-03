@@ -4461,3 +4461,124 @@ async fn sync_ship_ballpark_stats_hydrates_unprojected_baselines_while_preservin
     assert!((cs_proj.base_max_armor_hp.unwrap() - 550.0).abs() < 1e-6);
     assert!((cs_proj.max_armor_hp - 550.0).abs() < 1e-6);
 }
+
+#[tokio::test]
+async fn hull_swap_cap_floor_and_spawn_custom_cap_preserve_provenance_across_fit_projections() {
+    let reg = SystemRegistry::new();
+    let handle = reg.get_or_spawn(30_000_142);
+
+    let mk_proj = |rev: u64, ship_id: BallId, ship_type_id: u32, max_cap: f64| eve_dogma::FitProjection {
+        rev: eve_dogma::FitRev(rev),
+        ship_id,
+        ship_type_id,
+        active_stance_type_id: None,
+        last_stance_switch_ms: None,
+        baseline: eve_dogma::CombatBaseline {
+            max_velocity: 350.0,
+            mass: 1_200_000.0,
+            agility: 2.5,
+            signature_radius: 40.0,
+            max_shield_hp: 500.0,
+            max_armor_hp: 500.0,
+            max_structure_hp: 400.0,
+            max_capacitor: max_cap,
+            shield_recharge_time_ms: 100_000.0,
+            capacitor_recharge_time_ms: 85_000.0,
+            shield_resonance: [1.0; 4],
+            armor_resonance: [1.0; 4],
+            structure_resonance: [1.0; 4],
+            warp_speed_au_s: 5.0,
+            max_locked_targets: 4,
+            max_target_range: 25_000.0,
+            scan_resolution: 500.0,
+        },
+        propulsion: None,
+        modules: HashMap::new(),
+    };
+
+    // 1. Hull swap onto a smaller-capacitor hull (`50_000 -> 9_375`) floors `base_max_capacitor` at
+    //    `cs.capacitor` (`50_000`) and shields it across subsequent equal-baseline projections/syncs
+    //    until a fit delta or another hull swap overrides it (`#1507`).
+    let ship_hull_swap: BallId = 920_401;
+    handle
+        .spawn_ball(make_tackle_ball(ship_hull_swap, 19720, DVec3::ZERO))
+        .await
+        .unwrap();
+    handle
+        .set_combat_state(ship_hull_swap, CombatState::default())
+        .await
+        .unwrap();
+    assert!(handle.apply_fit_projection(ship_hull_swap, mk_proj(1, ship_hull_swap, 19720, 60_000.0)).await);
+    handle.set_capacitor(ship_hull_swap, 50_000.0).await.unwrap();
+
+    assert!(handle.apply_fit_projection(ship_hull_swap, mk_proj(2, ship_hull_swap, 28659, 9_375.0)).await);
+    assert!(handle.apply_fit_projection(ship_hull_swap, mk_proj(3, ship_hull_swap, 28659, 9_375.0)).await);
+    let mut small_sync = CombatState::default();
+    small_sync.base_max_capacitor = Some(9_375.0);
+    small_sync.base_capacitor_recharge_time_ms = Some(85_000.0);
+    assert!(handle.try_sync_ship_ballpark_stats(ship_hull_swap, &small_sync));
+    let cs_small = handle.get_combat_state(ship_hull_swap).await.unwrap().unwrap();
+    assert!((cs_small.base_max_capacitor.unwrap() - 50_000.0).abs() < 1e-6);
+    assert!((cs_small.max_capacitor - 50_000.0).abs() < 1e-6);
+    assert!((cs_small.capacitor - 50_000.0).abs() < 1e-6);
+
+    // Subsequent hull swap to a larger Titan hull adopts its baseline without truncating `50_000`.
+    assert!(handle.apply_fit_projection(ship_hull_swap, mk_proj(4, ship_hull_swap, 11567, 68_750.0)).await);
+    let cs_titan = handle.get_combat_state(ship_hull_swap).await.unwrap().unwrap();
+    assert!((cs_titan.base_max_capacitor.unwrap() - 68_750.0).abs() < 1e-6);
+    assert!((cs_titan.max_capacitor - 68_750.0).abs() < 1e-6);
+    assert!((cs_titan.capacitor - 50_000.0).abs() < 1e-6);
+
+    // 2. Spawning via `spawn_ball_with_combat` with a custom `max_capacitor != 250.0` (no `base_*`,
+    //    default `120_000.0` recharge time) treats the ceiling as `ExternalOverride` across the
+    //    initial `ApplyFitProjection` so `500.0 / 500.0` stays 100%, while unmodified `250.0` spawns
+    //    still hydrate and unprojected `try_sync_ship_ballpark_stats` still hydrates.
+    let ship_custom_spawn: BallId = 920_402;
+    handle
+        .spawn_ball_with_combat(
+            make_tackle_ball(ship_custom_spawn, 11957, DVec3::new(1_000.0, 0.0, 0.0)),
+            CombatState {
+                capacitor: 500.0,
+                max_capacitor: 500.0,
+                ..CombatState::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(handle.apply_fit_projection(ship_custom_spawn, mk_proj(1, ship_custom_spawn, 11957, 1_368.5)).await);
+    let cs_custom = handle.get_combat_state(ship_custom_spawn).await.unwrap().unwrap();
+    assert!((cs_custom.max_capacitor - 500.0).abs() < 1e-6);
+    assert!((cs_custom.capacitor - 500.0).abs() < 1e-6);
+
+    let ship_default_spawn: BallId = 920_403;
+    handle
+        .spawn_ball_with_combat(
+            make_tackle_ball(ship_default_spawn, 11957, DVec3::new(2_000.0, 0.0, 0.0)),
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
+    assert!(handle.apply_fit_projection(ship_default_spawn, mk_proj(1, ship_default_spawn, 11957, 1_368.5)).await);
+    let cs_default = handle.get_combat_state(ship_default_spawn).await.unwrap().unwrap();
+    assert!((cs_default.max_capacitor - 1_368.5).abs() < 1e-6);
+
+    let ship_unproj_sync: BallId = 920_404;
+    handle
+        .spawn_ball_with_combat(
+            make_tackle_ball(ship_unproj_sync, 11957, DVec3::new(3_000.0, 0.0, 0.0)),
+            CombatState {
+                capacitor: 500.0,
+                max_capacitor: 500.0,
+                ..CombatState::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut unproj_sync = CombatState::default();
+    unproj_sync.base_max_capacitor = Some(1_368.5);
+    unproj_sync.base_capacitor_recharge_time_ms = Some(85_000.0);
+    assert!(handle.try_sync_ship_ballpark_stats(ship_unproj_sync, &unproj_sync));
+    let cs_synced = handle.get_combat_state(ship_unproj_sync).await.unwrap().unwrap();
+    assert!((cs_synced.max_capacitor - 1_368.5).abs() < 1e-6);
+}
+

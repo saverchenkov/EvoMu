@@ -92,6 +92,7 @@ impl Ballpark {
         if was_aligning_warp {
             self.emit_warp_cancelled_events(ball_id);
         }
+        self.last_owner_goto_step_seq.remove(&ball_id);
         self.emit_event(
             Some(ball_id),
             DestinyEvent::GotoPoint {
@@ -257,9 +258,13 @@ impl Ballpark {
 
         self.clear_movement_entry_protections(ball_id);
 
-        let mut goto_event: Option<DestinyEvent> = None;
+        let mut goto_event: Option<(DestinyEvent, crate::ballpark::OwnerGotoDelivery)> = None;
         let mut mode_events: Vec<DestinyEvent> = Vec::new();
         let mut extra_events: Vec<DestinyEvent> = Vec::new();
+        let current_step_seq = self.sim_step_seq;
+        let owner_has_undrained_goto = self.has_undrained_goto_for_observer(ball_id, ball_id);
+        let already_echoed_goto_this_step =
+            self.last_owner_goto_step_seq.get(&ball_id) == Some(&current_step_seq);
         self.warp_accel_entered_tick.remove(&ball_id);
         let ball = self.balls.get_mut(&ball_id).unwrap();
         if cancelling_align_warp {
@@ -271,10 +276,26 @@ impl Ballpark {
                     ball_id,
                     direction: direction.to_array(),
                 };
-                // Push when no undelivered heading is queued ahead of a barrier; coalesce in place
-                // to the latest heading otherwise (`#1078`, `RT-105`).
-                Self::coalesce_or_push_goto(&mut self.pending_events, ball_id, &ev);
-                goto_event = Some(ev);
+                // Keep the first queued owner echo within a single un-stepped burst (`#1078`),
+                // push whenever no undelivered heading is pending ahead of a barrier, and coalesce
+                // in place when a simulation step (`sim_step_seq`) ran before drain (`RT-105`).
+                let owner_delivery = if !owner_has_undrained_goto {
+                    crate::ballpark::OwnerGotoDelivery::Push
+                } else if already_echoed_goto_this_step {
+                    crate::ballpark::OwnerGotoDelivery::Suppress
+                } else {
+                    crate::ballpark::OwnerGotoDelivery::Coalesce
+                };
+                match owner_delivery {
+                    crate::ballpark::OwnerGotoDelivery::Suppress => {}
+                    crate::ballpark::OwnerGotoDelivery::Push => {
+                        self.pending_events.push(ev.clone());
+                    }
+                    crate::ballpark::OwnerGotoDelivery::Coalesce => {
+                        Self::coalesce_or_push_goto(&mut self.pending_events, ball_id, &ev);
+                    }
+                }
+                goto_event = Some((ev, owner_delivery));
             }
             MovementMode::Follow { target_id, range } => {
                 if ball.speed_fraction <= 0.0 {
@@ -350,12 +371,25 @@ impl Ballpark {
         ball.mode = mode;
         self.warp_align_ticks.remove(&ball_id);
         self.warp_accel_entered_tick.remove(&ball_id);
+        if let Some((_, owner_delivery)) = &goto_event {
+            if *owner_delivery != crate::ballpark::OwnerGotoDelivery::Suppress {
+                self.last_owner_goto_step_seq
+                    .insert(ball_id, current_step_seq);
+            }
+        } else {
+            self.last_owner_goto_step_seq.remove(&ball_id);
+        }
         if cancelling_align_warp {
             self.emit_warp_cancelled_events(ball_id);
         }
-        if let Some(ev) = goto_event {
+        if let Some((ev, owner_delivery)) = goto_event {
             if let Some(&gid) = self.ball_grid_ids.get(&ball_id) {
-                self.queue_or_coalesce_goto_for_grid_observers(gid, ball_id, &ev);
+                self.queue_or_coalesce_goto_for_grid_observers(
+                    gid,
+                    ball_id,
+                    &ev,
+                    owner_delivery,
+                );
             }
         }
         for ev in mode_events {
@@ -435,6 +469,7 @@ impl Ballpark {
         if was_warping {
             self.emit_warp_cancelled_events(ball_id);
         }
+        self.last_owner_goto_step_seq.remove(&ball_id);
         self.warp_align_ticks.remove(&ball_id);
         self.warp_accel_entered_tick.remove(&ball_id);
         self.emit_event(Some(ball_id), DestinyEvent::Stop { ball_id });
@@ -466,6 +501,7 @@ impl Ballpark {
         self.clear_movement_entry_protections(ball_id);
         self.warp_align_ticks.remove(&ball_id);
         self.warp_accel_entered_tick.remove(&ball_id);
+        self.last_owner_goto_step_seq.remove(&ball_id);
         if let Some(ball) = self.balls.get_mut(&ball_id) {
             ball.velocity = DVec3::ZERO;
             ball.speed_fraction = 0.0;

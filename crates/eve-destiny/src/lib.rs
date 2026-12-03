@@ -1656,6 +1656,12 @@ pub struct Ballpark {
     /// Per-instance capital-ship group/type lookup derived from an [`eve_sde::SdeRegistry`] (`#1583`).
     #[serde(skip, default)]
     pub(crate) capital_ship_catalog: Option<std::sync::Arc<CapitalShipCatalog>>,
+    /// Monotonic simulation step counter incremented once per positive `Ballpark::step` call (`#1078`, `RT-105`).
+    #[serde(skip, default)]
+    pub(crate) sim_step_seq: u64,
+    /// `sim_step_seq` of the most recent owner `GotoDirection` echo queued or coalesced per ball (`#1078`, `RT-105`).
+    #[serde(skip, default)]
+    pub(crate) last_owner_goto_step_seq: BTreeMap<BallId, u64>,
 }
 
 /// Per-ball Zarzakh Jovian gravity-hazard exposure timer stored directly on [`Ballpark`] (`#1331`, `D-6`).

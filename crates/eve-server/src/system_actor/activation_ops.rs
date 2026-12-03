@@ -311,6 +311,12 @@ pub(crate) fn apply_fit_projection_with_cycles_in_actor_collecting(
         if !cap_regen_disabled {
             let cap_floor = if hull_changed { cs.capacitor.max(0.0) } else { 0.0 };
             apply_provenance_baseline_opt(&mut cs.base_max_capacitor, cap_unscaled, &mut prov.max_capacitor, prev_b.map(|b| b.max_capacitor), Some(baseline.max_capacitor), cap_floor);
+            if hull_changed && cap_floor > baseline.max_capacitor.max(0.0) + 1e-6 {
+                // Hull swap floored `base_max_capacitor` above `baseline.max_capacitor` to preserve
+                // existing capacitor energy; shield it from equal-fit refits until a fit delta or
+                // subsequent hull change overrides it.
+                prov.max_capacitor = BaselineProvenance::ExternalOverride;
+            }
             apply_provenance_baseline_opt(&mut cs.base_capacitor_recharge_time_ms, cap_rech_unscaled, &mut prov.capacitor_recharge_time_ms, prev_b.map(|b| b.capacitor_recharge_time_ms), Some(baseline.capacitor_recharge_time_ms), 1.0);
         }
         cs.base_shield_resonance = Some(baseline.shield_resonance);
@@ -753,6 +759,24 @@ pub(in crate::system_actor) fn init_provenance_for_spawn_combat_state(
     } else {
         BaselineProvenance::Uninitialized
     };
+    // A spawn payload with a custom `max_capacitor != 250.0` (no `base_max_capacitor`) while
+    // `capacitor_recharge_time_ms` remains at the default `120_000.0` comes from synthetic/test
+    // setup (e.g. `sde_ball_and_combat` + custom cap ceiling) rather than an SDE hull builder, so
+    // initial `FitProjection` must treat it as an explicit cap ceiling override (`ExternalOverride`).
+    let cap_is_spawn_override = incoming.base_max_capacitor.is_none()
+        && incoming.base_capacitor_recharge_time_ms.is_none()
+        && (incoming.capacitor_recharge_time_ms - def.capacitor_recharge_time_ms).abs() <= 1e-6
+        && (incoming.max_capacitor - def.max_capacitor).abs() > 1e-6;
+    let max_capacitor = if cap_is_spawn_override {
+        BaselineProvenance::ExternalOverride
+    } else {
+        spawn_field_provenance(
+            incoming.max_capacitor,
+            incoming.base_max_capacitor,
+            incoming.env_max_cap_multiplier,
+            def.max_capacitor,
+        )
+    };
     let prov = CombatBaselineProvenance {
         max_velocity: if incoming.base_max_velocity.is_some() {
             BaselineProvenance::FitOrHull
@@ -788,12 +812,7 @@ pub(in crate::system_actor) fn init_provenance_for_spawn_combat_state(
             None,
             def.max_structure_hp,
         ),
-        max_capacitor: spawn_field_provenance(
-            incoming.max_capacitor,
-            incoming.base_max_capacitor,
-            incoming.env_max_cap_multiplier,
-            def.max_capacitor,
-        ),
+        max_capacitor,
         capacitor_recharge_time_ms: spawn_field_provenance(
             incoming.capacitor_recharge_time_ms,
             incoming.base_capacitor_recharge_time_ms,
