@@ -842,11 +842,6 @@ pub async fn handle_pve_hacking(
                             "You have failed to hack this Homefront target too many times and are locked out",
                         ));
                     }
-                    if reg.hacked_containers.contains(&(sys_id, container_id)) {
-                        return Err(pve_custom_info_err(PveRpcErrorCode::HackingGameAlreadyFinished,
-                            "Homefront hacking target has already been hacked",
-                        ));
-                    }
                     if reg.hacking_games.values().any(|g| g.container_id == container_id && g.is_in_progress(false)) {
                         return Err(pve_custom_info_err(PveRpcErrorCode::HackingGameAlreadyInProgress, "Another pilot is already hacking this target"));
                     }
@@ -1041,11 +1036,6 @@ pub async fn handle_pve_hacking(
                         {
                             return Err(pve_custom_info_err(PveRpcErrorCode::HackingGameAlreadyFinished,
                                 "You have failed to hack this Homefront target too many times and are locked out",
-                            ));
-                        }
-                        if reg.hacked_containers.contains(&(sys_id, container_id)) {
-                            return Err(pve_custom_info_err(PveRpcErrorCode::HackingGameAlreadyFinished,
-                                "Homefront hacking target has already been hacked",
                             ));
                         }
                         check_homefront_target_in_snap(snap, char_id, sys_id, container_id)?;
@@ -1324,31 +1314,39 @@ pub async fn handle_pve_hacking(
                 let game_status = game.game_status();
                 let mut failed_twice = false;
                 let mut dungeon_effects = None;
+                let mut homefront_clear_relay: Option<(SolarSystemId, i64)> = None;
                 let mut keep_game_in_reg = true;
                 match game_status {
                     HackingGameStatus::Won => {
                         reg.self_repair_turns.remove(&(char_id, container_id));
                         match target_kind {
                             HackingTargetKind::HomefrontStructure => {
-                                // Atomically guard against repeat Homefront payouts (`PVE-186`).
-                                if already_hacked {
-                                    return Err(pve_custom_info_err(PveRpcErrorCode::HackingGameAlreadyFinished,
-                                        "Homefront hacking target has already been hacked",
-                                    ));
-                                }
-                                check_homefront_target_in_snap(
+                                // Claim the Homefront objective in the same snapshot transaction so
+                                // unlock state and array/werpost completion commit atomically, and
+                                // avoid `reg.hacked_containers` so re-armed Suspicious Signal arrays
+                                // stay hackable after the 90s vulnerability window expires (`BF-1516-01`).
+                                match crate::services::pve_homefront_sites::claim_homefront_structure_hacked_in_snap(
                                     snap,
                                     char_id,
                                     game.solar_system_id,
                                     container_id,
-                                )?;
-                                reg.hacked_containers.insert((game.solar_system_id, container_id));
-                                crate::services::inventory_fitting::fitting_scanners_superweapons::unlock_hacking_container_state_in_snap(
-                                    snap,
-                                    char_id,
-                                    container_id,
-                                    now_unix,
-                                )?;
+                                    true,
+                                ) {
+                                    Ok(relay) => {
+                                        homefront_clear_relay = relay;
+                                        crate::services::inventory_fitting::fitting_scanners_superweapons::unlock_hacking_container_state_in_snap(
+                                            snap,
+                                            char_id,
+                                            container_id,
+                                            now_unix,
+                                        )?;
+                                    }
+                                    Err(e) => {
+                                        reg.hacking_target_kinds.remove(&(char_id, container_id));
+                                        reg.self_repair_turns.remove(&(char_id, container_id));
+                                        return Ok(Err(e));
+                                    }
+                                }
                             }
                             HackingTargetKind::DungeonObject { instance_id } => {
                                 let pre_note = snap
@@ -1365,6 +1363,7 @@ pub async fn handle_pve_hacking(
                                         now_unix,
                                     )?
                                 else {
+                                    reg.hacking_target_kinds.remove(&(char_id, container_id));
                                     return Ok(Err(dungeon_hacking_err(DungeonHackingErr::TargetNotFound)));
                                 };
                                 dungeon_effects = Some(eff);
@@ -1374,10 +1373,12 @@ pub async fn handle_pve_hacking(
                                     .get(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
                                 {
                                     if pre_note.as_deref() != Some(note.note.as_str()) {
-                                        if let Ok(reconciled) = serde_json::from_str::<
+                                        if let Ok(mut reconciled) = serde_json::from_str::<
                                             crate::services::pve_exploration::PveExplorationRegistry,
                                         >(&note.note)
                                         {
+                                            reconciled.db_weak = reg.db_weak.clone();
+                                            reconciled.current_now_sec = reg.current_now_sec;
                                             *reg = reconciled;
                                             purged_this_game =
                                                 !reg.hacking_games.contains_key(&(char_id, container_id));
@@ -1462,6 +1463,7 @@ pub async fn handle_pve_hacking(
                     game_status, game.status.clone(), game.virus_coherence, eff_str, kind_name,
                     rem_coh, dist_indicator, spewed, detonate, timer_expired, failed_twice,
                     puzzle_solved, already_hacked, hack_prog, dungeon_effects,
+                    homefront_clear_relay,
                 );
                 if keep_game_in_reg {
                     reg.hacking_games.insert((char_id, container_id), game);
@@ -1476,7 +1478,7 @@ pub async fn handle_pve_hacking(
                 sys_id, site_id, target_kind, is_relic, status_kind, status, virus_coh, eff_strength,
                 tile_kind_str, tile_coh, dist_indicator, spewed_cans, trigger_ghost_detonation,
                 ghost_timer_expired, trigger_second_fail_explosion, sleeper_puzzle_solved,
-                already_hacked, hack_prog, dungeon_effects,
+                already_hacked, hack_prog, dungeon_effects, homefront_clear_relay,
             ) = match step_res {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) | Err(e) => return Some(Err(e)),
@@ -1507,19 +1509,13 @@ pub async fn handle_pve_hacking(
                 };
 
             if status_kind == HackingGameStatus::Won {
-                if target_kind == HackingTargetKind::HomefrontStructure {
-                    let credited = crate::services::pve_homefront_sites::on_homefront_structure_hacked(
+                if let Some((relay_sys_id, relay_id)) = homefront_clear_relay {
+                    crate::services::pve_homefront_sites::untether_homefront_relay(
                         ctx,
-                        char_id,
-                        sys_id,
-                        container_id,
+                        relay_sys_id,
+                        relay_id,
                     )
                     .await;
-                    if !credited {
-                        return Some(Err(pve_custom_info_err(PveRpcErrorCode::HackingGameAlreadyFinished,
-                            "Homefront hacking target could not be completed because it is no longer active",
-                        )));
-                    }
                 }
                 crate::services::inventory_fitting::fitting_scanners_superweapons::finish_hacking_container_unlock_side_effects(
                     ctx, char_id, container_id,

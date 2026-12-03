@@ -396,41 +396,28 @@ fn is_wormhole_mining_system(
     sys_id: SolarSystemId,
     _sys: &eve_sde::SolarSystem,
 ) -> (bool, Option<u8>) {
-    let (wh_class, _, _, _) =
-        crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(sde, sys_id);
-    let wh_class_opt = (wh_class > 0).then_some(wh_class);
-    let is_wh = is_wormhole_system(sde, sys_id);
-    (is_wh, wh_class_opt)
+    let wh_class_opt =
+        crate::services::mining_sites::resolve_wormhole_ore_class_for_system(sde, sys_id);
+    (wh_class_opt.is_some(), wh_class_opt)
 }
 
-/// Resolves deterministic wormhole ore anomaly dungeon IDs using the canonical SDE wormhole
-/// profile (`system_wormhole_profile_sde`) with zero hardcoded fallback classes or celestial IDs
-/// (`PVE-067`, `PVE-083`).
+/// Resolves deterministic wormhole ore anomaly dungeon IDs using the exact same single-source-of-truth
+/// wormhole class and shattered-system ore pool helper as the live seeder (`PVE-067`, `PVE-083`).
 fn deterministic_unseeded_wh_ore_dungeons(
     sde: &SdeRegistry,
     sys_id: SolarSystemId,
 ) -> Vec<u32> {
     use crate::services::mining_sites::{
-        resolve_wormhole_ore_site_with_dungeon, wormhole_ore_sites_for_class, WORMHOLE_ORE_SITES,
+        resolve_wormhole_ore_class_for_system, resolve_wormhole_ore_site_with_dungeon,
+        wormhole_ore_candidate_pool_for_system,
     };
-    let (wh_c, _is_thera, is_shattered, _) =
-        crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(sde, sys_id);
-    if wh_c == 0 || matches!(wh_c, 13..=18) {
+    let Some(wh_c) = resolve_wormhole_ore_class_for_system(sde, sys_id) else {
+        return Vec::new();
+    };
+    if matches!(wh_c, 13..=18) {
         return Vec::new();
     }
-    let wh_candidates: Vec<_> = if (1..=6).contains(&wh_c) && is_shattered {
-        let lo = wh_c.saturating_sub(1).max(1);
-        let hi = (wh_c + 1).min(6);
-        WORMHOLE_ORE_SITES
-            .iter()
-            .filter(|d| {
-                (d.wh_class_min <= hi && d.wh_class_max >= lo)
-                    || d.dungeon_name == "Shattered Debris Field"
-            })
-            .collect()
-    } else {
-        wormhole_ore_sites_for_class(wh_c)
-    };
+    let (is_shattered, wh_candidates) = wormhole_ore_candidate_pool_for_system(sde, sys_id, wh_c);
     let deterministic_candidates: Vec<_> = if wh_candidates.len() <= 4 {
         wh_candidates
     } else if is_shattered {
@@ -1929,7 +1916,7 @@ mod pve_dungeon_cache_tests;
 mod location_classification_regression_tests {
     use super::*;
 
-    fn real_v24_sde() -> SdeRegistry {
+    pub(super) fn real_v24_sde() -> SdeRegistry {
         if let Some(sde) = crate::with_default_sde_db_path(|def| {
             def.exists()
                 .then(|| SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))

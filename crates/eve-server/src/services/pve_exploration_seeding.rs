@@ -650,6 +650,46 @@ fn commit_kspace_or_wh_exploration_db(
         let mut balls_to_spawn = Vec::new();
         let mut sleeper_waves = Vec::new();
 
+        // If a retained anomaly's CosmicAnomalyRecord is missing from `snap.cosmic_anomalies`
+        // (e.g. removed or desynced prior to re-seeding), restore its record so signal tracker
+        // delta notifications and UI anomaly lists stay consistent with `sites_by_system`.
+        for retained in &retained_existing {
+            if !retained.probe_required
+                && matches!(
+                    retained.site_kind(),
+                    PveSiteKind::CombatAnomaly | PveSiteKind::WormholeCombat
+                )
+            {
+                let has_anom_row = snap
+                    .cosmic_anomalies
+                    .get(&solar_system_id)
+                    .is_some_and(|list| {
+                        list.iter().any(|a| a.anomaly_id == retained.site_id && !a.cleared)
+                    });
+                if !has_anom_row {
+                    new_anoms.push(CosmicAnomalyRecord {
+                        anomaly_id: retained.site_id.clone(),
+                        solar_system_id,
+                        anomaly_type: "Combat".into(),
+                        name: retained.dungeon_name.clone(),
+                        position: retained.position,
+                        signal_strength: 1.0,
+                        ore_types: Vec::new(),
+                        remaining_volume: 0.0,
+                        created_unix: retained.created_unix,
+                        lifetime_seconds: retained.lifetime_seconds,
+                        cleared: false,
+                    });
+                    if !reg.site_instance_ids.contains_key(&retained.site_id) {
+                        site_instance_ids.push((
+                            retained.site_id.clone(),
+                            ExplorationSiteId::new(snap.alloc_entity_id()),
+                        ));
+                    }
+                }
+            }
+        }
+
         for spec in plan.anom_specs {
             if retained_ids.contains(&spec.site_id) {
                 continue;

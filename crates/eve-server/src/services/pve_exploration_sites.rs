@@ -1448,9 +1448,7 @@ where
                 if let Some(pruned) = pruned_opt {
                     return Err(reject_expired_site_prune(ctx, pruned).await);
                 }
-                return Err(pve_custom_info_err(PveRpcErrorCode::SiteNotFound,
-                    format!("PvE site {site_id} not found in system {solar_system_id}"),
-                ));
+                // Re-read if the expired site changed or was concurrently re-seeded (`BF-1516-02`).
             }
             AdvancePrecheck::Ready {
                 canonical_site_id,

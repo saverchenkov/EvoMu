@@ -128,29 +128,30 @@ pub fn expedition_dungeon_for_step(base_dungeon_id: u32, step_index: u8) -> u32 
     base_dungeon_id + (step_index.saturating_sub(1) as u32)
 }
 
-/// Per-site escalation probability derived from site category, DED rating, and SDE dungeon
-/// metadata (`PVE-075`).
+/// Synthetic per-site escalation probabilities (`PVE-075`).
 ///
-/// Replaces the flat `0.20` roll with differentiated rates across combat anomaly tiers,
-/// combat signatures, and DED complexes while returning `0.0` for non-escalating site kinds.
+/// // DERIVED: Probability weights are calibrated around the 20% CombatAnomaly baseline across
+/// site tiers, DED ratings, and SDE dungeon name/difficulty tiers; exact drop rates are not
+/// present in EVE SDE.
 pub fn escalation_chance_for_site(
     sde: &eve_sde::SdeRegistry,
     site_category: &str,
     dungeon_id: u32,
     ded_rating: Option<u8>,
 ) -> f64 {
+    // DERIVED: synthetic per-tier probabilities (not imported from SDE).
     const DED_LOW_CHANCE: f64 = 0.12;
     const DED_MID_CHANCE: f64 = 0.18;
     const DED_HIGH_CHANCE: f64 = 0.25;
-    const ANOM_HIDEAWAY_CHANCE: f64 = 0.15;
-    const ANOM_BURROW_REFUGE_DEN_CHANCE: f64 = 0.18;
-    const ANOM_RALLY_PORT_HUB_CHANCE: f64 = 0.20;
-    const ANOM_HAVEN_CHANCE: f64 = 0.22;
-    const ANOM_SANCTUM_CHANCE: f64 = 0.25;
+    const ANOM_HIDEAWAY_CHANCE: f64 = 0.20;
+    const ANOM_BURROW_REFUGE_DEN_CHANCE: f64 = 0.21;
+    const ANOM_RALLY_PORT_HUB_CHANCE: f64 = 0.23;
+    const ANOM_HAVEN_CHANCE: f64 = 0.25;
+    const ANOM_SANCTUM_CHANCE: f64 = 0.28;
     const COMBAT_SIGNATURE_BASE_CHANCE: f64 = 0.20;
     const COMBAT_SIGNATURE_HIGH_CHANCE: f64 = 0.24;
 
-    if let Some(rating) = ded_rating.filter(|_| site_category == "DED") {
+    if let Some(rating) = ded_rating.filter(|&r| site_category == "DED" && (1..=10).contains(&r)) {
         return match rating {
             1..=3 => DED_LOW_CHANCE,
             4..=6 => DED_MID_CHANCE,
@@ -1345,6 +1346,42 @@ pub async fn validate_and_advance_pve_site_room(
     sys_id: SolarSystemId,
     raw_site_id: &str,
 ) -> Result<PyRep, BridgeRpcError> {
+    validate_and_advance_pve_site_room_impl(ctx, session, sys_id, raw_site_id, || async {}).await
+}
+
+#[cfg(test)]
+pub(crate) async fn validate_and_advance_pve_site_room_with_pre_prune_hook<F, Fut>(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    sys_id: SolarSystemId,
+    raw_site_id: &str,
+    on_needs_expiry_prune: F,
+) -> Result<PyRep, BridgeRpcError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    validate_and_advance_pve_site_room_impl(
+        ctx,
+        session,
+        sys_id,
+        raw_site_id,
+        on_needs_expiry_prune,
+    )
+    .await
+}
+
+async fn validate_and_advance_pve_site_room_impl<F, Fut>(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    sys_id: SolarSystemId,
+    raw_site_id: &str,
+    on_needs_expiry_prune: F,
+) -> Result<PyRep, BridgeRpcError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     if let (Some(char_id), Some(ship_id)) = (session.character_id, session.ship_id) {
         ctx.validate_ship_movement(
             char_id,
@@ -1369,10 +1406,13 @@ pub async fn validate_and_advance_pve_site_room(
             canonical_site_id: Option<String>,
         },
     }
-    let mut site_id = raw_site_id.to_string();
-    let read_lookup = crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
+    fn inspect_room_state(
+        reg: &PveExplorationRegistry,
+        sys_id: SolarSystemId,
+        raw_site_id: &str,
+    ) -> ValidateRoomRead {
         let now = now_sec(reg);
-        let key = crate::services::pve_exploration::ExplorationSiteKeyRef(&site_id);
+        let key = crate::services::pve_exploration::ExplorationSiteKeyRef(raw_site_id);
         let live_site = reg.sites_by_system.get(&sys_id).and_then(|l| {
             crate::services::pve_exploration::find_site_by_canonical_key_in_reg(reg, l, key, now)
         });
@@ -1411,21 +1451,73 @@ pub async fn validate_and_advance_pve_site_room(
             site_pos_opt: pos,
             canonical_site_id: live_site.map(|s| s.site_id.clone()),
         }
+    }
+    let mut site_id = raw_site_id.to_string();
+    let read_lookup = crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
+        inspect_room_state(reg, sys_id, &site_id)
     });
     let (rating_to_check, sleeper_info, site_pos_opt, canonical_site_id) = match read_lookup {
         ValidateRoomRead::NeedsExpiryPrune(exp_sid) => {
-            let pruned_opt = crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
-                let now = now_sec(reg);
-                crate::services::pve_exploration::expire_and_prune_site_in_reg(
-                    reg, sys_id, &exp_sid, now,
-                )
-            });
-            if let Some(pruned) = pruned_opt {
-                return Err(
-                    crate::services::pve_exploration::reject_expired_site_prune(ctx, pruned).await,
-                );
+            on_needs_expiry_prune().await;
+            enum WritePruneOutcome {
+                Pruned(crate::services::pve_exploration::ExpiredSitePruneResult),
+                Ready {
+                    rating_to_check: Option<u8>,
+                    sleeper_info: Option<(
+                        crate::services::pve_sleeper_caches::SleeperCacheTier,
+                        bool,
+                        PveSiteInstance,
+                    )>,
+                    site_pos_opt: Option<[f64; 3]>,
+                    canonical_site_id: Option<String>,
+                },
             }
-            (None, None, None, None)
+            // If the candidate site changed between read and write (e.g. concurrently pruned and
+            // re-seeded with a live site), re-evaluate inside the same write lock so we neither
+            // prune a fresh active site nor skip DED/proximity/Sleeper validation (`BF-1516-02`).
+            let outcome = crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
+                let mut cur_exp_sid = exp_sid;
+                loop {
+                    let now = now_sec(reg);
+                    if let Some(pruned) = crate::services::pve_exploration::expire_and_prune_site_in_reg(
+                        reg, sys_id, &cur_exp_sid, now,
+                    ) {
+                        return WritePruneOutcome::Pruned(pruned);
+                    }
+                    match inspect_room_state(reg, sys_id, &site_id) {
+                        ValidateRoomRead::NeedsExpiryPrune(next_exp_sid) => {
+                            cur_exp_sid = next_exp_sid;
+                        }
+                        ValidateRoomRead::Ready {
+                            rating_to_check,
+                            sleeper_info,
+                            site_pos_opt,
+                            canonical_site_id,
+                        } => {
+                            return WritePruneOutcome::Ready {
+                                rating_to_check,
+                                sleeper_info,
+                                site_pos_opt,
+                                canonical_site_id,
+                            };
+                        }
+                    }
+                }
+            });
+            match outcome {
+                WritePruneOutcome::Pruned(pruned) => {
+                    return Err(
+                        crate::services::pve_exploration::reject_expired_site_prune(ctx, pruned)
+                            .await,
+                    );
+                }
+                WritePruneOutcome::Ready {
+                    rating_to_check,
+                    sleeper_info,
+                    site_pos_opt,
+                    canonical_site_id,
+                } => (rating_to_check, sleeper_info, site_pos_opt, canonical_site_id),
+            }
         }
         ValidateRoomRead::Ready {
             rating_to_check,

@@ -1773,6 +1773,13 @@ async fn pve_hacking_track1_concurrency_position_homefront_lockout_and_rng_regre
     .expect("handled")
     .expect_err("PVE-186: replaying win on already-hacked Homefront array must reject");
     assert_eq!(replay_click_err.code, "HackingGameAlreadyFinished");
+    assert!(
+        read_pve_exploration_reg(&ctx, |reg| {
+            !reg.hacking_games.contains_key(&(winner_char, array_ids[0]))
+                && !reg.hacking_target_kinds.contains_key(&(winner_char, array_ids[0]))
+        }),
+        "BF-1516-01: rejected ClickedOnTile Won must clean up stale InProgress hacking session"
+    );
     let credited_after_replay = ctx.db.with_snapshot(|snap| {
         snap.dungeon_runtime
             .homefront_runtimes
@@ -1857,4 +1864,195 @@ async fn pve_hacking_track1_concurrency_position_homefront_lockout_and_rng_regre
     .expect("handled")
     .expect_err("PVE-146: missing Homefront target position must reject with TargetNotFound");
     assert_eq!(missing_pos_err.code, "TargetNotFound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspicious_signal_arrays_rehackable_after_90s_vulnerability_window_reset() {
+    use crate::services::pve_homefront_sites::{
+        activate_homefront_acceleration_gate, get_homefront_runtime_state,
+        spawn_homefront_site_for_dungeon, tick_homefront_operations_sync,
+        HomefrontArchetypeProgress,
+    };
+
+    let sys_id: SolarSystemId = 30_000_142;
+    let (char_id, ship_id) = (90_051_701_i64, 1_051_700_010_i64);
+    let mut sde = (*shared_sde()).clone();
+    if !sde.types.contains_key(&22_586) {
+        if let Some(mut t) = sde.types.values().next().cloned() {
+            t.type_id = 22_586;
+            t.group_id = 538;
+            t.name = "Data Analyzer I".into();
+            t.published = true;
+            t.default_attributes.insert(1909, 60.0);
+            t.default_attributes.insert(1910, 30.0);
+            t.default_attributes.insert(1911, 2.0);
+            t.default_attributes.insert(54, 5_000.0);
+            sde.types.insert(22_586, t);
+        }
+    }
+    let db = Arc::new(WorldRepository::new_empty());
+    db.provision_gm_account("hf_rearm", "pw", char_id, "HfRearm");
+    db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_id;
+        }
+        for (id, tid, loc, flag) in [
+            (ship_id, 587_u32, sys_id as i64, eve_db::InventoryFlag::None),
+            (ship_id + 1, 22_586, ship_id, eve_db::InventoryFlag::MedSlot0),
+        ] {
+            snap.items.insert(
+                id,
+                eve_db::InventoryItemRecord {
+                    item_id: id,
+                    type_id: tid,
+                    owner_id: char_id,
+                    location_id: loc,
+                    flag,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db);
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_776_800_000)));
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let kw = HashMap::new();
+
+    let ss = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_367).expect("spawn Suspicious Signal");
+    let _ = sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 587,
+                position: ss.site_position + DVec3::new(400.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            eve_destiny::CombatState {
+                shield_hp: 1_000_000.0,
+                max_shield_hp: 1_000_000.0,
+                armor_hp: 1_000_000.0,
+                max_armor_hp: 1_000_000.0,
+                structure_hp: 1_000_000.0,
+                max_structure_hp: 1_000_000.0,
+                ..Default::default()
+            },
+        )
+        .await;
+    let mut sess = SessionState {
+        user_id: Some(1),
+        character_id: Some(char_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(ship_id),
+        ..Default::default()
+    };
+    activate_homefront_acceleration_gate(&ctx, &sess, ss.instance_id)
+        .await
+        .expect("enter Suspicious Signal gate");
+    tick_homefront_operations_sync(&ctx);
+
+    let (relay_id, array_ids) = match get_homefront_runtime_state(&ctx, ss.instance_id)
+        .expect("runtime")
+        .progress
+    {
+        HomefrontArchetypeProgress::SuspiciousSignal {
+            relay_ball_id,
+            array_ball_ids,
+            ..
+        } => (relay_ball_id, array_ball_ids),
+        other => panic!("expected SuspiciousSignal, got {other:?}"),
+    };
+
+    // Helper closure logic inline via loop: hack all 3 arrays to open vulnerability window.
+    for round in 1..=2 {
+        for &arr_id in &array_ids {
+            let (_, ab) = sys_handle
+                .get_ball_snapshot(arr_id)
+                .await
+                .unwrap()
+                .expect("array ball");
+            let _ = sys_handle
+                .set_ball_position(ship_id, ab.position + DVec3::new(ab.radius + 300.0, 0.0, 0.0))
+                .await;
+            let start = handle_pve_hacking(
+                &ctx,
+                &mut sess,
+                "hackingMgr",
+                "StartNewGameInstance",
+                &[PyRep::Integer(arr_id), PyRep::Integer(0), PyRep::Integer(1), PyRep::Integer(1)],
+                &kw,
+            )
+            .await
+            .expect("handled")
+            .unwrap_or_else(|e| panic!("round {round} start array {arr_id} failed: {e:?}"));
+            assert_eq!(start.dict_get("status"), Some(&PyRep::String("InProgress".into())));
+            with_pve_exploration_reg(&ctx, |reg| {
+                let g = reg.hacking_games.get_mut(&(char_id, arr_id)).unwrap();
+                g.tiles[1].revealed = true;
+                g.tiles[1].kind = HackingNodeKind::SystemCore;
+                g.tiles[1].coherence = 1;
+                g.tiles[1].strength = 1;
+            });
+            let won = handle_pve_hacking(
+                &ctx,
+                &mut sess,
+                "hackingMgr",
+                "ClickedOnTile",
+                &[PyRep::Integer(arr_id), PyRep::Integer(1)],
+                &kw,
+            )
+            .await
+            .expect("handled")
+            .unwrap_or_else(|e| panic!("round {round} win array {arr_id} failed: {e:?}"));
+            assert_eq!(won.dict_get("status"), Some(&PyRep::String("Won".into())));
+        }
+
+        assert!(
+            !sys_handle.get_combat_state(relay_id).await.unwrap().unwrap().is_tethered,
+            "round {round}: relay must untether after all 3 arrays are hacked"
+        );
+        match get_homefront_runtime_state(&ctx, ss.instance_id).unwrap().progress {
+            HomefrontArchetypeProgress::SuspiciousSignal {
+                arrays_hacked,
+                vulnerability_window_secs,
+                ..
+            } => {
+                assert_eq!(arrays_hacked, [true; 3]);
+                assert!(vulnerability_window_secs > 0);
+            }
+            other => panic!("expected SuspiciousSignal, got {other:?}"),
+        }
+
+        if round == 1 {
+            // 90s vulnerability window expires while relay is still alive -> resets arrays_hacked & re-tethers.
+            sys_handle.step_manual(91.0).await.unwrap();
+            ctx.advance_secs(91);
+            tick_homefront_operations_sync(&ctx);
+            assert!(
+                sys_handle.get_combat_state(relay_id).await.unwrap().unwrap().is_tethered,
+                "relay must re-tether once 90s vulnerability window expires"
+            );
+            match get_homefront_runtime_state(&ctx, ss.instance_id).unwrap().progress {
+                HomefrontArchetypeProgress::SuspiciousSignal {
+                    arrays_hacked,
+                    vulnerability_window_secs,
+                    ..
+                } => {
+                    assert_eq!(arrays_hacked, [false; 3]);
+                    assert_eq!(vulnerability_window_secs, 0);
+                }
+                other => panic!("expected SuspiciousSignal, got {other:?}"),
+            }
+        }
+    }
 }

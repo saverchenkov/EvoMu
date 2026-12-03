@@ -2148,6 +2148,32 @@ async fn track1_pve_exploration_cache_restrictions_ids_redaction_and_exact_incur
         .is_none(),
         "PVE-070: ordinary in-space ball in legacy numeric range must not be hijacked as a special site"
     );
+    // Even if a special site happens to share a colliding ID with an ordinary ball/item in space,
+    // `is_ordinary_space_item_or_ball` still prevents hijacking the acceleration gate activation.
+    crate::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
+        reg.triglavian_sites.entry(jita).or_default().push(
+            eve_db::service_domains::TriglavianSiteRecord {
+                instance_id: colliding_ball_id,
+                dungeon_id: 900_001,
+                dungeon_name: "Colliding Trig Site".into(),
+                solar_system_id: jita,
+                ..Default::default()
+            },
+        );
+    });
+    assert!(
+        handle_pve_exploration(
+            &ctx,
+            &mut sess,
+            "keeper",
+            "ActivateAccelerationGate",
+            &[PyRep::Integer(colliding_ball_id)],
+            &kw,
+        )
+        .await
+        .is_none(),
+        "PVE-070: ordinary in-space ball colliding with a registered special site ID must still fall through"
+    );
 
     // PVE-071: ActivateAccelerationGate rejects fuzzy suffix INC-* even when the incursion is seeded.
     let const_id = crate::services::pve_incursion_lifecycle::eligible_incursion_constellations(&ctx)[0].0;

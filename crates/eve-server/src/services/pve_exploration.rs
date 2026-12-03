@@ -708,6 +708,14 @@ pub(crate) fn expire_and_prune_site_in_reg(
     target_site_id: &str,
     now: u64,
 ) -> Option<ExpiredSitePruneResult> {
+    let should_prune = reg
+        .sites_by_system
+        .get(&solar_system_id)
+        .and_then(|sites| find_site_by_canonical_id(sites, target_site_id))
+        .is_some_and(|site| !site.cleared && is_site_expired_in_reg(reg, site, now));
+    if !should_prune {
+        return None;
+    }
     let (exp_inst_id, drained_balls) = {
         let sites = reg.sites_by_system.get_mut(&solar_system_id)?;
         let site = find_site_by_canonical_id_mut(sites, target_site_id)?;
@@ -1392,7 +1400,7 @@ fn resolve_dungeon_restriction_spec(
                         });
                     }
                 }
-                if let Some(rating) = s.ded_rating {
+                if let Some(rating) = s.ded_rating.filter(|&r| (1..=10).contains(&r)) {
                     let (max_mass, description, allowed_groups) =
                         ded_ship_restriction_for_rating(rating);
                     let dname = if !s.dungeon_name.trim().is_empty() {
