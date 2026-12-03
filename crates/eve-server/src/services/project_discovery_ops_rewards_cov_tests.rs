@@ -67,11 +67,12 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
         };
 
         // Control task (index 10 % 5 == 0): empty -> (0.0, false); pixel coords rejected; authentic V24 polygon -> accurate; far with spoofed consensus -> inaccurate
-        let [tx, ty] = sample_target_center_norm(10);
+        let ctrl10 = control_solution_polygon(10);
         assert_eq!(
             grade_and_record_classification(snap, &mut store, 90_000_001, 10, &PyRep::List(vec![])),
             (0.0, false)
         );
+        let [tx, ty] = sample_target_center_norm(10);
         let close_px = PyRep::Tuple(vec![PyRep::List(vec![
             PyRep::Tuple(vec![
                 PyRep::Real((tx - 0.12) * 512.0),
@@ -100,12 +101,12 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
                 PyRep::String("polygons".into()),
                 PyRep::List(vec![PyRep::Dict(vec![(
                     PyRep::String("vertices".into()),
-                    PyRep::List(vec![
-                        PyRep::List(vec![PyRep::Real(tx - 0.12), PyRep::Real(ty - 0.12)]),
-                        PyRep::List(vec![PyRep::Real(tx + 0.12), PyRep::Real(ty - 0.12)]),
-                        PyRep::List(vec![PyRep::Real(tx + 0.12), PyRep::Real(ty + 0.12)]),
-                        PyRep::List(vec![PyRep::Real(tx - 0.12), PyRep::Real(ty + 0.12)]),
-                    ]),
+                    PyRep::List(
+                        ctrl10
+                            .iter()
+                            .map(|&[vx, vy]| PyRep::List(vec![PyRep::Real(vx), PyRep::Real(vy)]))
+                            .collect(),
+                    ),
                 )])]),
             ),
         ]);
@@ -126,19 +127,10 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
             grade_and_record_classification(snap, &mut store, 90_000_002, 10, &far_pt);
         assert!(!ok_far && acc_far == 0.0);
 
-        // Standard task (index 11): multi-player crowd consensus via 2D polygon IoU
+        // Standard task (index 11): multi-player crowd consensus via 2D polygon IoU against curated dataset
+        let gt11 = dataset_reference_polygons(11);
         let [sx, sy] = sample_target_center_norm(11);
-        let first_sub = PyRep::String(format!(
-            r#"{{"polygons": [[[{:.4}, {:.4}], [{:.4}, {:.4}], [{:.4}, {:.4}], [{:.4}, {:.4}]]]}}"#,
-            sx - 0.12,
-            sy - 0.12,
-            sx + 0.12,
-            sy - 0.12,
-            sx + 0.12,
-            sy + 0.12,
-            sx - 0.12,
-            sy + 0.12,
-        ));
+        let first_sub = PyRep::String(serde_json::json!({ "polygons": gt11 }).to_string());
         assert_eq!(
             grade_and_record_classification(snap, &mut store, 90_000_001, 11, &first_sub),
             (1.0, true)
@@ -157,7 +149,7 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
         let concordant_sub = poly_rep(sx, sy, 0.10);
         let (acc_c, ok_c) =
             grade_and_record_classification(snap, &mut store, 90_000_003, 11, &concordant_sub);
-        assert!(ok_c && (acc_c - (0.04 / 0.0576)).abs() < 1e-6, "got {acc_c}");
+        assert!(ok_c && acc_c >= STANDARD_IOU_ACCURACY_THRESHOLD && acc_c < 1.0, "got {acc_c}");
         assert_eq!(store.task_consensus_by_index.get(&11), Some(&true));
         // Subsequent discordant responder must STILL fail polygon IoU (never bypassed by cached consensus)
         assert_eq!(
@@ -271,13 +263,9 @@ fn rewards_bonus_alpha_omega_xp_curve_crate_spawn_and_execute_post_classificatio
 
         // Accurate submission with bonus_samples_left == 0 -> gotBonusXP = false, 1x ISK (1000 * rank 1 = 1000)
         pstate.last_submitted_task_index = 0;
-        let [t1x, t1y] = sample_target_center_norm(1);
-        let poly_t1 = PyRep::List(vec![
-            PyRep::List(vec![PyRep::Real(t1x - 0.12), PyRep::Real(t1y - 0.12)]),
-            PyRep::List(vec![PyRep::Real(t1x + 0.12), PyRep::Real(t1y - 0.12)]),
-            PyRep::List(vec![PyRep::Real(t1x + 0.12), PyRep::Real(t1y + 0.12)]),
-            PyRep::List(vec![PyRep::Real(t1x - 0.12), PyRep::Real(t1y + 0.12)]),
-        ]);
+        let poly_t1 = PyRep::String(
+            serde_json::json!({ "polygons": dataset_reference_polygons(1) }).to_string(),
+        );
         let out =
             execute_post_classification(snap, &mut pstate, char_id, 1, &poly_t1, 1_010)
                 .unwrap();
@@ -287,17 +275,12 @@ fn rewards_bonus_alpha_omega_xp_curve_crate_spawn_and_execute_post_classificatio
         assert_eq!(out.ak_gain, 20);
         assert!(out.new_bal.is_some());
 
-        // Second submission on task 2 with inaccurate grade drops EMA accuracy into [0.5, 0.9) tier
-        // (1.0 * 9 + 0.0) / 10 = 0.9; force accuracy to 0.65 -> tier 1 (800 ISK)
+        // Second submission on task 2 with forced accuracy 0.65 -> tier 1 (800 ISK)
         pstate.current_task_index = 2;
         pstate.accuracy = 0.65;
-        let [t2x, t2y] = sample_target_center_norm(2);
-        let poly_t2 = PyRep::List(vec![
-            PyRep::List(vec![PyRep::Real(t2x - 0.12), PyRep::Real(t2y - 0.12)]),
-            PyRep::List(vec![PyRep::Real(t2x + 0.12), PyRep::Real(t2y - 0.12)]),
-            PyRep::List(vec![PyRep::Real(t2x + 0.12), PyRep::Real(t2y + 0.12)]),
-            PyRep::List(vec![PyRep::Real(t2x - 0.12), PyRep::Real(t2y + 0.12)]),
-        ]);
+        let poly_t2 = PyRep::String(
+            serde_json::json!({ "polygons": dataset_reference_polygons(2) }).to_string(),
+        );
         let out2 =
             execute_post_classification(snap, &mut pstate, char_id, 2, &poly_t2, 1_020)
                 .unwrap();

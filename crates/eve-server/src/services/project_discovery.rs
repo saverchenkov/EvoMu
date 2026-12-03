@@ -8,6 +8,8 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
 
+#[path = "project_discovery_dataset.rs"]
+mod dataset;
 #[path = "project_discovery_ops.rs"]
 mod ops;
 #[path = "project_discovery_rewards.rs"]
@@ -143,7 +145,7 @@ pub fn sync_bonus_samples(
     rewards::sync_player_bonus_samples(st, store, 1, now_unix);
 }
 
-/// Generates authentic citizen science task data matching authentic V24 MMOS flow cytometry payloads.
+/// Build a deterministic offline cytometry task record backed by `project_discovery_dataset`.
 pub fn generate_authentic_task_data(
     task_idx: i64,
     project_id: &str,
@@ -909,7 +911,9 @@ pub fn handle_project_discovery(
                 .and_then(|a| a.as_str())
                 .map(str::trim)
                 .unwrap_or("");
-            if !url.starts_with("https://projectdiscovery.eveonline.com/") {
+            if !url.starts_with("https://projectdiscovery.eveonline.com/")
+                && !url.starts_with(dataset::OFFLINE_URI_PREFIX)
+            {
                 return Some(Err(BridgeRpcError::user_error("InvalidTaskUrl")));
             }
             let task_seg = url
@@ -978,6 +982,8 @@ pub fn handle_project_discovery(
                     if let Some(obj) = val.as_object_mut() {
                         obj.remove("crowd_consensus_polygons");
                         obj.remove("control_solution");
+                        obj.remove("reference_polygons");
+                        obj.remove("ground_truth_polygons");
                         obj.insert("fetch_count".into(), serde_json::json!(fetch_cnt));
                         obj.insert("url".into(), serde_json::json!(entry.url));
                         obj.insert("task_id".into(), serde_json::json!(entry.task_id));
@@ -1112,6 +1118,8 @@ pub(crate) fn dispatch_pd_slash(
     execute_pd_slash(ctx, inv.rest)
 }
 
+#[cfg(test)]
+pub use ops::dataset_reference_polygons;
 #[cfg(test)] #[path = "project_discovery_tests.rs"] mod project_discovery_tests;
 #[cfg(test)]
 #[path = "project_discovery_edges_tests.rs"]

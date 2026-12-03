@@ -183,6 +183,11 @@ fn test_project_discovery_tasks_tutorials_classifications_and_slash() {
     .unwrap();
     assert_eq!(sub1.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(20));
     assert!(sub1.dict_get("ISK_Reward").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
+    let sub1_acc = sub1.dict_get("accuracy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    assert!(
+        (sub1_acc - 1.0).abs() < 1e-9,
+        "explicit /pd consensus 1 true override must grade task_1 at 1.0, got {sub1_acc}"
+    );
 
     // Duplicate submission rejected
     assert!(handle_project_discovery(
@@ -278,6 +283,9 @@ fn test_project_discovery_tasks_tutorials_classifications_and_slash() {
 #[test]
 fn project_discovery_organic_flow_starts_at_zero_and_emits_ak_change() {
     let ctx = test_ctx();
+    ctx.set_clock(std::sync::Arc::new(
+        eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000),
+    ));
     let uid = ctx.db.provision_player_account("pd_organic", "pw");
     let cid = ctx
         .db
@@ -333,33 +341,66 @@ fn project_discovery_organic_flow_starts_at_zero_and_emits_ak_change() {
         other => panic!("expected String payload, got {other:?}"),
     };
     let payload: serde_json::Value = serde_json::from_str(&payload_str).expect("valid task JSON");
+    assert_eq!(payload["dataset_source"], dataset::OFFLINE_DATASET_SOURCE);
+    assert_eq!(payload["offline_mock_dataset"], true);
     let center = payload["clusters"][0]["center"]
         .as_array()
         .expect("clusters[0].center array");
     let cx = center[0].as_f64().unwrap() / 512.0;
     let cy = center[1].as_f64().unwrap() / 512.0;
-    let polygon = PyRep::List(vec![
+    // Scraping clusters[0].center for a tiny 0.10x0.10 farming box fails strict IoU grading.
+    let tiny_center_box = PyRep::List(vec![
         PyRep::List(vec![PyRep::Real(cx - 0.05), PyRep::Real(cy - 0.05)]),
         PyRep::List(vec![PyRep::Real(cx + 0.05), PyRep::Real(cy - 0.05)]),
         PyRep::List(vec![PyRep::Real(cx + 0.05), PyRep::Real(cy + 0.05)]),
         PyRep::List(vec![PyRep::Real(cx - 0.05), PyRep::Real(cy + 0.05)]),
     ]);
-    let classification = PyRep::Dict(vec![(
+    let bad_cls = PyRep::Dict(vec![(
         PyRep::String("polygons".into()),
-        PyRep::List(vec![polygon]),
+        PyRep::List(vec![tiny_center_box]),
     )]);
-
     let _ = ctx.drain_notifications_for_char(cid);
+    let bad_res = handle_project_discovery(
+        &ctx,
+        &mut sess,
+        "ProjectDiscovery",
+        "post_classification",
+        &[PyRep::String(task_id), bad_cls],
+        &kw,
+    )
+    .unwrap()
+    .expect("post_classification tiny box");
+    assert_eq!(bad_res.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(bad_res.dict_get("ISK_Reward").and_then(|v| v.as_f64()), Some(0.0));
+    assert!(
+        !ctx.drain_notifications_for_char(cid)
+            .iter()
+            .any(|n| n.event == "OnAnalysisKreditsChange")
+    );
+
+    // Accurate gate matching curated offline dataset task 2 earns AK, XP, ISK, and emits OnAnalysisKreditsChange
+    ctx.advance_secs(MIN_SUBMISSION_INTERVAL_SECS);
+    let task2_rep = handle_project_discovery(&ctx, &mut sess, "ProjectDiscovery", "get_new_task", &[], &kw)
+        .unwrap()
+        .expect("get_new_task 2");
+    let task2_id = task2_rep
+        .dict_get("task_id")
+        .and_then(|v| v.as_str())
+        .expect("task_id 2")
+        .to_string();
+    let gt2_cls = PyRep::String(
+        serde_json::json!({ "polygons": ops::dataset_reference_polygons(2) }).to_string(),
+    );
     let res = handle_project_discovery(
         &ctx,
         &mut sess,
         "ProjectDiscovery",
         "post_classification",
-        &[PyRep::String(task_id), classification],
+        &[PyRep::String(task2_id), gt2_cls],
         &kw,
     )
     .unwrap()
-    .expect("post_classification");
+    .expect("post_classification 2");
     assert_eq!(res.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(20));
     assert!(res.dict_get("XP_Reward").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
     assert!(res.dict_get("ISK_Reward").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);

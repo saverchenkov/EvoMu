@@ -71,8 +71,8 @@ fn r7_td_04_project_discovery_empty_polygons_and_same_second_rate_limit_blocked(
     }
     assert_eq!(ctx.db.with_snapshot(|s| s.characters[&char_id].balance), bal_start);
 
-    // 2. Valid non-empty polygon classification on task_1 succeeds
-    let valid_poly = PyRep::keyval([(
+    // 2. Arbitrary off-target triangle on standard task_1 must NOT rubber-stamp 1.0 or mint rewards
+    let off_target_poly = PyRep::keyval([(
         "polygons",
         PyRep::List(vec![PyRep::List(vec![
             PyRep::List(vec![PyRep::Real(0.1), PyRep::Real(0.2)]),
@@ -80,23 +80,58 @@ fn r7_td_04_project_discovery_empty_polygons_and_same_second_rate_limit_blocked(
             PyRep::List(vec![PyRep::Real(0.2), PyRep::Real(0.8)]),
         ])]),
     )]);
-    let res1 = pd_rpc(&ctx, &mut sess, "post_classification", &[t1_id, valid_poly.clone()]).unwrap();
-    assert!(res1.dict_get("ISK_Reward").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
-    let bal_after_first = ctx.db.with_snapshot(|s| s.characters[&char_id].balance);
-    assert!(bal_after_first > bal_start);
+    let off_res = pd_rpc(&ctx, &mut sess, "post_classification", &[t1_id, off_target_poly]).unwrap();
+    assert_eq!(off_res.dict_get("ISK_Reward").and_then(|v| v.as_f64()), Some(0.0));
+    assert_eq!(off_res.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(ctx.db.with_snapshot(|s| s.characters[&char_id].balance), bal_start);
 
-    // 3. Same-second submission (now == prev_ts) for task_2 must be rejected cleanly
+    // 3. Valid curated gate polygon on task_2 succeeds and mints ISK
+    ctx.advance_secs(MIN_SUBMISSION_INTERVAL_SECS);
     let t2 = pd_rpc(&ctx, &mut sess, "get_new_task", &[]).unwrap();
     let t2_id = t2.dict_get("task_id").cloned().unwrap();
-    let rate_err = pd_rpc(&ctx, &mut sess, "post_classification", &[t2_id.clone(), valid_poly.clone()]).unwrap_err();
-    assert_eq!(rate_err.code, "ProjectDiscoverySubmissionTooFast");
-    assert_eq!(ctx.db.with_snapshot(|s| s.characters[&char_id].balance), bal_after_first);
-
-    // 4. Advancing >= MIN_SUBMISSION_INTERVAL_SECS allows task_2 to succeed normally
-    ctx.advance_secs(MIN_SUBMISSION_INTERVAL_SECS);
-    let res2 = pd_rpc(&ctx, &mut sess, "post_classification", &[t2_id, valid_poly]).unwrap();
+    let gt2_json = serde_json::json!({
+        "polygons": crate::services::project_discovery::dataset_reference_polygons(2)
+    })
+    .to_string();
+    let res2 = pd_rpc(
+        &ctx,
+        &mut sess,
+        "post_classification",
+        &[t2_id, PyRep::String(gt2_json)],
+    )
+    .unwrap();
     assert!(res2.dict_get("ISK_Reward").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
-    assert!(ctx.db.with_snapshot(|s| s.characters[&char_id].balance) > bal_after_first);
+    let bal_after_second = ctx.db.with_snapshot(|s| s.characters[&char_id].balance);
+    assert!(bal_after_second > bal_start);
+
+    // 4. Same-second submission (now == prev_ts) for task_3 must be rejected cleanly
+    let t3 = pd_rpc(&ctx, &mut sess, "get_new_task", &[]).unwrap();
+    let t3_id = t3.dict_get("task_id").cloned().unwrap();
+    let gt3_json = serde_json::json!({
+        "polygons": crate::services::project_discovery::dataset_reference_polygons(3)
+    })
+    .to_string();
+    let rate_err = pd_rpc(
+        &ctx,
+        &mut sess,
+        "post_classification",
+        &[t3_id.clone(), PyRep::String(gt3_json.clone())],
+    )
+    .unwrap_err();
+    assert_eq!(rate_err.code, "ProjectDiscoverySubmissionTooFast");
+    assert_eq!(ctx.db.with_snapshot(|s| s.characters[&char_id].balance), bal_after_second);
+
+    // 5. Advancing >= MIN_SUBMISSION_INTERVAL_SECS allows task_3 to succeed normally
+    ctx.advance_secs(MIN_SUBMISSION_INTERVAL_SECS);
+    let res3 = pd_rpc(
+        &ctx,
+        &mut sess,
+        "post_classification",
+        &[t3_id, PyRep::String(gt3_json)],
+    )
+    .unwrap();
+    assert!(res3.dict_get("ISK_Reward").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
+    assert!(ctx.db.with_snapshot(|s| s.characters[&char_id].balance) > bal_after_second);
 }
 
 #[test]

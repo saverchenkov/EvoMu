@@ -19,12 +19,27 @@ fn sample_uuid_and_target_center_are_deterministic_and_in_bounds() {
         uuids.insert(u);
 
         let [nx, ny] = sample_target_center_norm(idx);
-        assert!((0.22..0.72).contains(&nx), "nx out of bounds: {nx}");
-        assert!((0.22..0.72).contains(&ny), "ny out of bounds: {ny}");
+        assert!((0.15..0.85).contains(&nx), "nx out of bounds: {nx}");
+        assert!((0.15..0.85).contains(&ny), "ny out of bounds: {ny}");
     }
     assert_eq!(sample_uuid_for_index(-5), sample_uuid_for_index(5));
     assert_eq!(sample_uuid_for_index(-1), sample_uuid_for_index(1));
     assert_eq!(uuids.len(), 6);
+
+    // Every curated offline panel (1..=25) must have a unique UUIDv4, >= 2 clusters, and valid
+    // non-self-intersecting ground-truth gate polygons within canvas bounds.
+    let mut catalog_uuids = std::collections::HashSet::new();
+    for idx in 1..=(dataset::OFFLINE_FLOW_CYTOMETRY_DATASET.len() as i64) {
+        let sample = dataset::offline_dataset_sample(idx);
+        assert!(catalog_uuids.insert(sample.sample_uuid), "duplicate UUID at slot {idx}");
+        assert!(sample.clusters.len() >= 2, "slot {idx} needs >= 2 clusters");
+        let polys = dataset_reference_polygons(idx);
+        assert!(!polys.is_empty(), "slot {idx} missing ground truth polygons");
+        let prep = prepare_submission(polys.clone());
+        assert!(!prep.any_self_intersection, "slot {idx} ground truth self-intersects");
+        assert!(prep.disjoint_triangulation.is_some(), "slot {idx} triangulation failed");
+        assert!(prep.total_area > 0.01 && prep.total_area < 0.25, "slot {idx} area={}", prep.total_area);
+    }
 }
 
 #[test]
@@ -35,6 +50,20 @@ fn build_sample_task_and_training_task_cover_control_standard_and_tutorial_slots
     let ctrl_json: serde_json::Value =
         serde_json::from_str(ctrl.payload_json.as_deref().unwrap()).unwrap();
     assert!(ctrl_json.get("control_solution").is_some());
+    assert_eq!(ctrl_json["dataset_source"], dataset::OFFLINE_DATASET_SOURCE);
+    assert_eq!(ctrl_json["offline_mock_dataset"], true);
+    assert!(
+        ctrl_json["assets"]["image_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with(dataset::OFFLINE_URI_PREFIX) && u.ends_with(".png")),
+        "assets.image_url must use offline URI: {:?}",
+        ctrl_json["assets"]["image_url"]
+    );
+    assert!(
+        ctrl_json["assets"]["thumbnail_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with(dataset::OFFLINE_URI_PREFIX) && u.ends_with("_thumb.png"))
+    );
     assert_eq!(ctrl_json["clusters"].as_array().unwrap().len(), 2);
 
     let std_task = build_sample_task(11, "custom-proj", 12);
@@ -42,8 +71,9 @@ fn build_sample_task_and_training_task_cover_control_standard_and_tutorial_slots
     let std_json: serde_json::Value =
         serde_json::from_str(std_task.payload_json.as_deref().unwrap()).unwrap();
     assert!(std_json.get("control_solution").is_none());
+    assert_eq!(std_json["dataset_source"], dataset::OFFLINE_DATASET_SOURCE);
 
-    // Authentic V24 tutorial UUIDs for slots 1..=5, generated fallback for 0 and 6+
+    // Authentic V24 tutorial UUIDs for slots 1..=5 with offline training URIs, curated fallback for 6+
     for slot in 1..=5 {
         let rep = build_training_task_response(slot, 2);
         match rep {
@@ -53,7 +83,13 @@ fn build_sample_task_and_training_task_cover_control_standard_and_tutorial_slots
                     .find(|(k, _)| *k == "task_id")
                     .and_then(|(_, v)| v.as_str())
                     .unwrap();
-                assert_eq!(tid, V24_TRAINING_SAMPLE_UUIDS[(slot - 1) as usize]);
+                assert_eq!(tid, V24_TRAINING_SAMPLES[(slot - 1) as usize].sample_uuid);
+                let url = entries
+                    .iter()
+                    .find(|(k, _)| *k == "url")
+                    .and_then(|(_, v)| v.as_str())
+                    .unwrap();
+                assert!(url.starts_with(dataset::OFFLINE_URI_PREFIX));
                 let level = entries
                     .iter()
                     .find(|(k, _)| *k == "level")
@@ -126,7 +162,9 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
             );
         }
 
-        // 3. Control task (idx % 5 == 0): exact polygon IoU, pixel scaling, concave L-shape, boundary thresholds, spoof resistance
+        // 3. Control task (idx % 5 == 0): exact polygon IoU against curated offline gate,
+        // bounding box partial match, concave L-shape IoU math, boundary thresholds, spoof resistance
+        let ctrl10 = control_solution_polygon(10);
         let [tx, ty] = sample_target_center_norm(10);
         let box_poly = |cx: f64, cy: f64, half: f64| {
             PyRep::List(vec![
@@ -136,13 +174,20 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
                 PyRep::List(vec![PyRep::Real(cx - half), PyRep::Real(cy + half)]),
             ])
         };
+        let pts_to_list = |pts: &[[f64; 2]]| -> PyRep {
+            PyRep::List(
+                pts.iter()
+                    .map(|&[px, py]| PyRep::List(vec![PyRep::Real(px), PyRep::Real(py)]))
+                    .collect(),
+            )
+        };
 
-        // Exact control square (with spoofed accurate=false key ignored) -> IoU 1.0
+        // Exact curated control polygon (with spoofed accurate=false key ignored) -> IoU 1.0
         let exact_spoof_false = PyRep::Dict(vec![
             (PyRep::String("accurate".into()), PyRep::Bool(false)),
             (PyRep::String("is_accurate".into()), PyRep::Bool(false)),
             (PyRep::String("consensus".into()), PyRep::Bool(false)),
-            (PyRep::String("polygons".into()), PyRep::List(vec![box_poly(tx, ty, 0.12)])),
+            (PyRep::String("polygons".into()), PyRep::List(vec![pts_to_list(&ctrl10)])),
         ]);
         let (acc_exact, ok_exact) =
             grade_and_record_classification(snap, &mut store, 101, 10, &exact_spoof_false);
@@ -180,7 +225,7 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
                 PyRep::String("polygons".into()),
                 PyRep::List(vec![PyRep::Dict(vec![(
                     PyRep::String("vertices".into()),
-                    box_poly(tx, ty, 0.12),
+                    pts_to_list(&ctrl10),
                 )])]),
             ),
         ]);
@@ -194,7 +239,18 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         ]);
         assert!(extract_submission_polygons(&int_unit_tri).is_some());
 
-        // Concave L-shape covering 3 quadrants of control_solution -> exact analytical IoU 0.75
+        // Concave L-shape covering 3 quadrants of unit square has exact analytical IoU 0.75
+        let unit_sq = square_polygon(tx, ty, 0.12);
+        let concave_l_pts = vec![
+            [tx - 0.12, ty - 0.12],
+            [tx + 0.12, ty - 0.12],
+            [tx + 0.12, ty],
+            [tx, ty],
+            [tx, ty + 0.12],
+            [tx - 0.12, ty + 0.12],
+        ];
+        assert!((compute_polygons_iou(&[concave_l_pts], &[unit_sq]) - 0.75).abs() < 1e-9);
+        // Concave L-shape also scores partial IoU >= 0.35 against curated control_solution(10)
         let concave_l = PyRep::List(vec![
             PyRep::List(vec![PyRep::Real(tx - 0.12), PyRep::Real(ty - 0.12)]),
             PyRep::List(vec![PyRep::Real(tx + 0.12), PyRep::Real(ty - 0.12)]),
@@ -205,10 +261,9 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         ]);
         let (acc_l, ok_l) =
             grade_and_record_classification(snap, &mut store, 103, 10, &concave_l);
-        assert!(ok_l);
-        assert!((acc_l - 0.75).abs() < 1e-9, "expected L-shape IoU 0.75, got {acc_l}");
+        assert!(ok_l && acc_l >= CONTROL_IOU_ACCURACY_THRESHOLD && acc_l < 0.85, "got {acc_l}");
 
-        // Pass boundary: 0.15 x 0.15 centered square -> IoU = 0.0225 / 0.0576 = 0.390625 >= 0.35
+        // Pass boundary: 0.15 x 0.15 centered square inside curated gate -> IoU = 0.0225 / 0.04095 >= 0.35
         let (acc_pass_b, ok_pass_b) = grade_and_record_classification(
             snap,
             &mut store,
@@ -217,18 +272,18 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
             &box_poly(tx, ty, 0.075),
         );
         assert!(ok_pass_b);
-        assert!((acc_pass_b - 0.390625).abs() < 1e-6, "got {acc_pass_b}");
+        assert!(acc_pass_b >= CONTROL_IOU_ACCURACY_THRESHOLD && acc_pass_b < 0.80, "got {acc_pass_b}");
 
-        // Fail boundary: 0.24 x 0.24 shifted by 0.15 -> IoU = 0.0216 / 0.0936 = 0.230769 < 0.35
+        // Fail boundary: 0.24 x 0.24 shifted by 0.16 -> IoU < 0.35
         let (acc_fail_b, ok_fail_b) = grade_and_record_classification(
             snap,
             &mut store,
             105,
             10,
-            &box_poly(tx + 0.15, ty, 0.12),
+            &box_poly(tx + 0.16, ty, 0.12),
         );
         assert!(!ok_fail_b);
-        assert!((acc_fail_b - (0.0216 / 0.0936)).abs() < 1e-6, "got {acc_fail_b}");
+        assert!(acc_fail_b < CONTROL_IOU_ACCURACY_THRESHOLD, "got {acc_fail_b}");
 
         // Valid inside-canvas disjoint polygon with spoofed accurate=true fails IoU == 0.0
         let far_spoof = PyRep::Dict(vec![
@@ -395,7 +450,7 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         assert!(extract_submission_polygons(&zero_bowtie).is_none());
 
         // R2 P2 #1: asymmetric self-intersecting bowtie cannot extrapolate centroid outside its bbox
-        // onto sample_target_center_norm(3) = [0.60, 0.68] to pass is_plausible_first_responder
+        // and self-intersection fails standard task grading outright (0.0, false).
         let asym_bowtie = vec![
             [0.01, 0.01],
             [0.15, 0.01],
@@ -408,7 +463,16 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
             (0.01..=0.15).contains(&asym_centroid[0]) && (0.01..=0.15).contains(&asym_centroid[1]),
             "bowtie centroid escaped bbox: {asym_centroid:?}"
         );
-        assert!(!is_plausible_first_responder(&[asym_bowtie], 3));
+        assert_eq!(
+            grade_and_record_classification(
+                snap,
+                &mut store,
+                110_003,
+                3,
+                &polygons_to_pyrep(&[asym_bowtie]),
+            ),
+            (0.0, false)
+        );
 
         // R2 P2 #2: total vertex count across multi-polygon submission is bounded at <= MAX_TOTAL_VERTICES_PER_SUBMISSION
         let mk_200gon = |cx: f64, cy: f64| -> Vec<[f64; 2]> {
@@ -431,18 +495,31 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         let ccw_tri = vec![[ox, oy], [ox + 0.24, oy], [ox, oy + 0.24]];
         assert!((compute_polygons_iou(&[cw_tri], &[ccw_tri]) - 1.0).abs() < 1e-6);
 
-        // 4. Standard task (idx % 5 != 0): crowd consensus via 2D polygon IoU
+        // 4. Standard task (idx % 5 != 0): strict curated ground truth + multi-player IoU consensus
         let std_idx = 13;
+        let gt13 = dataset_reference_polygons(std_idx);
         let [sx, sy] = sample_target_center_norm(std_idx);
-        let json_poly = serde_json::json!({
-            "polygons": [[
-                [sx - 0.12, sy - 0.12],
-                [sx + 0.12, sy - 0.12],
-                [sx + 0.12, sy + 0.12],
-                [sx - 0.12, sy + 0.12]
-            ]]
-        })
-        .to_string();
+
+        // Anti-farming check: first submitter CANNOT earn (1.0, true) on a standard task using an
+        // arbitrary plausible-area box ([0.4..0.6] center box, tiny 0.03x0.03 box, or off-target gate).
+        let (center_acc, center_ok) =
+            grade_and_record_classification(snap, &mut store, 200_001, std_idx, &box_poly(0.5, 0.5, 0.1));
+        assert!(
+            !center_ok && center_acc < STANDARD_IOU_ACCURACY_THRESHOLD,
+            "generic center box must fail standard grading, got ({center_acc}, {center_ok})"
+        );
+        let far_box = box_poly(if sx < 0.5 { 0.88 } else { 0.12 }, if sy < 0.5 { 0.88 } else { 0.12 }, 0.06);
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 200_003, std_idx, &far_box),
+            (0.0, false)
+        );
+        let (tiny_acc, tiny_ok) =
+            grade_and_record_classification(snap, &mut store, 200_002, std_idx, &box_poly(sx, sy, 0.015));
+        assert!(!tiny_ok && tiny_acc < STANDARD_IOU_ACCURACY_THRESHOLD, "got ({tiny_acc}, {tiny_ok})");
+        assert!(!store.task_consensus_by_index.contains_key(&std_idx));
+
+        // Exact curated polygon on first responder yields (1.0, true), but 1 vote does NOT lock consensus yet.
+        let json_poly = serde_json::json!({ "polygons": gt13 }).to_string();
         let (a1, ok1) = grade_and_record_classification(
             snap,
             &mut store,
@@ -450,7 +527,8 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
             std_idx,
             &PyRep::String(json_poly),
         );
-        assert!(ok1 && a1 == 1.0);
+        assert!(ok1 && (a1 - 1.0).abs() < 1e-9, "got ({a1}, {ok1})");
+        assert!(!store.task_consensus_by_index.contains_key(&std_idx));
 
         // Second responder inside-canvas disjoint -> disagrees -> (0.0, false)
         let (a2, ok2) = grade_and_record_classification(
@@ -462,7 +540,8 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         );
         assert!(!ok2 && a2 == 0.0);
 
-        // Third responder overlaps consensus polygon (0.20x0.20 -> IoU = 0.04/0.0576) -> locks task_consensus_by_index
+        // Third responder submits approximate 0.20x0.20 box covering curated gate -> real IoU (< 1.0),
+        // reaches 2nd accurate character -> locks task_consensus_by_index and persists crowd consensus.
         let (a3, ok3) = grade_and_record_classification(
             snap,
             &mut store,
@@ -470,8 +549,7 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
             std_idx,
             &box_poly(sx, sy, 0.10),
         );
-        assert!(ok3);
-        assert!((a3 - (0.04 / 0.0576)).abs() < 1e-6, "got {a3}");
+        assert!(ok3 && a3 >= STANDARD_IOU_ACCURACY_THRESHOLD && a3 < 1.0, "got ({a3}, {ok3})");
         assert_eq!(store.task_consensus_by_index.get(&std_idx), Some(&true));
 
         // Fourth responder discordant MUST still fail IoU grading (no cached consensus bypass)
@@ -484,7 +562,7 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         );
         assert!(!ok4 && a4 == 0.0);
 
-        // 5. First responder implausible (out of canvas bounds, full-canvas, or vertex-clustered cheat) -> (0.0, false)
+        // 5. First responder implausible (out of canvas bounds, full-canvas, or vertex-clustered cheat) -> rejected
         let (bad_first_acc, bad_first_ok) = grade_and_record_classification(
             snap,
             &mut store,
@@ -493,21 +571,21 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
             &box_poly(1.3, 1.3, 0.1),
         );
         assert!(!bad_first_ok && bad_first_acc == 0.0);
-        assert!(!grade_and_record_classification(
+        let (giant_acc, giant_ok) = grade_and_record_classification(
             snap,
             &mut store,
             301_001,
             14,
             &box_poly(0.5, 0.5, 0.5),
-        )
-        .1);
+        );
+        assert!(!giant_ok && giant_acc < 0.15);
         assert!(snap
             .seasons_and_campaigns
             .project_discovery_votes
             .get(&14)
             .is_none_or(|b| b.consensus_centroid.is_none()));
 
-        // P2 #2 regression: clustering 80 vertices near sample_target_center_norm(3) = [0.60, 0.68]
+        // P2 #2 regression: clustering 80 vertices near sample_target_center_norm(3)
         // via a hairline needle cannot pull area-weighted polygons_centroid away from [0.01..0.25]^2
         let [t3x, t3y] = sample_target_center_norm(3);
         let mut cheat_pts = vec![
@@ -526,7 +604,17 @@ fn grade_classification_handles_consensus_overrides_explicit_flags_and_payload_s
         cheat_pts.push([0.01, 0.25]);
         let cheat_centroid = polygons_centroid(std::slice::from_ref(&cheat_pts));
         assert!(cheat_centroid[0] < 0.20 && cheat_centroid[1] < 0.20, "got {cheat_centroid:?}");
-        assert!(!is_plausible_first_responder(&[cheat_pts], 3));
+        let (cheat_acc, cheat_ok) = grade_and_record_classification(
+            snap,
+            &mut store,
+            301_002,
+            3,
+            &polygons_to_pyrep(&[cheat_pts]),
+        );
+        assert!(
+            !cheat_ok && cheat_acc < 0.05,
+            "vertex-density hairline needle must fail standard IoU grading (got {cheat_acc}, {cheat_ok})"
+        );
 
         // P2 #3 regression: save_crowd_consensus_polygons bounds store.tasks at <= MAX_CACHED_TASKS
         for idx in 1000..1080 {
@@ -548,8 +636,7 @@ fn pve_103_malformed_submission_cannot_rubber_stamp_after_crowd_consensus() {
     repo.with_mut_snapshot(|snap| {
         let mut store = ProjectDiscoveryStore::default();
         let std_idx = 21;
-        let [sx, sy] = sample_target_center_norm(std_idx);
-        let good = polygons_to_pyrep(&[square_polygon(sx, sy, 0.12)]);
+        let good = polygons_to_pyrep(&dataset_reference_polygons(std_idx));
 
         // Two distinct accurate players establish crowd consensus (sets task_consensus_by_index = true).
         assert_eq!(
@@ -599,26 +686,20 @@ fn pve_104_unvoted_cache_inserts_preserve_crowd_consensus_and_eviction_blocks_fi
     repo.with_mut_snapshot(|snap| {
         let mut store = ProjectDiscoveryStore::default();
         let target_idx = 201;
-        let [tx, ty] = sample_target_center_norm(target_idx);
-        // Concave L-shape consensus polygon on task 201
-        let l_poly = vec![
-            [tx - 0.12, ty - 0.12],
-            [tx + 0.12, ty - 0.12],
-            [tx + 0.12, ty],
-            [tx, ty],
-            [tx, ty + 0.12],
-            [tx - 0.12, ty + 0.12],
-        ];
+        let gt_201 = dataset_reference_polygons(target_idx);
+        let gt_rep = polygons_to_pyrep(&gt_201);
+        // Two distinct accurate submitters reach quorum and persist crowd_consensus_polygons.
         assert_eq!(
-            grade_and_record_classification(
-                snap,
-                &mut store,
-                601,
-                target_idx,
-                &polygons_to_pyrep(std::slice::from_ref(&l_poly)),
-            ),
+            grade_and_record_classification(snap, &mut store, 601, target_idx, &gt_rep),
             (1.0, true)
         );
+        assert!(
+            load_crowd_consensus_polygons(&store, target_idx).is_none(),
+            "single submitter must not lock crowd_consensus_polygons alone"
+        );
+        let (acc_q2, ok_q2) =
+            grade_and_record_classification(snap, &mut store, 602, target_idx, &gt_rep);
+        assert!(ok_q2 && (acc_q2 - 1.0).abs() < 1e-9);
 
         // Fill remaining MAX_CACHED_TASKS - 1 slots with distinct crowd-consensus tasks.
         for offset in 1..(MAX_CACHED_TASKS as i64) {
@@ -639,19 +720,14 @@ fn pve_104_unvoted_cache_inserts_preserve_crowd_consensus_and_eviction_blocks_fi
             store.tasks.contains_key(&target_idx),
             "un-voted cache inserts must not evict crowd consensus task"
         );
-        let bucket = snap
-            .seasons_and_campaigns
-            .project_discovery_votes
-            .get(&target_idx)
-            .unwrap();
         assert_eq!(
-            load_crowd_consensus_polygons(&store, bucket, target_idx),
-            Some(vec![l_poly]),
-            "exact concave consensus polygon must survive un-voted cache churn"
+            load_crowd_consensus_polygons(&store, target_idx),
+            Some(gt_201),
+            "exact consensus polygon must survive un-voted cache churn"
         );
 
         // Even if >MAX_CACHED_TASKS distinct consensus tasks force eviction of task 201 from store.tasks,
-        // the vote bucket's consensus_centroid fallback prevents treating the next submitter as a first responder.
+        // curated offline dataset ground truth prevents any discordant submission from passing.
         save_crowd_consensus_polygons(
             &mut store,
             900,
@@ -660,7 +736,7 @@ fn pve_104_unvoted_cache_inserts_preserve_crowd_consensus_and_eviction_blocks_fi
         assert!(!store.tasks.contains_key(&target_idx));
         let discordant = polygons_to_pyrep(&[square_polygon(0.05, 0.05, 0.04)]);
         assert_eq!(
-            grade_and_record_classification(snap, &mut store, 602, target_idx, &discordant),
+            grade_and_record_classification(snap, &mut store, 603, target_idx, &discordant),
             (0.0, false)
         );
     });
@@ -672,8 +748,7 @@ fn pve_105_vote_buckets_dedup_per_character_and_cap_submissions_in_place() {
     repo.with_mut_snapshot(|snap| {
         let mut store = ProjectDiscoveryStore::default();
         let std_idx = 31;
-        let [sx, sy] = sample_target_center_norm(std_idx);
-        let good = polygons_to_pyrep(&[square_polygon(sx, sy, 0.12)]);
+        let good = polygons_to_pyrep(&dataset_reference_polygons(std_idx));
         let bad = polygons_to_pyrep(&[square_polygon(0.05, 0.05, 0.04)]);
 
         // Same character submitting repeatedly must deduplicate in place and cannot self-confirm consensus.
@@ -768,7 +843,7 @@ fn pve_106_107_161_163_control_rule_v24_schema_normalized_coords_and_prepared_io
 
     // PVE-161: PreparedSubmission grading matches direct compute_polygons_iou on control, concave, and grid fallback
     let ctrl_idx = 15;
-    let ctrl_ref = vec![control_solution_polygon(ctrl_idx)];
+    let ctrl_ref = control_solution_polygons(ctrl_idx);
     let [tx, ty] = sample_target_center_norm(ctrl_idx);
     let concave = vec![vec![
         [tx - 0.12, ty - 0.12],
@@ -792,9 +867,87 @@ fn pve_106_107_161_163_control_rule_v24_schema_normalized_coords_and_prepared_io
     assert!(prep_overlap.disjoint_triangulation.is_none());
     let (acc_o, ok_o) = evaluate_prepared_against_reference(
         &prep_overlap,
-        ctrl_idx,
-        &GradingReference::CrowdReference(ctrl_ref.clone()),
+        14,
+        &GradingReference::StandardWithGroundTruth(Some(dataset_reference_polygons(14))),
     );
-    assert!(ok_o);
-    assert!((acc_o - compute_polygons_iou(&overlap_polys, &ctrl_ref)).abs() < 1e-12);
+    assert!(!ok_o || acc_o >= STANDARD_IOU_ACCURACY_THRESHOLD);
+    let std_ref = dataset_reference_polygons(14);
+    let prep_single_std = prepare_submission(std_ref.clone());
+    let (acc_s, ok_s) = evaluate_prepared_against_reference(
+        &prep_single_std,
+        14,
+        &GradingReference::StandardWithGroundTruth(Some(std_ref.clone())),
+    );
+    assert!(ok_s && (acc_s - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn curated_standard_panels_reject_first_submitter_farming_polygons_and_reward_accurate_gates() {
+    use std::collections::HashSet;
+
+    let repo = WorldRepository::with_demo_seed();
+    repo.with_mut_snapshot(|snap| {
+        let mut store = ProjectDiscoveryStore::default();
+        let mut seen_uuids = HashSet::new();
+
+        for idx in 1..=25 {
+            let task = build_sample_task(idx, ACTIVE_PROJECT_ID, 0);
+            let payload: serde_json::Value =
+                serde_json::from_str(task.payload_json.as_deref().expect("payload_json"))
+                    .expect("valid payload JSON");
+            assert_eq!(
+                payload.get("dataset_source").and_then(|v| v.as_str()),
+                Some("evomu_offline_curated_flow_cytometry_v1")
+            );
+            assert_eq!(
+                payload.get("offline_mock_dataset").and_then(|v| v.as_bool()),
+                Some(true)
+            );
+            let uuid = payload["task_uuid"].as_str().expect("task_uuid").to_string();
+            assert!(
+                seen_uuids.insert(uuid),
+                "curated sample UUIDs must stay distinct across indices 1..=25 (dup at idx={idx})"
+            );
+
+            if is_control_task(idx) {
+                continue;
+            }
+
+            let [tx, ty] = sample_target_center_norm(idx);
+            let opp_x = if tx < 0.5 { 0.85 } else { 0.15 };
+            let opp_y = if ty < 0.5 { 0.85 } else { 0.15 };
+            let farming_candidates = [
+                ("full_canvas", square_polygon(0.5, 0.5, 0.5)),
+                ("oversized_box", square_polygon(0.5, 0.5, 0.40)),
+                ("tiny_square", square_polygon(tx, ty, 0.01)),
+                ("opposite_quadrant", square_polygon(opp_x, opp_y, 0.08)),
+                (
+                    "self_intersecting_bowtie",
+                    vec![
+                        [tx - 0.10, ty - 0.10],
+                        [tx + 0.10, ty + 0.10],
+                        [tx + 0.10, ty - 0.10],
+                        [tx - 0.10, ty + 0.10],
+                    ],
+                ),
+            ];
+            for (label, poly) in farming_candidates {
+                let rep = polygons_to_pyrep(&[poly]);
+                let (acc, ok) = grade_and_record_classification(snap, &mut store, 910, idx, &rep);
+                assert!(
+                    !ok && acc < STANDARD_IOU_ACCURACY_THRESHOLD,
+                    "standard curated panel idx={idx} must reject first-submitter farm `{label}` (got acc={acc}, ok={ok})"
+                );
+            }
+
+            let gt_rep = polygons_to_pyrep(&dataset_reference_polygons(idx));
+            let (acc_gt, ok_gt) =
+                grade_and_record_classification(snap, &mut store, 911, idx, &gt_rep);
+            assert!(
+                ok_gt && (acc_gt - 1.0).abs() < 1e-9,
+                "standard curated panel idx={idx} must accept curated ground truth (got acc={acc_gt}, ok={ok_gt})"
+            );
+        }
+        assert_eq!(seen_uuids.len(), 25);
+    });
 }

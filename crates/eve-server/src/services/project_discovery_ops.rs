@@ -1,7 +1,10 @@
-//! V24 Project Discovery sample catalog, geometric gate grading,
+//! V24 Project Discovery offline curated task builder, geometric 2D gate grading,
 //! and multi-player consensus persistence helpers.
 #![forbid(unsafe_code)]
 
+use crate::services::project_discovery::dataset::{
+    self, OFFLINE_DATASET_SOURCE, SAMPLE_IMAGE_PIXEL_EXTENT, V24_TRAINING_SAMPLES,
+};
 use crate::services::project_discovery::{
     ProjectDiscoveryStore, ProjectDiscoveryTaskData, ACTIVE_PROJECT_ID,
 };
@@ -9,19 +12,13 @@ use eve_db::WorldStateSnapshot;
 use eve_proto::PyRep;
 use std::collections::HashMap;
 
-/// Authentic V24 tutorial sample UUIDs from `projectdiscovery/client/projects/covid/gameplaymodes/tutorial/{twogates,tryuntilpass}.pyj`.
-const V24_TRAINING_SAMPLE_UUIDS: [&str; 5] = [
-    "ed134308-e080-49bc-be56-169a5f839c96",
-    "be362d8b-4ff4-448b-877f-23b8c2cb4fe0",
-    "eb4c6403-e878-43cf-a009-9c8c566ae90f",
-    "21cbef0c-684e-4a4c-b1fe-be6e24d894c2",
-    "ff9f9a21-954b-4c1c-9a54-16b21cf17670",
-];
-
+pub use crate::services::project_discovery::dataset::{
+    dataset_reference_polygons, sample_uuid_for_index,
+};
 pub use eve_db::TaskVoteBucket;
 
 /// Control task cadence: every 5th sample (`task_idx % CONTROL_TASK_INTERVAL == 0`) is graded
-/// against deterministic `control_solution_polygon(task_idx)` rather than crowd consensus.
+/// strictly against curated `control_solution_polygons(task_idx)` rather than crowd consensus.
 pub const CONTROL_TASK_INTERVAL: i64 = 5;
 
 /// Returns `true` when `task_idx` is a control task graded against ground truth.
@@ -29,25 +26,9 @@ pub fn is_control_task(task_idx: i64) -> bool {
     task_idx % CONTROL_TASK_INTERVAL == 0
 }
 
-/// Deterministic UUID-v4 style identifier for flow cytometry sample indices.
-pub fn sample_uuid_for_index(task_idx: i64) -> String {
-    let u = task_idx.unsigned_abs().wrapping_add(1);
-    let p1 = (u.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as u32;
-    let p2 = (u.wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 16) as u16;
-    let p3 = (0x4000u16) | (((u.wrapping_mul(0x94D0_49BB_1331_11EB) >> 20) as u16) & 0x0FFF);
-    let p4 = (0x8000u16) | (((u.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 24) as u16) & 0x3FFF);
-    let p5 = u.wrapping_mul(0xA5A3_5625_E514_57A9) & 0xFFFF_FFFF_FFFF;
-    format!("{p1:08x}-{p2:04x}-{p3:04x}-{p4:04x}-{p5:012x}")
-}
-
-/// Normalized `[0.0..=1.0]` primary Lymphocyte cluster center for sample `task_idx`.
-pub fn sample_target_center_norm(task_idx: i64) -> [f64; 2] {
-    let ux = ((task_idx.unsigned_abs().wrapping_mul(73)).wrapping_add(19) % 50) as f64 / 100.0;
-    let uy = ((task_idx.unsigned_abs().wrapping_mul(41)).wrapping_add(23) % 50) as f64 / 100.0;
-    [0.22 + ux, 0.22 + uy]
-}
-
-/// Build an authentic flow cytometry sample task with normalized & pixel-space PBMC gate geometry.
+/// Build an offline curated flow cytometry sample task with explicit offline provenance metadata,
+/// local `evomu-offline://` asset URIs, multi-population cluster descriptors, and control gate truth.
+/// `url` preserves the virtual V24 RPC routing handle resolved locally in `get_data_from_url`.
 pub fn build_sample_task(
     task_idx: i64,
     project_id: &str,
@@ -58,13 +39,27 @@ pub fn build_sample_task(
     } else {
         "standard"
     };
+    let sample = dataset::offline_dataset_sample(task_idx);
     let sample_uuid = sample_uuid_for_index(task_idx);
-    let [nx, ny] = sample_target_center_norm(task_idx);
-    let c1_x = (nx * SAMPLE_IMAGE_PIXEL_EXTENT).round();
-    let c1_y = (ny * SAMPLE_IMAGE_PIXEL_EXTENT).round();
-    let c2_x = (((nx + 0.28).min(0.88)) * SAMPLE_IMAGE_PIXEL_EXTENT).round();
-    let c2_y = (((ny + 0.24).min(0.88)) * SAMPLE_IMAGE_PIXEL_EXTENT).round();
     let url = format!("https://projectdiscovery.eveonline.com/{project_id}/tasks/{task_idx}");
+    let (image_uri, thumb_uri) = dataset::offline_asset_uris(project_id, &sample_uuid);
+
+    let clusters_json: Vec<serde_json::Value> = sample
+        .clusters
+        .iter()
+        .map(|cluster| {
+            let cx = (cluster.center_norm[0] * SAMPLE_IMAGE_PIXEL_EXTENT).round();
+            let cy = (cluster.center_norm[1] * SAMPLE_IMAGE_PIXEL_EXTENT).round();
+            serde_json::json!({
+                "id": cluster.id,
+                "name": cluster.name,
+                "center_norm": cluster.center_norm,
+                "center": [cx, cy],
+                "radius": cluster.radius_px,
+                "events": cluster.events
+            })
+        })
+        .collect();
 
     let mut payload = serde_json::json!({
         "task_id": format!("task_{task_idx}"),
@@ -75,33 +70,27 @@ pub fn build_sample_task(
         "samples": samples,
         "fetch_count": 0,
         "task_type": task_type,
+        "dataset_source": OFFLINE_DATASET_SOURCE,
+        "offline_mock_dataset": true,
         "experiment": {
-            "cell_type": "Peripheral Blood Mononuclear Cells (PBMC)",
-            "fluorophores": ["FITC", "PE", "PerCP-Cy5.5", "APC"],
-            "markers": ["CD3", "CD4", "CD8", "CD19"],
-            "panel_id": format!("PANEL-{project_id}-{task_idx:04}")
+            "cell_type": sample.cell_type,
+            "fluorophores": sample.fluorophores,
+            "markers": sample.markers,
+            "panel_id": format!("{}-{task_idx:04}", sample.panel_code)
         },
         "assets": {
-            "image_url": format!("https://projectdiscovery.eveonline.com/assets/{project_id}/{sample_uuid}.png"),
-            "thumbnail_url": format!("https://projectdiscovery.eveonline.com/assets/{project_id}/{sample_uuid}_thumb.png")
+            "image_url": image_uri,
+            "thumbnail_url": thumb_uri
         },
         "gate_template": {
-            "channels": ["FSC-A", "SSC-A"],
+            "channels": sample.channels,
             "min_vertices": 3,
             "max_vertices": 12
         },
-        "clusters": [
-            {"id": 1, "name": "Lymphocytes", "center_norm": [nx, ny], "center": [c1_x, c1_y], "radius": 48.0, "events": 4500},
-            {"id": 2, "name": "Monocytes", "center": [c2_x, c2_y], "radius": 40.0, "events": 1800}
-        ]
+        "clusters": clusters_json
     });
     if task_type == "control" {
-        payload["control_solution"] = serde_json::json!([
-            [nx - 0.12, ny - 0.12],
-            [nx + 0.12, ny - 0.12],
-            [nx + 0.12, ny + 0.12],
-            [nx - 0.12, ny + 0.12]
-        ]);
+        payload["control_solution"] = serde_json::json!(sample.ground_truth_polygons);
     }
 
     ProjectDiscoveryTaskData {
@@ -116,22 +105,38 @@ pub fn build_sample_task(
     }
 }
 
-/// Build an authentic V24 tutorial training task using real `twogates.pyj` / `tryuntilpass.pyj` sample UUIDs
-/// and multi-vertex PBMC polygon ground truth.
+/// Build a curated V24 tutorial training task using real `twogates.pyj` / `tryuntilpass.pyj`
+/// sample UUIDs, multi-vertex cytometry gate solutions, and offline training URIs.
 pub fn build_training_task_response(task_num: i64, current_level: i64) -> PyRep {
-    let idx = usize::try_from(task_num.saturating_sub(1)).unwrap_or(0);
-    let sample_uuid = V24_TRAINING_SAMPLE_UUIDS
-        .get(idx)
-        .map(|s| (*s).to_string())
-        .unwrap_or_else(|| sample_uuid_for_index(task_num.saturating_add(10_000)));
-    let [nx, ny] = sample_target_center_norm(task_num);
-    let poly_pts = vec![
-        PyRep::List(vec![PyRep::Real(nx - 0.10), PyRep::Real(ny - 0.10)]),
-        PyRep::List(vec![PyRep::Real(nx + 0.10), PyRep::Real(ny - 0.10)]),
-        PyRep::List(vec![PyRep::Real(nx + 0.10), PyRep::Real(ny + 0.10)]),
-        PyRep::List(vec![PyRep::Real(nx - 0.10), PyRep::Real(ny + 0.10)]),
-    ];
-    let solution = PyRep::List(vec![PyRep::List(poly_pts)]);
+    let idx = usize::try_from(task_num.saturating_sub(1)).ok();
+    let (sample_uuid, raw_polys): (String, Vec<Vec<[f64; 2]>>) = match idx
+        .and_then(|i| V24_TRAINING_SAMPLES.get(i))
+    {
+        Some(training) => (
+            training.sample_uuid.to_string(),
+            training
+                .ground_truth_polygons
+                .iter()
+                .map(|poly| poly.to_vec())
+                .collect(),
+        ),
+        None => (
+            sample_uuid_for_index(task_num.saturating_add(10_000)),
+            dataset_reference_polygons(task_num),
+        ),
+    };
+    let solution = PyRep::List(
+        raw_polys
+            .into_iter()
+            .map(|poly| {
+                PyRep::List(
+                    poly.into_iter()
+                        .map(|[x, y]| PyRep::List(vec![PyRep::Real(x), PyRep::Real(y)]))
+                        .collect(),
+                )
+            })
+            .collect(),
+    );
     PyRep::keyval([
         ("task_id", PyRep::String(sample_uuid.clone())),
         ("taskId", PyRep::String(sample_uuid.clone())),
@@ -140,20 +145,21 @@ pub fn build_training_task_response(task_num: i64, current_level: i64) -> PyRep 
         ("task_number", PyRep::Integer(task_num)),
         ("project_id", PyRep::String(ACTIVE_PROJECT_ID.into())),
         ("solution", solution),
-        (
-            "url",
-            PyRep::String(format!(
-                "https://projectdiscovery.eveonline.com/{ACTIVE_PROJECT_ID}/training/{sample_uuid}"
-            )),
-        ),
+        ("url", PyRep::String(dataset::offline_training_uri(&sample_uuid))),
     ])
 }
 
-/// Minimum 2D polygon IoU required to consider a classification accurate.
+/// Minimum 2D polygon IoU required to consider a control classification accurate.
 pub const CONTROL_IOU_ACCURACY_THRESHOLD: f64 = 0.35;
-const SAMPLE_IMAGE_PIXEL_EXTENT: f64 = 512.0;
-const CONTROL_HALF_EXTENT: f64 = 0.12;
+/// Stricter 2D polygon IoU threshold enforced on standard tasks against curated ground truth
+/// to block oversized/loose bounding-box farming.
+pub const STANDARD_IOU_ACCURACY_THRESHOLD: f64 = 0.50;
+/// Minimum distinct accurate characters required before locking crowd consensus on a standard task.
+pub const CROWD_CONSENSUS_MIN_VOTES: usize = 2;
 const MIN_POLYGON_AREA_NORM: f64 = 1e-7;
+/// Maximum normalized union area accepted for any valid flow-cytometry gate submission;
+/// blocks whole-canvas / oversized bounding-box farming before computing IoU.
+const MAX_GATE_TOTAL_AREA_NORM: f64 = 0.55;
 const MAX_SUBMITTED_COORD_ABS: f64 = 1e6;
 const MAX_POLYGONS_PER_SUBMISSION: usize = 32;
 const MAX_VERTICES_PER_POLYGON: usize = 256;
@@ -163,9 +169,6 @@ const MAX_PAYLOAD_DEPTH: usize = 8;
 pub(crate) const MAX_CACHED_TASKS: usize = 64;
 pub(crate) const MAX_VOTE_SUBMISSIONS_PER_TASK: usize = 64;
 const CENTROID_GRID_SAMPLES: usize = 64;
-const FIRST_RESPONDER_MIN_AREA_NORM: f64 = 5e-4;
-const FIRST_RESPONDER_MAX_AREA_NORM: f64 = 0.50;
-const FIRST_RESPONDER_MAX_CENTER_DIST: f64 = 0.65;
 const CANVAS_BOUNDS_MIN: f64 = -0.05;
 const CANVAS_BOUNDS_MAX: f64 = 1.05;
 const PIP_GRID_SAMPLES: usize = 160;
@@ -177,19 +180,9 @@ const POLYGON_CONTAINER_KEY: &str = "polygons";
 const POLYGON_VERTICES_KEY: &str = "vertices";
 const CROWD_CONSENSUS_POLYGONS_KEY: &str = "crowd_consensus_polygons";
 
-/// Canonical normalized `[0.0..=1.0]` ground-truth gate square for sample `task_idx`.
-pub fn control_solution_polygon(task_idx: i64) -> Vec<[f64; 2]> {
-    let [nx, ny] = sample_target_center_norm(task_idx);
-    square_polygon(nx, ny, CONTROL_HALF_EXTENT)
-}
-
-fn square_polygon(cx: f64, cy: f64, half: f64) -> Vec<[f64; 2]> {
-    vec![
-        [cx - half, cy - half],
-        [cx + half, cy - half],
-        [cx + half, cy + half],
-        [cx - half, cy + half],
-    ]
+/// Canonical normalized `[0.0..=1.0]` ground-truth gate polygon(s) for control sample `task_idx`.
+pub fn control_solution_polygons(task_idx: i64) -> Vec<Vec<[f64; 2]>> {
+    dataset_reference_polygons(task_idx)
 }
 
 fn dist_sq(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -453,22 +446,6 @@ pub(crate) fn extract_submission_polygons(rep: &PyRep) -> Option<Vec<Vec<[f64; 2
     Some(out)
 }
 
-#[cfg(test)]
-pub(crate) fn polygons_to_pyrep(polys: &[Vec<[f64; 2]>]) -> PyRep {
-    PyRep::List(
-        polys
-            .iter()
-            .map(|poly| {
-                PyRep::List(
-                    poly.iter()
-                        .map(|&[x, y]| PyRep::Tuple(vec![PyRep::Real(x), PyRep::Real(y)]))
-                        .collect(),
-                )
-            })
-            .collect(),
-    )
-}
-
 fn point_in_or_on_ccw_triangle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
     cross_2d(a, b, p) >= -1e-12
         && cross_2d(b, c, p) >= -1e-12
@@ -611,14 +588,6 @@ fn ear_clip_triangulate_simple(poly: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 3]>> 
         return None;
     }
     Some(tris)
-}
-
-#[cfg(test)]
-fn ear_clip_triangulate(poly: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 3]>> {
-    if poly.len() > 3 && polygon_has_self_intersection(poly) {
-        return None;
-    }
-    ear_clip_triangulate_simple(poly)
 }
 
 fn bbox_of_points(pts: &[[f64; 2]]) -> [f64; 4] {
@@ -841,30 +810,6 @@ fn compute_triangulated_iou(
     }
 }
 
-/// Compute exact 2D Intersection-over-Union (`[0.0..=1.0]`) between submitted gate polygons and
-/// reference gate polygons using ear-clipping triangulation + Sutherland-Hodgman clipping +
-/// shoelace area, falling back to even-odd point-in-polygon grid integration for overlapping or
-/// self-intersecting gates.
-#[cfg(test)]
-pub fn compute_polygons_iou(sub_polys: &[Vec<[f64; 2]>], ref_polys: &[Vec<[f64; 2]>]) -> f64 {
-    if sub_polys.is_empty() || ref_polys.is_empty() {
-        return 0.0;
-    }
-    let (Some(sb), Some(rb)) = (polygons_bbox(sub_polys), polygons_bbox(ref_polys)) else {
-        return 0.0;
-    };
-    if !bboxes_overlap(sb, rb) {
-        return 0.0;
-    }
-    if let (Some((tris_a, area_a)), Some((tris_b, area_b))) = (
-        triangulate_disjoint_set(sub_polys),
-        triangulate_disjoint_set(ref_polys),
-    ) {
-        return compute_triangulated_iou(&tris_a, area_a, &tris_b, area_b);
-    }
-    compute_polygons_iou_grid(sub_polys, ref_polys)
-}
-
 fn compute_prepared_iou(sub: &PreparedSubmission, ref_polys: &[Vec<[f64; 2]>]) -> f64 {
     if sub.polys.is_empty() || ref_polys.is_empty() {
         return 0.0;
@@ -985,12 +930,6 @@ fn polygons_centroid_with_intersection_flag(
     }
 }
 
-#[cfg(test)]
-fn polygons_centroid(polys: &[Vec<[f64; 2]>]) -> [f64; 2] {
-    let any_self_intersection = polys.iter().any(|poly| polygon_has_self_intersection(poly));
-    polygons_centroid_with_intersection_flag(polys, any_self_intersection)
-}
-
 /// Precomputed geometric properties of a cleaned submission so self-intersection checks,
 /// ear-clipping triangulation, union area, and centroid are computed once outside any DB lock.
 #[derive(Debug, Clone)]
@@ -1027,67 +966,34 @@ pub(crate) fn prepare_submission(polys: Vec<Vec<[f64; 2]>>) -> PreparedSubmissio
     }
 }
 
-fn is_plausible_first_responder_prepared(sub: &PreparedSubmission, task_idx: i64) -> bool {
-    if sub.any_self_intersection {
-        return false;
-    }
-    if !(FIRST_RESPONDER_MIN_AREA_NORM..=FIRST_RESPONDER_MAX_AREA_NORM).contains(&sub.total_area) {
-        return false;
-    }
-    let [sx, sy] = sub.centroid;
-    let [tx, ty] = sample_target_center_norm(task_idx);
-    let dist_target = ((sx - tx).powi(2) + (sy - ty).powi(2)).sqrt();
-    dist_target <= FIRST_RESPONDER_MAX_CENTER_DIST
-}
-
-#[cfg(test)]
-fn is_plausible_first_responder(polys: &[Vec<[f64; 2]>], task_idx: i64) -> bool {
-    let prepared = prepare_submission(polys.to_vec());
-    is_plausible_first_responder_prepared(&prepared, task_idx)
-}
-
 /// Snapshot of the reference state used to grade a task outside the global write lock.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum GradingReference {
     /// Explicit admin `/pd consensus <idx> <bool>` override (`false`, or `true` with no votes yet).
     ExplicitOverride(bool),
-    /// Deterministic control task (`is_control_task(idx)`).
+    /// Deterministic control task (`is_control_task(idx)`) graded against curated offline ground truth.
     Control,
-    /// Standard task with existing crowd consensus polygons (or centroid-square fallback).
-    CrowdReference(Vec<Vec<[f64; 2]>>),
-    /// Standard task with no established crowd consensus yet (first responder candidate).
-    FirstResponder,
+    /// Standard task graded against the curated offline dataset's ground-truth polygon(s) and,
+    /// once `>= CROWD_CONSENSUS_MIN_VOTES` accurate characters agree, confirmed crowd polygons.
+    StandardWithGroundTruth(Option<Vec<Vec<[f64; 2]>>>),
 }
 
 fn load_crowd_consensus_polygons(
     store: &ProjectDiscoveryStore,
-    bucket: &TaskVoteBucket,
     req_task_index: i64,
 ) -> Option<Vec<Vec<[f64; 2]>>> {
-    if let Some(task) = store.tasks.get(&req_task_index) {
-        if let Some(ref raw_json) = task.payload_json {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
-                if let Some(poly_val) = val.get(CROWD_CONSENSUS_POLYGONS_KEY) {
-                    if let Ok(raw_polys) =
-                        serde_json::from_value::<Vec<Vec<[f64; 2]>>>(poly_val.clone())
-                    {
-                        if !raw_polys.is_empty() && raw_polys.len() <= MAX_POLYGONS_PER_SUBMISSION {
-                            let cleaned: Option<Vec<Vec<[f64; 2]>>> = raw_polys
-                                .iter()
-                                .map(|poly| clean_single_polygon(poly))
-                                .collect();
-                            if let Some(polys) = cleaned {
-                                return Some(polys);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let task = store.tasks.get(&req_task_index)?;
+    let raw_json = task.payload_json.as_ref()?;
+    let val = serde_json::from_str::<serde_json::Value>(raw_json).ok()?;
+    let poly_val = val.get(CROWD_CONSENSUS_POLYGONS_KEY)?;
+    let raw_polys = serde_json::from_value::<Vec<Vec<[f64; 2]>>>(poly_val.clone()).ok()?;
+    if raw_polys.is_empty() || raw_polys.len() > MAX_POLYGONS_PER_SUBMISSION {
+        return None;
     }
-    bucket
-        .consensus_centroid
-        .map(|[cx, cy]| vec![square_polygon(cx, cy, CONTROL_HALF_EXTENT)])
+    raw_polys
+        .iter()
+        .map(|poly| clean_single_polygon(poly))
+        .collect()
 }
 
 fn task_has_crowd_consensus(task: &ProjectDiscoveryTaskData) -> bool {
@@ -1204,13 +1110,15 @@ pub(crate) fn snapshot_grading_reference_parts(
     if is_control_task(req_task_index) {
         return GradingReference::Control;
     }
-    if let Some(ref_polys) = votes
-        .get(&req_task_index)
-        .and_then(|b| load_crowd_consensus_polygons(store, b, req_task_index))
-    {
-        return GradingReference::CrowdReference(ref_polys);
-    }
-    GradingReference::FirstResponder
+    let confirmed_crowd = votes.get(&req_task_index).and_then(|b| {
+        let acc_count = b.submissions.iter().filter(|s| s.2).count();
+        if acc_count >= CROWD_CONSENSUS_MIN_VOTES {
+            load_crowd_consensus_polygons(store, req_task_index)
+        } else {
+            None
+        }
+    });
+    GradingReference::StandardWithGroundTruth(confirmed_crowd)
 }
 
 pub(crate) fn snapshot_grading_reference(
@@ -1236,21 +1144,44 @@ pub(crate) fn evaluate_prepared_against_reference(
             (sample_acc, *consensus)
         }
         GradingReference::Control => {
-            let ref_polys = vec![control_solution_polygon(req_task_index)];
+            // Self-intersecting, degenerate, or oversized (>55% canvas) polygons fail immediately
+            // so double-wound loops and full-canvas farming cannot pass IoU.
+            if sub.any_self_intersection
+                || !sub.total_area.is_finite()
+                || sub.total_area <= MIN_POLYGON_AREA_NORM
+                || sub.total_area > MAX_GATE_TOTAL_AREA_NORM
+            {
+                return (0.0, false);
+            }
+            let ref_polys = control_solution_polygons(req_task_index);
             let iou = compute_prepared_iou(sub, &ref_polys);
             let accurate = iou >= CONTROL_IOU_ACCURACY_THRESHOLD;
             (iou, accurate)
         }
-        GradingReference::CrowdReference(ref_polys) => {
-            let iou = compute_prepared_iou(sub, ref_polys);
-            let accurate = iou >= CONTROL_IOU_ACCURACY_THRESHOLD;
-            (iou, accurate)
-        }
-        GradingReference::FirstResponder => {
-            if is_plausible_first_responder_prepared(sub, req_task_index) {
-                (1.0, true)
+        GradingReference::StandardWithGroundTruth(crowd_opt) => {
+            if sub.any_self_intersection
+                || !sub.total_area.is_finite()
+                || sub.total_area <= MIN_POLYGON_AREA_NORM
+                || sub.total_area > MAX_GATE_TOTAL_AREA_NORM
+            {
+                return (0.0, false);
+            }
+            // Grade against curated offline dataset ground truth first so no first submitter can
+            // rubber-stamp 1.0 or hijack consensus with an arbitrary plausible-area polygon.
+            let gt_polys = dataset_reference_polygons(req_task_index);
+            let iou_gt = compute_prepared_iou(sub, &gt_polys);
+            if iou_gt < STANDARD_IOU_ACCURACY_THRESHOLD {
+                return (iou_gt, false);
+            }
+            if let Some(crowd_polys) = crowd_opt {
+                let iou_crowd = compute_prepared_iou(sub, crowd_polys);
+                if iou_crowd < CONTROL_IOU_ACCURACY_THRESHOLD {
+                    return (iou_gt.min(iou_crowd), false);
+                }
+                let combined = (0.5 * (iou_gt + iou_crowd)).clamp(0.0, 1.0);
+                (combined, true)
             } else {
-                (0.0, false)
+                (iou_gt, true)
             }
         }
     }
@@ -1278,41 +1209,115 @@ pub(crate) fn record_graded_submission(
             record_bucket_vote(bucket, char_id, sub.centroid, accurate);
             (iou, accurate)
         }
-        GradingReference::CrowdReference(_) => {
+        GradingReference::StandardWithGroundTruth(_) => {
             let (iou, accurate) = grade;
             let bucket = votes.entry(req_task_index).or_default();
             let newly_accurate = record_bucket_vote(bucket, char_id, sub.centroid, accurate);
             if accurate {
-                let acc_count = bucket.submissions.iter().filter(|s| s.2).count().max(1) as f64;
+                let acc_count = bucket.submissions.iter().filter(|s| s.2).count().max(1);
                 if newly_accurate {
                     if let Some([cx, cy]) = bucket.consensus_centroid {
+                        let count_f = acc_count as f64;
                         bucket.consensus_centroid = Some([
-                            (cx * (acc_count - 1.0) + sub.centroid[0]) / acc_count,
-                            (cy * (acc_count - 1.0) + sub.centroid[1]) / acc_count,
+                            (cx * (count_f - 1.0) + sub.centroid[0]) / count_f,
+                            (cy * (count_f - 1.0) + sub.centroid[1]) / count_f,
                         ]);
                     } else {
                         bucket.consensus_centroid = Some(sub.centroid);
                     }
                 }
-                if acc_count >= 2.0 {
+                // Require at least CROWD_CONSENSUS_MIN_VOTES distinct accurate characters before
+                // persisting crowd consensus so a single player cannot lock or seed a task alone.
+                if acc_count >= CROWD_CONSENSUS_MIN_VOTES {
+                    let has_saved_crowd = store
+                        .tasks
+                        .get(&req_task_index)
+                        .is_some_and(task_has_crowd_consensus);
+                    if !has_saved_crowd {
+                        save_crowd_consensus_polygons(store, req_task_index, &sub.polys);
+                    }
                     store.task_consensus_by_index.insert(req_task_index, true);
                 }
             }
             (iou, accurate)
         }
-        GradingReference::FirstResponder => {
-            let (_, plausible) = grade;
-            let bucket = votes.entry(req_task_index).or_default();
-            record_bucket_vote(bucket, char_id, sub.centroid, plausible);
-            if plausible {
-                bucket.consensus_centroid = Some(sub.centroid);
-                save_crowd_consensus_polygons(store, req_task_index, &sub.polys);
-                (1.0, true)
-            } else {
-                (0.0, false)
-            }
-        }
     }
+}
+
+#[cfg(test)]
+pub use crate::services::project_discovery::dataset::sample_target_center_norm;
+
+/// Primary normalized `[0.0..=1.0]` ground-truth gate polygon for sample `task_idx`.
+#[cfg(test)]
+pub fn control_solution_polygon(task_idx: i64) -> Vec<[f64; 2]> {
+    dataset_reference_polygons(task_idx)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+fn square_polygon(cx: f64, cy: f64, half: f64) -> Vec<[f64; 2]> {
+    vec![
+        [cx - half, cy - half],
+        [cx + half, cy - half],
+        [cx + half, cy + half],
+        [cx - half, cy + half],
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn polygons_to_pyrep(polys: &[Vec<[f64; 2]>]) -> PyRep {
+    PyRep::List(
+        polys
+            .iter()
+            .map(|poly| {
+                PyRep::List(
+                    poly.iter()
+                        .map(|&[x, y]| PyRep::Tuple(vec![PyRep::Real(x), PyRep::Real(y)]))
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+fn ear_clip_triangulate(poly: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 3]>> {
+    if poly.len() > 3 && polygon_has_self_intersection(poly) {
+        return None;
+    }
+    ear_clip_triangulate_simple(poly)
+}
+
+/// Compute exact 2D Intersection-over-Union (`[0.0..=1.0]`) between submitted gate polygons and
+/// reference gate polygons using ear-clipping triangulation + Sutherland-Hodgman clipping +
+/// shoelace area, falling back to even-odd point-in-polygon grid integration for overlapping or
+/// self-intersecting gates.
+#[cfg(test)]
+pub fn compute_polygons_iou(sub_polys: &[Vec<[f64; 2]>], ref_polys: &[Vec<[f64; 2]>]) -> f64 {
+    if sub_polys.is_empty() || ref_polys.is_empty() {
+        return 0.0;
+    }
+    let (Some(sb), Some(rb)) = (polygons_bbox(sub_polys), polygons_bbox(ref_polys)) else {
+        return 0.0;
+    };
+    if !bboxes_overlap(sb, rb) {
+        return 0.0;
+    }
+    if let (Some((tris_a, area_a)), Some((tris_b, area_b))) = (
+        triangulate_disjoint_set(sub_polys),
+        triangulate_disjoint_set(ref_polys),
+    ) {
+        return compute_triangulated_iou(&tris_a, area_a, &tris_b, area_b);
+    }
+    compute_polygons_iou_grid(sub_polys, ref_polys)
+}
+
+#[cfg(test)]
+fn polygons_centroid(polys: &[Vec<[f64; 2]>]) -> [f64; 2] {
+    let any_self_intersection = polys.iter().any(|poly| polygon_has_self_intersection(poly));
+    polygons_centroid_with_intersection_flag(polys, any_self_intersection)
 }
 
 #[cfg(test)]
