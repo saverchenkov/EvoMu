@@ -94,14 +94,14 @@ pub(super) fn collect_expired_disconnected_ships_filtered(
             .cloned()
             .collect()
     });
-    let mut extensions: Vec<(i64, u64)> = Vec::new();
+    let mut extensions: Vec<(i64, i64, u64, u64)> = Vec::new();
     let mut expired: Vec<DisconnectedShipEntry> = Vec::new();
     for mut disc in active {
         let hold_until =
             compute_disconnect_hold_until_unix(ctx, disc.solar_system_id, disc.ship_id, now_unix);
         let eff_remove = disc.remove_at_unix.max(hold_until);
         if eff_remove > disc.remove_at_unix {
-            extensions.push((disc.char_id, eff_remove));
+            extensions.push((disc.char_id, disc.ship_id, disc.disconnected_at_unix, eff_remove));
             disc.remove_at_unix = eff_remove;
         }
         if now_unix >= eff_remove {
@@ -110,9 +110,11 @@ pub(super) fn collect_expired_disconnected_ships_filtered(
     }
     if !extensions.is_empty() {
         with_mut_sp6_state(&ctx.db, |st| {
-            for (cid, eff_remove) in extensions {
+            for (cid, sid, disconnected_at, eff_remove) in extensions {
                 if let Some(d) = st.disconnected_ships.get_mut(&cid) {
-                    d.remove_at_unix = d.remove_at_unix.max(eff_remove);
+                    if d.ship_id == sid && d.disconnected_at_unix == disconnected_at {
+                        d.remove_at_unix = d.remove_at_unix.max(eff_remove);
+                    }
                 }
             }
         });
@@ -349,17 +351,18 @@ pub(super) fn finalize_expired_disconnected_ship(
                     ctx.invalidate_ship_fitting_cache_only(disc.ship_id);
                 }
                 if !deact.active_mods.is_empty() {
-                    let live_actor_mods: std::collections::HashSet<i64> = handle_opt
-                        .as_ref()
-                        .map(|h| {
-                            h.view()
-                                .active_module_cycles()
-                                .iter()
-                                .filter(|c| c.ship_id == disc.ship_id)
-                                .map(|c| c.module_id)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let mut live_actor_mods: std::collections::HashSet<i64> =
+                        std::collections::HashSet::new();
+                    for (_, handle) in ctx.systems.active_system_handles() {
+                        for c in handle
+                            .view()
+                            .active_module_cycles()
+                            .iter()
+                            .filter(|c| c.ship_id == disc.ship_id)
+                        {
+                            live_actor_mods.insert(c.module_id);
+                        }
+                    }
                     let stale_mods: Vec<i64> = deact
                         .active_mods
                         .iter()

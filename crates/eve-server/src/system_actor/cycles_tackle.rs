@@ -253,6 +253,7 @@ fn realign_scaled_field(
     scaled: f64,
     base: &mut Option<f64>,
     mult: f64,
+    has_mult: bool,
     floor: f64,
     prev: Option<(f64, Option<f64>, f64)>,
 ) {
@@ -262,35 +263,46 @@ fn realign_scaled_field(
     let target = (scaled / mult.max(1e-6)).max(floor);
     match prev {
         None => {
-            if (cur_base - target).abs() > 1e-6 {
-                *base = Some(target);
+            if !has_mult && (scaled - cur_base).abs() > 1e-6 {
+                *base = Some(scaled.max(floor));
             }
         }
         Some((prev_scaled, prev_base, prev_mult)) => {
-            if (mult - prev_mult).abs() > 1e-9 || (scaled - prev_scaled).abs() <= 1e-6 {
+            let base_unchanged = prev_base.is_some_and(|pb| (pb - cur_base).abs() <= 1e-6);
+            if !base_unchanged {
                 return;
             }
-            let base_unchanged = prev_base.is_some_and(|pb| (pb - cur_base).abs() <= 1e-6);
-            if base_unchanged && (cur_base - target).abs() > 1e-6 {
-                *base = Some(target);
+            let prev_had_mult = (prev_mult - 1.0).abs() > 1e-9;
+            if (scaled - prev_scaled).abs() > 1e-6 {
+                if (cur_base - target).abs() > 1e-6 {
+                    *base = Some(target);
+                }
+            } else if !has_mult && !prev_had_mult && (scaled - cur_base).abs() > 1e-6 {
+                *base = Some(scaled.max(floor));
             }
         }
     }
 }
 
-fn sig_mult_total(cs: &CombatState) -> f64 {
-    (cs.module_sig_multiplier
+fn sig_mult_total(cs: &CombatState) -> (bool, f64) {
+    let has_sig_mults = (cs.module_sig_multiplier - 1.0).abs() > 1e-6
+        || cs.mjfg_sig_multiplier.is_some()
+        || cs.tp_sig_multiplier.is_some()
+        || cs.external_sig_multiplier.is_some()
+        || cs.cloud_sig_multiplier.is_some()
+        || cs.env_sig_multiplier.is_some();
+    let mult = (cs.module_sig_multiplier
         * cs.mjfg_sig_multiplier.unwrap_or(1.0)
         * cs.tp_sig_multiplier.unwrap_or(1.0)
         * cs.external_sig_multiplier.unwrap_or(1.0)
         * cs.cloud_sig_multiplier.unwrap_or(1.0)
         * cs.env_sig_multiplier.unwrap_or(1.0))
-    .max(1e-6)
+    .max(1e-6);
+    (has_sig_mults, mult)
 }
 
-/// Realigns `cs.base_*` when a whole-struct `set_combat_state` supplies a scaled value differing
-/// from `base_* * mult`, or when an in-place mutator changed a scaled field directly without a
-/// multiplier change or pending attribute recompute (`#584`, `RT-44`).
+/// Realigns `cs.base_*` when a new unmultiplied state supplies `scaled != base_*`, or when an
+/// update mutates a scaled field directly with `base_*` untouched and no pending recompute (`#584`, `RT-44`).
 pub(in crate::system_actor) fn realign_scaled_combat_baselines(
     prev_opt: Option<&CombatState>,
     cs: &mut CombatState,
@@ -304,6 +316,7 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         cs.max_shield_hp,
         &mut cs.base_max_shield_hp,
         shield_m,
+        cs.env_max_shield_multiplier.is_some(),
         0.0,
         prev_opt.map(|p| {
             (
@@ -318,6 +331,7 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         cs.max_armor_hp,
         &mut cs.base_max_armor_hp,
         armor_m,
+        cs.env_max_armor_multiplier.is_some(),
         0.0,
         prev_opt.map(|p| {
             (
@@ -331,6 +345,7 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         cs.max_structure_hp,
         &mut cs.base_max_structure_hp,
         1.0,
+        false,
         0.0,
         prev_opt.map(|p| (p.max_structure_hp, p.base_max_structure_hp, 1.0)),
     );
@@ -339,6 +354,7 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         cs.max_capacitor,
         &mut cs.base_max_capacitor,
         cap_m,
+        cs.env_max_cap_multiplier.is_some(),
         0.0,
         prev_opt.map(|p| {
             (
@@ -353,6 +369,7 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
         cs.capacitor_recharge_time_ms,
         &mut cs.base_capacitor_recharge_time_ms,
         cap_rech_m,
+        cs.cloud_cap_recharge_multiplier.is_some(),
         0.0,
         prev_opt.map(|p| {
             (
@@ -362,13 +379,14 @@ pub(in crate::system_actor) fn realign_scaled_combat_baselines(
             )
         }),
     );
-    let sig_m = sig_mult_total(cs);
+    let (has_sig_mults, sig_m) = sig_mult_total(cs);
     realign_scaled_field(
         cs.signature_radius,
         &mut cs.base_signature_radius,
         sig_m,
+        has_sig_mults,
         1.0,
-        prev_opt.map(|p| (p.signature_radius, p.base_signature_radius, sig_mult_total(p))),
+        prev_opt.map(|p| (p.signature_radius, p.base_signature_radius, sig_mult_total(p).1)),
     );
 }
 
@@ -428,7 +446,7 @@ pub(crate) fn set_combat_state_in_actor_collecting(
     }
     let mut cs = combat_state;
     let prev_opt = ballpark.combat_states.get(&ball_id);
-    realign_scaled_combat_baselines(None, &mut cs, false);
+    realign_scaled_combat_baselines(prev_opt, &mut cs, false);
     if let Some(ball) = ballpark.balls.get(&ball_id) {
         cs.capture_missing_baselines(ball);
     }
@@ -913,9 +931,9 @@ pub(crate) fn handle_add_module_cycle_collecting(
 pub(in crate::system_actor) fn validate_add_module_cycle_preconditions(
     ballpark: &Ballpark,
     active_module_cycles: &[ActiveModuleCycle],
+    baseline_provenance_opt: Option<&HashMap<BallId, CombatBaselineProvenance>>,
     cycle: &mut ActiveModuleCycle,
     replace_existing_cycle: bool,
-    allow_unhydrated_cap_fill: bool,
 ) -> Result<(), String> {
     if !replace_existing_cycle {
         if let Some(existing) = active_module_cycles
@@ -950,10 +968,15 @@ pub(in crate::system_actor) fn validate_add_module_cycle_preconditions(
     }
     if cycle.cap_need_per_cycle > 0.0 {
         if let Some(cs) = ballpark.combat_states.get(&cycle.ship_id) {
+            let allow_unhydrated = super::activation_ops::allows_unhydrated_cap_fill(
+                baseline_provenance_opt,
+                cycle.ship_id,
+                cs,
+            );
             let (proj_cap, _) = projected_capacitor_values_with_unhydrated(
                 cs,
                 cycle.effective_max_capacitor,
-                allow_unhydrated_cap_fill && cs.base_max_capacitor.is_none(),
+                allow_unhydrated,
             );
             if proj_cap < cycle.cap_need_per_cycle {
                 return Err("Insufficient capacitor to activate module".to_string());
@@ -978,16 +1001,12 @@ pub(in crate::system_actor) fn handle_add_module_cycle_with_options_collecting(
     mut baseline_provenance_opt: Option<&mut HashMap<BallId, CombatBaselineProvenance>>,
     post_unlock: &mut super::post_unlock::PostUnlockOps,
 ) -> Result<(f64, f64), String> {
-    let cap_prov_allows_fill = baseline_provenance_opt.as_deref().is_none_or(|map| {
-        map.get(&cycle.ship_id)
-            .is_none_or(|p| p.max_capacitor == BaselineProvenance::Uninitialized)
-    });
     validate_add_module_cycle_preconditions(
         ballpark,
         active_module_cycles,
+        baseline_provenance_opt.as_deref(),
         &mut cycle,
         replace_existing_cycle,
-        cap_prov_allows_fill,
     )?;
     // Remove any existing mutadaptive-spool or replaced cycle for this (ship_id, module_id) before re-adding.
     if let Some(pos) = active_module_cycles
@@ -1001,8 +1020,14 @@ pub(in crate::system_actor) fn handle_add_module_cycle_with_options_collecting(
         cycles::cleanup_removed_module_cycle_collecting(ballpark, &prev, db_opt, post_unlock);
     }
     if cycle.effective_max_capacitor.is_some() {
+        let allow_unhydrated = ballpark.combat_states.get(&cycle.ship_id).is_some_and(|cs| {
+            super::activation_ops::allows_unhydrated_cap_fill(
+                baseline_provenance_opt.as_deref(),
+                cycle.ship_id,
+                cs,
+            )
+        });
         if let Some(cs) = ballpark.combat_states.get_mut(&cycle.ship_id) {
-            let allow_unhydrated = cap_prov_allows_fill && cs.base_max_capacitor.is_none();
             let (proj_cap, proj_max_cap) = projected_capacitor_values_with_unhydrated(
                 cs,
                 cycle.effective_max_capacitor,

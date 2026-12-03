@@ -257,11 +257,9 @@ impl Ballpark {
 
         self.clear_movement_entry_protections(ball_id);
 
-        let mut goto_event: Option<(DestinyEvent, crate::ballpark::OwnerGotoDelivery)> = None;
+        let mut goto_event: Option<DestinyEvent> = None;
         let mut mode_events: Vec<DestinyEvent> = Vec::new();
         let mut extra_events: Vec<DestinyEvent> = Vec::new();
-        let owner_has_undrained_goto =
-            self.has_undrained_goto_for_observer(ball_id, ball_id);
         self.warp_accel_entered_tick.remove(&ball_id);
         let ball = self.balls.get_mut(&ball_id).unwrap();
         if cancelling_align_warp {
@@ -273,15 +271,10 @@ impl Ballpark {
                     ball_id,
                     direction: direction.to_array(),
                 };
-                // Push when the owner has no undelivered heading ahead of a barrier; coalesce in
-                // place to the latest heading when an earlier echo is still queued (`#1078`, `RT-105`).
-                let owner_delivery = if owner_has_undrained_goto {
-                    crate::ballpark::OwnerGotoDelivery::Coalesce
-                } else {
-                    crate::ballpark::OwnerGotoDelivery::Push
-                };
+                // Push when no undelivered heading is queued ahead of a barrier; coalesce in place
+                // to the latest heading otherwise (`#1078`, `RT-105`).
                 Self::coalesce_or_push_goto(&mut self.pending_events, ball_id, &ev);
-                goto_event = Some((ev, owner_delivery));
+                goto_event = Some(ev);
             }
             MovementMode::Follow { target_id, range } => {
                 if ball.speed_fraction <= 0.0 {
@@ -360,9 +353,9 @@ impl Ballpark {
         if cancelling_align_warp {
             self.emit_warp_cancelled_events(ball_id);
         }
-        if let Some((ev, owner_delivery)) = goto_event {
+        if let Some(ev) = goto_event {
             if let Some(&gid) = self.ball_grid_ids.get(&ball_id) {
-                self.queue_or_coalesce_goto_for_grid_observers(gid, ball_id, &ev, owner_delivery);
+                self.queue_or_coalesce_goto_for_grid_observers(gid, ball_id, &ev);
             }
         }
         for ev in mode_events {

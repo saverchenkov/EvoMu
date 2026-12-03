@@ -63,17 +63,12 @@ pub(in crate::system_actor) fn handle_activate_module_cycle_atomic(
         )?;
     }
 
-    let cap_prov_allows_fill = exec_ctx
-        .actor_st
-        .combat_baseline_provenance
-        .get(&ship_id)
-        .is_none_or(|p| p.max_capacitor == BaselineProvenance::Uninitialized);
     cycles_tackle::validate_add_module_cycle_preconditions(
         exec_ctx.ballpark,
         &exec_ctx.actor_st.active_module_cycles,
+        Some(&exec_ctx.actor_st.combat_baseline_provenance),
         &mut request.cycle,
         request.replace_existing_cycle,
-        cap_prov_allows_fill,
     )?;
 
     let is_activating_cloak = super::protection::is_cloak_cycle(&request.cycle);
@@ -746,10 +741,20 @@ pub(in crate::system_actor) fn init_provenance_for_spawn_combat_state(
             def.capacitor_recharge_time_ms,
         ),
     };
-    if prov == CombatBaselineProvenance::default() {
-        provenance_map.remove(&ball_id);
-    } else {
-        provenance_map.insert(ball_id, prov);
+    provenance_map.insert(ball_id, prov);
+}
+
+/// Returns `true` when `ball_id` still has an unhydrated (`Uninitialized`) capacitor baseline
+/// and may adopt a module cycle's or fit's `effective_max_capacitor` (`RT-44`).
+/// Falls back to `cs.base_max_capacitor.is_none()` only when provenance tracking is absent.
+pub(in crate::system_actor) fn allows_unhydrated_cap_fill(
+    provenance_map_opt: Option<&HashMap<BallId, CombatBaselineProvenance>>,
+    ball_id: BallId,
+    cs: &eve_destiny::CombatState,
+) -> bool {
+    match provenance_map_opt.and_then(|m| m.get(&ball_id)) {
+        Some(p) => p.max_capacitor == BaselineProvenance::Uninitialized,
+        None => cs.base_max_capacitor.is_none(),
     }
 }
 
@@ -761,7 +766,7 @@ pub(in crate::system_actor) fn update_provenance_for_combat_state_write(
     ball_kinematics: Option<(f64, f64, f64)>,
 ) {
     if is_default_combat_baselines(incoming) {
-        provenance_map.remove(&ball_id);
+        provenance_map.insert(ball_id, CombatBaselineProvenance::default());
         return;
     }
     let Some(prev) = prev_opt else {
@@ -856,7 +861,7 @@ pub(in crate::system_actor) fn update_provenance_for_combat_state_write(
 fn commit_combat_state_update(
     exec_ctx: &mut ActorExecCtx<'_>,
     ball_id: BallId,
-    combat_state: eve_destiny::CombatState,
+    mut combat_state: eve_destiny::CombatState,
 ) {
     let prev_opt = exec_ctx.ballpark.combat_states.get(&ball_id).cloned();
     let ball_kinematics = exec_ctx
@@ -864,13 +869,15 @@ fn commit_combat_state_update(
         .balls
         .get(&ball_id)
         .map(|b| (b.max_velocity, b.mass, b.inertia));
-    update_provenance_for_combat_state_write(
-        &mut exec_ctx.actor_st.combat_baseline_provenance,
-        ball_id,
-        prev_opt.as_ref(),
-        &combat_state,
-        ball_kinematics,
-    );
+    let reset_to_default = is_default_combat_baselines(&combat_state);
+    if prev_opt.is_none() || reset_to_default {
+        cycles_tackle::realign_scaled_combat_baselines(prev_opt.as_ref(), &mut combat_state, false);
+        init_provenance_for_spawn_combat_state(
+            &mut exec_ctx.actor_st.combat_baseline_provenance,
+            ball_id,
+            &combat_state,
+        );
+    }
     let deact_guard = super::protection::read_deact_hook(exec_ctx);
     cycles_tackle::set_combat_state_in_actor_collecting(
         exec_ctx.solar_system_id,
@@ -885,6 +892,19 @@ fn commit_combat_state_update(
         combat_state,
         exec_ctx.post_unlock_ops,
     );
+    if let Some(ref prev) = prev_opt {
+        if !reset_to_default {
+            if let Some(final_cs) = exec_ctx.ballpark.combat_states.get(&ball_id) {
+                update_provenance_for_combat_state_write(
+                    &mut exec_ctx.actor_st.combat_baseline_provenance,
+                    ball_id,
+                    Some(prev),
+                    final_cs,
+                    ball_kinematics,
+                );
+            }
+        }
+    }
     sync_ball_protection_in_actor(exec_ctx.ballpark, exec_ctx.actor_st, ball_id);
     super::protection::sync_positions_in_actor(exec_ctx);
 }
@@ -983,15 +1003,13 @@ fn handle_commit_lancer_activation_atomic(
 
     let cap_cost = request.cap_cost;
     if cap_cost > 0.0 {
-        let cap_prov = exec_ctx
-            .actor_st
-            .combat_baseline_provenance
-            .get(&ship_id)
-            .map(|p| p.max_capacitor);
         if let Some(cs) = exec_ctx.ballpark.combat_states.get(&ship_id) {
             let eff_cap_max = effective_cap_max_for_ball(exec_ctx.actor_st, ship_id, cs);
-            let allow_unhydrated =
-                cap_prov.is_none_or(|p| p == BaselineProvenance::Uninitialized) && cs.base_max_capacitor.is_none();
+            let allow_unhydrated = allows_unhydrated_cap_fill(
+                Some(&exec_ctx.actor_st.combat_baseline_provenance),
+                ship_id,
+                cs,
+            );
             let (proj_cap, proj_max_cap) =
                 cycles_tackle::projected_capacitor_values_with_unhydrated(cs, eff_cap_max, allow_unhydrated);
             if proj_cap + 1e-4 < cap_cost {
@@ -1055,21 +1073,25 @@ fn handle_add_capacitor_clamped(
     if !exec_ctx.ballpark.balls.contains_key(&ball_id) {
         return Err(format!("Ball {ball_id} is not in space"));
     }
-    let cap_prov = exec_ctx
-        .actor_st
-        .combat_baseline_provenance
-        .get(&ball_id)
-        .map(|p| p.max_capacitor);
     let eff_cap_max = exec_ctx
         .ballpark
         .combat_states
         .get(&ball_id)
         .and_then(|cs| effective_cap_max_for_ball(exec_ctx.actor_st, ball_id, cs));
+    let allow_unhydrated = exec_ctx
+        .ballpark
+        .combat_states
+        .get(&ball_id)
+        .is_some_and(|cs| {
+            allows_unhydrated_cap_fill(
+                Some(&exec_ctx.actor_st.combat_baseline_provenance),
+                ball_id,
+                cs,
+            )
+        });
     let Some(cs) = exec_ctx.ballpark.combat_states.get_mut(&ball_id) else {
         return Err(format!("Ball {ball_id} has no combat state"));
     };
-    let allow_unhydrated =
-        cap_prov.is_none_or(|p| p == BaselineProvenance::Uninitialized) && cs.base_max_capacitor.is_none();
     let (_, proj_max_cap) =
         cycles_tackle::projected_capacitor_values_with_unhydrated(cs, eff_cap_max, allow_unhydrated);
     if eff_cap_max.is_some() {
@@ -1530,7 +1552,7 @@ impl SystemHandle {
     /// Returns active cycle module IDs currently running on `ship_id` (`#1342`).
     pub fn active_cycle_module_ids_for_ship(&self, ship_id: BallId) -> Vec<ItemId> {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| c.ship_id == ship_id)
             .map(|c| c.module_id)
@@ -1545,7 +1567,7 @@ impl SystemHandle {
         exclude_module: Option<(BallId, ItemId)>,
     ) -> Vec<super::ActiveModuleCycle> {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| {
                 (c.target_id == Some(ball_id) || c.ship_id == ball_id)
@@ -1558,7 +1580,7 @@ impl SystemHandle {
     /// Returns `true` if `ship_id` has an active module cycle granting self-EWAR immunity (`#1342`).
     pub fn has_self_ewar_immune_cycle(&self, ship_id: BallId) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.self_ewar_immune)
     }

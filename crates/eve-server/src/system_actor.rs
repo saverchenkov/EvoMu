@@ -5440,6 +5440,18 @@ impl SystemRegistry {
             )
         };
         sync_ball_positions(&initial_ballpark, &ball_positions, &scrambled_balls);
+        for (&bid, cs) in &initial_ballpark.combat_states {
+            if !initial_actor_state
+                .combat_baseline_provenance
+                .contains_key(&bid)
+            {
+                activation_ops::init_provenance_for_spawn_combat_state(
+                    &mut initial_actor_state.combat_baseline_provenance,
+                    bid,
+                    cs,
+                );
+            }
+        }
         celestials::update_system_hibernation_flag(&initial_actor_state, &initial_ballpark, 0);
         protection::sync_all_protection_registry_in_actor(&initial_ballpark, &mut initial_actor_state);
         let initial_view = SystemView::from_ballpark(

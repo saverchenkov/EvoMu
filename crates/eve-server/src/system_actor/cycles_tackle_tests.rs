@@ -4009,19 +4009,36 @@ async fn fit_projection_baseline_provenance_handles_equal_refits_magic_overrides
     };
 
     // 1. Module hydration before fit projection (ModuleCapHydration, not ExternalOverride)
-    // is cleanly replaced when the first FitProjection arrives (even if cap < 250 or == 250).
+    // allows activation with `cap_need_per_cycle > 250.0` default cap, persists across
+    // `try_recompute_combat_attributes`, and is cleanly replaced when the first FitProjection
+    // arrives (even if cap < 250 or == 250).
     handle
         .add_module_cycle(ActiveModuleCycle {
             ship_id,
             module_id: mod_id,
             module_type_id: 484,
             duration_s: 5.0,
+            cap_need_per_cycle: 400.0,
             effective_max_capacitor: Some(600.0),
             ..Default::default()
         })
         .await
         .unwrap();
-    assert!((handle.get_combat_state(ship_id).await.unwrap().unwrap().max_capacitor - 600.0).abs() < 1e-6);
+    let cs_hydrated = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_hydrated.max_capacitor - 600.0).abs() < 1e-6);
+    assert!((cs_hydrated.base_max_capacitor.unwrap() - 600.0).abs() < 1e-6);
+    assert!((cs_hydrated.capacitor - 200.0).abs() < 1e-6);
+    assert!(handle.try_recompute_combat_attributes(ship_id, |cs| {
+        cs.env_max_cap_multiplier = Some(1.5);
+    }));
+    let cs_hydrated_env = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_hydrated_env.max_capacitor - 900.0).abs() < 1e-6);
+    assert!(handle.try_recompute_combat_attributes(ship_id, |cs| {
+        cs.env_max_cap_multiplier = None;
+    }));
+    let cs_hydrated_restored = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_hydrated_restored.max_capacitor - 600.0).abs() < 1e-6);
+    assert!((cs_hydrated_restored.base_max_capacitor.unwrap() - 600.0).abs() < 1e-6);
     assert!(handle.apply_fit_projection(ship_id, mk_proj(1, 587, 320.0, 400.0, 90_000.0)).await);
     let cs1 = handle.get_combat_state(ship_id).await.unwrap().unwrap();
     assert!((cs1.base_max_capacitor.unwrap() - 320.0).abs() < 1e-6);
@@ -4161,4 +4178,80 @@ async fn fit_projection_baseline_provenance_handles_equal_refits_magic_overrides
     assert!((synced_ball_b.max_velocity - 380.0).abs() < 1e-6);
     assert!((synced_ball_b.mass - 1_150_000.0).abs() < 1e-6);
     assert!((synced_ball_b.inertia - 2.2).abs() < 1e-6);
+
+    // 7. `capture_missing_baselines(&ball)` via `modify_combat_state` on an actual un-captured
+    // `CombatState::default()` (`base_* == None` -> `Some(ball.*)`) must leave provenance
+    // `Uninitialized` so the first FitProjection still applies hull baselines.
+    let ship_c: BallId = 920_103;
+    handle.spawn_ball(make_tackle_ball(ship_c, 587, DVec3::new(2_000.0, 0.0, 0.0))).await.unwrap();
+    handle.test_with_ballpark_mut_async(move |bp| {
+        bp.combat_states.insert(ship_c, CombatState::default());
+    }).await;
+    let c_ball = make_tackle_ball(ship_c, 587, DVec3::new(2_000.0, 0.0, 0.0));
+    handle.modify_combat_state(ship_c, move |cs| {
+        cs.capture_missing_baselines(&c_ball);
+    }).await.unwrap();
+    assert!(handle.apply_fit_projection(ship_c, mk_proj(1, 587, 410.0, 650.0, 75_000.0)).await);
+    let cs_c = handle.get_combat_state(ship_c).await.unwrap().unwrap();
+    assert!((cs_c.base_max_velocity.unwrap() - 350.0).abs() < 1e-6);
+    assert!((cs_c.base_mass.unwrap() - 1_200_000.0).abs() < 1e-6);
+    assert!((cs_c.base_inertia.unwrap() - 2.5).abs() < 1e-6);
+    assert!((cs_c.base_max_shield_hp.unwrap() - 650.0).abs() < 1e-6);
+
+    // 8. `modify_combat_state` and `set_combat_state` apply/clear multipliers and update `base_*`
+    // WITHOUT manually invoking `cs.recompute_combat_attributes()` inside the closure, both on an
+    // existing state and on an initial `set_combat_state` with active multipliers.
+    handle.modify_combat_state(ship_c, |cs| {
+        cs.env_max_shield_multiplier = Some(1.5);
+    }).await.unwrap();
+    let mc1 = handle.get_combat_state(ship_c).await.unwrap().unwrap();
+    assert!((mc1.base_max_shield_hp.unwrap() - 650.0).abs() < 1e-6);
+    assert!((mc1.max_shield_hp - 975.0).abs() < 1e-6);
+
+    handle.modify_combat_state(ship_c, |cs| {
+        cs.env_max_shield_multiplier = None;
+    }).await.unwrap();
+    let mc2 = handle.get_combat_state(ship_c).await.unwrap().unwrap();
+    assert!((mc2.base_max_shield_hp.unwrap() - 650.0).abs() < 1e-6);
+    assert!((mc2.max_shield_hp - 650.0).abs() < 1e-6);
+
+    handle.set_combat_state(
+        ship_c,
+        CombatState {
+            env_max_shield_multiplier: Some(1.5),
+            ..mc2.clone()
+        },
+    ).await.unwrap();
+    let sc1 = handle.get_combat_state(ship_c).await.unwrap().unwrap();
+    assert!((sc1.base_max_shield_hp.unwrap() - 650.0).abs() < 1e-6);
+    assert!((sc1.max_shield_hp - 975.0).abs() < 1e-6);
+
+    handle.modify_combat_state(ship_c, |cs| {
+        cs.base_max_shield_hp = Some(500.0);
+    }).await.unwrap();
+    let mc3 = handle.get_combat_state(ship_c).await.unwrap().unwrap();
+    assert!((mc3.base_max_shield_hp.unwrap() - 500.0).abs() < 1e-6);
+    assert!((mc3.max_shield_hp - 750.0).abs() < 1e-6);
+    // Explicit base override while multiplier is active survives equal-baseline FitProjection.
+    assert!(handle.apply_fit_projection(ship_c, mk_proj(1, 587, 410.0, 650.0, 75_000.0)).await);
+    let mc4 = handle.get_combat_state(ship_c).await.unwrap().unwrap();
+    assert!((mc4.base_max_shield_hp.unwrap() - 500.0).abs() < 1e-6);
+    assert!((mc4.max_shield_hp - 750.0).abs() < 1e-6);
+
+    // Initial `set_combat_state` (`prev_opt == None`) with active multiplier keeps `base_*` and scales.
+    let ship_d: BallId = 920_104;
+    handle.spawn_ball(make_tackle_ball(ship_d, 587, DVec3::new(3_000.0, 0.0, 0.0))).await.unwrap();
+    handle.set_combat_state(
+        ship_d,
+        CombatState {
+            max_shield_hp: 400.0,
+            shield_hp: 400.0,
+            base_max_shield_hp: Some(400.0),
+            env_max_shield_multiplier: Some(1.5),
+            ..CombatState::default()
+        },
+    ).await.unwrap();
+    let sc_d = handle.get_combat_state(ship_d).await.unwrap().unwrap();
+    assert!((sc_d.base_max_shield_hp.unwrap() - 400.0).abs() < 1e-6);
+    assert!((sc_d.max_shield_hp - 600.0).abs() < 1e-6);
 }

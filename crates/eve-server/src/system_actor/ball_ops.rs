@@ -2266,7 +2266,6 @@ fn spawn_ball_in_actor(ctx: &mut BallOpsCtx<'_>, ball: Ball) -> Result<u64, Stri
         ball_id,
     );
     ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
-    ctx.actor_st.ship_despawn_epochs.remove(&ball_id);
     if let Some(tokens) = ctx.ball_spawn_tokens.as_deref_mut() {
         tokens.remove(&ball_id);
     }
