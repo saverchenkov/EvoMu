@@ -1157,6 +1157,73 @@ fn handle_commit_lancer_activation_atomic(
     })
 }
 
+#[derive(Clone, Copy)]
+struct BallCapProjection {
+    eff_cap_max: Option<f64>,
+    allow_unhydrated: bool,
+    proj_cap: f64,
+    proj_max_cap: f64,
+    hydrate_full_cap: bool,
+}
+
+fn project_ball_capacitor(
+    actor_st: &SystemActorState,
+    ballpark: &eve_destiny::Ballpark,
+    ball_id: BallId,
+) -> Option<BallCapProjection> {
+    let cs = ballpark.combat_states.get(&ball_id)?;
+    let eff_cap_max = effective_cap_max_for_ball(actor_st, ball_id, cs);
+    let allow_unhydrated = allows_unhydrated_cap_fill(
+        Some(&actor_st.combat_baseline_provenance),
+        ball_id,
+        cs,
+    );
+    let (proj_cap, proj_max_cap) = cycles_tackle::projected_capacitor_values_with_unhydrated(
+        cs,
+        eff_cap_max,
+        allow_unhydrated,
+    );
+    let hydrate_full_cap = eff_cap_max.is_some()
+        && (!cs.capacitor.is_finite()
+            || (allow_unhydrated
+                && cs.max_capacitor.is_finite()
+                && cs.max_capacitor > 0.0
+                && (cs.max_capacitor - cs.capacitor).abs() <= 1e-6));
+    Some(BallCapProjection {
+        eff_cap_max,
+        allow_unhydrated,
+        proj_cap,
+        proj_max_cap,
+        hydrate_full_cap,
+    })
+}
+
+fn apply_ball_cap_hydration(
+    provenance_map: &mut HashMap<BallId, CombatBaselineProvenance>,
+    ball_id: BallId,
+    cs: &mut eve_destiny::CombatState,
+    proj: BallCapProjection,
+    apply_full_cap_fill: bool,
+) -> bool {
+    if proj.eff_cap_max.is_none() {
+        return false;
+    }
+    cs.max_capacitor = proj.proj_max_cap;
+    if apply_full_cap_fill && proj.hydrate_full_cap {
+        cs.capacitor = proj.proj_cap;
+    }
+    if proj.allow_unhydrated {
+        let env_c = cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
+        cs.base_max_capacitor = Some((proj.proj_max_cap / env_c).max(0.0));
+        provenance_map
+            .entry(ball_id)
+            .or_default()
+            .max_capacitor = BaselineProvenance::ModuleCapHydration;
+        return true;
+    }
+    false
+}
+
 fn handle_add_capacitor_clamped(
     exec_ctx: &mut ActorExecCtx<'_>,
     ball_id: BallId,
@@ -1165,41 +1232,20 @@ fn handle_add_capacitor_clamped(
     if !exec_ctx.ballpark.balls.contains_key(&ball_id) {
         return Err(format!("Ball {ball_id} is not in space"));
     }
-    let eff_cap_max = exec_ctx
-        .ballpark
-        .combat_states
-        .get(&ball_id)
-        .and_then(|cs| effective_cap_max_for_ball(exec_ctx.actor_st, ball_id, cs));
-    let allow_unhydrated = exec_ctx
-        .ballpark
-        .combat_states
-        .get(&ball_id)
-        .is_some_and(|cs| {
-            allows_unhydrated_cap_fill(
-                Some(&exec_ctx.actor_st.combat_baseline_provenance),
-                ball_id,
-                cs,
-            )
-        });
+    let Some(proj) = project_ball_capacitor(exec_ctx.actor_st, exec_ctx.ballpark, ball_id) else {
+        return Err(format!("Ball {ball_id} has no combat state"));
+    };
     let Some(cs) = exec_ctx.ballpark.combat_states.get_mut(&ball_id) else {
         return Err(format!("Ball {ball_id} has no combat state"));
     };
-    let (_, proj_max_cap) =
-        cycles_tackle::projected_capacitor_values_with_unhydrated(cs, eff_cap_max, allow_unhydrated);
-    if eff_cap_max.is_some() {
-        cs.max_capacitor = proj_max_cap;
-        if allow_unhydrated {
-            let env_c = cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_max_capacitor = Some((proj_max_cap / env_c).max(0.0));
-            exec_ctx
-                .actor_st
-                .combat_baseline_provenance
-                .entry(ball_id)
-                .or_default()
-                .max_capacitor = BaselineProvenance::ModuleCapHydration;
-        }
-    }
-    let ceiling = proj_max_cap.max(cs.capacitor).max(0.0);
+    let _ = apply_ball_cap_hydration(
+        &mut exec_ctx.actor_st.combat_baseline_provenance,
+        ball_id,
+        cs,
+        proj,
+        false,
+    );
+    let ceiling = proj.proj_max_cap.max(cs.capacitor).max(0.0);
     if delta > 0.0 {
         cs.capacitor = (cs.capacitor + delta).min(ceiling);
     }
@@ -1218,28 +1264,39 @@ fn handle_add_capacitor_clamped(
 }
 
 /// Shared non-recomputing capacitor mutation helper that preserves overcharged pools above
-/// `max_capacitor` (unlike `commit_combat_state_update`, which invokes `recompute_ball_attributes`).
+/// `max_capacitor` (unlike `commit_combat_state_update`, which invokes `recompute_ball_attributes`)
+/// while applying RT-44 unhydrated capacitor baseline and provenance hydration.
 fn mutate_capacitor_preserving_overcharge<R, E>(
     exec_ctx: &mut ActorExecCtx<'_>,
     ball_id: BallId,
-    op: impl FnOnce(&mut eve_destiny::CombatState, f64) -> Result<(bool, R), E>,
+    op: impl FnOnce(f64, f64) -> Result<(bool, f64, R), E>,
 ) -> Option<Result<R, E>> {
     if !exec_ctx.ballpark.balls.contains_key(&ball_id) {
         return None;
     }
-    let eff_cap_max = exec_ctx
-        .ballpark
-        .combat_states
-        .get(&ball_id)
-        .and_then(|cs| effective_cap_max_for_ball(exec_ctx.actor_st, ball_id, cs));
-    let cs = exec_ctx.ballpark.combat_states.get_mut(&ball_id)?;
-    let (_, proj_max_cap) = cycles_tackle::projected_capacitor_values(cs, eff_cap_max);
-    if eff_cap_max.is_some() {
-        cs.max_capacitor = proj_max_cap;
-    }
-    match op(cs, proj_max_cap) {
-        Ok((persist, val)) => {
-            if persist && exec_ctx.actor_st.db_opt.is_some() {
+    let proj = project_ball_capacitor(exec_ctx.actor_st, exec_ctx.ballpark, ball_id)?;
+    let cur_cap = {
+        let cs = exec_ctx.ballpark.combat_states.get(&ball_id)?;
+        if proj.hydrate_full_cap {
+            proj.proj_cap
+        } else if cs.capacitor.is_finite() {
+            cs.capacitor
+        } else {
+            0.0
+        }
+    };
+    match op(cur_cap, proj.proj_max_cap) {
+        Ok((persist, next_cap, val)) => {
+            let cs = exec_ctx.ballpark.combat_states.get_mut(&ball_id)?;
+            let hydrated = apply_ball_cap_hydration(
+                &mut exec_ctx.actor_st.combat_baseline_provenance,
+                ball_id,
+                cs,
+                proj,
+                true,
+            );
+            cs.capacitor = next_cap;
+            if (persist || hydrated) && exec_ctx.actor_st.db_opt.is_some() {
                 exec_ctx.post_unlock_ops.push_ship_combat_hp(post_unlock::CombatHpDbUpdate {
                     ball_id,
                     combat_state: cs.clone(),
@@ -1261,15 +1318,16 @@ fn handle_try_debit_capacitor_unclamped(
     if !amount.is_finite() || amount < 0.0 {
         return Err(format!("Invalid non-negative capacitor debit amount: {amount}"));
     }
-    Ok(mutate_capacitor_preserving_overcharge(exec_ctx, ball_id, |cs, _| {
-        if cs.capacitor + 1e-4 < amount {
-            return Err(cs.capacitor);
+    Ok(mutate_capacitor_preserving_overcharge(exec_ctx, ball_id, |cur_cap, _| {
+        if cur_cap + 1e-4 < amount {
+            return Err(cur_cap);
         }
-        let prev_cap = cs.capacitor;
-        if amount > 0.0 {
-            cs.capacitor = (prev_cap - amount).max(0.0);
-        }
-        Ok((amount > 0.0, prev_cap))
+        let next_cap = if amount > 0.0 {
+            (cur_cap - amount).max(0.0)
+        } else {
+            cur_cap
+        };
+        Ok((amount > 0.0, next_cap, cur_cap))
     }))
 }
 
@@ -1285,12 +1343,14 @@ fn handle_add_capacitor_with_ceiling(
     if !ceiling_floor.is_finite() {
         return Err(format!("Invalid capacitor ceiling floor: {ceiling_floor}"));
     }
-    match mutate_capacitor_preserving_overcharge(exec_ctx, ball_id, |cs, proj_max_cap| {
-        let ceiling = proj_max_cap.max(cs.capacitor).max(ceiling_floor).max(0.0);
-        if delta > 0.0 {
-            cs.capacitor = (cs.capacitor + delta).min(ceiling);
-        }
-        Ok::<_, ()>((delta > 0.0, cs.capacitor))
+    match mutate_capacitor_preserving_overcharge(exec_ctx, ball_id, |cur_cap, proj_max_cap| {
+        let ceiling = proj_max_cap.max(cur_cap).max(ceiling_floor).max(0.0);
+        let next_cap = if delta > 0.0 {
+            (cur_cap + delta).min(ceiling)
+        } else {
+            cur_cap
+        };
+        Ok::<_, ()>((delta > 0.0, next_cap, next_cap))
     }) {
         Some(Ok(updated)) => Ok(updated),
         Some(Err(())) => unreachable!("capacitor ceiling addition does not return Err"),
