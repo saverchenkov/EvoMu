@@ -6148,6 +6148,10 @@ def _classify_flight_entry_reach(mc: Dict[str, Any]) -> Tuple[bool, bool, bool]:
 
 
 class PlaytesterBugOracle:
+    MAX_SESSION_UNSEQ_ENTRY_REFS: int = 4096
+    SYNC_SCRIPT_TIMEOUT_SEC: float = 30.0
+    DEFAULT_FLUSH_TIMEOUT_SEC: float = SYNC_SCRIPT_TIMEOUT_SEC + 5.0
+
     def __init__(
         self,
         worktree_dir: Path,
@@ -6155,12 +6159,19 @@ class PlaytesterBugOracle:
         memory: PlaytesterMemory,
         sync_github: bool = True,
         async_write: bool = False,
+        *,
+        sync_script_timeout: float = SYNC_SCRIPT_TIMEOUT_SEC,
+        max_session_unseq_entry_refs: int = MAX_SESSION_UNSEQ_ENTRY_REFS,
     ):
         self.worktree_dir = worktree_dir
         self.bug_queue_dir = bug_queue_dir
         self.memory = memory
         self.sync_github = sync_github
         self.async_write = bool(async_write)
+        self._sync_script_timeout: float = max(1.0, float(sync_script_timeout))
+        self._max_session_unseq_entry_refs: int = max(1, int(max_session_unseq_entry_refs))
+        self.last_sync_returncode: Optional[int] = None
+        self.last_sync_error: Optional[str] = None
         self._traceback_offset = 0
         self._server_log_offset = 0
         self._last_stale_at_action = 0
@@ -6177,7 +6188,7 @@ class PlaytesterBugOracle:
         self._session_gateway_transport_error_count: int = 0
         self._session_flight_seqs_seen: set = set()
         self._session_unseq_entry_ids: set[int] = set()
-        self._session_unseq_entry_refs: List[Dict[str, Any]] = []
+        self._session_unseq_entry_refs: deque[Dict[str, Any]] = deque()
         self._session_client_boot_build: Optional[int] = None
         self._session_server_boot_build: Optional[int] = _read_server_boot_build(self.worktree_dir)
         self._write_queue: Optional["queue.Queue[Optional[Tuple[Path, Dict[str, Any], bool]]]"] = None
@@ -6254,6 +6265,9 @@ class PlaytesterBugOracle:
                     eid = id(entry)
                     if eid in self._session_unseq_entry_ids:
                         continue
+                    while len(self._session_unseq_entry_refs) >= self._max_session_unseq_entry_refs:
+                        evicted = self._session_unseq_entry_refs.popleft()
+                        self._session_unseq_entry_ids.discard(id(evicted))
                     self._session_unseq_entry_ids.add(eid)
                     self._session_unseq_entry_refs.append(entry)
                 srv_hit, gw_hit, gw_transport_err = _classify_flight_entry_reach(entry)
@@ -6373,19 +6387,57 @@ class PlaytesterBugOracle:
             log_warn(f"classify_client_log.py check failed: {exc}")
         return None
 
-    def _run_sync_script(self) -> None:
+    @staticmethod
+    def _decode_subprocess_output(val: Any) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace").strip()
+        return str(val).strip()
+
+    def _run_sync_script(self, timeout: Optional[float] = None) -> bool:
         sync_script = self.worktree_dir / "tools" / "sync_bugs_to_github.py"
-        if sync_script.exists():
-            try:
-                subprocess.run(
-                    [sys.executable, str(sync_script)],
-                    cwd=str(self.worktree_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
+        if not sync_script.exists():
+            return True
+        eff_timeout = max(1.0, float(self._sync_script_timeout if timeout is None else timeout))
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(sync_script)],
+                cwd=str(self.worktree_dir),
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+            )
+            self.last_sync_returncode = int(proc.returncode)
+            if proc.returncode != 0:
+                stderr_txt = self._decode_subprocess_output(proc.stderr)
+                stdout_txt = self._decode_subprocess_output(proc.stdout)
+                diag = stderr_txt or stdout_txt or "(no stderr/stdout)"
+                if len(diag) > 1000:
+                    diag = diag[:1000] + "... [truncated]"
+                self.last_sync_error = f"returncode={proc.returncode}: {diag}"
+                log_warn(
+                    f"sync_bugs_to_github.py exited with code {proc.returncode}: {diag}"
                 )
-            except Exception as exc:
-                log_warn(f"sync_bugs_to_github.py failed: {exc}")
+                return False
+            self.last_sync_error = None
+            return True
+        except subprocess.TimeoutExpired as exc:
+            self.last_sync_returncode = -1
+            stderr_txt = self._decode_subprocess_output(getattr(exc, "stderr", None))
+            stdout_txt = self._decode_subprocess_output(getattr(exc, "stdout", None))
+            diag = stderr_txt or stdout_txt
+            detail = f"timed out after {eff_timeout:.1f}s" + (
+                f": {diag[:600]}" if diag else ""
+            )
+            self.last_sync_error = detail
+            log_warn(f"sync_bugs_to_github.py {detail}")
+            return False
+        except Exception as exc:
+            self.last_sync_returncode = -1
+            self.last_sync_error = str(exc)
+            log_warn(f"sync_bugs_to_github.py failed: {exc}")
+            return False
 
     def _async_writer_loop(self) -> None:
         assert self._write_queue is not None
@@ -6405,11 +6457,25 @@ class PlaytesterBugOracle:
             finally:
                 self._write_queue.task_done()
 
-    def flush(self, timeout: float = 10.0) -> None:
-        if self._write_queue is not None:
-            deadline = time.time() + max(0.5, float(timeout))
-            while self._write_queue.unfinished_tasks > 0 and time.time() < deadline:
-                time.sleep(0.05)
+    def flush(self, timeout: Optional[float] = None) -> bool:
+        if self._write_queue is None:
+            return True
+        eff_timeout = (
+            max(self._sync_script_timeout + 5.0, self.DEFAULT_FLUSH_TIMEOUT_SEC)
+            if timeout is None
+            else max(0.5, float(timeout))
+        )
+        deadline = time.time() + eff_timeout
+        while self._write_queue.unfinished_tasks > 0 and time.time() < deadline:
+            time.sleep(0.05)
+        remaining = int(self._write_queue.unfinished_tasks)
+        if remaining > 0:
+            log_warn(
+                f"PlaytesterBugOracle.flush timed out after {eff_timeout:.1f}s "
+                f"with {remaining} pending bug-sync task(s)"
+            )
+            return False
+        return True
 
     def reset_log_offsets(self, traceback_log: Path, server_log: Path) -> None:
         self._traceback_offset = traceback_log.stat().st_size if traceback_log.exists() else 0
@@ -19713,7 +19779,7 @@ class PlaytesterRunner:
         try:
             boot = self.rpc.call(
                 "bootstrap_session",
-                {"timeout_ms": 90000, "select_Wait_ms": 90000},
+                {"timeout_ms": 90000},
                 timeout=110.0,
             )
             self._sync_initial_session_flight_calls(boot)
@@ -20902,7 +20968,7 @@ class PlaytesterRunner:
                 except Exception:
                     pass
             try:
-                self.oracle.flush(timeout=10.0)
+                self.oracle.flush()
             except Exception:
                 pass
             self._close_gm_bridge()
@@ -22918,7 +22984,7 @@ class ScenarioRunner(PlaytesterRunner):
         try:
             self._last_boot_result = self.rpc.call(
                 "bootstrap_session",
-                {"timeout_ms": 90000, "select_Wait_ms": 90000, "defer_char_select": defer_cs},
+                {"timeout_ms": 90000, "defer_char_select": defer_cs},
                 timeout=110.0,
             ) or {}
             self._sync_initial_session_flight_calls(self._last_boot_result)
@@ -23130,56 +23196,12 @@ class ScenarioRunner(PlaytesterRunner):
             if ok_init:
                 return latest_res, latest_state
 
-        use_tc_bridge = bool(step.get("time_control", False))
-        while True:
-            if use_tc_bridge and str((step.get("action") or {}).get("type") or "") != "advance_server_time":
-                try:
-                    wait_target_cid = int(
-                        (latest_state.get("session") or {}).get("charid")
-                        or (step_pre_state.get("session") or {}).get("charid")
-                        or self._default_target_char_id()
-                    )
-                except Exception:
-                    wait_target_cid = self._default_target_char_id()
-                gm_tick_call = self._advance_clock_via_gm_bridge(12, target_char_id=wait_target_cid)
-                if gm_tick_call is not None:
-                    all_calls.append(gm_tick_call)
-                    sim_wait_tracker.absorb_events([
-                        {
-                            "injection_id": gm_tick_call.get("injection_id"),
-                            "seconds": gm_tick_call.get("seconds", 12),
-                            "target_char_id": gm_tick_call.get("target_char_id", wait_target_cid),
-                            "via": gm_tick_call.get("via", "gm_bridge"),
-                            "source": "wait_until_bridge",
-                            "method": "AdvanceClock",
-                        }
-                    ])
-            tick_res = self.rpc.call(
-                "execute_action",
-                {
-                    "action": {
-                        "type": "wait",
-                        "wait_ms": poll_ms,
-                        "scenario_mode": True,
-                        "time_control": False,
-                    }
-                },
-                timeout=max(20.0, (poll_ms / 1000.0) + 15.0),
-            ) or {}
-            fr = tick_res.get("flight_recorder") or {}
-            all_calls.extend(fr.get("macho_calls") or [])
-            all_scatters.extend(fr.get("scatters_observed") or [])
-            all_log_excs.extend(fr.get("log_exceptions") or [])
-            all_quasar_errs.extend(fr.get("quasar_errors") or [])
-            all_macho_excs.extend(fr.get("macho_exceptions") or [])
-            _absorb_wait_guard_telemetry(tick_res)
-            sim_wait_tracker.absorb_payload(tick_res)
-            if isinstance(tick_res.get("post_state"), dict):
-                latest_state = tick_res["post_state"]
-            merged_res = dict(initial_res or tick_res)
-            if initial_res and tick_res.get("action_ok") is False:
+        def _build_merged_res(tick_res_obj: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+            base_res = initial_res or tick_res_obj or latest_res
+            merged_res = dict(base_res)
+            if initial_res and isinstance(tick_res_obj, dict) and tick_res_obj.get("action_ok") is False:
                 merged_res["action_ok"] = False
-                merged_res["action_error"] = tick_res.get("action_error")
+                merged_res["action_error"] = tick_res_obj.get("action_error")
             merged_res["guard_hits"] = list(all_guard_hits)
             merged_res["guard_hit_count"] = len(all_guard_hits)
             wait_sim_sum = sim_wait_tracker.summary()
@@ -23209,6 +23231,87 @@ class ScenarioRunner(PlaytesterRunner):
             else:
                 merged_res.pop("guard_summary", None)
             merged_res["flight_recorder"] = merged_fr
+            if poll_rpc_errors:
+                merged_res["wait_until_rpc_errors"] = list(poll_rpc_errors)
+            return merged_res
+
+        poll_rpc_errors: List[str] = []
+        use_tc_bridge = bool(step.get("time_control", False))
+        while True:
+            if use_tc_bridge and str((step.get("action") or {}).get("type") or "") != "advance_server_time":
+                try:
+                    wait_target_cid = int(
+                        (latest_state.get("session") or {}).get("charid")
+                        or (step_pre_state.get("session") or {}).get("charid")
+                        or self._default_target_char_id()
+                    )
+                except Exception:
+                    wait_target_cid = self._default_target_char_id()
+                gm_tick_call = self._advance_clock_via_gm_bridge(12, target_char_id=wait_target_cid)
+                if gm_tick_call is not None:
+                    all_calls.append(gm_tick_call)
+                    sim_wait_tracker.absorb_events([
+                        {
+                            "injection_id": gm_tick_call.get("injection_id"),
+                            "seconds": gm_tick_call.get("seconds", 12),
+                            "target_char_id": gm_tick_call.get("target_char_id", wait_target_cid),
+                            "via": gm_tick_call.get("via", "gm_bridge"),
+                            "source": "wait_until_bridge",
+                            "method": "AdvanceClock",
+                        }
+                    ])
+            try:
+                tick_res = self.rpc.call(
+                    "execute_action",
+                    {
+                        "action": {
+                            "type": "wait",
+                            "wait_ms": poll_ms,
+                            "scenario_mode": True,
+                            "time_control": False,
+                        }
+                    },
+                    timeout=max(20.0, (poll_ms / 1000.0) + 15.0),
+                ) or {}
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                poll_rpc_errors.append(err_msg)
+                log_warn(
+                    f"wait_until poll RPC failed for step '{step.get('id', 'unknown')}' "
+                    f"(attempt {len(poll_rpc_errors)}): {err_msg}"
+                )
+                client_proc = getattr(self, "client_proc", None)
+                client_exited = client_proc is not None and client_proc.poll() is not None
+                now = time.time()
+                if client_exited or now >= deadline:
+                    latest_res = _build_merged_res(None)
+                    latest_res["action_ok"] = False
+                    if now >= deadline:
+                        latest_res["wait_until_timed_out"] = True
+                        rpc_detail = (
+                            f"wait_until_timeout ({timeout_ms}ms, poll_rpc_error): {err_msg}"
+                        )
+                    else:
+                        rpc_detail = f"wait_until_rpc_error (client exited): {err_msg}"
+                    prev_err = str(latest_res.get("action_error") or "").strip()
+                    latest_res["action_error"] = (
+                        f"{rpc_detail} (previous: {prev_err})" if prev_err else rpc_detail
+                    )
+                    return latest_res, latest_state
+                sleep_s = min(poll_ms / 1000.0, max(0.05, min(0.5, deadline - now)))
+                time.sleep(sleep_s)
+                continue
+            fr = tick_res.get("flight_recorder") or {}
+            all_calls.extend(fr.get("macho_calls") or [])
+            all_scatters.extend(fr.get("scatters_observed") or [])
+            all_log_excs.extend(fr.get("log_exceptions") or [])
+            all_quasar_errs.extend(fr.get("quasar_errors") or [])
+            all_macho_excs.extend(fr.get("macho_exceptions") or [])
+            _absorb_wait_guard_telemetry(tick_res)
+            sim_wait_tracker.absorb_payload(tick_res)
+            if isinstance(tick_res.get("post_state"), dict):
+                latest_state = tick_res["post_state"]
+            merged_res = _build_merged_res(tick_res)
             latest_res = merged_res
             ok_until, until_fail_chk, until_fail_msg = evaluate_scenario_checks(
                 until_checks, step_pre_state, latest_state, merged_res, context=context

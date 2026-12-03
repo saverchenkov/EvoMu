@@ -530,7 +530,8 @@ def default_coverage_ratchet_path(repo_root: Path = REPO_ROOT) -> Path:
 
 def clean_wiki_inline(text: str) -> str:
     """Clean MediaWiki inline markup into plain readable text."""
-    s = html.unescape(text)
+    s = re.sub(r"<!--(?:.*?-->|.*$)", "", text, flags=re.S)
+    s = html.unescape(s)
     s = re.sub(r"<ref[^>]*>.*?</ref>", "", s, flags=re.S | re.I)
     s = re.sub(r"<ref[^/]*/>", "", s, flags=re.I)
     s = re.sub(r"\{\{\s*m3\s*\}\}", " m3 ", s, flags=re.I)
@@ -539,7 +540,11 @@ def clean_wiki_inline(text: str) -> str:
     s = re.sub(r"<[^>]+>", " ", s)
     s = re.sub(r"\[\[File:[^\]]+\]\]", "", s, flags=re.I)
     s = re.sub(r"\[\[([^|\]]+\|)?([^\]]+)\]\]", r"\2", s)
-    s = re.sub(r"\{\{[^{}]*\}\}", "", s)
+    while True:
+        s_next = re.sub(r"\{\{[^{}]*\}\}", "", s)
+        if s_next == s:
+            break
+        s = s_next
     s = re.sub(r"''+", "", s)
     s = (
         s.replace("\u2013", "-")
@@ -1803,6 +1808,7 @@ def extract_forward_escalation_links(wikitext: str, page_title: str) -> list[str
 
 def iter_templates_and_headings(text: str) -> list[dict[str, Any]]:
     """Return ordered list of headings and balanced top-level/wrapped templates."""
+    text = re.sub(r"<!--(?:.*?-->|.*$)", "", text, flags=re.S)
     events: list[dict[str, Any]] = []
     for m in HEADING_RE.finditer(text):
         events.append(
@@ -4826,21 +4832,56 @@ def _collect_wiki_articles(wiki_dir: Path) -> tuple[list[dict[str, Any]], dict[s
     catalog_summary: dict[str, Any] = {}
     if catalog_path.exists():
         cat = json.loads(catalog_path.read_text(encoding="utf-8"))
-        catalog_summary = cat.get("summary", {})
-        for slug in sorted(cat.get("articles", {})):
-            meta = cat["articles"][slug]
-            title = meta.get("title") or slug.replace("_", " ")
+        if not isinstance(cat, dict):
+            raise ValueError(f"Corrupt catalog.json in {wiki_dir}: expected JSON object at root")
+        raw_summary = cat.get("summary", {})
+        if not isinstance(raw_summary, dict):
+            raise ValueError(f"Corrupt catalog.json in {wiki_dir}: 'summary' must be a JSON object")
+        catalog_summary = raw_summary
+        raw_articles = cat.get("articles", {})
+        if not isinstance(raw_articles, dict):
+            raise ValueError(f"Corrupt catalog.json in {wiki_dir}: 'articles' must be a JSON object")
+        wiki_root_resolved = wiki_dir.resolve()
+        for slug in sorted(raw_articles):
+            meta = raw_articles[slug]
+            if not isinstance(meta, dict):
+                raise ValueError(
+                    f"Corrupt catalog.json in {wiki_dir}: article {slug!r} must be a JSON object"
+                )
+            raw_title = meta.get("title")
+            if raw_title is not None and not isinstance(raw_title, str):
+                raise ValueError(
+                    f"Corrupt catalog.json in {wiki_dir}: article {slug!r} 'title' must be a string"
+                )
+            title = raw_title or slug.replace("_", " ")
             if title.startswith(SKIP_TEMPLATE_TITLES_PREFIX):
                 continue
-            rel = meta.get("wikitext_path") or f"wikitext/{slug}.wiki"
+            raw_rel = meta.get("wikitext_path")
+            if raw_rel is not None and (not isinstance(raw_rel, str) or not raw_rel.strip()):
+                raise ValueError(
+                    f"Corrupt catalog.json in {wiki_dir}: article {slug!r} 'wikitext_path' must be a non-empty string"
+                )
+            rel = raw_rel or f"wikitext/{slug}.wiki"
             wpath = wiki_dir / rel
+            try:
+                wpath_resolved = wpath.resolve()
+                wpath_resolved.relative_to(wiki_root_resolved)
+            except (OSError, ValueError) as exc:
+                raise ValueError(
+                    f"Corrupt catalog.json in {wiki_dir}: article {slug!r} wikitext_path {rel!r} escapes wiki_dir"
+                ) from exc
             if not wpath.exists():
                 continue
+            raw_cats = meta.get("categories", [])
+            if not isinstance(raw_cats, list) or not all(isinstance(c, str) for c in raw_cats):
+                raise ValueError(
+                    f"Corrupt catalog.json in {wiki_dir}: article {slug!r} 'categories' must be a list of strings"
+                )
             articles.append(
                 {
                     "slug": slug,
                     "title": title,
-                    "categories": list(meta.get("categories", [])),
+                    "categories": list(raw_cats),
                     "path": wpath,
                 }
             )

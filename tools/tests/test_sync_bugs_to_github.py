@@ -44,19 +44,27 @@ class FakeGitHubCLI:
 
         if cmd[:3] == ["gh", "issue", "list"]:
             term = self._option_value(cmd, "--search")
+            json_fields = (
+                set(self._option_value(cmd, "--json").split(","))
+                if "--json" in cmd
+                else {"number", "title", "state"}
+            )
+            limit = int(self._option_value(cmd, "--limit")) if "--limit" in cmd else 20
             matches = []
             for issue in self.created_issues:
                 # Match the quoted search fragment inside `--search` (`"..." in:body`).
                 fragment = term.split('"')[1] if '"' in term else term
                 if fragment in issue["body"]:
-                    matches.append(
-                        {
-                            "number": issue["number"],
-                            "title": issue["title"],
-                            "state": issue["state"],
-                        }
-                    )
-                    break
+                    row = {
+                        "number": issue["number"],
+                        "title": issue["title"],
+                        "state": issue["state"],
+                    }
+                    if "body" in json_fields:
+                        row["body"] = issue["body"]
+                    matches.append(row)
+                    if len(matches) >= limit:
+                        break
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(matches), stderr="")
 
         if cmd[:3] == ["gh", "issue", "create"]:
@@ -2555,6 +2563,468 @@ class TestGitHubOutputSanitization(unittest.TestCase):
         self.assertEqual(multiline_bundle["trace"], orig_trace)
         self.assertEqual(multiline_bundle["manual_report"]["description"], orig_desc)
         self.assertEqual(sync_mod._effective_bundle_hash(multiline_bundle), expected_hash)
+
+
+class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
+    """TT-29 failure-mode coverage and PROC-10 cross-channel/RPC dedup & closed-issue guards."""
+
+    def test_tt29_gh_cli_api_failures_corrupt_json_create_failure_and_reopen_failure(self) -> None:
+        bundle = _make_crash_bundle(
+            stack_hash=-50101,
+            trace=(
+                'Traceback (most recent call last):\n'
+                '  File "eve/client/script/ui/market.py", line 77, in BuyOrder\n'
+                "KeyError: 'orderID'\n"
+            ),
+            flight_recorder=[{"service": "marketProxy", "method": "GetOrders", "status": "OK", "duration_micros": 100}],
+            extra={
+                "manual_report": {
+                    "report_key": "playtester_step800_failapi",
+                    "category_id": "client-python",
+                    "title": "KeyError: 'orderID'",
+                }
+            },
+        )
+
+        # 1. Corrupt non-JSON or non-list JSON from `gh issue list` must fail closed with IssueLookupError.
+        for bad_stdout in ("<html>502 Bad Gateway</html>", '{"message": "API rate limit exceeded"}'):
+            def _corrupt_list(cmd, **kwargs):  # type: ignore[no-untyped-def]
+                if cmd[:3] == ["gh", "issue", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=bad_stdout, stderr="")
+                raise AssertionError(f"Must fail closed before {cmd}")
+
+            with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                sync_mod.subprocess, "run", side_effect=_corrupt_list
+            ):
+                with self.assertRaises(sync_mod.IssueLookupError):
+                    sync_mod.create_or_update_issue("saverchenkov/EvoMu", bundle, dry_run=False)
+
+        # 2. `gh issue create` failing on BOTH labeled and label-less fallback retains queue file + attachments.
+        def _create_always_fails(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            if cmd[:3] == ["gh", "label", "create"]:
+                raise OSError("transient gh label failure")
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            if cmd[:3] == ["gh", "issue", "create"]:
+                raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 500 Internal Server Error")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            qdir = root / "queue"
+            udir = root / "uploaded"
+            qdir.mkdir(parents=True)
+            att_dir = qdir / "attachments" / "playtester_step800_failapi"
+            att_dir.mkdir(parents=True)
+            (att_dir / "shot.png").write_bytes(b"PNG")
+            (qdir / "01_fail.json").write_text(json.dumps(bundle), encoding="utf-8")
+
+            with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                sync_mod.subprocess, "run", side_effect=_create_always_fails
+            ):
+                rc = sync_mod.main(["--queue-dir", str(qdir), "--uploaded-dir", str(udir)])
+
+            self.assertEqual(rc, 1)
+            self.assertEqual([p.name for p in qdir.glob("*.json")], ["01_fail.json"])
+            self.assertTrue((att_dir / "shot.png").exists())
+            self.assertFalse((root / "issue_cache.json").exists())
+
+        # 3. `gh issue reopen` fails on a matching CLOSED issue while comment succeeds -> cache preserves CLOSED state.
+        eff_h = sync_mod._effective_bundle_hash(bundle)
+        unsigned_h = eff_h & 0xFFFFFFFFFFFFFFFF
+        fake_gh = FakeGitHubCLI()
+        fake_gh.created_issues.append(
+            {
+                "number": 701,
+                "title": "[Client Crash] KeyError: 'orderID'",
+                "labels": ["bug", "client-crash"],
+                "body": (
+                    f"**Signature Hash:** `0x{unsigned_h:016x}` (or `{eff_h}`)\n\n"
+                    "### 🐍 Client Python Traceback\n```python\n"
+                    'File "eve/client/script/ui/market.py", line 77, in BuyOrder\n'
+                    "KeyError: 'orderID'\n```\n"
+                ),
+                "state": "CLOSED",
+                "url": "https://github.com/saverchenkov/EvoMu/issues/701",
+            }
+        )
+
+        def _reopen_fails_comment_ok(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            if cmd[:3] == ["gh", "issue", "reopen"]:
+                raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 403 forbidden reopen")
+            return fake_gh(cmd, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_path = Path(td) / "issue_cache.json"
+            # Also confirm corrupt pre-existing cache degrades gracefully without crashing.
+            cache_path.write_text("{corrupt-cache", encoding="utf-8")
+            with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                sync_mod.subprocess, "run", side_effect=_reopen_fails_comment_ok
+            ):
+                issue_num = sync_mod.create_or_update_issue(
+                    "saverchenkov/EvoMu", bundle, occurrences=1, cache_file=cache_path
+                )
+            self.assertEqual(issue_num, 701)
+            self.assertEqual(len(fake_gh.comments), 1)
+            cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
+            cached = cache_data["repos"]["saverchenkov/EvoMu"][sync_mod._issue_cache_key(eff_h)]
+            self.assertEqual(cached["state"], "CLOSED")
+
+        # 4. Both `gh issue reopen` and `gh issue comment` failing returns None cleanly.
+        def _reopen_and_comment_fail(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            if cmd[:3] == ["gh", "issue", "reopen"]:
+                raise subprocess.CalledProcessError(1, cmd, stderr="reopen error")
+            if cmd[:3] == ["gh", "issue", "comment"]:
+                raise subprocess.CalledProcessError(1, cmd, stderr="comment error")
+            return fake_gh(cmd, **kwargs)
+
+        with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+            sync_mod.subprocess, "run", side_effect=_reopen_and_comment_fail
+        ):
+            self.assertIsNone(
+                sync_mod.create_or_update_issue("saverchenkov/EvoMu", bundle, occurrences=1)
+            )
+
+        # 5. Best-effort `gh label create` OSError never blocks issue creation.
+        fresh_gh = FakeGitHubCLI()
+
+        def _label_oserror_create_ok(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            if cmd[:3] == ["gh", "label", "create"]:
+                raise OSError("gh label network hiccup")
+            return fresh_gh(cmd, **kwargs)
+
+        with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+            sync_mod.subprocess, "run", side_effect=_label_oserror_create_ok
+        ):
+            created_num = sync_mod.create_or_update_issue("saverchenkov/EvoMu", bundle, occurrences=1)
+        self.assertEqual(created_num, 101)
+        self.assertEqual(len(fresh_gh.created_issues), 1)
+
+    def test_proc10_cross_channel_and_rpc_normalized_signature_dedup_and_search_lag(self) -> None:
+        # Channel 1 ([Client Crash]) + two Channel 2 ([Bug Report][macho] & [quasar-macho]) variants
+        # for the same `beyonce.CmdStargateJump` GateClosed error (#1412/#1413/#1426/#1427 style).
+        ch1_gate_closed = _make_crash_bundle(
+            stack_hash=-1413001,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "eve/client/script/parklife/states.py", line 112, in JumpGate\n'
+                "UserError: User error, msg=CustomInfo, dict={'info': (101, 'UI/GateIcons/GateClosed')}\n"
+            ),
+            flight_recorder=[
+                {
+                    "kind": "macho",
+                    "service": "beyonce",
+                    "method": "CmdStargateJump",
+                    "status": "ERR(UserError(CustomInfo))",
+                }
+            ],
+            extra={"server_request_count": 42},
+        )
+        ch2_jump_action = _make_crash_bundle(
+            stack_hash=8589232799888905572,
+            trace="",
+            flight_recorder=[
+                {
+                    "kind": "macho",
+                    "service": "beyonce",
+                    "method": "CmdStargateJump",
+                    "status": "ERR",
+                    "error": "UserError('CustomInfo', {'info': (101, u'UI/GateIcons/GateClosed')})",
+                }
+            ],
+            extra={
+                "report_source": "f12_manual",
+                "stack_key": "playtester:quasar-macho:protocol_error",
+                "server_request_count": 113,
+                "manual_report": {
+                    "category_id": "quasar-macho",
+                    "category_name": "protocol_error",
+                    "title": "Protocol/Quasar error on jump_gate (beyonce.CmdStargateJump): UserError('CustomInfo', {'info': (101, u'UI/GateIcons/GateClosed')})",
+                },
+            },
+        )
+        ch2_click_action = _make_crash_bundle(
+            stack_hash=-999111222333,
+            trace="",
+            flight_recorder=[
+                {
+                    "kind": "macho",
+                    "service": "beyonce",
+                    "method": "CmdStargateJump",
+                    "status": "ERR",
+                    "error": "UserError('CustomInfo', {'info': (101, 'UI/GateIcons/GateClosed')})",
+                }
+            ],
+            extra={
+                "report_source": "f12_manual",
+                "stack_key": "playtester:macho:protocol_error",
+                "server_request_count": 120,
+                "manual_report": {
+                    "category_id": "macho",
+                    "category_name": "protocol_error",
+                    "title": "MachoNet error on click_widget (beyonce.CmdStargateJump): UserError('CustomInfo', {'info': (101, 'UI/GateIcons/GateClosed')})",
+                },
+            },
+        )
+
+        h_ch1 = sync_mod._effective_bundle_hash(ch1_gate_closed)
+        h_ch2_a = sync_mod._effective_bundle_hash(ch2_jump_action)
+        h_ch2_b = sync_mod._effective_bundle_hash(ch2_click_action)
+        self.assertEqual(h_ch1, h_ch2_a)
+        self.assertEqual(h_ch2_a, h_ch2_b)
+
+        # Service + method + exception class MUST separate unrelated RPC failures.
+        diff_svc = _make_crash_bundle(
+            stack_hash=8589232799888905572,
+            trace="",
+            flight_recorder=[
+                {
+                    "kind": "macho",
+                    "service": "dogmaIM",
+                    "method": "CmdStargateJump",
+                    "status": "ERR",
+                    "error": "UserError('CustomInfo', {'info': (101, 'UI/GateIcons/GateClosed')})",
+                }
+            ],
+            extra={"report_source": "f12_manual", "manual_report": {"category_id": "macho", "title": "other svc"}},
+        )
+        diff_method = _make_crash_bundle(
+            stack_hash=8589232799888905572,
+            trace="",
+            flight_recorder=[
+                {
+                    "kind": "macho",
+                    "service": "beyonce",
+                    "method": "CmdWarpToStuff",
+                    "status": "ERR",
+                    "error": "UserError('CustomInfo', {'info': (101, 'UI/GateIcons/GateClosed')})",
+                }
+            ],
+            extra={"report_source": "f12_manual", "manual_report": {"category_id": "macho", "title": "other meth"}},
+        )
+        diff_exc_cls = _make_crash_bundle(
+            stack_hash=8589232799888905572,
+            trace="",
+            flight_recorder=[
+                {
+                    "kind": "macho",
+                    "service": "beyonce",
+                    "method": "CmdStargateJump",
+                    "status": "ERR",
+                    "error": "RuntimeError: gate closed",
+                }
+            ],
+            extra={"report_source": "f12_manual", "manual_report": {"category_id": "macho", "title": "other exc"}},
+        )
+        self.assertEqual(len({h_ch1, sync_mod._effective_bundle_hash(diff_svc), sync_mod._effective_bundle_hash(diff_method), sync_mod._effective_bundle_hash(diff_exc_cls)}), 4)
+
+        # Cross-channel dedup under total GitHub Search lag (arriving in separate runs, both orders).
+        class _AlwaysLaggingGH(FakeGitHubCLI):
+            def __call__(self, cmd, **kwargs):  # type: ignore[no-untyped-def]
+                if cmd[:3] == ["gh", "issue", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+                return super().__call__(cmd, **kwargs)
+
+        for order in (
+            (ch1_gate_closed, ch2_jump_action, ch2_click_action),
+            (ch2_jump_action, ch1_gate_closed, ch2_click_action),
+        ):
+            lag_gh = _AlwaysLaggingGH()
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                qdir = root / "queue"
+                udir = root / "uploaded"
+                qdir.mkdir(parents=True)
+                for idx, b in enumerate(order):
+                    (qdir / f"bundle_{idx}.json").write_text(json.dumps(b), encoding="utf-8")
+                    with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                        sync_mod.subprocess, "run", side_effect=lag_gh
+                    ):
+                        rc = sync_mod.main(["--queue-dir", str(qdir), "--uploaded-dir", str(udir)])
+                    self.assertEqual(rc, 0)
+            self.assertEqual(len(lag_gh.created_issues), 1)
+            self.assertEqual(len(lag_gh.comments), 2)
+
+        # Channel 1 ([Client Crash]) + Channel 2 ([Bug Report][Gameplay] non-client-python) with same Python traceback collapse.
+        tb_gameplay = (
+            "Traceback (most recent call last):\n"
+            '  File "eve/client/script/ui/shared/inventory/invWindow.py", line 410, in Refresh\n'
+            "AttributeError: 'NoneType' object has no attribute 'GetItems'\n"
+        )
+        ch1_inv = _make_crash_bundle(
+            stack_hash=-33001,
+            trace=tb_gameplay,
+            flight_recorder=[{"service": "invbroker", "method": "List", "status": "OK"}],
+        )
+        ch2_gameplay_tb = _make_crash_bundle(
+            stack_hash=-33999,
+            trace=tb_gameplay,
+            flight_recorder=[{"service": "invbroker", "method": "List", "status": "OK"}],
+            extra={
+                "report_source": "f12_manual",
+                "manual_report": {
+                    "category_id": "Gameplay",
+                    "category_name": "Gameplay",
+                    "title": "Inventory refresh threw AttributeError",
+                },
+            },
+        )
+        self.assertEqual(sync_mod._effective_bundle_hash(ch1_inv), sync_mod._effective_bundle_hash(ch2_gameplay_tb))
+
+        # Manual reports with stack_hash=0 and different titles must NOT collide on 0.
+        m_zero_a = {
+            "report_source": "f12_manual",
+            "stack_hash": 0,
+            "trace": "",
+            "manual_report": {"category_id": "UI", "title": "Overview column misaligned"},
+        }
+        m_zero_b = {
+            "report_source": "f12_manual",
+            "stack_hash": 0,
+            "trace": "",
+            "manual_report": {"category_id": "UI", "title": "Neocom icon missing"},
+        }
+        self.assertNotEqual(sync_mod._effective_bundle_hash(m_zero_a), sync_mod._effective_bundle_hash(m_zero_b))
+
+    def test_proc10_closed_issue_compatibility_blocks_collisions_and_allows_real_recurrence(self) -> None:
+        # 1. Closed unrelated [Environment] issue (#1369) sharing raw/colliding hash with real crash (#1439)
+        #    MUST NOT be reopened or appended to; a fresh issue must be filed instead.
+        shared_raw_hash = 1448116342
+        autopilot_bundle = _make_crash_bundle(
+            stack_hash=shared_raw_hash,
+            trace=(
+                'Traceback (most recent call last):\n'
+                '  File "eve/client/script/parklife/autopilot.py", line 559, in AP_ApproachDestID\n'
+                "UserError: User error, msg=ShipAlreadyInWarp\n"
+            ),
+            session={"solar_system_id": 30002801},
+            flight_recorder=[{"service": "beyonce", "method": "CmdWarpToStuff", "status": "OK"}],
+        )
+        closed_env_1369 = {
+            "number": 1369,
+            "title": "[Environment] Zero server requests reached server",
+            "labels": ["bug", "environment"],
+            "body": f"**Signature Hash:** `0x{shared_raw_hash & 0xFFFFFFFFFFFFFFFF:016x}` (or `{shared_raw_hash}`)\n",
+            "state": "CLOSED",
+            "url": "https://github.com/saverchenkov/EvoMu/issues/1369",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(autopilot_bundle, closed_env_1369))
+
+        # 2. Closed unrelated KeyError crash (#1314) sharing raw hash with different KeyError/ValueError MUST NOT collide.
+        closed_keyerr_1314 = {
+            "number": 1314,
+            "title": "[Client Crash] KeyError: 'orders'",
+            "labels": ["bug", "client-crash"],
+            "body": (
+                f"**Signature Hash:** `0x{shared_raw_hash & 0xFFFFFFFFFFFFFFFF:016x}` (or `{shared_raw_hash}`)\n\n"
+                "### 🐍 Client Python Traceback\n```python\n"
+                'File "eve/client/script/ui/shared/market/marketbase.py", line 3725, in RefreshOrders\n'
+                "KeyError: 'orders'\n```\n"
+            ),
+            "state": "CLOSED",
+            "url": "https://github.com/saverchenkov/EvoMu/issues/1314",
+        }
+        other_keyerr_bundle = _make_crash_bundle(
+            stack_hash=shared_raw_hash,
+            trace=(
+                'Traceback (most recent call last):\n'
+                '  File "packages/fitting/ui/fittingSlotController.py", line 91, in FitModule\n'
+                "KeyError: 'shipID'\n"
+            ),
+            flight_recorder=[{"service": "dogmaIM", "method": "GetInfo", "status": "OK"}],
+        )
+        self.assertFalse(sync_mod.is_closed_issue_compatible(other_keyerr_bundle, closed_keyerr_1314))
+
+        # 3. Empty title & empty body on CLOSED issue fails closed (cannot verify match).
+        self.assertFalse(
+            sync_mod.is_closed_issue_compatible(other_keyerr_bundle, {"number": 555, "title": "", "body": "", "state": "CLOSED"})
+        )
+
+        # End-to-end: colliding CLOSED issues #1369 and #1314 must NOT be reopened or commented on.
+        fake_gh = FakeGitHubCLI()
+        fake_gh.created_issues.extend([dict(closed_env_1369), dict(closed_keyerr_1314)])
+        with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+            sync_mod.subprocess, "run", side_effect=fake_gh
+        ):
+            new_num = sync_mod.create_or_update_issue("saverchenkov/EvoMu", autopilot_bundle, occurrences=1)
+        self.assertEqual(new_num, 101)
+        self.assertEqual(fake_gh.reopened, [])
+        self.assertEqual(fake_gh.comments, [])
+        self.assertEqual(len(fake_gh.created_issues), 3)
+
+        # 4. Closed RPC issue MUST reject different service/method or non-RPC KeyError crash,
+        #    while accepting genuine cross-channel recurrence of the SAME service+method+UserError.
+        closed_gate_issue = {
+            "number": 1413,
+            "title": "[Bug Report][macho] MachoNet error on jump_gate (beyonce.CmdStargateJump): UserError('CustomInfo', {'info': (101, u'UI/GateIcons/GateClosed')})",
+            "labels": ["bug", "player-reported"],
+            "body": "**Signature Hash:** `0x0000000000001413` (or `5139`)\n",
+            "state": "CLOSED",
+            "url": "https://github.com/saverchenkov/EvoMu/issues/1413",
+        }
+        different_rpc_bundle = _make_crash_bundle(
+            stack_hash=5139,
+            trace="",
+            flight_recorder=[
+                {"kind": "macho", "service": "dogmaIM", "method": "Fit", "status": "ERR", "error": "UserError('ModuleFitFailed')"}
+            ],
+            extra={"report_source": "f12_manual", "manual_report": {"category_id": "macho", "title": "MachoNet error (dogmaIM.Fit)"}},
+        )
+        keyerr_on_gate_bundle = _make_crash_bundle(
+            stack_hash=5139,
+            trace='Traceback (most recent call last):\n  File "nav.py", line 10, in Go\nKeyError: "gateID"\n',
+            flight_recorder=[
+                {"kind": "macho", "service": "beyonce", "method": "CmdStargateJump", "status": "ERR", "error": "UserError('CustomInfo', {'info': (101, 'UI/GateIcons/GateClosed')})"}
+            ],
+        )
+        same_gate_ch1_bundle = _make_crash_bundle(
+            stack_hash=5139,
+            trace=(
+                'Traceback (most recent call last):\n'
+                '  File "nav.py", line 10, in Go\n'
+                "UserError: User error, msg=CustomInfo, dict={'info': (101, 'UI/GateIcons/GateClosed')}\n"
+            ),
+            flight_recorder=[
+                {"kind": "macho", "service": "beyonce", "method": "CmdStargateJump", "status": "ERR", "error": "UserError('CustomInfo', {'info': (101, 'UI/GateIcons/GateClosed')})"}
+            ],
+        )
+        self.assertFalse(sync_mod.is_closed_issue_compatible(different_rpc_bundle, closed_gate_issue))
+        self.assertFalse(sync_mod.is_closed_issue_compatible(keyerr_on_gate_bundle, closed_gate_issue))
+        self.assertTrue(sync_mod.is_closed_issue_compatible(same_gate_ch1_bundle, closed_gate_issue))
+
+        # Genuine recurrence on closed #1413 via Channel 1 reopens #1413 and posts occurrence comment.
+        reopen_gh = FakeGitHubCLI()
+        reopen_gh.created_issues.append(dict(closed_gate_issue))
+        with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+            sync_mod.subprocess, "run", side_effect=reopen_gh
+        ):
+            reopened_num = sync_mod.create_or_update_issue("saverchenkov/EvoMu", same_gate_ch1_bundle, occurrences=1)
+        self.assertEqual(reopened_num, 1413)
+        self.assertEqual(reopen_gh.reopened, [1413])
+        self.assertEqual(len(reopen_gh.comments), 1)
+
+        # 5. Mixed CLOSED collision + matching OPEN issue -> skips CLOSED collision and comments on OPEN issue.
+        mixed_gh = FakeGitHubCLI()
+        eff_auto = sync_mod._effective_bundle_hash(autopilot_bundle)
+        mixed_gh.created_issues.append(dict(closed_env_1369))
+        mixed_gh.created_issues.append(
+            {
+                "number": 1550,
+                "title": "[Client Crash] UserError: User error, msg=ShipAlreadyInWarp",
+                "labels": ["bug", "client-crash"],
+                "body": f"**Signature Hash:** `0x{eff_auto & 0xFFFFFFFFFFFFFFFF:016x}` (or `{eff_auto}`)\n",
+                "state": "OPEN",
+                "url": "https://github.com/saverchenkov/EvoMu/issues/1550",
+            }
+        )
+        with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+            sync_mod.subprocess, "run", side_effect=mixed_gh
+        ):
+            matched_open = sync_mod.create_or_update_issue("saverchenkov/EvoMu", autopilot_bundle, occurrences=1)
+        self.assertEqual(matched_open, 1550)
+        self.assertEqual(mixed_gh.reopened, [])
+        self.assertEqual(len(mixed_gh.comments), 1)
+        self.assertEqual(mixed_gh.comments[0]["number"], 1550)
 
 
 if __name__ == "__main__":
