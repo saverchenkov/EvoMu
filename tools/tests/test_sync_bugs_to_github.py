@@ -3026,6 +3026,364 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
         self.assertEqual(len(mixed_gh.comments), 1)
         self.assertEqual(mixed_gh.comments[0]["number"], 1550)
 
+    def test_bf01_non_user_error_rpc_hash_identical_across_status_error_and_serialized_flight_calls(self) -> None:
+        harness_dir = TOOLS_DIR / "client-harness"
+        if str(harness_dir) not in sys.path:
+            sys.path.insert(0, str(harness_dir))
+        import playtester as pt_mod  # noqa: E402
+
+        for exc_text in (
+            "RuntimeError: gate closed",
+            "ServerException: ServerException(status_code=500, status_message=invalid character)",
+            "ServerException(status_code=500, status_message=invalid character)",
+        ):
+            call_status_only = {
+                "kind": "macho",
+                "service": "beyonce",
+                "method": "CmdStargateJump",
+                "status": f"ERR({exc_text})",
+            }
+            call_err_plus_status = {
+                "kind": "macho",
+                "service": "beyonce",
+                "method": "CmdStargateJump",
+                "status": "ERR",
+                "error": exc_text,
+            }
+            call_err_plus_result = {
+                "kind": "macho",
+                "service": "beyonce",
+                "method": "CmdStargateJump",
+                "status": "ERR",
+                "error": exc_text,
+                "result": "None",
+            }
+            call_serialized = pt_mod.PlaytesterBugOracle._serialize_flight_call(
+                {
+                    "kind": "macho",
+                    "service": "beyonce",
+                    "method": "CmdStargateJump",
+                    "status": "ERR",
+                    "error": exc_text,
+                    "duration_ms": 12.5,
+                }
+            )
+            call_json_summary = {
+                "report_source": "f12_manual",
+                "stack_hash": -777001,
+                "trace": "",
+                "summary": json.dumps(call_serialized),
+                "manual_report": {"category_id": "macho", "title": f"MachoNet error (beyonce.CmdStargateJump): {exc_text}"},
+                "flight_recorder": [],
+                "session": {"character_id": 2100000001},
+            }
+
+            hashes = []
+            for idx, call in enumerate((call_status_only, call_err_plus_status, call_err_plus_result, call_serialized)):
+                b = _make_crash_bundle(
+                    stack_hash=-(60000 + idx),
+                    trace="",
+                    flight_recorder=[call],
+                    extra={
+                        "report_source": "f12_manual",
+                        "manual_report": {
+                            "category_id": "macho",
+                            "category_name": "protocol_error",
+                            "title": f"MachoNet error on action_{idx} (beyonce.CmdStargateJump): {exc_text}",
+                        },
+                    },
+                )
+                hashes.append(sync_mod._effective_bundle_hash(b))
+            hashes.append(sync_mod._effective_bundle_hash(call_json_summary))
+            self.assertEqual(
+                len(set(hashes)),
+                1,
+                f"Expected identical hash across all representations for {exc_text!r}, got {hashes}",
+            )
+
+        # Verify `ServerException: ServerException(...)` and bare `ServerException(...)` also normalize identically.
+        b_wrapped = _make_crash_bundle(
+            stack_hash=-61001,
+            trace="",
+            flight_recorder=[
+                {
+                    "service": "quasar",
+                    "method": "GetBalance",
+                    "status": "ERR(ServerException: ServerException(status_code=500, status_message=invalid character))",
+                }
+            ],
+            extra={"report_source": "f12_manual", "manual_report": {"category_id": "quasar", "title": "err"}},
+        )
+        b_bare = _make_crash_bundle(
+            stack_hash=-61002,
+            trace="",
+            flight_recorder=[
+                {
+                    "service": "quasar",
+                    "method": "GetBalance",
+                    "status": "ERR",
+                    "error": "ServerException(status_code=500, status_message=invalid character)",
+                }
+            ],
+            extra={"report_source": "f12_manual", "manual_report": {"category_id": "quasar", "title": "err"}},
+        )
+        self.assertEqual(sync_mod._effective_bundle_hash(b_wrapped), sync_mod._effective_bundle_hash(b_bare))
+
+    def test_bf02_unrelated_trailing_rpc_failures_do_not_hijack_or_split_tracebacks_and_legacy_hash_kept(self) -> None:
+        # 1. ServerException / TimeoutException following an unrelated earlier ERR(UNAVAILABLE) must NOT
+        #    merge onto UNAVAILABLE or collide with each other.
+        unavail_call = {"kind": "quasar", "service": "publicGatewaySvc", "method": "Ping", "status": "ERR(UNAVAILABLE)"}
+        srv_exc_tb = (
+            "Traceback (most recent call last):\n"
+            '  File "packages/vgs/store.py", line 44, in Fetch\n'
+            "ServerException: status_code=500, status_message=store failed\n"
+        )
+        timeout_tb = (
+            "Traceback (most recent call last):\n"
+            '  File "packages/vgs/store.py", line 44, in Fetch\n'
+            "TimeoutException: request timed out\n"
+        )
+        b_srv_with_unavail = _make_crash_bundle(
+            stack_hash=-62001,
+            trace=srv_exc_tb,
+            flight_recorder=[unavail_call],
+            extra={"gateway_request_count": 3},
+        )
+        b_srv_clean = _make_crash_bundle(
+            stack_hash=-62002,
+            trace=srv_exc_tb,
+            flight_recorder=[{"service": "publicGatewaySvc", "method": "Ping", "status": "OK"}],
+            extra={"gateway_request_count": 3},
+        )
+        b_timeout_with_unavail = _make_crash_bundle(
+            stack_hash=-62003,
+            trace=timeout_tb,
+            flight_recorder=[unavail_call],
+            extra={"gateway_request_count": 3},
+        )
+        self.assertEqual(sync_mod._effective_bundle_hash(b_srv_with_unavail), sync_mod._effective_bundle_hash(b_srv_clean))
+        self.assertNotEqual(
+            sync_mod._effective_bundle_hash(b_srv_with_unavail),
+            sync_mod._effective_bundle_hash(b_timeout_with_unavail),
+        )
+
+        # 2. Empty-detail UNAVAILABLE / INTERNAL must NEVER claim a UserError traceback.
+        ue_tb = (
+            "Traceback (most recent call last):\n"
+            '  File "eve/client/script/parklife/autopilot.py", line 559, in AP_ApproachDestID\n'
+            "UserError: User error, msg=ShipAlreadyInWarp\n"
+        )
+        b_ue_clean = _make_crash_bundle(
+            stack_hash=-62010,
+            trace=ue_tb,
+            flight_recorder=[{"service": "beyonce", "method": "CmdWarpToStuff", "status": "OK"}],
+        )
+        for status_code in ("ERR(UNAVAILABLE)", "ERR(INTERNAL)"):
+            b_ue_unrelated = _make_crash_bundle(
+                stack_hash=-62011,
+                trace=ue_tb,
+                flight_recorder=[{"service": "marketProxy", "method": "GetOrders", "status": status_code}],
+            )
+            self.assertEqual(
+                sync_mod._effective_bundle_hash(b_ue_unrelated),
+                sync_mod._effective_bundle_hash(b_ue_clean),
+                f"{status_code} must not claim UserError traceback",
+            )
+
+        # 3. Pure-client non-RPC exceptions (AttributeError / KeyError) stay stable on
+        #    `client-python-exc:{exc_class}:{location}:{norm_msg}` even when unrelated failing RPCs sit in ring buffer.
+        for tb in (
+            'Traceback (most recent call last):\n  File "ui/overview.py", line 88, in Draw\nAttributeError: \'NoneType\' object has no attribute \'width\'\n',
+            'Traceback (most recent call last):\n  File "ui/fitting.py", line 51, in Reload\nKeyError: \'slotID\'\n',
+        ):
+            b_ok = _make_crash_bundle(
+                stack_hash=-62020,
+                trace=tb,
+                flight_recorder=[{"service": "ship", "method": "GetInfo", "status": "OK"}],
+            )
+            b_trailing_err = _make_crash_bundle(
+                stack_hash=-62021,
+                trace=tb,
+                flight_recorder=[
+                    {"service": "beyonce", "method": "CmdStargateJump", "status": "ERR", "error": "UserError('GateClosed')"}
+                ],
+            )
+            self.assertEqual(sync_mod._effective_bundle_hash(b_ok), sync_mod._effective_bundle_hash(b_trailing_err))
+
+        # 4. When a traceback DOES bind to `rpc-exc:...`, `_legacy_client_stack_hashes` includes the prior
+        #    canonical `client-python-exc:{exc_class}:{location}:{norm_msg}` hash for seamless dedup.
+        b_rpc_ue = _make_crash_bundle(
+            stack_hash=-62030,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "packages/fitting/ui/fittingSlotController.py", line 91, in FitModule\n'
+                "UserError: User error, msg=ModuleFitFailed, dict={'reason': 'Low CPU'}\n"
+            ),
+            flight_recorder=[
+                {"service": "dogmaIM", "method": "Fit", "status": "ERR", "error": "UserError('ModuleFitFailed')"}
+            ],
+        )
+        eff_rpc = sync_mod._effective_bundle_hash(b_rpc_ue)
+        prior_canonical = sync_mod._fnv1a_i64(
+            "client-python-exc:UserError:fittingSlotController.py:91 in FitModule:"
+            "User error, msg=ModuleFitFailed, dict={'reason': 'Low CPU'}"
+        )
+        self.assertNotEqual(eff_rpc, prior_canonical)
+        self.assertIn(prior_canonical, sync_mod._legacy_client_stack_hashes(b_rpc_ue, effective_hash=eff_rpc))
+
+    def test_bf03_is_closed_issue_compatible_blocks_all_four_bypasses(self) -> None:
+        # Bypass 1: No `[:48]`/`[:40]` prefix truncation colliding distinct NoneType AttributeErrors
+        # or CustomInfo UserErrors (including cached CLOSED issues where body == ""), and strict `:` UserError key checks.
+        attr_foo = _make_crash_bundle(
+            stack_hash=-63001,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "eve/client/script/ui/a.py", line 10, in RenderA\n'
+                "AttributeError: 'NoneType' object has no attribute 'foo_alpha_prop'\n"
+            ),
+            flight_recorder=[{"service": "charMgr", "method": "GetInfo", "status": "OK"}],
+        )
+        closed_attr_bar_cached = {
+            "number": 2001,
+            "title": "[Client Crash] AttributeError: 'NoneType' object has no attribute 'bar_beta_prop'",
+            "body": "",
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(attr_foo, closed_attr_bar_cached))
+
+        ci_alpha = _make_crash_bundle(
+            stack_hash=-63002,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "eve/client/script/ui/a.py", line 10, in Go\n'
+                "UserError: User error, msg=CustomInfo, dict={'info': 'AlphaReason'}\n"
+            ),
+            flight_recorder=[{"service": "charMgr", "method": "GetInfo", "status": "OK"}],
+        )
+        closed_ci_beta = {
+            "number": 2002,
+            "title": "[Client Crash] UserError: User error, msg=CustomInfo, dict={'info': 'BetaReason'}",
+            "body": "",
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(ci_alpha, closed_ci_beta))
+
+        ue_foo = _make_crash_bundle(
+            stack_hash=-63003,
+            trace='Traceback (most recent call last):\n  File "a.py", line 1, in f\nUserError: User error, msg=Foo\n',
+            flight_recorder=[{"service": "ship", "method": "Board", "status": "ERR", "error": "UserError('Foo')"}],
+        )
+        closed_ue_foobar = {
+            "number": 2003,
+            "title": "[Bug Report][macho] MachoNet error on click (ship.Board): UserError('FooBar')",
+            "body": "",
+            "state": "CLOSED",
+        }
+        closed_ue_other = {
+            "number": 2004,
+            "title": "[Client Crash] UserError: User error, msg=Other",
+            "body": "",
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(ue_foo, closed_ue_foobar))
+        self.assertFalse(sync_mod.is_closed_issue_compatible(ue_foo, closed_ue_other))
+        # Genuine identical UserError still matches.
+        closed_ue_foo_same = {
+            "number": 2005,
+            "title": "[Bug Report][macho] MachoNet error on click (ship.Board): UserError('Foo')",
+            "body": "",
+            "state": "CLOSED",
+        }
+        self.assertTrue(sync_mod.is_closed_issue_compatible(ue_foo, closed_ue_foo_same))
+
+        # Bypass 2: OK background Flight Recorder row + prose substring (`**Ship Hull:**` + `board`) + bare `"error"` in title
+        # must NEVER match a failing RPC bundle.
+        failing_ship_board = _make_crash_bundle(
+            stack_hash=-63010,
+            trace="",
+            flight_recorder=[{"service": "ship", "method": "Board", "status": "ERR"}],
+            extra={
+                "report_source": "f12_manual",
+                "stack_key": "playtester:eve-server:server_error",
+                "manual_report": {
+                    "category_id": "eve-server",
+                    "category_name": "server_error",
+                    "title": "Server ERROR on click_widget (ship.Board)",
+                },
+            },
+        )
+        closed_with_ok_ship_board = {
+            "number": 2010,
+            "title": "[Client Crash] KeyError: 'unrelated error in hangar'",
+            "body": (
+                "**Location:** Docked | **Ship Hull:** `Rifter`\n"
+                "Player tried to board another view.\n"
+                "| `-120ms` | `ship` | `Board` | `()` | `OK` | `1.00ms` |\n"
+            ),
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(failing_ship_board, closed_with_ok_ship_board))
+
+        # A closed issue with an actual FAILING `ship.Board` Flight Recorder row AND matching RPC error DOES match.
+        closed_with_failing_ship_board = {
+            "number": 2011,
+            "title": "[Bug Report][eve-server] Server ERROR on open_hangar (ship.Board)",
+            "body": "| `-120ms` | `ship` | `Board` | `()` | `ERR(ServerError)` | `4.20ms` |\n",
+            "state": "CLOSED",
+        }
+        self.assertTrue(sync_mod.is_closed_issue_compatible(failing_ship_board, closed_with_failing_ship_board))
+
+        # Bypass 3: Frameless `body_tb` (missing `file_stem`) must compare normalized `msg`, NOT return True blindly.
+        frameless_a = _make_crash_bundle(
+            stack_hash=-63020,
+            trace="Traceback (most recent call last):\nRuntimeError: alpha subsystem failed\n",
+            flight_recorder=[{"service": "charMgr", "method": "GetInfo", "status": "OK"}],
+        )
+        closed_frameless_b = {
+            "number": 2020,
+            "title": "[Client Crash] RuntimeError: beta subsystem failed",
+            "body": "### 🐍 Client Python Traceback\n```python\nTraceback (most recent call last):\nRuntimeError: beta subsystem failed\n```\n",
+            "state": "CLOSED",
+        }
+        closed_frameless_a = {
+            "number": 2021,
+            "title": "[Client Crash] RuntimeError: alpha subsystem failed",
+            "body": "### 🐍 Client Python Traceback\n```python\nTraceback (most recent call last):\nRuntimeError: alpha subsystem failed\n```\n",
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(frameless_a, closed_frameless_b))
+        self.assertTrue(sync_mod.is_closed_issue_compatible(frameless_a, closed_frameless_a))
+
+        # Bypass 4: `build_mismatch` must ALWAYS validate `client_build`/`server_build` even when body contains `` `build_mismatch` ``.
+        bm_new = _make_crash_bundle(
+            stack_hash=-63030,
+            trace='Traceback (most recent call last):\n  File "login.py", line 1, in Go\nRuntimeError: mismatch\n',
+            extra={
+                "handshake": {"client_build": 3698400, "server_build": 3700000},
+                "server_request_count": 0,
+            },
+        )
+        closed_bm_old_builds = {
+            "number": 2030,
+            "title": "[Environment] Client/server build mismatch (client=3600000, server=3698585)",
+            "body": (
+                "**Environment Fault:** `build_mismatch` (`env:build_mismatch:client=3600000:server=3698585`)\n"
+                "**Handshake Client Build:** `3600000` | **Server Build:** `3698585`\n"
+            ),
+            "state": "CLOSED",
+        }
+        closed_bm_same_builds = {
+            "number": 2031,
+            "title": "[Environment] Client/server build mismatch (client=3698400, server=3700000)",
+            "body": (
+                "**Environment Fault:** `build_mismatch` (`env:build_mismatch:client=3698400:server=3700000`)\n"
+                "**Handshake Client Build:** `3698400` | **Server Build:** `3700000`\n"
+            ),
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(bm_new, closed_bm_old_builds))
+        self.assertTrue(sync_mod.is_closed_issue_compatible(bm_new, closed_bm_same_builds))
+
 
 if __name__ == "__main__":
     unittest.main()

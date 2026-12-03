@@ -2532,6 +2532,9 @@ _RPC_STATUS_CODE_RE = re.compile(
     r"UNIMPLEMENTED|HTTP\s*\d{3}|STATUS\s*=\s*\d{3})\b",
     re.IGNORECASE,
 )
+_GENERIC_RPC_EXC_CLASSES = frozenset({"RPCError", "ProtocolError", "ServerError"})
+_GENERIC_RPC_FIELD_TOKENS = frozenset({"", "-", "err", "err()", "error", "fail", "failure", "none", "null", "()", "{}"})
+_STATUS_ENVELOPE_PREFIX_RE = re.compile(r"^(?:ERR|ERROR|FAIL|FAILURE|EXCEPTION)\s*\(", re.IGNORECASE)
 _BARE_EXCEPTION_NAME_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Timeout))\b")
 _ISSUE_TB_BLOCK_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL)
 
@@ -2559,13 +2562,48 @@ def _is_failing_flight_call(call: Any) -> bool:
     return True
 
 
+def _unwrap_status_envelope(status_str: str) -> str:
+    """Unwraps `ERR(...)`/`ERROR(...)`/`FAIL(...)` status envelopes without altering inner payloads."""
+    raw = str(status_str or "").strip()
+    if raw.lower() in _GENERIC_RPC_FIELD_TOKENS:
+        return ""
+    m_env = _STATUS_ENVELOPE_PREFIX_RE.match(raw)
+    if m_env:
+        paren_start = m_env.end() - 1
+        balanced = _extract_balanced_container_repr(raw[paren_start:])
+        if balanced == raw[paren_start:] and balanced.startswith("(") and balanced.endswith(")"):
+            inner = balanced[1:-1].strip()
+            return "" if inner.lower() in _GENERIC_RPC_FIELD_TOKENS else inner
+    return raw
+
+
+def _normalize_rpc_exc_detail(cls_short: str, raw_tail: str) -> str:
+    """Normalizes the detail string after an exception class name without stray envelope parens."""
+    tail = str(raw_tail or "").strip()
+    if not tail:
+        return ""
+    # Strip redundant repeated `ClassName(...)` prefix (e.g. `ServerException: ServerException(...)`).
+    if tail.lower().startswith(cls_short.lower() + "("):
+        after_cls = tail[len(cls_short) :]
+        balanced = _extract_balanced_container_repr(after_cls)
+        if balanced == after_cls and balanced.startswith("(") and balanced.endswith(")"):
+            tail = balanced[1:-1].strip()
+    elif tail.startswith("(") and tail.endswith(")"):
+        balanced = _extract_balanced_container_repr(tail)
+        if balanced == tail:
+            tail = balanced[1:-1].strip()
+    else:
+        tail = tail.lstrip(": ").strip()
+    return _normalize_exception_message(tail).lower()[:120]
+
+
 def _extract_rpc_error_class_and_detail(
     err_text: str,
     *,
     fallback_class: str = "",
 ) -> Tuple[str, str]:
-    """Extract normalized `(exc_class, detail_norm)` for an RPC/protocol error payload."""
-    raw = str(err_text or "").strip()
+    """Extract normalized `(exc_class, detail_norm)` for a single RPC/protocol error field."""
+    raw = _unwrap_status_envelope(err_text)
     if raw:
         ue_key = extract_user_error_key(raw)
         if ue_key:
@@ -2574,15 +2612,13 @@ def _extract_rpc_error_class_and_detail(
         if m_exc:
             cls_short = m_exc.group(1).split(".")[-1]
             if cls_short not in _WRAPPER_EXC_CLASSES:
-                rest = _normalize_exception_message(raw[m_exc.end() :].strip()).lower()[:120]
+                rest = _normalize_rpc_exc_detail(cls_short, raw[m_exc.end() :])
                 return cls_short, rest
         m_bare_exc = _BARE_EXCEPTION_NAME_RE.search(raw)
         if m_bare_exc:
             cls_short = m_bare_exc.group(1)
             if cls_short not in _WRAPPER_EXC_CLASSES:
-                rest = _normalize_exception_message(
-                    raw[m_bare_exc.end() :].lstrip(":() ").strip()
-                ).lower()[:120]
+                rest = _normalize_rpc_exc_detail(cls_short, raw[m_bare_exc.end() :])
                 return cls_short, rest
         m_code = _RPC_STATUS_CODE_RE.search(raw)
         if m_code:
@@ -2591,6 +2627,49 @@ def _extract_rpc_error_class_and_detail(
     if fallback_class:
         return fallback_class, _normalize_exception_message(raw).lower()[:120] if raw else ""
     return "RPCError", _normalize_exception_message(raw).lower()[:120] if raw else ""
+
+
+def _extract_rpc_error_from_call_fields(
+    call: Dict[str, Any],
+    *,
+    fallback_texts: Sequence[str] = (),
+) -> Tuple[str, str]:
+    """
+    Inspect `error`, unwrapped `status`, `result`, and `message` individually in priority order
+    so duplicate fields from serialized flight calls never concatenate into divergent hashes (BF-01).
+    """
+    primary_candidates: List[str] = []
+    for field_name in ("error", "status", "result", "message"):
+        val = str(call.get(field_name) or "").strip()
+        if field_name == "status":
+            val = _unwrap_status_envelope(val)
+        elif val.lower() in _GENERIC_RPC_FIELD_TOKENS:
+            val = ""
+        if val and val not in primary_candidates:
+            primary_candidates.append(val)
+
+    generic_match: Optional[Tuple[str, str]] = None
+    for cand in primary_candidates:
+        exc_cls, detail = _extract_rpc_error_class_and_detail(cand)
+        if exc_cls != "RPCError":
+            return exc_cls, detail
+        if generic_match is None and detail:
+            generic_match = (exc_cls, detail)
+
+    if generic_match is not None:
+        return generic_match
+
+    for fb in fallback_texts:
+        fb_clean = str(fb or "").strip()
+        if not fb_clean or fb_clean.lower() in _GENERIC_RPC_FIELD_TOKENS:
+            continue
+        exc_cls, detail = _extract_rpc_error_class_and_detail(fb_clean)
+        if exc_cls != "RPCError":
+            return exc_cls, detail
+        if generic_match is None and detail:
+            generic_match = (exc_cls, detail)
+
+    return generic_match if generic_match is not None else ("RPCError", "")
 
 
 def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str, str, str, str]]:
@@ -2604,6 +2683,12 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
     manual = bundle.get("manual_report") if isinstance(bundle.get("manual_report"), dict) else {}
     trace = _get_bundle_trace(bundle).strip()
     action_err = str(bundle.get("action_error") or "").strip()
+    fallback_texts = (
+        trace,
+        action_err,
+        str(manual.get("title") or ""),
+        str(bundle.get("title") or ""),
+    )
 
     # 1. Most recent failing call in flight_recorder.
     flight_recorder = bundle.get("flight_recorder") or []
@@ -2613,24 +2698,7 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
                 continue
             svc = str(call.get("service") or "").strip().lower()
             meth = str(call.get("method") or "").strip().lower()
-            err_parts = [
-                str(call.get("error") or "").strip(),
-                str(call.get("status") or "").strip(),
-                str(call.get("result") or "").strip(),
-            ]
-            combined_err = " ".join(p for p in err_parts if p and p != "-")
-            if combined_err.upper() in ("", "ERR", "ERR()", "ERROR", "FAIL"):
-                combined_err = " ".join(
-                    p
-                    for p in (
-                        trace,
-                        action_err,
-                        str(manual.get("title") or ""),
-                        str(bundle.get("title") or ""),
-                    )
-                    if p
-                )
-            exc_cls, detail = _extract_rpc_error_class_and_detail(combined_err)
+            exc_cls, detail = _extract_rpc_error_from_call_fields(call, fallback_texts=fallback_texts)
             return svc, meth, exc_cls, detail
 
     # 2. End-of-session flight-recorder harvester anomaly dict.
@@ -2658,12 +2726,7 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
         if isinstance(decoded, dict) and _is_failing_flight_call(decoded):
             svc = str(decoded.get("service") or "").strip().lower()
             meth = str(decoded.get("method") or "").strip().lower()
-            err_blob = " ".join(
-                str(decoded.get(k) or "").strip()
-                for k in ("error", "status", "result", "message")
-                if decoded.get(k)
-            )
-            exc_cls, detail = _extract_rpc_error_class_and_detail(err_blob)
+            exc_cls, detail = _extract_rpc_error_from_call_fields(decoded, fallback_texts=fallback_texts)
             return svc, meth, exc_cls, detail
 
     # 4. Explicit RPC / protocol / server manual reports without failing flight_recorder rows.
@@ -2693,18 +2756,160 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
                     "ServerError" if (kind == "server_error" or cat == "eve-server") else "ProtocolError"
                 )
                 title_after = title_src.split("):", 1)[1].strip() if "):" in title_src else ""
-                err_probe = " ".join(p for p in (title_after, action_err) if p)
-                exc_cls, detail = _extract_rpc_error_class_and_detail(
-                    err_probe, fallback_class=fallback_cls
-                )
+                if title_after:
+                    exc_cls, detail = _extract_rpc_error_class_and_detail(
+                        title_after, fallback_class=fallback_cls
+                    )
+                    if not detail and action_err:
+                        ae_cls, ae_detail = _extract_rpc_error_class_and_detail(action_err)
+                        detail = ae_detail if (ae_cls != "RPCError" and ae_detail) else _normalize_exception_message(action_err).lower()[:120]
+                elif action_err:
+                    exc_cls, detail = _extract_rpc_error_class_and_detail(
+                        action_err, fallback_class=fallback_cls
+                    )
+                else:
+                    exc_cls, detail = fallback_cls, ""
                 return svc, meth, exc_cls, detail
 
+    return None
+
+
+def _user_error_keys_compatible(key_a: Optional[str], key_b: Optional[str]) -> bool:
+    """
+    Strict `UserError` key comparison using `:` delimiter boundaries (BF-03).
+
+    Prevents bare substring matches (`Foo` vs `FooBar`) and prevents bare `CustomInfo`
+    from wildcard-matching arbitrary `CustomInfo:*` subkeys.
+    """
+    a = str(key_a or "").strip().lower()
+    b = str(key_b or "").strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if ":" in a and b.startswith(a + ":"):
+        return True
+    if ":" in b and a.startswith(b + ":"):
+        return True
+    return False
+
+
+def _traceback_matches_rpc_identity(
+    exc_class: str,
+    msg: str,
+    rpc_id: Tuple[str, str, str, str],
+) -> Optional[str]:
+    """
+    Returns the canonical RPC error detail when a Python traceback's exception class and
+    payload causally match `rpc_id`, or `None` when the traceback is pure-client or unrelated (BF-02).
+    """
+    cls_short = exc_class.split(".")[-1].strip()
+    if cls_short not in _RPC_PROPAGATED_EXC_CLASSES:
+        return None
+    _, _, rpc_exc, rpc_detail = rpc_id
+    rpc_is_generic = rpc_exc in _GENERIC_RPC_EXC_CLASSES
+    norm_msg = _normalize_exception_message(msg).strip().lower()
+
+    if cls_short == "UserError":
+        if rpc_exc != "UserError" and not rpc_is_generic:
+            return None
+        trace_ue = (extract_user_error_key(f"{exc_class}: {msg}") or "").lower()
+        if not trace_ue:
+            return rpc_detail
+        if not rpc_detail:
+            return trace_ue
+        if (
+            trace_ue == rpc_detail
+            or trace_ue.startswith(rpc_detail + ":")
+            or rpc_detail.startswith(trace_ue + ":")
+        ):
+            return trace_ue if len(trace_ue) >= len(rpc_detail) else rpc_detail
+        return None
+
+    if cls_short.lower() != rpc_exc.lower() and not rpc_is_generic:
+        return None
+    trace_detail = _normalize_rpc_exc_detail(cls_short, msg)
+    if not rpc_detail:
+        return trace_detail or norm_msg[:120]
+    if not trace_detail:
+        return rpc_detail
+    if trace_detail == rpc_detail or trace_detail in rpc_detail or rpc_detail in trace_detail:
+        return trace_detail if len(trace_detail) >= len(rpc_detail) else rpc_detail
     return None
 
 
 def _strip_issue_title_prefixes(title: str) -> str:
     cleaned = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", str(title or "").strip())
     return " ".join(cleaned.split()).lower()
+
+
+def _titles_compatible_with_gh_truncation(exp_title: str, cand_title: str) -> bool:
+    """
+    Compare normalized core titles without fixed-width prefix truncation shortcuts (BF-03).
+
+    Only tolerates a trailing `...` when a title actually hit GitHub's ~100-char title cap.
+    """
+    exp_core = _strip_issue_title_prefixes(exp_title)
+    cand_core = _strip_issue_title_prefixes(cand_title)
+    if not exp_core or not cand_core:
+        return False
+    if exp_core == cand_core:
+        return True
+    if len(cand_title.strip()) >= 98 and cand_core.endswith("..."):
+        prefix = cand_core[:-3]
+        if len(prefix) >= 40 and exp_core.startswith(prefix):
+            return True
+    if len(exp_title.strip()) >= 98 and exp_core.endswith("..."):
+        prefix = exp_core[:-3]
+        if len(prefix) >= 40 and cand_core.startswith(prefix):
+            return True
+    return False
+
+
+def _closed_issue_has_failing_rpc(
+    issue_title: str,
+    issue_body: str,
+    svc: str,
+    meth: str,
+) -> bool:
+    """
+    Returns True only when a closed issue explicitly references `svc.meth` (or a non-OK
+    Flight Recorder table row for `(svc, meth)`, or an explicit Quasar/RPC single-method title).
+    Never matches OK background calls or unrelated prose substrings like `**Ship Hull:**` (BF-03).
+    """
+    svc_low = svc.lower()
+    meth_low = meth.lower()
+    explicit_pair_re = re.compile(
+        rf"(?<![a-z0-9_]){re.escape(svc_low)}\.{re.escape(meth_low)}(?![a-z0-9_])",
+        re.IGNORECASE,
+    )
+    if explicit_pair_re.search(issue_title) or explicit_pair_re.search(issue_body):
+        return True
+
+    # Single-method RPC title format e.g. `[Bug Report][quasar] Quasar error ... (BalanceRequest): ...`
+    title_low = issue_title.lower()
+    if f"({meth_low})" in title_low and (
+        f"[{svc_low}]" in title_low or re.search(rf"\b{re.escape(svc_low)}\b", title_low)
+    ):
+        return True
+
+    # Non-OK Flight Recorder Markdown table rows in issue body (both 5-col and 6-col formats).
+    for line in issue_body.splitlines():
+        s_line = line.strip()
+        if not (s_line.startswith("|") and s_line.endswith("|")):
+            continue
+        raw_cells = re.split(r"(?<!\\)\|", s_line[1:-1])
+        if len(raw_cells) not in (5, 6):
+            continue
+        cells = [c.strip().strip("`").replace("\\|", "|").strip() for c in raw_cells]
+        row_svc = cells[1]
+        row_meth = cells[2]
+        row_status = cells[-2]
+        if row_svc.lower() == svc_low and row_meth.lower() == meth_low:
+            if _is_failing_flight_call({"service": row_svc, "method": row_meth, "status": row_status}):
+                return True
+
+    return False
 
 
 def _extract_location_stem_and_func(location: str) -> Tuple[str, str]:
@@ -2739,11 +2944,11 @@ def is_closed_issue_compatible(
 ) -> bool:
     """
     Verify that a `CLOSED` GitHub issue matches `bundle` by title/stack/RPC identity before
-    reopening or appending a new occurrence comment (PROC-10).
+    reopening or appending a new occurrence comment (PROC-10 / BF-03).
 
     Fails closed (`False`) when the closed issue lacks verifying title/body context or contradicts
-    the incoming bundle's environment-fault kind, failing RPC service/method, exception class,
-    or stack location.
+    the incoming bundle's environment-fault kind, build numbers, failing RPC service/method,
+    exception class, UserError key, or stack location/message.
     """
     issue_title = str(issue.get("title") or "").strip()
     issue_body = str(issue.get("body") or "").strip()
@@ -2752,56 +2957,59 @@ def is_closed_issue_compatible(
 
     title_low = issue_title.lower()
     body_low = issue_body.lower()
-    combined_low = f"{title_low}\n{body_low}"
+    combined_text = f"{issue_title}\n{issue_body}"
+    combined_low = combined_text.lower()
     is_closed_env = title_low.startswith("[environment]") or "**environment fault:**" in body_low
 
-    # 1. Environment faults must only match the same environment fault kind and never collide
-    # with non-environment crashes (prevents #1439 -> closed #1369 hijacks).
+    # 1. Environment faults must only match the same environment fault kind and exact builds
+    # (never bypass `build_mismatch` build checks via generic `` `build_mismatch` `` body marker).
     env_fault = classify_environment_fault(bundle)
     if env_fault is not None:
         fault_kind, fault_fp, _ = env_fault
         if not is_closed_env:
             return False
+        if fault_kind == "build_mismatch":
+            if fault_fp.lower() in combined_low:
+                return True
+            if "build mismatch" not in combined_low:
+                return False
+            build_info = _extract_build_info(bundle)
+            c_b = build_info.get("client_build")
+            s_b = build_info.get("server_build")
+            if not c_b and not s_b:
+                return False
+            if c_b and not re.search(rf"(?<!\d){re.escape(c_b)}(?!\d)", combined_low):
+                return False
+            if s_b and not re.search(rf"(?<!\d){re.escape(s_b)}(?!\d)", combined_low):
+                return False
+            if c_b and s_b and c_b != s_b:
+                if f"client={s_b}" in combined_low or f"server={c_b}" in combined_low:
+                    return False
+            return True
         if fault_fp.lower() in combined_low or f"`{fault_kind.lower()}`" in body_low:
             return True
         if fault_kind == "zero_server_requests":
             return "zero server requests" in combined_low
         if fault_kind == "zero_gateway_requests":
             return "zero gateway requests" in combined_low
-        if fault_kind == "build_mismatch":
-            if "build mismatch" not in combined_low:
-                return False
-            build_info = _extract_build_info(bundle)
-            c_b = build_info.get("client_build")
-            s_b = build_info.get("server_build")
-            if c_b and c_b not in combined_low:
-                return False
-            if s_b and s_b not in combined_low:
-                return False
-            return True
         return False
 
     if is_closed_env:
         return False
 
     exp_title = expected_title if expected_title is not None else build_issue_title_and_labels(bundle)[0]
-    exp_core = _strip_issue_title_prefixes(exp_title)
-    cand_core = _strip_issue_title_prefixes(issue_title)
 
-    # 2. Failing RPC identity check (service + method + exception class).
+    # 2. Failing RPC identity check (service + method + exception class) when the bundle is
+    # genuinely bound to that RPC failure (never for unrelated pure-client tracebacks).
     trace = _get_bundle_trace(bundle).strip()
-    trace_exc_short = ""
-    if trace:
-        t_exc, _, _ = parse_traceback_summary(trace, str(bundle.get("stack_key") or ""))
-        trace_exc_short = t_exc.split(".")[-1].strip()
-    has_non_rpc_trace = (
-        bool(trace)
-        and trace_exc_short not in ("", "UnknownException")
-        and trace_exc_short not in _RPC_PROPAGATED_EXC_CLASSES
-    )
-
+    stack_key = str(bundle.get("stack_key") or "")
     rpc_id = _extract_failing_rpc_identity(bundle)
-    if rpc_id is not None:
+    trace_binds_to_rpc = False
+    if trace and rpc_id is not None:
+        t_exc, t_msg, _ = parse_traceback_summary(trace, stack_key)
+        trace_binds_to_rpc = _traceback_matches_rpc_identity(t_exc, t_msg, rpc_id) is not None
+
+    if rpc_id is not None and (not trace or trace_binds_to_rpc):
         svc, meth, rpc_exc, rpc_detail = rpc_id
         m_title_rpc = _TITLE_SVC_METHOD_RE.search(issue_title)
         if m_title_rpc:
@@ -2809,55 +3017,68 @@ def is_closed_issue_compatible(
             cand_meth = m_title_rpc.group(2).lower()
             if cand_svc != svc or cand_meth != meth:
                 return False
-        svc_meth_present = (
-            f"{svc}.{meth}" in combined_low
-            or (f"`{svc}` | `{meth}`" in body_low)
-            or (svc in combined_low and meth in combined_low)
-        )
-        if svc_meth_present:
+        if _closed_issue_has_failing_rpc(issue_title, issue_body, svc, meth):
             rpc_matched = False
             if rpc_exc == "UserError":
                 cand_ue = extract_user_error_key(issue_title) or extract_user_error_key(issue_body)
-                if rpc_detail and cand_ue:
-                    cand_ue_low = cand_ue.lower()
-                    if (
-                        cand_ue_low == rpc_detail
-                        or rpc_detail in cand_ue_low
-                        or cand_ue_low in rpc_detail
-                    ):
-                        rpc_matched = True
-                    else:
+                if rpc_detail:
+                    if not cand_ue or not _user_error_keys_compatible(rpc_detail, cand_ue):
                         return False
-                elif "usererror" in combined_low or "user error" in combined_low:
+                    rpc_matched = True
+                elif cand_ue:
+                    return False
+                elif re.search(r"\buser\s*error\b", combined_text, re.IGNORECASE):
                     rpc_matched = True
                 else:
                     return False
-            elif rpc_exc.lower() in combined_low:
-                rpc_matched = True
-            elif rpc_exc in ("ServerError", "ProtocolError", "RPCError") and (
-                "server error" in title_low or "protocol" in title_low or "error" in title_low
-            ):
-                rpc_matched = True
-            else:
+            elif rpc_exc in _GENERIC_RPC_EXC_CLASSES:
                 for pat in (_RE_EXCEPTION_LABEL, _BARE_EXCEPTION_NAME_RE):
                     m_cand_exc = pat.search(issue_title)
                     if m_cand_exc:
-                        cand_cls = m_cand_exc.group(1).split(".")[-1].lower()
+                        cand_cls = m_cand_exc.group(1).split(".")[-1]
                         if (
-                            cand_cls not in {c.lower() for c in _WRAPPER_EXC_CLASSES}
-                            and cand_cls != rpc_exc.lower()
+                            cand_cls not in _WRAPPER_EXC_CLASSES
+                            and cand_cls not in _GENERIC_RPC_EXC_CLASSES
                         ):
                             return False
-            if rpc_matched and not has_non_rpc_trace:
+                if rpc_exc == "ServerError" and ("server error" in title_low or "[eve-server]" in title_low):
+                    rpc_matched = True
+                elif rpc_exc == "ProtocolError" and (
+                    "protocol" in title_low or "machonet error" in title_low or "quasar error" in title_low
+                ):
+                    rpc_matched = True
+                elif rpc_exc == "RPCError" and (
+                    "rpc" in title_low
+                    or "machonet error" in title_low
+                    or "quasar error" in title_low
+                    or "server error" in title_low
+                ):
+                    rpc_matched = True
+            elif re.search(rf"\b{re.escape(rpc_exc)}\b", combined_text, re.IGNORECASE):
+                title_probe = issue_title.split("):", 1)[1].strip() if "):" in issue_title else issue_title
+                cand_rpc_cls, cand_rpc_detail = _extract_rpc_error_class_and_detail(title_probe)
+                if (
+                    rpc_detail
+                    and cand_rpc_cls.lower() == rpc_exc.lower()
+                    and cand_rpc_detail
+                    and cand_rpc_detail != rpc_detail
+                ):
+                    if not (
+                        len(issue_title.strip()) >= 98
+                        and cand_rpc_detail.endswith("...")
+                        and rpc_detail.startswith(cand_rpc_detail[:-3])
+                    ):
+                        return False
+                rpc_matched = True
+            if rpc_matched:
                 return True
             if not trace:
                 return False
         elif not trace:
             return False
 
-    # 3. Python traceback check (strict exception class + stack location / title match).
+    # 3. Python traceback check (strict exception class + stack location / full title / full message match).
     if trace:
-        stack_key = str(bundle.get("stack_key") or "")
         exc_class, msg, location = parse_traceback_summary(trace, stack_key)
         cls_short = exc_class.split(".")[-1].strip()
         file_stem, func_name = _extract_location_stem_and_func(location)
@@ -2872,44 +3093,75 @@ def is_closed_issue_compatible(
                 if cls_short == "UserError":
                     inc_ue = extract_user_error_key(f"{exc_class}: {msg}")
                     cand_ue = extract_user_error_key(f"{cand_exc}: {cand_msg}")
-                    if inc_ue and cand_ue and inc_ue.lower() != cand_ue.lower():
+                    if (inc_ue or cand_ue) and not _user_error_keys_compatible(inc_ue, cand_ue):
                         return False
                 cand_stem, cand_func = _extract_location_stem_and_func(cand_loc)
+                inc_norm_msg = _normalize_exception_message(msg).strip().lower()
+                cand_norm_msg = _normalize_exception_message(cand_msg).strip().lower()
                 if file_stem and cand_stem:
                     if file_stem != cand_stem:
                         return False
                     if func_name and cand_func and func_name != cand_func:
                         return False
-                return True
+                    if inc_norm_msg and cand_norm_msg and inc_norm_msg != cand_norm_msg:
+                        return False
+                    return True
+                # Either traceback lacks a concrete file_stem: require strict normalized message equality.
+                return bool(inc_norm_msg and cand_norm_msg and inc_norm_msg == cand_norm_msg)
 
         if cls_short != "UnknownException":
             cls_pat = re.compile(rf"\b{re.escape(cls_short)}\b", re.IGNORECASE)
             exc_matched = bool(cls_pat.search(issue_title))
-            if not exc_matched and cls_short == "UserError":
+            if cls_short == "UserError":
                 inc_ue = extract_user_error_key(f"{exc_class}: {msg}")
-                if inc_ue and inc_ue.lower() in combined_low:
+                cand_ue = extract_user_error_key(issue_title) or extract_user_error_key(issue_body)
+                if inc_ue:
+                    if not cand_ue or not _user_error_keys_compatible(inc_ue, cand_ue):
+                        return False
                     exc_matched = True
+                elif cand_ue:
+                    return False
             if not exc_matched:
                 return False
 
-            if exp_core and cand_core and (exp_core == cand_core or exp_core[:48] == cand_core[:48]):
-                return True
-            if file_stem and file_stem in combined_low and (not func_name or func_name in combined_low):
+            if _titles_compatible_with_gh_truncation(exp_title, issue_title):
                 return True
             norm_msg = _normalize_exception_message(msg).strip().lower()
-            if norm_msg and norm_msg[:40] in combined_low:
+            cand_title_msg = ""
+            m_title_cls = re.search(rf"\b{re.escape(cls_short)}\s*:\s*(.+)$", issue_title, re.IGNORECASE)
+            if m_title_cls:
+                cand_title_msg = _normalize_exception_message(m_title_cls.group(1)).strip().lower()
+            title_msg_conflicts = False
+            if norm_msg and cand_title_msg and cand_title_msg != norm_msg:
+                gh_trunc_match = (
+                    (len(issue_title.strip()) >= 98 and cand_title_msg.endswith("...") and norm_msg.startswith(cand_title_msg[:-3]))
+                    or (len(cand_title_msg) == 60 and norm_msg.startswith(cand_title_msg))
+                )
+                if not gh_trunc_match:
+                    title_msg_conflicts = True
+            if title_msg_conflicts:
+                return False
+            if file_stem and re.search(
+                rf"(?<![a-z0-9_]){re.escape(file_stem)}(?:\.py[a-z0-9]*)?(?![a-z0-9_])",
+                combined_low,
+            ):
+                if not func_name or re.search(rf"\b{re.escape(func_name)}\b", combined_low):
+                    return True
+            if norm_msg and re.search(
+                rf"(?<![a-z0-9_]){re.escape(norm_msg)}(?![a-z0-9_])",
+                combined_low,
+            ):
                 return True
             return False
 
     # 4. Non-traceback, non-RPC manual report: require matching normalized or semantic title.
-    if exp_core and cand_core:
-        if exp_core == cand_core:
-            return True
-        if manual_semantic_match(
-            extract_manual_semantic_tokens(exp_title),
-            extract_manual_semantic_tokens(issue_title),
-        ):
-            return True
+    if _titles_compatible_with_gh_truncation(exp_title, issue_title):
+        return True
+    if issue_title and manual_semantic_match(
+        extract_manual_semantic_tokens(exp_title),
+        extract_manual_semantic_tokens(issue_title),
+    ):
+        return True
     return False
 
 
@@ -3070,22 +3322,10 @@ def _effective_bundle_hash(bundle: Dict[str, Any]) -> int:
             cls_short = exc_class.split(".")[-1].strip()
             norm_msg = _normalize_exception_message(msg)
             if rpc_id is not None:
-                svc, meth, rpc_exc, rpc_detail = rpc_id
-                if cls_short in _RPC_PROPAGATED_EXC_CLASSES or cls_short.lower() == rpc_exc.lower():
-                    if cls_short == "UserError":
-                        trace_ue = (extract_user_error_key(f"{exc_class}: {msg}") or "").lower()
-                        if (
-                            not trace_ue
-                            or not rpc_detail
-                            or trace_ue == rpc_detail
-                            or trace_ue.startswith(rpc_detail + ":")
-                            or rpc_detail.startswith(trace_ue + ":")
-                        ):
-                            eff_detail = trace_ue if len(trace_ue) >= len(rpc_detail) else rpc_detail
-                            return _fnv1a_i64(f"rpc-exc:{svc}:{meth}:{cls_short}:{eff_detail}")
-                    else:
-                        return _fnv1a_i64(f"rpc-exc:{svc}:{meth}:{cls_short}:{rpc_detail}")
-                return _fnv1a_i64(f"client-python-exc:{svc}:{meth}:{exc_class}:{location}:{norm_msg}")
+                eff_detail = _traceback_matches_rpc_identity(exc_class, msg, rpc_id)
+                if eff_detail is not None:
+                    svc, meth, _, _ = rpc_id
+                    return _fnv1a_i64(f"rpc-exc:{svc}:{meth}:{cls_short}:{eff_detail}")
             return _fnv1a_i64(f"client-python-exc:{exc_class}:{location}:{norm_msg}")
 
     if rpc_id is not None:
@@ -3133,6 +3373,9 @@ def _legacy_client_stack_hashes(
         exc_class, msg, location = parse_traceback_summary(trace, stack_key)
         if exc_class != "UnknownException":
             norm_msg = _normalize_exception_message(msg)
+            canonical_py_hash = _fnv1a_i64(f"client-python-exc:{exc_class}:{location}:{norm_msg}")
+            if canonical_py_hash != eff:
+                aliases.append(canonical_py_hash)
             if msg != norm_msg:
                 aliases.append(_fnv1a_i64(f"client-python-exc:{exc_class}:{location}:{msg}"))
     if "MollycoddledUthread" in stack_key and raw_hash is not None and raw_hash not in (0, -1040548311):
