@@ -38,25 +38,11 @@ pub(crate) fn member_kick_blocker(
     target_id: i64,
     now_unix: u64,
 ) -> Option<&'static str> {
-    let Some(corp) = snap.corporations.get(&corp_id) else {
+    if !snap.corporations.contains_key(&corp_id) {
         return None;
-    };
-    if corp.member_base_roles(target_id) != 0 {
-        return Some("MemberHasRoles");
     }
-    if let Some(ra) = snap.corp_role_assignments.get(&(corp_id, target_id)) {
-        if (ra.roles
-            | ra.grantable_roles
-            | ra.roles_at_hq
-            | ra.grantable_roles_at_hq
-            | ra.roles_at_base
-            | ra.grantable_roles_at_base
-            | ra.roles_at_other
-            | ra.grantable_roles_at_other)
-            != 0
-        {
-            return Some("MemberHasRoles");
-        }
+    if eve_db::corp_actor::member_has_direct_or_assigned_roles(snap, corp_id, target_id) {
+        return Some("MemberHasRoles");
     }
     if let Some(g) = snap.corp_governance.get(&corp_id) {
         if g.pending_role_grants.contains_key(&target_id)
@@ -292,25 +278,25 @@ pub(crate) fn handle_update_members(
                     client_error: None,
                 });
             }
-            if !actor.is_ceo {
-                let old_r = corp.member_base_roles(sp.target_char_id);
-                let old_ra = snap
-                    .corp_role_assignments
-                    .get(&(corp_id, sp.target_char_id))
-                    .cloned()
-                    .unwrap_or_default();
-                let chk = |opt: Option<u64>, cur: u64| opt.is_some_and(|n| ((n ^ cur) & corp_roles::ROLE_DIRECTOR) != 0);
-                let dir_changed = chk(sp.new_roles_opt, old_r)
-                    || chk(sp.grantable_roles_opt, old_ra.grantable_roles)
-                    || chk(sp.roles_at_hq_opt, old_ra.roles_at_hq)
-                    || chk(sp.grantable_roles_at_hq_opt, old_ra.grantable_roles_at_hq)
-                    || chk(sp.roles_at_base_opt, old_ra.roles_at_base)
-                    || chk(sp.grantable_roles_at_base_opt, old_ra.grantable_roles_at_base)
-                    || chk(sp.roles_at_other_opt, old_ra.roles_at_other)
-                    || chk(sp.grantable_roles_at_other_opt, old_ra.grantable_roles_at_other);
-                if dir_changed {
-                    return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
-                }
+            if !actor.is_ceo
+                && (corp.ceo_id == sp.target_char_id
+                    || eve_db::corp_actor::non_ceo_update_touches_director_role(
+                        snap,
+                        corp_id,
+                        sp.target_char_id,
+                        [
+                            sp.new_roles_opt,
+                            sp.grantable_roles_opt,
+                            sp.roles_at_hq_opt,
+                            sp.grantable_roles_at_hq_opt,
+                            sp.roles_at_base_opt,
+                            sp.grantable_roles_at_base_opt,
+                            sp.roles_at_other_opt,
+                            sp.grantable_roles_at_other_opt,
+                        ],
+                    ))
+            {
+                return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
             }
         }
 
@@ -321,21 +307,9 @@ pub(crate) fn handle_update_members(
                 .collect()
         };
         const HANGAR_DIV_MASK: u64 = eve_db::corp_roles::CORP_DELAYED_DIVISION_ROLE_MASK;
-        let split_hangar = |old_m: u64, prev_p: u64, opt_m: Option<u64>| -> (u64, u64, u64, u64) {
-            let new_m = opt_m.unwrap_or(old_m | prev_p);
-            let (held, desired) = (old_m & HANGAR_DIV_MASK, new_m & HANGAR_DIV_MASK);
-            let newly = desired & !held & !prev_p;
-            let pend = if opt_m.is_some() { newly | (desired & prev_p) } else { prev_p };
-            let eff = if opt_m.is_some() { (new_m & !HANGAR_DIV_MASK) | (desired & held) } else { old_m };
-            (new_m, eff, pend, newly)
-        };
-        let mut results: Vec<(i64, u64, u64, u64, bool, (u64, u64, u64, u64, u64, u64))> = Vec::new();
+        let mut results: Vec<(i64, u64, u64, u64, u64, bool, (u64, u64, u64, u64, u64, u64))> = Vec::new();
         for sp in &specs {
             let target_char_id = sp.target_char_id;
-            let old_roles = snap
-                .corporations
-                .get(&corp_id)
-                .map_or(0, |c| c.member_base_roles(target_char_id));
             let old_ra = snap
                 .corp_role_assignments
                 .get(&(corp_id, target_char_id))
@@ -361,17 +335,26 @@ pub(crate) fn handle_update_members(
             let (prev_hq_p, prev_base_p, prev_other_p) = prev_scoped.map_or((0, 0, 0), |(h, b, o, _)| {
                 (h & HANGAR_DIV_MASK, b & HANGAR_DIV_MASK, o & HANGAR_DIV_MASK)
             });
-            let (new_roles, effective_roles, pending_hangar, newly_added_hangar) =
-                split_hangar(old_roles, prev_pending_hangar, sp.new_roles_opt);
+            let direct_edit = eve_db::corp_actor::apply_member_direct_role_stasis_in_snap(
+                snap,
+                corp_id,
+                target_char_id,
+                prev_pending_hangar,
+                sp.new_roles_opt,
+            );
+            let (old_roles, new_roles, effective_roles, pending_hangar, newly_added_hangar) = (
+                direct_edit.old_roles,
+                direct_edit.new_roles,
+                direct_edit.effective_roles,
+                direct_edit.pending_hangar,
+                direct_edit.newly_added_hangar,
+            );
             let (new_hq, eff_hq, pend_hq, newly_hq) =
-                split_hangar(old_ra.roles_at_hq, prev_hq_p, sp.roles_at_hq_opt);
+                eve_db::corp_actor::split_delayed_corp_hangar_opt_roles(old_ra.roles_at_hq, prev_hq_p, sp.roles_at_hq_opt);
             let (new_base, eff_base, pend_base, newly_base) =
-                split_hangar(old_ra.roles_at_base, prev_base_p, sp.roles_at_base_opt);
+                eve_db::corp_actor::split_delayed_corp_hangar_opt_roles(old_ra.roles_at_base, prev_base_p, sp.roles_at_base_opt);
             let (new_other, eff_other, pend_other, newly_other) =
-                split_hangar(old_ra.roles_at_other, prev_other_p, sp.roles_at_other_opt);
-            if let Some(corp_mut) = snap.corporations.get_mut(&corp_id) {
-                corp_mut.member_roles.insert(target_char_id, effective_roles);
-            }
+                eve_db::corp_actor::split_delayed_corp_hangar_opt_roles(old_ra.roles_at_other, prev_other_p, sp.roles_at_other_opt);
             let new_had_title_roles = sp
                 .title_mask_opt
                 .map(|tm| title_mask_grants_roles(snap, corp_id, tm))
@@ -527,10 +510,14 @@ pub(crate) fn handle_update_members(
                     grantable_roles_at_other: new_grantable_other,
                 },
             );
+            let is_target_ceo = snap
+                .corporations
+                .get(&corp_id)
+                .is_some_and(|c| c.ceo_id == target_char_id);
             snap.char_scoped_roles.insert(
                 target_char_id,
                 eve_db::snapshot_ext::CharacterScopedRolesRecord {
-                    roles: dec(effective_roles),
+                    roles: dec(eve_db::esi_corp_role_mask(is_target_ceo, effective_roles)),
                     roles_at_hq: dec(eff_hq),
                     roles_at_base: dec(eff_base),
                     roles_at_other: dec(eff_other),
@@ -571,29 +558,23 @@ pub(crate) fn handle_update_members(
                     new_roles: dec(new_roles),
                 });
             }
-            let full_effective_roles = if snap
-                .corporations
-                .get(&corp_id)
-                .is_some_and(|c| c.ceo_id == target_char_id)
-            {
-                effective_roles
-            } else {
-                eve_db::CorpActor::resolve_for_corp(
-                    snap,
-                    &ctx.sde,
-                    corp_id,
-                    target_char_id,
-                    None,
-                    now_unix,
-                )
-                .effective_roles
-            };
+            let wire_old_roles = eve_db::wire_session_corp_role(is_target_ceo, old_roles);
+            let full_effective_roles = eve_db::CorpActor::resolve_for_corp(
+                snap,
+                &ctx.sde,
+                corp_id,
+                target_char_id,
+                None,
+                now_unix,
+            )
+            .wire_session_corp_role();
             let delayed = (pending_hangar | pending_title_delayed | pend_hq | pend_base | pend_other) != 0
                 || new_roles > old_roles;
             results.push((
                 target_char_id,
                 old_roles,
                 new_roles,
+                wire_old_roles,
                 full_effective_roles,
                 delayed,
                 (old_ra.roles_at_hq, eff_hq, old_ra.roles_at_base, eff_base, old_ra.roles_at_other, eff_other),
@@ -614,7 +595,7 @@ pub(crate) fn handle_update_members(
             let corp_ally = ctx.db.with_snapshot(|s| {
                 eve_db::corp_actor::resolve_corp_alliance_id(s, &ctx.sde, corp_id, None)
             });
-            for &(tid, old_roles, new_roles, effective_roles, _, (old_hq, eff_hq, old_base, eff_base, old_other, eff_other)) in &results {
+            for &(tid, old_roles, new_roles, wire_old_roles, effective_roles, _, (old_hq, eff_hq, old_base, eff_base, old_other, eff_other)) in &results {
                 if session.character_id == Some(tid) {
                     session.corp_role = effective_roles;
                     super::fleet_social_persistence::clear_forced_corp_sync(ctx, tid);
@@ -642,7 +623,7 @@ pub(crate) fn handle_update_members(
                     );
                 }
                 emit_corp_role_session_changed(
-                    ctx, corp_id, tid, old_roles, effective_roles,
+                    ctx, corp_id, tid, wire_old_roles, effective_roles,
                     old_hq, eff_hq, old_base, eff_base, old_other, eff_other,
                 );
                 let change = PyRep::Dict(vec![(
@@ -661,7 +642,7 @@ pub(crate) fn handle_update_members(
                     },
                 );
             }
-            let &(first_tid, _, first_new, _, delayed, _) = &results[0];
+            let &(first_tid, _, first_new, _, _, delayed, _) = &results[0];
             Some(Ok(PyRep::keyval([
                 ("characterID", PyRep::Integer(first_tid)),
                 ("roles", PyRep::Integer(first_new as i64)),
@@ -771,10 +752,8 @@ fn remove_member_to_bloodline_npc_in_snap(
     now_unix: u64,
 ) -> MemberRemovalOutcome {
     let npc_corp = bloodline_default_npc_corp(ctx, snap, tid);
-    let old_role = snap
-        .corporations
-        .get(&corp_id)
-        .map_or(0, |c| c.member_base_roles(tid));
+    let old_role = eve_db::CorpActor::resolve_for_corp(snap, &ctx.sde, corp_id, tid, None, now_unix)
+        .wire_session_corp_role();
     let old_alliance = snap
         .corporations
         .get(&corp_id)
@@ -883,18 +862,12 @@ fn remove_member_to_bloodline_npc_in_snap(
                 );
             }
         }
-        let mut office_to_station: std::collections::HashMap<i64, i64> =
-            std::collections::HashMap::new();
-        if let Some(g) = snap.corp_governance.remove(&corp_id) {
-            for (station_id, office_id) in g.offices {
-                office_to_station.insert(office_id, station_id);
-            }
-        }
-        for it in snap.items.values() {
-            if it.owner_id == corp_id && it.type_id == 27 {
-                office_to_station.entry(it.item_id).or_insert(it.location_id);
-            }
-        }
+        let office_to_station: std::collections::HashMap<i64, i64> = snap
+            .corp_offices(corp_id)
+            .into_iter()
+            .map(|(station_id, office_id)| (office_id, station_id))
+            .collect();
+        snap.corp_governance.remove(&corp_id);
         let rehome_ids: Vec<(i64, Option<i64>)> = snap
             .items
             .values()

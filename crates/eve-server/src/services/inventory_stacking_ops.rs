@@ -775,21 +775,17 @@ fn resolve_authorized_corp_stack_owner_in_snap(
         .structures
         .get(&chain.root_loc)
         .is_some_and(|st| st.owner_corp_id == corp_id)
-        || snap
-            .corp_governance
-            .get(&corp_id)
-            .is_some_and(|g| g.offices.contains_key(&chain.root_loc))
+        || snap.corp_has_office_at(corp_id, chain.root_loc)
         || corp.hq_station_id == Some(chain.root_loc)
         || chain.chain_locs.iter().any(|id| {
             snap.items
                 .get(id)
                 .is_some_and(|it| it.type_id == 27 && it.owner_id == corp_id)
         })
-        || snap.items.values().any(|it| {
-            it.owner_id == corp_id
-                && ((it.type_id == 27 && it.location_id == chain.root_loc)
-                    || (it.location_id == chain.root_loc
-                        && (116..=122).contains(&(it.flag as u16))))
+        || snap.items.items_owned_by(corp_id).any(|it| {
+            (it.type_id == 27 && it.location_id == chain.root_loc)
+                || (it.location_id == chain.root_loc
+                    && (116..=122).contains(&(it.flag as u16)))
         });
     if !has_office_or_hangar {
         return Err(BridgeRpcError::from_user_key(

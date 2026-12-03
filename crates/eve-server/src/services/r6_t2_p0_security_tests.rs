@@ -458,7 +458,7 @@ async fn r6_t2_05_issue_374_inventory_flag_validation() {
         assert!(caller_can_take_corp_hangar_item(snap, member_id, corp_id, InventoryFlag::CorpSAG1));
         assert!(!caller_can_take_corp_hangar_item(snap, member_id, corp_id, InventoryFlag::CorpSAG2));
 
-        let caller = crate::services::quasar_sov_hub::Caller { cid: member_id, corp: corp_id, alliance: None, roles: 0 };
+        let caller = crate::services::quasar_sov_hub::Caller { cid: member_id, corp: corp_id, alliance: None, is_ceo: false, roles: 0 };
         let mut upg = InventoryItemRecord { item_id: 88_500_010, type_id: 82941, owner_id: corp_id, location_id: station_id, flag: InventoryFlag::Locked, quantity: 1, ..Default::default() };
         assert!(!crate::services::quasar_sov_hub::item_at_hub(snap, &caller, &upg, station_id, 30_000_142));
         upg.flag = InventoryFlag::CorpSAG2;
@@ -538,6 +538,13 @@ async fn r6_t2_07_issue_376_cmd_unanchor_structures_and_corp_roles() {
         }).await.unwrap();
     }
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
+        if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+            corp.members.insert(char_id);
+            corp.member_roles.insert(char_id, 0);
+        }
         snap.structures.insert(struct_id, UpwellStructureRecord { structure_id: struct_id, type_id: TYPE_ORBITAL_SKYHOOK, owner_corp_id: corp_id, solar_system_id: sys_id, ..Default::default() });
         snap.items.insert(mtu_id, InventoryItemRecord { item_id: mtu_id, type_id: 33_475, owner_id: corp_id, location_id: i64::from(sys_id), flag: InventoryFlag::Cargo, quantity: 1, singleton: true, ..Default::default() });
     });

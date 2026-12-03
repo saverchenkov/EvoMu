@@ -1465,3 +1465,52 @@ fn lp_store_db_dock_authoritative_nonempty_container_excluded_and_zero_lp_no_key
         assert!(!snap.characters[&char_id].loyalty_points.contains_key(&0));
     });
 }
+
+#[test]
+fn corp_lp_balances_reject_foreign_target_corp_even_when_session_matches_target() {
+    let ctx = make_ctx();
+    let char_id = 90_000_001_i64;
+    let char_corp = 98_888_101_i64;
+    let foreign_corp = 98_888_102_i64;
+    let station_id = 60_003_760_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = char_corp;
+            ch.station_id = Some(station_id);
+        }
+        for (cid, ceo) in [(char_corp, char_id), (foreign_corp, char_id)] {
+            let mut corp = CorporationRecord::default();
+            corp.corporation_id = cid;
+            corp.ceo_id = ceo;
+            corp.members.insert(char_id);
+            corp.member_roles.insert(char_id, corp_roles::ROLE_DIRECTOR);
+            snap.corporations.insert(cid, corp);
+        }
+    });
+
+    // Session spoofs foreign_corp, but DB character.corporation_id is char_corp.
+    let mut spoofed_sess = make_session(char_id, foreign_corp, Some(station_id));
+    spoofed_sess.corp_role = corp_roles::ROLE_DIRECTOR | corp_roles::ROLE_JUNIOR_ACCOUNTANT;
+    let denied = call_lp(
+        &ctx,
+        &mut spoofed_sess,
+        "LPSvc",
+        "GetAllMyCorporationWalletLPBalances",
+        &[PyRep::Integer(foreign_corp)],
+    )
+    .unwrap_err();
+    assert_eq!(denied.code, "CrpAccessDenied");
+    assert_eq!(denied.message, "CrpAccessDenied");
+
+    // Empty-arg query reads DB char_corp (ignoring spoofed session.corporation_id).
+    let own = call_lp(
+        &ctx,
+        &mut spoofed_sess,
+        "LPSvc",
+        "GetAllMyCorporationWalletLPBalances",
+        &[],
+    )
+    .expect("empty arg resolves DB character corp cleanly");
+    assert!(matches!(own, PyRep::List(_)));
+}

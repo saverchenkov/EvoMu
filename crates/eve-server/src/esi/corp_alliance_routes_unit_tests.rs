@@ -681,3 +681,129 @@ fn corp_facilities_and_structures_cover_services_fuel_timers_and_reinforce() {
     let r3 = rows.iter().find(|r| r["structure_id"] == s3).unwrap();
     assert!(r3.get("state_timer_start").is_some());
 }
+
+#[test]
+fn esi_corp_and_character_roles_include_director_after_ceo_transfer_with_empty_member_roles() {
+    let (ctx, _token, char_id, corp_id, _planet_id) = seed_full_esi_context();
+    let new_ceo_id = char_id + 90_001;
+    let empty_q = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.get(&char_id).unwrap().clone();
+        ch.character_id = new_ceo_id;
+        ch.user_id = 90_001;
+        ch.name = "Transferred CEO".into();
+        ch.corporation_id = corp_id;
+        snap.characters.insert(new_ceo_id, ch);
+        if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+            corp.members.insert(new_ceo_id);
+        }
+        // Pre-populate stale `char_scoped_roles` for both incoming and outgoing CEOs so
+        // `transfer_ceo_in_snap` must clear them itself without manual test cleanup.
+        snap.char_scoped_roles.insert(
+            char_id,
+            eve_db::CharacterScopedRolesRecord {
+                roles: vec!["Director".into()],
+                ..Default::default()
+            },
+        );
+        snap.char_scoped_roles.insert(
+            new_ceo_id,
+            eve_db::CharacterScopedRolesRecord {
+                roles: Vec::new(),
+                ..Default::default()
+            },
+        );
+        eve_db::corp_actor::transfer_ceo_in_snap(snap, corp_id, char_id, new_ceo_id, true);
+    });
+
+    let p_corp = params(&[("corporation_id", &corp_id.to_string())]);
+    let corp_roles_res = dispatch_corp_alliance_route(
+        &ctx,
+        "GET",
+        "/corporations/{corporation_id}/roles",
+        &p_corp,
+        &empty_q,
+    )
+    .expect("matched corp roles route");
+    assert_eq!(corp_roles_res.status_code, 200);
+    let corp_roles_rows = body(&corp_roles_res).as_array().unwrap();
+    let ceo_entry = corp_roles_rows
+        .iter()
+        .find(|row| row["character_id"] == new_ceo_id)
+        .expect("transferred CEO must appear in ESI /corporations/{id}/roles");
+    assert!(
+        ceo_entry["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Director"),
+        "transferred CEO must decode Director role on ESI corp roles"
+    );
+
+    let p_char = params(&[("character_id", &new_ceo_id.to_string())]);
+    let char_roles_res = crate::esi::char_social_routes::dispatch_char_social_route(
+        &ctx,
+        "GET",
+        "/characters/{character_id}/roles",
+        &p_char,
+        &empty_q,
+        &[],
+    )
+    .expect("matched char roles route");
+    assert_eq!(char_roles_res.status_code, 200);
+    assert!(
+        body(&char_roles_res)["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Director"),
+        "transferred CEO must decode Director role on ESI char roles"
+    );
+
+    let p_old_char = params(&[("character_id", &char_id.to_string())]);
+    let old_char_roles_res = crate::esi::char_social_routes::dispatch_char_social_route(
+        &ctx,
+        "GET",
+        "/characters/{character_id}/roles",
+        &p_old_char,
+        &empty_q,
+        &[],
+    )
+    .expect("matched old char roles route");
+    assert_eq!(old_char_roles_res.status_code, 200);
+    assert!(
+        !body(&old_char_roles_res)["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Director"),
+        "outgoing CEO with cleared roles must not retain stale Director in ESI char roles"
+    );
+
+    // Even if `char_scoped_roles` exists with empty `roles`, ESI `/characters/{id}/roles` preserves CEO Director.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.char_scoped_roles.insert(
+            new_ceo_id,
+            eve_db::CharacterScopedRolesRecord::default(),
+        );
+    });
+    let scoped_ceo_res = crate::esi::char_social_routes::dispatch_char_social_route(
+        &ctx,
+        "GET",
+        "/characters/{character_id}/roles",
+        &p_char,
+        &empty_q,
+        &[],
+    )
+    .expect("matched char roles route");
+    assert_eq!(scoped_ceo_res.status_code, 200);
+    assert!(
+        body(&scoped_ceo_res)["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Director"),
+        "CEO must keep Director even if char_scoped_roles has empty roles"
+    );
+}

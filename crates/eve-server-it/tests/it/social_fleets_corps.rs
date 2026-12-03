@@ -1177,7 +1177,18 @@ async fn test_so7_chat_channels_local_corp_fleet_player_and_private() {
     let new_corp_id = cc_kv["corporationID"].as_i64().unwrap();
     sess1.alliance_id = Some(99_000_777);
     ctx.db.with_mut_snapshot(|snap| {
-        snap.characters.get_mut(&90_000_001).unwrap().alliance_id = Some(99_000_777);
+        snap.alliances.insert(
+            99_000_777,
+            eve_db::AllianceRecord {
+                alliance_id: 99_000_777,
+                name: "Comms Relay Alliance".into(),
+                short_name: "CRLY".into(),
+                executor_corp_id: new_corp_id,
+                member_corp_ids: [new_corp_id].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        snap.set_corporation_alliance(new_corp_id, Some(99_000_777));
     });
 
     let fleet_rep = ctx

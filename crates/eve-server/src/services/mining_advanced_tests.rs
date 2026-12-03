@@ -118,7 +118,7 @@ fn test_moon_helpers_and_variants() {
 async fn test_moon_extraction_lifecycle_and_tick() {
     let ctx = make_ctx();
     let char_id = 90_000_001;
-    let corp_id = 1_000_009;
+    let corp_id = 98_000_400;
     let struct_id = 1_000_000_000_400;
     let sys_id = 30_002_537;
     let moon = ctx
@@ -139,6 +139,7 @@ async fn test_moon_extraction_lifecycle_and_tick() {
                 __corp.name = "Moon Corp".into();
                 __corp.ticker = "MOON".into();
                 __corp.ceo_id = char_id;
+                __corp.members.insert(char_id);
                 __corp.tax_rate = 0.05;
                 __corp },
         );

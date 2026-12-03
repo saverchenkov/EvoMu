@@ -777,7 +777,8 @@ pub(crate) fn sync_character_session(ctx: &ServerContext, session: &mut SessionS
     });
     if actor.char_in_db {
         let db_corp_opt = (actor.corp_id > 0).then_some(actor.corp_id);
-        let db_tuple = (actor.corp_id, actor.alliance_id, actor.effective_roles);
+        let wire_role = actor.wire_session_corp_role();
+        let db_tuple = (actor.corp_id, actor.alliance_id, wire_role);
         if let Some(forced) = forced_corp {
             if forced == db_tuple {
                 if baseline != Some(db_tuple) {
@@ -823,7 +824,7 @@ pub(crate) fn sync_character_session(ctx: &ServerContext, session: &mut SessionS
         } else {
             session.corporation_id = db_corp_opt;
             session.alliance_id = actor.alliance_id;
-            session.corp_role = actor.effective_roles;
+            session.corp_role = wire_role;
         }
     } else if let Some((new_corp, new_ally, new_role)) = forced_corp {
         session.corporation_id = (new_corp > 0).then_some(new_corp);

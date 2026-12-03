@@ -306,6 +306,18 @@ fn binding_auth_and_session_transitions_enforce_service_rules() {
     // Seeded vs unseeded warStatisticMgr
     assert!(ctx.bind_object(&sess, "warStatisticMgr", 888_888).is_err());
     ctx.db.with_mut_snapshot(|s| {
+        let mut ch = eve_db::CharacterRecord {
+            character_id: 90_000_001,
+            name: "Pilot".into(),
+            corporation_id: 98_000_001,
+            solar_system_id: 30_000_142,
+            ..Default::default()
+        };
+        ch.user_id = 1;
+        s.characters.insert(90_000_001, ch);
+        let mut corp = eve_db::CorporationRecord::new(98_000_001, "War Corp", "WARC", 90_000_001);
+        corp.members.insert(90_000_001);
+        s.corporations.insert(98_000_001, corp);
         s.wars.insert(
             700_000_002,
             eve_db::WarRecord {
@@ -332,6 +344,11 @@ fn binding_auth_and_session_transitions_enforce_service_rules() {
     let entity_bind_2 = ctx.bind_object(&sess, "entity", 30_000_144).expect("entity bind 2");
 
     // Corporation change evicts officeManager
+    ctx.db.with_mut_snapshot(|s| {
+        if let Some(ch) = s.characters.get_mut(&90_000_001) {
+            ch.corporation_id = 1_000_009;
+        }
+    });
     ctx.invalidate_bound_objects_for_session_transition(90_000_001, 30_000_144, Some(60_003_760), "corp_change");
     assert!(ctx.verify_bound_object(&sess, office_bind).is_err());
 

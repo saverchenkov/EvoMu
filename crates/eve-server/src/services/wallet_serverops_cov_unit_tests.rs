@@ -290,6 +290,7 @@ fn check_starbase_auth_all_role_bitshifts_and_ownership_combinations() {
     });
 
     let foreign_sess = make_session(member_id, corp_b, 0);
+    let unreg_sess = make_session(member_unreg, unreg_corp, 0);
     let gm_sess = make_session(member_id, corp_b, eve_db::service_roles::ROLE_GMH);
     let mut mem_sess = make_session(member_id, corp_a, 0);
 
@@ -298,8 +299,9 @@ fn check_starbase_auth_all_role_bitshifts_and_ownership_combinations() {
         assert!(check_starbase_auth(snap, &gm_sess, member_id, tower_corp, 1_700_000_000).is_ok());
         // Missing structure -> StructureNotFound
         assert_eq!(check_starbase_auth(snap, &mem_sess, member_id, 999_888_111, 1_700_000_000).unwrap_err().code, "StructureNotFound");
-        // Foreign corp -> NotStarbaseOwner
-        assert_eq!(check_starbase_auth(snap, &foreign_sess, member_id, tower_corp, 1_700_000_000).unwrap_err().code, "NotStarbaseOwner");
+        // Foreign DB corp -> NotStarbaseOwner; stale session.corporation_id on corp_a member checks DB roles instead
+        assert_eq!(check_starbase_auth(snap, &unreg_sess, member_unreg, tower_corp, 1_700_000_000).unwrap_err().code, "NotStarbaseOwner");
+        assert_eq!(check_starbase_auth(snap, &foreign_sess, member_id, tower_corp, 1_700_000_000).unwrap_err().code, "RoleNotAuthorized");
         // Personal tower owned by member_id even if session is in corp_b (or corp_a) -> Ok(())
         assert!(check_starbase_auth(snap, &foreign_sess, member_id, tower_char, 1_700_000_000).is_ok());
         // CEO with 0 bitmask -> Ok(())

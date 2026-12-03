@@ -86,6 +86,7 @@ struct ItemIndexKey {
     location_id: i64,
     owner_id: i64,
     flag: u16,
+    type_id: u32,
 }
 
 #[derive(Clone, Default)]
@@ -93,6 +94,16 @@ struct ItemIndexes {
     by_location: OrdSet<(i64, i64)>,
     by_location_flag: OrdSet<(i64, u16, i64)>,
     by_owner: OrdSet<(i64, i64)>,
+    // Corp office folders (type_id == 27) indexed by (corp_id, station_id, item_id) and (station_id, corp_id, item_id).
+    by_corp_office: OrdSet<(i64, i64, i64)>,
+    by_station_office: OrdSet<(i64, i64, i64)>,
+}
+
+const CORP_OFFICE_TYPE_ID: u32 = 27;
+
+#[inline]
+fn is_indexed_corp_office(k: &ItemIndexKey) -> bool {
+    k.type_id == CORP_OFFICE_TYPE_ID && k.owner_id > 0 && k.location_id > 0
 }
 
 impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
@@ -104,6 +115,7 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
             location_id: rec.location_id,
             owner_id: rec.owner_id,
             flag: rec.flag as u16,
+            type_id: rec.type_id,
         }
     }
 
@@ -113,6 +125,11 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
         self.by_location_flag
             .insert((key.location_id, key.flag, id));
         self.by_owner.insert((key.owner_id, id));
+        if is_indexed_corp_office(&key) {
+            self.by_corp_office.insert((key.owner_id, key.location_id, id));
+            self.by_station_office
+                .insert((key.location_id, key.owner_id, id));
+        }
     }
 
     #[inline]
@@ -121,6 +138,12 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
         self.by_location_flag
             .remove(&(key.location_id, key.flag, id));
         self.by_owner.remove(&(key.owner_id, id));
+        if is_indexed_corp_office(&key) {
+            self.by_corp_office
+                .remove(&(key.owner_id, key.location_id, id));
+            self.by_station_office
+                .remove(&(key.location_id, key.owner_id, id));
+        }
     }
 
     #[inline]
@@ -138,6 +161,20 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
         if old.owner_id != new.owner_id {
             self.by_owner.remove(&(old.owner_id, id));
             self.by_owner.insert((new.owner_id, id));
+        }
+        let was_office = is_indexed_corp_office(&old);
+        let is_office = is_indexed_corp_office(&new);
+        if was_office && (!is_office || old.owner_id != new.owner_id || old.location_id != new.location_id) {
+            self.by_corp_office
+                .remove(&(old.owner_id, old.location_id, id));
+            self.by_station_office
+                .remove(&(old.location_id, old.owner_id, id));
+        }
+        if is_office && (!was_office || old.owner_id != new.owner_id || old.location_id != new.location_id) {
+            self.by_corp_office
+                .insert((new.owner_id, new.location_id, id));
+            self.by_station_office
+                .insert((new.location_id, new.owner_id, id));
         }
     }
 }
@@ -858,6 +895,67 @@ impl IndexedItemTable {
         )
     }
 
+    /// Returns an `O(log N + k)` iterator of corp office item IDs (`type_id == 27`) owned by `corp_id`.
+    #[inline]
+    pub fn corp_office_ids_for_corp(&self, corp_id: i64) -> impl Iterator<Item = i64> + '_ {
+        self.overlay_ids(
+            move |idx| {
+                idx.by_corp_office
+                    .range((corp_id, i64::MIN, i64::MIN)..=(corp_id, i64::MAX, i64::MAX))
+                    .map(|&(_, _, id)| id)
+            },
+            move |k| is_indexed_corp_office(k) && k.owner_id == corp_id,
+        )
+    }
+
+    /// Returns an `O(log N + k)` iterator of corp office item IDs (`type_id == 27`) owned by
+    /// `corp_id` at `station_id`.
+    #[inline]
+    pub fn corp_office_ids_at(
+        &self,
+        corp_id: i64,
+        station_id: i64,
+    ) -> impl Iterator<Item = i64> + '_ {
+        self.overlay_ids(
+            move |idx| {
+                idx.by_corp_office
+                    .range((corp_id, station_id, i64::MIN)..=(corp_id, station_id, i64::MAX))
+                    .map(|&(_, _, id)| id)
+            },
+            move |k| {
+                is_indexed_corp_office(k) && k.owner_id == corp_id && k.location_id == station_id
+            },
+        )
+    }
+
+    /// Returns the `O(log N)` corp office item ID for `(corp_id, station_id)` if one is rented.
+    #[inline]
+    pub fn corp_office_id_at(&self, corp_id: i64, station_id: i64) -> Option<i64> {
+        if corp_id <= 0 || station_id <= 0 {
+            return None;
+        }
+        self.corp_office_ids_at(corp_id, station_id).next()
+    }
+
+    /// Returns `true` if `corp_id` has an office item (`type_id == 27`) at `station_id` (`O(log N)`).
+    #[inline]
+    pub fn corp_has_office_at(&self, corp_id: i64, station_id: i64) -> bool {
+        self.corp_office_id_at(corp_id, station_id).is_some()
+    }
+
+    /// Returns an `O(log N + k)` iterator of corp office item IDs located at `station_id`.
+    #[inline]
+    pub fn station_office_ids(&self, station_id: i64) -> impl Iterator<Item = i64> + '_ {
+        self.overlay_ids(
+            move |idx| {
+                idx.by_station_office
+                    .range((station_id, i64::MIN, i64::MIN)..=(station_id, i64::MAX, i64::MAX))
+                    .map(|&(_, _, id)| id)
+            },
+            move |k| is_indexed_corp_office(k) && k.location_id == station_id,
+        )
+    }
+
     /// Returns an `O(log N + k)` iterator of item records whose `location_id == location_id`.
     #[inline]
     pub fn items_in_location(
@@ -979,6 +1077,14 @@ impl IndexedItemTable {
         assert_eq!(
             &actual.by_owner, &expected.by_owner,
             "IndexedItemTable raw by_owner diverged from pending-old rebuild"
+        );
+        assert_eq!(
+            &actual.by_corp_office, &expected.by_corp_office,
+            "IndexedItemTable raw by_corp_office diverged from pending-old rebuild"
+        );
+        assert_eq!(
+            &actual.by_station_office, &expected.by_station_office,
+            "IndexedItemTable raw by_station_office diverged from pending-old rebuild"
         );
     }
 

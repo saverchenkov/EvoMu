@@ -1161,3 +1161,228 @@ fn bf_r3_01_02_npc_and_dissolved_corp_reset_session_roles_and_block_stale_defens
         assert!(super::super::has_defense_acl_permission_with_sde(snap, Some(&ctx.sde), &ext, Some(&prof), excl_id).unwrap());
     });
 }
+
+#[test]
+fn resolve_structure_owner_alliance_uses_indexed_table_when_corp_row_omits_alliance_id() {
+    let ctx = test_ctx();
+    let corp_id = 98_991_001_i64;
+    let ally_id = 99_991_001_i64;
+    let other_ally_id = 99_991_002_i64;
+    let char_id = 90_991_001_i64;
+    let sid = 1_000_991_001_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("demo char");
+        ch.character_id = char_id;
+        ch.user_id = char_id as u64;
+        ch.corporation_id = corp_id;
+        ch.alliance_id = None;
+        snap.characters.insert(char_id, ch);
+
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = char_id;
+        corp.alliance_id = None;
+        corp.members.insert(char_id);
+        snap.corporations.insert(corp_id, corp);
+
+        for idx in 0..8_i64 {
+            let aid = other_ally_id + idx;
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: 98_990_000 + idx,
+                    member_corp_ids: HashSet::from([98_990_000 + idx]),
+                    ..Default::default()
+                },
+            );
+        }
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                executor_corp_id: corp_id,
+                member_corp_ids: HashSet::from([corp_id]),
+                ..Default::default()
+            },
+        );
+    });
+
+    ctx.db.with_snapshot(|snap| {
+        snap.reset_full_table_walk_counts();
+        snap.alliances.reset_full_table_walk_count();
+        assert_eq!(snap.alliances.alliance_of_corp(corp_id), Some(ally_id));
+        let mut ext = load_ext_state(snap);
+        ext.owner_groups.insert(
+            7_991,
+            AccessGroupRecord {
+                group_id: 7_991,
+                creator_id: char_id,
+                owner_corp_id: corp_id,
+                name: "AllyDef".into(),
+                description: String::new(),
+                members: HashMap::from([(ally_id, 1)]),
+            },
+        );
+        let mut prof = StructureAccessProfile {
+            profile_id: 8_991,
+            owner_corp_id: corp_id,
+            ..Default::default()
+        };
+        prof.defense_group_ids.insert(7_991);
+        assert!(super::super::has_defense_acl_permission_with_sde(
+            snap,
+            Some(&ctx.sde),
+            &ext,
+            Some(&prof),
+            char_id
+        )
+        .unwrap());
+        assert_eq!(
+            snap.full_table_walk_counts(),
+            (0, 0),
+            "defense ACL item/char lookups must avoid full-table walks; st={sid}"
+        );
+        assert_eq!(
+            snap.alliances.full_table_walk_count(),
+            0,
+            "defense ACL alliance lookup must use IndexedAllianceTable with zero full-table walks; st={sid}"
+        );
+    });
+}
+
+#[tokio::test]
+async fn ceo_session_corp_role_stays_max_across_follow_up_sync_after_select_found_and_transfer() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+
+    // 1. SelectCharacterID sets wire u64::MAX for CEO even with empty corp.member_roles, and follow-up RPC preserves u64::MAX.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = 98_000_001;
+        }
+        if let Some(corp) = snap.corporations.get_mut(&98_000_001) {
+            corp.members.insert(char_id);
+            corp.member_roles.clear();
+        }
+    });
+    let mut sess = SessionState::new(77_501);
+    sess.user_id = Some(1);
+    ctx.dispatch_rpc(
+        &mut sess,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[eve_proto::PyRep::Integer(char_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SelectCharacterID");
+    assert_eq!(sess.corp_role, u64::MAX);
+
+    let before_sync = sess.clone();
+    sync_character_session(&ctx, &mut sess);
+    assert_eq!(sess.corp_role, u64::MAX);
+    assert!(
+        !before_sync.compute_diff(&sess).contains_key("corprole"),
+        "follow-up session sync after SelectCharacterID must not emit corprole diff for CEO"
+    );
+
+    // 2. AddCorporation + follow-up sync preserves CEO u64::MAX without member_roles persistence.
+    let mut founder_sess = SessionState::new(77_502);
+    founder_sess.user_id = Some(2);
+    let founder_id = 90_000_002_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&founder_id) {
+            ch.balance = IskCents::from_isk(50_000_000);
+            ch.station_id = Some(60_003_760);
+        }
+        snap.skills.entry(founder_id).or_default().insert(
+            3363,
+            eve_db::TrainedSkillRecord {
+                type_id: 3363,
+                level: 1,
+                skill_points: 256_000.0,
+            },
+        );
+    });
+    ctx.dispatch_rpc(
+        &mut founder_sess,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[eve_proto::PyRep::Integer(founder_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SelectCharacterID founder");
+    crate::services::space_destiny::clear_session_change_timer(&ctx, founder_id);
+    let created = ctx
+        .dispatch_rpc(
+            &mut founder_sess,
+            "corpRegistry",
+            None,
+            "AddCorporation",
+            &[
+                eve_proto::PyRep::String("WireRole Corp".into()),
+                eve_proto::PyRep::String("WIRE".into()),
+                eve_proto::PyRep::Real(0.05),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("AddCorporation");
+    let new_corp_id = created
+        .dict_get("corporationID")
+        .and_then(|v| v.as_i64())
+        .expect("corporationID");
+    assert_eq!(founder_sess.corp_role, u64::MAX);
+
+    let before_founder_sync = founder_sess.clone();
+    sync_character_session(&ctx, &mut founder_sess);
+    assert_eq!(founder_sess.corp_role, u64::MAX);
+    assert!(!before_founder_sync.compute_diff(&founder_sess).contains_key("corprole"));
+
+    // 3. transfer_ceo_in_snap + emit_matured_corp_grants preserves CEO wire role u64::MAX across forced sync.
+    let member_id = 90_888_123_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.get(&founder_id).unwrap().clone();
+        ch.character_id = member_id;
+        ch.user_id = 88_123;
+        ch.corporation_id = new_corp_id;
+        snap.characters.insert(member_id, ch);
+        if let Some(corp) = snap.corporations.get_mut(&new_corp_id) {
+            corp.members.insert(member_id);
+        }
+        eve_db::corp_actor::transfer_ceo_in_snap(snap, new_corp_id, founder_id, member_id, true);
+    });
+    crate::services::fleet_social::fleet_social_corps::emit_matured_corp_grants(
+        &ctx,
+        new_corp_id,
+        vec![
+            crate::services::fleet_social::fleet_social_corps::MaturedCorpGrant {
+                character_id: member_id,
+                old_roles: 0,
+                new_roles: eve_db::corp_roles::ROLE_DIRECTOR,
+                old_roles_at_hq: 0,
+                new_roles_at_hq: 0,
+                old_roles_at_base: 0,
+                new_roles_at_base: 0,
+                old_roles_at_other: 0,
+                new_roles_at_other: 0,
+            },
+        ],
+    );
+    let mut new_ceo_sess = SessionState::new(77_503);
+    new_ceo_sess.user_id = Some(88_123);
+    new_ceo_sess.character_id = Some(member_id);
+    new_ceo_sess.corporation_id = Some(new_corp_id);
+    new_ceo_sess.corp_role = u64::MAX;
+    sync_character_session(&ctx, &mut new_ceo_sess);
+    assert_eq!(new_ceo_sess.corp_role, u64::MAX);
+}

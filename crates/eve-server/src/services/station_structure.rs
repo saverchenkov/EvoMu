@@ -92,8 +92,20 @@ pub async fn handle(
         }
 
         ("stationSvc", "GetSystemsForAlliance") => {
-            let aid = args.first().and_then(|a| a.as_i64()).or(session.alliance_id).unwrap_or(0);
+            let arg_aid = args.first().and_then(|a| a.as_i64());
             let systems = ctx.db.with_snapshot(|snap| {
+                let aid = arg_aid
+                    .or_else(|| {
+                        session.character_id.and_then(|ch| {
+                            eve_db::corp_actor::resolve_char_corp_and_alliance(
+                                snap,
+                                Some(&ctx.sde),
+                                ch,
+                            )
+                            .1
+                        })
+                    })
+                    .unwrap_or(0);
                 let member_corps: std::collections::HashSet<i64> = snap
                     .corporations
                     .values()

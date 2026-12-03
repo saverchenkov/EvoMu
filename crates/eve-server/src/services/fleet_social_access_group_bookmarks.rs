@@ -18,49 +18,15 @@ use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::BookmarkFolderRecord;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::is_npc_corp_id_range;
 use std::collections::HashMap;
 
-/// Resolve a character's effective corporation and alliance IDs from live snapshot state,
-/// falling back to `session` only when the character or synthetic test corp is absent from `snap`.
+/// Resolves a character's effective corporation and alliance strictly from authoritative DB state.
 pub(crate) fn effective_char_corp_and_alliance(
     snap: &eve_db::WorldStateSnapshot,
-    session: &SessionState,
+    _session: &SessionState,
     char_id: i64,
 ) -> (Option<i64>, Option<i64>) {
-    let corp_id = if let Some(ch) = snap.characters.get(&char_id) {
-        if !is_npc_corp_id_range(ch.corporation_id) {
-            Some(ch.corporation_id)
-        } else if let Some(scid) = session.corporation_id {
-            if scid != ch.corporation_id
-                && snap
-                    .corporations
-                    .get(&scid)
-                    .map_or(true, |c| {
-                        c.ceo_id == char_id
-                            || c.members.contains(&char_id)
-                            || c.member_roles.contains_key(&char_id)
-                    })
-            {
-                Some(scid)
-            } else {
-                Some(ch.corporation_id)
-            }
-        } else {
-            Some(ch.corporation_id)
-        }
-    } else {
-        session.corporation_id
-    };
-    let alliance_id = corp_id
-        .and_then(|cid| snap.corporations.get(&cid).map(|c| c.alliance_id))
-        .unwrap_or_else(|| {
-            snap.characters
-                .get(&char_id)
-                .and_then(|c| c.alliance_id)
-                .or(session.alliance_id)
-        });
-    (corp_id, alliance_id)
+    eve_db::corp_actor::resolve_char_corp_and_alliance(snap, None, char_id)
 }
 
 /// Check if a character (or their corp/alliance) has membership in an access group.
@@ -539,7 +505,7 @@ async fn handle_add_folder(
         if let Some(cid) = db_corp_id {
             session.corporation_id = Some(cid);
         }
-        let corp_id = session.corporation_id;
+        let corp_id = db_corp_id;
         if args.len() >= 7 {
             let Some(agid) = admin_gid else {
                 return Err(BridgeRpcError {

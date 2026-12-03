@@ -958,19 +958,10 @@ pub fn resolve_corp_office_at_facility(
     job_owner_id: i64,
     station_id: i64,
 ) -> Option<i64> {
-    if !use_corp {
+    if !use_corp || job_owner_id <= 0 {
         return None;
     }
-    snap.corp_governance
-        .get(&job_owner_id)
-        .and_then(|g| g.offices.get(&station_id).copied())
-        .filter(|id| snap.items.contains_key(id))
-        .or_else(|| {
-            snap.items
-                .items_owned_by(job_owner_id)
-                .find(|i| i.location_id == station_id && i.type_id == 27)
-                .map(|i| i.item_id)
-        })
+    snap.corp_office_id_at(job_owner_id, station_id)
 }
 
 pub fn resolve_industry_delivery_target(

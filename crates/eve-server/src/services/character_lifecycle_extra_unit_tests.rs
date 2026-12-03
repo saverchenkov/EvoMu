@@ -346,6 +346,7 @@ fn char_mgr_home_station_scoped_roles_public_info_and_cohorts_kill_mutations() {
         snap.corporations.insert(corp_id, { let mut __corp = CorporationRecord::default();
             __corp.corporation_id = corp_id;
             __corp.ceo_id = 0;
+            __corp.members = [cid, other_cid].into_iter().collect();
             __corp });
         snap.corp_role_assignments.insert((corp_id, cid), CorpMemberRoleAssignment { character_id: cid, roles: corp_roles::ROLE_PERSONNEL_MANAGER, ..Default::default() });
         snap.char_scoped_roles.insert(other_cid, CharacterScopedRolesRecord { roles: all_role_names, ..Default::default() });

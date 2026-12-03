@@ -193,15 +193,16 @@ pub(crate) fn handle_calendar_create(
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     let (char_corp, char_ally, max_db_id) = ctx.db.with_snapshot(|snap| {
-        let (cc, ca) = snap
-            .characters
-            .get(&char_id)
-            .map(|c| (c.corporation_id, c.alliance_id))
-            .unwrap_or((session.corporation_id.unwrap_or(char_id), session.alliance_id));
-        (cc, ca, snap.calendar_events.keys().copied().max().unwrap_or(0))
+        let (cc_opt, ca) =
+            eve_db::corp_actor::resolve_char_corp_and_alliance(snap, Some(&ctx.sde), char_id);
+        (
+            cc_opt.unwrap_or(char_id),
+            ca,
+            snap.calendar_events.keys().copied().max().unwrap_or(0),
+        )
     });
-    let corp_id = session.corporation_id.unwrap_or(char_corp);
-    let ally_id = session.alliance_id.or(char_ally).unwrap_or(corp_id);
+    let corp_id = char_corp;
+    let ally_id = char_ally.unwrap_or(corp_id);
 
     if method == "CreateCorporationEvent" {
         let (is_ceo, roles) = get_effective_corp_roles(ctx, corp_id, char_id);
@@ -213,7 +214,7 @@ pub(crate) fn handle_calendar_create(
             });
         }
     } else if method == "CreateAllianceEvent" {
-        if session.alliance_id.or(char_ally).is_none() {
+        if char_ally.is_none() {
             return Err(BridgeRpcError {
                 code: "CalendarAccessDenied".into(),
                 message: "Creating alliance calendar events requires membership in an alliance".into(),
@@ -370,16 +371,12 @@ pub(crate) fn handle_calendar_mutate(
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     let (char_corp, char_ally, is_ally_executor, db_evs) = ctx.db.with_snapshot(|snap| {
-        let (cc, ca) = snap
-            .characters
-            .get(&char_id)
-            .map(|c| (c.corporation_id, c.alliance_id))
-            .unwrap_or((session.corporation_id.unwrap_or(char_id), session.alliance_id));
-        let eff_corp = session.corporation_id.unwrap_or(cc);
-        let eff_ally = session.alliance_id.or(ca);
-        let exec = eff_ally
+        let (cc_opt, ca) =
+            eve_db::corp_actor::resolve_char_corp_and_alliance(snap, Some(&ctx.sde), char_id);
+        let cc = cc_opt.unwrap_or(char_id);
+        let exec = ca
             .and_then(|aid| snap.alliances.get(&aid))
-            .is_some_and(|a| a.executor_corp_id == eff_corp);
+            .is_some_and(|a| a.executor_corp_id == cc);
         (cc, ca, exec, snap.calendar_events.clone())
     });
     {
@@ -404,8 +401,8 @@ pub(crate) fn handle_calendar_mutate(
             }
         }
     }
-    let corp_id = session.corporation_id.unwrap_or(char_corp);
-    let ally_id = session.alliance_id.or(char_ally);
+    let corp_id = char_corp;
+    let ally_id = char_ally;
     let (is_ceo, roles) = get_effective_corp_roles(ctx, corp_id, char_id);
     let has_comm_or_director = has_calendar_manager_role(is_ceo, roles);
     let is_gmh = (session.role & eve_machonet::service_roles::ROLE_GMH) != 0;
@@ -814,15 +811,12 @@ pub fn handle_calendar_get(
         Err(e) => return Some(Err(e)),
     };
     let (char_corp, char_ally, db_evs) = ctx.db.with_snapshot(|snap| {
-        let (cc, ca) = snap
-            .characters
-            .get(&char_id)
-            .map(|c| (Some(c.corporation_id), c.alliance_id))
-            .unwrap_or((session.corporation_id, session.alliance_id));
+        let (cc, ca) =
+            eve_db::corp_actor::resolve_char_corp_and_alliance(snap, Some(&ctx.sde), char_id);
         (cc, ca, snap.calendar_events.clone())
     });
-    let corp_opt = session.corporation_id.or(char_corp);
-    let ally_opt = session.alliance_id.or(char_ally);
+    let corp_opt = char_corp;
+    let ally_opt = char_ally;
     let mut s = ctx.social_extras.lock().unwrap();
     for (&eid, ev) in &db_evs {
         s.next_id = s.next_id.max(eid);

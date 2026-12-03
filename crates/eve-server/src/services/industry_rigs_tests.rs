@@ -313,8 +313,7 @@ fn industry_loc_office_and_delivery_target_helpers_work() {
             Some(7001)
         );
 
-        let mut gov = CorpGovState::default();
-        gov.offices.insert(station_id, 7001);
+        let gov = CorpGovState::default();
         snap.corp_governance.insert(corp_id, gov);
         assert_eq!(
             resolve_corp_office_at_facility(snap, true, corp_id, station_id),

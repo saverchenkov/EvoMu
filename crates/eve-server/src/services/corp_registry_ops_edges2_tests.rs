@@ -306,6 +306,9 @@ fn set_account_key_non_corp_and_execute_actions_role_edge_paths() {
     // Non-corp (missing from snap.corporations) allows 1000 and denies 1001
     let mut npc_sess = sess.clone();
     npc_sess.corporation_id = Some(1_000_125);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&ceo_id).unwrap().corporation_id = 1_000_125;
+    });
     assert!(call_corp_reg(
         &ctx,
         &mut npc_sess,
@@ -324,6 +327,9 @@ fn set_account_key_non_corp_and_execute_actions_role_edge_paths() {
         .code,
         "CorpRoleDenied"
     );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&ceo_id).unwrap().corporation_id = corp_id;
+    });
 
     // ExecuteActions validation errors: non-Tuple/List action, unknown verb, negative value, non-CEO targeting CEO
     let bad_shape = call_corp_reg(

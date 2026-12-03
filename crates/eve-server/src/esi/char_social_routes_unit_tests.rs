@@ -385,20 +385,25 @@ fn corp_bookmarks_membership_and_cspa_alliance_and_standing_boundaries() {
         let alliance_id = snap.characters[&char_id].alliance_id.unwrap();
         let mut base = snap.characters[&char_id].clone();
 
-        // Caller is NOT ch.corporation_id, NOT ceo_id, NOT in member_roles, ONLY in corp.members!
+        // Caller must both name `corp_id` on their character row and appear in `corp.members`.
         base.character_id = member_via_set_id;
         base.name = "CorpMembersOnly".into();
-        base.corporation_id = other_corp_id;
+        base.corporation_id = corp_id;
         base.alliance_id = None;
         snap.characters.insert(member_via_set_id, base.clone());
         if let Some(corp) = snap.corporations.get_mut(&corp_id) {
             corp.members.insert(member_via_set_id);
         }
 
-        // Outsider in another corp and not in corp.members
+        // Outsider in another corp with stale `corp.members` / `member_roles` must still be denied.
         base.character_id = outsider_id;
         base.name = "CorpOutsider".into();
+        base.corporation_id = other_corp_id;
         snap.characters.insert(outsider_id, base.clone());
+        if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+            corp.members.insert(outsider_id);
+            corp.member_roles.insert(outsider_id, 1);
+        }
 
         // Same-alliance, different-corp character with a CSPA fee (must STILL be charged!)
         base.character_id = ally_diff_corp_id;

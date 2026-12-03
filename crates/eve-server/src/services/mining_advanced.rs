@@ -22,9 +22,7 @@ use eve_db::{
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ItemQty, PyRep};
-use eve_sde::classification::{
-    classify_owner, classify_system, is_high_sec_system, OwnerKind, SystemClass,
-};
+use eve_sde::classification::{classify_system, is_high_sec_system, SystemClass};
 use eve_sde::{SdeRegistry, TypeId};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -941,52 +939,31 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let caller_corp = ctx.db.with_snapshot(|snap| {
-                snap.characters
-                    .get(&char_id)
-                    .map(|c| c.corporation_id)
-                    .or(session.corporation_id)
-                    .unwrap_or(0)
-            });
-            let corp_id = args.first().and_then(|a| a.as_i64()).unwrap_or(caller_corp);
-            if (corp_id <= 0 || corp_id != caller_corp) && !session.has_gm_role() {
-                return Some(Err(crate::services::account_services::err(
-                    "AccessDenied",
-                    format!("Cannot query moon extractions for foreign corporation {corp_id}"),
-                )));
-            }
+            let target_corp_arg = args.first().and_then(|a| a.as_i64());
             let now = ctx.now_unix();
             let extractions = match ctx.db.with_snapshot(|snap| -> Result<Vec<_>, BridgeRpcError> {
+                let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now);
+                let corp_id = target_corp_arg.unwrap_or(actor.corp_id);
                 if !session.has_gm_role() {
-                    if let Some(corp) = snap.corporations.get(&corp_id) {
-                        if corp.ceo_id != char_id
-                            && !corp.members.is_empty()
-                            && !corp.members.contains(&char_id)
-                        {
-                            return Err(crate::services::account_services::err(
-                                "AccessDenied",
-                                format!("Character {char_id} is not a member of corporation {corp_id}"),
-                            ));
-                        }
-                        let (is_ceo, eff_roles) =
-                            snap.effective_corp_roles_at_db(corp_id, char_id, None, now);
-                        if !is_ceo
-                            && !eve_db::corp_roles::has_role(
-                                eff_roles,
-                                eve_db::corp_roles::ROLE_STATION_MANAGER,
-                            )
-                        {
-                            return Err(crate::services::account_services::err(
-                                "AccessDenied",
-                                "Querying corporate moon extractions requires Station Manager or Director role",
-                            ));
-                        }
-                    } else if classify_owner(&ctx.sde, corp_id) == OwnerKind::NpcCorporation {
+                    if corp_id <= 0 || corp_id != actor.corp_id {
+                        return Err(crate::services::account_services::err(
+                            "AccessDenied",
+                            format!("Cannot query moon extractions for foreign corporation {corp_id}"),
+                        ));
+                    }
+                    if actor.is_npc_corp {
                         return Err(crate::services::account_services::err(
                             "AccessDenied",
                             "NPC corporations cannot manage moon extractions",
                         ));
-                    } else {
+                    }
+                    if !actor.corp_exists || actor.is_excluded {
+                        return Err(crate::services::account_services::err(
+                            "AccessDenied",
+                            format!("Character {char_id} is not a member of corporation {corp_id}"),
+                        ));
+                    }
+                    if !actor.is_director_or(eve_db::corp_roles::ROLE_STATION_MANAGER) {
                         return Err(crate::services::account_services::err(
                             "AccessDenied",
                             "Querying corporate moon extractions requires Station Manager or Director role",

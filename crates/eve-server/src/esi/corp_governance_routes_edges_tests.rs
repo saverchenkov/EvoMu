@@ -9,7 +9,7 @@ use eve_db::snapshot_ext::{
     CorpProjectContributorEntry, CorpRoleHistoryEntry, CorpTitleEntry, StarbaseDetailSettings,
 };
 use eve_db::{
-    AllianceRecord, CorpGovState, CorpProjectRecord, InventoryFlag, InventoryItemRecord, IskCents,
+    AllianceRecord, CorpProjectRecord, InventoryFlag, InventoryItemRecord, IskCents,
     PersistedProjectDetails, TrainedSkillRecord,
 };
 
@@ -364,16 +364,9 @@ fn governance_routes_exercise_optional_fields_member_limits_starbases_projects_a
         );
     }
 
-    // Member limit branches: 1) corp_governance.member_limit, 2) CEO skill bonus, 3) base 10 fallback
+    // Member limit branches: 1) corp_member_limits, 2) CEO skill bonus, 3) base 10 fallback
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corp_member_limits.remove(&corp_id);
-        snap.corp_governance.insert(
-            corp_id,
-            CorpGovState {
-                member_limit: Some(120),
-                ..Default::default()
-            },
-        );
+        snap.corp_member_limits.insert(corp_id, 120);
     });
     assert_eq!(
         body(
@@ -391,6 +384,7 @@ fn governance_routes_exercise_optional_fields_member_limits_starbases_projects_a
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.corp_governance.remove(&corp_id);
+        snap.corp_member_limits.remove(&corp_id);
         snap.skills.entry(char_id).or_default().insert(
             corp_mgmt_skill_tid,
             TrainedSkillRecord {
@@ -589,14 +583,7 @@ fn dispatch_corp_governance_members_limit_full_contract_and_unmatched_none() {
     assert_eq!(body(&miss)["error"], "Corporation 99999999 not found");
 
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corp_member_limits.remove(&corp_id);
-        snap.corp_governance.insert(
-            corp_id,
-            CorpGovState {
-                member_limit: Some(137),
-                ..Default::default()
-            },
-        );
+        snap.corp_member_limits.insert(corp_id, 137);
     });
     let ok = dispatch_corp_governance_route(
         &ctx,

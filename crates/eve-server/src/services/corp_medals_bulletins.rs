@@ -347,7 +347,10 @@ pub(crate) fn handle_medal_queries(
             ])))
         }
         "GetMedalDetails" => {
-            let medal_id = args.first().and_then(|a| a.as_i64()).unwrap_or(1);
+            let medal_id = match crate::router::RpcArgs::positional(args).req_positive_i64(0, "medalID") {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let res = ctx.db.with_snapshot(|snap| {
                 for (&cid, state) in &snap.corp_governance {
                     if let Some((mid, title, desc, creator, ts)) = state.medals.iter().find(|m| m.0 == medal_id) {
@@ -434,7 +437,10 @@ pub(crate) fn handle_medal_queries(
             ])))
         }
         _ => {
-            let medal_id = args.first().and_then(|a| a.as_i64()).unwrap_or(1);
+            let medal_id = match crate::router::RpcArgs::positional(args).req_positive_i64(0, "medalID") {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let rows = ctx.db.with_snapshot(|snap| {
                 let mut rows = Vec::new();
                 for (&cid, state) in &snap.corp_governance {
@@ -483,9 +489,19 @@ pub(crate) fn handle_corp_bulletins(
             let is_alliance = matches!(args.get(2), Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)));
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 if is_alliance {
-                    let aid = session.alliance_id.unwrap_or(0);
-                    if !snap.alliances.get(&aid).is_some_and(|a| a.executor_corp_id == corp_id) {
-                        return Err(BridgeRpcError { code: "NotAllianceExecutor".into(), message: "Managing alliance bulletins requires Executor corporation privileges".into(), client_error: None });
+                    let aid = eve_db::corp_actor::resolve_corp_alliance_id(
+                        snap,
+                        &ctx.sde,
+                        corp_id,
+                        snap.characters.get(&char_id),
+                    )
+                    .unwrap_or(0);
+                    if aid <= 0 || !snap.alliances.get(&aid).is_some_and(|a| a.executor_corp_id == corp_id) {
+                        return Err(BridgeRpcError::with_client_error(
+                            "NotAllianceExecutor",
+                            "Managing alliance bulletins requires Executor corporation privileges",
+                            eve_proto::ClientError::CustomInfo("Managing alliance bulletins requires Executor corporation privileges".into()),
+                        ));
                     }
                     let meta = snap.alliance_war_state.alliances.entry(aid).or_default();
                     let state = snap.corp_governance.entry(aid).or_default();
@@ -522,9 +538,19 @@ pub(crate) fn handle_corp_bulletins(
             let is_alliance = matches!(args.get(1), Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)));
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 let owner_key = if is_alliance {
-                    let aid = session.alliance_id.unwrap_or(0);
-                    if !snap.alliances.get(&aid).is_some_and(|a| a.executor_corp_id == corp_id) {
-                        return Err(BridgeRpcError { code: "NotAllianceExecutor".into(), message: "Managing alliance bulletins requires Executor corporation privileges".into(), client_error: None });
+                    let aid = eve_db::corp_actor::resolve_corp_alliance_id(
+                        snap,
+                        &ctx.sde,
+                        corp_id,
+                        snap.characters.get(&char_id),
+                    )
+                    .unwrap_or(0);
+                    if aid <= 0 || !snap.alliances.get(&aid).is_some_and(|a| a.executor_corp_id == corp_id) {
+                        return Err(BridgeRpcError::with_client_error(
+                            "NotAllianceExecutor",
+                            "Managing alliance bulletins requires Executor corporation privileges",
+                            eve_proto::ClientError::CustomInfo("Managing alliance bulletins requires Executor corporation privileges".into()),
+                        ));
                     }
                     aid
                 } else {
@@ -545,34 +571,54 @@ pub(crate) fn handle_corp_bulletins(
             }
         }
         "GetBulletins" => {
-            let owner_key = match args.first() {
-                Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)) => session.alliance_id.unwrap_or(0),
-                Some(PyRep::Bool(false)) | Some(PyRep::Integer(0)) | None => corp_id,
-                Some(PyRep::Integer(id)) => {
-                    if *id != corp_id && Some(*id) != session.alliance_id {
-                        return Some(Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied)));
+            let _ = session;
+            let first_arg = args.first();
+            let rows: Result<Vec<Vec<PyRep>>, BridgeRpcError> = ctx.db.with_snapshot(|snap| {
+                let db_alliance = eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    snap.characters.get(&char_id),
+                );
+                let owner_key = match first_arg {
+                    Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)) => db_alliance.unwrap_or(0),
+                    Some(PyRep::Bool(false)) | Some(PyRep::Integer(0)) | None => corp_id,
+                    Some(PyRep::Integer(id)) => {
+                        if *id != corp_id && Some(*id) != db_alliance {
+                            return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
+                        }
+                        *id
                     }
-                    *id
-                }
-                _ => corp_id,
-            };
-            let rows: Vec<Vec<PyRep>> = ctx.db.with_snapshot(|snap| {
+                    _ => corp_id,
+                };
                 let list = snap.corp_governance.get(&owner_key).map(|s| &s.bulletins).filter(|b| !b.is_empty())
                     .or_else(|| snap.alliance_war_state.alliances.get(&owner_key).map(|m| &m.bulletins));
-                list.map(|bulletins| {
+                Ok(list.map(|bulletins| {
                     bulletins.iter().enumerate().map(|(idx, (bid, title, body, aid, ts))| {
                         vec![PyRep::Integer(*bid), PyRep::String(title.clone()), PyRep::String(body.clone()), PyRep::Integer(*aid), PyRep::Integer(*ts as i64), PyRep::Integer(idx as i64)]
                     }).collect()
-                }).unwrap_or_default()
+                }).unwrap_or_default())
             });
-            Some(Ok(PyRep::rowset(vec!["bulletinID", "title", "body", "editCharacterID", "editDateTime", "sortOrder"], rows)))
+            match rows {
+                Ok(rows) => Some(Ok(PyRep::rowset(vec!["bulletinID", "title", "body", "editCharacterID", "editDateTime", "sortOrder"], rows))),
+                Err(e) => Some(Err(e)),
+            }
         }
         _ => {
-            let bid = args.first().and_then(|a| a.as_i64()).unwrap_or(1);
+            let bid = match crate::router::RpcArgs::positional(args).req_positive_i64(0, "bulletinID") {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let explicit_alliance = matches!(args.get(1), Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)));
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 let in_corp = snap.corp_governance.get(&corp_id).is_some_and(|s| s.bulletins.iter().any(|b| b.0 == bid));
-                let aid_opt = session.alliance_id.filter(|&aid| {
+                let db_alliance = eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    snap.characters.get(&char_id),
+                );
+                let aid_opt = db_alliance.filter(|&aid| {
                     explicit_alliance || (!in_corp && (snap.corp_governance.get(&aid).is_some_and(|s| s.bulletins.iter().any(|b| b.0 == bid)) || snap.alliance_war_state.alliances.get(&aid).is_some_and(|m| m.bulletins.iter().any(|b| b.0 == bid))))
                 });
                 if let Some(aid) = aid_opt {

@@ -582,78 +582,91 @@ pub(crate) fn handle_get_recruiters(
     Some(Ok(PyRep::List(recruiters)))
 }
 
-pub(crate) fn require_corp_director(
-    ctx: &ServerContext,
-    session: &SessionState,
+pub(crate) fn require_corp_director_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    char_id: i64,
+    now_unix: u64,
 ) -> Result<i64, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
-    let now_unix = ctx.now_unix();
-    let corp_id = ctx.db.with_snapshot(|snap| {
-        let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
-        actor.is_director().then_some(actor.corp_id)
-    });
-    corp_id.ok_or_else(|| {
+    let actor = eve_db::CorpActor::resolve(snap, sde, char_id, now_unix);
+    if actor.is_director() {
+        Ok(actor.corp_id)
+    } else {
         let msg = "Director or CEO role is required";
-        BridgeRpcError::with_client_error("CorpRoleDenied", msg, ClientError::CustomInfo(msg.into()))
-    })
+        Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg,
+            ClientError::CustomInfo(msg.into()),
+        ))
+    }
+}
+
+/// Returns the caller's alliance ID inside `snap` when the caller's corporation is that alliance's executor and caller is CEO/Director.
+pub(crate) fn require_executor_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    char_id: i64,
+    now_unix: u64,
+) -> Result<i64, BridgeRpcError> {
+    let actor = eve_db::CorpActor::resolve(snap, sde, char_id, now_unix);
+    // Resolve the corporation's alliance from DB corp records even when an enrolled
+    // character is excluded from `corp.members`, so non-member/non-director errors take
+    // precedence over `NotInAlliance` on an executor corporation.
+    let corp_alliance_id = if actor.corp_id > 0 {
+        eve_db::corp_actor::resolve_corp_alliance_id(
+            snap,
+            sde,
+            actor.corp_id,
+            snap.characters.get(&char_id),
+        )
+    } else {
+        None
+    };
+    match corp_alliance_id
+        .filter(|&aid| aid > 0)
+        .and_then(|aid| snap.alliances.get(&aid).map(|a| (aid, a.executor_corp_id)))
+    {
+        Some((aid, exec_corp)) if actor.corp_id > 0 && exec_corp == actor.corp_id => {
+            if actor.is_director() {
+                Ok(aid)
+            } else {
+                let msg = "Director or CEO role is required";
+                Err(BridgeRpcError::with_client_error(
+                    "CorpRoleDenied",
+                    msg,
+                    ClientError::CustomInfo(msg.into()),
+                ))
+            }
+        }
+        Some(_) => {
+            let msg = "Only the executor corporation can manage the alliance";
+            Err(BridgeRpcError::with_client_error(
+                "NotAllianceExecutor",
+                msg,
+                ClientError::CustomInfo(msg.into()),
+            ))
+        }
+        None => {
+            let msg = "Your corporation is not in an alliance";
+            Err(BridgeRpcError::with_client_error(
+                "NotInAlliance",
+                msg,
+                ClientError::CustomInfo(msg.into()),
+            ))
+        }
+    }
 }
 
 /// Returns the caller's alliance ID when the caller's corporation is that alliance's executor and caller is CEO/Director.
+#[cfg(test)]
 pub(crate) fn require_executor(
     ctx: &ServerContext,
     session: &SessionState,
 ) -> Result<i64, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     let now_unix = ctx.now_unix();
-    ctx.db.with_snapshot(|snap| {
-        let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
-        // Resolve the corporation's alliance from DB corp records even when an enrolled
-        // character is excluded from `corp.members`, so non-member/non-director errors take
-        // precedence over `NotInAlliance` on an executor corporation.
-        let corp_alliance_id = if actor.corp_id > 0 {
-            eve_db::corp_actor::resolve_corp_alliance_id(
-                snap,
-                &ctx.sde,
-                actor.corp_id,
-                snap.characters.get(&char_id),
-            )
-        } else {
-            None
-        };
-        match corp_alliance_id
-            .filter(|&aid| aid > 0)
-            .and_then(|aid| snap.alliances.get(&aid).map(|a| (aid, a.executor_corp_id)))
-        {
-            Some((aid, exec_corp)) if actor.corp_id > 0 && exec_corp == actor.corp_id => {
-                if actor.is_director() {
-                    Ok(aid)
-                } else {
-                    let msg = "Director or CEO role is required";
-                    Err(BridgeRpcError::with_client_error(
-                        "CorpRoleDenied",
-                        msg,
-                        ClientError::CustomInfo(msg.into()),
-                    ))
-                }
-            }
-            Some(_) => {
-                let msg = "Only the executor corporation can manage the alliance";
-                Err(BridgeRpcError::with_client_error(
-                    "NotAllianceExecutor",
-                    msg,
-                    ClientError::CustomInfo(msg.into()),
-                ))
-            }
-            None => {
-                let msg = "Your corporation is not in an alliance";
-                Err(BridgeRpcError::with_client_error(
-                    "NotInAlliance",
-                    msg,
-                    ClientError::CustomInfo(msg.into()),
-                ))
-            }
-        }
-    })
+    ctx.db
+        .with_snapshot(|snap| require_executor_in_snap(snap, &ctx.sde, char_id, now_unix))
 }
 
 pub(crate) fn read_alliance_sov_cfg(
@@ -690,18 +703,26 @@ pub(crate) fn write_alliance_sov_cfg(
         .insert(aid, cfg.clone());
 }
 
-pub(crate) fn resolve_alliance_id(
-    session: &SessionState,
+pub(crate) fn resolve_alliance_id_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    char_id: i64,
     bound_obj_id: Option<i64>,
+    now_unix: u64,
 ) -> Result<i64, BridgeRpcError> {
-    bound_obj_id
-        .filter(|&id| id > 0)
-        .or(session.alliance_id)
-        .filter(|&id| id > 0)
-        .ok_or_else(|| {
-            let msg = "Character is not in an alliance";
-            BridgeRpcError::with_client_error("NotInAlliance", msg, ClientError::CustomInfo(msg.into()))
-        })
+    if let Some(id) = bound_obj_id.filter(|&id| id > 0) {
+        return Ok(id);
+    }
+    let actor = eve_db::CorpActor::resolve(snap, sde, char_id, now_unix);
+    if let Some(aid) = actor.alliance_id.filter(|&id| id > 0) {
+        return Ok(aid);
+    }
+    let msg = "Character is not in an alliance";
+    Err(BridgeRpcError::with_client_error(
+        "NotInAlliance",
+        msg,
+        ClientError::CustomInfo(msg.into()),
+    ))
 }
 
 pub(crate) fn handle_get_capital_system_info(
@@ -710,9 +731,9 @@ pub(crate) fn handle_get_capital_system_info(
     bound_obj_id: Option<i64>,
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let aid = resolve_alliance_id(session, bound_obj_id)?;
     let now_unix = ctx.now_unix();
-    let cfg = ctx.db.with_snapshot(|snap| {
+    let cfg = ctx.db.with_snapshot(|snap| -> Result<eve_db::AllianceSovConfig, BridgeRpcError> {
+        let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix)?;
         let mut cfg = read_alliance_sov_cfg(snap, aid, now_unix);
         if cfg.capital_system_id.is_none() {
             let sov_sys = snap
@@ -728,8 +749,8 @@ pub(crate) fn handle_get_capital_system_info(
                     .or(session.solar_system_id.map(i64::from))
             });
         }
-        cfg
-    });
+        Ok(cfg)
+    })?;
     let valid_after = if cfg.capital_valid_after_unix > 0 {
         super::market_trading::unix_to_filetime(cfg.capital_valid_after_unix)
     } else {
@@ -757,8 +778,7 @@ pub(crate) fn handle_set_capital_system(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let rpc = RpcArgs::positional(args);
     let sys_id = rpc.req_u32(0, "solarSystemID")?;
     let _ = rpc.req_positive_i64(0, "solarSystemID")?;
@@ -772,15 +792,16 @@ pub(crate) fn handle_set_capital_system(
         ));
     }
     let now_unix = ctx.now_unix();
-    let old_cap = ctx
+    let (aid, old_cap) = ctx
         .db
-        .try_with_mut_snapshot(|snap| -> Result<Option<i64>, BridgeRpcError> {
+        .try_with_mut_snapshot(|snap| -> Result<(i64, Option<i64>), BridgeRpcError> {
+            let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
             let mut cfg = read_alliance_sov_cfg(snap, aid, now_unix);
             let prev = cfg.capital_system_id;
             cfg.pending_capital_system_id = Some(sys_id_i64);
             cfg.capital_valid_after_unix = now_unix + 7 * 86_400;
             write_alliance_sov_cfg(snap, aid, &cfg);
-            Ok(prev)
+            Ok((aid, prev))
         })?;
     ctx.emit_typed(NotificationTarget::Alliance(aid), OnUpdateCapitalInfo {});
     ctx.emit_typed(
@@ -800,11 +821,12 @@ pub(crate) fn handle_cancel_capital_system_transition(
     ctx: &ServerContext,
     session: &SessionState,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let now_unix = ctx.now_unix();
-    ctx.db
-        .try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+    let aid = ctx
+        .db
+        .try_with_mut_snapshot(|snap| -> Result<i64, BridgeRpcError> {
+            let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
             let mut cfg = read_alliance_sov_cfg(snap, aid, now_unix);
             if cfg.pending_capital_system_id.is_none() {
                 let msg = "No pending capital system transition to cancel";
@@ -817,7 +839,7 @@ pub(crate) fn handle_cancel_capital_system_transition(
             cfg.pending_capital_system_id = None;
             cfg.capital_valid_after_unix = 0;
             write_alliance_sov_cfg(snap, aid, &cfg);
-            Ok(())
+            Ok(aid)
         })?;
     ctx.emit_typed(NotificationTarget::Alliance(aid), OnUpdateCapitalInfo {});
     Ok(PyRep::Bool(true))
@@ -828,12 +850,15 @@ pub(crate) fn handle_get_prime_time_info(
     session: &SessionState,
     bound_obj_id: Option<i64>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = resolve_alliance_id(session, bound_obj_id)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let now_unix = ctx.now_unix();
     let cfg = ctx
         .db
-        .with_snapshot(|snap| read_alliance_sov_cfg(snap, aid, now_unix));
+        .with_snapshot(|snap| -> Result<eve_db::AllianceSovConfig, BridgeRpcError> {
+            let aid =
+                resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix)?;
+            Ok(read_alliance_sov_cfg(snap, aid, now_unix))
+        })?;
     let valid_after = if cfg.prime_valid_after_unix > 0 {
         super::market_trading::unix_to_filetime(cfg.prime_valid_after_unix)
     } else {
@@ -851,8 +876,7 @@ pub(crate) fn handle_set_prime_hour(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let hour = RpcArgs::positional(args).req_i64(0, "hour")?;
     if !(0..=23).contains(&hour) {
         let msg = format!("Prime hour must be 0..=23, got {hour}");
@@ -863,13 +887,15 @@ pub(crate) fn handle_set_prime_hour(
         ));
     }
     let now_unix = ctx.now_unix();
-    ctx.db
-        .try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+    let aid = ctx
+        .db
+        .try_with_mut_snapshot(|snap| -> Result<i64, BridgeRpcError> {
+            let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
             let mut cfg = read_alliance_sov_cfg(snap, aid, now_unix);
             cfg.new_prime_hour = hour;
             cfg.prime_valid_after_unix = now_unix + 48 * 3600;
             write_alliance_sov_cfg(snap, aid, &cfg);
-            Ok(())
+            Ok(aid)
         })?;
     ctx.emit_typed(NotificationTarget::Alliance(aid), OnUpdateCapitalInfo {});
     Ok(PyRep::Bool(true))
@@ -880,10 +906,12 @@ pub(crate) fn handle_get_alliance_sov_structures_info(
     session: &SessionState,
     bound_obj_id: Option<i64>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = resolve_alliance_id(session, bound_obj_id)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let now_unix = ctx.now_unix();
-    let (structures_list, campaigns_list, scores_list) = ctx.db.with_snapshot(|snap| {
+    let (structures_list, campaigns_list, scores_list) = ctx.db.with_snapshot(
+        |snap| -> Result<(Vec<PyRep>, Vec<PyRep>, Vec<PyRep>), BridgeRpcError> {
+            let aid =
+                resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix)?;
         let member_corps: HashSet<i64> = snap
             .alliances
             .get(&aid)
@@ -990,8 +1018,8 @@ pub(crate) fn handle_get_alliance_sov_structures_info(
                 }
             }
         }
-        (structures_out, campaigns_out, scores_out)
-    });
+        Ok((structures_out, campaigns_out, scores_out))
+    })?;
     Ok(PyRep::Tuple(vec![
         PyRep::List(structures_list),
         PyRep::List(campaigns_list),
@@ -1005,13 +1033,14 @@ pub(crate) fn handle_get_alliance_bill_balance(
     args: &[PyRep],
     bound_obj_id: Option<i64>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = resolve_alliance_id(session, bound_obj_id)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let bill_id_opt = RpcArgs::positional(args)
         .get_raw(0, "billID")
         .and_then(|v| v.as_i64())
         .filter(|&id| id > 0);
+    let now_unix = ctx.now_unix();
     ctx.db.with_snapshot(|snap| {
+        let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix)?;
         if let Some(bill_id) = bill_id_opt {
             let Some(note) = snap
                 .owner_notes
@@ -1068,9 +1097,10 @@ pub(crate) fn handle_get_alliance_bills(
     receivable: bool,
     bound_obj_id: Option<i64>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = resolve_alliance_id(session, bound_obj_id)?;
-    let rows = ctx.db.with_snapshot(|snap| {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let now_unix = ctx.now_unix();
+    let rows = ctx.db.with_snapshot(|snap| -> Result<Vec<Vec<PyRep>>, BridgeRpcError> {
+        let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix)?;
         let mut bills: Vec<super::wallet_services_ext::CorpBillRecord> = snap
             .owner_notes
             .values()
@@ -1087,11 +1117,11 @@ pub(crate) fn handle_get_alliance_bills(
             })
             .collect();
         bills.sort_by_key(|b| b.bill_id);
-        bills
+        Ok(bills
             .iter()
             .map(super::wallet_serverops::bill_to_row)
-            .collect::<Vec<_>>()
-    });
+            .collect::<Vec<_>>())
+    })?;
     Ok(PyRep::rowset(super::wallet_serverops::bill_columns(), rows))
 }
 
@@ -1102,7 +1132,6 @@ pub(crate) fn handle_pay_alliance_bill(
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
     let rpc = RpcArgs::new(args, kwargs);
     let bill_id = rpc.req_positive_i64(0, "billID")?;
     let from_account_key = rpc
@@ -1111,13 +1140,11 @@ pub(crate) fn handle_pay_alliance_bill(
         .clamp(1000, 1006) as u16;
     let div_id = (from_account_key - 999) as u8;
     let now_unix = ctx.now_unix();
-    ctx.db
-        .try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
-            let corp_id = snap
-                .characters
-                .get(&char_id)
-                .map(|c| c.corporation_id)
-                .unwrap_or(0);
+    let aid = ctx
+        .db
+        .try_with_mut_snapshot(|snap| -> Result<i64, BridgeRpcError> {
+            let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+            let corp_id = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix).corp_id;
             let nid = super::wallet_services_ext::bill_note_id(bill_id);
             let Some(note) = snap.owner_notes.get(&nid) else {
                 let msg = format!("Bill {bill_id} not found");
@@ -1201,7 +1228,7 @@ pub(crate) fn handle_pay_alliance_bill(
                 &bill,
                 now_unix,
             );
-            Ok(())
+            Ok(aid)
         })?;
     ctx.emit_typed_with_id_type(
         NotificationTarget::Alliance(aid),
@@ -1235,7 +1262,7 @@ mod tests {
             corp.ceo_id = char_id;
             corp.alliance_id = Some(aid);
             corp.members = HashSet::from([char_id]);
-            corp.member_roles = HashMap::from([(char_id, u64::MAX)]);
+            corp.member_roles = HashMap::new();
             corp.ensure_wallet_divisions();
             snap.corporations.insert(corp_id, corp);
 
@@ -1352,6 +1379,24 @@ mod tests {
             handle_get_wallet_divisions_info(&ctx, &mut sess, &[PyRep::Integer(corp_id)])
                 .unwrap()
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn alliance_delegation_ignores_stale_session_alliance_id_and_uses_db() {
+        let (ctx, mut sess, _, aid) = setup_alliance_exec_ctx();
+        sess.alliance_id = Some(99_999_999);
+        assert!(handle_get_prime_time_info(&ctx, &sess, None).is_ok());
+        assert!(handle_set_prime_hour(&ctx, &sess, &[PyRep::Integer(18)]).is_ok());
+        let prime = handle_get_prime_time_info(&ctx, &sess, None).unwrap();
+        assert_eq!(prime.dict_get("newPrimeHour"), Some(&PyRep::Integer(18)));
+        assert!(ctx.db.with_snapshot(|s| read_alliance_sov_cfg(s, aid, 0).new_prime_hour == 18));
+
+        // Character without an alliance in DB is rejected even if session.alliance_id is forged.
+        sess.character_id = Some(99_888_777);
+        assert_eq!(
+            handle_get_prime_time_info(&ctx, &sess, None).unwrap_err().code,
+            "NotInAlliance"
         );
     }
 }

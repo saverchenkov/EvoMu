@@ -597,7 +597,12 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
     let skyhook_id = 1_093_000_003_i64;
     let hub_id = 1_093_000_004_i64;
     let now = ctx.now_unix();
-    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let corp_id = 98_000_001_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
+    });
     let ally_id = 99_000_199_i64;
     let other_corp_id = 98_000_999_i64;
     let other_ally_id = 99_000_299_i64;
@@ -731,8 +736,19 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
         "InvalidArgument"
     );
     ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "SovBranchesAlly".into(),
+                short_name: "SBA".into(),
+                executor_corp_id: corp_id,
+                member_corp_ids: [corp_id].into_iter().collect(),
+                ..Default::default()
+            },
+        );
         snap.corporations.entry(corp_id).or_default().ceo_id = char_id + 1;
-        snap.corporations.entry(corp_id).or_default().alliance_id = Some(ally_id);
+        snap.set_corporation_alliance(corp_id, Some(ally_id));
         snap.structures.insert(
             skyhook_id,
             UpwellStructureRecord {
@@ -859,12 +875,12 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
     sess.ship_id = Some(ship_id);
 
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corporations.entry(corp_id).or_default().alliance_id = None;
+        snap.set_corporation_alliance(corp_id, None);
     });
     sess.alliance_id = None;
     assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CannotLaunchRequiresAlliance");
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corporations.entry(corp_id).or_default().alliance_id = Some(ally_id);
+        snap.set_corporation_alliance(corp_id, Some(ally_id));
         snap.corporations.entry(corp_id).or_default().ceo_id = char_id + 1;
     });
     assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchorGantryInsufficientRoles");

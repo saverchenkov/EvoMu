@@ -371,6 +371,7 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
                 name: "SovAlly".into(),
                 short_name: "SVA".into(),
                 executor_corp_id: corp_id,
+                member_corp_ids: [corp_id].into_iter().collect(),
                 ..Default::default()
             },
         );

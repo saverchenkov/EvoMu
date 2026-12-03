@@ -2768,5 +2768,86 @@ async fn add_target_returns_canonical_v24_tuple_across_direct_and_wire_transport
     );
 }
 
+#[tokio::test]
+async fn item_get_info_corp_flag_sublocation_rejects_empty_corp_members_for_non_ceo() {
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let corp_id = 98_666_001_i64;
+    let ceo_id = 90_666_001_i64;
+    let member_id = 90_666_002_i64;
+    let struct_id = 1_000_666_001_i64;
+    let stack_id = 88_666_001_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base = snap.characters.values().next().cloned().expect("demo char");
+        for cid in [ceo_id, member_id] {
+            let mut ch = base.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = corp_id;
+            ch.structure_id = Some(struct_id);
+            ch.station_id = None;
+            snap.characters.insert(cid, ch);
+        }
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = ceo_id;
+        // Empty `corp.members` with stale role row must fail closed for non-CEO callers.
+        corp.member_roles.insert(
+            member_id,
+            eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[0] | eve_db::corp_roles::ROLE_DIRECTOR,
+        );
+        snap.corporations.insert(corp_id, corp);
+        snap.structures.insert(
+            struct_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35832,
+                owner_corp_id: corp_id,
+                solar_system_id: 30_000_142,
+                state: "ShieldVulnerable".into(),
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            stack_id,
+            InventoryItemRecord {
+                item_id: stack_id,
+                type_id: 34,
+                owner_id: corp_id,
+                location_id: struct_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 100,
+                ..Default::default()
+            },
+        );
+    });
+
+    let subloc_key = PyRep::Tuple(vec![
+        PyRep::Integer(struct_id),
+        PyRep::Integer(i64::from(InventoryFlag::CorpSAG1 as u16)),
+        PyRep::Integer(34),
+    ]);
+    let mut non_member_sess = make_session(member_id, corp_id, Some(30_000_142), None, None);
+    non_member_sess.structure_id = Some(struct_id);
+    non_member_sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
+
+    let denied = call_dogma_im(&ctx, &mut non_member_sess, None, "ItemGetInfo", &[subloc_key.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "AccessDenied");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(member_id);
+    });
+    non_member_sess.corp_role = 0;
+    let allowed = call_dogma_im(&ctx, &mut non_member_sess, None, "ItemGetInfo", &[subloc_key])
+        .await
+        .expect("listed corp member with hangar query role inspects CorpSAG1 sublocation");
+    assert!(allowed.dict_get("typeID").and_then(PyRep::as_i64) == Some(34));
+}
+
 
 

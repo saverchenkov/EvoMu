@@ -170,12 +170,16 @@ fn collect_required_skills_recursive(
     }
 }
 
-fn effective_corp_roles_for_member(corp: &CorporationRecord, char_id: i64) -> u64 {
-    if corp.ceo_id == char_id {
-        u64::MAX
-    } else {
-        corp.member_base_roles(char_id)
-    }
+fn effective_corp_roles_for_member(
+    snap: &WorldStateSnapshot,
+    corp_id: i64,
+    corp: &CorporationRecord,
+    char_id: i64,
+) -> u64 {
+    eve_db::wire_session_corp_role(
+        corp.ceo_id == char_id,
+        eve_db::corp_role_breakdown(snap, corp_id, char_id, 0).roles,
+    )
 }
 
 fn validate_corporation_and_roles(
@@ -238,7 +242,7 @@ fn validate_corporation_and_roles(
             corporation_id: sess_corp_id,
         });
     }
-    let actual_roles = effective_corp_roles_for_member(corp, char_id);
+    let actual_roles = effective_corp_roles_for_member(snap, sess_corp_id, corp, char_id);
     if expectation.expected_corp_roles != 0
         && !corp_roles::has_role(actual_roles, expectation.expected_corp_roles)
     {
@@ -1469,7 +1473,7 @@ mod tests {
         } else {
             snap.corporations
                 .get(&ch.corporation_id)
-                .map(|c| effective_corp_roles_for_member(c, char_id))
+                .map(|c| effective_corp_roles_for_member(snap, ch.corporation_id, c, char_id))
                 .unwrap_or(0)
         };
         FixtureSessionView {

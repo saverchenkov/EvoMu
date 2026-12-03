@@ -428,14 +428,22 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
         .unwrap(),
         PyRep::Bool(true)
     );
+    let other_char_id = char_id + 90_000;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters[&char_id].clone();
+        ch.character_id = other_char_id;
+        ch.corporation_id = 98_999_999;
+        snap.characters.insert(other_char_id, ch);
+    });
     let mut other_sess = sess.clone();
+    other_sess.character_id = Some(other_char_id);
     other_sess.corporation_id = Some(98_999_999);
     assert_eq!(
         handle_skyhook_component_call(
             &ctx,
             &other_sess,
             null_sys,
-            char_id,
+            other_char_id,
             ship_id,
             skyhook_id,
             "orbitalSkyhook",
@@ -451,7 +459,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
             &ctx,
             &other_sess,
             null_sys,
-            char_id,
+            other_char_id,
             ship_id,
             skyhook_id,
             "orbitalSkyhook",

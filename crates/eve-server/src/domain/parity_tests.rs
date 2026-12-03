@@ -584,21 +584,36 @@ fn domain_market_acl_visibility_contracts_and_region_resolution() {
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(c) = snap.corporations.get_mut(&owner_corp) {
             c.alliance_id = Some(shared_alliance);
+            c.members.insert(same_corp_char);
         }
         let mut corp_tpl = snap.corporations[&owner_corp].clone();
         corp_tpl.corporation_id = ally_corp;
+        corp_tpl.ceo_id = ally_char;
+        corp_tpl.members = [ally_char].into_iter().collect();
         corp_tpl.alliance_id = Some(shared_alliance);
         snap.corporations.insert(ally_corp, corp_tpl.clone());
 
         corp_tpl.corporation_id = enemy_corp;
+        corp_tpl.ceo_id = war_char;
+        corp_tpl.members = [war_char].into_iter().collect();
         corp_tpl.alliance_id = None;
         snap.corporations.insert(enemy_corp, corp_tpl.clone());
 
         corp_tpl.corporation_id = neutral_corp;
+        corp_tpl.ceo_id = neutral_char;
+        corp_tpl.members = [both_none_char, neutral_char, neg_standing_char].into_iter().collect();
         snap.corporations.insert(neutral_corp, corp_tpl.clone());
 
         corp_tpl.corporation_id = no_alliance_corp;
+        corp_tpl.ceo_id = 0;
+        corp_tpl.members.clear();
         snap.corporations.insert(no_alliance_corp, corp_tpl);
+
+        let mut ally_rec = eve_db::AllianceRecord::default();
+        ally_rec.alliance_id = shared_alliance;
+        ally_rec.executor_corp_id = owner_corp;
+        ally_rec.member_corp_ids = [owner_corp, ally_corp].into_iter().collect();
+        snap.alliances.insert(shared_alliance, ally_rec);
 
         let mut ch_tpl = snap.characters[&same_corp_char].clone();
         ch_tpl.character_id = ally_char;
@@ -952,8 +967,6 @@ fn domain_corp_governance_career_goals_mail_cspa_and_fleets_branches() {
             corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id),
             Some((skill_191_per_lvl * 3).max(10))
         );
-        snap.corp_governance.get_mut(&corp_id).unwrap().member_limit = Some(42);
-        assert_eq!(corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id), Some(42));
         snap.corp_member_limits.insert(corp_id, 77);
         assert_eq!(corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id), Some(77));
 
@@ -1583,12 +1596,10 @@ fn fleet_corp_governance_and_mail_cspa_helper_boundaries_kill_mutants() {
         // At maturity (t=2000): Director matures -> can_send_corp_mail becomes true
         assert!(corp_governance::can_send_corp_mail(snap, corp_id, member_id, 2_000));
 
-        // Member limit resolution order: corp_member_limits -> corp_governance.member_limit -> CEO skills -> 10
+        // Member limit resolution order: corp_member_limits -> CEO skills -> 10
         snap.skills.remove(&ceo_id);
         assert_eq!(corp_governance::corp_member_limit_from_skills(&ctx.sde, snap, ceo_id), 10);
         assert_eq!(corp_governance::resolve_corp_member_limit(None, snap, corp_id), Some(10));
-        snap.corp_governance.get_mut(&corp_id).unwrap().member_limit = Some(45);
-        assert_eq!(corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id), Some(45));
         snap.corp_member_limits.insert(corp_id, 80);
         assert_eq!(corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id), Some(80));
     });

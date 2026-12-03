@@ -1063,7 +1063,6 @@ async fn handle_cmd_unanchor(
         ));
     }
 
-    let caller_corp_id = session.corporation_id;
     let deny_access = || BridgeRpcError {
         code: "AccessDenied".into(),
         message: format!("Character {char_id} does not own entity {target_id}"),
@@ -1083,6 +1082,7 @@ async fn handle_cmd_unanchor(
             }
         }
         None => ctx.db.with_snapshot(|snap| {
+            let caller_corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id);
             let item = snap.items.get(&target_id).ok_or_else(deny_access)?;
             if item.owner_id == char_id {
                 return Ok(());
@@ -1143,6 +1143,7 @@ async fn handle_cmd_unanchor(
                 });
             }
             if item.owner_id != char_id {
+                let caller_corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id);
                 let cid = caller_corp_id.filter(|&cid| cid > 0 && item.owner_id == cid).ok_or_else(deny_access)?;
                 let (is_ceo, role) =
                     snap.effective_corp_roles_at_db(cid, char_id, None, ctx.now_unix());

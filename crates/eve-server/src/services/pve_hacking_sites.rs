@@ -233,7 +233,7 @@ pub(crate) fn purge_dungeon_hacking_games_in_snap(
 
 pub(crate) fn is_valid_hackable_target_readonly(
     ctx: &ServerContext,
-    session: &SessionState,
+    _session: &SessionState,
     char_id: i64,
     sys_id: SolarSystemId,
     container_id: i64,
@@ -279,7 +279,6 @@ pub(crate) fn is_valid_hackable_target_readonly(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         s.structures.get(&container_id).is_some_and(|st| {
             st.solar_system_id == sys_id
@@ -647,7 +646,7 @@ pub async fn handle_pve_hacking(
                 None
             } else {
                 ctx.db.with_snapshot(|s| {
-                    let caller_corp = s.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+                    let caller_corp = s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                     s.structures.get(&container_id).filter(|st| st.solar_system_id == sys_id && st.state != "Destroyed").map(|st| (st.position, st.owner_corp_id, caller_corp))
                 })
             };

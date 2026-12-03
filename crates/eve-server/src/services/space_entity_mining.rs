@@ -1122,15 +1122,7 @@ fn find_corp_office_at_station(
     if corp_id <= 0 {
         return None;
     }
-    snap.items
-        .items_in_location(station_id)
-        .find(|it| it.type_id == 27 && it.owner_id == corp_id)
-        .map(|it| it.item_id)
-        .or_else(|| {
-            snap.corp_governance
-                .get(&corp_id)
-                .and_then(|g| g.offices.get(&station_id).copied())
-        })
+    snap.corp_office_id_at(corp_id, station_id)
 }
 
 fn check_corp_division_deposit_access(

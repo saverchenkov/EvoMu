@@ -84,7 +84,6 @@ pub(super) fn handle_insure_ship(
         .and_then(|a| a.as_bool())
         .or_else(|| kwargs.get("voidOld").and_then(|a| a.as_bool()))
         .unwrap_or(false);
-    let caller_corp_id_hint = session.corporation_id.unwrap_or(0);
     let corp_acct_key = session.corp_account_key.clamp(1000, 1006);
 
     let res = ctx.db.try_with_mut_snapshot(|snap| {
@@ -93,7 +92,7 @@ pub(super) fn handle_insure_ship(
             .get(&char_id)
             .map(|c| c.corporation_id)
             .filter(|&cid| cid != 0)
-            .unwrap_or(caller_corp_id_hint);
+            .unwrap_or(0);
         let now_unix = ctx.now_unix();
         let Some(ship) = snap.items.get(&ship_id).cloned() else {
             return Err(rpc_err("ShipNotFound", format!("Ship {ship_id} not found")));

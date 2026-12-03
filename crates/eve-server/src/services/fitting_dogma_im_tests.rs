@@ -1587,9 +1587,7 @@ async fn issue_1352_item_get_info_enforces_auth_ownership_corp_roles_grid_and_gm
             },
         );
 
-        let mut gov = eve_db::CorpGovState::default();
-        gov.offices.insert(station_id, corp_office_id);
-        snap.corp_governance.insert(player_corp_id, gov);
+        snap.upsert_corp_office(player_corp_id, station_id, corp_office_id);
 
         for (cid, cid_corp, st_opt, active_ship) in [
             (caller_id, npc_corp_id, None, caller_ship_id),

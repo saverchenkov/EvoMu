@@ -209,11 +209,11 @@ async fn disconnect_grace_lifecycle_tick_select_sync_and_prune() {
     });
 
     // Re-select 90_000_001 within 120s grace window:
-    // - within_grace=true (even when was_already_online=false on socket relog) restores fleet_id and corp_account_key.
+    // - within_grace=true (even when was_already_online=false on socket relog) restores fleet_id and corp_account_key from DB corporation_id (98_000_001).
     // - subsequent re-select with was_already_online=true preserves fleet_id after disconnected_members is consumed.
     ctx.db.with_mut_snapshot(|snap| {
         snap.corp_governance
-            .entry(1_000_009)
+            .entry(98_000_001)
             .or_default()
             .member_account_keys
             .insert(90_000_001, 1003);

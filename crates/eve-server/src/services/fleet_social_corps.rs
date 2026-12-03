@@ -102,80 +102,48 @@ pub(crate) fn fold_due_pending_corp_grants_in_snap(
             g.pending_friendly_fire = None;
         }
     }
-    let mut touched: std::collections::BTreeMap<i64, (u64, u64, u64, u64)> =
-        std::collections::BTreeMap::new();
-    for mid in promoted
-        .iter()
-        .map(|&(m, _)| m)
-        .chain(promoted_scoped.iter().map(|&(m, _, _, _)| m))
-    {
-        touched.entry(mid).or_insert_with(|| {
-            let r0 = snap
-                .corporations
-                .get(&corp_id)
-                .map_or(0, |c| c.member_base_roles(mid));
-            let ra0 = snap
-                .corp_role_assignments
-                .get(&(corp_id, mid))
-                .cloned()
-                .unwrap_or_default();
-            (r0, ra0.roles_at_hq, ra0.roles_at_base, ra0.roles_at_other)
-        });
-    }
-    for (mid, p_mask) in promoted {
-        let new_eff = snap.corporations.get_mut(&corp_id).map_or(p_mask, |corp| {
-            let r = corp.member_roles.entry(mid).or_insert(0);
-            *r |= p_mask;
-            *r
-        });
-        let ra = snap
-            .corp_role_assignments
-            .entry((corp_id, mid))
-            .or_insert_with(|| eve_db::snapshot_ext::CorpMemberRoleAssignment {
-                character_id: mid,
-                ..Default::default()
-            });
-        ra.roles |= new_eff;
-        snap.char_scoped_roles.entry(mid).or_default().roles = dec(ra.roles);
-    }
-    for (mid, hq, base, other) in promoted_scoped {
-        let ra = snap
-            .corp_role_assignments
-            .entry((corp_id, mid))
-            .or_insert_with(|| eve_db::snapshot_ext::CorpMemberRoleAssignment {
-                character_id: mid,
-                ..Default::default()
-            });
-        ra.roles_at_hq |= hq;
-        ra.roles_at_base |= base;
-        ra.roles_at_other |= other;
-        let sc = snap.char_scoped_roles.entry(mid).or_default();
-        sc.roles_at_hq = dec(ra.roles_at_hq);
-        sc.roles_at_base = dec(ra.roles_at_base);
-        sc.roles_at_other = dec(ra.roles_at_other);
-    }
-    touched
+    let grants = eve_db::corp_actor::promote_due_corp_role_grants_in_snap(
+        snap,
+        corp_id,
+        &promoted,
+        &promoted_scoped,
+    );
+    let ceo_id = snap.corporations.get(&corp_id).map_or(0, |c| c.ceo_id);
+    grants
         .into_iter()
-        .map(|(mid, (r0, hq0, base0, other0))| {
-            let r1 = snap
-                .corporations
-                .get(&corp_id)
-                .map_or(r0, |c| c.member_base_roles(mid));
-            let ra1 = snap
-                .corp_role_assignments
-                .get(&(corp_id, mid))
-                .cloned()
-                .unwrap_or_default();
+        .map(|g| {
+            let is_ceo = ceo_id > 0 && g.character_id == ceo_id;
+            let esi_roles = eve_db::esi_corp_role_mask(is_ceo, g.new_roles | g.new_assigned_roles);
+            let mut inserted_new = false;
+            let sc = snap.char_scoped_roles.entry(g.character_id).or_insert_with(|| {
+                inserted_new = true;
+                eve_db::snapshot_ext::CharacterScopedRolesRecord {
+                    roles: dec(esi_roles),
+                    roles_at_hq: dec(g.new_roles_at_hq),
+                    roles_at_base: dec(g.new_roles_at_base),
+                    roles_at_other: dec(g.new_roles_at_other),
+                }
+            });
+            if !inserted_new {
+                if g.direct_promoted || (is_ceo && !sc.roles.iter().any(|r| r == "Director")) {
+                    sc.roles = dec(esi_roles);
+                }
+                if g.scoped_promoted {
+                    sc.roles_at_hq = dec(g.new_roles_at_hq);
+                    sc.roles_at_base = dec(g.new_roles_at_base);
+                    sc.roles_at_other = dec(g.new_roles_at_other);
+                }
+            }
             MaturedCorpGrant {
-                character_id: mid,
-                old_roles: r0,
-                new_roles: r1,
-                old_roles_at_hq: hq0,
-                new_roles_at_hq: ra1.roles_at_hq,
-                old_roles_at_base: base0,
-                new_roles_at_base: ra1.roles_at_base,
-                old_roles_at_other: other0,
-                new_roles_at_other: ra1.roles_at_other,
+                character_id: g.character_id,
+                old_roles: g.old_roles,
+                new_roles: g.new_roles,
+                old_roles_at_hq: g.old_roles_at_hq,
+                new_roles_at_hq: g.new_roles_at_hq,
+                old_roles_at_base: g.old_roles_at_base,
+                new_roles_at_base: g.new_roles_at_base,
+                old_roles_at_other: g.old_roles_at_other,
+                new_roles_at_other: g.new_roles_at_other,
             }
         })
         .collect()
@@ -191,25 +159,30 @@ pub(crate) fn emit_matured_corp_grants(
     if grants.is_empty() {
         return;
     }
-    let corp_ally = ctx.db.with_snapshot(|s| {
-        eve_db::corp_actor::resolve_corp_alliance_id(s, &ctx.sde, corp_id, None)
+    let (corp_ally, ceo_id) = ctx.db.with_snapshot(|s| {
+        let ally = eve_db::corp_actor::resolve_corp_alliance_id(s, &ctx.sde, corp_id, None);
+        let ceo = s.corporations.get(&corp_id).map_or(0, |c| c.ceo_id);
+        (ally, ceo)
     });
     for g in grants {
-        if g.old_roles != g.new_roles {
+        let is_ceo = ceo_id > 0 && g.character_id == ceo_id;
+        let old_wire_roles = eve_db::wire_session_corp_role(is_ceo, g.old_roles);
+        let new_wire_roles = eve_db::wire_session_corp_role(is_ceo, g.new_roles);
+        if old_wire_roles != new_wire_roles {
             super::fleet_social_persistence::queue_forced_corp_sync(
                 ctx,
                 g.character_id,
                 corp_id,
                 corp_ally,
-                g.new_roles,
+                new_wire_roles,
             );
         }
         super::fleet_social_corp_tail::emit_corp_role_session_changed(
             ctx,
             corp_id,
             g.character_id,
-            g.old_roles,
-            g.new_roles,
+            old_wire_roles,
+            new_wire_roles,
             g.old_roles_at_hq,
             g.new_roles_at_hq,
             g.old_roles_at_base,
@@ -271,16 +244,12 @@ pub(super) fn compute_corp_member_limit(
     corp_id: i64,
     ceo_id: i64,
 ) -> usize {
-    if let Some(lim) = snap.corp_governance.get(&corp_id).and_then(|g| g.member_limit) {
-        return lim;
+    if let Some(lim) =
+        crate::domain::corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id)
+    {
+        return lim as usize;
     }
-    let bonus: usize = snap.skills.get(&ceo_id).map_or(20, |skills| {
-        skills.values().map(|s| {
-            let per_lvl = ctx.sde.types.get(&s.type_id).and_then(|t| t.default_attributes.get(&191).copied()).unwrap_or(0.0);
-            (per_lvl * s.level as f64) as usize
-        }).sum()
-    });
-    bonus.max(1)
+    crate::domain::corp_governance::corp_member_limit_from_skills(&ctx.sde, snap, ceo_id) as usize
 }
 
 pub(crate) fn record_corp_join_in_snap_pub(
@@ -487,7 +456,7 @@ fn get_corp_member_snapshot(
                 let role_mask = eve_db::CorpActor::resolve_for_corp(
                     snap, &ctx.sde, corp_id, mid, None, now_unix,
                 )
-                .effective_roles;
+                .wire_session_corp_role();
                 let (roles_at_hq, roles_at_base, roles_at_other) =
                     snap.effective_scoped_corp_roles_db(corp_id, mid, now_unix);
                 let ra = snap.corp_role_assignments.get(&(corp_id, mid)).cloned().unwrap_or_default();

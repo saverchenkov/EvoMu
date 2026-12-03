@@ -1286,7 +1286,6 @@ pub fn handle_create_owner_group(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         if corp_owned {
             ops::require_corp_profile_manager(snap, session, char_id, corp_id)?;
@@ -1396,7 +1395,6 @@ pub fn apply_group_member_batch(
                 .characters
                 .get(&char_id)
                 .map(|c| c.corporation_id)
-                .or(session.corporation_id)
                 .unwrap_or(0);
             let is_active_corp_dir = grp.owner_corp_id != 0
                 && ops::require_corp_profile_manager(snap, session, char_id, grp.owner_corp_id)

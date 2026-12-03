@@ -567,8 +567,8 @@ pub(crate) async fn handle_ext_tail(
 
         ("itemLocking", "GetLockedItemLocations") => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let corp_id = session.corporation_id.unwrap_or(0);
             let locs: Vec<PyRep> = ctx.db.with_snapshot(|snap| {
+                let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                 let mut set = std::collections::BTreeSet::new();
                 let corp_items = (corp_id > 0 && corp_id != char_id)
                     .then(|| snap.items.items_owned_by(corp_id))
@@ -590,9 +590,9 @@ pub(crate) async fn handle_ext_tail(
 
         ("itemLocking", "GetItemsByLocation") => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let corp_id = session.corporation_id.unwrap_or(0);
             let loc_id = args.first().and_then(|a| a.as_i64());
             let locked_entries: Vec<(PyRep, PyRep)> = ctx.db.with_snapshot(|snap| {
+                let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                 let candidate_items: Vec<&eve_db::InventoryItemRecord> = if let Some(l) = loc_id {
                     snap.items.items_in_location(l).collect()
                 } else {
@@ -1774,51 +1774,19 @@ fn parse_py_bool_flag(rep: &PyRep) -> Option<bool> {
     rep.as_bool().or_else(|| rep.as_i64().map(|v| v != 0))
 }
 
-struct CorpOfficeStationIndex {
-    office_by_val: HashMap<i64, i64>,
-    office_by_key: HashMap<i64, i64>,
-}
-
-impl CorpOfficeStationIndex {
-    fn build(sde: &eve_sde::SdeRegistry, snap: &eve_db::WorldStateSnapshot, corp_id: i64) -> Self {
-        let mut office_by_val = HashMap::new();
-        let mut office_by_key = HashMap::new();
-        if let Some(offices) = snap.corp_governance.get(&corp_id).map(|g| &g.offices) {
-            office_by_val.reserve(offices.len());
-            for (&k, &v) in offices {
-                office_by_val.entry(v).or_insert(k);
-                if eve_sde::classification::is_station_id(sde, v)
-                    || snap.structures.contains_key(&v)
-                {
-                    office_by_key.entry(k).or_insert(v);
-                }
-            }
-        }
-        Self {
-            office_by_val,
-            office_by_key,
-        }
-    }
-
-    fn resolve(
-        &self,
-        snap: &eve_db::WorldStateSnapshot,
-        corp_id: i64,
-        raw_loc: i64,
-    ) -> i64 {
-        if let Some(parent) = snap
-            .items
-            .get(&raw_loc)
-            .filter(|p| p.type_id == eve_sde::classification::type_ids::OFFICE && p.owner_id == corp_id)
-        {
-            return parent.location_id;
-        }
-        self.office_by_val
-            .get(&raw_loc)
-            .or_else(|| self.office_by_key.get(&raw_loc))
-            .copied()
-            .unwrap_or(raw_loc)
-    }
+fn resolve_list_stations_location(
+    snap: &eve_db::WorldStateSnapshot,
+    corp_id: i64,
+    raw_loc: i64,
+) -> i64 {
+    snap.items
+        .get(&raw_loc)
+        .filter(|p| {
+            p.type_id == eve_sde::classification::type_ids::OFFICE
+                && p.owner_id == corp_id
+                && p.location_id > 0
+        })
+        .map_or(raw_loc, |p| p.location_id)
 }
 
 fn corp_asset_required_role(flag: eve_db::InventoryFlag) -> Option<u64> {
@@ -1861,16 +1829,6 @@ pub(crate) fn handle_list_stations(
         .get_raw_any(1, &["isCorp", "isCorporation", "is_corp"])
         .and_then(parse_py_bool_flag)
         .unwrap_or(false);
-    let owner_id = if is_corp {
-        session
-            .corporation_id
-            .filter(|&cid| cid > 0)
-            .ok_or_else(|| {
-                BridgeRpcError::new("CorporationNotFound", "No corporation in active session")
-            })?
-    } else {
-        char_id
-    };
     let now_unix = ctx.now_unix();
     let full_corp_roles = eve_db::corp_roles::ROLE_DIRECTOR
         | eve_db::corp_roles::ROLE_ACCOUNTANT
@@ -1885,26 +1843,26 @@ pub(crate) fn handle_list_stations(
         full_corp_roles | all_hangar_query_roles | eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_QUERY;
 
     let rows = ctx.db.with_snapshot(|snap| -> Result<Vec<Vec<PyRep>>, BridgeRpcError> {
-        let has_full_global_corp_access = if is_corp {
-            if !snap.corporations.contains_key(&owner_id) {
-                return Err(BridgeRpcError::new(
-                    "CorporationNotFound",
-                    format!("Corporation {owner_id} not found"),
-                ));
-            }
-            let bd = eve_db::corp_role_breakdown(snap, owner_id, char_id, now_unix);
+        let (owner_id, has_full_global_corp_access) = if is_corp {
+            let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
+            actor.require_member().map_err(|_| {
+                BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied)
+            })?;
+            let bd = eve_db::corp_role_breakdown(snap, actor.corp_id, char_id, now_unix);
             if !bd.is_ceo && (bd.any_active_roles() & any_asset_query_roles) == 0 {
-                return Err(BridgeRpcError::new(
-                    "CorpRoleDenied",
-                    "Viewing corporation asset stations requires Director, Accountant, Trader, Station Manager, or Hangar Query role",
+                return Err(BridgeRpcError::insufficient_role_with_code(
+                    "InsufficientRoles",
+                    any_asset_query_roles,
+                    bd.any_active_roles(),
+                    "ListStations",
+                    "Insufficient corporation asset query roles",
                 ));
             }
-            bd.is_ceo || (bd.roles & full_corp_roles) != 0
+            (actor.corp_id, bd.is_ceo || (bd.roles & full_corp_roles) != 0)
         } else {
-            false
+            (char_id, false)
         };
 
-        let office_index = is_corp.then(|| CorpOfficeStationIndex::build(&ctx.sde, snap, owner_id));
         let mut resolved_loc_cache: HashMap<i64, i64> = HashMap::new();
         let mut st_info_cache: HashMap<i64, (bool, Option<(i64, i64)>)> = HashMap::new();
         let mut loc_roles_cache: HashMap<i64, (bool, u64)> = HashMap::new();
@@ -1930,10 +1888,10 @@ pub(crate) fn handle_list_stations(
             {
                 continue;
             }
-            let loc_id = if let Some(ref idx) = office_index {
+            let loc_id = if is_corp {
                 *resolved_loc_cache
                     .entry(item.location_id)
-                    .or_insert_with(|| idx.resolve(snap, owner_id, item.location_id))
+                    .or_insert_with(|| resolve_list_stations_location(snap, owner_id, item.location_id))
             } else {
                 item.location_id
             };
@@ -1983,10 +1941,7 @@ pub(crate) fn handle_list_stations(
                                         now_unix,
                                     )
                                 });
-                            if is_ceo_loc
-                                || loc_role == u64::MAX
-                                || (loc_role & full_corp_roles) != 0
-                            {
+                            if is_ceo_loc || (loc_role & full_corp_roles) != 0 {
                                 return true;
                             }
                             eve_db::corp_roles::has_role(loc_role, div_role)

@@ -494,7 +494,7 @@ fn handle_move_assets_to_safety(ctx: &ServerContext, session: &mut SessionState,
         if super::structure_lifecycle::space_class(ctx, st.solar_system_id) == super::structure_lifecycle::SpaceClass::Wormhole {
             return Err(err("AssetSafetyUnavailableInWormhole", format!("Asset safety is unavailable in wormhole system {}", st.solar_system_id)));
         }
-        let owner_id = if is_corp { snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0) } else { char_id };
+        let owner_id = if is_corp { snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0) } else { char_id };
         if is_corp {
             if st.owner_corp_id != owner_id {
                 return Err(err("StructureOwnershipViolation", format!("Character {char_id} (corp {owner_id}) cannot move corporate assets from structure {structure_id} owned by corp {}", st.owner_corp_id)));
@@ -710,8 +710,7 @@ fn db_corp_roles_for_member(
         return None;
     }
     let corp = snap.corporations.get(&corp_id)?;
-    let excluded_member =
-        corp.ceo_id != char_id && !corp.members.is_empty() && !corp.members.contains(&char_id);
+    let excluded_member = eve_db::corp_actor::is_excluded_corp_member(corp, char_id);
     if excluded_member {
         return None;
     }
@@ -775,7 +774,6 @@ fn handle_get_items_in_safety(ctx: &ServerContext, session: &mut SessionState, i
                 .characters
                 .get(&char_id)
                 .map(|c| c.corporation_id)
-                .or(session.corporation_id)
                 .unwrap_or(0);
             if is_npc_corporation(&ctx.sde, owner_id) {
                 return Err(err(
@@ -806,7 +804,6 @@ fn handle_get_items_in_safety(ctx: &ServerContext, session: &mut SessionState, i
             snap.characters
                 .get(&char_id)
                 .map(|c| c.corporation_id)
-                .or(session.corporation_id)
                 .unwrap_or(0)
         } else {
             char_id
@@ -843,7 +840,6 @@ fn handle_get_wrap_names(ctx: &ServerContext, session: &mut SessionState, args: 
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         let corp_authorized = !session.has_gm_role()
             && has_db_corp_asset_safety_role(
@@ -908,7 +904,7 @@ fn handle_move_safety_wrap_to_structure(ctx: &ServerContext, session: &mut Sessi
         if !dest_is_station && !snap.structures.get(&dest_id).map(|s| s.state != "Destroyed").unwrap_or(false) {
             return Err(err("InvalidAssetSafetyDestination", format!("Destination {dest_id} is not a station or live structure")));
         }
-        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         if (wrap.is_corp && wrap.owner_id != caller_corp) || (!wrap.is_corp && wrap.owner_id != char_id) {
             return Err(err("NotAssetSafetyWrapOwner", format!("Wrap {wrap_id} is not owned by the caller")));
         }
@@ -1074,9 +1070,7 @@ fn structure_control_role_denial_reason(
     };
     let is_member = snap.characters.get(&char_id).is_some_and(|ch| {
         ch.corporation_id == st.owner_corp_id
-            && (corp.members.is_empty()
-                || corp.ceo_id == char_id
-                || corp.members.contains(&char_id))
+            && !eve_db::corp_actor::is_excluded_corp_member(corp, char_id)
     });
     if !is_member {
         return Some(format!(
@@ -1553,7 +1547,7 @@ pub fn evaluate_character_structure_access_in_snap_at(snap: &WorldStateSnapshot,
 
 pub(crate) fn require_corp_profile_manager(snap: &WorldStateSnapshot, session: &SessionState, char_id: i64, corp_id: i64) -> Result<(), BridgeRpcError> {
     if session.has_gm_role() { return Ok(()); }
-    let char_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+    let char_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
     // Reject unowned (`corp_id <= 0`) profiles/groups so missing ownership never skips the corp check and falls back to `session.corp_role`.
     if corp_id <= 0 || char_corp != corp_id { return Err(err("StructureOwnershipViolation", "Caller does not belong to the owning corporation")); }
     let req = eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_STATION_MANAGER;

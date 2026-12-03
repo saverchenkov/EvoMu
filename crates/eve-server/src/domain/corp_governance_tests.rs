@@ -463,10 +463,10 @@ fn corp_role_evaluator_vs_breakdown_characterization() {
                     },
                 );
             },
-            expected_eval_global: (true, u64::MAX),
-            expected_eval_hq: (true, u64::MAX),
-            expected_eval_base: (true, u64::MAX),
-            expected_eval_other: (true, u64::MAX),
+            expected_eval_global: (true, corp_roles::ROLE_ACCOUNTANT),
+            expected_eval_hq: (true, corp_roles::ROLE_ACCOUNTANT),
+            expected_eval_base: (true, corp_roles::ROLE_ACCOUNTANT),
+            expected_eval_other: (true, corp_roles::ROLE_ACCOUNTANT),
             expected_bd: bd_with(
                 true,
                 corp_roles::ROLE_ACCOUNTANT,

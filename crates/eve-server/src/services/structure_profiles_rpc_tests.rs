@@ -87,10 +87,37 @@ async fn create_duplicate_update_default_save_change_and_delete_profiles() {
     let sid = 10_000_910_001i64;
     seed_corp_and_director(&ctx, 6101, 98610, sid);
     seed_corp_and_director(&ctx, 6201, 98999, 10_000_910_002);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("demo char");
+        ch.character_id = 6999;
+        ch.user_id = 6999;
+        ch.name = "Member 6999".into();
+        ch.corporation_id = 98999;
+        ch.alliance_id = None;
+        snap.characters.insert(6999, ch);
+        if let Some(corp) = snap.corporations.get_mut(&98999) {
+            corp.members.insert(6999);
+        }
+    });
     let mut sess = make_session(6101, 98610, 1);
     let kw = HashMap::new();
 
-    // Non-member character without roles cannot create profile
+    // Unseeded non-member cannot bypass corp lookup via session.corporation_id
+    let mut non_member = make_session(7999, 98999, eve_db::corp_roles::ROLE_DIRECTOR);
+    let non_member_err = handle(
+        &ctx,
+        &mut non_member,
+        "structureProfiles",
+        "CreateProfile",
+        &[PyRep::String("Unauthorized".into())],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(non_member_err.code, "StructureOwnershipViolation");
+
+    // Corp member without Director/Station Manager roles cannot create profile
     let mut rogue = make_session(6999, 98999, 0);
     let denied = handle(
         &ctx,

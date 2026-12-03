@@ -1719,9 +1719,10 @@ fn handle_list_impl(
         }
     }
     if !corp_flags.is_empty() {
-        let corp_id = session.corporation_id.or_else(|| {
-            ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
-        }).unwrap_or(0);
+        let corp_id = ctx
+            .db
+            .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
+            .unwrap_or(0);
         let (is_ceo, roles) = get_effective_corp_roles_at_location(ctx, corp_id, char_id, Some(bound_loc_id));
         for flag_val in corp_flags {
             let Some(div_idx) = eve_db::corp_division_from_flag_id(flag_val) else {

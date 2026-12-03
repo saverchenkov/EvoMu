@@ -1477,11 +1477,35 @@ impl WorldStateSnapshot {
         if let Some(corp) = self.corporations.get_mut(&corp_id) {
             corp.alliance_id = target_aid;
             members.extend(corp.members.iter().copied());
+            if corp.ceo_id > 0 && !corp.members.contains(&corp.ceo_id) {
+                members.push(corp.ceo_id);
+            }
         }
         for mid in members {
             if let Some(ch) = self.characters.get_mut(&mid) {
                 if ch.corporation_id == corp_id {
                     ch.alliance_id = target_aid;
+                }
+            }
+        }
+        if prev_aid != target_aid {
+            // Leaving, disbanding, or switching alliances also scrubs stale
+            // `ch.alliance_id == Some(old_aid)` left on excluded characters who claim `corp_id`
+            // without roster membership.
+            if let Some(old_aid) = prev_aid {
+                let corp_cids: Vec<i64> = self.characters.ids_by_corporation(corp_id).collect();
+                for cid in corp_cids {
+                    if let Some(ch) = self.characters.get_mut(&cid) {
+                        if ch.alliance_id == Some(old_aid)
+                            && (target_aid.is_none()
+                                || self
+                                    .corporations
+                                    .get(&corp_id)
+                                    .is_some_and(|corp| crate::is_excluded_corp_member(corp, cid)))
+                        {
+                            ch.alliance_id = None;
+                        }
+                    }
                 }
             }
         }
@@ -2891,6 +2915,57 @@ impl WorldStateSnapshot {
         debug_assert!(
             self.killmails.is_settled_with_index(),
             "published/before WorldStateSnapshot has pending or unindexed killmails"
+        );
+    }
+
+    /// Returns `true` when `corp_id` has an active rented office folder (`type_id == 27`) at `station_id`.
+    #[inline]
+    pub fn corp_has_office_at(&self, corp_id: i64, station_id: i64) -> bool {
+        self.items.corp_has_office_at(corp_id, station_id)
+    }
+
+    /// Returns the `office_id` item ID for `(corp_id, station_id)` if rented.
+    #[inline]
+    pub fn corp_office_id_at(&self, corp_id: i64, station_id: i64) -> Option<i64> {
+        self.items.corp_office_id_at(corp_id, station_id)
+    }
+
+    /// Returns `(station_id, office_item_id)` pairs for every office rented by `corp_id` (`O(log N + k)`).
+    pub fn corp_offices(&self, corp_id: i64) -> Vec<(i64, i64)> {
+        self.items
+            .corp_office_ids_for_corp(corp_id)
+            .filter_map(|office_id| {
+                self.items
+                    .get(&office_id)
+                    .map(|it| (it.location_id, it.item_id))
+            })
+            .collect()
+    }
+
+    /// Resolves the hosting station/structure ID for a corp office folder ID (`type_id == 27`).
+    #[inline]
+    pub fn corp_office_station_id(&self, office_id: i64) -> Option<i64> {
+        self.items
+            .get(&office_id)
+            .filter(|it| it.type_id == 27 && it.location_id > 0)
+            .map(|it| it.location_id)
+    }
+
+    /// Inserts or replaces the canonical corp office item (`type_id == 27`) in `self.items`.
+    pub fn upsert_corp_office(&mut self, corp_id: i64, station_id: i64, office_id: i64) {
+        self.items.insert(
+            office_id,
+            InventoryItemRecord {
+                item_id: office_id,
+                type_id: 27,
+                owner_id: corp_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
         );
     }
 

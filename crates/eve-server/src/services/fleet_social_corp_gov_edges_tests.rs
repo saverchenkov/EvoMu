@@ -683,3 +683,106 @@ fn medals_bulletins_recruitment_ads_and_contacts_edge_cases() {
     assert_eq!(contact_cols, vec!["contactID", "relationshipID", "labelMask"]);
     assert!(contact_items.is_empty());
 }
+
+#[test]
+fn ceo_title_updates_and_deletion_preserve_wire_corp_role_max() {
+    let (ctx, _clock, mut ceo, _member, corp_id, ceo_id, member_id) = setup_corp_sandbox();
+    ctx.db.with_mut_snapshot(|snap| {
+        let corp = snap.corporations.get_mut(&corp_id).unwrap();
+        corp.member_roles.insert(ceo_id, 0);
+        let gov = snap.corp_governance.entry(corp_id).or_default();
+        gov.titles.insert(
+            1,
+            (
+                "Officer".into(),
+                corp_roles::ROLE_PERSONNEL_MANAGER,
+            ),
+        );
+        gov.titles.insert(
+            2,
+            (
+                "Quartermaster".into(),
+                corp_roles::ROLE_PERSONNEL_MANAGER,
+            ),
+        );
+        // Both CEO and regular member hold titles 1 and 2 (bits 0 and 1).
+        gov.member_titles.insert(ceo_id, 0b11);
+        gov.member_titles.insert(member_id, 0b11);
+    });
+
+    // UpdateTitle with modified role mask must keep CEO session & forced sync at u64::MAX.
+    call_gov(
+        &ctx,
+        &mut ceo,
+        "corpRegistry",
+        "UpdateTitle",
+        vec![
+            PyRep::Integer(1),
+            PyRep::String("Officer".into()),
+            PyRep::Integer(corp_roles::ROLE_ACCOUNTANT as i64),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ceo.corp_role, u64::MAX);
+    crate::services::fleet_social::fleet_social_persistence::with_social_state(&ctx, |s| {
+        assert_eq!(
+            s.forced_session_corp_sync.get(&ceo_id).map(|v| (v.0, v.2)),
+            Some((corp_id, u64::MAX)),
+            "UpdateTitle must queue u64::MAX forced sync for title-holding CEO"
+        );
+        assert_ne!(
+            s.forced_session_corp_sync.get(&member_id).map(|v| v.2),
+            Some(u64::MAX),
+            "UpdateTitle must queue real non-MAX roles for non-CEO holder"
+        );
+    });
+
+    // Clear forced sync entries, then verify UpdateTitles also preserves u64::MAX for CEO.
+    crate::services::fleet_social::fleet_social_persistence::clear_forced_corp_sync(&ctx, ceo_id);
+    crate::services::fleet_social::fleet_social_persistence::clear_forced_corp_sync(&ctx, member_id);
+    call_gov(
+        &ctx,
+        &mut ceo,
+        "corpRegistry",
+        "UpdateTitles",
+        vec![PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(2),
+            PyRep::String("Quartermaster".into()),
+            PyRep::Integer(0),
+        ])])],
+    )
+    .unwrap();
+    assert_eq!(ceo.corp_role, u64::MAX);
+    crate::services::fleet_social::fleet_social_persistence::with_social_state(&ctx, |s| {
+        assert_eq!(
+            s.forced_session_corp_sync.get(&ceo_id).map(|v| (v.0, v.2)),
+            Some((corp_id, u64::MAX)),
+            "UpdateTitles must queue u64::MAX forced sync for title-holding CEO"
+        );
+    });
+
+    // Clear forced sync entries, then verify DeleteTitle preserves u64::MAX for CEO and drops member.
+    crate::services::fleet_social::fleet_social_persistence::clear_forced_corp_sync(&ctx, ceo_id);
+    crate::services::fleet_social::fleet_social_persistence::clear_forced_corp_sync(&ctx, member_id);
+    call_gov(
+        &ctx,
+        &mut ceo,
+        "corpRegistry",
+        "DeleteTitle",
+        vec![PyRep::Integer(1)],
+    )
+    .unwrap();
+    assert_eq!(ceo.corp_role, u64::MAX);
+    crate::services::fleet_social::fleet_social_persistence::with_social_state(&ctx, |s| {
+        assert_eq!(
+            s.forced_session_corp_sync.get(&ceo_id).map(|v| (v.0, v.2)),
+            Some((corp_id, u64::MAX)),
+            "DeleteTitle must queue u64::MAX forced sync for title-holding CEO"
+        );
+        assert_eq!(
+            s.forced_session_corp_sync.get(&member_id).map(|v| v.2),
+            Some(0),
+            "DeleteTitle must drop member roles to 0"
+        );
+    });
+}

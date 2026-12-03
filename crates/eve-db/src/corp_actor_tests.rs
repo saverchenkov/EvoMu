@@ -75,7 +75,7 @@ fn resolve_enforces_npc_exclusion_ceo_pending_stasis_and_location_scoping() {
     let excluded = CorpActor::resolve(&snap, &sde, excluded_id, now);
     assert!(excluded.is_excluded && !excluded.is_member && !excluded.is_director() && excluded.effective_roles == 0 && excluded.require_role(ROLE_DIRECTOR) == Err(CorpActorDenied::NotMember));
     let ceo = CorpActor::resolve(&snap, &sde, ceo_id, now);
-    assert!(ceo.is_ceo && ceo.is_director() && ceo.effective_roles == u64::MAX && ceo.alliance_id.is_none());
+    assert!(ceo.is_ceo && ceo.is_director() && ceo.effective_roles == 0 && ceo.wire_session_corp_role() == u64::MAX && ceo.alliance_id.is_none());
     // 5. Member pending stasis before 24h vs matured after 24h + container station resolution
     let pre = CorpActor::resolve_at(&snap, &sde, member_id, Some(hq_id), now + 100);
     assert!(!pre.is_director() && (pre.effective_roles & ROLE_TRADER) == ROLE_TRADER && (pre.effective_roles & ROLE_ACCOUNTANT) == ROLE_ACCOUNTANT);
@@ -126,6 +126,53 @@ fn resolve_enforces_npc_exclusion_ceo_pending_stasis_and_location_scoping() {
     };
     assert_eq!(bd_matured_promoted_only.roles & ROLE_DIRECTOR, 0);
     assert_eq!(corp_role_breakdown(&snap, 98_999_999, member_id, now), CorpRoleBreakdown::default());
+
+    // 8. Strict empty-members check rejects non-CEO even when CharacterRecord names corp_id (`F12`/`ECO-08`)
+    let empty_corp_id = 98_555_022_i64;
+    let empty_ceo_id = 91_701_i64;
+    let empty_non_member_id = 91_702_i64;
+    snap.characters.insert(empty_ceo_id, test_char(empty_ceo_id, empty_corp_id, None));
+    snap.characters.insert(empty_non_member_id, test_char(empty_non_member_id, empty_corp_id, None));
+    let mut empty_corp = CorporationRecord {
+        corporation_id: empty_corp_id,
+        name: "Empty Roster Corp".into(),
+        ticker: "EMRC".into(),
+        ceo_id: empty_ceo_id,
+        ..CorporationRecord::default()
+    };
+    empty_corp.member_roles.insert(empty_non_member_id, ROLE_DIRECTOR);
+    snap.corporations.insert(empty_corp_id, empty_corp);
+    let empty_ceo_actor = CorpActor::resolve(&snap, &sde, empty_ceo_id, now);
+    assert!(empty_ceo_actor.is_player_corp_member() && empty_ceo_actor.is_ceo);
+    let empty_stranger = CorpActor::resolve(&snap, &sde, empty_non_member_id, now);
+    assert!(!empty_stranger.is_player_corp_member() && empty_stranger.is_excluded && empty_stranger.effective_roles == 0);
+    assert_eq!(empty_stranger.require_member(), Err(CorpActorDenied::NotMember));
+
+    // 9. Indexed office lookup and atomic alliance membership helpers (`AUTHZ-81`, `AUTHZ-82`, `AUTHZ-106`)
+    assert!(snap.corp_has_office_at(corp_id, base_id));
+    assert_eq!(snap.corp_office_id_at(corp_id, base_id), Some(500_001));
+    assert_eq!(snap.corp_office_station_id(500_001), Some(base_id));
+    snap.upsert_corp_office(corp_id, other_id, 500_002);
+    assert_eq!(snap.corp_offices(corp_id), vec![(base_id, 500_001), (other_id, 500_002)]);
+
+    let new_ally = 99_555_099_i64;
+    snap.alliances.insert(new_ally, AllianceRecord {
+        alliance_id: new_ally,
+        name: "Indexed Ally".into(),
+        short_name: "IDXA".into(),
+        executor_corp_id: empty_corp_id,
+        member_corp_ids: HashSet::new(),
+    });
+    snap.set_corporation_alliance(empty_corp_id, Some(new_ally));
+    assert_eq!(snap.alliances.alliance_of_corp(empty_corp_id), Some(new_ally));
+    assert_eq!(snap.corporations[&empty_corp_id].alliance_id, Some(new_ally));
+    assert_eq!(snap.characters[&empty_ceo_id].alliance_id, Some(new_ally));
+    snap.set_corporation_alliance(empty_corp_id, None);
+    snap.alliances.remove(&new_ally);
+    assert_eq!(snap.alliances.alliance_of_corp(empty_corp_id), None);
+    assert!(!snap.alliances.contains_key(&new_ally));
+    assert_eq!(snap.corporations[&empty_corp_id].alliance_id, None);
+    assert_eq!(snap.characters[&empty_ceo_id].alliance_id, None);
 }
 
 #[test]
@@ -206,4 +253,73 @@ fn pending_global_grant_preserves_scoped_roles_while_scoped_grant_masks_only_its
     assert_eq!(bd_post.unmatured_mask, 0);
     assert_eq!(bd_post.roles, ROLE_DIRECTOR | ROLE_HANGAR_CAN_TAKE[0] | ROLE_PERSONNEL_MANAGER);
     assert_eq!(bd_post.roles_at_hq, hq_roles | ROLE_HANGAR_CAN_TAKE[3]);
+}
+
+#[test]
+fn add_corp_to_alliance_skips_excluded_members_and_transfer_ceo_clears_scoped_roles() {
+    let mut snap = WorldStateSnapshot::default();
+    let corp_id = 98_444_001_i64;
+    let alliance_id = 99_444_001_i64;
+    let old_ceo = 90_444_001_i64;
+    let active_member = 90_444_002_i64;
+    let excluded_char = 90_444_003_i64;
+
+    let mut corp = CorporationRecord::default();
+    corp.corporation_id = corp_id;
+    corp.ceo_id = old_ceo;
+    corp.members = HashSet::from([old_ceo, active_member]);
+    snap.corporations.insert(corp_id, corp);
+
+    let mut alliance = AllianceRecord::default();
+    alliance.alliance_id = alliance_id;
+    alliance.executor_corp_id = corp_id;
+    snap.alliances.insert(alliance_id, alliance);
+
+    snap.characters.insert(old_ceo, test_char(old_ceo, corp_id, None));
+    snap.characters.insert(active_member, test_char(active_member, corp_id, None));
+    snap.characters.insert(excluded_char, test_char(excluded_char, corp_id, None));
+
+    snap.set_corporation_alliance(corp_id, Some(alliance_id));
+    assert_eq!(snap.alliances.alliance_of_corp(corp_id), Some(alliance_id));
+    assert_eq!(snap.characters[&old_ceo].alliance_id, Some(alliance_id));
+    assert_eq!(snap.characters[&active_member].alliance_id, Some(alliance_id));
+    assert_eq!(snap.characters[&excluded_char].alliance_id, None);
+    assert_eq!(resolve_char_corp_and_alliance(&snap, None, active_member), (Some(corp_id), Some(alliance_id)));
+    assert_eq!(resolve_char_corp_and_alliance(&snap, None, excluded_char), (None, None));
+
+    // Switching directly to a second alliance scrubs stale `ch.alliance_id == Some(old_aid)` on excluded members too.
+    let second_alliance = 99_444_002_i64;
+    snap.alliances.insert(second_alliance, AllianceRecord {
+        alliance_id: second_alliance,
+        executor_corp_id: corp_id,
+        ..Default::default()
+    });
+    snap.characters.get_mut(&excluded_char).unwrap().alliance_id = Some(alliance_id);
+    snap.set_corporation_alliance(corp_id, Some(second_alliance));
+    assert_eq!(snap.alliances.alliance_of_corp(corp_id), Some(second_alliance));
+    assert_eq!(snap.characters[&excluded_char].alliance_id, None);
+
+    // Removing the corporation still scrubs stale `alliance_id` across every matching row.
+    snap.characters.get_mut(&excluded_char).unwrap().alliance_id = Some(second_alliance);
+    snap.set_corporation_alliance(corp_id, None);
+    assert_eq!(snap.alliances.alliance_of_corp(corp_id), None);
+    assert_eq!(snap.characters[&excluded_char].alliance_id, None);
+    assert_eq!(esi_corp_role_mask(true, 0), u64::MAX);
+    assert_eq!(
+        esi_corp_role_mask(true, crate::corp_roles::ROLE_AUDITOR),
+        crate::corp_roles::ROLE_DIRECTOR | crate::corp_roles::ROLE_AUDITOR
+    );
+
+    // CEO transfer clears stale `char_scoped_roles` for both outgoing and incoming CEOs.
+    snap.char_scoped_roles.insert(old_ceo, crate::CharacterScopedRolesRecord {
+        roles: vec!["Director".into()],
+        ..Default::default()
+    });
+    snap.char_scoped_roles.insert(active_member, crate::CharacterScopedRolesRecord {
+        roles: vec!["Trader".into()],
+        ..Default::default()
+    });
+    transfer_ceo_in_snap(&mut snap, corp_id, old_ceo, active_member, true);
+    assert!(!snap.char_scoped_roles.contains_key(&old_ceo));
+    assert!(!snap.char_scoped_roles.contains_key(&active_member));
 }

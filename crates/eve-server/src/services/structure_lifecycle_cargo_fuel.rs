@@ -82,7 +82,7 @@ pub async fn handle_jettison_structure_fuel(
             if st.state == life::STATE_DESTROYED {
                 return Err(err("StructureDestroyed", format!("Structure {structure_id} is destroyed")));
             }
-            let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+            let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
             if caller_corp != st.owner_corp_id {
                 return Err(err("StructureOwnershipViolation", format!("Character {char_id} does not belong to structure owning corp {}", st.owner_corp_id)));
             }

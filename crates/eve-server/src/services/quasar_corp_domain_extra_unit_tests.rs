@@ -201,8 +201,8 @@ fn quasar_alliance_corporation_handlers_deep_data_branches_and_edge_cases() {
         });
 
         snap.corp_member_titles.insert((corp_id, cid), vec![1, 2]);
+        snap.corp_member_limits.insert(corp_id, 125);
         let mut gov = CorpGovState::default();
-        gov.member_limit = Some(125);
         gov.member_titles.insert(cid2, 0b101);
         gov.logo = (420, 421, 680, 681);
         snap.corp_governance.insert(corp_id, gov);

@@ -493,8 +493,25 @@ fn corp_bulletins_alliance_executor_access_and_error_edges() {
         "BulletinNotFound"
     );
 
-    // Explicit alliance delete when session has no alliance_id -> NotAllianceExecutor
+    // Clearing session.alliance_id does not prevent DB alliance lookup; removing DB alliance triggers NotAllianceExecutor.
     sess.alliance_id = None;
+    let ab2_del = handle_corp_bulletins(
+        &ctx,
+        &sess,
+        corp_id,
+        char_id,
+        now,
+        true,
+        "DeleteBulletin",
+        &[PyRep::Integer(ab2), PyRep::Bool(true)],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ab2_del.dict_get("deleted"), Some(&PyRep::Bool(true)));
+    ctx.db.with_mut_snapshot(|s| {
+        s.set_corporation_alliance(corp_id, None);
+        s.alliances.remove(&alliance_id);
+    });
     assert_eq!(
         handle_corp_bulletins(
             &ctx,

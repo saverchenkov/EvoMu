@@ -78,8 +78,11 @@ fn check_starbase_auth_with_mask(
     let owner_corp = snap.structures.get(&structure_id).map(|s| s.owner_corp_id)
         .or_else(|| snap.items.get(&structure_id).map(|i| i.owner_id))
         .ok_or_else(|| rpc_err("StructureNotFound", format!("Starbase structure {structure_id} not found")))?;
-    let char_corp = session.corporation_id
-        .or_else(|| snap.characters.get(&char_id).map(|c| c.corporation_id)).unwrap_or(0);
+    let char_corp = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.corporation_id)
+        .unwrap_or(0);
     if owner_corp != char_corp && !(char_id > 0 && owner_corp == char_id) {
         return Err(rpc_err("NotStarbaseOwner", format!("Structure {structure_id} owned by {owner_corp}, caller belongs to {char_corp}")));
     }
@@ -778,10 +781,12 @@ pub fn handle(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let corp_id = session.corporation_id.or_else(|| {
-                ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
-            }).unwrap_or(0);
             let tower_rows: Vec<PyRep> = ctx.db.with_snapshot(|snap| {
+                let corp_id = snap
+                    .characters
+                    .get(&char_id)
+                    .map(|c| c.corporation_id)
+                    .unwrap_or(0);
                 if corp_id == 0 {
                     return Vec::new();
                 }
@@ -1156,11 +1161,19 @@ pub fn handle(
                         session
                             .character_id
                             .and_then(|cid| snap.characters.get(&cid).map(|c| c.corporation_id))
-                            .or(session.corporation_id)
                             .unwrap_or(0),
                     )
                 } else {
-                    (0.0, 0.0, false, true, session.corporation_id.unwrap_or(0))
+                    (
+                        0.0,
+                        0.0,
+                        false,
+                        true,
+                        session
+                            .character_id
+                            .and_then(|cid| snap.characters.get(&cid).map(|c| c.corporation_id))
+                            .unwrap_or(0),
+                    )
                 };
                 Ok(PyRep::Object {
                     type_name: "util.Row".into(),
@@ -1904,6 +1917,9 @@ mod qty_tests {
         let prov_tid = 16_634_u32;
 
         ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.corporation_id = corp_id;
+            }
             snap.structures.insert(
                 tower_id,
                 UpwellStructureRecord {

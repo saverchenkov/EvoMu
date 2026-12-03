@@ -330,10 +330,6 @@ pub struct CorpGovState {
     #[serde(default)]
     pub pending_friendly_fire: Option<(bool, u64)>,
     #[serde(default)]
-    pub member_limit: Option<usize>,
-    #[serde(default)]
-    pub offices: HashMap<i64, i64>,
-    #[serde(default)]
     pub logo: (i64, i64, i64, i64),
     #[serde(default)]
     pub logo_extra_colors: (i64, i64),

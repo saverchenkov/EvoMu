@@ -140,8 +140,20 @@ async fn declare_war_validation_matrix_and_sync_wars_hq_defender_loss() {
     });
 
     // Non-CEO/Director cannot declare war
+    let low_char = 90_500_199i64;
+    ctx.db.with_mut_snapshot(|s| {
+        let mut ch = s.characters.get(&agg_char).cloned().unwrap();
+        ch.character_id = low_char;
+        ch.user_id = 599;
+        ch.name = "LowRole".into();
+        ch.corporation_id = agg_corp;
+        s.characters.insert(low_char, ch);
+        if let Some(corp) = s.corporations.get_mut(&agg_corp) {
+            corp.members.insert(low_char);
+        }
+    });
     let mut low_role = agg_sess.clone();
-    low_role.character_id = Some(99_999_999);
+    low_role.character_id = Some(low_char);
     low_role.corp_role = 0;
     assert_eq!(
         call_wars(&ctx, &mut low_role, "warRegistry", "DeclareWarAgainst", &[PyRep::Integer(def_corp)], None).await.unwrap_err().code,

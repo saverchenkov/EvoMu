@@ -123,7 +123,7 @@ fn verify_industry_job_actor_authority_fault(
         .characters
         .get(&char_id)
         .map(|c| c.corporation_id)
-        .or(session.corporation_id)
+        .filter(|&id| id > 0)
         .unwrap_or(0);
     if use_corp && owner_id > 0 {
         if eve_db::is_npc_corporation(&ctx.sde, owner_id) {
@@ -141,11 +141,7 @@ fn verify_industry_job_actor_authority_fault(
                 UserErrorKey::IndustryJobAccessDenied,
             )));
         };
-        if !session.has_gm_role()
-            && corp.ceo_id != char_id
-            && !corp.members.is_empty()
-            && !corp.members.contains(&char_id)
-        {
+        if !session.has_gm_role() && eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
             return Err(RpcFault::client(ClientError::user(
                 UserErrorKey::IndustryJobAccessDenied,
             )));

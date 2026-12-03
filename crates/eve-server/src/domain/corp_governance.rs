@@ -79,7 +79,7 @@ pub fn corp_member_limit_from_skills(
 }
 
 /// Resolves the effective member limit for `corp_id`, checking `snap.corp_member_limits`,
-/// `snap.corp_governance.member_limit`, and optionally falling back to CEO skill bonuses.
+/// and optionally falling back to CEO skill bonuses.
 pub fn resolve_corp_member_limit(
     sde: Option<&SdeRegistry>,
     snap: &WorldStateSnapshot,
@@ -88,13 +88,6 @@ pub fn resolve_corp_member_limit(
     let corp = snap.corporations.get(&corp_id)?;
     if let Some(&stored) = snap.corp_member_limits.get(&corp_id) {
         return Some(stored);
-    }
-    if let Some(gov_limit) = snap
-        .corp_governance
-        .get(&corp_id)
-        .and_then(|g| g.member_limit.map(|l| l as i64))
-    {
-        return Some(gov_limit);
     }
     Some(match sde {
         Some(reg) => corp_member_limit_from_skills(reg, snap, corp.ceo_id),

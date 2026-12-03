@@ -32,6 +32,7 @@ fn blueprint_data_corp_permissions_contract_visibility_and_nested_container_reso
                 __corp.name = "BP Corp".into();
                 __corp.ticker = "BPC".into();
                 __corp.ceo_id = other_id;
+                __corp.members.insert(char_id);
                 __corp },
         );
         snap.characters.get_mut(&char_id).unwrap().corporation_id = corp_id;
@@ -226,6 +227,7 @@ fn facility_manager_limits_locations_and_set_facility_taxes_dict_keyval_and_role
                 __corp.name = "Tax Corp".into();
                 __corp.ticker = "TXC".into();
                 __corp.ceo_id = other_id;
+                __corp.members.insert(char_id);
                 __corp },
         );
         snap.characters.get_mut(&char_id).unwrap().corporation_id = corp_id;

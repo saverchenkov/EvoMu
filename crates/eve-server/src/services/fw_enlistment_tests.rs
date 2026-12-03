@@ -442,13 +442,17 @@ async fn fw_enlistment_structures_npc_corp_migration_corp_sync_and_purge() {
         "CorpRoleDenied"
     );
 
-    // 4. GetCorpAllowedEnlistmentFactions without args when session.corporation_id is None -> CorporationNotFound
-    let mut no_corp_sess = sess.clone();
-    no_corp_sess.corporation_id = None;
+    // 4. GetCorpAllowedEnlistmentFactions without args when DB character.corporation_id is 0 -> CorporationNotFound (even if session sets corporation_id)
+    let saved_corp = ctx.db.with_mut_snapshot(|s| {
+        let ch = s.characters.get_mut(&cid).unwrap();
+        let prev = ch.corporation_id;
+        ch.corporation_id = 0;
+        prev
+    });
     assert_eq!(
         handle(
             &ctx,
-            &mut no_corp_sess,
+            &mut sess,
             "fwCharacterEnlistmentMgr",
             "GetCorpAllowedEnlistmentFactions",
             &[],
@@ -458,6 +462,9 @@ async fn fw_enlistment_structures_npc_corp_migration_corp_sync_and_purge() {
         .code,
         "CorporationNotFound"
     );
+    ctx.db.with_mut_snapshot(|s| {
+        s.characters.get_mut(&cid).unwrap().corporation_id = saved_corp;
+    });
 
     // 5. Player corp + apply_corp_militia_faction_in_snap + sync_corp_militia_members_after_change + purge
     let ship2_id = ctx.db.with_snapshot(|s| s.characters[&cid2].active_ship_id);

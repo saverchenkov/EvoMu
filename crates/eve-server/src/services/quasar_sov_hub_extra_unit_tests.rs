@@ -680,12 +680,14 @@ fn mutant_kill_upgrade_definition_item_at_hub_boundaries_and_consume_items() {
             cid,
             corp: corp_id,
             alliance: None,
+            is_ceo: false,
             roles: 0,
         };
         let caller_dir = Caller {
             cid: dir_cid,
             corp: corp_id,
             alliance: None,
+            is_ceo: false,
             roles: corp_roles::ROLE_DIRECTOR,
         };
 

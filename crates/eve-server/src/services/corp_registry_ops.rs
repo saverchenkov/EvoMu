@@ -268,14 +268,20 @@ pub fn handle(
         }
 
         "GetRecentKills" => {
-            let corp_id = session.corporation_id.unwrap_or(0);
+            let corp_id = session
+                .character_id
+                .and_then(|cid| ctx.db.with_snapshot(|s| s.characters.get(&cid).map(|c| c.corporation_id)))
+                .unwrap_or(0);
             Some(Ok(build_corp_combat_log_rowset(ctx, |km| {
                 km.attacker_corp_id == corp_id
             })))
         }
 
         "GetRecentLosses" => {
-            let corp_id = session.corporation_id.unwrap_or(0);
+            let corp_id = session
+                .character_id
+                .and_then(|cid| ctx.db.with_snapshot(|s| s.characters.get(&cid).map(|c| c.corporation_id)))
+                .unwrap_or(0);
             Some(Ok(build_corp_combat_log_rowset(ctx, |km| {
                 km.victim_corp_id == corp_id
             })))
@@ -380,16 +386,19 @@ pub fn handle(
                     client_error: None,
                 }));
             }
-            let corp_id = session.corporation_id.unwrap_or(0);
             let div_idx = (key - 1000) as u32;
-            let can_use = ctx.db.with_snapshot(|snap| {
-                if !snap.corporations.contains_key(&corp_id) {
-                    return key == 1000;
+            let (corp_id, can_use) = ctx.db.with_snapshot(|snap| {
+                let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
+                let corp_id = actor.corp_id;
+                if !actor.corp_exists {
+                    return (corp_id, key == 1000);
                 }
-                let (is_ceo, role_mask) =
-                    snap.effective_corp_roles_at_db(corp_id, char_id, None, now_unix);
                 let take_bit = 1u64 << (27 + div_idx);
-                is_ceo || role_mask == u64::MAX || (role_mask & (eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_ACCOUNTANT | eve_db::corp_roles::ROLE_JUNIOR_ACCOUNTANT | take_bit)) != 0
+                let allowed = eve_db::corp_roles::ROLE_DIRECTOR
+                    | eve_db::corp_roles::ROLE_ACCOUNTANT
+                    | eve_db::corp_roles::ROLE_JUNIOR_ACCOUNTANT
+                    | take_bit;
+                (corp_id, actor.has_any_role(allowed))
             });
             if !can_use {
                 return Some(Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: format!("Character {char_id} lacks wallet division access for account key {key}"), client_error: None }));
@@ -438,7 +447,7 @@ pub fn handle(
                 .first()
                 .and_then(|a| a.as_i64())
                 .filter(|&id| classify_owner(&ctx.sde, id).is_corporation());
-            let target_corp = first_is_corp.or(session.corporation_id);
+            let target_corp = first_is_corp;
             let (corp_id, char_id, has_director) =
                 match crate::services::fleet_social::fleet_social_corps::require_corp_caller(
                     ctx,
@@ -526,208 +535,110 @@ pub fn handle(
                             caller_ra.grantable_roles_at_other,
                         )
                     };
-                    const HANGAR_DIV_MASK: u64 = eve_db::corp_roles::CORP_DELAYED_DIVISION_ROLE_MASK;
                     let dec = |m: u64| -> Vec<String> {
                         crate::esi::corp_governance_routes::decode_corp_roles(m).into_iter().map(String::from).collect()
                     };
-                    let split_hangar = |old_m: u64, prev_p: u64, new_m: u64, touched: bool| -> (u64, u64, u64) {
-                        let (held, desired) = (old_m & HANGAR_DIV_MASK, new_m & HANGAR_DIV_MASK);
-                        let newly = desired & !held & !prev_p;
-                        let pend = if touched { newly | (desired & prev_p) } else { prev_p };
-                        let eff = if touched { (new_m & !HANGAR_DIV_MASK) | (desired & held) } else { old_m };
-                        (eff, pend, newly)
-                    };
-                    let corp_ally = snap.corporations.get(&corp_id).and_then(|c| c.alliance_id);
-                    let mut changed_members: Vec<(i64, u64, u64, u64, (u64, u64, u64, u64, u64, u64))> =
+                    let corp_ally = eve_db::corp_actor::resolve_corp_alliance_id(
+                        snap, &ctx.sde, corp_id, None,
+                    );
+                    let mut parsed_actions = Vec::with_capacity(remote_actions.len());
+                    for act in &remote_actions {
+                        let (PyRep::Tuple(t) | PyRep::List(t)) = act else {
+                            return Err(BridgeRpcError::user_error("InvalidParameter"));
+                        };
+                        let verb = match t.first() {
+                            Some(PyRep::String(s)) => match s.as_str() {
+                                "add" | "grant" | "give" => eve_db::corp_actor::CorpRoleActionVerb::Add,
+                                "remove" | "revoke" | "take" | "clear" => eve_db::corp_actor::CorpRoleActionVerb::Remove,
+                                "set" => eve_db::corp_actor::CorpRoleActionVerb::Set,
+                                _ => return Err(BridgeRpcError::user_error("InvalidParameter")),
+                            },
+                            Some(PyRep::Integer(1 | 4)) => eve_db::corp_actor::CorpRoleActionVerb::Add,
+                            Some(PyRep::Integer(2 | 5)) => eve_db::corp_actor::CorpRoleActionVerb::Remove,
+                            Some(PyRep::Integer(3)) => eve_db::corp_actor::CorpRoleActionVerb::Set,
+                            _ => return Err(BridgeRpcError::user_error("InvalidParameter")),
+                        };
+                        let prop = match t.get(1).and_then(|x| x.as_str()).unwrap_or("") {
+                            "roles" | "role" => eve_db::corp_actor::CorpRoleActionProperty::Roles,
+                            "grantableRoles" => eve_db::corp_actor::CorpRoleActionProperty::GrantableRoles,
+                            "rolesAtHQ" => eve_db::corp_actor::CorpRoleActionProperty::RolesAtHq,
+                            "grantableRolesAtHQ" => eve_db::corp_actor::CorpRoleActionProperty::GrantableRolesAtHq,
+                            "rolesAtBase" => eve_db::corp_actor::CorpRoleActionProperty::RolesAtBase,
+                            "grantableRolesAtBase" => eve_db::corp_actor::CorpRoleActionProperty::GrantableRolesAtBase,
+                            "rolesAtOther" => eve_db::corp_actor::CorpRoleActionProperty::RolesAtOther,
+                            "grantableRolesAtOther" => eve_db::corp_actor::CorpRoleActionProperty::GrantableRolesAtOther,
+                            "titleMask" | "titles" | "title" => eve_db::corp_actor::CorpRoleActionProperty::Titles,
+                            "accountKey" => eve_db::corp_actor::CorpRoleActionProperty::AccountKey,
+                            "baseID" => eve_db::corp_actor::CorpRoleActionProperty::BaseId,
+                            "divisionID" => eve_db::corp_actor::CorpRoleActionProperty::DivisionId,
+                            "squadronID" => eve_db::corp_actor::CorpRoleActionProperty::SquadronId,
+                            _ => eve_db::corp_actor::CorpRoleActionProperty::Other,
+                        };
+                        let value = t.get(2).and_then(|x| x.as_i64().or_else(|| x.as_bool().map(|b| if b { 1 } else { 0 }))).unwrap_or(0);
+                        if value < 0 {
+                            return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
+                        }
+                        parsed_actions.push(eve_db::corp_actor::CorpMemberRoleAction {
+                            verb,
+                            property: prop,
+                            value,
+                        });
+                    }
+                    let mut changed_members: Vec<(i64, u64, u64, u64, u64, (u64, u64, u64, u64, u64, u64))> =
                         Vec::new();
                     for &tid in &target_ids {
-                        let old_role = snap.corporations.get(&corp_id).map_or(0, |c| c.member_base_roles(tid));
-                        let (prev_pending, prev_scoped, prev_title_mask, old_title_roles) = snap.corp_governance.get(&corp_id).map(|g| {
-                            let tm = g.member_titles.get(&tid).copied().unwrap_or(0);
-                            let tr = g.titles.iter().fold(0u64, |acc, (&t_id, &(_, r))| {
-                                let bit = if (1..=64).contains(&t_id) { 1u64 << (t_id - 1) } else { 0 };
-                                if (tm & bit) != 0 { acc | r } else { acc }
-                            });
-                            (
-                                g.pending_role_grants.get(&tid).copied(),
-                                g.pending_scoped_role_grants.get(&tid).copied(),
-                                tm,
-                                tr,
-                            )
-                        }).unwrap_or((None, None, 0, 0));
-                        let prev_pending_hangar = prev_pending.map_or(0, |(pm, _)| pm & HANGAR_DIV_MASK);
-                        let (prev_hq_p, prev_base_p, prev_other_p) = prev_scoped.map_or((0, 0, 0), |(h, b, o, _)| (h & HANGAR_DIV_MASK, b & HANGAR_DIV_MASK, o & HANGAR_DIV_MASK));
-                        let mut role_rec = snap.corp_role_assignments.get(&(corp_id, tid)).cloned().unwrap_or(eve_db::snapshot_ext::CorpMemberRoleAssignment {
-                            character_id: tid, roles: old_role, ..Default::default()
-                        });
-                        let (old_hq, old_base, old_other) = (role_rec.roles_at_hq, role_rec.roles_at_base, role_rec.roles_at_other);
-                        let old_any_roles = old_role
-                            | prev_pending_hangar
-                            | old_hq
-                            | prev_hq_p
-                            | old_base
-                            | prev_base_p
-                            | old_other
-                            | prev_other_p
-                            | role_rec.grantable_roles
-                            | role_rec.grantable_roles_at_hq
-                            | role_rec.grantable_roles_at_base
-                            | role_rec.grantable_roles_at_other
-                            | old_title_roles;
-                        let mut latest_title_roles = old_title_roles;
-                        let (mut new_role, mut new_hq, mut new_base, mut new_other) = (
-                            old_role | prev_pending_hangar, old_hq | prev_hq_p, old_base | prev_base_p, old_other | prev_other_p,
-                        );
-                        let (mut role_touched, mut hq_touched, mut base_touched, mut other_touched) = (false, false, false, false);
-                        for act in &remote_actions {
-                            let (PyRep::Tuple(t) | PyRep::List(t)) = act else {
-                                return Err(BridgeRpcError::user_error("InvalidParameter"));
-                            };
-                            let verb_mode: u8 = match t.first() {
-                                Some(PyRep::String(s)) => match s.as_str() {
-                                    "add" | "grant" | "give" => 1,
-                                    "remove" | "revoke" | "take" | "clear" => 2,
-                                    "set" => 3,
-                                    _ => return Err(BridgeRpcError::user_error("InvalidParameter")),
-                                },
-                                Some(PyRep::Integer(1 | 4)) => 1,
-                                Some(PyRep::Integer(2 | 5)) => 2,
-                                Some(PyRep::Integer(3)) => 3,
-                                _ => return Err(BridgeRpcError::user_error("InvalidParameter")),
-                            };
-                            let prop = t.get(1).and_then(|x| x.as_str()).unwrap_or("");
-                            let val_i64 = t.get(2).and_then(|x| x.as_i64().or_else(|| x.as_bool().map(|b| if b { 1 } else { 0 }))).unwrap_or(0);
-                            if val_i64 < 0 {
-                                return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
-                            }
-                            let val_u64 = val_i64 as u64;
-                            let apply_mask = |cur: u64| -> u64 {
-                                match verb_mode { 1 => cur | val_u64, 2 => cur & !val_u64, _ => val_u64 }
-                            };
-                            if !caller_is_director
-                                && !matches!(
-                                    prop,
-                                    "roles" | "role" | "rolesAtHQ" | "rolesAtBase" | "rolesAtOther"
-                                )
-                            {
-                                return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
-                            }
-                            let check_scoped = |cur: u64, next: u64, grantable: u64| -> Result<u64, BridgeRpcError> {
-                                if !is_ceo && (((cur ^ next) & eve_db::corp_roles::ROLE_DIRECTOR) != 0 || (val_u64 & eve_db::corp_roles::ROLE_DIRECTOR) != 0) {
-                                    return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
-                                }
-                                if !caller_is_director && ((cur ^ next) & !grantable) != 0 {
-                                    return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
-                                }
-                                Ok(next)
-                            };
-                            match prop {
-                                "roles" | "role" => {
-                                    role_touched = true;
-                                    new_role = check_scoped(new_role, apply_mask(new_role), caller_grantable_global)?;
-                                }
-                                "grantableRoles" => {
-                                    role_rec.grantable_roles = check_scoped(role_rec.grantable_roles, apply_mask(role_rec.grantable_roles), caller_grantable_global)?;
-                                }
-                                "rolesAtHQ" => {
-                                    hq_touched = true;
-                                    new_hq = check_scoped(new_hq, apply_mask(new_hq), caller_grantable_hq)?;
-                                }
-                                "grantableRolesAtHQ" => {
-                                    role_rec.grantable_roles_at_hq = check_scoped(role_rec.grantable_roles_at_hq, apply_mask(role_rec.grantable_roles_at_hq), caller_grantable_hq)?;
-                                }
-                                "rolesAtBase" => {
-                                    base_touched = true;
-                                    new_base = check_scoped(new_base, apply_mask(new_base), caller_grantable_base)?;
-                                }
-                                "grantableRolesAtBase" => {
-                                    role_rec.grantable_roles_at_base = check_scoped(role_rec.grantable_roles_at_base, apply_mask(role_rec.grantable_roles_at_base), caller_grantable_base)?;
-                                }
-                                "rolesAtOther" => {
-                                    other_touched = true;
-                                    new_other = check_scoped(new_other, apply_mask(new_other), caller_grantable_other)?;
-                                }
-                                "grantableRolesAtOther" => {
-                                    role_rec.grantable_roles_at_other = check_scoped(role_rec.grantable_roles_at_other, apply_mask(role_rec.grantable_roles_at_other), caller_grantable_other)?;
-                                }
-                                "titleMask" | "titles" | "title" => {
-                                    let state = snap.corp_governance.entry(corp_id).or_default();
-                                    let cur_t = state.member_titles.get(&tid).copied().unwrap_or(prev_title_mask);
-                                    let next_t = apply_mask(cur_t);
-                                    let prev_tp = state.pending_title_role_grants.get(&tid).filter(|&&(_, e)| now_unix < e).map_or(0, |&(b, _)| b & HANGAR_DIV_MASK);
-                                    let (mut old_td, mut new_td, mut old_tr_all, mut new_tr_all) = (0u64, 0u64, 0u64, 0u64);
-                                    for (&t_id, &(_, tr)) in &state.titles {
-                                        let bit = eve_db::snapshot_ext::title_id_to_bit(t_id);
-                                        if (cur_t & bit) != 0 {
-                                            old_td |= tr & HANGAR_DIV_MASK;
-                                            old_tr_all |= tr;
-                                        }
-                                        if (next_t & bit) != 0 {
-                                            new_td |= tr & HANGAR_DIV_MASK;
-                                            new_tr_all |= tr;
-                                        }
-                                    }
-                                    if !is_ceo && ((old_tr_all ^ new_tr_all) & eve_db::corp_roles::ROLE_DIRECTOR) != 0 {
-                                        return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
-                                    }
-                                    let newly_td = new_td & !(old_td & !prev_tp) & !(old_role & HANGAR_DIV_MASK) & !prev_tp;
-                                    let still_td = newly_td | (new_td & prev_tp);
-                                    if still_td != 0 {
-                                        let r_at = if newly_td != 0 { now_unix + 86_400 } else { state.pending_title_role_grants.get(&tid).map_or(now_unix + 86_400, |&(_, e)| e) };
-                                        state.pending_title_role_grants.insert(tid, (still_td, r_at));
-                                    } else {
-                                        state.pending_title_role_grants.remove(&tid);
-                                    }
-                                    state.member_titles.insert(tid, next_t);
-                                    latest_title_roles = new_tr_all;
-                                }
-                                "accountKey" => {
-                                    if (1000..=1006).contains(&val_i64) {
-                                        snap.corp_governance.entry(corp_id).or_default().member_account_keys.insert(tid, val_i64);
-                                    }
-                                }
-                                "baseID" => {
-                                    let state = snap.corp_governance.entry(corp_id).or_default();
-                                    if val_i64 > 0 { state.member_bases.insert(tid, val_i64); } else { state.member_bases.remove(&tid); }
-                                }
-                                "divisionID" => {
-                                    snap.corp_governance.entry(corp_id).or_default().member_divisions.entry(tid).or_insert((0, 0)).0 = val_i64;
-                                }
-                                "squadronID" => {
-                                    snap.corp_governance.entry(corp_id).or_default().member_divisions.entry(tid).or_insert((0, 0)).1 = val_i64;
-                                }
-                                _ => {}
-                            }
-                        }
-                        let (effective_role, pending_hangar, newly_added_hangar) = split_hangar(old_role, prev_pending_hangar, new_role, role_touched);
-                        let (eff_hq, pend_hq, newly_hq) = split_hangar(old_hq, prev_hq_p, new_hq, hq_touched);
-                        let (eff_base, pend_base, newly_base) = split_hangar(old_base, prev_base_p, new_base, base_touched);
-                        let (eff_other, pend_other, newly_other) = split_hangar(old_other, prev_other_p, new_other, other_touched);
-                        let new_any_roles = effective_role
-                            | pending_hangar
-                            | eff_hq
-                            | pend_hq
-                            | eff_base
-                            | pend_base
-                            | eff_other
-                            | pend_other
-                            | role_rec.grantable_roles
-                            | role_rec.grantable_roles_at_hq
-                            | role_rec.grantable_roles_at_base
-                            | role_rec.grantable_roles_at_other
-                            | latest_title_roles;
-                        role_rec.roles = effective_role;
-                        role_rec.roles_at_hq = eff_hq;
-                        role_rec.roles_at_base = eff_base;
-                        role_rec.roles_at_other = eff_other;
-                        if let Some(corp_mut) = snap.corporations.get_mut(&corp_id) {
-                            corp_mut.member_roles.insert(tid, effective_role);
-                        }
-                        snap.corp_role_assignments.insert((corp_id, tid), role_rec);
+                        let outcome = eve_db::corp_actor::apply_corp_member_role_actions_in_snap(
+                            snap,
+                            corp_id,
+                            tid,
+                            is_ceo,
+                            caller_is_director,
+                            caller_grantable_global,
+                            caller_grantable_hq,
+                            caller_grantable_base,
+                            caller_grantable_other,
+                            &parsed_actions,
+                            now_unix,
+                        )
+                        .map_err(|()| BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied))?;
+                        let eve_db::corp_actor::CorpMemberRoleActionOutcome {
+                            old_role,
+                            new_role,
+                            effective_role,
+                            pending_hangar,
+                            newly_added_hangar,
+                            old_hq,
+                            eff_hq,
+                            pend_hq,
+                            newly_hq,
+                            old_base,
+                            eff_base,
+                            pend_base,
+                            newly_base,
+                            old_other,
+                            eff_other,
+                            pend_other,
+                            newly_other,
+                            old_any_roles,
+                            new_any_roles,
+                            prev_pending,
+                            prev_scoped,
+                            role_touched,
+                            hq_touched,
+                            base_touched,
+                            other_touched,
+                        } = outcome;
+                        let is_target_ceo = snap
+                            .corporations
+                            .get(&corp_id)
+                            .is_some_and(|c| c.ceo_id == tid);
+                        let wire_old_role = eve_db::wire_session_corp_role(is_target_ceo, old_role);
+                        let wire_effective_role =
+                            eve_db::wire_session_corp_role(is_target_ceo, effective_role);
                         snap.char_scoped_roles.insert(
                             tid,
                             eve_db::snapshot_ext::CharacterScopedRolesRecord {
-                                roles: dec(effective_role),
+                                roles: dec(eve_db::esi_corp_role_mask(is_target_ceo, effective_role)),
                                 roles_at_hq: dec(eff_hq),
                                 roles_at_base: dec(eff_base),
                                 roles_at_other: dec(eff_other),
@@ -758,7 +669,8 @@ pub fn handle(
                             tid,
                             old_role,
                             new_role,
-                            effective_role,
+                            wire_old_role,
+                            wire_effective_role,
                             (old_hq, eff_hq, old_base, eff_base, old_other, eff_other),
                         ));
                     }
@@ -781,6 +693,7 @@ pub fn handle(
                             tid,
                             old_role,
                             new_role,
+                            wire_old_role,
                             effective_role,
                             (old_hq, eff_hq, old_base, eff_base, old_other, eff_other),
                         ) in changed_members
@@ -811,7 +724,7 @@ pub fn handle(
                                 ctx,
                                 corp_id,
                                 tid,
-                                old_role,
+                                wire_old_role,
                                 effective_role,
                                 old_hq,
                                 eff_hq,
@@ -871,10 +784,13 @@ pub fn handle(
                 let matured_grants = crate::services::fleet_social::fleet_social_corps::fold_due_pending_corp_grants_in_snap(
                     snap, corp_id, now_unix,
                 );
-                let (corp_ally, members_set, member_roles_map) = snap
+                let corp_ally = eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap, &ctx.sde, corp_id, None,
+                );
+                let (members_set, member_roles_map) = snap
                     .corporations
                     .get(&corp_id)
-                    .map(|c| (c.alliance_id, c.members.clone(), c.member_roles.clone()))
+                    .map(|c| (c.members.clone(), c.member_roles.clone()))
                     .unwrap_or_default();
                 const HANGAR_DIV_MASK: u64 = eve_db::corp_roles::CORP_DELAYED_DIVISION_ROLE_MASK;
                 let mut notices: Vec<LegacyNotice> = Vec::new();
@@ -902,8 +818,13 @@ pub fn handle(
                                         if mask < 0 || !members_set.contains(&target) {
                                             return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
                                         }
-                                        let (_, old_eff_roles) = snap.effective_corp_roles_at_db(
-                                            corp_id, target, None, now_unix,
+                                        let (target_is_ceo, old_eff_roles) =
+                                            snap.effective_corp_roles_at_db(
+                                                corp_id, target, None, now_unix,
+                                            );
+                                        let wire_old_eff_roles = eve_db::wire_session_corp_role(
+                                            target_is_ceo,
+                                            old_eff_roles,
                                         );
                                         let next_t = mask as u64;
                                         let cur_t = {
@@ -961,16 +882,23 @@ pub fn handle(
                                             state.member_titles.insert(target, next_t);
                                             cur_t
                                         };
-                                        let (_, new_eff_roles) = snap.effective_corp_roles_at_db(
-                                            corp_id, target, None, now_unix,
+                                        let (target_is_ceo_after, new_eff_roles) =
+                                            snap.effective_corp_roles_at_db(
+                                                corp_id, target, None, now_unix,
+                                            );
+                                        let wire_new_eff_roles = eve_db::wire_session_corp_role(
+                                            target_is_ceo_after,
+                                            new_eff_roles,
                                         );
-                                        if cur_t != next_t || old_eff_roles != new_eff_roles {
+                                        if cur_t != next_t
+                                            || wire_old_eff_roles != wire_new_eff_roles
+                                        {
                                             notices.push(LegacyNotice::Title {
                                                 tid: target,
                                                 old_mask: cur_t,
                                                 new_mask: next_t,
-                                                old_roles: old_eff_roles,
-                                                new_roles: new_eff_roles,
+                                                old_roles: wire_old_eff_roles,
+                                                new_roles: wire_new_eff_roles,
                                             });
                                         }
                                     }
@@ -1129,23 +1057,22 @@ pub(crate) fn handle_get_corp_market_info(
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     let (_, caller_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-    let corp_id = args.first().and_then(|a| a.as_i64()).or(session.corporation_id).unwrap_or(0);
+    let explicit_corp_id = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
     let now_unix = ctx.now_unix();
-    let is_npc_corp = classify_owner(&ctx.sde, corp_id) == OwnerKind::NpcCorporation;
     let rows_res: Result<Vec<Vec<PyRep>>, BridgeRpcError> = ctx.db.with_snapshot(|snap| {
+        let corp_id = explicit_corp_id.unwrap_or_else(|| {
+            eve_db::CorpActor::resolve(snap, &ctx.sde, caller_id, now_unix).corp_id
+        });
+        let is_npc_corp = classify_owner(&ctx.sde, corp_id) == OwnerKind::NpcCorporation;
         if !is_npc_corp {
             let allowed = eve_db::corp_roles::ROLE_DIRECTOR
                 | eve_db::corp_roles::ROLE_ACCOUNTANT
                 | eve_db::corp_roles::ROLE_JUNIOR_ACCOUNTANT
                 | eve_db::corp_roles::ROLE_TRADER;
-            let Some(corp) = snap.corporations.get(&corp_id) else {
-                return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
-            };
-            let (is_ceo, caller_role) =
-                snap.effective_corp_roles_at_db(corp_id, caller_id, None, now_unix);
-            if !corp.members.contains(&caller_id)
-                || (!is_ceo && caller_role != u64::MAX && (caller_role & allowed) == 0)
-            {
+            let caller_actor = eve_db::CorpActor::resolve_for_corp(
+                snap, &ctx.sde, corp_id, caller_id, None, now_unix,
+            );
+            if !caller_actor.is_director_or(allowed) {
                 return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
             }
         }
@@ -1290,7 +1217,9 @@ pub(crate) fn handle_get_member(
             let ch = snap.characters.get(&target_char_id);
             let name = ch.map(|c| c.name.clone()).unwrap_or_else(|| format!("Pilot {target_char_id}"));
             let gov = snap.corp_governance.get(&corp_id);
-            let (_, roles) = snap.effective_corp_roles_at_db(corp_id, target_char_id, None, now_unix);
+            let (is_ceo, eff_roles) =
+                snap.effective_corp_roles_at_db(corp_id, target_char_id, None, now_unix);
+            let roles = eve_db::wire_session_corp_role(is_ceo, eff_roles);
             let (roles_at_hq, roles_at_base, roles_at_other) =
                 snap.effective_scoped_corp_roles_db(corp_id, target_char_id, now_unix);
             let ra = snap.corp_role_assignments.get(&(corp_id, target_char_id)).cloned().unwrap_or_default();
@@ -1345,8 +1274,7 @@ pub(crate) fn handle_get_member(
             });
         };
         let ch = snap.characters.get(&target_char_id);
-        let is_npc_member = ch.is_some_and(|c| c.corporation_id == corp_id)
-            || (ch.is_none() && target_char_id == viewer_id && session.corporation_id == Some(corp_id));
+        let is_npc_member = ch.is_some_and(|c| c.corporation_id == corp_id);
         if !is_npc_member {
             return Err(BridgeRpcError {
                 code: "NotCorpMember".into(),
@@ -1410,7 +1338,8 @@ pub(crate) fn handle_get_member_tracking_info(
             .filter_map(|mid| {
                 if filter_char_id.is_some_and(|fid| fid != mid) { return None; }
                 let ch = snap.characters.get(&mid)?;
-                let (_, roles) = snap.effective_corp_roles_at_db(corp_id, mid, None, now_unix);
+                let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(corp_id, mid, None, now_unix);
+                let roles = eve_db::wire_session_corp_role(is_ceo, eff_roles);
                 let tmask = gov.and_then(|g| g.member_titles.get(&mid).copied()).unwrap_or(0);
                 let title = if mid == corp.ceo_id { "CEO".to_string() } else { "Member".to_string() };
                 let is_online = caller_char == Some(mid) || ctx.is_character_online(mid, ch.user_id);

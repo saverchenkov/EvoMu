@@ -967,8 +967,8 @@ async fn dogma_fitting_validation_charges_and_fitting_mgr_edges() {
         )
         .await
         .expect_err("fitting owner mismatch");
-    assert_eq!(bad_owner.code, "UserError");
-    assert!(bad_owner.message.contains("FittingOwnerMismatch"));
+    assert_eq!(bad_owner.code, "FittingOwnerMismatch");
+    assert!(bad_owner.client_error.is_some());
 
     // corpFittingMgr without fitting role -> CorpRoleDenied
     let corp_id = 98_520_001i64;

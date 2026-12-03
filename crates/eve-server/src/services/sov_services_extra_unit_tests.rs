@@ -190,12 +190,14 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
     let ally_id = 99_000_050_i64;
 
     let corp_id = ctx.db.with_mut_snapshot(|snap| {
-        let cid = snap.characters[&char_id].corporation_id;
+        let cid = 98_050_050_i64;
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = cid;
         snap.corporations.insert(
             cid,
             { let mut __corp = CorporationRecord::default();
                 __corp.corporation_id = cid;
                 __corp.ceo_id = 90_000_999;
+                __corp.members.insert(char_id);
                 __corp.alliance_id = Some(ally_id);
                 __corp.name = "SovTestCorp".into();
                 __corp.ticker = "STC".into();

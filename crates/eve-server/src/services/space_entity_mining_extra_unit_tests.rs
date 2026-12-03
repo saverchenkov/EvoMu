@@ -904,11 +904,6 @@ async fn test_gh1183_corp_office_and_division_acl_checks() {
         let mut office = make_item(office_id, 27, corp_id, station_id, InventoryFlag::Hangar, 1);
         office.singleton = true;
         snap.items.insert(office_id, office);
-        snap.corp_governance
-            .entry(corp_id)
-            .or_default()
-            .offices
-            .insert(station_id, office_id);
 
         let mut big_cont = make_item(
             corp_cont_id,

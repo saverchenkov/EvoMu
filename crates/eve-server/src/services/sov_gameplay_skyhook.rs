@@ -336,7 +336,13 @@ async fn handle_anchor_skyhook_rpc_fault(
             },
         )));
     }
-    let corp_id = session.corporation_id.unwrap_or(0);
+    let (corp_id, has_role) = ctx.db.with_snapshot(|s| {
+        let cid = s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
+        let ok = crate::services::station_structure::structure_lifecycle_rpc::has_structure_manager_role(
+            s, session, char_id, cid,
+        );
+        (cid, ok)
+    });
     let sys_id = session
         .solar_system_id
         .ok_or_else(|| RpcFault::session_mismatch("No active solar system"))?;
@@ -352,11 +358,6 @@ async fn handle_anchor_skyhook_rpc_fault(
         ))
     })?;
 
-    let has_role = ctx.db.with_snapshot(|s| {
-        crate::services::station_structure::structure_lifecycle_rpc::has_structure_manager_role(
-            s, session, char_id, corp_id,
-        )
-    });
     if !has_role {
         return Err(RpcFault::client(ClientError::user_with_args(
             UserErrorKey::CantAnchorGantryInsufficientRoles,
@@ -1253,23 +1254,23 @@ async fn handle_skyhook_component_call_fault(
             ]))
         }
         ("orbitalSkyhook", "is_character_authorised") => {
-            let corp_id = session.corporation_id.unwrap_or(0);
-            let authorised = corp_id == skyhook_st.owner_corp_id
-                && ctx.db.with_snapshot(|s| {
-                    crate::services::station_structure::structure_lifecycle_rpc::has_structure_manager_role(
+            let authorised = ctx.db.with_snapshot(|s| {
+                let corp_id = s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
+                corp_id == skyhook_st.owner_corp_id
+                    && crate::services::station_structure::structure_lifecycle_rpc::has_structure_manager_role(
                         s, session, char_id, corp_id,
                     )
-                });
+            });
             Ok(PyRep::Bool(authorised))
         }
         ("orbitalSkyhook", "ExtractReagentsToShip") => {
-            let corp_id = session.corporation_id.unwrap_or(0);
-            let authorised = corp_id == skyhook_st.owner_corp_id
-                && ctx.db.with_snapshot(|s| {
-                    crate::services::station_structure::structure_lifecycle_rpc::has_structure_manager_role(
+            let authorised = ctx.db.with_snapshot(|s| {
+                let corp_id = s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
+                corp_id == skyhook_st.owner_corp_id
+                    && crate::services::station_structure::structure_lifecycle_rpc::has_structure_manager_role(
                         s, session, char_id, corp_id,
                     )
-                });
+            });
             if !authorised {
                 return Err(RpcFault::client(ClientError::user(
                     UserErrorKey::CannotExtractPermissionDenied,

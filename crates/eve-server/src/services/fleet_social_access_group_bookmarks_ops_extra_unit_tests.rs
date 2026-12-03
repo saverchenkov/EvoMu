@@ -101,6 +101,15 @@ async fn acl_active_bookmarks_and_static_location_all_entity_and_error_branches(
     // 3. Folder access check failure on BookmarkStaticLocation
     seed_access_group(&ctx, 501, &[char_id]);
     ctx.db.with_mut_snapshot(|snap| {
+        let template = snap.characters.values().next().cloned().unwrap();
+        for (cid, ccorp) in [(char_id, corp_id), (other_char, 1_000_010)] {
+            let mut ch = template.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = ccorp;
+            ch.alliance_id = None;
+            snap.characters.insert(cid, ch);
+        }
         snap.bookmark_folders.insert(
             301,
             BookmarkFolderRecord {
@@ -358,6 +367,15 @@ async fn update_delete_copy_and_move_bookmarks_limits_and_access_branches() {
 
     seed_access_group(&ctx, 601, &[char_id]);
     ctx.db.with_mut_snapshot(|snap| {
+        let template = snap.characters.values().next().cloned().unwrap();
+        for (cid, ccorp) in [(char_id, corp_id), (other_char, 1_000_010)] {
+            let mut ch = template.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = ccorp;
+            ch.alliance_id = None;
+            snap.characters.insert(cid, ch);
+        }
         snap.bookmark_folders.insert(
             401,
             BookmarkFolderRecord {
@@ -591,6 +609,12 @@ async fn coverage_sweep_static_implicit_limits_moves_and_dynamic_errors() {
 
     // Seed ship item and ballpark ball
     ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().unwrap();
+        ch.character_id = char_id;
+        ch.user_id = char_id as u64;
+        ch.corporation_id = corp_id;
+        ch.alliance_id = None;
+        snap.characters.insert(char_id, ch);
         snap.items.insert(
             ship_id,
             InventoryItemRecord {

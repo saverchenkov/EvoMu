@@ -75,7 +75,7 @@ pub(super) fn build_initial_channel_record(
 
 fn has_corp_chat_operator_rights(
     snap: &WorldStateSnapshot,
-    session: &SessionState,
+    _session: &SessionState,
     char_id: i64,
     corp_id: i64,
 ) -> bool {
@@ -85,8 +85,7 @@ fn has_corp_chat_operator_rights(
     let ch_in_corp = snap
         .characters
         .get(&char_id)
-        .is_some_and(|c| c.corporation_id == corp_id)
-        || session.corporation_id == Some(corp_id);
+        .is_some_and(|c| c.corporation_id == corp_id);
     if !ch_in_corp {
         return false;
     }

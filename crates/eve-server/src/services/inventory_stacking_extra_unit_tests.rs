@@ -1798,11 +1798,7 @@ fn corp_hangar_stack_all_and_multimerge_enforce_take_roles_containers_offices_an
         other_corp.members = HashSet::from([outsider_id]);
         snap.corporations.insert(other_corp_id, other_corp);
 
-        snap.corp_governance
-            .entry(corp_id)
-            .or_default()
-            .offices
-            .insert(station_id, office_id);
+        snap.upsert_corp_office(corp_id, station_id, office_id);
         snap.structures.insert(
             struct_id,
             eve_db::UpwellStructureRecord {

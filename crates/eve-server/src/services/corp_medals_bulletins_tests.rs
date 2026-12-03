@@ -162,6 +162,11 @@ fn test_handle_corp_bulletins_corp_and_alliance() {
     let now = ctx.now_unix();
 
     ctx.db.with_mut_snapshot(|snap| {
+        let corp = snap
+            .corporations
+            .entry(corp_id)
+            .or_insert_with(|| eve_db::CorporationRecord::new(corp_id, format!("Corp {corp_id}"), format!("C{corp_id}"), char_id));
+        corp.alliance_id = Some(alliance_id);
         snap.alliances.insert(
             alliance_id,
             AllianceRecord {
@@ -309,6 +314,13 @@ fn test_corp_medals_and_bulletins_error_paths_and_variants() {
         other_char.alliance_id = Some(alliance_id);
         other_char.balance = IskCents::from_isk(10_000_000);
         snap.characters.insert(other_char_id, other_char);
+        for cid in [corp_id, non_exec_corp_id] {
+            let corp = snap
+                .corporations
+                .entry(cid)
+                .or_insert_with(|| eve_db::CorporationRecord::new(cid, format!("Corp {cid}"), format!("C{cid}"), char_id));
+            corp.alliance_id = Some(alliance_id);
+        }
         snap.alliances.insert(
             alliance_id,
             AllianceRecord {
@@ -775,6 +787,8 @@ fn test_corp_medals_and_bulletins_error_paths_and_variants() {
         .code,
         "BulletinNotFound"
     );
+    // Stale/empty session.alliance_id still resolves the DB alliance for an executor corp,
+    // while a non-allied DB corp returns NotAllianceExecutor even with stale session.alliance_id.
     let mut no_all_sess = sess.clone();
     no_all_sess.alliance_id = None;
     assert_eq!(
@@ -786,7 +800,25 @@ fn test_corp_medals_and_bulletins_error_paths_and_variants() {
             now,
             true,
             "DeleteBulletin",
-            &[PyRep::Integer(bid_c1), PyRep::Bool(true)],
+            &[PyRep::Integer(999_889), PyRep::Bool(true)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "BulletinNotFound"
+    );
+    let mut stale_all_sess = sess.clone();
+    stale_all_sess.alliance_id = sess.alliance_id.or(Some(99_000_999));
+    assert_eq!(
+        handle_corp_bulletins(
+            &ctx,
+            &stale_all_sess,
+            non_exec_corp_id,
+            char_id,
+            now,
+            true,
+            "DeleteBulletin",
+            &[PyRep::Integer(bid_a1), PyRep::Bool(true)],
         )
         .unwrap()
         .unwrap_err()
@@ -1134,6 +1166,13 @@ fn test_corp_bulletins_error_branches_and_edge_cases() {
     let now = ctx.now_unix();
 
     ctx.db.with_mut_snapshot(|snap| {
+        for cid in [corp_id, non_exec_corp] {
+            let corp = snap
+                .corporations
+                .entry(cid)
+                .or_insert_with(|| eve_db::CorporationRecord::new(cid, format!("Corp {cid}"), format!("C{cid}"), char_id));
+            corp.alliance_id = Some(alliance_id);
+        }
         snap.alliances.insert(
             alliance_id,
             AllianceRecord {
@@ -1328,8 +1367,32 @@ fn test_corp_bulletins_error_branches_and_edge_cases() {
     .unwrap();
     assert_eq!(dict_bool(&del_imp, "deleted"), Some(true));
 
-    // DeleteBulletin with explicit_alliance when session.alliance_id is None -> NotAllianceExecutor
+    // Clearing session.alliance_id does not prevent DB alliance lookup; removing DB alliance triggers NotAllianceExecutor.
+    let stale_ally = sess.alliance_id;
     sess.alliance_id = None;
+    assert_eq!(
+        handle_corp_bulletins(
+            &ctx,
+            &sess,
+            corp_id,
+            char_id,
+            now,
+            true,
+            "DeleteBulletin",
+            &[PyRep::Integer(1), PyRep::Bool(true)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "BulletinNotFound"
+    );
+    ctx.db.with_mut_snapshot(|s| {
+        if let Some(ally_id) = stale_ally {
+            s.set_corporation_alliance(corp_id, None);
+            s.alliances.remove(&ally_id);
+        }
+    });
+    sess.alliance_id = stale_ally;
     assert_eq!(
         handle_corp_bulletins(
             &ctx,

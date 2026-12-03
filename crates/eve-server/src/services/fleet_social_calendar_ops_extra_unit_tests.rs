@@ -112,11 +112,35 @@ fn ccp_calendar_event_boundaries_and_db_id_monotonicity() {
 #[test]
 fn create_event_roles_corporation_alliance_and_invitee_caps() {
     let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
-    let (ceo_id, dir_id, comm_id, member_id) = (100_000_010, 100_000_011, 100_000_012, 100_000_013);
-    let (corp_id, non_exec_corp_id, ally_id) = (98_000_010, 98_000_011, 99_000_010);
+    let (ceo_id, dir_id, comm_id, member_id, sub_ceo_id, solo_id) = (
+        100_000_010,
+        100_000_011,
+        100_000_012,
+        100_000_013,
+        100_000_014,
+        100_000_015,
+    );
+    let (corp_id, non_exec_corp_id, solo_corp_id, ally_id) =
+        (98_000_010, 98_000_011, 98_000_012, 99_000_010);
     let now_ft = (ctx.now_unix() as i64 + 11_644_473_600) * 10_000_000;
 
     ctx.db.with_mut_snapshot(|snap| {
+        let template = snap.characters.values().next().cloned().unwrap();
+        for (cid, ccorp, cally) in [
+            (ceo_id, corp_id, Some(ally_id)),
+            (dir_id, corp_id, Some(ally_id)),
+            (comm_id, corp_id, Some(ally_id)),
+            (member_id, corp_id, Some(ally_id)),
+            (sub_ceo_id, non_exec_corp_id, Some(ally_id)),
+            (solo_id, solo_corp_id, None),
+        ] {
+            let mut ch = template.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = ccorp;
+            ch.alliance_id = cally;
+            snap.characters.insert(cid, ch);
+        }
         snap.corporations.insert(
             corp_id,
             { let mut __corp = CorporationRecord::default();
@@ -126,6 +150,7 @@ fn create_event_roles_corporation_alliance_and_invitee_caps() {
                 __corp.ceo_id = ceo_id;
                 __corp.alliance_id = Some(ally_id);
                 __corp.tax_rate = 0.05;
+                __corp.members = HashSet::from([ceo_id, dir_id, comm_id, member_id]);
                 __corp.member_roles = HashMap::from([
                     (dir_id, corp_roles::ROLE_DIRECTOR),
                     (comm_id, ROLE_CHAT_MANAGER),
@@ -139,9 +164,22 @@ fn create_event_roles_corporation_alliance_and_invitee_caps() {
                 __corp.corporation_id = non_exec_corp_id;
                 __corp.name = "Sub Corp".into();
                 __corp.ticker = "SUBC".into();
-                __corp.ceo_id = dir_id;
+                __corp.ceo_id = sub_ceo_id;
                 __corp.alliance_id = Some(ally_id);
                 __corp.tax_rate = 0.05;
+                __corp.members = HashSet::from([sub_ceo_id]);
+                __corp },
+        );
+        snap.corporations.insert(
+            solo_corp_id,
+            { let mut __corp = CorporationRecord::default();
+                __corp.corporation_id = solo_corp_id;
+                __corp.name = "Solo Corp".into();
+                __corp.ticker = "SOLO".into();
+                __corp.ceo_id = solo_id;
+                __corp.alliance_id = None;
+                __corp.tax_rate = 0.05;
+                __corp.members = HashSet::from([solo_id]);
                 __corp },
         );
         snap.alliances.insert(
@@ -176,12 +214,12 @@ fn create_event_roles_corporation_alliance_and_invitee_caps() {
     let mut comm_sess = make_session(comm_id, corp_id, Some(ally_id), ROLE_CHAT_MANAGER);
     assert!(call_create(&ctx, &mut comm_sess, "CreateCorporationEvent", &args).is_ok());
 
-    let mut no_ally_sess = make_session(ceo_id, corp_id, None, corp_roles::ROLE_DIRECTOR);
+    let mut no_ally_sess = make_session(solo_id, solo_corp_id, Some(ally_id), corp_roles::ROLE_DIRECTOR);
     assert_eq!(
         call_create(&ctx, &mut no_ally_sess, "CreateAllianceEvent", &args).unwrap_err().code,
         "CalendarAccessDenied"
     );
-    let mut sub_corp_ceo = make_session(dir_id, non_exec_corp_id, Some(ally_id), u64::MAX);
+    let mut sub_corp_ceo = make_session(sub_ceo_id, non_exec_corp_id, Some(ally_id), u64::MAX);
     assert_eq!(
         call_create(&ctx, &mut sub_corp_ceo, "CreateAllianceEvent", &args).unwrap_err().code,
         "CalendarAccessDenied"
@@ -236,6 +274,19 @@ fn mutate_delete_edit_participants_and_rsvp_authorization_matrix() {
     let now_ft = (ctx.now_unix() as i64 + 11_644_473_600) * 10_000_000;
 
     ctx.db.with_mut_snapshot(|snap| {
+        let template = snap.characters.values().next().cloned().unwrap();
+        for (cid, ccorp, cally) in [
+            (owner_id, corp_id, Some(ally_id)),
+            (peer_id, corp_id, Some(ally_id)),
+            (stranger_id, 98_999_999, None),
+        ] {
+            let mut ch = template.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = ccorp;
+            ch.alliance_id = cally;
+            snap.characters.insert(cid, ch);
+        }
         snap.corporations.insert(
             corp_id,
             { let mut __corp = CorporationRecord::default();
@@ -244,6 +295,7 @@ fn mutate_delete_edit_participants_and_rsvp_authorization_matrix() {
                 __corp.ticker = "MUTC".into();
                 __corp.ceo_id = owner_id;
                 __corp.alliance_id = Some(ally_id);
+                __corp.members = HashSet::from([owner_id, peer_id]);
                 __corp },
         );
         snap.alliances.insert(

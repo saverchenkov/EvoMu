@@ -200,6 +200,7 @@ fn make_ctx_and_session() -> (ServerContext, SessionState, i64, i64, i64) {
                 __corp.name = "Industry Test Corp".into();
                 __corp.ticker = "INDT".into();
                 __corp.ceo_id = 90_000_999;
+                __corp.members.insert(char_id);
                 __corp.wallet_divisions = vec![CorpWalletDivisionRecord {
                     division_id: 1,
                     name: "Master".into(),

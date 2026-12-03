@@ -676,11 +676,13 @@ pub async fn handle(
                                 .get(&char_id)
                                 .map(|c| c.corporation_id)
                                 .unwrap_or(0);
-                            let caller_alliance_id = snap
-                                .characters
-                                .get(&char_id)
-                                .and_then(|c| c.alliance_id)
-                                .or(session.alliance_id);
+                            let caller_alliance_id =
+                                eve_db::corp_actor::resolve_char_corp_and_alliance(
+                                    snap,
+                                    Some(&ctx.sde),
+                                    char_id,
+                                )
+                                .1;
                             snap.structures
                                 .values()
                                 .filter(|s| {

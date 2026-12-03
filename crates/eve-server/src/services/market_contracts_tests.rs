@@ -445,6 +445,7 @@ fn startup_check_and_contract_container_rbac() {
     let q1_id = 2_000_812;
     let q2_id = 2_000_813;
     let plain_id = 2_000_814;
+    let npc_char_id = 2_000_815;
     let npc_corp_id = 1_000_009;
     let corp_cont_id = 9_100_811;
     let corp_item_id = 9_100_812;
@@ -501,11 +502,18 @@ fn startup_check_and_contract_container_rbac() {
         corp.member_roles
             .insert(q2_id, eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[1]);
         s.corporations.insert(corp_id, corp);
-        let mut q1_char = eve_db::CharacterRecord::default();
-        q1_char.character_id = q1_id;
-        q1_char.name = "QueryOne".into();
-        q1_char.corporation_id = corp_id;
-        s.characters.insert(q1_id, q1_char);
+        for (cid, nm, co) in [
+            (q1_id, "QueryOne", corp_id),
+            (q2_id, "QueryTwo", corp_id),
+            (plain_id, "PlainMember", corp_id),
+            (npc_char_id, "NpcPilot", npc_corp_id),
+        ] {
+            let mut ch = eve_db::CharacterRecord::default();
+            ch.character_id = cid;
+            ch.name = nm.into();
+            ch.corporation_id = co;
+            s.characters.insert(cid, ch);
+        }
 
         s.items.insert(
             corp_cont_id,
@@ -550,7 +558,7 @@ fn startup_check_and_contract_container_rbac() {
 
     let mut sess_plain = jita_session(plain_id, corp_id);
     let mut sess_q1 = jita_session(q1_id, corp_id);
-    let mut sess_npc = jita_session(plain_id, npc_corp_id);
+    let mut sess_npc = jita_session(npc_char_id, npc_corp_id);
 
     // Non-corp unpopulated sentinel/contract probe (client_contract_ratchet) returns empty shape.
     assert_eq!(
@@ -2646,6 +2654,143 @@ fn indexed_plex_hangar_and_contract_container_queries_avoid_full_table_walks() {
         (0, 0),
         "find_sellable_plex_hangar_stack and inspect_contract_container_items must make zero full-table walks"
     );
+}
+
+#[test]
+fn corp_container_query_rejects_empty_members_with_stale_role_but_allows_ceo_and_listed_member() {
+    let ctx = test_ctx();
+    let corp_id = 98_777_001_i64;
+    let ceo_id = 90_777_001_i64;
+    let char_id = 90_777_002_i64;
+    let cont_id = 88_777_001_i64;
+    let child_id = 88_777_002_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base = snap.characters.values().next().cloned().expect("demo char");
+        for cid in [ceo_id, char_id] {
+            let mut ch = base.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = corp_id;
+            snap.characters.insert(cid, ch);
+        }
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = ceo_id;
+        corp.hq_station_id = Some(JITA_STATION_ID);
+        // Empty `corp.members` with stale role must NOT authorize `char_id`.
+        corp.member_roles.insert(
+            char_id,
+            eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[0] | eve_db::corp_roles::ROLE_DIRECTOR,
+        );
+        snap.corporations.insert(corp_id, corp);
+        snap.items.insert(
+            cont_id,
+            eve_db::InventoryItemRecord {
+                item_id: cont_id,
+                type_id: 17366,
+                owner_id: corp_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            child_id,
+            eve_db::InventoryItemRecord {
+                item_id: child_id,
+                type_id: 34,
+                owner_id: corp_id,
+                location_id: cont_id,
+                flag: InventoryFlag::None,
+                quantity: 25,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut non_member_sess = jita_session(char_id, corp_id);
+    non_member_sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
+
+    ctx.db.with_snapshot(|snap| {
+        let mut access_cache = CorpAccessCache::default();
+        let denied = check_corp_container_query_access(
+            &ctx,
+            snap,
+            corp_id,
+            char_id,
+            Some(JITA_STATION_ID),
+            InventoryFlag::CorpSAG1 as i64,
+            1_750_000_000,
+        )
+        .unwrap_err();
+        assert_eq!(denied.code, "CorpRoleDenied");
+        assert!(check_corp_container_query_access(
+            &ctx,
+            snap,
+            corp_id,
+            ceo_id,
+            Some(JITA_STATION_ID),
+            InventoryFlag::CorpSAG1 as i64,
+            1_750_000_000,
+        )
+        .is_ok());
+        let opts = ContractContainerQueryOpts {
+            location_hint: Some(JITA_STATION_ID),
+            for_corp: false,
+            req_flag_num: None,
+        };
+        let queried = inspect_contract_container_items(
+            &ctx,
+            snap,
+            &mut access_cache,
+            &non_member_sess,
+            char_id,
+            cont_id,
+            opts,
+            1_750_000_000,
+        )
+        .unwrap_err();
+        assert_eq!(queried.code, "CorpRoleDenied");
+    });
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(char_id);
+    });
+    ctx.db.with_snapshot(|snap| {
+        assert!(check_corp_container_query_access(
+            &ctx,
+            snap,
+            corp_id,
+            char_id,
+            Some(JITA_STATION_ID),
+            InventoryFlag::CorpSAG1 as i64,
+            1_750_000_000,
+        )
+        .is_ok());
+        let mut access_cache = CorpAccessCache::default();
+        let opts = ContractContainerQueryOpts {
+            location_hint: Some(JITA_STATION_ID),
+            for_corp: false,
+            req_flag_num: None,
+        };
+        let items = inspect_contract_container_items(
+            &ctx,
+            snap,
+            &mut access_cache,
+            &non_member_sess,
+            char_id,
+            cont_id,
+            opts,
+            1_750_000_000,
+        )
+        .expect("listed member inspects corp container")
+        .expect("container contents visible");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, child_id);
+    });
 }
 
 #[cfg(test)]

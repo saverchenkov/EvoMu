@@ -512,7 +512,6 @@ fn deposit_plex_inner(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         if item.owner_id == char_id {
             if item.flag != InventoryFlag::Hangar {

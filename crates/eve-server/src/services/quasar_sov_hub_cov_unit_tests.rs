@@ -231,6 +231,7 @@ fn caller_ownership_item_access_mercden_siphon_and_process_configuration_boundar
             cid,
             corp: corp_id,
             alliance: Some(alliance_id),
+            is_ceo: false,
             roles: corp_roles::ROLE_DIRECTOR,
         };
         assert!(owned_structure(snap, &c, alt_hub, &[TYPE_SOVEREIGNTY_HUB], "Hub").is_ok());

@@ -918,7 +918,16 @@ fn sanctioned_actions_item_locks_ceo_election_share_guards_and_dividend_arg_vari
         let corp = &snap.corporations[&corp_a];
         assert_eq!(corp.ceo_id, char_mem);
         assert_eq!(corp.member_roles.get(&char_ceo).copied(), Some(0));
-        assert_eq!(corp.member_roles.get(&char_mem).copied(), Some(u64::MAX));
+        let now_unix = ctx.now_unix();
+        let new_ceo_actor =
+            eve_db::CorpActor::resolve_for_corp(snap, &ctx.sde, corp_a, char_mem, None, now_unix);
+        assert!(new_ceo_actor.is_ceo);
+        assert!(new_ceo_actor.is_director());
+        assert_eq!(new_ceo_actor.wire_session_corp_role(), u64::MAX);
+        let old_ceo_actor =
+            eve_db::CorpActor::resolve_for_corp(snap, &ctx.sde, corp_a, char_ceo, None, now_unix);
+        assert!(!old_ceo_actor.is_ceo);
+        assert!(!old_ceo_actor.is_director());
     });
 }
 

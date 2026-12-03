@@ -673,27 +673,23 @@ pub(crate) fn active_corp_acct_div(session: &SessionState) -> usize {
 pub(crate) fn resolve_caller_corp_in_snap(
     snap: &WorldStateSnapshot,
     char_id: i64,
-    session_corp_id: Option<i64>,
 ) -> i64 {
-    match snap.characters.get(&char_id) {
-        Some(ch) => ch.corporation_id,
-        None => session_corp_id.unwrap_or(0),
-    }
+    snap.characters
+        .get(&char_id)
+        .map(|ch| ch.corporation_id)
+        .filter(|&id| id > 0)
+        .unwrap_or(0)
 }
 
 pub(crate) fn resolve_caller_alliance_in_snap(
     snap: &WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
     char_id: i64,
-    eff_corp: i64,
-    session_alliance_id: Option<i64>,
+    _eff_corp: i64,
 ) -> Option<i64> {
-    if let Some(corp) = (eff_corp != 0).then(|| snap.corporations.get(&eff_corp)).flatten() {
-        return corp.alliance_id.filter(|&a| a != 0);
-    }
-    match snap.characters.get(&char_id) {
-        Some(ch) => ch.alliance_id.filter(|&a| a != 0),
-        None => session_alliance_id.filter(|&a| a != 0),
-    }
+    // Strictly resolve alliance membership via DB character/corporation membership so excluded
+    // members, NPC corporations, and stale `CharacterRecord.alliance_id` rows never pass (`F-04`).
+    eve_db::corp_actor::resolve_char_corp_and_alliance(snap, Some(sde), char_id).1
 }
 
 pub(crate) fn resolve_caller_station_in_snap(
@@ -986,8 +982,6 @@ pub(crate) fn handle_place_bid(
             "Auction bid must be a positive finite ISK amount",
         ));
     }
-    let session_corp = session.corporation_id;
-    let session_alliance = session.alliance_id;
     let now_unix = ctx.now_unix();
     let acct_div_idx = active_corp_acct_div(session);
 
@@ -1017,9 +1011,9 @@ pub(crate) fn handle_place_bid(
                     format!("Auction {cid} is no longer Outstanding"),
                 ));
             }
-            let effective_caller_corp = resolve_caller_corp_in_snap(snap, char_id, session_corp);
+            let effective_caller_corp = resolve_caller_corp_in_snap(snap, char_id);
             let effective_caller_alliance =
-                resolve_caller_alliance_in_snap(snap, char_id, effective_caller_corp, session_alliance);
+                resolve_caller_alliance_in_snap(snap, &ctx.sde, char_id, effective_caller_corp);
             if c.issuer_id == char_id
                 || (bid_for_corp && c.for_corp && c.issuer_corp_id == effective_caller_corp)
             {
@@ -1392,7 +1386,6 @@ pub(crate) fn handle_reject_delete_fail(
     let (_, char_id) = ServerContext::require_character(session)?;
     let rpc = RpcArgs::new(args, kwargs);
     let cid = rpc.req_positive_i64(0, "contractID")?;
-    let session_corp = session.corporation_id;
     let now_unix = ctx.now_unix();
 
     if method == "RejectContract" {
@@ -1400,7 +1393,7 @@ pub(crate) fn handle_reject_delete_fail(
             let Some(c) = snap.contracts.get(&cid) else {
                 return Ok(false);
             };
-            let effective_corp = resolve_caller_corp_in_snap(snap, char_id, session_corp);
+            let effective_corp = resolve_caller_corp_in_snap(snap, char_id);
             validate_reject_contract_preconditions(snap, c, cid, char_id, effective_corp, now_unix)?;
             Ok(is_contract_due(c, now_unix))
         })?;
@@ -1421,7 +1414,7 @@ pub(crate) fn handle_reject_delete_fail(
         } else {
             c.issuer_id
         };
-        let effective_corp = resolve_caller_corp_in_snap(snap, char_id, session_corp);
+        let effective_corp = resolve_caller_corp_in_snap(snap, char_id);
         let party_chars = collect_contract_notify_chars(snap, &c);
         let has_caller_corp_contract_role = has_corp_contract_role(snap, char_id, effective_corp, now_unix);
 
@@ -1546,10 +1539,9 @@ pub(crate) fn handle_get_login_info(
     session: &SessionState,
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let session_corp = session.corporation_id;
     let now_unix = ctx.now_unix();
     Ok(ctx.db.with_snapshot(|snap| {
-        let caller_corp = resolve_caller_corp_in_snap(snap, char_id, session_corp);
+        let caller_corp = resolve_caller_corp_in_snap(snap, char_id);
         let dismissed: HashSet<String> = snap
             .quasar_state_blobs
             .get("contract_dismissed_notifs")

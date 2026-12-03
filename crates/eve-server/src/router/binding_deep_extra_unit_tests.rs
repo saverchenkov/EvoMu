@@ -254,6 +254,13 @@ fn moniker_bind_and_verify_authorization_matrix_across_all_services() {
 
     // 7) Context-authorized vs unauthorized object bindings across corp/alliance/fleet/planet/trade/pos/structure services
     ctx.db.with_mut_snapshot(|snap| {
+        let mut corp_rec = eve_db::CorporationRecord::new(98_000_111, "WarTest", "WART", char_id);
+        corp_rec.alliance_id = Some(99_000_111);
+        snap.corporations.insert(98_000_111, corp_rec);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = 98_000_111;
+            ch.alliance_id = Some(99_000_111);
+        }
         snap.wars.insert(
             700_000_001,
             eve_db::WarRecord {

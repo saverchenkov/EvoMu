@@ -1545,9 +1545,16 @@ async fn invbroker_deliver_to_corp_hangar_and_member_edge_cases() {
         );
     });
 
-    // CorporationNotFound (using existing item and unknown corp in session)
+    // CorporationNotFound (using existing item and unknown DB corp for caller)
     let mut bad_corp_sess = exec_sess.clone();
     bad_corp_sess.corporation_id = Some(98_888_999);
+    let exec_char_id = exec_sess.character_id.unwrap();
+    let saved_exec_db_corp = ctx.db.with_mut_snapshot(|s| {
+        let ch = s.characters.get_mut(&exec_char_id).unwrap();
+        let prev = ch.corporation_id;
+        ch.corporation_id = 98_888_999;
+        prev
+    });
     assert_eq!(
         call_social(
             &ctx,
@@ -1564,6 +1571,9 @@ async fn invbroker_deliver_to_corp_hangar_and_member_edge_cases() {
         .code,
         "CorporationNotFound"
     );
+    ctx.db.with_mut_snapshot(|s| {
+        s.characters.get_mut(&exec_char_id).unwrap().corporation_id = saved_exec_db_corp;
+    });
 
     // DeliverToCorpMember: TargetNotInCorporation (using existing item)
     assert_eq!(
@@ -2194,6 +2204,10 @@ async fn gm_force_accept_application_kick_and_delete_member_stay_solo_across_rea
     .expect("DeleteMember succeeds");
 
     set_clock_unix(&ctx, 1_750_100_000 + 86_410);
+    // `GetAllianceMembers` is strictly read-only, so advance the cluster timer sweep explicitly.
+    sync_all_alliance_timers(&ctx);
+    let _ = ctx.drain_notifications_for_char(exec_char);
+    let _ = ctx.drain_notifications_for_char(member_char);
     let _ = call_social(
         &ctx,
         &mut exec_sess,
