@@ -5,7 +5,9 @@
 #[cfg(test)]
 use super::ops::grade_and_record_classification_in_parts;
 use super::ops::{
-    record_graded_submission, resolve_voter_account_key, GradingReference, PreparedSubmission,
+    evaluate_prepared_with_gt, precompute_consensus_winner, record_graded_submission,
+    resolve_voter_account_key, GradingReference, PendingConsensusCandidate, PreparedSubmission,
+    ProjectDiscoveryVoterKey,
 };
 use crate::services::project_discovery::{
     PlayerProjectState, ProjectDiscoveryStore, ACTIVE_PROJECT_ID, ISK_MULTIPLIERS,
@@ -222,11 +224,40 @@ impl Default for PostClassificationOutcome {
     }
 }
 
-/// Precomputed classification grading payload computed outside the global write transaction.
+/// Precomputed classification grading & consensus payload computed outside the global write transaction.
 pub(crate) struct PrecomputedClassification<'a> {
     pub(crate) prepared: &'a PreparedSubmission,
     pub(crate) grading_ref: &'a GradingReference,
     pub(crate) grade: (f64, bool),
+    pub(crate) iou_gt: f64,
+    pub(crate) pending_candidates: &'a [PendingConsensusCandidate],
+    pub(crate) precomputed_winner: Option<Vec<Vec<[f64; 2]>>>,
+}
+
+/// Evaluate submission IoU and pairwise crowd-consensus winner strictly outside the global DB write lock.
+pub(crate) fn precompute_classification<'a>(
+    prepared: &'a PreparedSubmission,
+    grading_ref: &'a GradingReference,
+    pending_candidates: &'a [PendingConsensusCandidate],
+    voter_key: ProjectDiscoveryVoterKey,
+    char_id: i64,
+    req_task_index: i64,
+) -> PrecomputedClassification<'a> {
+    let (grade, iou_gt) = evaluate_prepared_with_gt(prepared, req_task_index, grading_ref);
+    let precomputed_winner =
+        if grade.1 && matches!(grading_ref, GradingReference::StandardWithGroundTruth(None)) {
+            precompute_consensus_winner(pending_candidates, voter_key, char_id, prepared, iou_gt)
+        } else {
+            None
+        };
+    PrecomputedClassification {
+        prepared,
+        grading_ref,
+        grade,
+        iou_gt,
+        pending_candidates,
+        precomputed_winner,
+    }
 }
 
 /// Validate submission cooldown, active task index match, and duplicate-submit guards.
@@ -413,7 +444,7 @@ fn finalize_post_classification(
     }
 }
 
-/// Apply a classification whose polygon geometry and IoU were precomputed outside the write lock.
+/// Apply a classification whose polygon geometry and consensus selection were precomputed outside the write lock.
 pub(crate) fn apply_precomputed_post_classification(
     snap: &mut WorldStateSnapshot,
     st: &mut PlayerProjectState,
@@ -430,12 +461,15 @@ pub(crate) fn apply_precomputed_post_classification(
         record_graded_submission(
             &mut sc.project_discovery_votes,
             &mut sc.project_discovery_store,
+            &snap.characters,
             char_id,
             voter_key,
             req_task_index,
             precomputed.prepared,
             precomputed.grading_ref,
             precomputed.grade,
+            precomputed.iou_gt,
+            precomputed.precomputed_winner.clone(),
         )
     };
     Ok(finalize_post_classification(
@@ -465,6 +499,7 @@ pub fn execute_post_classification(
         grade_and_record_classification_in_parts(
             &mut sc.project_discovery_votes,
             &mut sc.project_discovery_store,
+            &snap.characters,
             char_id,
             voter_key,
             req_task_index,

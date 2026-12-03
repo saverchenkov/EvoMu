@@ -926,6 +926,7 @@ fn pve_102_account_dedup_and_pairwise_iou_consensus_lock() {
             snapshot_grading_reference_parts(
                 &store,
                 &snap.seasons_and_campaigns.project_discovery_votes,
+                &snap.characters,
                 1,
             ),
             GradingReference::StandardWithGroundTruth(None)
@@ -992,6 +993,73 @@ fn pve_102_account_dedup_and_pairwise_iou_consensus_lock() {
         assert_eq!(store.task_consensus_by_index.get(&std_disagree), Some(&true));
         assert_eq!(load_crowd_consensus_polygons(&store, std_disagree), Some(gt1.clone()));
 
+        // 2b. Same-account candidate hedging regression: Account 777's char_a submits left_half (higher iou_gt),
+        // Account 778 submits right_half (lower iou_gt), and Account 777's char_b submits right_half ->
+        // MUST NOT lock right_half because char_b cannot hedge a second shape for Account 777.
+        let std_hedge = 101; // wraps to Panel 1 (standard)
+        assert!(compute_polygons_iou(&left_half, &gt1) > compute_polygons_iou(&right_half, &gt1));
+        assert!(
+            grade_and_record_classification(
+                snap,
+                &mut store,
+                91_000_001,
+                std_hedge,
+                &polygons_to_pyrep(&left_half),
+            )
+            .1
+        );
+        assert!(
+            grade_and_record_classification(
+                snap,
+                &mut store,
+                91_000_003,
+                std_hedge,
+                &polygons_to_pyrep(&right_half),
+            )
+            .1
+        );
+        assert!(
+            grade_and_record_classification(
+                snap,
+                &mut store,
+                91_000_002,
+                std_hedge,
+                &polygons_to_pyrep(&right_half),
+            )
+            .1
+        );
+        assert!(
+            !store.task_consensus_by_index.contains_key(&std_hedge),
+            "same-account sibling char must not hedge a second polygon against peer"
+        );
+        assert!(load_crowd_consensus_polygons(&store, std_hedge).is_none());
+
+        // 2c. Legacy pre-upgrade TaskVoteBucket without submission_voters: single pre-existing
+        // crowd_consensus_polygons + 1 legacy char vote must NOT mark task_consensus_by_index = true
+        // when a sibling char on the SAME account submits.
+        let std_legacy = 126; // wraps to Panel 1 (standard)
+        save_crowd_consensus_polygons(&mut store, std_legacy, &left_half);
+        snap.seasons_and_campaigns.project_discovery_votes.insert(
+            std_legacy,
+            TaskVoteBucket {
+                submissions: vec![(91_000_001, [0.6, 0.36], true)],
+                consensus_centroid: Some([0.6, 0.36]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            grade_and_record_classification(snap, &mut store, 91_000_002, std_legacy, &gt1_rep).1
+        );
+        assert!(
+            !store.task_consensus_by_index.contains_key(&std_legacy),
+            "legacy single-account bucket must not promote pre-upgrade crowd consensus alone"
+        );
+        // Second distinct account (91_000_003) promotes consensus properly.
+        assert!(
+            grade_and_record_classification(snap, &mut store, 91_000_003, std_legacy, &gt1_rep).1
+        );
+        assert_eq!(store.task_consensus_by_index.get(&std_legacy), Some(&true));
+
         // 3. PD-02 arrival order independence: lower-IoU Pilot 1 followed by exact-GT Pilot 2 locks exact GT,
         // AND exact-GT Pilot 1 followed by lower-IoU Pilot 2 also locks exact GT, so Pilot 3 gets 1.0!
         let [c1x, c1y] = sample_target_center_norm(1);
@@ -1037,9 +1105,26 @@ fn pve_102_account_dedup_and_pairwise_iou_consensus_lock() {
         );
         assert_eq!(
             load_crowd_consensus_polygons(&store, std_box_first),
-            Some(gt1),
+            Some(gt1.clone()),
             "exact GT Pilot 2 must beat lower-IoU Pilot 1"
         );
+
+        // 4. PD-R2-01: build_training_task_response must never leak live panel ground truth for any k in 1..=60.
+        let live_panel_reps: Vec<PyRep> = (1..=25)
+            .map(|idx| polygons_to_pyrep(&dataset_reference_polygons(idx)))
+            .collect();
+        for k in 1..=60 {
+            let rep = build_training_task_response(k, 1);
+            let sol = rep.dict_get("solution").expect("training solution");
+            for (idx0, live_rep) in live_panel_reps.iter().enumerate() {
+                assert_ne!(
+                    sol,
+                    live_rep,
+                    "build_training_task_response({k}) must not expose panel {} ground truth",
+                    idx0 + 1
+                );
+            }
+        }
     });
 }
 

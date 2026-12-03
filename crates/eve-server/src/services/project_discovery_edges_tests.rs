@@ -618,22 +618,45 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
     );
 
     // Simulate concurrent TOCTOU: Pilot 3 snapshots StandardWithGroundTruth(None) before Pilot 1 + 2 confirm crowd consensus.
-    let stale_ref = ctx
-        .db
-        .with_snapshot(|snap| ops::snapshot_grading_reference(snap, 1));
+    let (stale_ref, stale_pending) = ctx.db.with_snapshot(|snap| {
+        (
+            ops::snapshot_grading_reference(snap, 1),
+            ops::snapshot_pending_candidates(snap, 1),
+        )
+    });
     assert_eq!(stale_ref, ops::GradingReference::StandardWithGroundTruth(None));
+    assert!(stale_pending.is_empty());
 
     let p3_prepared = ops::prepare_submission(p3_far_poly);
-    let p3_stale_grade = ops::evaluate_prepared_against_reference(&p3_prepared, 1, &stale_ref);
+    let p3_stale_pre = rewards::precompute_classification(
+        &p3_prepared,
+        &stale_ref,
+        &stale_pending,
+        ops::ProjectDiscoveryVoterKey::Account(3),
+        p3_cid,
+        1,
+    );
 
-    // Pilot 1 and Pilot 2 commit first and reach the 2-vote quorum that locks crowd consensus on task 1.
+    // Pilot 1 commits first; Pilot 2 took a pre-Pilot-1 snapshot of pending_candidates ([])
+    // and therefore detects StaleReference when committing, rolls back, refreshes outside the
+    // write lock, and locks crowd consensus on retry without running pairwise IoU inside the lock.
     let p1_prepared = ops::prepare_submission(p1_poly.clone());
-    let p1_grade = ops::evaluate_prepared_against_reference(&p1_prepared, 1, &stale_ref);
-    let p1_pre = rewards::PrecomputedClassification {
-        prepared: &p1_prepared,
-        grading_ref: &stale_ref,
-        grade: p1_grade,
-    };
+    let p2_stale_pre = rewards::precompute_classification(
+        &p1_prepared,
+        &stale_ref,
+        &stale_pending,
+        ops::ProjectDiscoveryVoterKey::Account(2),
+        p2_cid,
+        1,
+    );
+    let p1_pre = rewards::precompute_classification(
+        &p1_prepared,
+        &stale_ref,
+        &stale_pending,
+        ops::ProjectDiscoveryVoterKey::Account(1),
+        p1_cid,
+        1,
+    );
     let p1_out = super::commit_precomputed_classification(
         &ctx,
         p1_cid,
@@ -646,14 +669,39 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
     .expect("pilot 1 commits first");
     assert_eq!(p1_out.ak_gain, rewards::DEFAULT_CLASSIFICATION_AK_REWARD);
 
-    let p2_ref = ctx
-        .db
-        .with_snapshot(|snap| ops::snapshot_grading_reference(snap, 1));
-    let p2_pre = rewards::PrecomputedClassification {
-        prepared: &p1_prepared,
-        grading_ref: &p2_ref,
-        grade: ops::evaluate_prepared_against_reference(&p1_prepared, 1, &p2_ref),
+    let commits_before_p2_stale = ctx.db.tx_commit_count();
+    let p2_stale_err = super::commit_precomputed_classification(
+        &ctx,
+        p2_cid,
+        Some(2),
+        1,
+        &p2_stale_pre,
+        ctx.now_unix(),
+        true,
+    )
+    .unwrap_err();
+    let (p2_ref, p2_pending) = match p2_stale_err {
+        super::ClassificationTxError::StaleReference {
+            grading_ref,
+            pending_candidates,
+        } => (grading_ref, pending_candidates),
+        other => panic!("expected StaleReference on pending_candidates change, got {other:?}"),
     };
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        commits_before_p2_stale,
+        "stale pending_candidates snapshot must roll back without committing"
+    );
+    assert_eq!(p2_pending.len(), 1);
+    let p2_pre = rewards::precompute_classification(
+        &p1_prepared,
+        &p2_ref,
+        &p2_pending,
+        ops::ProjectDiscoveryVoterKey::Account(2),
+        p2_cid,
+        1,
+    );
+    assert!(p2_pre.precomputed_winner.is_some());
     let p2_out = super::commit_precomputed_classification(
         &ctx,
         p2_cid,
@@ -668,11 +716,6 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
 
     // Pilot 3 attempts to commit with its stale StandardWithGroundTruth(None) reference -> must roll back with StaleReference.
     let commits_before_stale = ctx.db.tx_commit_count();
-    let p3_stale_pre = rewards::PrecomputedClassification {
-        prepared: &p3_prepared,
-        grading_ref: &stale_ref,
-        grade: p3_stale_grade,
-    };
     let stale_err = super::commit_precomputed_classification(
         &ctx,
         p3_cid,
@@ -683,8 +726,11 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         true,
     )
     .unwrap_err();
-    let fresh_ref = match stale_err {
-        super::ClassificationTxError::StaleReference(r) => r,
+    let (fresh_ref, fresh_pending) = match stale_err {
+        super::ClassificationTxError::StaleReference {
+            grading_ref,
+            pending_candidates,
+        } => (grading_ref, pending_candidates),
         other => panic!("expected StaleReference rollback, got {other:?}"),
     };
     assert_eq!(
@@ -693,15 +739,18 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         "StaleReference must roll back without committing"
     );
     assert_eq!(fresh_ref, ops::GradingReference::StandardWithGroundTruth(Some(p1_poly)));
+    assert!(fresh_pending.is_empty());
 
     // Re-evaluating outside the lock against the fresh reference grades Pilot 3's disjoint box as 0.0 / inaccurate.
-    let p3_fresh_grade = ops::evaluate_prepared_against_reference(&p3_prepared, 1, &fresh_ref);
-    assert_eq!(p3_fresh_grade, (0.0, false));
-    let p3_fresh_pre = rewards::PrecomputedClassification {
-        prepared: &p3_prepared,
-        grading_ref: &fresh_ref,
-        grade: p3_fresh_grade,
-    };
+    let p3_fresh_pre = rewards::precompute_classification(
+        &p3_prepared,
+        &fresh_ref,
+        &fresh_pending,
+        ops::ProjectDiscoveryVoterKey::Account(3),
+        p3_cid,
+        1,
+    );
+    assert_eq!(p3_fresh_pre.grade, (0.0, false));
     let p3_out = super::commit_precomputed_classification(
         &ctx,
         p3_cid,

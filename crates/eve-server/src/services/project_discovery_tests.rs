@@ -535,8 +535,12 @@ fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_o
     .unwrap_err();
     assert_eq!(spoof_err.code, err_invalid_task_url);
 
-    // Offline training URIs emitted by new_training_task resolve cleanly without leaking solutions.
-    for slot in 1..=6 {
+    // Offline training URIs and training asset URIs resolve cleanly without leaking live solutions
+    // or live panel ground-truth polygons (PD-R2-01).
+    let live_panel_gt_reps: Vec<PyRep> = (1..=25)
+        .map(|panel_idx| ops::polygons_to_pyrep(&ops::dataset_reference_polygons(panel_idx)))
+        .collect();
+    for slot in 1..=60 {
         let tr = handle_project_discovery(
             &ctx,
             &mut sess,
@@ -547,40 +551,83 @@ fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_o
         )
         .unwrap()
         .unwrap();
-        let tr_url = tr.dict_get("url").and_then(|v| v.as_str()).unwrap().to_string();
-        assert!(tr_url.starts_with(dataset::OFFLINE_URI_PREFIX));
-        let tr_data = handle_project_discovery(
+        let sol = tr.dict_get("solution").expect("training solution");
+        for (panel_idx, gt_rep) in live_panel_gt_reps.iter().enumerate() {
+            assert_ne!(
+                sol,
+                gt_rep,
+                "new_training_task({slot}) must never expose live panel {} ground truth",
+                panel_idx + 1
+            );
+        }
+        if slot <= 6 {
+            let tr_url = tr.dict_get("url").and_then(|v| v.as_str()).unwrap().to_string();
+            assert!(tr_url.starts_with(dataset::OFFLINE_URI_PREFIX));
+            let tr_data = handle_project_discovery(
+                &ctx,
+                &mut sess,
+                "ProjectDiscovery",
+                "get_data_from_url",
+                &[PyRep::String(tr_url)],
+                &kw,
+            )
+            .unwrap()
+            .unwrap();
+            let tr_json: serde_json::Value =
+                serde_json::from_str(tr_data.as_str().unwrap()).expect("training JSON");
+            assert_eq!(tr_json["task_type"], "training");
+            assert_eq!(tr_json["task_number"], slot);
+            assert!(tr_json.get("solution").is_none());
+            assert!(tr_json.get("ground_truth_polygons").is_none());
+
+            // Training asset URIs (.png / _thumb.png) emitted in the training descriptor must also resolve.
+            for asset_key in ["image_url", "thumbnail_url"] {
+                let asset_uri = tr_json["assets"][asset_key]
+                    .as_str()
+                    .expect("training asset URI")
+                    .to_string();
+                let asset_data = handle_project_discovery(
+                    &ctx,
+                    &mut sess,
+                    "ProjectDiscovery",
+                    "get_data_from_url",
+                    &[PyRep::String(asset_uri)],
+                    &kw,
+                )
+                .unwrap()
+                .unwrap();
+                let asset_json: serde_json::Value =
+                    serde_json::from_str(asset_data.as_str().unwrap()).expect("training asset JSON");
+                assert_eq!(asset_json["task_type"], "training");
+                assert_eq!(asset_json["task_number"], slot);
+                assert!(asset_json.get("solution").is_none());
+            }
+        }
+    }
+    for bad_tr_uri in [
+        format!(
+            "{}{}/training/nonexistent-uuid",
+            dataset::OFFLINE_URI_PREFIX,
+            ACTIVE_PROJECT_ID
+        ),
+        format!(
+            "{}other-project/training/{}",
+            dataset::OFFLINE_URI_PREFIX,
+            dataset::V24_TRAINING_SAMPLES[0].sample_uuid
+        ),
+    ] {
+        let bad_tr_err = handle_project_discovery(
             &ctx,
             &mut sess,
             "ProjectDiscovery",
             "get_data_from_url",
-            &[PyRep::String(tr_url)],
+            &[PyRep::String(bad_tr_uri)],
             &kw,
         )
         .unwrap()
-        .unwrap();
-        let tr_json: serde_json::Value =
-            serde_json::from_str(tr_data.as_str().unwrap()).expect("training JSON");
-        assert_eq!(tr_json["task_type"], "training");
-        assert_eq!(tr_json["task_number"], slot);
-        assert!(tr_json.get("solution").is_none());
-        assert!(tr_json.get("ground_truth_polygons").is_none());
+        .unwrap_err();
+        assert_eq!(bad_tr_err.code, err_invalid_task_url);
     }
-    let bad_tr_err = handle_project_discovery(
-        &ctx,
-        &mut sess,
-        "ProjectDiscovery",
-        "get_data_from_url",
-        &[PyRep::String(format!(
-            "{}{}/training/nonexistent-uuid",
-            dataset::OFFLINE_URI_PREFIX,
-            ACTIVE_PROJECT_ID
-        ))],
-        &kw,
-    )
-    .unwrap()
-    .unwrap_err();
-    assert_eq!(bad_tr_err.code, err_invalid_task_url);
 
     // Sweep all 25 curated panels: get_data_from_url must never leak clusters[*].{center_norm,center,radius}
     // or answer polygon fields, while resolving task URL and offline .png / _thumb.png asset URIs.

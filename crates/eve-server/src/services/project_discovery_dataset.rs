@@ -963,7 +963,7 @@ pub fn offline_dataset_sample(task_idx: i64) -> &'static OfflineCytometrySample 
     let slot = if abs == 0 {
         0usize
     } else {
-        ((abs - 1) as usize) % OFFLINE_FLOW_CYTOMETRY_DATASET.len()
+        ((abs - 1) % (OFFLINE_FLOW_CYTOMETRY_DATASET.len() as u64)) as usize
     };
     &OFFLINE_FLOW_CYTOMETRY_DATASET[slot]
 }
