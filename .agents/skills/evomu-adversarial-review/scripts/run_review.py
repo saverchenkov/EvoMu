@@ -681,11 +681,12 @@ PATH_TRIGGERED_IT_CANARIES = (
 
 MAX_AFFECTED_IT_FILTERS = 13
 MAX_AFFECTED_LIB_FILTERS = 6
-REV_DEP_CACHE_FILENAME = "reverse_dep_index_v3.json"
+REV_DEP_CACHE_FILENAME = "reverse_dep_index_v4.json"
 _REV_DEP_MEM_CACHE = {}
 
 _USE_MOD_RE = re.compile(
-    r"\b(?:eve_server|crate|super)::(?:services::|router::|combat::|esi::|system_actor::|sp6_lifecycle::)?([A-Za-z_][A-Za-z0-9_]*)"
+    r"\b(?:eve_server(?:_[A-Za-z0-9_]+)?|eve_svc_[A-Za-z0-9_]+|eve_services_[A-Za-z0-9_]+|eve_esi|eve_quasar_grpc|eve_quasar|eve_router|eve_runtime|eve_system_actor|eve_domain|crate|super)"
+    r"::(?:services::|router::|combat::|esi::|quasar_grpc::|system_actor::|sp6_lifecycle::)?([A-Za-z_][A-Za-z0-9_]*)"
 )
 _ANY_QUAL_SYM_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]{4,})\b")
 _FN_DEF_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:const\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]{3,})\b")
@@ -773,18 +774,22 @@ def _load_rpc_catalog_names(root):
 
 
 def _load_or_build_reverse_dep_index(root):
-    """Build or load cached reverse-import / RPC-service / notification / symbol index from
-    `crates/eve-server/src` and the active server IT directory (`crates/eve-server/tests/it`
-    or `crates/eve-server-it/tests/it`)."""
+    """Build or load cached reverse-import / RPC-service / notification / symbol index across all
+    discovered server-family crate `src/` roots and the active server IT directory
+    (`crates/eve-server/tests/it` or `crates/eve-server-it/tests/it`)."""
     it_layout = rl.resolve_server_it_layout(root, require_exists=False, require_if_workspace=True)
-    src_dir = os.path.join(root, "crates", "eve-server", "src")
+    server_roots = rl.discover_server_source_roots(root)
     it_dir = it_layout["it_dir"]
-    src_files = sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)) if os.path.isdir(src_dir) else []
+    src_entries = []
+    for sr in server_roots:
+        for p in sorted(glob.glob(os.path.join(sr["src_dir"], "**", "*.rs"), recursive=True)):
+            src_entries.append((sr["crate_name"], sr["src_dir"], p))
     it_files = sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)) if it_layout["exists"] else []
 
-    src_max_m = max((os.stat(p).st_mtime_ns for p in src_files), default=0)
+    src_max_m = max((os.stat(p).st_mtime_ns for _, _, p in src_entries), default=0)
     it_max_m = max((os.stat(p).st_mtime_ns for p in it_files), default=0)
-    sig = "%s:%d:%d:%d:%d" % (it_layout["it_rel"], len(src_files), src_max_m, len(it_files), it_max_m)
+    crate_sig = ",".join(sr["crate_name"] for sr in server_roots)
+    sig = "%s:%s:%d:%d:%d:%d" % (it_layout["it_rel"], crate_sig, len(src_entries), src_max_m, len(it_files), it_max_m)
 
     mem = _REV_DEP_MEM_CACHE.get(root)
     if mem and mem.get("sig") == sig:
@@ -804,6 +809,7 @@ def _load_or_build_reverse_dep_index(root):
                 disk["services"] = set(disk.get("services", ()))
                 disk["methods"] = set(disk.get("methods", ()))
                 disk["known_src_mods"] = set(disk.get("known_src_mods", ()))
+                disk["primary_src_mods"] = set(disk.get("primary_src_mods", ()))
                 disk["reverse_src"] = {k: set(v) for k, v in disk.get("reverse_src", {}).items()}
                 disk["src_parent"] = {k: set(v) for k, v in disk.get("src_parent", {}).items()}
                 disk["lib_notif_mods"] = {k: set(v) for k, v in disk.get("lib_notif_mods", {}).items()}
@@ -815,11 +821,18 @@ def _load_or_build_reverse_dep_index(root):
 
     services, methods = _load_rpc_catalog_names(root)
     known_src_mods = set()
+    primary_src_mods = set()
     reverse_src = {}
     src_parent = {}
     lib_notif_mods = {}
+    server_crate_idents = set()
 
-    for p in src_files:
+    for sr in server_roots:
+        cident = sr["crate_name"].replace("-", "_")
+        server_crate_idents.add(cident)
+        known_src_mods.add(cident)
+
+    for crate_name, src_dir, p in src_entries:
         rel = os.path.relpath(p, src_dir).replace("\\", "/")
         fname = rel.rsplit("/", 1)[-1]
         is_test_f = rel.startswith("tests/") or "/tests/" in rel or fname == "tests.rs" or fname.endswith(("_tests.rs", "_test.rs"))
@@ -827,16 +840,21 @@ def _load_or_build_reverse_dep_index(root):
         with open(p, encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
         if is_test_f:
-            for m1, m2 in _ON_NOTIF_RE.findall(txt):
-                ev = m1 or m2
-                if stem not in ("tests", SENTINEL_LIB_FILTER):
-                    lib_notif_mods.setdefault(ev, set()).add(stem)
+            if crate_name == rl.PRIMARY_SERVER_CRATE:
+                for m1, m2 in _ON_NOTIF_RE.findall(txt):
+                    ev = m1 or m2
+                    if stem not in ("tests", SENTINEL_LIB_FILTER):
+                        lib_notif_mods.setdefault(ev, set()).add(stem)
             continue
         known_src_mods.add(stem)
+        if crate_name == rl.PRIMARY_SERVER_CRATE:
+            primary_src_mods.add(stem)
         parts = rel.split("/")
-        if len(parts) >= 2 and parts[0] not in ("services", "router", "esi", "combat"):
+        if len(parts) >= 2 and parts[0] not in ("services", "router", "esi", "quasar_grpc", "combat"):
             src_parent.setdefault(stem, set()).add(parts[0])
             known_src_mods.add(parts[0])
+            if crate_name == rl.PRIMARY_SERVER_CRATE:
+                primary_src_mods.add(parts[0])
         ci = txt.find("#[cfg(test)]")
         prod = txt if ci < 0 else txt[:ci]
         imps = set(_USE_MOD_RE.findall(prod)) - {stem, "self", "super", "crate"}
@@ -850,7 +868,11 @@ def _load_or_build_reverse_dep_index(root):
     skip_it = {"main", "mod", "common", "abyssal_real_client_sync"} | set(SENTINEL_IT_FILTERS)
     raw_it = {}
     it_reverse_helper = {}
-    qual_prefixes = known_src_mods | {"eve_server", "services", "router", "sp6_lifecycle", "system_actor", "combat"}
+    qual_prefixes = (
+        known_src_mods
+        | server_crate_idents
+        | {"eve_server", "services", "router", "esi", "quasar_grpc", "sp6_lifecycle", "system_actor", "combat"}
+    )
 
     for p in it_files:
         rel_it = os.path.relpath(p, it_dir).replace("\\", "/")
@@ -903,6 +925,7 @@ def _load_or_build_reverse_dep_index(root):
         "services": sorted(services),
         "methods": sorted(methods),
         "known_src_mods": sorted(known_src_mods),
+        "primary_src_mods": sorted(primary_src_mods),
         "reverse_src": {k: sorted(v) for k, v in reverse_src.items()},
         "src_parent": {k: sorted(v) for k, v in src_parent.items()},
         "lib_notif_mods": {k: sorted(v) for k, v in lib_notif_mods.items()},
@@ -926,6 +949,7 @@ def _load_or_build_reverse_dep_index(root):
         services=services,
         methods=methods,
         known_src_mods=known_src_mods,
+        primary_src_mods=primary_src_mods,
         reverse_src=reverse_src,
         src_parent=src_parent,
         lib_notif_mods=lib_notif_mods,
@@ -1250,17 +1274,17 @@ def derive_core_full_test_commands(root, base, cargo, head="HEAD", core_triggers
         if t_norm and t_norm not in changed_all:
             changed_all.append(t_norm)
 
+    targets_cache = {}
+
+    def _crate_targets(crate_name):
+        if crate_name not in targets_cache:
+            targets_cache[crate_name] = rl.inspect_crate_targets(root, crate_name, head=head)
+        return targets_cache[crate_name]
+
     def _crate_has_manifest(crate_name):
-        if head == "HEAD":
-            return os.path.isfile(os.path.join(root, "crates", crate_name, "Cargo.toml"))
-        return (
-            subprocess.run(
-                ["git", "cat-file", "-e", "%s:crates/%s/Cargo.toml" % (head, crate_name)],
-                cwd=root,
-                capture_output=True,
-            ).returncode
-            == 0
-        )
+        return _crate_targets(crate_name)["has_manifest"]
+
+    server_bin_pkg = rl.resolve_server_bin_package(root, head=head)
 
     touched_non_server_crates = set()
     for rel in changed_all:
@@ -1285,19 +1309,64 @@ def derive_core_full_test_commands(root, base, cargo, head="HEAD", core_triggers
             cmds.append(c)
 
     _add([cargo, "test", "-p", "eve-server", "--lib", "--no-fail-fast"])
-    _add([cargo, "test", "-p", "eve-server", "--bins", "--no-fail-fast"])
+    if server_bin_pkg == rl.PRIMARY_SERVER_CRATE:
+        _add([cargo, "test", "-p", "eve-server", "--bins", "--no-fail-fast"])
+    else:
+        if _crate_targets(rl.PRIMARY_SERVER_CRATE)["has_bins"]:
+            _add([cargo, "test", "-p", "eve-server", "--bins", "--no-fail-fast"])
+        _add([cargo, "test", "-p", server_bin_pkg, "--bins", "--no-fail-fast"])
+        if _crate_targets(server_bin_pkg)["has_tests"]:
+            _add([cargo, "test", "-p", server_bin_pkg, "--tests", "--no-fail-fast"])
+
+    # Cover all split server-family crates at `head` even when untouched by the diff
+    # (Option 1 `core_full` parity once `#1680`/`#1682` extract `eve-quasar-grpc`, `eve-esi`, etc.).
+    covered_split_server = set()
+    for crate in rl.discover_server_crate_names(root, head=head):
+        if crate == rl.PRIMARY_SERVER_CRATE or crate == server_bin_pkg:
+            continue
+        tinfo = _crate_targets(crate)
+        if not tinfo["has_manifest"]:
+            continue
+        if tinfo["is_bin_only"]:
+            bcmd = [cargo, "test", "-p", crate, "--bins"]
+            if tinfo["has_tests"]:
+                bcmd.append("--tests")
+            bcmd.append("--no-fail-fast")
+            _add(bcmd)
+        else:
+            lcmd = [cargo, "test", "-p", crate, "--lib"]
+            if tinfo["has_tests"]:
+                lcmd.append("--tests")
+            if tinfo["has_bins"]:
+                lcmd.append("--bins")
+            lcmd.append("--no-fail-fast")
+            _add(lcmd)
+        covered_split_server.add(crate)
+
     it_cmd = [cargo, "test", "-p", head_it_pkg, "--test", "it", "--no-fail-fast"]
     if apply_linux_skips:
         it_cmd.extend(LINUX_HOST_TOOLING_IT_SKIP_ARGS)
     _add(it_cmd)
     _add([cargo, "test", "-p", head_it_pkg, "--test", "abyssal_real_client_sync", "--no-fail-fast"])
     for crate in sorted(touched_non_server_crates):
-        _add([cargo, "test", "-p", crate, "--lib", "--tests", "--no-fail-fast"])
+        if crate in covered_split_server or (crate == server_bin_pkg and server_bin_pkg != rl.PRIMARY_SERVER_CRATE):
+            continue
+        tinfo = _crate_targets(crate)
+        if tinfo["is_bin_only"]:
+            bcmd = [cargo, "test", "-p", crate, "--bins"]
+            if tinfo["has_tests"]:
+                bcmd.append("--tests")
+            bcmd.append("--no-fail-fast")
+            _add(bcmd)
+        else:
+            _add([cargo, "test", "-p", crate, "--lib", "--tests", "--no-fail-fast"])
 
     # Keep `core_full` a strict superset of `scoped`: append any cross-crate surgical targets emitted
     # by `derive_affected_test_commands` for crates not already covered above.
     if diff_base and diff_base != head:
-        covered_crates = set(rl.SERVER_IT_PACKAGE_NAMES) | touched_non_server_crates
+        covered_crates = set(rl.SERVER_IT_PACKAGE_NAMES) | touched_non_server_crates | covered_split_server
+        if server_bin_pkg != rl.PRIMARY_SERVER_CRATE:
+            covered_crates.add(server_bin_pkg)
         scoped_cmds = derive_affected_test_commands(
             root,
             diff_base,
@@ -1334,14 +1403,33 @@ def derive_core_full_test_commands(root, base, cargo, head="HEAD", core_triggers
     return cmds
 
 
+def _is_server_family_src_rel(rel_u):
+    """Return True if `rel_u` is under `crates/<server-crate>/src/` (any server-family crate)."""
+    parts = rel_u.split("/")
+    return len(parts) >= 4 and parts[0] == "crates" and parts[2] == "src" and not rl.is_non_server_crate(parts[1])
+
+
 def _is_central_router_auth_file(rel):
     """Return True for central production router/auth files whose blast radius covers
     bound-object auth, bridge dispatch, Quasar gateway pre-auth, and property routing (#1393)."""
     rel_u = rel.replace("\\", "/")
     parts = rel_u.split("/")
-    if len(parts) != 5 or parts[:4] != ["crates", "eve-server", "src", "router"]:
+    if len(parts) < 4 or parts[0] != "crates" or parts[2] != "src":
         return False
-    fname = parts[4]
+    crate = parts[1]
+    if crate == rl.PRIMARY_SERVER_CRATE:
+        if len(parts) != 5 or parts[3] != "router":
+            return False
+        fname = parts[4]
+    elif rl.is_router_runtime_crate(crate):
+        if len(parts) == 5 and parts[3] == "router":
+            fname = parts[4]
+        elif len(parts) == 4:
+            fname = parts[3]
+        else:
+            return False
+    else:
+        return False
     if not fname.endswith(".rs") or _is_test_only_rs_path(rel_u):
         return False
     if fname in ("dispatch.rs", "context.rs", "mod.rs"):
@@ -1353,7 +1441,7 @@ def _matches_t2_destiny_space_file(rel):
     rel_u = rel.replace("\\", "/")
     if rel_u.startswith("crates/eve-destiny/"):
         return True
-    if not rel_u.startswith("crates/eve-server/src/") or _is_test_only_rs_path(rel_u):
+    if not _is_server_family_src_rel(rel_u) or _is_test_only_rs_path(rel_u):
         return False
     fname = rel_u.rsplit("/", 1)[-1]
     if "/system_actor/" in rel_u or fname.startswith("system_actor"):
@@ -1379,7 +1467,7 @@ def _matches_t4_combat_module_file(rel):
     rel_u = rel.replace("\\", "/")
     if rel_u == "crates/eve-proto/src/marshal.rs":
         return True
-    if not rel_u.startswith("crates/eve-server/src/") or _is_test_only_rs_path(rel_u):
+    if not _is_server_family_src_rel(rel_u) or _is_test_only_rs_path(rel_u):
         return False
     fname = rel_u.rsplit("/", 1)[-1]
     if "/tactical_modules/" in rel_u:
@@ -1395,7 +1483,7 @@ def _matches_t4_combat_module_file(rel):
 
 def _matches_t5_structure_pos_file(rel):
     rel_u = rel.replace("\\", "/")
-    if not rel_u.startswith("crates/eve-server/src/") or _is_test_only_rs_path(rel_u):
+    if not _is_server_family_src_rel(rel_u) or _is_test_only_rs_path(rel_u):
         return False
     fname = rel_u.rsplit("/", 1)[-1]
     return (
@@ -1410,7 +1498,7 @@ def _matches_t5_structure_pos_file(rel):
 
 def _matches_t6_proto_quasar_file(rel):
     rel_u = rel.replace("\\", "/")
-    if rel_u.startswith("crates/eve-proto/") or rel_u.startswith("crates/eve-quasar/"):
+    if rel_u.startswith(("crates/eve-proto/", "crates/eve-quasar/", "crates/eve-quasar-grpc/")):
         return True
     if not rel_u.startswith("crates/") or _is_test_only_rs_path(rel_u):
         return False
@@ -1455,7 +1543,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
     changed_crates = [f for f in changed_all if f.startswith("crates/") and f.endswith((".rs", ".json", ".txt", ".toml", ".proto"))]
     rust_workspace_touched = _sentinel_canaries_required_for_paths(changed_all)
     bridge_or_bin_touched = any(
-        f.startswith(("client-bridge/", "crates/eve-server/src/bin/"))
+        f.startswith(("client-bridge/", "crates/eve-server/src/bin/", "crates/eve-server-bin/"))
         for f in changed_all
     )
     client_harness_touched = any(f.startswith("tools/client-harness/") for f in changed_all)
@@ -1479,9 +1567,30 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
     # Only emit Rust sentinel/canary suites when at least one Rust/crate/workspace file changed.
     include_sentinel = rust_workspace_touched
 
+    targets_cache = {}
+
+    def _crate_targets(crate_name):
+        if crate_name not in targets_cache:
+            targets_cache[crate_name] = rl.inspect_crate_targets(root, crate_name, head=head)
+        return targets_cache[crate_name]
+
+    def _path_exists_at_ref(rel_path):
+        if head == "HEAD":
+            return os.path.exists(os.path.join(root, *rel_path.split("/")))
+        return subprocess.run(
+            ["git", "cat-file", "-e", "%s:%s" % (head, rel_path)],
+            cwd=root,
+            capture_output=True,
+        ).returncode == 0
+
+    server_bin_pkg = rl.resolve_server_bin_package(root, head=head)
+
     direct_lib_filters_by_crate = {}
     extra_lib_filters_by_crate = {}
     whole_lib_crates = set()
+    whole_bin_crates = set()
+    whole_integ_crates = set()
+    touched_server_src_dirs = set()
     non_server_integ = []
     direct_server_it = []
     if bridge_or_bin_touched:
@@ -1509,9 +1618,23 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
                         direct_lib_filters_by_crate.setdefault("eve-quasar", set()).add(st)
                 else:
                     whole_lib_crates.add("eve-quasar")
-            direct_lib_filters_by_crate.setdefault("eve-server", set()).update(("quasar_gateway", "quasar_grpc"))
+            qgrpc_targets = _crate_targets("eve-quasar-grpc")
+            if qgrpc_targets["has_manifest"]:
+                if qgrpc_targets["is_bin_only"]:
+                    whole_bin_crates.add("eve-quasar-grpc")
+                else:
+                    whole_lib_crates.add("eve-quasar-grpc")
+                if qgrpc_targets["has_tests"]:
+                    whole_integ_crates.add("eve-quasar-grpc")
+                direct_lib_filters_by_crate.setdefault("eve-server", set()).add("quasar_gateway")
+                if _path_exists_at_ref("crates/eve-server/src/quasar_grpc"):
+                    direct_lib_filters_by_crate.setdefault("eve-server", set()).add("quasar_grpc")
+            else:
+                direct_lib_filters_by_crate.setdefault("eve-server", set()).update(("quasar_gateway", "quasar_grpc"))
             changed_server_stems.update(("quasar_gateway", "quasar_grpc"))
             continue
+
+        is_split_server_crate = (not rl.is_non_server_crate(crate)) and (crate != rl.PRIMARY_SERVER_CRATE)
 
         if rel.endswith((".json", ".txt")):
             fname = parts[-1]
@@ -1526,10 +1649,26 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
             elif crate == "eve-db":
                 direct_lib_filters_by_crate.setdefault("eve-db", set()).add("lock_rank")
             elif crate not in rl.SERVER_IT_PACKAGE_NAMES:
-                whole_lib_crates.add(crate)
+                tinfo = _crate_targets(crate)
+                if tinfo["is_bin_only"]:
+                    whole_bin_crates.add(crate)
+                else:
+                    whole_lib_crates.add(crate)
+                if is_split_server_crate and tinfo["has_tests"]:
+                    whole_integ_crates.add(crate)
             continue
 
         if not rel.endswith(".rs"):
+            if is_split_server_crate:
+                tinfo = _crate_targets(crate)
+                if tinfo["is_bin_only"]:
+                    whole_bin_crates.add(crate)
+                else:
+                    whole_lib_crates.add(crate)
+                if tinfo["has_tests"]:
+                    whole_integ_crates.add(crate)
+                if crate == "eve-quasar-grpc":
+                    quasar_crate_touched = True
             continue
 
         if parts[2] == "tests":
@@ -1553,6 +1692,46 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
             if crate == rl.EXTRACTED_SERVER_IT_PACKAGE:
                 # Integration-only crate: any helper edit falls under IT sentinels/IT tests, never `--lib`.
                 continue
+            tinfo = _crate_targets(crate)
+            if not rl.is_non_server_crate(crate):
+                touched_server_src_dirs.add("crates/%s/src/" % crate)
+                if crate == "eve-quasar-grpc":
+                    quasar_crate_touched = True
+            rel_in_src = "/".join(parts[3:])
+            fname = parts[-1]
+            is_test_src = (
+                rel_in_src.startswith("tests/")
+                or "/tests/" in rel_in_src
+                or fname == "tests.rs"
+                or fname.endswith(("_tests.rs", "_test.rs"))
+            )
+            if tinfo["is_bin_only"]:
+                # Binary-only crate (e.g. `eve-server-bin`): NEVER emit `--lib`; emit `--bins` instead.
+                whole_bin_crates.add(crate)
+                if tinfo["has_tests"]:
+                    whole_integ_crates.add(crate)
+                if not rl.is_non_server_crate(crate) and not is_test_src:
+                    base_stem = "tests::" if parts[3:] == ["tests.rs"] else _norm_src_stem(rel_in_src)
+                    changed_server_stems.add(
+                        crate.replace("-", "_") if base_stem in ("lib", "main") else base_stem
+                    )
+                continue
+            if is_split_server_crate:
+                # Extracted server library crate (e.g. `eve-quasar-grpc`, `eve-esi`, `#1682` family crates):
+                # run its full `--lib` (plus `--tests` when integration tests exist) alongside always-on sentinels.
+                whole_lib_crates.add(crate)
+                if tinfo["has_tests"]:
+                    whole_integ_crates.add(crate)
+                if rel_in_src.startswith("bin/") and tinfo["has_bins"]:
+                    whole_bin_crates.add(crate)
+                if not is_test_src:
+                    base_stem = "tests::" if parts[3:] == ["tests.rs"] else _norm_src_stem(rel_in_src)
+                    changed_server_stems.add(crate.replace("-", "_"))
+                    if base_stem not in ("lib", "main"):
+                        changed_server_stems.add(base_stem)
+                    if crate == "eve-quasar-grpc":
+                        changed_server_stems.update(("quasar_gateway", "quasar_grpc"))
+                continue
             stem = os.path.splitext(parts[-1])[0]
             if stem == "mod" and len(parts) >= 5:
                 stem = parts[-2]
@@ -1562,25 +1741,35 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
                 else:
                     direct_lib_filters_by_crate.setdefault(crate, set()).add("config::tests")
                 continue
-            base_stem = "tests::" if parts[3:] == ["tests.rs"] else _norm_src_stem("/".join(parts[3:]))
+            base_stem = "tests::" if parts[3:] == ["tests.rs"] else _norm_src_stem(rel_in_src)
             if not (crate == "eve-server" and base_stem == SENTINEL_LIB_FILTER):
                 direct_lib_filters_by_crate.setdefault(crate, set()).add(base_stem)
             if crate == "eve-server":
-                rel_in_src = "/".join(parts[3:])
-                fname = parts[-1]
-                if not (rel_in_src.startswith("tests/") or "/tests/" in rel_in_src
-                        or fname == "tests.rs" or fname.endswith(("_tests.rs", "_test.rs"))):
+                if not is_test_src:
                     changed_server_stems.add(base_stem)
         else:
             if crate not in rl.SERVER_IT_PACKAGE_NAMES:
-                whole_lib_crates.add(crate)
+                tinfo = _crate_targets(crate)
+                if tinfo["is_bin_only"]:
+                    whole_bin_crates.add(crate)
+                else:
+                    whole_lib_crates.add(crate)
+                if is_split_server_crate and tinfo["has_tests"]:
+                    whole_integ_crates.add(crate)
 
-    # Reverse-import / RPC-service / On*-notification / symbol test selection for `eve-server`
+    # Reverse-import / RPC-service / On*-notification / symbol test selection across server crates
     selected_server_it = []
     direct_present_count = 0
     diff_src = ""
-    if changed_server_stems or direct_server_it or quasar_crate_touched or "eve-server" in direct_lib_filters_by_crate:
-        _, diff_src = run_git(["git", "diff", "-U0", diff_base, head, "--", "crates/eve-server/src/"], root)
+    if (
+        changed_server_stems
+        or direct_server_it
+        or quasar_crate_touched
+        or "eve-server" in direct_lib_filters_by_crate
+        or touched_server_src_dirs
+    ):
+        diff_paths = sorted(touched_server_src_dirs) or ["crates/eve-server/src/"]
+        _, diff_src = run_git(["git", "diff", "-U0", diff_base, head, "--", *diff_paths], root)
         all_added_src = "\n".join(
             ln[1:] for ln in diff_src.splitlines() if ln.startswith("+") and not ln.startswith("+++")
         )
@@ -1641,13 +1830,15 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
             hop1_stems -= changed_server_stems
 
             # Propagate downstream `--lib` test modules into `extra_lib_filters_by_crate` (never displacing direct edits)
+            primary_src_mods = idx.get("primary_src_mods", set())
             ev_direct_lib = direct_lib_filters_by_crate.get("eve-server", set())
             ev_extra_lib = extra_lib_filters_by_crate.setdefault("eve-server", set())
             for h_st in sorted(hop1_stems):
                 if len(ev_direct_lib) + len(ev_extra_lib) >= MAX_AFFECTED_LIB_FILTERS:
                     break
                 if h_st not in ("tests", SENTINEL_LIB_FILTER) and h_st not in ev_direct_lib:
-                    ev_extra_lib.add(h_st)
+                    if not primary_src_mods or h_st in primary_src_mods:
+                        ev_extra_lib.add(h_st)
 
             file_lines = {}
             cur_f = None
@@ -1780,12 +1971,27 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
         for cflt in SENTINEL_LIB_CANARY_TESTS:
             _add_cmd([cargo, "test", "-p", "eve-server", "--lib", cflt])
 
+    for crate in sorted(whole_bin_crates):
+        if crate in whole_integ_crates and crate not in whole_lib_crates:
+            _add_cmd([cargo, "test", "-p", crate, "--bins", "--tests"])
+        else:
+            _add_cmd([cargo, "test", "-p", crate, "--bins"])
+
     for crate in sorted(whole_lib_crates):
-        _add_cmd([cargo, "test", "-p", crate, "--lib"])
+        if _crate_targets(crate)["is_bin_only"]:
+            if crate in whole_integ_crates:
+                _add_cmd([cargo, "test", "-p", crate, "--bins", "--tests"])
+            else:
+                _add_cmd([cargo, "test", "-p", crate, "--bins"])
+            continue
+        if crate in whole_integ_crates:
+            _add_cmd([cargo, "test", "-p", crate, "--lib", "--tests"])
+        else:
+            _add_cmd([cargo, "test", "-p", crate, "--lib"])
 
     all_lib_crates = sorted(set(direct_lib_filters_by_crate) | set(extra_lib_filters_by_crate))
     for crate in all_lib_crates:
-        if crate in whole_lib_crates:
+        if crate in whole_lib_crates or _crate_targets(crate)["is_bin_only"]:
             continue
         direct_f = [f for f in sorted(direct_lib_filters_by_crate.get(crate, set())) if f != "tests"] or sorted(
             direct_lib_filters_by_crate.get(crate, set())
@@ -1813,6 +2019,8 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
     seen_integ = set()
     integ_per_bin = {}
     for crate, bin_name, submod in non_server_integ:
+        if crate in whole_integ_crates:
+            continue
         if (crate, bin_name, None) in seen_integ:
             continue
         if submod in ("main", "mod") and (crate, bin_name) in non_root_integ:
@@ -1832,7 +2040,11 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
 
     if router_auth_touched:
         _add_cmd([cargo, "test", "-p", "eve-server", "--lib", "router::binding"])
-        _add_cmd([cargo, "test", "-p", "eve-server", "--bin", "eve-server", "main_unit_tests"])
+        server_bin_info = _crate_targets(server_bin_pkg)
+        if server_bin_pkg == rl.PRIMARY_SERVER_CRATE or "eve-server" in server_bin_info["bin_names"]:
+            _add_cmd([cargo, "test", "-p", server_bin_pkg, "--bin", "eve-server", "main_unit_tests"])
+        else:
+            _add_cmd([cargo, "test", "-p", server_bin_pkg, "--bins", "main_unit_tests"])
         _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", "quasar_gateway"])
         _add_cmd([
             cargo, "test", "-p", "eve-testkit", "--test", "property_coverage_suite",
@@ -1910,8 +2122,8 @@ def _parse_coalesceable_cargo_test(cmd):
     prefix.extend(("-p", cmd[i + 1]))
     i += 2
     target_flag = cmd[i]
-    if target_flag == "--lib":
-        prefix.append("--lib")
+    if target_flag in ("--lib", "--bins"):
+        prefix.append(target_flag)
         i += 1
     elif target_flag in ("--bin", "--test"):
         if i + 1 >= len(cmd) or cmd[i + 1].startswith("-"):

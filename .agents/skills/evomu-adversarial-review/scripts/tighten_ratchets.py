@@ -56,9 +56,23 @@ def _write_if_changed(path, obj):
     return True
 
 
-def _tighten_file_map(label, base_map, obs_map, zero_required=False):
-    """Return `(tightened_map, slack_count, regressions)` without ever raising a baseline entry."""
+def _tighten_file_map(label, base_map, obs_map, zero_required=False, legacy_eve_server_prefix=None):
+    """Return `(tightened_map, slack_count, regressions)` without ever raising a baseline entry.
+
+    When `legacy_eve_server_prefix` is supplied, bridges legacy bare `eve-server` keys and
+    canonical repo-relative `crates/eve-server/src/...` keys while preserving the baseline's
+    existing key style."""
     regressions = []
+    if legacy_eve_server_prefix:
+        canon_seen = {}
+        for k in sorted(base_map):
+            ck = rl.normalize_ratchet_key(k, legacy_eve_server_prefix=legacy_eve_server_prefix)
+            prev = canon_seen.get(ck)
+            if prev is not None and prev != k:
+                regressions.append("%s: duplicate alias baseline keys %r and %r for %s" % (label, prev, k, ck))
+            else:
+                canon_seen[ck] = k
+
     if zero_required:
         for rel_f, obs_c in sorted(obs_map.items()):
             if obs_c > 0:
@@ -69,7 +83,8 @@ def _tighten_file_map(label, base_map, obs_map, zero_required=False):
     for rel_f, obs_c in sorted(obs_map.items()):
         if obs_c <= 0:
             continue
-        base_c = int(base_map.get(rel_f, 0) or 0)
+        found = rl.lookup_baseline_count(base_map, rel_f, legacy_eve_server_prefix=legacy_eve_server_prefix)
+        base_c = int(found or 0)
         if obs_c > base_c:
             regressions.append("%s: regressed in %s (observed %d > baseline %d)" % (label, rel_f, obs_c, base_c))
 
@@ -77,7 +92,8 @@ def _tighten_file_map(label, base_map, obs_map, zero_required=False):
     slack = 0
     for rel_f in sorted(base_map):
         base_c = int(base_map[rel_f] or 0)
-        obs_c = int(obs_map.get(rel_f, 0) or 0)
+        found_obs = rl.lookup_baseline_count(obs_map, rel_f, legacy_eve_server_prefix=legacy_eve_server_prefix)
+        obs_c = int(found_obs or 0)
         if obs_c > base_c:
             tight[rel_f] = base_c
         elif obs_c > 0:
@@ -101,13 +117,58 @@ def _tighten_subset_list(label, allowed_list, observed_set):
     return kept, pruned, regressions
 
 
-def collect_all_counts(root, *, require_it_dir=False):
-    """Scan the workspace once and return canonical per-file counts for all 6 ratchet families."""
+def _tighten_it_dispatch_list(label, allowed_list, observed_set, obs_repo_paths=None):
+    """Subset-tighten `allowed_it_dispatch_rpc_files`, bridging bare and repo-relative IT keys
+    while preserving each retained allowlist entry's existing key style."""
+    obs_repo_paths = obs_repo_paths or {}
+    allowed_set = set(allowed_list)
+    added = sorted(
+        entry
+        for entry in observed_set
+        if not rc._it_dispatch_entry_allowed(entry, obs_repo_paths.get(entry), allowed_set)
+    )
+    regressions = []
+    if added:
+        regressions.append("%s: unlisted entries added (%s)" % (label, ", ".join(added[:10])))
+
+    obs_match_keys = set(observed_set)
+    for entry in observed_set:
+        repo_rel = obs_repo_paths.get(entry)
+        if repo_rel:
+            obs_match_keys.add(repo_rel)
+        elif not str(entry).startswith("crates/"):
+            obs_match_keys.add("crates/eve-server/tests/it/" + entry)
+            obs_match_keys.add("crates/eve-server-it/tests/it/" + entry)
+            obs_match_keys.add("crates/eve-server-it/src/" + entry)
+
+    kept = sorted(a for a in allowed_set if a in obs_match_keys)
+    pruned = len(allowed_set) - len(kept)
+    return kept, pruned, regressions
+
+
+def _maps_use_repo_rel_eve_server_keys(file_maps):
+    for mp in file_maps:
+        if isinstance(mp, dict) and any(str(k).startswith(rl.LEGACY_EVE_SERVER_SRC_PREFIX) for k in mp):
+            return True
+    return False
+
+
+def _collect_all_counts_internal(root, *, require_it_dir=False, canonical_keys=None):
+    """Scan the workspace once and return `(counts_dict, aux_meta)` for all 7 ratchet families."""
     arch_path = os.path.join(root, ARCH_DEBT_REL)
     arch_counts = {}
     if os.path.isfile(arch_path):
         arch_doc = rc._read_json(arch_path)
-        pf, _, viols, _, _ = rc.scan_arch_debt_per_file(root, arch_doc, rel_path=ARCH_DEBT_REL)
+        arch_canon = (
+            bool(canonical_keys)
+            if canonical_keys is not None
+            else _maps_use_repo_rel_eve_server_keys(
+                [spec.get("files") for _, spec in rc._iter_arch_debt_entries(arch_doc)]
+            )
+        )
+        pf, _, viols, _, _ = rc.scan_arch_debt_per_file(
+            root, arch_doc, rel_path=ARCH_DEBT_REL, canonical_keys=arch_canon
+        )
         if viols:
             raise ValueError("arch_debt scan errors: %s" % (viols,))
         arch_counts = {k: dict(sorted(v.items())) for k, v in sorted(pf.items())}
@@ -134,9 +195,29 @@ def collect_all_counts(root, *, require_it_dir=False):
         require_exists=require_it_dir,
         require_if_workspace=True,
     )
-    untyped_ue_counts = dict(sorted(rc.scan_untyped_user_error_per_file(root).items()))
-    bypass_pf, _, _ = rc.scan_stringly_error_bypass_per_file(root)
+
+    ue_canon = bool(canonical_keys) if canonical_keys is not None else False
+    if canonical_keys is None and os.path.isfile(os.path.join(root, UNTYPED_UE_REL)):
+        try:
+            ue_doc = rc._read_json(os.path.join(root, UNTYPED_UE_REL))
+            ue_canon = _maps_use_repo_rel_eve_server_keys([ue_doc.get("files") if isinstance(ue_doc, dict) else None])
+        except (OSError, ValueError):
+            ue_canon = False
+    untyped_ue_counts = dict(sorted(rc.scan_untyped_user_error_per_file(root, canonical_keys=ue_canon).items()))
+
+    sb_canon = bool(canonical_keys) if canonical_keys is not None else False
+    if canonical_keys is None and os.path.isfile(os.path.join(root, STRINGLY_BYPASS_REL)):
+        try:
+            sb_doc = rc._read_json(os.path.join(root, STRINGLY_BYPASS_REL))
+            sb_rules = sb_doc.get("rules") if isinstance(sb_doc, dict) and isinstance(sb_doc.get("rules"), dict) else {}
+            sb_canon = _maps_use_repo_rel_eve_server_keys(
+                [spec.get("files") for spec in sb_rules.values() if isinstance(spec, dict)]
+            )
+        except (OSError, ValueError):
+            sb_canon = False
+    bypass_pf, _, _ = rc.scan_stringly_error_bypass_per_file(root, canonical_keys=sb_canon)
     bypass_counts = {k: dict(sorted(v.items())) for k, v in sorted(bypass_pf.items())}
+
     test_fixture_pf = rc.scan_test_fixture_per_file(
         root,
         it_cache=shared_it_cache,
@@ -144,7 +225,20 @@ def collect_all_counts(root, *, require_it_dir=False):
         allow_missing_it_dir=not it_layout["exists"],
     )
     test_fixture_counts = {k: dict(sorted(test_fixture_pf.get(k, {}).items())) for k in rc.TEST_FIXTURE_PATTERNS}
-    sys_lifecycle_pf = rc.scan_system_lifecycle_per_file(root, src_cache=shared_src_cache, stat_src=shared_stat_src)
+
+    sl_canon = bool(canonical_keys) if canonical_keys is not None else False
+    if canonical_keys is None and os.path.isfile(os.path.join(root, SYSTEM_LIFECYCLE_REL)):
+        try:
+            sl_doc = rc._read_json(os.path.join(root, SYSTEM_LIFECYCLE_REL))
+            sl_rules = sl_doc.get("rules") if isinstance(sl_doc, dict) and isinstance(sl_doc.get("rules"), dict) else {}
+            sl_canon = _maps_use_repo_rel_eve_server_keys(
+                [spec.get("files") for spec in sl_rules.values() if isinstance(spec, dict)]
+            )
+        except (OSError, ValueError):
+            sl_canon = False
+    sys_lifecycle_pf = rc.scan_system_lifecycle_per_file(
+        root, src_cache=shared_src_cache, stat_src=shared_stat_src, canonical_keys=sl_canon
+    )
     sys_lifecycle_counts = {k: dict(sorted(sys_lifecycle_pf.get(k, {}).items())) for k in rc.SYSTEM_LIFECYCLE_RULES}
     pg_excluded = {"eve-testkit"}
     pg_path = os.path.join(root, PROCESS_GLOBAL_REL)
@@ -171,7 +265,7 @@ def collect_all_counts(root, *, require_it_dir=False):
         ],
     }
 
-    return {
+    counts = {
         "arch_debt": arch_counts,
         "client_compat": client_compat_counts,
         "untyped_user_error": untyped_ue_counts,
@@ -180,6 +274,18 @@ def collect_all_counts(root, *, require_it_dir=False):
         "system_lifecycle": sys_lifecycle_counts,
         "process_global": process_global_counts,
     }
+    aux = {
+        "it_dispatch_rpc_repo_paths": compat_rep.get("it_dispatch_rpc_repo_paths", {}),
+    }
+    return counts, aux
+
+
+def collect_all_counts(root, *, require_it_dir=False, canonical_keys=None):
+    """Scan the workspace once and return canonical per-file counts for all 7 ratchet families."""
+    counts, _ = _collect_all_counts_internal(
+        root, require_it_dir=require_it_dir, canonical_keys=canonical_keys
+    )
+    return counts
 
 
 def _build_arch_debt_v2(old_doc, obs_by_rule):
@@ -352,7 +458,8 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
 
     Returns `(changed_files, slack_total, regressions)`. Never raises any baseline entry."""
     require_it = "test_fixture" in targets and os.path.isfile(os.path.join(root, TEST_FIXTURE_REL))
-    counts = collect_all_counts(root, require_it_dir=require_it)
+    counts, aux = _collect_all_counts_internal(root, require_it_dir=require_it)
+    it_dispatch_repo_paths = aux.get("it_dispatch_rpc_repo_paths", {})
     changed_files = []
     slack_total = 0
     regressions = []
@@ -374,6 +481,7 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
                         spec["files"],
                         counts["arch_debt"].get(name, {}),
                         zero_required=bool(spec.get("zero_required") is True),
+                        legacy_eve_server_prefix=rl.LEGACY_EVE_SERVER_SRC_PREFIX,
                     )
                     file_slack += sl
                     regressions.extend(regs)
@@ -416,11 +524,19 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
                     ("allowed_it_dispatch_rpc_files", "it_dispatch_rpc_files"),
                 ):
                     if isinstance(doc.get(field), list):
-                        kept, pr, regs = _tighten_subset_list(
-                            "client_compat.%s" % field,
-                            doc[field],
-                            set(counts["client_compat"][obs_key]),
-                        )
+                        if field == "allowed_it_dispatch_rpc_files":
+                            kept, pr, regs = _tighten_it_dispatch_list(
+                                "client_compat.%s" % field,
+                                doc[field],
+                                set(counts["client_compat"][obs_key]),
+                                obs_repo_paths=it_dispatch_repo_paths,
+                            )
+                        else:
+                            kept, pr, regs = _tighten_subset_list(
+                                "client_compat.%s" % field,
+                                doc[field],
+                                set(counts["client_compat"][obs_key]),
+                            )
                         file_slack += pr
                         regressions.extend(regs)
                         new_doc[field] = kept
@@ -442,6 +558,7 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
                     doc["files"],
                     counts["untyped_user_error"],
                     zero_required=False,
+                    legacy_eve_server_prefix=rl.LEGACY_EVE_SERVER_SRC_PREFIX,
                 )
                 slack_total += sl
                 regressions.extend(regs)
@@ -471,6 +588,7 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
                         spec["files"],
                         counts["stringly_error_bypass"].get(k, {}),
                         zero_required=bool(spec.get("zero_required") is True),
+                        legacy_eve_server_prefix=rl.LEGACY_EVE_SERVER_SRC_PREFIX,
                     )
                     file_slack += sl
                     regressions.extend(regs)
@@ -546,6 +664,7 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
                         spec["files"],
                         counts["system_lifecycle"].get(rname, {}),
                         zero_required=bool(spec.get("zero_required") is True),
+                        legacy_eve_server_prefix=rl.LEGACY_EVE_SERVER_SRC_PREFIX,
                     )
                     file_slack += sl
                     regressions.extend(regs)
@@ -660,10 +779,10 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
     return changed_files, slack_total, regressions
 
 
-def migrate_v2(root, targets=ALL_TARGETS):
+def migrate_v2(root, targets=ALL_TARGETS, canonical_keys=None):
     """Generate/convert selected ratchet baselines to exact v2 per-file format from live tree counts."""
     require_it = "test_fixture" in targets and os.path.isfile(os.path.join(root, TEST_FIXTURE_REL))
-    counts = collect_all_counts(root, require_it_dir=require_it)
+    counts = collect_all_counts(root, require_it_dir=require_it, canonical_keys=canonical_keys)
     written = []
     if "arch_debt" in targets:
         p = os.path.join(root, ARCH_DEBT_REL)
@@ -713,6 +832,11 @@ def main():
     mode.add_argument("--migrate-v2", action="store_true", help="Convert selected ratchet baselines to v2 per-file format")
     mode.add_argument("--dump-counts-json", action="store_true", help="Print canonical per-file scanner counts as JSON")
     ap.add_argument(
+        "--repo-relative",
+        action="store_true",
+        help="Emit canonical repo-relative crates/<pkg>/src/... keys for eve-server in --dump-counts-json / --migrate-v2",
+    )
+    ap.add_argument(
         "--only",
         default="",
         help="Comma-separated subset of targets: %s" % ",".join(ALL_TARGETS),
@@ -728,12 +852,20 @@ def main():
     else:
         targets = ALL_TARGETS
 
+    canon_opt = True if args.repo_relative else None
+
     if args.dump_counts_json:
-        print(json.dumps(collect_all_counts(root, require_it_dir=True), indent=2, sort_keys=True))
+        print(
+            json.dumps(
+                collect_all_counts(root, require_it_dir=True, canonical_keys=canon_opt),
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return
 
     if args.migrate_v2:
-        written = migrate_v2(root, targets=targets)
+        written = migrate_v2(root, targets=targets, canonical_keys=canon_opt)
         print("migrate_v2: updated %d file(s): %s" % (len(written), ", ".join(written) or "(none)"))
         return
 

@@ -31,8 +31,8 @@ if HERE not in sys.path:
 
 import review_lib as rl
 
-RATCHET_CACHE_FILENAME = "ratchet_scan_cache_v10.json"
-RATCHET_STAT_FILENAME = "ratchet_stat_index_v10.json"
+RATCHET_CACHE_FILENAME = "ratchet_scan_cache_v11.json"
+RATCHET_STAT_FILENAME = "ratchet_stat_index_v11.json"
 UNTYPED_USER_ERROR_REL = "crates/eve-testkit/ratchets/untyped_user_error_ratchet.json"
 TEST_FIXTURE_REL = "crates/eve-testkit/ratchets/test_fixture_ratchet.json"
 TEST_FIXTURE_PATTERNS = ("hand_built_sessions", "discarded_rpc_results")
@@ -179,6 +179,21 @@ NOTIFY_PLUMBING_FILES = frozenset({
     "router/dispatch.rs",
     "macho_listener.rs",
 })
+NOTIFY_ROUTER_CRATE_PLUMBING_FILES = NOTIFY_PLUMBING_FILES | frozenset({
+    "cache_notifications.rs",
+    "notify_registry.rs",
+    "session.rs",
+    "dispatch.rs",
+})
+
+
+def _is_notify_plumbing_file(crate_name, rel_in_src):
+    """Exact 1:1 mirror of `notify_ratchet.rs::is_notification_plumbing_file`."""
+    if crate_name == rl.PRIMARY_SERVER_CRATE:
+        return rel_in_src in NOTIFY_PLUMBING_FILES
+    if rl.is_router_runtime_crate(crate_name):
+        return rel_in_src in NOTIFY_ROUTER_CRATE_PLUMBING_FILES
+    return False
 NOTIFY_METH_RE = re.compile(r"\.(?:notify|push_notification|notify_remote_message)\s*\(")
 NOTIFY_FN_RE = re.compile(r"(?<![A-Za-z0-9_.])(build_macho_notification_packet|notify_char)\s*\(")
 FN_KW_BEFORE_RE = re.compile(r"\bfn\s+$")
@@ -612,18 +627,19 @@ def count_caller_trace_params(prod_clean):
     return count
 
 
-def _scan_server_src_file(path, rel_in_src, src_cache, stat_src=None):
+def _scan_server_src_file(path, rel_in_src, src_cache, stat_src=None, crate_name=rl.PRIMARY_SERVER_CRATE):
     sig = _file_sig(path)
+    cache_id = rl.repo_rel_for_src_rel(crate_name, rel_in_src)
     if stat_src is not None:
-        st_hit = stat_src.get(rel_in_src)
+        st_hit = stat_src.get(cache_id)
         if st_hit and st_hit.get("sig") == sig and isinstance(st_hit.get("rec"), dict):
             return st_hit["rec"], False, False
     raw_bytes = _read_bytes(path)
-    ckey = "%s:%s" % (rel_in_src, hashlib.sha1(raw_bytes).hexdigest())
+    ckey = "%s:%s" % (cache_id, hashlib.sha1(raw_bytes).hexdigest())
     cached = src_cache.get(ckey)
     if isinstance(cached, dict):
         if stat_src is not None:
-            stat_src[rel_in_src] = {"sig": sig, "rec": cached}
+            stat_src[cache_id] = {"sig": sig, "rec": cached}
         return cached, False, stat_src is not None
     raw = raw_bytes.decode("utf-8", errors="replace")
     is_test_rel = is_test_only_rel_path(rel_in_src)
@@ -643,7 +659,7 @@ def _scan_server_src_file(path, rel_in_src, src_cache, stat_src=None):
             "should_suppress_macho_notification",
         )
     )
-    is_plumbing = rel_in_src in NOTIFY_PLUMBING_FILES
+    is_plumbing = _is_notify_plumbing_file(crate_name, rel_in_src)
 
     enc_calls = 0
     notify_calls = 0
@@ -695,22 +711,23 @@ def _scan_server_src_file(path, rel_in_src, src_cache, stat_src=None):
     }
     src_cache[ckey] = rec
     if stat_src is not None:
-        stat_src[rel_in_src] = {"sig": sig, "rec": rec}
+        stat_src[cache_id] = {"sig": sig, "rec": rec}
     return rec, True, stat_src is not None
 
 
-def _scan_it_file(path, rel_in_it, it_cache, stat_it=None):
+def _scan_it_file(path, rel_in_it, it_cache, stat_it=None, cache_key_prefix=""):
     sig = _file_sig(path)
+    cache_id = (cache_key_prefix + rel_in_it) if cache_key_prefix else rel_in_it
     if stat_it is not None:
-        st_hit = stat_it.get(rel_in_it)
+        st_hit = stat_it.get(cache_id)
         if st_hit and st_hit.get("sig") == sig and isinstance(st_hit.get("rec"), dict):
             return st_hit["rec"], False, False
     raw_bytes = _read_bytes(path)
-    ckey = "%s:%s" % (rel_in_it, hashlib.sha1(raw_bytes).hexdigest())
+    ckey = "%s:%s" % (cache_id, hashlib.sha1(raw_bytes).hexdigest())
     cached = it_cache.get(ckey)
     if isinstance(cached, dict):
         if stat_it is not None:
-            stat_it[rel_in_it] = {"sig": sig, "rec": cached}
+            stat_it[cache_id] = {"sig": sig, "rec": cached}
         return cached, False, stat_it is not None
     raw = raw_bytes.decode("utf-8", errors="replace")
     has_disp = False
@@ -762,7 +779,7 @@ def _scan_it_file(path, rel_in_it, it_cache, stat_it=None):
     rec = {"has_disp": has_disp, "raw_none": raw_none, "dl_test": dl_test, "hbs": hbs, "drpc": drpc}
     it_cache[ckey] = rec
     if stat_it is not None:
-        stat_it[rel_in_it] = {"sig": sig, "rec": rec}
+        stat_it[cache_id] = {"sig": sig, "rec": rec}
     return rec, True, stat_it is not None
 
 
@@ -1545,10 +1562,21 @@ def _count_sequencer_set_state_rewrites(prod_clean):
     return count
 
 
-def _validate_per_file_map(category, label, rel_path, baseline_map, observed_map, zero_required=False):
+def _validate_per_file_map(
+    category,
+    label,
+    rel_path,
+    baseline_map,
+    observed_map,
+    zero_required=False,
+    legacy_eve_server_prefix=None,
+):
     """Validate a v2 per-file ratchet map (`observed[file] <= baseline.get(file, 0)`).
 
-    Missing keys imply baseline 0. Never raises on `observed < baseline` for non-zero baselines (#1538)."""
+    Missing keys imply baseline 0. Never raises on `observed < baseline` for non-zero baselines (#1538).
+    When `legacy_eve_server_prefix` is supplied (e.g. `'crates/eve-server/src/'`), seamlessly bridges
+    legacy bare `eve-server` keys and canonical repo-relative keys (`workspace_layout.rs` parity) while
+    rejecting duplicate aliases in the same baseline map."""
     viols = []
     if not isinstance(baseline_map, dict):
         return [(category, "%s in %s must be a JSON object mapping file -> positive count" % (label, rel_path), rel_path, 1)]
@@ -1556,11 +1584,25 @@ def _validate_per_file_map(category, label, rel_path, baseline_map, observed_map
     if any(not isinstance(k, str) for k in keys) or any(keys[i] >= keys[i + 1] for i in range(len(keys) - 1)):
         viols.append((category, "%s file keys in %s must be strictly sorted and deduplicated" % (label, rel_path), rel_path, 1))
     cleaned = {}
+    canonical_seen = {}
     for k, v in baseline_map.items():
         if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
             viols.append((category, "%s entry %r in %s must have a positive integer count (got %r)" % (label, k, rel_path, v), rel_path, 1))
         else:
             cleaned[k] = v
+            if legacy_eve_server_prefix and isinstance(k, str):
+                canon_k = rl.normalize_ratchet_key(k, legacy_eve_server_prefix=legacy_eve_server_prefix)
+                prev_k = canonical_seen.get(canon_k)
+                if prev_k is not None and prev_k != k:
+                    viols.append((
+                        category,
+                        "%s in %s contains duplicate alias keys %r and %r for %s"
+                        % (label, rel_path, prev_k, k, canon_k),
+                        rel_path,
+                        1,
+                    ))
+                else:
+                    canonical_seen[canon_k] = k
     if zero_required and cleaned:
         viols.append((category, "%s marks zero_required=true with non-empty baseline files (%d entries)" % (label, len(cleaned)), rel_path, 1))
         return viols
@@ -1568,7 +1610,11 @@ def _validate_per_file_map(category, label, rel_path, baseline_map, observed_map
         obs_c = int(observed_map[rel_f] or 0)
         if obs_c <= 0:
             continue
-        base_c = 0 if zero_required else cleaned.get(rel_f, 0)
+        if zero_required:
+            base_c = 0
+        else:
+            found = rl.lookup_baseline_count(cleaned, rel_f, legacy_eve_server_prefix=legacy_eve_server_prefix)
+            base_c = int(found) if found is not None else 0
         if obs_c > base_c:
             viols.append((
                 category,
@@ -1669,23 +1715,24 @@ def count_discarded_rpc_results(src):
 
 
 def scan_test_fixture_per_file(root, it_cache=None, stat_it=None, allow_missing_it_dir=False):
-    """Exact per-file mirror of `test_fixture_ratchet.rs::scan_it_fixture_counts` (#1540)."""
+    """Exact per-file mirror of `test_fixture_ratchet.rs::scan_it_fixture_counts_in_dirs` (#1540)."""
     it_layout = rl.resolve_server_it_layout(root, require_exists=not allow_missing_it_dir)
-    it_dir = it_layout["it_dir"]
-    it_prefix = it_layout["it_prefix"]
+    scan_roots = rl.resolve_server_it_scan_roots(root, it_layout=it_layout, require_exists=not allow_missing_it_dir)
     sessions = {}
     discards = {}
-    if not it_layout["exists"]:
+    if not scan_roots:
         return {"hand_built_sessions": sessions, "discarded_rpc_results": discards}
     cache = {} if it_cache is None else it_cache
-    for p in sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)):
-        rel_in_it = os.path.relpath(p, it_dir).replace("\\", "/")
-        rec, _, _ = _scan_it_file(p, rel_in_it, cache, stat_it=stat_it)
-        key = it_prefix + rel_in_it
-        if rec.get("hbs", 0) > 0:
-            sessions[key] = int(rec["hbs"])
-        if rec.get("drpc", 0) > 0:
-            discards[key] = int(rec["drpc"])
+    for prefix_rel, it_dir in scan_roots:
+        it_prefix = prefix_rel.rstrip("/") + "/"
+        for p in sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)):
+            rel_in_it = os.path.relpath(p, it_dir).replace("\\", "/")
+            rec, _, _ = _scan_it_file(p, rel_in_it, cache, stat_it=stat_it, cache_key_prefix=it_prefix)
+            key = it_prefix + rel_in_it
+            if rec.get("hbs", 0) > 0:
+                sessions[key] = int(rec["hbs"])
+            if rec.get("drpc", 0) > 0:
+                discards[key] = int(rec["drpc"])
     return {
         "hand_built_sessions": dict(sorted(sessions.items())),
         "discarded_rpc_results": dict(sorted(discards.items())),
@@ -1811,26 +1858,30 @@ def count_seed_if_missing_calls(prod_src):
     return _count_ident_calls(prod_src, ("ensure_", "seed_"), SEED_IF_MISSING_HELPERS)
 
 
-def scan_system_lifecycle_per_file(root, src_cache=None, stat_src=None):
-    """Exact per-file mirror of `system_lifecycle_ratchet.rs::SystemLifecycleRatchet::verify_dir` (#1542)."""
-    src_dir = os.path.join(root, "crates", "eve-server", "src")
+def scan_system_lifecycle_per_file(root, src_cache=None, stat_src=None, canonical_keys=False):
+    """Exact per-file mirror of `system_lifecycle_ratchet.rs::SystemLifecycleRatchet::verify_workspace` (#1542)."""
+    server_roots = rl.discover_server_source_roots(root)
     spawn_obs = {}
     seed_obs = {}
-    if not os.path.isdir(src_dir):
+    if not server_roots:
         return {
             SYSTEM_LIFECYCLE_RULE_GET_OR_SPAWN: spawn_obs,
             SYSTEM_LIFECYCLE_RULE_SEED_IF_MISSING: seed_obs,
         }
     cache = {} if src_cache is None else src_cache
-    for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
-        rel_in_src = os.path.relpath(p, src_dir).replace("\\", "/")
-        if is_test_only_rel_path(rel_in_src):
-            continue
-        rec, _, _ = _scan_server_src_file(p, rel_in_src, cache, stat_src=stat_src)
-        if rec.get("sl_spawn", 0) > 0:
-            spawn_obs[rel_in_src] = int(rec["sl_spawn"])
-        if rec.get("sl_seed", 0) > 0:
-            seed_obs[rel_in_src] = int(rec["sl_seed"])
+    for sr in server_roots:
+        crate_name = sr["crate_name"]
+        src_dir = sr["src_dir"]
+        for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
+            rel_in_src = os.path.relpath(p, src_dir).replace("\\", "/")
+            if is_test_only_rel_path(rel_in_src):
+                continue
+            rec, _, _ = _scan_server_src_file(p, rel_in_src, cache, stat_src=stat_src, crate_name=crate_name)
+            emit_key = rl.ratchet_key_for_src_rel(crate_name, rel_in_src, canonical=canonical_keys)
+            if rec.get("sl_spawn", 0) > 0:
+                spawn_obs[emit_key] = int(rec["sl_spawn"])
+            if rec.get("sl_seed", 0) > 0:
+                seed_obs[emit_key] = int(rec["sl_seed"])
     return {
         SYSTEM_LIFECYCLE_RULE_GET_OR_SPAWN: dict(sorted(spawn_obs.items())),
         SYSTEM_LIFECYCLE_RULE_SEED_IF_MISSING: dict(sorted(seed_obs.items())),
@@ -1884,7 +1935,8 @@ def check_system_lifecycle_ratchet(root, rel_path=SYSTEM_LIFECYCLE_REL, observed
             violations.append(("RATCHET_SYSTEM_LIFECYCLE", "Rule '%s' must scope path_include to 'services/'" % rname, rel_path, 1))
         if pinc is not None and isinstance(spec.get("files"), dict):
             for rel_k in sorted(spec["files"]):
-                if not str(rel_k).startswith(pinc):
+                stripped_k = rl.strip_server_src_prefix(str(rel_k))
+                if not stripped_k.startswith(pinc):
                     violations.append(("RATCHET_SYSTEM_LIFECYCLE", "Rule '%s' baseline entry '%s' must be under '%s'" % (rname, rel_k, pinc), rel_path, 1))
 
     if violations:
@@ -1901,6 +1953,7 @@ def check_system_lifecycle_ratchet(root, rel_path=SYSTEM_LIFECYCLE_REL, observed
                 spec.get("files"),
                 obs.get(rname, {}),
                 zero_required=bool(spec.get("zero_required") is True),
+                legacy_eve_server_prefix=rl.LEGACY_EVE_SERVER_SRC_PREFIX,
             )
         )
     return violations
@@ -2637,7 +2690,7 @@ def scan_workspace_process_globals(root, excluded_crates=frozenset({"eve-testkit
     crate_dirs = []
     if os.path.isdir(crates_dir):
         for name in sorted(os.listdir(crates_dir)):
-            if name in excluded:
+            if name in excluded or name == rl.EXTRACTED_SERVER_IT_PACKAGE:
                 continue
             src_dir = os.path.join(crates_dir, name, "src")
             if os.path.isdir(src_dir):
@@ -2974,19 +3027,24 @@ def check_process_global_ratchet(root, rel_path=PROCESS_GLOBAL_REL):
     return viols
 
 
-def scan_untyped_user_error_per_file(root):
-    """Exact per-file mirror of `client_contract.rs::count_untyped_user_error_call_sites`."""
-    src_dir = os.path.join(root, "crates", "eve-server", "src")
-    if not os.path.isdir(src_dir):
+def scan_untyped_user_error_per_file(root, canonical_keys=False):
+    """Exact per-file mirror of `client_contract.rs::scan_untyped_user_error_in_workspace`."""
+    server_roots = rl.discover_server_source_roots(root)
+    if not server_roots:
         return {}
     out = {}
-    for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
-        if "test" in os.path.basename(p):
-            continue
-        c = _read_text(p).count("BridgeRpcError::user_error(")
-        if c > 0:
-            out[os.path.relpath(p, src_dir).replace("\\", "/")] = c
-    return out
+    for sr in server_roots:
+        crate_name = sr["crate_name"]
+        src_dir = sr["src_dir"]
+        for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
+            if "test" in os.path.basename(p):
+                continue
+            c = _read_text(p).count("BridgeRpcError::user_error(")
+            if c > 0:
+                rel_in_src = os.path.relpath(p, src_dir).replace("\\", "/")
+                emit_key = rl.ratchet_key_for_src_rel(crate_name, rel_in_src, canonical=canonical_keys)
+                out[emit_key] = c
+    return dict(sorted(out.items()))
 
 
 def check_untyped_user_error_ratchet(root, rel_path=UNTYPED_USER_ERROR_REL, observed_per_file=None):
@@ -3008,47 +3066,89 @@ def check_untyped_user_error_ratchet(root, rel_path=UNTYPED_USER_ERROR_REL, obse
         doc["files"],
         obs,
         zero_required=False,
+        legacy_eve_server_prefix=rl.LEGACY_EVE_SERVER_SRC_PREFIX,
     )
+
+
+def _it_dispatch_entry_allowed(entry, repo_rel, allowed_set):
+    """Exact 1:1 mirror of `client_compat_ratchet.rs::assert_it_dispatch_allowlist_subset` predicate."""
+    if entry in allowed_set:
+        return True
+    if repo_rel:
+        return repo_rel in allowed_set
+    if not str(entry).startswith("crates/"):
+        for cand in (
+            "crates/eve-server/tests/it/" + entry,
+            "crates/eve-server-it/tests/it/" + entry,
+            "crates/eve-server-it/src/" + entry,
+        ):
+            if cand in allowed_set:
+                return True
+    return False
+
+
+def _scan_direct_layer_extra_crate_files(crate_dir, crate_rel, skip_prefixes, all_files_are_tests, out_map):
+    if not os.path.isdir(crate_dir):
+        return
+    for p in sorted(glob.glob(os.path.join(crate_dir, "**", "*.rs"), recursive=True)):
+        rel_in_crate = os.path.relpath(p, crate_dir).replace("\\", "/")
+        if skip_prefixes and rel_in_crate.startswith(skip_prefixes):
+            continue
+        raw = _read_text(p)
+        if "normalize_macho_" in raw or "should_suppress_macho_notification" in raw:
+            clean = strip_rust_comments_and_literals(raw)
+            if all_files_are_tests or is_test_only_rel_path(rel_in_crate):
+                dl = count_direct_layer_calls(clean)
+            else:
+                dl = max(0, count_direct_layer_calls(clean) - count_direct_layer_calls(strip_cfg_test_items(clean)))
+            if dl > 0:
+                out_map[crate_rel + "/" + rel_in_crate] = dl
 
 
 def scan_client_compat_per_file(root, src_cache=None, it_cache=None, stat_src=None, stat_it=None):
     """Scan all 10 `client_compat_ratchet` counters per file + allowlist sets (exact Rust parity)."""
     src_cache = {} if src_cache is None else src_cache
     it_cache = {} if it_cache is None else it_cache
-    src_dir = os.path.join(root, "crates", "eve-server", "src")
+    server_roots = rl.discover_server_source_roots(root)
     it_layout = rl.resolve_server_it_layout(root, require_exists=False, require_if_workspace=True)
-    it_dir = it_layout["it_dir"]
-    it_prefix = it_layout["it_prefix"]
-    compat_rel = "crates/eve-server/src/router/client_compat.rs"
-    seq_rel = "crates/eve-server/src/outbound_sequencer.rs"
-    compat_rs = os.path.join(root, compat_rel)
-    seq_rs = os.path.join(root, seq_rel)
+    it_scan_roots = rl.resolve_server_it_scan_roots(root, it_layout=it_layout, require_exists=False)
 
     counters = {k: {} for k in CLIENT_COMPAT_COUNTER_KEYS}
     known_rules = set()
-    if os.path.isfile(compat_rs):
-        crep = _scan_client_compat_rs(compat_rs)
-        known_rules = set(crep["known_rules"])
-        for k in ("rpc_rules", "suppress_rules", "notify_arms", "destiny_rewrites", "production_lines"):
-            if crep[k] > 0:
-                counters[k][compat_rel] = crep[k]
-    if os.path.isfile(seq_rs):
-        seq_prod = strip_cfg_test_items(strip_rust_comments_and_literals(_read_text(seq_rs)))
-        seq_cnt = _count_sequencer_set_state_rewrites(seq_prod)
-        if seq_cnt > 0:
-            counters["sequencer_set_state_rewrites"][seq_rel] = seq_cnt
-
     dirty = False
     stat_dirty = False
     service_ct_files = set()
     it_dispatch_files = set()
-    if os.path.isdir(src_dir):
+    it_dispatch_repo_paths = {}
+
+    for sr in server_roots:
+        crate_name = sr["crate_name"]
+        src_dir = sr["src_dir"]
+        compat_rs = os.path.join(src_dir, "router", "client_compat.rs")
+        if os.path.isfile(compat_rs):
+            crep = _scan_client_compat_rs(compat_rs)
+            known_rules.update(crep["known_rules"])
+            compat_rel = rl.repo_rel_for_src_rel(crate_name, "router/client_compat.rs")
+            for k in ("rpc_rules", "suppress_rules", "notify_arms", "destiny_rewrites", "production_lines"):
+                if crep[k] > 0:
+                    counters[k][compat_rel] = crep[k]
+        seq_rs = os.path.join(src_dir, "outbound_sequencer.rs")
+        if os.path.isfile(seq_rs):
+            seq_prod = strip_cfg_test_items(strip_rust_comments_and_literals(_read_text(seq_rs)))
+            seq_cnt = _count_sequencer_set_state_rewrites(seq_prod)
+            if seq_cnt > 0:
+                counters["sequencer_set_state_rewrites"][
+                    rl.repo_rel_for_src_rel(crate_name, "outbound_sequencer.rs")
+                ] = seq_cnt
+
         for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
             rel_in_src = os.path.relpath(p, src_dir).replace("\\", "/")
-            rec, chg, st_chg = _scan_server_src_file(p, rel_in_src, src_cache, stat_src=stat_src)
+            rec, chg, st_chg = _scan_server_src_file(
+                p, rel_in_src, src_cache, stat_src=stat_src, crate_name=crate_name
+            )
             dirty = dirty or chg
             stat_dirty = stat_dirty or st_chg
-            repo_rel = "crates/eve-server/src/" + rel_in_src
+            repo_rel = rl.repo_rel_for_src_rel(crate_name, rel_in_src)
             if rec["ct_cmp"] > 0:
                 counters["transport_conditionals"][repo_rel] = rec["ct_cmp"]
             if rec["dl_test"] > 0:
@@ -3060,36 +3160,38 @@ def scan_client_compat_per_file(root, src_cache=None, it_cache=None, stat_src=No
                 if rec["ct_params"] > 0:
                     counters["service_caller_trace_params"][repo_rel] = rec["ct_params"]
 
-    if it_layout["exists"]:
-        for p in sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)):
-            rel_in_it = os.path.relpath(p, it_dir).replace("\\", "/")
-            rec, chg, st_chg = _scan_it_file(p, rel_in_it, it_cache, stat_it=stat_it)
-            dirty = dirty or chg
-            stat_dirty = stat_dirty or st_chg
-            if rec["has_disp"]:
-                it_dispatch_files.add(rel_in_it)
-            if rec["dl_test"] > 0:
-                counters["direct_layer_test_calls"][it_prefix + rel_in_it] = rec["dl_test"]
+        skip_pfx = ("src/", "tests/it/") if sr["is_primary"] else ("src/",)
+        _scan_direct_layer_extra_crate_files(
+            sr["crate_dir"], sr["crate_rel"], skip_pfx, False, counters["direct_layer_test_calls"]
+        )
 
-    extra_crates = [("crates/eve-server", ("src/", "tests/it/"))]
+    it_entries = []
+    for dir_idx, (prefix_rel, scan_dir) in enumerate(it_scan_roots):
+        for p in sorted(glob.glob(os.path.join(scan_dir, "**", "*.rs"), recursive=True)):
+            rel_in_it = os.path.relpath(p, scan_dir).replace("\\", "/")
+            it_entries.append((rel_in_it, dir_idx, prefix_rel, p))
+    it_entries.sort(key=lambda item: (item[0], item[1], item[3]))
+    for rel_in_it, _dir_idx, prefix_rel, p in it_entries:
+        it_prefix = prefix_rel.rstrip("/") + "/"
+        rec, chg, st_chg = _scan_it_file(p, rel_in_it, it_cache, stat_it=stat_it, cache_key_prefix=it_prefix)
+        dirty = dirty or chg
+        stat_dirty = stat_dirty or st_chg
+        repo_rel_it = it_prefix + rel_in_it
+        if rec["has_disp"]:
+            key = repo_rel_it if rel_in_it in it_dispatch_files else rel_in_it
+            it_dispatch_files.add(key)
+            it_dispatch_repo_paths[key] = repo_rel_it
+        if rec["dl_test"] > 0:
+            counters["direct_layer_test_calls"][repo_rel_it] = rec["dl_test"]
+
     if it_layout["extracted"]:
-        extra_crates.append(("crates/eve-server-it", ("tests/it/",)))
-    for crate_rel, skip_prefixes in extra_crates:
-        crate_dir = os.path.join(root, *crate_rel.split("/"))
-        if os.path.isdir(crate_dir):
-            for p in sorted(glob.glob(os.path.join(crate_dir, "**", "*.rs"), recursive=True)):
-                rel_in_crate = os.path.relpath(p, crate_dir).replace("\\", "/")
-                if rel_in_crate.startswith(skip_prefixes):
-                    continue
-                raw = _read_text(p)
-                if "normalize_macho_" in raw or "should_suppress_macho_notification" in raw:
-                    clean = strip_rust_comments_and_literals(raw)
-                    if is_test_only_rel_path(rel_in_crate):
-                        dl = count_direct_layer_calls(clean)
-                    else:
-                        dl = max(0, count_direct_layer_calls(clean) - count_direct_layer_calls(strip_cfg_test_items(clean)))
-                    if dl > 0:
-                        counters["direct_layer_test_calls"][crate_rel + "/" + rel_in_crate] = dl
+        _scan_direct_layer_extra_crate_files(
+            it_layout["crate_dir"],
+            it_layout["crate_rel"],
+            ("tests/it/", "src/"),
+            True,
+            counters["direct_layer_test_calls"],
+        )
 
     sorted_counters = {k: dict(sorted(v.items())) for k, v in counters.items()}
     return {
@@ -3097,6 +3199,7 @@ def scan_client_compat_per_file(root, src_cache=None, it_cache=None, stat_src=No
         "known_rules": sorted(known_rules),
         "service_caller_trace_files": sorted(service_ct_files),
         "it_dispatch_rpc_files": sorted(it_dispatch_files),
+        "it_dispatch_rpc_repo_paths": dict(sorted(it_dispatch_repo_paths.items())),
         "_dirty": dirty,
         "_stat_dirty": stat_dirty,
     }
@@ -3155,46 +3258,51 @@ STRINGLY_ERR_BYPASS_KEYS = (
 )
 
 
-def scan_stringly_error_bypass_per_file(root, bypass_cache=None, stat_bypass=None):
-    """Scan companion stringly BridgeRpcError bypass metrics per file under `crates/eve-server/src`."""
-    src_dir = os.path.join(root, "crates", "eve-server", "src")
+def scan_stringly_error_bypass_per_file(root, bypass_cache=None, stat_bypass=None, canonical_keys=False):
+    """Scan companion stringly BridgeRpcError bypass metrics per file across all server crates."""
+    server_roots = rl.discover_server_source_roots(root)
     per_file = {k: {} for k in STRINGLY_ERR_BYPASS_KEYS}
-    if not os.path.isdir(src_dir):
+    if not server_roots:
         return per_file, False, False
     dirty = False
     stat_dirty = False
-    for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
-        rel = os.path.relpath(p, src_dir).replace("\\", "/")
-        if is_test_only_rel_path(rel):
-            continue
-        rec = None
-        sig = _file_sig(p) if stat_bypass is not None else None
-        if stat_bypass is not None:
-            st_hit = stat_bypass.get(rel)
-            if st_hit and st_hit.get("sig") == sig and isinstance(st_hit.get("rec"), dict):
-                rec = st_hit["rec"]
-        if rec is None:
-            raw_bytes = _read_bytes(p)
-            ckey = "%s:%s" % (rel, hashlib.sha1(raw_bytes).hexdigest()) if bypass_cache is not None else None
-            if bypass_cache is not None and isinstance(bypass_cache.get(ckey), dict):
-                rec = bypass_cache[ckey]
-            else:
-                raw = raw_bytes.decode("utf-8", errors="replace")
-                if "ERR" not in raw and "BridgeRpcError" not in raw:
-                    rec = {k: 0 for k in STRINGLY_ERR_BYPASS_KEYS}
-                else:
-                    prod = strip_cfg_test_items(strip_rust_comments_and_literals(raw))
-                    rec = _scan_stringly_error_bypass_file(prod)
-                if bypass_cache is not None:
-                    bypass_cache[ckey] = rec
-                    dirty = True
+    for sr in server_roots:
+        crate_name = sr["crate_name"]
+        src_dir = sr["src_dir"]
+        for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
+            rel = os.path.relpath(p, src_dir).replace("\\", "/")
+            if is_test_only_rel_path(rel):
+                continue
+            repo_rel = rl.repo_rel_for_src_rel(crate_name, rel)
+            emit_key = rl.ratchet_key_for_src_rel(crate_name, rel, canonical=canonical_keys)
+            rec = None
+            sig = _file_sig(p) if stat_bypass is not None else None
             if stat_bypass is not None:
-                stat_bypass[rel] = {"sig": sig, "rec": rec}
-                stat_dirty = True
-        for k in STRINGLY_ERR_BYPASS_KEYS:
-            c = int(rec.get(k, 0) or 0)
-            if c > 0:
-                per_file[k][rel] = c
+                st_hit = stat_bypass.get(repo_rel)
+                if st_hit and st_hit.get("sig") == sig and isinstance(st_hit.get("rec"), dict):
+                    rec = st_hit["rec"]
+            if rec is None:
+                raw_bytes = _read_bytes(p)
+                ckey = "%s:%s" % (repo_rel, hashlib.sha1(raw_bytes).hexdigest()) if bypass_cache is not None else None
+                if bypass_cache is not None and isinstance(bypass_cache.get(ckey), dict):
+                    rec = bypass_cache[ckey]
+                else:
+                    raw = raw_bytes.decode("utf-8", errors="replace")
+                    if "ERR" not in raw and "BridgeRpcError" not in raw:
+                        rec = {k: 0 for k in STRINGLY_ERR_BYPASS_KEYS}
+                    else:
+                        prod = strip_cfg_test_items(strip_rust_comments_and_literals(raw))
+                        rec = _scan_stringly_error_bypass_file(prod)
+                    if bypass_cache is not None:
+                        bypass_cache[ckey] = rec
+                        dirty = True
+                if stat_bypass is not None:
+                    stat_bypass[repo_rel] = {"sig": sig, "rec": rec}
+                    stat_dirty = True
+            for k in STRINGLY_ERR_BYPASS_KEYS:
+                c = int(rec.get(k, 0) or 0)
+                if c > 0:
+                    per_file[k][emit_key] = c
     return per_file, dirty, stat_dirty
 
 
@@ -3235,8 +3343,7 @@ def _check_stringly_error_bypass_cached(
     if not isinstance(rules, dict) or not rules:
         return [("RATCHET_ARCH_DEBT", "%s missing non-empty `rules` map" % rel_path, rel_path, 1)], False, False
 
-    src_dir = os.path.join(root, "crates", "eve-server", "src")
-    if not os.path.isdir(src_dir):
+    if not rl.discover_server_source_roots(root):
         return [], False, False
 
     violations = []
@@ -3262,6 +3369,7 @@ def _check_stringly_error_bypass_cached(
                     spec.get("files"),
                     obs_pf,
                     zero_required=bool(spec.get("zero_required") is True),
+                    legacy_eve_server_prefix=rl.LEGACY_EVE_SERVER_SRC_PREFIX,
                 )
             )
         else:
@@ -3294,7 +3402,46 @@ def check_stringly_error_bypass_ratchet(root, rel_path=STRINGLY_ERR_BYPASS_REL):
     return viols
 
 
-def scan_arch_debt_per_file(root, doc, rel_path="crates/eve-testkit/ratchets/arch_debt_ratchet.json", arch_cache=None, stat_arch=None):
+def _matches_arch_debt_path_include(crate_name, rel_in_src, repo_rel, inc):
+    """Exact 1:1 mirror of `arch_debt_ratchet.rs::matches_rule_path_include`."""
+    if inc.startswith("crates/"):
+        return repo_rel == inc
+    if crate_name == rl.PRIMARY_SERVER_CRATE:
+        return rel_in_src == inc
+    if inc == "router/binding.rs" and rl.is_router_runtime_crate(crate_name):
+        return rel_in_src in ("router/binding.rs", "binding.rs")
+    return False
+
+
+def _matches_arch_debt_path_exclude(crate_name, rel_in_src, repo_rel, exc):
+    """Exact 1:1 mirror of `arch_debt_ratchet.rs::matches_rule_path_exclude`."""
+    if exc.startswith("crates/"):
+        return repo_rel.startswith(exc)
+    if crate_name == rl.PRIMARY_SERVER_CRATE:
+        return exc in rel_in_src
+    if exc == "system_actor":
+        return rl.is_system_actor_crate(crate_name) or (
+            rl.is_router_runtime_crate(crate_name) and "system_actor" in rel_in_src
+        )
+    if exc == "router/delta_":
+        return rl.is_router_runtime_crate(crate_name) and (
+            "router/delta_" in rel_in_src or rel_in_src.startswith("delta_")
+        )
+    if exc == "router/session.rs":
+        return rl.is_router_runtime_crate(crate_name) and (
+            "router/session.rs" in rel_in_src or rel_in_src == "session.rs"
+        )
+    return False
+
+
+def scan_arch_debt_per_file(
+    root,
+    doc,
+    rel_path="crates/eve-testkit/ratchets/arch_debt_ratchet.json",
+    arch_cache=None,
+    stat_arch=None,
+    canonical_keys=False,
+):
     """Compile and scan all rules in an `arch_debt_ratchet.json` document (v1 or v2), returning per-file counts."""
     entries = _iter_arch_debt_entries(doc)
     is_v2 = isinstance(doc, dict) and int(doc.get("version", 1) or 1) >= 2
@@ -3374,8 +3521,8 @@ def scan_arch_debt_per_file(root, doc, rel_path="crates/eve-testkit/ratchets/arc
         compiled.append((name, spec, counter, max_occ, max_files, keep_literals, path_inc, path_exc, rule_key_sig, uses_per_file))
 
     per_file = {name: {} for name, *_ in compiled}
-    src_dir = os.path.join(root, "crates", "eve-server", "src")
-    if not compiled or not os.path.isdir(src_dir):
+    server_roots = rl.discover_server_source_roots(root)
+    if not compiled or not server_roots:
         return per_file, compiled, violations, False, False
 
     rules_sig_raw = json.dumps(
@@ -3386,58 +3533,63 @@ def scan_arch_debt_per_file(root, doc, rel_path="crates/eve-testkit/ratchets/arc
 
     dirty = False
     stat_dirty = False
-    for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
-        rel = os.path.relpath(p, src_dir).replace("\\", "/")
-        if is_test_only_rel_path(rel):
-            continue
-        file_counts = None
-        sig = _file_sig(p) if stat_arch is not None else None
-        if stat_arch is not None:
-            st_hit = stat_arch.get(rel)
-            if (
-                st_hit
-                and st_hit.get("sig") == sig
-                and st_hit.get("rsig") == rules_sig
-                and isinstance(st_hit.get("counts"), dict)
-            ):
-                file_counts = st_hit["counts"]
-        if file_counts is None:
-            raw_bytes = _read_bytes(p)
-            ckey = (
-                "%s:%s:%s" % (rel, rules_sig, hashlib.sha1(raw_bytes).hexdigest())
-                if arch_cache is not None
-                else None
-            )
-            if arch_cache is not None and isinstance(arch_cache.get(ckey), dict):
-                file_counts = arch_cache[ckey]
-            else:
-                raw = raw_bytes.decode("utf-8", errors="replace")
-                fully = strip_rust_comments_and_literals(raw)
-                prod = strip_cfg_test_items(fully)
-                prod_keep = (
-                    strip_comments_and_cfg_tests_keep_literals(raw, fully, prod)
-                    if needs_keep_literals
+    for sr in server_roots:
+        crate_name = sr["crate_name"]
+        src_dir = sr["src_dir"]
+        for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
+            rel = os.path.relpath(p, src_dir).replace("\\", "/")
+            if is_test_only_rel_path(rel):
+                continue
+            repo_rel = rl.repo_rel_for_src_rel(crate_name, rel)
+            emit_key = rl.ratchet_key_for_src_rel(crate_name, rel, canonical=canonical_keys)
+            file_counts = None
+            sig = _file_sig(p) if stat_arch is not None else None
+            if stat_arch is not None:
+                st_hit = stat_arch.get(repo_rel)
+                if (
+                    st_hit
+                    and st_hit.get("sig") == sig
+                    and st_hit.get("rsig") == rules_sig
+                    and isinstance(st_hit.get("counts"), dict)
+                ):
+                    file_counts = st_hit["counts"]
+            if file_counts is None:
+                raw_bytes = _read_bytes(p)
+                ckey = (
+                    "%s:%s:%s" % (repo_rel, rules_sig, hashlib.sha1(raw_bytes).hexdigest())
+                    if arch_cache is not None
                     else None
                 )
-                file_counts = {}
-                for name, _, counter, _, _, keep_literals, path_inc, path_exc, _, _ in compiled:
-                    if path_inc is not None and rel != path_inc:
-                        continue
-                    if path_exc is not None and path_exc in rel:
-                        continue
-                    target_txt = prod_keep if keep_literals else prod
-                    c = counter(target_txt)
-                    if c > 0:
-                        file_counts[name] = c
-                if arch_cache is not None:
-                    arch_cache[ckey] = file_counts
-                    dirty = True
-            if stat_arch is not None:
-                stat_arch[rel] = {"sig": sig, "rsig": rules_sig, "counts": file_counts}
-                stat_dirty = True
-        for name, c in file_counts.items():
-            if name in per_file and c > 0:
-                per_file[name][rel] = c
+                if arch_cache is not None and isinstance(arch_cache.get(ckey), dict):
+                    file_counts = arch_cache[ckey]
+                else:
+                    raw = raw_bytes.decode("utf-8", errors="replace")
+                    fully = strip_rust_comments_and_literals(raw)
+                    prod = strip_cfg_test_items(fully)
+                    prod_keep = (
+                        strip_comments_and_cfg_tests_keep_literals(raw, fully, prod)
+                        if needs_keep_literals
+                        else None
+                    )
+                    file_counts = {}
+                    for name, _, counter, _, _, keep_literals, path_inc, path_exc, _, _ in compiled:
+                        if path_inc is not None and not _matches_arch_debt_path_include(crate_name, rel, repo_rel, path_inc):
+                            continue
+                        if path_exc is not None and _matches_arch_debt_path_exclude(crate_name, rel, repo_rel, path_exc):
+                            continue
+                        target_txt = prod_keep if keep_literals else prod
+                        c = counter(target_txt)
+                        if c > 0:
+                            file_counts[name] = c
+                    if arch_cache is not None:
+                        arch_cache[ckey] = file_counts
+                        dirty = True
+                if stat_arch is not None:
+                    stat_arch[repo_rel] = {"sig": sig, "rsig": rules_sig, "counts": file_counts}
+                    stat_dirty = True
+            for name, c in file_counts.items():
+                if name in per_file and c > 0:
+                    per_file[name][emit_key] = c
 
     return per_file, compiled, violations, dirty, stat_dirty
 
@@ -3465,7 +3617,7 @@ def _check_arch_debt_ratchet_cached(
     per_file, compiled, violations, dirty, stat_dirty = scan_arch_debt_per_file(
         root, doc, rel_path=rel_path, arch_cache=arch_cache, stat_arch=stat_arch
     )
-    if not compiled or not os.path.isdir(os.path.join(root, "crates", "eve-server", "src")):
+    if not compiled or not rl.discover_server_source_roots(root):
         return violations, dirty, stat_dirty
 
     for name, spec, _, max_occ, max_files, _, _, _, _, uses_per_file in compiled:
@@ -3479,6 +3631,7 @@ def _check_arch_debt_ratchet_cached(
                     spec.get("files"),
                     obs_pf,
                     zero_required=bool(spec.get("zero_required") is True),
+                    legacy_eve_server_prefix=rl.LEGACY_EVE_SERVER_SRC_PREFIX,
                 )
             )
             continue
@@ -3580,14 +3733,17 @@ def check_all_ratchets(root, cache_path=None):
     has_test_fixture = os.path.isfile(os.path.join(root, test_fixture_rel))
     has_sys_lifecycle = os.path.isfile(os.path.join(root, sys_lifecycle_rel))
 
-    src_dir = os.path.join(root, "crates", "eve-server", "src")
+    server_roots = rl.discover_server_source_roots(root)
     it_layout = rl.resolve_server_it_layout(
         root,
         require_exists=(has_dispatch or has_test_fixture),
         require_if_workspace=True,
     )
-    it_dir = it_layout["it_dir"]
-    it_prefix = it_layout["it_prefix"]
+    it_scan_roots = rl.resolve_server_it_scan_roots(
+        root,
+        it_layout=it_layout,
+        require_exists=(has_dispatch or has_test_fixture),
+    )
 
     enc_calls = enc_files = 0
     notify_calls = notify_files = 0
@@ -3599,48 +3755,61 @@ def check_all_ratchets(root, cache_path=None):
     ue_per_file = {}
     sl_spawn_pf = {}
     sl_seed_pf = {}
-    seq_cnt = 0
+    seq_pf = {}
 
-    if (has_enc or has_notify or has_compat or has_untyped_ue or has_sys_lifecycle) and os.path.isdir(src_dir):
-        for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
-            rel_in_src = os.path.relpath(p, src_dir).replace("\\", "/")
-            rec, chg, st_chg = _scan_server_src_file(p, rel_in_src, src_cache, stat_src=stat_src)
-            dirty = dirty or chg
-            stat_dirty = stat_dirty or st_chg
-            repo_rel = "crates/eve-server/src/" + rel_in_src
-            if rec["enc"] > 0:
-                enc_calls += rec["enc"]
-                enc_files += 1
-            if rec["notify"] > 0:
-                notify_calls += rec["notify"]
-                notify_files += 1
-            if rec["ct_cmp"] > 0:
-                transport_conditionals_pf[repo_rel] = rec["ct_cmp"]
-            if rec["dl_test"] > 0:
-                direct_layer_test_calls_pf[repo_rel] = rec["dl_test"]
-            if rel_in_src == "outbound_sequencer.rs":
-                seq_cnt = int(rec.get("seq_rw", 0) or 0)
-            if rel_in_src.startswith("services/") and (rec["ct_cmp"] > 0 or rec["ct_params"] > 0):
+    if (has_enc or has_notify or has_compat or has_untyped_ue or has_sys_lifecycle) and server_roots:
+        for sr in server_roots:
+            crate_name = sr["crate_name"]
+            src_dir = sr["src_dir"]
+            for p in sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)):
+                rel_in_src = os.path.relpath(p, src_dir).replace("\\", "/")
+                rec, chg, st_chg = _scan_server_src_file(
+                    p, rel_in_src, src_cache, stat_src=stat_src, crate_name=crate_name
+                )
+                dirty = dirty or chg
+                stat_dirty = stat_dirty or st_chg
+                repo_rel = rl.repo_rel_for_src_rel(crate_name, rel_in_src)
+                emit_key = rl.ratchet_key_for_src_rel(crate_name, rel_in_src)
+                if rec["enc"] > 0:
+                    enc_calls += rec["enc"]
+                    enc_files += 1
+                if rec["notify"] > 0:
+                    notify_calls += rec["notify"]
+                    notify_files += 1
                 if rec["ct_cmp"] > 0:
-                    service_ct_cmp_pf[repo_rel] = rec["ct_cmp"]
-                if rec["ct_params"] > 0:
-                    service_ct_params_pf[repo_rel] = rec["ct_params"]
-                service_ct_files.add(repo_rel)
-            if rec.get("ue", 0) > 0:
-                ue_per_file[rel_in_src] = rec["ue"]
-            if rec.get("sl_spawn", 0) > 0:
-                sl_spawn_pf[rel_in_src] = int(rec["sl_spawn"])
-            if rec.get("sl_seed", 0) > 0:
-                sl_seed_pf[rel_in_src] = int(rec["sl_seed"])
+                    transport_conditionals_pf[repo_rel] = rec["ct_cmp"]
+                if rec["dl_test"] > 0:
+                    direct_layer_test_calls_pf[repo_rel] = rec["dl_test"]
+                if rel_in_src == "outbound_sequencer.rs" and int(rec.get("seq_rw", 0) or 0) > 0:
+                    seq_pf[repo_rel] = int(rec["seq_rw"])
+                if rel_in_src.startswith("services/") and (rec["ct_cmp"] > 0 or rec["ct_params"] > 0):
+                    if rec["ct_cmp"] > 0:
+                        service_ct_cmp_pf[repo_rel] = rec["ct_cmp"]
+                    if rec["ct_params"] > 0:
+                        service_ct_params_pf[repo_rel] = rec["ct_params"]
+                    service_ct_files.add(repo_rel)
+                if rec.get("ue", 0) > 0:
+                    ue_per_file[emit_key] = rec["ue"]
+                if rec.get("sl_spawn", 0) > 0:
+                    sl_spawn_pf[emit_key] = int(rec["sl_spawn"])
+                if rec.get("sl_seed", 0) > 0:
+                    sl_seed_pf[emit_key] = int(rec["sl_seed"])
 
     disp_none_calls = disp_none_files = 0
     it_dispatch_files = set()
+    it_dispatch_repo_paths = {}
     test_fixture_hbs_pf = {}
     test_fixture_drpc_pf = {}
-    if (has_dispatch or has_compat or has_test_fixture) and it_layout["exists"]:
-        for p in sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)):
-            rel_in_it = os.path.relpath(p, it_dir).replace("\\", "/")
-            rec, chg, st_chg = _scan_it_file(p, rel_in_it, it_cache, stat_it=stat_it)
+    if (has_dispatch or has_compat or has_test_fixture) and it_scan_roots:
+        it_entries = []
+        for dir_idx, (prefix_rel, scan_dir) in enumerate(it_scan_roots):
+            for p in sorted(glob.glob(os.path.join(scan_dir, "**", "*.rs"), recursive=True)):
+                rel_in_it = os.path.relpath(p, scan_dir).replace("\\", "/")
+                it_entries.append((rel_in_it, dir_idx, prefix_rel, p))
+        it_entries.sort(key=lambda item: (item[0], item[1], item[3]))
+        for rel_in_it, _dir_idx, prefix_rel, p in it_entries:
+            it_prefix = prefix_rel.rstrip("/") + "/"
+            rec, chg, st_chg = _scan_it_file(p, rel_in_it, it_cache, stat_it=stat_it, cache_key_prefix=it_prefix)
             dirty = dirty or chg
             stat_dirty = stat_dirty or st_chg
             repo_rel_it = it_prefix + rel_in_it
@@ -3648,7 +3817,9 @@ def check_all_ratchets(root, cache_path=None):
                 disp_none_calls += rec["raw_none"]
                 disp_none_files += 1
             if rec["has_disp"]:
-                it_dispatch_files.add(rel_in_it)
+                key = repo_rel_it if rel_in_it in it_dispatch_files else rel_in_it
+                it_dispatch_files.add(key)
+                it_dispatch_repo_paths[key] = repo_rel_it
             if rec["dl_test"] > 0:
                 direct_layer_test_calls_pf[repo_rel_it] = rec["dl_test"]
             if rec.get("hbs", 0) > 0:
@@ -3656,28 +3827,21 @@ def check_all_ratchets(root, cache_path=None):
             if rec.get("drpc", 0) > 0:
                 test_fixture_drpc_pf[repo_rel_it] = int(rec["drpc"])
 
-    # Also check top-level `*.rs` and `tests/*.rs` under server / extracted-IT crates for `client_compat`
+    # Also check non-`src/` files across all server crates & extracted-IT crate for `client_compat`
     if has_compat:
-        compat_crate_rels = ["crates/eve-server"]
-        if it_layout["extracted"]:
-            compat_crate_rels.append("crates/eve-server-it")
-        for crate_rel in compat_crate_rels:
-            crate_dir = os.path.join(root, *crate_rel.split("/"))
-            extra_paths = sorted(
-                glob.glob(os.path.join(crate_dir, "*.rs"))
-                + glob.glob(os.path.join(crate_dir, "tests", "*.rs"))
+        for sr in server_roots:
+            skip_pfx = ("src/", "tests/it/") if sr["is_primary"] else ("src/",)
+            _scan_direct_layer_extra_crate_files(
+                sr["crate_dir"], sr["crate_rel"], skip_pfx, False, direct_layer_test_calls_pf
             )
-            for p in extra_paths:
-                rel_in_crate = os.path.relpath(p, crate_dir).replace("\\", "/")
-                raw = _read_text(p)
-                if "normalize_macho_" in raw or "should_suppress_macho_notification" in raw:
-                    clean = strip_rust_comments_and_literals(raw)
-                    if is_test_only_rel_path(rel_in_crate):
-                        dl = count_direct_layer_calls(clean)
-                    else:
-                        dl = max(0, count_direct_layer_calls(clean) - count_direct_layer_calls(strip_cfg_test_items(clean)))
-                    if dl > 0:
-                        direct_layer_test_calls_pf[crate_rel + "/" + rel_in_crate] = dl
+        if it_layout["extracted"]:
+            _scan_direct_layer_extra_crate_files(
+                it_layout["crate_dir"],
+                it_layout["crate_rel"],
+                ("tests/it/", "src/"),
+                True,
+                direct_layer_test_calls_pf,
+            )
 
     if has_enc:
         try:
@@ -3757,22 +3921,26 @@ def check_all_ratchets(root, cache_path=None):
     stat_dirty = stat_dirty or lr_sdirty
 
     if has_compat:
-        compat_rel = "crates/eve-server/src/router/client_compat.rs"
-        seq_rel = "crates/eve-server/src/outbound_sequencer.rs"
-        compat_rs = os.path.join(root, compat_rel)
         try:
             cr = _read_json(os.path.join(root, compat_ratchet_rel))
-            if os.path.isfile(compat_rs):
-                compat_rep = _scan_client_compat_rs(compat_rs)
-            else:
-                compat_rep = {
-                    "rpc_rules": 0,
-                    "suppress_rules": 0,
-                    "notify_arms": 0,
-                    "destiny_rewrites": 0,
-                    "production_lines": 0,
-                    "known_rules": set(),
-                }
+            compat_pf = {
+                "rpc_rules": {},
+                "suppress_rules": {},
+                "notify_arms": {},
+                "destiny_rewrites": {},
+                "production_lines": {},
+            }
+            compat_known_rules = set()
+            for sr in server_roots:
+                compat_rs = os.path.join(sr["src_dir"], "router", "client_compat.rs")
+                if os.path.isfile(compat_rs):
+                    crep = _scan_client_compat_rs(compat_rs)
+                    compat_known_rules.update(crep["known_rules"])
+                    compat_rel = rl.repo_rel_for_src_rel(sr["crate_name"], "router/client_compat.rs")
+                    for ck in compat_pf:
+                        if crep[ck] > 0:
+                            compat_pf[ck][compat_rel] = crep[ck]
+            seq_cnt = sum(seq_pf.values())
 
             for field in ("known_rules", "allowed_service_caller_trace_files", "allowed_it_dispatch_rpc_files"):
                 arr = cr.get(field, [])
@@ -3787,12 +3955,12 @@ def check_all_ratchets(root, cache_path=None):
             is_v2 = int(cr.get("version", 1) or 1) >= 2 or isinstance(cr.get("counters"), dict)
             if is_v2:
                 obs_counters = {
-                    "rpc_rules": {compat_rel: compat_rep["rpc_rules"]} if compat_rep["rpc_rules"] > 0 else {},
-                    "suppress_rules": {compat_rel: compat_rep["suppress_rules"]} if compat_rep["suppress_rules"] > 0 else {},
-                    "notify_arms": {compat_rel: compat_rep["notify_arms"]} if compat_rep["notify_arms"] > 0 else {},
-                    "destiny_rewrites": {compat_rel: compat_rep["destiny_rewrites"]} if compat_rep["destiny_rewrites"] > 0 else {},
-                    "production_lines": {compat_rel: compat_rep["production_lines"]} if compat_rep["production_lines"] > 0 else {},
-                    "sequencer_set_state_rewrites": {seq_rel: seq_cnt} if seq_cnt > 0 else {},
+                    "rpc_rules": compat_pf["rpc_rules"],
+                    "suppress_rules": compat_pf["suppress_rules"],
+                    "notify_arms": compat_pf["notify_arms"],
+                    "destiny_rewrites": compat_pf["destiny_rewrites"],
+                    "production_lines": compat_pf["production_lines"],
+                    "sequencer_set_state_rewrites": seq_pf,
                     "transport_conditionals": transport_conditionals_pf,
                     "direct_layer_test_calls": direct_layer_test_calls_pf,
                     "service_caller_trace_comparisons": service_ct_cmp_pf,
@@ -3828,11 +3996,11 @@ def check_all_ratchets(root, cache_path=None):
                         )
             else:
                 upper_pairs = [
-                    ("max_rpc_rules", compat_rep["rpc_rules"]),
-                    ("max_suppress_rules", compat_rep["suppress_rules"]),
-                    ("max_notify_arms", compat_rep["notify_arms"]),
-                    ("max_destiny_rewrites", compat_rep["destiny_rewrites"]),
-                    ("max_production_lines", compat_rep["production_lines"]),
+                    ("max_rpc_rules", sum(compat_pf["rpc_rules"].values())),
+                    ("max_suppress_rules", sum(compat_pf["suppress_rules"].values())),
+                    ("max_notify_arms", sum(compat_pf["notify_arms"].values())),
+                    ("max_destiny_rewrites", sum(compat_pf["destiny_rewrites"].values())),
+                    ("max_production_lines", sum(compat_pf["production_lines"].values())),
                     ("max_transport_conditionals", sum(transport_conditionals_pf.values())),
                     ("max_direct_layer_test_calls", sum(direct_layer_test_calls_pf.values())),
                     ("max_service_caller_trace_comparisons", sum(service_ct_cmp_pf.values())),
@@ -3853,7 +4021,7 @@ def check_all_ratchets(root, cache_path=None):
 
             # Allowlist sets enforce subset-only (`observed <= allowed`): deletions never collide (#1538).
             exp_rules = set(cr.get("known_rules", ()))
-            added_rules = sorted(compat_rep["known_rules"] - exp_rules)
+            added_rules = sorted(compat_known_rules - exp_rules)
             if added_rules:
                 violations.append((
                     "RATCHET_CLIENT_COMPAT",
@@ -3866,12 +4034,16 @@ def check_all_ratchets(root, cache_path=None):
             if added_svc:
                 violations.append((
                     "RATCHET_CLIENT_COMPAT",
-                    "New caller_trace usage appeared in crates/eve-server/src/services/: %s" % added_svc[:10],
+                    "New caller_trace usage appeared in server services/: %s" % added_svc[:10],
                     compat_ratchet_rel,
                     1,
                 ))
             allowed_it = set(cr.get("allowed_it_dispatch_rpc_files", ()))
-            disallowed_it = sorted(it_dispatch_files - allowed_it)
+            disallowed_it = sorted(
+                entry
+                for entry in it_dispatch_files
+                if not _it_dispatch_entry_allowed(entry, it_dispatch_repo_paths.get(entry), allowed_it)
+            )
             if disallowed_it:
                 violations.append((
                     "RATCHET_CLIENT_COMPAT",
