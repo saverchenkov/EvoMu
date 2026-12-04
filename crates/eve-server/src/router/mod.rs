@@ -38,6 +38,7 @@ pub mod rpc_args;
 pub mod rpc_fault_policy;
 pub mod rpc_read_set;
 pub mod rpc_registry;
+pub mod service_runtime_state;
 pub mod session;
 pub mod session_transition;
 pub mod slash_registry;

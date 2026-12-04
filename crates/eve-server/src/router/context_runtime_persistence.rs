@@ -13,7 +13,8 @@ use super::context::{
     ServerContext,
 };
 use crate::services::combat_crimewatch::{EncounterWaveDirector, ExtendedNpcEntity};
-use crate::services::fleet_social::fleet_social_fleets::{FleetAdvertState, FleetSetupRecord};
+use crate::router::service_runtime_state::FleetAdvertState;
+use eve_db::FleetSetupRecord;
 use crate::services::fleet_social::fleet_social_persistence::{
     hydrate_social_state_from_db, persist_social_state,
 };

@@ -171,7 +171,7 @@ pub(crate) fn collect_switched_char_same_scene_item_specs(
     changes: &ChangeSet,
     sde: &SdeRegistry,
     suppressed_effects: &TxItemEffectKeys,
-    active_fuel_reserves: &crate::services::tactical_modules::ActiveFuelReserveTracker,
+    active_fuel_reserves: &crate::router::service_runtime_state::ActiveFuelReserveTracker,
 ) -> SwitchedCommitBatch {
     if changes.items.is_empty() {
         return SwitchedCommitBatch::default();

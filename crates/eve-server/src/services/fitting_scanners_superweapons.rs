@@ -5,117 +5,15 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
 
 /// Canonical V24 `dbuffCollectionID` representing Upwell structure tether invulnerability (`CMB-74`).
 pub(crate) const DBUFF_TETHER_INVULNERABILITY_ID: i64 = 60;
 /// Sliding TTL (`1 hour`) reported for persistent system-wide / tether dbuff entries (`CMB-74`).
 pub(crate) const SYSTEM_EFFECT_DBUFF_TTL_SECS: u64 = 3_600;
 
-#[derive(Debug, Clone)]
-pub struct ActiveDbuffEntry {
-    pub dbuff_id: u32,
-    pub value: f64,
-    pub expires_at_unix: u64,
-    pub source_module_id: i64,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct HackingSessionState {
-    pub container_id: i64,
-    pub analyzer_module_id: i64,
-    pub virus_coherence: f64,
-    pub virus_strength: f64,
-    pub core_hp_remaining: f64,
-    pub unlocked: bool,
-}
-
-/// Per-`ServerContext` runtime state for active hacking sessions (`#1583` Track 2).
-#[derive(Debug, Default)]
-pub struct HackingRuntimeState {
-    /// Active hacking minigame state per target `container_id`.
-    pub hacking_states: HashMap<i64, HackingSessionState>,
-    /// Active hacking target `container_id` per `character_id`.
-    pub active_hacking_target_by_char: HashMap<i64, i64>,
-}
-
-/// Per-`ServerContext` runtime state for active ship debuffs (`ship_dbuffs`) and active
-/// hacking sessions (`#1583` Track 2).
-#[derive(Debug, Default)]
-pub struct ScannersSuperweaponsRuntime {
-    ship_dbuffs: RankedRwLock<HashMap<i64, Vec<ActiveDbuffEntry>>, RANK_LEAF>,
-    hacking: RankedRwLock<HackingRuntimeState, RANK_LEAF>,
-}
-
-impl ScannersSuperweaponsRuntime {
-    /// Creates an empty per-context scanner/superweapon runtime state.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Reads per-ship debuffs under a short `RANK_LEAF` guard. Never nest DB or actor locks inside `f`.
-    pub fn with_ship_dbuffs<R>(&self, f: impl FnOnce(&HashMap<i64, Vec<ActiveDbuffEntry>>) -> R) -> R {
-        let guard = self.ship_dbuffs.read().unwrap_or_else(|e| e.into_inner());
-        f(&guard)
-    }
-
-    /// Mutates per-ship debuffs under a short `RANK_LEAF` guard. Never nest DB or actor locks inside `f`.
-    pub fn with_ship_dbuffs_mut<R>(
-        &self,
-        f: impl FnOnce(&mut HashMap<i64, Vec<ActiveDbuffEntry>>) -> R,
-    ) -> R {
-        let mut guard = self.ship_dbuffs.write().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
-    }
-
-    /// Reads active hacking session maps under a short `RANK_LEAF` guard.
-    pub fn with_hacking<R>(&self, f: impl FnOnce(&HackingRuntimeState) -> R) -> R {
-        let guard = self.hacking.read().unwrap_or_else(|e| e.into_inner());
-        f(&guard)
-    }
-
-    /// Mutates active hacking session maps under a short `RANK_LEAF` guard.
-    pub fn with_hacking_mut<R>(&self, f: impl FnOnce(&mut HackingRuntimeState) -> R) -> R {
-        let mut guard = self.hacking.write().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
-    }
-
-    /// Clears `char_id`'s active hacking target and reclaims orphaned `hacking_states` on session
-    /// teardown or disconnect (`#1190`, `#1583` Track 2).
-    pub fn clear_hacking_session_for_char(&self, char_id: i64) {
-        let mut guard = self.hacking.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(target_id) = guard.active_hacking_target_by_char.remove(&char_id) {
-            let still_targeted = guard
-                .active_hacking_target_by_char
-                .values()
-                .any(|&tid| tid == target_id);
-            if !still_targeted {
-                guard.hacking_states.remove(&target_id);
-            }
-        }
-    }
-
-    fn retain_ship_dbuffs(
-        &self,
-        now_unix: u64,
-        mut keep_entry: impl FnMut(&ActiveDbuffEntry) -> bool,
-    ) -> Vec<i64> {
-        let mut guard = self.ship_dbuffs.write().unwrap_or_else(|e| e.into_inner());
-        let mut affected = Vec::new();
-        guard.retain(|&ship_id, entries| {
-            let before = entries.len();
-            entries.retain(|e| e.expires_at_unix > now_unix && keep_entry(e));
-            if entries.len() != before {
-                affected.push(ship_id);
-            }
-            !entries.is_empty()
-        });
-        affected.sort_unstable();
-        affected.dedup();
-        affected
-    }
-}
+pub use crate::router::service_runtime_state::{
+    ActiveDbuffEntry, HackingRuntimeState, HackingSessionState, ScannersSuperweaponsRuntime,
+};
 
 /// Returns the active hacking target `container_id` for `char_id` in `ctx`, if any (`#1583` Track 2).
 pub fn active_hacking_target_for_char(ctx: &ServerContext, char_id: i64) -> Option<i64> {

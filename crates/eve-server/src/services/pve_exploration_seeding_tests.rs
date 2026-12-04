@@ -118,13 +118,26 @@ async fn test_ensure_system_pve_sites_seeded_highsec_lowsec_nullsec_and_wh() {
     let lowsec_sys = sde
         .solar_systems
         .values()
-        .find(|s| s.solar_system_id < 30_100_000 && s.security_status > 0.0 && s.security_status < 0.45)
+        .filter(|s| {
+            s.solar_system_id < 30_100_000
+                && s.region_id != 10_000_070
+                && wormhole_class_for_system(s.solar_system_id).is_none()
+                && s.security_status > 0.0
+                && s.security_status < 0.45
+        })
+        .min_by_key(|s| s.solar_system_id)
         .map(|s| s.solar_system_id)
         .unwrap_or(30_000_142);
     let nullsec_sys = sde
         .solar_systems
         .values()
-        .find(|s| s.solar_system_id < 30_100_000 && s.security_status <= 0.0)
+        .filter(|s| {
+            s.solar_system_id < 30_100_000
+                && s.region_id != 10_000_070
+                && wormhole_class_for_system(s.solar_system_id).is_none()
+                && s.security_status <= 0.0
+        })
+        .min_by_key(|s| s.solar_system_id)
         .map(|s| s.solar_system_id)
         .unwrap_or(30_000_142);
 

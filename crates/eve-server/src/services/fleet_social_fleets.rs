@@ -10,49 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::fleet_social_notify as notify;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct FleetAdvertState {
-    pub(crate) fleet_id: i64,
-    pub(crate) leader_id: i64,
-    pub(crate) fleet_name: String,
-    pub(crate) description: String,
-    pub(crate) solar_system_id: u32,
-    pub(crate) invite_scope: u8,
-    pub(crate) auto_join: bool,
-    pub(crate) min_standing: f64,
-    pub(crate) min_security: f64,
-    pub(crate) allowed_entities: HashSet<i64>,
-    pub(crate) _created_unix: u64,
-}
-
+pub(crate) use crate::router::service_runtime_state::FleetAdvertState;
+pub use crate::router::service_runtime_state::FleetExtrasState;
 pub(crate) use eve_db::FleetSetupRecord;
-
-#[derive(Clone, Debug, Default)]
-pub struct FleetExtrasState {
-    pub(crate) fleet_names: HashMap<i64, String>,
-    pub(crate) max_sizes: HashMap<i64, u16>,
-    pub(crate) auto_join_squads: HashMap<i64, Option<i64>>,
-    /// `(fleetID, inviteeID)` -> `(wingID, squadID, role, inviterID)`.
-    pub(crate) invite_details: HashMap<(i64, i64), (i64, i64, FleetRole, i64)>,
-    /// `(fleetID, inviteeID)` -> `invited_at_unix`.
-    pub(crate) invite_timestamps: HashMap<(i64, i64), u64>,
-    /// `character_id` -> `disconnected_at_unix`.
-    pub(crate) disconnected_members: HashMap<i64, u64>,
-    pub(crate) adverts: HashMap<i64, FleetAdvertState>,
-    pub(crate) watchlist: HashMap<i64, HashSet<i64>>,
-    pub(crate) target_tags: HashMap<i64, HashMap<i64, String>>,
-    pub(crate) options: HashMap<i64, PyRep>,
-    pub(crate) wing_squad_hierarchy: HashMap<i64, (Vec<i64>, Vec<i64>)>,
-    pub(crate) join_requests: HashMap<i64, HashSet<i64>>,
-    pub voice_enabled: HashMap<i64, bool>,
-    pub loot_logging: HashMap<i64, bool>,
-    pub(crate) watchlist_loaded: bool,
-    pub(crate) saved_setups: HashMap<i64, HashMap<String, FleetSetupRecord>>,
-    pub(crate) stored_formations: HashMap<i64, (i64, f64, f64)>,
-    pub(crate) broadcast_filters: HashMap<i64, HashSet<String>>,
-    pub(crate) last_broadcast: HashMap<i64, (u64, String, i64, i64, Option<i64>)>,
-    pub(crate) broadcast_history: HashMap<i64, Vec<(u64, i64, String, i64, Option<i64>, Option<i64>)>>,
-}
 
 /// Cross-crate accessor for `eve-esi` tests without adding `runtime -> social` layer edges.
 #[doc(hidden)]

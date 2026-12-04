@@ -5,7 +5,7 @@
 use super::*;
 use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
 use eve_proto::PyRep;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[test]
 fn landing_pads_sde_launchers_ballpark_and_horizon_siege_state_machine() {

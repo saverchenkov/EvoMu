@@ -24,71 +24,7 @@ use std::collections::HashMap;
 
 pub use eve_db::LoadServiceState;
 
-/// Cluster management and shutdown state tracked on `ServerContext`.
-#[derive(Debug, Clone)]
-pub struct MachoClusterState {
-    pub shutdown_in_progress: bool,
-    pub shutdown_reason: Option<String>,
-    pub shutdown_timeout_seconds: Option<i64>,
-    pub shutdown_graceful: Option<bool>,
-    pub origin_node_id: Option<i64>,
-    pub shutdown_complete_nodes: Vec<i64>,
-    pub clients_terminated: bool,
-    pub termination_reason: Option<String>,
-    pub connection_properties: HashMap<String, PyRep>,
-    pub cluster_mode: String,
-    pub cluster_name: String,
-    pub polaris_address: String,
-    pub node_addresses: HashMap<String, i64>,
-    pub calls_received: HashMap<String, i64>,
-    pub calls_sent: HashMap<String, i64>,
-    pub notifications_received: HashMap<String, i64>,
-    pub notifications_sent: HashMap<String, i64>,
-}
-
-impl Default for MachoClusterState {
-    fn default() -> Self {
-        let mut props = HashMap::new();
-        props.insert("internaladdress".to_string(), PyRep::String("127.0.0.1:26000".into()));
-        props.insert("vipMode".to_string(), PyRep::Bool(false));
-
-        let mut node_addresses = HashMap::new();
-        node_addresses.insert("127.0.0.1:26000".to_string(), 1);
-        node_addresses.insert("127.0.0.1".to_string(), 1);
-        node_addresses.insert("localhost:26000".to_string(), 1);
-        node_addresses.insert("localhost".to_string(), 1);
-        node_addresses.insert("127.0.0.1:26001".to_string(), 2);
-
-        let mut calls_received = HashMap::new();
-        calls_received.insert("machoNet".to_string(), 1);
-        let mut calls_sent = HashMap::new();
-        calls_sent.insert("machoNet".to_string(), 1);
-        let mut notifications_received = HashMap::new();
-        notifications_received.insert("machoNet".to_string(), 1);
-        let mut notifications_sent = HashMap::new();
-        notifications_sent.insert("machoNet".to_string(), 1);
-
-        Self {
-            shutdown_in_progress: false,
-            shutdown_reason: None,
-            shutdown_timeout_seconds: None,
-            shutdown_graceful: None,
-            origin_node_id: None,
-            shutdown_complete_nodes: Vec::new(),
-            clients_terminated: false,
-            termination_reason: None,
-            connection_properties: props,
-            cluster_mode: "LIVE".to_string(),
-            cluster_name: "TRANQUILITY".to_string(),
-            polaris_address: "127.0.0.1".to_string(),
-            node_addresses,
-            calls_received,
-            calls_sent,
-            notifications_received,
-            notifications_sent,
-        }
-    }
-}
+pub use crate::router::service_runtime_state::MachoClusterState;
 
 /// Retrieve a snapshot of cluster state from the server context.
 pub fn get_cluster_state(ctx: &ServerContext) -> MachoClusterState {

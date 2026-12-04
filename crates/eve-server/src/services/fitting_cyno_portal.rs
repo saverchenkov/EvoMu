@@ -20,7 +20,6 @@ use eve_sde::classification::{
 use eve_sde::{attr_ids, AttributeId, TypeId};
 use glam::DVec3;
 use std::collections::HashMap;
-use std::sync::RwLock;
 
 #[path = "fitting_conduit_jump.rs"]
 pub(crate) mod fitting_conduit_jump;
@@ -48,17 +47,9 @@ const ATTR_JUMP_PORTAL_PASSENGER_REQUIRED_ATTR: AttributeId = 3318;
 const ATTR_IS_INDY_CONDUIT_PASSENGER: AttributeId = 3324;
 const CYNO_EFFECT_NAME: &str = "cynosuralGeneration";
 
-/// An active cynosural field lit by a fleet member's module (`OnFleetJumpBeaconModuleChange`).
-#[derive(Debug, Clone)]
-pub(crate) struct FleetModuleBeacon {
-    pub beacon_id: i64,
-    pub char_id: i64,
-    pub ship_id: i64,
-    pub beacon_type_id: TypeId,
-    pub solar_system_id: u32,
-    pub position: DVec3,
-    pub expires_at_unix: u64,
-}
+pub(crate) use crate::router::service_runtime_state::{
+    ActiveJumpBridge, CynoPortalSlot, CynoPortalState, FleetModuleBeacon,
+};
 
 pub fn is_ship_cyno_active(ctx: &ServerContext, ship_id: i64) -> bool {
     if eve_db::lock_rank::held_lock_ranks()
@@ -84,32 +75,7 @@ pub fn is_ship_cyno_active(ctx: &ServerContext, ship_id: i64) -> bool {
     false
 }
 
-/// An open jump portal (bridge) from a Titan / Black Ops / Rorqual to a fleet module beacon.
-#[derive(Debug, Clone)]
-pub(crate) struct ActiveJumpBridge {
-    pub bridger_char_id: i64,
-    pub bridger_ship_id: i64,
-    pub portal_module_id: i64,
-    pub portal_module_type_id: TypeId,
-    pub origin_system_id: u32,
-    pub beacon: FleetModuleBeacon,
-    pub distance_ly: f64,
-    pub expires_at_unix: u64,
-    pub portal_ball_id: i64,
-}
 
-#[derive(Default)]
-pub(crate) struct CynoPortalSlot {
-    pub(crate) state: RwLock<CynoPortalState>,
-}
-
-#[derive(Default)]
-pub(crate) struct CynoPortalState {
-    pub(crate) beacons: HashMap<i64, FleetModuleBeacon>,
-    destroyed_beacons: HashMap<i64, FleetModuleBeacon>,
-    bridges: HashMap<i64, ActiveJumpBridge>,
-    beacon_cycles: HashMap<i64, (u32, i64)>,
-}
 
 pub(super) fn drain_expired_beacons(
     st: &mut CynoPortalState,
@@ -171,8 +137,6 @@ pub(crate) fn effective_beacon_field_type(ctx: &ServerContext, beacon_type_id: T
     }
 }
 
-const CYNO_PORTAL_STATE_SLOT_KEY: &str = "fitting_cyno_portal_state";
-
 pub fn on_cyno_ship_destroyed(ctx: &ServerContext, ship_id: i64) {
     let now = ctx.now_unix_secs();
     let slot = cyno_state(ctx);
@@ -220,10 +184,6 @@ pub fn on_cyno_ship_destroyed(ctx: &ServerContext, ship_id: i64) {
             }
         }
     }
-}
-
-pub(crate) fn init_cyno_portal_slot(db: &eve_db::WorldRepository) -> std::sync::Arc<CynoPortalSlot> {
-    db.get_or_init_transient_runtime_slot(CYNO_PORTAL_STATE_SLOT_KEY, CynoPortalSlot::default)
 }
 
 pub(crate) fn cyno_state(ctx: &ServerContext) -> std::sync::Arc<CynoPortalSlot> {

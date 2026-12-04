@@ -80,18 +80,7 @@ fn take_char_hook_from<T>(
 }
 
 #[cfg(any(test, feature = "testkit"))]
-pub type PreTakeBallHook = Box<
-    dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-        + Send
-        + 'static,
->;
-
-#[cfg(any(test, feature = "testkit"))]
-#[derive(Default)]
-pub(crate) struct StargateJumpTestHooks {
-    pub(crate) pre_take_ball: Mutex<HashMap<i64, PreTakeBallHook>>,
-    pub(crate) post_dest_spawn: Mutex<HashMap<i64, PreTakeBallHook>>,
-}
+pub use crate::router::service_runtime_state::PreTakeBallHook;
 
 #[cfg(test)]
 static POST_TAKE_BALL_HOOKS: OnceLock<Mutex<HashMap<(u64, i64), PreTakeBallHook>>> =
