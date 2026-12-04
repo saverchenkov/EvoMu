@@ -33,7 +33,7 @@ pub const FLEET_DISCONNECT_GRACE_SECS: u64 = 120;
 /// Bounded lifetime (seconds) of a pending fleet invitation before automatic expiry (`SO-2`).
 pub const FLEET_INVITE_EXPIRY_SECS: u64 = 120;
 
-fn fleet_role_to_i64(role: FleetRole) -> i64 {
+pub(crate) fn fleet_role_to_i64(role: FleetRole) -> i64 {
     match role {
         FleetRole::FleetCommander => 1,
         FleetRole::WingCommander => 2,
@@ -106,6 +106,17 @@ pub fn sync_fleet_watchlist_to_db(ctx: &ServerContext) {
     let map = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner()).watchlist.clone();
     ctx.db.with_mut_snapshot(|snap| {
         snap.fleet_and_social_ops.fleet_watchlist = map;
+    });
+}
+
+pub fn sync_fleet_options_to_db(ctx: &ServerContext) {
+    let (voice, loot) = {
+        let ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
+        (ex.voice_enabled.clone(), ex.loot_logging.clone())
+    };
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.fleet_and_social_ops.fleet_voice_enabled = voice;
+        snap.fleet_and_social_ops.fleet_loot_logging = loot;
     });
 }
 

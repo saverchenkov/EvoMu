@@ -7,9 +7,11 @@
 use crate::router::notify_registry::{OnDisapprovalTimerUpdate, OnNpcTimerUpdate};
 use crate::router::{NotificationTarget, ServerContext};
 use super::wallet_services_ext::sweep_expired_raffles;
-use super::wallet_serverops::process_due_automatic_bills;
 use eve_db::clock::SimFileTime;
-use eve_db::{CharacterMilestoneState, MarketHistoryDayRecord, PersistedCrimeWatchState, WorldStateSnapshot};
+use eve_db::{
+    CharacterMilestoneState, IskCents, MarketHistoryDayRecord, PersistedCrimeWatchState,
+    WorldStateSnapshot,
+};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{is_solar_system_id, is_void_system, type_ids};
@@ -83,6 +85,393 @@ pub fn apply_adm_scaled_vulnerability_window_in_snap(
     snap.structure_vulnerability_windows
         .insert(hub_id, (start_sec, end_sec));
     Some((start_sec, end_sec))
+}
+
+/// Broadcasts `OnSolarSystemDevIndexChanged` notification (single solarsystemID payload matching V24 client expectation).
+pub fn emit_dev_index_changed(ctx: &ServerContext, sys_id: u32) {
+    ctx.emit_typed(
+        NotificationTarget::SolarSystem(sys_id),
+        crate::router::notify_registry::OnSolarSystemDevIndexChanged {
+            solar_system_id: i64::from(sys_id),
+        },
+    );
+}
+
+/// Prunes all offline fleet members, pending invites, empty fleets, and offline Local chat members
+/// on server startup/restart (`hydrate_social_state_from_db`) and daily downtime.
+pub fn prune_offline_fleets_and_channels(ctx: &ServerContext) {
+    {
+        let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
+        ex.disconnected_members.clear();
+        ex.invite_timestamps.clear();
+        ex.invite_details.clear();
+    }
+    let char_users: Vec<(i64, u64, Option<i64>)> = ctx.db.with_snapshot(|snap| {
+        snap.characters
+            .values()
+            .map(|c| (c.character_id, c.user_id, c.fleet_id))
+            .collect()
+    });
+    let online_chars: std::collections::HashSet<i64> = char_users
+        .iter()
+        .copied()
+        .filter(|&(cid, uid, _)| ctx.is_character_online(cid, uid))
+        .map(|(cid, _, _)| cid)
+        .collect();
+    let disbanded_fids: Vec<i64> = ctx.db.with_mut_snapshot(|snap| {
+        let mut to_remove = Vec::new();
+        for (&fid, fleet) in snap.fleets.iter_mut() {
+            fleet.invites.clear();
+            fleet.members.retain(|cid| online_chars.contains(cid));
+            fleet.member_details.retain(|cid, _| online_chars.contains(cid));
+            for w in fleet.wing_details.values_mut() {
+                if w.commander_id.is_some_and(|cid| !online_chars.contains(&cid)) {
+                    w.commander_id = None;
+                }
+            }
+            for s in fleet.squad_details.values_mut() {
+                if s.commander_id.is_some_and(|cid| !online_chars.contains(&cid)) {
+                    s.commander_id = None;
+                }
+            }
+            if fleet.members.is_empty() && fleet.member_details.is_empty() {
+                to_remove.push(fid);
+            } else if !online_chars.contains(&fleet.boss_id) {
+                if let Some(next_boss) = fleet
+                    .member_details
+                    .values()
+                    .min_by_key(|m| {
+                        (
+                            crate::services::notify_emitters_fleet_combat::fleet_role_to_i64(m.role),
+                            m.character_id,
+                        )
+                    })
+                    .map(|m| m.character_id)
+                    .or_else(|| fleet.members.first().copied())
+                {
+                    fleet.boss_id = next_boss;
+                    if let Some(m) = fleet.member_details.get_mut(&next_boss) {
+                        m.job |= crate::domain::fleets::FLEET_JOB_CREATOR;
+                    }
+                }
+            }
+        }
+        for &fid in &to_remove {
+            snap.fleets.remove(&fid);
+            snap.chat_channels.remove(&format!("fleetid:{fid}"));
+        }
+        // Clear `ch.fleet_id` for characters whose fleet was pruned or who were removed as offline
+        // so stale DB character hints never linger after server restart or downtime (`AUTHZ-52`).
+        // Reuse `char_users` + point `get_mut` to avoid adding a second full-table walk on
+        // `snap.characters` (`full_table_walk_ratchet.character_table_walks`).
+        for &(cid, _, old_fid) in &char_users {
+            if let Some(fid) = old_fid {
+                let still_in_live_fleet = snap.fleets.get(&fid).is_some_and(|f| {
+                    f.members.contains(&cid) || f.member_details.contains_key(&cid)
+                });
+                if !still_in_live_fleet {
+                    if let Some(ch) = snap.characters.get_mut(&cid) {
+                        if ch.fleet_id == Some(fid) {
+                            ch.fleet_id = None;
+                        }
+                    }
+                }
+            }
+        }
+        for chan in snap.chat_channels.values_mut() {
+            if chan.channel_id.starts_with("solarsystemid2:") {
+                chan.members.retain(|cid| online_chars.contains(cid));
+            } else if chan.channel_id.starts_with("fleetid:") {
+                chan.members.retain(|cid| online_chars.contains(cid));
+            }
+        }
+        to_remove
+    });
+    if !disbanded_fids.is_empty() {
+        {
+            let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
+            for fid in disbanded_fids {
+                ex.adverts.remove(&fid);
+                ex.fleet_names.remove(&fid);
+                ex.max_sizes.remove(&fid);
+                ex.auto_join_squads.remove(&fid);
+                ex.join_requests.remove(&fid);
+                ex.voice_enabled.remove(&fid);
+                ex.loot_logging.remove(&fid);
+            }
+        }
+        crate::services::notify_emitters_fleet_combat::sync_fleet_join_requests_to_db(ctx);
+        crate::services::notify_emitters_fleet_combat::sync_fleet_options_to_db(ctx);
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CorpBillRecord {
+    pub bill_id: i64,
+    pub bill_type_id: i64,
+    pub debtor_id: i64,
+    pub creditor_id: i64,
+    pub amount_cents: i64,
+    pub due_unix: u64,
+    pub interest: f64,
+    pub external_id: i64,
+    pub external_id2: i64,
+    pub paid: bool,
+    pub paid_by_division: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CorpAutoPaySettings {
+    pub division_id: u16,
+    pub enabled_bill_types: BTreeMap<i64, bool>,
+}
+
+pub(crate) fn bill_note_id(bill_id: i64) -> i64 {
+    -(7_100_000_000_000_i64.saturating_add(bill_id.abs()))
+}
+
+pub(crate) fn autopay_note_id(corp_id: i64) -> i64 {
+    -(7_200_000_000_000_i64.saturating_add(corp_id.abs()))
+}
+
+/// Processes due corporation bills whose `bill_type_id` has automatic payment enabled.
+pub fn process_due_automatic_bills(ctx: &ServerContext) -> usize {
+    let now = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        let bills: Vec<CorpBillRecord> = snap
+            .owner_notes
+            .values()
+            .filter(|n| n.character_id == -71)
+            .filter_map(|n| serde_json::from_str::<CorpBillRecord>(&n.note).ok())
+            .filter(|b| !b.paid && b.due_unix <= now)
+            .collect();
+        let mut paid_count = 0;
+        for mut bill in bills {
+            let ap_nid = autopay_note_id(bill.debtor_id);
+            let Some(ap_note) = snap.owner_notes.get(&ap_nid) else {
+                continue;
+            };
+            let Ok(ap) = serde_json::from_str::<CorpAutoPaySettings>(&ap_note.note) else {
+                continue;
+            };
+            if !ap.enabled_bill_types.get(&bill.bill_type_id).copied().unwrap_or(false) {
+                continue;
+            }
+            let div_key = ap.division_id.clamp(1000, 1006);
+            let div_id = u8::try_from(div_key - 999).unwrap_or(1);
+            let amt = IskCents(bill.amount_cents);
+            let Some(corp) = snap.corporations.get_mut(&bill.debtor_id) else {
+                continue;
+            };
+            let Some(debtor_bal) = corp.debit_division(div_id, amt) else {
+                continue;
+            };
+            snap.append_journal(
+                bill.debtor_id,
+                "BillPayment",
+                amt,
+                debtor_bal,
+                format!("Automatic payment of bill {}", bill.bill_id),
+            );
+            if let Some(cred) = snap.corporations.get_mut(&bill.creditor_id) {
+                cred.credit_division(1, amt);
+            }
+            bill.paid = true;
+            bill.paid_by_division = Some(div_key);
+            save_json_note(
+                snap,
+                bill_note_id(bill.bill_id),
+                -71,
+                bill.bill_id,
+                format!("bill:{}", bill.bill_id),
+                &bill,
+                now,
+            );
+            paid_count += 1;
+        }
+        paid_count
+    })
+}
+
+pub fn notify_contract(ctx: &ServerContext, char_id: i64, event: &str, cid: i64) {
+    match event {
+        "OnContractCreated" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractCreated,
+            );
+        }
+        "OnContractAssigned" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractAssigned { contract_id: cid },
+            );
+        }
+        "OnContractAccepted" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractAccepted { contract_id: cid },
+            );
+        }
+        "OnContractCompleted" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractCompleted { contract_id: cid },
+            );
+        }
+        "OnContractOutbid" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractOutbid { contract_id: cid },
+            );
+        }
+        "OnContractBuyout" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractBuyout { contract_id: cid },
+            );
+        }
+        "OnContractFailed" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractFailed { contract_id: cid },
+            );
+        }
+        "OnContractRejected" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractRejected { contract_id: cid },
+            );
+        }
+        "OnShowContract" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnShowContract { contract_id: cid },
+            );
+        }
+        "OnContractCacheCleared" => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnContractCacheCleared,
+            );
+        }
+        other => {
+            debug_assert!(false, "unhandled contract notification event: {other}");
+        }
+    }
+}
+
+pub(crate) fn push_contract_party_chars(
+    snap: &WorldStateSnapshot,
+    entity_id: i64,
+    out: &mut Vec<i64>,
+) {
+    if entity_id <= 0 {
+        return;
+    }
+    if snap.characters.contains_key(&entity_id) {
+        if !out.contains(&entity_id) {
+            out.push(entity_id);
+        }
+    } else if let Some(corp) = snap.corporations.get(&entity_id) {
+        for &cid in &corp.members {
+            if snap.characters.contains_key(&cid) && !out.contains(&cid) {
+                out.push(cid);
+            }
+        }
+        for ch in snap.characters.characters_by_corporation(entity_id) {
+            if !out.contains(&ch.character_id) {
+                out.push(ch.character_id);
+            }
+        }
+    }
+}
+
+/// Resolves all due expired contracts (`Outstanding` / `InProgress` with `expiration_unix <= now_unix`)
+/// and emits `OnContractExpired`, `OnContractFailed`, `OnContractCompleted`, `OnAccountChange`, and
+/// `OnItemChange` notifications to all affected parties (`#736`).
+pub fn sweep_expired_contracts_and_notify(ctx: &ServerContext, now_unix: u64) -> usize {
+    let has_due = ctx.db.with_snapshot(|snap| {
+        snap.contracts.values().any(|c| {
+            matches!(c.status.as_str(), "Outstanding" | "InProgress")
+                && c.expiration_unix > 0
+                && c.expiration_unix <= now_unix
+        })
+    });
+    if !has_due {
+        return 0;
+    }
+
+    struct ContractNotifyBatch {
+        contract_events: Vec<(i64, &'static str, i64)>,
+        resolved_count: usize,
+    }
+
+    let batch = ctx.db.with_mut_snapshot(|snap| {
+        let mut due_ids: Vec<i64> = snap
+            .contracts
+            .values()
+            .filter(|c| {
+                matches!(c.status.as_str(), "Outstanding" | "InProgress")
+                    && c.expiration_unix > 0
+                    && c.expiration_unix <= now_unix
+            })
+            .map(|c| c.contract_id)
+            .collect();
+        due_ids.sort_unstable();
+
+        let mut contract_events = Vec::new();
+        let mut resolved_count = 0_usize;
+
+        for cid in due_ids {
+            let Some(c_before) = snap.contracts.get(&cid).cloned() else {
+                continue;
+            };
+            let Some(new_status) = snap.resolve_expired_contract(cid, now_unix) else {
+                continue;
+            };
+            resolved_count += 1;
+
+            let event_name = match new_status {
+                "Failed" => "OnContractFailed",
+                "Completed" => "OnContractCompleted",
+                _ => "OnContractCacheCleared",
+            };
+            let mut party_targets = Vec::new();
+            if c_before.issuer_id > 0 {
+                party_targets.push(c_before.issuer_id);
+            }
+            if let Some(aid) = c_before.acceptor_id {
+                push_contract_party_chars(snap, aid, &mut party_targets);
+            }
+            if new_status == "Completed" {
+                if let Some(bid) = c_before.current_bidder_id {
+                    push_contract_party_chars(snap, bid, &mut party_targets);
+                }
+            }
+            for target_id in party_targets {
+                contract_events.push((target_id, event_name, cid));
+            }
+        }
+
+        ContractNotifyBatch {
+            contract_events,
+            resolved_count,
+        }
+    });
+
+    for (target_char, event_name, cid) in batch.contract_events {
+        if event_name == "OnContractCacheCleared" {
+            ctx.emit_typed(
+                NotificationTarget::Character(target_char),
+                crate::router::notify_registry::OnContractCacheCleared,
+            );
+        } else {
+            notify_contract(ctx, target_char, event_name, cid);
+        }
+    }
+
+    batch.resolved_count
 }
 
 pub(crate) struct ComputedCrimewatchTimerStates {
@@ -788,22 +1177,30 @@ fn broadcast_sim_clock_rebase_to_space_chars(
     // station sessions have no Ballpark, run hangar timers against `blue.os.GetSimTime()`, and
     // receive any pending rebase via `emit_sim_clock_rebase_on_entry_if_needed` on undock.
     let mut in_space_chars: Vec<i64> = {
-        let candidates: Vec<(i64, u64)> = ctx.db.with_snapshot(|snap| {
-            snap.characters
-                .values()
-                .filter(|c| {
-                    c.solar_system_id == solar_system_id
-                        && c.station_id.is_none()
-                        && c.structure_id.is_none()
-                })
-                .map(|c| (c.character_id, c.user_id))
-                .collect()
-        });
-        candidates
+        let online_cids: Vec<(i64, u64)> = ctx
+            .db
+            .online_sessions_snapshot()
             .into_iter()
-            .filter(|&(cid, uid)| ctx.is_character_online(cid, uid))
-            .map(|(cid, _)| cid)
-            .collect()
+            .filter_map(|(uid, _)| {
+                ctx.db
+                    .get_online_session(uid)
+                    .and_then(|os| os.character_id.map(|cid| (cid, uid)))
+            })
+            .collect();
+        ctx.db.with_snapshot(|snap| {
+            online_cids
+                .into_iter()
+                .filter_map(|(cid, uid)| {
+                    snap.characters.get(&cid).and_then(|c| {
+                        (c.user_id == uid
+                            && c.solar_system_id == solar_system_id
+                            && c.station_id.is_none()
+                            && c.structure_id.is_none())
+                        .then_some(c.character_id)
+                    })
+                })
+                .collect()
+        })
     };
     in_space_chars.sort_unstable();
     in_space_chars.dedup();
@@ -2360,7 +2757,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
 
     let expired_raffles = sweep_expired_raffles(ctx) as i64;
     let auto_paid_bills = process_due_automatic_bills(ctx) as i64;
-    crate::services::fleet_social::fleet_social_notify::prune_offline_fleets_and_channels(ctx);
+    prune_offline_fleets_and_channels(ctx);
     let evacuated_abyssal = if is_1100_utc_window {
         crate::services::pve_special_sites::evacuate_abyssal_pockets_for_downtime(ctx)
     } else {
@@ -2616,9 +3013,9 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
     let expired_orders = expired_order_list.len() as i64;
     emit_expired_order_notifications(ctx, &expired_order_list);
     let expired_contracts =
-        expired_contracts.max(super::contracts_service::sweep_expired_contracts_and_notify(ctx, now) as i64);
+        expired_contracts.max(sweep_expired_contracts_and_notify(ctx, now) as i64);
     for (sys_id, _dev_indices) in changed_sov_notifications {
-        super::sov_services::emit_dev_index_changed(ctx, sys_id);
+        emit_dev_index_changed(ctx, sys_id);
     }
     let fw_captured = crate::services::fw_services::process_pending_fw_captures_on_downtime(ctx) as i64;
 

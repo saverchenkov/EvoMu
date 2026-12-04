@@ -25,6 +25,63 @@ use eve_sde::TypeId;
 use crate::services::notify_emitters_space_dungeons::emit_module_activation_godma_notifications;
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RndResearchEntry {
+    pub agent_id: i64,
+    pub research_type_id: TypeId,
+    pub points_per_day: f64,
+    pub initial_points: f64,
+    pub started_unix: u64,
+}
+
+pub(crate) fn rnd_research_note_id(char_id: i64) -> i64 {
+    -(5_100_000_000_000_i64.saturating_add(char_id.abs()))
+}
+
+pub fn load_rnd_research_entries(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+) -> Vec<RndResearchEntry> {
+    snap.owner_notes
+        .get(&rnd_research_note_id(char_id))
+        .and_then(|n| serde_json::from_str(&n.note).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_rnd_research_entries(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    entries: &[RndResearchEntry],
+) {
+    let nid = rnd_research_note_id(char_id);
+    if let Ok(note) = serde_json::to_string(entries) {
+        snap.owner_notes.insert(
+            nid,
+            eve_db::OwnerNoteRecord {
+                note_id: nid,
+                character_id: -5,
+                item_id: char_id,
+                label: format!("rnd_research:{char_id}"),
+                note,
+                timestamp_unix: 0,
+            },
+        );
+    }
+    snap.char_research_agents.insert(
+        char_id,
+        entries
+            .iter()
+            .map(|e| eve_db::CharacterResearchAgentRecord {
+                agent_id: e.agent_id,
+                skill_type_id: e.research_type_id as u32,
+                started_at_unix: e.started_unix,
+                points_per_day: e.points_per_day,
+                remainder_points: e.initial_points,
+            })
+            .collect(),
+    );
+}
+
 fn is_alpha_avail_notified(snap: &WorldStateSnapshot, char_id: i64) -> bool {
     snap.kv(eve_db::Ns::AlphaAvailNotified)
         .get::<bool>(char_id, "")
@@ -532,7 +589,7 @@ pub fn handle_rnd_buy_datacores(
         ));
     };
     let (item_id, dc_type_id, rem_rp, bal_after_isk) = ctx.db.try_with_mut_snapshot(|snap| {
-        let mut entries = super::agents_missions::load_rnd_research_entries(snap, char_id);
+        let mut entries = load_rnd_research_entries(snap, char_id);
         let Some(entry) = entries.iter_mut().find(|e| e.agent_id == agent_id) else {
             return Err(err(
                 "ResearchNotActive",
@@ -582,7 +639,7 @@ pub fn handle_rnd_buy_datacores(
         let rem_rp = (total_rp - rp_cost).max(0.0);
         entry.initial_points = rem_rp;
         entry.started_unix = now_unix;
-        super::agents_missions::save_rnd_research_entries(snap, char_id, &entries);
+        save_rnd_research_entries(snap, char_id, &entries);
         let granted = crate::domain::items::grant_item_in_snap(
             None,
             snap,

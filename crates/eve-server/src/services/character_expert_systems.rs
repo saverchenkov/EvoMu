@@ -47,24 +47,7 @@ fn save_expert_systems(
     }
 }
 
-/// Returns active, non-expired expert system skills for a character.
-pub fn get_active_expert_system_skills(
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-    now_ft: i64,
-) -> HashMap<u32, u8> {
-    let records = load_expert_systems(snap, char_id);
-    let mut skills = HashMap::new();
-    for rec in records.values() {
-        if rec.expires_at_ft > now_ft {
-            for (&skill_id, &level) in &rec.skills_granted {
-                let entry = skills.entry(skill_id as u32).or_insert(0u8);
-                *entry = (*entry).max(level as u8);
-            }
-        }
-    }
-    skills
-}
+pub use crate::services::jump_clone_names::get_active_expert_system_skills;
 
 /// Removes expired Expert Systems across all characters, notifies affected pilots via
 /// `OnExpertSystemsUpdated`, and pushes updated ship kinematics / `CombatState` to active

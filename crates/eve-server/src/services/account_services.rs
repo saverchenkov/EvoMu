@@ -341,7 +341,7 @@ pub fn sync_subscription(ctx: &ServerContext, uid: u64) -> (u32, u64) {
         return read_only_result;
     }
     for cid in cids_to_catch_up {
-        crate::services::character_skills::catch_up_skill_queue(ctx, cid);
+        crate::services::jump_clone_names::catch_up_skill_queue(ctx, cid);
     }
     let (res_grade, res_exp, changed_grades) = ctx.db.with_mut_snapshot(|snap| {
         let exp = subscription_expiry_for_user(snap, uid);

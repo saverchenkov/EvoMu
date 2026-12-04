@@ -1836,6 +1836,26 @@ pub fn catch_up_skill_queue(ctx: &ServerContext, char_id: i64) {
     }
 }
 
+/// Returns active, non-expired expert system skills for a character.
+pub fn get_active_expert_system_skills(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    now_ft: i64,
+) -> HashMap<u32, u8> {
+    let mut skills = HashMap::new();
+    if let Some(records) = snap.node_graph_state.expert_systems.get(&char_id) {
+        for rec in records.values() {
+            if rec.expires_at_ft > now_ft {
+                for (&skill_id, &level) in &rec.skills_granted {
+                    let entry = skills.entry(skill_id as u32).or_insert(0u8);
+                    *entry = (*entry).max(level as u8);
+                }
+            }
+        }
+    }
+    skills
+}
+
 #[cfg(test)] #[path = "jump_clone_names_tests.rs"] mod jump_clone_names_tests;
 
 #[path = "jump_clone_names_cov_unit_tests.rs"]

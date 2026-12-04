@@ -90,7 +90,7 @@ pub(crate) fn build_bonused_ship_state_from_snap(
             }
             let now_ft = unix_to_filetime(now_unix);
             for (tid, lvl) in
-                crate::services::character_expert_systems::get_active_expert_system_skills(
+                crate::services::jump_clone_names::get_active_expert_system_skills(
                     snap, cid, now_ft,
                 )
             {

@@ -17,8 +17,10 @@ use super::fleet_social_fleets::{ensure_fleet_channel_member, role_to_i64};
 
 pub use crate::services::notify_emitters_fleet_combat::{
     remove_character_from_all_fleets, remove_character_from_fleet, sync_fleet_join_requests_to_db,
-    sync_fleet_watchlist_to_db, FLEET_DISCONNECT_GRACE_SECS, FLEET_INVITE_EXPIRY_SECS,
+    sync_fleet_options_to_db, sync_fleet_watchlist_to_db, FLEET_DISCONNECT_GRACE_SECS,
+    FLEET_INVITE_EXPIRY_SECS,
 };
+pub use crate::services::serverops_cluster::prune_offline_fleets_and_channels;
 pub(crate) use crate::services::notify_emitters_fleet_combat::{emit_leave, member_opt_outs};
 pub use crate::services::notify_emitters_fleet_combat::{
     emit_fleet_member_removed, emit_member_changed, options_keyval,
@@ -481,120 +483,6 @@ pub fn sync_session_fleet(ctx: &ServerContext, session: &mut SessionState, char_
             let _ = ctx.quasar_gateway.on_session_changed(session, ctx.now_unix());
         }
     }
-}
-
-/// Prunes all offline fleet members, pending invites, empty fleets, and offline Local chat members
-/// on server startup/restart (`hydrate_social_state_from_db`) and daily downtime.
-pub fn prune_offline_fleets_and_channels(ctx: &ServerContext) {
-    {
-        let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        ex.disconnected_members.clear();
-        ex.invite_timestamps.clear();
-        ex.invite_details.clear();
-    }
-    let char_users: Vec<(i64, u64, Option<i64>)> = ctx.db.with_snapshot(|snap| {
-        snap.characters
-            .values()
-            .map(|c| (c.character_id, c.user_id, c.fleet_id))
-            .collect()
-    });
-    let online_chars: std::collections::HashSet<i64> = char_users
-        .iter()
-        .copied()
-        .filter(|&(cid, uid, _)| ctx.is_character_online(cid, uid))
-        .map(|(cid, _, _)| cid)
-        .collect();
-    let disbanded_fids: Vec<i64> = ctx.db.with_mut_snapshot(|snap| {
-        let mut to_remove = Vec::new();
-        for (&fid, fleet) in snap.fleets.iter_mut() {
-            fleet.invites.clear();
-            fleet.members.retain(|cid| online_chars.contains(cid));
-            fleet.member_details.retain(|cid, _| online_chars.contains(cid));
-            for w in fleet.wing_details.values_mut() {
-                if w.commander_id.is_some_and(|cid| !online_chars.contains(&cid)) {
-                    w.commander_id = None;
-                }
-            }
-            for s in fleet.squad_details.values_mut() {
-                if s.commander_id.is_some_and(|cid| !online_chars.contains(&cid)) {
-                    s.commander_id = None;
-                }
-            }
-            if fleet.members.is_empty() && fleet.member_details.is_empty() {
-                to_remove.push(fid);
-            } else if !online_chars.contains(&fleet.boss_id) {
-                if let Some(next_boss) = fleet
-                    .member_details
-                    .values()
-                    .min_by_key(|m| (role_to_i64(m.role), m.character_id))
-                    .map(|m| m.character_id)
-                    .or_else(|| fleet.members.first().copied())
-                {
-                    fleet.boss_id = next_boss;
-                    if let Some(m) = fleet.member_details.get_mut(&next_boss) {
-                        m.job |= FLEET_JOB_CREATOR;
-                    }
-                }
-            }
-        }
-        for &fid in &to_remove {
-            snap.fleets.remove(&fid);
-            snap.chat_channels.remove(&format!("fleetid:{fid}"));
-        }
-        // Clear `ch.fleet_id` for characters whose fleet was pruned or who were removed as offline
-        // so stale DB character hints never linger after server restart or downtime (`AUTHZ-52`).
-        // Reuse `char_users` + point `get_mut` to avoid adding a second full-table walk on
-        // `snap.characters` (`full_table_walk_ratchet.character_table_walks`).
-        for &(cid, _, old_fid) in &char_users {
-            if let Some(fid) = old_fid {
-                let still_in_live_fleet = snap.fleets.get(&fid).is_some_and(|f| {
-                    f.members.contains(&cid) || f.member_details.contains_key(&cid)
-                });
-                if !still_in_live_fleet {
-                    if let Some(ch) = snap.characters.get_mut(&cid) {
-                        if ch.fleet_id == Some(fid) {
-                            ch.fleet_id = None;
-                        }
-                    }
-                }
-            }
-        }
-        for chan in snap.chat_channels.values_mut() {
-            if chan.channel_id.starts_with("solarsystemid2:") {
-                chan.members.retain(|cid| online_chars.contains(cid));
-            } else if chan.channel_id.starts_with("fleetid:") {
-                chan.members.retain(|cid| online_chars.contains(cid));
-            }
-        }
-        to_remove
-    });
-    if !disbanded_fids.is_empty() {
-        {
-            let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-            for fid in disbanded_fids {
-                ex.adverts.remove(&fid);
-                ex.fleet_names.remove(&fid);
-                ex.max_sizes.remove(&fid);
-                ex.auto_join_squads.remove(&fid);
-                ex.join_requests.remove(&fid);
-                ex.voice_enabled.remove(&fid);
-                ex.loot_logging.remove(&fid);
-            }
-        }
-        sync_fleet_join_requests_to_db(ctx);
-        sync_fleet_options_to_db(ctx);
-    }
-}
-
-pub fn sync_fleet_options_to_db(ctx: &ServerContext) {
-    let (voice, loot) = {
-        let ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        (ex.voice_enabled.clone(), ex.loot_logging.clone())
-    };
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.fleet_and_social_ops.fleet_voice_enabled = voice;
-        snap.fleet_and_social_ops.fleet_loot_logging = loot;
-    });
 }
 
 pub fn get_fleet_options(ctx: &ServerContext, fleet_id: i64) -> (bool, bool) {
