@@ -4,15 +4,355 @@
 
 #![forbid(unsafe_code)]
 
+use crate::router::notify_registry::{OnDisapprovalTimerUpdate, OnNpcTimerUpdate};
 use crate::router::{NotificationTarget, ServerContext};
-use super::wallet_services_ext::{save_json_note, sweep_expired_raffles};
+use super::wallet_services_ext::sweep_expired_raffles;
 use super::wallet_serverops::process_due_automatic_bills;
-use eve_db::{CharacterMilestoneState, MarketHistoryDayRecord, WorldStateSnapshot};
+use eve_db::clock::SimFileTime;
+use eve_db::{CharacterMilestoneState, MarketHistoryDayRecord, PersistedCrimeWatchState, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::{is_solar_system_id, is_void_system};
+use eve_sde::classification::{is_solar_system_id, is_void_system, type_ids};
 use eve_sde::{SolarSystemId, TypeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+fn save_json_note<T: serde::Serialize>(
+    snap: &mut WorldStateSnapshot,
+    note_id: i64,
+    owner_tag: i64,
+    item_id: i64,
+    label: String,
+    val: &T,
+    now_unix: u64,
+) {
+    if let Ok(note) = serde_json::to_string(val) {
+        snap.owner_notes.insert(
+            note_id,
+            eve_db::OwnerNoteRecord {
+                note_id,
+                character_id: owner_tag,
+                item_id,
+                label,
+                note,
+                timestamp_unix: now_unix,
+            },
+        );
+    }
+}
+
+fn calculate_adm_from_indices(mil_idx: u8, ind_idx: u8, strat_idx: u8) -> f64 {
+    const MIL_IND_BONUS: [f64; 6] = [0.0, 0.6, 1.2, 1.7, 2.1, 2.5];
+    const STRAT_BONUS: [f64; 6] = [0.0, 0.4, 0.6, 0.8, 0.9, 1.0];
+    let mil_b = MIL_IND_BONUS[usize::from(mil_idx.min(5))];
+    let ind_b = MIL_IND_BONUS[usize::from(ind_idx.min(5))];
+    let strat_b = STRAT_BONUS[usize::from(strat_idx.min(5))];
+    ((1.0 + mil_b + ind_b + strat_b).clamp(1.0, 6.0) * 10.0).round() / 10.0
+}
+
+fn adm_for_system(snap: &WorldStateSnapshot, sys_id: u32) -> f64 {
+    snap.system_states
+        .get(&sys_id)
+        .map(|s| calculate_adm_from_indices(s.military_index, s.industrial_index, s.strategic_index))
+        .unwrap_or(1.0)
+        .clamp(1.0, 6.0)
+}
+
+/// Computes daily Sovereignty Hub vulnerability duration `18h / ADM` (`3h` at ADM 6.0 up to `18h` at ADM 1.0).
+pub fn compute_adm_vulnerability_seconds(adm: f64) -> u64 {
+    let clamped = adm.clamp(1.0, 6.0);
+    ((18.0 * 3_600.0) / clamped).round() as u64
+}
+
+/// Applies ADM-scaled vulnerability window `(start_sec, end_sec)` around `center_hour_utc` when
+/// `structureVulnerability.UpdateReinforceTimesFromClient` targets a Sovereignty Hub.
+pub fn apply_adm_scaled_vulnerability_window_in_snap(
+    snap: &mut WorldStateSnapshot,
+    hub_id: i64,
+    center_hour_utc: u32,
+) -> Option<(u64, u64)> {
+    let sys_id = snap.structures.get(&hub_id)?.solar_system_id;
+    let adm = adm_for_system(snap, sys_id);
+    let dur = compute_adm_vulnerability_seconds(adm);
+    let center_sec = u64::from(center_hour_utc % 24) * 3_600;
+    let half = dur / 2;
+    let start_sec = (center_sec + 86_400 - (half % 86_400)) % 86_400;
+    let end_sec = (start_sec + dur) % 86_400;
+    snap.sov_runtime
+        .adm_vulnerability_windows
+        .insert(hub_id, (start_sec, end_sec));
+    snap.structure_vulnerability_windows
+        .insert(hub_id, (start_sec, end_sec));
+    Some((start_sec, end_sec))
+}
+
+pub(crate) struct ComputedCrimewatchTimerStates {
+    pub(crate) timers: [(i64, Option<SimFileTime>); 5],
+    sigs: (i64, i64, i64, i64, i64),
+    next_trig: [u64; 5],
+    prev_opt: Option<(i64, i64, i64, i64, i64)>,
+}
+
+impl Default for ComputedCrimewatchTimerStates {
+    fn default() -> Self {
+        Self {
+            timers: [(0, None), (0, None), (0, None), (0, None), (0, None)],
+            sigs: (0, 0, 0, 0, 0),
+            next_trig: [0; 5],
+            prev_opt: None,
+        }
+    }
+}
+
+pub(crate) fn compute_crimewatch_timer_states(
+    ctx: &ServerContext,
+    char_id: i64,
+    now_unix: u64,
+) -> ComputedCrimewatchTimerStates {
+    let st = ctx.crimewatch.state_of(char_id).unwrap_or_default();
+    compute_crimewatch_timer_states_with_state(ctx, char_id, &st, now_unix)
+}
+
+fn compute_crimewatch_timer_states_with_state(
+    ctx: &ServerContext,
+    char_id: i64,
+    st: &PersistedCrimeWatchState,
+    now_unix: u64,
+) -> ComputedCrimewatchTimerStates {
+    let (npc_exp, dis_exp, prev_opt, trig_at) = ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        (
+            cw.npc_timers.get(&char_id).copied().filter(|&exp| now_unix < exp),
+            cw.disapproval_flags.get(&char_id).copied().filter(|&exp| now_unix < exp),
+            cw.crimewatch_timer_states.get(&char_id).copied(),
+            cw.crimewatch_timer_triggered_at.get(&char_id).copied().unwrap_or([0; 5]),
+        )
+    });
+    let prev = prev_opt.unwrap_or((0, 0, 0, 0, 0));
+    let mut next_trig = trig_at;
+    let eval = |slot: usize, prev_sig: i64, exp: u64, active_c: i64, cd_c: i64, nt: &mut [u64; 5]| -> (i64, Option<SimFileTime>, i64) {
+        let same_exp = (prev_sig >> 40) != 0 && (prev_sig & 0xFF_FFFF_FFFF) as u64 == exp;
+        let c = if same_exp {
+            if now_unix > nt[slot] { cd_c } else { active_c }
+        } else {
+            nt[slot] = now_unix;
+            active_c
+        };
+        let exp_sim = ctx.virtual_unix_expiry_to_sim_filetime_for_char(char_id, exp);
+        (c, Some(exp_sim), (c << 40) | (exp as i64))
+    };
+    let (wc, wv, ws) = if st.is_weapon_timer_active(now_unix) {
+        eval(0, prev.0, st.weapon_timer_until_unix, 101, 102, &mut next_trig)
+    } else { next_trig[0] = 0; (100, None, 100) };
+    let (pc, pv, ps) = if st.is_pvp_active(now_unix) {
+        eval(1, prev.1, st.pvp_timer_until_unix, 201, 202, &mut next_trig)
+    } else { next_trig[1] = 0; (200, None, 200) };
+    let (nc, nv, ns) = if let Some(exp) = npc_exp {
+        eval(2, prev.2, exp, 401, 402, &mut next_trig)
+    } else { next_trig[2] = 0; (400, None, 400) };
+    let (cc, cv, cs) = if st.is_criminal(now_unix) {
+        eval(3, prev.3, st.criminal_flag_until_unix, 301, 303, &mut next_trig)
+    } else if st.is_suspect(now_unix) {
+        eval(3, prev.3, st.suspect_flag_until_unix, 302, 304, &mut next_trig)
+    } else { next_trig[3] = 0; (300, None, 300) };
+    let (dc, dv, ds) = if let Some(exp) = dis_exp {
+        eval(4, prev.4, exp, 501, 502, &mut next_trig)
+    } else { next_trig[4] = 0; (500, None, 500) };
+    ComputedCrimewatchTimerStates {
+        timers: [(wc, wv), (pc, pv), (nc, nv), (cc, cv), (dc, dv)],
+        sigs: (ws, ps, ns, cs, ds),
+        next_trig,
+        prev_opt,
+    }
+}
+
+/// Pushes `OnWeaponsTimerUpdate`, `OnPvpTimerUpdate`, `OnNpcTimerUpdate`, and `OnCriminalTimerUpdate`
+/// (`(state, expiryTime)` with Windows `SimFileTime` expiry) to `char_id` on timer state changes (`feat:crimewatch.crimewatch-states`).
+pub fn emit_crimewatch_timer_notifications(ctx: &ServerContext, char_id: i64, now_unix: u64) {
+    let st = ctx.crimewatch.state_of(char_id).unwrap_or_default();
+    emit_crimewatch_timer_notifications_with_state(ctx, char_id, &st, now_unix);
+}
+
+fn dispatch_crimewatch_timer_updates(
+    ctx: &ServerContext,
+    char_id: i64,
+    updates: &[(&str, i64, Option<SimFileTime>)],
+) {
+    for &(ev, code, expiry_time) in updates {
+        match ev {
+            "OnWeaponsTimerUpdate" => {
+                crate::services::notify_emitters_fleet_combat::emit_weapons_timer_update(
+                    ctx,
+                    char_id,
+                    code,
+                    expiry_time,
+                );
+            }
+            "OnPvpTimerUpdate" => {
+                crate::services::notify_emitters_fleet_combat::emit_pvp_timer_update(
+                    ctx,
+                    char_id,
+                    code,
+                    expiry_time,
+                );
+            }
+            "OnCriminalTimerUpdate" => {
+                crate::services::notify_emitters_fleet_combat::emit_criminal_timer_update(
+                    ctx,
+                    char_id,
+                    code,
+                    expiry_time,
+                );
+            }
+            "OnNpcTimerUpdate" => {
+                ctx.emit_typed(
+                    NotificationTarget::Character(char_id),
+                    OnNpcTimerUpdate {
+                        state: code,
+                        expiry_time,
+                        do_alert: None,
+                    },
+                );
+            }
+            "OnDisapprovalTimerUpdate" => {
+                ctx.emit_typed(
+                    NotificationTarget::Character(char_id),
+                    OnDisapprovalTimerUpdate {
+                        state: code,
+                        expiry_time,
+                        do_alert: None,
+                    },
+                );
+            }
+            other => {
+                debug_assert!(false, "unexpected crimewatch timer event: {other}");
+            }
+        }
+    }
+}
+
+fn emit_crimewatch_timer_notifications_inner(
+    ctx: &ServerContext,
+    char_id: i64,
+    st: &PersistedCrimeWatchState,
+    now_unix: u64,
+    force_reemit_active: bool,
+) {
+    let ComputedCrimewatchTimerStates {
+        timers: [(weap_code, weap_val), (pvp_code, pvp_val), (npc_code, npc_val), (crim_code, crim_val), (dis_code, dis_val)],
+        sigs: (weap_sig, pvp_sig, npc_sig, crim_sig, dis_sig),
+        next_trig,
+        prev_opt,
+    } = compute_crimewatch_timer_states_with_state(ctx, char_id, st, now_unix);
+    let prev = prev_opt.unwrap_or((0, 0, 0, 0, 0));
+
+    let is_all_idle = weap_code == 100 && pvp_code == 200 && npc_code == 400 && crim_code == 300 && dis_code == 500;
+    if prev_opt.is_none() && is_all_idle {
+        return;
+    }
+    let new_sigs = (weap_sig, pvp_sig, npc_sig, crim_sig, dis_sig);
+    if !force_reemit_active && !is_all_idle && prev_opt == Some(new_sigs) {
+        let same_trig = ctx.db.with_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .crimewatch_timer_triggered_at
+                .get(&char_id)
+                .copied()
+                .unwrap_or([0; 5])
+                == next_trig
+        });
+        if same_trig {
+            return;
+        }
+    }
+    let mut updates: Vec<(&str, i64, Option<SimFileTime>)> = Vec::new();
+    let mut crim_transition: Option<(Vec<i64>, Vec<i64>, Vec<i64>)> = None;
+    let mut dis_transition: Option<(Vec<i64>, Vec<i64>)> = None;
+    let slots = [
+        ("OnWeaponsTimerUpdate", prev.0, weap_sig, weap_code, weap_val),
+        ("OnPvpTimerUpdate", prev.1, pvp_sig, pvp_code, pvp_val),
+        ("OnNpcTimerUpdate", prev.2, npc_sig, npc_code, npc_val),
+        ("OnCriminalTimerUpdate", prev.3, crim_sig, crim_code, crim_val),
+        ("OnDisapprovalTimerUpdate", prev.4, dis_sig, dis_code, dis_val),
+    ];
+    for (ev, prev_sig, sig, code, val) in slots {
+        let slot_changed = prev_sig != sig && !(prev_sig == 0 && val.is_none());
+        if slot_changed || (force_reemit_active && val.is_some()) {
+            updates.push((ev, code, val));
+        }
+    }
+    if prev.3 != crim_sig && !(prev.3 == 0 && crim_code == 300) {
+        let prev_c = prev.3 >> 40;
+        if matches!(crim_code, 301 | 303) && !matches!(prev_c, 301 | 303) {
+            crim_transition = Some((vec![], vec![], vec![char_id]));
+        } else if matches!(crim_code, 302 | 304) && !matches!(prev_c, 302 | 304) {
+            crim_transition = Some((vec![], vec![char_id], vec![]));
+        } else if crim_code == 300 && prev.3 != 0 && prev.3 != 300 {
+            crim_transition = Some((vec![char_id], vec![], vec![]));
+        }
+    }
+    if prev.4 != dis_sig && !(prev.4 == 0 && dis_code == 500) {
+        let prev_d = prev.4 >> 40;
+        if matches!(dis_code, 501 | 502) && !matches!(prev_d, 501 | 502) {
+            dis_transition = Some((vec![], vec![char_id]));
+        } else if dis_code == 500 && prev.4 != 0 && prev.4 != 500 {
+            dis_transition = Some((vec![char_id], vec![]));
+        }
+    }
+    let sys_id_opt = ctx.db.with_mut_snapshot(|snap| {
+        if is_all_idle {
+            if snap.combat_crimewatch_state.crimewatch_timer_states.contains_key(&char_id)
+                || snap.combat_crimewatch_state.crimewatch_timer_triggered_at.contains_key(&char_id)
+            {
+                let cw = snap.combat_crimewatch_state.as_inner_mut();
+                cw.crimewatch_timer_states.remove(&char_id);
+                cw.crimewatch_timer_triggered_at.remove(&char_id);
+            }
+        } else if snap.combat_crimewatch_state.crimewatch_timer_states.get(&char_id) != Some(&new_sigs)
+            || snap.combat_crimewatch_state.crimewatch_timer_triggered_at.get(&char_id) != Some(&next_trig)
+        {
+            let cw = snap.combat_crimewatch_state.as_inner_mut();
+            cw.crimewatch_timer_states.insert(char_id, new_sigs);
+            cw.crimewatch_timer_triggered_at.insert(char_id, next_trig);
+        }
+        snap.characters.get(&char_id).map(|c| c.solar_system_id)
+    });
+    dispatch_crimewatch_timer_updates(ctx, char_id, &updates);
+    if let Some(sys_id) = sys_id_opt {
+        if let Some((new_idles, new_suspects, new_criminals)) = crim_transition {
+            crate::services::notify_emitters_fleet_combat::emit_system_criminal_flag_updates(ctx, sys_id, &new_idles, &new_suspects, &new_criminals);
+        }
+        if let Some((new_idles, new_naughty)) = dis_transition {
+            crate::services::notify_emitters_combat_ess_progression::emit_system_disapproval_flag_updates(ctx, sys_id, &new_idles, &new_naughty);
+        }
+    }
+}
+
+pub fn emit_crimewatch_timer_notifications_with_state(
+    ctx: &ServerContext,
+    char_id: i64,
+    st: &PersistedCrimeWatchState,
+    now_unix: u64,
+) {
+    emit_crimewatch_timer_notifications_inner(ctx, char_id, st, now_unix, false);
+}
+
+/// Re-emits active CrimeWatch timer notifications for online in-space characters whose solar system
+/// TiDi factor transitioned (`DoSimClockRebase`), recalculating [`SimFileTime`] expiries under the new
+/// dilation rate (`#1196`). Idle non-flagged pilots are skipped without notification churn.
+pub fn reemit_active_crimewatch_timers_on_tidi_change(
+    ctx: &ServerContext,
+    char_ids: &[i64],
+    now_unix: u64,
+) {
+    for &char_id in char_ids {
+        let Some(st) = ctx.crimewatch.state_of(char_id) else {
+            // Still check combat runtime NPC/disapproval timers when char has no crimewatch struct yet.
+            let st = PersistedCrimeWatchState::default();
+            emit_crimewatch_timer_notifications_inner(ctx, char_id, &st, now_unix, true);
+            continue;
+        };
+        emit_crimewatch_timer_notifications_inner(ctx, char_id, &st, now_unix, true);
+    }
+}
 
 /// Rolling 28-day window used for EVE Online System Cost Index calculation (`Manufacturing.md:88`).
 pub const INDUSTRY_COST_INDEX_WINDOW_SECS: u64 = 28 * 86_400;
@@ -493,7 +833,7 @@ fn broadcast_sim_clock_rebase_to_space_chars(
             },
         );
     }
-    crate::services::combat_crimewatch::crimewatch_timers::reemit_active_crimewatch_timers_on_tidi_change(
+    reemit_active_crimewatch_timers_on_tidi_change(
         ctx,
         &in_space_chars,
         ctx.now_unix(),
@@ -641,7 +981,7 @@ pub fn emit_sim_clock_rebase_on_entry_if_needed(
             ),
         },
     );
-    crate::services::combat_crimewatch::crimewatch_timers::reemit_active_crimewatch_timers_on_tidi_change(
+    reemit_active_crimewatch_timers_on_tidi_change(
         ctx,
         &[char_id],
         ctx.now_unix(),
@@ -747,7 +1087,7 @@ pub fn sync_jump_clock_and_emit_rebase_if_needed(
                 ),
             },
         );
-        crate::services::combat_crimewatch::crimewatch_timers::reemit_active_crimewatch_timers_on_tidi_change(
+        reemit_active_crimewatch_timers_on_tidi_change(
             ctx,
             &[char_id],
             ctx.now_unix(),
@@ -2160,7 +2500,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
         // 5. Sovereignty Index Decay across military & industrial indices + ADM vulnerability rollover + stale ESS link cleanup
         let mut sov_hubs_by_sys: HashMap<u32, Vec<(i64, u32)>> = HashMap::new();
         for s in snap.structures.values() {
-            if s.type_id == super::sov_services::TYPE_SOVEREIGNTY_HUB && s.state != "Destroyed" {
+            if s.type_id == type_ids::SOVEREIGNTY_HUB && s.state != "Destroyed" {
                 if let Some((start_s, end_s)) = snap
                     .sov_runtime
                     .adm_vulnerability_windows
@@ -2241,7 +2581,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
         let ess_cnt = ess_reset_systems.len() as i64;
 
         for (hub_id, center_hour) in decayed_hubs {
-            let _ = crate::services::sov_gameplay::sov_gameplay_entosis::apply_adm_scaled_vulnerability_window_in_snap(
+            let _ = apply_adm_scaled_vulnerability_window_in_snap(
                 snap,
                 hub_id,
                 center_hour,

@@ -14,13 +14,12 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 pub(crate) use super::char_selection::CHARACTER_LIFECYCLE_STORE_KEY;
+pub(crate) use super::char_selection::MAX_CHARACTERS_PER_ACCOUNT;
 pub use super::char_selection::{
-    is_character_delete_pending, load_lifecycle_store as load_store,
-    save_lifecycle_store as save_store, LifecycleStore, BIOMASS_DELAY_SECS,
+    handle_pre_dispatch_guards, is_character_delete_pending,
+    load_lifecycle_store as load_store, save_lifecycle_store as save_store, LifecycleStore,
+    BIOMASS_DELAY_SECS,
 };
-
-/// Character slots per account (V24: three characters per account).
-pub(crate) const MAX_CHARACTERS_PER_ACCOUNT: usize = 3;
 
 /// Doomheim is resolved from the SDE NPC corporations by name (no hardcoded corporationID).
 fn doomheim_corp_id(ctx: &ServerContext) -> Option<i64> {
@@ -93,62 +92,6 @@ pub(crate) fn has_corp_director_or_personnel_manager_role(
     is_ceo
         || (total_roles & (eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_PERSONNEL_MANAGER))
             != 0
-}
-
-/// Pre-dispatch slot-limit, banned-word, character-lock, and pending-deletion
-/// guards for `charUnboundMgr.{CreateCharacterWithDoll,SelectCharacterID}`
-/// whose main handlers execute downstream of `RpcRegistry`.
-pub fn handle_pre_dispatch_guards(
-    ctx: &ServerContext,
-    session: &mut SessionState,
-    service: &str,
-    method: &str,
-    args: &[PyRep],
-    kwargs: &HashMap<String, PyRep>,
-) -> Option<Result<PyRep, BridgeRpcError>> {
-    match (service, method) {
-        ("charUnboundMgr", "CreateCharacterWithDoll") => {
-            let user_id = match ServerContext::require_auth(session) {
-                Ok(u) => u,
-                Err(e) => return Some(Err(e)),
-            };
-            if ctx.db.get_characters_for_user(user_id).len() >= MAX_CHARACTERS_PER_ACCOUNT {
-                return Some(Err(BridgeRpcError::new(
-                    "MaxCharacterSlotsReached",
-                    format!("An account can hold at most {MAX_CHARACTERS_PER_ACCOUNT} characters"),
-                )));
-            }
-            if let Some(name) = args.first().and_then(|a| a.as_str()) {
-                if !crate::services::lookup_svc::is_word_allowed(name) {
-                    return Some(Err(BridgeRpcError::new("UserError", "CharacterNameContainsBannedWords")));
-                }
-            }
-            None
-        }
-        ("charUnboundMgr", "SelectCharacterID") => {
-            if let Err(e) = ServerContext::require_auth(session) {
-                return Some(Err(e));
-            }
-            let char_id = args
-                .first()
-                .and_then(|a| a.as_i64())
-                .or_else(|| kwargs.get("charID").and_then(|v| v.as_i64()))?;
-            let lock = ctx.db.with_snapshot(|s| {
-                if let Some(blob) = s.cluster_and_runtime.character_locks.get(&char_id) {
-                    return Some(format!("Character {char_id} is locked ({blob})"));
-                }
-                if load_store(s).delete_prepared_unix.contains_key(&char_id) {
-                    return Some(format!("Character {char_id} is pending deletion"));
-                }
-                None
-            });
-            if let Some(reason) = lock {
-                return Some(Err(BridgeRpcError::new("CharacterLocked", reason)));
-            }
-            None
-        }
-        _ => None,
-    }
 }
 
 pub fn handle(

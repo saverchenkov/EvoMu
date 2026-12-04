@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Character slots per account in V24 (three characters per account).
-const ACCOUNT_CHARACTER_SLOTS: i64 = 3;
+pub(crate) const MAX_CHARACTERS_PER_ACCOUNT: usize = 3;
+const ACCOUNT_CHARACTER_SLOTS: i64 = MAX_CHARACTERS_PER_ACCOUNT as i64;
 
 /// Private JSON side-store key in `item_custom_names`.
 pub(crate) const CHARACTER_LIFECYCLE_STORE_KEY: i64 = -10_000_005;
@@ -52,6 +53,68 @@ pub fn save_lifecycle_store(snap: &mut eve_db::WorldStateSnapshot, store: &Lifec
     if let Ok(json) = serde_json::to_string(store) {
         snap.item_custom_names
             .insert(CHARACTER_LIFECYCLE_STORE_KEY, json);
+    }
+}
+
+/// Pre-dispatch slot-limit, banned-word, character-lock, and pending-deletion
+/// guards for `charUnboundMgr.{CreateCharacterWithDoll,SelectCharacterID}`
+/// whose main handlers execute downstream of `RpcRegistry`.
+pub fn handle_pre_dispatch_guards(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    match (service, method) {
+        ("charUnboundMgr", "CreateCharacterWithDoll") => {
+            let user_id = match ServerContext::require_auth(session) {
+                Ok(u) => u,
+                Err(e) => return Some(Err(e)),
+            };
+            if ctx.db.get_characters_for_user(user_id).len() >= MAX_CHARACTERS_PER_ACCOUNT {
+                return Some(Err(BridgeRpcError::new(
+                    "MaxCharacterSlotsReached",
+                    format!("An account can hold at most {MAX_CHARACTERS_PER_ACCOUNT} characters"),
+                )));
+            }
+            if let Some(name) = crate::router::RpcArgs::positional(args)
+                .get_raw(0, "")
+                .and_then(|a| a.as_str())
+            {
+                if !crate::services::lookup_svc::is_word_allowed(name) {
+                    return Some(Err(BridgeRpcError::new(
+                        "UserError",
+                        "CharacterNameContainsBannedWords",
+                    )));
+                }
+            }
+            None
+        }
+        ("charUnboundMgr", "SelectCharacterID") => {
+            if let Err(e) = ServerContext::require_auth(session) {
+                return Some(Err(e));
+            }
+            let char_id = crate::router::RpcArgs::new(args, kwargs)
+                .get_raw(0, "")
+                .and_then(|a| a.as_i64())
+                .or_else(|| kwargs.get("charID").and_then(|v| v.as_i64()))?;
+            let lock = ctx.db.with_snapshot(|s| {
+                if let Some(blob) = s.cluster_and_runtime.character_locks.get(&char_id) {
+                    return Some(format!("Character {char_id} is locked ({blob})"));
+                }
+                if load_lifecycle_store(s).delete_prepared_unix.contains_key(&char_id) {
+                    return Some(format!("Character {char_id} is pending deletion"));
+                }
+                None
+            });
+            if let Some(reason) = lock {
+                return Some(Err(BridgeRpcError::new("CharacterLocked", reason)));
+            }
+            None
+        }
+        _ => None,
     }
 }
 
