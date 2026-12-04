@@ -130,6 +130,44 @@ pub struct EsiCorpHistoryEntry {
     pub is_deleted: bool,
 }
 
+/// Shared mutable slot for the optional ESI HTTP delegation handler (`#1680`).
+/// Stored inside [`EsiRuntimeState`] behind `ServerContext::esi_state` (`Arc`) so replacing
+/// or clearing the handler never invalidates existing [`super::ServerContextWeak`] hooks.
+#[derive(Default)]
+pub struct EsiHttpHandlerSlot(
+    RankedRwLock<Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>>, RANK_LEAF>,
+);
+
+impl EsiHttpHandlerSlot {
+    pub fn get(&self) -> Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set(&self, handler: Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>>) {
+        let prev = {
+            let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, handler)
+        };
+        drop(prev);
+    }
+}
+
+impl std::fmt::Debug for EsiHttpHandlerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match self.0.try_read() {
+            Ok(guard) => {
+                if guard.is_some() {
+                    "configured"
+                } else {
+                    "none"
+                }
+            }
+            Err(_) => "<locked>",
+        };
+        f.debug_tuple("EsiHttpHandlerSlot").field(&state).finish()
+    }
+}
+
 #[derive(Debug)]
 pub struct EsiRuntimeState {
     pub deleted_mails: RankedRwLock<HashSet<(i64, i64)>, RANK_LEAF>,
@@ -159,6 +197,7 @@ pub struct EsiRuntimeState {
     pub custom_item_names: RankedRwLock<HashMap<i64, String>, RANK_LEAF>,
     pub next_custom_id: AtomicI64,
     pub sso_router_state: Arc<EsiRouterSharedState>,
+    pub esi_http_handler: EsiHttpHandlerSlot,
 }
 
 impl Default for EsiRuntimeState {
@@ -193,6 +232,7 @@ impl EsiRuntimeState {
             custom_item_names: RankedRwLock::new(HashMap::new()),
             next_custom_id: AtomicI64::new(16),
             sso_router_state: Arc::new(EsiRouterSharedState::new()),
+            esi_http_handler: EsiHttpHandlerSlot::default(),
         }
     }
 

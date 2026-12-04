@@ -201,7 +201,7 @@ mod tests {
         assert_eq!(resp.body, br#"{"custom":true}"#);
 
         // Clearing the handler causes non-OAuth routes to fall back cleanly to 404 Not Found.
-        let mut cleared_ctx = ServerContext::new();
+        let cleared_ctx = ServerContext::new();
         cleared_ctx.set_esi_http_handler(None);
         assert!(cleared_ctx.esi_http_handler().is_none());
         let cleared_arc = Arc::new(cleared_ctx);
@@ -213,5 +213,64 @@ mod tests {
             b"",
         );
         assert_eq!(missing.status_code, 404);
+    }
+
+    #[test]
+    fn weak_server_context_survives_handler_replacement_and_clearing() {
+        let ctx = ServerContext::new();
+        let weak = ctx.downgrade();
+
+        // Replacing the default handler (as `eve-server-bin` does during startup) must keep
+        // previously downgraded weak handles valid rather than dropping the backing `Arc`.
+        let ctx = Arc::new(ctx.with_esi_http_handler(Some(crate::default_esi_http_handler())));
+        let upgraded_default = weak
+            .upgrade()
+            .expect("weak ServerContext must still upgrade after with_esi_http_handler");
+        assert!(upgraded_default.esi_http_handler().is_some());
+        let default_resp = handle_http_request_with_ctx(
+            &Arc::new(upgraded_default),
+            "GET",
+            "/latest/status/",
+            &HashMap::new(),
+            b"",
+        );
+        assert_eq!(default_resp.status_code, 200);
+
+        // Swapping to a custom handler must be visible through newly upgraded weak handles.
+        ctx.set_esi_http_handler(Some(Arc::new(EsiHttpDelegate(custom_esi_stub))));
+        let upgraded_custom = weak
+            .upgrade()
+            .expect("weak ServerContext must still upgrade after custom handler install");
+        let custom_resp = handle_http_request_with_ctx(
+            &Arc::new(upgraded_custom),
+            "GET",
+            "/latest/custom_check/",
+            &HashMap::new(),
+            b"",
+        );
+        assert_eq!(custom_resp.status_code, 201);
+        assert_eq!(
+            custom_resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-custom-handler"))
+                .map(|(_, v)| v.as_str()),
+            Some("/latest/custom_check/")
+        );
+
+        // Clearing the handler must clear upgraded handles without breaking `weak.upgrade()`.
+        ctx.set_esi_http_handler(None);
+        let upgraded_cleared = weak
+            .upgrade()
+            .expect("weak ServerContext must still upgrade after set_esi_http_handler(None)");
+        assert!(upgraded_cleared.esi_http_handler().is_none());
+        let cleared_resp = handle_http_request_with_ctx(
+            &Arc::new(upgraded_cleared),
+            "GET",
+            "/latest/status/",
+            &HashMap::new(),
+            b"",
+        );
+        assert_eq!(cleared_resp.status_code, 404);
     }
 }
