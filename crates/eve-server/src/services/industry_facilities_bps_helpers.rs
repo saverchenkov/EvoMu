@@ -5,32 +5,15 @@
 use crate::router::ServerContext;
 use eve_sde::TypeId;
 
-/// Checks whether an Upwell structure's industry/reaction service is online and fueled (`feat:industry.job-pause-on-service-offline`, `feat:structures.service-industry`).
-pub fn is_structure_industry_service_online(
-    snap: &eve_db::WorldStateSnapshot,
-    facility_id: i64,
-    activity_id: u8,
-) -> bool {
-    let Some(st) = snap.structures.get(&facility_id) else {
-        return true;
-    };
-    if st.state == "Destroyed" || !st.quantum_core_installed || st.fuel_blocks == 0 {
-        return false;
-    }
-    snap.items.values().any(|it| {
-        it.location_id == facility_id
-            && (164..=171).contains(&(it.flag as u16))
-            && match activity_id {
-                1 => matches!(it.type_id, 35878 | 35881 | 35877),
-                3..=5 => matches!(it.type_id, 35891 | 45550 | 35879 | 35880),
-                8 => matches!(it.type_id, 35886 | 35879 | 35880),
-                9 | 11 => matches!(it.type_id, 45537..=45539 | 35882..=35884 | 35894..=35896),
-                _ => matches!(it.type_id, 35879 | 35880 | 35891 | 35886),
-            }
-            && snap.module_online_states.get(&it.item_id).copied().unwrap_or(true)
-            && it.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
-    })
-}
+#[allow(unused_imports)]
+pub(crate) use crate::services::station_structure::structure_lifecycle_rpc::{
+    compute_industry_job_pause_transition, sync_industry_job_pause_states_at,
+    IndustryJobPauseTransition,
+};
+pub use crate::services::station_structure::structure_lifecycle_rpc::{
+    is_structure_industry_service_online, resolve_facility_offline_moment_opt,
+    sync_industry_job_pause_states, sync_industry_job_pause_states_on_service_change,
+};
 
 /// Enforces exact Standup reactor service modules for Composite (`1888`), Hybrid (`1889`), and
 /// Biochemical (`1890`) reactions via SDE `industry_installation_types.static` and
@@ -91,132 +74,6 @@ pub fn is_structure_industry_service_online_for_bp(
         }
     }
     req_tid_opt.is_none()
-}
-
-/// Synchronizes active/paused industry jobs when a host structure loses or regains fuel/service (`feat:industry.job-pause-on-service-offline`, `feat:lifecycle.industry-pause-and-many`).
-pub fn sync_industry_job_pause_states(snap: &mut eve_db::WorldStateSnapshot, now_unix: u64) {
-    sync_industry_job_pause_states_at(snap, now_unix, false);
-}
-
-/// Runs the sync at the exact moment a service module is offlined/onlined: jobs finished by then stay deliverable.
-pub fn sync_industry_job_pause_states_on_service_change(
-    snap: &mut eve_db::WorldStateSnapshot,
-    now_unix: u64,
-) {
-    sync_industry_job_pause_states_at(snap, now_unix, true);
-}
-
-/// Result of projecting or synchronizing an industry job's pause/resume state against
-/// its hosting facility's current online state and offline timestamp.
-pub(crate) struct IndustryJobPauseTransition {
-    pub(crate) job: eve_db::IndustryJobRecord,
-    pub(crate) meta: super::IndustryJobCostMeta,
-    pub(crate) job_changed: bool,
-    pub(crate) meta_changed: bool,
-}
-
-/// Computes the canonical pause/resume state transition for an active or paused industry job.
-/// Shared between mutating lifecycle sync (`sync_industry_job_pause_states_at`) and read-only
-/// job views (`effective_industry_job_view`) so UI reads match completion accounting.
-pub(crate) fn compute_industry_job_pause_transition(
-    snap: &eve_db::WorldStateSnapshot,
-    job: &eve_db::IndustryJobRecord,
-    meta: &super::IndustryJobCostMeta,
-    now_unix: u64,
-    offline_is_now: bool,
-) -> IndustryJobPauseTransition {
-    let mut j_out = job.clone();
-    let mut meta_out = meta.clone();
-    let mut job_changed = false;
-    let mut meta_changed = false;
-    if job.status != "Active" && job.status != "Paused" {
-        return IndustryJobPauseTransition {
-            job: j_out,
-            meta: meta_out,
-            job_changed,
-            meta_changed,
-        };
-    }
-    let online = is_structure_industry_service_online(snap, job.facility_id, job.activity_id);
-    if !online && job.status == "Active" {
-        if !meta.ready_before_offline {
-            let ready_at = job.start_unix.saturating_add(job.duration_seconds);
-            let offline_opt = resolve_facility_offline_moment_opt(snap, job.facility_id)
-                .or(offline_is_now.then_some(now_unix));
-            if offline_opt.is_some_and(|m| ready_at <= m) {
-                meta_out.ready_before_offline = true;
-                meta_changed = true;
-            } else {
-                let pause_ts = offline_opt.unwrap_or(now_unix).max(job.start_unix);
-                j_out.status = "Paused".into();
-                job_changed = true;
-                if meta_out.paused_at_unix.is_none() {
-                    meta_out.paused_at_unix = Some(pause_ts);
-                    meta_changed = true;
-                }
-            }
-        }
-    } else if online && job.status == "Paused" {
-        let pause_start = meta_out.paused_at_unix.unwrap_or(now_unix);
-        let paused_secs = now_unix.saturating_sub(pause_start);
-        j_out.duration_seconds = j_out.duration_seconds.saturating_add(paused_secs);
-        j_out.status = "Active".into();
-        meta_out.paused_at_unix = None;
-        job_changed = true;
-        meta_changed = true;
-    } else if !online && job.status == "Paused" && meta_out.paused_at_unix.is_none() {
-        let pause_ts = resolve_facility_offline_moment_opt(snap, job.facility_id)
-            .unwrap_or(now_unix)
-            .max(job.start_unix);
-        meta_out.paused_at_unix = Some(pause_ts);
-        meta_changed = true;
-    }
-    IndustryJobPauseTransition {
-        job: j_out,
-        meta: meta_out,
-        job_changed,
-        meta_changed,
-    }
-}
-
-pub(crate) fn sync_industry_job_pause_states_at(
-    snap: &mut eve_db::WorldStateSnapshot,
-    now_unix: u64,
-    offline_is_now: bool,
-) {
-    let job_ids: Vec<i64> = snap.industry_jobs.keys().copied().collect();
-    for jid in job_ids {
-        let Some(job_snapshot) = snap.industry_jobs.get(&jid).cloned() else {
-            continue;
-        };
-        if job_snapshot.status != "Active" && job_snapshot.status != "Paused" {
-            continue;
-        }
-        let meta = super::load_job_cost_meta(snap, jid).unwrap_or_default();
-        let transition = compute_industry_job_pause_transition(
-            snap,
-            &job_snapshot,
-            &meta,
-            now_unix,
-            offline_is_now,
-        );
-        if transition.job_changed {
-            snap.industry_jobs.insert(jid, transition.job);
-        }
-        if transition.meta_changed {
-            super::save_job_cost_meta(snap, jid, &transition.meta);
-        }
-    }
-}
-
-pub fn resolve_facility_offline_moment_opt(
-    snap: &eve_db::WorldStateSnapshot,
-    facility_id: i64,
-) -> Option<u64> {
-    crate::services::station_structure::structure_upwell_ops::load_ext_state(snap)
-        .lifecycle
-        .get(&facility_id)
-        .and_then(|l| l.low_power_since_unix)
 }
 
 /// Checks whether the Havoc Fulcrum pirate ship bonus applies (`feat:industry.fulcrum-pirate-ship-bonus`).

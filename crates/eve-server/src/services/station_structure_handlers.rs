@@ -11,8 +11,10 @@ use crate::services::station_structure::{
 use eve_db::WorldStateSnapshot;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::{is_npc_corporation, is_player_corporation};
-use eve_sde::SdeRegistry;
+use eve_sde::classification::{
+    is_non_void_solar_system_id_range, is_npc_corporation, is_player_corporation,
+};
+use eve_sde::{SdeRegistry, TypeId};
 use std::collections::HashMap;
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
@@ -37,6 +39,202 @@ fn resolve_orbital_corp_owner(
     is_player_corp_owner(sde, snap, st_owner_corp_id)
         .then_some(st_owner_corp_id)
         .or_else(|| is_player_corp_owner(sde, snap, item_owner_id).then_some(item_owner_id))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OrbitalCustomsSettings {
+    pub planet_id: i64,
+    pub orbital_type_id: TypeId, // 2233 = POCO, 4318 = InterBus, 81080 = Orbital Skyhook
+    pub owner_corp_id: i64,
+    pub corporation_tax_rate: f64,
+    pub alliance_tax_rate: f64,
+    pub standing_high_tax_rate: f64,
+    pub standing_good_tax_rate: f64,
+    pub standing_neutral_tax_rate: f64,
+    pub standing_bad_tax_rate: f64,
+    pub standing_horrible_tax_rate: f64,
+    pub allow_alliance: bool,
+    pub allow_standings: bool,
+    pub minimum_standing: f64,
+}
+
+impl Default for OrbitalCustomsSettings {
+    fn default() -> Self {
+        Self {
+            planet_id: 0,
+            orbital_type_id: 2233,
+            owner_corp_id: 1_000_009,
+            corporation_tax_rate: 0.05,
+            alliance_tax_rate: 0.05,
+            standing_high_tax_rate: 0.05,
+            standing_good_tax_rate: 0.05,
+            standing_neutral_tax_rate: 0.05,
+            standing_bad_tax_rate: 0.05,
+            standing_horrible_tax_rate: 0.05,
+            allow_alliance: true,
+            allow_standings: true,
+            minimum_standing: -10.0,
+        }
+    }
+}
+
+pub fn orbital_settings_note_id(planet_or_orbital_id: i64) -> i64 {
+    -(4_000_000_000_000_i64.saturating_add(planet_or_orbital_id.abs()))
+}
+
+pub fn resolve_orbital_and_planet(
+    snap: &WorldStateSnapshot,
+    planet_or_orbital_id: i64,
+) -> (Option<i64>, i64) {
+    if let Some(st) = snap
+        .structures
+        .get(&planet_or_orbital_id)
+        .filter(|s| structure_lifecycle::is_in_space_structure_state(&s.state))
+    {
+        if let Some(pid) = st
+            .name
+            .strip_prefix("Orbital:")
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            return (Some(st.structure_id), pid);
+        }
+    }
+    let tag = format!("Orbital:{planet_or_orbital_id}");
+    if let Some(st) = snap
+        .structures
+        .values()
+        .find(|s| structure_lifecycle::is_in_space_structure_state(&s.state) && s.name == tag)
+    {
+        return (Some(st.structure_id), planet_or_orbital_id);
+    }
+    (None, planet_or_orbital_id)
+}
+
+pub fn load_orbital_settings(
+    snap: &WorldStateSnapshot,
+    planet_or_orbital_id: i64,
+) -> Option<OrbitalCustomsSettings> {
+    let nid = orbital_settings_note_id(planet_or_orbital_id);
+    if let Some(cfg) = snap
+        .owner_notes
+        .get(&nid)
+        .and_then(|n| serde_json::from_str::<OrbitalCustomsSettings>(&n.note).ok())
+    {
+        return Some(cfg);
+    }
+    let (_, planet_id) = resolve_orbital_and_planet(snap, planet_or_orbital_id);
+    (planet_id != planet_or_orbital_id)
+        .then(|| orbital_settings_note_id(planet_id))
+        .and_then(|pid_nid| snap.owner_notes.get(&pid_nid))
+        .and_then(|n| serde_json::from_str::<OrbitalCustomsSettings>(&n.note).ok())
+}
+
+pub fn save_orbital_settings(
+    snap: &mut WorldStateSnapshot,
+    planet_or_orbital_id: i64,
+    settings: &OrbitalCustomsSettings,
+) {
+    let (orbital_id_opt, resolved_planet_id) =
+        resolve_orbital_and_planet(snap, planet_or_orbital_id);
+    let planet_id = if settings.planet_id > 0 {
+        settings.planet_id
+    } else {
+        resolved_planet_id
+    };
+    let nid = orbital_settings_note_id(planet_id);
+    if let Ok(js) = serde_json::to_string(settings) {
+        snap.owner_notes.insert(
+            nid,
+            eve_db::OwnerNoteRecord {
+                note_id: nid,
+                character_id: -4,
+                item_id: planet_id,
+                label: format!("orbital_settings:{planet_id}"),
+                note: js,
+                timestamp_unix: 0,
+            },
+        );
+    }
+    let sys_id = snap
+        .planetary_colonies
+        .values()
+        .find(|c| c.planet_id == planet_id || c.planet_id == planet_or_orbital_id)
+        .map(|c| c.solar_system_id)
+        .or_else(|| {
+            let (tag_a, tag_b) = (
+                format!("Orbital:{planet_id}"),
+                format!("Orbital:{planet_or_orbital_id}"),
+            );
+            snap.structures
+                .values()
+                .find(|s| {
+                    s.structure_id == planet_or_orbital_id || s.name == tag_a || s.name == tag_b
+                })
+                .map(|s| s.solar_system_id)
+        })
+        .or_else(|| {
+            snap.items
+                .get(&planet_id)
+                .or_else(|| snap.items.get(&planet_or_orbital_id))
+                .and_then(|it| {
+                    u32::try_from(it.location_id)
+                        .ok()
+                        .filter(|&id| is_non_void_solar_system_id_range(i64::from(id)))
+                })
+        })
+        .or_else(|| {
+            snap.characters
+                .characters_by_corporation(settings.owner_corp_id)
+                .next()
+                .map(|c| c.solar_system_id)
+        })
+        .or_else(|| {
+            snap.characters
+                .range(..)
+                .next()
+                .map(|(_, c)| c.solar_system_id)
+        })
+        .unwrap_or(0);
+    let office_id = orbital_id_opt.unwrap_or(planet_id);
+    let standing_lvl = if settings.minimum_standing > 5.0 {
+        Some("excellent".to_string())
+    } else if settings.minimum_standing > 0.0 {
+        Some("good".to_string())
+    } else if settings.minimum_standing >= -0.01 {
+        Some("neutral".to_string())
+    } else if settings.minimum_standing >= -5.0 {
+        Some("bad".to_string())
+    } else {
+        Some("terrible".to_string())
+    };
+    let rec = eve_db::CustomsOfficeRecord {
+        office_id,
+        system_id: sys_id,
+        reinforce_exit_start: 18,
+        reinforce_exit_end: 20,
+        allow_alliance_access: settings.allow_alliance,
+        allow_access_with_standings: settings.allow_standings,
+        standing_level: standing_lvl,
+        corporation_tax_rate: Some(settings.corporation_tax_rate),
+        alliance_tax_rate: Some(settings.alliance_tax_rate),
+        excellent_standing_tax_rate: Some(settings.standing_high_tax_rate),
+        good_standing_tax_rate: Some(settings.standing_good_tax_rate),
+        neutral_standing_tax_rate: Some(settings.standing_neutral_tax_rate),
+        bad_standing_tax_rate: Some(settings.standing_bad_tax_rate),
+        terrible_standing_tax_rate: Some(settings.standing_horrible_tax_rate),
+    };
+    let offices = snap
+        .corp_customs_offices
+        .entry(settings.owner_corp_id)
+        .or_default();
+    if let Some(existing) = offices
+        .iter_mut()
+        .find(|o| o.office_id == office_id || o.office_id == planet_id)
+    {
+        *existing = rec;
+    } else {
+        offices.push(rec);
+    }
 }
 
 pub fn handle_upgrade_gantry(
@@ -268,13 +466,13 @@ pub fn handle_upgrade_gantry(
             st.armor_hp = 2_500_000.0;
             st.hull_hp = 2_000_000.0;
         }
-        let cfg = crate::services::industry_pi::OrbitalCustomsSettings {
+        let cfg = OrbitalCustomsSettings {
             planet_id,
             orbital_type_id: target_tid,
             owner_corp_id: char_corp,
             ..Default::default()
         };
-        crate::services::industry_pi::save_orbital_settings(snap, orbital_id, &cfg);
+        save_orbital_settings(snap, orbital_id, &cfg);
         Ok((target_tid, planet_id))
     })?;
 
@@ -833,10 +1031,10 @@ pub fn handle_unanchor_orbital(
             snap.sp6_lifecycle.space_object_meta.remove(&item_id);
             snap.item_positions.remove(&item_id);
             snap.owner_notes
-                .remove(&crate::services::industry_pi::orbital_settings_note_id(item_id));
+                .remove(&orbital_settings_note_id(item_id));
             if let Some(pid) = planet_opt {
                 snap.owner_notes
-                    .remove(&crate::services::industry_pi::orbital_settings_note_id(pid));
+                    .remove(&orbital_settings_note_id(pid));
                 if let Some(corp_id) = st_corp_owner {
                     if let Some(offices) = snap.corp_customs_offices.get_mut(&corp_id) {
                         offices.retain(|o| o.office_id != item_id && o.office_id != pid);

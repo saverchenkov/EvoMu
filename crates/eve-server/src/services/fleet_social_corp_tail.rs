@@ -14,20 +14,7 @@ use super::fleet_social_corps::{
     emit_matured_corp_grants, fold_due_pending_corp_grants_in_snap, record_corp_join_in_snap,
 };
 
-/// Resolves the bloodline default NPC corporation for `char_id` (`feat:corporation.npc-corp-placement-rules`,
-/// `feat:lifecycle.corp-quit-cleanup`). Never returns the character's school starter corporation.
-pub(crate) fn bloodline_default_npc_corp(
-    ctx: &ServerContext,
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-) -> i64 {
-    snap.characters
-        .get(&char_id)
-        .and_then(|c| ctx.sde.bloodline(c.bloodline_id))
-        .map(|b| b.corporation_id)
-        .filter(|&id| id > 0)
-        .unwrap_or(1_000_006)
-}
+pub(crate) use crate::services::fw_enlistment::bloodline_default_npc_corp;
 
 /// Checks whether `target_id` holds active roles, grantable/scoped roles, pending role grants,
 /// role-granting titles, or is within the 24-hour (`86_400s`) role-drop cooldown in `corp_id`

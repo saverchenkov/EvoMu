@@ -39,6 +39,62 @@ fn arg_i64(args: &[PyRep], idx: usize) -> Option<i64> {
     args.get(idx).and_then(|a| a.as_i64())
 }
 
+fn clear_forced_ship_sync(ctx: &ServerContext, char_id: i64) {
+    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+    s.forced_session_ship_sync.remove(&char_id);
+}
+
+fn take_forced_ship_sync(ctx: &ServerContext, char_id: i64) -> Option<(i64, Option<i64>)> {
+    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+    s.forced_session_ship_sync.remove(&char_id)
+}
+
+fn set_forced_ship_sync(ctx: &ServerContext, pilot_id: i64, entry: (i64, Option<i64>)) {
+    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+    s.forced_session_ship_sync.insert(pilot_id, entry);
+}
+
+#[allow(clippy::type_complexity)]
+fn read_forced_session_syncs(
+    ctx: &ServerContext,
+    cid: i64,
+) -> (
+    Option<(i64, Option<i64>, u64)>,
+    Option<(i64, Option<i64>, u64)>,
+    Option<Option<i64>>,
+    Option<(i64, Option<i64>)>,
+) {
+    let s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        s.forced_session_corp_sync.get(&cid).copied(),
+        s.forced_session_corp_sync_db_baseline.get(&cid).copied(),
+        s.forced_war_faction_sync_db_baseline.get(&cid).copied(),
+        s.forced_session_ship_sync.get(&cid).copied(),
+    )
+}
+
+fn record_forced_corp_sync_baseline(
+    ctx: &ServerContext,
+    cid: i64,
+    db_tuple: (i64, Option<i64>, u64),
+) {
+    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+    s.forced_session_corp_sync_db_baseline.insert(cid, db_tuple);
+}
+
+fn queue_forced_corp_sync_local(
+    ctx: &ServerContext,
+    char_id: i64,
+    corp_id: i64,
+    alliance_id: Option<i64>,
+    corp_role: u64,
+) {
+    let val = (corp_id, alliance_id, corp_role);
+    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+    s.forced_session_corp_sync.insert(char_id, val);
+    s.forced_session_corp_sync_db_baseline.insert(char_id, val);
+}
+
 pub(crate) fn is_structure_combat_operational(
     ctx_opt: Option<&ServerContext>,
     st: &eve_db::UpwellStructureRecord,
@@ -366,9 +422,7 @@ async fn engage_structure_control(
     }
 
     let old_ship = session.ship_id;
-    crate::services::fleet_social::fleet_social_persistence::with_social_state(ctx, |s| {
-        s.forced_session_ship_sync.remove(&char_id);
-    });
+    clear_forced_ship_sync(ctx, char_id);
     let _ = ctx.execute_session_transition_sync(
         Some(session),
         crate::router::SessionTransitionSpec::for_kind(
@@ -561,9 +615,7 @@ fn sync_released_ship_on_session(
     restored_ship: i64,
 ) {
     let old_ship = session.ship_id;
-    crate::services::fleet_social::fleet_social_persistence::with_social_state(ctx, |s| {
-        s.forced_session_ship_sync.remove(&char_id);
-    });
+    clear_forced_ship_sync(ctx, char_id);
     let relinquished = if restored_ship > 0 {
         let _ = ctx.execute_session_transition_sync(
             Some(session),
@@ -753,15 +805,7 @@ pub(crate) fn sync_character_session(ctx: &ServerContext, session: &mut SessionS
     let Some(cid) = session.character_id else {
         return;
     };
-    let (forced_corp, baseline, wf_baseline, forced_ship) =
-        crate::services::fleet_social::fleet_social_persistence::with_social_state(ctx, |s| {
-            (
-                s.forced_session_corp_sync.get(&cid).copied(),
-                s.forced_session_corp_sync_db_baseline.get(&cid).copied(),
-                s.forced_war_faction_sync_db_baseline.get(&cid).copied(),
-                s.forced_session_ship_sync.get(&cid).copied(),
-            )
-        });
+    let (forced_corp, baseline, wf_baseline, forced_ship) = read_forced_session_syncs(ctx, cid);
     let now_unix = ctx.now_unix();
     let (actor, forced_wf, ch_opt, stale_struct) = ctx.db.with_snapshot(|snap| {
         let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, cid, now_unix);
@@ -782,25 +826,13 @@ pub(crate) fn sync_character_session(ctx: &ServerContext, session: &mut SessionS
         if let Some(forced) = forced_corp {
             if forced == db_tuple {
                 if baseline != Some(db_tuple) {
-                    crate::services::fleet_social::fleet_social_persistence::with_social_state(
-                        ctx,
-                        |s| {
-                            s.forced_session_corp_sync_db_baseline
-                                .insert(cid, db_tuple);
-                        },
-                    );
+                    record_forced_corp_sync_baseline(ctx, cid, db_tuple);
                 }
                 session.corporation_id = db_corp_opt;
                 session.alliance_id = db_tuple.1;
                 session.corp_role = db_tuple.2;
             } else if baseline == Some(forced) {
-                crate::services::fleet_social::fleet_social_persistence::queue_forced_corp_sync(
-                    ctx,
-                    cid,
-                    db_tuple.0,
-                    db_tuple.1,
-                    db_tuple.2,
-                );
+                queue_forced_corp_sync_local(ctx, cid, db_tuple.0, db_tuple.1, db_tuple.2);
                 session.corporation_id = db_corp_opt;
                 session.alliance_id = db_tuple.1;
                 session.corp_role = db_tuple.2;
@@ -835,12 +867,10 @@ pub(crate) fn sync_character_session(ctx: &ServerContext, session: &mut SessionS
         if let Some(queued_wf) = forced_wf {
             if queued_wf == ch.war_faction_id {
                 if wf_baseline != Some(ch.war_faction_id) {
-                    crate::services::fleet_social::fleet_social_persistence::with_social_state(
+                    crate::services::fw_enlistment::set_forced_war_faction_sync_baseline(
                         ctx,
-                        |s| {
-                            s.forced_war_faction_sync_db_baseline
-                                .insert(cid, ch.war_faction_id);
-                        },
+                        cid,
+                        ch.war_faction_id,
                     );
                 }
                 session.war_faction_id = ch.war_faction_id;
@@ -851,12 +881,7 @@ pub(crate) fn sync_character_session(ctx: &ServerContext, session: &mut SessionS
             }
         } else {
             if wf_baseline.is_some() {
-                crate::services::fleet_social::fleet_social_persistence::with_social_state(
-                    ctx,
-                    |s| {
-                        s.forced_war_faction_sync_db_baseline.remove(&cid);
-                    },
-                );
+                crate::services::fw_enlistment::clear_forced_war_faction_sync_baseline(ctx, cid);
             }
             session.war_faction_id = ch.war_faction_id;
         }
@@ -893,9 +918,7 @@ pub(crate) fn sync_character_session(ctx: &ServerContext, session: &mut SessionS
 /// controlling a structure (called from `ServerContext::sync_session` and `macho_listener`).
 pub fn apply_forced_session_ship_sync(ctx: &ServerContext, session: &mut SessionState) {
     if let Some(cid) = session.character_id {
-        if let Some((old_structure_id, new_ship_opt)) =
-            crate::services::fleet_social::fleet_social_persistence::with_social_state(ctx, |s| s.forced_session_ship_sync.remove(&cid))
-        {
+        if let Some((old_structure_id, new_ship_opt)) = take_forced_ship_sync(ctx, cid) {
             if new_ship_opt.is_some() || session.ship_id == Some(old_structure_id) {
                 session.ship_id = new_ship_opt;
             }
@@ -909,9 +932,7 @@ pub fn notify_released_structure_controllers(ctx: &ServerContext, released: &[(i
     for &(structure_id, pilot_id, sys_id, restored_ship) in released {
         ensure_in_space_capsule_ball_spawned(ctx, sys_id, pilot_id, restored_ship);
         let new_ship_opt = (restored_ship > 0).then_some(restored_ship);
-        crate::services::fleet_social::fleet_social_persistence::with_social_state(ctx, |s| {
-            s.forced_session_ship_sync.insert(pilot_id, (structure_id, new_ship_opt));
-        });
+        set_forced_ship_sync(ctx, pilot_id, (structure_id, new_ship_opt));
         let new_py = new_ship_opt.map(PyRep::Integer).unwrap_or(PyRep::None);
         let sess_rep = ctx.db.with_snapshot(|snap| {
             if let Some(ch) = snap.characters.get(&pilot_id) {

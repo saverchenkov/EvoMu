@@ -3,11 +3,242 @@
 #![forbid(unsafe_code)]
 
 use crate::router::{BoundObjectEntry, ServerContext};
-use eve_db::{BookmarkRecord, MissionInstance, MissionState, WorldStateSnapshot};
+use eve_db::{
+    corp_roles, BookmarkFolderRecord, BookmarkRecord, MissionInstance, MissionState,
+    WorldStateSnapshot,
+};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use glam::DVec3;
 use std::collections::{BTreeMap, HashMap};
+
+/// Key in `WorldStateSnapshot::item_custom_names` holding serialized `StructureExtendedState`
+/// (`structure_upwell_ops::STRUCT_EXT_STATE_KEY`), projected here strictly for read-only
+/// `owner_groups` access-group membership evaluation without depending on upper layers.
+const OWNER_GROUPS_EXT_STATE_KEY: i64 = -7_700_001;
+const BOOKMARK_ACL_ROLE_MEMBER: i64 = 0;
+const BOOKMARK_ACL_ROLE_MANAGER: i64 = 1;
+const BOOKMARK_ACL_ROLE_ADMIN: i64 = 2;
+const BOOKMARK_ACL_ROLE_EXCLUDED: i64 = 3;
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct BookmarkAccessGroupEntry {
+    creator_id: i64,
+    owner_corp_id: i64,
+    members: HashMap<i64, i64>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct OwnerGroupsExtProjection {
+    owner_groups: HashMap<i64, BookmarkAccessGroupEntry>,
+}
+
+#[inline]
+fn is_bookmark_acl_role_excluded(role: i64) -> bool {
+    role == BOOKMARK_ACL_ROLE_EXCLUDED || role < 0
+}
+
+#[inline]
+fn is_bookmark_acl_role_allowed(role: i64) -> bool {
+    matches!(
+        role,
+        BOOKMARK_ACL_ROLE_MEMBER | BOOKMARK_ACL_ROLE_MANAGER | BOOKMARK_ACL_ROLE_ADMIN
+    )
+}
+
+pub(crate) fn is_bookmark_expired_in_snap(
+    snap: &WorldStateSnapshot,
+    bookmark_id: i64,
+    now_unix: u64,
+) -> bool {
+    snap.bookmark_expiries
+        .get(&bookmark_id)
+        .is_some_and(|&exp| exp > 0 && now_unix >= exp)
+}
+
+/// Resolves a character's effective corporation and alliance strictly from authoritative DB state.
+pub(crate) fn effective_char_corp_and_alliance(
+    snap: &WorldStateSnapshot,
+    _session: &SessionState,
+    char_id: i64,
+) -> (Option<i64>, Option<i64>) {
+    eve_db::corp_actor::resolve_char_corp_and_alliance(snap, None, char_id)
+}
+
+pub(crate) fn has_corp_bookmark_admin_role(
+    snap: &WorldStateSnapshot,
+    _session: &SessionState,
+    char_id: i64,
+    corp_id: i64,
+) -> bool {
+    let (is_ceo, role) = snap.effective_corp_roles_at_db(corp_id, char_id, None, 0);
+    is_ceo
+        || corp_roles::has_role(role, corp_roles::ROLE_DIRECTOR)
+        || corp_roles::has_role(role, corp_roles::ROLE_PERSONNEL_MANAGER)
+}
+
+/// Check if a character (or their corp/alliance) has membership in an access group.
+pub(crate) fn is_in_access_group(
+    snap: &WorldStateSnapshot,
+    session: &SessionState,
+    char_id: i64,
+    group_id: i64,
+) -> bool {
+    let owner_groups = snap
+        .item_custom_names
+        .get(&OWNER_GROUPS_EXT_STATE_KEY)
+        .and_then(|raw| serde_json::from_str::<OwnerGroupsExtProjection>(raw).ok())
+        .map(|p| p.owner_groups)
+        .unwrap_or_default();
+    let (corp_id_opt, alliance_id_opt) =
+        effective_char_corp_and_alliance(snap, session, char_id);
+    if let Some(grp) = owner_groups.get(&group_id) {
+        let char_corp = corp_id_opt.unwrap_or(0);
+        if let Some(&r) = grp.members.get(&char_id) {
+            if is_bookmark_acl_role_excluded(r) {
+                return false;
+            }
+            if is_bookmark_acl_role_allowed(r) {
+                return grp.owner_corp_id == 0
+                    || char_id != grp.creator_id
+                    || char_corp == grp.owner_corp_id;
+            }
+            return false;
+        }
+        let creator_active = grp.creator_id == char_id
+            && (grp.owner_corp_id == 0 || char_corp == grp.owner_corp_id)
+            && !grp
+                .members
+                .get(&char_id)
+                .copied()
+                .is_some_and(is_bookmark_acl_role_excluded);
+        if creator_active {
+            return true;
+        }
+        if let Some(cid) = corp_id_opt {
+            if let Some(&r) = grp.members.get(&cid) {
+                if is_bookmark_acl_role_excluded(r) {
+                    return false;
+                }
+                if is_bookmark_acl_role_allowed(r) {
+                    return true;
+                }
+            }
+        }
+        if let Some(aid) = alliance_id_opt {
+            if let Some(&r) = grp.members.get(&aid) {
+                if is_bookmark_acl_role_excluded(r) {
+                    return false;
+                }
+                if is_bookmark_acl_role_allowed(r) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if let Some(members) = snap.access_groups.get(&group_id) {
+        if members.contains(&char_id) {
+            return true;
+        }
+        if let Some(cid) = corp_id_opt {
+            if members.contains(&cid) {
+                return true;
+            }
+        }
+        if let Some(aid) = alliance_id_opt {
+            if members.contains(&aid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AccessLevel {
+    None = 0,
+    View = 1,
+    Use = 2,
+    Manage = 3,
+    Admin = 4,
+}
+
+pub(crate) fn folder_access_level(
+    snap: &WorldStateSnapshot,
+    session: &SessionState,
+    char_id: i64,
+    f: &BookmarkFolderRecord,
+) -> AccessLevel {
+    // If this folder is a subfolder, resolve its access via its parent folder
+    if let Some(&parent_id) = snap.bookmark_subfolder_parents.get(&f.folder_id) {
+        if let Some(parent) = snap.bookmark_folders.get(&parent_id) {
+            return folder_access_level(snap, session, char_id, parent);
+        }
+        return AccessLevel::None;
+    }
+
+    if !f.is_shared {
+        return if f.owner_id == char_id {
+            AccessLevel::Admin
+        } else {
+            AccessLevel::None
+        };
+    }
+
+    let mut level = AccessLevel::None;
+
+    if f.admin_group_id
+        .is_some_and(|gid| is_in_access_group(snap, session, char_id, gid))
+    {
+        level = level.max(AccessLevel::Admin);
+    }
+    if f.manage_group_id
+        .is_some_and(|gid| is_in_access_group(snap, session, char_id, gid))
+    {
+        level = level.max(AccessLevel::Manage);
+    }
+    if f.use_group_id
+        .is_some_and(|gid| is_in_access_group(snap, session, char_id, gid))
+    {
+        level = level.max(AccessLevel::Use);
+    }
+    if f.view_group_id
+        .is_some_and(|gid| is_in_access_group(snap, session, char_id, gid))
+    {
+        level = level.max(AccessLevel::View);
+    }
+
+    // If any access group was configured, access is strictly governed by groups (no corp override)
+    if f.admin_group_id.is_some()
+        || f.manage_group_id.is_some()
+        || f.use_group_id.is_some()
+        || f.view_group_id.is_some()
+    {
+        return level;
+    }
+
+    // Legacy folder fallback (when no access groups are configured)
+    let (eff_corp_id, _) = effective_char_corp_and_alliance(snap, session, char_id);
+    if let (Some(fcid), Some(scid)) = (f.corporation_id, eff_corp_id) {
+        if fcid == scid {
+            if has_corp_bookmark_admin_role(snap, session, char_id, scid) {
+                level = level.max(AccessLevel::Admin);
+            } else {
+                level = level.max(AccessLevel::Use);
+            }
+        }
+    }
+    if let Some(acl) = snap.bookmark_folder_acls.get(&f.folder_id) {
+        if acl.contains(&char_id) {
+            level = level.max(AccessLevel::Use);
+        }
+    }
+
+    level
+}
 
 fn splitmix64_hash(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -57,7 +288,7 @@ fn validate_mission_bookmark_origin_in_snap(
     sys_id: u32,
     now_unix: u64,
 ) -> Result<Option<DVec3>, BridgeRpcError> {
-    if crate::services::fleet_social::is_bookmark_expired_in_snap(snap, bid, now_unix) {
+    if is_bookmark_expired_in_snap(snap, bid, now_unix) {
         return Ok(None);
     }
     let Some(bm) = snap.bookmarks.get(&bid) else {
@@ -183,7 +414,7 @@ fn resolve_mission_pocket_match_in_snap(
     let is_mission_stuff = matches!(stuff_type, "mission" | "dungeon" | "location");
     let target_bm = (stuff_type == "bookmark")
         .then(|| {
-            (!crate::services::fleet_social::is_bookmark_expired_in_snap(snap, target_id, now_unix))
+            (!is_bookmark_expired_in_snap(snap, target_id, now_unix))
                 .then(|| snap.bookmarks.get(&target_id))
                 .flatten()
                 .filter(|bm| {
@@ -488,9 +719,7 @@ pub(crate) fn can_use_bookmark_in_snap(
     bm.owner_id == char_id
         || bm.folder_id.is_some_and(|fid| {
             snap.bookmark_folders.get(&fid).is_some_and(|f| {
-                crate::services::fleet_social::fleet_social_access_group_bookmarks::folder_access_level(
-                    snap, session, char_id, f,
-                ) >= crate::services::fleet_social::fleet_social_access_group_bookmarks::AccessLevel::Use
+                folder_access_level(snap, session, char_id, f) >= AccessLevel::Use
             })
         })
 }
@@ -1078,9 +1307,7 @@ pub(crate) async fn resolve_agent_warp_target(
                         let now_unix = ctx.now_unix();
                         let bm_station =
                             ctx.db.with_snapshot(|snap| -> Result<Option<i64>, BridgeRpcError> {
-                                if crate::services::fleet_social::is_bookmark_expired_in_snap(
-                                    snap, bmid, now_unix,
-                                ) {
+                                if is_bookmark_expired_in_snap(snap, bmid, now_unix) {
                                     return Ok(None);
                                 }
                                 let Some(bm) = snap.bookmarks.get(&bmid) else {
@@ -1173,9 +1400,7 @@ pub(crate) async fn resolve_agent_warp_target(
                 }
                 let now_unix = ctx.now_unix();
                 let bm = ctx.db.with_snapshot(|snap| {
-                    let expired = crate::services::fleet_social::is_bookmark_expired_in_snap(
-                        snap, bmid, now_unix,
-                    );
+                    let expired = is_bookmark_expired_in_snap(snap, bmid, now_unix);
                     let Some(b) = snap.bookmarks.get(&bmid) else {
                         return Err(if expired {
                             AgentWarpError::BookmarkExpired.into_rpc(format!("Bookmark {bmid} has expired"),

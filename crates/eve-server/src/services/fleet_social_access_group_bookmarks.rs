@@ -20,83 +20,9 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
 
-/// Resolves a character's effective corporation and alliance strictly from authoritative DB state.
-pub(crate) fn effective_char_corp_and_alliance(
-    snap: &eve_db::WorldStateSnapshot,
-    _session: &SessionState,
-    char_id: i64,
-) -> (Option<i64>, Option<i64>) {
-    eve_db::corp_actor::resolve_char_corp_and_alliance(snap, None, char_id)
-}
-
-/// Check if a character (or their corp/alliance) has membership in an access group.
-pub(crate) fn is_in_access_group(
-    snap: &eve_db::WorldStateSnapshot,
-    session: &SessionState,
-    char_id: i64,
-    group_id: i64,
-) -> bool {
-    let ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
-    let (corp_id_opt, alliance_id_opt) =
-        effective_char_corp_and_alliance(snap, session, char_id);
-    if let Some(grp) = ext.owner_groups.get(&group_id) {
-        use crate::services::structure_acl_defense_rules::{
-            is_acl_creator_active_for_corp, is_acl_role_allowed, is_acl_role_excluded,
-        };
-        let char_corp = corp_id_opt.unwrap_or(0);
-        if let Some(&r) = grp.members.get(&char_id) {
-            if is_acl_role_excluded(r) {
-                return false;
-            }
-            if is_acl_role_allowed(r) {
-                return grp.owner_corp_id == 0
-                    || char_id != grp.creator_id
-                    || char_corp == grp.owner_corp_id;
-            }
-            return false;
-        }
-        if is_acl_creator_active_for_corp(char_id, char_corp, grp) {
-            return true;
-        }
-        if let Some(cid) = corp_id_opt {
-            if let Some(&r) = grp.members.get(&cid) {
-                if is_acl_role_excluded(r) {
-                    return false;
-                }
-                if is_acl_role_allowed(r) {
-                    return true;
-                }
-            }
-        }
-        if let Some(aid) = alliance_id_opt {
-            if let Some(&r) = grp.members.get(&aid) {
-                if is_acl_role_excluded(r) {
-                    return false;
-                }
-                if is_acl_role_allowed(r) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-    if let Some(members) = snap.access_groups.get(&group_id) {
-        if members.contains(&char_id) {
-            return true;
-        }
-        if let Some(cid) = corp_id_opt {
-            if members.contains(&cid) {
-                return true;
-            }
-        }
-        if let Some(aid) = alliance_id_opt {
-            if members.contains(&aid) {
-                return true;
-            }
-        }
-    }
-    false
-}
+pub(crate) use crate::services::agents_missions::agents_missions_warp::{
+    effective_char_corp_and_alliance, folder_access_level, is_in_access_group, AccessLevel,
+};
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};
 
@@ -383,81 +309,6 @@ pub(crate) fn emit_shared_folder_updated_to_authorized_viewers(
             },
         );
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum AccessLevel {
-    None = 0,
-    View = 1,
-    Use = 2,
-    Manage = 3,
-    Admin = 4,
-}
-
-pub(crate) fn folder_access_level(
-    snap: &eve_db::WorldStateSnapshot,
-    session: &SessionState,
-    char_id: i64,
-    f: &BookmarkFolderRecord,
-) -> AccessLevel {
-    // If this folder is a subfolder, resolve its access via its parent folder
-    if let Some(&parent_id) = snap.bookmark_subfolder_parents.get(&f.folder_id) {
-        if let Some(parent) = snap.bookmark_folders.get(&parent_id) {
-            return folder_access_level(snap, session, char_id, parent);
-        }
-        return AccessLevel::None;
-    }
-
-    if !f.is_shared {
-        return if f.owner_id == char_id {
-            AccessLevel::Admin
-        } else {
-            AccessLevel::None
-        };
-    }
-
-    let mut level = AccessLevel::None;
-
-    if f.admin_group_id.is_some_and(|gid| is_in_access_group(snap, session, char_id, gid)) {
-        level = level.max(AccessLevel::Admin);
-    }
-    if f.manage_group_id.is_some_and(|gid| is_in_access_group(snap, session, char_id, gid)) {
-        level = level.max(AccessLevel::Manage);
-    }
-    if f.use_group_id.is_some_and(|gid| is_in_access_group(snap, session, char_id, gid)) {
-        level = level.max(AccessLevel::Use);
-    }
-    if f.view_group_id.is_some_and(|gid| is_in_access_group(snap, session, char_id, gid)) {
-        level = level.max(AccessLevel::View);
-    }
-
-    // If any access group was configured, access is strictly governed by groups (no corp override)
-    if f.admin_group_id.is_some()
-        || f.manage_group_id.is_some()
-        || f.use_group_id.is_some()
-        || f.view_group_id.is_some()
-    {
-        return level;
-    }
-
-    // Legacy folder fallback (when no access groups are configured)
-    let (eff_corp_id, _) = effective_char_corp_and_alliance(snap, session, char_id);
-    if let (Some(fcid), Some(scid)) = (f.corporation_id, eff_corp_id) {
-        if fcid == scid {
-            if has_corp_bookmark_admin_role(snap, session, char_id, scid) {
-                level = level.max(AccessLevel::Admin);
-            } else {
-                level = level.max(AccessLevel::Use);
-            }
-        }
-    }
-    if let Some(acl) = snap.bookmark_folder_acls.get(&f.folder_id) {
-        if acl.contains(&char_id) {
-            level = level.max(AccessLevel::Use);
-        }
-    }
-
-    level
 }
 
 /// `accessGroupBookmarkMgr.AddFolder`

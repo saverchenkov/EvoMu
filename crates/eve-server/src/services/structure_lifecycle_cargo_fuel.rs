@@ -310,7 +310,7 @@ pub async fn handle_jettison_structure_fuel(
                 }
             }
             save_ext_state(snap, &ext);
-            crate::services::industry_pi::industry_facilities_bps::sync_industry_job_pause_states_on_service_change(snap, now);
+            super::sync_industry_job_pause_states_on_service_change(snap, now);
             let rem = snap.structures.get(&structure_id).map(|s| s.fuel_blocks).unwrap_or(0);
             Ok((structure_id, st.solar_system_id, container_id, moved_ids, rem, st.position, released, power_before != power_after))
         })?;
