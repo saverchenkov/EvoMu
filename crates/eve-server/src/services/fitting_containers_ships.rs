@@ -23,6 +23,7 @@ pub(crate) use super::fitting_containers_ships_ops::MAX_ALSC_LOGS_PER_CONTAINER;
 pub(crate) use crate::services::quasar_entitlement_ledger::{
     GROUP_FREIGHT_CONTAINER, GROUP_MOBILE_SIPHON_UNIT,
 };
+#[allow(unused_imports)]
 pub(crate) use crate::services::quasar_entitlement_ledger::{
     effective_item_unit_volume, is_container_group, matches_container_kind, ContainerKind,
     ATTR_FLEET_HANGAR_CAPACITY, ATTR_SHIP_MAINTENANCE_BAY_CAPACITY,
@@ -31,30 +32,10 @@ pub(crate) use crate::services::quasar_entitlement_ledger::{
     TYPE_CARGO_CONTAINER_JETCAN, TYPE_CORP_OFFICE,
 };
 
-/// Resolves a fallback ship `type_id` (from the character's most recent killmail or `670` Capsule)
-/// when an authenticated session queries `invbroker.GetInventoryFromId` / `GetSelfInvItem` for a
-/// dynamically spawned ship entity (`200_000_000..1_000_000_000_000`) that was just destroyed in
-/// combat (`OnSessionChanged` / `OnCapacityChange` teardown race, GH `#803`).
-pub(crate) fn resolve_missing_dynamic_ship_stub_type_id(
-    ctx: &ServerContext,
-    char_id: i64,
-    item_id: i64,
-) -> Option<u32> {
-    if !(200_000_000..1_000_000_000_000).contains(&item_id) || char_id <= 0 {
-        return None;
-    }
-    ctx.db.with_snapshot(|snap| {
-        if crate::services::inventory_bound::snapshot_contains_live_entity_id(snap, item_id) {
-            return None;
-        }
-        snap.killmails
-            .values()
-            .filter(|km| km.victim_character_id == char_id && km.ship_type_id > 0)
-            .max_by_key(|km| (km.killed_unix, km.kill_id))
-            .map(|km| km.ship_type_id)
-            .or(Some(670))
-    })
-}
+#[allow(unused_imports)]
+pub(crate) use crate::router::binding::binding_helpers::{
+    can_character_access_ship_bay_with_password_snap, resolve_missing_dynamic_ship_stub_type_id,
+};
 
 /// Checks if `ship_id` in `sys_id` is within refitting range of an active Mobile Depot (`group_id == 1246`, 2,500m, owner-only, anchored)
 /// or another ship providing a Ship Maintenance Bay fitting service (`attr 907` / `908` > 0, 3,000m).
@@ -124,54 +105,7 @@ pub async fn is_near_in_space_fitting_service(ctx: &ServerContext, sys_id: u32, 
     false
 }
 
-pub(crate) fn can_character_access_ship_bay_with_password_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-    host_ship_id: i64,
-    host_owner_id: i64,
-    is_sma: bool,
-    _supplied_password: Option<&str>,
-) -> bool {
-    if char_id == host_owner_id {
-        return true;
-    }
-    let cfg = ship_access_config_snap(snap, host_ship_id);
-    let c1 = snap.characters.get(&char_id).map(|c| c.corporation_id);
-    let c2 = snap
-        .characters
-        .get(&host_owner_id)
-        .map(|c| c.corporation_id)
-        .or_else(|| {
-            snap.corporations
-                .contains_key(&host_owner_id)
-                .then_some(host_owner_id)
-        });
-    let in_same_fleet = crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
-        snap,
-        char_id,
-        host_owner_id,
-    );
-    let same_corp = c1.is_some_and(|cid| cid > 0 && (cid == host_owner_id || c2 == Some(cid)));
-    let base_allowed = if is_sma {
-        (in_same_fleet && cfg.allow_fleet_smb) || (same_corp && cfg.allow_corp_smb)
-    } else {
-        (in_same_fleet && cfg.allow_fleet_hangar) || (same_corp && cfg.allow_corp_hangar)
-    };
-    if !base_allowed {
-        return false;
-    }
-    let req_pw = cfg
-        .password
-        .as_deref()
-        .filter(|s| !s.is_empty());
-    if let Some(req) = req_pw {
-        let already_unlocked = is_container_unlocked_snap(snap, host_ship_id, char_id);
-        if !already_unlocked && _supplied_password != Some(req) {
-            return false;
-        }
-    }
-    true
-}
+
 
 #[allow(dead_code)]
 pub(crate) fn can_character_access_ship_bay_snap(

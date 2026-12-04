@@ -34,9 +34,9 @@ pub mod character_contacts_gm {
     pub use super::character_gm_tools::*;
 }
 
+pub use crate::router::binding::binding_helpers::alpha_skill_cap_for_character;
 pub use super::jump_clone_names::{
-    alpha_skill_cap_for_character, catch_up_skill_queue, effective_character_attributes,
-    lookup_effective_attr_from_tuple,
+    catch_up_skill_queue, effective_character_attributes, lookup_effective_attr_from_tuple,
 };
 pub(crate) use super::jump_clone_names::{
     effective_skill_queue_entry_duration_seconds, is_trainable_injected_skill,

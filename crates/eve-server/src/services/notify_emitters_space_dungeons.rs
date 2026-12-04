@@ -5,31 +5,15 @@
 
 use crate::router::notify_registry::*;
 use crate::router::{NotificationTarget, ServerContext};
-use crate::system_actor::ModuleEwarFlushSnapshot;
 use eve_proto::PyRep;
 
-/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
-/// `foundation` (`notify_emitters_space_dungeons`) via [`register_space_dungeon_pve_hooks`] (`#1682`).
-#[derive(Clone, Copy)]
-pub struct SpaceDungeonPveHooks {
-    pub register_dynamic_cosmic_anomaly:
-        fn(&ServerContext, u32, u32, u64) -> (String, i64, String),
-    pub find_active_dungeon_id_for_exit: fn(&ServerContext, u32, [f64; 3]) -> Option<u32>,
-    pub ewar_jamming_type:
-        fn(&eve_sde::InvType, Option<u32>, bool, Option<f64>) -> Option<&'static str>,
-    pub remove_projected_remote_assistance: fn(&ServerContext, i64, i64),
-}
-
-/// Registers space/dungeon runtime hooks onto `sde` during `ServerContext` initialization.
-pub fn register_space_dungeon_pve_hooks(sde: &eve_sde::SdeRegistry, hooks: SpaceDungeonPveHooks) {
-    sde.set_runtime_hook(hooks);
-}
-
-fn try_space_dungeon_pve_hooks(
-    sde: &eve_sde::SdeRegistry,
-) -> Option<std::sync::Arc<SpaceDungeonPveHooks>> {
-    sde.get_runtime_hook::<SpaceDungeonPveHooks>()
-}
+pub use crate::router::binding::binding_helpers::{
+    flush_module_ewar_end, register_space_dungeon_pve_hooks, SpaceDungeonPveHooks,
+};
+#[allow(unused_imports)]
+pub(crate) use crate::router::binding::binding_helpers::{
+    finish_flushed_module_ewar, try_space_dungeon_pve_hooks,
+};
 
 /// Builds the V24 `OnDamageStateChange` 3-tuple (`#990`):
 /// `((shieldRatio, shieldTauMs, timestampFt), armorRatio, structureRatio)`,
@@ -599,179 +583,7 @@ pub fn emit_module_activation_godma_notifications(
     );
 }
 
-pub(crate) fn finish_flushed_module_ewar(
-    ctx: &ServerContext,
-    char_id: i64,
-    solar_system_id: Option<u32>,
-    ship_id: i64,
-    module_id: i64,
-    snap: ModuleEwarFlushSnapshot,
-) -> Vec<i64> {
-    let ewar_targets: Vec<(i64, &'static str)> = if !snap.started_targets.is_empty() {
-        snap.started_targets
-    } else {
-        snap.projected_targets
-            .into_iter()
-            .map(|target| {
-                let disables_mwd = ctx
-                    .sde
-                    .types
-                    .get(&target.source_module_type_id)
-                    .is_some_and(|t| t.group_id == 52)
-                    && eve_dogma::eval_warp_scrambler_effects(
-                        &[&target.effective_module],
-                        &[0.0],
-                        &ctx.sde,
-                    )
-                    .blocks_mwd;
-                let space_hooks = try_space_dungeon_pve_hooks(&ctx.sde);
-                let jamming_type = ctx
-                    .sde
-                    .types
-                    .get(&target.source_module_type_id)
-                    .and_then(|mod_type| {
-                        space_hooks.as_ref().and_then(|hooks| {
-                            (hooks.ewar_jamming_type)(
-                                mod_type,
-                                target.charge_type_id,
-                                disables_mwd,
-                                None,
-                            )
-                        })
-                    })
-                    .unwrap_or("electronic");
-                (target.target_ship_id, jamming_type)
-            })
-            .collect()
-    };
-    if !snap.affected_ships.is_empty() {
-        {
-            let mut fit_guard = ctx.ship_fittings.write().unwrap_or_else(|e| e.into_inner());
-            for &sid in &snap.affected_ships {
-                if let Some(fit) = fit_guard.get_mut(&sid) {
-                    fit.remove_projected_ewar(module_id, &ctx.sde);
-                }
-            }
-        }
-        for &sid in &snap.affected_ships {
-            ctx.push_fit_projection_for_ship(sid);
-        }
-    }
-    if !snap.remote_assistance_affected_ships.is_empty() {
-        let can_push = eve_db::lock_rank::held_lock_ranks().is_empty();
-        for &sid in &snap.remote_assistance_affected_ships {
-            if can_push {
-                ctx.invalidate_and_push_fit(sid);
-            } else {
-                ctx.invalidate_ship_fitting_cache_only(sid);
-            }
-        }
-    }
-    for (target_sid, jamming_type) in ewar_targets {
-        let mut notified = false;
-        if char_id > 0 {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                OnEwarEnd {
-                    source_ball_id: ship_id,
-                    module_id,
-                    target_ball_id: target_sid,
-                    jamming_type: jamming_type.into(),
-                },
-            );
-            notified = true;
-        }
-        let target_owner = ctx
-            .db
-            .with_snapshot(|db_snap| db_snap.items.get(&target_sid).map(|i| i.owner_id))
-            .unwrap_or(0);
-        if target_owner > 0 && target_owner != char_id {
-            ctx.emit_typed(
-                NotificationTarget::Character(target_owner),
-                OnEwarEnd {
-                    source_ball_id: ship_id,
-                    module_id,
-                    target_ball_id: target_sid,
-                    jamming_type: jamming_type.into(),
-                },
-            );
-            notified = true;
-        }
-        if !notified {
-            if let Some(sys_id) = solar_system_id {
-                ctx.emit_typed_with_id_type(
-                    NotificationTarget::SolarSystem(sys_id),
-                    "solarsystemid",
-                    OnEwarEnd {
-                        source_ball_id: ship_id,
-                        module_id,
-                        target_ball_id: target_sid,
-                        jamming_type: jamming_type.into(),
-                    },
-                );
-            }
-        }
-    }
-    snap.affected_ships
-}
 
-/// Removes active/projected EWAR state for `(ship_id, module_id)` and emits
-/// `OnEwarEnd(sourceBallID, moduleID, targetBallID, jammingType)` without purging
-/// a still-fitted module from `godma.StateManager.invitems`.
-pub fn flush_module_ewar_end(
-    ctx: &ServerContext,
-    char_id: i64,
-    solar_system_id: Option<u32>,
-    ship_id: i64,
-    module_id: i64,
-) -> Vec<i64> {
-    let allow_db_source_fallback = ctx.db.with_snapshot(|s| {
-        s.items
-            .get(&module_id)
-            .is_some_and(|i| i.location_id == ship_id)
-    });
-
-    let mut merged = ModuleEwarFlushSnapshot::default();
-    for (sid, handle) in ctx.systems.active_system_handles() {
-        let view = handle.view();
-        let may_hold_state = solar_system_id == Some(sid)
-            || view.ewar.active_ewar_starts.contains_key(&(ship_id, module_id))
-            || view
-                .ewar
-                .projected_ewar_sources
-                .get(&module_id)
-                .copied()
-                .is_some_and(|src| src == ship_id)
-            || (allow_db_source_fallback
-                && view
-                    .ewar
-                    .projected_ewar
-                    .values()
-                    .any(|list| list.iter().any(|e| e.source_module_id == module_id)))
-            || view.ewar.remote_assistance.values().any(|list| {
-                list.iter()
-                    .any(|e| e.source_ship_id == ship_id && e.module_id == module_id)
-            });
-        if !may_hold_state {
-            continue;
-        }
-        if let Ok(snap) = handle.flush_module_ewar_sync(ship_id, module_id, allow_db_source_fallback) {
-            merged.started_targets.extend(snap.started_targets);
-            merged.projected_targets.extend(snap.projected_targets);
-            for aff_sid in snap.affected_ships {
-                if !merged.affected_ships.contains(&aff_sid) {
-                    merged.affected_ships.push(aff_sid);
-                }
-            }
-            for aff_sid in snap.remote_assistance_affected_ships {
-                if !merged.remote_assistance_affected_ships.contains(&aff_sid) {
-                    merged.remote_assistance_affected_ships.push(aff_sid);
-                }
-            }
-        }
-    }
-    finish_flushed_module_ewar(ctx, char_id, solar_system_id, ship_id, module_id, merged)
-}
 
 /// Emits `OnGodmaFlushLocationProfile(shipID, ("effect", moduleID))` (only safe when
 /// `module_id` is actually leaving `ship_id`, because client `StateManager.PurgeEntry`

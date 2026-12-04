@@ -110,16 +110,7 @@ pub fn opt_unix_to_filetime(unix_secs: Option<u64>) -> Option<i64> {
     opt_unix_to_wall_filetime(unix_secs).map(WallFileTime::as_ticks)
 }
 
-#[inline]
-fn effective_alliance_id(
-    snap: &WorldStateSnapshot,
-    entity_id: i64,
-    alliance_hint: Option<i64>,
-) -> Option<i64> {
-    alliance_hint
-        .filter(|&a| a > 0 && snap.alliances.contains_key(&a))
-        .or_else(|| resolve_entity_alliance_id(snap, entity_id))
-}
+use crate::router::binding::binding_helpers::effective_alliance_id;
 
 /// Returns `true` when `entity_a` and `entity_b` share the same positive alliance.
 pub fn same_alliance(snap: &WorldStateSnapshot, entity_a: i64, entity_b: i64) -> bool {
@@ -322,40 +313,7 @@ pub fn is_war_interference(
     })
 }
 
-/// Returns `true` when `entity_id` (or `alliance_hint`) is a party to `war_id` at `now_unix`:
-/// direct aggressor/defender, member of aggressor/defender alliance, or an active defender ally
-/// honoring `[effective_unix, ally_expires_unix)`.
-pub fn is_war_participant(
-    snap: &WorldStateSnapshot,
-    war_id: i64,
-    entity_id: i64,
-    alliance_hint: Option<i64>,
-    now_unix: u64,
-) -> bool {
-    let Some(w) = snap.wars.get(&war_id) else {
-        return false;
-    };
-    let eff_all = effective_alliance_id(snap, entity_id, alliance_hint);
-    if entity_id <= 0 && eff_all.is_none() {
-        return false;
-    }
-    if entity_id > 0 && (entity_id == w.aggressor_corp_id || entity_id == w.defender_corp_id) {
-        return true;
-    }
-    if eff_all.is_some()
-        && (eff_all == Some(w.aggressor_corp_id)
-            || eff_all == Some(w.defender_corp_id)
-            || eff_all == resolve_entity_alliance_id(snap, w.aggressor_corp_id)
-            || eff_all == resolve_entity_alliance_id(snap, w.defender_corp_id))
-    {
-        return true;
-    }
-    snap.war_state.negotiations.iter().any(|n| {
-        n.war_id == war_id
-            && is_ally_neg_active_at(n, now_unix)
-            && entity_matches_war_owner(snap, entity_id, alliance_hint, n.from_corp)
-    })
-}
+pub use crate::router::binding::binding_helpers::is_war_participant;
 
 fn is_war_defender_or_ally_for_killmail(
     snap: &WorldStateSnapshot,

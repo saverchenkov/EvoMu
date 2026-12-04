@@ -285,13 +285,7 @@ pub(crate) fn migrate_legacy_omega_subscriptions_if_needed(db: &eve_db::WorldRep
     }
 }
 
-/// Reads the recorded Omega subscription expiry timestamp for `uid` from typed runtime storage.
-pub fn subscription_expiry_for_user(snap: &eve_db::WorldStateSnapshot, uid: u64) -> Option<u64> {
-    snap.cluster_and_runtime
-        .omega_subscriptions
-        .get(&uid)
-        .copied()
-}
+pub use crate::router::binding::binding_helpers::subscription_expiry_for_user;
 
 /// Reads the account's effective Omega subscription status `(grade, expiry_unix)` strictly
 /// read-only from DB snapshots without mutating character rows or emitting notifications.

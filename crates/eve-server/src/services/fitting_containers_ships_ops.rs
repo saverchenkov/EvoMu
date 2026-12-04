@@ -69,16 +69,10 @@ pub(crate) fn set_container_config_snap(
         .map_err(map_kv_err)
 }
 
-#[inline]
-pub(crate) fn is_container_unlocked_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    target_id: i64,
-    char_id: i64,
-) -> bool {
-    snap.kv(eve_db::Ns::ContainerUnlockedChar)
-        .get::<bool>(target_id, &char_id.to_string())
-        .unwrap_or(false)
-}
+#[allow(unused_imports)]
+pub(crate) use crate::router::binding::binding_helpers::{
+    edge_distance_in_space_snap, is_container_unlocked_snap, ship_access_config_snap,
+};
 
 pub(crate) fn set_container_unlocked_snap(
     snap: &mut eve_db::WorldStateSnapshot,
@@ -143,15 +137,7 @@ pub(crate) fn append_alsc_log_snap(
     eve_db::push_alsc_log_in_kv(snap, container_id, entry, now_unix).map_err(map_kv_err)
 }
 
-#[inline]
-pub(crate) fn ship_access_config_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    ship_id: i64,
-) -> ShipAccessConfig {
-    snap.kv(eve_db::Ns::ShipAccessConfig)
-        .get::<ShipAccessConfig>(ship_id, "")
-        .unwrap_or_default()
-}
+
 
 #[inline]
 pub(crate) fn ship_password_snap(
@@ -869,31 +855,7 @@ fn handle_retrieve_password(
     Ok(pw_opt.map(PyRep::String).unwrap_or(PyRep::None))
 }
 
-pub(crate) fn edge_distance_in_space_snap(
-    ctx: &ServerContext,
-    snap: &eve_db::WorldStateSnapshot,
-    sys_id: u32,
-    ship_id: i64,
-    target_id: i64,
-    target_type_id: u32,
-) -> Option<f64> {
-    let sys_h = ctx.systems.get_handle(sys_id);
-    let pos = |id: i64| {
-        sys_h
-            .as_ref()
-            .and_then(|h| h.get_ball_position_sync(id))
-            .or_else(|| snap.item_positions.get(&id).copied().map(glam::DVec3::from))
-    };
-    let (s, u) = pos(ship_id).zip(pos(target_id))?;
-    let ship_r = snap
-        .items
-        .get(&ship_id)
-        .and_then(|si| ctx.sde.types.get(&si.type_id))
-        .map(|t| t.radius)
-        .unwrap_or(0.0);
-    let target_r = ctx.sde.types.get(&target_type_id).map(|t| t.radius).unwrap_or(0.0);
-    Some((s.distance(u) - ship_r - target_r).max(0.0))
-}
+
 
 /// Verifies caller docking co-location or in-space <=2,500m edge distance to `ship`.
 /// Returns `Ok(false)` when the caller is in space and `ship` is not in space (e.g. docked/stored).
