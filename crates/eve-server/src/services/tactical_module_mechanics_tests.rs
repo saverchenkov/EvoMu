@@ -637,7 +637,7 @@ async fn wubble_debuff_clears_on_dock_and_remove_ball_without_leaking_or_reapply
     .await
     .expect("spawn jump ship");
 
-    let debuff = crate::services::tactical_modules::ActiveWubbleDebuff {
+    let debuff = crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff {
         remaining_s: 15.0,
         velocity_multiplier: 0.70,
     };
@@ -694,7 +694,7 @@ async fn wubble_debuff_clears_on_dock_and_remove_ball_without_leaking_or_reapply
     // Defense in depth: any orphan off-grid entry still expires via step_wubble_probes_and_debuffs.
     sys.insert_active_wubble_debuff_sync(
         1_910_003,
-        crate::services::tactical_modules::ActiveWubbleDebuff {
+        crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff {
             remaining_s: 2.0,
             velocity_multiplier: 0.70,
         },
@@ -769,7 +769,7 @@ async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
         .expect("add active propulsion cycle");
     }
 
-    let debuff = crate::services::tactical_modules::ActiveWubbleDebuff {
+    let debuff = crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff {
         remaining_s: 15.0,
         velocity_multiplier: 0.70,
     };
@@ -1027,7 +1027,7 @@ async fn step_manual_hazard_kill_clears_tactical_wubble_debuffs_and_probes() {
 
     sys.insert_active_wubble_debuff_sync(
         ship_hazard,
-        crate::services::tactical_modules::ActiveWubbleDebuff {
+        crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff {
             remaining_s: 20.0,
             velocity_multiplier: 0.70,
         },
@@ -1047,7 +1047,7 @@ async fn step_manual_hazard_kill_clears_tactical_wubble_debuffs_and_probes() {
             remaining_s: 60.0,
             is_wubble: true,
         },
-        Some(crate::services::tactical_modules::PendingWubbleProbe {
+        Some(crate::system_actor::npc_tactical_state_types::PendingWubbleProbe {
             probe_id: probe_hazard,
             solar_system_id: zarzakh,
             position: far_pos,

@@ -456,7 +456,7 @@ async fn track_2g_time_control_gateway_and_slash_dispatch_through_registry() {
         ("harness", "ClearSessionTimer"),
         ("harness", "FastForwardSessionTimer"),
     ] {
-        crate::services::space_destiny::record_session_change_timer(
+        crate::router::session_transition::record_session_change_timer(
             &ctx,
             90_000_001,
             ctx.now_unix(),

@@ -9,10 +9,10 @@ use crate::router::esi_runtime_state::{EsiMailMeta, EsiRuntimeState};
 use crate::flight_recorder::FlightRecorder;
 use crate::log_ring_buffer::{LogRingBuffer, LogRingLayer};
 use crate::router::context::BoundObjectEntry;
+use crate::router::service_runtime_state::StarterCharOptions;
 use crate::router::{ActiveMoonSurveyProbe, NotificationTarget, ServerContext};
 use crate::starter_characters::{
     grant_starter_plex_in_snapshot, provision_starter_characters, should_grant_default_starter_plex,
-    StarterCharOptions,
 };
 use eve_db::{
     CosmicSignatureRecord, InventoryFlag, InventoryItemRecord, MoonExtractionRecord, ServerClock,

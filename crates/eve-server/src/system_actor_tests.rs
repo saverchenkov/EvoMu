@@ -2411,11 +2411,8 @@ async fn ball_ops_actor_commands_mutate_state_and_propagate_stopped_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle() {
     use crate::rng::MechanicRng;
-    use crate::services::mobile_deployables::{
-        write_deployable_state_snap, MobileDeployableRecord, GROUP_MOBILE_OBSERVATORY,
-        TYPE_MOBILE_OBSERVATORY,
-    };
-    use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
+    use crate::services::mobile_deployables::{GROUP_MOBILE_OBSERVATORY, TYPE_MOBILE_OBSERVATORY};
+    use eve_db::{InventoryFlag, InventoryItemRecord, MobileDeployableRecord, WorldRepository};
 
     let db = Arc::new(WorldRepository::new_empty());
     let sde = Arc::new(SdeRegistry::with_canonical_seed());
@@ -2433,28 +2430,26 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
     // 1. Track 2 P2 #1: Mobile Observatory decloaks ship via `step_ext_deployables_sync` and
     //    syncs `protection_registry` immediately so `has_active_non_gate_cloak_sync` is false.
     db.with_mut_snapshot(|snap| {
-        write_deployable_state_snap(snap, |st| {
-            st.deployables.insert(
-                obs_id,
-                MobileDeployableRecord {
-                    item_id: obs_id,
-                    type_id: TYPE_MOBILE_OBSERVATORY,
-                    group_id: GROUP_MOBILE_OBSERVATORY,
-                    owner_id: char_id,
-                    solar_system_id: sys_id,
-                    anchor_start_unix: now - 1_000,
-                    anchor_duration_secs: 60,
-                    anchor_completed: true,
-                    is_unanchored: false,
-                    expires_at_unix: now + 3_600,
-                    last_interaction_unix: now,
-                    reinforced_until_unix: None,
-                    last_ping_unix: None,
-                    position: [0.0, 0.0, 0.0],
-                    deployed_fleet_id: None,
-                },
-            );
-        });
+        snap.deployable_state.deployables.insert(
+            obs_id,
+            MobileDeployableRecord {
+                item_id: obs_id,
+                type_id: TYPE_MOBILE_OBSERVATORY,
+                group_id: GROUP_MOBILE_OBSERVATORY,
+                owner_id: char_id,
+                solar_system_id: sys_id,
+                anchor_start_unix: now - 1_000,
+                anchor_duration_secs: 60,
+                anchor_completed: true,
+                is_unanchored: false,
+                expires_at_unix: now + 3_600,
+                last_interaction_unix: now,
+                reinforced_until_unix: None,
+                last_ping_unix: None,
+                position: [0.0, 0.0, 0.0],
+                deployed_fleet_id: None,
+            },
+        );
         snap.items.insert(
             obs_id,
             InventoryItemRecord {

@@ -2542,14 +2542,17 @@ async fn test_1386_advance_clock_rpc_delivers_safe_logoff_activated_and_unskewed
             timer_started_ft = extract_timer_ft(&pkt);
         }
     }
-    let expected_client_ft = crate::sp6_lifecycle::unix_to_filetime(base_unix + 30);
+    let expected_client_ft = crate::router::delta_projection::unix_to_filetime(base_unix + 30);
     assert_eq!(
         timer_started_ft,
         Some(expected_client_ft),
         "OnSafeLogoffTimerStarted must anchor to client sim clock (base+30s), not skewed base+477s"
     );
-    let stored_complete_at = crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| {
-        st.safe_logoffs.get(&char_id).map(|e| e.complete_at_unix)
+    let stored_complete_at = ctx.db.with_snapshot(|snap| {
+        snap.sp6_lifecycle
+            .safe_logoffs
+            .get(&char_id)
+            .map(|e| e.complete_at_unix)
     });
     assert_eq!(stored_complete_at, Some(base_unix + 447 + 30));
 

@@ -278,7 +278,7 @@ async fn test_sync_corruption_security_status_change_transitions_and_guards() {
         &ctx,
         sys_id,
         1,
-        crate::services::combat_crimewatch::SentryAggressionState {
+        crate::system_actor::npc_tactical_state_types::SentryAggressionState {
             solar_system_id: sys_id,
             offender_char_id: char_id,
             offender_ship_id: ship_id,
@@ -291,7 +291,7 @@ async fn test_sync_corruption_security_status_change_transitions_and_guards() {
         &ctx,
         other_sys,
         2,
-        crate::services::combat_crimewatch::SentryAggressionState {
+        crate::system_actor::npc_tactical_state_types::SentryAggressionState {
             solar_system_id: other_sys,
             offender_char_id: char_id,
             offender_ship_id: ship_id,
@@ -423,7 +423,7 @@ async fn test_active_ci_sentries_ewar_boundaries_and_nearest_sentry_origin() {
     let sentry_ball_id = 9_795_070_i64;
     seed_npc_entity(
         &ctx,
-        crate::services::combat_crimewatch::ExtendedNpcEntity {
+        crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity {
             ball_id: sentry_ball_id,
             type_id: 79_507,
             faction_id: 500_001,
@@ -649,13 +649,11 @@ fn test_sync_and_prune_stage_gated_insurgency_sites_and_dungeon_names() {
 #[tokio::test]
 async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
     use crate::services::agents_missions::is_agent_colocated;
-    use crate::services::combat_crimewatch::ExtendedNpcEntity;
     use crate::services::inventory_fitting::fitting_ship_forcefield::is_pos_forcefield_protected;
-    use crate::services::mobile_deployables::{
-        write_deployable_state_snap, MobileDeployableRecord,
-    };
     use crate::services::pve_abyssal_hazards::check_not_in_deadspace_pocket;
     use crate::services::pve_ess_reserve_banks::check_ess_warp_destination_allowed;
+    use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
+    use eve_db::MobileDeployableRecord;
     use crate::services::space_nav_movement_guard::MovementIntent;
     use crate::services::structure_acl_defense_rules::{
         is_cyno_inhibited, snapshot_system_balls_for_inventory, GROUP_MOBILE_CYNO_INHIBITOR,
@@ -713,28 +711,26 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
         );
         snap.item_positions
             .insert(inhibitor_id, [5_000.0, 0.0, 0.0]);
-        write_deployable_state_snap(snap, |st| {
-            st.deployables.insert(
-                inhibitor_id,
-                MobileDeployableRecord {
-                    item_id: inhibitor_id,
-                    type_id: TYPE_MOBILE_CYNO_INHIBITOR,
-                    group_id: GROUP_MOBILE_CYNO_INHIBITOR,
-                    owner_id: char_id,
-                    solar_system_id: cold_sys_id,
-                    anchor_start_unix: now.saturating_sub(300),
-                    anchor_duration_secs: 60,
-                    anchor_completed: true,
-                    is_unanchored: false,
-                    expires_at_unix: now.saturating_add(3_600),
-                    last_interaction_unix: now,
-                    reinforced_until_unix: None,
-                    last_ping_unix: None,
-                    position: [5_000.0, 0.0, 0.0],
-                    deployed_fleet_id: None,
-                },
-            );
-        });
+        snap.deployable_state.deployables.insert(
+            inhibitor_id,
+            MobileDeployableRecord {
+                item_id: inhibitor_id,
+                type_id: TYPE_MOBILE_CYNO_INHIBITOR,
+                group_id: GROUP_MOBILE_CYNO_INHIBITOR,
+                owner_id: char_id,
+                solar_system_id: cold_sys_id,
+                anchor_start_unix: now.saturating_sub(300),
+                anchor_duration_secs: 60,
+                anchor_completed: true,
+                is_unanchored: false,
+                expires_at_unix: now.saturating_add(3_600),
+                last_interaction_unix: now,
+                reinforced_until_unix: None,
+                last_ping_unix: None,
+                position: [5_000.0, 0.0, 0.0],
+                deployed_fleet_id: None,
+            },
+        );
 
         snap.items.insert(
             tower_id,
@@ -898,14 +894,12 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
 
 #[tokio::test]
 async fn cold_system_guided_bomb_and_doomsday_ticks_prune_without_waking_system() {
-    use crate::services::doomsday_aoe_tick::{
-        mutate_superweapon_runtime, read_superweapon_runtime, step_bosonic_doomsday_system,
-        PersistedSuperweaponCycle, SuperweaponCycleKind,
-    };
-    use crate::services::station_structure::structure_upwell_ops::{
+    use crate::domain::structure_acl::{
         load_ext_state, save_ext_state, InFlightGuidedBombRecord,
     };
+    use crate::services::doomsday_aoe_tick::step_bosonic_doomsday_system;
     use crate::services::structure_standup_weapons::step_guided_bombs_in_system;
+    use eve_db::{PersistedSuperweaponCycle, SuperweaponCycleKind};
 
     let (ctx, _session, char_id, ship_id, cold_sys_id) = make_fighter_ctx_and_session();
     assert!(!ctx.systems.is_system_loaded(cold_sys_id));
@@ -936,8 +930,8 @@ async fn cold_system_guided_bomb_and_doomsday_ticks_prune_without_waking_system(
         .contains_key(&bomb_id)));
 
     let now = ctx.now_unix_secs();
-    mutate_superweapon_runtime(&ctx.db, |rt| {
-        rt.active_cycles.push(PersistedSuperweaponCycle {
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.superweapon_runtime.active_cycles.push(PersistedSuperweaponCycle {
             sys_id: cold_sys_id,
             char_id,
             ship_id,
@@ -964,6 +958,10 @@ async fn cold_system_guided_bomb_and_doomsday_ticks_prune_without_waking_system(
 
     step_bosonic_doomsday_system(&ctx, cold_sys_id).await;
     assert!(!ctx.systems.is_system_loaded(cold_sys_id));
-    assert!(read_superweapon_runtime(&ctx.db)
-        .is_none_or(|rt| rt.active_cycles.iter().all(|c| c.ship_id != ship_id)));
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.superweapon_runtime
+            .active_cycles
+            .iter()
+            .all(|c| c.ship_id != ship_id)
+    }));
 }

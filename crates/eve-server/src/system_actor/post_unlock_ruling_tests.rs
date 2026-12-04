@@ -443,7 +443,7 @@ async fn bf_1170_activation_and_try_remove_wait_fifo_behind_in_flight_cleanup() 
 async fn bf_1170_set_combat_state_checks_expected_system() {
     let (sys_b_id, ship_id) = (30_000_144_u32, 778_207_001_i64);
     let (ctx, sys_a) = boot_ship(ship_id, &[], None, Some(make_combat_state(500.0, 500.0, 500.0, 200.0))).await;
-    ctx.db.with_mut_snapshot(|snap| { snap.items.get_mut(&ship_id).unwrap().location_id = i64::from(sys_b_id); snap.characters.get_mut(&CHAR_ID).unwrap().solar_system_id = sys_b_id; snap.sp6_lifecycle.ship_combat_hp.insert(ship_id, crate::sp6_lifecycle::PersistedCombatHp { shield_hp: 123.0, armor_hp: 234.0, hull_hp: 345.0 }); });
+    ctx.db.with_mut_snapshot(|snap| { snap.items.get_mut(&ship_id).unwrap().location_id = i64::from(sys_b_id); snap.characters.get_mut(&CHAR_ID).unwrap().solar_system_id = sys_b_id; snap.sp6_lifecycle.ship_combat_hp.insert(ship_id, eve_db::PersistedCombatHp { shield_hp: 123.0, armor_hp: 234.0, hull_hp: 345.0 }); });
     let mut stale_cs = make_combat_state(500.0, 500.0, 500.0, 200.0); stale_cs.shield_hp = 490.0;
     sys_a.set_combat_state(ship_id, stale_cs).await.unwrap();
     assert!((ctx.db.with_snapshot(|s| s.sp6_lifecycle.ship_combat_hp.get(&ship_id).copied()).unwrap().shield_hp - 123.0).abs() < 1e-6);
@@ -874,9 +874,10 @@ async fn bf_1170_r10_01_dispatch_write_barrier_protects_deactivate_overload_stan
 /// decloaks + `DeactivationHook` emit zero DB writes during actor command execution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
+    use crate::router::binding::binding_helpers::GROUP_MOBILE_DEPOT;
     use crate::services::mobile_deployables::{
         handle_ball_damage_in_actor_collecting, register_mobile_deployable,
-        step_mobile_deployables_in_actor_collecting, GROUP_MOBILE_DEPOT,
+        step_mobile_deployables_in_actor_collecting,
     };
     use crate::services::mobile_deployables_ext::{
         step_ext_deployables_in_actor_collecting, GROUP_MOBILE_OBSERVATORY, TYPE_MOBILE_OBSERVATORY,
@@ -1007,16 +1008,16 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_zero_db_writes_under_actor_locks_abyssal_bosonic_arena_insurgency() {
     use crate::services::doomsday_aoe_ops::step_bosonic_doomsday_in_ballpark_collecting;
-    use crate::services::doomsday_aoe_tick::{mutate_superweapon_runtime, PersistedSuperweaponCycle, PersistedWarpSuppression, SuperweaponCycleKind};
     use crate::services::fw_gameplay::fw_gameplay_insurgency::handle_fob_ball_damage_in_actor_collecting;
     use crate::services::insurgency_services::{FACTION_GURISTAS, PIRATE_STRONGHOLD_GURISTAS_TYPE};
     use crate::services::pve_abyssal_pylons::step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting;
-    use crate::services::pve_special_sites_abyssal::{
-        on_abyssal_room_npc_destroyed_in_ballpark_collecting, AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind,
-    };
+    use crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_in_ballpark_collecting;
     use crate::services::pvp_filament_arena::step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting;
-    use crate::services::pvp_filament_mgr::{load_pvp_store, save_pvp_store, PvpArenaMatchInstance, PvpFilamentStore};
-    use eve_db::{PersistedInsurgencyCampaign, UpwellStructureRecord};
+    use eve_db::{
+        AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind, PersistedInsurgencyCampaign,
+        PersistedSuperweaponCycle, PersistedWarpSuppression, PvpArenaMatchInstance,
+        PvpFilamentStore, SuperweaponCycleKind, UpwellStructureRecord,
+    };
 
     let ctx = test_ctx();
     let (abyss_sys, arena_sys, titan_sys, fob_sys) = (32_000_003_u32, 32_000_001_u32, SYS_ID, 30_002_505_u32);
@@ -1053,7 +1054,7 @@ async fn track_1d_zero_db_writes_under_actor_locks_abyssal_bosonic_arena_insurge
             team_a: vec![arena_char], origin_systems: [(arena_char, SYS_ID)].into_iter().collect(),
             started_unix: now, active: true, ..Default::default()
         });
-        save_pvp_store(snap, &pvp);
+        snap.pvp_filament_state = pvp.into();
         snap.structures.insert(fob_id, UpwellStructureRecord {
             structure_id: fob_id, solar_system_id: fob_sys, type_id: PIRATE_STRONGHOLD_GURISTAS_TYPE,
             state: "ShieldVulnerable".into(), shield_hp: 2_500.0, armor_hp: 2_500.0, hull_hp: 3_500.0, ..Default::default()
@@ -1065,7 +1066,8 @@ async fn track_1d_zero_db_writes_under_actor_locks_abyssal_bosonic_arena_insurge
             suppression_points: (0..5).map(|i| (fob_sys + i, 1_000)).collect(), ..Default::default()
         });
     });
-    mutate_superweapon_runtime(&ctx.db, |rt| {
+    ctx.db.with_mut_snapshot(|snap| {
+        let rt = &mut snap.superweapon_runtime;
         rt.active_cycles.push(PersistedSuperweaponCycle {
             sys_id: titan_sys, char_id: CHAR_ID, ship_id: titan_id, ship_type_id: 11_567, mod_type_id: 24550,
             kind: SuperweaponCycleKind::Cone {
@@ -1163,7 +1165,7 @@ async fn track_1d_zero_db_writes_under_actor_locks_abyssal_bosonic_arena_insurge
     ctx.db.with_snapshot(|s| {
         assert!(s.abyssal_state.pockets[&CHAR_ID].rooms[0].cleared, "abyssal room 0 not cleared");
         assert_eq!(s.abyssal_state.boundary_ticks.get(&ab_ship).copied(), Some(1), "abyssal boundary_ticks missing/mismatch");
-        assert_eq!(load_pvp_store(s).hazard_ticks.get(&arena_ship).copied(), Some(1), "arena hazard_ticks missing/mismatch");
+        assert_eq!(s.pvp_filament_state.hazard_ticks.get(&arena_ship).copied(), Some(1), "arena hazard_ticks missing/mismatch");
         assert!(s.superweapon_runtime.active_cycles.is_empty(), "bosonic active_cycles not drained: {:?}", s.superweapon_runtime.active_cycles);
         assert!(s.superweapon_runtime.warp_suppressions.is_empty(), "bosonic warp_suppressions not drained");
         assert_eq!(s.structures[&fob_id].state, "ArmorVulnerable", "FOB structure state mismatch");
@@ -1223,13 +1225,14 @@ async fn track_1d_writer_held_1500ms_does_not_block_actor_ticks_for_external_ser
 /// transitions compose monotonically in actor shadows and reject stale DB ops out of order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf01_bf02_multi_hit_held_writer_depot_reinforce_and_fob_state() {
+    use crate::router::binding::binding_helpers::GROUP_MOBILE_DEPOT;
     use crate::services::fw_gameplay::fw_gameplay_insurgency::{
         apply_fob_ball_damage_in_snap, FobBallDamageDbOp,
     };
     use crate::services::insurgency_services::{FACTION_GURISTAS, PIRATE_STRONGHOLD_GURISTAS_TYPE};
     use crate::services::mobile_deployables::{
         apply_mobile_deployable_in_snap, handle_ball_damage_in_actor_collecting,
-        register_mobile_deployable, write_deployable_state, MobileDeployableDbOp, GROUP_MOBILE_DEPOT,
+        register_mobile_deployable, MobileDeployableDbOp,
     };
     use eve_db::{PersistedInsurgencyCampaign, UpwellStructureRecord};
     use eve_destiny::DamageVector;
@@ -1288,9 +1291,9 @@ async fn track_1d_bf01_bf02_multi_hit_held_writer_depot_reinforce_and_fob_state(
 
     register_mobile_deployable(&ctx, depot1, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(1_000.0, 0.0, 0.0));
     register_mobile_deployable(&ctx, depot2, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(2_000.0, 0.0, 0.0));
-    write_deployable_state(&ctx, |st| {
+    ctx.db.with_mut_snapshot(|snap| {
         for did in [depot1, depot2] {
-            let rec = st.deployables.get_mut(&did).unwrap();
+            let rec = snap.deployable_state.deployables.get_mut(&did).unwrap();
             rec.anchor_completed = true;
             rec.anchor_start_unix = now.saturating_sub(120);
         }
@@ -1520,7 +1523,8 @@ async fn track_1d_bf03_cross_tick_overheat_burnout_and_external_rack_reset() {
 /// marks Depot loot containers as rigid static balls without `CombatState`, and omits `CombatState` on corpses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf04_post_commit_no_drop_static_loot_and_noncombat_corpse() {
-    use crate::services::mobile_deployables::{register_mobile_deployable, write_deployable_state, MobileDeployableDbOp, GROUP_MOBILE_DEPOT};
+    use crate::router::binding::binding_helpers::GROUP_MOBILE_DEPOT;
+    use crate::services::mobile_deployables::{register_mobile_deployable, MobileDeployableDbOp};
     use crate::services::pve_abyssal_pylons::AbyssalPylonsDbOp;
 
     const N_DEPOTS: i64 = 265;
@@ -1544,9 +1548,9 @@ async fn track_1d_bf04_post_commit_no_drop_static_loot_and_noncombat_corpse() {
     for i in 0..N_DEPOTS {
         register_mobile_deployable(&ctx, base_depot + i, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(1_000.0 + (i as f64) * 10.0, 0.0, 0.0));
     }
-    write_deployable_state(&ctx, |st| {
+    ctx.db.with_mut_snapshot(|snap| {
         for i in 0..N_DEPOTS {
-            if let Some(rec) = st.deployables.get_mut(&(base_depot + i)) {
+            if let Some(rec) = snap.deployable_state.deployables.get_mut(&(base_depot + i)) {
                 rec.anchor_completed = true;
             }
         }
@@ -1626,8 +1630,7 @@ async fn track_1d_bf04_post_commit_no_drop_static_loot_and_noncombat_corpse() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf05_tombstone_shadows_and_empty_cloud_despawn() {
     use crate::services::pve_abyssal_hazards::TACHYON_CLOUD_TYPE_ID;
-    use crate::services::pve_special_sites_abyssal::{AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind};
-    use crate::services::pvp_filament_mgr::{load_pvp_store, save_pvp_store, PvpArenaMatchInstance};
+    use eve_db::{AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind, PvpArenaMatchInstance};
     use std::collections::HashSet;
 
     let ctx = test_ctx();
@@ -1657,14 +1660,14 @@ async fn track_1d_bf05_tombstone_shadows_and_empty_cloud_despawn() {
         if let Some(ch) = snap.characters.get_mut(&arena_char) {
             (ch.active_ship_id, ch.solar_system_id, ch.station_id, ch.structure_id) = (arena_ship, arena_sys, None, None);
         }
-        let mut store = load_pvp_store(snap);
+        let mut store = snap.pvp_filament_state.as_inner().clone();
         store.active_matches.insert(9101, PvpArenaMatchInstance {
             match_id: 9101, event_id: 171, arena_solar_system_id: arena_sys, end_gate_id: 779_500_099,
             team_a: vec![arena_char], team_b: Vec::new(), origin_systems: [(arena_char, SYS_ID)].into_iter().collect(),
             exited_pilots: HashSet::new(), winner_char_id: None, active: true, started_unix: now,
         });
         store.match_arena_offsets.insert(9101, [0.0, 0.0, 0.0]);
-        save_pvp_store(snap, &store);
+        snap.pvp_filament_state = store.into();
     });
 
     let sys_ab = ctx.systems.get_or_spawn(abyss_sys);
@@ -1681,7 +1684,7 @@ async fn track_1d_bf05_tombstone_shadows_and_empty_cloud_despawn() {
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.abyssal_state.boundary_ticks.get(&ab_ship), Some(&1));
         assert_eq!(snap.abyssal_state.active_clouds.get(&ab_ship), Some(&TACHYON_CLOUD_TYPE_ID));
-        assert_eq!(load_pvp_store(snap).hazard_ticks.get(&arena_ship), Some(&1));
+        assert_eq!(snap.pvp_filament_state.hazard_ticks.get(&arena_ship), Some(&1));
     });
 
     // Under held writer: move inside (clears streaks -> tombstone None), then back outside (must reset to 1, NOT 2).
@@ -1710,7 +1713,7 @@ async fn track_1d_bf05_tombstone_shadows_and_empty_cloud_despawn() {
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.abyssal_state.boundary_ticks.get(&ab_ship), Some(&1));
         assert!(!snap.abyssal_state.active_clouds.contains_key(&ab_ship));
-        assert_eq!(load_pvp_store(snap).hazard_ticks.get(&arena_ship), Some(&1));
+        assert_eq!(snap.pvp_filament_state.hazard_ticks.get(&arena_ship), Some(&1));
     });
 
     // Empty-cloud cleanup test: enter cloud -> commit -> despawn cloud ball -> hold writer + tick -> DB cleared.
@@ -1737,12 +1740,12 @@ async fn track_1d_bf05_tombstone_shadows_and_empty_cloud_despawn() {
 #[tokio::test(flavor = "current_thread")]
 async fn track_1d_bf05_current_thread_mmju_prune() {
     use crate::services::mobile_deployables::{
-        register_mobile_deployable, write_deployable_state, MmjuSpoolEntry,
-        GROUP_MOBILE_MICRO_JUMP_UNIT,
+        register_mobile_deployable, GROUP_MOBILE_MICRO_JUMP_UNIT,
     };
     use crate::services::mobile_deployables_ext::{
         step_ext_deployables_in_actor_collecting, MMJU_SPOOL_SECS_U64,
     };
+    use eve_db::MmjuSpoolEntry;
 
     let (ship_id, mmju_id, char_id2, ship_id2, mmju_id2) = (779_500_101_i64, 779_500_102_i64, CHAR_ID + 1, 779_500_103_i64, 779_500_104_i64);
     let (ctx, sys) = boot_ship(ship_id, &[], None, Some(make_combat_state(100.0, 100.0, 100.0, 100.0))).await;
@@ -1761,7 +1764,8 @@ async fn track_1d_bf05_current_thread_mmju_prune() {
     });
     register_mobile_deployable(&ctx, mmju_id, 33591, GROUP_MOBILE_MICRO_JUMP_UNIT, CHAR_ID, SYS_ID, 0, DVec3::new(500.0, 0.0, 0.0));
     register_mobile_deployable(&ctx, mmju_id2, 33591, GROUP_MOBILE_MICRO_JUMP_UNIT, char_id2, SYS_ID, 0, DVec3::new(500.0, 0.0, 0.0));
-    write_deployable_state(&ctx, |st| {
+    ctx.db.with_mut_snapshot(|snap| {
+        let st = &mut snap.deployable_state;
         for mid in [mmju_id, mmju_id2] {
             let rec = st.deployables.get_mut(&mid).unwrap();
             rec.anchor_completed = true;
@@ -1816,8 +1820,8 @@ async fn track_1d_bf05_current_thread_mmju_prune() {
     let _ = sys.wait_for_post_unlock_barrier().await;
 
     // Part B: exercise `step_ext_deployables_sync` via `CtActorDriver` mailbox dispatch on `CurrentThread` runtime -> jumps ship_id2 and prunes committed shadows.
-    write_deployable_state(&ctx, |st| {
-        st.mmju_spools.insert(ship_id2, MmjuSpoolEntry {
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.deployable_state.mmju_spools.insert(ship_id2, MmjuSpoolEntry {
             ship_id: ship_id2, char_id: char_id2, unit_id: mmju_id2, solar_system_id: SYS_ID,
             started_unix: now.saturating_sub(MMJU_SPOOL_SECS_U64), complete_at_unix: now,
             direction: [1.0, 0.0, 0.0],
@@ -1842,10 +1846,7 @@ async fn track_1d_bf05_current_thread_mmju_prune() {
 /// fresh post-expiry warp scram/mobility changes on subsequent ticks are not clobbered by stale DB rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf06_doomsday_expiry_shadow_preserves_new_tackle() {
-    use crate::services::doomsday_aoe_tick::{
-        mutate_superweapon_runtime, read_superweapon_runtime, PersistedSuperweaponCycle,
-        PersistedWarpSuppression, SuperweaponCycleKind,
-    };
+    use eve_db::{PersistedSuperweaponCycle, PersistedWarpSuppression, SuperweaponCycleKind};
 
     let ctx = test_ctx();
     let now = ctx.now_unix();
@@ -1863,7 +1864,8 @@ async fn track_1d_bf06_doomsday_expiry_shadow_preserves_new_tackle() {
     tgt_cs.warp_scramble_strength = 99;
     sys.spawn_ball_with_combat(make_ball(target_id, 606, DVec3::new(5_000.0, 0.0, 0.0)), tgt_cs).await.unwrap();
 
-    mutate_superweapon_runtime(&ctx.db, |rt| {
+    ctx.db.with_mut_snapshot(|snap| {
+        let rt = &mut snap.superweapon_runtime;
         rt.active_cycles.push(PersistedSuperweaponCycle {
             sys_id: SYS_ID, char_id: CHAR_ID, ship_id: titan_id, ship_type_id: 11_567, mod_type_id: 24_550,
             kind: SuperweaponCycleKind::SpatialGtfo { center: [0.0; 3], sphere_radius_m: 10_000.0 },
@@ -1893,8 +1895,10 @@ async fn track_1d_bf06_doomsday_expiry_shadow_preserves_new_tackle() {
 
     release_writer(held);
     let _ = sys.wait_for_post_unlock_barrier().await;
-    let rt_after = read_superweapon_runtime(&ctx.db);
-    assert!(rt_after.is_none_or(|rt| rt.active_cycles.iter().all(|c| c.sys_id != SYS_ID) && rt.warp_suppressions.iter().all(|s| s.sys_id != SYS_ID)));
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.superweapon_runtime.active_cycles.iter().all(|c| c.sys_id != SYS_ID)
+            && snap.superweapon_runtime.warp_suppressions.iter().all(|s| s.sys_id != SYS_ID)
+    }));
 }
 
 /// Regression test (`R2-BUG-01`): ship with non-zero legacy `dynamic_attributes` rack heat cooling to 0.0
@@ -1955,7 +1959,7 @@ async fn track_1d_r2_bug01_legacy_rack_heat_cools_to_zero_without_resurrection()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_r2_bug03_concurrent_abyssal_systems_preserve_npc_active_clouds() {
     use crate::services::pve_abyssal_hazards::TACHYON_CLOUD_TYPE_ID;
-    use crate::services::pve_special_sites_abyssal::{AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind};
+    use eve_db::{AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind};
 
     let ctx = test_ctx();
     let now = ctx.now_unix();
@@ -2024,9 +2028,8 @@ async fn track_1d_r2_bug03_concurrent_abyssal_systems_preserve_npc_active_clouds
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_writer() {
     use crate::services::mobile_deployables::{
-        read_deployable_state, register_mobile_deployable,
-        step_mobile_deployables_in_actor_collecting, write_deployable_state, MobileDeployableDbOp,
-        GROUP_MOBILE_OBSERVATORY, OBSERVATORY_PING_INTERVAL_SECS,
+        register_mobile_deployable, step_mobile_deployables_in_actor_collecting,
+        MobileDeployableDbOp, GROUP_MOBILE_OBSERVATORY, OBSERVATORY_PING_INTERVAL_SECS,
     };
     use crate::services::mobile_deployables_ext::{MobileExtDbOp, TYPE_MOBILE_OBSERVATORY};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2056,7 +2059,8 @@ async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_w
         }
     });
     register_mobile_deployable(&ctx, obs1_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::new(2_000.0, 0.0, 0.0));
-    write_deployable_state(&ctx, |st| {
+    ctx.db.with_mut_snapshot(|snap| {
+        let st = &mut snap.deployable_state;
         let rec = st.deployables.get_mut(&obs1_id).unwrap();
         rec.anchor_completed = true;
         rec.anchor_start_unix = now.saturating_sub(OBSERVATORY_PING_INTERVAL_SECS + 30);
@@ -2116,8 +2120,8 @@ async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_w
 
     let expected_deact = cloaked_t1.iter().filter(|&&(_, cloaked)| !cloaked).count();
     assert_eq!(deact_calls.load(Ordering::SeqCst), expected_deact, "decloaked ships must trigger DeactivationHook at most once");
-    assert!(!read_deployable_state(&ctx).deployables.contains_key(&obs1_id));
-    assert!(!read_deployable_state(&ctx).observatory_pings_done.contains_key(&obs1_id));
+    assert!(ctx.db.with_snapshot(|s| !s.deployable_state.deployables.contains_key(&obs1_id)));
+    assert!(ctx.db.with_snapshot(|s| !s.deployable_state.observatory_pings_done.contains_key(&obs1_id)));
     assert!(ctx.db.with_snapshot(|s| !s.items.contains_key(&obs1_id)));
     assert!(
         sys.test_with_actor_state_async(|st| st.post_unlock_shadows.observatory_pings_done.is_empty())
@@ -2132,7 +2136,8 @@ async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_w
         snap.item_positions.insert(obs_pre_id, [3_000.0, 0.0, 0.0]);
     });
     register_mobile_deployable(&ctx, obs_pre_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::new(3_000.0, 0.0, 0.0));
-    write_deployable_state(&ctx, |st| {
+    ctx.db.with_mut_snapshot(|snap| {
+        let st = &mut snap.deployable_state;
         let rec = st.deployables.get_mut(&obs_pre_id).unwrap();
         rec.anchor_completed = true;
         rec.anchor_start_unix = now2.saturating_sub(OBSERVATORY_PING_INTERVAL_SECS + 30);
@@ -2172,8 +2177,8 @@ async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_w
     assert!(sys.wait_for_post_unlock_barrier().await);
     sys.ask_step_tick_only(1.0).await.unwrap();
     assert!(sys.wait_for_post_unlock_barrier().await);
-    assert!(!read_deployable_state(&ctx).deployables.contains_key(&obs_pre_id));
-    assert!(!read_deployable_state(&ctx).observatory_pings_done.contains_key(&obs_pre_id));
+    assert!(ctx.db.with_snapshot(|s| !s.deployable_state.deployables.contains_key(&obs_pre_id)));
+    assert!(ctx.db.with_snapshot(|s| !s.deployable_state.observatory_pings_done.contains_key(&obs_pre_id)));
     assert!(
         sys.test_with_actor_state_async(|st| st.post_unlock_shadows.observatory_pings_done.is_empty())
             .await

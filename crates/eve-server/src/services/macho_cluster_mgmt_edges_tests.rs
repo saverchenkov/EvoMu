@@ -332,10 +332,13 @@ fn session_attribute_update_validation_station_structure_exclusivity_and_remote_
             eve_db::service_roles::ROLE_GMH
         );
     });
-    let synced = crate::services::fleet_social::fleet_social_persistence::with_social_state(
-        &ctx,
-        |s| s.forced_session_corp_sync.get(&remote_cid).copied(),
-    );
+    let synced = ctx
+        .social_extras
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .forced_session_corp_sync
+        .get(&remote_cid)
+        .copied();
     assert_eq!(synced, Some((98_555_001, Some(99_555_001), 256)));
 }
 

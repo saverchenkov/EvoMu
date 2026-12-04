@@ -2206,7 +2206,7 @@ fn make_probe_for_lifecycle_test(probe_id: i64, solar_system_id: SolarSystemId) 
         position: [1_000.0, 0.0, 0.0],
         destination: [1_000.0, 0.0, 0.0],
         range_step: 4,
-        scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+        scan_range_m: 4.0 * eve_destiny::AU_METERS,
         base_sensor_strength: 40.0,
         max_flight_time_s: 3_600.0,
         launched_at_unix: 1_800_000_000,

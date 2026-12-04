@@ -169,7 +169,7 @@ fn wubble_probe_registration_detonation_debuff_application_and_expiry() {
         mode: MovementMode::Stop,
     });
 
-    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    let mut tactical = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
     register_launched_wubble_probe(&ctx.sde, &mut tactical, probe_id, 56748, sys_id, DVec3::ZERO, 10_000.0);
     let sde_opt = Some(Arc::clone(&ctx.sde));
 
@@ -284,7 +284,7 @@ fn step_wubble_probes_skips_zero_type_ball_resolved_as_non_combatant_via_db() {
         mode: MovementMode::Stop,
     });
 
-    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    let mut tactical = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
     register_launched_wubble_probe(
         &ctx.sde,
         &mut tactical,

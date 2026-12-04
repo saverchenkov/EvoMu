@@ -289,7 +289,7 @@ fn special_fx_guid_for_module_sde_covers_all_groups_effects_and_fallbacks() {
 
 #[test]
 fn resolve_missing_dynamic_ship_stub_type_id_boundaries_and_killmail_tiebreakers() {
-    use crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id;
+    use crate::router::binding::binding_helpers::resolve_missing_dynamic_ship_stub_type_id;
 
     let ctx = ServerContext::new();
     let char_id = 90_000_001_i64;

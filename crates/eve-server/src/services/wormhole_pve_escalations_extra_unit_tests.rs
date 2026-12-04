@@ -460,7 +460,7 @@ async fn downtime_cleanup_removes_anomalies_signatures_cans_and_site_asteroids()
 
 #[test]
 fn ops_sentry_stats_npc_builder_and_drifter_boss_configuration_kill_mutations() {
-    use crate::services::combat_crimewatch::ExtendedNpcEntity;
+    use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
     use crate::services::wormhole_pve_escalations_ops::{
         build_sde_sleeper_sentry_npc, configure_drifter_response_boss_entity,
         resolve_sleeper_sentry_stats,

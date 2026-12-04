@@ -1888,7 +1888,7 @@ async fn self_destruct_try_with_mut_snapshot_rejects_and_rolls_back_atomically()
     let tx_precheck_err: BridgeRpcError = ctx
         .db
         .try_with_mut_snapshot(|snap| {
-            crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
+            crate::router::teardown_registry::bump_self_destruct_generation_in_snap(
                 snap, ship_id,
             );
             snap.sp6_lifecycle.as_inner_mut().self_destructs.insert(
@@ -2097,7 +2097,7 @@ async fn abort_self_destruct_try_with_mut_snapshot_rejects_and_rolls_back_atomic
                     .self_destructs
                     .remove(&ship_id),
             );
-            crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
+            crate::router::teardown_registry::bump_self_destruct_generation_in_snap(
                 snap, ship_id,
             );
             validate_optional_self_destruct_pickid(&[PyRep::Integer(bad_pick_id)], &kw, ship_id)?;

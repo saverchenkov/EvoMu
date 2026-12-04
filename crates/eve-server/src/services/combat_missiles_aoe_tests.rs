@@ -2,7 +2,8 @@ pub(super) use super::super::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
 use super::*;
-use crate::services::combat_crimewatch::{ExtendedNpcEntity, SelfDestructCountdown};
+use crate::services::combat_crimewatch::SelfDestructCountdown;
+use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
 use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_self_destruct, self_destruct_count,
 };
@@ -596,7 +597,7 @@ async fn mto_site_ball_excluded_from_capsuleer_death_and_completed_on_missile_or
             den_id,
             eve_db::PersistedMercenaryDen {
                 den_id,
-                type_id: crate::services::sov_gameplay::TYPE_MERCENARY_DEN,
+                type_id: crate::services::quasar_sov_mercden::TYPE_MERCENARY_DEN,
                 owner_char_id: char_id,
                 skyhook_id: 1_960_000_099,
                 solar_system_id: sys_id,

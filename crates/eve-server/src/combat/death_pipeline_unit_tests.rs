@@ -3,7 +3,7 @@
 use super::*;
 use crate::formulas::compute_insurance_quote;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::AssistLogEntry;
+use eve_db::durable_domain_types::PersistedAssistLogEntry as AssistLogEntry;
 use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_assist_log, seed_self_destruct,
 };
@@ -1543,7 +1543,7 @@ async fn issue_1008_1020_destroyed_player_drone_emits_clear_notifications() {
     let _ = sys_handle.spawn_ball(drone_ball.clone()).await;
     crate::services::drone_test_helpers::seed_active_drone(
         &ctx,
-        crate::services::combat_crimewatch::DroneSpaceState {
+        crate::system_actor::DroneSpaceState {
             ball_id: drone_id,
             drone_item_id: drone_id,
             type_id: drone_type,
@@ -1734,7 +1734,7 @@ async fn unpiloted_capsule_destruction_preserves_owner_implants_ship_and_locatio
         );
     });
     assert!(
-        crate::services::space_destiny::get_session_change_timer(&ctx, victim).is_none(),
+        crate::router::session_transition::get_session_change_timer(&ctx, victim).is_none(),
         "destroying an unpiloted capsule must NOT trigger a podding session-change timer"
     );
     let notifs = ctx.drain_notifications_for_char(victim);
@@ -2591,7 +2591,7 @@ async fn mto_site_ball_destruction_bypasses_capsuleer_pipeline_and_completes_mto
             den_id,
             eve_db::PersistedMercenaryDen {
                 den_id,
-                type_id: crate::services::sov_gameplay::TYPE_MERCENARY_DEN,
+                type_id: crate::services::quasar_sov_mercden::TYPE_MERCENARY_DEN,
                 owner_char_id: attacker,
                 skyhook_id: 1_960_000_099,
                 solar_system_id: sys_id,
@@ -3456,7 +3456,7 @@ async fn abandoned_destroyed_drone_scoping_drops_on_wire_for_docked_owner_1190_1
     let _ = sys_handle.spawn_ball(ball_b.clone()).await;
     crate::services::drone_test_helpers::seed_active_drones(
         &ctx,
-        [drone_a, drone_b].map(|did| crate::services::combat_crimewatch::DroneSpaceState {
+        [drone_a, drone_b].map(|did| crate::system_actor::DroneSpaceState {
             ball_id: did,
             drone_item_id: did,
             type_id: drone_type,
@@ -3547,7 +3547,7 @@ async fn zero_system_destroyed_player_drone_skips_ballpark_on_drone_state_change
     let ball_id = 990_000_124_i64;
     crate::services::drone_test_helpers::seed_active_drone(
         &ctx,
-        crate::services::combat_crimewatch::DroneSpaceState {
+        crate::system_actor::DroneSpaceState {
             ball_id,
             drone_item_id,
             type_id: 2454,

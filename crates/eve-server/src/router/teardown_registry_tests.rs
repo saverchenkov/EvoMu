@@ -18,12 +18,11 @@ use eve_sde::SdeRegistry;
 
 use super::*;
 use crate::probe_test_helpers;
+use crate::router::binding::binding_helpers::TradeSessionState;
 use crate::router::cache_notifications::PendingMachoNotification;
 use crate::router::session_transition::apply_session_from_character;
 use crate::router::{ServerContext, SessionTransitionSpec, TransitionKind};
-use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
 use crate::services::notify_emitters_tournaments_anomalies::collect_active_system_wide_effects_in_system;
-use crate::services::wallet_services_ext::TradeSessionState;
 
 fn shared_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
@@ -480,7 +479,7 @@ fn safe_logoff_completed_and_active_cleared_across_transitions_and_disconnect() 
             .unwrap_or_else(|e| panic!("{label} failed: {e:?}"));
 
             let still_present =
-                crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&char_id));
+                ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&char_id));
             assert!(!still_present, "{label} (completed={completed}) must remove safe_logoffs entry");
             let aborted_emitted = ctx
                 .drain_notifications_for_char(char_id)
@@ -497,7 +496,7 @@ fn safe_logoff_completed_and_active_cleared_across_transitions_and_disconnect() 
     seed_safe_logoff(&ctx, dc_char, 819_600, jita_sys, now, true);
     let mut rx = ctx.notify_tx.subscribe();
     ctx.logoff_character_sync(dc_char, Some(&mut dc_sess));
-    assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&dc_char)));
+    assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&dc_char)));
     assert!(!drain_broadcast_rx(&mut rx)
         .iter()
         .any(|(cid, n)| *cid == dc_char && n.event == "OnSafeLogoffAborted"));
@@ -512,7 +511,7 @@ fn safe_logoff_completed_and_active_cleared_across_transitions_and_disconnect() 
             .with_clear_completed_safe_logoff(false),
     )
     .expect("undock succeeds");
-    assert!(crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&keep_char)));
+    assert!(ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&keep_char)));
 }
 
 #[test]
@@ -657,15 +656,17 @@ async fn departing_space_hooks_cloak_concord_and_self_destruct_run_via_registry(
     )
     .expect("dock succeeds");
 
-    assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.contains_key(&ship_a)));
+    assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.self_destructs.contains_key(&ship_a)));
     assert!(!ctx.db.with_snapshot(|snap| {
         snap.combat_crimewatch_state
             .authorized_shipping_storage
             .contains(&(999_001, char_a))
     }));
-    assert!(!crate::services::mobile_deployables::read_deployable_state(&ctx)
-        .cloak_activated_unix
-        .contains_key(&ship_a));
+    assert!(!ctx.db.with_snapshot(|snap| {
+        snap.deployable_state
+            .cloak_activated_unix
+            .contains_key(&ship_a)
+    }));
     assert!(!sys_handle.warp_stopped_at.read().unwrap().contains_key(&ship_a));
 
     // 2. EjectToPod aborts active self-destruct countdown on departed ship (#78).
@@ -678,7 +679,7 @@ async fn departing_space_hooks_cloak_concord_and_self_destruct_run_via_registry(
         SessionTransitionSpec::for_kind(char_b, TransitionKind::EjectToPod { capsule_id: pod_b }, "eject"),
     )
     .expect("eject succeeds");
-    assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.contains_key(&ship_b)));
+    assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.self_destructs.contains_key(&ship_b)));
 
     // 3. Criminal entering high-sec space via non-stargate Teleport schedules CONCORD (#559).
     let (crim_char, crim_ship) = (830_003_i64, 830_104_i64);
@@ -777,21 +778,22 @@ async fn teardown_matrix_runtime_conformance_across_all_triggers() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.module_active_states.insert(mod_tp);
     });
-    fighter_test_helpers::insert_active_fighter(
-        &ctx,
-        fighter_tp,
-        crate::router::context::ActiveFighterSquadron {
-            ball_id: fighter_tp + 1000,
-            item_id: fighter_tp,
-            type_id: 23055,
-            owner_char_id: char_tp,
-            parent_ship_id: ship_tp,
-            tube_index: 0,
-            squadron_size: 9,
-            target_id: Some(lock_target_tp),
-            is_abandoned: false,
-            mwd_active: false,
-        },
+    let _ = jita_handle.test_helper_fighter_op_sync(
+        crate::system_actor::FighterTestHelperOp::InsertActive(
+            fighter_tp,
+            crate::router::context::ActiveFighterSquadron {
+                ball_id: fighter_tp + 1000,
+                item_id: fighter_tp,
+                type_id: 23055,
+                owner_char_id: char_tp,
+                parent_ship_id: ship_tp,
+                tube_index: 0,
+                squadron_size: 9,
+                target_id: Some(lock_target_tp),
+                is_abandoned: false,
+                mwd_active: false,
+            },
+        ),
     );
     probe_test_helpers::seed_probe(
         &ctx,
@@ -833,9 +835,9 @@ async fn teardown_matrix_runtime_conformance_across_all_triggers() {
     .expect("same-system teleport preserves in-space state");
     assert!(ctx.db.with_snapshot(|s| s.module_active_states.contains(&mod_tp)));
     assert_eq!(jita_handle.get_target_locks(ship_tp).await.unwrap().len(), 1);
-    assert!(!fighter_test_helpers::active_fighter(&ctx, fighter_tp).unwrap().is_abandoned);
+    assert!(!jita_handle.view().fighters.active_fighters.get(&fighter_tp).unwrap().is_abandoned);
     assert_eq!(probe_test_helpers::get_probe(&ctx, probe_tp).unwrap().state, 1);
-    assert!(crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.contains_key(&ship_tp)));
+    assert!(ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.self_destructs.contains_key(&ship_tp)));
 
     // Cross-system default Teleport runs all 5 departing-space hooks + trade + safe logoff + local chat + bounds.
     ctx.execute_session_transition(
@@ -851,10 +853,10 @@ async fn teardown_matrix_runtime_conformance_across_all_triggers() {
     assert!(!ctx.db.with_snapshot(|s| s.module_active_states.contains(&mod_tp)));
     assert!(jita_handle.get_ball_snapshot(ship_tp).await.unwrap().is_none());
     assert!(jita_handle.get_target_locks(ship_tp).await.unwrap().is_empty());
-    assert!(fighter_test_helpers::active_fighter(&ctx, fighter_tp).unwrap().is_abandoned);
+    assert!(jita_handle.view().fighters.active_fighters.get(&fighter_tp).unwrap().is_abandoned);
     assert_eq!(probe_test_helpers::get_probe(&ctx, probe_tp).unwrap().state, 0);
-    assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.contains_key(&ship_tp)));
-    assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&char_tp)));
+    assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.self_destructs.contains_key(&ship_tp)));
+    assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&char_tp)));
     assert!(ctx.verify_bound_object(&sess_tp, tp_beyonce_bid).is_err());
 
     // 2. SafeLogoffState phase alignment: CharacterLogin/Logout declare TeardownPhase::PostTransitionSync.
@@ -870,13 +872,13 @@ async fn teardown_matrix_runtime_conformance_across_all_triggers() {
         let dep = resolve_departing_scene(&sess_phase, pre_ch.as_ref(), true, &spec);
         run_pre_transition_teardown_sync(&ctx, &spec, &dep);
         assert!(
-            crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&char_phase)),
+            ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&char_phase)),
             "pre-DB phase must not clear SafeLogoffState for {:?}",
             kind
         );
         run_post_db_pre_finalize_hooks_sync(&ctx, &spec, &dep, pre_ch.as_ref());
         assert!(
-            !crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&char_phase)),
+            !ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&char_phase)),
             "post-DB phase must clear SafeLogoffState for {:?}",
             kind
         );
@@ -954,11 +956,9 @@ async fn disconnect_hold_preserves_cloak_immunity_until_despawn() {
     sys_handle.warp_stopped_at.write().unwrap().insert(ship_held, tokio::time::Instant::now());
 
     ctx.logoff_character_sync(char_held, Some(&mut sess_held));
-    assert!(crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_held));
+    assert!(crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_held));
     assert!(
-        crate::services::mobile_deployables::read_deployable_state(&ctx)
-            .cloak_activated_unix
-            .contains_key(&ship_held),
+        ctx.db.with_snapshot(|snap| snap.deployable_state.cloak_activated_unix.contains_key(&ship_held)),
         "held ship must keep cloak immunity during disconnect hold"
     );
     assert!(
@@ -970,9 +970,11 @@ async fn disconnect_hold_preserves_cloak_immunity_until_despawn() {
     ctx.advance_secs(70);
     crate::sp6_lifecycle::tick_background_cluster_with_step(&ctx, 70).await;
     assert!(sys_handle.get_ball_snapshot(ship_held).await.unwrap().is_none());
-    assert!(!crate::services::mobile_deployables::read_deployable_state(&ctx)
-        .cloak_activated_unix
-        .contains_key(&ship_held));
+    assert!(!ctx.db.with_snapshot(|snap| {
+        snap.deployable_state
+            .cloak_activated_unix
+            .contains_key(&ship_held)
+    }));
     assert!(!sys_handle.warp_stopped_at.read().unwrap().contains_key(&ship_held));
 
     // 2. Immediate despawn (held_ship.is_none()) clears cloak_activated_unix + warp_stopped_at immediately.
@@ -981,10 +983,12 @@ async fn disconnect_hold_preserves_cloak_immunity_until_despawn() {
     crate::services::mobile_deployables_ext::record_ship_cloak_activated(&ctx, ship_imm);
     sys_handle.warp_stopped_at.write().unwrap().insert(ship_imm, tokio::time::Instant::now());
     ctx.logoff_character_sync(char_imm, Some(&mut sess_imm));
-    assert!(!crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_imm));
-    assert!(!crate::services::mobile_deployables::read_deployable_state(&ctx)
-        .cloak_activated_unix
-        .contains_key(&ship_imm));
+    assert!(!crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_imm));
+    assert!(!ctx.db.with_snapshot(|snap| {
+        snap.deployable_state
+            .cloak_activated_unix
+            .contains_key(&ship_imm)
+    }));
     assert!(!sys_handle.warp_stopped_at.read().unwrap().contains_key(&ship_imm));
 }
 
@@ -1004,17 +1008,19 @@ async fn login_move_system_and_account_logout_routes_execute_teardown_hooks() {
     seed_safe_logoff(&ctx, char_mv, ship_mv, jita_sys, now, true);
     let mv_trade_bid = seed_locked_direct_trade(&ctx, &sess_mv, char_mv, peer_mv, jita_st, jita_st, 870_901, 870_902);
     ctx.drain_notifications_for_char(peer_mv);
-    crate::services::cluster_macho_misc_services::with_misc_state(&ctx, |st| {
-        st.offered_load_slots.insert(
+    ctx.cluster_misc_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .offered_load_slots
+        .insert(
             char_mv,
-            crate::services::cluster_macho_misc_services::OfferedLoadSlot {
+            eve_db::OfferedLoadSlot {
                 slot_key: "slot-1190".into(),
                 original_system_id: jita_sys,
                 offered_system_ids: vec![other_sys],
                 expires_unix: now + 600,
             },
         );
-    });
     let mv_res = crate::services::client_login::handle(
         &ctx,
         &mut sess_mv,
@@ -1028,7 +1034,7 @@ async fn login_move_system_and_account_logout_routes_execute_teardown_hooks() {
     .expect("MoveCharacterToNewSystem succeeds");
     assert_eq!(mv_res, PyRep::None);
     assert_eq!(ctx.db.get_character(char_mv).unwrap().solar_system_id, other_sys);
-    assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&char_mv)));
+    assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&char_mv)));
     assert!(ctx.verify_bound_object(&sess_mv, mv_trade_bid).is_err());
     assert!(ctx.drain_notifications_for_char(peer_mv).iter().any(|n| n.event == "OnTradeCancel"));
 
@@ -1058,7 +1064,7 @@ async fn login_move_system_and_account_logout_routes_execute_teardown_hooks() {
             .unwrap_or_else(|e| panic!("{service}.{method} failed: {e:?}"));
 
         assert!(sess.character_id.is_none());
-        assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&char_id)));
+        assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&char_id)));
         assert!(ctx.verify_bound_object(&sess, trade_bid).is_err());
         assert!(ctx.verify_bound_object(&sess, beyonce_bid).is_err());
         assert!(ctx.drain_notifications_for_char(peer_id).iter().any(|n| n.event == "OnTradeCancel"));
@@ -1112,14 +1118,16 @@ fn apply_db_false_skips_destination_validation_even_if_structure_destroyed() {
 
     assert_eq!(res.updated_character.unwrap().structure_id, Some(destroyed_struct));
     assert_eq!(sess.structure_id, Some(destroyed_struct));
-    assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.safe_logoffs.contains_key(&char_id)));
+    assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&char_id)));
     assert!(ctx.drain_notifications_for_char(char_id).iter().any(|n| n.event == "OnSystemWideEffectStop"));
 }
 
 #[test]
 fn transition_and_disconnect_teardown_clears_hacking_session_only_for_departing_char() {
-    use crate::services::inventory_fitting::fitting_scanners_superweapons::{
-        active_hacking_target_for_char, HackingSessionState,
+    use crate::router::service_runtime_state::HackingSessionState;
+    let active_hacking_target_for_char = |ctx: &ServerContext, cid: i64| -> Option<i64> {
+        ctx.scanners_superweapons
+            .with_hacking(|st| st.active_hacking_target_by_char.get(&cid).copied())
     };
 
     let ctx = test_ctx();

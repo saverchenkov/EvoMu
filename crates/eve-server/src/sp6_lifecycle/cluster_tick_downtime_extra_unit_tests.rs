@@ -4,14 +4,14 @@
 
 use crate::combat::npc_ai::npc_test_helpers::{has_npc_entity, seed_npc_entity};
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{ContainerLifetimeEntry, ExtendedNpcEntity};
 use crate::services::mission_fixture::{self, MissionFixture};
 use crate::sp6_lifecycle::cluster_tick_downtime::{
     cleanup_npc_wrecks_and_reset_missions_on_downtime,
     spawn_mission_wave_on_pocket_entry_if_needed,
 };
-use crate::sp6_lifecycle::{PersistedCombatHp, PersistedSpaceObjectMeta};
-use eve_db::{InventoryFlag, InventoryItemRecord};
+use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
+use eve_db::durable_domain_types::PersistedContainerLifetimeEntry as ContainerLifetimeEntry;
+use eve_db::{InventoryFlag, InventoryItemRecord, PersistedCombatHp, PersistedSpaceObjectMeta};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use eve_sde::SdeRegistry;
 use glam::DVec3;

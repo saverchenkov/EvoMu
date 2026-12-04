@@ -9,10 +9,6 @@ use crate::bug_reporting::{
 };
 use crate::probe_test_helpers;
 use crate::router::{ActiveFighterSquadron, ActiveMoonSurveyProbe, ActiveScannerProbe, ServerContext};
-use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
-use crate::services::drone_test_helpers;
-use crate::services::mobile_deployables::write_deployable_state_snap;
-use crate::services::pve_special_sites::with_abyssal_state;
 use crate::sp6_lifecycle::*;
 use crate::system_actor::DroneSpaceState;
 use eve_db::{
@@ -177,14 +173,15 @@ async fn sp6_lifecycle_state_helpers_safe_logoff_conditions_and_abort_paths() {
     });
     ctx.store_ship_fitting(ship_id, fit);
     let _ = sys_handle.set_movement_mode(ship_id, MovementMode::new_warp(DVec3::ZERO, DVec3::new(5e8, 0.0, 0.0), 3.0)).await;
-    fighter_test_helpers::insert_active_fighter(
-        &ctx,
-        990_001,
-        ActiveFighterSquadron {
-            ball_id: 990_001, item_id: 990_001, type_id: 23055, owner_char_id: char_id,
-            parent_ship_id: ship_id, tube_index: 0, squadron_size: 9, target_id: None,
-            is_abandoned: false, mwd_active: false,
-        },
+    let _ = sys_handle.test_helper_fighter_op_sync(
+        crate::system_actor::FighterTestHelperOp::InsertActive(
+            990_001,
+            ActiveFighterSquadron {
+                ball_id: 990_001, item_id: 990_001, type_id: 23055, owner_char_id: char_id,
+                parent_ship_id: ship_id, tube_index: 0, squadron_size: 9, target_id: None,
+                is_abandoned: false, mwd_active: false,
+            },
+        ),
     );
     probe_test_helpers::seed_moon_probe(&ctx, ActiveMoonSurveyProbe {
         probe_id: 990_002, probe_type_id: 30488, owner_char_id: char_id,
@@ -210,7 +207,8 @@ async fn sp6_lifecycle_state_helpers_safe_logoff_conditions_and_abort_paths() {
     // Clear blockers -> start safe logoff -> abort on action (active vs already completed)
     ctx.invalidate_ship_fitting(ship_id);
     let _ = sys_handle.set_movement_mode(ship_id, MovementMode::Stop).await;
-    fighter_test_helpers::clear_active_fighters(&ctx);
+    let _ = sys_handle
+        .test_helper_fighter_op_sync(crate::system_actor::FighterTestHelperOp::ClearAllActive);
     probe_test_helpers::clear_moon_probes(&ctx);
     with_mut_sp6_state(&ctx.db, |st| {
         st.weapon_timers_until.clear();
@@ -456,20 +454,22 @@ async fn sp6_lifecycle_disconnect_reconnect_fallback_positions_and_drone_ops() {
         },
         CombatState::default(),
     );
-    drone_test_helpers::seed_active_drones(
-        &ctx,
-        [
-            base_drone.clone(),
-            DroneSpaceState {
-                ball_id: 910_002,
-                drone_item_id: 910_002,
-                bandwidth_used: 5.0,
-                ..base_drone
-            },
-        ],
-    );
+    sys_handle
+        .upsert_active_drones_sync(
+            vec![
+                base_drone.clone(),
+                DroneSpaceState {
+                    ball_id: 910_002,
+                    drone_item_id: 910_002,
+                    bandwidth_used: 5.0,
+                    ..base_drone
+                },
+            ],
+            false,
+        )
+        .expect("seed active drones");
     let _ = handle_cmd_abandon_drone(&ctx, &mut sess, &[PyRep::List(vec![PyRep::Integer(910_001)])], &HashMap::new()).await.unwrap();
-    assert!(drone_test_helpers::active_drone(&ctx, 910_001).unwrap().is_abandoned);
+    assert!(ctx.systems.find_active_drone(910_001).unwrap().1.is_abandoned);
     let _ = handle_cmd_abandon_drone(&ctx, &mut sess, &[], &HashMap::new()).await.unwrap();
 
     // Put drone 910_002 out of 250km range and drone 910_001 within range -> 910_002 OutOfRange, 910_001 reconnects (or InsufficientBandwidth on Rifter 0 bandwidth)
@@ -492,8 +492,8 @@ async fn cluster_tick_expiry_sweeps_bounties_and_concord_arrival() {
     let sec_cont_type_id = ctx.sde.types.values().find(|t| t.group_id == 340).map(|t| t.type_id).unwrap_or(17_363);
 
     register_abyssal_session(&ctx, 90_000_002, 100_000_002, 32_000_001, sys_id, base, base + 10);
-    with_abyssal_state(&ctx, |st| {
-        st.traces.insert(880_001, AbyssalTraceRecord {
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.abyssal_state.traces.insert(880_001, AbyssalTraceRecord {
             trace_ball_id: 880_001, char_id, filament_type_id: 47762, origin_solar_system_id: sys_id,
             position: [1e5, 0.0, 0.0], created_unix: base, expires_at_sec: base + 10, max_ships: 1,
             entered_char_ids: Vec::new(), pocket_id: None, fleet_id: None,
@@ -537,14 +537,12 @@ async fn cluster_tick_expiry_sweeps_bounties_and_concord_arrival() {
         snap.sp6_lifecycle.space_object_meta.entry(881_001).or_default().planet_id = Some(40_009_001);
         snap.sp6_lifecycle.space_object_meta.entry(881_001).or_default().created_unix = Some(base);
 
-        write_deployable_state_snap(snap, |dst| {
-            dst.deployables.insert(881_005, MobileDeployableRecord {
-                item_id: 881_005, type_id: 33475, group_id: 1246, owner_id: char_id,
-                solar_system_id: sys_id, anchor_start_unix: base, anchor_duration_secs: 5,
-                anchor_completed: false, is_unanchored: false, expires_at_unix: base + 100,
-                last_interaction_unix: base, reinforced_until_unix: None, last_ping_unix: None,
-                position: [200_000.0, 0.0, 0.0], deployed_fleet_id: None,
-            });
+        snap.deployable_state.deployables.insert(881_005, MobileDeployableRecord {
+            item_id: 881_005, type_id: 33475, group_id: 1246, owner_id: char_id,
+            solar_system_id: sys_id, anchor_start_unix: base, anchor_duration_secs: 5,
+            anchor_completed: false, is_unanchored: false, expires_at_unix: base + 100,
+            last_interaction_unix: base, reinforced_until_unix: None, last_ping_unix: None,
+            position: [200_000.0, 0.0, 0.0], deployed_fleet_id: None,
         });
     });
 

@@ -515,7 +515,7 @@ async fn handle_crimewatch_kill_rights_aggression_mgr_duels_and_pvp_branches() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn g3s2b_sentry_gun_aggression_atomic_transitions_prevent_resurrection_and_missing_insert() {
-    use crate::services::combat_crimewatch::SentryAggressionState;
+    use crate::system_actor::npc_tactical_state_types::SentryAggressionState;
     use crate::services::npc_runtime_test_helpers::{
         get_sentry_gun_aggression, seed_sentry_gun_aggression, sentry_gun_aggression_count,
     };

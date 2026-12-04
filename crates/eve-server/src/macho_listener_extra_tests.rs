@@ -2190,7 +2190,7 @@ async fn test_1172_notify_rx_ship_swap_broadcast_lagged_triggers_set_state_resyn
 
 #[tokio::test]
 async fn displaced_macho_session_does_not_steal_or_clear_replacement_notifications() {
-    use crate::services::space_warp_jump::{set_pre_take_ball_hook_for_test, PreTakeBallHook};
+    use crate::router::service_runtime_state::PreTakeBallHook;
     use tokio::sync::oneshot;
 
     let ctx = Arc::new(ServerContext::new());
@@ -2338,7 +2338,11 @@ async fn displaced_macho_session_does_not_steal_or_clear_replacement_notificatio
             let _ = resume_rx.await;
         })
     });
-    set_pre_take_ball_hook_for_test(&ctx, char_id, Some(hook));
+    ctx.stargate_test_hooks
+        .pre_take_ball
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(char_id, hook);
     write_framed_pyrep(
         &mut s1,
         &make_call(

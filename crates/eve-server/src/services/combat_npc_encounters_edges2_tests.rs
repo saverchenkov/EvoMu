@@ -5,7 +5,7 @@ use crate::combat::npc_ai::npc_test_helpers::{
     handle_npc_destroyed_in_space_for_ctx, remove_npc_entity, seed_npc_entity,
 };
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::ExtendedNpcEntity;
+use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
 use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents};
 use eve_destiny::DamageVector;
 use eve_sde::SdeRegistry;

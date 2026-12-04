@@ -642,7 +642,7 @@ async fn downtime_shutdown_logs_off_headless_sessions_and_preserves_shutdown_not
     let online_after = ctx.db.online_sessions_snapshot();
     assert!(online_after.iter().any(|&(u, s)| u == gm_uid && s == 9101));
     assert!(!online_after.iter().any(|&(u, _)| u == player_uid));
-    assert!(crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id));
+    assert!(crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id));
     ctx.db.with_snapshot(|snap| {
         assert!(snap
             .kv(eve_db::Ns::XmppAuthToken)

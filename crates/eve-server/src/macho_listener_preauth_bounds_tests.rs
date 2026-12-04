@@ -1442,7 +1442,7 @@ async fn wave5b_b4_session_wire_bound_objects_notifications_logoff_and_warp_regr
             "logoff_character_sync must purge pending_notifications (#881)"
         );
         assert!(
-            crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
+            crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id),
             "logoff_character_sync must register in-space ship hold even after online lock release (#851)"
         );
     }
