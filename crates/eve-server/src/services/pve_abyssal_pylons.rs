@@ -12,7 +12,8 @@ use crate::services::pve_abyssal_hazards::{
 };
 use crate::services::pve_special_sites::read_abyssal_state;
 use crate::system_actor::post_unlock::{
-    execute_post_unlock_ops_for_standalone, PostCommitBallparkOp, PostUnlockIntent, PostUnlockOps,
+    execute_post_unlock_ops_for_standalone, PostCommitBallparkOp, PostUnlockCommitCallback,
+    PostUnlockOps, PostUnlockSnapOp,
 };
 use eve_db::WorldStateSnapshot;
 use eve_sde::{attr_ids, SolarSystemId, TypeId};
@@ -949,6 +950,18 @@ pub(crate) fn apply_abyssal_pylons_in_snap(
     effects
 }
 
+impl PostUnlockSnapOp for AbyssalPylonsDbOp {
+    fn apply_in_snap(
+        &self,
+        snap: &mut WorldStateSnapshot,
+        sde_opt: Option<&eve_sde::SdeRegistry>,
+        post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
+        _post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
+    ) {
+        post_commit_bp_ops.extend(apply_abyssal_pylons_in_snap(snap, sde_opt, self));
+    }
+}
+
 /// Real-time 1 Hz tick evaluation of Abyssal hazard clouds, automated pylons, force-decloak, and per-ship 75 km boundary damage.
 /// Returns any ball IDs destroyed by Deviant Automata Suppressors (or Abyssal boundaries when stepped) during this tick.
 /// Standalone/test wrapper that executes collected post-unlock ops immediately (`assert_no_actor_locks_before_db_tx`).
@@ -1497,13 +1510,14 @@ fn step_abyssal_hazards_and_pylons_in_ballpark_with_options(
             boundary_ticks_shadow,
         );
         if !upserts.is_empty() || !removes.is_empty() {
-            post_unlock.push(PostUnlockIntent::AbyssalPylons(
-                AbyssalPylonsDbOp::SyncBoundaryTicks { upserts, removes },
-            ));
+            post_unlock.push_custom_snap_op(AbyssalPylonsDbOp::SyncBoundaryTicks {
+                upserts,
+                removes,
+            });
         }
     }
     for op in deferred_boundary_destructions {
-        post_unlock.push(PostUnlockIntent::AbyssalPylons(op));
+        post_unlock.push_custom_snap_op(op);
     }
 
     let mut clouds: Vec<(Option<i64>, TypeId, DVec3, f64)> = Vec::new();
@@ -1570,9 +1584,10 @@ fn step_abyssal_hazards_and_pylons_in_ballpark_with_options(
             active_clouds_shadow,
         );
         if !upserts.is_empty() || !removes.is_empty() {
-            post_unlock.push(PostUnlockIntent::AbyssalPylons(
-                AbyssalPylonsDbOp::SyncActiveClouds { upserts, removes },
-            ));
+            post_unlock.push_custom_snap_op(AbyssalPylonsDbOp::SyncActiveClouds {
+                upserts,
+                removes,
+            });
         }
     }
     suppressor_destroyed

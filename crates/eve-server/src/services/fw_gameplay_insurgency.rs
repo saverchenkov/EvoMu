@@ -18,7 +18,9 @@ use crate::services::insurgency_services::{
 };
 #[cfg(test)]
 use crate::system_actor::post_unlock::execute_post_unlock_ops_for_standalone;
-use crate::system_actor::post_unlock::{PostUnlockIntent, PostUnlockOps};
+use crate::system_actor::post_unlock::{
+    PostCommitBallparkOp, PostUnlockCommitCallback, PostUnlockOps, PostUnlockSnapOp,
+};
 use crate::system_actor::PendingFobStateShadow;
 use eve_db::WorldStateSnapshot;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -576,6 +578,18 @@ pub(crate) fn apply_fob_ball_damage_in_snap(
     }
 }
 
+impl PostUnlockSnapOp for FobBallDamageDbOp {
+    fn apply_in_snap(
+        &self,
+        snap: &mut WorldStateSnapshot,
+        _sde_opt: Option<&eve_sde::SdeRegistry>,
+        _post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
+        _post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
+    ) {
+        apply_fob_ball_damage_in_snap(snap, self);
+    }
+}
+
 /// Standalone/test wrapper that executes collected post-unlock ops immediately (`assert_no_actor_locks_before_db_tx`).
 #[cfg(test)]
 pub(crate) fn handle_fob_ball_damage_in_actor(
@@ -717,18 +731,16 @@ pub(crate) fn handle_fob_ball_damage_in_actor_collecting(
                     },
                 );
             }
-            post_unlock.push(PostUnlockIntent::FobBallDamage(
-                FobBallDamageDbOp::ShieldPhase {
-                    camp_id,
-                    ball_id,
-                    new_s,
-                    new_a,
-                    hull,
-                    now_unix,
-                    became_reinf,
-                    until,
-                },
-            ));
+            post_unlock.push_custom_snap_op(FobBallDamageDbOp::ShieldPhase {
+                camp_id,
+                ball_id,
+                new_s,
+                new_a,
+                hull,
+                now_unix,
+                became_reinf,
+                until,
+            });
             ballpark.emit_damage_and_destruction_events(ball_id, grid_id, s_ratio, a_ratio, h_ratio, false);
             Some((applied, false, ball_snap))
         }
@@ -758,14 +770,12 @@ pub(crate) fn handle_fob_ball_damage_in_actor_collecting(
                     },
                 );
             }
-            post_unlock.push(PostUnlockIntent::FobBallDamage(
-                FobBallDamageDbOp::ArmorPhase {
-                    ball_id,
-                    destroyed,
-                    new_h,
-                    now_unix,
-                },
-            ));
+            post_unlock.push_custom_snap_op(FobBallDamageDbOp::ArmorPhase {
+                ball_id,
+                destroyed,
+                new_h,
+                now_unix,
+            });
             ballpark.emit_damage_and_destruction_events(ball_id, grid_id, s_ratio, a_ratio, h_ratio, destroyed);
             Some((applied, destroyed, ball_snap))
         }

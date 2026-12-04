@@ -6,7 +6,8 @@
 use crate::router::cache_notifications::NotificationTarget;
 use crate::router::{PendingMachoNotification, ServerContext};
 use crate::system_actor::post_unlock::{
-    execute_post_unlock_ops_for_standalone, PostCommitBallparkOp, PostUnlockIntent, PostUnlockOps,
+    execute_post_unlock_ops_for_standalone, PostCommitBallparkOp, PostUnlockCommitCallback,
+    PostUnlockOps, PostUnlockSnapOp,
 };
 use eve_db::lock_rank::{AnyRwLock, RankedRwLock, RANK_LEAF};
 use eve_db::{WorldRepository, WorldStateSnapshot};
@@ -701,6 +702,24 @@ pub(crate) fn apply_proving_arena_tick_in_snap(
     (ballpark_effects, post_commit)
 }
 
+impl PostUnlockSnapOp for ProvingArenaTickDbOp {
+    fn apply_in_snap(
+        &self,
+        snap: &mut WorldStateSnapshot,
+        sde_opt: Option<&eve_sde::SdeRegistry>,
+        post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
+        post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
+    ) {
+        let (effects, pc_opt) = apply_proving_arena_tick_in_snap(snap, sde_opt, self);
+        post_commit_bp_ops.extend(effects);
+        if let Some(pc) = pc_opt {
+            post_commit_callbacks.push(Box::new(move |db_arc, sde_opt| {
+                emit_proving_arena_post_commit(db_arc, sde_opt, None, None, pc);
+            }));
+        }
+    }
+}
+
 pub(crate) fn emit_proving_arena_post_commit(
     db: &std::sync::Arc<WorldRepository>,
     sde_opt: Option<&eve_sde::SdeRegistry>,
@@ -1081,7 +1100,7 @@ fn step_proving_grounds_arena_hazards_in_ballpark_with_options(
     }
 
     if !hazard_tick_upserts.is_empty() || !hazard_tick_removes.is_empty() || !eliminated.is_empty() {
-        post_unlock.push(PostUnlockIntent::ProvingArenaTick(ProvingArenaTickDbOp {
+        post_unlock.push_custom_snap_op(ProvingArenaTickDbOp {
             hazard_tick_upserts,
             hazard_tick_removes,
             eliminated,
@@ -1089,7 +1108,7 @@ fn step_proving_grounds_arena_hazards_in_ballpark_with_options(
             pending_notifications_opt,
             notify_tx_opt,
             standalone_post_commit,
-        }));
+        });
     }
 
     destroyed_balls

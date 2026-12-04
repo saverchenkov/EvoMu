@@ -9,7 +9,8 @@ pub use crate::services::pve_abyssal_lifecycle::*;
 use crate::router::ServerContext;
 use crate::services::pve_incursion_sites::make_site_npc_ball;
 use crate::system_actor::post_unlock::{
-    execute_post_unlock_ops_for_standalone, PostUnlockIntent, PostUnlockOps,
+    execute_post_unlock_ops_for_standalone, PostCommitBallparkOp, PostUnlockCommitCallback,
+    PostUnlockOps, PostUnlockSnapOp,
 };
 use eve_db::{WorldRepository, WorldStateSnapshot};
 use eve_machonet::SessionState;
@@ -493,6 +494,18 @@ pub(crate) fn apply_abyssal_room_npc_destroyed_in_snap(
     }
 }
 
+impl PostUnlockSnapOp for AbyssalRoomNpcDestroyedDbOp {
+    fn apply_in_snap(
+        &self,
+        snap: &mut WorldStateSnapshot,
+        _sde_opt: Option<&eve_sde::SdeRegistry>,
+        _post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
+        _post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
+    ) {
+        apply_abyssal_room_npc_destroyed_in_snap(snap, self);
+    }
+}
+
 /// Proactively unlocks the Abyssal room conduit immediately when the final room NPC is destroyed on a ballpark tick,
 /// queuing the `abyssal_state` mutation into `post_unlock` (`#1170`).
 pub(crate) fn on_abyssal_room_npc_destroyed_in_ballpark_collecting(
@@ -530,13 +543,11 @@ pub(crate) fn on_abyssal_room_npc_destroyed_in_ballpark_collecting(
     });
     if let Some((pid, r_idx)) = unlocked {
         let gate_id = 1_895_000_000 + pid * 10 + (r_idx as i64 + 1);
-        post_unlock.push(PostUnlockIntent::AbyssalRoomNpcDestroyed(
-            AbyssalRoomNpcDestroyedDbOp {
-                pocket_id: pid,
-                room_idx: r_idx,
-                now_sec,
-            },
-        ));
+        post_unlock.push_custom_snap_op(AbyssalRoomNpcDestroyedDbOp {
+            pocket_id: pid,
+            room_idx: r_idx,
+            now_sec,
+        });
         ballpark.set_ball_interactive(gate_id, true);
         ballpark.emit_client_controller_event(gate_id, None, "GateActivate", 1, None);
         return true;

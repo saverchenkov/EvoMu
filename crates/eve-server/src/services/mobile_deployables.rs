@@ -7,7 +7,8 @@
 
 use crate::router::ServerContext;
 use crate::system_actor::post_unlock::{
-    execute_post_unlock_ops_for_standalone, PostCommitBallparkOp, PostUnlockIntent, PostUnlockOps,
+    execute_post_unlock_ops_for_standalone, PostCommitBallparkOp, PostUnlockCommitCallback,
+    PostUnlockOps, PostUnlockSnapOp,
 };
 use eve_db::WorldStateSnapshot;
 use eve_destiny::{BallId, DamageVector};
@@ -787,6 +788,20 @@ pub(crate) fn apply_mobile_deployable_in_snap(
     }
 }
 
+impl PostUnlockSnapOp for MobileDeployableDbOp {
+    fn apply_in_snap(
+        &self,
+        snap: &mut WorldStateSnapshot,
+        sde_opt: Option<&SdeRegistry>,
+        post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
+        _post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
+    ) {
+        if let Some(effect) = apply_mobile_deployable_in_snap(snap, sde_opt, self) {
+            post_commit_bp_ops.push(effect);
+        }
+    }
+}
+
 /// Standalone/test wrapper that executes collected post-unlock ops immediately (`assert_no_actor_locks_before_db_tx`).
 #[allow(clippy::too_many_arguments)]
 pub fn step_mobile_deployables_in_actor(
@@ -940,19 +955,15 @@ pub(crate) fn step_mobile_deployables_in_actor_collecting(
             ballpark.balls.remove(&eid);
             ballpark.combat_states.remove(&eid);
         }
-        post_unlock.push(PostUnlockIntent::MobileDeployable(
-            MobileDeployableDbOp::SweepExpired { expired_ids },
-        ));
+        post_unlock.push_custom_snap_op(MobileDeployableDbOp::SweepExpired { expired_ids });
     }
 
     // 2. Clear expired reinforcement timers and mark completed anchoring transitions
     if has_timer_transition {
-        post_unlock.push(PostUnlockIntent::MobileDeployable(
-            MobileDeployableDbOp::AdvanceTimers {
-                solar_system_id,
-                now_unix,
-            },
-        ));
+        post_unlock.push_custom_snap_op(MobileDeployableDbOp::AdvanceTimers {
+            solar_system_id,
+            now_unix,
+        });
     }
 
     // 3. MTU tractoring and looting
@@ -1063,11 +1074,9 @@ pub(crate) fn step_mobile_deployables_in_actor_collecting(
 
         let candidates = match scan {
             MtuScan::MissingItem => {
-                post_unlock.push(PostUnlockIntent::MobileDeployable(
-                    MobileDeployableDbOp::RemoveMissingMtu {
-                        item_id: mtu.item_id,
-                    },
-                ));
+                post_unlock.push_custom_snap_op(MobileDeployableDbOp::RemoveMissingMtu {
+                    item_id: mtu.item_id,
+                });
                 continue;
             }
             MtuScan::Skip => continue,
@@ -1088,13 +1097,11 @@ pub(crate) fn step_mobile_deployables_in_actor_collecting(
 
         if target_dist <= loot_radius {
             // Loot cargo into MTU hold, enforcing capacity
-            post_unlock.push(PostUnlockIntent::MobileDeployable(
-                MobileDeployableDbOp::LootMtuCargo {
-                    mtu_item_id: mtu.item_id,
-                    target_id,
-                    mtu_capacity,
-                },
-            ));
+            post_unlock.push_custom_snap_op(MobileDeployableDbOp::LootMtuCargo {
+                mtu_item_id: mtu.item_id,
+                target_id,
+                mtu_capacity,
+            });
         } else {
             // Tractor target towards MTU at tractor_speed
             let dir = (mtu_pos - target_pos).normalize_or_zero();
@@ -1107,12 +1114,10 @@ pub(crate) fn step_mobile_deployables_in_actor_collecting(
             if let Some(b) = ballpark.balls.get_mut(&target_id) {
                 b.position = new_pos;
             }
-            post_unlock.push(PostUnlockIntent::MobileDeployable(
-                MobileDeployableDbOp::UpdateMtuTargetPosition {
-                    target_id,
-                    new_pos: [new_pos.x, new_pos.y, new_pos.z],
-                },
-            ));
+            post_unlock.push_custom_snap_op(MobileDeployableDbOp::UpdateMtuTargetPosition {
+                target_id,
+                new_pos: [new_pos.x, new_pos.y, new_pos.z],
+            });
         }
     }
 }
@@ -1215,12 +1220,10 @@ pub(crate) fn handle_ball_damage_in_actor_collecting(
                         if let Some((sh, seq)) = depot_reinf_shadow.as_mut() {
                             sh.insert(ball_id, (reinf_until, *seq));
                         }
-                        post_unlock.push(PostUnlockIntent::MobileDeployable(
-                            MobileDeployableDbOp::DepotReinforce {
-                                ball_id,
-                                reinforced_until_unix: reinf_until,
-                            },
-                        ));
+                        post_unlock.push_custom_snap_op(MobileDeployableDbOp::DepotReinforce {
+                            ball_id,
+                            reinforced_until_unix: reinf_until,
+                        });
                         return Some((damage_to_threshold, false, Some(ball_snap)));
                     } else {
                         cs.shield_hp -= resisted_shield_dmg;
@@ -1237,15 +1240,13 @@ pub(crate) fn handle_ball_damage_in_actor_collecting(
             let pos_arr = db
                 .with_snapshot(|s| s.item_positions.get(&ball_id).copied())
                 .unwrap_or_else(|| ball_snap.position.to_array());
-            post_unlock.push(PostUnlockIntent::MobileDeployable(
-                MobileDeployableDbOp::DepotDestroyed {
-                    solar_system_id,
-                    ball_id,
-                    owner_id,
-                    pos_arr,
-                    now_unix,
-                },
-            ));
+            post_unlock.push_custom_snap_op(MobileDeployableDbOp::DepotDestroyed {
+                solar_system_id,
+                ball_id,
+                owner_id,
+                pos_arr,
+                now_unix,
+            });
         }
         return Some((applied, destroyed, Some(ball_snap)));
     }
@@ -1255,15 +1256,13 @@ pub(crate) fn handle_ball_damage_in_actor_collecting(
         if destroyed {
             let _ = ballpark.remove_ball(ball_id);
             let pos_arr = db.with_snapshot(|s| s.item_positions.get(&ball_id).copied()).unwrap_or([0.0; 3]);
-            post_unlock.push(PostUnlockIntent::MobileDeployable(
-                MobileDeployableDbOp::MtuDestroyed {
-                    solar_system_id,
-                    ball_id,
-                    owner_id,
-                    pos_arr,
-                    now_unix,
-                },
-            ));
+            post_unlock.push_custom_snap_op(MobileDeployableDbOp::MtuDestroyed {
+                solar_system_id,
+                ball_id,
+                owner_id,
+                pos_arr,
+                now_unix,
+            });
         }
         return Some((applied, destroyed, ball_opt));
     }
@@ -1275,9 +1274,9 @@ pub(crate) fn handle_ball_damage_in_actor_collecting(
         let (applied, destroyed, ball_opt) = ballpark.apply_damage_to_ball(ball_id, damage)?;
         if destroyed {
             let _ = ballpark.remove_ball(ball_id);
-            post_unlock.push(PostUnlockIntent::MobileDeployable(
-                MobileDeployableDbOp::SimpleDeployableDestroyed { ball_id },
-            ));
+            post_unlock.push_custom_snap_op(MobileDeployableDbOp::SimpleDeployableDestroyed {
+                ball_id,
+            });
         }
         return Some((applied, destroyed, ball_opt));
     }
