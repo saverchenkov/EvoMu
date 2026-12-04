@@ -2,8 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::super::IskCents;
+use crate::router::ServerContext;
 use crate::services::station_structure::structure_lifecycle as life;
+use eve_db::InventoryFlag;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::attr_ids;
+use std::collections::HashMap;
 
 #[inline]
 fn rpc_err(code: &str, msg: impl Into<String>) -> BridgeRpcError {

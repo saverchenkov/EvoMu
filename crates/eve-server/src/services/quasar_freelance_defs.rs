@@ -2,7 +2,7 @@
 
 use super::quasar_social_chat::ctx_now_unix;
 use super::quasar_social_freelance::QuasarFreelanceState;
-use super::social_corp_fleet::social_corp_projects as corp_projects;
+use super::quasar_social_corp::corp_projects;
 use crate::quasar_gateway::{
     NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_UNAUTHORIZED,
 };

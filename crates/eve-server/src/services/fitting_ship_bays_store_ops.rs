@@ -2,8 +2,15 @@
 //! `ship.StoreVessel` orchestration, in-space tackle/immobilization/module/lock guards,
 //! space-departure cleanup, and Dogma hull kinematics evaluation (`#497`).
 
-use super::*;
+use super::super::fitting_ship_forcefield::check_pos_forcefield_coverage;
+use super::{err, BAY_ACCESS_RANGE_M};
+use crate::router::ServerContext;
 use crate::services::inventory_fitting::fitting_containers_ships;
+use eve_db::InventoryFlag;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use glam::DVec3;
+use std::collections::HashMap;
 
 /// Evaluates effective `(max_velocity, inertia, mass, radius)` for a ship hull from its
 /// `ShipFittingEngine` Dogma attributes (`MAX_VELOCITY = 37`, `AGILITY = 70`, `MASS = 4`),

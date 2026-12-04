@@ -2,7 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{abyssal_attribute_roll, fitting_containers_ships};
+use crate::router::{BoundObjectEntry, ServerContext};
+use eve_db::InventoryFlag;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::{attr_ids, AttributeId, TypeId};
+use std::collections::HashMap;
 
 #[path = "fitting_insurance_repair.rs"]
 mod fitting_insurance_repair;

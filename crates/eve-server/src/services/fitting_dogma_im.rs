@@ -2,8 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::fitting_containers_ships::is_near_in_space_fitting_service;
+use super::fitting_module_cycles::{
+    build_all_info, evaluate_ship_dogma_attributes, handle_unload_ammo,
+};
+use super::item_to_packed_cells;
+use crate::router::{BoundObjectEntry, ServerContext};
+use eve_db::InventoryFlag;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{classify_slot_flag, SlotKind};
+use eve_sde::{attr_ids, TypeId};
+use std::collections::HashMap;
 
 /// Builds the canonical V24 `(flag, targetList)` 2-tuple reply for `dogmaIM.AddTarget`:
 /// `(0, locked_ids)` when `target_id` is already locked, or `(1, [])` while an async lock is in flight.

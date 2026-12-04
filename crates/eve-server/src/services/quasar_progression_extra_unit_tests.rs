@@ -11,7 +11,7 @@ use crate::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
 };
 use crate::services::quasar_progression_extra::*;
-use crate::services::social_corp_fleet::social_corp_projects;
+use crate::services::quasar_social_corp::corp_projects as social_corp_projects;
 use eve_db::{corp_roles, WorldRepository};
 use eve_proto::quasar::{
     AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, QuasarDescriptorRegistry,

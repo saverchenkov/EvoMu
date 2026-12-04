@@ -668,7 +668,7 @@ fn private_helpers_track_allocation_save_guard_sde_migration_and_encounter_deleg
     });
 
     // goal_corp_id filters corporation_id <= 0 (0 and negative)
-    use crate::services::social_corp_fleet::social_corp_projects;
+    use crate::services::quasar_social_corp::corp_projects as social_corp_projects;
     let zero_pid = 801i64;
     let neg_pid = 802i64;
     db.with_mut_snapshot(|snap| {

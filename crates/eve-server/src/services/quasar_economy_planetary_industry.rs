@@ -29,6 +29,29 @@ use eve_sde::{CelestialInfo, SdeRegistry};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// Canonical wallet journal entry types exposed to both Macho (`account.GetEntryTypes`)
+/// and Quasar (`eve.accounting.entrytype.GetAllRequest`).
+pub(crate) const JOURNAL_ENTRY_TYPES: &[(i32, &str, &str)] = &[
+    (0, "Undefined", "Undefined"),
+    (1, "Player Trading", "Direct trade between players"),
+    (ref_types::MARKET_TRANSACTION, "Market Transaction", "Market buy or sell transaction"),
+    (ref_types::PLAYER_DONATION, "Player Donation", "Direct ISK transfer between players"),
+    (17, "Bounty Prize", "NPC bounty payout"),
+    (ref_types::INSURANCE, "Insurance", "Insurance payout"),
+    (33, "Agent Mission Reward", "Agent mission reward"),
+    (34, "Agent Mission Time Bonus Reward", "Agent mission time bonus reward"),
+    (ref_types::CORPORATION_ACCOUNT_WITHDRAWAL, "Corporation Account Withdrawal", "Corporation wallet transfer"),
+    (ref_types::MARKET_ESCROW, "Market Escrow", "Market order buy escrow"),
+    (ref_types::BROKER_FEE, "Brokers Fee", "Market broker fee"),
+    (ref_types::TRANSACTION_TAX, "Transaction Tax", "Market sales tax"),
+    (56, "Manufacturing", "Industry job installation and facility fee"),
+    (ref_types::CONTRACT_COLLATERAL, "Contract Collateral", "Contract courier collateral"),
+    (ref_types::CONTRACT_REWARD, "Contract Reward", "Contract courier reward"),
+    (ref_types::CONTRACT_PRICE, "Contract Price", "Contract item exchange price"),
+    (ref_types::CONTRACT_BROKERS_FEE, "Contract Brokers Fee", "Contract broker fee"),
+    (85, "Bounty Prizes", "Solar system bounty prize payout"),
+];
+
 fn caller_station_and_solar_system(
     ctx: &AuthoritativeContext,
     db: &WorldRepository,
@@ -589,7 +612,7 @@ pub fn register_economy_planetary_industry_handlers(
         "eve.accounting.entrytype.GetAllRequest",
         Arc::new(move |_ctx, _any, _dyn_msg| {
             let mut resp = pb::message("eve.accounting.entrytype.GetAllResponse");
-            for &(id, name, _desc) in crate::services::wallet_ledger::JOURNAL_ENTRY_TYPES {
+            for &(id, name, _desc) in JOURNAL_ENTRY_TYPES {
                 let Ok(seq_id) = u32::try_from(id) else {
                     continue;
                 };
