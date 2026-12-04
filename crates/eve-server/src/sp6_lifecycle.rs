@@ -296,60 +296,7 @@ pub fn current_ship_space_entry_epoch(db: &Arc<WorldRepository>, ship_id: i64) -
     db.with_snapshot(|snap| current_ship_space_entry_epoch_in_snap(snap, ship_id))
 }
 
-/// Returns `true` if `ship_id` has left space (docked/stored) or moved to a different solar system
-/// or space-entry epoch, meaning an in-space tick/damage flush from `expected_system` must not
-/// overwrite its persisted condition (`#846`, `#917` T-1/T-2, `#919` E-4).
-pub fn is_ship_stale_for_in_space_write_in_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    ship_id: i64,
-    expected_system: Option<u32>,
-    expected_epoch: Option<u64>,
-) -> bool {
-    if ship_id <= 0 {
-        return false;
-    }
-    if let Some(meta) = snap.sp6_lifecycle.ship_combat_hp.get(&(-ship_id)) {
-        if meta.armor_hp < 0.0 {
-            return true;
-        }
-        if let Some(exp_sys) = expected_system {
-            if meta.armor_hp > 0.0 && (meta.armor_hp.round() as u32) != exp_sys {
-                return true;
-            }
-        }
-        if let Some(exp_epoch) = expected_epoch {
-            if (meta.hull_hp.max(0.0).round() as u64) != exp_epoch {
-                return true;
-            }
-        }
-    } else if let Some(exp_epoch) = expected_epoch {
-        if exp_epoch != 0 {
-            return true;
-        }
-    }
-    if let Some(exp_sys) = expected_system {
-        if let Some(it) = snap.items.get(&ship_id) {
-            if it.location_id >= 60_000_000 {
-                return true;
-            }
-            if (30_000_000..60_000_000).contains(&it.location_id)
-                && it.location_id != i64::from(exp_sys)
-            {
-                return true;
-            }
-            if let Some(c) = snap.characters.get(&it.owner_id) {
-                if c.active_ship_id == ship_id
-                    && (c.station_id.is_some()
-                        || c.structure_id.is_some()
-                        || c.solar_system_id != exp_sys)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
+pub use crate::domain::items::is_ship_stale_for_in_space_write_in_snap;
 
 pub(super) fn sync_ship_item_damage_attrs_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,

@@ -336,33 +336,7 @@ pub fn load_contact_notifications_for_char(
     notifs
 }
 
-pub fn is_blocked_by(ctx: &ServerContext, target_char_id: i64, sender_char_id: i64) -> bool {
-    let esi_blocked = ctx
-        .esi_state
-        .char_contacts
-        .read()
-        .ok()
-        .and_then(|map| map.get(&target_char_id).cloned())
-        .and_then(|list| list.into_iter().find(|c| c.contact_id == sender_char_id))
-        .is_some_and(|c| c.is_blocked);
-    if esi_blocked {
-        return true;
-    }
-    let social_blocked = ctx
-        .social_extras
-        .lock()
-        .ok()
-        .and_then(|s| s.blocked.get(&target_char_id).map(|b| b.contains(&sender_char_id)))
-        .unwrap_or(false);
-    if social_blocked {
-        return true;
-    }
-    ctx.db.with_snapshot(|snap| {
-        snap.char_contacts
-            .get(&target_char_id)
-            .is_some_and(|list| list.iter().any(|c| c.contact_id == sender_char_id && c.is_blocked))
-    })
-}
+pub use crate::domain::mail::is_blocked_by;
 
 pub(crate) fn ensure_social_extras_mailing_lists_seeded(ctx: &ServerContext) {
     let persisted_lists = ctx.db.with_snapshot(|snap| snap.mailing_lists.clone());

@@ -5,7 +5,6 @@
 use crate::domain::corp_governance::{can_send_corp_mail, corp_role_breakdown, ALLOWED_CORP_MAIL_ROLES};
 use crate::domain::DomainError;
 use crate::router::ServerContext;
-use crate::services::character_contacts::is_blocked_by;
 use eve_db::{IskCents, MailRecord, WalletJournalEntry};
 use std::collections::{HashMap, HashSet};
 
@@ -60,6 +59,36 @@ pub struct SendMailResult {
     pub to_list_id: Option<i64>,
     pub to_corp_or_alliance_id: Option<i64>,
     pub cspa_charged: IskCents,
+}
+
+/// Returns `true` when `target_char_id` currently blocks `sender_char_id` in ESI contacts,
+/// transient `social_extras`, or persisted `WorldStateSnapshot` contacts.
+pub fn is_blocked_by(ctx: &ServerContext, target_char_id: i64, sender_char_id: i64) -> bool {
+    let esi_blocked = ctx
+        .esi_state
+        .char_contacts
+        .read()
+        .ok()
+        .and_then(|map| map.get(&target_char_id).cloned())
+        .and_then(|list| list.into_iter().find(|c| c.contact_id == sender_char_id))
+        .is_some_and(|c| c.is_blocked);
+    if esi_blocked {
+        return true;
+    }
+    let social_blocked = ctx
+        .social_extras
+        .lock()
+        .ok()
+        .and_then(|s| s.blocked.get(&target_char_id).map(|b| b.contains(&sender_char_id)))
+        .unwrap_or(false);
+    if social_blocked {
+        return true;
+    }
+    ctx.db.with_snapshot(|snap| {
+        snap.char_contacts
+            .get(&target_char_id)
+            .is_some_and(|list| list.iter().any(|c| c.contact_id == sender_char_id && c.is_blocked))
+    })
 }
 
 /// Computes the aggregate CSPA fee owed by `caller_id` across `target_ids`, consulting all

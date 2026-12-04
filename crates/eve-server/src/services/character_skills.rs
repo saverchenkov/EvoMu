@@ -49,21 +49,8 @@ pub(crate) fn validate_published_skill_type(
     sde: &eve_sde::SdeRegistry,
     skill_type_id: TypeId,
 ) -> Result<&eve_sde::InvType, BridgeRpcError> {
-    let Some(skill_type) = sde.types.get(&skill_type_id) else {
-        return Err(BridgeRpcError {
-            code: "InvalidSkillType".into(),
-            message: format!("Skill type {skill_type_id} not found in SDE"),
-            client_error: None,
-        });
-    };
-    if skill_type.category_id != 16 || !skill_type.published {
-        return Err(BridgeRpcError {
-            code: "InvalidSkillType".into(),
-            message: format!("Type {skill_type_id} is not a published skill (category 16)"),
-            client_error: None,
-        });
-    }
-    Ok(skill_type)
+    crate::domain::skills::validate_published_skill_type(sde, skill_type_id)
+        .map_err(crate::services::domain_err_to_rpc)
 }
 
 /// Checks all 6 Dogma prerequisite skill slots of `skill_type` against `level_lookup`.
@@ -74,33 +61,8 @@ pub(crate) fn check_skill_type_prerequisites<F>(
 where
     F: Fn(TypeId) -> u8,
 {
-    for (skill_attr, level_attr) in eve_dogma::REQUIRED_SKILL_ATTR_IDS
-        .into_iter()
-        .zip(eve_dogma::REQUIRED_SKILL_LEVEL_ATTR_IDS)
-    {
-        if let Some(&req_skill_f) = skill_type.default_attributes.get(&skill_attr) {
-            let req_skill_id = req_skill_f as TypeId;
-            if req_skill_id > 0 {
-                let req_lvl = skill_type
-                    .default_attributes
-                    .get(&level_attr)
-                    .copied()
-                    .unwrap_or(1.0)
-                    .max(1.0) as u8;
-                if level_lookup(req_skill_id) < req_lvl {
-                    return Err(BridgeRpcError {
-                        code: "SkillPrerequisiteNotMet".into(),
-                        message: format!(
-                            "Skill {} (type {}) requires prerequisite skill {req_skill_id} at level {req_lvl}",
-                            skill_type.name, skill_type.type_id
-                        ),
-                        client_error: None,
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
+    crate::domain::skills::check_skill_type_prerequisites(skill_type, level_lookup)
+        .map_err(crate::services::domain_err_to_rpc)
 }
 
 pub fn handle(
