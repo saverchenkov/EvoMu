@@ -2,10 +2,13 @@ pub(super) use super::super::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
 use super::*;
+use crate::services::combat_crimewatch::{ExtendedNpcEntity, SelfDestructCountdown};
 use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_self_destruct, self_destruct_count,
 };
+use eve_db::InventoryFlag;
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
+use eve_machonet::SessionState;
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -43,18 +43,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::formulas::{
-    breacher_pod_tick_damage, compute_insurance_levels, compute_insurance_quote,
-    compute_ship_insurance_reference_value, missile_damage_factor, turret_chance_to_hit_with_res,
-    turret_shot_damage,
-};
+use crate::formulas::compute_ship_insurance_reference_value;
 use crate::router::{NotificationTarget, ServerContext};
 pub use crate::router::RpcArgs;
 use crate::system_actor::SystemRegistry;
-use eve_db::{
-    InventoryFlag, InventoryItemRecord, IskCents, KillRightRecord, KillmailRecord,
-    SystemDynamicState,
-};
+use eve_db::{IskCents, KillRightRecord};
 use eve_destiny::DamageVector;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -96,7 +89,6 @@ pub mod crimewatch_timers;
 
 pub use combat_crimewatch_engagements::*;
 pub use combat_fighters::*;
-pub(crate) use combat_fighters_abilities::*;
 pub use combat_legacy_ess::*;
 pub use combat_missiles_aoe::*;
 pub use combat_npc_ai::*;
@@ -929,7 +921,7 @@ pub async fn step_passive_shield_recharge(
                 (in_sys, piloted)
             });
             if in_combat_space && hit_piloted_ship {
-                crate::services::fleet_social::stream_fleet_watchlist_damage(
+                crate::services::notify_emitters_fleet_combat::stream_fleet_watchlist_damage(
                     ctx,
                     cid,
                     shield_ratio,

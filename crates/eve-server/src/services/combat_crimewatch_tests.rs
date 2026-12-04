@@ -5,7 +5,8 @@ use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
 use eve_db::{
-    InventoryFlag, IskCents, PersistedWarMeta, PersistedWarNegotiation, WarRecord,
+    InventoryFlag, InventoryItemRecord, IskCents, PersistedWarMeta, PersistedWarNegotiation,
+    WarRecord,
 };
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_proto::PyRep;

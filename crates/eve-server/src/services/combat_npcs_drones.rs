@@ -2,10 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{
+    record_killmail_assist_action, set_char_drone_settings, DroneBehaviorSettings, DroneSpaceState,
+};
 use crate::router::notify_registry::{OnDroneSettingChanged, OnDroneStateChange};
-use eve_destiny::{Ball, MovementMode};
+use crate::router::{NotificationTarget, RpcArgs, ServerContext};
+use eve_db::{InventoryFlag, InventoryItemRecord};
+use eve_destiny::{Ball, DamageVector, MovementMode};
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::is_player_corporation;
+use glam::DVec3;
+use std::collections::HashMap;
 
 pub(crate) const DRONE_SCOOP_MAX_SURFACE_RANGE_M: f64 = 2_500.0;
 const DRONE_HOME_ORBIT_RANGE_M: f64 = 1_000.0;
@@ -245,7 +253,7 @@ fn validate_tractor_ownership_and_range_readonly(
         .max(20_000.0);
     if dist > max_range {
         return Err(BridgeRpcError::target_out_of_range(
-            crate::services::inventory_fitting::resolve_target_display_name(ctx, wreck_id),
+            crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(ctx, wreck_id),
             mod_type.type_id as i64,
             dist,
             format!(
@@ -458,7 +466,7 @@ pub async fn activate_salvager_or_tractor_module(
         .max(5_000.0);
     if dist > max_range {
         return Some(Err(BridgeRpcError::target_out_of_range(
-            crate::services::inventory_fitting::resolve_target_display_name(ctx, wreck_id),
+            crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(ctx, wreck_id),
             mod_type.type_id as i64,
             dist,
             format!(

@@ -2,7 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{
+    activate_missile_or_breacher_launcher, activate_salvager_or_tractor_module,
+    char_safety_level, combat_weapons_spool, emit_combat_log_and_damage_state,
+    ensure_mutual_limited_engagement_if, evaluate_effective_signature_radius,
+    extended_npcs_in_system, has_limited_engagement_in_snap, is_legal_war_or_suspect_target,
+    record_killmail_assist_action, SafetyLevel,
+};
+use crate::formulas::{turret_chance_to_hit_with_res, turret_shot_damage};
+use crate::router::{NotificationTarget, RpcArgs, ServerContext};
+use eve_destiny::DamageVector;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use std::collections::HashMap;
 
 const EWAR_TARGETED_GROUPS: &[u32] = &[52, 65, 201, 208, 291, 379];
 const SALVAGE_TRACTOR_GROUPS: &[u32] = &[650, 1122];
@@ -665,7 +677,7 @@ async fn run_resolved_weapon_module(input: WeaponDispatchInput<'_>) -> WeaponDis
     };
     let mut resolved = Box::new(ResolvedWeaponFit { fit, m });
     if let Err(e) =
-        crate::services::inventory_fitting::check_module_reloading(ctx, ship_id, module_id)
+        crate::services::inventory_fitting::fitting_module_cycles::check_module_reloading(ctx, ship_id, module_id)
     {
         return WeaponDispatchOutcome::EarlyDone(Some(Err(e)));
     }
@@ -1001,7 +1013,7 @@ async fn handle_targeted_ewar_module(
         );
         if eff_max_range > 0.0 && ewar_dist > eff_max_range {
             return Some(Err(BridgeRpcError::target_out_of_range(
-                crate::services::inventory_fitting::resolve_target_display_name(ctx, tid),
+                crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(ctx, tid),
                 mod_type.type_id as i64,
                 ewar_dist,
                 format!(
@@ -1569,7 +1581,7 @@ async fn prepare_direct_weapon_shot(
             // Why: Enforce Cycle-0 missile/Breacher Pod surface flight range before autoload commit, capacitor, or ammo deduction (#1247).
             if max_flight_range > 0.0 && dist > max_flight_range + 1e-6 {
                 let target_name =
-                    crate::services::inventory_fitting::resolve_target_display_name(
+                    crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(
                         ctx,
                         target_ball_id,
                     );
@@ -1594,7 +1606,7 @@ async fn prepare_direct_weapon_shot(
         }
     } else if dist > optimal_range + 3.0 * falloff_range {
         return std::ops::ControlFlow::Break(Some(Err(BridgeRpcError::target_out_of_range(
-            crate::services::inventory_fitting::resolve_target_display_name(
+            crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(
                 ctx,
                 target_ball_id,
             ),

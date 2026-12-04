@@ -5,6 +5,7 @@
 mod combat_wrecks_loot_ops_cov_tests;
 
 use super::*;
+use crate::services::combat_crimewatch::{SafetyLevel, SelfDestructCountdown};
 use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_self_destruct, self_destruct_count,
 };

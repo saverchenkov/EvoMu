@@ -2,11 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{
+    commit_extended_npc_ai_step, extended_npcs_in_system, faction_police_sec_threshold,
+    get_extended_npc, insert_extended_npcs, insert_extended_npcs_with_locks,
+    mutate_extended_npc_any_system, mutate_extended_npcs_in_system, remove_extended_npc,
+    ExtendedNpcEntity,
+};
+use crate::router::ServerContext;
+use eve_db::InventoryFlag;
 use eve_destiny::{Ball, MovementMode};
 use eve_sde::attr_ids::SIGNATURE_RADIUS;
 use eve_sde::classification::{cat_ids, type_ids};
-use std::collections::HashSet;
+use glam::DVec3;
+use std::collections::{HashMap, HashSet};
 use tracing::info;
 
 const COUNTER_INSURGENCY_SENTRY_TYPE_ID: u32 = 79_507;
@@ -2094,7 +2102,7 @@ async fn destroy_specialized_npc_with_hint_inner(
     if let Some(ref sys_handle) = sys_handle_opt {
         let _ = sys_handle.remove_ball(npc_ball_id).await;
     }
-    crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, npc_ball_id);
+    crate::services::notify_emitters_fleet_combat::clear_destroyed_target_tag(ctx, npc_ball_id);
 
     let npc_opt = remove_extended_npc(ctx, solar_system_id, npc_ball_id).or_else(|| {
         ctx.systems

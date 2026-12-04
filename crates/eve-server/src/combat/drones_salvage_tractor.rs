@@ -839,7 +839,7 @@ async fn execute_salvage_attempt_shared(
             ship_cap,
             used_cargo,
             salvage_vol,
-        } => crate::services::inventory_fitting::ship_hold_capacity_error(
+        } => crate::services::notify_emitters_skills_trade_godma::ship_hold_capacity_error(
             InventoryFlag::Cargo as u16,
             ship_cap,
             used_cargo,
@@ -1077,7 +1077,7 @@ pub async fn validate_wreck_salvage_target(
                 let dist = (sb.position.distance(wb.position) - sb.radius - wb.radius).max(0.0);
                 if dist > max_mod_range {
                     return Err(eve_proto::BridgeRpcError::target_out_of_range(
-                        crate::services::inventory_fitting::resolve_target_display_name(ctx, wreck_id),
+                        crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(ctx, wreck_id),
                         salvager_tid as i64,
                         dist,
                         format!(
@@ -1101,7 +1101,7 @@ pub async fn validate_wreck_salvage_target(
                 let dist = sb.position.distance(wb.position);
                 if dist > max_drone_range {
                     return Err(eve_proto::BridgeRpcError::target_out_of_range(
-                        crate::services::inventory_fitting::resolve_target_display_name(ctx, wreck_id),
+                        crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(ctx, wreck_id),
                         0,
                         dist,
                         format!(

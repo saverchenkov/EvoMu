@@ -1346,7 +1346,7 @@ pub async fn step_repeating_drone_mining(ctx: &ServerContext, now_unix: u64) {
         });
         if extraction.depleted {
             if let Some(ast_pos) = ast_pos_opt {
-                crate::services::mining_cycle::clear_emptied_sites(ctx, m.solar_system_id, ast_pos);
+                clear_emptied_sites(ctx, m.solar_system_id, ast_pos);
             }
         }
         let dungeon_removed_units = extraction.mined_units.saturating_add(extraction.wasted_units);
@@ -1886,6 +1886,55 @@ pub fn seed_persisted_abandoned_drones(ctx: &ServerContext) {
     if !fighters.is_empty() {
         ctx.systems.seed_abandoned_fighters_by_system(fighters);
     }
+}
+
+/// Maximum distance (m) from a site's center to its rocks when checking if an anomaly is empty
+/// (grouping radius, not an SDE value).
+const SITE_ROCK_RADIUS_M: f64 = 50_000.0;
+
+/// After an asteroid empties, marks every uncleared anomaly near it whose rocks are all empty as
+/// cleared and collapses the matching cosmic signature (MN-15 "despawns after it's cleared").
+pub(crate) fn clear_emptied_sites(ctx: &ServerContext, sys_id: u32, ast_pos: glam::DVec3) {
+    let now = ctx.now_unix_secs();
+    ctx.db.with_mut_snapshot(|snap| {
+        let rock_left_near = |snap: &eve_db::WorldStateSnapshot, center: glam::DVec3| {
+            snap.asteroids.values().any(|a| {
+                a.solar_system_id == sys_id
+                    && a.quantity > 0
+                    && glam::DVec3::new(a.position.0, a.position.1, a.position.2).distance(center) <= SITE_ROCK_RADIUS_M
+            })
+        };
+        let mut cleared = Vec::new();
+        let candidates: Vec<(usize, glam::DVec3)> = snap
+            .cosmic_anomalies
+            .get(&sys_id)
+            .map(|anoms| {
+                anoms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| !a.cleared && glam::DVec3::from_array(a.position).distance(ast_pos) <= SITE_ROCK_RADIUS_M)
+                    .map(|(i, a)| (i, glam::DVec3::from_array(a.position)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (idx, center) in candidates {
+            if rock_left_near(snap, center) {
+                continue;
+            }
+            if let Some(anom) = snap.cosmic_anomalies.get_mut(&sys_id).and_then(|v| v.get_mut(idx)) {
+                anom.cleared = true;
+                anom.remaining_volume = 0.0;
+                anom.created_unix = now;
+                cleared.push(anom.anomaly_id.clone());
+            }
+        }
+        if let Some(sigs) = snap.cosmic_signatures.get_mut(&sys_id) {
+            for s in sigs.iter_mut().filter(|s| cleared.contains(&s.signature_id)) {
+                s.collapsed = true;
+                s.signal_strength = 0.0;
+            }
+        }
+    });
 }
 
 #[cfg(test)]

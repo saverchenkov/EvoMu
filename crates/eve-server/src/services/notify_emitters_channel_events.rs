@@ -17,8 +17,8 @@ use crate::router::cache_notifications::PendingMachoNotification;
 use crate::router::notify_registry::{
     emit_typed_char_core, OnCloakModuleForceDeactivated, OnDungeonCameraInterest,
     OnDungeonTriggerAmbientSound, OnDungeonTriggerAudio, OnDungeonTriggerMessage,
-    OnDungeonTriggerMusic, OnOperationDeactivated, OnOperationSkipped, OnOperationsProgressReset,
-    OnOperationsServerFSDReload,
+    OnDungeonTriggerMusic, OnMailSent, OnOperationDeactivated, OnOperationSkipped,
+    OnOperationsProgressReset, OnOperationsServerFSDReload,
 };
 use crate::router::{NotificationTarget, ServerContext};
 use eve_db::lock_rank::AnyRwLock;
@@ -260,6 +260,55 @@ pub fn dispatch_dungeon_trigger_notify_actions(
                 emit_dungeon_trigger_music_core(db, pending_notifications, notify_tx, char_id, dungeon_id, music_trigger_id);
             }
             _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Mail Delivery Notifications
+// ---------------------------------------------------------------------------
+
+/// `eve/common/lib/appConst.pyj`: `mailStatusMaskAutomated = 32`.
+pub(crate) const MAIL_STATUS_AUTOMATED: i64 = 32;
+/// `const.MIN` in 100 ns FILETIME ticks; `mailSvc.SendMail` truncates `sentDate` to the minute.
+const FILETIME_MINUTE: i64 = 600_000_000;
+
+/// One sent mail as `mailSvc.OnMailSent(messageID, senderID, sentDate, toCharacterIDs, toListID,
+/// toCorpOrAllianceID, title, statusMask)` unpacks it.
+pub(crate) struct SentMail<'a> {
+    pub message_id: i64,
+    pub sender_id: i64,
+    pub to_character_ids: &'a [i64],
+    pub to_list_id: Option<i64>,
+    pub to_corp_or_alliance_id: Option<i64>,
+    pub title: &'a str,
+    pub status_mask: i64,
+}
+
+/// Sends `OnMailSent` to every distinct character in `recipients` (each client files it into its
+/// inbox / sent folder and raises its own `OnNewMailReceived`).
+pub(crate) fn emit_mail_sent(ctx: &ServerContext, mail: &SentMail<'_>, recipients: &[i64]) {
+    let sent_date = eve_db::clock::WallFileTime::from_ticks(
+        ctx.now_blueos_filetime_ticks() / FILETIME_MINUTE * FILETIME_MINUTE,
+    );
+    let to_chars = mail.to_character_ids.to_vec();
+    let mut seen = Vec::with_capacity(recipients.len());
+    for &cid in recipients {
+        if !seen.contains(&cid) {
+            seen.push(cid);
+            ctx.emit_typed(
+                NotificationTarget::Character(cid),
+                OnMailSent {
+                    message_id: mail.message_id,
+                    sender_id: mail.sender_id,
+                    sent_date,
+                    to_character_ids: to_chars.clone(),
+                    to_list_id: mail.to_list_id,
+                    to_corp_or_alliance_id: mail.to_corp_or_alliance_id,
+                    title: mail.title.to_string(),
+                    status_mask: mail.status_mask,
+                },
+            );
         }
     }
 }

@@ -3,8 +3,16 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use eve_destiny::{Ball, MovementMode, TargetLock};
+use super::resolve_uncloaked_drone_ship;
+use super::super::{
+    char_drone_settings, mutate_extended_npc, record_killmail_assist_action, DroneSpaceState,
+};
+use crate::router::{RpcArgs, ServerContext};
+use eve_db::InventoryFlag;
+use eve_destiny::{Ball, DamageVector, MovementMode, TargetLock};
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use std::collections::HashMap;
 
 /// Returns `true` when `target_id` is immune to hostile drone EWAR/ECM (`#495`):
 /// - Upwell structures (`is_structure_immune_to_ewar` / `category_id == 65`) and POS towers (`group_id == 365`)
@@ -157,7 +165,7 @@ pub(crate) async fn try_apply_drone_ecm_jam(
         optimal,
         falloff,
     );
-    let roll = crate::services::inventory_fitting::csprng_unit_f64(ctx);
+    let roll = ctx.mechanic_rng.try_unit_f64().unwrap_or(0.5);
     if jam_chance <= 0.0 || roll >= jam_chance {
         return false;
     }
@@ -580,7 +588,7 @@ pub async fn step_engaged_drones_in_system(
                 }
                 if destroyed {
                     disengage_drones_targeting(ctx, d.solar_system_id, target_id);
-                    super::combat_missiles_aoe::handle_destroyed_ball_from_missile_or_aoe(
+                    super::super::combat_missiles_aoe::handle_destroyed_ball_from_missile_or_aoe(
                         ctx,
                         d.solar_system_id,
                         d.owner_char_id,
@@ -856,7 +864,7 @@ pub async fn step_drone_auto_aggression_and_assist(
             engaged_drone_balls.push(d.ball_id);
             if target_destroyed {
                 disengage_drones_targeting(ctx, solar_system_id, tid);
-                super::combat_missiles_aoe::handle_destroyed_ball_from_missile_or_aoe(
+                super::super::combat_missiles_aoe::handle_destroyed_ball_from_missile_or_aoe(
                     ctx,
                     solar_system_id,
                     owner_char_id,

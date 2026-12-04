@@ -1,10 +1,11 @@
 //! Semantic unit tests split from `combat_fighters_abilities_tests`.
 
 use super::*;
-use super::super::combat_fighters::combat_fighters_tests::{
+use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_item,
 };
 use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
+use eve_db::InventoryFlag;
 use eve_destiny::{Ball, CombatState, MovementMode, TargetLock};
 use glam::DVec3;
 

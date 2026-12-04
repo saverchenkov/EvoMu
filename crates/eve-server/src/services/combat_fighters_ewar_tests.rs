@@ -1,4 +1,4 @@
-use super::combat_fighters::combat_fighters_tests::make_fighter_type;
+use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_type;
 use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
 use super::combat_fighters_abilities_tests::{make_ability_test_ctx, py_key, spawn_fighter_and_ship};
 use super::*;

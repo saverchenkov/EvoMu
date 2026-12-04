@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::router::ServerContext;
+use crate::services::combat_crimewatch::{set_char_drone_settings, DroneBehaviorSettings};
 use crate::system_actor::ActiveModuleCycle;
 use eve_db::{InventoryFlag, InventoryItemRecord, UpwellStructureRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode, TargetLock};

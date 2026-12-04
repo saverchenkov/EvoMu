@@ -3,7 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{
+    char_safety_level, evaluate_effective_signature_radius, has_limited_engagement_in_snap,
+    is_legal_war_or_suspect_target, record_killmail_assist_action, SafetyLevel,
+};
+use crate::formulas::missile_damage_factor;
+use crate::router::ServerContext;
+use eve_destiny::DamageVector;
+use std::collections::HashMap;
 
 const ATTR_AOE_VELOCITY: u16 = 653;
 const ATTR_AOE_CLOUD_SIZE: u16 = 654;
