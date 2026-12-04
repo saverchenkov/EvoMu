@@ -63,28 +63,10 @@ pub(crate) use crate::router::binding::binding_helpers::{
     MAX_SIMULATED_STUBS_PER_SESSION, SIMULATED_STUB_ID_MIN,
 };
 
-/// Returns `true` when `method` is a strictly read-only inspection RPC allowed on a bound
-/// simulated fitting inventory stub (`GH #1631`).
-pub(crate) fn is_read_only_simulated_stub_method(method: &str) -> bool {
-    matches!(
-        method,
-        "GetSelfInvItem"
-            | "List"
-            | "ListByFlags"
-            | "GetAvailableTurretSlots"
-            | "GetItemDescriptor"
-    )
-}
-
-/// Typed rejection returned when a mutating or un-allowlisted RPC targets a read-only
-/// simulated fitting inventory stub (`GH #1631`).
-pub(crate) fn simulated_stub_read_only_err(stub_id: i64, method: &str) -> BridgeRpcError {
-    BridgeRpcError::with_client_error(
-        "ReadOnlyInventory",
-        format!("Simulated inventory {stub_id} is read-only ({method} is not permitted)"),
-        eve_proto::ClientError::user(eve_proto::UserErrorKey::AccessDenied),
-    )
-}
+#[allow(unused_imports)]
+pub(crate) use crate::router::dispatch::{
+    is_read_only_simulated_stub_method, simulated_stub_read_only_err,
+};
 
 fn err(code: &str, message: String) -> Option<Result<PyRep, BridgeRpcError>> {
     Some(Err(BridgeRpcError { code: code.into(), message, client_error: None }))

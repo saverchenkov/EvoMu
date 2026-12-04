@@ -1061,11 +1061,15 @@ async fn ship_macho_bind_dirt_timestamp_grace_survives_undock_and_slash_moveme_w
     fn unwrap_bound_id(rep: &PyRep) -> u64 {
         match rep {
             PyRep::SubStruct(inner) | PyRep::SubStream(inner) => unwrap_bound_id(inner),
-            PyRep::Tuple(items) => items[0]
-                .as_str()
-                .and_then(|s| s.rsplit_once(':'))
-                .and_then(|(_, right)| right.parse::<u64>().ok())
-                .expect("numeric bound id in oid_rep"),
+            PyRep::Tuple(items) => {
+                if let Some(s) = items.first().and_then(|v| v.as_str()) {
+                    s.rsplit_once(':')
+                        .and_then(|(_, right)| right.parse::<u64>().ok())
+                        .expect("numeric bound id in oid_rep")
+                } else {
+                    unwrap_bound_id(&items[0])
+                }
+            }
             other => panic!("expected SubStruct/SubStream oid_rep, got {other:?}"),
         }
     }
@@ -2707,4 +2711,192 @@ async fn dispatch_scene_class_enforces_in_space_and_docked_before_handler() {
         "MustBeDocked"
     );
     assert_eq!(DOCKED_CALLS.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn beyonce_macho_bind_implicit_update_state_and_simulated_stub_read_only_gate() {
+    fn unwrap_bound_id(rep: &PyRep) -> u64 {
+        match rep {
+            PyRep::SubStruct(inner) | PyRep::SubStream(inner) => unwrap_bound_id(inner),
+            PyRep::Tuple(items) => {
+                if let Some(s) = items.first().and_then(|v| v.as_str()) {
+                    s.rsplit_once(':')
+                        .and_then(|(_, right)| right.parse::<u64>().ok())
+                        .expect("numeric bound id in oid_rep")
+                } else {
+                    unwrap_bound_id(&items[0])
+                }
+            }
+            other => panic!("expected SubStruct/SubStream oid_rep, got {other:?}"),
+        }
+    }
+
+    assert!(is_read_only_simulated_stub_method("GetSelfInvItem"));
+    assert!(is_read_only_simulated_stub_method("List"));
+    assert!(is_read_only_simulated_stub_method("ListByFlags"));
+    assert!(is_read_only_simulated_stub_method("GetAvailableTurretSlots"));
+    assert!(is_read_only_simulated_stub_method("GetItemDescriptor"));
+    assert!(!is_read_only_simulated_stub_method("Add"));
+    let ro_err = simulated_stub_read_only_err(77, "Add");
+    assert_eq!(ro_err.code, "ReadOnlyInventory");
+
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    let kw = HashMap::new();
+    let char_id = 90_000_001_i64;
+    let station_id = 60_003_760_i64;
+    let sys_id = 30_000_142_u32;
+    let (uid, ship_id) = ctx.db.with_snapshot(|s| {
+        let ch = &s.characters[&char_id];
+        (ch.user_id, ch.active_ship_id)
+    });
+
+    // 1. Simulated invbroker stub allows read-only methods and rejects mutating calls via dispatch.rs.
+    let mut docked_sess = SessionState {
+        session_id: 94_901,
+        user_id: Some(uid),
+        character_id: Some(char_id),
+        solar_system_id: Some(sys_id),
+        station_id: Some(station_id),
+        ship_id: Some(ship_id),
+        role: service_roles::ROLE_PLAYER,
+        ..Default::default()
+    };
+    ctx.sync_session(&mut docked_sess);
+    let st_bind = ctx
+        .dispatch_rpc(
+            &mut docked_sess,
+            "invbroker",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(station_id), PyRep::None],
+            &kw,
+            None,
+        )
+        .await
+        .expect("bind station invbroker");
+    let PyRep::Tuple(st_bind_parts) = st_bind else {
+        panic!("expected tuple from invbroker.MachoBindObject");
+    };
+    let st_bid = unwrap_bound_id(&st_bind_parts[0]);
+    let stub_rep = ctx
+        .dispatch_rpc(
+            &mut docked_sess,
+            "invbroker",
+            Some(st_bid),
+            "GetInventoryFromId",
+            &[PyRep::String("0_606_5_None".into()), PyRep::Integer(0)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetInventoryFromId simulated Velator stub");
+    let stub_bid = unwrap_bound_id(&stub_rep);
+    let self_item = ctx
+        .dispatch_rpc(
+            &mut docked_sess,
+            "invbroker",
+            Some(stub_bid),
+            "GetSelfInvItem",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetSelfInvItem on simulated stub");
+    assert_eq!(self_item.dbrow_get("typeID"), Some(&PyRep::Integer(606)));
+    let add_err = ctx
+        .dispatch_rpc(
+            &mut docked_sess,
+            "invbroker",
+            Some(stub_bid),
+            "Add",
+            &[PyRep::Integer(ship_id), PyRep::Integer(station_id), PyRep::Integer(5)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(add_err.code, "ReadOnlyInventory");
+
+    // 2. Unbootstrapped in-space beyonce.MachoBindObject runs implicit UpdateStateRequest via
+    //    rpc_registry, delivers SetState, and clears the explicit cooldown guard afterwards.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = i64::from(sys_id);
+        }
+    });
+    let mut space_sess = SessionState {
+        session_id: 94_902,
+        user_id: Some(uid),
+        character_id: Some(char_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(ship_id),
+        role: service_roles::ROLE_PLAYER,
+        ..Default::default()
+    };
+    ctx.sync_session(&mut space_sess);
+    assert!(!ctx.is_space_ballpark_bootstrapped(space_sess.session_id, char_id, sys_id));
+
+    let beyonce_bind = ctx
+        .dispatch_rpc(
+            &mut space_sess,
+            "beyonce",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(i64::from(sys_id)), PyRep::None],
+            &kw,
+            None,
+        )
+        .await
+        .expect("beyonce.MachoBindObject in space");
+    let PyRep::Tuple(beyonce_parts) = beyonce_bind else {
+        panic!("expected tuple from beyonce.MachoBindObject");
+    };
+    let beyonce_bid = unwrap_bound_id(&beyonce_parts[0]);
+
+    assert!(
+        ctx.is_space_ballpark_bootstrapped(space_sess.session_id, char_id, sys_id),
+        "implicit UpdateStateRequest on beyonce.MachoBindObject must bootstrap ballpark"
+    );
+    assert!(
+        !ctx.systems
+            .explicit_update_state_guards
+            .lock()
+            .unwrap()
+            .contains_key(&(space_sess.session_id, char_id)),
+        "implicit beyonce.MachoBindObject UpdateStateRequest must not leave an explicit cooldown guard"
+    );
+    let sys_h = ctx.systems.get_handle(sys_id).expect("spawned system handle");
+    let (_, implicit_evs, _) = sys_h.drain_observer_updates(ship_id).await.unwrap();
+    assert!(
+        implicit_evs
+            .iter()
+            .any(|ev| matches!(ev, eve_destiny::DestinyEvent::SetState { .. })),
+        "implicit UpdateStateRequest must emit SetState"
+    );
+
+    // Follow-up explicit UpdateStateRequest on the same tick must still emit SetState (not blocked by cooldown).
+    ctx.dispatch_rpc(
+        &mut space_sess,
+        "beyonce",
+        Some(beyonce_bid),
+        "UpdateStateRequest",
+        &[],
+        &kw,
+        None,
+    )
+    .await
+    .expect("explicit UpdateStateRequest after MachoBindObject");
+    let (_, explicit_evs, _) = sys_h.drain_observer_updates(ship_id).await.unwrap();
+    assert!(
+        explicit_evs
+            .iter()
+            .any(|ev| matches!(ev, eve_destiny::DestinyEvent::SetState { .. })),
+        "immediate explicit UpdateStateRequest after MachoBindObject must emit SetState"
+    );
 }
