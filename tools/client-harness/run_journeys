@@ -50,6 +50,20 @@ DEFAULT_CLIENT_APP = os.path.expanduser(
     "~/Library/Application Support/EVE Online/SharedCache/tq/EVE.app"
 )
 GM_ADMIN_SECRET = "evomu-scenario-gm-secret"
+PARALLEL_WORKER_ENV = "EVOMU_PARALLEL_WORKER"
+WORKER_PORT_KEYS = (
+    "macho_port",
+    "bridge_port",
+    "esi_port",
+    "quasar_grpc_port",
+    "xmpp_port",
+)
+
+
+def _is_parallel_worker_env(env=None):
+    src = os.environ if env is None else env
+    val = str(src.get(PARALLEL_WORKER_ENV, "") or "").strip().lower()
+    return val in ("1", "true", "yes", "on")
 
 
 _looks_like_char_id_token = gm_slash_utils.looks_like_char_id_token
@@ -127,6 +141,84 @@ def find_free_port():
     port = s.getsockname()[1]
     s.close()
     return port
+
+
+def allocate_unique_ports(count, host="127.0.0.1", exclude=None):
+    """Reserves `count` distinct free TCP ports simultaneously to prevent cross-worker collisions."""
+    need = int(count)
+    if need < 0:
+        raise ValueError("count must be >= 0")
+    if need == 0:
+        return []
+    forbidden = set(int(p) for p in (exclude or ()) if int(p) > 0)
+    bind_host = host or "127.0.0.1"
+    sockets = []
+    ports = []
+    seen = set(forbidden)
+    try:
+        attempts = 0
+        max_attempts = max(64, need * 16)
+        while len(ports) < need:
+            attempts += 1
+            if attempts > max_attempts:
+                raise RuntimeError(
+                    "Unable to allocate %d unique free TCP ports on %s" % (need, bind_host)
+                )
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.bind((bind_host, 0))
+                port = int(sock.getsockname()[1])
+            except Exception:
+                sock.close()
+                raise
+            if port in seen or port <= 0:
+                sock.close()
+                continue
+            seen.add(port)
+            sockets.append(sock)
+            ports.append(port)
+        return ports
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
+def allocate_worker_port_sets(worker_count, host="127.0.0.1", exclude=None):
+    """Allocates pairwise-disjoint 5-port sets for `worker_count` isolated eve-server instances."""
+    count = int(worker_count)
+    if count < 0:
+        raise ValueError("worker_count must be >= 0")
+    if count == 0:
+        return []
+    per_worker = len(WORKER_PORT_KEYS)
+    all_ports = allocate_unique_ports(count * per_worker, host=host, exclude=exclude)
+    port_sets = []
+    for idx in range(count):
+        chunk = all_ports[idx * per_worker : (idx + 1) * per_worker]
+        port_sets.append(dict(zip(WORKER_PORT_KEYS, chunk)))
+    return port_sets
+
+
+def _parse_allocated_ports(raw_spec):
+    """Parses `--allocated-ports macho,bridge,esi,quasar,xmpp` into a validated port dict."""
+    parts = [tok.strip() for tok in str(raw_spec or "").split(",") if tok.strip()]
+    if len(parts) != len(WORKER_PORT_KEYS):
+        raise ValueError(
+            "--allocated-ports requires %d comma-separated ports (%s)"
+            % (len(WORKER_PORT_KEYS), ",".join(WORKER_PORT_KEYS))
+        )
+    vals = []
+    for tok in parts:
+        p = int(tok)
+        if p <= 0 or p > 65535:
+            raise ValueError("Invalid port %r in --allocated-ports" % (tok,))
+        vals.append(p)
+    if len(set(vals)) != len(vals):
+        raise ValueError("--allocated-ports values must all be distinct: %r" % (vals,))
+    return dict(zip(WORKER_PORT_KEYS, vals))
 
 
 def wait_for_tcp(host, port, timeout_sec=15.0):
@@ -573,9 +665,11 @@ class IpcCoordinator(object):
         server_log_path="",
         out_dir="",
         client_logs_dir="",
+        worker_id="",
     ):
         self.host = host
         self.bridge_port = bridge_port
+        self.worker_id = str(worker_id or "")
         self.log2 = ClientLogger(client_2_log_path, "client-2")
         self.server_log_path = server_log_path
         self.out_dir = out_dir or (os.path.dirname(server_log_path) if server_log_path else "")
@@ -728,7 +822,8 @@ class IpcCoordinator(object):
 
     def _record_gm_sim_injection(self, secs, target_char_id, method, journey_id=None):
         self._gm_sim_seq += 1
-        inj_id = "rj-gm-%d" % self._gm_sim_seq
+        prefix = ("%s-rj-gm" % self.worker_id) if self.worker_id else "rj-gm"
+        inj_id = "%s-%d" % (prefix, self._gm_sim_seq)
         sec_f = max(0.0, float(secs or 0.0))
         evt = {
             "seq": self._gm_sim_seq,
@@ -1028,7 +1123,7 @@ class IpcCoordinator(object):
                     except Exception as exc:
                         self.log2.info("IPC command error: %r" % (exc,))
                         resp = {"ok": False, "error": repr(exc)}
-                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    conn.sendall((json.dumps(resp, default=str) + "\n").encode("utf-8"))
             except Exception:
                 pass
             finally:
@@ -1091,12 +1186,30 @@ def _mint_sso_jwt(host, esi_port, user, password):
         conn.close()
 
 
-def launch_real_client(client_app, host, macho_port, login, log_path, auto_select_char=90000001, inclient_cfg_path="", quasar_grpc_port=26005, client_logs_dir="", sso_token="", silent=False, stage_root=None):
+def launch_real_client(
+    client_app,
+    host,
+    macho_port,
+    login,
+    log_path,
+    auto_select_char=90000001,
+    inclient_cfg_path="",
+    quasar_grpc_port=26005,
+    client_logs_dir="",
+    sso_token="",
+    silent=False,
+    stage_root=None,
+    settings_profile="",
+    parallel_worker=None,
+):
     """Starts the real `exefile` from a staged copy pointed at EvoMu."""
     stage_dir, exefile_path = stage_real_client(client_app, stage_root=stage_root)
+    is_parallel = _is_parallel_worker_env() if parallel_worker is None else bool(parallel_worker)
     cmd = [exefile_path, "/server:%s" % host, "/port:%d" % macho_port, "/localdevtools", "/tools=evomu"]
     if silent:
         cmd.append("/silent")
+    if settings_profile:
+        cmd.append("/settingsprofile=%s" % str(settings_profile))
     if sso_token:
         cmd.append("/ssoToken=%s" % sso_token)
     elif login:
@@ -1118,6 +1231,12 @@ def launch_real_client(client_app, host, macho_port, login, log_path, auto_selec
         env["EVOMU_INCLIENT_CFG"] = inclient_cfg_path
     if quasar_grpc_port:
         env["EVE_PUBLIC_GATEWAY_ADDRESS"] = "%s:%d" % (host, int(quasar_grpc_port))
+    if settings_profile:
+        env["EVOMU_SETTINGS_PROFILE"] = str(settings_profile)
+    if is_parallel:
+        env[PARALLEL_WORKER_ENV] = "1"
+        if sys.platform == "darwin" and not str(env.get("EVOMU_BACKGROUND_MODE", "") or "").strip():
+            env["EVOMU_BACKGROUND_MODE"] = "order_out"
 
     preexisting_crashmon = _pids_matching("eve_crashmon")
     with open(log_path, "w") as logf:
@@ -1130,6 +1249,9 @@ def launch_real_client(client_app, host, macho_port, login, log_path, auto_selec
             start_new_session=True,
         )
     proc.evomu_instance = "/port:%d" % macho_port
+    proc.evomu_stage_dir = stage_dir
+    proc.evomu_client_logs_dir = client_logs_dir
+    proc.evomu_parallel_worker = bool(is_parallel)
     proc.evomu_preexisting_crashmon = preexisting_crashmon
     _SPAWNED.append(proc)
     return proc
@@ -1137,7 +1259,7 @@ def launch_real_client(client_app, host, macho_port, login, log_path, auto_selec
 
 def kill_real_client(proc, client_app):
     """Kills only what this harness started: the client's process group, any process whose command
-    line carries this run's `/port:<n>` switch, and eve_crashmon helpers that appeared after launch."""
+    line carries this run's `/port:<n>` switch, and scoped eve_crashmon helpers."""
     if proc is None:
         return
     try:
@@ -1152,13 +1274,34 @@ def kill_real_client(proc, client_app):
         except Exception:
             pass
     instance = getattr(proc, "evomu_instance", None)
+    stage_dir = getattr(proc, "evomu_stage_dir", "") or ""
+    client_logs_dir = getattr(proc, "evomu_client_logs_dir", "") or ""
+    is_parallel = bool(getattr(proc, "evomu_parallel_worker", False) or _is_parallel_worker_env())
     before = getattr(proc, "evomu_preexisting_crashmon", set())
     # crashpad re-parents and respawns eve_crashmon when the client dies, so repeat until clean.
     for _ in range(10):
         ours = set()
         if instance:
-            ours |= set(p for p in _pids_matching(client_app) if p in _pids_matching(instance))
-        ours |= _pids_matching("eve_crashmon") - before
+            inst_pids = _pids_matching(instance)
+            if inst_pids:
+                app_pids = _pids_matching(client_app)
+                if stage_dir:
+                    app_pids |= _pids_matching(stage_dir)
+                app_pids |= _pids_matching("exefile")
+                ours |= set(p for p in inst_pids if p in app_pids)
+        if is_parallel:
+            # In parallel-worker mode never kill another worker's eve_crashmon; only kill helpers scoped
+            # to this worker's unique stage_dir or client_logs_dir.
+            cm_pids = _pids_matching("eve_crashmon") - before
+            if cm_pids:
+                scoped_pids = set()
+                if stage_dir:
+                    scoped_pids |= _pids_matching(stage_dir)
+                if client_logs_dir:
+                    scoped_pids |= _pids_matching(client_logs_dir)
+                ours |= (cm_pids & scoped_pids)
+        else:
+            ours |= _pids_matching("eve_crashmon") - before
         if not ours:
             break
         for pid in ours:
@@ -1171,9 +1314,41 @@ def kill_real_client(proc, client_app):
         _SPAWNED.remove(proc)
 
 
+def _terminate_worker_proc(proc, grace_sec=8.0):
+    """Terminates a parallel worker subprocess and its entire process group cleanly."""
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=grace_sec)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+    if proc in _SPAWNED:
+        _SPAWNED.remove(proc)
+
+
 def _cleanup_spawned(client_app=DEFAULT_CLIENT_APP):
     for proc in list(_SPAWNED):
-        if getattr(proc, "evomu_instance", None):
+        if getattr(proc, "evomu_worker_pg", False):
+            _terminate_worker_proc(proc)
+        elif getattr(proc, "evomu_instance", None):
             kill_real_client(proc, client_app)
         else:
             try:
@@ -2064,7 +2239,7 @@ def finalize_journey_run(
     }
     res_path = os.path.join(out_dir, "result.json")
     with open(res_path, "w") as rf:
-        json.dump(result, rf, indent=2)
+        json.dump(result, rf, indent=2, default=str)
 
     if log_errors:
         sys.stderr.write("[run_journeys] FAIL: log errors detected: %r\n" % (log_errors[:5],))
@@ -2096,7 +2271,561 @@ def finalize_journey_run(
     return result, (0 if all_real_passed else 1)
 
 
-def main():
+def partition_journeys_for_workers(journey_list, workers):
+    """Partitions `journey_list` deterministically into `min(workers, len(journey_list))` balanced shards.
+
+    Uses round-robin assignment so heavy journeys spread evenly across workers while
+    preserving deterministic ordering inside each shard and when reassembled in `merge_worker_results`.
+    """
+    n_workers = int(workers)
+    if n_workers < 1:
+        raise ValueError("workers must be >= 1")
+    items = list(journey_list or [])
+    if not items:
+        return []
+    eff_workers = min(n_workers, len(items))
+    shards = [[] for _ in range(eff_workers)]
+    for idx, journey in enumerate(items):
+        shards[idx % eff_workers].append(journey)
+    return shards
+
+
+def build_worker_plan(
+    out_dir,
+    journey_list,
+    workers,
+    host="127.0.0.1",
+    stage_root=None,
+    settings_profile_prefix="evomu_w",
+    port_allocator=None,
+):
+    """Builds isolated per-worker specs (disjoint ports, DB, out_dir, stage_root, settings_profile)."""
+    shards = partition_journeys_for_workers(journey_list, workers)
+    if not shards:
+        return []
+    alloc_fn = port_allocator or allocate_worker_port_sets
+    port_sets = alloc_fn(len(shards), host=host)
+    if len(port_sets) != len(shards):
+        raise RuntimeError(
+            "Expected %d worker port sets, got %d" % (len(shards), len(port_sets))
+        )
+    abs_out = os.path.abspath(out_dir)
+    base_stage_root = os.path.abspath(stage_root) if stage_root else ""
+    prefix = str(settings_profile_prefix or "evomu_w")
+    specs = []
+    for idx, shard in enumerate(shards, start=1):
+        worker_id = "worker_%d" % idx
+        worker_out = os.path.join(abs_out, "workers", worker_id)
+        worker_stage_root = (
+            os.path.join(base_stage_root, worker_id)
+            if base_stage_root
+            else os.path.join(worker_out, "stage")
+        )
+        specs.append(
+            {
+                "worker_index": idx,
+                "worker_id": worker_id,
+                "out_dir": worker_out,
+                "result_json": os.path.join(worker_out, "result.json"),
+                "server_log": os.path.join(worker_out, "server.log"),
+                "db_path": os.path.join(worker_out, "harness_world.sqlite"),
+                "config_path": os.path.join(worker_out, "evomu_harness.toml"),
+                "stage_root": worker_stage_root,
+                "settings_profile": "%s%d" % (prefix, idx),
+                "ports": dict(port_sets[idx - 1]),
+                "journeys": list(shard),
+                "journey_ids": [j["id"] for j in shard],
+            }
+        )
+    return specs
+
+
+def build_worker_command_and_env(
+    args,
+    worker_spec,
+    script_path=None,
+    base_env=None,
+    platform_name=None,
+):
+    """Constructs the isolated child `run_journeys` argv and environment for one parallel shard."""
+    runner_script = os.path.abspath(script_path or __file__)
+    ports = worker_spec["ports"]
+    ports_csv = ",".join(str(int(ports[k])) for k in WORKER_PORT_KEYS)
+    cmd = [
+        sys.executable,
+        runner_script,
+        "--out",
+        worker_spec["out_dir"],
+        "--journeys",
+        os.path.abspath(args.journeys),
+        "--host",
+        str(args.host),
+        "--bridge-port",
+        "0",
+        "--xmpp-port",
+        "0",
+        "--workers",
+        "1",
+        "--worker-id",
+        str(worker_spec["worker_id"]),
+        "--stage-root",
+        str(worker_spec["stage_root"]),
+        "--settings-profile",
+        str(worker_spec["settings_profile"]),
+        "--allocated-ports",
+        ports_csv,
+        "--client-app",
+        str(args.client_app),
+        "--client-login",
+        str(args.client_login),
+        "--auto-select-character",
+        str(int(args.auto_select_character)),
+        "--client-wait",
+        str(args.client_wait),
+        "--only",
+        ",".join(worker_spec["journey_ids"]),
+    ]
+    if getattr(args, "server_bin", ""):
+        cmd.extend(["--server-bin", str(args.server_bin)])
+    if getattr(args, "launch_real_client", False):
+        cmd.append("--launch-real-client")
+    if getattr(args, "skip_real_client", False):
+        cmd.append("--skip-real-client")
+    if getattr(args, "bridge_harness_test", False):
+        cmd.append("--bridge-harness-test")
+    if getattr(args, "silent", False):
+        cmd.append("--silent")
+
+    env = dict(os.environ if base_env is None else base_env)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env[PARALLEL_WORKER_ENV] = "1"
+    env[guard_registry.DISABLE_SERVER_GUARDS_ENV] = "1"
+    env["EVOMU_STAGE_CACHE_DIR"] = str(worker_spec["stage_root"])
+    env["EVOMU_SETTINGS_PROFILE"] = str(worker_spec["settings_profile"])
+    eff_platform = sys.platform if platform_name is None else platform_name
+    if eff_platform == "darwin" and not str(env.get("EVOMU_BACKGROUND_MODE", "") or "").strip():
+        env["EVOMU_BACKGROUND_MODE"] = "order_out"
+    return cmd, env
+
+
+def _namespace_worker_sim_injections(worker_id, injections):
+    """Namespaces per-worker `injection_id`s so distinct workers never collide during merge dedup."""
+    scoped = []
+    prefix = "%s:" % worker_id if worker_id else ""
+    for evt in (injections or ()):
+        if not isinstance(evt, dict):
+            continue
+        item = dict(evt)
+        if worker_id:
+            item.setdefault("worker_id", worker_id)
+        raw_id = item.get("injection_id")
+        if raw_id and prefix and not str(raw_id).startswith(prefix) and not str(raw_id).startswith("%s-" % worker_id):
+            item["injection_id"] = "%s%s" % (prefix, raw_id)
+        scoped.append(item)
+    return scoped
+
+
+def _aggregate_destiny_classifications(worker_results):
+    """Aggregates per-worker `destiny_log_classification` dicts into one summary dict or None."""
+    present = [
+        wr["destiny_log_classification"]
+        for wr in worker_results
+        if isinstance(wr, dict) and isinstance(wr.get("destiny_log_classification"), dict)
+    ]
+    if not present:
+        return None
+    agg = {}
+    for cls in present:
+        for k, v in cls.items():
+            if isinstance(v, bool):
+                agg[k] = bool(agg.get(k, True)) and v
+            elif isinstance(v, (int, float)):
+                agg[k] = agg.get(k, 0) + v
+            elif k not in agg:
+                agg[k] = v
+    return agg
+
+
+def merge_worker_results(
+    out_dir,
+    journey_list,
+    worker_specs,
+    worker_runs,
+    client_app_path,
+    build_info,
+    requested_workers,
+    bridge_harness_test=False,
+):
+    """Merges isolated parallel worker `result.json` payloads in deterministic `journey_list` order."""
+    abs_out = os.path.abspath(out_dir)
+    os.makedirs(abs_out, exist_ok=True)
+    client_app_exists = os.path.exists(client_app_path)
+
+    runs_by_worker = {str(r["worker_id"]): r for r in (worker_runs or [])}
+    owner_by_jid = {}
+    for spec in (worker_specs or []):
+        for jid in spec.get("journey_ids", ()):
+            owner_by_jid[jid] = str(spec["worker_id"])
+
+    journeys_out = {}
+    all_log_errors = []
+    all_unattributed = []
+    all_stale_errors = []
+    all_driver_errors = []
+    all_client_logs = []
+    seen_client_logs = set()
+    server_logs = []
+    sim_batches = []
+    agg_hits_by_guard = {}
+    agg_co_by_guard = {}
+    agg_hits_count = 0
+    agg_co_count = 0
+    boot_by_worker = {}
+    first_boot = None
+    worker_results_list = []
+    worker_summaries = []
+    guards_off_flags = []
+    max_concurrent_clients = 0
+    total_authenticated_clients = 0
+    any_worker_rc2 = False
+    any_worker_nonzero = False
+
+    for spec in (worker_specs or []):
+        wid = str(spec["worker_id"])
+        wrun = runs_by_worker.get(wid) or {}
+        rc = wrun.get("returncode")
+        wres = wrun.get("result") if isinstance(wrun.get("result"), dict) else None
+        werr = wrun.get("error") or ""
+        if rc is None or int(rc) != 0:
+            any_worker_nonzero = True
+        if rc is not None and int(rc) == 2:
+            any_worker_rc2 = True
+
+        if wres is not None:
+            worker_results_list.append(wres)
+            srv_log = wres.get("server_log") or spec.get("server_log")
+            if srv_log:
+                server_logs.append(srv_log)
+            for cl in (wres.get("client_logs") or ()):
+                if cl and cl not in seen_client_logs:
+                    seen_client_logs.add(cl)
+                    all_client_logs.append(cl)
+            all_log_errors.extend(list(wres.get("log_errors") or ()))
+            all_unattributed.extend(list(wres.get("unattributed_log_errors") or ()))
+            all_stale_errors.extend(list(wres.get("stale_errors") or ()))
+            all_driver_errors.extend(list(wres.get("driver_errors") or ()))
+            guards_off_flags.append(bool(wres.get("client_guards_off", False)))
+            agg_hits_count += int(wres.get("guard_hits_count", 0) or 0)
+            agg_co_count += int(wres.get("client_only_guard_hits", 0) or 0)
+            for gid, cnt in (wres.get("guard_hits_by_guard") or {}).items():
+                agg_hits_by_guard[gid] = agg_hits_by_guard.get(gid, 0) + int(cnt or 0)
+            for gid, cnt in (wres.get("client_only_guard_hits_by_guard") or {}).items():
+                agg_co_by_guard[gid] = agg_co_by_guard.get(gid, 0) + int(cnt or 0)
+            w_boot = wres.get("boot_guard_telemetry")
+            if isinstance(w_boot, dict):
+                boot_by_worker[wid] = w_boot
+                if first_boot is None:
+                    first_boot = w_boot
+            w_clients = int(wres.get("concurrent_clients_tested", 0) or 0)
+            max_concurrent_clients = max(max_concurrent_clients, w_clients)
+            total_authenticated_clients += w_clients
+            sim_batches.append(_namespace_worker_sim_injections(wid, wres.get("sim_time_injections")))
+            if werr:
+                all_driver_errors.append("[%s] %s" % (wid, werr))
+        else:
+            guards_off_flags.append(False)
+            crash_msg = werr or ("Worker %s exited with rc=%r without producing result.json" % (wid, rc))
+            all_driver_errors.append("[%s] %s" % (wid, crash_msg))
+            if spec.get("server_log") and os.path.exists(spec["server_log"]):
+                server_logs.append(spec["server_log"])
+
+        w_jmap = (wres.get("journeys") or {}) if isinstance(wres, dict) else {}
+        w_jids = list(spec.get("journey_ids") or ())
+        w_passed = sum(1 for jid in w_jids if isinstance(w_jmap.get(jid), dict) and w_jmap[jid].get("passed"))
+        worker_summaries.append(
+            {
+                "worker_id": wid,
+                "out_dir": spec["out_dir"],
+                "result_json": spec["result_json"],
+                "server_log": (wres.get("server_log") if isinstance(wres, dict) else None) or spec["server_log"],
+                "db_path": spec["db_path"],
+                "stage_root": spec["stage_root"],
+                "settings_profile": spec["settings_profile"],
+                "ports": dict(spec["ports"]),
+                "journey_ids": w_jids,
+                "returncode": rc,
+                "passed_count": w_passed,
+                "total_count": len(w_jids),
+                "concurrent_clients_tested": int((wres or {}).get("concurrent_clients_tested", 0) or 0),
+                "error": werr or None,
+            }
+        )
+
+    for j in journey_list:
+        jid = j["id"]
+        wid = owner_by_jid.get(jid, "")
+        wrun = runs_by_worker.get(wid) or {}
+        wres = wrun.get("result") if isinstance(wrun.get("result"), dict) else None
+        w_jentry = (wres.get("journeys") or {}).get(jid) if isinstance(wres, dict) else None
+        if isinstance(w_jentry, dict):
+            entry = dict(w_jentry)
+            if wid:
+                entry["worker_id"] = wid
+                if entry.get("sim_time_injections"):
+                    entry["sim_time_injections"] = _namespace_worker_sim_injections(
+                        wid, entry.get("sim_time_injections")
+                    )
+            journeys_out[jid] = entry
+        else:
+            fail_reason = (
+                wrun.get("error")
+                or ("Worker %s did not produce outcome for %s (rc=%r)" % (wid or "unknown", jid, wrun.get("returncode")))
+            )
+            journeys_out[jid] = {
+                "passed": False,
+                "title": j.get("title", jid),
+                "bridge_verified": False,
+                "real_client_verified": False,
+                "client_app_present": client_app_exists,
+                "log_errors": [fail_reason],
+                "traceback": fail_reason,
+                "rpcs_sent": [],
+                "metrics": {},
+                "screenshot": None,
+                "client_log_excerpt": [],
+                "server_log_excerpt": [],
+                "evidence": "Worker failed before producing journey outcome: %s" % fail_reason,
+                "client_guards_off": False,
+                "guard_hits_count": 0,
+                "guard_hits_by_guard": {},
+                "client_only_guard_hits": 0,
+                "client_only_guard_hits_by_guard": {},
+                "sim_time_injected_sec": 0.0,
+                "sim_time_injection_count": 0,
+                "sim_time_injections": [],
+                "worker_id": wid,
+            }
+
+    all_sim_injections = _dedup_sim_time_injections(*sim_batches)
+    if all_sim_injections:
+        total_sim_sec = round(
+            sum(float(evt.get("seconds", 0.0) or 0.0) for evt in all_sim_injections),
+            6,
+        )
+        total_sim_count = len(all_sim_injections)
+    else:
+        total_sim_sec = round(
+            sum(float(j_entry.get("sim_time_injected_sec", 0.0) or 0.0) for j_entry in journeys_out.values()),
+            6,
+        )
+        total_sim_count = sum(
+            int(j_entry.get("sim_time_injection_count", 0) or 0) for j_entry in journeys_out.values()
+        )
+
+    top_guards_off = bool(guards_off_flags) and all(guards_off_flags)
+    combined_server_log = os.path.join(abs_out, "server.log")
+    with open(combined_server_log, "w", encoding="utf-8") as sf:
+        sf.write(
+            "[harness] parallel coordinator requested_workers=%d effective_workers=%d\n"
+            % (int(requested_workers), len(worker_specs or []))
+        )
+        for ws in worker_summaries:
+            sf.write(
+                "[harness] %s rc=%r passed=%d/%d profile=%s server_log=%s\n"
+                % (
+                    ws["worker_id"],
+                    ws["returncode"],
+                    ws["passed_count"],
+                    ws["total_count"],
+                    ws["settings_profile"],
+                    ws["server_log"],
+                )
+            )
+
+    result = {
+        "journeys": journeys_out,
+        "server_log": combined_server_log,
+        "server_logs": server_logs,
+        "client_logs": all_client_logs,
+        "client_app_path": client_app_path,
+        "client_app_present": client_app_exists,
+        "client_build": (build_info or {}).get("build", "unknown"),
+        "client_version": (build_info or {}).get("version", ""),
+        "concurrent_clients_tested": int(max_concurrent_clients),
+        "log_errors": all_log_errors,
+        "unattributed_log_errors": all_unattributed,
+        "stale_errors": all_stale_errors,
+        "driver_errors": all_driver_errors,
+        "destiny_log_classification": _aggregate_destiny_classifications(worker_results_list),
+        "client_guards_off": top_guards_off,
+        "guard_hits_count": agg_hits_count,
+        "guard_hits_by_guard": {k: agg_hits_by_guard[k] for k in sorted(agg_hits_by_guard.keys())},
+        "client_only_guard_hits": agg_co_count,
+        "client_only_guard_hits_by_guard": {
+            k: agg_co_by_guard[k] for k in sorted(agg_co_by_guard.keys())
+        },
+        "boot_guard_telemetry": first_boot,
+        "boot_guard_telemetry_by_worker": boot_by_worker,
+        "total_sim_time_injected_sec": total_sim_sec,
+        "sim_time_injected_sec": total_sim_sec,
+        "sim_time_injection_count": total_sim_count,
+        "sim_time_injections": all_sim_injections,
+        "parallel_workers": {
+            "requested_workers": int(requested_workers),
+            "effective_workers": len(worker_specs or []),
+            "parallel_worker_env": PARALLEL_WORKER_ENV,
+            "total_authenticated_clients": int(total_authenticated_clients),
+            "workers": worker_summaries,
+        },
+    }
+    res_path = os.path.join(abs_out, "result.json")
+    with open(res_path, "w", encoding="utf-8") as rf:
+        json.dump(result, rf, indent=2, default=str)
+
+    if all_log_errors or all_stale_errors or any_worker_rc2:
+        sys.stderr.write(
+            "[run_journeys] FAIL (parallel): log errors detected: %r\n"
+            % ((all_log_errors or all_stale_errors)[:5],)
+        )
+        return result, 2
+    if all_driver_errors:
+        sys.stderr.write(
+            "[run_journeys] FAIL (parallel): driver/worker errors detected: %r\n"
+            % (all_driver_errors[:5],)
+        )
+        return result, 1
+
+    if bridge_harness_test:
+        core_bridge = [
+            "launch_login",
+            "create_character",
+            "station_ui",
+            "mail_notifications",
+            "fleet",
+            "planetary",
+            "undock_navigate",
+            "multiplayer_presence",
+            "local_chat",
+            "wormholes_filaments",
+        ]
+        all_bridge_ok = (
+            not any_worker_nonzero
+            and all(journeys_out.get(k, {}).get("bridge_verified") for k in core_bridge)
+        )
+        return result, (0 if all_bridge_ok else 1)
+
+    all_real_passed = (
+        bool(journeys_out)
+        and not any_worker_nonzero
+        and all(v.get("passed") for v in journeys_out.values())
+    )
+    return result, (0 if all_real_passed else 1)
+
+
+def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, script_path=None):
+    """Spawns isolated parallel worker subprocesses, waits for all shards, and merges results."""
+    if not worker_specs:
+        return merge_worker_results(
+            out_dir=out_dir,
+            journey_list=journey_list,
+            worker_specs=[],
+            worker_runs=[],
+            client_app_path=args.client_app,
+            build_info=build_info,
+            requested_workers=args.workers,
+            bridge_harness_test=bool(args.bridge_harness_test),
+        )
+
+    sys.stderr.write(
+        "[run_journeys] starting %d parallel worker(s) for %d journey(s) (requested --workers %d)\n"
+        % (len(worker_specs), len(journey_list), int(args.workers))
+    )
+    launched = []
+    worker_runs = []
+    try:
+        for spec in worker_specs:
+            os.makedirs(spec["out_dir"], exist_ok=True)
+            cmd, env = build_worker_command_and_env(args, spec, script_path=script_path)
+            stdio_path = os.path.join(spec["out_dir"], "worker_stdio.log")
+            logf = open(stdio_path, "w", encoding="utf-8")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=REPO_ROOT,
+                    env=env,
+                    stdout=logf,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except Exception:
+                logf.close()
+                raise
+            proc.evomu_worker_pg = True
+            _SPAWNED.append(proc)
+            launched.append((spec, proc, logf, stdio_path))
+
+        for spec, proc, logf, stdio_path in launched:
+            rc = proc.wait()
+            if proc in _SPAWNED:
+                _SPAWNED.remove(proc)
+            try:
+                logf.close()
+            except Exception:
+                pass
+            loaded_result = None
+            load_error = ""
+            res_path = spec["result_json"]
+            if os.path.exists(res_path):
+                try:
+                    with open(res_path, "r", encoding="utf-8") as rf:
+                        loaded_result = json.load(rf)
+                except Exception as exc:
+                    load_error = "Failed to parse %s: %s" % (res_path, exc)
+            else:
+                load_error = "Worker %s exited with code %r without writing result.json (see %s)" % (
+                    spec["worker_id"],
+                    rc,
+                    stdio_path,
+                )
+            sys.stderr.write(
+                "[run_journeys] %s finished rc=%r journeys=%d\n"
+                % (spec["worker_id"], rc, len(spec["journey_ids"]))
+            )
+            worker_runs.append(
+                {
+                    "worker_id": spec["worker_id"],
+                    "returncode": rc,
+                    "result": loaded_result,
+                    "error": load_error,
+                    "stdio_log": stdio_path,
+                }
+            )
+    finally:
+        for _spec, proc, logf, _stdio_path in launched:
+            try:
+                if proc.poll() is None:
+                    _terminate_worker_proc(proc)
+                elif proc in _SPAWNED:
+                    _SPAWNED.remove(proc)
+            finally:
+                try:
+                    logf.close()
+                except Exception:
+                    pass
+
+    return merge_worker_results(
+        out_dir=out_dir,
+        journey_list=journey_list,
+        worker_specs=worker_specs,
+        worker_runs=worker_runs,
+        client_app_path=args.client_app,
+        build_info=build_info,
+        requested_workers=args.workers,
+        bridge_harness_test=bool(args.bridge_harness_test),
+    )
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", required=True, help="Output directory for result.json and logs")
     ap.add_argument(
@@ -2126,7 +2855,44 @@ def main():
     ap.add_argument("--client-wait", type=float, default=600.0, help="Maximum seconds to let the real client execute all journeys")
     ap.add_argument("--only", action="append", default=[], help="Comma-separated journey ID(s) to execute (may be repeated)")
     ap.add_argument("--silent", action="store_true", help="Pass /silent when launching real client (disables rendering & screenshots)")
-    args = ap.parse_args()
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of parallel isolated worker shards (default: 1; N > 1 shards journeys across isolated server+client workers)",
+    )
+    ap.add_argument(
+        "--stage-root",
+        default="",
+        help="Optional root directory for staging isolated EVE.app copies (each parallel worker gets its own subdirectory)",
+    )
+    ap.add_argument(
+        "--settings-profile",
+        default="",
+        help="Optional EVE.app /settingsprofile=<name> override (parallel workers default to evomu_w1..evomu_wN)",
+    )
+    ap.add_argument(
+        "--worker-id",
+        default="",
+        help="Internal worker shard identifier (e.g. worker_1) used for scoped logging and telemetry",
+    )
+    ap.add_argument(
+        "--allocated-ports",
+        default="",
+        help="Internal comma-separated 5-port tuple (macho,bridge,esi,quasar,xmpp) pre-allocated for a worker shard",
+    )
+    args = ap.parse_args(argv)
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
+    if args.workers > 1:
+        if args.bridge_port > 0:
+            ap.error("--workers > 1 requires --bridge-port 0 so each worker can spawn an isolated server and SQLite world")
+        if args.xmpp_port > 0:
+            ap.error("--workers > 1 cannot share a fixed --xmpp-port; pass --xmpp-port 0")
+        if args.server_log:
+            ap.error("--workers > 1 creates per-worker server logs under --out/workers/; omit --server-log")
+        if args.allocated_ports:
+            ap.error("--allocated-ports is for single-worker shard invocations only")
     signal.signal(signal.SIGTERM, _raise_exit)
     signal.signal(signal.SIGINT, _raise_exit)
     out_dir = os.path.abspath(args.out)
@@ -2143,6 +2909,25 @@ def main():
     else:
         journey_list = list(raw_journey_list)
     build_info = detect_client_build_info(args.client_app)
+
+    if args.workers > 1:
+        worker_specs = build_worker_plan(
+            out_dir=out_dir,
+            journey_list=journey_list,
+            workers=args.workers,
+            host=args.host,
+            stage_root=(args.stage_root or None),
+            settings_profile_prefix=(args.settings_profile or "evomu_w"),
+        )
+        _, exit_code = run_parallel_workers(
+            args=args,
+            out_dir=out_dir,
+            journey_list=journey_list,
+            worker_specs=worker_specs,
+            build_info=build_info,
+        )
+        return exit_code
+
     server_log_path = os.path.abspath(args.server_log) if args.server_log else os.path.join(out_dir, "server.log")
     client_1_log = os.path.join(out_dir, "client_1.log")
     client_2_log = os.path.join(out_dir, "client_2.log")
@@ -2163,13 +2948,25 @@ def main():
     bridge_outcomes = {}
     bridge_stats = {"authenticated_clients": 0, "connect_failed": False}
     concurrent_clients_tested = 0
+    is_parallel_worker = _is_parallel_worker_env()
     try:
         if bridge_port == 0:
-            macho_port = find_free_port()
-            bridge_port = find_free_port()
-            esi_port = find_free_port()
-            quasar_grpc_port = find_free_port()
-            xmpp_port = args.xmpp_port if args.xmpp_port > 0 else find_free_port()
+            if args.allocated_ports:
+                alloc = _parse_allocated_ports(args.allocated_ports)
+                macho_port = alloc["macho_port"]
+                bridge_port = alloc["bridge_port"]
+                esi_port = alloc["esi_port"]
+                quasar_grpc_port = alloc["quasar_grpc_port"]
+                xmpp_port = args.xmpp_port if args.xmpp_port > 0 else alloc["xmpp_port"]
+            elif args.xmpp_port > 0:
+                macho_port, bridge_port, esi_port, quasar_grpc_port = allocate_unique_ports(
+                    4, host=args.host, exclude=(args.xmpp_port,)
+                )
+                xmpp_port = args.xmpp_port
+            else:
+                macho_port, bridge_port, esi_port, quasar_grpc_port, xmpp_port = allocate_unique_ports(
+                    5, host=args.host
+                )
             sde_path = os.environ.get("EVOMU_SDE_PATH", "")
             if not sde_path or not os.path.exists(sde_path):
                 for cand in (
@@ -2254,6 +3051,7 @@ def main():
                 server_log_path=server_log_path,
                 out_dir=out_dir,
                 client_logs_dir=client_logs_dir,
+                worker_id=args.worker_id,
             )
             user_pw = args.client_login.split(":", 1)
             pw = user_pw[1] if len(user_pw) > 1 else "demo-secret"
@@ -2275,10 +3073,15 @@ def main():
                 "char_id": int(args.auto_select_character or 90000001),
                 "only_journeys": [j["id"] for j in journey_list],
                 "silent": bool(args.silent),
+                "parallel_worker": bool(is_parallel_worker),
             }
+            if args.worker_id:
+                inclient_cfg["worker_id"] = str(args.worker_id)
+            if args.settings_profile:
+                inclient_cfg["settings_profile"] = str(args.settings_profile)
             inclient_cfg_path = os.path.join(out_dir, "inclient_cfg.json")
             with open(inclient_cfg_path, "w") as icf:
-                json.dump(inclient_cfg, icf, indent=2)
+                json.dump(inclient_cfg, icf, indent=2, default=str)
 
             client_proc = launch_real_client(
                 args.client_app,
@@ -2292,6 +3095,9 @@ def main():
                 client_logs_dir=client_logs_dir,
                 sso_token=sso_token,
                 silent=bool(args.silent),
+                stage_root=(args.stage_root or None),
+                settings_profile=args.settings_profile,
+                parallel_worker=is_parallel_worker,
             )
             ipc.client_pid = getattr(client_proc, "pid", None)
             wait_budget = max(args.client_wait, len(journey_list) * 60.0)
