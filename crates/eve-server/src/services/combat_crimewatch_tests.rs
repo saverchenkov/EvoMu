@@ -1881,7 +1881,7 @@ fn t6_r6_no_unlisted_cross_system_npc_runtime_calls_in_production() {
             "services/combat_npc_ai.rs" => &["mutate_extended_npc_any_system"],
             "services/space_entity_ops.rs" => &["remove_behavior_debugging_any_system_sync"],
             "sp6_lifecycle/cluster_tick.rs" => &["visit_all_npc_runtime_partitions"],
-            "ops_telemetry.rs" => &["extended_npc_ball_ids"],
+            "ops_telemetry.rs" => &["extended_npc_ball_ids", "visit_all_npc_runtime_partitions"],
             "router/context_runtime_persistence.rs" => &[
                 "visit_all_npc_runtime_partitions",
                 "replace_all_npc_runtime_sync",

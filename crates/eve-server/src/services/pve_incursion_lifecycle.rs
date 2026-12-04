@@ -707,92 +707,7 @@ fn str_dict<const N: usize>(entries: [(&str, PyRep); N]) -> PyRep {
 }
 
 fn build_incursion_tale_py(inc: &IncursionTaleRecord) -> PyRep {
-    let mut scene_types_map: Vec<(PyRep, PyRep)> = Vec::new();
-    let mut system_states: Vec<(PyRep, PyRep)> = Vec::new();
-    scene_types_map.push((
-        PyRep::Integer(inc.staging_solar_system_id as i64),
-        PyRep::String("incursionStaging".into()),
-    ));
-    system_states.push((
-        PyRep::Integer(inc.staging_solar_system_id as i64),
-        PyRep::String(inc.state.clone()),
-    ));
-    for &v_sys in &inc.vanguard_solar_system_ids {
-        scene_types_map.push((
-            PyRep::Integer(v_sys as i64),
-            PyRep::String("incursionLightInfestation".into()),
-        ));
-        system_states.push((
-            PyRep::Integer(v_sys as i64),
-            PyRep::String(inc.state.clone()),
-        ));
-    }
-    for &a_sys in &inc.assault_solar_system_ids {
-        scene_types_map.push((
-            PyRep::Integer(a_sys as i64),
-            PyRep::String("incursionMediumInfestation".into()),
-        ));
-        system_states.push((
-            PyRep::Integer(a_sys as i64),
-            PyRep::String(inc.state.clone()),
-        ));
-    }
-    scene_types_map.push((
-        PyRep::Integer(inc.hq_solar_system_id as i64),
-        PyRep::String("incursionHeavyInfestation".into()),
-    ));
-    system_states.push((
-        PyRep::Integer(inc.hq_solar_system_id as i64),
-        PyRep::String(inc.state.clone()),
-    ));
-
-    let sites_py: Vec<PyRep> = inc
-        .sites
-        .iter()
-        .map(|s| {
-            let available = !s.locked_until_low_influence || inc.mothership_spawned;
-            PyRep::keyval([
-                ("siteID", PyRep::String(s.site_id.clone())),
-                ("dungeonID", PyRep::Integer(s.dungeon_id as i64)),
-                ("dungeonName", PyRep::String(s.dungeon_name.clone())),
-                ("solarSystemID", PyRep::Integer(s.solar_system_id as i64)),
-                ("tier", PyRep::String(s.tier.clone())),
-                ("minPilots", PyRep::Integer(s.min_pilots as i64)),
-                ("maxOptimalPilots", PyRep::Integer(s.max_optimal_pilots as i64)),
-                ("baseIsk", PyRep::Integer(s.base_isk)),
-                ("baseConcordLP", PyRep::Integer(s.base_concord_lp)),
-                ("bossNpcBallID", PyRep::Integer(s.boss_npc_ball_id)),
-                ("available", PyRep::Bool(available)),
-            ])
-        })
-        .collect();
-
-    str_dict([
-        ("taleID", PyRep::Integer(inc.tale_id)),
-        ("templateID", PyRep::Integer(INCURSION_TALE_TEMPLATE_ID as i64)),
-        ("templateClassID", PyRep::String("worldEvents".into())),
-        ("managerSolarSystemID", PyRep::Integer(inc.staging_solar_system_id as i64)),
-        ("solar_system_id", PyRep::Integer(inc.staging_solar_system_id as i64)),
-        ("locationID", PyRep::Integer(inc.staging_solar_system_id as i64)),
-        ("constellationID", PyRep::Integer(inc.constellation_id as i64)),
-        ("constellationName", PyRep::String(inc.constellation_name.clone())),
-        ("influence", PyRep::Real(inc.influence)),
-        ("state", PyRep::String(inc.state.clone())),
-        ("systemState", PyRep::String(inc.state.clone())),
-        ("systemStates", PyRep::Dict(system_states)),
-        ("aggressorFactionID", PyRep::Integer(500_019)),
-        ("templateNameID", PyRep::Integer(564035)),
-        ("templateDescriptionID", PyRep::Integer(564036)),
-        ("endTime", PyRep::Integer(inc.lockout_until_filetime.unwrap_or(0))),
-        (
-            "hasFinalEncounter",
-            PyRep::Bool(inc.mothership_spawned && !inc.mothership_defeated),
-        ),
-        ("mothershipSpawned", PyRep::Bool(inc.mothership_spawned)),
-        ("mothershipDefeated", PyRep::Bool(inc.mothership_defeated)),
-        ("sceneTypesByLocationID", PyRep::Dict(scene_types_map)),
-        ("sites", PyRep::List(sites_py)),
-    ])
+    crate::router::cache_notifications::build_incursion_tale_py(inc)
 }
 
 /// Collects all active world event tales (Sansha Incursions, Triglavian/EDENCOM Invasions,
@@ -1206,23 +1121,7 @@ pub fn notify_incursion_site_completed(
 }
 
 pub fn emit_active_incursion_tale_data_for_system(ctx: &ServerContext, sys_id: SolarSystemId) {
-    let found = with_pve_special_reg(ctx, |reg| {
-        reg.incursions
-            .values()
-            .find(|inc| {
-                inc.state != "Ended"
-                    && (inc.staging_solar_system_id == sys_id
-                        || inc.hq_solar_system_id == sys_id
-                        || inc.vanguard_solar_system_ids.contains(&sys_id)
-                        || inc.assault_solar_system_ids.contains(&sys_id))
-            })
-            .map(|inc| (inc.tale_id, build_incursion_tale_py(inc)))
-    });
-    if let Some((tale_id, payload)) = found {
-        crate::services::notify_emitters_tournaments_anomalies::emit_tale_data_for_system(
-            ctx, sys_id, tale_id, payload,
-        );
-    }
+    ctx.emit_active_incursion_tale_data_for_system(sys_id);
 }
 
 pub fn emit_incursion_completion_macho_notifications(

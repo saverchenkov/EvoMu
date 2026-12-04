@@ -23,10 +23,64 @@ use super::delta_item_switch::{
     is_character_scene_or_ship_transition, online_non_transitioned_owner, ItemBeforeAfter,
 };
 use super::delta_projection::{is_blueprint_type, OnlineCharacterLookup};
-use crate::services::notify_emitters_character_services::{
-    collect_available_monitor_materials, load_industry_material_monitors,
-    IndustryMaterialMonitorSub,
-};
+
+pub const INDUSTRY_MATERIAL_MONITORS_NOTE_ID: i64 = -8_950_000_000_001_i64;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IndustryMaterialMonitorSub {
+    pub char_id: i64,
+    pub owner_id: i64,
+    pub location_id: i64,
+    pub flag_id: i64,
+}
+
+pub fn load_industry_material_monitors(
+    snap: &WorldStateSnapshot,
+) -> BTreeMap<i64, IndustryMaterialMonitorSub> {
+    snap.owner_notes
+        .get(&INDUSTRY_MATERIAL_MONITORS_NOTE_ID)
+        .and_then(|n| serde_json::from_str(&n.note).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_industry_material_monitors(
+    snap: &mut WorldStateSnapshot,
+    monitors: &BTreeMap<i64, IndustryMaterialMonitorSub>,
+) {
+    snap.owner_notes.insert(
+        INDUSTRY_MATERIAL_MONITORS_NOTE_ID,
+        eve_db::OwnerNoteRecord {
+            note_id: INDUSTRY_MATERIAL_MONITORS_NOTE_ID,
+            character_id: 0,
+            item_id: 0,
+            label: "industry_material_monitors".into(),
+            note: serde_json::to_string(monitors).unwrap_or_default(),
+            timestamp_unix: 0,
+        },
+    );
+}
+
+/// Collects total unlocked, non-singleton stack quantities grouped by `type_id`
+/// for `(owner_id, location_id, flag_id)`.
+pub fn collect_available_monitor_materials(
+    snap: &WorldStateSnapshot,
+    owner_id: i64,
+    location_id: i64,
+    flag_id: i64,
+) -> BTreeMap<u32, i64> {
+    let mut avail_map = BTreeMap::new();
+    for it in snap.items.items_in_location(location_id) {
+        if it.owner_id == owner_id
+            && (it.flag as i64) == flag_id
+            && it.quantity > 0
+            && !it.singleton
+            && !snap.is_item_or_ancestor_locked_or_impounded(it.item_id)
+        {
+            *avail_map.entry(it.type_id).or_insert(0) += i64::from(it.quantity);
+        }
+    }
+    avail_map
+}
 
 pub(crate) struct SwitchedProjectedItemSpec {
     pub recipient_char_id: i64,
