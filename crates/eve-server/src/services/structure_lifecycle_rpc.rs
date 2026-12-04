@@ -18,31 +18,7 @@ use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{classify_slot_flag, is_player_corporation, is_structure_id, SlotKind};
 use glam::DVec3;
 
-/// Checks whether an Upwell structure's industry/reaction service is online and fueled (`feat:industry.job-pause-on-service-offline`, `feat:structures.service-industry`).
-pub fn is_structure_industry_service_online(
-    snap: &eve_db::WorldStateSnapshot,
-    facility_id: i64,
-    activity_id: u8,
-) -> bool {
-    let Some(st) = snap.structures.get(&facility_id) else {
-        return true;
-    };
-    if st.state == "Destroyed" || !st.quantum_core_installed || st.fuel_blocks == 0 {
-        return false;
-    }
-    snap.items.items_in_location(facility_id).any(|it| {
-        it.flag.is_service_slot()
-            && match activity_id {
-                1 => matches!(it.type_id, 35878 | 35881 | 35877),
-                3..=5 => matches!(it.type_id, 35891 | 45550 | 35879 | 35880),
-                8 => matches!(it.type_id, 35886 | 35879 | 35880),
-                9 | 11 => matches!(it.type_id, 45537..=45539 | 35882..=35884 | 35894..=35896),
-                _ => matches!(it.type_id, 35879 | 35880 | 35891 | 35886),
-            }
-            && snap.module_online_states.get(&it.item_id).copied().unwrap_or(true)
-            && it.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
-    })
-}
+pub use crate::domain::structure_acl::is_structure_industry_service_online;
 
 pub fn resolve_facility_offline_moment_opt(
     snap: &eve_db::WorldStateSnapshot,

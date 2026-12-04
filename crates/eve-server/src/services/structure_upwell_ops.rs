@@ -7,11 +7,16 @@ use crate::router::ServerContext;
 use eve_db::{InventoryFlag, UpwellStructureRecord, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::{is_npc_corp_id_range, is_npc_corporation, is_player_corp_id_range};
-use serde::{Deserialize, Serialize};
+use eve_sde::classification::is_npc_corporation;
 use std::collections::{HashMap, HashSet};
 
-const STRUCT_EXT_STATE_KEY: i64 = -7_700_001;
+pub use crate::domain::structure_acl::{
+    load_ext_state, save_ext_state, AccessGroupRecord, AssetSafetyWrapRecord,
+    InFlightGuidedBombRecord, StructureAccessProfile, StructureExtendedState,
+    StructureLifecycleState,
+};
+#[cfg(test)]
+pub(crate) use crate::domain::structure_acl::STRUCT_EXT_STATE_KEY;
 /// Asset safety: wraps become deliverable 5 days after creation (ledger acceptance text).
 pub const ASSET_SAFETY_DELIVERY_DELAY_SECS: u64 = 5 * 86_400;
 /// Asset safety: wraps not delivered within 20 days are auto-delivered to nearest NPC station (`feat:lifecycle.asset_safety-auto_delivery`).
@@ -24,112 +29,6 @@ pub const ANSIBLEX_TYPE_ID: u32 = 35841;
 pub const PROFILE_CHANGE_DELAY_SECS: u64 = 5 * 60;
 pub fn reinforce_change_delay_secs(ctx: &ServerContext, sys_id: u32) -> u64 {
     if super::structure_lifecycle::space_class(ctx, sys_id) == super::structure_lifecycle::SpaceClass::HighSec { 30 * 86_400 } else { 7 * 86_400 }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AssetSafetyWrapRecord {
-    pub wrap_id: i64,
-    pub owner_id: i64,
-    pub is_corp: bool,
-    pub source_structure_id: i64,
-    pub source_structure_name: String,
-    pub solar_system_id: u32,
-    pub created_unix: u64,
-    pub deliverable_after_unix: u64,
-    pub delivered_to_id: Option<i64>,
-    pub item_ids: Vec<i64>,
-    /// DERIVED: sum of SDE `basePrice * quantity`; the live server uses market estimates.
-    pub estimated_value_isk: f64,
-    #[serde(default)]
-    pub nearest_npc_station_id: Option<i64>,
-    #[serde(default)]
-    pub auto_delivered: bool,
-    #[serde(default)]
-    pub retrieval_fee_paid: bool,
-}
-
-/// Per-structure lifecycle bookkeeping used by `structure_lifecycle`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StructureLifecycleState {
-    pub repair_until_unix: Option<u64>, pub fight_started_unix: Option<u64>, pub reinforce_jitter_secs: i64,
-    pub last_fuel_tick_unix: Option<u64>, pub low_power_since_unix: Option<u64>, pub online_modules: Vec<i64>,
-    #[serde(default)] pub unjittered_reinforce_exit_unix: Option<u64>,
-    #[serde(default)] pub shield_fight_started_unix: Option<u64>,
-    #[serde(default)] pub armor_reinforce_secs_applied: Option<u64>,
-    #[serde(default)] pub anchoring_duration_secs: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AccessGroupRecord {
-    pub group_id: i64, pub creator_id: i64, pub owner_corp_id: i64, pub name: String, pub description: String, pub members: HashMap<i64, i64>,
-}
-
-fn default_true() -> bool { true }
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StructureAccessProfile {
-    pub profile_id: i64, pub owner_corp_id: i64, pub name: String, pub description: String, pub access_group_ids: HashSet<i64>,
-    pub blocked_characters: HashSet<i64>, pub allowed_characters: HashSet<i64>, pub blocked_corporations: HashSet<i64>,
-    pub allowed_corporations: HashSet<i64>, pub blocked_alliances: HashSet<i64>, pub allowed_alliances: HashSet<i64>,
-    pub corp_only: bool, pub service_settings: HashMap<i64, i64>, pub general_settings: HashMap<i64, bool>,
-    #[serde(default)] pub defense_group_ids: HashSet<i64>,
-    #[serde(default)] pub defense_allowed_characters: HashSet<i64>,
-    #[serde(default)] pub defense_blocked_characters: HashSet<i64>,
-    #[serde(default)] pub defense_settings: Option<crate::services::structure_acl_defense_rules::StructureDefenseSettings>,
-    #[serde(default)] pub is_default: bool,
-    #[serde(default)] pub service_acl_rules: HashMap<i64, Vec<(i64, i64)>>,
-    #[serde(default)] pub service_acl_groups: HashMap<i64, HashSet<i64>>,
-    #[serde(default)] pub has_defense_config: bool,
-    #[serde(default = "default_true")] pub auto_defense_enabled: bool,
-    #[serde(default = "default_true")] pub auto_target_attackers: bool,
-    #[serde(default = "default_true")] pub auto_target_war_targets: bool,
-    #[serde(default)] pub defense_standing_threshold: f64,
-    #[serde(default = "default_true")] pub target_blocked_acl: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)] #[serde(default)]
-pub struct InFlightGuidedBombRecord { pub bomb_id: i64, pub structure_id: i64, pub structure_corp_id: i64, pub gunner_char_id: i64, pub solar_system_id: u32, pub target_id: i64, pub bomb_type_id: u32, pub remaining_flight_s: f64 }
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)] #[serde(default)]
-pub struct StructureExtendedState {
-    pub unanchoring_until_unix: HashMap<i64, u64>, pub descriptions: HashMap<i64, String>, pub active_pilot_by_structure: HashMap<i64, i64>,
-    pub pending_reinforce_schedule: HashMap<i64, (u8, u8, u64)>, pub asset_safety_wraps: HashMap<i64, AssetSafetyWrapRecord>,
-    pub lifecycle: HashMap<i64, StructureLifecycleState>, pub war_hq_structures: std::collections::HashSet<i64>,
-    pub jump_bridge_links: HashMap<i64, i64>, pub access_profiles: HashMap<i64, StructureAccessProfile>,
-    pub profiles_by_id: HashMap<i64, StructureAccessProfile>, pub structure_profile_id: HashMap<i64, i64>, pub owner_groups: HashMap<i64, AccessGroupRecord>,
-    #[serde(default)] pub hacked_reinforce_reveals: HashMap<i64, HashSet<i64>>,
-    #[serde(default)] pub pending_profile_applications: HashMap<i64, (i64, u64)>,
-    #[serde(default)] pub previous_ship_by_structure: HashMap<i64, i64>,
-    #[serde(default)] pub standup_module_cycle_until_unix: HashMap<i64, u64>,
-    #[serde(default)] pub gunner_immobilized_until_unix: HashMap<i64, u64>,
-    #[serde(default)] pub in_flight_guided_bombs: HashMap<i64, InFlightGuidedBombRecord>,
-    #[serde(default)] pub weapon_cooldowns: HashMap<i64, f64>,
-    #[serde(default)] pub default_profile_by_corp: HashMap<i64, i64>,
-    #[serde(default)] pub structure_auto_targets: HashMap<i64, Vec<i64>>,
-    #[serde(default)] pub vorton_tether_until_unix: HashMap<i64, u64>,
-    #[serde(default)] pub structure_cap_state: HashMap<i64, (f64, u64)>,
-    #[serde(default)] pub structure_auto_shot_cursor: HashMap<i64, usize>,
-    #[serde(default)] pub jump_bridge_desired_dest: HashMap<i64, u32>,
-}
-
-pub fn load_ext_state(snap: &WorldStateSnapshot) -> StructureExtendedState {
-    snap.item_custom_names.get(&STRUCT_EXT_STATE_KEY).and_then(|raw| serde_json::from_str::<StructureExtendedState>(raw).ok()).unwrap_or_default()
-}
-
-pub fn save_ext_state(snap: &mut WorldStateSnapshot, state: &StructureExtendedState) {
-    if snap.item_custom_names.contains_key(&STRUCT_EXT_STATE_KEY) {
-        if load_ext_state(snap) == *state {
-            return;
-        }
-    } else if *state == StructureExtendedState::default() {
-        return;
-    }
-    if let Ok(json) = serde_json::to_string(state) {
-        snap.item_custom_names.insert(STRUCT_EXT_STATE_KEY, json);
-    }
 }
 
 pub(crate) fn err(code: &str, message: impl Into<String>) -> BridgeRpcError { BridgeRpcError { code: code.into(), message: message.into(), client_error: None } }
@@ -1125,60 +1024,16 @@ fn handle_structure_clear_memoized(
     Ok(PyRep::None)
 }
 
-fn structure_control_role_denial_reason(
-    snap: &WorldStateSnapshot,
-    char_id: i64,
-    st: &UpwellStructureRecord,
-    now_unix: u64,
-) -> Option<String> {
-    if st.owner_corp_id <= 0 || is_npc_corp_id_range(st.owner_corp_id) {
-        return Some(format!(
-            "Structure {} has no registered player owner corporation",
-            st.structure_id
-        ));
-    }
-    let Some(corp) = snap.corporations.get(&st.owner_corp_id) else {
-        return Some(format!(
-            "Structure {} owner corporation {} is not registered",
-            st.structure_id, st.owner_corp_id
-        ));
-    };
-    let is_member = snap.characters.get(&char_id).is_some_and(|ch| {
-        ch.corporation_id == st.owner_corp_id
-            && !eve_db::corp_actor::is_excluded_corp_member(corp, char_id)
-    });
-    if !is_member {
-        return Some(format!(
-            "Character {char_id} lacks membership in structure {} owner corporation {}",
-            st.structure_id, st.owner_corp_id
-        ));
-    }
-    let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(
-        st.owner_corp_id,
-        char_id,
-        Some(st.structure_id),
-        now_unix,
-    );
-    const CTRL_ROLES: u64 = eve_db::corp_roles::ROLE_DIRECTOR
-        | eve_db::corp_roles::ROLE_STATION_MANAGER
-        | eve_db::corp_roles::ROLE_STARBASE_OPERATOR
-        | eve_db::corp_roles::ROLE_STARBASE_CONFIG;
-    if !(corp.ceo_id == char_id || is_ceo) && (eff_roles & CTRL_ROLES) == 0 {
-        return Some(format!(
-            "Character {char_id} lacks structure defense/control role for structure {}",
-            st.structure_id
-        ));
-    }
-    None
-}
-
+#[cfg(test)]
 pub(crate) fn require_structure_control_role_at(
     snap: &WorldStateSnapshot,
     char_id: i64,
     st: &UpwellStructureRecord,
     now_unix: u64,
 ) -> Result<(), BridgeRpcError> {
-    if let Some(reason) = structure_control_role_denial_reason(snap, char_id, st, now_unix) {
+    if let Some(reason) = crate::domain::structure_acl::structure_control_role_denial_reason(
+        snap, char_id, st, now_unix,
+    ) {
         return Err(err("CorpRoleDenied", reason));
     }
     Ok(())
@@ -1556,69 +1411,11 @@ fn handle_get_num_clones_in_structure(ctx: &ServerContext, session: &mut Session
     Ok(PyRep::Integer(count as i64))
 }
 
-/// Maps SDE service module `type_id` to V24 structure service IDs (`structures/services.pyj`).
-pub fn service_id_for_module_type(type_id: u32) -> Option<i64> {
-    use crate::services::structure_profile_services::*;
-    match type_id {
-        35892 => Some(SERVICE_MARKET), // 5: Standup Market Hub I
-        35894 => Some(SERVICE_JUMP_CLONE), // 10: Standup Cloning Center I
-        35899 => Some(SERVICE_REPROCESSING), // 4: Standup Reprocessing Facility I
-        35878 => Some(SERVICE_MANUFACTURING_BASIC), // 22: Standup Manufacturing Plant I
-        35891 => Some(SERVICE_LABORATORY_RESEARCH_TIME), // 31: Standup Hyasyoda Research Lab
-        35886 => Some(SERVICE_LABORATORY_INVENTION), // 34: Standup Invention Lab I
-        45537 => Some(SERVICE_REACTIONS_COMPOSITE), // 41: Standup Composite Reactor I
-        45538 => Some(SERVICE_REACTIONS_BIOCHEMICAL), // 42: Standup Biochemical Reactor I
-        45539 => Some(SERVICE_REACTIONS_HYBRID), // 43: Standup Hybrid Reactor I
-        45009 => Some(SERVICE_MOONMINING), // 14: Standup Moon Drill I
-        35913 => Some(SERVICE_JUMP_BRIDGE), // 15: Standup Coaxial Regenerative Projector
-        _ => None,
-    }
-}
-
-/// Checks whether a structure allows market order placement (`feat:structures.service-market`).
-pub fn structure_allows_market_orders(ctx: &ServerContext, snap: &WorldStateSnapshot, structure_id: i64) -> bool {
-    use super::structure_lifecycle as life;
-    let Some(st) = snap.structures.get(&structure_id) else { return false; };
-    if !life::is_operational(&st.state) || st.state == "HullReinforced" || !st.quantum_core_installed || st.fuel_blocks == 0 { return false; }
-    let Some(profile) = life::structure_profile(ctx, st.type_id) else { return false; };
-    !matches!(profile.hull_class, life::HullClass::Medium | life::HullClass::Flex)
-        && snap.items.items_in_location(structure_id).any(|i| i.type_id == 35_892 && (164..=171).contains(&(i.flag as u16)) && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true) && i.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0)
-}
-
-pub fn evaluate_character_structure_access(ctx: &ServerContext, snap: &WorldStateSnapshot, structure_id: i64, char_id: i64) -> bool {
-    evaluate_character_structure_access_in_snap_at(snap, structure_id, char_id, Some(ctx.now_unix()))
-}
-
-pub fn evaluate_character_structure_access_in_snap(snap: &WorldStateSnapshot, structure_id: i64, char_id: i64) -> bool {
-    evaluate_character_structure_access_in_snap_at(snap, structure_id, char_id, None)
-}
-
-pub fn evaluate_character_structure_access_in_snap_at(snap: &WorldStateSnapshot, structure_id: i64, char_id: i64, now_unix_opt: Option<u64>) -> bool {
-    if snap.structure_docking_acl_denied.get(&structure_id).is_some_and(|s| s.contains(&char_id)) { return false; }
-    let (char_corp, char_ally) = snap.characters.get(&char_id).map(|c| (c.corporation_id, c.alliance_id.unwrap_or(0))).unwrap_or((0, 0));
-    let owner_corp = snap.structures.get(&structure_id).map(|s| s.owner_corp_id).unwrap_or(0);
-    let ext = load_ext_state(snap);
-    let effective_prof = now_unix_opt
-        .and_then(|now| ext.pending_profile_applications.get(&structure_id).filter(|&&(_, t)| now >= t).and_then(|&(pid, _)| ext.profiles_by_id.get(&pid)))
-        .or_else(|| ext.access_profiles.get(&structure_id));
-    if let Some(prof) = effective_prof {
-        use crate::services::structure_acl_defense_rules::{is_acl_role_allowed, is_acl_role_excluded};
-        if prof.blocked_characters.contains(&char_id) || prof.blocked_corporations.contains(&char_corp) || (char_ally > 0 && prof.blocked_alliances.contains(&char_ally)) { return false; }
-        for &gid in &prof.access_group_ids {
-            if let Some(grp) = ext.owner_groups.get(&gid) {
-                if grp.members.get(&char_id).copied().is_some_and(is_acl_role_excluded) || grp.members.get(&char_corp).copied().is_some_and(is_acl_role_excluded) || (char_ally > 0 && grp.members.get(&char_ally).copied().is_some_and(is_acl_role_excluded)) { return false; }
-            }
-        }
-        if prof.corp_only && owner_corp != 0 && char_corp != owner_corp { return false; }
-        let has_group_allows = prof.access_group_ids.iter().any(|gid| ext.owner_groups.get(gid).is_some_and(|g| g.members.values().copied().any(is_acl_role_allowed)));
-        let in_group = prof.access_group_ids.iter().any(|gid| ext.owner_groups.get(gid).is_some_and(|g| g.members.get(&char_id).copied().is_some_and(is_acl_role_allowed) || g.members.get(&char_corp).copied().is_some_and(is_acl_role_allowed) || (char_ally > 0 && g.members.get(&char_ally).copied().is_some_and(is_acl_role_allowed))));
-        let has_allow = !prof.allowed_characters.is_empty() || !prof.allowed_corporations.is_empty() || !prof.allowed_alliances.is_empty() || has_group_allows;
-        if has_allow && char_corp != owner_corp && !prof.allowed_characters.contains(&char_id) && !prof.allowed_corporations.contains(&char_corp) && (char_ally <= 0 || !prof.allowed_alliances.contains(&char_ally)) && !in_group { return false; }
-        return true;
-    }
-    let is_player_corp = is_player_corp_id_range(owner_corp) || snap.corporations.get(&owner_corp).is_some_and(|c| c.ceo_id != 0 || !c.members.is_empty());
-    !is_player_corp || owner_corp == char_corp
-}
+pub use crate::domain::structure_acl::{
+    evaluate_character_structure_access, evaluate_character_structure_access_in_snap,
+    evaluate_character_structure_access_in_snap_at, service_id_for_module_type,
+    structure_allows_market_orders,
+};
 
 pub(crate) fn require_corp_profile_manager(snap: &WorldStateSnapshot, session: &SessionState, char_id: i64, corp_id: i64) -> Result<(), BridgeRpcError> {
     if session.has_gm_role() { return Ok(()); }
@@ -1749,11 +1546,8 @@ pub fn modify_structure_access_node(
     Ok(())
 }
 
-pub(crate) fn is_structure_service_online(ctx: &ServerContext, snap: &WorldStateSnapshot, structure_id: i64, service_id: i64) -> bool {
-    use super::structure_lifecycle as life;
-    let online = life::online_service_type_ids(ctx, snap, structure_id);
-    online.iter().any(|&tid| i64::from(tid) == service_id || service_id_for_module_type(tid) == Some(service_id))
-}
+#[cfg(test)]
+pub(crate) use crate::domain::structure_acl::is_structure_service_online;
 
 pub fn sync_pending_profiles_in_ctx(ctx: &ServerContext) {
     let now_unix = ctx.now_unix();

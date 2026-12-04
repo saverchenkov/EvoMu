@@ -36,22 +36,10 @@ fn arg_i64(args: &[PyRep], idx: usize) -> Option<i64> {
 // 1. Structure Access Lists (`feat:structures.access-lists`)
 // ============================================================================
 
-pub const ACL_ROLE_NONE: i64 = -1;
-pub const ACL_ROLE_MEMBER: i64 = 0;
-pub const ACL_ROLE_MANAGER: i64 = 1;
-pub const ACL_ROLE_ADMIN: i64 = 2;
-pub const ACL_ROLE_EXCLUDED: i64 = 3;
-pub const ACL_ROLE_BLOCKED: i64 = ACL_ROLE_EXCLUDED;
-
-#[inline]
-pub fn is_acl_role_excluded(role: i64) -> bool {
-    role == ACL_ROLE_EXCLUDED || role < 0
-}
-
-#[inline]
-pub fn is_acl_role_allowed(role: i64) -> bool {
-    matches!(role, ACL_ROLE_MEMBER | ACL_ROLE_MANAGER | ACL_ROLE_ADMIN)
-}
+pub use crate::domain::structure_acl::{
+    is_acl_role_allowed, is_acl_role_excluded, ACL_ROLE_ADMIN, ACL_ROLE_BLOCKED, ACL_ROLE_EXCLUDED,
+    ACL_ROLE_MANAGER, ACL_ROLE_MEMBER, ACL_ROLE_NONE,
+};
 
 #[inline]
 pub fn normalize_acl_role_value(raw: i64) -> Result<i64, BridgeRpcError> {

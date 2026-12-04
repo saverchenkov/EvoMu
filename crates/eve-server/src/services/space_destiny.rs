@@ -1071,14 +1071,7 @@ pub(crate) fn track_player_or_fleet_warp(
     sys_handle.track_player_or_fleet_warp(ship_id, char_id);
 }
 
-/// Clears all active, reconnect-return, deferred-finish, and actor warp provenance tracking for
-/// `ship_id` (`#1175`, `#1541`).
-pub(crate) fn clear_warp_tracking(
-    sys_handle: &crate::system_actor::SystemHandle,
-    ship_id: i64,
-) {
-    sys_handle.clear_warp_tracking(ship_id);
-}
+pub(crate) use crate::domain::transitions::clear_warp_tracking;
 
 async fn handle_admin_get_bubble_id(
     ctx: &ServerContext,

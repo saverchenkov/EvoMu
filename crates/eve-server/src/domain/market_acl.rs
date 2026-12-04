@@ -2,13 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+use crate::domain::structure_acl::{
+    check_upwell_market_access_and_rate_domain, evaluate_character_structure_access_in_snap_at,
+    is_structure_industry_service_online, is_structure_market_online,
+    require_structure_service_access_domain_in_snap, structure_allows_market_orders,
+    StructureServiceKind,
+};
 use crate::domain::DomainError;
 use crate::router::ServerContext;
-use crate::services::market_trading::is_structure_market_online;
-use crate::services::station_structure::structure_upwell_ops::{
-    evaluate_character_structure_access_in_snap_at,
-    structure_allows_market_orders,
-};
 use eve_db::{ContractRecord, UpwellStructureRecord, WorldStateSnapshot};
 use eve_sde::SdeRegistry;
 
@@ -130,12 +131,12 @@ pub fn can_caller_view_market_location_at(
     {
         return false;
     }
-    if crate::services::structure_profile_services::require_structure_service_access_in_snap(
+    if require_structure_service_access_domain_in_snap(
         ctx,
         snap,
         location_id,
         caller_char_id.max(0),
-        crate::services::structure_profile_services::StructureServiceKind::Market,
+        StructureServiceKind::Market,
         now_unix_opt.unwrap_or(0),
     )
     .is_err()
@@ -143,7 +144,7 @@ pub fn can_caller_view_market_location_at(
         return false;
     }
     if let (Some(c), Some(now_unix)) = (ctx, now_unix_opt) {
-        return crate::services::structure_profile_services::check_upwell_market_access_and_rate(
+        return check_upwell_market_access_and_rate_domain(
             c,
             snap,
             location_id,
@@ -214,13 +215,9 @@ pub fn primary_online_industry_activity(snap: &WorldStateSnapshot, st: &UpwellSt
     if st.state == "Destroyed" {
         return None;
     }
-    INDUSTRY_FACILITY_ACTIVITIES.into_iter().find(|&act| {
-        crate::services::industry_pi::industry_facilities_bps::is_structure_industry_service_online(
-            snap,
-            st.structure_id,
-            act,
-        )
-    })
+    INDUSTRY_FACILITY_ACTIVITIES
+        .into_iter()
+        .find(|&act| is_structure_industry_service_online(snap, st.structure_id, act))
 }
 
 /// Returns `true` if `c` is a publicly listed unassigned contract.

@@ -28,16 +28,23 @@ fn set_forced_ship_sync(ctx: &ServerContext, char_id: i64, entry: (i64, Option<i
     s.forced_session_ship_sync.insert(char_id, entry);
 }
 
-// ---- SDE dogma attribute IDs (sde_dogma_attributes) ----
-pub const ATTR_HP: u16 = 9; pub const ATTR_LOW_SLOTS: u16 = 12; pub const ATTR_MED_SLOTS: u16 = 13; pub const ATTR_HI_SLOTS: u16 = 14;
-pub const ATTR_SHIELD_CAPACITY: u16 = 263; pub const ATTR_ARMOR_HP: u16 = 265; pub const ATTR_RIG_SLOTS: u16 = 1137; pub const ATTR_RIG_SIZE: u16 = 1547;
-pub const ATTR_DISALLOW_IN_HIGHSEC: u16 = 1970; pub const ATTR_SHIELD_DAMAGE_LIMIT: u16 = 2034; pub const ATTR_ARMOR_DAMAGE_LIMIT: u16 = 2035; pub const ATTR_STRUCTURE_DAMAGE_LIMIT: u16 = 2036;
-pub const ATTR_SERVICE_SLOTS: u16 = 2056; pub const ATTR_SERVICE_FUEL_GROUP: u16 = 2108; pub const ATTR_SERVICE_FUEL_PER_HOUR: u16 = 2109; pub const ATTR_SERVICE_FUEL_ONLINE: u16 = 2110;
-pub const ATTR_STRUCTURE_FULL_POWER_HP_MULT: u16 = 2743; pub const ATTR_SERVICE_FULL_POWER_HP_MULT: u16 = 2744; pub const ATTR_REQUIRES_DEED_TYPE: u16 = 3101;
-pub const ATTR_PAUSE_SHIELD_REPAIR_DPS: u16 = 3354; pub const ATTR_PAUSE_ARMOR_REPAIR_DPS: u16 = 3355; pub const ATTR_PAUSE_HULL_REPAIR_DPS: u16 = 3356;
-pub const ATTR_STRUCTURE_ROLE_BONUS: u16 = 2333; pub const ATTR_SERVICE_ROLE_BONUS: u16 = 2339;
-pub const ATTR_ENG_MAT_BONUS: u16 = 2600; pub const ATTR_ENG_COST_BONUS: u16 = 2601; pub const ATTR_ENG_TIME_BONUS: u16 = 2602;
-pub const ATTR_REACTION_TIME_MULT: u16 = 2721; pub const ATTR_REFINING_YIELD_BONUS: u16 = 2722; pub const ATTR_TETHERING_RANGE: u16 = 2268;
+pub use crate::domain::structure_acl::{
+    is_in_space_structure_state, is_operational, online_service_type_ids, power_state,
+    structure_profile, ABANDON_AFTER_LOW_POWER_SECS, ATTR_ARMOR_DAMAGE_LIMIT, ATTR_ARMOR_HP,
+    ATTR_DISALLOW_IN_HIGHSEC, ATTR_ENG_COST_BONUS, ATTR_ENG_MAT_BONUS, ATTR_ENG_TIME_BONUS,
+    ATTR_HI_SLOTS, ATTR_HP, ATTR_LOW_SLOTS, ATTR_MED_SLOTS, ATTR_PAUSE_ARMOR_REPAIR_DPS,
+    ATTR_PAUSE_HULL_REPAIR_DPS, ATTR_PAUSE_SHIELD_REPAIR_DPS, ATTR_REACTION_TIME_MULT,
+    ATTR_REFINING_YIELD_BONUS, ATTR_REQUIRES_DEED_TYPE, ATTR_RIG_SIZE, ATTR_RIG_SLOTS,
+    ATTR_SERVICE_FUEL_GROUP, ATTR_SERVICE_FUEL_ONLINE, ATTR_SERVICE_FUEL_PER_HOUR,
+    ATTR_SERVICE_FULL_POWER_HP_MULT, ATTR_SERVICE_ROLE_BONUS, ATTR_SERVICE_SLOTS,
+    ATTR_SHIELD_CAPACITY, ATTR_SHIELD_DAMAGE_LIMIT, ATTR_STRUCTURE_DAMAGE_LIMIT,
+    ATTR_STRUCTURE_FULL_POWER_HP_MULT, ATTR_STRUCTURE_ROLE_BONUS, ATTR_TETHERING_RANGE,
+    HullClass, PowerState, STATE_ANCHORING, STATE_ANCHOR_VULNERABLE, STATE_ARMOR_REINFORCED,
+    STATE_ARMOR_VULNERABLE, STATE_DEPLOY_VULNERABLE, STATE_DESTROYED, STATE_FOB_INVULNERABLE,
+    STATE_HULL_REINFORCED, STATE_HULL_VULNERABLE, STATE_NO_CORE, STATE_ONLINE_DEPRECATED,
+    STATE_ONLINING, STATE_SHIELD_VULNERABLE, STATE_UNANCHORED, StructureProfile,
+};
+pub(crate) use crate::domain::structure_acl::online_service_modules;
 /// SDE category of Upwell structures.
 pub const CATEGORY_STRUCTURE: u32 = 65;
 /// SDE type ID of Upwell Palatine Keepstar (cluster-wide limit of 1 active).
@@ -57,7 +64,7 @@ pub const REPAIR_SHIELD_ARMOR_SECS: u64 = 15 * 60;
 /// DERIVED (Vulnerability.md:17,64,89): 30-minute hull repair window (15m shield/armor, 30m hull).
 pub const REPAIR_HULL_SECS: u64 = 30 * 60;
 /// DERIVED (Vulnerability.md "Structures in abandoned state (no fuel used for 7 days)").
-pub const ABANDON_AFTER_LOW_POWER_SECS: u64 = 7 * 86_400;
+// (ABANDON_AFTER_LOW_POWER_SECS re-exported from `domain::structure_acl`)
 /// Asset safety wraps auto-deliver to the nearest NPC station after 20 days (`feat:lifecycle.asset_safety-auto_delivery`).
 pub const ASSET_SAFETY_AUTO_DELIVERY_SECS: u64 = 20 * 86_400;
 /// DERIVED (Upwell_structure.md): minimum distance from stations, gates, belts, structures.
@@ -65,143 +72,12 @@ pub const MIN_ANCHOR_DISTANCE_M: f64 = 1_000_000.0;
 /// Fuel is burned per hour (`serviceModuleFuelAmount` is an hourly amount).
 const SECS_PER_HOUR: u64 = 3_600;
 
-pub const STATE_UNANCHORED: &str = "Unanchored";
-pub const STATE_ANCHOR_VULNERABLE: &str = "AnchorVulnerable";
-pub const STATE_ANCHORING: &str = "Anchoring";
-pub const STATE_ONLINE_DEPRECATED: &str = "OnlineDeprecated";
-pub const STATE_NO_CORE: &str = "NoCore";
-pub const STATE_ONLINING: &str = "Onlining";
-pub const STATE_SHIELD_VULNERABLE: &str = "ShieldVulnerable";
-pub const STATE_ARMOR_REINFORCED: &str = "ArmorReinforced";
-pub const STATE_ARMOR_VULNERABLE: &str = "ArmorVulnerable";
-pub const STATE_HULL_REINFORCED: &str = "HullReinforced";
-pub const STATE_HULL_VULNERABLE: &str = "HullVulnerable";
-pub const STATE_DEPLOY_VULNERABLE: &str = "DeployVulnerable";
-pub const STATE_FOB_INVULNERABLE: &str = "FobInvulnerable";
-pub const STATE_DESTROYED: &str = "Destroyed";
-
-/// Returns whether a structure record state represents a structure currently deployed in space.
-#[inline]
-pub fn is_in_space_structure_state(state: &str) -> bool {
-    !state.eq_ignore_ascii_case(STATE_DESTROYED) && !state.eq_ignore_ascii_case(STATE_UNANCHORED)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HullClass {
-    Medium,
-    Large,
-    XLarge,
-    Flex,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PowerState {
-    /// Anchoring / no core / onlining: services cannot run yet.
-    NotOperational,
-    FullPower,
-    LowPower,
-    Abandoned,
-}
-
-impl PowerState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PowerState::NotOperational => "NotOperational",
-            PowerState::FullPower => "FullPower",
-            PowerState::LowPower => "LowPower",
-            PowerState::Abandoned => "Abandoned",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpaceClass {
     HighSec,
     LowNullSec,
     Wormhole,
     WarHq,
-}
-
-/// Hull profile read from the SDE dogma attributes of a category-65 type.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StructureProfile {
-    pub type_id: u32,
-    pub group_id: u32,
-    pub hull_class: HullClass,
-    pub shield_hp: f64,
-    pub armor_hp: f64,
-    pub hull_hp: f64,
-    pub shield_damage_cap: f64,
-    pub armor_damage_cap: f64,
-    pub hull_damage_cap: f64,
-    pub pause_shield_dps: f64,
-    pub pause_armor_dps: f64,
-    pub pause_hull_dps: f64,
-    pub core_type_id: Option<u32>,
-    pub disallow_in_highsec: bool,
-    pub high_slots: u32,
-    pub mid_slots: u32,
-    pub low_slots: u32,
-    pub service_slots: u32,
-    pub rig_slots: u32,
-    pub full_power_hp_mult: f64,
-    pub fuel_bonus_pct: f64,
-    pub eng_mat_bonus_pct: f64,
-    pub eng_cost_bonus_pct: f64,
-    pub eng_time_bonus_pct: f64,
-    pub reaction_time_mult: f64,
-    pub refining_yield_bonus: f64,
-}
-
-pub fn structure_profile(ctx: &ServerContext, type_id: u32) -> Option<StructureProfile> {
-    let t = ctx
-        .sde
-        .types
-        .get(&type_id)
-        .filter(|t| t.category_id == CATEGORY_STRUCTURE || matches!(type_id, 2233 | 3962))?;
-    let a = |id: u16| t.default_attributes.get(&id).copied();
-    // The Upwell hull class follows the SDE rig size (2 = medium, 3 = large, 4 = capital/XL);
-    // types without rig slots (FLEX structures) have no rig size. Orbitals (2233/3962) use Medium
-    // single-shield-reinforcement profile (`feat:pi.customs-office-gantry-deploy-reinforce`).
-    let hull_class = match a(ATTR_RIG_SIZE).map(|v| v as i64) {
-        Some(2) => HullClass::Medium,
-        Some(3) => HullClass::Large,
-        Some(4) => HullClass::XLarge,
-        _ if matches!(type_id, 2233 | 3962) => HullClass::Medium,
-        _ => HullClass::Flex,
-    };
-    Some(StructureProfile {
-        type_id,
-        group_id: t.group_id,
-        hull_class,
-        shield_hp: a(ATTR_SHIELD_CAPACITY).unwrap_or(0.0),
-        armor_hp: a(ATTR_ARMOR_HP).unwrap_or(0.0),
-        hull_hp: a(ATTR_HP).unwrap_or(0.0),
-        shield_damage_cap: a(ATTR_SHIELD_DAMAGE_LIMIT).unwrap_or(f64::INFINITY),
-        armor_damage_cap: a(ATTR_ARMOR_DAMAGE_LIMIT).unwrap_or(f64::INFINITY),
-        hull_damage_cap: a(ATTR_STRUCTURE_DAMAGE_LIMIT).unwrap_or(f64::INFINITY),
-        pause_shield_dps: a(ATTR_PAUSE_SHIELD_REPAIR_DPS).unwrap_or(0.0),
-        pause_armor_dps: a(ATTR_PAUSE_ARMOR_REPAIR_DPS).unwrap_or(0.0),
-        pause_hull_dps: a(ATTR_PAUSE_HULL_REPAIR_DPS).unwrap_or(0.0),
-        core_type_id: a(ATTR_REQUIRES_DEED_TYPE)
-            .or_else(|| a(5701))
-            .or_else(|| (type_id == 81_826 || t.group_id == 4744).then_some(81_920.0))
-            .filter(|v| *v > 0.0)
-            .map(|v| v as u32),
-        disallow_in_highsec: a(ATTR_DISALLOW_IN_HIGHSEC).unwrap_or(0.0) > 0.0,
-        high_slots: a(ATTR_HI_SLOTS).unwrap_or(0.0) as u32,
-        mid_slots: a(ATTR_MED_SLOTS).unwrap_or(0.0) as u32,
-        low_slots: a(ATTR_LOW_SLOTS).unwrap_or(0.0) as u32,
-        service_slots: a(ATTR_SERVICE_SLOTS).unwrap_or(0.0) as u32,
-        rig_slots: a(ATTR_RIG_SLOTS).unwrap_or(0.0) as u32,
-        full_power_hp_mult: a(ATTR_STRUCTURE_FULL_POWER_HP_MULT).unwrap_or(1.0),
-        fuel_bonus_pct: a(ATTR_SERVICE_ROLE_BONUS).or_else(|| a(ATTR_STRUCTURE_ROLE_BONUS)).unwrap_or(0.0),
-        eng_mat_bonus_pct: a(ATTR_ENG_MAT_BONUS).map(|v| (v - 1.0) * 100.0).unwrap_or(0.0),
-        eng_cost_bonus_pct: a(ATTR_ENG_COST_BONUS).map(|v| (v - 1.0) * 100.0).unwrap_or(0.0),
-        eng_time_bonus_pct: a(ATTR_ENG_TIME_BONUS).map(|v| (v - 1.0) * 100.0).unwrap_or(0.0),
-        reaction_time_mult: a(ATTR_REACTION_TIME_MULT).unwrap_or(1.0),
-        refining_yield_bonus: a(ATTR_REFINING_YIELD_BONUS).unwrap_or(0.0),
-    })
 }
 
 fn space_class_from_sde(sde: &eve_sde::SdeRegistry, sys_id: u32) -> SpaceClass {
@@ -258,58 +134,6 @@ pub fn structure_family(group_id: u32) -> ServiceFamily {
 
 fn is_fitting_slot(flag: InventoryFlag) -> bool {
     matches!(flag as u16, 11..=34) || is_rig_slot(flag) || is_service_slot(flag)
-}
-
-/// Service modules fitted to the structure: `(item_id, type_id, fuel/hour, online fuel, full-power HP mult)`.
-fn fitted_service_modules(ctx: &ServerContext, snap: &WorldStateSnapshot, structure_id: i64) -> Vec<(i64, u32, u32, u32, f64)> {
-    let mut out: Vec<_> = snap
-        .items
-        .values()
-        .filter(|i| i.location_id == structure_id && is_service_slot(i.flag))
-        .filter_map(|i| {
-            let t = ctx.sde.types.get(&i.type_id)?;
-            let per_hour = *t.default_attributes.get(&ATTR_SERVICE_FUEL_PER_HOUR)?;
-            let online = t.default_attributes.get(&ATTR_SERVICE_FUEL_ONLINE).copied().unwrap_or(0.0);
-            let mult = t.default_attributes.get(&ATTR_SERVICE_FULL_POWER_HP_MULT).copied().unwrap_or(1.0);
-            Some((i.item_id, i.type_id, per_hour as u32, online as u32, mult))
-        })
-        .collect();
-    out.sort_by_key(|m| m.0);
-    out
-}
-
-fn online_service_modules(ctx: &ServerContext, snap: &WorldStateSnapshot, structure_id: i64) -> Vec<(i64, u32, u32, u32, f64)> {
-    if snap.structures.get(&structure_id).is_some_and(|st| {
-        !st.quantum_core_installed && structure_profile(ctx, st.type_id).is_some_and(|p| p.core_type_id.is_some())
-    }) {
-        return Vec::new();
-    }
-    fitted_service_modules(ctx, snap, structure_id).into_iter().filter(|m| snap.module_online_states.get(&m.0).copied().unwrap_or(false)).collect()
-}
-
-pub fn is_operational(state: &str) -> bool {
-    is_in_space_structure_state(state)
-        && !matches!(state, STATE_ANCHOR_VULNERABLE | STATE_ANCHORING | STATE_NO_CORE | STATE_ONLINING)
-}
-
-/// Power state: full power with at least one online service module, low power otherwise,
-/// abandoned after [`ABANDON_AFTER_LOW_POWER_SECS`] continuously in low power (except Faction
-/// Fortizars `47512..=47516`, which never enter the Abandoned state per `Asset_safety.md:68`).
-pub fn power_state(ctx: &ServerContext, snap: &WorldStateSnapshot, ext: &StructureExtendedState, st: &UpwellStructureRecord, now: u64) -> PowerState {
-    if !is_operational(&st.state) {
-        return PowerState::NotOperational;
-    }
-    if !online_service_modules(ctx, snap, st.structure_id).is_empty() {
-        return PowerState::FullPower;
-    }
-    if matches!(st.type_id, 47512..=47516) {
-        return PowerState::LowPower;
-    }
-    let since = ext.lifecycle.get(&st.structure_id).and_then(|l| l.low_power_since_unix);
-    match since {
-        Some(t) if now >= t.saturating_add(ABANDON_AFTER_LOW_POWER_SECS) => PowerState::Abandoned,
-        _ => PowerState::LowPower,
-    }
 }
 
 /// Effective maximum shield: the SDE shield capacity, multiplied in full power by the hull's
@@ -2131,14 +1955,6 @@ pub fn record_structure_hack_reveal(ctx: &ServerContext, char_id: i64, structure
 /// Anchoring position rules delegated to [`crate::services::structure_anchoring_rules::check_anchor_position`].
 pub fn check_anchor_position(ctx: &ServerContext, snap: &WorldStateSnapshot, profile: &StructureProfile, sys_id: u32, pos: glam::DVec3) -> Result<(), BridgeRpcError> {
     crate::services::structure_anchoring_rules::check_anchor_position(ctx, snap, profile, sys_id, pos)
-}
-
-/// Online service module type IDs fitted to `structure_id`.
-pub fn online_service_type_ids(ctx: &ServerContext, snap: &WorldStateSnapshot, structure_id: i64) -> Vec<u32> {
-    online_service_modules(ctx, snap, structure_id)
-        .into_iter()
-        .map(|(_, tid, _, _, _)| tid)
-        .collect()
 }
 
 /// Validates that `structure_id` can be set as `char_id`'s home station (`feat:structures.service-clone-bay`).
