@@ -12,8 +12,8 @@
 use anyhow::{bail, Result};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeEnvelope, PyRep, MAX_FRAME_SIZE};
+use eve_quasar_grpc::quasar_grpc::handle_quasar_grpc_connection;
 use eve_server::macho_listener::handle_macho_client;
-use eve_server::quasar_grpc::handle_quasar_grpc_connection;
 use eve_server::router::ServerContext;
 use eve_server::sso::handle_http_connection;
 use std::sync::Arc;
@@ -40,6 +40,7 @@ const MAX_XMPP_STANZA_BYTES: usize = 64 * 1024;
 /// `CARGO_CRATE_NAME == "eve_server"`).
 const DEFAULT_TRACING_INFO_TARGETS: &[&str] = &[
     "eve_server",
+    "eve_quasar_grpc",
     "eve_destiny",
 ];
 
@@ -2073,7 +2074,7 @@ mod tests {
         assert_eq!(env!("CARGO_CRATE_NAME"), "eve_server");
         assert!(DEFAULT_TRACING_INFO_TARGETS.contains(&env!("CARGO_CRATE_NAME")));
         let directive = default_tracing_env_filter_directive();
-        assert_eq!(directive, "eve_server=info,eve_destiny=info");
+        assert_eq!(directive, "eve_server=info,eve_quasar_grpc=info,eve_destiny=info");
         let filter = tracing_subscriber::EnvFilter::try_new(&directive)
             .expect("default tracing EnvFilter directive must parse cleanly");
 
@@ -2085,6 +2086,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!("bin_target_visible");
             tracing::info!(target: "eve_server::startup", "server_target_visible");
+            tracing::info!(target: "eve_quasar_grpc::quasar_grpc", "quasar_grpc_target_visible");
             tracing::info!(target: "eve_destiny::ballpark", "destiny_target_visible");
             tracing::info!(target: "unrelated_noisy_crate", "unrelated_filtered_out");
         });
@@ -2092,6 +2094,7 @@ mod tests {
         let rendered = ring.snapshot_recent(16);
         assert!(rendered.iter().any(|m| m.contains("bin_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("server_target_visible")));
+        assert!(rendered.iter().any(|m| m.contains("quasar_grpc_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("destiny_target_visible")));
         assert!(!rendered.iter().any(|m| m.contains("unrelated_filtered_out")));
     }

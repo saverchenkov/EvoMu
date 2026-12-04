@@ -1,5 +1,5 @@
 //! Unit tests boosting branch and line coverage for non-service core modules:
-//! `bug_reporting`, `quasar_grpc::normalize_notices`, `system_actor`,
+//! `bug_reporting`, `system_actor`,
 //! `macho_listener`, `sso`, and `rng`.
 
 #![forbid(unsafe_code)]
@@ -9,7 +9,6 @@ use crate::bug_reporting::{
     BugIncidentBundle, MAX_BUG_ATTACHMENT_BYTES, MAX_BUG_ISSUE_BODY_BYTES,
 };
 use crate::macho_listener::{handle_macho_client, read_framed_pyrep, write_framed_pyrep};
-use crate::quasar_grpc::*;
 use crate::router::{NotificationTarget, ServerContext};
 use crate::sso::handle_http_request_with_ctx;
 use crate::system_actor::*;
@@ -20,10 +19,6 @@ use eve_machonet::{
     CryptoRequestPacket, CryptoServerHandshake, GPSTransportClosed, MachoAddress, MachoPacket,
     MachoPacketType,
     SessionState, VersionExchange, MACHO_PROXY_NODE_ID,
-};
-use eve_proto::quasar::{
-    DescriptorProto, FieldDescriptorProto, FieldLabel, FieldType, GoogleAny,
-    QuasarDescriptorRegistry, WireField, WireMessage, WireValue, TYPE_GOOGLEAPIS_PREFIX,
 };
 use eve_proto::PyRep;
 use eve_sde::{SdeRegistry, SolarSystemId};
@@ -348,108 +343,6 @@ async fn bug_reporting_authenticated_submission_attachments_zip_and_eviction() {
     );
     assert_eq!(snap_bundle.stack_key, "manual-snap");
     assert_eq!(snap_bundle.session.character_id, Some(cid));
-}
-
-fn make_field(name: &str, number: u32, label: FieldLabel, field_type: FieldType, type_name: &str) -> FieldDescriptorProto {
-    FieldDescriptorProto {
-        name: name.to_string(),
-        number,
-        label,
-        field_type,
-        type_name: type_name.to_string(),
-        oneof_index: None,
-        json_name: name.to_string(),
-    }
-}
-
-#[test]
-fn normalize_quasar_any_payload_covers_descriptor_and_wire_coercion() {
-    let mut reg = QuasarDescriptorRegistry::empty_with_builtins();
-    let leaf_desc = DescriptorProto {
-        name: "CovLeaf".to_string(),
-        full_name: ".CovLeaf".to_string(),
-        fields: vec![
-            make_field("id", 1, FieldLabel::Optional, FieldType::Int64, ""),
-            make_field("label", 2, FieldLabel::Optional, FieldType::String, ""),
-        ],
-        nested_types: Vec::new(),
-        enum_types: Vec::new(),
-        oneofs: Vec::new(),
-        is_map_entry: false,
-    };
-    let msg_desc = DescriptorProto {
-        name: "CovTestMsg".to_string(),
-        full_name: ".CovTestMsg".to_string(),
-        fields: vec![
-            make_field("b", 1, FieldLabel::Optional, FieldType::Bool, ""),
-            make_field("i32", 2, FieldLabel::Optional, FieldType::Int32, ""),
-            make_field("i64", 3, FieldLabel::Optional, FieldType::Int64, ""),
-            make_field("u32", 4, FieldLabel::Optional, FieldType::Uint32, ""),
-            make_field("u64", 5, FieldLabel::Optional, FieldType::Uint64, ""),
-            make_field("si32", 6, FieldLabel::Optional, FieldType::Sint32, ""),
-            make_field("si64", 7, FieldLabel::Optional, FieldType::Sint64, ""),
-            make_field("flt", 8, FieldLabel::Optional, FieldType::Float, ""),
-            make_field("dbl", 9, FieldLabel::Optional, FieldType::Double, ""),
-            make_field("str_f", 10, FieldLabel::Optional, FieldType::String, ""),
-            make_field("bytes_f", 11, FieldLabel::Optional, FieldType::Bytes, ""),
-            make_field("nested", 12, FieldLabel::Optional, FieldType::Message, ".CovLeaf"),
-            make_field("rep", 13, FieldLabel::Repeated, FieldType::Message, ".CovLeaf"),
-            make_field("f32", 14, FieldLabel::Optional, FieldType::Fixed32, ""),
-            make_field("f64", 15, FieldLabel::Optional, FieldType::Fixed64, ""),
-        ],
-        nested_types: Vec::new(),
-        enum_types: Vec::new(),
-        oneofs: Vec::new(),
-        is_map_entry: false,
-    };
-    reg.messages_by_full_name.insert(".CovLeaf".to_string(), leaf_desc.clone());
-    reg.messages_by_full_name.insert("CovLeaf".to_string(), leaf_desc);
-    reg.messages_by_full_name.insert(".CovTestMsg".to_string(), msg_desc.clone());
-    reg.messages_by_full_name.insert("CovTestMsg".to_string(), msg_desc);
-
-    let bad_wire = WireMessage {
-        fields: vec![
-            WireField { field_number: 1, value: WireValue::LengthDelimited(b"1".to_vec()) },
-            WireField { field_number: 2, value: WireValue::LengthDelimited(b"-5".to_vec()) },
-            WireField { field_number: 3, value: WireValue::LengthDelimited(b"123".to_vec()) },
-            WireField { field_number: 4, value: WireValue::LengthDelimited(b"44".to_vec()) },
-            WireField { field_number: 5, value: WireValue::LengthDelimited(b"55".to_vec()) },
-            WireField { field_number: 6, value: WireValue::LengthDelimited(b"-7".to_vec()) },
-            WireField { field_number: 7, value: WireValue::LengthDelimited(b"-8".to_vec()) },
-            WireField { field_number: 8, value: WireValue::LengthDelimited(b"1.5".to_vec()) },
-            WireField { field_number: 9, value: WireValue::LengthDelimited(b"2.5".to_vec()) },
-            WireField { field_number: 10, value: WireValue::Varint(42) },
-            WireField { field_number: 11, value: WireValue::Varint(99) },
-            WireField { field_number: 12, value: WireValue::Varint(777) },
-            WireField { field_number: 13, value: WireValue::Varint(888) },
-            WireField { field_number: 14, value: WireValue::LengthDelimited(b"12".to_vec()) },
-            WireField { field_number: 15, value: WireValue::LengthDelimited(b"34".to_vec()) },
-            WireField { field_number: 10, value: WireValue::Fixed64(0x4000_0000_0000_0000) },
-            WireField { field_number: 11, value: WireValue::Fixed32(0x4040_0000) },
-        ],
-    }
-    .encode();
-
-    let mut any = GoogleAny {
-        type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}CovTestMsg"),
-        value: bad_wire,
-    };
-    normalize_quasar_any_payload(&reg, &mut any);
-    assert!(!any.value.is_empty());
-
-    let leaf_bytes_wire = WireMessage {
-        fields: vec![WireField {
-            field_number: 12,
-            value: WireValue::LengthDelimited(b"alpha".to_vec()),
-        }],
-    }
-    .encode();
-    let mut any_leaf_bytes = GoogleAny {
-        type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}CovTestMsg"),
-        value: leaf_bytes_wire,
-    };
-    normalize_quasar_any_payload(&reg, &mut any_leaf_bytes);
-    assert!(!any_leaf_bytes.value.is_empty());
 }
 
 fn make_ball(id: BallId, type_id: u32, position: DVec3, radius: f64, max_velocity: f64) -> Ball {

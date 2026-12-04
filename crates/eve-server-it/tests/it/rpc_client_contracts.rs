@@ -2801,7 +2801,7 @@ async fn test_quasar_public_gateway_client_contracts() {
         let mut rsp = ctx
             .quasar_gateway
             .handle_public_request(&sess, &req, None, false, now_unix);
-        eve_server::quasar_grpc::normalize_quasar_client_response(
+        eve_quasar_grpc::quasar_grpc::normalize_quasar_client_response(
             &ctx.quasar_gateway.descriptors,
             &mut rsp,
         );

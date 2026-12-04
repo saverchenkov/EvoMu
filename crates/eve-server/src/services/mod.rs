@@ -683,8 +683,6 @@ mod insurgency_crab_fob_security_tests;
 #[cfg(test)]
 mod incursion_dungeon_expedition_security_tests;
 #[cfg(test)]
-mod quasar_sso_local_dev_jwt_security_tests;
-#[cfg(test)]
 mod plex_ship_skyhook_link_security_tests;
 #[cfg(test)]
 mod corp_registry_ops_extra_unit_tests;
