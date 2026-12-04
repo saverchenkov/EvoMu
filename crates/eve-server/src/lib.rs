@@ -36,6 +36,31 @@ pub mod warn_limiter;
 
 pub use services::inventory_fitting::{dna_to_fitting, fitting_to_dna, saved_fitting_to_dna};
 
+use services::descriptors as service_descriptors;
+
+/// Returns all compiled per-family RPC descriptors for the workspace (`#1681`).
+pub const fn default_rpc_family_descriptors()
+    -> &'static [router::rpc_registry::RpcFamilyDescriptor]
+{
+    service_descriptors::ALL_RPC_FAMILY_DESCRIPTORS
+}
+
+/// Flat slice of all compiled RPC modules concatenated from [`default_rpc_family_descriptors`].
+pub const DEFAULT_COMPILED_RPC_MODULES: &'static [router::rpc_registry::CompiledRpcModule] =
+    service_descriptors::ALL_COMPILED_RPC_MODULES;
+
+/// Returns all compiled per-family slash-command descriptors for the workspace (`#1681`).
+pub const fn default_slash_family_descriptors()
+    -> &'static [router::slash_registry::SlashFamilyDescriptor]
+{
+    service_descriptors::ALL_SLASH_FAMILY_DESCRIPTORS
+}
+
+/// Flat, alphabetically sorted slice of all slash commands concatenated from
+/// [`default_slash_family_descriptors`].
+pub const DEFAULT_SLASH_COMMAND_ENTRIES: &'static [router::slash_registry::SlashCommandEntry] =
+    service_descriptors::ALL_SLASH_COMMAND_ENTRIES;
+
 #[cfg(any(test, feature = "testkit"))]
 pub mod probe_test_helpers;
 

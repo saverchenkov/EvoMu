@@ -1,9 +1,10 @@
 //! Compiled RPC registry replacing legacy file-scan dispatch discovery incrementally.
 //!
 //! Each migrated service module exposes `pub const RPCS: &[RpcEntry]` alongside its
-//! handlers. [`COMPILED_RPC_MODULES`] lists every migrated module and [`RpcRegistry`]
-//! merges those slices into an O(1) lookup table owned by [`ServerContext`], panicking
-//! loudly at startup if two entries claim the same `(service, method)` pair.
+//! handlers. Each service family exports a [`RpcFamilyDescriptor`] listing its migrated
+//! [`CompiledRpcModule`] slices (`#1681`), and [`RpcRegistry`] merges those descriptors
+//! into an O(1) lookup table owned by [`ServerContext`], panicking loudly at startup if
+//! two entries claim the same `(service, method)` pair.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -235,507 +236,46 @@ pub struct CompiledRpcModule {
     pub rpcs: &'static [RpcEntry],
 }
 
-/// Migrated handler modules included in the compiled RPC registry (Track 2A + Track 2B + Track 2C + Track 2D + Track 2E, #1194).
-pub const COMPILED_RPC_MODULES: &[CompiledRpcModule] = &[
-    CompiledRpcModule {
-        file: "services/character_energy.rs",
-        rpcs: crate::services::character_energy::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/character_expert_systems.rs",
-        rpcs: crate::services::character_expert_systems::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/character_certificates.rs",
-        rpcs: crate::services::character_certificates::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/lookup_svc.rs",
-        rpcs: crate::services::lookup_svc::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/ingamereport_ops.rs",
-        rpcs: crate::services::ingamereport_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fast_checkout_and_activity.rs",
-        rpcs: crate::services::fast_checkout_and_activity::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/lp_store.rs",
-        rpcs: crate::services::lp_store::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/operations_manager.rs",
-        rpcs: crate::services::operations_manager::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pvp_filament_mgr.rs",
-        rpcs: crate::services::pvp_filament_mgr::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/project_discovery.rs",
-        rpcs: crate::services::project_discovery::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/season_manager.rs",
-        rpcs: crate::services::season_manager::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/tourney_service.rs",
-        rpcs: crate::services::tourney_service::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/tourney_arena.rs",
-        rpcs: crate::services::tourney_service::tourney_arena::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/mining_advanced.rs",
-        rpcs: crate::services::mining_advanced::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/mining_compression.rs",
-        rpcs: crate::services::mining_advanced::mining_compression::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_module_cycles.rs",
-        rpcs: crate::services::inventory_fitting::fitting_module_cycles::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/campaigns_and_milestones.rs",
-        rpcs: crate::services::campaigns_and_milestones::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/cosmetics_events.rs",
-        rpcs: crate::services::cosmetics_events::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/cosmetics_ui_ops.rs",
-        rpcs: crate::services::cosmetics_ui_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/config_service.rs",
-        rpcs: crate::services::config_service::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/hypernet_raffle_ops.rs",
-        rpcs: crate::services::hypernet_raffle_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/implant_plugging.rs",
-        rpcs: crate::services::implant_plugging::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pve_incursion_sites.rs",
-        rpcs: crate::services::pve_incursion_sites::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/security_mgr.rs",
-        rpcs: crate::services::security_mgr::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/jump_clone_names.rs",
-        rpcs: crate::services::jump_clone_names::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fw_enlistment.rs",
-        rpcs: crate::services::fw_enlistment::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fw_gameplay_rpc.rs",
-        rpcs: crate::services::fw_gameplay::fw_gameplay_rpc::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/insurgency_services.rs",
-        rpcs: crate::services::insurgency_services::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/sov_warzone_dynamic.rs",
-        rpcs: crate::services::sov_warzone_dynamic::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/industry_facilities_bps.rs",
-        rpcs: crate::services::industry_pi::industry_facilities_bps::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pi_colonies.rs",
-        rpcs: crate::services::industry_pi::pi_colonies::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pi_orbital_registry.rs",
-        rpcs: crate::services::industry_pi::pi_orbital_registry::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pi_orbitals_gm.rs",
-        rpcs: crate::services::industry_pi::pi_orbitals_gm::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pi_orbitals.rs",
-        rpcs: crate::services::industry_pi::pi_orbitals::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/market_orders_escrow.rs",
-        rpcs: crate::services::market_trading::market_orders_escrow::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_dogma_ops.rs",
-        rpcs: crate::services::inventory_fitting::fitting_dogma_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_mgr_service.rs",
-        rpcs: crate::services::inventory_fitting::fitting_mgr_service::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_saved_multifit.rs",
-        rpcs: crate::services::inventory_fitting::fitting_saved_multifit::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/combat_fighters.rs",
-        rpcs: crate::services::combat_crimewatch::combat_fighters::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/combat_npcs_drones.rs",
-        rpcs: crate::services::combat_crimewatch::combat_npcs_drones::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_access_group_bookmarks.rs",
-        rpcs: crate::services::fleet_social::fleet_social_access_group_bookmarks::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_finder_tactical.rs",
-        rpcs: crate::services::fleet_social::fleet_social_finder_tactical::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_bookmarks.rs",
-        rpcs: crate::services::fleet_social::fleet_social_bookmarks::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/inventory_stacking_ops.rs",
-        rpcs: crate::services::inventory_stacking::inventory_stacking_ops::RPCS,
-    },
-    // Track 2C: next disjoint batch of standalone dispatchers and leaf sub-modules.
-    CompiledRpcModule {
-        file: "services/character_skill_ops.rs",
-        rpcs: crate::services::character_skill_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/space_entity_mining.rs",
-        rpcs: crate::services::space_entity_mining::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/contracts_service.rs",
-        rpcs: crate::services::contracts_service::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/map_service.rs",
-        rpcs: crate::services::map_service::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/corp_registry_ops.rs",
-        rpcs: crate::services::corp_registry_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/shipcaster_ops.rs",
-        rpcs: crate::services::shipcaster_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/abyssal_void_mgr.rs",
-        rpcs: crate::services::abyssal_void_mgr::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/market_contracts.rs",
-        rpcs: crate::services::market_contracts::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/wallet_serverops.rs",
-        rpcs: crate::services::wallet_serverops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/notify_emitters_skills_trade_godma.rs",
-        rpcs: crate::services::notify_emitters_skills_trade_godma::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/structure_profiles_directory.rs",
-        rpcs: crate::services::station_structure::structure_profiles_directory::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/structure_profiles_rpc.rs",
-        rpcs: crate::services::station_structure::structure_profiles_rpc::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/structure_upwell_ops.rs",
-        rpcs: crate::services::station_structure::structure_upwell_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/crimewatch_bounty.rs",
-        rpcs: crate::services::combat_crimewatch::crimewatch_bounty::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/combat_wrecks_killmails.rs",
-        rpcs: crate::services::combat_crimewatch::combat_wrecks_killmails::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/character_clones_implants.rs",
-        rpcs: crate::services::character_skills::character_clones_implants::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/character_skills_helpers.rs",
-        rpcs: crate::services::character_skills::character_skills_helpers::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/character_contacts.rs",
-        rpcs: crate::services::character_skills::character_contacts::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_dogma_im.rs",
-        rpcs: crate::services::inventory_fitting::fitting_dogma_im::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_ships_mastery.rs",
-        rpcs: crate::services::inventory_fitting::fitting_ships_mastery::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_containers_ships_ops.rs",
-        rpcs: crate::services::inventory_fitting::fitting_containers_ships_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_fleet_ops.rs",
-        rpcs: crate::services::fleet_social::fleet_social_fleet_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_fleets.rs",
-        rpcs: crate::services::fleet_social::fleet_social_fleets::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_chat_auth_ops.rs",
-        rpcs: crate::services::fleet_social::fleet_social_chat::fleet_social_chat_auth_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_mail.rs",
-        rpcs: crate::services::fleet_social::fleet_social_mail::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/mailing_lists_ops.rs",
-        rpcs: crate::services::fleet_social::fleet_social_mail::mailing_lists_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/space_cyno_filaments.rs",
-        rpcs: crate::services::space_destiny::space_cyno_filaments::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/space_destiny.rs",
-        rpcs: crate::services::space_destiny::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/cluster_macho_misc_services.rs",
-        rpcs: crate::services::cluster_macho_misc_services::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/macho_cluster_mgmt.rs",
-        rpcs: crate::services::macho_cluster_mgmt::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/serverops_cluster.rs",
-        rpcs: crate::services::serverops_cluster::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/market_trading.rs",
-        rpcs: crate::services::market_trading::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/wallet_ledger.rs",
-        rpcs: crate::services::wallet_ledger::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/agents_missions.rs",
-        rpcs: crate::services::agents_missions::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/structure_acl_defense_rules.rs",
-        rpcs: crate::services::structure_acl_defense_rules::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/station_structure.rs",
-        rpcs: crate::services::station_structure::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/social_corp_fleet.rs",
-        rpcs: crate::services::social_corp_fleet::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/social_wars.rs",
-        rpcs: crate::services::social_corp_fleet::social_wars::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_corp_gov.rs",
-        rpcs: crate::services::fleet_social::fleet_social_corp_gov::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_corp_tail_dispatch.rs",
-        rpcs: crate::services::fleet_social::fleet_social_corp_tail_dispatch::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social.rs",
-        rpcs: crate::services::fleet_social::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_chat.rs",
-        rpcs: crate::services::fleet_social::fleet_social_chat::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/character_lifecycle.rs",
-        rpcs: crate::services::character_lifecycle::RPCS,
-    },
-    // Track 2E: remaining disjoint standalone dispatchers and sibling RPCS tables.
-    CompiledRpcModule {
-        file: "services/client_login.rs",
-        rpcs: crate::services::client_login::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/inventory_bound.rs",
-        rpcs: crate::services::inventory_bound::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/character_skills.rs",
-        rpcs: crate::services::character_skills::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/character_gm_tools.rs",
-        rpcs: crate::services::character_skills::character_gm_tools::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pve_special_sites.rs",
-        rpcs: crate::services::pve_special_sites::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/industry_pi.rs",
-        rpcs: crate::services::industry_pi::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/industry_job_queries.rs",
-        rpcs: crate::services::industry_pi::industry_job_queries::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/industry_jobs.rs",
-        rpcs: crate::services::industry_pi::industry_jobs::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/industry_jobs_lifecycle.rs",
-        rpcs: crate::services::industry_pi::industry_jobs::industry_jobs_lifecycle::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_conduit_jump.rs",
-        rpcs: crate::services::inventory_fitting::fitting_cyno_portal::fitting_conduit_jump::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/wallet_services_ext.rs",
-        rpcs: crate::services::wallet_services_ext::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_mining_lasers.rs",
-        rpcs: crate::services::inventory_fitting::fitting_mining_lasers::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fitting_scanners_superweapons.rs",
-        rpcs: crate::services::inventory_fitting::fitting_scanners_superweapons::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/agents_missions_rpc.rs",
-        rpcs: crate::services::agents_missions_rpc::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/inventory_fitting_rpc.rs",
-        rpcs: crate::services::inventory_fitting_rpc::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_corps.rs",
-        rpcs: crate::services::fleet_social::fleet_social_corps::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fleet_social_scanning.rs",
-        rpcs: crate::services::fleet_social::fleet_social_scanning::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/sov_fw_insurgency.rs",
-        rpcs: crate::services::sov_fw_insurgency::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/sov_services.rs",
-        rpcs: crate::services::sov_services::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fw_services.rs",
-        rpcs: crate::services::fw_services::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/fw_insurgency.rs",
-        rpcs: crate::services::sov_fw_insurgency::fw_insurgency::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/account_services.rs",
-        rpcs: crate::services::account_services::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/petitioner_ops.rs",
-        rpcs: crate::services::petitioner_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/auth_cache.rs",
-        rpcs: crate::services::auth_cache::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/space_entity_ops.rs",
-        rpcs: crate::services::space_entity_ops::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/mining_sites.rs",
-        rpcs: crate::services::mining_sites::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/space_warp_jump.rs",
-        rpcs: crate::services::space_destiny::space_warp_jump::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/space_probe_scanning.rs",
-        rpcs: crate::services::space_destiny::space_docking_cloaking::space_probe_scanning::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pve_exploration.rs",
-        rpcs: crate::services::pve_exploration::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pve_hacking_sites.rs",
-        rpcs: crate::services::pve_hacking_sites::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/pve_dungeon_cache.rs",
-        rpcs: crate::services::pve_dungeon_cache::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/combat_crimewatch.rs",
-        rpcs: crate::services::combat_crimewatch::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/combat_legacy_ess.rs",
-        rpcs: crate::services::combat_crimewatch::combat_legacy_ess::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/crimewatch_timers.rs",
-        rpcs: crate::services::combat_crimewatch::crimewatch_timers::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/time_control.rs",
-        rpcs: crate::services::time_control::RPCS,
-    },
-    CompiledRpcModule {
-        file: "quasar_gateway_helpers.rs",
-        rpcs: crate::quasar_gateway::RPCS,
-    },
-];
+/// Per-service-family descriptor exporting all compiled RPC modules owned by that family (`#1681`).
+#[derive(Debug, Clone, Copy)]
+pub struct RpcFamilyDescriptor {
+    /// Canonical service-family name aligned with `#1679` layer / crate boundaries.
+    pub family: &'static str,
+    /// Compiled RPC module slices exported by this service family.
+    pub modules: &'static [CompiledRpcModule],
+}
+
+impl RpcFamilyDescriptor {
+    /// Returns the number of compiled RPC modules exported by this family.
+    #[inline]
+    pub const fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Returns the total number of [`RpcEntry`] rows exported by this family.
+    pub const fn rpc_count(&self) -> usize {
+        let mut i = 0;
+        let mut total = 0;
+        while i < self.modules.len() {
+            total += self.modules[i].rpcs.len();
+            i += 1;
+        }
+        total
+    }
+}
+
+/// Flat slice of all compiled RPC modules concatenated from per-family descriptors (`#1194`, `#1681`).
+///
+/// Sourced from the crate composition root (`crate::DEFAULT_COMPILED_RPC_MODULES`) so
+/// `router/rpc_registry.rs` names zero service modules directly.
+pub const COMPILED_RPC_MODULES: &[CompiledRpcModule] = crate::DEFAULT_COMPILED_RPC_MODULES;
 
 /// Returns the `.rs` paths (relative to `crates/eve-server/src/`) already migrated to `RPCS`.
 pub fn compiled_rpc_module_files() -> Vec<&'static str> {
-    COMPILED_RPC_MODULES.iter().map(|m| m.file).collect()
+    crate::default_rpc_family_descriptors()
+        .iter()
+        .flat_map(|desc| desc.modules.iter().map(|m| m.file))
+        .collect()
 }
 
 /// Returns all `(service, method)` pairs registered in the compiled RPC registry.
@@ -763,24 +303,90 @@ impl Default for RpcRegistry {
 }
 
 impl RpcRegistry {
-    /// Builds the default production registry from [`COMPILED_RPC_MODULES`], enforcing all
+    /// Builds the default production registry from per-family [`RpcFamilyDescriptor`]s, enforcing all
     /// uniqueness and naming invariants at startup.
     pub fn build() -> Self {
         Self::default_compiled()
     }
 
-    /// Builds the default production registry from [`COMPILED_RPC_MODULES`] and marks every
-    /// `(service, method)` pair in [`crate::router::rpc_read_set::READ_ONLY_RPCS`] as [`RpcAccess::Read`].
+    /// Builds the default production registry from `crate::default_rpc_family_descriptors()` and
+    /// marks every `(service, method)` pair in [`crate::router::rpc_read_set::READ_ONLY_RPCS`] as
+    /// [`RpcAccess::Read`].
     pub fn default_compiled() -> Self {
-        let mut reg = Self::try_from_modules_with_reads(
-            COMPILED_RPC_MODULES,
+        Self::from_descriptors_with_reads_and_fault_policy(
+            crate::default_rpc_family_descriptors(),
             crate::router::rpc_read_set::READ_ONLY_RPCS,
+            crate::router::rpc_fault_policy::RPC_FAULT_POLICY_TABLE,
         )
-        .unwrap_or_else(|err| panic!("compiled RPC registry validation failed: {err}"));
-        reg.validate_fault_policy_table(crate::router::rpc_fault_policy::RPC_FAULT_POLICY_TABLE)
+    }
+
+    /// Builds a registry by concatenating per-family [`RpcFamilyDescriptor`]s, panicking loudly
+    /// on duplicate `(service, method)` entries, duplicate module paths, empty family/file names,
+    /// or caller/scene invariant violations (`#1681`).
+    pub fn from_descriptors(descriptors: &[RpcFamilyDescriptor]) -> Self {
+        Self::try_from_descriptors(descriptors)
+            .unwrap_or_else(|err| panic!("compiled RPC registry validation failed: {err}"))
+    }
+
+    /// Builds a production registry from per-family [`RpcFamilyDescriptor`]s, applies `read_only`,
+    /// validates `fault_rules`, and shrinks internal storage, panicking on any invariant violation.
+    pub fn from_descriptors_with_reads_and_fault_policy(
+        descriptors: &[RpcFamilyDescriptor],
+        read_only: &[(&'static str, &'static str)],
+        fault_rules: &[crate::router::rpc_fault_policy::RpcFaultPolicyRule],
+    ) -> Self {
+        let mut reg = Self::try_from_descriptors_with_reads(descriptors, read_only)
+            .unwrap_or_else(|err| panic!("compiled RPC registry validation failed: {err}"));
+        reg.validate_fault_policy_table(fault_rules)
             .unwrap_or_else(|err| panic!("compiled RPC fault policy validation failed: {err}"));
         reg.entries.shrink_to_fit();
         reg
+    }
+
+    /// Builds a registry by concatenating per-family [`RpcFamilyDescriptor`]s, returning `Err` on
+    /// duplicate `(service, method)` entries (within a single family or across families), empty
+    /// family/module paths, duplicate module paths, or caller/scene invariant violations (`#1681`).
+    pub fn try_from_descriptors(descriptors: &[RpcFamilyDescriptor]) -> Result<Self, String> {
+        let mut slices = Vec::new();
+        for descriptor in descriptors {
+            if descriptor.family.trim().is_empty() {
+                return Err("RPC family descriptor has empty family name".to_string());
+            }
+            for module in descriptor.modules {
+                if module.file.trim().is_empty() {
+                    return Err(format!(
+                        "RPC module in family '{}' has empty file path",
+                        descriptor.family
+                    ));
+                }
+                slices.push(module.rpcs);
+            }
+        }
+        let reg = Self::try_from_slices(&slices)?;
+        let mut seen_files = std::collections::HashSet::with_capacity(slices.len());
+        for descriptor in descriptors {
+            for module in descriptor.modules {
+                if !seen_files.insert(module.file) {
+                    return Err(format!(
+                        "duplicate compiled RPC module path across descriptors: {}",
+                        module.file
+                    ));
+                }
+            }
+        }
+        Ok(reg)
+    }
+
+    /// Builds a registry from per-family [`RpcFamilyDescriptor`]s and marks every `(service, method)`
+    /// pair in `read_only` as [`RpcAccess::Read`], rejecting duplicates, missing entries, and
+    /// doubly-declared read-only entries (`#1681`).
+    pub fn try_from_descriptors_with_reads(
+        descriptors: &[RpcFamilyDescriptor],
+        read_only: &[(&'static str, &'static str)],
+    ) -> Result<Self, String> {
+        let mut reg = Self::try_from_descriptors(descriptors)?;
+        Self::apply_read_only_set(&mut reg, read_only)?;
+        Ok(reg)
     }
 
     /// Builds a registry from arbitrary `&'static [RpcEntry]` slices, panicking on duplicates
@@ -900,6 +506,14 @@ impl RpcRegistry {
         read_only: &[(&'static str, &'static str)],
     ) -> Result<Self, String> {
         let mut reg = Self::try_from_slices(slices)?;
+        Self::apply_read_only_set(&mut reg, read_only)?;
+        Ok(reg)
+    }
+
+    fn apply_read_only_set(
+        reg: &mut Self,
+        read_only: &[(&'static str, &'static str)],
+    ) -> Result<(), String> {
         let mut seen_reads = std::collections::HashSet::with_capacity(read_only.len());
         for &(service, method) in read_only {
             if !seen_reads.insert((service, method)) {
@@ -924,7 +538,7 @@ impl RpcRegistry {
             }
             reg.entries[idx].access = RpcAccess::Read;
         }
-        Ok(reg)
+        Ok(())
     }
 
     /// Validates declarative [`crate::router::rpc_fault_policy::RPC_FAULT_POLICY_TABLE`] entries

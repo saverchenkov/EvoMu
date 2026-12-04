@@ -46,6 +46,7 @@ pub mod corp_medals_bulletins;
 pub mod corp_registry_ops;
 pub mod cosmetics_events;
 pub mod cosmetics_ui_ops;
+pub mod descriptors;
 pub mod encounter_surveillance_system;
 pub mod fast_checkout_and_activity;
 #[cfg(any(test, feature = "testkit"))]

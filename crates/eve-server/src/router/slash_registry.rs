@@ -1,11 +1,13 @@
 //! Declarative GM / QA slash-command registry, role policy, single-pass
-//! parser, and central command dispatcher (`#1193`).
+//! parser, and central command dispatcher (`#1193`, `#1681`).
 //!
+//! Each service family exports a [`SlashFamilyDescriptor`] listing its slash
+//! commands (`services/descriptors/`). `SlashRegistry` merges descriptors at
+//! startup (rejecting duplicate command names or aliases), while
 //! `all_remote_slash_commands()`, `remote_slash_commands_for_role()`,
 //! `required_slash_role()`, `slash_command_usage()`,
-//! `format_remote_command_list_reason()`, and `format_slash_help()` are all
-//! derived directly from [`SLASH_COMMAND_REGISTRY`] so advertisement, role
-//! enforcement, usage help, and execution routing stay 1-to-1 in lockstep.
+//! `format_remote_command_list_reason()`, and `format_slash_help()` stay
+//! 1-to-1 in lockstep with [`SLASH_COMMAND_REGISTRY`].
 //!
 //! Track 1 cutover is complete: every row in [`SLASH_COMMAND_REGISTRY`] binds a
 //! mandatory [`SlashHandler`] (`PENDING_SLASH_HANDLER_COUNT == 0`), and all
@@ -14,23 +16,26 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::character_gm_auth_slash as gm_auth_slash;
+use std::collections::HashMap;
+use std::fmt;
+
+use crate::domain::DomainError;
 use eve_machonet::service_roles;
 use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorArg, UserErrorKey};
 
-const ROLE_QA_GM: u64 = service_roles::ROLE_QA | service_roles::ROLE_GM_MASK;
-const ROLE_SPAWN_GM: u64 = service_roles::ROLE_SPAWN | service_roles::ROLE_GM_MASK;
-pub(crate) const ROLE_HIGH_GM: u64 = service_roles::ROLE_GMH
+pub const ROLE_QA_GM: u64 = service_roles::ROLE_QA | service_roles::ROLE_GM_MASK;
+pub const ROLE_SPAWN_GM: u64 = service_roles::ROLE_SPAWN | service_roles::ROLE_GM_MASK;
+pub const ROLE_HIGH_GM: u64 = service_roles::ROLE_GMH
     | service_roles::ROLE_GMS
     | service_roles::ROLE_ADMIN
     | service_roles::ROLE_ROLEADMIN;
-pub(crate) const ROLE_STRUCTURE_GM: u64 =
+pub const ROLE_STRUCTURE_GM: u64 =
     service_roles::ROLE_ADMIN | service_roles::ROLE_GMH | service_roles::ROLE_GML;
-const ROLE_ANY_REMOTE: u64 = service_roles::ROLE_QA
+pub const ROLE_ANY_REMOTE: u64 = service_roles::ROLE_QA
     | service_roles::ROLE_SPAWN
     | service_roles::ROLE_ROLEADMIN
     | service_roles::ROLE_GM_MASK;
-const ROLE_GM: u64 = service_roles::ROLE_GM_MASK;
+pub const ROLE_GM: u64 = service_roles::ROLE_GM_MASK;
 
 /// Shrink-only count of [`SLASH_COMMAND_REGISTRY`] entries still pending migration (`0` after Track 1 Batch 4).
 pub const PENDING_SLASH_HANDLER_COUNT: usize = 0;
@@ -71,6 +76,17 @@ pub enum SlashHandler {
     Async(AsyncSlashHandler),
 }
 
+impl fmt::Debug for SlashHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Sync(_) => "Sync",
+            Self::SyncMut(_) => "SyncMut",
+            Self::Async(_) => "Async",
+        };
+        f.write_str(label)
+    }
+}
+
 /// Result returned by synchronous [`dispatch_slash_command`].
 #[derive(Debug)]
 pub enum SlashDispatchOutcome {
@@ -81,7 +97,7 @@ pub enum SlashDispatchOutcome {
 }
 
 /// Declarative entry in [`SLASH_COMMAND_REGISTRY`].
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct SlashCommandEntry {
     /// Canonical lowercase name WITHOUT leading `'/'`.
     pub name: &'static str,
@@ -103,6 +119,67 @@ pub struct SlashCommandEntry {
     pub handler: SlashHandler,
 }
 
+impl SlashCommandEntry {
+    /// Const constructor for an exact-case slash command entry (`#1193`, `#1681`).
+    #[allow(clippy::too_many_arguments)]
+    pub const fn exact(
+        name: &'static str,
+        aliases: &'static [&'static str],
+        advertised: bool,
+        min_role: u64,
+        usage: &'static str,
+        detailed_usage: Option<&'static str>,
+        description: &'static str,
+        handler: SlashHandler,
+    ) -> Self {
+        Self {
+            name,
+            aliases,
+            advertised,
+            min_role,
+            usage,
+            detailed_usage,
+            description,
+            case_insensitive: false,
+            handler,
+        }
+    }
+
+    /// Const constructor for a case-insensitive slash command entry (`#1193`, `#1681`).
+    #[allow(clippy::too_many_arguments)]
+    pub const fn icase(
+        name: &'static str,
+        aliases: &'static [&'static str],
+        advertised: bool,
+        min_role: u64,
+        usage: &'static str,
+        detailed_usage: Option<&'static str>,
+        description: &'static str,
+        handler: SlashHandler,
+    ) -> Self {
+        Self {
+            name,
+            aliases,
+            advertised,
+            min_role,
+            usage,
+            detailed_usage,
+            description,
+            case_insensitive: true,
+            handler,
+        }
+    }
+}
+
+/// Per-service-family descriptor exporting all GM/QA slash commands owned by that family (`#1681`).
+#[derive(Debug, Clone, Copy)]
+pub struct SlashFamilyDescriptor {
+    /// Canonical service-family name aligned with `#1679` layer / crate boundaries.
+    pub family: &'static str,
+    /// Slash command entries exported by this service family.
+    pub commands: &'static [SlashCommandEntry],
+}
+
 /// Parsed slash command invocation (`cmd.trim()` starting with `'/'`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlashInvocation<'a> {
@@ -118,115 +195,12 @@ pub struct SlashInvocation<'a> {
     pub had_whitespace_after_head: bool,
 }
 
-macro_rules! cmd {
-    ($name:expr, $aliases:expr, $adv:expr, $role:expr, $usage:expr, $detail:expr, $desc:expr, $handler:expr) => {
-        SlashCommandEntry {
-            name: $name,
-            aliases: $aliases,
-            advertised: $adv,
-            min_role: $role,
-            usage: $usage,
-            detailed_usage: $detail,
-            description: $desc,
-            case_insensitive: false,
-            handler: $handler,
-        }
-    };
-}
-
-macro_rules! cmd_icase {
-    ($name:expr, $aliases:expr, $adv:expr, $role:expr, $usage:expr, $detail:expr, $desc:expr, $handler:expr) => {
-        SlashCommandEntry {
-            name: $name,
-            aliases: $aliases,
-            advertised: $adv,
-            min_role: $role,
-            usage: $usage,
-            detailed_usage: $detail,
-            description: $desc,
-            case_insensitive: true,
-            handler: $handler,
-        }
-    };
-}
-
-/// Master declarative slash-command registry (`#1193`).
+/// Master declarative slash-command registry assembled from per-family descriptors (`#1193`, `#1681`).
 ///
-/// Advertised entries are ordered alphabetically to match `ALL_REMOTE_SLASH_COMMANDS`.
-pub const SLASH_COMMAND_REGISTRY: &[SlashCommandEntry] = &[
-    cmd_icase!("achievements", &[], true, ROLE_GM, "/achievements <subcommand>", None, "Grant or inspect character achievements", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_achievements_slash)),
-    cmd_icase!("advancetime", &[], true, ROLE_GM, "/advancetime <seconds>", Some("/advancetime <seconds> - Advance simulation clock"), "Advance simulation clock", SlashHandler::Async(crate::services::notify_emitters_character_services::dispatch_advancetime_slash)),
-    cmd!("autotidi", &[], true, ROLE_GM, "/autotidi <threshold|off>", None, "Configure automatic Time Dilation threshold", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_autotidi_slash)),
-    cmd!("backintime", &[], true, ROLE_GM, "/backintime [me]", Some("/backintime [me] - Reset trained skills and queue back to racial starter profile"), "Reset trained skills and queue back to racial starter profile", SlashHandler::Sync(crate::services::gm_soak_commands::dispatch_backintime_slash)),
-    cmd!("ban", &[], true, ROLE_GM, "/ban <account_id> [duration_seconds] [reason]", Some("/ban <account_id> [duration_seconds] [reason] - Ban account"), "Ban account", SlashHandler::Sync(gm_auth_slash::dispatch_ban_slash)),
-    cmd_icase!("campaign", &[], true, ROLE_GM, "/campaign <subcommand>", None, "Manage seasonal / live campaigns", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_campaign_slash)),
-    cmd_icase!("chatban", &[], true, ROLE_GM, "/chatban <characterID> [minutes] [reason]", None, "Mute character from chat channels", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_chatban_slash)),
-    cmd_icase!("chatunban", &[], true, ROLE_GM, "/chatunban <characterID>", None, "Remove chat ban from character", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_chatunban_slash)),
-    cmd_icase!("cleartimers", &[], true, ROLE_GM, "/cleartimers", Some("/cleartimers - Clear active admin timers"), "Clear active admin timers", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_cleartimers_slash)),
-    cmd_icase!("completeindustry", &[], true, ROLE_GM, "/completeindustry [charID]", Some("/finishjobs [charID] - Finish active industry jobs"), "Finish active industry jobs", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_completeindustry_slash)),
-    cmd_icase!("completeskills", &[], true, ROLE_GM, "/completeskills [charID]", Some("/completeskills [charID] - Finish active skill training queue"), "Finish active skill training queue", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_completeskills_slash)),
-    cmd!("contact", &[], true, ROLE_GM, "/contact <entityID> [standing]", None, "Set contact standing towards character, corp, or alliance", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_contact_slash)),
-    cmd!("createccpevent", &[], true, ROLE_HIGH_GM, "/createccpevent <dateTime> <duration> <importance> <title> [| <description>]", None, "Broadcast a CCP calendar event notice", SlashHandler::Sync(gm_auth_slash::dispatch_createccpevent_slash)),
-    cmd!("createitem", &[], true, ROLE_GM, "/createitem [me|<characterID>] <typeID> [quantity]", Some("/giveitem [me|<characterID>] <typeID> [quantity] | /createitem [me|<characterID>] <typeID> [quantity] - Spawn item into docked hangar or active ship cargo"), "Spawn item into docked hangar or active ship cargo", SlashHandler::Sync(gm_auth_slash::dispatch_giveitem_slash)),
-    cmd!("deadwarp", &[], true, ROLE_GM, "/deadwarp [status|stop]", Some("/deadwarp [status|stop] - Warp ship to deterministic safe anchor ~2 AU off-grid and return"), "Warp ship to deterministic safe anchor ~2 AU off-grid and return", SlashHandler::Async(crate::services::gm_soak_commands::dispatch_deadwarp_slash)),
-    cmd!("despawn", &[], true, ROLE_SPAWN_GM, "/despawn <entityID>", Some("/unspawn <entityID> - Remove spawned space entity"), "Remove spawned space entity", SlashHandler::Async(crate::services::character_skills::character_gm_tools::dispatch_unspawn_slash)),
-    cmd!("downtime", &[], true, ROLE_GM, "/downtime [seconds]", None, "Inspect or adjust server downtime countdown", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_downtime_slash)),
-    cmd!("energy", &[], true, ROLE_GM, "/energy [charID|shipID] <amount>", None, "Set ship capacitor energy", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_energy_slash)),
-    cmd_icase!("fastcheckout", &[], true, ROLE_GM, "/fastcheckout [itemID]", None, "Fast checkout market/NES fulfillment", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_fastcheckout_slash)),
-    cmd_icase!("fastforward", &[], true, ROLE_GM, "/fastforward <seconds>", Some("/advancetime <seconds> - Advance simulation clock"), "Advance simulation clock", SlashHandler::Async(crate::services::notify_emitters_character_services::dispatch_advancetime_slash)),
-    cmd_icase!("ff", &[], true, ROLE_GM, "/ff <seconds>", Some("/advancetime <seconds> - Advance simulation clock"), "Advance simulation clock", SlashHandler::Async(crate::services::notify_emitters_character_services::dispatch_advancetime_slash)),
-    cmd_icase!("finishjobs", &[], true, ROLE_GM, "/finishjobs [charID]", Some("/finishjobs [charID] - Finish active industry jobs"), "Finish active industry jobs", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_completeindustry_slash)),
-    cmd_icase!("finishskills", &[], true, ROLE_GM, "/finishskills [charID]", Some("/completeskills [charID] - Finish active skill training queue"), "Finish active skill training queue", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_completeskills_slash)),
-    cmd_icase!("finishstructure", &[], true, ROLE_GM, "/finishstructure [structureID]", Some("/finishstructure [structureID] - Finish structure timer"), "Finish structure timer", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_upwelltimer_slash)),
-    cmd!("fit", &[], true, ROLE_GM, "/fit <typeID> [slot]", Some("/fit <typeID> [slot] - Fit a module or rig onto active ship"), "Fit a module or rig onto active ship", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_fit_slash)),
-    cmd_icase!("fwcapture", &[], true, ROLE_GM, "/fwcapture <solarSystemID> [factionID]", None, "Advance Factional Warfare system capture state", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_fwcapture_slash)),
-    cmd!("getattr", &[], true, ROLE_QA_GM, "/getattr [me|<itemID>] <attribute>", Some("/getattr [me|<itemID>] <attribute> - Read dogma attribute on ship or item"), "Read dogma attribute on ship or item", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_getattr_slash)),
-    cmd!("giveisk", &[], true, ROLE_GM, "/giveisk [me|<characterID>] <amount>", Some("/giveisk [me|<characterID>] <amount> - Add positive integer ISK to wallet"), "Add positive integer ISK to wallet", SlashHandler::Sync(gm_auth_slash::dispatch_giveisk_slash)),
-    cmd!("giveitem", &[], true, ROLE_GM, "/giveitem [me|<characterID>] <typeID> [quantity]", Some("/giveitem [me|<characterID>] <typeID> [quantity] | /createitem [me|<characterID>] <typeID> [quantity] - Spawn item into docked hangar or active ship cargo"), "Spawn item into docked hangar or active ship cargo", SlashHandler::Sync(gm_auth_slash::dispatch_giveitem_slash)),
-    cmd!("giveskill", &[], true, ROLE_GM, "/giveskill [me|<characterID>] <typeID> <0-5>", Some("/setskill [me|<characterID>] <typeID> <0-5> - Set character skill level"), "Set character skill level", SlashHandler::Sync(gm_auth_slash::dispatch_setskill_slash)),
-    cmd!("heal", &[], true, ROLE_GM, "/heal [targetID]", Some("/heal [targetID] - Restore shield, armor, hull, and capacitor"), "Restore shield, armor, hull, and capacitor", SlashHandler::Async(gm_auth_slash::dispatch_heal_slash)),
-    cmd!("help", &[], true, ROLE_GM, "/help [command]", Some("/help [command] - List available slash commands or show usage for a command"), "List available slash commands or show usage for a command", SlashHandler::Sync(gm_auth_slash::dispatch_help_slash)),
-    cmd_icase!("industrytimer", &[], true, ROLE_GM, "/industrytimer [charID]", Some("/finishjobs [charID] - Finish active industry jobs"), "Finish active industry jobs", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_completeindustry_slash)),
-    cmd!("kick", &[], true, ROLE_GM, "/kick <account_id> [reason]", Some("/kick <account_id> [reason] - Disconnect active account sessions"), "Disconnect active account sessions", SlashHandler::Sync(gm_auth_slash::dispatch_kick_slash)),
-    cmd!("kill", &[], true, ROLE_GM, "/kill <entityID>", Some("/kill <entityID> - Destroy ship or space entity"), "Destroy ship or space entity", SlashHandler::Async(crate::services::character_skills::character_gm_tools::dispatch_kill_slash)),
-    cmd!("load", &[], true, ROLE_GM, "/load [me|<targetID>] <typeID> [quantity]", Some("/load [me|<targetID>] <typeID> [quantity] - Spawn item into active ship cargo or hangar"), "Spawn item into active ship cargo or hangar", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_load_slash)),
-    cmd!("location", &[], true, ROLE_QA_GM, "/location [characterID]", Some("/location [characterID] - Show character location and coordinates"), "Show character location and coordinates", SlashHandler::Async(crate::services::character_skills::character_gm_tools::dispatch_location_slash)),
-    cmd!("moveme", &[], true, ROLE_QA_GM, "/moveme [systemID|stationID]", Some("/tr [me|<characterID>] <solarSystemID|stationID> [noblock] - Move to system or station"), "Move to system or station", SlashHandler::Async(gm_auth_slash::dispatch_teleport_slash)),
-    cmd!("online", &[], true, ROLE_QA_GM, "/online [moduleID|all]", Some("/online [moduleID|all] - Online fitted modules"), "Online fitted modules", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_online_slash)),
-    cmd!("operation", &[], true, ROLE_GM, "/operation <deactivate|replay|skip|reset_progress|reload_fsd|reveal_ui> ...", None, "Manage AIR NPE / Operations state", SlashHandler::Sync(crate::services::notify_emitters_operations_nodegraph::dispatch_operation_slash)),
-    cmd!("pd", &[], true, ROLE_GM, "/pd <config|consensus|bonus> ...", None, "Manage Project Discovery progression", SlashHandler::Sync(crate::services::project_discovery::dispatch_pd_slash)),
-    cmd!("reinforce", &[], true, ROLE_GM, "/reinforce <nodeID>", None, "Request solar system node reinforcement", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_reinforce_slash)),
-    cmd!("role", &[], true, ROLE_HIGH_GM, "/role <account_id> <role_mask|name>", Some("/role <account_id> <role_mask|name> - Set account service role mask"), "Set account service role mask", SlashHandler::SyncMut(gm_auth_slash::dispatch_role_slash)),
-    cmd!("season", &[], true, ROLE_GM, "/season <addpoints|completechallenge|reset> ...", None, "Manage Seasonal Progression / Agency points", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_season_slash)),
-    cmd!("secstatus", &[], true, ROLE_GM, "/secstatus [charID] <value>", None, "Set character security status", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_secstatus_slash)),
-    cmd!("session", &[], true, ROLE_GM, "/session | /session ledger <character|me> [limit]", Some("/session | /session ledger <character|me> [limit] - Inspect session dict, wire state, and outbound ledger"), "Inspect session dict, wire state, and outbound ledger", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_session_slash)),
-    cmd!("setattr", &[], true, ROLE_GM, "/setattr [me|<itemID>] <attribute> <value>", Some("/setattr [me|<itemID>] <attribute> <value> - Set dogma attribute"), "Set dogma attribute", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_setattr_slash)),
-    cmd!("setomega", &[], true, ROLE_GM, "/setomega <userID> <until_unix>", Some("/setomega <userID> <until_unix> - Set Omega clone expiration timestamp"), "Set Omega clone expiration timestamp", SlashHandler::Sync(crate::services::account_services::dispatch_account_slash)),
-    cmd!("setskill", &[], true, ROLE_GM, "/setskill [me|<characterID>] <typeID> <0-5>", Some("/setskill [me|<characterID>] <typeID> <0-5> - Set character skill level"), "Set character skill level", SlashHandler::Sync(gm_auth_slash::dispatch_setskill_slash)),
-    cmd!("setunderage", &[], true, ROLE_GM, "/setunderage <userID> <1|true|0|false>", Some("/setunderage <userID> <1|true|0|false> - Set account underage flag"), "Set account underage flag", SlashHandler::Sync(crate::services::account_services::dispatch_account_slash)),
-    cmd_icase!("shutdown", &[], true, ROLE_GM, "/shutdown [seconds|cancel]", None, "Schedule or cancel cluster shutdown", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_shutdown_slash)),
-    cmd!("soak", &[], true, ROLE_GM, "/soak logi <count|status|stop>", Some("/soak logi <count|status|stop> - Spawn or manage NPC logistics soak ring around GM ship"), "Spawn or manage NPC logistics soak ring around GM ship", SlashHandler::Async(crate::services::gm_soak_commands::dispatch_soak_slash)),
-    cmd!("spawn", &[], true, ROLE_SPAWN_GM, "/spawn [me|<characterID>] <typeID> [qty]", Some("/spawn [me|<characterID>] <typeID> [qty] | /spawnnpc [me|<characterID>] <typeID> - Spawn NPC/entity in system"), "Spawn entity or NPC in system", SlashHandler::Async(crate::services::character_skills::character_gm_tools::dispatch_spawn_slash)),
-    cmd_icase!("spawnanomaly", &[], true, ROLE_GM, "/spawnanomaly [type]", None, "Spawn cosmic anomaly in current solar system", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_spawnanomaly_slash)),
-    cmd!("spawnnpc", &[], true, ROLE_SPAWN_GM, "/spawnnpc [me|<characterID>] <typeID>", Some("/spawn [me|<characterID>] <typeID> [qty] | /spawnnpc [me|<characterID>] <typeID> - Spawn NPC/entity in system"), "Spawn NPC entity in system", SlashHandler::Async(gm_auth_slash::dispatch_spawnnpc_slash)),
-    cmd!("spawnwreck", &[], true, ROLE_GM, "/spawnwreck <typeID> [count]", Some("/spawnwreck <typeID> [count] - Spawn lootable wrecks with deterministic salvage and hull materials"), "Spawn lootable wrecks with deterministic salvage and hull materials", SlashHandler::Async(crate::services::character_skills::character_gm_tools::dispatch_spawnwreck_slash)),
-    cmd!("standing", &[], true, ROLE_GM, "/standing <entityID> [value]", None, "Set contact standing towards character, corp, or alliance", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_contact_slash)),
-    cmd_icase!("structure", &[], true, ROLE_STRUCTURE_GM, "/structure <subcommand> <structureID> ...", None, "Manage Upwell structure state and timers", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_structure_slash)),
-    cmd_icase!("structuretimer", &[], true, ROLE_GM, "/structuretimer [structureID]", Some("/finishstructure [structureID] - Finish structure timer"), "Finish structure timer", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_upwelltimer_slash)),
-    cmd!("survey", &[], true, ROLE_QA_GM, "/survey <schedule|activate|complete> ...", None, "Manage player survey status", SlashHandler::Sync(crate::services::operations_survey_handlers::dispatch_survey_slash)),
-    cmd!("suspend", &[], true, ROLE_GM, "/suspend <account_id> <duration_seconds> [reason]", Some("/suspend <account_id> <duration_seconds> [reason] - Temporarily suspend account"), "Temporarily suspend account", SlashHandler::Sync(gm_auth_slash::dispatch_suspend_slash)),
-    cmd!("sysjunkclear", &[], true, ROLE_GM, "/sysjunkclear", Some("/sysjunkclear - Purge wrecks, jetcans, and expired deployables in current solar system"), "Purge wrecks, jetcans, and expired deployables in current solar system", SlashHandler::Async(crate::services::gm_soak_commands::dispatch_sysjunkclear_slash)),
-    cmd!("teleport", &[], true, ROLE_GM, "/teleport [me|<characterID>] <solarSystemID|stationID> [noblock]", Some("/tr [me|<characterID>] <solarSystemID|stationID> [noblock] - Move to system or station"), "Move to system or station", SlashHandler::Async(gm_auth_slash::dispatch_teleport_slash)),
-    cmd!("tidi", &[], true, ROLE_GM, "/tidi [factor]", None, "Inspect or set solar system Time Dilation factor", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_tidi_slash)),
-    cmd!("tr", &[], true, ROLE_GM, "/tr [me|<characterID>] <solarSystemID|stationID> [noblock]", Some("/tr [me|<characterID>] <solarSystemID|stationID> [noblock] - Move to system or station"), "Move to system or station", SlashHandler::Async(gm_auth_slash::dispatch_teleport_slash)),
-    cmd_icase!("trainskills", &[], true, ROLE_GM, "/trainskills [charID]", Some("/completeskills [charID] - Finish active skill training queue"), "Finish active skill training queue", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_completeskills_slash)),
-    cmd!("translocate", &[], true, ROLE_QA_GM, "/translocate [me|<characterID>] <solarSystemID|stationID> [noblock]", Some("/tr [me|<characterID>] <solarSystemID|stationID> [noblock] - Move to system or station"), "Move to system or station", SlashHandler::Async(gm_auth_slash::dispatch_teleport_slash)),
-    cmd!("unban", &[], true, ROLE_GM, "/unban <account_id>", Some("/unban <account_id> - Remove account ban"), "Remove account ban", SlashHandler::Sync(gm_auth_slash::dispatch_unban_slash)),
-    cmd!("unspawn", &[], true, ROLE_SPAWN_GM, "/unspawn <entityID>", Some("/unspawn <entityID> - Remove spawned space entity"), "Remove spawned space entity", SlashHandler::Async(crate::services::character_skills::character_gm_tools::dispatch_unspawn_slash)),
-    cmd!("unsuspend", &[], true, ROLE_GM, "/unsuspend <account_id>", Some("/unsuspend <account_id> - Remove account suspension"), "Remove account suspension", SlashHandler::Sync(gm_auth_slash::dispatch_unsuspend_slash)),
-    cmd_icase!("upwelltimer", &[], true, ROLE_GM, "/upwelltimer [structureID]", Some("/finishstructure [structureID] - Finish structure timer"), "Finish structure timer", SlashHandler::Sync(crate::services::notify_emitters_character_services::dispatch_upwelltimer_slash)),
-    cmd!("whoami", &[], true, ROLE_QA_GM, "/whoami", Some("/whoami - Show current session character, corp, location, ship, and role"), "Show current session character, corp, location, ship, and role", SlashHandler::Sync(crate::services::character_skills::character_gm_tools::dispatch_whoami_slash)),
-];
+/// Sourced from the crate composition root (`crate::DEFAULT_SLASH_COMMAND_ENTRIES`) so
+/// `router/slash_registry.rs` names zero service modules directly. Advertised entries are
+/// ordered alphabetically to match `ALL_REMOTE_SLASH_COMMANDS`.
+pub const SLASH_COMMAND_REGISTRY: &[SlashCommandEntry] = crate::DEFAULT_SLASH_COMMAND_ENTRIES;
 
 const fn count_advertised(entries: &[SlashCommandEntry]) -> usize {
     let mut i = 0;
@@ -296,51 +270,261 @@ pub fn is_slash_list_query(cmd: &str) -> bool {
     cmd.trim() == "/"
 }
 
-/// Looks up a registry entry by exact command head (preserving case-sensitivity parity with
-/// `required_slash_role`). Accepts either `"/whoami"` or `"whoami"`.
-pub fn lookup_slash_entry(cmd: &str) -> Option<&'static SlashCommandEntry> {
-    let head = if let Some(inv) = parse_slash_invocation(cmd) {
-        inv.head_raw
-    } else {
-        let trimmed = cmd.trim();
-        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        &trimmed[..end]
-    };
-    if head.is_empty() {
-        return None;
-    }
-    SLASH_COMMAND_REGISTRY
-        .iter()
-        .find(|entry| entry.name == head || entry.aliases.contains(&head))
-}
-
-/// Looks up a registry entry case-insensitively on command head (accepting with or without `'/'`).
-pub fn lookup_slash_entry_icase(cmd: &str) -> Option<&'static SlashCommandEntry> {
-    let head = if let Some(inv) = parse_slash_invocation(cmd) {
-        inv.head_raw
-    } else {
-        let trimmed = cmd.trim();
-        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        &trimmed[..end]
-    };
-    if head.is_empty() {
-        return None;
-    }
-    SLASH_COMMAND_REGISTRY.iter().find(|entry| {
-        entry.name.eq_ignore_ascii_case(head)
-            || entry
-                .aliases
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(head))
-    })
-}
-
-/// Returns the required role bitmask for `cmd`, derived directly from [`SLASH_COMMAND_REGISTRY`].
+/// Compiled O(1) slash-command registry assembled from per-family [`SlashFamilyDescriptor`]s (`#1681`).
 ///
-/// Matches legacy `auth_cache::required_slash_role` semantics:
-/// - Bare `"/"` requires `ROLE_ANY_REMOTE`.
-/// - Empty or unrecognized casing/command defaults to `service_roles::ROLE_GM_MASK`.
-pub fn required_slash_role(cmd: &str) -> u64 {
+/// Validates uniqueness of canonical command names and aliases (case-insensitively) across
+/// every descriptor, maintains alphabetically sorted advertised command names, and dispatches
+/// directly through [`SlashHandler`] function pointers with zero `dyn` overhead.
+#[derive(Debug, Clone)]
+pub struct SlashRegistry {
+    entries: Vec<SlashCommandEntry>,
+    advertised_names: Vec<&'static str>,
+    by_exact_head: HashMap<&'static str, usize>,
+    by_lower_head: HashMap<String, usize>,
+}
+
+impl Default for SlashRegistry {
+    fn default() -> Self {
+        Self::default_compiled()
+    }
+}
+
+impl SlashRegistry {
+    /// Builds the default production slash registry from `crate::default_slash_family_descriptors()`.
+    pub fn default_compiled() -> Self {
+        Self::from_descriptors(crate::default_slash_family_descriptors())
+    }
+
+    /// Builds a slash registry by concatenating per-family [`SlashFamilyDescriptor`]s, panicking
+    /// loudly on duplicate command names/aliases or invalid metadata (`#1681`).
+    pub fn from_descriptors(descriptors: &[SlashFamilyDescriptor]) -> Self {
+        Self::try_from_descriptors(descriptors)
+            .unwrap_or_else(|err| panic!("compiled slash registry validation failed: {err}"))
+    }
+
+    /// Builds a slash registry by concatenating per-family [`SlashFamilyDescriptor`]s, returning
+    /// `Err` on duplicate command names or aliases (within a family or across families), empty
+    /// family/usage/description fields, or malformed command names (`#1681`).
+    pub fn try_from_descriptors(descriptors: &[SlashFamilyDescriptor]) -> Result<Self, String> {
+        let total_len: usize = descriptors.iter().map(|d| d.commands.len()).sum();
+        let mut entries = Vec::with_capacity(total_len);
+        let mut advertised_names = Vec::with_capacity(total_len);
+        let mut by_exact_head: HashMap<&'static str, usize> = HashMap::with_capacity(total_len);
+        let mut by_lower_head: HashMap<String, usize> = HashMap::with_capacity(total_len);
+
+        for descriptor in descriptors {
+            if descriptor.family.trim().is_empty() {
+                return Err("slash family descriptor has empty family name".to_string());
+            }
+            for &entry in descriptor.commands {
+                if entry.name.is_empty()
+                    || entry.name.starts_with('/')
+                    || entry.name.chars().any(char::is_whitespace)
+                    || entry.name.chars().any(|c| c.is_ascii_uppercase())
+                {
+                    return Err(format!(
+                        "invalid canonical slash command name {:?} in family '{}'",
+                        entry.name, descriptor.family
+                    ));
+                }
+                if entry.usage.trim().is_empty() {
+                    return Err(format!(
+                        "slash command '{}' in family '{}' has empty usage",
+                        entry.name, descriptor.family
+                    ));
+                }
+                if entry.description.trim().is_empty() {
+                    return Err(format!(
+                        "slash command '{}' in family '{}' has empty description",
+                        entry.name, descriptor.family
+                    ));
+                }
+                let lower_name = entry.name.to_ascii_lowercase();
+                if by_lower_head.contains_key(&lower_name) {
+                    return Err(format!(
+                        "duplicate slash command registration: '{}'",
+                        entry.name
+                    ));
+                }
+                let idx = entries.len();
+                entries.push(entry);
+                by_exact_head.insert(entry.name, idx);
+                by_lower_head.insert(lower_name, idx);
+                if entry.advertised {
+                    advertised_names.push(entry.name);
+                }
+
+                for &alias in entry.aliases {
+                    if alias.is_empty()
+                        || alias.starts_with('/')
+                        || alias.chars().any(char::is_whitespace)
+                    {
+                        return Err(format!(
+                            "invalid slash command alias {:?} on '{}' in family '{}'",
+                            alias, entry.name, descriptor.family
+                        ));
+                    }
+                    let lower_alias = alias.to_ascii_lowercase();
+                    if by_lower_head.contains_key(&lower_alias) {
+                        return Err(format!(
+                            "duplicate slash command alias '{}' on '{}'",
+                            alias, entry.name
+                        ));
+                    }
+                    by_exact_head.insert(alias, idx);
+                    by_lower_head.insert(lower_alias, idx);
+                }
+            }
+        }
+
+        advertised_names.sort_unstable();
+        entries.shrink_to_fit();
+        advertised_names.shrink_to_fit();
+
+        Ok(Self {
+            entries,
+            advertised_names,
+            by_exact_head,
+            by_lower_head,
+        })
+    }
+
+    /// Returns all registered slash command entries.
+    #[inline]
+    pub fn all_entries(&self) -> &[SlashCommandEntry] {
+        &self.entries
+    }
+
+    /// Returns all advertised slash command names in sorted alphabetical order.
+    #[inline]
+    pub fn all_remote_slash_commands(&self) -> &[&'static str] {
+        &self.advertised_names
+    }
+
+    /// Looks up a command entry by exact command head (accepting with or without `'/'`).
+    #[inline]
+    pub fn lookup_entry(&self, cmd: &str) -> Option<&SlashCommandEntry> {
+        let head = extract_slash_head(cmd)?;
+        let idx = self.by_exact_head.get(head)?;
+        self.entries.get(*idx)
+    }
+
+    /// Looks up a command entry case-insensitively on command head (accepting with or without `'/'`).
+    #[inline]
+    pub fn lookup_entry_icase(&self, cmd: &str) -> Option<&SlashCommandEntry> {
+        let head = extract_slash_head(cmd)?;
+        let idx = self.by_lower_head.get(&head.to_ascii_lowercase())?;
+        self.entries.get(*idx)
+    }
+
+    /// Returns the required role bitmask for `cmd` against this assembled registry.
+    pub fn required_slash_role(&self, cmd: &str) -> u64 {
+        required_slash_role_with(
+            cmd,
+            |c| self.lookup_entry(c),
+            |c| self.lookup_entry_icase(c),
+        )
+    }
+
+    /// Returns all advertised slash command names permitted for `role`.
+    pub fn remote_slash_commands_for_role(&self, role: u64) -> Vec<&'static str> {
+        remote_slash_commands_for_role_with(
+            role,
+            self.all_remote_slash_commands(),
+            |c| self.required_slash_role(c),
+        )
+    }
+
+    /// Formats the `SlashError` remote command list message (`"Commands: [...]"`).
+    pub fn format_remote_command_list_reason(&self, role: u64) -> String {
+        format_remote_command_list_reason_from(self.remote_slash_commands_for_role(role))
+    }
+
+    /// Returns the detailed usage string for command `name` (with or without leading `'/'`).
+    pub fn slash_command_usage(&self, name: &str) -> Option<&'static str> {
+        self.lookup_entry_icase(name).and_then(|e| e.detailed_usage)
+    }
+
+    /// Formats `/help` output for `role`, optionally scoped to a specific `topic`.
+    pub fn format_slash_help(&self, role: u64, topic: Option<&str>) -> String {
+        format_slash_help_with(
+            role,
+            topic,
+            self.all_remote_slash_commands(),
+            |r| self.remote_slash_commands_for_role(r),
+            |n| self.slash_command_usage(n),
+        )
+    }
+
+    /// Synchronously dispatches a slash command against this assembled registry.
+    pub fn dispatch_slash_command(
+        &self,
+        ctx: &crate::router::ServerContext,
+        session: &eve_machonet::SessionState,
+        service: &str,
+        args: &[PyRep],
+    ) -> SlashDispatchOutcome {
+        let cmd = extract_slash_arg(args);
+        let prepared = prepare_slash_dispatch_with(
+            ctx,
+            session,
+            service,
+            cmd,
+            |h| self.lookup_entry(h),
+            |h| self.lookup_entry_icase(h),
+            |c| self.required_slash_role(c),
+            |r| self.format_remote_command_list_reason(r),
+        );
+        execute_prepared_slash_sync(ctx, session, prepared)
+    }
+
+    /// Asynchronously dispatches a slash command against this assembled registry.
+    pub async fn dispatch_slash_command_async(
+        &self,
+        ctx: &crate::router::ServerContext,
+        session: &mut eve_machonet::SessionState,
+        service: &str,
+        args: &[PyRep],
+    ) -> Result<PyRep, BridgeRpcError> {
+        let cmd = extract_slash_arg(args);
+        let prepared = prepare_slash_dispatch_with(
+            ctx,
+            session,
+            service,
+            cmd,
+            |h| self.lookup_entry(h),
+            |h| self.lookup_entry_icase(h),
+            |c| self.required_slash_role(c),
+            |r| self.format_remote_command_list_reason(r),
+        );
+        execute_prepared_slash_async(ctx, session, prepared).await
+    }
+}
+
+fn extract_slash_head(cmd: &str) -> Option<&str> {
+    let head = if let Some(inv) = parse_slash_invocation(cmd) {
+        inv.head_raw
+    } else {
+        let trimmed = cmd.trim();
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        &trimmed[..end]
+    };
+    (!head.is_empty()).then_some(head)
+}
+
+fn extract_slash_arg(args: &[PyRep]) -> &str {
+    crate::router::rpc_args::RpcArgs::positional(args)
+        .get_raw(0, "cmd")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .trim()
+}
+
+fn required_slash_role_with<'a>(
+    cmd: &str,
+    lookup_exact: impl Fn(&str) -> Option<&'a SlashCommandEntry>,
+    lookup_icase: impl Fn(&str) -> Option<&'a SlashCommandEntry>,
+) -> u64 {
     let trimmed = cmd.trim();
     if trimmed == "/" {
         return ROLE_ANY_REMOTE;
@@ -351,13 +535,13 @@ pub fn required_slash_role(cmd: &str) -> u64 {
     if inv.head_raw.is_empty() {
         return ROLE_ANY_REMOTE;
     }
-    if let Some(entry) = lookup_slash_entry(trimmed) {
+    if let Some(entry) = lookup_exact(trimmed) {
         return entry.min_role;
     }
     // Preserve exact-case semantics for commands broader than `ROLE_GM_MASK` (e.g.
     // `/WHOAMI` -> `ROLE_GM_MASK`), while preventing case variations such as `/STRUCTURE`
     // from weakening commands restricted to a narrower GM role subset.
-    if let Some(icase_entry) = lookup_slash_entry_icase(trimmed) {
+    if let Some(icase_entry) = lookup_icase(trimmed) {
         if (icase_entry.min_role & service_roles::ROLE_GM_MASK) != service_roles::ROLE_GM_MASK {
             return icase_entry.min_role;
         }
@@ -365,43 +549,40 @@ pub fn required_slash_role(cmd: &str) -> u64 {
     service_roles::ROLE_GM_MASK
 }
 
-/// Returns all advertised slash command names permitted for `role`, derived from [`SLASH_COMMAND_REGISTRY`].
-pub fn remote_slash_commands_for_role(role: u64) -> Vec<&'static str> {
-    all_remote_slash_commands()
+fn remote_slash_commands_for_role_with(
+    role: u64,
+    all_advertised: &[&'static str],
+    required_role: impl Fn(&str) -> u64,
+) -> Vec<&'static str> {
+    all_advertised
         .iter()
         .copied()
         .filter(|name| {
             let with_slash = format!("/{name}");
-            (role & required_slash_role(&with_slash)) != 0
+            (role & required_role(&with_slash)) != 0
         })
         .collect()
 }
 
-/// Formats the `SlashError` remote command list message (`"Commands: [...]"`).
-pub fn format_remote_command_list_reason(role: u64) -> String {
-    let quoted: Vec<String> = remote_slash_commands_for_role(role)
-        .into_iter()
-        .map(|cmd| format!("'{cmd}'"))
-        .collect();
+fn format_remote_command_list_reason_from(cmds: Vec<&'static str>) -> String {
+    let quoted: Vec<String> = cmds.into_iter().map(|cmd| format!("'{cmd}'")).collect();
     format!("Commands: [{}]", quoted.join(", "))
 }
 
-/// Returns the detailed usage string for command `name` (with or without leading `'/'`),
-/// preserving legacy `slash_command_usage` semantics.
-pub fn slash_command_usage(name: &str) -> Option<&'static str> {
-    lookup_slash_entry_icase(name).and_then(|e| e.detailed_usage)
-}
-
-/// Formats `/help` output for `role`, optionally scoped to a specific `topic`,
-/// preserving full parity with legacy `/help` and `/help <cmd>` responses.
-pub fn format_slash_help(role: u64, topic: Option<&str>) -> String {
-    let cmds = remote_slash_commands_for_role(role);
+fn format_slash_help_with(
+    role: u64,
+    topic: Option<&str>,
+    all_advertised: &[&'static str],
+    for_role: impl Fn(u64) -> Vec<&'static str>,
+    usage_lookup: impl Fn(&str) -> Option<&'static str>,
+) -> String {
+    let cmds = for_role(role);
     let normalized = topic
         .map(|raw| raw.trim().trim_start_matches('/').to_ascii_lowercase())
         .filter(|name| !name.is_empty());
     if let Some(name) = normalized {
         if !cmds.contains(&name.as_str()) {
-            if all_remote_slash_commands().contains(&name.as_str()) {
+            if all_advertised.contains(&name.as_str()) {
                 return format!(
                     "/{name}: requires a higher role than your current session role. Use /help to list available commands."
                 );
@@ -410,7 +591,7 @@ pub fn format_slash_help(role: u64, topic: Option<&str>) -> String {
                 "Unknown slash command '/{name}'. Use /help to list available commands."
             );
         }
-        if let Some(usage) = slash_command_usage(&name) {
+        if let Some(usage) = usage_lookup(&name) {
             return usage.to_string();
         }
         return format!(
@@ -428,8 +609,65 @@ pub fn format_slash_help(role: u64, topic: Option<&str>) -> String {
     )
 }
 
-fn slash_list_error(role: u64) -> BridgeRpcError {
-    let reason = format_remote_command_list_reason(role);
+/// Looks up a registry entry by exact command head (preserving case-sensitivity parity with
+/// `required_slash_role`). Accepts either `"/whoami"` or `"whoami"`.
+pub fn lookup_slash_entry(cmd: &str) -> Option<&'static SlashCommandEntry> {
+    let head = extract_slash_head(cmd)?;
+    SLASH_COMMAND_REGISTRY
+        .iter()
+        .find(|entry| entry.name == head || entry.aliases.contains(&head))
+}
+
+/// Looks up a registry entry case-insensitively on command head (accepting with or without `'/'`).
+pub fn lookup_slash_entry_icase(cmd: &str) -> Option<&'static SlashCommandEntry> {
+    let head = extract_slash_head(cmd)?;
+    SLASH_COMMAND_REGISTRY.iter().find(|entry| {
+        entry.name.eq_ignore_ascii_case(head)
+            || entry
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(head))
+    })
+}
+
+/// Returns the required role bitmask for `cmd`, derived directly from [`SLASH_COMMAND_REGISTRY`].
+///
+/// Matches legacy `auth_cache::required_slash_role` semantics:
+/// - Bare `"/"` requires `ROLE_ANY_REMOTE`.
+/// - Empty or unrecognized casing/command defaults to `service_roles::ROLE_GM_MASK`.
+pub fn required_slash_role(cmd: &str) -> u64 {
+    required_slash_role_with(cmd, lookup_slash_entry, lookup_slash_entry_icase)
+}
+
+/// Returns all advertised slash command names permitted for `role`, derived from [`SLASH_COMMAND_REGISTRY`].
+pub fn remote_slash_commands_for_role(role: u64) -> Vec<&'static str> {
+    remote_slash_commands_for_role_with(role, all_remote_slash_commands(), required_slash_role)
+}
+
+/// Formats the `SlashError` remote command list message (`"Commands: [...]"`).
+pub fn format_remote_command_list_reason(role: u64) -> String {
+    format_remote_command_list_reason_from(remote_slash_commands_for_role(role))
+}
+
+/// Returns the detailed usage string for command `name` (with or without leading `'/'`),
+/// preserving legacy `slash_command_usage` semantics.
+pub fn slash_command_usage(name: &str) -> Option<&'static str> {
+    lookup_slash_entry_icase(name).and_then(|e| e.detailed_usage)
+}
+
+/// Formats `/help` output for `role`, optionally scoped to a specific `topic`,
+/// preserving full parity with legacy `/help` and `/help <cmd>` responses.
+pub fn format_slash_help(role: u64, topic: Option<&str>) -> String {
+    format_slash_help_with(
+        role,
+        topic,
+        all_remote_slash_commands(),
+        remote_slash_commands_for_role,
+        slash_command_usage,
+    )
+}
+
+fn slash_list_error_from_reason(reason: String) -> BridgeRpcError {
     BridgeRpcError::user_error_with_args(UserErrorKey::SlashError, [("reason", UserErrorArg::Str(reason))])
 }
 
@@ -478,10 +716,58 @@ pub(crate) fn invalid_arguments_error(msg: impl Into<String>) -> BridgeRpcError 
 }
 
 pub(crate) fn char_not_found_error(char_id: i64) -> BridgeRpcError {
-    crate::services::domain_err_to_rpc(crate::domain::DomainError::not_found(
+    let err = DomainError::not_found(
         "CharacterNotFound",
         format!("Character {char_id} not found"),
-    ))
+    );
+    BridgeRpcError {
+        code: err.code,
+        message: err.message,
+        client_error: None,
+    }
+}
+
+fn parse_slash_tokens(rest: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+    for ch in rest.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            in_token = true;
+        } else if ch.is_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            cur.push(ch);
+            in_token = true;
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_me_or_myship(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("me") || tok.eq_ignore_ascii_case("myship")
+}
+
+fn record_gm_audit(ctx: &crate::router::ServerContext, char_id: i64, cmd: &str, ok: bool) {
+    let ts = ctx.now_unix();
+    tracing::info!(char_id, cmd, ts, ok, "GM slash command audit");
+    if let Err(err) = ctx.db.append_gm_audit_entry(char_id, cmd, ts, ok) {
+        tracing::warn!(char_id, cmd, "record_gm_audit persistence failed: {err}");
+    }
 }
 
 const GIVEISK_USAGE: &str = "Usage: /giveisk [me|<character_id>] <positive_integer_amount>";
@@ -509,7 +795,7 @@ impl GiveIskArgs {
     /// Parses `/giveisk` arguments without mutating world state, rejecting bad targets,
     /// non-integer or non-positive amounts, and cent-overflow values.
     pub(crate) fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
-        let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+        let tokens = parse_slash_tokens(rest);
         let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         let (target_char_id, amount_tok) = match token_strs.as_slice() {
             [amt] => (caller_cid, *amt),
@@ -559,7 +845,7 @@ impl SetSkillArgs {
     /// Parses `/setskill` or `/giveskill` arguments without mutating world state, validating
     /// target character syntax, positive `typeID`, and bounded skill level `0..=5`.
     pub(crate) fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
-        let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+        let tokens = parse_slash_tokens(rest);
         let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         let (target_char_id, skill_id_str, lvl_str) = match token_strs.as_slice() {
             [s, l] => (caller_cid, *s, *l),
@@ -617,7 +903,7 @@ impl GiveItemArgs {
     /// Parses `/giveitem` or `/createitem` syntax without mutating world state, validating
     /// target tokens, positive `typeID`, and positive `i32` quantity.
     pub(crate) fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
-        let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+        let tokens = parse_slash_tokens(rest);
         let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         match token_strs.as_slice() {
             [type_str] => {
@@ -684,7 +970,7 @@ impl GiveItemArgs {
         self,
         sde: &eve_sde::SdeRegistry,
         char_exists: impl FnOnce(i64) -> bool,
-    ) -> Result<ResolvedGiveItemArgs, crate::domain::DomainError> {
+    ) -> Result<ResolvedGiveItemArgs, DomainError> {
         match self {
             Self::Explicit {
                 target_char_id,
@@ -715,7 +1001,7 @@ impl GiveItemArgs {
                     .ok()
                     .is_some_and(|t| sde.types.contains_key(&t));
                 if !first_is_known_type && second_is_valid_type {
-                    return Err(crate::domain::DomainError::not_found(
+                    return Err(DomainError::not_found(
                         "CharacterNotFound",
                         format!("Character {first} not found"),
                     ));
@@ -727,7 +1013,7 @@ impl GiveItemArgs {
                         quantity: second,
                     })
                 } else {
-                    Err(crate::domain::DomainError::not_found(
+                    Err(DomainError::not_found(
                         "CharacterNotFound",
                         format!("Character {first} not found"),
                     ))
@@ -741,7 +1027,7 @@ const HEAL_USAGE: &str = "Usage: /heal [me|self|myship|<targetID>]";
 const KILL_USAGE: &str = "Usage: /kill <me|self|myship|targetID>";
 
 fn is_self_ship_alias(tok: &str) -> bool {
-    crate::services::character_skills::character_gm_tools::is_me_or_myship(tok)
+    is_me_or_myship(tok)
         || tok.eq_ignore_ascii_case("self")
 }
 
@@ -760,7 +1046,7 @@ pub(crate) struct HealSlashArgs {
 
 /// Parses `/heal` arguments, accepting empty args, self aliases, or a single positive entity/character ID.
 pub(crate) fn parse_heal_slash_args(rest: &str) -> Result<HealSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
         [] => Ok(HealSlashArgs {
@@ -796,7 +1082,7 @@ pub(crate) struct KillSlashArgs {
 
 /// Parses `/kill` arguments, requiring either a self alias or a single positive target entity/character ID.
 pub(crate) fn parse_kill_slash_args(rest: &str) -> Result<KillSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
         [tok] if is_self_ship_alias(tok) => Ok(KillSlashArgs {
@@ -835,7 +1121,7 @@ pub(crate) struct TeleportSlashArgs {
 /// Parses `/teleport`, `/tr`, `/translocate`, and `/moveme` arguments, accepting
 /// `[me|myship|<char_id>] <location_id> [noblock]` and `<location_id> [me|myship] [noblock]`.
 pub(crate) fn parse_teleport_slash_args(rest: &str) -> Result<TeleportSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let mut noblock = false;
     let mut positional: Vec<&str> = Vec::with_capacity(tokens.len());
     for tok in &tokens {
@@ -854,7 +1140,7 @@ pub(crate) fn parse_teleport_slash_args(rest: &str) -> Result<TeleportSlashArgs,
             noblock,
         }),
         [first, loc_tok]
-            if crate::services::character_skills::character_gm_tools::is_me_or_myship(first) =>
+            if is_me_or_myship(first) =>
         {
             Ok(TeleportSlashArgs {
                 target: TeleportSlashTarget::SelfChar,
@@ -863,7 +1149,7 @@ pub(crate) fn parse_teleport_slash_args(rest: &str) -> Result<TeleportSlashArgs,
             })
         }
         [loc_tok, second]
-            if crate::services::character_skills::character_gm_tools::is_me_or_myship(second) =>
+            if is_me_or_myship(second) =>
         {
             Ok(TeleportSlashArgs {
                 target: TeleportSlashTarget::SelfChar,
@@ -906,7 +1192,7 @@ pub(crate) enum FitSlashArgs {
 
 /// Parses `/fit` arguments syntactically without querying DB/SDE (`#1193`).
 pub(crate) fn parse_fit_slash_args(rest: &str) -> Result<FitSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let parse_pos_u32 = |tok: &str| tok.parse::<u32>().ok().filter(|&id| id > 0);
     let parse_pos_i64 = |tok: &str| tok.parse::<i64>().ok().filter(|&id| id > 0);
@@ -918,11 +1204,11 @@ pub(crate) fn parse_fit_slash_args(rest: &str) -> Result<FitSlashArgs, BridgeRpc
     };
 
     match token_strs.as_slice() {
-        [alias] if crate::services::character_skills::character_gm_tools::is_me_or_myship(alias) => {
+        [alias] if is_me_or_myship(alias) => {
             Err(invalid_slash_arg_error("Usage: /fit me <type_id> [flag_id]"))
         }
         [alias, tid_tok]
-            if crate::services::character_skills::character_gm_tools::is_me_or_myship(alias) =>
+            if is_me_or_myship(alias) =>
         {
             let type_id = parse_pos_u32(tid_tok)
                 .ok_or_else(|| invalid_slash_arg_error("Usage: /fit me <type_id> [flag_id]"))?;
@@ -932,7 +1218,7 @@ pub(crate) fn parse_fit_slash_args(rest: &str) -> Result<FitSlashArgs, BridgeRpc
             })
         }
         [alias, tid_tok, flag_tok]
-            if crate::services::character_skills::character_gm_tools::is_me_or_myship(alias) =>
+            if is_me_or_myship(alias) =>
         {
             let type_id = parse_pos_u32(tid_tok)
                 .ok_or_else(|| invalid_slash_arg_error("Usage: /fit me <type_id> [flag_id]"))?;
@@ -1005,7 +1291,7 @@ pub(crate) enum LoadSlashArgs {
 
 /// Parses `/load` arguments syntactically with positive quantity validation (`#1193`).
 pub(crate) fn parse_load_slash_args(rest: &str) -> Result<LoadSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let parse_pos_u32 = |tok: &str| tok.parse::<u32>().ok().filter(|&id| id > 0);
     let parse_pos_i64 = |tok: &str| tok.parse::<i64>().ok().filter(|&id| id > 0);
@@ -1017,11 +1303,11 @@ pub(crate) fn parse_load_slash_args(rest: &str) -> Result<LoadSlashArgs, BridgeR
     };
 
     match token_strs.as_slice() {
-        [alias] if crate::services::character_skills::character_gm_tools::is_me_or_myship(alias) => {
+        [alias] if is_me_or_myship(alias) => {
             Err(invalid_slash_arg_error("Usage: /load me <type_id> [quantity]"))
         }
         [alias, tid_tok]
-            if crate::services::character_skills::character_gm_tools::is_me_or_myship(alias) =>
+            if is_me_or_myship(alias) =>
         {
             let type_id = parse_pos_u32(tid_tok)
                 .ok_or_else(|| invalid_slash_arg_error(LOAD_USAGE))?;
@@ -1031,7 +1317,7 @@ pub(crate) fn parse_load_slash_args(rest: &str) -> Result<LoadSlashArgs, BridgeR
             })
         }
         [alias, tid_tok, qty_tok]
-            if crate::services::character_skills::character_gm_tools::is_me_or_myship(alias) =>
+            if is_me_or_myship(alias) =>
         {
             let type_id = parse_pos_u32(tid_tok)
                 .ok_or_else(|| invalid_slash_arg_error(LOAD_USAGE))?;
@@ -1166,7 +1452,7 @@ impl SpawnSlashArgs {
 
 /// Parses `/spawn` arguments syntactically (`#1193`).
 pub(crate) fn parse_spawn_slash_args(rest: &str) -> Result<SpawnSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let parse_qty = |tok: &str| {
         tok.parse::<i32>()
@@ -1254,7 +1540,7 @@ pub(crate) struct SpawnNpcSlashArgs {
 
 /// Parses `/spawnnpc` arguments syntactically (`#1193`).
 pub(crate) fn parse_spawn_npc_slash_args(rest: &str) -> Result<SpawnNpcSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let (target, type_str) = match token_strs.as_slice() {
         [type_str] => (SpawnNpcTarget::Caller, *type_str),
@@ -1286,7 +1572,7 @@ pub(crate) struct UnspawnSlashArgs {
 
 /// Parses `/unspawn` / `/despawn` arguments, requiring a single positive entity ID (`#1193`).
 pub(crate) fn parse_unspawn_slash_args(rest: &str) -> Result<UnspawnSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
         [tok] => tok
@@ -1316,7 +1602,7 @@ pub(crate) struct SetAttrSlashArgs {
 
 /// Parses `/setattr` arguments, validating target syntax, `u16` attribute ID, and finite `f64` value (`#1193`).
 pub(crate) fn parse_setattr_slash_args(rest: &str) -> Result<SetAttrSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let [item_tok, attr_tok, val_tok] = token_strs.as_slice() else {
         return Err(invalid_slash_arg_error(SETATTR_USAGE));
@@ -1440,7 +1726,7 @@ impl SpawnWreckSlashArgs {
 pub(crate) fn parse_spawnwreck_slash_args(
     rest: &str,
 ) -> Result<SpawnWreckSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let parse_pos_u32 = |tok: &str| tok.parse::<u32>().ok().filter(|&id| id > 0);
     let parse_count = |tok: &str| {
@@ -1528,7 +1814,7 @@ pub(crate) enum SoakSlashArgs {
 
 /// Parses `/soak` arguments syntactically (`#1193`).
 pub(crate) fn parse_soak_slash_args(rest: &str) -> Result<SoakSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let arg = match token_strs.as_slice() {
         ["logi", arg] => *arg,
@@ -1563,7 +1849,7 @@ pub(crate) enum DeadwarpSlashArgs {
 
 /// Parses `/deadwarp` arguments syntactically (`#1193`).
 pub(crate) fn parse_deadwarp_slash_args(rest: &str) -> Result<DeadwarpSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
         [] => Ok(DeadwarpSlashArgs::Start),
@@ -1582,7 +1868,7 @@ pub(crate) struct SysJunkClearSlashArgs;
 pub(crate) fn parse_sysjunkclear_slash_args(
     rest: &str,
 ) -> Result<SysJunkClearSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     if tokens.is_empty() {
         Ok(SysJunkClearSlashArgs)
     } else {
@@ -1598,7 +1884,7 @@ pub(crate) struct BackInTimeSlashArgs;
 pub(crate) fn parse_backintime_slash_args(
     rest: &str,
 ) -> Result<BackInTimeSlashArgs, BridgeRpcError> {
-    let tokens = crate::services::character_skills::character_gm_tools::parse_slash_tokens(rest);
+    let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
         [] => Ok(BackInTimeSlashArgs),
@@ -1617,11 +1903,15 @@ enum PreparedSlashDispatch<'a> {
     },
 }
 
-fn prepare_slash_dispatch<'a>(
+fn prepare_slash_dispatch_with<'a, 'r>(
     ctx: &crate::router::ServerContext,
     session: &eve_machonet::SessionState,
     service: &str,
     cmd: &'a str,
+    lookup_exact: impl Fn(&str) -> Option<&'r SlashCommandEntry>,
+    lookup_icase: impl Fn(&str) -> Option<&'r SlashCommandEntry>,
+    required_role: impl Fn(&str) -> u64,
+    format_list_reason: impl Fn(u64) -> String,
 ) -> PreparedSlashDispatch<'a> {
     if is_slash_list_query(cmd) {
         if service == "publicQaToolsServer" {
@@ -1629,9 +1919,9 @@ fn prepare_slash_dispatch<'a>(
                 Ok(v) => v,
                 Err(e) => return PreparedSlashDispatch::Immediate(Err(e)),
             };
-            let req_role = required_slash_role(cmd);
+            let req_role = required_role(cmd);
             if !crate::router::ServerContext::has_gm_role_mask(session.role, req_role) {
-                crate::services::auth_cache::record_gm_audit(ctx, cid, cmd, false);
+                record_gm_audit(ctx, cid, cmd, false);
                 return PreparedSlashDispatch::Immediate(Err(insufficient_slash_role_error(
                     service,
                     cmd,
@@ -1639,13 +1929,17 @@ fn prepare_slash_dispatch<'a>(
                     session.role,
                 )));
             }
-            crate::services::auth_cache::record_gm_audit(ctx, cid, cmd, false);
-            return PreparedSlashDispatch::Immediate(Err(slash_list_error(session.role)));
+            record_gm_audit(ctx, cid, cmd, false);
+            return PreparedSlashDispatch::Immediate(Err(slash_list_error_from_reason(
+                format_list_reason(session.role),
+            )));
         }
         if let Err(e) = crate::router::ServerContext::require_auth(session) {
             return PreparedSlashDispatch::Immediate(Err(e));
         }
-        return PreparedSlashDispatch::Immediate(Err(slash_list_error(session.role)));
+        return PreparedSlashDispatch::Immediate(Err(slash_list_error_from_reason(
+            format_list_reason(session.role),
+        )));
     }
 
     let (_, cid) = match crate::router::ServerContext::require_character(session) {
@@ -1653,9 +1947,9 @@ fn prepare_slash_dispatch<'a>(
         Err(e) => return PreparedSlashDispatch::Immediate(Err(e)),
     };
 
-    let req_role = required_slash_role(cmd);
+    let req_role = required_role(cmd);
     if !crate::router::ServerContext::has_gm_role_mask(session.role, req_role) {
-        crate::services::auth_cache::record_gm_audit(ctx, cid, cmd, false);
+        record_gm_audit(ctx, cid, cmd, false);
         return PreparedSlashDispatch::Immediate(Err(insufficient_slash_role_error(
             service,
             cmd,
@@ -1665,11 +1959,11 @@ fn prepare_slash_dispatch<'a>(
     }
 
     let Some(inv) = parse_slash_invocation(cmd) else {
-        crate::services::auth_cache::record_gm_audit(ctx, cid, cmd, false);
+        record_gm_audit(ctx, cid, cmd, false);
         return PreparedSlashDispatch::Immediate(Err(unknown_slash_error(cmd)));
     };
 
-    if let Some(entry) = lookup_slash_entry(inv.head_raw) {
+    if let Some(entry) = lookup_exact(inv.head_raw) {
         return PreparedSlashDispatch::Execute {
             cid,
             cmd,
@@ -1681,7 +1975,7 @@ fn prepare_slash_dispatch<'a>(
     // `notify_emitters_character_services` commands (e.g. `/STRUCTURE`, `/FastCheckout`)
     // match heads case-insensitively while `character_gm_tools` / `gm_soak_commands` rows
     // match exact-case (e.g. `/WHOAMI` fails).
-    if let Some(icase_entry) = lookup_slash_entry_icase(inv.head_raw) {
+    if let Some(icase_entry) = lookup_icase(inv.head_raw) {
         if icase_entry.case_insensitive {
             return PreparedSlashDispatch::Execute {
                 cid,
@@ -1692,8 +1986,56 @@ fn prepare_slash_dispatch<'a>(
         }
     }
 
-    crate::services::auth_cache::record_gm_audit(ctx, cid, cmd, false);
+    record_gm_audit(ctx, cid, cmd, false);
     PreparedSlashDispatch::Immediate(Err(unknown_slash_error(cmd)))
+}
+
+fn execute_prepared_slash_sync(
+    ctx: &crate::router::ServerContext,
+    session: &eve_machonet::SessionState,
+    prepared: PreparedSlashDispatch<'_>,
+) -> SlashDispatchOutcome {
+    match prepared {
+        PreparedSlashDispatch::Immediate(res) => SlashDispatchOutcome::Handled(res),
+        PreparedSlashDispatch::Execute {
+            cid,
+            cmd,
+            inv,
+            handler: SlashHandler::Sync(handler),
+        } => {
+            let res = handler(ctx, session, &inv);
+            record_gm_audit(ctx, cid, cmd, res.is_ok());
+            SlashDispatchOutcome::Handled(res)
+        }
+        PreparedSlashDispatch::Execute {
+            handler: SlashHandler::SyncMut(_) | SlashHandler::Async(_),
+            ..
+        } => SlashDispatchOutcome::RequiresAsync,
+    }
+}
+
+async fn execute_prepared_slash_async(
+    ctx: &crate::router::ServerContext,
+    session: &mut eve_machonet::SessionState,
+    prepared: PreparedSlashDispatch<'_>,
+) -> Result<PyRep, BridgeRpcError> {
+    match prepared {
+        PreparedSlashDispatch::Immediate(res) => res,
+        PreparedSlashDispatch::Execute {
+            cid,
+            cmd,
+            inv,
+            handler,
+        } => {
+            let res = match handler {
+                SlashHandler::Sync(f) => f(ctx, session, &inv),
+                SlashHandler::SyncMut(f) => f(ctx, session, &inv),
+                SlashHandler::Async(f) => f(ctx, session, &inv).await,
+            };
+            record_gm_audit(ctx, cid, cmd, res.is_ok());
+            res
+        }
+    }
 }
 
 /// Central single-entry synchronous dispatcher for `slash.SlashCmd` and `publicQaToolsServer.SlashCmd` (`#1193`).
@@ -1708,28 +2050,18 @@ pub fn dispatch_slash_command(
     service: &str,
     args: &[PyRep],
 ) -> SlashDispatchOutcome {
-    let cmd = crate::router::rpc_args::RpcArgs::positional(args)
-        .get_raw(0, "cmd")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .trim();
-    match prepare_slash_dispatch(ctx, session, service, cmd) {
-        PreparedSlashDispatch::Immediate(res) => SlashDispatchOutcome::Handled(res),
-        PreparedSlashDispatch::Execute {
-            cid,
-            cmd,
-            inv,
-            handler: SlashHandler::Sync(handler),
-        } => {
-            let res = handler(ctx, session, &inv);
-            crate::services::auth_cache::record_gm_audit(ctx, cid, cmd, res.is_ok());
-            SlashDispatchOutcome::Handled(res)
-        }
-        PreparedSlashDispatch::Execute {
-            handler: SlashHandler::SyncMut(_) | SlashHandler::Async(_),
-            ..
-        } => SlashDispatchOutcome::RequiresAsync,
-    }
+    let cmd = extract_slash_arg(args);
+    let prepared = prepare_slash_dispatch_with(
+        ctx,
+        session,
+        service,
+        cmd,
+        lookup_slash_entry,
+        lookup_slash_entry_icase,
+        required_slash_role,
+        format_remote_command_list_reason,
+    );
+    execute_prepared_slash_sync(ctx, session, prepared)
 }
 
 /// Central single-entry asynchronous dispatcher for `slash.SlashCmd` and
@@ -1744,28 +2076,18 @@ pub async fn dispatch_slash_command_async(
     service: &str,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let cmd = crate::router::rpc_args::RpcArgs::positional(args)
-        .get_raw(0, "cmd")
-        .and_then(|a| a.as_str())
-        .unwrap_or("")
-        .trim();
-    match prepare_slash_dispatch(ctx, session, service, cmd) {
-        PreparedSlashDispatch::Immediate(res) => res,
-        PreparedSlashDispatch::Execute {
-            cid,
-            cmd,
-            inv,
-            handler,
-        } => {
-            let res = match handler {
-                SlashHandler::Sync(f) => f(ctx, session, &inv),
-                SlashHandler::SyncMut(f) => f(ctx, session, &inv),
-                SlashHandler::Async(f) => f(ctx, session, &inv).await,
-            };
-            crate::services::auth_cache::record_gm_audit(ctx, cid, cmd, res.is_ok());
-            res
-        }
-    }
+    let cmd = extract_slash_arg(args);
+    let prepared = prepare_slash_dispatch_with(
+        ctx,
+        session,
+        service,
+        cmd,
+        lookup_slash_entry,
+        lookup_slash_entry_icase,
+        required_slash_role,
+        format_remote_command_list_reason,
+    );
+    execute_prepared_slash_async(ctx, session, prepared).await
 }
 
 #[cfg(test)]
