@@ -430,15 +430,6 @@ pub(crate) async fn handle_containers_ships_and_fitting(
         ("invbroker", "BreakPlasticWrap") => {
             fcs::handle_break_plastic_wrap(ctx, session, bound_entry, args)
         }
-        ("invbroker", "ImportExportWithPlanet") => Some(
-            crate::services::industry_pi::pi_orbitals::handle_import_export_with_planet(
-                ctx,
-                session,
-                bound_entry,
-                args,
-                kwargs,
-            ),
-        ),
         ("invbroker", "DestroyFitting") => {
             crate::services::inventory_fitting::fitting_dogma_im::handle_dogma_im(
                 ctx,
@@ -590,7 +581,6 @@ pub const RPCS: &[RpcEntry] = &[
     rpc_entry("invbroker", "GetAllItems", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
     rpc_entry("invbroker", "IsMyItemAtDockableLocation", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
     rpc_entry("invbroker", "BreakPlasticWrap", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
-    rpc_entry("invbroker", "ImportExportWithPlanet", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
     rpc_entry("invbroker", "DestroyFitting", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
 ];
 

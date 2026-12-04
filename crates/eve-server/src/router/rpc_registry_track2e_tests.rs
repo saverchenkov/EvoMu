@@ -24,7 +24,7 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
         ("services/fitting_mining_lasers.rs", 9),
         ("services/fitting_scanners_superweapons.rs", 12),
         ("services/agents_missions_rpc.rs", 21),
-        ("services/inventory_fitting_rpc.rs", 27),
+        ("services/inventory_fitting_rpc.rs", 26),
         ("services/fleet_social_corps.rs", 47),
         ("services/fleet_social_scanning.rs", 6),
         ("services/sov_fw_insurgency.rs", 6),
@@ -47,7 +47,7 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
         );
         track_2e_total += expected_len;
     }
-    assert_eq!(track_2e_total, 255);
+    assert_eq!(track_2e_total, 254);
 
     let clone_entry = COMPILED_RPC_MODULES
         .iter()
