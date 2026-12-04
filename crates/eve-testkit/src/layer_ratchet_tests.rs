@@ -481,3 +481,371 @@ fn main_eve_server_paths_and_bare_services_or_root_reexports_and_service_mod_dir
     assert_eq!(report.test.count_pair("runtime", "esi"), 1);
     assert_eq!(report.test.wrong_direction_total, 1);
 }
+
+#[test]
+fn option_2d_six_layer_world_sim_fallback_and_enforcement() {
+    let ws = TempDirGuard::new("option2d_ws");
+    write_rel(
+        ws.path(),
+        "Cargo.toml",
+        r#"
+[workspace]
+resolver = "2"
+members = [
+    "crates/eve-server",
+    "crates/eve-server-platform",
+    "crates/eve-server-world-sim",
+    "crates/eve-server-economy",
+    "crates/eve-server-social",
+    "crates/eve-esi",
+]
+"#,
+    );
+    write_rel(ws.path(), "crates/eve-server/src/lib.rs", "pub mod router;\n");
+    write_rel(ws.path(), "crates/eve-server/src/router/mod.rs", "pub fn wake() {}\n");
+    write_rel(ws.path(), "crates/eve-server-platform/src/lib.rs", "pub fn init() { eve_server::router::wake(); }\n");
+    write_rel(
+        ws.path(),
+        "crates/eve-server-world-sim/src/lib.rs",
+        "pub mod pve_sites;\npub mod structure_ops;\npub mod fitting_ops;\npub fn step() { eve_server_platform::init(); eve_server::router::wake(); }\n",
+    );
+    write_rel(ws.path(), "crates/eve-server-world-sim/src/pve_sites.rs", "pub fn tick() {}\n");
+    write_rel(
+        ws.path(),
+        "crates/eve-server-world-sim/src/structure_ops.rs",
+        "pub fn dock() { crate::pve_sites::tick(); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-world-sim/src/fitting_ops.rs",
+        "pub fn fit() { crate::structure_ops::dock(); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/lib.rs",
+        "pub fn trade() { eve_server_world_sim::step(); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-social/src/lib.rs",
+        "pub fn fleet() { eve_server_economy::trade(); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/lib.rs",
+        "pub fn route() { eve_server_social::fleet(); }\n",
+    );
+
+    let mut ratchet = LayerRatchet {
+        version: 1,
+        owning_issue: 1682,
+        description: "synthetic option 2d".to_string(),
+        enforce: true,
+        layers: vec![
+            "runtime".into(),
+            "platform".into(),
+            "world-sim".into(),
+            "economy".into(),
+            "social".into(),
+            "esi".into(),
+        ],
+        top_level: pairs(&[("lib", "runtime"), ("router", "runtime")]),
+        service_exact: BTreeMap::new(),
+        service_prefix: pairs(&[("pve", "world-sim"), ("structure", "world-sim"), ("fitting", "world-sim")]),
+        service_default: "platform".to_string(),
+        service_aliases: BTreeMap::new(),
+        budgets: LayerBudgets::default(),
+    };
+
+    let clean = ratchet
+        .verify_workspace(ws.path())
+        .expect("clean downward 6-crate Option 2D DAG passes");
+    assert_eq!(clean.production.wrong_direction_total, 0);
+    assert_eq!(
+        clean.production.file_layers.get("crates/eve-server-world-sim/src/lib.rs").map(String::as_str),
+        Some("world-sim")
+    );
+    assert!(clean.format_matrix_report().contains("world-"));
+
+    // Inject upward edges: platform -> world-sim and world-sim -> economy
+    write_rel(
+        ws.path(),
+        "crates/eve-server-platform/src/lib.rs",
+        "pub fn init() { eve_server_world_sim::step(); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-world-sim/src/fitting_ops.rs",
+        "pub fn fit() { eve_server_economy::trade(); }\n",
+    );
+    let err = ratchet
+        .verify_workspace(ws.path())
+        .expect_err("enforce=true must reject platform->world-sim and world-sim->economy");
+    assert!(err.contains("production platform->world-sim: observed 1 > budget 0"), "got: {err}");
+    assert!(err.contains("production world-sim->economy: observed 1 > budget 0"), "got: {err}");
+
+    ratchet.budgets.production.insert("platform->world-sim".into(), 1);
+    ratchet.budgets.production.insert("world-sim->economy".into(), 1);
+    ratchet
+        .verify_workspace(ws.path())
+        .expect("exact hyphenated world-sim budgets pass");
+}
+
+#[test]
+fn default_ratchet_enforces_option_2d_reassignments_and_blocks_regression() {
+    let (ratchet, report) = verify_repo_ratchet();
+    assert!(ratchet.enforce);
+    assert_eq!(
+        ratchet.layers,
+        vec!["runtime", "platform", "world-sim", "economy", "social", "esi"]
+    );
+    assert_eq!(ratchet.service_default, "platform");
+
+    // Verify all Option 2D service & test reassignments on live workspace files.
+    let expected_prod = [
+        ("crates/eve-server/src/services/crimewatch_bounty.rs", "world-sim"),
+        ("crates/eve-server/src/services/crimewatch_scene_notify.rs", "world-sim"),
+        ("crates/eve-server/src/services/crimewatch_timers.rs", "world-sim"),
+        ("crates/eve-server/src/services/descriptors/economy.rs", "economy"),
+        ("crates/eve-server/src/services/descriptors/foundation.rs", "platform"),
+        ("crates/eve-server/src/services/descriptors/meta.rs", "platform"),
+        ("crates/eve-server/src/services/descriptors/mod.rs", "runtime"),
+        ("crates/eve-server/src/services/descriptors/pve.rs", "world-sim"),
+        ("crates/eve-server/src/services/descriptors/quasar.rs", "platform"),
+        ("crates/eve-server/src/services/descriptors/social.rs", "social"),
+        ("crates/eve-server/src/services/descriptors/space.rs", "world-sim"),
+        ("crates/eve-server/src/services/descriptors/structures.rs", "world-sim"),
+        ("crates/eve-server/src/services/fast_checkout_and_activity.rs", "economy"),
+        ("crates/eve-server/src/services/fleet_social_scanning.rs", "world-sim"),
+        ("crates/eve-server/src/services/gm_soak_commands.rs", "social"),
+        ("crates/eve-server/src/services/hypernet_raffle_ops.rs", "economy"),
+        ("crates/eve-server/src/services/implant_plugging.rs", "platform"),
+        ("crates/eve-server/src/services/inventory_bound.rs", "world-sim"),
+        ("crates/eve-server/src/services/inventory_fitting.rs", "world-sim"),
+        ("crates/eve-server/src/services/inventory_fitting_rpc.rs", "world-sim"),
+        ("crates/eve-server/src/services/inventory_stacking.rs", "world-sim"),
+        ("crates/eve-server/src/services/inventory_stacking_ops.rs", "world-sim"),
+        ("crates/eve-server/src/services/mailing_lists_ops.rs", "social"),
+        ("crates/eve-server/src/services/mining_advanced.rs", "world-sim"),
+        ("crates/eve-server/src/services/mining_compression.rs", "world-sim"),
+        ("crates/eve-server/src/services/mining_cycle.rs", "world-sim"),
+        ("crates/eve-server/src/services/mining_phased_autotarget.rs", "world-sim"),
+        ("crates/eve-server/src/services/mining_sites.rs", "world-sim"),
+        ("crates/eve-server/src/services/notify_emitters_operations_nodegraph.rs", "platform"),
+        ("crates/eve-server/src/services/notify_emitters_seasons_tactical.rs", "world-sim"),
+        ("crates/eve-server/src/services/npc_runtime_store.rs", "world-sim"),
+        ("crates/eve-server/src/services/quasar_economy_planetary_industry.rs", "economy"),
+        ("crates/eve-server/src/services/r6_t1_p0_helpers.rs", "world-sim"),
+        ("crates/eve-server/src/services/r6_t1_p1_helpers.rs", "world-sim"),
+        ("crates/eve-server/src/services/runtime_hooks.rs", "runtime"),
+        ("crates/eve-server/src/services/shipcaster_ops.rs", "world-sim"),
+        ("crates/eve-server/src/services/shipcaster_ops_starter.rs", "world-sim"),
+        ("crates/eve-server/src/services/social_corp_projects.rs", "platform"),
+        ("crates/eve-server/src/services/store_purchase_engine.rs", "platform"),
+    ];
+    for (path, expected_layer) in expected_prod {
+        assert_eq!(
+            file_layer(&report.production, path),
+            Some(expected_layer),
+            "prod file '{path}' must map to '{expected_layer}'"
+        );
+    }
+
+    let expected_tests = [
+        ("auth_login_cluster_deep_extra_unit_tests.rs", "platform"),
+        ("crab_beacons_filament_arena_deep_extra_unit_tests.rs", "world-sim"),
+        ("fighters_module_cycles_deep_extra_unit_tests.rs", "world-sim"),
+        ("incursion_dungeon_expedition_security_tests.rs", "world-sim"),
+        ("moon_mining_deep_extra_unit_tests.rs", "world-sim"),
+        ("npe_career_docking_security_tests.rs", "world-sim"),
+        ("planetary_interaction_deep_extra_unit_tests.rs", "economy"),
+        ("plex_ship_skyhook_link_security_tests.rs", "economy"),
+        ("proving_grounds_abyssal_security_tests.rs", "world-sim"),
+        ("r6_t1_p0_security_tests.rs", "world-sim"),
+        ("r6_t1_p1_security_tests.rs", "world-sim"),
+        ("r6_t1_p1_security_tests_combat.rs", "world-sim"),
+        ("r6_t3_p1b_cycles_tests.rs", "world-sim"),
+        ("r6_t3_p1b_fitting_tests.rs", "world-sim"),
+        ("r6_t4_econ_security_tests.rs", "economy"),
+        ("reprocessing_deep_extra_unit_tests.rs", "economy"),
+        ("structures_asset_safety_and_pos_unit_tests.rs", "world-sim"),
+        ("structures_pos_deep_extra_unit_tests.rs", "world-sim"),
+        ("warp_jump_gm_tools_deep_extra_unit_tests.rs", "world-sim"),
+    ];
+    let live_services_dir = default_server_src_dir().join("services");
+    let syn_dir = TempDirGuard::new("option2d_test_reassignments");
+    write_rel(syn_dir.path(), "lib.rs", "pub mod services;\n");
+    let mut services_mod_src = String::new();
+    let mut live_checked = 0usize;
+    for (file_name, expected_layer) in expected_tests {
+        let stem = file_name.strip_suffix(".rs").expect("test .rs suffix");
+        services_mod_src.push_str(&format!("#[cfg(test)]\nmod {stem};\n"));
+        write_rel(syn_dir.path(), &format!("services/{file_name}"), "");
+        if live_services_dir.join(file_name).is_file() {
+            let live_key = format!("crates/eve-server/src/services/{file_name}");
+            assert_eq!(
+                file_layer(&report.test, &live_key),
+                Some(expected_layer),
+                "live test file '{live_key}' must map to '{expected_layer}'"
+            );
+            live_checked += 1;
+        }
+    }
+    assert!(live_checked > 0, "expected at least one Option 2D service test file in live eve-server");
+    write_rel(syn_dir.path(), "services/mod.rs", &services_mod_src);
+    let syn_report = ratchet.scan(syn_dir.path()).expect("scan synthetic test reassignments");
+    for (file_name, expected_layer) in expected_tests {
+        let syn_key = format!("crates/eve-server/src/services/{file_name}");
+        assert_eq!(
+            file_layer(&syn_report.test, &syn_key),
+            Some(expected_layer),
+            "test file '{syn_key}' must map to '{expected_layer}' via layer_ratchet.json"
+        );
+    }
+
+    // Confirm simulated regression above any live budget fails loudly.
+    let mut regressed = report.clone();
+    *regressed
+        .production
+        .pair_counts
+        .entry(("economy".to_string(), "social".to_string()))
+        .or_insert(0) += 1;
+    let err = ratchet
+        .assert_ratchet(&regressed)
+        .expect_err("enforce=true must reject simulated economy->social regression");
+    assert!(err.contains("production economy->social:"), "got: {err}");
+}
+
+#[test]
+fn nested_service_descriptors_resolve_per_family_and_detect_wrong_way_edges() {
+    let dir = TempDirGuard::new("nested_descriptors");
+    write_rel(
+        dir.path(),
+        "lib.rs",
+        "pub mod router;\npub mod services;\npub fn boot() { let _ = services::descriptors::ALL; }\n",
+    );
+    write_rel(dir.path(), "router/mod.rs", "pub struct Rpc;\n");
+    write_rel(dir.path(), "services/mod.rs", "pub mod descriptors;\npub mod market;\n");
+    write_rel(
+        dir.path(),
+        "services/market.rs",
+        "#[cfg(test)]\n#[path = \"descriptors/economy_extra_tests.rs\"]\nmod economy_extra_tests;\npub const RPCS: usize = 1;\n",
+    );
+    write_rel(
+        dir.path(),
+        "services/descriptors/mod.rs",
+        "pub mod foundation;\npub mod pve;\npub mod economy;\npub mod social;\nuse self::social::FLAG;\npub const ALL: &[usize] = &[foundation::FLAG, self::pve::FLAG, economy::FLAG, FLAG];\n",
+    );
+    write_rel(
+        dir.path(),
+        "services/descriptors/foundation.rs",
+        "use crate::router::Rpc;\npub const FLAG: usize = 1;\n",
+    );
+    write_rel(
+        dir.path(),
+        "services/descriptors/pve.rs",
+        "use crate::router::Rpc;\npub const FLAG: usize = 2;\n",
+    );
+    write_rel(
+        dir.path(),
+        "services/descriptors/economy.rs",
+        "use crate::services::market::RPCS;\npub fn mix() -> usize { RPCS + super::super::market::RPCS }\npub const FLAG: usize = 3;\n",
+    );
+    write_rel(
+        dir.path(),
+        "services/descriptors/economy_extra_tests.rs",
+        "use crate::services::descriptors::social::FLAG;\n",
+    );
+    write_rel(
+        dir.path(),
+        "services/descriptors/social.rs",
+        "use super::economy::FLAG as ECON_FLAG;\npub const FLAG: usize = ECON_FLAG + crate::services::descriptors::economy::FLAG;\n",
+    );
+
+    let mut ratchet = LayerRatchet {
+        version: 1,
+        owning_issue: 1682,
+        description: "nested descriptors".to_string(),
+        enforce: true,
+        layers: vec![
+            "runtime".into(),
+            "platform".into(),
+            "world-sim".into(),
+            "economy".into(),
+            "social".into(),
+            "esi".into(),
+        ],
+        top_level: pairs(&[("lib", "runtime"), ("router", "runtime"), ("services/mod.rs", "runtime")]),
+        service_exact: pairs(&[
+            ("descriptors", "runtime"),
+            ("descriptors/foundation", "platform"),
+            ("descriptors/pve", "world-sim"),
+            ("descriptors/economy", "economy"),
+            ("descriptors/social", "social"),
+            ("market", "economy"),
+        ]),
+        service_prefix: BTreeMap::new(),
+        service_default: "platform".to_string(),
+        service_aliases: BTreeMap::new(),
+        budgets: LayerBudgets::default(),
+    };
+
+    let report = ratchet.scan(dir.path()).expect("scan nested service descriptors");
+    assert_eq!(file_layer(&report.production, "crates/eve-server/src/services/descriptors/mod.rs"), Some("runtime"));
+    assert_eq!(file_layer(&report.production, "crates/eve-server/src/services/descriptors/foundation.rs"), Some("platform"));
+    assert_eq!(file_layer(&report.production, "crates/eve-server/src/services/descriptors/pve.rs"), Some("world-sim"));
+    assert_eq!(file_layer(&report.production, "crates/eve-server/src/services/descriptors/economy.rs"), Some("economy"));
+    assert_eq!(file_layer(&report.production, "crates/eve-server/src/services/descriptors/social.rs"), Some("social"));
+    assert_eq!(
+        file_layer(&report.test, "crates/eve-server/src/services/descriptors/economy_extra_tests.rs"),
+        Some("economy")
+    );
+    // descriptors/mod.rs bare <child>:: and self::<child>:: references resolve to all 4 upper layers.
+    assert_eq!(report.production.count_pair("runtime", "platform"), 1);
+    assert_eq!(report.production.count_pair("runtime", "world-sim"), 1);
+    assert_eq!(report.production.count_pair("runtime", "economy"), 1);
+    assert_eq!(report.production.count_pair("runtime", "social"), 1);
+    assert_eq!(report.production.wrong_direction_total, 4);
+    assert_eq!(report.test.count_pair("economy", "social"), 1);
+
+    ratchet.budgets.production.insert("runtime->platform".into(), 1);
+    ratchet.budgets.production.insert("runtime->world-sim".into(), 1);
+    ratchet.budgets.production.insert("runtime->economy".into(), 1);
+    ratchet.budgets.production.insert("runtime->social".into(), 1);
+
+    let test_err = ratchet
+        .assert_ratchet(&report)
+        .expect_err("test import crate::services::descriptors::social::FLAG must violate zero budget");
+    assert!(test_err.contains("test economy->social: observed 1 > budget 0"), "got: {test_err}");
+
+    ratchet.budgets.test.insert("economy->social".into(), 1);
+    ratchet.verify_dir(dir.path()).expect("exact budgets pass before relative sibling violation");
+
+    // Single-`super` sibling violation inside services/descriptors/economy.rs must be caught.
+    write_rel(
+        dir.path(),
+        "services/descriptors/economy.rs",
+        "use super::social::FLAG;\npub const FLAG: usize = super::social::FLAG;\n",
+    );
+    let single_super_err = ratchet
+        .verify_dir(dir.path())
+        .expect_err("super::social inside services/descriptors/economy.rs must violate economy->social");
+    assert!(
+        single_super_err.contains("production economy->social: observed 2 > budget 0"),
+        "got: {single_super_err}"
+    );
+
+    // Multi-`super` path must skip `super` segments rather than collapsing to `descriptors` (`runtime`).
+    write_rel(
+        dir.path(),
+        "services/descriptors/economy.rs",
+        "pub fn bad() -> usize { super::super::descriptors::social::FLAG }\npub const FLAG: usize = 3;\n",
+    );
+    let multi_super_err = ratchet
+        .verify_dir(dir.path())
+        .expect_err("super::super::descriptors::social must resolve to social, not runtime");
+    assert!(
+        multi_super_err.contains("production economy->social: observed 1 > budget 0"),
+        "got: {multi_super_err}"
+    );
+}
