@@ -116,43 +116,13 @@ pub fn save_wormhole_speakers_to_db(
     }
 }
 
-pub fn load_mutes_from_db(db: &WorldRepository) -> HashMap<u32, (u64, String)> {
-    db.with_snapshot(|snap| {
-        snap.quasar_state_blobs
-            .get("quasar_chat_mutes")
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default()
-    })
-}
+pub use crate::services::notify_emitters_character_services::load_mutes_from_db;
 
 pub fn save_mutes_to_db(db: &WorldRepository, mutes: &HashMap<u32, (u64, String)>) {
     if db.is_write_locked_by_current_thread() {
         return;
     }
-    if mutes.is_empty() {
-        let has_key = db.with_snapshot(|snap| snap.quasar_state_blobs.contains_key("quasar_chat_mutes"));
-        if has_key {
-            let _ = db.try_with_mut_snapshot(|snap| {
-                snap.quasar_state_blobs.remove("quasar_chat_mutes");
-                Ok::<(), String>(())
-            });
-        }
-        return;
-    }
-    if let Ok(json) = serde_json::to_string(mutes) {
-        let already = db.with_snapshot(|snap| {
-            snap.quasar_state_blobs
-                .get("quasar_chat_mutes")
-                .is_some_and(|s| s == &json)
-        });
-        if !already {
-            let _ = db.try_with_mut_snapshot(|snap| {
-                snap.quasar_state_blobs
-                    .insert("quasar_chat_mutes".into(), json);
-                Ok::<(), String>(())
-            });
-        }
-    }
+    crate::services::notify_emitters_character_services::save_mutes_to_db_unlocked(db, mutes);
 }
 
 pub fn check_active_chat_mute(

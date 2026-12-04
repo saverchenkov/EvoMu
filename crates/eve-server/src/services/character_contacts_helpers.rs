@@ -20,16 +20,7 @@ pub fn parse_id_list(arg: Option<&PyRep>) -> Vec<i64> {
     }
 }
 
-pub fn is_character_online(ctx: &ServerContext, target_char_id: i64) -> bool {
-    let uid_opt = ctx.db.with_snapshot(|snap| {
-        snap.characters.get(&target_char_id).map(|c| c.user_id)
-    });
-    uid_opt.is_some_and(|uid| {
-        ctx.db
-            .get_online_session(uid)
-            .is_some_and(|os| os.character_id == Some(target_char_id))
-    })
-}
+pub use crate::services::cluster_macho_misc_services::is_character_online;
 
 /// Emits `OnClientContactChange(charID, online)` to all online characters who have `logged_on_char_id`
 /// on their watchlist and are not blocked by it (`feat:social.contacts-buddy-online`, `feat:social.contacts-block`).

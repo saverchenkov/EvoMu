@@ -12,134 +12,15 @@ use crate::router::ServerContext;
 use eve_db::WorldStateSnapshot;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-const COSMETICS_UI_STATE_KEY: i64 = -7_700_002;
+pub use crate::services::notify_emitters_character_services::{
+    load_cosmetics_ui_state, save_cosmetics_ui_state, CosmeticsUiExtendedState,
+    SeasonalCampaignSchedule, SkinLicenseEntry, StoredLinkRecord,
+};
+
 /// Contextual-offer tracking log is capped per character so it cannot grow unbounded.
 const MAX_TRACKED_OFFER_EVENTS: usize = 256;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkinLicenseEntry {
-    pub skin_id: u32,
-    pub license_type_id: u32,
-    pub activated_at_unix: u64,
-    /// `None` = permanent licence.
-    pub expires_at_unix: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoredLinkRecord {
-    pub owner_char_id: i64,
-    pub name: String,
-    /// Opaque client payload, stored verbatim and returned unchanged.
-    pub data: PyRep,
-    #[serde(default)]
-    pub hash: String,
-    #[serde(default)]
-    pub setting_type: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeasonalCampaignSchedule {
-    pub campaign_id: i64,
-    pub start_unix: u64,
-    pub end_unix: u64,
-    #[serde(default)]
-    pub turnover_secs: u32,
-}
-
-mod claimed_days_by_char_campaign_serde {
-    use super::*;
-    use serde::ser::SerializeMap;
-
-    pub fn serialize<S: serde::Serializer>(
-        map: &HashMap<(i64, i64), Vec<u64>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_map(Some(map.len()))?;
-        for (&(char_id, campaign_id), days) in map {
-            s.serialize_entry(&format!("{char_id}:{campaign_id}"), days)?;
-        }
-        s.end()
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<HashMap<(i64, i64), Vec<u64>>, D::Error> {
-        let raw = HashMap::<String, Vec<u64>>::deserialize(deserializer)?;
-        let mut out = HashMap::with_capacity(raw.len());
-        for (k, days) in raw {
-            if let Some((c_str, camp_str)) = k.split_once(':') {
-                if let (Ok(char_id), Ok(campaign_id)) = (c_str.parse::<i64>(), camp_str.parse::<i64>()) {
-                    out.insert((char_id, campaign_id), days);
-                }
-            } else if let Ok(char_id) = k.parse::<i64>() {
-                out.insert(
-                    (char_id, crate::services::campaigns_and_milestones::DEFAULT_LOGIN_CAMPAIGN_ID),
-                    days,
-                );
-            }
-        }
-        Ok(out)
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CosmeticsUiExtendedState {
-    pub skin_license_entries: HashMap<i64, Vec<SkinLicenseEntry>>,
-    pub next_link_id: i64,
-    pub overview_presets: HashMap<i64, StoredLinkRecord>,
-    pub shared_settings: HashMap<i64, StoredLinkRecord>,
-    pub achievements_by_char: HashMap<i64, Vec<i64>>,
-    pub achievement_counters_by_char: HashMap<i64, HashMap<String, i64>>,
-    pub contextual_offer_events: HashMap<i64, Vec<(String, i64, u64)>>,
-    pub nes_intro_skipped: HashMap<i64, u64>,
-    pub opened_crates: HashMap<i64, u64>,
-    pub claimed_crate_loot: HashMap<i64, Vec<i64>>,
-    pub claimed_milestones: HashMap<i64, Vec<i64>>,
-    #[serde(default)]
-    pub characters_warped: Vec<i64>,
-    #[serde(default, with = "claimed_days_by_char_campaign_serde")]
-    pub login_campaign_claimed_days: HashMap<(i64, i64), Vec<u64>>,
-    #[serde(default)]
-    pub last_login_reward_claim_day_by_char: HashMap<i64, u64>,
-    #[serde(default)]
-    pub seasonal_claimed_days: HashMap<i64, Vec<u64>>,
-    #[serde(default)]
-    pub active_login_campaign_id: Option<i64>,
-    #[serde(default)]
-    pub active_seasonal_campaign_id: Option<i64>,
-    #[serde(default)]
-    pub active_seasonal_schedule: Option<SeasonalCampaignSchedule>,
-    #[serde(default)]
-    pub seasonal_claim_history: HashMap<i64, std::collections::BTreeMap<i64, Vec<(i64, u8)>>>,
-    #[serde(default)]
-    pub milestone_logons: HashMap<i64, u64>,
-    #[serde(default)]
-    pub community_track_qa_mode: bool,
-    #[serde(default)]
-    pub client_telemetry_events: Vec<String>,
-    #[serde(default)]
-    pub browser_lockdown: bool,
-    #[serde(default)]
-    pub browser_default_home_page: Option<String>,
-    #[serde(default)]
-    pub browser_flagged_sites: Vec<String>,
-}
-
-pub fn load_cosmetics_ui_state(snap: &WorldStateSnapshot) -> CosmeticsUiExtendedState {
-    snap.item_custom_names
-        .get(&COSMETICS_UI_STATE_KEY)
-        .and_then(|raw| serde_json::from_str::<CosmeticsUiExtendedState>(raw).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_cosmetics_ui_state(snap: &mut WorldStateSnapshot, state: &CosmeticsUiExtendedState) {
-    if let Ok(json) = serde_json::to_string(state) {
-        snap.item_custom_names.insert(COSMETICS_UI_STATE_KEY, json);
-    }
-}
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError { code: code.into(), message: message.into(), client_error: None }

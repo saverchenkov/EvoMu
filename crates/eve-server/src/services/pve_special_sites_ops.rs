@@ -7,12 +7,10 @@
 #![forbid(unsafe_code)]
 
 use crate::router::{NotificationTarget, ServerContext};
-use crate::services::pve_metaliminal_storms::{
-    compute_storm_footprint, storm_move_interval_secs, storm_weather_beacons, RoamingStormRecord,
-};
+use crate::services::pve_metaliminal_storms::storm_weather_beacons;
 use crate::services::pve_special_sites::{
-    spec_now_sec, AbyssalWeatherKind, DrifterHiveRecord, DrifterHiveRoom,
-    PveSpecialSitesRegistry, TriglavianSiteRecord,
+    AbyssalWeatherKind, DrifterHiveRecord, DrifterHiveRoom, PveSpecialSitesRegistry,
+    TriglavianSiteRecord,
 };
 use eve_db::IskCents;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -1297,90 +1295,7 @@ pub fn init_drifter_hives_from_sde(sde: &SdeRegistry, reg: &mut PveSpecialSitesR
     }
 }
 
-/// Ensures the full set of 8 roaming null-sec Metaliminal Storms (2 each of Gamma, Electrical,
-/// Plasma/Firestorm, Exotic) is populated using V24 SDE null-sec systems and stargate topology.
-pub fn ensure_full_roaming_storm_set(ctx: &ServerContext, reg: &mut PveSpecialSitesRegistry) {
-    crate::services::pve_metaliminal_storms::init_roaming_storms(ctx, reg);
-    if reg.roaming_storms.len() >= 8 {
-        return;
-    }
-    let now_sec = spec_now_sec(reg);
-    let weathers = [
-        AbyssalWeatherKind::Gamma,
-        AbyssalWeatherKind::Electrical,
-        AbyssalWeatherKind::Firestorm,
-        AbyssalWeatherKind::Exotic,
-    ];
-    let mut used_regions: HashSet<u32> = reg
-        .roaming_storms
-        .iter()
-        .filter_map(|s| {
-            ctx.sde
-                .solar_systems
-                .get(&s.center_solar_system_id)
-                .map(|sys| sys.region_id)
-        })
-        .collect();
-    let mut null_candidates: Vec<(u32, SolarSystemId)> = ctx
-        .sde
-        .solar_systems
-        .values()
-        .filter(|s| {
-            crate::services::pve_metaliminal_storms::is_nullsec_storm_system(
-                &ctx.sde,
-                s.solar_system_id,
-            )
-        })
-        .map(|s| (s.region_id, s.solar_system_id))
-        .collect();
-    null_candidates.sort_unstable();
-
-    let mut next_id: u32 = reg
-        .roaming_storms
-        .iter()
-        .map(|s| s.storm_id)
-        .max()
-        .unwrap_or(0)
-        + 1;
-
-    for &weather in &weathers {
-        let existing_count = reg
-            .roaming_storms
-            .iter()
-            .filter(|s| s.weather == weather)
-            .count();
-        for _ in existing_count..2 {
-            let center_opt = null_candidates
-                .iter()
-                .find(|&&(rid, _)| !used_regions.contains(&rid))
-                .or_else(|| {
-                    null_candidates.iter().find(|&&(_, sid)| {
-                        !reg.roaming_storms
-                            .iter()
-                            .any(|s| s.center_solar_system_id == sid)
-                    })
-                })
-                .copied();
-            let Some((rid, center_sys)) = center_opt else {
-                break;
-            };
-            used_regions.insert(rid);
-            let (core, periphery) = compute_storm_footprint(ctx, center_sys);
-            let sid = next_id;
-            next_id += 1;
-            reg.roaming_storms.push(RoamingStormRecord {
-                storm_id: sid,
-                weather,
-                center_solar_system_id: center_sys,
-                strong_core_systems: core,
-                weak_periphery_systems: periphery,
-                step_count: 0,
-                next_move_at_sec: now_sec + storm_move_interval_secs(sid, 0),
-                recent_centers: vec![center_sys],
-            });
-        }
-    }
-}
+pub use crate::services::map_service::ensure_full_roaming_storm_set;
 
 /// Broadcasts live ship dogma `OnAttributes` notifications to pilots in storm-affected systems
 /// when roaming storm beacons are added or removed.

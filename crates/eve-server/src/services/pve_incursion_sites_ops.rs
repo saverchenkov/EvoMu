@@ -5,23 +5,9 @@
 #![forbid(unsafe_code)]
 
 use crate::services::pve_incursion_sites::IncursionNpcSpawn;
-use crate::services::pve_special_sites::{next_spec_seq, ConstellationId, PveSpecialSitesRegistry};
 use eve_sde::SdeRegistry;
 
-/// Allocates a unique persisted world-event `tale_id` without hardcoding `800_000 + constellation_id`.
-pub fn allocate_persistent_incursion_tale_id(
-    reg: &mut PveSpecialSitesRegistry,
-    constellation_id: ConstellationId,
-) -> i64 {
-    let seq = next_spec_seq(reg);
-    let base = 810_000_i64 + seq;
-    let collision = reg.incursions.values().any(|i| i.tale_id == base);
-    if collision {
-        base + i64::from(constellation_id) * 10
-    } else {
-        base
-    }
-}
+pub use crate::services::map_service::allocate_persistent_incursion_tale_id;
 
 /// Resolves Sansha's Nation encounter boss and escorts from V24 `sde.types` (`faction_id == 500_019`).
 pub fn resolve_sansha_encounter_from_sde(

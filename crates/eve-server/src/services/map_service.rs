@@ -5,15 +5,572 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::router::ServerContext;
+use eve_db::{
+    AbyssalWeatherKind, IncursionLifecycleMeta, IncursionTaleRecord, PveSpecialSitesState,
+    RoamingStormRecord,
+};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, DbColumnType, PyRep};
+use eve_sde::{SdeRegistry, SolarSystemId};
 
 pub use eve_db::SolarSystemVisitRecord;
+
+/// Reads persisted `PveSpecialSitesState` from the world repository snapshot.
+pub fn read_pve_special_reg<R>(
+    ctx: &ServerContext,
+    f: impl FnOnce(&PveSpecialSitesState) -> R,
+) -> R {
+    ctx.db.with_snapshot(|snap| f(&snap.pve_special_sites))
+}
+
+pub(crate) fn next_spec_seq(reg: &mut PveSpecialSitesState) -> i64 {
+    reg.next_seq += 1;
+    reg.next_seq
+}
+
+pub(crate) fn spec_now_sec(reg: &PveSpecialSitesState) -> u64 {
+    if reg.sim_clock_sec > 0 { reg.sim_clock_sec } else { 1_775_000_000 }
+}
+
+pub fn edencom_fortress_systems() -> Vec<SolarSystemId> {
+    vec![
+        30000004, 30000005, 30000105, 30000113, 30000118, 30000188, 30002242, 30002243, 30002251, 30002253, 30002266,
+        30002385, 30002386, 30002530, 30002651, 30002662, 30002665, 30002700, 30002704, 30002986, 30003050, 30003392,
+        30003397, 30003398, 30003490, 30003514, 30003515, 30003539, 30003541, 30003548, 30003553, 30003556, 30003573,
+        30003574, 30003883, 30003885, 30004084, 30004090, 30004100, 30004103, 30004141, 30004150, 30004248, 30004250,
+        30004305, 30004973, 30004992, 30005052, 30005058, 30005251, 30005252, 30005260, 30045322,
+    ]
+}
+
+pub fn edencom_minor_victory_systems() -> Vec<SolarSystemId> {
+    vec![
+        30000012, 30000048, 30000060, 30000062, 30000102, 30000109, 30000160, 30001376, 30001660, 30001696, 30001718,
+        30002048, 30002051, 30002239, 30002241, 30002397, 30002506, 30002513, 30002644, 30002724, 30002755, 30002772,
+        30002999, 30003058, 30003061, 30003074, 30003078, 30003088, 30003090, 30003460, 30003463, 30003478, 30003480,
+        30003481, 30003482, 30003558, 30003570, 30003587, 30003788, 30003794, 30003809, 30003823, 30003824, 30003829,
+        30003854, 30003894, 30003900, 30003904, 30003908, 30003918, 30003919, 30003927, 30003931, 30003932, 30004108,
+        30004231, 30004254, 30004256, 30004257, 30004263, 30004268, 30004284, 30004287, 30004289, 30004295, 30004301,
+        30004302, 30004978, 30004999, 30005034, 30005066, 30005074, 30005086, 30005209, 30005213, 30005219, 30005222,
+        30005236, 30005255, 30005263, 30005267, 30005284, 30005308, 30005334,
+    ]
+}
+
+pub fn triglavian_minor_victory_systems() -> Vec<SolarSystemId> {
+    vec![
+        30000163, 30000182, 30000205, 30001358, 30001383, 30001390, 30001391, 30001400, 30001401, 30001447, 30001685,
+        30002557, 30002575, 30002645, 30002760, 30002771, 30002795, 30003073, 30003076, 30003464, 30003856, 30004244,
+        30004981, 30005330, 30045331, 30045338, 30045345, 30045354,
+    ]
+}
+
+/// Role-assigned solar systems within a Sansha Incursion constellation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstellationSystemRoles {
+    pub staging: SolarSystemId,
+    pub vanguard: Vec<SolarSystemId>,
+    pub assault: Vec<SolarSystemId>,
+    pub hq: SolarSystemId,
+}
+
+/// Returns SDE constellations eligible for Sansha Incursions:
+/// - Known-space constellations (`< 21_000_000`) with no Pochven/Jove/Zarzakh/Wormhole systems (`< 30_100_000`)
+/// - Excludes major trade hub constellations (`20_000_020`) and starter/school constellations
+/// - Has at least 6 solar systems so Staging (1), Vanguard (2+), Assault (2+), and HQ (1) have distinct systems
+pub fn eligible_incursion_constellations(ctx: &ServerContext) -> Vec<(u32, f64)> {
+    let trade_hubs: &[u32] = &[20_000_020];
+    let starter_corps: HashSet<i64> = ctx
+        .sde
+        .schools
+        .values()
+        .map(|s| s.corporation_id as i64)
+        .chain(ctx.sde.bloodlines.values().map(|b| b.corporation_id as i64))
+        .collect();
+    let starter_systems: HashSet<SolarSystemId> = ctx
+        .sde
+        .schools
+        .values()
+        .map(|s| s.solar_system_id)
+        .chain(
+            ctx.sde
+                .stations
+                .values()
+                .filter(|st| starter_corps.contains(&(st.owner_corporation_id as i64)))
+                .map(|st| st.solar_system_id),
+        )
+        .filter(|&id| id > 0)
+        .collect();
+    let starter_constellations: HashSet<u32> = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| starter_systems.contains(&s.solar_system_id))
+        .map(|s| s.constellation_id)
+        .collect();
+
+    let mut out: Vec<(u32, f64)> = ctx
+        .sde
+        .constellations
+        .keys()
+        .copied()
+        .filter(|&cid| cid < 21_000_000 && !trade_hubs.contains(&cid) && !starter_constellations.contains(&cid))
+        .filter_map(|cid| {
+            let sys: Vec<_> = ctx
+                .sde
+                .solar_systems
+                .values()
+                .filter(|s| s.constellation_id == cid)
+                .collect();
+            if sys.len() < 6 || sys.iter().any(|s| s.solar_system_id >= 30_100_000) {
+                return None;
+            }
+            let avg_sec = sys.iter().map(|s| s.security_status).sum::<f64>() / (sys.len() as f64);
+            if (-1.0..=0.85).contains(&avg_sec) {
+                Some((cid, avg_sec))
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let a_empire = (0.1..=0.8).contains(&a.1);
+        let b_empire = (0.1..=0.8).contains(&b.1);
+        b_empire
+            .cmp(&a_empire)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
+}
+
+/// Assigns distinct Staging, Vanguard, Assault, and HQ solar system roles within a constellation
+/// by traversing the SDE intra-constellation stargate graph (`sde.jumps`), returning `None` when
+/// `sys_list` is empty instead of fabricating a sentinel solar system ID (`PVE-068`).
+pub fn try_assign_constellation_system_roles(
+    sde: &SdeRegistry,
+    constellation_id: u32,
+    sys_list: &[SolarSystemId],
+) -> Option<ConstellationSystemRoles> {
+    let first_sys = *sys_list.first()?;
+    let sys_set: HashSet<SolarSystemId> = sys_list.iter().copied().collect();
+    let mut intra_adj: HashMap<SolarSystemId, std::collections::BTreeSet<SolarSystemId>> = HashMap::new();
+    let mut external_gates: HashMap<SolarSystemId, usize> = HashMap::new();
+
+    for jump in sde.jumps.values() {
+        if !sys_set.contains(&jump.from_solar_system_id) {
+            continue;
+        }
+        let to_in_const = sys_set.contains(&jump.to_solar_system_id)
+            || sde
+                .solar_systems
+                .get(&jump.to_solar_system_id)
+                .is_some_and(|s| s.constellation_id == constellation_id && sys_set.contains(&s.solar_system_id));
+        if to_in_const {
+            intra_adj
+                .entry(jump.from_solar_system_id)
+                .or_default()
+                .insert(jump.to_solar_system_id);
+            intra_adj
+                .entry(jump.to_solar_system_id)
+                .or_default()
+                .insert(jump.from_solar_system_id);
+        } else {
+            *external_gates.entry(jump.from_solar_system_id).or_insert(0) += 1;
+        }
+    }
+
+    let stg = sys_list
+        .iter()
+        .copied()
+        .max_by_key(|&sid| {
+            let ext = external_gates.get(&sid).copied().unwrap_or(0);
+            let deg = intra_adj.get(&sid).map(|n| n.len()).unwrap_or(0);
+            (ext > 0, ext, std::cmp::Reverse(deg), std::cmp::Reverse(sid))
+        })
+        .unwrap_or(first_sys);
+
+    let mut dist: HashMap<SolarSystemId, usize> = HashMap::with_capacity(sys_list.len());
+    dist.insert(stg, 0);
+    let mut frontier = vec![stg];
+    for _ in 0..sys_list.len() {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for u in frontier {
+            let du = dist[&u];
+            if let Some(nbrs) = intra_adj.get(&u) {
+                for &v in nbrs {
+                    if let std::collections::hash_map::Entry::Vacant(e) = dist.entry(v) {
+                        e.insert(du + 1);
+                        next.push(v);
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+
+    let hq = sys_list
+        .iter()
+        .copied()
+        .filter(|&sid| sid != stg)
+        .max_by_key(|&sid| {
+            let d = dist.get(&sid).copied().unwrap_or(sys_list.len());
+            let deg = intra_adj.get(&sid).map(|n| n.len()).unwrap_or(0);
+            let ext = external_gates.get(&sid).copied().unwrap_or(0);
+            (d, deg == 1, std::cmp::Reverse(ext), std::cmp::Reverse(deg), sid)
+        })
+        .unwrap_or(stg);
+
+    let mut remaining: Vec<SolarSystemId> = sys_list
+        .iter()
+        .copied()
+        .filter(|&sid| sid != stg && sid != hq)
+        .collect();
+    remaining.sort_by_key(|&sid| {
+        let d = dist.get(&sid).copied().unwrap_or(sys_list.len());
+        let ext = external_gates.get(&sid).copied().unwrap_or(0);
+        (d, std::cmp::Reverse(ext), sid)
+    });
+
+    let (vanguard, assault) = match remaining.as_slice() {
+        [] => (vec![stg], vec![hq]),
+        [only] => (vec![*only], vec![*only]),
+        _ => {
+            let assault_count = (remaining.len() / 2).clamp(1, 2);
+            let split_at = remaining.len() - assault_count;
+            (remaining[..split_at].to_vec(), remaining[split_at..].to_vec())
+        }
+    };
+    Some(ConstellationSystemRoles {
+        staging: stg,
+        vanguard,
+        assault,
+        hq,
+    })
+}
+
+pub fn allocate_persistent_incursion_tale_id(
+    reg: &mut PveSpecialSitesState,
+    constellation_id: u32,
+) -> i64 {
+    let seq = next_spec_seq(reg);
+    let base = 810_000_i64 + seq;
+    let collision = reg.incursions.values().any(|i| i.tale_id == base);
+    if collision {
+        base + i64::from(constellation_id) * 10
+    } else {
+        base
+    }
+}
+
+/// Returns `true` if `sys_id` is a known-space null-sec solar system (`security_status <= 0.0`).
+pub fn is_nullsec_storm_system(sde: &SdeRegistry, sys_id: SolarSystemId) -> bool {
+    if sys_id >= 30_100_000 {
+        return false;
+    }
+    let Some(sys) = sde.solar_systems.get(&sys_id) else {
+        return false;
+    };
+    matches!(sys.wormhole_class_id, None | Some(7..=9))
+        && !matches!(sys.region_id, 10_000_004 | 10_000_017 | 10_000_019)
+        && sys.security_status <= 0.0
+}
+
+pub(crate) fn nullsec_neighbors(sde: &SdeRegistry, sys_id: SolarSystemId) -> Vec<SolarSystemId> {
+    let mut out: Vec<SolarSystemId> = sde
+        .jumps
+        .values()
+        .filter(|j| j.from_solar_system_id == sys_id)
+        .map(|j| j.to_solar_system_id)
+        .filter(|&ns| is_nullsec_storm_system(sde, ns))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Computes the storm footprint around `center_sys`:
+/// - `core`: `center_sys` (0 jumps) + null-sec systems 1 jump away.
+/// - `periphery`: null-sec systems 2–3 jumps away.
+pub fn compute_storm_footprint(
+    ctx: &ServerContext,
+    center_sys: SolarSystemId,
+) -> (Vec<SolarSystemId>, Vec<SolarSystemId>) {
+    let mut visited: HashSet<SolarSystemId> = HashSet::new();
+    visited.insert(center_sys);
+    let mut frontier = vec![center_sys];
+
+    let mut core = vec![center_sys];
+    let mut periphery = Vec::new();
+
+    for depth in 0..3u8 {
+        let mut next_frontier = Vec::new();
+        for &curr in &frontier {
+            for next_sys in nullsec_neighbors(&ctx.sde, curr) {
+                if visited.insert(next_sys) {
+                    if depth == 0 {
+                        core.push(next_sys);
+                    } else {
+                        periphery.push(next_sys);
+                    }
+                    next_frontier.push(next_sys);
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+    if core.len() > 1 {
+        core[1..].sort_unstable();
+    }
+    periphery.sort_unstable();
+    (core, periphery)
+}
+
+/// Deterministic semi-random movement interval strictly inside 24–48h (`90,000s..=169,200s`, i.e. 25h–47h).
+pub fn storm_move_interval_secs(storm_id: u32, step_count: u32) -> u64 {
+    let mix = (u64::from(storm_id).wrapping_mul(6_364_136_223_846_793_005))
+        ^ (u64::from(step_count).wrapping_mul(1_442_695_040_888_963_407))
+        ^ 0x9E37_79B9_7F4A_7C15;
+    let extra_hours = (mix >> 32) % 23; // 0..=22 hours -> 25h..=47h (strictly within 24–48h)
+    (25 + extra_hours) * 3_600
+}
+
+pub fn init_roaming_storms(ctx: &ServerContext, reg: &mut PveSpecialSitesState) {
+    if !reg.roaming_storms.is_empty() {
+        return;
+    }
+    let now_sec = spec_now_sec(reg);
+    for (sid, weather, center_sys) in [
+        (1_u32, AbyssalWeatherKind::Electrical, 30_000_208_u32),
+        (2_u32, AbyssalWeatherKind::Exotic, 30_000_212_u32),
+        (3_u32, AbyssalWeatherKind::Gamma, 30_000_215_u32),
+        (4_u32, AbyssalWeatherKind::Firestorm, 30_000_238_u32),
+    ] {
+        let (core, periphery) = compute_storm_footprint(ctx, center_sys);
+        reg.roaming_storms.push(RoamingStormRecord {
+            storm_id: sid,
+            weather,
+            center_solar_system_id: center_sys,
+            strong_core_systems: core,
+            weak_periphery_systems: periphery,
+            step_count: 0,
+            next_move_at_sec: now_sec + storm_move_interval_secs(sid, 0),
+            recent_centers: vec![center_sys],
+        });
+    }
+}
+
+/// Ensures the full set of 8 roaming null-sec Metaliminal Storms (2 each of Gamma, Electrical,
+/// Plasma/Firestorm, Exotic) is populated using V24 SDE null-sec systems and stargate topology.
+pub fn ensure_full_roaming_storm_set(ctx: &ServerContext, reg: &mut PveSpecialSitesState) {
+    init_roaming_storms(ctx, reg);
+    if reg.roaming_storms.len() >= 8 {
+        return;
+    }
+    let now_sec = spec_now_sec(reg);
+    let weathers = [
+        AbyssalWeatherKind::Gamma,
+        AbyssalWeatherKind::Electrical,
+        AbyssalWeatherKind::Firestorm,
+        AbyssalWeatherKind::Exotic,
+    ];
+    let mut used_regions: HashSet<u32> = reg
+        .roaming_storms
+        .iter()
+        .filter_map(|s| {
+            ctx.sde
+                .solar_systems
+                .get(&s.center_solar_system_id)
+                .map(|sys| sys.region_id)
+        })
+        .collect();
+    let mut null_candidates: Vec<(u32, SolarSystemId)> = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| is_nullsec_storm_system(&ctx.sde, s.solar_system_id))
+        .map(|s| (s.region_id, s.solar_system_id))
+        .collect();
+    null_candidates.sort_unstable();
+
+    let mut next_id: u32 = reg
+        .roaming_storms
+        .iter()
+        .map(|s| s.storm_id)
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    for &weather in &weathers {
+        let existing_count = reg
+            .roaming_storms
+            .iter()
+            .filter(|s| s.weather == weather)
+            .count();
+        for _ in existing_count..2 {
+            let center_opt = null_candidates
+                .iter()
+                .find(|&&(rid, _)| !used_regions.contains(&rid))
+                .or_else(|| {
+                    null_candidates.iter().find(|&&(_, sid)| {
+                        !reg.roaming_storms
+                            .iter()
+                            .any(|s| s.center_solar_system_id == sid)
+                    })
+                })
+                .copied();
+            let Some((rid, center_sys)) = center_opt else {
+                break;
+            };
+            used_regions.insert(rid);
+            let (core, periphery) = compute_storm_footprint(ctx, center_sys);
+            let sid = next_id;
+            next_id += 1;
+            reg.roaming_storms.push(RoamingStormRecord {
+                storm_id: sid,
+                weather,
+                center_solar_system_id: center_sys,
+                strong_core_systems: core,
+                weak_periphery_systems: periphery,
+                step_count: 0,
+                next_move_at_sec: now_sec + storm_move_interval_secs(sid, 0),
+                recent_centers: vec![center_sys],
+            });
+        }
+    }
+}
+
+pub(crate) fn collect_roaming_weather_systems(reg: &PveSpecialSitesState) -> Vec<PyRep> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(u32, SolarSystemId)> = HashSet::new();
+    for storm in &reg.roaming_storms {
+        if seen.insert((storm.storm_id, storm.center_solar_system_id)) {
+            out.push(PyRep::keyval([
+                ("locationID", PyRep::Integer(storm.center_solar_system_id as i64)),
+                ("solarSystemID", PyRep::Integer(storm.center_solar_system_id as i64)),
+                ("sceneType", PyRep::Integer(4)),
+                ("weather", PyRep::String(storm.weather.as_str().into())),
+                ("stormID", PyRep::Integer(storm.storm_id as i64)),
+                ("isCore", PyRep::Bool(true)),
+            ]));
+        }
+        for &core_sys in &storm.strong_core_systems {
+            if seen.insert((storm.storm_id, core_sys)) {
+                out.push(PyRep::keyval([
+                    ("locationID", PyRep::Integer(core_sys as i64)),
+                    ("solarSystemID", PyRep::Integer(core_sys as i64)),
+                    ("sceneType", PyRep::Integer(4)),
+                    ("weather", PyRep::String(storm.weather.as_str().into())),
+                    ("stormID", PyRep::Integer(storm.storm_id as i64)),
+                    ("isCore", PyRep::Bool(true)),
+                ]));
+            }
+        }
+        for &periph_sys in &storm.weak_periphery_systems {
+            if seen.insert((storm.storm_id, periph_sys)) {
+                out.push(PyRep::keyval([
+                    ("locationID", PyRep::Integer(periph_sys as i64)),
+                    ("solarSystemID", PyRep::Integer(periph_sys as i64)),
+                    ("sceneType", PyRep::Integer(1)),
+                    ("weather", PyRep::String(storm.weather.as_str().into())),
+                    ("stormID", PyRep::Integer(storm.storm_id as i64)),
+                    ("isCore", PyRep::Bool(false)),
+                ]));
+            }
+        }
+    }
+    out
+}
+
+pub fn get_all_roaming_weather_systems(ctx: &ServerContext) -> Vec<PyRep> {
+    if let Some(list) = read_pve_special_reg(ctx, |reg| {
+        (!reg.roaming_storms.is_empty()).then(|| collect_roaming_weather_systems(reg))
+    }) {
+        return list;
+    }
+    let mut tmp = PveSpecialSitesState {
+        sim_clock_sec: ctx.now_unix(),
+        ..Default::default()
+    };
+    ensure_full_roaming_storm_set(ctx, &mut tmp);
+    collect_roaming_weather_systems(&tmp)
+}
+
+/// Read-only incursion view matching `pve_special_sites::with_readonly_pve_special_reg` for
+/// map reports without importing upper-layer PvE encounter/combat modules (`#1682`).
+fn with_readonly_incursion_map_view<R>(
+    ctx: &ServerContext,
+    f: impl FnOnce(&PveSpecialSitesState) -> R,
+) -> R {
+    if read_pve_special_reg(ctx, |reg| reg.initialized) {
+        return read_pve_special_reg(ctx, f);
+    }
+    let mut view = read_pve_special_reg(ctx, Clone::clone);
+    let now_sec = ctx.now_unix();
+    if view.sim_clock_sec < now_sec {
+        view.sim_clock_sec = now_sec;
+    }
+    if view.incursions.is_empty() {
+        let eligible = eligible_incursion_constellations(ctx);
+        for &(cid, _) in eligible.iter().take(3) {
+            let tale_id = allocate_persistent_incursion_tale_id(&mut view, cid);
+            let mut sys_list: Vec<SolarSystemId> = ctx
+                .sde
+                .solar_systems
+                .values()
+                .filter(|s| s.constellation_id == cid)
+                .map(|s| s.solar_system_id)
+                .collect();
+            sys_list.sort_unstable();
+            let Some(roles) = try_assign_constellation_system_roles(&ctx.sde, cid, &sys_list) else {
+                continue;
+            };
+            let constellation_name = ctx
+                .sde
+                .constellations
+                .get(&cid)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| format!("Constellation-{cid}"));
+            let spec_now = spec_now_sec(&view);
+            view.incursion_lifecycle.insert(
+                cid,
+                IncursionLifecycleMeta {
+                    spawned_at_sec: spec_now,
+                    last_site_completed_sec: spec_now,
+                    last_regen_sec: spec_now,
+                    withdraw_until_sec: None,
+                    ended_at_sec: None,
+                },
+            );
+            view.incursions.insert(
+                cid,
+                IncursionTaleRecord {
+                    tale_id,
+                    constellation_id: cid,
+                    constellation_name,
+                    staging_solar_system_id: roles.staging,
+                    vanguard_solar_system_ids: roles.vanguard,
+                    assault_solar_system_ids: roles.assault,
+                    hq_solar_system_id: roles.hq,
+                    influence: 1.0,
+                    state: "Establishing".into(),
+                    mothership_spawned: false,
+                    mothership_defeated: false,
+                    sites: Vec::new(),
+                    lockout_until_filetime: None,
+                    tale_stop_published: false,
+                },
+            );
+        }
+    }
+    f(&view)
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(untagged)]
@@ -570,9 +1127,9 @@ fn handle_get_deadspace_agents_map(
 }
 
 fn handle_get_edencom_fortress_systems(ctx: &ServerContext) -> Result<PyRep, BridgeRpcError> {
-    let list = crate::services::pve_special_sites::read_pve_special_reg(ctx, |reg| {
+    let list = read_pve_special_reg(ctx, |reg| {
         if reg.edencom_fortress_systems.is_empty() {
-            crate::services::pve_special_sites::edencom_fortress_systems()
+            edencom_fortress_systems()
         } else {
             reg.edencom_fortress_systems.clone()
         }
@@ -584,9 +1141,9 @@ fn handle_get_edencom_fortress_systems(ctx: &ServerContext) -> Result<PyRep, Bri
 }
 
 fn handle_get_edencom_minor_victory_systems(ctx: &ServerContext) -> Result<PyRep, BridgeRpcError> {
-    let list = crate::services::pve_special_sites::read_pve_special_reg(ctx, |reg| {
+    let list = read_pve_special_reg(ctx, |reg| {
         if reg.edencom_minor_victory_systems.is_empty() {
-            crate::services::pve_special_sites::edencom_minor_victory_systems()
+            edencom_minor_victory_systems()
         } else {
             reg.edencom_minor_victory_systems.clone()
         }
@@ -599,8 +1156,8 @@ fn handle_get_edencom_minor_victory_systems(ctx: &ServerContext) -> Result<PyRep
 
 fn handle_get_incursion_global_report(ctx: &ServerContext) -> Result<PyRep, BridgeRpcError> {
     let now_ft = ctx.now_blueos_filetime_ticks();
-    let list = crate::services::pve_special_sites::with_readonly_pve_special_reg(ctx, |reg| {
-        let now_sec = crate::services::pve_special_sites::spec_now_sec(reg);
+    let list = with_readonly_incursion_map_view(ctx, |reg| {
+        let now_sec = spec_now_sec(reg);
         reg.incursions
             .values()
             .filter(|inc| inc.state != "Ended")
@@ -644,7 +1201,7 @@ fn handle_get_incursion_global_report(ctx: &ServerContext) -> Result<PyRep, Brid
 }
 
 fn handle_get_systems_in_incursions(ctx: &ServerContext) -> Result<PyRep, BridgeRpcError> {
-    let list = crate::services::pve_special_sites::with_readonly_pve_special_reg(ctx, |reg| {
+    let list = with_readonly_incursion_map_view(ctx, |reg| {
         let mut out = Vec::new();
         for inc in reg.incursions.values() {
             if inc.state == "Ended" {
@@ -693,9 +1250,9 @@ fn handle_get_systems_in_incursions(ctx: &ServerContext) -> Result<PyRep, Bridge
 }
 
 fn handle_get_triglavian_minor_victory_systems(ctx: &ServerContext) -> Result<PyRep, BridgeRpcError> {
-    let list = crate::services::pve_special_sites::read_pve_special_reg(ctx, |reg| {
+    let list = read_pve_special_reg(ctx, |reg| {
         if reg.triglavian_minor_victory_systems.is_empty() {
-            crate::services::pve_special_sites::triglavian_minor_victory_systems()
+            triglavian_minor_victory_systems()
         } else {
             reg.triglavian_minor_victory_systems.clone()
         }
@@ -707,7 +1264,7 @@ fn handle_get_triglavian_minor_victory_systems(ctx: &ServerContext) -> Result<Py
 }
 
 fn handle_get_all_roaming_weather_systems(ctx: &ServerContext) -> Result<PyRep, BridgeRpcError> {
-    let list = crate::services::pve_special_sites::get_all_roaming_weather_systems(ctx);
+    let list = get_all_roaming_weather_systems(ctx);
     Ok(PyRep::List(list))
 }
 

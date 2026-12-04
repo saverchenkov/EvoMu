@@ -6,51 +6,21 @@
 
 #![forbid(unsafe_code)]
 
+use crate::router::insufficient_senior_gm_role_err;
 use crate::router::ServerContext;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Private JSON side-store key in `item_custom_names`.
-pub(crate) const CHARACTER_LIFECYCLE_STORE_KEY: i64 = -10_000_005;
+#[cfg(test)]
+pub(crate) use super::char_selection::CHARACTER_LIFECYCLE_STORE_KEY;
+pub use super::char_selection::{
+    is_character_delete_pending, load_lifecycle_store as load_store,
+    save_lifecycle_store as save_store, LifecycleStore, BIOMASS_DELAY_SECS,
+};
 
 /// Character slots per account (V24: three characters per account).
 pub(crate) const MAX_CHARACTERS_PER_ACCOUNT: usize = 3;
-
-/// DERIVED: delay between `PrepareCharacterForDelete` and an allowed `DeleteCharacter`.
-/// The live value is not present in the client or SDE; 10 hours is an assumption.
-pub const BIOMASS_DELAY_SECS: u64 = 10 * 3_600;
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LifecycleStore {
-    /// characterID -> unix time the delete was prepared.
-    #[serde(default)]
-    pub delete_prepared_unix: HashMap<i64, u64>,
-    /// userID -> validation toggle state (`charUnboundMgr.ToggleValidation`).
-    #[serde(default)]
-    pub validation_toggled_by_user: HashMap<u64, bool>,
-}
-
-use crate::router::insufficient_senior_gm_role_err;
-
-pub fn load_store(snap: &eve_db::WorldStateSnapshot) -> LifecycleStore {
-    snap.item_custom_names
-        .get(&CHARACTER_LIFECYCLE_STORE_KEY)
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default()
-}
-
-pub fn is_character_delete_pending(snap: &eve_db::WorldStateSnapshot, char_id: i64) -> bool {
-    load_store(snap).delete_prepared_unix.contains_key(&char_id)
-}
-
-pub fn save_store(snap: &mut eve_db::WorldStateSnapshot, store: &LifecycleStore) {
-    if let Ok(json) = serde_json::to_string(store) {
-        snap.item_custom_names
-            .insert(CHARACTER_LIFECYCLE_STORE_KEY, json);
-    }
-}
 
 /// Doomheim is resolved from the SDE NPC corporations by name (no hardcoded corporationID).
 fn doomheim_corp_id(ctx: &ServerContext) -> Option<i64> {

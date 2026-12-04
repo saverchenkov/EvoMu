@@ -29,134 +29,13 @@ use eve_proto::{
 use eve_sde::TypeId;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(crate) struct MarketOrderMeta {
-    pub(crate) range: i64,
-    pub(crate) duration: i64,
-    pub(crate) issue_unix: u64,
-    #[serde(default)]
-    pub(crate) order_state: Option<u8>,
-    #[serde(default)]
-    pub(crate) account_key: Option<u16>,
-    #[serde(default)]
-    pub(crate) final_vol_remaining: Option<i32>,
-    #[serde(default)]
-    pub(crate) closed_unix: Option<u64>,
-}
-
-pub(crate) fn market_order_meta_note_id(order_id: i64) -> i64 {
-    -(4_000_000_000_000_i64.saturating_add(order_id.abs()))
-}
-
-pub(crate) fn save_market_order_meta(snap: &mut eve_db::WorldStateSnapshot, order_id: i64, meta: MarketOrderMeta) {
-    let nid = market_order_meta_note_id(order_id);
-    if let Ok(js) = serde_json::to_string(&meta) {
-        snap.owner_notes.insert(
-            nid,
-            eve_db::OwnerNoteRecord { note_id: nid, character_id: -4, item_id: order_id, label: format!("mkt_order:{order_id}"), note: js, timestamp_unix: meta.issue_unix },
-        );
-    }
-    let esi_range = match meta.range {
-        r if r < 0 => "station".to_string(),
-        0 => "solarsystem".to_string(),
-        r if r >= 32767 => "region".to_string(),
-        r => r.to_string(),
-    };
-    let esi_state = match meta.order_state {
-        Some(2) | Some(4) => Some("expired".to_string()),
-        Some(3) => Some("cancelled".to_string()),
-        _ => None,
-    };
-    let is_corp = meta.account_key.is_some();
-    let wallet_div = meta.account_key.map(|k| ((k.saturating_sub(999)).clamp(1, 7)) as i64);
-    let issued_by = snap.market_order_meta.get(&order_id).and_then(|m| m.issued_by).or_else(|| {
-        snap.market_orders.get(&order_id).and_then(|o| if is_corp { snap.corporations.get(&o.owner_id).map(|c| c.ceo_id) } else { Some(o.owner_id) })
-    });
-    snap.market_order_meta.insert(
-        order_id,
-        eve_db::MarketOrderMeta { issued_unix: meta.issue_unix, duration_days: meta.duration, range: esi_range, issued_by, wallet_division: wallet_div, is_corporation: is_corp, state: esi_state },
-    );
-}
-
-pub(crate) fn load_market_order_meta(snap: &eve_db::WorldStateSnapshot, o: &MarketOrderRecord, default_unix: u64) -> MarketOrderMeta {
-    let nid = market_order_meta_note_id(o.order_id);
-    if let Some(note) = snap.owner_notes.get(&nid) {
-        if let Ok(meta) = serde_json::from_str::<MarketOrderMeta>(&note.note) {
-            return meta;
-        }
-    }
-    if let Some(m) = snap.market_order_meta.get(&o.order_id) {
-        let order_state = match m.state.as_deref() {
-            Some("expired") => Some(4),
-            Some("cancelled") => Some(3),
-            _ => None,
-        };
-        let range = match m.range.as_str() {
-            "station" => -1,
-            "solarsystem" => 0,
-            "region" => 32767,
-            s => s.parse().unwrap_or(if o.is_bid { -1 } else { 32767 }),
-        };
-        return MarketOrderMeta { range, duration: m.duration_days, issue_unix: m.issued_unix, order_state, account_key: m.wallet_division.map(|k| (k as u16) + 999), final_vol_remaining: None, closed_unix: None };
-    }
-    MarketOrderMeta {
-        range: if super::market_contracts::is_permanent_npc_sleeper_buy_order(o) {
-            -1
-        } else if o.is_npc || !o.is_bid {
-            32767
-        } else {
-            -1
-        },
-        duration: if o.is_npc { 365 } else { 90 },
-        issue_unix: default_unix,
-        order_state: None,
-        account_key: None,
-        final_vol_remaining: None,
-        closed_unix: None,
-    }
-}
-
-pub(crate) fn unix_to_filetime(unix_secs: u64) -> i64 {
-    (unix_secs as i64 + 11_644_473_600).saturating_mul(10_000_000)
-}
-
-pub(crate) fn notify_own_order_changed(
-    ctx: &ServerContext,
-    owner_id: i64,
-    fallback_char_id: i64,
-    order_id: i64,
-    reason: &str,
-) {
-    let (is_corp, in_corp) = ctx.db.with_snapshot(|snap| {
-        let is_corp = snap.corporations.contains_key(&owner_id);
-        let in_corp = is_corp
-            && fallback_char_id > 0
-            && snap
-                .corporations
-                .get(&owner_id)
-                .is_some_and(|c| c.members.contains(&fallback_char_id));
-        (is_corp, in_corp)
-    });
-    let payload = crate::services::market_price_history::build_own_order_changed_payload(
-        ctx,
-        order_id,
-        reason,
-        is_corp,
-    );
-    let notif = crate::router::notify_registry::OnOwnOrdersChanged::from_payload(payload);
-    if is_corp {
-        ctx.emit_typed_with_id_type(
-            NotificationTarget::Corporation(owner_id),
-            "corpid",
-            notif.clone(),
-        );
-        if !in_corp && fallback_char_id > 0 {
-            ctx.emit_typed(NotificationTarget::Character(fallback_char_id), notif);
-        }
-    } else {
-        ctx.emit_typed(NotificationTarget::Character(owner_id), notif);
-    }
-}
+pub(crate) use crate::world_seeder::{
+    load_market_order_meta, save_market_order_meta, MarketOrderMeta,
+};
+pub(crate) use crate::services::serverops_cluster::{
+    notify_own_order_changed, resolve_station_solar_system,
+    unix_to_filetime_ticks as unix_to_filetime,
+};
 
 pub(crate) fn resolve_corp_recipient_char(
     snap: &eve_db::WorldStateSnapshot,
@@ -177,25 +56,6 @@ pub(crate) fn resolve_corp_recipient_char(
 
 fn market_order_descriptor() -> DBRowDescriptor {
     DBRowDescriptor::market_order_header()
-}
-
-pub(crate) fn resolve_station_solar_system(
-    ctx: &ServerContext,
-    snap: &eve_db::WorldStateSnapshot,
-    station_id: i64,
-) -> Option<u32> {
-    if let Some(st) = snap.structures.get(&station_id) {
-        return Some(st.solar_system_id);
-    }
-    if let Some(st) = ctx.sde.stations.get(&station_id) {
-        return Some(st.solar_system_id);
-    }
-    for sys in ctx.sde.solar_systems.values() {
-        if sys.stations.iter().any(|s| s.station_id == station_id) {
-            return Some(sys.solar_system_id);
-        }
-    }
-    None
 }
 
 pub(crate) fn solar_system_jump_distance(

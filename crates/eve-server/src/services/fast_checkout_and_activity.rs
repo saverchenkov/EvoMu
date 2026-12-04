@@ -283,38 +283,9 @@ fn resolve_fast_checkout_offers_for_user(
     })
 }
 
-pub fn get_user_fast_checkout_state(ctx: &ServerContext, user_id: u64) -> UserFastCheckoutState {
-    ctx.db.with_snapshot(|snap| {
-        snap.seasons_and_campaigns
-            .fast_checkout_states
-            .get(&user_id)
-            .cloned()
-            .unwrap_or_default()
-    })
-}
-
-pub fn save_user_fast_checkout_state(
-    ctx: &ServerContext,
-    user_id: u64,
-    state: &UserFastCheckoutState,
-) {
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.seasons_and_campaigns
-            .fast_checkout_states
-            .insert(user_id, state.clone());
-    });
-}
-
-pub fn set_user_fast_checkout_enabled(ctx: &ServerContext, user_id: u64, enabled: bool) {
-    ctx.db.with_mut_snapshot(|snap| {
-        let st = snap
-            .seasons_and_campaigns
-            .fast_checkout_states
-            .entry(user_id)
-            .or_default();
-        st.enabled = enabled;
-    });
-}
+pub use crate::services::notify_emitters_character_services::{
+    get_user_fast_checkout_state, save_user_fast_checkout_state, set_user_fast_checkout_enabled,
+};
 
 use crate::router::rpc_registry::{rpc_entry, RpcDispatchHandler, RpcEntry};
 

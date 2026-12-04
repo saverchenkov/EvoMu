@@ -15,7 +15,13 @@ use eve_proto::{BridgeRpcError, DBRowDescriptor, ItemQty, PyRep};
 use eve_sde::TypeId;
 use std::collections::{HashMap, HashSet};
 
-pub const PLEX_TYPE_ID: TypeId = 44_992;
+pub use crate::world_seeder::{round_to_4_sig_figs, PLEX_TYPE_ID, SLEEPER_BLUE_LOOT_ORDERS};
+pub(crate) use crate::world_seeder::{
+    has_expired_orders, is_order_expired, is_permanent_npc_sleeper_buy_order, sweep_expired_orders,
+    sweep_expired_orders_filtered,
+};
+pub(crate) use crate::services::serverops_cluster::emit_expired_order_notifications;
+
 pub const JITA_STATION_ID: i64 = 60_003_760;
 pub const THE_FORGE_REGION_ID: u32 = 10_000_002;
 const MAX_CONTAINER_QUERY_BATCH: usize = 256;
@@ -27,23 +33,6 @@ fn corp_sag_division_index(flag_num: i64) -> Option<usize> {
     (CORP_SAG_FIRST_FLAG..=CORP_SAG_LAST_FLAG)
         .contains(&flag_num)
         .then(|| (flag_num - CORP_SAG_FIRST_FLAG) as usize)
-}
-
-/// Sleeper blue loot NPC buy order table (`feat:market.npc-buy-orders-sleeper-loot`).
-pub const SLEEPER_BLUE_LOOT_ORDERS: &[(TypeId, i64)] = &[
-    (30_744, 200_000),   // Neural Network Analyzer
-    (30_745, 500_000),   // Sleeper Data Library
-    (30_746, 1_500_000), // Ancient Coordinates Database
-    (30_747, 5_000_000), // Sleeper Drone AI Nexus
-];
-
-/// Returns `true` when `order` is one of the permanent NPC buy orders for Sleeper blue loot.
-pub(crate) fn is_permanent_npc_sleeper_buy_order(order: &MarketOrderRecord) -> bool {
-    order.is_npc
-        && order.is_bid
-        && SLEEPER_BLUE_LOOT_ORDERS
-            .iter()
-            .any(|&(loot_tid, _)| loot_tid == order.type_id)
 }
 
 use super::market_trading::{
@@ -96,29 +85,6 @@ pub fn is_valid_4_sig_fig_price(price_isk: f64) -> bool {
     rem <= 9_999
 }
 
-/// Rounds a positive price in ISK to the nearest EVE 4-significant-figure tick (`#657`).
-/// Guarantees [`is_valid_4_sig_fig_price`] holds for the returned value for all positive finite inputs.
-pub fn round_to_4_sig_figs(price_isk: f64) -> f64 {
-    if !price_isk.is_finite() || price_isk <= 0.0 {
-        return price_isk;
-    }
-    let scaled_cents = (price_isk * 100.0).round();
-    if !scaled_cents.is_finite() || scaled_cents < 1.0 {
-        return 0.01;
-    }
-    let mut cents = scaled_cents as i128;
-    let mut step: i128 = 1;
-    while cents / step > 9_999 {
-        step *= 10;
-    }
-    cents = ((cents + step / 2) / step) * step;
-    if cents / step > 9_999 {
-        step *= 10;
-        cents = ((cents + step / 2) / step) * step;
-    }
-    (cents as f64) / 100.0
-}
-
 /// Alias for [`round_to_4_sig_figs`] clamping non-positive inputs to `0.01` ISK.
 pub fn round_to_4_sig_fig_price(price_isk: f64) -> f64 {
     if !price_isk.is_finite() || price_isk <= 0.0 {
@@ -164,153 +130,6 @@ pub fn compute_relist_fee_cents(
 }
 
 
-/// Returns `true` when `o` is a non-NPC active order whose duration has elapsed as of `now_unix`.
-pub(crate) fn is_order_expired(
-    snap: &eve_db::WorldStateSnapshot,
-    o: &MarketOrderRecord,
-    now_unix: u64,
-) -> bool {
-    if o.is_npc || o.vol_remaining <= 0 {
-        return false;
-    }
-    let has_meta = snap.market_order_meta.contains_key(&o.order_id)
-        || snap
-            .owner_notes
-            .contains_key(&super::market_trading::market_order_meta_note_id(o.order_id));
-    if !has_meta {
-        return false;
-    }
-    let meta = load_market_order_meta(snap, o, now_unix);
-    let dur_secs = (meta.duration.max(1) as u64).saturating_mul(86_400);
-    meta.issue_unix.saturating_add(dur_secs) <= now_unix
-}
-
-/// Sweeps expired non-NPC orders (`issue_unix + duration * 86_400 <= now_unix`), refunding buy
-/// order escrow or returning sell order items to hangar/deliveries (`feat:market.order-expiry-history`).
-pub(crate) fn has_expired_orders(snap: &eve_db::WorldStateSnapshot, now_unix: u64) -> bool {
-    snap.market_orders
-        .values()
-        .any(|o| is_order_expired(snap, o, now_unix))
-}
-
-pub(crate) fn sweep_expired_orders(
-    snap: &mut eve_db::WorldStateSnapshot,
-    now_unix: u64,
-) -> Vec<(i64, i64, bool, TypeId, i64)> {
-    sweep_expired_orders_filtered(snap, now_unix, None)
-}
-
-pub(crate) fn sweep_expired_orders_filtered(
-    snap: &mut eve_db::WorldStateSnapshot,
-    now_unix: u64,
-    owner_filter: Option<(i64, Option<i64>)>,
-) -> Vec<(i64, i64, bool, TypeId, i64)> {
-    let candidate_ids: Vec<i64> = snap.market_orders.values().filter(|o| {
-        is_order_expired(snap, o, now_unix)
-            && owner_filter.is_none_or(|(cid, corp_opt)| o.owner_id == cid || corp_opt == Some(o.owner_id))
-    }).map(|o| o.order_id).collect();
-    let mut expired = Vec::new();
-    for oid in candidate_ids {
-        let Some(order) = snap.market_orders.get(&oid).cloned() else { continue; };
-        let mut meta = load_market_order_meta(snap, &order, now_unix);
-        if !is_order_expired(snap, &order, now_unix) { continue; }
-        if order.is_bid {
-            if order.escrow.0 > 0 {
-                if let Some(next_bal) = snap
-                    .characters
-                    .get(&order.owner_id)
-                    .and_then(|c| c.balance.checked_add(order.escrow))
-                {
-                    if let Some(ch) = snap.characters.get_mut(&order.owner_id) {
-                        ch.balance = next_bal;
-                    }
-                    snap.append_journal_entry(eve_db::ledger::JournalEntryInput {
-                        owner_id: order.owner_id,
-                        entry_type: "MarketOrderExpireRefund",
-                        amount: order.escrow,
-                        balance_after: next_bal,
-                        reason: format!("Refunded escrow for expired buy order {oid}"),
-                        meta: eve_db::ledger::JournalMeta::new(eve_db::ledger::ref_types::MARKET_ESCROW, 0, order.owner_id, now_unix)
-                            .with_context(eve_db::ledger::JournalContext::MarketOrder, oid),
-                    });
-                } else if snap.characters.contains_key(&order.owner_id) {
-                    // Preserve open order rather than dropping overflowing ISK refunds.
-                    continue;
-                } else if let Some(corp) = snap.corporations.get_mut(&order.owner_id) {
-                    let div_id = meta.account_key.map(|ak| (ak.saturating_sub(999)).clamp(1, 7) as u8).unwrap_or(1);
-                    let Some(next_bal) = corp.division_balance(div_id).checked_add(order.escrow) else {
-                        continue;
-                    };
-                    corp.set_division_balance(div_id, next_bal);
-                    snap.append_journal(
-                        order.owner_id,
-                        "MarketOrderExpireRefund",
-                        order.escrow,
-                        next_bal,
-                        format!("Refunded escrow for expired corporate buy order {oid}"),
-                    );
-                }
-            }
-        } else {
-            let is_corp_owner = snap.corporations.contains_key(&order.owner_id);
-            if !is_corp_owner && order.type_id == PLEX_TYPE_ID {
-                if snap.adjust_plex_vault(order.owner_id, order.vol_remaining as i64).is_none() {
-                    // Preserve open order rather than closing it if vault overflow prevents returning PLEX.
-                    continue;
-                }
-            } else {
-                let target_flag = if is_corp_owner { InventoryFlag::Deliveries } else { InventoryFlag::Hangar };
-                let existing = snap
-                    .items
-                    .items_in_location_with_flag(order.station_id, target_flag)
-                    .find(|i| {
-                        i.owner_id == order.owner_id
-                            && i.type_id == order.type_id
-                            && !i.singleton
-                            && i.quantity.checked_add(order.vol_remaining).is_some()
-                    })
-                    .map(|i| i.item_id);
-                if let Some(eid) = existing {
-                    let Some(next_qty) = snap
-                        .items
-                        .get(&eid)
-                        .and_then(|it| it.quantity.checked_add(order.vol_remaining))
-                    else {
-                        continue;
-                    };
-                    if let Some(it) = snap.items.get_mut(&eid) {
-                        it.quantity = next_qty;
-                        it.version += 1;
-                    }
-                } else { snap.next_entity_id += 1;
-                    let nid = snap.next_entity_id;
-                    snap.items.insert(
-                        nid,
-                        InventoryItemRecord {
-                            item_id: nid,
-                            type_id: order.type_id,
-                            owner_id: order.owner_id,
-                            location_id: order.station_id,
-                            flag: target_flag,
-                            quantity: order.vol_remaining,
-                            singleton: false,
-                            version: 1,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-        }
-        if let Some(o_mut) = snap.market_orders.get_mut(&oid) { o_mut.vol_remaining = 0; o_mut.escrow = IskCents(0); }
-        meta.order_state = Some(4); // 4 = Expired
-        meta.final_vol_remaining = Some(order.vol_remaining);
-        meta.closed_unix = Some(now_unix);
-        save_market_order_meta(snap, oid, meta);
-        expired.push((oid, order.owner_id, order.is_bid, order.type_id, order.station_id));
-    }
-    expired
-}
-
 pub(crate) fn sweep_and_notify_expired_for_char(ctx: &ServerContext, char_id: i64) {
     let now = ctx.now_unix();
     let swept = ctx.db.with_mut_snapshot(|s| {
@@ -333,30 +152,6 @@ pub fn sweep_expired_orders_and_notify(ctx: &ServerContext, now_unix: u64) -> us
         emit_expired_order_notifications(ctx, &swept);
     }
     count
-}
-
-pub(crate) fn emit_expired_order_notifications(ctx: &ServerContext, expired: &[(i64, i64, bool, TypeId, i64)]) {
-    for (oid, owner_id, is_bid, type_id, station_id) in expired {
-        super::market_trading::notify_own_order_changed(ctx, *owner_id, 0, *oid, "Expiry");
-        let is_corp = ctx.db.with_snapshot(|snap| snap.corporations.contains_key(owner_id));
-        if !*is_bid {
-            let item_received = crate::router::notify_registry::OnMarketItemReceived {
-                item_id: *oid,
-                type_id: *type_id as i64,
-                flag: 4,
-                location_id: *station_id,
-            };
-            if is_corp {
-                ctx.emit_typed_with_id_type(
-                    NotificationTarget::Corporation(*owner_id),
-                    "corpid",
-                    item_received,
-                );
-            } else {
-                ctx.emit_typed(NotificationTarget::Character(*owner_id), item_received);
-            }
-        }
-    }
 }
 
 struct ValidatedModifyOrder {

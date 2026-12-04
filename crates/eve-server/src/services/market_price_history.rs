@@ -714,32 +714,9 @@ pub fn build_partitioned_global_price_history_rows(
     partition_price_history_rows(build_global_price_history_rows(snap, type_id), now_unix)
 }
 
-/// Resolves `(solar_system_id, constellation_id)` for a station or structure ID.
-pub(crate) fn resolve_station_solar_and_constellation(
-    ctx: &ServerContext,
-    snap: &WorldStateSnapshot,
-    station_id: i64,
-) -> (u32, u32) {
-    let sys_id = super::market_trading::resolve_station_solar_system(ctx, snap, station_id)
-        .or_else(|| {
-            if ctx.sde.solar_systems.contains_key(&(station_id as u32)) {
-                Some(station_id as u32)
-            } else {
-                snap.items.get(&station_id).and_then(|it| {
-                    super::market_trading::resolve_station_solar_system(ctx, snap, it.location_id)
-                })
-            }
-        })
-        .unwrap_or(0);
-    let const_id = ctx
-        .sde
-        .solar_systems
-        .get(&sys_id)
-        .map(|s| s.constellation_id)
-        .filter(|&c| c > 0)
-        .unwrap_or(0);
-    (sys_id, const_id)
-}
+pub(crate) use crate::services::serverops_cluster::{
+    build_own_order_changed_payload, resolve_station_solar_and_constellation,
+};
 
 /// Packs a [`eve_db::MarketOrderRecord`] into the 15-column cell vector matching [`eve_proto::DBRowDescriptor::market_order_header`].
 pub(crate) fn order_to_packed_cells_with_ctx(
@@ -767,94 +744,6 @@ pub(crate) fn order_to_packed_cells_with_ctx(
         PyRep::Integer(solar_system_id as i64),
         PyRep::Integer(constellation_id as i64),
         PyRep::Integer(0),
-    ]
-}
-
-/// Builds the V24.01 `OnOwnOrdersChanged(orders, reason, isCorp)` notification arguments
-/// where `orders` is a `PyRep::List` of order `KeyVal`s (`marketsvc.pyj:708-827`, `marketbase.pyj:10804`).
-pub(crate) fn build_own_order_changed_payload(
-    ctx: &ServerContext,
-    order_id: i64,
-    reason: &str,
-    is_corp: bool,
-) -> Vec<PyRep> {
-    let now_unix = ctx.now_unix();
-    let order_kv = ctx.db.with_snapshot(|snap| {
-        if let Some(o) = snap.market_orders.get(&order_id) {
-            let meta = super::market_trading::load_market_order_meta(snap, o, now_unix);
-            let (sys_id, const_id) =
-                resolve_station_solar_and_constellation(ctx, snap, o.station_id);
-            let state = meta
-                .order_state
-                .unwrap_or(if o.vol_remaining > 0 { 1 } else { 2 }) as i64;
-            PyRep::keyval([
-                ("orderID", PyRep::Integer(o.order_id)),
-                ("typeID", PyRep::Integer(o.type_id as i64)),
-                ("bid", PyRep::Bool(o.is_bid)),
-                ("duration", PyRep::Integer(meta.duration)),
-                ("volRemaining", PyRep::Integer(o.vol_remaining as i64)),
-                ("volEntered", PyRep::Integer(o.vol_entered as i64)),
-                ("minVolume", PyRep::Integer(o.min_volume as i64)),
-                ("price", PyRep::Real(o.price.to_wire_f64())),
-                ("stationID", PyRep::Integer(o.station_id)),
-                ("regionID", PyRep::Integer(o.region_id as i64)),
-                ("solarSystemID", PyRep::Integer(sys_id as i64)),
-                ("constellationID", PyRep::Integer(const_id as i64)),
-                ("range", PyRep::Integer(meta.range)),
-                (
-                    "issueDate",
-                    PyRep::Integer(super::market_trading::unix_to_filetime(meta.issue_unix)),
-                ),
-                ("isCorp", PyRep::Bool(is_corp)),
-                ("orderState", PyRep::Integer(state)),
-            ])
-        } else {
-            let (st_id, reg_id, sys_id, const_id) = snap
-                .market_order_meta
-                .get(&order_id)
-                .and_then(|m| m.issued_by)
-                .and_then(|cid| snap.characters.get(&cid))
-                .map(|c| {
-                    let st = c.station_id.unwrap_or(c.home_station_id);
-                    let (sys, con) = resolve_station_solar_and_constellation(ctx, snap, st);
-                    let sys_actual = if sys > 0 { sys } else { c.solar_system_id };
-                    let con_actual = if con > 0 { con } else { c.constellation_id };
-                    let reg_actual = ctx
-                        .sde
-                        .solar_systems
-                        .get(&sys_actual)
-                        .map(|s| s.region_id as i64)
-                        .unwrap_or(c.region_id as i64);
-                    (st, reg_actual, sys_actual, con_actual)
-                })
-                .unwrap_or((0, 0, 0, 0));
-            PyRep::keyval([
-                ("orderID", PyRep::Integer(order_id)),
-                ("typeID", PyRep::Integer(34)),
-                ("bid", PyRep::Bool(false)),
-                ("duration", PyRep::Integer(90)),
-                ("volRemaining", PyRep::Integer(0)),
-                ("volEntered", PyRep::Integer(1)),
-                ("minVolume", PyRep::Integer(1)),
-                ("price", PyRep::Real(1.0)),
-                ("stationID", PyRep::Integer(st_id)),
-                ("regionID", PyRep::Integer(reg_id)),
-                ("solarSystemID", PyRep::Integer(sys_id as i64)),
-                ("constellationID", PyRep::Integer(const_id as i64)),
-                ("range", PyRep::Integer(-1)),
-                (
-                    "issueDate",
-                    PyRep::Integer(super::market_trading::unix_to_filetime(now_unix)),
-                ),
-                ("isCorp", PyRep::Bool(is_corp)),
-                ("orderState", PyRep::Integer(2)),
-            ])
-        }
-    });
-    vec![
-        PyRep::List(vec![order_kv]),
-        PyRep::String(reason.to_string()),
-        PyRep::Bool(is_corp),
     ]
 }
 

@@ -34,46 +34,14 @@ pub const MAX_TELEMETRY_EVENTS: usize = 1_000;
 /// V24 client `seasonalLoginCampaignService.pyj` uses `datetime.date.fromordinal(k)`.
 pub const GREGORIAN_EPOCH_ORDINAL: i64 = 719_163;
 
-/// Default daily login campaign ID from `res:/staticdata/seasonalcampaignsloginrewards.fsdbinary`
-/// (campaign `2261`: Capsuleer Day XXI, 30-day track with Alpha and Omega item rewards).
-pub const DEFAULT_LOGIN_CAMPAIGN_ID: i64 = 2261;
+pub use crate::services::notify_emitters_character_services::{
+    format_turnover_hms, get_sde_login_campaigns, parse_turnover_hms, SdeLoginCampaign,
+    SdeLoginRewardEntry, DEFAULT_LOGIN_CAMPAIGN_ID, DEFAULT_SEASONAL_TURNOVER_SECS,
+};
 
 /// Default seasonal login campaign ID from `res:/staticdata/seasonalcampaignsloginrewards.fsdbinary`
 /// (campaign `2323`: Capsuleer Day XXII, 30-day track with Alpha and Omega item rewards).
 pub const DEFAULT_SEASONAL_CAMPAIGN_ID: i64 = 2323;
-
-/// Reward entry decoded from `res:/staticdata/seasonalcampaignsloginrewards.fsdbinary`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SdeLoginRewardEntry {
-    pub type_id: u32,
-    pub quantity: u32,
-    pub tier: u32,
-    pub blueprint_runs: Option<u32>,
-    pub blueprint_material_level: Option<u32>,
-    pub blueprint_productivity_level: Option<u32>,
-    pub redeemed_expiry_days: Option<u32>,
-    pub is_auto_injected_booster_or_skin: bool,
-    pub overlay_texture_path: Option<String>,
-}
-
-/// Campaign definition decoded from `res:/staticdata/seasonalcampaignsloginrewards.fsdbinary`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SdeLoginCampaign {
-    pub campaign_id: i64,
-    pub campaign_name_id: u32,
-    pub auto_claim: bool,
-    pub retro_claim: bool,
-    pub window_header_background: Option<String>,
-    pub alpha_rewards: BTreeMap<u32, SdeLoginRewardEntry>,
-    pub omega_rewards: BTreeMap<u32, SdeLoginRewardEntry>,
-}
-
-impl SdeLoginCampaign {
-    /// Total reward track length derived from the SDE campaign's reward tables.
-    pub fn track_length(&self) -> i64 {
-        self.alpha_rewards.len().max(self.omega_rewards.len()) as i64
-    }
-}
 
 /// Community track template decoded from `res:/staticdata/community_track_templates.fsdbinary`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,113 +52,7 @@ pub struct SdeCommunityTrackTemplate {
     pub tale_templates: Vec<u32>,
 }
 
-struct CachedSdeLoginCampaigns(Arc<BTreeMap<i64, SdeLoginCampaign>>);
 struct CachedSdeCommunityTracks(Arc<BTreeMap<i64, SdeCommunityTrackTemplate>>);
-
-fn parse_reward_map(val: Option<&serde_json::Value>) -> BTreeMap<u32, SdeLoginRewardEntry> {
-    let mut out = BTreeMap::new();
-    let Some(obj) = val.and_then(|v| v.as_object()) else {
-        return out;
-    };
-    for (day_str, r) in obj {
-        let Ok(day_idx) = day_str.parse::<u32>() else {
-            continue;
-        };
-        let Some(type_id) = r.get("typeID").and_then(|v| v.as_u64()).map(|v| v as u32) else {
-            continue;
-        };
-        let quantity = r
-            .get("quantity")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| {
-                ItemQty::try_from_u64(v)
-                    .and_then(ItemQty::try_into_stack_i32)
-                    .ok()
-            })
-            .and_then(|q| u32::try_from(q).ok())
-            .unwrap_or(1);
-        let tier = r
-            .get("tier")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32)
-            .unwrap_or(0);
-        out.insert(
-            day_idx,
-            SdeLoginRewardEntry {
-                type_id,
-                quantity,
-                tier,
-                blueprint_runs: r
-                    .get("blueprintRuns")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|v| u32::try_from(v).ok()),
-                blueprint_material_level: r
-                    .get("blueprintMaterialLevel")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32),
-                blueprint_productivity_level: r
-                    .get("blueprintProductivityLevel")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32),
-                redeemed_expiry_days: r
-                    .get("redeemedExpiryDays")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32),
-                is_auto_injected_booster_or_skin: r
-                    .get("isAutoInjectedBoosterOrSkin")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0)
-                    != 0,
-                overlay_texture_path: r
-                    .get("overlayTexturePath")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-            },
-        );
-    }
-    out
-}
-
-pub fn get_sde_login_campaigns(sde: &eve_sde::SdeRegistry) -> Arc<BTreeMap<i64, SdeLoginCampaign>> {
-    sde.get_or_init_derived::<CachedSdeLoginCampaigns>(|| {
-        let mut map = BTreeMap::new();
-        if let Ok(raw) = sde.load_cfsd_nested("res:/staticdata/seasonalcampaignsloginrewards.fsdbinary") {
-            for (cid_str, val) in raw {
-                let Ok(campaign_id) = cid_str.parse::<i64>() else {
-                    continue;
-                };
-                let campaign_name_id = val
-                    .get("campaignName")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                    .unwrap_or(0);
-                let auto_claim = val.get("autoClaim").and_then(|v| v.as_u64()).unwrap_or(0) != 0;
-                let retro_claim = val.get("retroClaim").and_then(|v| v.as_u64()).unwrap_or(0) != 0;
-                let window_header_background = val
-                    .get("windowHeaderBackground")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let alpha_rewards = parse_reward_map(val.get("alphaRewards"));
-                let omega_rewards = parse_reward_map(val.get("omegaRewards"));
-                map.insert(
-                    campaign_id,
-                    SdeLoginCampaign {
-                        campaign_id,
-                        campaign_name_id,
-                        auto_claim,
-                        retro_claim,
-                        window_header_background,
-                        alpha_rewards,
-                        omega_rewards,
-                    },
-                );
-            }
-        }
-        CachedSdeLoginCampaigns(Arc::new(map))
-    })
-    .0
-    .clone()
-}
 
 pub fn get_sde_community_tracks(
     sde: &eve_sde::SdeRegistry,
@@ -236,30 +98,6 @@ pub fn get_sde_community_tracks(
     })
     .0
     .clone()
-}
-
-/// Default daily reward turnover time in seconds past 00:00:00 UTC (11:00:00 EVE downtime).
-pub const DEFAULT_SEASONAL_TURNOVER_SECS: u32 = 11 * 3_600;
-
-/// Formats daily reward turnover seconds-from-midnight as `%H:%M:%S` per V24 `loginrewards/common/const.pyj` (`TIME_STRING_FORMAT`).
-pub fn format_turnover_hms(turnover_secs: u32) -> String {
-    let s = turnover_secs % 86_400;
-    format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
-}
-
-/// Parses a `%H:%M:%S` daily turnover string into seconds past 00:00:00 UTC.
-pub fn parse_turnover_hms(hms: &str) -> Option<u32> {
-    let parts: Vec<&str> = hms.trim().split(':').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let hh: u32 = parts[0].parse().ok()?;
-    let mm: u32 = parts[1].parse().ok()?;
-    let ss: u32 = parts[2].parse().ok()?;
-    if hh >= 24 || mm >= 60 || ss >= 60 {
-        return None;
-    }
-    Some(hh * 3_600 + mm * 60 + ss)
 }
 
 /// Computes the V24 `TimeKeeper.get_reward_date_from_timestamp` proleptic Gregorian date ordinal.

@@ -101,12 +101,11 @@ pub fn with_pve_special_reg_db<R>(
     })
 }
 
-pub fn read_pve_special_reg<R>(
-    ctx: &ServerContext,
-    f: impl FnOnce(&PveSpecialSitesRegistry) -> R,
-) -> R {
-    ctx.db.with_snapshot(|snap| f(&snap.pve_special_sites))
-}
+pub use crate::services::map_service::{
+    edencom_fortress_systems, edencom_minor_victory_systems, read_pve_special_reg,
+    triglavian_minor_victory_systems,
+};
+pub(crate) use crate::services::map_service::{next_spec_seq, spec_now_sec};
 
 /// Populates deterministic SDE-derived special-site defaults into an in-memory registry
 /// without mutating `EveDb`, used by read-only queries before world initialization.
@@ -380,15 +379,6 @@ impl SpecialSiteRpcErrorCode {
     }
 }
 
-pub(crate) fn next_spec_seq(reg: &mut PveSpecialSitesRegistry) -> i64 {
-    reg.next_seq += 1;
-    reg.next_seq
-}
-
-pub(crate) fn spec_now_sec(reg: &PveSpecialSitesRegistry) -> u64 {
-    if reg.sim_clock_sec > 0 { reg.sim_clock_sec } else { 1_775_000_000 }
-}
-
 pub fn advance_pve_special_clock(ctx: &ServerContext, delta_sec: u64) {
     let band_changes: Vec<(SolarSystemId, f64, u8, u64)> = with_pve_special_reg(ctx, |reg| {
         if reg.sim_clock_sec == 0 {
@@ -491,37 +481,6 @@ fn empire_navy_ships(empire_fac: u32) -> (u32, u32, u32) {
         500_003 => (52_931, 52_929, 52_925), // Amarr: Imperial Navy Apocalypse, Harbinger, Crusader
         _ => (52_954, 52_952, 52_948),       // Gallente/default: Federal Navy Megathron, Brutix, Taranis
     }
-}
-
-pub fn edencom_fortress_systems() -> Vec<SolarSystemId> {
-    vec![
-        30000004, 30000005, 30000105, 30000113, 30000118, 30000188, 30002242, 30002243, 30002251, 30002253, 30002266,
-        30002385, 30002386, 30002530, 30002651, 30002662, 30002665, 30002700, 30002704, 30002986, 30003050, 30003392,
-        30003397, 30003398, 30003490, 30003514, 30003515, 30003539, 30003541, 30003548, 30003553, 30003556, 30003573,
-        30003574, 30003883, 30003885, 30004084, 30004090, 30004100, 30004103, 30004141, 30004150, 30004248, 30004250,
-        30004305, 30004973, 30004992, 30005052, 30005058, 30005251, 30005252, 30005260, 30045322,
-    ]
-}
-
-pub fn edencom_minor_victory_systems() -> Vec<SolarSystemId> {
-    vec![
-        30000012, 30000048, 30000060, 30000062, 30000102, 30000109, 30000160, 30001376, 30001660, 30001696, 30001718,
-        30002048, 30002051, 30002239, 30002241, 30002397, 30002506, 30002513, 30002644, 30002724, 30002755, 30002772,
-        30002999, 30003058, 30003061, 30003074, 30003078, 30003088, 30003090, 30003460, 30003463, 30003478, 30003480,
-        30003481, 30003482, 30003558, 30003570, 30003587, 30003788, 30003794, 30003809, 30003823, 30003824, 30003829,
-        30003854, 30003894, 30003900, 30003904, 30003908, 30003918, 30003919, 30003927, 30003931, 30003932, 30004108,
-        30004231, 30004254, 30004256, 30004257, 30004263, 30004268, 30004284, 30004287, 30004289, 30004295, 30004301,
-        30004302, 30004978, 30004999, 30005034, 30005066, 30005074, 30005086, 30005209, 30005213, 30005219, 30005222,
-        30005236, 30005255, 30005263, 30005267, 30005284, 30005308, 30005334,
-    ]
-}
-
-pub fn triglavian_minor_victory_systems() -> Vec<SolarSystemId> {
-    vec![
-        30000163, 30000182, 30000205, 30001358, 30001383, 30001390, 30001391, 30001400, 30001401, 30001447, 30001685,
-        30002557, 30002575, 30002645, 30002760, 30002771, 30002795, 30003073, 30003076, 30003464, 30003856, 30004244,
-        30004981, 30005330, 30045331, 30045338, 30045345, 30045354,
-    ]
 }
 
 pub fn ensure_triglavian_sites_for_system(reg: &mut PveSpecialSitesRegistry, sys_id: SolarSystemId, empire_fac: u32) {
