@@ -184,6 +184,7 @@ struct ScanIndex {
     service_prod_stems: BTreeSet<String>,
     nested_service_prod_stems: BTreeSet<String>,
     service_file_is_test: BTreeMap<String, bool>,
+    crate_service_stems: BTreeMap<String, BTreeSet<String>>,
     service_file_split_crate: BTreeMap<String, String>,
     server_crate_idents: BTreeMap<String, String>,
 }
@@ -333,6 +334,11 @@ impl LayerRatchet {
                 let is_test = is_test_only_file(&rel_unix, &cfg_test_targets);
                 if let Some(stem) = direct_service_file_stem(&rel_unix) {
                     index.service_file_is_test.insert(stem.to_string(), is_test);
+                    index
+                        .crate_service_stems
+                        .entry(root.crate_name.clone())
+                        .or_default()
+                        .insert(stem.to_string());
                     if !root.is_primary_server() {
                         index
                             .service_file_split_crate
@@ -344,6 +350,11 @@ impl LayerRatchet {
                     }
                 } else if let Some(nested) = nested_service_file_stem(&rel_unix) {
                     index.service_file_is_test.insert(nested.to_string(), is_test);
+                    index
+                        .crate_service_stems
+                        .entry(root.crate_name.clone())
+                        .or_default()
+                        .insert(nested.to_string());
                     if !root.is_primary_server() {
                         index
                             .service_file_split_crate
@@ -778,9 +789,21 @@ impl LayerRatchet {
                 }
             }
             if let Some(&is_target_test) = index.service_file_is_test.get(mapped) {
-                let target_crate = owner_crate.or_else(|| {
-                    index.service_file_split_crate.get(mapped).map(String::as_str)
-                });
+                let target_crate = match owner_crate {
+                    Some(c)
+                        if index
+                            .crate_service_stems
+                            .get(c)
+                            .is_some_and(|stems| stems.contains(mapped)) =>
+                    {
+                        Some(c)
+                    }
+                    _ => index
+                        .service_file_split_crate
+                        .get(mapped)
+                        .map(String::as_str)
+                        .or(owner_crate),
+                };
                 let fallback = target_crate
                     .filter(|c| *c != crate::workspace_layout::PRIMARY_SERVER_CRATE)
                     .and_then(|c| self.resolve_crate_fallback_layer(c));

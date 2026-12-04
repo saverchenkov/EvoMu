@@ -198,6 +198,7 @@ pub(crate) struct ServerContextWeak {
     cataloged_services: std::sync::Weak<HashSet<String>>,
     quasar_domains: std::sync::Weak<HashSet<String>>,
     rpc_registry: std::sync::Weak<crate::router::rpc_registry::RpcRegistry>,
+    rpc_overridden: bool,
     bound_objects: std::sync::Weak<RankedRwLock<HashMap<u64, BoundObjectEntry>, RANK_LEAF>>,
     next_bound_id: std::sync::Weak<AtomicU64>,
     next_fighter_res_id: std::sync::Weak<AtomicI64>,
@@ -270,10 +271,13 @@ pub(crate) struct ServerContextWeak {
 impl ServerContextWeak {
     pub(crate) fn upgrade(&self) -> Option<ServerContext> {
         let service_layers = self.service_layers.upgrade()?;
-        let rpc_registry = self
-            .rpc_registry
-            .upgrade()
-            .unwrap_or_else(|| service_layers.rpc_registry());
+        let rpc_registry = if self.rpc_overridden {
+            self.rpc_registry
+                .upgrade()
+                .unwrap_or_else(|| service_layers.rpc_registry())
+        } else {
+            service_layers.rpc_registry()
+        };
         Some(ServerContext {
             instance_id: self.instance_id,
             sde: self.sde.upgrade()?,
@@ -472,10 +476,26 @@ impl ServerContext {
         &mut self,
         bundle: crate::router::service_layer_bundle::ServiceLayerBundle,
     ) -> Result<(), String> {
-        let next_rpc = self
-            .service_layers
-            .try_stage_and_commit(bundle, &self.quasar_gateway)?;
-        self.rpc_registry = next_rpc;
+        if self.dispatch_scope().is_some() || self.root_quasar_gateway.is_some() {
+            return Err(
+                "cannot install service layer bundle onto a dispatch-scoped ServerContext handle"
+                    .to_string(),
+            );
+        }
+        let strong = Arc::strong_count(&self.service_layers);
+        if strong > 1 {
+            return Err(format!(
+                "cannot install service layer bundle while {strong} ServerContext handles share this runtime state"
+            ));
+        }
+
+        let staged = self.service_layers.try_stage_bundle(bundle)?;
+        self.quasar_gateway.reserve_extra_registrations(
+            bundle.quasar_service_registrars,
+            bundle.quasar_event_hooks,
+        )?;
+        self.rpc_registry = self.service_layers.commit_staged_bundle(bundle, staged);
+
         if !bundle.gateway_startup_hooks.is_empty() {
             crate::router::startup_seeds::seed_gateway_startup_globals_with(
                 bundle.gateway_startup_hooks,
@@ -485,9 +505,7 @@ impl ServerContext {
             );
         }
         self.quasar_gateway
-            .try_install_service_registrars(bundle.quasar_service_registrars)?;
-        self.quasar_gateway
-            .try_install_event_hooks(bundle.quasar_event_hooks)?;
+            .run_service_registrars(bundle.quasar_service_registrars);
         if !bundle.startup_hooks.is_empty() {
             crate::router::startup_seeds::run_startup_global_seeds_with(
                 bundle.startup_hooks,
@@ -668,6 +686,7 @@ impl ServerContext {
             cataloged_services: Arc::downgrade(&self.cataloged_services),
             quasar_domains: Arc::downgrade(&self.quasar_domains),
             rpc_registry: Arc::downgrade(&self.rpc_registry),
+            rpc_overridden: self.service_layers.is_custom_rpc_override(&self.rpc_registry),
             bound_objects: Arc::downgrade(&self.bound_objects),
             next_bound_id: Arc::downgrade(&self.next_bound_id),
             next_fighter_res_id: Arc::downgrade(&self.next_fighter_res_id),

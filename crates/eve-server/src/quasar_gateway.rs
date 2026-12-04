@@ -814,7 +814,7 @@ impl PublicGatewayRouter {
         }
     }
 
-    fn validate_unique_names<'a, I>(
+    fn validate_unique_names<I>(
         kind: &str,
         base: &[&'static str],
         extra_existing: &[&'static str],
@@ -904,6 +904,52 @@ impl PublicGatewayRouter {
         Ok(())
     }
 
+    /// Atomically reserves extra Quasar service registrars and client-event hooks before executing
+    /// registrar callbacks or startup database seeds (`#1682`).
+    ///
+    /// Rolls back newly reserved registrar names if validating or appending `event_hooks` fails so
+    /// partial registrations never leak across subsystems.
+    pub(crate) fn reserve_extra_registrations(
+        &self,
+        service_registrars: &[QuasarServiceRegistration],
+        event_hooks: &[QuasarEventHookRegistration],
+    ) -> Result<(), String> {
+        let mut reserved_service_count = 0usize;
+        if !service_registrars.is_empty() {
+            let mut extra_names = self
+                .extra_service_names
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let accepted = Self::validate_unique_names(
+                "Quasar service registrar",
+                &self.registered_service_names,
+                &extra_names,
+                service_registrars.iter().map(|r| r.name),
+            )?;
+            reserved_service_count = accepted.len();
+            extra_names.extend(accepted);
+        }
+        if let Err(err) = self.try_install_event_hooks(event_hooks) {
+            if reserved_service_count > 0 {
+                let mut extra_names = self
+                    .extra_service_names
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let keep_len = extra_names.len().saturating_sub(reserved_service_count);
+                extra_names.truncate(keep_len);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Executes previously reserved Quasar domain service registrars outside registry locks.
+    pub(crate) fn run_service_registrars(&self, registrars: &[QuasarServiceRegistration]) {
+        for reg in registrars {
+            (reg.register)(self, &self.db, &self.sde);
+        }
+    }
+
     /// Validates and installs extra Quasar domain service registrars onto this router.
     pub fn try_install_service_registrars(
         &self,
@@ -925,9 +971,7 @@ impl PublicGatewayRouter {
             )?;
             extra_names.extend(accepted);
         }
-        for reg in registrars {
-            (reg.register)(self, &self.db, &self.sde);
-        }
+        self.run_service_registrars(registrars);
         Ok(())
     }
 

@@ -92,9 +92,11 @@ fn crate_wide_production_sources_have_zero_raw_amended_live_error_sites() {
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (rel_file, path) in files {
-            if is_test_only_rel_path(&rel_file)
-                || matches!(rel_file.as_str(), "router/rpc_fault_policy.rs" | "domain/market_acl.rs")
-            {
+            let skip_allowlisted_fault_site = (root.is_primary_server()
+                && rel_file == "router/rpc_fault_policy.rs")
+                || ((root.is_primary_server() || root.crate_name == "eve-server-platform")
+                    && rel_file == "domain/market_acl.rs");
+            if is_test_only_rel_path(&rel_file) || skip_allowlisted_fault_site {
                 continue;
             }
             scanned += 1;

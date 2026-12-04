@@ -14,9 +14,7 @@ use std::sync::Arc;
 
 use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
 
-use crate::quasar_gateway::{
-    PublicGatewayRouter, QuasarEventHookRegistration, QuasarServiceRegistration,
-};
+use crate::quasar_gateway::{QuasarEventHookRegistration, QuasarServiceRegistration};
 use crate::router::context::ServerContext;
 use crate::router::rpc_registry::{RpcFamilyDescriptor, RpcRegistry};
 use crate::router::slash_registry::{SlashFamilyDescriptor, SlashRegistry};
@@ -211,13 +209,21 @@ struct ServiceLayerRegistryState {
     installed_bundles: Vec<&'static str>,
     installed_bundle_names: HashSet<&'static str>,
     rpc_registry: Arc<RpcRegistry>,
-    slash_registry: Arc<SlashRegistry>,
+    /// Populated lazily on first slash lookup or bundle slash extension so contexts that never
+    /// handle slash commands skip building `SlashRegistry::default_compiled()`.
+    slash_registry: Option<Arc<SlashRegistry>>,
     teardown_hooks: TeardownHookTable,
     claimed_teardown_slots: HashSet<TeardownHookId>,
     extra_teardown_hooks: Vec<ServiceTeardownHook>,
     extra_teardown_hook_names: HashSet<&'static str>,
-    startup_hook_names: HashSet<&'static str>,
-    gateway_startup_hook_names: HashSet<&'static str>,
+    extra_startup_hook_names: HashSet<&'static str>,
+    extra_gateway_startup_hook_names: HashSet<&'static str>,
+}
+
+pub(crate) struct StagedServiceLayerCommit {
+    rpc_registry: Option<Arc<RpcRegistry>>,
+    slash_registry: Option<Arc<SlashRegistry>>,
+    teardown_hooks: Option<TeardownHookTable>,
 }
 
 /// Extensible runtime composition state owned by [`ServerContext`].
@@ -227,34 +233,28 @@ struct ServiceLayerRegistryState {
 /// atomic validation and installation of [`ServiceLayerBundle`]s.
 pub(crate) struct ServiceLayerRuntimeState {
     state: RankedRwLock<ServiceLayerRegistryState, RANK_LEAF>,
+    baseline_rpc_registry: Arc<RpcRegistry>,
     seed_store_catalog: bool,
 }
 
 impl ServiceLayerRuntimeState {
-    /// Initializes runtime service-layer registries from crate defaults and seeds collision sets
-    /// with all already-wired default startup hooks.
+    /// Initializes runtime service-layer registries from crate defaults with zero eager slash or
+    /// seed-set allocations.
     pub(crate) fn new(rpc_registry: Arc<RpcRegistry>, seed_store_catalog: bool) -> Self {
-        let startup_hook_names = crate::default_startup_global_seeds()
-            .iter()
-            .map(|entry| entry.name)
-            .collect();
-        let gateway_startup_hook_names = crate::default_gateway_startup_seeds()
-            .iter()
-            .map(|entry| entry.name)
-            .collect();
         Self {
             state: RankedRwLock::new(ServiceLayerRegistryState {
                 installed_bundles: Vec::new(),
                 installed_bundle_names: HashSet::new(),
-                rpc_registry,
-                slash_registry: Arc::new(SlashRegistry::default_compiled()),
+                rpc_registry: Arc::clone(&rpc_registry),
+                slash_registry: None,
                 teardown_hooks: *crate::default_teardown_hooks(),
                 claimed_teardown_slots: HashSet::new(),
                 extra_teardown_hooks: Vec::new(),
                 extra_teardown_hook_names: HashSet::new(),
-                startup_hook_names,
-                gateway_startup_hook_names,
+                extra_startup_hook_names: HashSet::new(),
+                extra_gateway_startup_hook_names: HashSet::new(),
             }),
+            baseline_rpc_registry: rpc_registry,
             seed_store_catalog,
         }
     }
@@ -264,14 +264,34 @@ impl ServiceLayerRuntimeState {
         self.seed_store_catalog
     }
 
+    /// Returns `true` only when `candidate` was explicitly replaced on [`ServerContext`] outside
+    /// [`ServiceLayerRuntimeState`] (for example test-only `ctx.rpc_registry = Arc::new(...)`).
+    pub(crate) fn is_custom_rpc_override(&self, candidate: &Arc<RpcRegistry>) -> bool {
+        if Arc::ptr_eq(candidate, &self.baseline_rpc_registry) {
+            return false;
+        }
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        !Arc::ptr_eq(candidate, &guard.rpc_registry)
+    }
+
     pub(crate) fn rpc_registry(&self) -> Arc<RpcRegistry> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&guard.rpc_registry)
     }
 
     pub(crate) fn slash_registry(&self) -> Arc<SlashRegistry> {
-        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(&guard.slash_registry)
+        {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref reg) = guard.slash_registry {
+                return Arc::clone(reg);
+            }
+        }
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .slash_registry
+                .get_or_insert_with(|| Arc::new(SlashRegistry::default_compiled())),
+        )
     }
 
     pub(crate) fn teardown_hooks(&self) -> TeardownHookTable {
@@ -306,15 +326,11 @@ impl ServiceLayerRuntimeState {
         }
     }
 
-    /// Validates every slot in `bundle` and atomically commits registry updates under `self.state`.
-    ///
-    /// Performs zero external side effects while holding `self.state`; gateway/context hooks execute
-    /// afterward outside the lock once commit succeeds.
-    pub(crate) fn try_stage_and_commit(
+    /// Validates every bundle slot and stages extended registries without mutating `self.state`.
+    pub(crate) fn try_stage_bundle(
         &self,
         bundle: ServiceLayerBundle,
-        quasar_gateway: &PublicGatewayRouter,
-    ) -> Result<Arc<RpcRegistry>, String> {
+    ) -> Result<StagedServiceLayerCommit, String> {
         if bundle.name.trim().is_empty() {
             return Err("service layer bundle has empty name".to_string());
         }
@@ -337,13 +353,7 @@ impl ServiceLayerRuntimeState {
             }
         }
 
-        // Check Quasar gateway collisions before acquiring `self.state` so lock order remains clean.
-        quasar_gateway.validate_extra_registrations(
-            bundle.quasar_service_registrars,
-            bundle.quasar_event_hooks,
-        )?;
-
-        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if guard.installed_bundle_names.contains(bundle.name) {
             return Err(format!(
                 "duplicate service layer bundle registration: '{}'",
@@ -352,7 +362,11 @@ impl ServiceLayerRuntimeState {
         }
 
         for entry in bundle.startup_hooks {
-            if guard.startup_hook_names.contains(entry.name) {
+            if guard.extra_startup_hook_names.contains(entry.name)
+                || crate::default_startup_global_seeds()
+                    .iter()
+                    .any(|base| base.name == entry.name)
+            {
                 return Err(format!(
                     "duplicate global seed registration: {}",
                     entry.name
@@ -360,7 +374,11 @@ impl ServiceLayerRuntimeState {
             }
         }
         for entry in bundle.gateway_startup_hooks {
-            if guard.gateway_startup_hook_names.contains(entry.name) {
+            if guard.extra_gateway_startup_hook_names.contains(entry.name)
+                || crate::default_gateway_startup_seeds()
+                    .iter()
+                    .any(|base| base.name == entry.name)
+            {
                 return Err(format!(
                     "duplicate gateway seed registration: {}",
                     entry.name
@@ -395,7 +413,10 @@ impl ServiceLayerRuntimeState {
         let staged_slash = if bundle.slash_descriptors.is_empty() {
             None
         } else {
-            let mut next_slash = (*guard.slash_registry).clone();
+            let mut next_slash = match guard.slash_registry {
+                Some(ref reg) => (**reg).clone(),
+                None => SlashRegistry::default_compiled(),
+            };
             next_slash.try_extend_from_descriptors(bundle.slash_descriptors)?;
             Some(Arc::new(next_slash))
         };
@@ -408,16 +429,29 @@ impl ServiceLayerRuntimeState {
             Some(next_teardown)
         };
 
-        // Every validation succeeded; commit atomically inside `guard`.
+        Ok(StagedServiceLayerCommit {
+            rpc_registry: staged_rpc,
+            slash_registry: staged_slash,
+            teardown_hooks: staged_teardown,
+        })
+    }
+
+    /// Commits a previously staged bundle atomically after external gateway reservations succeed.
+    pub(crate) fn commit_staged_bundle(
+        &self,
+        bundle: ServiceLayerBundle,
+        staged: StagedServiceLayerCommit,
+    ) -> Arc<RpcRegistry> {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.installed_bundles.push(bundle.name);
         guard.installed_bundle_names.insert(bundle.name);
-        if let Some(next_rpc) = staged_rpc {
+        if let Some(next_rpc) = staged.rpc_registry {
             guard.rpc_registry = next_rpc;
         }
-        if let Some(next_slash) = staged_slash {
-            guard.slash_registry = next_slash;
+        if let Some(next_slash) = staged.slash_registry {
+            guard.slash_registry = Some(next_slash);
         }
-        if let Some(next_teardown) = staged_teardown {
+        if let Some(next_teardown) = staged.teardown_hooks {
             guard.teardown_hooks = next_teardown;
             for entry in bundle.teardown_registrations {
                 guard.claimed_teardown_slots.insert(entry.id);
@@ -428,13 +462,13 @@ impl ServiceLayerRuntimeState {
             guard.extra_teardown_hooks.push(*hook);
         }
         for entry in bundle.startup_hooks {
-            guard.startup_hook_names.insert(entry.name);
+            guard.extra_startup_hook_names.insert(entry.name);
         }
         for entry in bundle.gateway_startup_hooks {
-            guard.gateway_startup_hook_names.insert(entry.name);
+            guard.extra_gateway_startup_hook_names.insert(entry.name);
         }
 
-        Ok(Arc::clone(&guard.rpc_registry))
+        Arc::clone(&guard.rpc_registry)
     }
 }
 
@@ -452,7 +486,7 @@ mod tests {
     use eve_proto::{BridgeRpcError, PyRep};
     use eve_sde::SdeRegistry;
 
-    use crate::quasar_gateway::QuasarHandlerFn;
+    use crate::quasar_gateway::{PublicGatewayRouter, QuasarHandlerFn};
     use crate::router::rpc_registry::{
         rpc_entry, CompiledRpcModule, RpcDispatchHandler, RpcEntry, RpcFamilyDescriptor,
     };
@@ -641,7 +675,7 @@ mod tests {
         case_insensitive: true,
         usage: "/bundleping [arg]",
         description: "Test bundle slash command",
-        detailed_usage: None,
+        detailed_usage: Some("Usage: /bundleping [arg] - bundle test help"),
         handler: SlashHandler::Sync(bundle_slash_echo),
     }];
 
@@ -760,7 +794,7 @@ mod tests {
             PyRep::String("bundle:bundleTestSvc.EchoBundlePing".to_string())
         );
 
-        // Slash dispatch uses the extended SlashRegistry on `ServerContext`.
+        // Slash dispatch, "/" list query, "/help", and "/help <cmd>" all reflect bundle commands.
         assert!(ctx
             .slash_registry()
             .all_remote_slash_commands()
@@ -774,6 +808,48 @@ mod tests {
         .await
         .expect("bundle slash command");
         assert_eq!(slash_res, PyRep::String("slash_bundle:hello".to_string()));
+
+        let help_all = dispatch_slash_command_async(
+            &ctx,
+            &mut session,
+            "slash",
+            &[PyRep::String("/help".to_string())],
+        )
+        .await
+        .expect("/help lists bundle command");
+        let PyRep::String(help_all_str) = help_all else {
+            panic!("expected string reply from /help, got {help_all:?}");
+        };
+        assert!(
+            help_all_str.contains("/bundleping"),
+            "/help output must include bundle-installed command: {help_all_str}"
+        );
+
+        let help_topic = dispatch_slash_command_async(
+            &ctx,
+            &mut session,
+            "slash",
+            &[PyRep::String("/help bundleping".to_string())],
+        )
+        .await
+        .expect("/help bundleping succeeds");
+        assert_eq!(
+            help_topic,
+            PyRep::String("Usage: /bundleping [arg] - bundle test help".to_string())
+        );
+
+        let list_err = dispatch_slash_command_async(
+            &ctx,
+            &mut session,
+            "slash",
+            &[PyRep::String("/".to_string())],
+        )
+        .await
+        .expect_err("/ query returns SlashError reason list");
+        assert!(
+            list_err.message.contains("'bundleping'") || format!("{list_err:?}").contains("bundleping"),
+            "list query must include bundleping: {list_err:?}"
+        );
 
         // Teardown logout vs disconnect triggers & typed slot overrides both fire cleanly.
         let logout_spec =
@@ -936,6 +1012,9 @@ mod tests {
     #[test]
     fn weak_server_context_upgrade_sees_bundle_extended_rpc_registry() {
         let mut ctx = bundle_test_ctx();
+        // Hold a strong clone of the pre-bundle RpcRegistry AND a weak handle across install to
+        // verify ServerContextWeak::upgrade() never returns a stale pre-bundle RpcRegistry.
+        let stale_rpc_keepalive = Arc::clone(&ctx.rpc_registry);
         let weak = ctx.downgrade();
 
         ctx.install_service_layer_bundle(
@@ -951,5 +1030,115 @@ mod tests {
             // rpc-lint: allow test-only synthetic bundle RPC fixture
             .lookup("bundleTestSvc", "EchoBundlePing")
             .is_some());
+        assert!(stale_rpc_keepalive
+            // rpc-lint: allow test-only synthetic bundle RPC fixture
+            .lookup("bundleTestSvc", "EchoBundlePing")
+            .is_none());
+    }
+
+    #[test]
+    fn bundle_install_rejects_shared_context_clones_and_dispatch_scope() {
+        let mut ctx = bundle_test_ctx();
+        let cloned = ctx.clone();
+        let err = ctx
+            .try_install_service_layer_bundle(ServiceLayerBundle::new("clone_guard_bundle"))
+            .expect_err("bundle install must fail while another ServerContext clone exists");
+        assert!(err.contains("share this runtime state"));
+        assert!(ctx.installed_service_layer_bundles().is_empty());
+        drop(cloned);
+
+        let scope = Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            Some(1),
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let mut scoped_ctx = ctx.with_dispatch_scope(scope);
+        let scoped_err = scoped_ctx
+            .try_install_service_layer_bundle(ServiceLayerBundle::new("scoped_guard_bundle"))
+            .expect_err("bundle install must reject dispatch-scoped contexts");
+        assert!(scoped_err.contains("dispatch-scoped ServerContext"));
+    }
+
+    #[test]
+    fn quasar_reservation_conflict_leaves_zero_bundle_gateway_or_db_mutations() {
+        let mut ctx = bundle_test_ctx();
+        let initial_rpc_count = ctx.rpc_registry.all_entries().len();
+        let initial_slash_count = ctx.slash_registry().all_entries().len();
+
+        static PRE_EXISTING_EVENTS: &[QuasarEventHookRegistration] = &[
+            QuasarEventHookRegistration {
+                name: "conflict_quasar_event",
+                handler: on_bundle_quasar_event,
+            },
+        ];
+        ctx.quasar_gateway
+            .try_install_event_hooks(PRE_EXISTING_EVENTS)
+            .expect("pre-install direct Quasar event hook");
+
+        static ROLLBACK_REGISTRARS: &[QuasarServiceRegistration] = &[
+            QuasarServiceRegistration {
+                name: "rollback_fresh_registrar",
+                register: register_bundle_quasar_service,
+            },
+        ];
+        static ROLLBACK_EVENTS: &[QuasarEventHookRegistration] = &[
+            QuasarEventHookRegistration {
+                name: "conflict_quasar_event",
+                handler: on_bundle_quasar_event,
+            },
+        ];
+        static ROLLBACK_GW_SEEDS: &[GatewayStartupSeedEntry] = &[GatewayStartupSeedEntry {
+            name: "rollback_gateway_seed",
+            requires_store_seed_flag: true,
+            action: GatewayStartupSeedAction::RepoSde(hook_gateway_seed),
+        }];
+        static ROLLBACK_RPCS: &[RpcEntry] = &[rpc_entry(
+            // rpc-lint: allow test-only synthetic bundle RPC fixture
+            "bundleConflictSvc",
+            "RollbackProbe",
+            RpcDispatchHandler::Sync(bundle_rpc_echo),
+        )];
+        static ROLLBACK_MODS: &[CompiledRpcModule] = &[CompiledRpcModule {
+            file: "services/rollback_probe_test.rs",
+            rpcs: ROLLBACK_RPCS,
+        }];
+        static ROLLBACK_RPC_DESC: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+            family: "rollback_rpc_family",
+            modules: ROLLBACK_MODS,
+        }];
+
+        let rollback_bundle = ServiceLayerBundle::new("rollback_bundle")
+            .with_rpc_descriptors(ROLLBACK_RPC_DESC)
+            .with_slash_descriptors(TEST_BUNDLE_SLASH_DESC)
+            .with_gateway_startup_hooks(ROLLBACK_GW_SEEDS)
+            .with_quasar_service_registrars(ROLLBACK_REGISTRARS)
+            .with_quasar_event_hooks(ROLLBACK_EVENTS);
+
+        let err = ctx
+            .try_install_service_layer_bundle(rollback_bundle)
+            .expect_err("conflicting Quasar event hook must fail atomically before commits or DB seeds");
+        assert!(err.contains("duplicate Quasar event hook: conflict_quasar_event"));
+        assert!(ctx.installed_service_layer_bundles().is_empty());
+        assert_eq!(ctx.rpc_registry.all_entries().len(), initial_rpc_count);
+        assert_eq!(ctx.slash_registry().all_entries().len(), initial_slash_count);
+        assert!(read_db_marker(&ctx.db, "bundle_gateway_seeded").is_none());
+        assert!(!ctx
+            .quasar_gateway
+            .all_registered_service_registrars()
+            .contains(&"rollback_fresh_registrar"));
+        assert!(!ctx
+            .quasar_gateway
+            .handlers
+            .read()
+            .unwrap()
+            .contains_key("eve_public.bundle.TestEchoRequest"));
+        assert_eq!(
+            ctx.quasar_gateway
+                .registered_event_hooks()
+                .into_iter()
+                .filter(|&n| n == "conflict_quasar_event")
+                .count(),
+            1
+        );
     }
 }

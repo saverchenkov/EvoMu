@@ -1006,4 +1006,19 @@ members = [
         err.contains("production economy->social: observed 1 > budget 0"),
         "got: {err}"
     );
+
+    // Cross-crate re-export of a split-crate service module via `crate::services::custom_helper`
+    // inside `eve-server-platform` must resolve to the owning split crate (`social`).
+    write_rel(
+        ws.path(),
+        "crates/eve-server-platform/src/lib.rs",
+        "#[allow(unused_imports)]\npub(crate) use eve_server::*;\npub fn bad_service_reexport() -> usize { crate::services::custom_helper::HELPER_FLAG }\n",
+    );
+    let svc_reexport_err = ratchet
+        .verify_workspace(ws.path())
+        .expect_err("platform -> social via re-exported service stem must fail");
+    assert!(
+        svc_reexport_err.contains("production platform->social: observed 1 > budget 0"),
+        "got: {svc_reexport_err}"
+    );
 }

@@ -532,6 +532,28 @@ impl SlashRegistry {
         )
     }
 
+    /// Prepares a slash command dispatch decision against this assembled registry without retaining
+    /// any reference to `&self` in the returned [`PreparedSlashDispatch`].
+    fn prepare_dispatch<'a>(
+        &self,
+        ctx: &crate::router::ServerContext,
+        session: &eve_machonet::SessionState,
+        service: &str,
+        cmd: &'a str,
+    ) -> PreparedSlashDispatch<'a> {
+        prepare_slash_dispatch_with(
+            ctx,
+            session,
+            service,
+            cmd,
+            |h| self.lookup_entry(h),
+            |h| self.lookup_entry_icase(h),
+            |c| self.required_slash_role(c),
+            |r| self.format_remote_command_list_reason(r),
+            |role, inv| format_slash_help_for_invocation(self, role, inv.rest),
+        )
+    }
+
     /// Synchronously dispatches a slash command against this assembled registry.
     pub fn dispatch_slash_command(
         &self,
@@ -541,16 +563,7 @@ impl SlashRegistry {
         args: &[PyRep],
     ) -> SlashDispatchOutcome {
         let cmd = extract_slash_arg(args);
-        let prepared = prepare_slash_dispatch_with(
-            ctx,
-            session,
-            service,
-            cmd,
-            |h| self.lookup_entry(h),
-            |h| self.lookup_entry_icase(h),
-            |c| self.required_slash_role(c),
-            |r| self.format_remote_command_list_reason(r),
-        );
+        let prepared = self.prepare_dispatch(ctx, session, service, cmd);
         execute_prepared_slash_sync(ctx, session, prepared)
     }
 
@@ -563,16 +576,7 @@ impl SlashRegistry {
         args: &[PyRep],
     ) -> Result<PyRep, BridgeRpcError> {
         let cmd = extract_slash_arg(args);
-        let prepared = prepare_slash_dispatch_with(
-            ctx,
-            session,
-            service,
-            cmd,
-            |h| self.lookup_entry(h),
-            |h| self.lookup_entry_icase(h),
-            |c| self.required_slash_role(c),
-            |r| self.format_remote_command_list_reason(r),
-        );
+        let prepared = self.prepare_dispatch(ctx, session, service, cmd);
         execute_prepared_slash_async(ctx, session, prepared).await
     }
 }
@@ -1957,6 +1961,11 @@ pub(crate) fn parse_backintime_slash_args(
 
 enum PreparedSlashDispatch<'a> {
     Immediate(Result<PyRep, BridgeRpcError>),
+    Help {
+        cid: i64,
+        cmd: &'a str,
+        reply: String,
+    },
     Execute {
         cid: i64,
         cmd: &'a str,
@@ -1965,6 +1974,25 @@ enum PreparedSlashDispatch<'a> {
     },
 }
 
+fn format_slash_help_for_invocation(reg: &SlashRegistry, role: u64, rest: &str) -> String {
+    let tokens = parse_slash_tokens(rest);
+    let topic = tokens.split_first().map(|(first, _)| first.as_str());
+    reg.format_slash_help(role, topic)
+}
+
+/// Identifies the built-in `/help` handler bound from `SLASH_COMMAND_REGISTRY` so per-context
+/// `SlashRegistry` dispatch renders help from the active context's commands while leaving any
+/// custom test override handler untouched (and avoiding edits to forbidden `services/` files).
+fn is_builtin_help_entry(entry: &SlashCommandEntry) -> bool {
+    entry.name == "help"
+        && matches!(
+            (entry.handler, lookup_slash_entry("help").map(|b| b.handler)),
+            (SlashHandler::Sync(h), Some(SlashHandler::Sync(builtin_h)))
+                if std::ptr::fn_addr_eq(h, builtin_h)
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_slash_dispatch_with<'a, 'r>(
     ctx: &crate::router::ServerContext,
     session: &eve_machonet::SessionState,
@@ -1974,6 +2002,7 @@ fn prepare_slash_dispatch_with<'a, 'r>(
     lookup_icase: impl Fn(&str) -> Option<&'r SlashCommandEntry>,
     required_role: impl Fn(&str) -> u64,
     format_list_reason: impl Fn(u64) -> String,
+    format_help: impl Fn(u64, &SlashInvocation<'_>) -> String,
 ) -> PreparedSlashDispatch<'a> {
     if is_slash_list_query(cmd) {
         if service == "publicQaToolsServer" {
@@ -2026,6 +2055,13 @@ fn prepare_slash_dispatch_with<'a, 'r>(
     };
 
     if let Some(entry) = lookup_exact(inv.head_raw) {
+        if is_builtin_help_entry(entry) {
+            return PreparedSlashDispatch::Help {
+                cid,
+                cmd,
+                reply: format_help(session.role, &inv),
+            };
+        }
         return PreparedSlashDispatch::Execute {
             cid,
             cmd,
@@ -2039,6 +2075,13 @@ fn prepare_slash_dispatch_with<'a, 'r>(
     // match exact-case (e.g. `/WHOAMI` fails).
     if let Some(icase_entry) = lookup_icase(inv.head_raw) {
         if icase_entry.case_insensitive {
+            if is_builtin_help_entry(icase_entry) {
+                return PreparedSlashDispatch::Help {
+                    cid,
+                    cmd,
+                    reply: format_help(session.role, &inv),
+                };
+            }
             return PreparedSlashDispatch::Execute {
                 cid,
                 cmd,
@@ -2059,6 +2102,10 @@ fn execute_prepared_slash_sync(
 ) -> SlashDispatchOutcome {
     match prepared {
         PreparedSlashDispatch::Immediate(res) => SlashDispatchOutcome::Handled(res),
+        PreparedSlashDispatch::Help { cid, cmd, reply } => {
+            record_gm_audit(ctx, cid, cmd, true);
+            SlashDispatchOutcome::Handled(Ok(PyRep::String(reply)))
+        }
         PreparedSlashDispatch::Execute {
             cid,
             cmd,
@@ -2083,6 +2130,10 @@ async fn execute_prepared_slash_async(
 ) -> Result<PyRep, BridgeRpcError> {
     match prepared {
         PreparedSlashDispatch::Immediate(res) => res,
+        PreparedSlashDispatch::Help { cid, cmd, reply } => {
+            record_gm_audit(ctx, cid, cmd, true);
+            Ok(PyRep::String(reply))
+        }
         PreparedSlashDispatch::Execute {
             cid,
             cmd,
@@ -2112,8 +2163,12 @@ pub fn dispatch_slash_command(
     service: &str,
     args: &[PyRep],
 ) -> SlashDispatchOutcome {
-    let registry = ctx.slash_registry();
-    registry.dispatch_slash_command(ctx, session, service, args)
+    let cmd = extract_slash_arg(args);
+    let prepared = {
+        let registry = ctx.slash_registry();
+        registry.prepare_dispatch(ctx, session, service, cmd)
+    };
+    execute_prepared_slash_sync(ctx, session, prepared)
 }
 
 /// Central single-entry asynchronous dispatcher for `slash.SlashCmd` and
@@ -2128,10 +2183,12 @@ pub async fn dispatch_slash_command_async(
     service: &str,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let registry = ctx.slash_registry();
-    registry
-        .dispatch_slash_command_async(ctx, session, service, args)
-        .await
+    let cmd = extract_slash_arg(args);
+    let prepared = {
+        let registry = ctx.slash_registry();
+        registry.prepare_dispatch(ctx, session, service, cmd)
+    };
+    execute_prepared_slash_async(ctx, session, prepared).await
 }
 
 #[cfg(test)]
@@ -2160,13 +2217,21 @@ pub(crate) async fn dispatch_registered_for_test(
     session: &mut eve_machonet::SessionState,
     inv: &SlashInvocation<'_>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let registry = ctx.slash_registry();
-    let entry = *registry.lookup_entry(inv.head_raw).or_else(|| {
-        registry
-            .lookup_entry_icase(inv.head_raw)
-            .filter(|e| e.case_insensitive)
-    })?;
-    let res = match entry.handler {
+    let (handler, help_reply) = {
+        let registry = ctx.slash_registry();
+        let entry = *registry.lookup_entry(inv.head_raw).or_else(|| {
+            registry
+                .lookup_entry_icase(inv.head_raw)
+                .filter(|e| e.case_insensitive)
+        })?;
+        let help_reply = is_builtin_help_entry(&entry)
+            .then(|| format_slash_help_for_invocation(&registry, session.role, inv.rest));
+        (entry.handler, help_reply)
+    };
+    if let Some(reply) = help_reply {
+        return Some(Ok(PyRep::String(reply)));
+    }
+    let res = match handler {
         SlashHandler::Sync(f) => f(ctx, session, inv),
         SlashHandler::SyncMut(f) => f(ctx, session, inv),
         SlashHandler::Async(f) => f(ctx, session, inv).await,
