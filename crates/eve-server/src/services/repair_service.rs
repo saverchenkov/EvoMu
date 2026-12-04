@@ -767,6 +767,7 @@ pub async fn handle_repair_items_in_location(
                 );
             } else {
                 crate::domain::combat_ops::clear_ship_and_fitted_damage_in_snap(
+                    &ctx.sde,
                     snap,
                     *tid,
                     false,

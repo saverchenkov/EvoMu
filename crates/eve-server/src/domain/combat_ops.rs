@@ -6,8 +6,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::combat::npc_ai::{
-    spawn_npc_wreck_and_loot_in_snap, DestroyedNpcOutcome, NpcDestroyedOptions,
+use crate::domain::world_sim_hooks::{
+    world_sim_domain_hooks, DeathPipelineHookRequest, TrackedNpcDeathOutcome,
 };
 use crate::domain::DomainError;
 use crate::router::ServerContext;
@@ -414,16 +414,17 @@ pub(crate) async fn spawn_wreck_ball_in_ballpark(
         .map_err(|err| DomainError::internal("SpawnFailed", err))
 }
 
-/// Inserts a wreck and its loot items in `WorldRepository` via
-/// [`spawn_npc_wreck_and_loot_in_snap`] and spawns the matching stationary (`MovementMode::Stop`)
-/// grid-local ballpark ball (`#1193`), rolling back persisted DB rows if the ballpark spawn fails.
+/// Inserts a wreck and its loot items in `WorldRepository` via [`WorldSimDomainHooks`]
+/// and spawns the matching stationary (`MovementMode::Stop`) grid-local ballpark ball (`#1193`),
+/// rolling back persisted DB rows if the ballpark spawn fails.
 pub async fn spawn_wreck_with_loot_in_ballpark(
     ctx: &ServerContext,
     handle: &SystemHandle,
     req: SpawnWreckWithLootRequest,
 ) -> Result<SpawnWreckWithLootOutcome, DomainError> {
+    let hooks = world_sim_domain_hooks(&ctx.sde);
     let (wreck_id, mut loot_items) = ctx.db.with_mut_snapshot(|snap| {
-        let wid = spawn_npc_wreck_and_loot_in_snap(
+        let wid = hooks.spawn_npc_wreck_and_loot_in_snap(
             snap,
             req.solar_system_id,
             req.owner_char_id,
@@ -473,10 +474,11 @@ pub async fn spawn_wreck_with_loot_in_ballpark(
     })
 }
 
-/// Clears persisted ship hull/armor/shield/capacitor damage (`clear_ship_combat_damage_in_snap`)
-/// and, when `clear_children` is true, also clears module/heat damage (`DAMAGE`, `ARMOR_DAMAGE`,
-/// heat `1211`) on the ship and its fitted child items in `snap`.
+/// Clears persisted ship hull/armor/shield/capacitor damage (`clear_ship_combat_damage_in_snap`
+/// via [`WorldSimDomainHooks`]) and, when `clear_children` is true, also clears module/heat
+/// damage (`DAMAGE`, `ARMOR_DAMAGE`, heat `1211`) on the ship and its fitted child items in `snap`.
 pub fn clear_ship_and_fitted_damage_in_snap(
+    sde: &eve_sde::SdeRegistry,
     snap: &mut WorldStateSnapshot,
     ship_id: i64,
     clear_children: bool,
@@ -484,7 +486,7 @@ pub fn clear_ship_and_fitted_damage_in_snap(
     if ship_id <= 0 {
         return;
     }
-    crate::sp6_lifecycle::clear_ship_combat_damage_in_snap(snap, ship_id);
+    world_sim_domain_hooks(sde).clear_ship_combat_damage_in_snap(snap, ship_id);
     if clear_children {
         for item in snap.items.values_mut() {
             if item.item_id == ship_id || item.location_id == ship_id {
@@ -550,7 +552,7 @@ fn resolve_ship_vital_capacities(
         .into_iter()
         .map(|aid| (aid, fit.ship.get_attribute(aid, &ctx.sde)))
         .collect();
-        crate::services::inventory_fitting::fitting_scanners_superweapons::apply_active_dbuffs_and_system_effects_to_ship_attrs(
+        world_sim_domain_hooks(&ctx.sde).apply_active_dbuffs_and_system_effects_to_ship_attrs(
             ctx,
             ship_id,
             &mut eff_attrs,
@@ -628,10 +630,11 @@ pub async fn restore_ship_vital_state(
         (fit_max_hull, fit_max_armor, fit_max_shield)
     };
 
+    let hooks = world_sim_domain_hooks(&ctx.sde);
     let (pre_unified, pre_dyn_shield_charge, pre_dyn_cap, mut repaired_child_attrs, pre_ship_heat) =
         ctx.db.with_snapshot(|snap| {
             let unified = (req.target_ship_id > 0).then(|| {
-                crate::sp6_lifecycle::read_unified_ship_damage_state(
+                hooks.read_unified_ship_damage_state(
                     ctx,
                     snap,
                     req.target_ship_id,
@@ -718,7 +721,7 @@ pub async fn restore_ship_vital_state(
 
     if req.target_ship_id > 0 {
         ctx.db.with_mut_snapshot(|snap| {
-            clear_ship_and_fitted_damage_in_snap(snap, req.target_ship_id, true);
+            clear_ship_and_fitted_damage_in_snap(&ctx.sde, snap, req.target_ship_id, true);
         });
     }
     if has_fit {
@@ -825,14 +828,15 @@ pub async fn restore_ship_vital_state(
     })
 }
 
-/// Destroys a player/DB ship (via [`crate::combat::death_pipeline::execute_death_pipeline`],
+/// Destroys a player/DB ship (via [`WorldSimDomainHooks::execute_death_pipeline`],
 /// rejecting `sys_id == 0` with `NoSolarSystem`) or a space ball / tracked NPC (via
-/// [`crate::combat::npc_ai::NpcSpawnManager::handle_npc_destroyed_detailed_with_options`] or
-/// [`spawn_npc_wreck_and_loot_in_snap`]), never waking system `0` or cold solar systems for space balls (`#1542`).
+/// [`WorldSimDomainHooks::finalize_tracked_npc_destruction`] or
+/// [`WorldSimDomainHooks::spawn_npc_wreck_and_loot_in_snap`]), never waking system `0` or cold solar systems for space balls (`#1542`).
 pub async fn destroy_entity_in_system(
     ctx: &ServerContext,
     req: DestroyEntityRequest,
 ) -> Result<DestroyEntityOutcome, DomainError> {
+    let hooks = world_sim_domain_hooks(&ctx.sde);
     let handle_opt = (req.sys_id > 0)
         .then(|| ctx.systems.get_handle(req.sys_id))
         .flatten();
@@ -854,17 +858,20 @@ pub async fn destroy_entity_in_system(
         } else {
             DVec3::ZERO
         };
-        let outcome = Box::pin(crate::combat::death_pipeline::execute_death_pipeline(
-            ctx,
-            req.sys_id,
-            req.victim_char_id,
-            req.victim_ship_id,
-            req.killer_char_id,
-            victim_pos,
-            ctx.now_unix(),
-        ))
-        .await
-        .map_err(|e| DomainError::internal("KillFailed", e))?;
+        let outcome = hooks
+            .execute_death_pipeline(
+                ctx,
+                DeathPipelineHookRequest {
+                    sys_id: req.sys_id,
+                    victim_char_id: req.victim_char_id,
+                    victim_ship_id: req.victim_ship_id,
+                    attacker_char_id: req.killer_char_id,
+                    victim_pos,
+                    rng_seed: ctx.now_unix(),
+                },
+            )
+            .await
+            .map_err(|e| DomainError::internal("KillFailed", e))?;
         if let Some(ref handle) = handle_opt {
             let _ = handle.flush_peer_observer_updates(None).await;
         }
@@ -908,42 +915,28 @@ pub async fn destroy_entity_in_system(
     ctx.systems
         .invoke_npc_death_hook(req.sys_id, req.victim_ship_id, Some(req.killer_char_id))
         .await;
-    crate::services::fw_gameplay::on_space_entity_destroyed(
-        ctx,
-        req.sys_id,
-        Some(req.killer_char_id),
-        req.victim_ship_id,
-        ball.type_id,
-    )
-    .await;
+    hooks
+        .on_space_entity_destroyed(
+            ctx,
+            req.sys_id,
+            Some(req.killer_char_id),
+            req.victim_ship_id,
+            ball.type_id,
+        )
+        .await;
 
     let now_unix = ctx.now_unix();
-    let tracked_res: Option<Result<DestroyedNpcOutcome, String>> =
-        if handle.view().npc_spawn_entity_ids.contains(&req.victim_ship_id) {
-            if let Some((entity, cs_until)) = handle
-                .npc_spawns_remove_and_cooldown(req.victim_ship_id, now_unix)
-                .await
-            {
-                Some(
-                    crate::combat::npc_ai::finalize_clone_soldier_cooldown_and_npc_death(
-                        ctx,
-                        req.sys_id,
-                        &entity,
-                        cs_until,
-                        req.killer_char_id,
-                        now_unix,
-                        NpcDestroyedOptions {
-                            skip_death_hook_duplicates: true,
-                            live_pos_override: Some(victim_pos),
-                        },
-                    ),
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+    let tracked_res: Option<Result<TrackedNpcDeathOutcome, String>> = hooks
+        .finalize_tracked_npc_destruction(
+            ctx,
+            &handle,
+            req.sys_id,
+            req.victim_ship_id,
+            req.killer_char_id,
+            now_unix,
+            victim_pos,
+        )
+        .await;
     let victim_ship_id = req.victim_ship_id;
     ctx.systems
         .mutate_npc_runtime_for_system_sync(req.sys_id, move |part| {
@@ -1866,5 +1859,23 @@ mod tests {
             .expect("list balls after")
             .len();
         assert_eq!(balls_after, balls_before);
+    }
+
+    #[test]
+    fn world_sim_domain_hooks_register_on_server_context_and_are_idempotent() {
+        let bare_sde = eve_sde::SdeRegistry::with_canonical_seed();
+        assert!(
+            crate::domain::world_sim_hooks::try_world_sim_domain_hooks(&bare_sde).is_none(),
+            "fresh SdeRegistry must start without WorldSimDomainHooks"
+        );
+
+        let ctx = ServerContext::new();
+        let registered = crate::domain::world_sim_hooks::try_world_sim_domain_hooks(&ctx.sde)
+            .expect("ServerContext::new() must register WorldSimDomainHooks");
+
+        // Re-invoking registration must succeed idempotently while keeping the first instance.
+        crate::combat::domain_hooks::register_default_world_sim_domain_hooks(&ctx.sde);
+        let after = crate::domain::world_sim_hooks::world_sim_domain_hooks(&ctx.sde);
+        assert!(std::sync::Arc::ptr_eq(&registered, &after));
     }
 }
