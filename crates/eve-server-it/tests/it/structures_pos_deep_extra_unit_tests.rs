@@ -4,9 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::station_structure::structure_lifecycle::*;
-use crate::services::station_structure::structure_upwell_ops::{
+use eve_server::router::ServerContext;
+use eve_server::services::station_structure::structure_lifecycle::*;
+use eve_server::services::station_structure::structure_upwell_ops::{
     load_ext_state, StructureLifecycleState,
 };
 use eve_db::{
@@ -16,17 +16,17 @@ use eve_db::{
 use eve_sde::{InvType, SdeRegistry};
 use std::sync::{Arc, OnceLock};
 
-pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+pub(crate) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
-pub(super) fn test_ctx() -> ServerContext {
+pub(crate) fn test_ctx() -> ServerContext {
     let sde = SHARED_SDE
         .get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed()))
         .clone();
     ServerContext::with_sde_and_repository(sde, Arc::new(WorldRepository::with_demo_seed()))
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
-pub(super) fn insert_custom_type(
+pub(crate) fn insert_custom_type(
     sde: &mut Arc<SdeRegistry>,
     type_id: u32,
     group_id: u32,
@@ -55,7 +55,7 @@ pub(super) fn insert_custom_type(
     reg.types.insert(type_id, rec);
 }
 
-pub(super) fn make_structure_rec(
+pub(crate) fn make_structure_rec(
     sid: i64,
     tid: u32,
     corp_id: i64,
@@ -332,9 +332,9 @@ fn upwell_sync_core_insertion_damage_pause_and_destruction_quantum_core_drop() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn sync_all_structures_sovhub_tenebrex_core_and_repair_timeout_matrix() {
-    use crate::services::sov_gameplay::TYPE_TENEBREX_CYNO_JAMMER;
-    use crate::services::sov_services::TYPE_SOVEREIGNTY_HUB;
-    use crate::services::station_structure::structure_upwell_ops::{save_ext_state};
+    use eve_server::services::sov_gameplay::TYPE_TENEBREX_CYNO_JAMMER;
+    use eve_server::services::sov_services::TYPE_SOVEREIGNTY_HUB;
+    use eve_server::services::station_structure::structure_upwell_ops::{save_ext_state};
     use eve_db::{CorporationRecord, PersistedSovHubData};
 
     let ctx = test_ctx();

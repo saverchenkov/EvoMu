@@ -2,10 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::insurgency_complex_ops_extra_unit_tests::*;
+use crate::insurgency_complex_ops_extra_unit_tests::*;
 
-use super::insurgency_complex_ops::*;
-use crate::services::insurgency_services::{
+use eve_server::services::insurgency_complex_ops::*;
+use eve_server::services::insurgency_services::{
     InsurgencyCampaign, FACTION_GURISTAS,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord};

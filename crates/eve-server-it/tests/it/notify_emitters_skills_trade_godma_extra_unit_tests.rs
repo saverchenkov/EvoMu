@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::notify_emitters_skills_trade_godma::*;
-use crate::router::ServerContext;
-use crate::services::agents_missions::RndResearchEntry;
+use eve_server::services::notify_emitters_skills_trade_godma::*;
+use eve_server::router::ServerContext;
+use eve_server::services::agents_missions::RndResearchEntry;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
@@ -42,7 +42,7 @@ fn call_browser_lockdown(
 fn alpha_injector_sweep_omega_and_cooldown_boundary_conditions() {
     let (ctx, char_id) = make_ctx(1_775_400_000);
     let now_ft = ctx.now_blueos_filetime_ticks();
-    let cd_ticks = crate::services::implant_plugging::ALPHA_INJECTOR_COOLDOWN_TICKS;
+    let cd_ticks = eve_server::services::implant_plugging::ALPHA_INJECTOR_COOLDOWN_TICKS;
 
     // 1. Empty cooldowns map -> no-op
     sweep_due_login_milestones_and_alpha_injectors(&ctx, 1_775_400_000);
@@ -51,7 +51,7 @@ fn alpha_injector_sweep_omega_and_cooldown_boundary_conditions() {
     // 2. Omega character (clone_grade == 2) with expired cooldown -> skipped
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().clone_grade = 2;
-        crate::services::implant_plugging::save_alpha_injector_cooldown(
+        eve_server::services::implant_plugging::save_alpha_injector_cooldown(
             snap,
             char_id,
             now_ft - cd_ticks - 100,
@@ -63,7 +63,7 @@ fn alpha_injector_sweep_omega_and_cooldown_boundary_conditions() {
     // 3. Alpha character (clone_grade == 1) 1 tick before cooldown expires -> skipped
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().clone_grade = 1;
-        crate::services::implant_plugging::save_alpha_injector_cooldown(
+        eve_server::services::implant_plugging::save_alpha_injector_cooldown(
             snap,
             char_id,
             now_ft - cd_ticks + 1,
@@ -74,7 +74,7 @@ fn alpha_injector_sweep_omega_and_cooldown_boundary_conditions() {
 
     // 4. Exact boundary (now_ft == last_ft + cd_ticks) -> emits OnAlphaInjectionAvailable
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::implant_plugging::save_alpha_injector_cooldown(
+        eve_server::services::implant_plugging::save_alpha_injector_cooldown(
             snap,
             char_id,
             now_ft - cd_ticks,
@@ -168,7 +168,7 @@ fn rnd_buy_datacores_all_validation_and_settlement_branches() {
 
     // 5. Invalid research skill (does not map to a datacore) -> InvalidResearchSkill
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::agents_missions::save_rnd_research_entries(
+        eve_server::services::agents_missions::save_rnd_research_entries(
             snap,
             char_id,
             &[RndResearchEntry {
@@ -189,7 +189,7 @@ fn rnd_buy_datacores_all_validation_and_settlement_branches() {
 
     // 6. Insufficient research points (99.0 RP < 100.0 RP for default qty=1) -> InsufficientResearchPoints
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::agents_missions::save_rnd_research_entries(
+        eve_server::services::agents_missions::save_rnd_research_entries(
             snap,
             char_id,
             &[RndResearchEntry {
@@ -211,7 +211,7 @@ fn rnd_buy_datacores_all_validation_and_settlement_branches() {
     // 7. Insufficient ISK (< 10,000 ISK per datacore) -> InsufficientFunds
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().balance = IskCents::from_isk(9_999);
-        crate::services::agents_missions::save_rnd_research_entries(
+        eve_server::services::agents_missions::save_rnd_research_entries(
             snap,
             char_id,
             &[RndResearchEntry {

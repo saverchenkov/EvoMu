@@ -2,14 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::quasar_progression_extra_extra_unit_tests::*;
+use crate::quasar_progression_extra_extra_unit_tests::*;
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN,
 };
-use crate::services::quasar_progression_extra::*;
-use crate::services::quasar_social_corp::QuasarCorpState;
-use crate::services::social_corp_fleet::social_corp_projects;
+use eve_server::services::quasar_progression_extra::*;
+use eve_server::services::quasar_social_corp::QuasarCorpState;
+use eve_server::services::social_corp_fleet::social_corp_projects;
 use eve_db::{
     corp_roles,
     d6_types::{CorpGovState, PersistedProjectDetails}, CorporationRecord, IskCents, WorldRepository,

@@ -2,25 +2,25 @@
 
 #![forbid(unsafe_code)]
 
-use super::insurgency_complex_ops::*;
-use crate::router::ServerContext;
-use crate::services::fw_services::{HQ_SYSTEM_AMO, HQ_SYSTEM_INTAKI, HQ_SYSTEM_MEHATOOR};
-use crate::services::insurgency_services::{
+use eve_server::services::insurgency_complex_ops::*;
+use eve_server::router::ServerContext;
+use eve_server::services::fw_services::{HQ_SYSTEM_AMO, HQ_SYSTEM_INTAKI, HQ_SYSTEM_MEHATOOR};
+use eve_server::services::insurgency_services::{
     InsurgencyCampaign, FACTION_ANGEL_CARTEL, FACTION_GURISTAS,
 };
 use eve_sde::{InvType, SdeRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+pub(crate) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
-pub(super) fn test_ctx() -> ServerContext {
+pub(crate) fn test_ctx() -> ServerContext {
     if let Some(sde) = SHARED_SDE.get() {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -28,7 +28,7 @@ pub(super) fn test_ctx() -> ServerContext {
     }
 }
 
-pub(super) fn ensure_test_type(sde: &mut Arc<SdeRegistry>, type_id: u32, group_id: u32, faction_id: Option<u32>) {
+pub(crate) fn ensure_test_type(sde: &mut Arc<SdeRegistry>, type_id: u32, group_id: u32, faction_id: Option<u32>) {
     let reg = Arc::make_mut(sde);
     let mut rec: InvType = reg
         .types
@@ -292,7 +292,7 @@ fn ops_ctx_with_clock(now_unix: u64, extra_systems: &[u32]) -> (ServerContext, A
 
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
     let ctx = ServerContext::with_sde_and_repository(sde, db)
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     let clock = Arc::new(eve_db::VirtualServerClock::with_fixed_base(now_unix));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn eve_db::ServerClock>);
     (ctx, clock)
@@ -350,8 +350,8 @@ fn ops_ball(id: i64, type_id: u32, pos: glam::DVec3, radius: f64) -> eve_destiny
 
 #[tokio::test]
 async fn warzone_opposing_warp_block_dbuffs_rng_roamer_loot_and_ci_hubs_complete() {
-    use crate::services::fw_services::HQ_SYSTEM_ONNAMON;
-    use crate::services::insurgency_services::{PHASE_ACTIVE, PHASE_FORECASTING};
+    use eve_server::services::fw_services::HQ_SYSTEM_ONNAMON;
+    use eve_server::services::insurgency_services::{PHASE_ACTIVE, PHASE_FORECASTING};
 
     let (ctx, _) = ops_ctx_with_clock(1_000_000, &[30_099_101, 30_099_102]);
 
@@ -854,7 +854,7 @@ async fn outpost_raid_gate_activation_all_error_and_success_branches() {
 
 #[tokio::test]
 async fn sync_mining_ambush_outpost_ticks_subpoints_and_orphan_cleanup_full_lifecycle() {
-    use crate::services::insurgency_services::add_system_corruption;
+    use eve_server::services::insurgency_services::add_system_corruption;
     use eve_db::clock::ServerClock;
 
     let mut now = 3_000_000u64;

@@ -2,19 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use super::structures_pos_deep_extra_unit_tests::*;
-use crate::services::quasar_sov_skyhook::planet_hourly_reagent_yield;
-use crate::services::sov_gameplay::sov_gameplay_skyhook::{
+use crate::structures_pos_deep_extra_unit_tests::*;
+use eve_server::services::quasar_sov_skyhook::planet_hourly_reagent_yield;
+use eve_server::services::sov_gameplay::sov_gameplay_skyhook::{
     advance_skyhook_reagents_in_snap, apply_skyhook_weapon_damage, handle_skyhook_component_call,
     planet_reagent_type, tick_skyhooks, REAGENT_SECURED_PERCENTAGE, SKYHOOK_SILO_LINK_DURATION_SECS,
     SKYHOOK_SILO_LINK_MAX_SPEED_MS,
 };
-use crate::services::sov_services::{
+use eve_server::services::sov_services::{
     TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK, TYPE_SUPERIONIC_ICE,
 };
-use crate::services::station_structure;
-use crate::services::station_structure::structure_lifecycle::*;
-use crate::services::station_structure::structure_upwell_ops::{
+use eve_server::services::station_structure;
+use eve_server::services::station_structure::structure_lifecycle::*;
+use eve_server::services::station_structure::structure_upwell_ops::{
     self, load_ext_state, save_ext_state, sync_auto_delivered_asset_safety_wraps,
     AssetSafetyWrapRecord, ASSET_SAFETY_AUTO_DELIVERY_SECS,
     ASSET_SAFETY_DELIVERY_DELAY_SECS,
@@ -258,7 +258,7 @@ async fn pos_mgr_orbital_anchoring_gantry_upgrade_and_skyhook_reagent_siphon_mat
         .await.unwrap().expect("AnchorOrbital");
     assert_eq!(anchor_rep.dict_get("planetID"), Some(&PyRep::Integer(planet_id)));
 
-    let upg_rep = crate::services::station_structure_handlers::handle_upgrade_gantry(&ctx, &dir_sess, &[PyRep::Integer(gantry_id)])
+    let upg_rep = eve_server::services::station_structure_handlers::handle_upgrade_gantry(&ctx, &dir_sess, &[PyRep::Integer(gantry_id)])
         .expect("handle_upgrade_gantry");
     assert_eq!(upg_rep.dict_get("typeID"), Some(&PyRep::Integer(2_233)));
 

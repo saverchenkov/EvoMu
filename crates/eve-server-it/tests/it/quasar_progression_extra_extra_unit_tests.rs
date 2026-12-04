@@ -9,12 +9,12 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
 };
-use crate::services::quasar_progression_extra::*;
-use crate::services::quasar_social_corp::QuasarCorpState;
-use crate::services::quasar_social_corp::corp_projects as social_corp_projects;
+use eve_server::services::quasar_progression_extra::*;
+use eve_server::services::quasar_social_corp::QuasarCorpState;
+use eve_server::services::quasar_social_corp::corp_projects as social_corp_projects;
 use eve_db::{
     corp_roles,
     CorpProjectRecord, IskCents, WorldRepository,
@@ -27,13 +27,13 @@ use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+pub(crate) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
-pub(super) fn shared_sde() -> Arc<SdeRegistry> {
+pub(crate) fn shared_sde() -> Arc<SdeRegistry> {
     Arc::clone(SHARED_SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())))
 }
 
-pub(super) fn seq_msg(field: u32, val: DynamicValue) -> DynamicQuasarMessage {
+pub(crate) fn seq_msg(field: u32, val: DynamicValue) -> DynamicQuasarMessage {
     let mut inner = DynamicQuasarMessage::new("Identifier");
     inner.fields.insert(1, val);
     let mut outer = DynamicQuasarMessage::new("Req");
@@ -41,7 +41,7 @@ pub(super) fn seq_msg(field: u32, val: DynamicValue) -> DynamicQuasarMessage {
     outer
 }
 
-pub(super) fn uuid_msg(field: u32, uuid: [u8; 16]) -> DynamicQuasarMessage {
+pub(crate) fn uuid_msg(field: u32, uuid: [u8; 16]) -> DynamicQuasarMessage {
     let mut inner = DynamicQuasarMessage::new("Identifier");
     inner.fields.insert(1, DynamicValue::Bytes(uuid.to_vec()));
     let mut outer = DynamicQuasarMessage::new("Req");
@@ -49,7 +49,7 @@ pub(super) fn uuid_msg(field: u32, uuid: [u8; 16]) -> DynamicQuasarMessage {
     outer
 }
 
-pub(super) fn call_gw(
+pub(crate) fn call_gw(
     router: &PublicGatewayRouter,
     endpoint: &str,
     ctx: &AuthoritativeContext,
@@ -492,7 +492,7 @@ fn resolved_contrib_pb_all_matcher_types_filters_and_cached_passthrough() {
         let cfg_pb = wm_field_bytes(&attrs, 7).expect("Attributes.contribution_config field 7");
         assert_eq!(
             cfg_pb,
-            crate::services::quasar_goal_tale_notices::encode_goal_contribution_config(
+            eve_server::services::quasar_goal_tale_notices::encode_goal_contribution_config(
                 matcher, *filter_id
             ),
             "case {idx} ({matcher}, {filter_id:?}) mismatch"
@@ -641,7 +641,7 @@ fn resolved_contrib_pb_all_matcher_types_filters_and_cached_passthrough() {
         assert_eq!(wm_field_varint(&attrs, 6), Some(expected_state));
         assert_eq!(
             wm_field_bytes(&attrs, 7).unwrap(),
-            crate::services::quasar_goal_tale_notices::encode_goal_contribution_config(expected_matcher, None)
+            eve_server::services::quasar_goal_tale_notices::encode_goal_contribution_config(expected_matcher, None)
         );
     }
 
@@ -1603,7 +1603,7 @@ fn progression_save_rehydrate_template_id_contrib_pb_creator_fallback_and_create
 
     let g2_rsp = call_gw(&router, "eve_public.goal.api.GetRequest", &caller_ctx, &uuid_msg(1, u2)).unwrap();
     let a2 = wm_field_bytes(&g2_rsp.value, 1).unwrap();
-    let fallback_pb = crate::services::quasar_goal_tale_notices::encode_goal_contribution_config("Manual", None);
+    let fallback_pb = eve_server::services::quasar_goal_tale_notices::encode_goal_contribution_config("Manual", None);
     assert_eq!(wm_field_bytes(&a2, 7).as_deref(), Some(fallback_pb.as_slice()));
     assert_eq!(wm_field_varint(&wm_field_bytes(&a2, 1).unwrap(), 1), Some(1_650_000_123));
 
