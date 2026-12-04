@@ -45,22 +45,7 @@ const LOGGING_BATCHED: &str = "B";
 pub const ALERT_REGISTRY_CAP: usize = 1024;
 pub const MAX_ALERT_ENTRIES: usize = ALERT_REGISTRY_CAP;
 
-/// Per-`ServerContext` alert telemetry state (`stackIDHash -> (errorID, logMode)` and `errorID -> count`).
-pub struct AlertTelemetryState {
-    pub stack_traces: HashMap<i64, (i64, &'static str)>,
-    pub bean_counts: HashMap<i64, i64>,
-    pub next_error_id: i64,
-}
-
-impl Default for AlertTelemetryState {
-    fn default() -> Self {
-        Self {
-            stack_traces: HashMap::new(),
-            bean_counts: HashMap::new(),
-            next_error_id: 1,
-        }
-    }
-}
+pub use crate::router::service_runtime_state::AlertTelemetryState;
 
 /// Returns the delivered occurrence count for `error_id` on `ctx` (0 when never delivered).
 pub fn delivered_bean_count(ctx: &ServerContext, error_id: i64) -> i64 {

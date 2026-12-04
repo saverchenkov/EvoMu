@@ -432,7 +432,7 @@ fn dispatch_tx_effects(
     now_ft: i64,
     commit_epoch: u64,
     staging_scope_id: Option<u64>,
-    active_fuel_reserves: &crate::services::tactical_modules::ActiveFuelReserveTracker,
+    active_fuel_reserves: &crate::router::service_runtime_state::ActiveFuelReserveTracker,
 ) -> (EmittedEffectKeys, Vec<ProjectedAccountRecord>) {
     let mut emitted_effects = EmittedEffectKeys::default();
     let mut records = Vec::new();
@@ -1156,7 +1156,7 @@ impl ServerContext {
 
     pub(crate) fn should_emit_item_on_exact_rollback(
         &self,
-        reserve_guard: Option<&crate::services::tactical_modules::ActiveFuelReserveGuard>,
+        reserve_guard: Option<&crate::router::service_runtime_state::ActiveFuelReserveGuard>,
         item_id: i64,
     ) -> bool {
         reserve_guard
@@ -1170,7 +1170,7 @@ impl ServerContext {
         &self,
         fallback_char_id: i64,
         reserved: &[(eve_db::InventoryItemRecord, i32)],
-        reserve_guard: Option<&crate::services::tactical_modules::ActiveFuelReserveGuard>,
+        reserve_guard: Option<&crate::router::service_runtime_state::ActiveFuelReserveGuard>,
     ) {
         if reserved.is_empty() {
             return;
@@ -1198,7 +1198,7 @@ impl ServerContext {
         tx_label: &'static str,
         char_id: i64,
         item_diffs: &[(eve_db::InventoryItemRecord, Option<eve_db::InventoryItemRecord>)],
-        _fuel_guard: crate::services::tactical_modules::ActiveFuelReserveGuard,
+        _fuel_guard: crate::router::service_runtime_state::ActiveFuelReserveGuard,
     ) {
         if item_diffs.is_empty() {
             return;

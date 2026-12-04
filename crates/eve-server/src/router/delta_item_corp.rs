@@ -326,7 +326,7 @@ pub(crate) fn build_switched_item_commit_notifications(
     batch: SwitchedCommitBatch,
     now_unix: u64,
     now_ft: i64,
-    active_fuel_reserves: &crate::services::tactical_modules::ActiveFuelReserveTracker,
+    active_fuel_reserves: &crate::router::service_runtime_state::ActiveFuelReserveTracker,
     mut seq_alloc: impl FnMut() -> u64,
 ) -> SwitchedCommitNotifications {
     let SwitchedCommitBatch {

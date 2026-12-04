@@ -123,20 +123,20 @@ pub struct ServerContext {
     pub mechanic_rng: Arc<crate::rng::MechanicRng>, // seeded test RNG: shared with `systems`; OS CSPRNG unless seeded
     pub crimewatch: Arc<crate::combat::crimewatch::CrimeWatchLock>,
     pub(crate) root_crimewatch: Option<Arc<crate::combat::crimewatch::CrimeWatchLock>>,
-    pub(crate) active_fuel_reserves: Arc<crate::services::tactical_modules::ActiveFuelReserveTracker>,
+    pub(crate) active_fuel_reserves: Arc<crate::router::service_runtime_state::ActiveFuelReserveTracker>,
     pub feature_flags: Arc<RwLock<crate::config::FeatureFlagsConfig>>,
     pub esi_port: Arc<AtomicU16>,
     pub xmpp_port: Arc<AtomicU16>,
     pub esi_state: Arc<crate::router::esi_runtime_state::EsiRuntimeState>,
     /// Per-world fleet state not persisted in `WorldRepository` (names, invites, adverts, watchlists).
-    pub(crate) fleet_extras: Arc<RankedMutex<crate::services::fleet_social::fleet_social_fleets::FleetExtrasState, RANK_LEAF>>,
+    pub(crate) fleet_extras: Arc<RankedMutex<crate::router::service_runtime_state::FleetExtrasState, RANK_LEAF>>,
     /// Per-world social state not persisted in `WorldRepository` (mailing lists, calendar, chat moderation).
-    pub(crate) social_extras: Arc<RankedMutex<crate::services::fleet_social::fleet_social_chat::SocialExtrasState, RANK_LEAF>>,
+    pub(crate) social_extras: Arc<RankedMutex<crate::router::service_runtime_state::SocialExtrasState, RANK_LEAF>>,
     /// Per-world cluster/macho/misc service state (`cluster_macho_misc_services`).
-    pub(crate) cluster_misc_state: Arc<RankedMutex<crate::services::cluster_macho_misc_services::ClusterMiscRuntimeState, RANK_LEAF>>,
-    pub cluster_state: Arc<RankedRwLock<crate::services::macho_cluster_mgmt::MachoClusterState, RANK_LEAF>>,
+    pub(crate) cluster_misc_state: Arc<RankedMutex<crate::router::service_runtime_state::ClusterMiscRuntimeState, RANK_LEAF>>,
+    pub cluster_state: Arc<RankedRwLock<crate::router::service_runtime_state::MachoClusterState, RANK_LEAF>>,
     pub global_config_values: Arc<RankedRwLock<HashMap<String, eve_proto::PyRep>, RANK_LEAF>>,
-    pub alert_telemetry: Arc<RankedMutex<crate::services::client_login::AlertTelemetryState, RANK_LEAF>>,
+    pub alert_telemetry: Arc<RankedMutex<crate::router::service_runtime_state::AlertTelemetryState, RANK_LEAF>>,
     pub flight_recorder: Arc<crate::flight_recorder::FlightRecorder>,
     pub bug_reporting: Arc<crate::bug_reporting::BugReportingRuntime>,
     pub combat_rng_seq: Arc<AtomicU64>,
@@ -159,10 +159,10 @@ pub struct ServerContext {
     /// Per-context RPC rate limiter configured once at construction (`#1186`, `#1540`).
     pub(crate) rpc_rate_limiter: Arc<rpc_rate_limit::RpcRateLimiter>,
     pub scanners_superweapons: Arc<
-        crate::services::inventory_fitting::fitting_scanners_superweapons::ScannersSuperweaponsRuntime,
+        crate::router::service_runtime_state::ScannersSuperweaponsRuntime,
     >,
     pub(crate) cyno_portal_state: Arc<
-        crate::services::inventory_fitting::fitting_cyno_portal::CynoPortalSlot,
+        crate::router::service_runtime_state::CynoPortalSlot,
     >,
     /// Queued ballpark updates saved when post-death actor commands fail or
     /// hit lock-held async dispatch, drained on the next `step_wreck_and_jetcan_decay` tick.
@@ -176,7 +176,7 @@ pub struct ServerContext {
     pub(crate) fixture_census: Arc<super::fixture_census::FixtureCensusCollector>,
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) stargate_test_hooks:
-        Arc<crate::services::space_warp_jump::StargateJumpTestHooks>,
+        Arc<crate::router::service_runtime_state::StargateJumpTestHooks>,
 }
 
 /// Non-owning weak handle to all shared [`ServerContext`] state (`RFC-1 E-4`, `#839`, `#919`).
@@ -220,17 +220,17 @@ pub(crate) struct ServerContextWeak {
     invention_roll_override: std::sync::Weak<RankedRwLock<Option<f64>, RANK_LEAF>>,
     mechanic_rng: std::sync::Weak<crate::rng::MechanicRng>,
     crimewatch: std::sync::Weak<crate::combat::crimewatch::CrimeWatchLock>,
-    active_fuel_reserves: std::sync::Weak<crate::services::tactical_modules::ActiveFuelReserveTracker>,
+    active_fuel_reserves: std::sync::Weak<crate::router::service_runtime_state::ActiveFuelReserveTracker>,
     feature_flags: std::sync::Weak<RwLock<crate::config::FeatureFlagsConfig>>,
     esi_port: std::sync::Weak<AtomicU16>,
     xmpp_port: std::sync::Weak<AtomicU16>,
     esi_state: std::sync::Weak<crate::router::esi_runtime_state::EsiRuntimeState>,
-    fleet_extras: std::sync::Weak<RankedMutex<crate::services::fleet_social::fleet_social_fleets::FleetExtrasState, RANK_LEAF>>,
-    social_extras: std::sync::Weak<RankedMutex<crate::services::fleet_social::fleet_social_chat::SocialExtrasState, RANK_LEAF>>,
-    cluster_misc_state: std::sync::Weak<RankedMutex<crate::services::cluster_macho_misc_services::ClusterMiscRuntimeState, RANK_LEAF>>,
-    cluster_state: std::sync::Weak<RankedRwLock<crate::services::macho_cluster_mgmt::MachoClusterState, RANK_LEAF>>,
+    fleet_extras: std::sync::Weak<RankedMutex<crate::router::service_runtime_state::FleetExtrasState, RANK_LEAF>>,
+    social_extras: std::sync::Weak<RankedMutex<crate::router::service_runtime_state::SocialExtrasState, RANK_LEAF>>,
+    cluster_misc_state: std::sync::Weak<RankedMutex<crate::router::service_runtime_state::ClusterMiscRuntimeState, RANK_LEAF>>,
+    cluster_state: std::sync::Weak<RankedRwLock<crate::router::service_runtime_state::MachoClusterState, RANK_LEAF>>,
     global_config_values: std::sync::Weak<RankedRwLock<HashMap<String, eve_proto::PyRep>, RANK_LEAF>>,
-    alert_telemetry: std::sync::Weak<RankedMutex<crate::services::client_login::AlertTelemetryState, RANK_LEAF>>,
+    alert_telemetry: std::sync::Weak<RankedMutex<crate::router::service_runtime_state::AlertTelemetryState, RANK_LEAF>>,
     flight_recorder: std::sync::Weak<crate::flight_recorder::FlightRecorder>,
     bug_reporting: std::sync::Weak<crate::bug_reporting::BugReportingRuntime>,
     combat_rng_seq: std::sync::Weak<AtomicU64>,
@@ -245,10 +245,10 @@ pub(crate) struct ServerContextWeak {
     brain_primed_sessions: std::sync::Weak<RankedRwLock<HashSet<(u64, i64)>, RANK_LEAF>>,
     rpc_rate_limiter: std::sync::Weak<rpc_rate_limit::RpcRateLimiter>,
     scanners_superweapons: std::sync::Weak<
-        crate::services::inventory_fitting::fitting_scanners_superweapons::ScannersSuperweaponsRuntime,
+        crate::router::service_runtime_state::ScannersSuperweaponsRuntime,
     >,
     cyno_portal_state: std::sync::Weak<
-        crate::services::inventory_fitting::fitting_cyno_portal::CynoPortalSlot,
+        crate::router::service_runtime_state::CynoPortalSlot,
     >,
     pending_death_ball_ops: std::sync::Weak<
         RankedMutex<
@@ -260,7 +260,7 @@ pub(crate) struct ServerContextWeak {
     fixture_census: std::sync::Weak<super::fixture_census::FixtureCensusCollector>,
     #[cfg(any(test, feature = "testkit"))]
     stargate_test_hooks:
-        std::sync::Weak<crate::services::space_warp_jump::StargateJumpTestHooks>,
+        std::sync::Weak<crate::router::service_runtime_state::StargateJumpTestHooks>,
 }
 
 impl ServerContextWeak {
@@ -666,7 +666,7 @@ impl ServerContext {
         let invention_roll_override = Arc::new(RankedRwLock::new(None));
         let mechanic_rng = Arc::new(crate::rng::MechanicRng::os());
         let active_fuel_reserves = Arc::new(
-            crate::services::tactical_modules::ActiveFuelReserveTracker::default(),
+            crate::router::service_runtime_state::ActiveFuelReserveTracker::default(),
         );
         let systems = Arc::new(
             SystemRegistry::with_sde_and_db(sde.clone(), Arc::clone(&db))
@@ -681,7 +681,7 @@ impl ServerContext {
             seed_store_catalog,
         ));
         let cluster_misc_arc = Arc::new(RankedMutex::new(
-            crate::services::cluster_macho_misc_services::ClusterMiscRuntimeState::from_db(&db),
+            crate::router::service_runtime_state::ClusterMiscRuntimeState::from_db(&db),
         ));
         let persisted_notifications = db.with_snapshot(|snap| {
             let mut list: Vec<crate::router::cache_notifications::NotificationRecord> = snap.owner_notes.values()
@@ -702,7 +702,6 @@ impl ServerContext {
             });
         }
         let crimewatch = Arc::new(crate::combat::crimewatch::CrimeWatchLock::new(Arc::clone(&db)));
-        let _cluster_misc = crate::services::cluster_macho_misc_services::ClusterMiscRuntimeState::from_db(&db);
         let persisted_global_config: HashMap<String, eve_proto::PyRep> = db.with_snapshot(|snap| {
             snap.cluster_and_runtime.macho_global_config.clone()
         });
@@ -725,7 +724,7 @@ impl ServerContext {
         systems.replace_all_scanner_probes_sync(persisted_probes);
         let esi_port = Arc::clone(&quasar_gateway.esi_port);
         let cyno_portal_state =
-            crate::services::inventory_fitting::fitting_cyno_portal::init_cyno_portal_slot(&db);
+            crate::router::service_runtime_state::init_cyno_portal_slot(&db);
         let esi_state = Arc::new(crate::router::esi_runtime_state::EsiRuntimeState::new());
         let ctx = Self {
             instance_id,
@@ -767,11 +766,11 @@ impl ServerContext {
             xmpp_port: Arc::new(AtomicU16::new(5222)),
             esi_state,
             fleet_extras: Arc::new(RankedMutex::new(Default::default())),
-            social_extras: Arc::new(RankedMutex::new(crate::services::fleet_social::fleet_social_chat::SocialExtrasState::new())),
+            social_extras: Arc::new(RankedMutex::new(crate::router::service_runtime_state::SocialExtrasState::new())),
             cluster_misc_state: cluster_misc_arc,
-            cluster_state: Arc::new(RankedRwLock::new(crate::services::macho_cluster_mgmt::MachoClusterState::default())),
+            cluster_state: Arc::new(RankedRwLock::new(crate::router::service_runtime_state::MachoClusterState::default())),
             global_config_values: Arc::new(RankedRwLock::new(persisted_global_config)),
-            alert_telemetry: Arc::new(RankedMutex::new(crate::services::client_login::AlertTelemetryState::default())),
+            alert_telemetry: Arc::new(RankedMutex::new(crate::router::service_runtime_state::AlertTelemetryState::default())),
             flight_recorder: Arc::new(crate::flight_recorder::FlightRecorder::new()),
             bug_reporting: Arc::new(crate::bug_reporting::BugReportingRuntime::new()),
             combat_rng_seq: Arc::new(AtomicU64::new(1)),
@@ -785,7 +784,7 @@ impl ServerContext {
             brain_primed_sessions: Arc::new(RankedRwLock::new(HashSet::new())),
             rpc_rate_limiter: Arc::new(rpc_rate_limit::RpcRateLimiter::new(rate_limit_policy)),
             scanners_superweapons: Arc::new(
-                crate::services::inventory_fitting::fitting_scanners_superweapons::ScannersSuperweaponsRuntime::new(),
+                crate::router::service_runtime_state::ScannersSuperweaponsRuntime::new(),
             ),
             cyno_portal_state,
             pending_death_ball_ops: Arc::new(RankedMutex::new(HashMap::new())),
@@ -793,7 +792,7 @@ impl ServerContext {
             fixture_census: Arc::new(super::fixture_census::FixtureCensusCollector::new()),
             #[cfg(any(test, feature = "testkit"))]
             stargate_test_hooks: Arc::new(
-                crate::services::space_warp_jump::StargateJumpTestHooks::default(),
+                crate::router::service_runtime_state::StargateJumpTestHooks::default(),
             ),
         };
         if let Err(err) = crate::services::pve_content_providers::register_default_pve_content_providers(
@@ -1447,7 +1446,7 @@ impl ServerContext {
                 m.iter()
                     .map(|(&tid, rec)| {
                         let lvl = if is_alpha {
-                            let cap = crate::services::character_skills::alpha_skill_cap_for_character(
+                            let cap = crate::services::jump_clone_names::alpha_skill_cap_for_character(
                                 &self.sde, race_id, tid,
                             );
                             rec.level.min(cap)
@@ -2258,7 +2257,7 @@ impl ServerContext {
                     paused_chars.push(char_id);
                     continue;
                 }
-                let eff_attrs = crate::services::character_skills::effective_character_attributes(&sde, snap, char_id);
+                let eff_attrs = crate::services::jump_clone_names::effective_character_attributes(&sde, snap, char_id);
                 let queue = snap.skill_queues.get(&char_id).cloned().unwrap_or_default();
                 let mut rem_secs = if let Some(exp_t) = omega_lapsed_at {
                     let prev_unix = now_unix.saturating_sub(effective_elapsed as u64);
@@ -2273,7 +2272,7 @@ impl ServerContext {
                 let skills_map = snap.skills.entry(char_id).or_default();
 
                 for mut q in queue {
-                    if !crate::services::character_skills::is_trainable_injected_skill(
+                    if !crate::services::jump_clone_names::is_trainable_injected_skill(
                         &sde, skills_map, q.type_id,
                     ) {
                         continue;
@@ -2289,7 +2288,7 @@ impl ServerContext {
                         continue;
                     }
                     if is_alpha {
-                        let alpha_cap = crate::services::character_skills::alpha_skill_cap_for_character(&sde, ch.race_id, q.type_id);
+                        let alpha_cap = crate::services::jump_clone_names::alpha_skill_cap_for_character(&sde, ch.race_id, q.type_id);
                         if q.target_level > alpha_cap {
                             rem_secs = 0.0;
                             snap.paused_skill_queues.insert(char_id);
@@ -2301,8 +2300,8 @@ impl ServerContext {
                     let skill_type = sde.types.get(&q.type_id);
                     let p_attr_id = skill_type.and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::PRIMARY_ATTRIBUTE)).copied().map(|v| v as u32).unwrap_or(eve_sde::attr_ids::PERCEPTION as u32);
                     let s_attr_id = skill_type.and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::SECONDARY_ATTRIBUTE)).copied().map(|v| v as u32).unwrap_or(eve_sde::attr_ids::WILLPOWER as u32);
-                    let p_val = crate::services::character_skills::lookup_effective_attr_from_tuple(eff_attrs, p_attr_id);
-                    let s_val = crate::services::character_skills::lookup_effective_attr_from_tuple(eff_attrs, s_attr_id);
+                    let p_val = crate::services::jump_clone_names::lookup_effective_attr_from_tuple(eff_attrs, p_attr_id);
+                    let s_val = crate::services::jump_clone_names::lookup_effective_attr_from_tuple(eff_attrs, s_attr_id);
                     let clone_mult = if !is_alpha { 1.0 } else { 0.5 };
                     let sp_sec = crate::formulas::sp_per_minute_with_multiplier(
                         p_val,

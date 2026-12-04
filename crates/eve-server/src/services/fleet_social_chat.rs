@@ -21,9 +21,7 @@ use fleet_social_chat_auth_ops::{
     validate_channel_join_auth,
 };
 
-pub(crate) use super::fleet_social_persistence::{
-    CalendarEventState, SocialExtrasState,
-};
+pub(crate) use super::fleet_social_persistence::CalendarEventState;
 
 pub(crate) fn get_delayed_local_speakers(ctx: &ServerContext, chan_id: &str) -> Vec<i64> {
     ctx.social_extras

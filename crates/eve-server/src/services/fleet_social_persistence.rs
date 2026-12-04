@@ -7,72 +7,13 @@ use crate::router::esi_runtime_state::{
     EsiContactEntry, EsiContactNotification, EsiMailLabel, EsiRuntimeState,
 };
 use crate::router::ServerContext;
-use eve_db::IskCents;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{classify_owner, OwnerKind};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug, Default)]
-pub struct MailingListState {
-    pub list_id: i64,
-    pub name: String,
-    pub owner_id: i64,
-    pub default_access: i64,
-    pub default_role: i64,
-    pub cost: i64,
-    pub members: HashMap<i64, i64>,
-    pub entity_access: HashMap<i64, i64>,
-    pub welcome_mail: Option<(String, String)>,
-    pub mail_ids: HashSet<i64>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CalendarEventState {
-    pub event_id: i64,
-    pub owner_id: i64,
-    pub creator_id: i64,
-    pub event_date_time: i64,
-    pub duration: i64,
-    pub importance: i64,
-    pub title: String,
-    pub description: String,
-    pub _scope: String,
-    pub responses: HashMap<i64, i64>,
-    pub is_deleted: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct SocialExtrasState {
-    pub(crate) next_id: i64,
-    pub(crate) mailing_lists_seeded: bool,
-    pub(crate) cspa_charges: HashMap<i64, IskCents>,
-    pub(crate) trashed_mails: HashSet<(i64, i64)>,
-    pub mailing_lists: HashMap<i64, MailingListState>,
-    pub mail_headers_meta: HashMap<i64, crate::services::mail_notify::MailHeaderMeta>,
-    pub(crate) contacts: HashMap<i64, HashMap<i64, (f64, bool, u64)>>,
-    pub blocked: HashMap<i64, HashSet<i64>>,
-    pub(crate) char_notes: HashMap<(i64, i64), String>,
-    pub calendar_events: HashMap<i64, CalendarEventState>,
-    pub(crate) muted_in_channel: HashMap<(String, i64), (u64, String)>,
-    pub(crate) blocked_in_channel: HashMap<String, HashSet<i64>>,
-    pub(crate) delayed_local_speakers: HashMap<String, HashSet<i64>>,
-    pub(crate) chat_rate_window: HashMap<i64, (u64, u32)>,
-    pub(crate) active_probes: HashMap<i64, Vec<(i64, [f64; 3], f64, u64)>>,
-    /// Per-probe `(probe_id, solar_system_id, probe_type_id)` metadata preventing cross-system replay.
-    pub(crate) active_probe_entry_systems: HashMap<i64, Vec<(i64, u32, u32)>>,
-    /// Active `ship_id` that performed `LaunchProbes` so same-system ship swaps invalidate cached positions.
-    pub(crate) active_probe_ships: HashMap<i64, i64>,
-    pub(crate) forced_session_corp_sync: HashMap<i64, (i64, Option<i64>, u64)>,
-    pub(crate) forced_session_corp_sync_db_baseline: HashMap<i64, (i64, Option<i64>, u64)>,
-    pub(crate) forced_war_faction_sync_db_baseline: HashMap<i64, Option<i64>>,
-    pub(crate) forced_session_ship_sync: HashMap<i64, (i64, Option<i64>)>,
-}
-
-impl SocialExtrasState {
-    pub(crate) fn new() -> Self {
-        Self { next_id: 700_000, ..Default::default() }
-    }
-}
+pub use crate::router::service_runtime_state::{
+    CalendarEventState, MailingListState, SocialExtrasState,
+};
 
 pub(crate) fn with_social_state<R>(ctx: &ServerContext, f: impl FnOnce(&mut SocialExtrasState) -> R) -> R {
     let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());

@@ -16,12 +16,7 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Default)]
-pub struct MailHeaderMeta {
-    pub to_corp_or_alliance_id: Option<i64>,
-    pub to_list_id: Option<i64>,
-    pub to_character_ids: Vec<i64>,
-}
+pub use crate::router::service_runtime_state::MailHeaderMeta;
 
 pub fn record_mail_meta(
     ctx: &ServerContext,
