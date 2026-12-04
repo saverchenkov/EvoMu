@@ -76,27 +76,39 @@ fn collect_rs_files_recursive(
 #[test]
 fn crate_wide_production_sources_have_zero_raw_amended_live_error_sites() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files_recursive(&src_dir, &src_dir, &mut files)
-        .expect("walk crates/eve-server/src");
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root from CARGO_MANIFEST_DIR");
+    let roots = eve_testkit::workspace_layout::server_source_roots(workspace_root)
+        .unwrap_or_else(|e| panic!("discover server crate source roots: {e}"));
 
     let mut scanned = 0usize;
     let mut violations = Vec::new();
-    for (rel_file, path) in files {
-        if is_test_only_rel_path(&rel_file)
-            || matches!(rel_file.as_str(), "router/rpc_fault_policy.rs" | "domain/market_acl.rs")
-        {
-            continue;
+    for root in roots {
+        let mut files = Vec::new();
+        collect_rs_files_recursive(&root.src_dir, &root.src_dir, &mut files)
+            .unwrap_or_else(|e| panic!("walk {}: {e}", root.src_dir.display()));
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (rel_file, path) in files {
+            let skip_allowlisted_fault_site = (root.is_primary_server()
+                && rel_file == "router/rpc_fault_policy.rs")
+                || ((root.is_primary_server() || root.crate_name == "eve-server-platform")
+                    && rel_file == "domain/market_acl.rs");
+            if is_test_only_rel_path(&rel_file) || skip_allowlisted_fault_site {
+                continue;
+            }
+            scanned += 1;
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let key = root.ratchet_key_for_src_rel(&rel_file);
+            violations.extend(collect_raw_amended_sites_with_helpers(
+                &key,
+                &src,
+                EXTRA_LOCAL_ERROR_HELPERS,
+            ));
         }
-        scanned += 1;
-        let src = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        violations.extend(collect_raw_amended_sites_with_helpers(
-            &rel_file,
-            &src,
-            EXTRA_LOCAL_ERROR_HELPERS,
-        ));
     }
     assert!(
         scanned >= 100,
@@ -104,7 +116,7 @@ fn crate_wide_production_sources_have_zero_raw_amended_live_error_sites() {
     );
     assert!(
         violations.is_empty(),
-        "found remaining raw #1195 live-client error sites across crates/eve-server/src:\n{}",
+        "found remaining raw #1195 live-client error sites across server-family crates:\n{}",
         violations.join("\n")
     );
 

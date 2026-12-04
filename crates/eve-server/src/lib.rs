@@ -32,6 +32,9 @@ pub mod lifecycle;
 pub mod ops_telemetry;
 pub mod warn_limiter;
 
+pub use router::service_layer_bundle::{
+    ServiceLayerBundle, ServiceTeardownHook, ServiceTeardownTrigger,
+};
 pub use services::inventory_fitting::{dna_to_fitting, fitting_to_dna, saved_fitting_to_dna};
 
 pub(crate) use services::runtime_hooks::{

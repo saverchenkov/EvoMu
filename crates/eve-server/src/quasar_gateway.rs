@@ -690,6 +690,12 @@ pub(crate) fn encode_idempotency_bytes_hex(bytes: &[u8]) -> Option<String> {
     }
 }
 
+#[derive(Clone, Default)]
+struct ExtraGatewayRegistrations {
+    service_names: Vec<&'static str>,
+    event_hooks: Vec<QuasarEventHookRegistration>,
+}
+
 pub struct PublicGatewayRouter {
     pub descriptors: Arc<QuasarDescriptorRegistry>,
     pub db: Arc<WorldRepository>,
@@ -725,6 +731,7 @@ pub struct PublicGatewayRouter {
     wire_fallback_decoder: Option<QuasarWireFallbackDecoderFn>,
     event_hooks: Vec<QuasarEventHookRegistration>,
     registered_service_names: Vec<&'static str>,
+    extra_registrations: Arc<RankedRwLock<ExtraGatewayRegistrations, RANK_LEAF>>,
     // rollback_epoch removed by CoW tx_engine (#915)
     pub rehydrate_hooks:
         Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
@@ -812,14 +819,194 @@ impl PublicGatewayRouter {
         }
     }
 
-    /// Names of all registered Quasar domain service registrars in registration order.
+    fn validate_unique_names<I>(
+        kind: &str,
+        base: &[&'static str],
+        extra_existing: &[&'static str],
+        candidates: I,
+    ) -> Result<Vec<&'static str>, String>
+    where
+        I: IntoIterator<Item = &'static str>,
+    {
+        let mut seen = std::collections::HashSet::with_capacity(base.len() + extra_existing.len());
+        seen.extend(base.iter().copied());
+        seen.extend(extra_existing.iter().copied());
+        let mut accepted = Vec::new();
+        for name in candidates {
+            if name.trim().is_empty() {
+                return Err(format!("{kind} has empty name"));
+            }
+            if !seen.insert(name) {
+                return Err(format!("duplicate {kind}: {name}"));
+            }
+            accepted.push(name);
+        }
+        Ok(accepted)
+    }
+
+    /// Names of all built-in Quasar domain service registrars in registration order.
     pub fn registered_service_registrars(&self) -> &[&'static str] {
         &self.registered_service_names
     }
 
+    /// Names of all registered Quasar domain service registrars (built-in and bundle-installed)
+    /// in registration order.
+    pub fn all_registered_service_registrars(&self) -> Vec<&'static str> {
+        let mut names = self.registered_service_names.clone();
+        let extra = self
+            .extra_registrations
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        names.extend(extra.service_names.iter().copied());
+        names
+    }
+
     /// Names of all registered Quasar client-event hooks in execution order.
     pub fn registered_event_hooks(&self) -> Vec<&'static str> {
-        self.event_hooks.iter().map(|h| h.name).collect()
+        let mut names: Vec<&'static str> = self.event_hooks.iter().map(|h| h.name).collect();
+        let extra = self
+            .extra_registrations
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        names.extend(extra.event_hooks.iter().map(|h| h.name));
+        names
+    }
+
+    /// Validates extra Quasar service registrars and client-event hooks against already-installed
+    /// registrations without mutating router state.
+    pub fn validate_extra_registrations(
+        &self,
+        service_registrars: &[QuasarServiceRegistration],
+        event_hooks: &[QuasarEventHookRegistration],
+    ) -> Result<(), String> {
+        if service_registrars.is_empty() && event_hooks.is_empty() {
+            return Ok(());
+        }
+        let extra = self
+            .extra_registrations
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !service_registrars.is_empty() {
+            Self::validate_unique_names(
+                "Quasar service registrar",
+                &self.registered_service_names,
+                &extra.service_names,
+                service_registrars.iter().map(|r| r.name),
+            )?;
+        }
+        if !event_hooks.is_empty() {
+            let base_event_names: Vec<&'static str> =
+                self.event_hooks.iter().map(|h| h.name).collect();
+            let extra_names: Vec<&'static str> =
+                extra.event_hooks.iter().map(|h| h.name).collect();
+            Self::validate_unique_names(
+                "Quasar event hook",
+                &base_event_names,
+                &extra_names,
+                event_hooks.iter().map(|h| h.name),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Atomically reserves BOTH extra Quasar service registrars and client-event hooks under a
+    /// single [`ExtraGatewayRegistrations`] write lock before executing registrar callbacks or
+    /// gateway startup database seeds (`#1682`).
+    pub(crate) fn reserve_extra_registrations(
+        &self,
+        service_registrars: &[QuasarServiceRegistration],
+        event_hooks: &[QuasarEventHookRegistration],
+    ) -> Result<(), String> {
+        if service_registrars.is_empty() && event_hooks.is_empty() {
+            return Ok(());
+        }
+        let mut extra = self
+            .extra_registrations
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let accepted_services = if service_registrars.is_empty() {
+            Vec::new()
+        } else {
+            Self::validate_unique_names(
+                "Quasar service registrar",
+                &self.registered_service_names,
+                &extra.service_names,
+                service_registrars.iter().map(|r| r.name),
+            )?
+        };
+        if !event_hooks.is_empty() {
+            let base_event_names: Vec<&'static str> =
+                self.event_hooks.iter().map(|h| h.name).collect();
+            let extra_event_names: Vec<&'static str> =
+                extra.event_hooks.iter().map(|h| h.name).collect();
+            Self::validate_unique_names(
+                "Quasar event hook",
+                &base_event_names,
+                &extra_event_names,
+                event_hooks.iter().map(|h| h.name),
+            )?;
+        }
+        // Commit both surfaces only after both validations pass under the same write lock.
+        extra.service_names.extend(accepted_services);
+        extra.event_hooks.extend_from_slice(event_hooks);
+        Ok(())
+    }
+
+    /// Executes previously reserved Quasar domain service registrars outside registry locks.
+    pub(crate) fn run_service_registrars(&self, registrars: &[QuasarServiceRegistration]) {
+        for reg in registrars {
+            (reg.register)(self, &self.db, &self.sde);
+        }
+    }
+
+    /// Validates and installs extra Quasar domain service registrars onto this router.
+    pub fn try_install_service_registrars(
+        &self,
+        registrars: &[QuasarServiceRegistration],
+    ) -> Result<(), String> {
+        if registrars.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut extra = self
+                .extra_registrations
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let accepted = Self::validate_unique_names(
+                "Quasar service registrar",
+                &self.registered_service_names,
+                &extra.service_names,
+                registrars.iter().map(|r| r.name),
+            )?;
+            extra.service_names.extend(accepted);
+        }
+        self.run_service_registrars(registrars);
+        Ok(())
+    }
+
+    /// Validates and appends extra Quasar client-event hooks onto this router.
+    pub fn try_install_event_hooks(
+        &self,
+        hooks: &[QuasarEventHookRegistration],
+    ) -> Result<(), String> {
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        let base_event_names: Vec<&'static str> =
+            self.event_hooks.iter().map(|h| h.name).collect();
+        let mut extra = self
+            .extra_registrations
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let extra_names: Vec<&'static str> = extra.event_hooks.iter().map(|h| h.name).collect();
+        Self::validate_unique_names(
+            "Quasar event hook",
+            &base_event_names,
+            &extra_names,
+            hooks.iter().map(|h| h.name),
+        )?;
+        extra.event_hooks.extend_from_slice(hooks);
+        Ok(())
     }
 
     pub fn new(
@@ -881,26 +1068,18 @@ impl PublicGatewayRouter {
         chat_moderation: Arc<crate::GatewayChatModerationState>,
         hooks: QuasarGatewayHooks,
     ) -> Result<Self, String> {
-        let mut seen_registrars = std::collections::HashSet::with_capacity(hooks.service_registrars.len());
-        let mut registered_service_names = Vec::with_capacity(hooks.service_registrars.len());
-        for reg in &hooks.service_registrars {
-            if reg.name.trim().is_empty() {
-                return Err("Quasar service registrar has empty name".to_string());
-            }
-            if !seen_registrars.insert(reg.name) {
-                return Err(format!("duplicate Quasar service registrar: {}", reg.name));
-            }
-            registered_service_names.push(reg.name);
-        }
-        let mut seen_event_hooks = std::collections::HashSet::with_capacity(hooks.event_hooks.len());
-        for eh in &hooks.event_hooks {
-            if eh.name.trim().is_empty() {
-                return Err("Quasar event hook has empty name".to_string());
-            }
-            if !seen_event_hooks.insert(eh.name) {
-                return Err(format!("duplicate Quasar event hook: {}", eh.name));
-            }
-        }
+        let registered_service_names = Self::validate_unique_names(
+            "Quasar service registrar",
+            &[],
+            &[],
+            hooks.service_registrars.iter().map(|r| r.name),
+        )?;
+        Self::validate_unique_names(
+            "Quasar event hook",
+            &[],
+            &[],
+            hooks.event_hooks.iter().map(|h| h.name),
+        )?;
         // CoW snapshots are never published before SQLite commit (#915).
         let router = Self {
             descriptors,
@@ -914,6 +1093,7 @@ impl PublicGatewayRouter {
             wire_fallback_decoder: hooks.wire_fallback_decoder,
             event_hooks: hooks.event_hooks,
             registered_service_names,
+            extra_registrations: Arc::new(RankedRwLock::new(ExtraGatewayRegistrations::default())),
             gateway_instance_uuid: b"evomu-quasar-gw1".to_vec(),
             tenant: "tranquility".to_string(),
             handlers: Arc::new(RwLock::new(HashMap::new())),
@@ -989,6 +1169,7 @@ impl PublicGatewayRouter {
             wire_fallback_decoder: self.wire_fallback_decoder,
             event_hooks: self.event_hooks.clone(),
             registered_service_names: self.registered_service_names.clone(),
+            extra_registrations: Arc::clone(&self.extra_registrations),
             rehydrate_hooks: Arc::clone(&self.rehydrate_hooks),
             sync_hooks: Arc::clone(&self.sync_hooks),
             with_db_hooks: Arc::clone(&self.with_db_hooks),
@@ -2131,6 +2312,17 @@ impl PublicGatewayRouter {
         );
         if let Some(ref payload) = event.payload {
             for hook in &self.event_hooks {
+                isolate_side_effect(hook.name, || {
+                    (hook.handler)(self, session, payload, now_unix);
+                });
+            }
+            let extra_hooks = self
+                .extra_registrations
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .event_hooks
+                .clone();
+            for hook in &extra_hooks {
                 isolate_side_effect(hook.name, || {
                     (hook.handler)(self, session, payload, now_unix);
                 });
