@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::esi_http::EsiHttpRequest;
+use crate::router::esi_http::{http_reason_phrase, EsiHttpRequest};
 use crate::router::ServerContext;
 use anyhow::Result;
 use eve_db::{DbError, SsoTokenClaims};
@@ -632,21 +632,7 @@ fn delegate_to_esi_router(
         esi_req = esi_req.with_header(k.clone(), v.clone());
     }
     let esi_resp = handler.handle_esi_request(&shared_ctx, &esi_req);
-    let status_text = match esi_resp.status_code {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        420 => "Error Limited",
-        422 => "Unprocessable Entity",
-        500 => "Internal Server Error",
-        _ => "OK",
-    };
+    let status_text = http_reason_phrase(esi_resp.status_code);
     let mut out_headers = Vec::new();
     for (k, v) in &esi_resp.headers {
         if !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length") {

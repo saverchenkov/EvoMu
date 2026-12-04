@@ -201,10 +201,12 @@ mod tests {
         assert_eq!(resp.body, br#"{"custom":true}"#);
 
         // Clearing the handler causes non-OAuth routes to fall back cleanly to 404 Not Found.
-        ctx.set_esi_http_handler(None);
-        assert!(ctx.esi_http_handler().is_none());
+        let mut cleared_ctx = ServerContext::new();
+        cleared_ctx.set_esi_http_handler(None);
+        assert!(cleared_ctx.esi_http_handler().is_none());
+        let cleared_arc = Arc::new(cleared_ctx);
         let missing: HttpResponse = handle_http_request_with_ctx(
-            &ctx,
+            &cleared_arc,
             "GET",
             "/latest/status/",
             &HashMap::new(),
