@@ -12,7 +12,9 @@ use eve_db::types::UpwellStructureRecord;
 use eve_destiny::{DestinyEvent, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::{is_abyssal_system, is_wormhole_system};
+use eve_sde::classification::{
+    is_abyssal_system, is_non_void_solar_system_id_range, is_wormhole_system,
+};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -1825,6 +1827,187 @@ async fn sync_ship_cloak_and_mjfg_with_options(
                 let _ = ctx.invalidate_and_push_fit(ship_id);
             }
         }
+    }
+}
+
+/// Returns `true` when `container_loc_id` lies in a non-void solar system ID range.
+pub(crate) fn is_non_void_container_space_location(container_loc_id: i64) -> bool {
+    is_non_void_solar_system_id_range(container_loc_id)
+}
+
+/// Extracts an integer `itemID` from a bare `PyRep::Integer` or EVE item descriptor
+/// (`KeyVal`, `Dict`, `DBRow`, `Object`, or `ObjectEx` carrying an integer `"itemID"` field).
+fn extract_container_item_id(rep: &PyRep) -> Option<i64> {
+    match rep {
+        PyRep::Integer(id) => Some(*id),
+        PyRep::KeyVal(_)
+        | PyRep::Dict(_)
+        | PyRep::DBRow { .. }
+        | PyRep::Object { .. }
+        | PyRep::ObjectEx { .. } => match rep.dict_get("itemID") {
+            Some(PyRep::Integer(id)) => Some(*id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Enforces in-space 2,500m edge-to-edge proximity when opening a cargo or secure container
+/// in space (`feat:inventory.jetcan-capacity-and-despawn`).
+pub async fn verify_in_space_container_proximity(
+    ctx: &ServerContext,
+    char_id: i64,
+    container_loc_id: i64,
+    container_id: i64,
+) -> Result<(), BridgeRpcError> {
+    if !is_non_void_container_space_location(container_loc_id) {
+        return Ok(());
+    }
+    let sys_id = container_loc_id as u32;
+    let (char_sys, docked, ship_id) = ctx.db.with_snapshot(|snap| {
+        let ch = snap.characters.get(&char_id);
+        (
+            ch.map(|c| c.solar_system_id).unwrap_or(0),
+            ch.and_then(|c| c.station_id.or(c.structure_id)),
+            ch.map(|c| c.active_ship_id).unwrap_or(0),
+        )
+    });
+    if docked.is_some() || char_sys != sys_id {
+        return Err(BridgeRpcError::new(
+            "NotInSameSolarSystem",
+            format!("Caller must be in space in solar system {sys_id} to open container {container_id}"),
+        ));
+    }
+    if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+        if let (Ok(Some((_, ship_ball))), Ok(Some((_, cont_ball)))) = (
+            sys_handle.get_ball_snapshot(ship_id).await,
+            sys_handle.get_ball_snapshot(container_id).await,
+        ) {
+            let edge_dist = ((ship_ball.position - cont_ball.position).length()
+                - ship_ball.radius
+                - cont_ball.radius)
+                .max(0.0);
+            if edge_dist > 2_500.0 {
+                return Err(BridgeRpcError::new(
+                    "OutOfRange",
+                    format!("Container {container_id} is out of 2,500m range ({edge_dist:.1}m)"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Post-hook after inventory, fitting, and trade item operations: registers newly jettisoned
+/// in-space container lifetimes, refreshes accessed anchored container timestamps, and
+/// reconciles in-space ship cloak / capital MJFG state from active fitting changes.
+pub async fn post_inventory_fitting_hook(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&BoundObjectEntry>,
+    method: &str,
+    args: &[PyRep],
+) {
+    let Some(char_id) = session.character_id else {
+        return;
+    };
+    let now_unix = ctx.now_unix();
+
+    match method {
+        "Drop" => {
+            use crate::services::fitting_containers_ships::{
+                GROUP_AUDIT_LOG_SECURE_CONTAINER, GROUP_CARGO_CONTAINER,
+                GROUP_SECURE_CARGO_CONTAINER,
+            };
+            let Some(sys_id) = session.solar_system_id else {
+                return;
+            };
+            let new_containers: Vec<(i64, u32)> = ctx.db.with_mut_snapshot(|snap| {
+                let candidates: Vec<(i64, u32)> = snap
+                    .items
+                    .items_in_location(sys_id as i64)
+                    .filter(|i| {
+                        i.flag == eve_db::InventoryFlag::None
+                            && !snap.sp6_lifecycle.space_object_meta.contains_key(&i.item_id)
+                            && ctx.sde.types.get(&i.type_id).is_some_and(|t| {
+                                matches!(
+                                    t.group_id,
+                                    GROUP_CARGO_CONTAINER
+                                        | GROUP_SECURE_CARGO_CONTAINER
+                                        | GROUP_AUDIT_LOG_SECURE_CONTAINER
+                                )
+                            })
+                    })
+                    .map(|i| (i.item_id, i.type_id))
+                    .collect();
+                for &(iid, _) in &candidates {
+                    crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(
+                        snap, iid, now_unix, false,
+                    );
+                }
+                candidates
+            });
+            for (iid, tid) in new_containers {
+                crate::services::combat_crimewatch::register_container_lifetime(
+                    ctx, iid, sys_id, tid, char_id, now_unix, false,
+                );
+            }
+        }
+        "ValidateItemCanBeOpened" | "ValidateItemListCanBeOpened" | "List" => {
+            let mut opened_ids = Vec::new();
+            if let Some(b) = bound_entry {
+                opened_ids.push(b.object_id);
+            }
+            if let [first, ..] = args {
+                if let Some(id) = extract_container_item_id(first).filter(|&id| id > 0) {
+                    opened_ids.push(id);
+                } else if let PyRep::List(l) | PyRep::Tuple(l) = first {
+                    for el in l {
+                        if let Some(id) = extract_container_item_id(el).filter(|&id| id > 0) {
+                            opened_ids.push(id);
+                        }
+                    }
+                }
+            }
+            let mut valid_ids = Vec::new();
+            for cid in opened_ids {
+                let loc_opt = ctx.db.with_snapshot(|s| s.items.get(&cid).map(|i| i.location_id));
+                if let Some(loc_id) = loc_opt {
+                    if verify_in_space_container_proximity(ctx, char_id, loc_id, cid)
+                        .await
+                        .is_ok()
+                    {
+                        valid_ids.push(cid);
+                    }
+                }
+            }
+            if !valid_ids.is_empty() {
+                ctx.db.with_mut_snapshot(|snap| {
+                    for cid in valid_ids {
+                        if let Some(meta) = snap.sp6_lifecycle.space_object_meta.get_mut(&cid) {
+                            if meta.anchor_start_unix.is_some() {
+                                meta.anchor_start_unix = Some(now_unix);
+                                meta.created_unix = Some(now_unix);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        "Activate"
+        | "Overload"
+        | "Deactivate"
+        | "TakeModuleOffline"
+        | "DestroyFitting"
+        | "Add"
+        | "MultiAdd" => {
+            if session.station_id.is_none() && session.structure_id.is_none() {
+                if let (Some(sys_id), Some(ship_id)) = (session.solar_system_id, session.ship_id) {
+                    sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+                }
+            }
+        }
+        _ => {}
     }
 }
 

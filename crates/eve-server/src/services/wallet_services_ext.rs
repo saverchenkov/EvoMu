@@ -428,15 +428,13 @@ pub fn handle(
             };
 
             let now_unix = ctx.now_unix();
-            if let Some(weekly_res) =
-                super::character_skill_ops::try_handle_store_omega_weekly_free_sp_offer(
-                    ctx,
-                    session,
-                    offer_id,
-                    method == "buy_offer",
-                    map_store_err,
-                )
-            {
+            if let Some(weekly_res) = try_handle_store_omega_weekly_free_sp_offer(
+                ctx,
+                session,
+                offer_id,
+                method == "buy_offer",
+                map_store_err,
+            ) {
                 return Some(weekly_res);
             }
 
@@ -518,6 +516,216 @@ pub fn handle(
     }
 }
 
+/// Tuesday 11:00 UTC downtime weekly window ID (`feat:skills.omega-weekly-free-sp`).
+/// Epoch `0` is Thursday 1970-01-01 00:00:00 UTC; Tuesday 11:00 UTC is +471,600s from Thursday 00:00 UTC.
+pub(crate) fn current_tuesday_downtime_week_id(now_unix: u64) -> u64 {
+    now_unix.saturating_add(604_800 - 471_600) / 604_800
+}
+
+fn can_claim_omega_weekly_free_sp_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    user_id: u64,
+    char_id: i64,
+    now_unix: u64,
+) -> bool {
+    let Some(ch) = snap.characters.get(&char_id) else {
+        return false;
+    };
+    let exp_opt = super::account_services::subscription_expiry_for_user(snap, ch.user_id);
+    let is_omega = ch.clone_grade >= 2 && exp_opt.map(|u| u > now_unix).unwrap_or(true);
+    if !is_omega {
+        return false;
+    }
+    let week_id = current_tuesday_downtime_week_id(now_unix);
+    let last_week = snap
+        .kv(eve_db::Ns::OmegaWeeklySpClaim)
+        .get::<u64>(user_id as i64, "");
+    last_week != Some(week_id)
+}
+
+fn claim_omega_weekly_free_sp_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    user_id: u64,
+    char_id: i64,
+    grant: i64,
+    now_unix: u64,
+) -> Result<f64, BridgeRpcError> {
+    let exp_opt = super::account_services::subscription_expiry_for_user(snap, user_id);
+    let clone_grade = snap
+        .characters
+        .get(&char_id)
+        .ok_or_else(|| {
+            BridgeRpcError::new("CharacterNotFound", format!("Character {char_id} not found"))
+        })?
+        .clone_grade;
+    let is_omega = clone_grade >= 2 && exp_opt.map(|u| u > now_unix).unwrap_or(true);
+    if !is_omega {
+        return Err(BridgeRpcError::new(
+            "OmegaRequired",
+            "Omega clone state is required to claim the weekly free SP offer",
+        ));
+    }
+    let week_id = current_tuesday_downtime_week_id(now_unix);
+    let uid_i64 = user_id as i64;
+    let last_week = snap
+        .kv(eve_db::Ns::OmegaWeeklySpClaim)
+        .get::<u64>(uid_i64, "");
+    if last_week == Some(week_id) {
+        return Err(BridgeRpcError::new(
+            "WeeklyOfferAlreadyClaimed",
+            "Weekly free SP offer has already been claimed this week",
+        ));
+    }
+    snap.kv_mut(eve_db::Ns::OmegaWeeklySpClaim)
+        .set_with_unix(uid_i64, "", &week_id, now_unix)
+        .map_err(|e| BridgeRpcError::new("ServiceStateLimitExceeded", e))?;
+    let ch = snap.characters.get_mut(&char_id).ok_or_else(|| {
+        BridgeRpcError::new("CharacterNotFound", format!("Character {char_id} not found"))
+    })?;
+    ch.free_skill_points += grant as f64;
+    Ok(ch.free_skill_points)
+}
+
+/// Atomically resolves weekly free SP offer eligibility and either checks claimability
+/// (`is_buy == false`) or commits the grant (`is_buy == true`) in a single snapshot transaction.
+/// Returns `None` if `offer_id` is not a weekly free SP offer so callers can fall through
+/// cleanly to standard store purchase handling without TOCTOU between read and commit snapshots.
+pub(crate) fn try_handle_store_omega_weekly_free_sp_offer(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    offer_id: i64,
+    is_buy: bool,
+    map_store_err: impl Fn(crate::services::quasar_payment_store_types::StorePurchaseError) -> BridgeRpcError,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    let (user_id, char_id) = match ServerContext::require_character(session) {
+        Ok(ids) => ids,
+        Err(e) => return Some(Err(e)),
+    };
+    let now_unix = ctx.now_unix();
+    if !is_buy {
+        return match ctx.db.with_snapshot(|snap| {
+            let Some(_sp_grant) =
+                crate::services::quasar_payment_store_types::resolve_eligible_omega_weekly_free_sp_grant(
+                    snap, user_id, char_id, offer_id, now_unix,
+                )
+                .map_err(&map_store_err)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(PyRep::Bool(can_claim_omega_weekly_free_sp_in_snap(
+                snap, user_id, char_id, now_unix,
+            ))))
+        }) {
+            Ok(Some(rep)) => Some(Ok(rep)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        };
+    }
+
+    enum WeeklyClaimOutcome {
+        NotWeeklyOffer,
+        Granted { grant: i64, new_free_sp: f64 },
+    }
+    let res = ctx.db.try_with_mut_snapshot(|snap| {
+        let Some(sp_grant) =
+            crate::services::quasar_payment_store_types::resolve_eligible_omega_weekly_free_sp_grant(
+                snap, user_id, char_id, offer_id, now_unix,
+            )
+            .map_err(&map_store_err)?
+        else {
+            return Ok(WeeklyClaimOutcome::NotWeeklyOffer);
+        };
+        let grant = sp_grant.max(1);
+        let new_free_sp =
+            claim_omega_weekly_free_sp_in_snap(snap, user_id, char_id, grant, now_unix)?;
+        Ok(WeeklyClaimOutcome::Granted { grant, new_free_sp })
+    });
+    match res {
+        Ok(WeeklyClaimOutcome::NotWeeklyOffer) => None,
+        Ok(WeeklyClaimOutcome::Granted { grant, new_free_sp }) => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnFreeSkillPointsChanged {
+                    new_free_skill_points: new_free_sp,
+                },
+            );
+            Some(Ok(PyRep::keyval([
+                ("offerID", PyRep::Integer(offer_id)),
+                ("freeSkillPointsGranted", PyRep::Integer(grant)),
+                ("freeSkillPoints", PyRep::Real(new_free_sp)),
+            ])))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn handle_omega_weekly_free_sp_offer(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    offer_id: i64,
+    sp_grant: i64,
+    is_buy: bool,
+) -> Result<PyRep, BridgeRpcError> {
+    let (user_id, char_id) = ServerContext::require_character(session)?;
+    let now_unix = ctx.now_unix();
+
+    if !is_buy {
+        let can_claim = ctx
+            .db
+            .with_snapshot(|snap| can_claim_omega_weekly_free_sp_in_snap(snap, user_id, char_id, now_unix));
+        return Ok(PyRep::Bool(can_claim));
+    }
+
+    let grant = sp_grant.max(1);
+    let new_free_sp = ctx.db.try_with_mut_snapshot(|snap| {
+        claim_omega_weekly_free_sp_in_snap(snap, user_id, char_id, grant, now_unix)
+    })?;
+
+    ctx.emit_typed(
+        NotificationTarget::Character(char_id),
+        crate::router::notify_registry::OnFreeSkillPointsChanged {
+            new_free_skill_points: new_free_sp,
+        },
+    );
+    Ok(PyRep::keyval([
+        ("offerID", PyRep::Integer(offer_id)),
+        ("freeSkillPointsGranted", PyRep::Integer(grant)),
+        ("freeSkillPoints", PyRep::Real(new_free_sp)),
+    ]))
+}
+
+/// Checks whether `target_char_id` has blocked `sender_char_id` across all authoritative
+/// contact-block stores on `ServerContext` (ESI runtime contacts, in-memory social blocklist,
+/// and persisted DB contacts), avoiding an upward `economy -> social` module dependency.
+fn is_contact_blocked_by(ctx: &ServerContext, target_char_id: i64, sender_char_id: i64) -> bool {
+    let esi_blocked = ctx
+        .esi_state
+        .char_contacts
+        .read()
+        .ok()
+        .and_then(|map| map.get(&target_char_id).cloned())
+        .and_then(|list| list.into_iter().find(|c| c.contact_id == sender_char_id))
+        .is_some_and(|c| c.is_blocked);
+    if esi_blocked {
+        return true;
+    }
+    let social_blocked = ctx
+        .social_extras
+        .lock()
+        .ok()
+        .and_then(|s| s.blocked.get(&target_char_id).map(|b| b.contains(&sender_char_id)))
+        .unwrap_or(false);
+    if social_blocked {
+        return true;
+    }
+    ctx.db.with_snapshot(|snap| {
+        snap.char_contacts
+            .get(&target_char_id)
+            .is_some_and(|list| list.iter().any(|c| c.contact_id == sender_char_id && c.is_blocked))
+    })
+}
+
 /// Starts a direct station trade with the partner character and returns the initiator's
 /// verified bound sub-object ID for `trademgr`.
 pub fn initiate_trade_session(
@@ -541,11 +749,9 @@ pub fn initiate_trade_session(
     if partner_id == char_id {
         return Err(rpc_err("InvalidArgument", "Cannot trade with yourself"));
     }
-    if crate::services::fleet_social::fleet_social_persistence::is_blocked_by(
-        ctx, partner_id, char_id,
-    ) || crate::services::fleet_social::fleet_social_persistence::is_blocked_by(
-        ctx, char_id, partner_id,
-    ) {
+    if is_contact_blocked_by(ctx, partner_id, char_id)
+        || is_contact_blocked_by(ctx, char_id, partner_id)
+    {
         return Err(rpc_err(
             "ContactBlocked",
             "Direct trade blocked by character contact settings",
@@ -1483,7 +1689,7 @@ fn dispatch_trademgr_rpc<'a>(
     Box::pin(async move {
         let res = handle_trademgr_rpc(ctx, session, bound_entry, method, args, kwargs);
         if matches!(&res, Some(Ok(_))) && matches!(method, "List" | "Add" | "MultiAdd") {
-            crate::services::character_skill_ops::post_inventory_fitting_hook(
+            crate::services::space_destiny::space_nav_travel::post_inventory_fitting_hook(
                 ctx,
                 session,
                 bound_entry,
