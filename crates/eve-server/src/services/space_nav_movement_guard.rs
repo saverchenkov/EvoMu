@@ -353,21 +353,8 @@ pub(crate) fn check_sync_pre_warp_eligibility(ctx: &ServerContext, ship_id: i64)
     .is_ok()
 }
 
-/// Sync check executed while holding a `Ballpark` reference (e.g. `reconnect_character_in_space_sync`).
-pub(crate) fn can_warp_in_ballpark(bp: &eve_destiny::Ballpark, ship_id: i64) -> bool {
-    if bp.is_ball_scrambled(ship_id) {
-        return false;
-    }
-    if let Some(cs) = bp.combat_states.get(&ship_id) {
-        if cs.lance_disrupted_remaining_s > 0.0 {
-            return false;
-        }
-        if cs.is_cloaked && cs.gate_cloak_remaining_ticks == 0 && !cs.is_covert_cloak {
-            return false;
-        }
-    }
-    true
-}
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use crate::system_actor::tactical_ballpark_helpers::can_warp_in_ballpark;
 
 #[derive(Clone, Copy)]
 enum MovementCloakErrorCode {

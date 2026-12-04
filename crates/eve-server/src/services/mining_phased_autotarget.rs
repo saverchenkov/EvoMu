@@ -687,37 +687,7 @@ pub fn ensure_command_burst_hull_allowed(
     Ok(())
 }
 
-/// Returns `true` if `cycle` represents an offensive/hostile projection rather than friendly
-/// remote assistance (remote repairers, remote cap transmitters, remote tracking/sensor links).
-pub fn is_offensive_aggressor_cycle(
-    c: &crate::system_actor::ActiveModuleCycle,
-    sde: Option<&SdeRegistry>,
-) -> bool {
-    if c.remote_shield_amount > 0.0
-        || c.remote_armor_amount > 0.0
-        || c.remote_hull_amount > 0.0
-        || c.remote_cap_amount > 0.0
-    {
-        return false;
-    }
-    if let Some(sde) = sde {
-        if sde.types.get(&c.module_type_id).is_some_and(|t| {
-            matches!(t.group_id, 41 | 67 | 209 | 290 | 325 | 585 | 1697 | 1698 | 2018)
-        }) {
-            return false;
-        }
-        if !c.effect_name.is_empty()
-            && sde
-                .dogma_effects()
-                .values()
-                .find(|e| e.name == c.effect_name)
-                .is_some_and(|e| e.is_assistance && !e.is_offensive)
-        {
-            return false;
-        }
-    }
-    true
-}
+pub use crate::system_actor::tactical_ballpark_helpers::is_offensive_aggressor_cycle;
 
 /// Returns `ship_id` plus all active ship IDs belonging to fleetmates of `ship_id`'s pilot.
 pub fn fleet_ship_ids_for_ship(

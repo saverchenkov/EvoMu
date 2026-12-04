@@ -215,8 +215,6 @@ pub(crate) enum PostUnlockIntent {
         entries: Vec<ConditionCheckpointEntry>,
         written_out: Option<Arc<AtomicUsize>>,
     },
-    RackHeatPersist(crate::services::tactical_module_mechanics::RackHeatPersistDbOp),
-    OverheatModuleDamage(crate::services::tactical_module_mechanics::OverheatModuleDamageDbOp),
     CustomSnapOp(Box<dyn PostUnlockSnapOp>),
     WeaponEffectsCheckpoint(Box<super::weapon_effects::WeaponEffectsCheckpointOp>),
     DeactivationHook(DeferredDeactivationHookOp),
@@ -357,7 +355,7 @@ fn apply_nanite_repair_tick_in_snap(snap: &mut eve_db::WorldStateSnapshot, tick:
     let prior_shortfall = snap.sp6_lifecycle.nanite_paste_shortfall.get(&key).copied().unwrap_or(0).max(0);
     let total_due = prior_shortfall.saturating_add(tick.paste_delta.max(0));
     let deducted = if total_due > 0 {
-        crate::services::tactical_module_mechanics::deduct_paste_from_cargo_in_snap(
+        super::tactical_ballpark_helpers::deduct_paste_from_cargo_in_snap(
             snap, tick.char_id, tick.ship_id, total_due,
         )
     } else {
@@ -403,7 +401,7 @@ fn apply_nanite_repair_cancel_in_snap(
     set_module_damage_in_snap(snap, cancel.module_id, next_dmg);
     if cancel.refund_paste && safe_refund > 0 {
         if let Some(sde) = sde_opt {
-            crate::services::tactical_module_mechanics::refund_paste_to_cargo_capped_in_snap(
+            super::tactical_ballpark_helpers::refund_paste_to_cargo_capped_in_snap(
                 snap, sde, cancel.char_id, cancel.ship_id, safe_refund,
             );
         }
@@ -1176,12 +1174,6 @@ fn apply_intent_in_snap(
             if !valid.is_empty() || written_out.is_some() {
                 sqlite_checkpoints.push((solar_system_id, valid, snap_written, written_out));
             }
-        }
-        PostUnlockIntent::RackHeatPersist(op) => {
-            crate::services::tactical_module_mechanics::apply_rack_heat_persist_in_snap(snap, &op);
-        }
-        PostUnlockIntent::OverheatModuleDamage(op) => {
-            crate::services::tactical_module_mechanics::apply_overheat_module_damage_in_snap(snap, &op);
         }
         PostUnlockIntent::CustomSnapOp(op) => {
             op.apply_in_snap(snap, sde_opt, post_commit_bp_ops, post_commit_callbacks);

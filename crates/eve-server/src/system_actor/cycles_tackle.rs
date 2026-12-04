@@ -732,7 +732,7 @@ pub(crate) fn reconcile_tackle_and_bubbles_collecting(
     // 5. Declaratively recompute ship velocity, mass, signature radius, and resistances from
     //    immutable baselines and active module / EWAR / wubble modifiers (`#584`, `#438`).
     let wubble_mults =
-        crate::services::tactical_modules::active_wubble_multipliers_for_ballpark(ballpark);
+        super::tactical_ballpark_helpers::active_wubble_multipliers_for_ballpark(ballpark);
     let mut dirty_ships: std::collections::BTreeSet<BallId> = ballpark
         .combat_states
         .iter()
@@ -1816,7 +1816,7 @@ fn finish_ball_damage_command(
             deact_guard.as_ref(),
             exec_ctx.post_unlock_ops,
         );
-        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+        super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
             exec_ctx.ballpark,
             &mut exec_ctx.actor_st.tactical,
             ball_id,
@@ -2603,7 +2603,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
                 .mining_cycles
                 .retain(|_, c| !dead_ids.contains(&c.ship_id));
             for &did in &dead_ids {
-                crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+                super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
                     exec_ctx.ballpark,
                     &mut exec_ctx.actor_st.tactical,
                     did,

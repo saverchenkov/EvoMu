@@ -881,9 +881,9 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
     use crate::services::mobile_deployables_ext::{
         step_ext_deployables_in_actor_collecting, GROUP_MOBILE_OBSERVATORY, TYPE_MOBILE_OBSERVATORY,
     };
-    use crate::services::tactical_module_mechanics::{
+    use crate::system_actor::tactical_ballpark_helpers::{
         apply_overheat_rack_and_damage_on_cycle_collecting, step_rack_heat_per_tick_collecting,
-        RACK_HEAT_ATTR_IDS,
+        OverheatModuleDamageDbOp, RackHeatPersistDbOp, RACK_HEAT_ATTR_IDS,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -970,6 +970,18 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
         })
         .await;
     assert!(burned_out);
+    assert!(
+        ops.intents
+            .iter()
+            .any(|i| i.downcast_custom_ref::<RackHeatPersistDbOp>().is_some()),
+        "step_rack_heat_per_tick_collecting must enqueue RackHeatPersistDbOp via CustomSnapOp"
+    );
+    assert!(
+        ops.intents
+            .iter()
+            .any(|i| i.downcast_custom_ref::<OverheatModuleDamageDbOp>().is_some()),
+        "apply_overheat_rack_and_damage_on_cycle_collecting must enqueue OverheatModuleDamageDbOp via CustomSnapOp"
+    );
     assert_eq!(deact_calls.load(Ordering::SeqCst), 0, "DeactivationHook must not run under actor locks");
     assert!(ctx.db.with_snapshot(|s| {
         s.items.contains_key(&depot_id)
@@ -1399,7 +1411,7 @@ async fn track_1d_bf01_bf02_multi_hit_held_writer_depot_reinforce_and_fob_state(
 /// Regression test (`BF-03`): cross-tick overheat damage burnout under held `db.writer` + external rack-heat reset visibility.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf03_cross_tick_overheat_burnout_and_external_rack_reset() {
-    use crate::services::tactical_module_mechanics::RACK_HEAT_ATTR_IDS;
+    use crate::system_actor::tactical_ballpark_helpers::RACK_HEAT_ATTR_IDS;
 
     let (ship_id, mod_hi) = (779_300_201_i64, 779_300_202_i64);
     let (ctx, sys) = boot_ship(
@@ -1889,7 +1901,7 @@ async fn track_1d_bf06_doomsday_expiry_shadow_preserves_new_tackle() {
 /// clears `dynamic_attributes` and `transient_item_attributes` instead of resurrecting pre-cooling heat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_r2_bug01_legacy_rack_heat_cools_to_zero_without_resurrection() {
-    use crate::services::tactical_module_mechanics::{
+    use crate::system_actor::tactical_ballpark_helpers::{
         step_rack_heat_per_tick_collecting, RACK_HEAT_ATTR_IDS,
     };
 
@@ -2690,7 +2702,7 @@ fn track_4d2_post_unlock_has_zero_ballpark_or_actor_state_locks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_4d5_closed_worker_async_fallback_preserves_charge_and_overheat_reservations() {
-    use crate::services::tactical_module_mechanics::RACK_HEAT_ATTR_IDS;
+    use crate::system_actor::tactical_ballpark_helpers::RACK_HEAT_ATTR_IDS;
     use std::sync::atomic::Ordering;
 
     // Part A: `enqueue_actor_cmd_post_unlock_ops` (`allow_direct_fallback = true`) must push

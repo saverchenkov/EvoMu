@@ -56,22 +56,9 @@ fn has_live_destructible_dungeon_object_in_snap(
     sys_id_opt: Option<SolarSystemId>,
     ball_id: i64,
 ) -> bool {
-    if ball_id <= 0 {
-        return false;
-    }
-    snap.dungeon_runtime.instances.values().any(|inst| {
-        !inst.despawned
-            && sys_id_opt.is_none_or(|sid| inst.solar_system_id == sid)
-            && inst.rooms.iter().any(|r| {
-                r.objects.iter().any(|o| {
-                    (!instance_is_finished(inst) || o.is_container || o.is_hackable)
-                        && o.ball_id == ball_id
-                        && o.spawned
-                        && !o.destroyed
-                        && o.destructible
-                })
-            })
-    })
+    crate::system_actor::tactical_ballpark_helpers::has_live_destructible_dungeon_object_in_snap(
+        snap, sys_id_opt, ball_id,
+    )
 }
 
 pub fn is_destructible_dungeon_object_in_snap(

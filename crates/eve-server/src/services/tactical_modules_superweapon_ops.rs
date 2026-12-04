@@ -2,11 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::is_combatant_ship_or_entity_ball;
 use crate::router::{NotificationTarget, RpcArgs, ServerContext};
 use eve_destiny::{DVec3, DamageVector};
 use eve_proto::{BridgeRpcError, PyRep};
-use std::sync::Arc;
+
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use crate::system_actor::tactical_ballpark_helpers::fire_lance_warmup_in_ballpark;
 
 /// Rejects superweapon activation if `ship_id` is currently tethered (`CantActivateWhileTethered`, `#496`).
 pub(crate) async fn check_superweapon_tether_guard(
@@ -1415,98 +1416,6 @@ async fn activate_superweapon_with_args_inner(
         ("jumpWarpSuppressionSeconds", PyRep::Real(0.0)),
         ("hitTargetIDs", PyRep::List(hit_targets.into_iter().map(PyRep::Integer).collect())),
     ]))
-}
-
-pub(crate) fn fire_lance_warmup_in_ballpark(
-    ballpark: &mut eve_destiny::Ballpark,
-    cycle: &crate::system_actor::ActiveModuleCycle,
-    sde_opt: &Option<Arc<eve_sde::SdeRegistry>>,
-    db_opt: &Option<Arc<eve_db::WorldRepository>>,
-    pending_cycle_actions: &mut Vec<crate::system_actor::PendingCycleAction>,
-    destroyed_balls: &mut Vec<(i64, Option<i64>)>,
-) {
-    let Some(ship_ball) = ballpark.balls.get(&cycle.ship_id) else {
-        return;
-    };
-    let ship_pos = ship_ball.position;
-    let attacker_ship_type_id = ship_ball.type_id;
-    let beam_dir = cycle.lance_beam_dir.unwrap_or(DVec3::X);
-    let mod_attrs = sde_opt
-        .as_ref()
-        .and_then(|s| s.types.get(&cycle.module_type_id))
-        .map(|t| &t.default_attributes);
-    let beam_len = mod_attrs.and_then(|a| a.get(&54).copied()).unwrap_or(200_000.0);
-    let beam_radius = mod_attrs.and_then(|a| a.get(&2263).copied()).unwrap_or(2_500.0);
-    let dmg_sig = mod_attrs.and_then(|a| a.get(&552).copied()).unwrap_or(5_000.0).max(1.0);
-    let lock_s = mod_attrs.and_then(|a| a.get(&2427).copied()).unwrap_or(300_000.0) / 1000.0;
-    let candidates: Vec<(i64, u32, DVec3)> = ballpark
-        .balls
-        .values()
-        .filter(|b| {
-            b.id != cycle.ship_id
-                && (is_combatant_ship_or_entity_ball(
-                    sde_opt.as_ref(),
-                    db_opt.as_ref(),
-                    b.id,
-                    b.type_id,
-                ) || db_opt.as_ref().is_some_and(|db| {
-                    db.with_snapshot(|snap| {
-                        crate::services::pve_dungeon_runtime_hooks::is_live_destructible_dungeon_object_any_sys_in_snap(
-                            snap, b.id,
-                        )
-                    })
-                }))
-        })
-        .map(|b| (b.id, b.type_id, b.position))
-        .collect();
-    let mut hits = Vec::new();
-    for (bid, _tid, bpos) in candidates {
-        let to_b = bpos - ship_pos;
-        let along = to_b.dot(beam_dir);
-        let perp = (to_b - beam_dir * along).length();
-        if along > 0.0 && along <= beam_len && perp <= beam_radius {
-            let skip_target = ballpark
-                .combat_states
-                .get(&bid)
-                .is_some_and(|v_cs| v_cs.blocks_area_effect());
-            if skip_target {
-                continue;
-            }
-            let target_sig = ballpark
-                .combat_states
-                .get(&bid)
-                .map(|cs| cs.signature_radius.max(1.0))
-                .unwrap_or(dmg_sig);
-            let sig_scale = (target_sig / dmg_sig).min(1.0);
-            let scaled_dmg = cycle.damage_vector.scaled(sig_scale);
-            let mut applied_dmg = 0.0;
-            if let Some((app, destroyed, _)) = ballpark.apply_damage_to_ball(bid, scaled_dmg) {
-                applied_dmg = app;
-                if destroyed {
-                    destroyed_balls.push((bid, cycle.owner_char_id));
-                }
-            }
-            hits.push((bid, applied_dmg));
-        }
-    }
-    if let Some(c_cs) = ballpark.combat_states.get_mut(&cycle.ship_id) {
-        c_cs.lance_disrupted_remaining_s = c_cs.lance_disrupted_remaining_s.max((lock_s - 15.0).max(0.0));
-        c_cs.is_tethered = false;
-    }
-    if let Some(c_ball) = ballpark.balls.get_mut(&cycle.ship_id) {
-        c_ball.velocity = DVec3::ZERO;
-        c_ball.speed_fraction = 0.0;
-    }
-    if let Some(attacker_char_id) = cycle.owner_char_id {
-        pending_cycle_actions.push(crate::system_actor::PendingCycleAction::LanceBeamFired {
-            attacker_char_id,
-            attacker_ship_id: cycle.ship_id,
-            attacker_ship_type_id,
-            module_id: cycle.module_id,
-            module_type_id: cycle.module_type_id,
-            hits,
-        });
-    }
 }
 
 #[cfg(test)]
