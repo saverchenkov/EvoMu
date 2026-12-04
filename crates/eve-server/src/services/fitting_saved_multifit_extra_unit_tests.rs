@@ -1329,7 +1329,10 @@ async fn repair_service_economy_hooks_fail_closed_when_unregistered_and_dispatch
         .await
         .unwrap()
         .expect_err("unregistered repair hooks must fail closed");
-        assert_eq!(err.code, "InvariantViolation");
+        assert_eq!(
+            err.code,
+            eve_proto::InternalFaultKind::InvariantViolation.as_code()
+        );
         assert!(err.message.contains("not registered"));
     }
 
