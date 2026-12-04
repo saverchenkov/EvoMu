@@ -2,20 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::account_services::account_services_tests::{
-    auth_session, test_ctx, PyRepTestExt,
-};
-use crate::services::fast_checkout_and_activity::*;
-use crate::services::quasar_payment_store_types::{
+use crate::service_test_fixtures::{auth_session, test_ctx, PyRepTestExt};
+use eve_server::services::fast_checkout_and_activity::*;
+use eve_server::services::quasar_payment_store_types::{
     save_store_catalog, save_store_offer_tags, PaymentReceiptRecord, PaymentTokenRecord,
     StoreCatalog, StoreCategory, StoreOffer, StoreProduct,
 };
 use eve_proto::PyRep;
 use std::collections::HashMap;
-
-#[cfg(test)]
-#[path = "activity_mgr_and_mining_details_unit_tests.rs"]
-mod activity_mgr_and_mining_details_unit_tests;
 
 #[test]
 fn fast_checkout_enabled_config_overrides_and_testing_configuration() {

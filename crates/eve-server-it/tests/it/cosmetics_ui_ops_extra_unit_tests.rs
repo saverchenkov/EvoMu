@@ -2,11 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::{
-    auth_session, test_ctx, PyRepTestExt,
-};
-use crate::services::cosmetics_ui_ops::{
+use crate::service_test_fixtures::{auth_session, test_ctx, PyRepTestExt};
+use eve_server::router::ServerContext;
+use eve_server::services::cosmetics_ui_ops::{
     handle, load_cosmetics_ui_state, notify_skins_removed, purge_expired_skins_for_char,
     record_skin_license_activation, save_cosmetics_ui_state, SkinLicenseEntry,
 };
@@ -463,7 +461,7 @@ async fn links_guests_achievements_offer_ring_buffer_and_crate_delegation() {
     sess.station_id = None;
     assert!(handle(&ctx, &mut sess, "station", "GetGuests", &[], &HashMap::new()).await.is_none());
     assert_eq!(
-        crate::services::station_structure::handle(&ctx, &mut sess, "station", "GetGuests", &[], &HashMap::new())
+        eve_server::services::station_structure::handle(&ctx, &mut sess, "station", "GetGuests", &[], &HashMap::new())
             .await
             .unwrap()
             .unwrap_err()
@@ -782,7 +780,7 @@ async fn duplicate_skin_tengu_license_stack_and_link_determinism() {
         let mut ext = load_cosmetics_ui_state(snap);
         ext.shared_settings.insert(
             20,
-            crate::services::cosmetics_ui_ops::StoredLinkRecord {
+            eve_server::services::cosmetics_ui_ops::StoredLinkRecord {
                 owner_char_id: cid,
                 name: "dup_name".into(),
                 data: PyRep::String("second-link".into()),
@@ -792,7 +790,7 @@ async fn duplicate_skin_tengu_license_stack_and_link_determinism() {
         );
         ext.shared_settings.insert(
             10,
-            crate::services::cosmetics_ui_ops::StoredLinkRecord {
+            eve_server::services::cosmetics_ui_ops::StoredLinkRecord {
                 owner_char_id: cid,
                 name: "dup_name".into(),
                 data: PyRep::String("first-link".into()),

@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_PRECONDITION_FAILED};
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
-use crate::services::quasar_campaign_state::{
+use crate::service_test_fixtures::test_ctx_and_clock;
+use eve_server::quasar_gateway::{STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_PRECONDITION_FAILED};
+use eve_server::services::quasar_campaign_state::{
     campaign_id_to_uuid_bytes, contribution_method_params, encode_identifier,
     objective_id_to_uuid_bytes, require_id, ticking_value, track_id_to_uuid_bytes, CampaignEvent,
     CampaignObjectiveRecord, CampaignRecord, CampaignTrackRecord, ObjectiveParameter,
@@ -13,7 +13,7 @@ use crate::services::quasar_campaign_state::{
     OBJECTIVE_STATE_COMPLETED, PARTICIPANT_STATE_CONTRIBUTION_COMPLETED, TRACK_STATE_STOPPED,
     TRACK_STATE_TARGET_REACHED,
 };
-use crate::services::quasar_progression_extra::ProgressionExtraManager;
+use eve_server::services::quasar_progression_extra::ProgressionExtraManager;
 use std::sync::Arc;
 
 #[test]

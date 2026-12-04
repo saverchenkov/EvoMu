@@ -1,11 +1,11 @@
 //! Comprehensive branch-coverage and mutation-killing tests for `quasar_auth_user.rs`.
 
-use crate::quasar_gateway::{
+use crate::service_test_fixtures::test_ctx_and_clock;
+use eve_server::quasar_gateway::{
     STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
     STATUS_PRECONDITION_FAILED, STATUS_UNAUTHORIZED,
 };
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
-use crate::services::quasar_auth_user::{
+use eve_server::services::quasar_auth_user::{
     activate_user_omega_license, expire_user_omega_license, read_identity_store, register_handlers,
 };
 use eve_db::{AccountRecord, ContractRecord, IndustryJobRecord, IskCents, MarketOrderRecord};
@@ -657,7 +657,7 @@ fn federated_and_transfer_handlers_registration_and_exact_1000_plex_fee() {
     });
     let notices = router.pending_notices.read().unwrap();
     assert!(notices.iter().any(|(scope, any)| {
-        *scope == crate::quasar_gateway::NoticeScope::User(dst_uid as i32)
+        *scope == eve_server::quasar_gateway::NoticeScope::User(dst_uid as i32)
             && any
                 .type_url
                 .ends_with("eve.user.character.transfer.api.Completed")

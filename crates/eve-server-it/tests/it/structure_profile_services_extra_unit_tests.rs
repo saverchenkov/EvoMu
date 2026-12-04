@@ -3,14 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::{
-    clone_char_with, test_ctx_with_clock,
-};
-use crate::services::station_structure::structure_upwell_ops::{
+use crate::service_test_fixtures::{clone_char_with, test_ctx_with_clock};
+use eve_server::services::station_structure::structure_upwell_ops::{
     load_ext_state, save_ext_state, AccessGroupRecord, StructureAccessProfile,
     StructureExtendedState,
 };
-use crate::services::structure_profile_services::*;
+use eve_server::services::structure_profile_services::*;
 use eve_db::{
     corp_roles, AllianceRecord, CorporationRecord, InventoryFlag, InventoryItemRecord,
     UpwellStructureRecord,
@@ -18,11 +16,7 @@ use eve_db::{
 use eve_machonet::{service_roles, SessionState};
 use std::collections::{HashMap, HashSet};
 
-#[cfg(test)]
-#[path = "structure_profile_online_and_groups_unit_tests.rs"]
-mod structure_profile_online_and_groups_unit_tests;
-
-pub(super) fn make_upwell_struct(sid: i64, tid: u32, corp_id: i64) -> UpwellStructureRecord {
+pub(crate) fn make_upwell_struct(sid: i64, tid: u32, corp_id: i64) -> UpwellStructureRecord {
     UpwellStructureRecord {
         structure_id: sid,
         type_id: tid,

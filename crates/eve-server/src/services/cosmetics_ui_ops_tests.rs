@@ -1108,7 +1108,3 @@ async fn rookie_help_boot_seed_provides_valid_overview_preset_link_and_get_store
     let yaml_str = by_tuple.as_str().expect("preset YAML string");
     assert!(yaml_str.contains("Rookie_Combat") && yaml_str.contains("tabSetup"));
 }
-
-#[cfg(test)]
-#[path = "cosmetics_ui_ops_extra_unit_tests.rs"]
-mod cosmetics_ui_ops_extra_unit_tests;

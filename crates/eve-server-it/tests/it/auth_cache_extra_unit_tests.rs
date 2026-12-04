@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::auth_cache::*;
+use crate::service_test_fixtures::{auth_session, test_ctx};
+use eve_server::services::auth_cache::*;
 use eve_db::AccountRecord;
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::PyRep;
@@ -473,12 +473,10 @@ async fn slash_commands_error_branches_and_role_aliases() {
     assert!(list_err.message.contains("'heal'"));
     assert!(list_err.message.contains("'setomega'"));
 
-    let mut player_sess = SessionState {
-        user_id: Some(99),
-        role: service_roles::ROLE_PLAYER_DEFAULT,
-        character_id: sess.character_id,
-        ..Default::default()
-    };
+    let mut player_sess = SessionState::default();
+    player_sess.user_id = Some(99);
+    player_sess.role = service_roles::ROLE_PLAYER_DEFAULT;
+    player_sess.character_id = sess.character_id;
     let player_list_err =
         handle(&ctx, &mut player_sess, "slash", "SlashCmd", &[PyRep::String("/".into())], &kw)
             .await
@@ -598,7 +596,7 @@ async fn rowset_login_global_config_and_teleport_kill_all_mutants() {
                 assert!(!rows.is_empty(), "{tbl} must contain role rows");
                 assert_eq!(
                     rows.len(),
-                    crate::domain::corp_governance::CORP_ROLE_DEFINITIONS.len()
+                    eve_server::domain::corp_governance::CORP_ROLE_DEFINITIONS.len()
                 );
             }
             other => panic!("expected Rowset for {tbl}, got {other:?}"),
@@ -1266,9 +1264,9 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
         f_item.singleton = true;
         snap.items.insert(fighter_id, f_item);
     });
-    crate::services::drone_test_helpers::seed_active_drones(
+    eve_server::services::drone_test_helpers::seed_active_drones(
         &ctx,
-        [crate::system_actor::DroneSpaceState {
+        [eve_server::system_actor::DroneSpaceState {
             ball_id: drone_id,
             drone_item_id: drone_id,
             type_id: 2454,
@@ -1296,10 +1294,10 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
             tp_sig_bonus_pct: 0.0,
         }],
     );
-    crate::services::fighter_test_helpers::insert_active_fighter(
+    eve_server::services::fighter_test_helpers::insert_active_fighter(
         &ctx,
         fighter_id,
-        crate::router::ActiveFighterSquadron {
+        eve_server::router::ActiveFighterSquadron {
             ball_id: fighter_id,
             item_id: fighter_id,
             type_id: 23057,
@@ -1312,9 +1310,9 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
             mwd_active: true,
         },
     );
-    crate::probe_test_helpers::seed_probe(
+    eve_server::probe_test_helpers::seed_probe(
         &ctx,
-        crate::router::ActiveScannerProbe {
+        eve_server::router::ActiveScannerProbe {
             probe_id,
             probe_type_id: 30013,
             owner_char_id: cid,
@@ -1332,7 +1330,7 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
             warp_end_ft: None,
         },
     );
-    crate::sp6_lifecycle::register_self_destruct_countdown(&ctx, ship_id, cid, live_sys, 1_000, 1_120);
+    eve_server::sp6_lifecycle::register_self_destruct_countdown(&ctx, ship_id, cid, live_sys, 1_000, 1_120);
 
     let mut sess = auth_session(1, cid, 98_000_001, live_sys);
     sess.role = service_roles::ROLE_GMH;
@@ -1348,14 +1346,14 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
     .expect("slash handled")
     .expect("/tr me <dest_sys> from live origin ok");
 
-    let d_after = crate::services::drone_test_helpers::active_drone(&ctx, drone_id).expect("drone present");
+    let d_after = eve_server::services::drone_test_helpers::active_drone(&ctx, drone_id).expect("drone present");
     assert!(d_after.is_abandoned && d_after.owner_char_id == 0);
     assert!(
-        crate::services::fighter_test_helpers::active_fighter(&ctx, fighter_id)
+        eve_server::services::fighter_test_helpers::active_fighter(&ctx, fighter_id)
             .expect("fighter present")
             .is_abandoned
     );
-    assert_eq!(crate::probe_test_helpers::get_probe(&ctx, probe_id).unwrap().state, 0);
+    assert_eq!(eve_server::probe_test_helpers::get_probe(&ctx, probe_id).unwrap().state, 0);
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.items[&fighter_id].location_id, i64::from(live_sys));
         assert!(!snap.sp6_lifecycle.self_destructs.contains_key(&ship_id));
@@ -1397,9 +1395,9 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
         ship.singleton = true;
         snap.items.insert(remote_ship, ship);
     });
-    crate::probe_test_helpers::seed_probe(
+    eve_server::probe_test_helpers::seed_probe(
         &ctx,
-        crate::router::ActiveScannerProbe {
+        eve_server::router::ActiveScannerProbe {
             probe_id: remote_probe,
             probe_type_id: 30013,
             owner_char_id: remote_cid,
@@ -1417,7 +1415,7 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
             warp_end_ft: None,
         },
     );
-    crate::sp6_lifecycle::register_self_destruct_countdown(
+    eve_server::sp6_lifecycle::register_self_destruct_countdown(
         &ctx,
         remote_ship,
         remote_cid,
@@ -1443,7 +1441,7 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
         ctx.systems.get_handle(cold_sys).is_none(),
         "remote /tr from cold origin must NOT wake old_sys_id"
     );
-    assert_eq!(crate::probe_test_helpers::get_probe(&ctx, remote_probe).unwrap().state, 0);
+    assert_eq!(eve_server::probe_test_helpers::get_probe(&ctx, remote_probe).unwrap().state, 0);
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.sp6_lifecycle.self_destructs.contains_key(&remote_ship));
     });

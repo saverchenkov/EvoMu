@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
-use crate::services::lookup_svc::{
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
+use eve_server::router::ServerContext;
+use eve_server::services::lookup_svc::{
     handle, handle_search_query, handle_search_quick_query, is_word_allowed,
 };
 use eve_db::{AllianceRecord, CorporationRecord, UpwellStructureRecord, WarRecord};

@@ -322,8 +322,6 @@ mod structure_lifecycle_rpc_extra_unit_tests;
 #[cfg(test)]
 mod structure_fitting_and_delivery_unit_tests;
 #[cfg(test)]
-mod auth_cache_extra_unit_tests;
-#[cfg(test)]
 mod sov_gameplay_entosis_extra_unit_tests;
 #[cfg(test)]
 mod fitting_module_cycles_extra_unit_tests;
@@ -345,8 +343,6 @@ mod combat_fighters_abilities_extra_unit_tests;
 mod wormhole_lifecycle_ops_extra_unit_tests;
 #[cfg(test)]
 mod fleet_social_corp_tail_extra_unit_tests;
-#[cfg(test)]
-mod season_manager_extra_unit_tests;
 #[cfg(test)]
 mod mining_sites_extra_unit_tests;
 #[cfg(test)]
@@ -383,9 +379,6 @@ mod reprocessing_deep_extra_unit_tests;
 
 #[cfg(test)]
 mod fleet_social_finder_tactical_extra_unit_tests;
-
-#[cfg(test)]
-mod quasar_auth_user_extra_unit_tests;
 
 #[cfg(test)]
 mod jump_clone_names_extra_unit_tests;
@@ -508,9 +501,6 @@ mod quasar_market_extra_unit_tests;
 mod fitting_mining_lasers_extra_unit_tests;
 
 #[cfg(test)]
-mod lookup_svc_extra_unit_tests;
-
-#[cfg(test)]
 mod market_price_history_extra_unit_tests;
 
 #[cfg(test)]
@@ -620,8 +610,6 @@ pub(crate) mod r6_t1_p1_helpers;
 #[cfg(test)]
 mod r6_t1_p1_security_tests_combat;
 #[cfg(test)]
-mod proving_grounds_abyssal_security_tests;
-#[cfg(test)]
 mod insurgency_outpost_ess_security_tests;
 #[cfg(test)]
 mod npe_career_docking_security_tests;
@@ -650,15 +638,11 @@ mod r8_shard_h_security_tests;
 #[cfg(test)]
 mod rpc_args_migration_tests;
 #[cfg(test)]
-mod structure_profile_services_extra_unit_tests;
-#[cfg(test)]
 mod combat_missiles_aoe_extra_unit_tests;
 #[cfg(test)]
 mod inventory_fitting_extra_unit_tests;
 #[cfg(test)]
 mod sov_gameplay_skyhook_extra_unit_tests;
-#[cfg(test)]
-mod fast_checkout_and_activity_extra_unit_tests;
 #[cfg(test)]
 mod combat_npcs_drones_extra_unit_tests;
 #[cfg(test)]
