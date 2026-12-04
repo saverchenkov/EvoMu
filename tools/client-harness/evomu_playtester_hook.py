@@ -12818,10 +12818,24 @@ class PlaytesterRpcServer(object):
             "hook_port": self.port,
             "ts": time.time(),
         })
+        def _enforce_bg_cocoa():
+            try:
+                import evomu_site as _bg_es
+                if hasattr(_bg_es, "_apply_darwin_background_cocoa_state"):
+                    _bg_es._apply_darwin_background_cocoa_state()
+            except Exception:
+                pass
+
+        _enforce_bg_cocoa()
+        _idle_bg_ticks = 0
         while self.running:
             try:
                 conn, _ = self.sock.accept()
             except socket.error:
+                _idle_bg_ticks += 1
+                if _idle_bg_ticks >= 4:
+                    _idle_bg_ticks = 0
+                    _enforce_bg_cocoa()
                 H._sleep_ms(40)
                 continue
             except Exception:
@@ -12837,6 +12851,7 @@ class PlaytesterRpcServer(object):
                     resp = self._dispatch(req)
                     conn.sendall(json.dumps(_json_safe(resp)) + "\n")
                 rfile.close()
+                _enforce_bg_cocoa()
             except Exception as exc:
                 try:
                     conn.sendall(json.dumps(_json_safe({"ok": False, "error": _utf8_trunc(repr(exc), 400), "traceback": _utf8_trunc(traceback.format_exc(), 800)})) + "\n")
@@ -13263,6 +13278,12 @@ def run_playtester_hook():
         cfg.get("window_top"),
         cfg.get("window_ui_scale"),
     )
+    try:
+        import evomu_site
+        if hasattr(evomu_site, "_apply_darwin_background_cocoa_state"):
+            evomu_site._apply_darwin_background_cocoa_state()
+    except Exception:
+        pass
     _install_flight_recorder_hooks(sm)
     _install_warp_telemetry(sm)
     srv = PlaytesterRpcServer(cfg, sm)

@@ -33,6 +33,10 @@ _HOOKED_TYPELIST_PRELOAD = False
 _HOOKED_CAMERA_GUARD_TARGETS = set()
 _DRIVER_SCHEDULED = False
 _META_HOOK_INSTALLED = False
+_BG_COCOA_GUARD_INSTALLED = False
+_BG_COCOA_GUARD_FAILED = False
+_BG_COCOA_INSTALLING = False
+_BG_COCOA_STATE = None
 _RECENT_EXCEPTIONS = []
 _EXC_SEQ = 0
 _EXC_LINE_RE = re.compile(
@@ -3491,8 +3495,227 @@ def _maybe_schedule_driver_on_main_thread():
         _log_exc_line("schedule_startup failed:\n%s" % traceback.format_exc())
 
 
+_DARWIN_BG_MODE_ENV = "EVOMU_BACKGROUND_MODE"
+
+
+def _is_darwin_background_mode_enabled():
+    """Return True when macOS zero-popup Cocoa background mode is requested."""
+    if sys.platform != "darwin":
+        return False
+    val = str(os.environ.get(_DARWIN_BG_MODE_ENV) or "").strip().lower()
+    return val in ("1", "true", "order_out", "background")
+
+
+def _apply_darwin_background_cocoa_state():
+    """Re-enforce NSApplicationActivationPolicyAccessory, deactivate, and window orderOut."""
+    if not _is_darwin_background_mode_enabled():
+        return False
+    with _GUARD_LOCK:
+        state = _BG_COCOA_STATE
+    if not state:
+        return False
+    try:
+        pthread_main_fn = state.get("pthread_main_np")
+        if pthread_main_fn is not None and int(pthread_main_fn() or 0) == 0:
+            return False
+        if not bool(state["fn_bool"](state["nsthread_cls"], state["s_is_main_thread"])):
+            return False
+    except Exception:
+        return False
+
+    pool_push = state.get("pool_push")
+    pool_pop = state.get("pool_pop")
+    pool_token = None
+    pool_pushed = False
+    try:
+        if pool_push is not None and pool_pop is not None:
+            pool_token = pool_push()
+            pool_pushed = True
+        app = state["fn_ptr"](state["nsapp_cls"], state["s_shared"])
+        if not app:
+            return False
+        state["fn_set_long"](app, state["s_policy"], 1)
+        state["fn_void"](app, state["s_deact"])
+        wins = state["fn_ptr"](app, state["s_wins"])
+        if wins:
+            count = int(state["fn_ulong"](wins, state["s_count"]) or 0)
+            for idx in range(count):
+                win = state["fn_ptr_ulong"](wins, state["s_obj"], int(idx))
+                if win:
+                    state["fn_void_ptr"](win, state["s_order_out"], None)
+        return True
+    except Exception:
+        return False
+    finally:
+        if pool_pushed and pool_pop is not None:
+            try:
+                pool_pop(pool_token)
+            except Exception:
+                pass
+
+
+def _install_darwin_background_cocoa_guard(
+    libobjc=None,
+    appkit=None,
+    msg_factory=None,
+    libsystem=None,
+):
+    """Swizzle AppKit window ordering/activation IMPs before NSWindow creation on macOS."""
+    global _BG_COCOA_GUARD_INSTALLED, _BG_COCOA_GUARD_FAILED, _BG_COCOA_INSTALLING, _BG_COCOA_STATE
+    if not _is_darwin_background_mode_enabled():
+        return False
+    with _GUARD_LOCK:
+        if _BG_COCOA_GUARD_INSTALLED and _BG_COCOA_STATE is not None:
+            installed_now = True
+        elif _BG_COCOA_INSTALLING or _BG_COCOA_GUARD_FAILED:
+            return False
+        else:
+            _BG_COCOA_INSTALLING = True
+            installed_now = False
+    if installed_now:
+        _apply_darwin_background_cocoa_state()
+        return True
+
+    success = False
+    new_state = None
+    try:
+        import ctypes
+
+        if libobjc is None:
+            libobjc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            # Resolve pthread_main_np from already-loaded libSystem only in real runtime
+            # (or when libsystem is explicitly injected) so off-Darwin tests stay hermetic.
+            if libsystem is None:
+                try:
+                    libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                except Exception:
+                    libsystem = None
+        if appkit is None:
+            appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+
+        pthread_main_np = None
+        if libsystem is not None:
+            cand_pthread_main = getattr(libsystem, "pthread_main_np", None)
+            if cand_pthread_main is not None:
+                cand_pthread_main.restype = ctypes.c_int
+                cand_pthread_main.argtypes = []
+                pthread_main_np = cand_pthread_main
+
+        objc_get_class = libobjc.objc_getClass
+        objc_get_class.restype = ctypes.c_void_p
+        objc_get_class.argtypes = [ctypes.c_char_p]
+        sel_reg = libobjc.sel_registerName
+        sel_reg.restype = ctypes.c_void_p
+        sel_reg.argtypes = [ctypes.c_char_p]
+        class_get_inst_m = libobjc.class_getInstanceMethod
+        class_get_inst_m.restype = ctypes.c_void_p
+        class_get_inst_m.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        method_get_imp = libobjc.method_getImplementation
+        method_get_imp.restype = ctypes.c_void_p
+        method_get_imp.argtypes = [ctypes.c_void_p]
+        method_set_imp = libobjc.method_setImplementation
+        method_set_imp.restype = ctypes.c_void_p
+        method_set_imp.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+        pool_push = getattr(libobjc, "objc_autoreleasePoolPush", None)
+        pool_pop = getattr(libobjc, "objc_autoreleasePoolPop", None)
+        if pool_push is not None and pool_pop is not None:
+            try:
+                pool_push.restype = ctypes.c_void_p
+                pool_push.argtypes = []
+                pool_pop.restype = None
+                pool_pop.argtypes = [ctypes.c_void_p]
+            except Exception:
+                pool_push = None
+                pool_pop = None
+
+        nsapp_cls = objc_get_class(b"NSApplication")
+        nswin_cls = objc_get_class(b"NSWindow")
+        nsobj_cls = objc_get_class(b"NSObject")
+        nsthread_cls = objc_get_class(b"NSThread")
+        if not nsapp_cls or not nswin_cls or not nsobj_cls or not nsthread_cls:
+            return False
+
+        if msg_factory is None:
+            msg_addr = ctypes.cast(libobjc.objc_msgSend, ctypes.c_void_p).value
+
+            def _bind(restype, *argtypes):
+                return ctypes.CFUNCTYPE(restype, *argtypes)(msg_addr)
+        else:
+            _bind = msg_factory
+
+        def _get_imp(cls_ptr, sel_name):
+            m = class_get_inst_m(cls_ptr, sel_reg(sel_name))
+            return method_get_imp(m) if m else None
+
+        def _set_imp(cls_ptr, sel_name, new_imp):
+            m = class_get_inst_m(cls_ptr, sel_reg(sel_name))
+            if m and new_imp:
+                return method_set_imp(m, new_imp)
+            return None
+
+        order_out_imp = _get_imp(nswin_cls, b"orderOut:")
+        noop_imp = _get_imp(nsobj_cls, b"self")
+        if order_out_imp:
+            _set_imp(nswin_cls, b"makeKeyAndOrderFront:", order_out_imp)
+            _set_imp(nswin_cls, b"orderFront:", order_out_imp)
+        if noop_imp:
+            for win_sel in (b"orderFrontRegardless", b"makeKeyWindow", b"makeMainWindow"):
+                _set_imp(nswin_cls, win_sel, noop_imp)
+            for app_sel in (b"activateIgnoringOtherApps:", b"activate"):
+                _set_imp(nsapp_cls, app_sel, noop_imp)
+
+        new_state = {
+            "nsapp_cls": nsapp_cls,
+            "nsthread_cls": nsthread_cls,
+            "s_shared": sel_reg(b"sharedApplication"),
+            "s_is_main_thread": sel_reg(b"isMainThread"),
+            "s_policy": sel_reg(b"setActivationPolicy:"),
+            "s_deact": sel_reg(b"deactivate"),
+            "s_wins": sel_reg(b"windows"),
+            "s_count": sel_reg(b"count"),
+            "s_obj": sel_reg(b"objectAtIndex:"),
+            "s_order_out": sel_reg(b"orderOut:"),
+            "fn_ptr": _bind(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_bool": _bind(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_void": _bind(None, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_set_long": _bind(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long),
+            "fn_void_ptr": _bind(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_ulong": _bind(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_ptr_ulong": _bind(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong),
+            "pthread_main_np": pthread_main_np,
+            "pool_push": pool_push,
+            "pool_pop": pool_pop,
+        }
+        success = True
+        return True
+    except Exception:
+        success = False
+        return False
+    finally:
+        with _GUARD_LOCK:
+            if success and new_state is not None:
+                _BG_COCOA_STATE = new_state
+                _BG_COCOA_GUARD_INSTALLED = True
+                _BG_COCOA_GUARD_FAILED = False
+            else:
+                _BG_COCOA_GUARD_FAILED = True
+            _BG_COCOA_INSTALLING = False
+        if success:
+            _apply_darwin_background_cocoa_state()
+
+
 class _EvomuMetaHook(object):
     def find_module(self, fullname, path=None):
+        mod_name = "" if fullname is None else str(fullname)
+        if (
+            not _BG_COCOA_INSTALLING
+            and not _BG_COCOA_GUARD_FAILED
+            and mod_name != "ctypes"
+            and not mod_name.startswith("ctypes.")
+            and mod_name != "_ctypes"
+        ):
+            _install_darwin_background_cocoa_guard()
         _install_logmodule_hook()
         _install_xmpp_plaintext_guard()
         _install_xmpp_port_guard()
@@ -3525,6 +3748,7 @@ class _EvomuMetaHook(object):
 
 def install():
     global _META_HOOK_INSTALLED
+    _install_darwin_background_cocoa_guard()
     if _META_HOOK_INSTALLED:
         return
     _META_HOOK_INSTALLED = True

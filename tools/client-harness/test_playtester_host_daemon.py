@@ -10517,6 +10517,178 @@ class TestVirtualClockDowntimeGuards(unittest.TestCase):
                 is True
             )
 
+    def test_client_launch_env_and_cmd_background_default_and_runner_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe = root / "bin64" / "exefile"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            stage_dir = root / "stage"
+            cfg = root / "cfg.json"
+            logs_dir = root / "logs"
+            cfg.write_text("{}", encoding="utf-8")
+
+            # Helper direct checks: darwin default sets EVOMU_BACKGROUND_MODE=order_out; --foreground clears it; linux unsets it.
+            env_bg, cmd_bg = playtester.build_client_launch_env_and_cmd(
+                exe,
+                stage_dir,
+                cfg,
+                logs_dir,
+                macho_port=26000,
+                gateway_port=26001,
+                rpc_port=26099,
+                sso_token="tok",
+                host_gm_port=14888,
+                server_guards_disabled=False,
+                foreground=False,
+                silent=False,
+                base_env={"EVOMU_DISABLE_SERVER_GUARDS": "stale"},
+                platform_name="darwin",
+            )
+            self.assertEqual(env_bg.get("EVOMU_BACKGROUND_MODE"), "order_out")
+            self.assertNotIn("EVOMU_DISABLE_SERVER_GUARDS", env_bg)
+            self.assertNotIn("/silent", cmd_bg)
+
+            env_fg, cmd_fg_silent = playtester.build_client_launch_env_and_cmd(
+                exe,
+                stage_dir,
+                cfg,
+                logs_dir,
+                macho_port=26000,
+                gateway_port=26001,
+                rpc_port=26099,
+                sso_token="tok",
+                server_guards_disabled=True,
+                foreground=True,
+                silent=True,
+                base_env={"EVOMU_BACKGROUND_MODE": "order_out"},
+                platform_name="darwin",
+            )
+            self.assertNotIn("EVOMU_BACKGROUND_MODE", env_fg)
+            self.assertEqual(env_fg.get("EVOMU_DISABLE_SERVER_GUARDS"), "1")
+            self.assertIn("/silent", cmd_fg_silent)
+
+            env_linux, _ = playtester.build_client_launch_env_and_cmd(
+                exe,
+                stage_dir,
+                cfg,
+                logs_dir,
+                macho_port=26000,
+                gateway_port=26001,
+                rpc_port=26099,
+                sso_token="tok",
+                foreground=False,
+                base_env={"EVOMU_BACKGROUND_MODE": "order_out"},
+                platform_name="linux",
+            )
+            self.assertNotIn("EVOMU_BACKGROUND_MODE", env_linux)
+
+            # Verify default parse_args keeps foreground=False and --foreground flips True.
+            self.assertFalse(playtester.parse_args([]).foreground)
+            self.assertTrue(playtester.parse_args(["--foreground"]).foreground)
+
+            # Verify BOTH PlaytesterRunner.start_client and ScenarioRunner.start_client pass EVOMU_BACKGROUND_MODE on darwin.
+            captured_envs = []
+
+            class _FakeProc:
+                pid = 424242
+
+                def poll(self):
+                    return None
+
+            def _fake_popen(cmd, **kw):
+                if cmd and "exefile" in str(cmd[0]):
+                    captured_envs.append((list(cmd), dict(kw.get("env") or {})))
+                return _FakeProc()
+
+            args = playtester.parse_args(
+                [
+                    "--worktree",
+                    str(playtester.REPO_ROOT),
+                    "--staged-app",
+                    str(root / "staged_in"),
+                    "--no-github-sync",
+                ]
+            )
+            (root / "staged_in" / "bin64").mkdir(parents=True)
+            (root / "staged_in" / "bin64" / "exefile").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            runner = playtester.PlaytesterRunner(args)
+            runner.current_run_dir = root / "run1"
+            runner.current_run_dir.mkdir(parents=True)
+            runner.stop_client = lambda: None
+            runner._crashmon_pids = lambda: set()
+            runner._host_gm_port_for_client = lambda ensure=False: 0
+            runner.write_inclient_cfg = lambda: cfg
+            runner.rpc = types.SimpleNamespace(
+                ping=lambda: True,
+                call=lambda *_a, **_kw: {"session": {"charid": 90000001}},
+            )
+            with mock.patch.object(playtester.sys, "platform", "darwin"), mock.patch.object(
+                playtester, "stage_playtester_client", return_value=root / "staged_in"
+            ), mock.patch.object(
+                playtester, "mint_sso_jwt_via_server", return_value="jwt1"
+            ), mock.patch.object(
+                playtester.subprocess, "Popen", side_effect=_fake_popen
+            ):
+                self.assertTrue(runner.start_client())
+
+            scen = playtester.ScenarioRunner(args, scenario_paths=[], out_dir=root / "scen_out")
+            scen.current_run_dir = root / "run2"
+            scen.current_run_dir.mkdir(parents=True)
+            scen.stop_client = lambda: None
+            scen._crashmon_pids = lambda: set()
+            scen._host_gm_port_for_client = lambda ensure=False: 0
+            scen.write_inclient_cfg = lambda: cfg
+            scen._mint_scenario_sso_token = lambda: "jwt2"
+            scen._scenario_auth_params = lambda: ("demo", "pw", 90000001, False)
+            scen.rpc = types.SimpleNamespace(ping=lambda: True, call=lambda *_a, **_kw: {})
+            with mock.patch.object(playtester.sys, "platform", "darwin"), mock.patch.object(
+                playtester, "stage_playtester_client", return_value=root / "staged_in"
+            ), mock.patch.object(
+                playtester.subprocess, "Popen", side_effect=_fake_popen
+            ):
+                self.assertTrue(scen.start_client())
+
+            fg_args = playtester.parse_args(
+                [
+                    "--worktree",
+                    str(playtester.REPO_ROOT),
+                    "--staged-app",
+                    str(root / "staged_in"),
+                    "--foreground",
+                    "--no-github-sync",
+                ]
+            )
+            fg_runner = playtester.PlaytesterRunner(fg_args)
+            fg_runner.current_run_dir = root / "run3"
+            fg_runner.current_run_dir.mkdir(parents=True)
+            fg_runner.stop_client = lambda: None
+            fg_runner._crashmon_pids = lambda: set()
+            fg_runner._host_gm_port_for_client = lambda ensure=False: 0
+            fg_runner.write_inclient_cfg = lambda: cfg
+            fg_runner.rpc = types.SimpleNamespace(
+                ping=lambda: True,
+                call=lambda *_a, **_kw: {"session": {"charid": 90000001}},
+            )
+            with mock.patch.object(playtester.sys, "platform", "darwin"), mock.patch.object(
+                playtester, "stage_playtester_client", return_value=root / "staged_in"
+            ), mock.patch.object(
+                playtester, "mint_sso_jwt_via_server", return_value="jwt3"
+            ), mock.patch.dict(
+                playtester.os.environ, {"EVOMU_BACKGROUND_MODE": "stale"}
+            ), mock.patch.object(
+                playtester.subprocess, "Popen", side_effect=_fake_popen
+            ):
+                self.assertTrue(fg_runner.start_client())
+
+            self.assertEqual(len(captured_envs), 3)
+            self.assertEqual(captured_envs[0][1].get("EVOMU_BACKGROUND_MODE"), "order_out")
+            self.assertNotIn("EVOMU_DISABLE_SERVER_GUARDS", captured_envs[0][1])
+            self.assertEqual(captured_envs[1][1].get("EVOMU_BACKGROUND_MODE"), "order_out")
+            self.assertEqual(captured_envs[1][1].get("EVOMU_DISABLE_SERVER_GUARDS"), "1")
+            self.assertNotIn("EVOMU_BACKGROUND_MODE", captured_envs[2][1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10653,6 +10653,327 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertEqual(st_slim["ship_type_id"], 670)
         self.assertEqual(st_slim["ship_group_id"], 29)
 
+    @staticmethod
+    def _load_isolated_evomu_site(module_name):
+        import importlib.util
+
+        site_path = HARNESS_DIR / "evomu_site.py"
+        spec = importlib.util.spec_from_file_location(module_name, site_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"__builtin__": builtins}):
+            spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _make_fake_cocoa_runtime(is_main_thread=True, pthread_main=1, missing_classes=()):
+        cls_ptrs = {
+            b"NSApplication": 1001,
+            b"NSWindow": 1002,
+            b"NSObject": 1003,
+            b"NSThread": 1004,
+        }
+        for missing in missing_classes:
+            cls_ptrs.pop(missing, None)
+        sel_names = {}
+        next_sel = [2000]
+        methods = {}
+        for c_id, s_name, imp in (
+            (1002, b"orderOut:", 9001),
+            (1002, b"makeKeyAndOrderFront:", 9002),
+            (1002, b"orderFront:", 9003),
+            (1002, b"orderFrontRegardless", 9004),
+            (1002, b"makeKeyWindow", 9005),
+            (1002, b"makeMainWindow", 9006),
+            (1001, b"activateIgnoringOtherApps:", 9007),
+            (1001, b"activate", 9008),
+            (1003, b"self", 9009),
+        ):
+            m_id = len(methods) + 3000
+            methods[(c_id, s_name)] = [m_id, imp]
+
+        class_lookups = []
+
+        def _fake_objc_get_class(name):
+            class_lookups.append(name)
+            return cls_ptrs.get(name, 0)
+
+        def _fake_sel_reg(name):
+            if name not in sel_names:
+                next_sel[0] += 1
+                sel_names[name] = next_sel[0]
+            return sel_names[name]
+
+        def _fake_class_get_inst_m(cls_p, sel_p):
+            for (c_id, s_name), info in methods.items():
+                if c_id == cls_p and sel_names.get(s_name) == sel_p:
+                    return info[0]
+            return 0
+
+        def _fake_method_get_imp(m_p):
+            for info in methods.values():
+                if info[0] == m_p:
+                    return info[1]
+            return 0
+
+        def _fake_method_set_imp(m_p, new_imp):
+            for info in methods.values():
+                if info[0] == m_p:
+                    old = info[1]
+                    info[1] = new_imp
+                    return old
+            return 0
+
+        pool_calls = []
+
+        def _fake_pool_push():
+            pool_calls.append(("push", 777))
+            return 777
+
+        def _fake_pool_pop(token):
+            pool_calls.append(("pop", token))
+
+        fake_libobjc = types.SimpleNamespace(
+            objc_getClass=_fake_objc_get_class,
+            sel_registerName=_fake_sel_reg,
+            class_getInstanceMethod=_fake_class_get_inst_m,
+            method_getImplementation=_fake_method_get_imp,
+            method_setImplementation=_fake_method_set_imp,
+            objc_autoreleasePoolPush=_fake_pool_push,
+            objc_autoreleasePoolPop=_fake_pool_pop,
+            objc_msgSend=object(),
+        )
+        fake_libsystem = types.SimpleNamespace(pthread_main_np=lambda: pthread_main)
+
+        msg_calls = []
+        wins_list = [5001, 5002]
+        bind_specs = []
+        main_flag = [bool(is_main_thread)]
+
+        def _msg_factory(restype, *argtypes):
+            bind_specs.append((restype, argtypes))
+
+            def _fake_msg(recv, sel_id, *extra):
+                sel_text = next((k for k, v in sel_names.items() if v == sel_id), None)
+                msg_calls.append((recv, sel_text, extra, restype))
+                if sel_text == b"isMainThread":
+                    return bool(main_flag[0])
+                if sel_text == b"sharedApplication":
+                    return 4001
+                if sel_text == b"setActivationPolicy:":
+                    return True
+                if sel_text == b"windows":
+                    return 4002
+                if sel_text == b"count":
+                    return len(wins_list)
+                if sel_text == b"objectAtIndex:":
+                    return wins_list[extra[0]]
+                return None
+
+            return _fake_msg
+
+        return {
+            "libobjc": fake_libobjc,
+            "libsystem": fake_libsystem,
+            "methods": methods,
+            "class_lookups": class_lookups,
+            "pool_calls": pool_calls,
+            "msg_calls": msg_calls,
+            "bind_specs": bind_specs,
+            "main_flag": main_flag,
+            "msg_factory": _msg_factory,
+        }
+
+    def test_darwin_background_cocoa_guard_swizzles_and_enforces_accessory_order_out(self):
+        import ctypes
+        import os
+
+        evomu_site = self._load_isolated_evomu_site("evomu_site_bg_cocoa_test")
+
+        # Disabled when EVOMU_BACKGROUND_MODE is unset or off-darwin
+        with mock.patch.object(evomu_site.sys, "platform", "darwin"), mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(evomu_site._is_darwin_background_mode_enabled())
+            self.assertFalse(evomu_site._install_darwin_background_cocoa_guard())
+        with mock.patch.object(evomu_site.sys, "platform", "linux"), mock.patch.dict(
+            os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
+        ):
+            self.assertFalse(evomu_site._is_darwin_background_mode_enabled())
+            self.assertFalse(evomu_site._install_darwin_background_cocoa_guard())
+        self.assertFalse(evomu_site._BG_COCOA_GUARD_FAILED)
+
+        rt = self._make_fake_cocoa_runtime(is_main_thread=True, pthread_main=1)
+        with mock.patch.object(evomu_site.sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
+        ):
+            ok = evomu_site._install_darwin_background_cocoa_guard(
+                libobjc=rt["libobjc"],
+                appkit=object(),
+                msg_factory=rt["msg_factory"],
+                libsystem=rt["libsystem"],
+            )
+            self.assertTrue(ok)
+            # Re-invoke enforces state cleanly
+            self.assertTrue(evomu_site._apply_darwin_background_cocoa_state())
+
+        # Verify all 7 swizzles applied
+        methods = rt["methods"]
+        self.assertEqual(methods[(1002, b"makeKeyAndOrderFront:")][1], 9001)
+        self.assertEqual(methods[(1002, b"orderFront:")][1], 9001)
+        self.assertEqual(methods[(1002, b"orderFrontRegardless")][1], 9009)
+        self.assertEqual(methods[(1002, b"makeKeyWindow")][1], 9009)
+        self.assertEqual(methods[(1002, b"makeMainWindow")][1], 9009)
+        self.assertEqual(methods[(1001, b"activateIgnoringOtherApps:")][1], 9009)
+        self.assertEqual(methods[(1001, b"activate")][1], 9009)
+        # Verify isMainThread (c_bool), Accessory policy (1), deactivate (restype=None), orderOut, and pool push/pop
+        msg_calls = rt["msg_calls"]
+        self.assertIn((1004, b"isMainThread", (), ctypes.c_bool), msg_calls)
+        self.assertIn((4001, b"setActivationPolicy:", (1,), ctypes.c_bool), msg_calls)
+        self.assertIn((4001, b"deactivate", (), None), msg_calls)
+        self.assertIn((5001, b"orderOut:", (None,), None), msg_calls)
+        self.assertIn((5002, b"orderOut:", (None,), None), msg_calls)
+        self.assertEqual(
+            rt["pool_calls"],
+            [("push", 777), ("pop", 777), ("push", 777), ("pop", 777)],
+        )
+
+    def test_darwin_background_cocoa_guard_skips_appkit_off_main_thread(self):
+        import os
+        import threading
+
+        evomu_site = self._load_isolated_evomu_site("evomu_site_bg_cocoa_mainthread_test")
+        rt = self._make_fake_cocoa_runtime(is_main_thread=False, pthread_main=1)
+        with mock.patch.object(evomu_site.sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
+        ):
+            self.assertTrue(
+                evomu_site._install_darwin_background_cocoa_guard(
+                    libobjc=rt["libobjc"],
+                    appkit=object(),
+                    msg_factory=rt["msg_factory"],
+                    libsystem=rt["libsystem"],
+                )
+            )
+            self.assertFalse(evomu_site._apply_darwin_background_cocoa_state())
+
+            # Real worker thread calling _apply_darwin_background_cocoa_state must never mutate AppKit
+            worker_results = []
+            t = threading.Thread(
+                target=lambda: worker_results.append(evomu_site._apply_darwin_background_cocoa_state())
+            )
+            t.start()
+            t.join(timeout=5.0)
+            self.assertEqual(worker_results, [False])
+
+        called_sels = [c[1] for c in rt["msg_calls"]]
+        self.assertTrue(all(sel == b"isMainThread" for sel in called_sels))
+        self.assertEqual(rt["pool_calls"], [])
+
+        # When pthread_main_np reports background OS thread (0), return False even before objc_msgSend
+        evomu_site_pt = self._load_isolated_evomu_site("evomu_site_bg_cocoa_pthread_test")
+        rt_pt = self._make_fake_cocoa_runtime(is_main_thread=True, pthread_main=0)
+        with mock.patch.object(evomu_site_pt.sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
+        ):
+            self.assertTrue(
+                evomu_site_pt._install_darwin_background_cocoa_guard(
+                    libobjc=rt_pt["libobjc"],
+                    appkit=object(),
+                    msg_factory=rt_pt["msg_factory"],
+                    libsystem=rt_pt["libsystem"],
+                )
+            )
+            self.assertEqual(rt_pt["msg_calls"], [])
+            self.assertEqual(rt_pt["pool_calls"], [])
+
+    def test_evomu_meta_hook_no_recursion_without_ctypes_and_latches_failures(self):
+        import os
+
+        evomu_site = self._load_isolated_evomu_site("evomu_site_bg_cocoa_reentry_test")
+        hook = evomu_site._EvomuMetaHook()
+
+        real_import = builtins.__import__
+        cdll_calls = []
+        import_ctypes_calls = []
+
+        class _FakeCtypes(types.ModuleType):
+            def __init__(self):
+                super().__init__("ctypes")
+                self.c_void_p = object()
+                self.c_char_p = object()
+                self.c_bool = bool
+                self.c_long = int
+                self.c_ulong = int
+                self.c_int = int
+
+            def CDLL(self, path):
+                cdll_calls.append(path)
+                raise OSError("simulated missing AppKit/libobjc: %s" % (path,))
+
+        def _reentrant_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "ctypes":
+                import_ctypes_calls.append(name)
+                # Simulate Python's import engine invoking sys.meta_path during `import ctypes`
+                hook.find_module("ctypes")
+                hook.find_module("ctypes._endian")
+                hook.find_module("_ctypes")
+                hook.find_module("nested.dependency.during.ctypes.import")
+                mod = _FakeCtypes()
+                sys.modules["ctypes"] = mod
+                return mod
+            return real_import(name, globals, locals, fromlist, level)
+
+        stripped_modules = {
+            k: v
+            for k, v in sys.modules.items()
+            if k != "ctypes" and k != "_ctypes" and not k.startswith("ctypes.")
+        }
+        with mock.patch.object(evomu_site.sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
+        ), mock.patch.dict(sys.modules, stripped_modules, clear=True), mock.patch.object(
+            builtins, "__import__", side_effect=_reentrant_import
+        ):
+            self.assertIsNone(hook.find_module("ctypes"))
+            self.assertIsNone(hook.find_module("ctypes._endian"))
+            self.assertEqual(cdll_calls, [])
+
+            # First real module import attempts once without infinite recursion, then latches failure
+            self.assertIsNone(hook.find_module("eve.client.first"))
+            self.assertEqual(len(import_ctypes_calls), 1)
+            self.assertEqual(len(cdll_calls), 1)
+            self.assertTrue(evomu_site._BG_COCOA_GUARD_FAILED)
+            self.assertFalse(evomu_site._BG_COCOA_INSTALLING)
+
+            # Subsequent imports must NOT retry import ctypes or CDLL
+            self.assertIsNone(hook.find_module("eve.client.second"))
+            self.assertIsNone(hook.find_module("eve.client.third"))
+            self.assertEqual(len(import_ctypes_calls), 1)
+            self.assertEqual(len(cdll_calls), 1)
+
+        # Also verify missing Cocoa class lookup latches failure cleanly across find_module calls
+        evomu_site_cls = self._load_isolated_evomu_site("evomu_site_bg_cocoa_cls_latch_test")
+        rt_missing = self._make_fake_cocoa_runtime(missing_classes=(b"NSThread",))
+        fake_ctypes_ok = types.SimpleNamespace(
+            CDLL=lambda _path: rt_missing["libobjc"],
+            CFUNCTYPE=lambda res, *args: lambda _addr: rt_missing["msg_factory"](res, *args),
+            cast=lambda val, _tp: types.SimpleNamespace(value=12345),
+            c_void_p=object(),
+            c_char_p=object(),
+            c_bool=bool,
+            c_long=int,
+            c_ulong=int,
+            c_int=int,
+        )
+        with mock.patch.object(evomu_site_cls.sys, "platform", "darwin"), mock.patch.dict(
+            os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
+        ), mock.patch.dict(sys.modules, {"ctypes": fake_ctypes_ok}):
+            hook_cls = evomu_site_cls._EvomuMetaHook()
+            self.assertIsNone(hook_cls.find_module("mod.one"))
+            lookups_after_first = len(rt_missing["class_lookups"])
+            self.assertGreater(lookups_after_first, 0)
+            self.assertTrue(evomu_site_cls._BG_COCOA_GUARD_FAILED)
+            self.assertIsNone(hook_cls.find_module("mod.two"))
+            self.assertEqual(len(rt_missing["class_lookups"]), lookups_after_first)
+
 
 if __name__ == "__main__":
     unittest.main()
