@@ -28,28 +28,12 @@ pub(super) use crate::services::serverops_cluster::bill_note_id;
 #[cfg(test)]
 pub(super) use crate::services::serverops_cluster::autopay_note_id;
 
-pub use super::inventory_bound::{initiate_trade_session, TradeSessionState};
-pub(crate) use super::inventory_bound::trade_note_id;
+pub use super::inventory_bound::initiate_trade_session;
 pub(super) use super::inventory_bound::save_json_note;
-
-/// Returns `true` if `session`'s character participates in open station trade `trade_id`.
-pub fn is_active_trade_participant(
-    ctx: &ServerContext,
-    session: &SessionState,
-    trade_id: i64,
-) -> bool {
-    let Some(char_id) = session.character_id else {
-        return false;
-    };
-    ctx.db.with_snapshot(|snap| {
-        snap.owner_notes
-            .get(&trade_note_id(trade_id))
-            .and_then(|n| serde_json::from_str::<TradeSessionState>(&n.note).ok())
-            .is_some_and(|t| {
-                !t.completed && !t.cancelled && (t.char_a == char_id || t.char_b == char_id)
-            })
-    })
-}
+pub use crate::router::binding::binding_helpers::{
+    is_active_trade_participant, TradeSessionState,
+};
+pub(crate) use crate::router::binding::binding_helpers::trade_note_id;
 
 pub fn cancel_open_trades_for_character_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,

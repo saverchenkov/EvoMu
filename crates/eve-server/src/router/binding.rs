@@ -1,5 +1,8 @@
 //! Stateful object binding and moniker handles (`MachoBindObject`).
 
+#[path = "binding_helpers.rs"]
+pub(crate) mod binding_helpers;
+
 pub(crate) use super::binding_transition_policy::{
     AtomicSceneTransitionRecord, LateCallResolution, ReconnectHoldGuard,
 };
@@ -413,7 +416,7 @@ impl ServerContext {
                 self.prune_notification_bound_ids_locked(&notif_slot, &map);
             }
             self.purge_transition_grace_for_session(session_id);
-            crate::services::inventory_bound::prune_simulated_ship_stubs_for_session(
+            self::binding_helpers::prune_simulated_ship_stubs_for_session(
                 self,
                 session_id,
             );
@@ -578,7 +581,7 @@ impl ServerContext {
             self.prune_notification_bound_ids_locked(&notif_slot, &map);
         }
         self.purge_transition_grace_for_session(session_id);
-        crate::services::inventory_bound::prune_simulated_ship_stubs_for_session(self, session_id);
+        self::binding_helpers::prune_simulated_ship_stubs_for_session(self, session_id);
     }
 
     /// Releases all bound objects and Quasar notice subscriptions associated with `user_id`
@@ -595,7 +598,7 @@ impl ServerContext {
         }
         self.purge_transition_grace_for_user(user_id);
         self.quasar_gateway.unsubscribe_user(user_id);
-        crate::services::inventory_bound::prune_simulated_ship_stubs_for_user(self, user_id);
+        self::binding_helpers::prune_simulated_ship_stubs_for_user(self, user_id);
     }
 
     /// Unified character logoff/disconnect teardown shared across socket disconnects,
@@ -1107,7 +1110,7 @@ impl ServerContext {
             |_, _| false,
         );
         if !released_sim_stubs.is_empty() {
-            crate::services::inventory_bound::prune_simulated_ship_stubs_for_entries(
+            self::binding_helpers::prune_simulated_ship_stubs_for_entries(
                 self,
                 &released_sim_stubs,
             );
@@ -1351,7 +1354,7 @@ impl ServerContext {
                 }
             }
         };
-        crate::services::inventory_bound::prune_simulated_ship_stubs_for_transition(
+        self::binding_helpers::prune_simulated_ship_stubs_for_transition(
             self,
             char_id,
             system_id,
@@ -1512,7 +1515,7 @@ impl ServerContext {
         if let Some(entry) = removed {
             self.purge_transition_grace_with(|&bid, _| bid == bound_id, |_, _| false);
             if let Some(pair) = orphaned_sim_stub {
-                crate::services::inventory_bound::prune_simulated_ship_stubs_for_entries(
+                self::binding_helpers::prune_simulated_ship_stubs_for_entries(
                     self,
                     &[pair],
                 );
@@ -1541,8 +1544,8 @@ impl ServerContext {
                         client_error: None,
                     });
                 };
-                if crate::services::inventory_bound::is_locked_space_container_item(container) {
-                    return Err(crate::services::inventory_bound::locked_space_container_err(
+                if self::binding_helpers::is_locked_space_container_item(container) {
+                    return Err(self::binding_helpers::locked_space_container_err(
                         container_id,
                     ));
                 }
@@ -2125,7 +2128,7 @@ impl ServerContext {
             let charge_type_id = cycle.ammo_type_id.or(removed_charge_tid);
 
             if let Some(snap) = pre_flushed_ewar {
-                let _ = crate::services::notify_emitters_space_dungeons::finish_flushed_module_ewar(
+                let _ = self::binding_helpers::finish_flushed_module_ewar(
                     &step_ctx,
                     char_id,
                     solar_system_id,
@@ -2134,7 +2137,7 @@ impl ServerContext {
                     snap,
                 );
             } else {
-                let _ = crate::services::notify_emitters_space_dungeons::flush_module_ewar_end(
+                let _ = self::binding_helpers::flush_module_ewar_end(
                     &step_ctx,
                     char_id,
                     solar_system_id,
@@ -2597,7 +2600,7 @@ impl ServerContext {
         let char_skills = snap.skills.get(&char_id);
         let char_rec = snap.characters.get(&char_id);
         let is_omega = char_rec.is_some_and(|c| {
-            let exp_opt = crate::services::account_services::subscription_expiry_for_user(snap, c.user_id);
+            let exp_opt = self::binding_helpers::subscription_expiry_for_user(snap, c.user_id);
             c.clone_grade >= 2 && exp_opt.map(|u| u > self.now_unix()).unwrap_or(true)
         });
         let is_alpha_clone = !is_omega;
@@ -2640,10 +2643,9 @@ impl ServerContext {
                         return Err(BridgeRpcError::user_error(code));
                     }
                     if is_alpha_clone {
-                        let alpha_cap =
-                            crate::services::character_skills::alpha_skill_cap_for_character(
-                                &self.sde, race_id, skill_id,
-                            );
+                        let alpha_cap = self::binding_helpers::alpha_skill_cap_for_character(
+                            &self.sde, race_id, skill_id,
+                        );
                         let effective_trained = raw_trained.min(alpha_cap);
                         if req_lvl > alpha_cap || effective_trained < req_lvl {
                             let is_ship = t.category_id == 6;

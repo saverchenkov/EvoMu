@@ -269,7 +269,7 @@ impl BindableService {
                 }
                 if is_simulated_stub {
                     object_id > 0
-                        && crate::services::inventory_bound::is_live_simulated_ship_stub_for_session(
+                        && crate::router::binding::binding_helpers::is_live_simulated_ship_stub_for_session(
                             ctx, session, char_id, object_id,
                         )
                 } else {
@@ -375,7 +375,7 @@ impl BindableService {
             Self::Invbroker => {
                 let regular_inv_in_ctx = tctx.inv_in_ctx
                     || (!entry.is_simulated_stub
-                        && crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+                        && crate::router::binding::binding_helpers::resolve_missing_dynamic_ship_stub_type_id(
                             ctx, char_id, oid,
                         )
                         .is_some());
@@ -682,7 +682,7 @@ pub(super) fn should_invalidate_bound_object(
             character_id: Some(char_id),
             ..Default::default()
         };
-        crate::services::wallet_services_ext::is_active_trade_participant(ctx, &tmp_sess, oid)
+        crate::router::binding::binding_helpers::is_active_trade_participant(ctx, &tmp_sess, oid)
     } else {
         false
     };
@@ -730,9 +730,13 @@ pub(super) fn should_invalidate_bound_object(
                 .is_some_and(|sys| sys.planet_ids.contains(&oid));
         let war_participant_in_ctx = snap.wars.contains_key(&oid)
             && (alliance_id.filter(|&a| a > 0).is_some_and(|aid| {
-                crate::domain::wars::is_war_participant(snap, oid, 0, Some(aid), now_unix)
+                crate::router::binding::binding_helpers::is_war_participant(
+                    snap, oid, 0, Some(aid), now_unix,
+                )
             }) || corp_id.is_some_and(|cid| {
-                crate::domain::wars::is_war_participant(snap, oid, cid, None, now_unix)
+                crate::router::binding::binding_helpers::is_war_participant(
+                    snap, oid, cid, None, now_unix,
+                )
             }));
         let is_region = u32::try_from(oid)
             .ok()
@@ -859,7 +863,7 @@ pub(crate) fn has_corp_role_for_inventory_item_in_snap(
         let Some(parent) = snap.items.get(&cur_loc) else {
             break;
         };
-        if parent.type_id == crate::services::fitting_containers_ships::TYPE_CORP_OFFICE {
+        if parent.type_id == crate::router::binding::binding_helpers::TYPE_CORP_OFFICE {
             // Stop at corp offices (type_id 27) after advancing to the station/structure so an
             // office item's own flag (e.g. CorpSAG1/CorpHangar) never overrides a nested child
             // container's CorpSAG2..=CorpSAG7 division flag (R2-02).
@@ -898,7 +902,7 @@ pub(crate) fn has_corp_role_for_inventory_item_in_snap(
     if is_ceo || eve_db::corp_roles::has_role(role_mask, eve_db::corp_roles::ROLE_DIRECTOR) {
         return true;
     }
-    if it.type_id == crate::services::fitting_containers_ships::TYPE_CORP_OFFICE {
+    if it.type_id == crate::router::binding::binding_helpers::TYPE_CORP_OFFICE {
         return has_corp_hangar_or_director_role(role_mask);
     }
     has_corp_role_for_flag(role_mask, enclosing_flag.unwrap_or(it.flag))
@@ -938,7 +942,7 @@ pub(crate) fn is_item_chain_in_reach(
             || caller_corp.is_some_and(|cid| {
                 cid == parent.owner_id
                     && (parent.type_id
-                        == crate::services::fitting_containers_ships::TYPE_CORP_OFFICE
+                        == crate::router::binding::binding_helpers::TYPE_CORP_OFFICE
                         || has_corp_role_for_inventory_item_in_snap(
                             ctx, snap, cid, char_id, parent, docked, now_unix,
                         ))
@@ -963,15 +967,15 @@ fn authorize_invbroker_item_in_snap(
     hangar_loc_id: i64,
     foreign_ship_pos_pair: Option<(glam::DVec3, glam::DVec3)>,
 ) -> bool {
-    if crate::services::inventory_bound::is_locked_space_container_item(it) {
+    if crate::router::binding::binding_helpers::is_locked_space_container_item(it) {
         return false;
     }
-    if crate::services::inventory_bound::is_open_space_jetcan_in_range_in_snap(
+    if crate::router::binding::binding_helpers::is_open_space_jetcan_in_range_in_snap(
         ctx, snap, session, it, docked,
     ) {
         return true;
     }
-    if crate::services::inventory_bound::is_foreign_ship_bay_or_nested_container_reachable_in_snap(
+    if crate::router::binding::binding_helpers::is_foreign_ship_bay_or_nested_container_reachable_in_snap(
         ctx,
         snap,
         session,
@@ -1045,8 +1049,10 @@ fn authorize_war_stat_binding(
             return false;
         }
         actor.alliance_id.is_some_and(|aid| {
-            crate::domain::wars::is_war_participant(snap, object_id, 0, Some(aid), now_unix)
-        }) || crate::domain::wars::is_war_participant(
+            crate::router::binding::binding_helpers::is_war_participant(
+                snap, object_id, 0, Some(aid), now_unix,
+            )
+        }) || crate::router::binding::binding_helpers::is_war_participant(
             snap,
             object_id,
             actor.corp_id,
@@ -1146,19 +1152,19 @@ fn authorize_invbroker_binding(
     if ctx.db.with_snapshot(|snap| {
         snap.items
             .get(&object_id)
-            .is_some_and(crate::services::inventory_bound::is_locked_space_container_item)
+            .is_some_and(crate::router::binding::binding_helpers::is_locked_space_container_item)
     }) {
         return false;
     }
     if docked.is_none()
-        && crate::services::inventory_bound::is_authorized_shipping_storage_in_space(
+        && crate::router::binding::binding_helpers::is_authorized_shipping_storage_in_space(
             ctx, session, char_id, object_id,
         )
     {
         return true;
     }
     let foreign_ship_pos_pair = if docked.is_none() {
-        crate::services::inventory_bound::resolve_foreign_ship_bay_pos_pair(
+        crate::router::binding::binding_helpers::resolve_foreign_ship_bay_pos_pair(
             ctx, session, char_id, object_id,
         )
     } else {
@@ -1168,7 +1174,7 @@ fn authorize_invbroker_binding(
         if let Some(st) = snap.structures.get(&object_id) {
             return Some(st.solar_system_id) == session.solar_system_id;
         }
-        match crate::services::pve_crab_beacons::check_crab_loot_access_in_snap(
+        match crate::router::binding::binding_helpers::check_crab_loot_access_in_snap(
             snap,
             &ctx.sde,
             object_id,
@@ -1206,7 +1212,7 @@ fn authorize_invbroker_binding(
     }
     session.user_id.is_some()
         && Some(char_id) == session.character_id
-        && crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+        && crate::router::binding::binding_helpers::resolve_missing_dynamic_ship_stub_type_id(
             ctx, char_id, object_id,
         )
         .is_some()
@@ -1264,7 +1270,9 @@ fn authorize_trade_binding(ctx: &ServerContext, session: &SessionState, object_i
     if object_id <= 0 {
         return false;
     }
-    if crate::services::wallet_services_ext::is_active_trade_participant(ctx, session, object_id) {
+    if crate::router::binding::binding_helpers::is_active_trade_participant(
+        ctx, session, object_id,
+    ) {
         return true;
     }
     session.station_id == Some(object_id)

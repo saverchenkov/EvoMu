@@ -21,9 +21,10 @@ use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub const GROUP_CRAB_BEACON: u32 = 4137;
-pub const TYPE_CRAB_BEACON: TypeId = 60_244;
-pub const TYPE_CARRIER_CRAB_BEACON: TypeId = 92_183;
+pub use crate::router::binding::binding_helpers::{
+    is_crab_beacon_type, GROUP_CRAB_BEACON, TYPE_CARRIER_CRAB_BEACON, TYPE_CRAB_BEACON,
+};
+pub(crate) use crate::router::binding::binding_helpers::check_crab_loot_access_in_snap;
 #[cfg(test)]
 const TYPE_ROGUE_DRONE_INFESTATION_DATA: TypeId = 60_459;
 #[cfg(test)]
@@ -67,13 +68,7 @@ pub(crate) fn with_crab_beacons<R>(
         .with_mut_snapshot(|snap| f(&mut snap.crab_beacons.beacons))
 }
 
-pub fn is_crab_beacon_type(sde: &SdeRegistry, type_id: TypeId) -> bool {
-    matches!(type_id, TYPE_CRAB_BEACON | TYPE_CARRIER_CRAB_BEACON)
-        || sde
-            .types
-            .get(&type_id)
-            .is_some_and(|t| t.group_id == GROUP_CRAB_BEACON)
-}
+
 
 pub fn is_crab_beacon_item(ctx: &ServerContext, item_id: i64) -> bool {
     let in_snap = ctx.db.with_snapshot(|snap| {
@@ -200,47 +195,7 @@ pub fn ship_crab_link_expiry_unix(ctx: &ServerContext, ship_id: i64) -> u64 {
     })
 }
 
-/// Pure read-only evaluation of CRAB beacon loot access against `snap` using the caller's single
-/// server clock `now` (`AUTHZ-49`).
-///
-/// Returns `Ok(None)` if `container_id` is not a CRAB beacon, `Ok(Some(true))` if `char_id` is
-/// permitted to loot/bind the beacon, or `Err(...)` if the scan is not finished, the 2-minute
-/// deployer window is restricted to another pilot, or the beacon has self-destructed.
-pub(crate) fn check_crab_loot_access_in_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    sde: &SdeRegistry,
-    container_id: i64,
-    char_id: i64,
-    is_gm: bool,
-    now: u64,
-) -> Result<Option<bool>, BridgeRpcError> {
-    let is_beacon = snap
-        .items
-        .get(&container_id)
-        .is_some_and(|it| is_crab_beacon_type(sde, it.type_id))
-        || snap.crab_beacons.beacons.contains_key(&container_id);
-    if !is_beacon {
-        return Ok(None);
-    }
-    let Some(rec) = snap.crab_beacons.beacons.get(&container_id) else {
-        return Err(BridgeRpcError::user_error("CrabScanInProgress"));
-    };
-    match rec.phase {
-        CrabBeaconPhase::Idle | CrabBeaconPhase::Linking | CrabBeaconPhase::Scanning => {
-            Err(BridgeRpcError::user_error("CrabScanInProgress"))
-        }
-        CrabBeaconPhase::LootRestricted if now < rec.self_destruct_at_sec => {
-            if is_gm || char_id == rec.deployer_char_id {
-                Ok(Some(true))
-            } else {
-                Err(BridgeRpcError::user_error("LootOwnershipRestricted"))
-            }
-        }
-        CrabBeaconPhase::LootRestricted | CrabBeaconPhase::SelfDestructed => {
-            Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::ItemNotFound))
-        }
-    }
-}
+
 
 /// Checks whether `char_id` may view or take loot from `container_id` if it is a CRAB beacon.
 /// Returns `Ok(None)` if `container_id` is not a CRAB beacon, `Ok(Some(true))` if allowed,

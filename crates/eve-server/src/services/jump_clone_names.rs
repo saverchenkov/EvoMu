@@ -885,22 +885,7 @@ pub(crate) fn emit_ship_clone_accepted(
     );
 }
 
-pub fn alpha_skill_cap_for_character(
-    sde: &eve_sde::SdeRegistry,
-    race_id: u32,
-    skill_type_id: TypeId,
-) -> u8 {
-    sde.clone_grades
-        .get(&race_id)
-        .and_then(|cg| cg.alpha_skill_caps.get(&skill_type_id).copied())
-        .or_else(|| {
-            sde.clone_grades
-                .values()
-                .filter_map(|cg| cg.alpha_skill_caps.get(&skill_type_id).copied())
-                .max()
-        })
-        .unwrap_or(0)
-}
+pub use crate::router::binding::binding_helpers::alpha_skill_cap_for_character;
 
 pub(crate) fn is_valid_doll_or_portrait_payload(rep: &PyRep) -> bool {
     match rep {
