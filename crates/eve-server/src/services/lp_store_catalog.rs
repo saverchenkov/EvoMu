@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const CONCORD_CORP_ID: i64 = 1_000_125;
-pub const PARAGON_CORP_ID: i64 = 1_000_419;
+pub use crate::services::quasar_fleet_navigation_services::PARAGON_CORP_ID;
 pub const LP_STORE_OFFERS_KEY: &str = "lp_store_offers";
 
 const RAW_ESI_LP_OFFERS_JSON: &str = include_str!("../../../../data/esi_lp_store_offers.json");

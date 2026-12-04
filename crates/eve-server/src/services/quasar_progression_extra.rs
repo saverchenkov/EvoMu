@@ -12,6 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "quasar_season_challenges.rs"]
+pub mod season_challenges;
+
 use crate::quasar_gateway::{
     queue_notice, require_admin_role, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
     STATUS_NOT_FOUND,
@@ -254,7 +257,7 @@ impl ProgressionExtraManager {
     /// Owning corporation of a goal backed by the corporation project ledger (`CORPGOAL` UUIDs).
     /// Must be read before a delete removes the ledger entry.
     pub fn goal_corp_id(&self, uuid: &[u8; 16]) -> Option<u32> {
-        let pid = crate::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id(uuid)?;
+        let pid = crate::services::quasar_social_corp::corp_projects::goal_uuid_to_project_id(uuid)?;
         let db = self.db.as_ref().or_else(|| self.corp_state.as_ref()?.db.as_ref())?;
         db.with_snapshot(|s| {
             s.corp_projects
@@ -852,7 +855,7 @@ pub fn register_progression_extra_handlers(
     // ------------------------------------------------------------------------
     // 3. Generic Goal Handlers (unified onto canonical snap.corp_projects)
     // ------------------------------------------------------------------------
-    use crate::services::social_corp_fleet::social_corp_projects as corp_projects;
+    use crate::services::quasar_social_corp::corp_projects;
 
     fn resolved_contrib_pb(
         contribution_config_pb: &[u8],
@@ -1637,7 +1640,7 @@ pub fn register_progression_extra_handlers(
             let challenges = if let Some(ref db) = mgr.db {
                 let now_ft = db.clock().now_blueos_filetime_ticks();
                 db.with_snapshot(|snap| {
-                    crate::services::season_manager::get_character_challenges_for_quasar(
+                    season_challenges::get_character_challenges_for_quasar(
                         snap,
                         mgr.sde.as_deref(),
                         now_ft,

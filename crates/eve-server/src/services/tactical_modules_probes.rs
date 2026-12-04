@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::tactical_modules;
 use eve_destiny::{Ballpark, DVec3};
 use std::sync::Arc;
 

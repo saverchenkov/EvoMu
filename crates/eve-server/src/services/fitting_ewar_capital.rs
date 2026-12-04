@@ -2,7 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use crate::router::ServerContext;
+use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::attr_ids;
+use glam::DVec3;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingWeaponAutoload {

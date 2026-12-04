@@ -13,6 +13,7 @@ use eve_db::{
 };
 use eve_destiny::{Ball, DamageVector, MovementMode, TargetLock};
 use eve_proto::PyRep;
+use std::collections::HashMap;
 use eve_sde::SdeRegistry;
 use glam::DVec3;
 use std::sync::{Arc, OnceLock};

@@ -8,13 +8,18 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
 use crate::router::notify_registry::{OnFleetJumpBeaconModuleChange, OnJumpTimersUpdated};
+use crate::router::ServerContext;
 use eve_destiny::{Ball, MovementMode};
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{
     classify_system, is_abyssal_system, is_solar_system_id, is_void_system, is_wormhole_system,
     SystemClass,
 };
+use eve_sde::{attr_ids, AttributeId, TypeId};
+use glam::DVec3;
+use std::collections::HashMap;
 use std::sync::RwLock;
 
 #[path = "fitting_conduit_jump.rs"]

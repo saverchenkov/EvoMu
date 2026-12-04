@@ -22,6 +22,9 @@ use eve_proto::quasar::{
 };
 use std::sync::{Arc, RwLock};
 
+/// Canonical Paragon NPC corporation ID (`1_000_419`, EverMark issuer).
+pub const PARAGON_CORP_ID: i64 = 1_000_419;
+
 // ============================================================================
 // Wire Encoding & Decoding Helpers
 // ============================================================================
@@ -788,12 +791,12 @@ pub fn register_handlers(
                             };
                             if !already_done
                                 && op.amount > 0
-                                && i64::from(op.issuer_corp_id) == crate::services::lp_store::PARAGON_CORP_ID
+                                && i64::from(op.issuer_corp_id) == PARAGON_CORP_ID
                                 && is_player_corporation(&sde_dep, corp_id)
                             {
                                 let corp_entry = snap
                                     .corp_lp_balances
-                                    .entry((corp_id, crate::services::lp_store::PARAGON_CORP_ID))
+                                    .entry((corp_id, PARAGON_CORP_ID))
                                     .or_insert(0);
                                 *corp_entry = corp_entry.saturating_add(op.amount);
                             }

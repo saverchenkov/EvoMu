@@ -4,6 +4,7 @@
 //! `find_active_dungeon_id_at_position` (runtime entry gate, runtime rooms,
 //! completed/despawned filtering, and exploration site fallback).
 
+use super::super::with_dungeon_runtime_store;
 use super::*;
 use crate::services::pve_exploration::{with_pve_exploration_reg, PveSiteInstance};
 use crate::services::pve_incursion_sites::{IncursionSiteEntry, IncursionTaleRecord};
@@ -11,7 +12,10 @@ use crate::services::pve_special_sites::{
     with_pve_special_reg, DrifterHiveRecord, HomefrontSiteRecord, TriglavianSiteRecord,
 };
 use eve_db::clock::VirtualServerClock;
-use eve_db::{PersistedInsurgencySiteRecord, SystemDynamicState, WorldRepository};
+use eve_db::{
+    DungeonRuntimeInstance, DungeonRuntimeRoom, PersistedInsurgencySiteRecord, SystemDynamicState,
+    WorldRepository,
+};
 use eve_sde::SdeRegistry;
 use glam::DVec3;
 use std::sync::{Arc, OnceLock};

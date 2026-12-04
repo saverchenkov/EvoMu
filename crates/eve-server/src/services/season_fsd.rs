@@ -3,81 +3,21 @@
 //! `community_track_templates.fsdbinary`, `seasonalcampaignsloginrewards.fsdbinary`, `crates.fsdbinary`).
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::season_manager::CharacterChallenge;
+pub use crate::services::quasar_progression_extra::season_challenges::{
+    default_seasonal_challenge_definitions, default_seasonal_challenge_definitions_with_sde,
+    fsd_challenge_conditions, fsd_challenge_definitions, load_challenge_definitions,
+    load_challenge_definitions_with_sde, next_downtime_filetime_ticks, SeasonalChallengeDefExt,
+};
+pub(crate) use crate::services::quasar_progression_extra::season_challenges::merge_season_config_override;
 pub use eve_db::{SeasonConfig, SeasonalChallengeDef};
 
 pub const SEASON_CONFIG_KEY: &str = "season_manager:season_configuration";
 pub const SEASONS_CATALOG_KEY: &str = "season_manager:seasons";
 pub const SEASON_LOOT_TABLES_KEY: &str = "season_manager:loot_tables";
 pub const SEASONAL_CHALLENGES_CONFIG_KEY: &str = "season_manager:challenge_definitions";
-
-/// Computes the next daily 11:00:00 UTC downtime in BlueOS FILETIME (100ns ticks since 1601-01-01).
-pub fn next_downtime_filetime_ticks(now_ft: i64) -> i64 {
-    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
-    const TICKS_PER_SEC: i64 = 10_000_000;
-    const DOWNTIME_UTC_SECS: i64 = 11 * 3_600;
-    let now_unix = (now_ft / TICKS_PER_SEC) - EPOCH_DIFF_SECS;
-    if now_unix <= 0 {
-        return now_ft.saturating_add(86_400 * TICKS_PER_SEC);
-    }
-    let day_start = now_unix.div_euclid(86_400) * 86_400;
-    let today_dt_ft = (day_start + DOWNTIME_UTC_SECS + EPOCH_DIFF_SECS) * TICKS_PER_SEC;
-    if now_ft < today_dt_ft {
-        today_dt_ft
-    } else {
-        today_dt_ft + 86_400 * TICKS_PER_SEC
-    }
-}
-
-pub trait SeasonalChallengeDefExt {
-    fn to_character_challenge_with_end(&self, season_id: i64, now_ft: i64, season_end_ft: i64) -> CharacterChallenge;
-    fn to_character_challenge(&self, season_id: i64, now_ft: i64) -> CharacterChallenge;
-}
-
-impl SeasonalChallengeDefExt for SeasonalChallengeDef {
-    fn to_character_challenge_with_end(&self, season_id: i64, now_ft: i64, season_end_ft: i64) -> CharacterChallenge {
-        let expiration_date = if self.expiration_time_minutes > 0 {
-            now_ft + self.expiration_time_minutes * 60 * 10_000_000
-        } else if self.should_not_expire_at_downtime {
-            if season_end_ft > now_ft {
-                season_end_ft
-            } else {
-                now_ft + 30 * 86_400 * 10_000_000
-            }
-        } else {
-            let dt_ft = next_downtime_filetime_ticks(now_ft);
-            if season_end_ft > now_ft {
-                dt_ft.min(season_end_ft)
-            } else {
-                dt_ft
-            }
-        };
-        CharacterChallenge {
-            challenge_id: self.challenge_id,
-            season_id,
-            title: self.title.clone(),
-            description: self.description.clone(),
-            points: self.points,
-            progress: 0,
-            max_progress: self.max_progress,
-            completed: false,
-            claimed: false,
-            is_dormant: self.is_dormant,
-            expiration_date,
-            client_event_driven: self.client_event_driven,
-            reward_type_id: self.reward_type_id,
-            reward_quantity: self.reward_quantity,
-            baseline_progress: 0,
-        }
-    }
-
-    fn to_character_challenge(&self, season_id: i64, now_ft: i64) -> CharacterChallenge {
-        self.to_character_challenge_with_end(season_id, now_ft, now_ft + 30 * 86_400 * 10_000_000)
-    }
-}
 
 /// Default catalog builder using FSD data (`eve_db::SeasonConfig` is the persisted record).
 
@@ -187,54 +127,6 @@ pub fn default_fsd_seasons(
     out
 }
 
-/// Merges an operator `season_configuration` override onto `catalog`.
-///
-/// When `cfg.season_id` is absent from `catalog` and `cfg.end_time_ft <= 0`, uses the active
-/// FSD cadence window for `anchor_ft` instead of `SeasonConfig::default()`'s stale 2024 epoch.
-pub(crate) fn merge_season_config_override(
-    catalog: &mut BTreeMap<i64, SeasonConfig>,
-    cfg: &SeasonConfig,
-    anchor_ft: i64,
-    alias_season_one: bool,
-) {
-    let mut merged = catalog.get(&cfg.season_id).cloned().unwrap_or_else(|| {
-        let (default_start_ft, default_end_ft) =
-            crate::services::season_manager::ops::active_fsd_epoch_window_ft(anchor_ft);
-        SeasonConfig {
-            season_id: cfg.season_id,
-            start_time_ft: if cfg.end_time_ft > 0 {
-                cfg.start_time_ft
-            } else {
-                default_start_ft
-            },
-            end_time_ft: if cfg.end_time_ft > 0 {
-                cfg.end_time_ft
-            } else {
-                default_end_ft
-            },
-            ..SeasonConfig::default()
-        }
-    });
-    merged.season_id = cfg.season_id;
-    merged.max_active_challenges = cfg.max_active_challenges;
-    if cfg.max_season_points > 0 {
-        merged.max_season_points = cfg.max_season_points;
-    }
-    if !cfg.season_name.is_empty() {
-        merged.season_name = cfg.season_name.clone();
-    }
-    if cfg.end_time_ft > merged.end_time_ft {
-        merged.start_time_ft = cfg.start_time_ft;
-        merged.end_time_ft = cfg.end_time_ft;
-    }
-    if alias_season_one {
-        catalog.insert(merged.season_id, merged.clone());
-        catalog.insert(1, merged);
-    } else {
-        catalog.insert(merged.season_id, merged);
-    }
-}
-
 pub fn load_seasons_catalog(
     snap: &eve_db::WorldStateSnapshot,
     sde: &eve_sde::SdeRegistry,
@@ -256,34 +148,6 @@ pub fn load_season_config(snap: &eve_db::WorldStateSnapshot) -> SeasonConfig {
         .season_configuration
         .clone()
         .unwrap_or_default()
-}
-
-fn json_bool_flag(v: Option<&serde_json::Value>) -> bool {
-    v.and_then(|x| x.as_bool().or_else(|| x.as_i64().map(|n| n != 0)))
-        .unwrap_or(false)
-}
-
-struct CachedFsdChallengeConditions(Arc<BTreeMap<String, u64>>);
-
-/// Decodes all 33 V24 challenge condition keys and IDs from `res:/staticdata/challengeconditions.fsdbinary`.
-pub fn fsd_challenge_conditions(sde: &eve_sde::SdeRegistry) -> Arc<BTreeMap<String, u64>> {
-    sde.get_or_init_derived::<CachedFsdChallengeConditions>(|| {
-        let mut map = BTreeMap::new();
-        if let Ok(raw) = sde.challenge_conditions() {
-            for (k, v) in raw {
-                let id = v
-                    .get("value")
-                    .and_then(|n| n.as_u64())
-                    .or_else(|| v.as_u64())
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                    .unwrap_or(0);
-                map.insert(k, id);
-            }
-        }
-        CachedFsdChallengeConditions(Arc::new(map))
-    })
-    .0
-    .clone()
 }
 
 /// Evaluates `extra_data` from `seasonManager.process_client_event` against imported `challengeconditions`
@@ -338,142 +202,6 @@ pub fn matches_challenge_conditions(
     true
 }
 
-struct CachedFsdChallenges(Arc<Vec<SeasonalChallengeDef>>);
-
-/// Decodes all 1,210 V24 seasonal challenges from `res:/staticdata/challenges.fsdbinary`.
-pub fn fsd_challenge_definitions(sde: &eve_sde::SdeRegistry) -> Arc<Vec<SeasonalChallengeDef>> {
-    sde.get_or_init_derived::<CachedFsdChallenges>(|| {
-        let cond_catalog = fsd_challenge_conditions(sde);
-        let Ok(raw) = sde.challenges() else {
-            return CachedFsdChallenges(Arc::new(Vec::new()));
-        };
-        let mut parsed: Vec<(i64, serde_json::Value)> = raw
-            .into_iter()
-            .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, v)))
-            .collect();
-        parsed.sort_by_key(|(id, _)| *id);
-        let next_targets: HashSet<i64> = parsed
-            .iter()
-            .filter_map(|(_, v)| v.get("next_challenge").and_then(|n| n.as_i64()).filter(|&n| n > 0))
-            .collect();
-        let defs = parsed
-            .into_iter()
-            .map(|(cid, v)| {
-                let event_type = v
-                    .get("achievement_event_type")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("destroyHostileNPC")
-                    .to_string();
-                let category = v
-                    .get("challenge_category")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("PvE");
-                let disp_id = v.get("display_name_id").and_then(|n| n.as_i64()).unwrap_or(0);
-                let msg_id = v.get("message_text_id").and_then(|n| n.as_i64()).unwrap_or(0);
-                let points = v.get("points_awarded").and_then(|n| n.as_i64()).unwrap_or(0);
-                let max_progress = v.get("max_progress").and_then(|n| n.as_i64()).unwrap_or(1).max(1);
-                let exp_mins = v
-                    .get("expiration_time_minutes")
-                    .and_then(|n| n.as_i64())
-                    .unwrap_or(0);
-                let isk_awarded = v.get("isk_awarded").and_then(|n| n.as_i64()).unwrap_or(0);
-                let next_challenge = v
-                    .get("next_challenge")
-                    .and_then(|n| n.as_i64())
-                    .filter(|&n| n > 0);
-                let active_start = json_bool_flag(v.get("should_be_active_on_season_start"));
-                let no_expire_dt = json_bool_flag(v.get("should_not_expire_at_downtime"));
-                let once_per_season = json_bool_flag(v.get("should_only_appear_once_per_season"));
-                let mut event_conditions = BTreeMap::new();
-                if let Some(conds) = v.get("event_conditions").and_then(|c| c.as_object()) {
-                    for (ck, cv) in conds {
-                        if !cond_catalog.is_empty() && !cond_catalog.contains_key(ck) {
-                            continue;
-                        }
-                        if let Some(arr) = cv.as_array() {
-                            let vals: Vec<i64> = arr.iter().filter_map(|x| x.as_i64()).collect();
-                            if !vals.is_empty() {
-                                event_conditions.insert(ck.clone(), vals);
-                            }
-                        }
-                    }
-                }
-                let reward_type_id = v
-                    .get("reward")
-                    .and_then(|r| r.get("type_id"))
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or(0) as u32;
-                let reward_quantity = v
-                    .get("reward")
-                    .and_then(|r| r.get("amount"))
-                    .and_then(|n| n.as_i64())
-                    .unwrap_or(0) as i32;
-                let client_event_driven = event_type.starts_with("client_");
-                // DERIVED: V24 FSD has no explicit dormancy flag; derive dormancy from
-                // `should_be_active_on_season_start == 0` or being a `next_challenge` target.
-                let is_dormant = !active_start || next_targets.contains(&cid);
-                // DERIVED: challenges.fsdbinary has no per-season binding or localized text table in FSD;
-                // default season_id to 1 and format title from category, challenge ID, and message ID.
-                SeasonalChallengeDef {
-                    challenge_id: cid,
-                    season_id: 1,
-                    event_type,
-                    title: format!("{category} #{cid} (msg:{disp_id})"),
-                    description: format!("msg:{msg_id}"),
-                    points,
-                    max_progress,
-                    client_event_driven,
-                    reward_type_id,
-                    reward_quantity,
-                    is_dormant,
-                    expiration_time_minutes: exp_mins,
-                    isk_awarded,
-                    next_challenge,
-                    should_be_active_on_season_start: active_start,
-                    should_not_expire_at_downtime: no_expire_dt,
-                    should_only_appear_once_per_season: once_per_season,
-                    event_conditions,
-                }
-            })
-            .collect();
-        CachedFsdChallenges(Arc::new(defs))
-    })
-    .0
-    .clone()
-}
-
-struct CachedStarterSeasonalChallenges(Arc<Vec<SeasonalChallengeDef>>);
-
-/// Returns the starter active challenges from `res:/staticdata/challenges.fsdbinary` for `sde`.
-pub fn default_seasonal_challenge_definitions_with_sde(
-    sde: &eve_sde::SdeRegistry,
-) -> Arc<Vec<SeasonalChallengeDef>> {
-    sde.get_or_init_derived::<CachedStarterSeasonalChallenges>(|| {
-        let defs: Vec<SeasonalChallengeDef> = fsd_challenge_definitions(sde)
-            .iter()
-            .filter(|d| !d.is_dormant)
-            .take(4)
-            .cloned()
-            .collect();
-        CachedStarterSeasonalChallenges(Arc::new(defs))
-    })
-    .0
-    .clone()
-}
-
-/// Returns the starter active challenges from `res:/staticdata/challenges.fsdbinary`.
-pub fn default_seasonal_challenge_definitions() -> Vec<SeasonalChallengeDef> {
-    if let Ok(sde) = crate::with_default_sde_db_path(|p| {
-        eve_sde::SdeRegistry::open_progression_resources_only(p)
-    }) {
-        let defs = default_seasonal_challenge_definitions_with_sde(&sde);
-        if !defs.is_empty() {
-            return (*defs).clone();
-        }
-    }
-    Vec::new()
-}
-
 struct CachedFsdCrateLootTables(Arc<BTreeMap<u32, Vec<(u32, i64, f64)>>>);
 
 /// Decodes authentic reward crate loot tables from `res:/staticdata/crates.fsdbinary`.
@@ -523,27 +251,6 @@ pub fn fsd_crate_loot_tables(
     })
     .0
     .clone()
-}
-
-pub fn load_challenge_definitions_with_sde(
-    snap: &eve_db::WorldStateSnapshot,
-    sde: &eve_sde::SdeRegistry,
-) -> Vec<SeasonalChallengeDef> {
-    if !snap.seasons_and_campaigns.challenge_definitions.is_empty() {
-        return snap.seasons_and_campaigns.challenge_definitions.clone();
-    }
-    let fsd = fsd_challenge_definitions(sde);
-    if !fsd.is_empty() {
-        return fsd.to_vec();
-    }
-    default_seasonal_challenge_definitions()
-}
-
-pub fn load_challenge_definitions(snap: &eve_db::WorldStateSnapshot) -> Vec<SeasonalChallengeDef> {
-    if !snap.seasons_and_campaigns.challenge_definitions.is_empty() {
-        return snap.seasons_and_campaigns.challenge_definitions.clone();
-    }
-    default_seasonal_challenge_definitions()
 }
 
 #[cfg(test)] #[path = "season_fsd_tests.rs"] mod season_fsd_tests;

@@ -30,8 +30,8 @@ use std::sync::{Arc, RwLock};
 const STATUS_UNAUTHENTICATED: u32 = STATUS_UNAUTHORIZED;
 const STATUS_PERMISSION_DENIED: u32 = STATUS_FORBIDDEN;
 
-use super::social_corp_fleet::social_corp_projects::{
-    self as corp_projects, CanonicalProjectSpec, SERVER_TRACKED_MATCHERS,
+use super::quasar_social_corp::corp_projects::{
+    self, CanonicalProjectSpec, SERVER_TRACKED_MATCHERS,
 };
 
 fn legacy_serde_type_id() -> u32 {

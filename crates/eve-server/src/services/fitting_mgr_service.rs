@@ -2,7 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::SavedFittingRecord;
+use crate::router::{BoundObjectEntry, ServerContext};
+use eve_db::InventoryFlag;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::TypeId;
+use std::collections::HashMap;
 
 /// V24 `appConst.COMMUNITY_FITTING_CORP = 1000282` (`Community Fittings` NPC corporation),
 /// plus legacy curated community owner ID `1`.

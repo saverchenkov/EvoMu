@@ -35,9 +35,10 @@ pub struct CorpSkillPlanRecord {
     pub milestones: Vec<(u64, String)>,
 }
 
-use super::social_corp_fleet::social_corp_projects::{
-    self as corp_projects, CanonicalProjectSpec,
-};
+#[path = "quasar_corp_projects_ledger.rs"]
+pub mod corp_projects;
+
+use self::corp_projects::CanonicalProjectSpec;
 
 #[derive(Default)]
 pub struct QuasarCorpState {

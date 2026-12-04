@@ -6,11 +6,31 @@
 // parity: rpc:beyonce.CmdBridgeToFleetDeployableBeacon, rpc:beyonce.CmdGroupJumpToFleetDeployableBeacon
 // parity: rpc:beyonce.CmdGroupJumpToFleetModuleBeacon, feat:modules.jump-portal-bridge-rules, feat:navigation.conduit-jump
 
-use super::*;
+use super::{
+    caller_in_space, check_cyno_jammer_for_beacon, cleanup_expired_beacons_and_cycles,
+    consume_or_err, cyno_jammer_state_ticks, cyno_state, distance_ly, drain_expired_beacons,
+    effective_beacon_field_type, effective_jump_drive_consumption_per_ly, err, evaluated_attrs,
+    fleet_of, has_ship_fuel, is_covert_beacon_type, jump_to_fleet_beacon, live_beacon,
+    relocate_caller, relocate_ship, require_same_fleet, resolve_fleet_beacon,
+    resolve_fleet_beacon_or_destroyed, self_immobilizing_cycle, type_attr, ActiveJumpBridge,
+    FleetModuleBeacon, JumpOutcome, ATTR_CAN_JUMP, ATTR_CONDUIT_CONSUMPTION,
+    ATTR_CONSUMPTION_QUANTITY, ATTR_CONSUMPTION_TYPE, ATTR_ENABLE_OPEN_JUMP_PORTAL,
+    ATTR_IS_COVERT, ATTR_IS_INDUSTRIAL_CYNO, ATTR_IS_INDY_CONDUIT_PASSENGER,
+    ATTR_JUMP_DRIVE_CONSUMPTION_TYPE, ATTR_JUMP_DRIVE_RANGE,
+    ATTR_JUMP_DRIVE_TARGET_BEACON_TYPELIST, ATTR_JUMP_FATIGUE_MULTIPLIER,
+    ATTR_JUMP_PORTAL_DURATION, ATTR_JUMP_PORTAL_MASS_FACTOR,
+    ATTR_JUMP_PORTAL_PASSENGER_REQUIRED_ATTR, ATTR_JUMP_THROUGH_FATIGUE_MULTIPLIER,
+};
 use crate::router::notify_registry::{
     OnBridgeModeChange, OnGroupJumpAnchorActivated, OnGroupJumpedPassenger, OnSessionChanged,
 };
-use eve_destiny::MovementMode;
+use crate::router::ServerContext;
+use eve_destiny::{Ball, MovementMode};
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::{AttributeId, TypeId};
+use glam::DVec3;
+use std::collections::HashMap;
 
 pub(super) fn hull_allowed(ctx: &ServerContext, mod_type: &eve_sde::InvType, ship_type: &eve_sde::InvType) -> bool {
     let mut groups = Vec::new();
@@ -340,7 +360,7 @@ pub(crate) async fn bridge_to_resolved_beacon(
     {
         let slot = cyno_state(ctx);
         let mut st = slot.state.write().unwrap_or_else(|e| e.into_inner());
-        super::fitting_cyno_portal::purge_expired_bridges(&mut st, now_reserve);
+        super::purge_expired_bridges(&mut st, now_reserve);
         if st.bridges.contains_key(&ship_id) {
             return Err(err(
                 "JumpBridgeAlreadyActive",

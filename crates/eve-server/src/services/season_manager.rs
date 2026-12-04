@@ -18,13 +18,10 @@ pub const SEASON_STATE_KEY_PREFIX: &str = "season_state:";
 
 pub use eve_db::{CharacterChallenge, CharacterSeasonState};
 
-pub fn load_season_state_from_blobs(snap: &eve_db::WorldStateSnapshot, char_id: i64) -> CharacterSeasonState {
-    snap.seasons_and_campaigns
-        .season_states
-        .get(&char_id)
-        .cloned()
-        .unwrap_or_default()
-}
+pub use crate::services::quasar_progression_extra::season_challenges::{
+    ensure_character_challenges_with_limit, get_character_challenges_for_quasar,
+    get_current_activity_count, load_season_state_from_blobs, sync_character_challenges_with_defs,
+};
 
 pub fn save_season_state_to_blobs(snap: &mut eve_db::WorldStateSnapshot, char_id: i64, state: &CharacterSeasonState) {
     snap.seasons_and_campaigns
@@ -566,131 +563,6 @@ pub fn default_challenge(ch_id: i64, season_id: i64, now_ft: i64) -> CharacterCh
     }
 }
 
-pub fn get_current_activity_count(
-    event_type: &str,
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-) -> i64 {
-    match event_type {
-        "totalMined" | "volumeMined" => snap
-            .mining_ledger
-            .iter()
-            .filter(|e| e.character_id == char_id)
-            .map(|e| e.quantity)
-            .sum::<i64>(),
-        "destroyHostileNPC" => snap
-            .killmails
-            .values()
-            .filter(|k| {
-                k.attacker_character_id == char_id
-                    && k.victim_character_id != 0
-                    && k.victim_character_id != char_id
-                    && !snap.characters.contains_key(&k.victim_character_id)
-                    && !snap.corporations.contains_key(&k.victim_character_id)
-            })
-            .count() as i64,
-        "hackingMiniGameWon" => snap
-            .seasons_and_campaigns
-            .hacking_wins
-            .get(&char_id)
-            .copied()
-            .unwrap_or(0) as i64,
-        "industryJobsCompleted" | "typeManufacturedCount" => snap
-            .industry_jobs
-            .values()
-            .filter(|j| {
-                j.installer_id == char_id
-                    && j.activity_id == 1
-                    && (j.status.eq_ignore_ascii_case("delivered")
-                        || j.status.eq_ignore_ascii_case("completed")
-                        || j.status == "102")
-            })
-            .count() as i64,
-        _ => 0,
-    }
-}
-
-pub fn ensure_character_challenges_with_limit(
-    st: &mut CharacterSeasonState,
-    defs: &[SeasonalChallengeDef],
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-    now_ft: i64,
-    season_end_ft: i64,
-    max_active: usize,
-) -> Vec<(i64, CharacterChallenge)> {
-    let max_active = max_active.max(1);
-    let def_map: HashMap<i64, &SeasonalChallengeDef> = defs.iter().map(|d| (d.challenge_id, d)).collect();
-
-    // Evict already-claimed entries out of active `challenges` into `claimed_challenges` without ever resetting them.
-    let claimed_ids: Vec<i64> = st
-        .challenges
-        .iter()
-        .filter(|(_, c)| c.claimed)
-        .map(|(&cid, _)| cid)
-        .collect();
-    for cid in claimed_ids {
-        if let Some(ch) = st.challenges.remove(&cid) {
-            if def_map.get(&cid).is_some_and(|d| d.should_only_appear_once_per_season) {
-                st.completed_once_per_season_ids.insert(cid);
-            }
-            st.claimed_challenges.insert(cid, ch);
-        }
-    }
-
-    // Evict expired unclaimed non-dormant challenges instead of resetting claimed/one-shot entries in place.
-    let mut expired_ids: Vec<i64> = st
-        .challenges
-        .iter()
-        .filter(|(_, c)| !c.claimed && !c.is_dormant && c.expiration_date > 0 && now_ft >= c.expiration_date)
-        .map(|(&cid, _)| cid)
-        .collect();
-    expired_ids.sort_unstable();
-    for &cid in &expired_ids {
-        st.challenges.remove(&cid);
-        if def_map.get(&cid).is_some_and(|d| d.should_only_appear_once_per_season) {
-            st.completed_once_per_season_ids.insert(cid);
-        }
-    }
-
-    let mut active_count = st
-        .challenges
-        .values()
-        .filter(|c| !c.is_dormant && !c.claimed)
-        .count();
-    let mut newly_inserted: Vec<CharacterChallenge> = Vec::new();
-
-    for allow_expired_reuse in [false, true] {
-        if active_count >= max_active {
-            break;
-        }
-        for def in defs {
-            if active_count >= max_active {
-                break;
-            }
-            if def.is_dormant
-                || st.challenges.contains_key(&def.challenge_id)
-                || st.claimed_challenges.contains_key(&def.challenge_id)
-                || st.completed_once_per_season_ids.contains(&def.challenge_id)
-            {
-                continue;
-            }
-            if !allow_expired_reuse && expired_ids.contains(&def.challenge_id) {
-                continue;
-            }
-            let mut ch = def.to_character_challenge_with_end(st.selected_season_id, now_ft, season_end_ft);
-            ch.baseline_progress = get_current_activity_count(&def.event_type, snap, char_id);
-            newly_inserted.push(ch.clone());
-            st.challenges.insert(def.challenge_id, ch);
-            active_count += 1;
-        }
-    }
-    expired_ids
-        .into_iter()
-        .zip(newly_inserted)
-        .collect()
-}
-
 pub fn ensure_character_challenges(
     st: &mut CharacterSeasonState,
     defs: &[SeasonalChallengeDef],
@@ -727,31 +599,6 @@ pub fn ensure_challenges(st: &mut CharacterSeasonState, now_ft: i64) {
     ensure_challenges_with_defs(st, &defs, now_ft);
 }
 
-pub fn sync_character_challenges_with_defs(
-    st: &mut CharacterSeasonState,
-    defs: &[SeasonalChallengeDef],
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-) {
-    let def_map: HashMap<i64, &SeasonalChallengeDef> = defs.iter().map(|d| (d.challenge_id, d)).collect();
-    for ch in st.challenges.values_mut() {
-        if ch.is_dormant {
-            continue;
-        }
-        let Some(def) = def_map.get(&ch.challenge_id) else {
-            continue;
-        };
-        let current = get_current_activity_count(&def.event_type, snap, char_id);
-        let effective = current.saturating_sub(ch.baseline_progress);
-        if effective > ch.progress {
-            ch.progress = effective.min(ch.max_progress);
-            if ch.progress >= ch.max_progress {
-                ch.completed = true;
-            }
-        }
-    }
-}
-
 pub fn sync_character_challenges(
     st: &mut CharacterSeasonState,
     snap: &eve_db::WorldStateSnapshot,
@@ -759,37 +606,6 @@ pub fn sync_character_challenges(
 ) {
     let defs = load_challenge_definitions(snap);
     sync_character_challenges_with_defs(st, &defs, snap, char_id);
-}
-
-pub fn get_character_challenges_for_quasar(
-    snap: &eve_db::WorldStateSnapshot,
-    sde: Option<&eve_sde::SdeRegistry>,
-    now_ft: i64,
-    char_id: i64,
-) -> Vec<CharacterChallenge> {
-    let mut state = load_season_state_from_blobs(snap, char_id);
-    let defs = match sde {
-        Some(s) => ops::load_localized_challenge_definitions(snap, s),
-        None => load_challenge_definitions(snap),
-    };
-    let (_, default_end_ft) = ops::active_fsd_epoch_window_ft(now_ft);
-    let (season_end_ft, max_active) = match sde {
-        Some(s) => resolve_season_bounds(&state, snap, s, now_ft),
-        None => (default_end_ft, 4),
-    };
-    let _ = ops::fill_and_normalize_character_challenges(
-        &mut state,
-        &defs,
-        snap,
-        char_id,
-        now_ft,
-        season_end_ft,
-        max_active,
-    );
-    sync_character_challenges_with_defs(&mut state, &defs, snap, char_id);
-    let mut list: Vec<_> = state.challenges.into_values().collect();
-    list.sort_by_key(|c| c.challenge_id);
-    list
 }
 
 fn season_config_to_keyval(cfg: &SeasonConfig, defs: &[SeasonalChallengeDef]) -> PyRep {

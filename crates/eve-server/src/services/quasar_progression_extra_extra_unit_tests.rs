@@ -14,7 +14,7 @@ use crate::quasar_gateway::{
 };
 use crate::services::quasar_progression_extra::*;
 use crate::services::quasar_social_corp::QuasarCorpState;
-use crate::services::social_corp_fleet::social_corp_projects;
+use crate::services::quasar_social_corp::corp_projects as social_corp_projects;
 use eve_db::{
     corp_roles,
     CorpProjectRecord, IskCents, WorldRepository,

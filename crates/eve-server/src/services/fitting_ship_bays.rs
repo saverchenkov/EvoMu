@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
-use super::*;
+use super::fitting_containers_ships::{effective_item_unit_volume, set_custom_item_flag_snap};
+use crate::router::ServerContext;
 use crate::services::inventory_fitting::fitting_containers_ships;
+use eve_db::InventoryFlag;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use glam::DVec3;
+use std::collections::HashMap;
 
 #[path = "fitting_ship_bays_store_ops.rs"]
 mod store_ops;

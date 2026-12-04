@@ -7,7 +7,7 @@ use crate::router::{NotificationTarget, ServerContext};
 use crate::services::inventory_fitting::ActiveDbuffEntry;
 use crate::system_actor::SystemHandle;
 use eve_db::lock_rank::{RankedMutex, RANK_LEAF};
-use eve_destiny::{Ball, DamageVector, DVec3, TargetLock};
+use eve_destiny::{Ball, DVec3, TargetLock};
 use eve_dogma::{DogmaItemState, ShipFittingEngine};
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::{attr_ids, InvType, TypeId};
@@ -1486,7 +1486,14 @@ pub fn apply_transient_item_attrs(ctx: &ServerContext, item_id: i64, merged_attr
 pub mod tactical_test_helpers {
     //! Test-only façade over tactical module runtime state (`#1541` Track G2a/G2a-2).
 
-    use super::*;
+    use super::{ActiveEntosisLinkState, ActiveFuelReserveGuard};
+    #[cfg(test)]
+    use super::{
+        fire_lance_warmup_in_ballpark, ActiveWubbleDebuff, ProjectedRemoteAssistance,
+    };
+    use crate::router::ServerContext;
+    #[cfg(test)]
+    use std::sync::Arc;
 
     /// Key scope used by persistence re-key tests (`tag 1` = `instance_id`, `tag 0` = database identity (legacy tag 0)).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

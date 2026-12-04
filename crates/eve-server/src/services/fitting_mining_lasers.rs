@@ -2,7 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use crate::router::{BoundObjectEntry, ServerContext};
+use eve_db::InventoryFlag;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::attr_ids;
+use glam::DVec3;
+use std::collections::HashMap;
 use eve_sde::classification::{classify_slot_flag, SlotKind};
 
 pub(crate) async fn handle_mining_and_deactivate(
