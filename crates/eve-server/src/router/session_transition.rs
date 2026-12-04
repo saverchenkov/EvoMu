@@ -605,6 +605,51 @@ pub fn apply_character_transition_in_snap(
     .map(|(ch, _)| ch)
 }
 
+/// Deserialization view matching `TradeSessionState` JSON schema for owner-note `-73`.
+#[derive(serde::Deserialize)]
+#[allow(dead_code)]
+struct TradeCancelNote {
+    trade_id: i64,
+    station_id: i64,
+    char_a: i64,
+    char_b: i64,
+    items_a: Vec<(i64, i32)>,
+    items_b: Vec<(i64, i32)>,
+    money_a_cents: i64,
+    money_b_cents: i64,
+    accept_a: bool,
+    accept_b: bool,
+    completed: bool,
+    cancelled: bool,
+}
+
+/// Removes open (and already completed/cancelled) `-73` station trade owner-notes involving
+/// `char_id` from `snap`, returning `(trade_id, char_a, char_b)` for each newly cancelled trade.
+pub fn cancel_open_trades_for_character_in_snap(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+) -> Vec<(i64, i64, i64)> {
+    let mut removed = Vec::new();
+    let mut to_remove = Vec::new();
+    for (&nid, note) in &snap.owner_notes {
+        if note.character_id != -73 {
+            continue;
+        }
+        if let Ok(tr) = serde_json::from_str::<TradeCancelNote>(&note.note) {
+            if tr.completed || tr.cancelled {
+                to_remove.push(nid);
+            } else if tr.char_a == char_id || tr.char_b == char_id {
+                to_remove.push(nid);
+                removed.push((tr.trade_id, tr.char_a, tr.char_b));
+            }
+        }
+    }
+    for nid in to_remove {
+        snap.owner_notes.remove(&nid);
+    }
+    removed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_character_transition_in_snap_with_trades(
     snap: &mut WorldStateSnapshot,
@@ -638,9 +683,7 @@ fn apply_character_transition_in_snap_with_trades(
     )?;
 
     let cancelled_trades = if close_active_trades {
-        crate::services::wallet_services_ext::cancel_open_trades_for_character_in_snap(
-            snap, char_id,
-        )
+        cancel_open_trades_for_character_in_snap(snap, char_id)
     } else {
         Vec::new()
     };
@@ -971,7 +1014,7 @@ pub fn emit_on_session_changed(
         )
     }) {
         let in_space = snap_session.station_id.is_none() && snap_session.structure_id.is_none();
-        crate::services::notify_emitters_tournaments_anomalies::emit_update_system_wide_effects_info(
+        (crate::default_teardown_hooks().emit_update_system_wide_effects_info)(
             ctx,
             char_id,
             snap_session.solar_system_id,

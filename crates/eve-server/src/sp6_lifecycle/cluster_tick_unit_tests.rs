@@ -1297,7 +1297,7 @@ fn social_extras_leaf_lock_and_no_nested_world_snapshots_825_838_891_909() {
 
     // 2. `#838` (server half): `prune_offline_fleets_and_channels` and `resolve_notification_recipients`
     // complete cleanly and prune offline fleet/channel members.
-    crate::services::fleet_social::fleet_social_notify::prune_offline_fleets_and_channels(&ctx);
+    crate::services::serverops_cluster::prune_offline_fleets_and_channels(&ctx);
     let recips = ctx.resolve_notification_recipients(&crate::router::NotificationTarget::All);
     assert!(recips.is_empty());
 
