@@ -1985,66 +1985,7 @@ pub fn handle(
     }
 }
 
-/// Breaks a Courier Plastic Wrap item in the hauler's hangar (`feat:contracts.courier-plastic-wrap-break`).
-/// Extracts wrapped items into hauler's hangar, marks the courier contract as Failed,
-/// and transfers escrowed collateral to contract issuer via `fail_courier_contract`.
-pub fn break_courier_plastic_wrap(
-    snap: &mut eve_db::WorldStateSnapshot,
-    char_id: i64,
-    wrap_id: i64,
-    now_unix: u64,
-) -> Result<(i64, i64, Vec<i64>), BridgeRpcError> {
-    let Some(wrap_item) = snap.items.get(&wrap_id).cloned() else {
-        return Err(rpc_err("ItemNotFound", format!("Plastic Wrap {wrap_id} not found")));
-    };
-    let can_break = wrap_item.type_id == 3468
-        && (wrap_item.owner_id == char_id
-            || has_corp_contract_role(snap, char_id, wrap_item.owner_id, now_unix));
-    if !can_break {
-        return Err(rpc_err("InvalidPlasticWrap", format!("Item {wrap_id} is not a Courier Plastic Wrap accessible to {char_id}")));
-    }
-    let ch_opt = snap.characters.get(&char_id);
-    let char_loc = ch_opt.and_then(|c| c.station_id.or(c.structure_id));
-    let char_ship = ch_opt.map(|c| c.active_ship_id).filter(|&id| id > 0);
-    if char_loc != Some(wrap_item.location_id) && char_ship != Some(wrap_item.location_id) {
-        return Err(rpc_err("CustomInfo", format!("Must be docked at location or in ship {} where Plastic Wrap {wrap_id} is located", wrap_item.location_id)));
-    }
-    let cid_opt = snap.contracts.values().find(|c| {
-        c.contract_type == "Courier"
-            && c.status == "InProgress"
-            && (c.acceptor_id == Some(char_id)
-                || c.acceptor_id.is_some_and(|aid| {
-                    aid == wrap_item.owner_id && has_corp_contract_role(snap, char_id, aid, now_unix)
-                }))
-            && c.item_ids.iter().any(|iid| snap.items.get(iid).is_some_and(|it| it.location_id == wrap_id))
-    }).map(|c| (c.contract_id, c.issuer_id, c.acceptor_id.unwrap_or(char_id), c.item_ids.clone()));
-    let Some((cid, issuer_id, acceptor_owner_id, item_ids)) = cid_opt else {
-        return Err(rpc_err("ContractNotFound", format!("No active InProgress courier contract found for Plastic Wrap {wrap_id}")));
-    };
-    snap.fail_courier_contract(cid, now_unix);
-    let target_flag = if snap.items.contains_key(&wrap_item.location_id) {
-        InventoryFlag::Cargo
-    } else if snap.corporations.contains_key(&acceptor_owner_id) {
-        InventoryFlag::CorpDeliveries
-    } else {
-        InventoryFlag::Hangar
-    };
-    let mut transferred_ids = Vec::new();
-    for iid in &item_ids {
-        if let Some(it) = snap.items.get_mut(iid) {
-            if it.owner_id != acceptor_owner_id {
-                transferred_ids.push(*iid);
-            }
-            it.owner_id = acceptor_owner_id;
-            it.location_id = wrap_item.location_id;
-            it.flag = target_flag;
-            it.version += 1;
-        }
-    }
-    snap.strip_ship_cosmetics(&transferred_ids);
-    snap.remove_system_cleanup_item(wrap_id);
-    Ok((cid, issuer_id, item_ids))
-}
+pub use crate::services::inventory_fitting::fitting_saved_multifit::break_courier_plastic_wrap;
 
 /// Resolves all due expired contracts (`Outstanding` / `InProgress` with `expiration_unix <= now_unix`)
 /// and emits `OnContractExpired`, `OnContractFailed`, `OnContractCompleted`, `OnAccountChange`, and

@@ -44,6 +44,28 @@ use eve_proto::{
 use glam::DVec3;
 use std::sync::{Arc, RwLock};
 
+/// SDE group names whose published types are sovereignty structures (`Sovereignty Hub` and
+/// `Territorial Claim Unit`). Type IDs are read from the SDE so unpublished QA/test hubs are
+/// excluded automatically.
+pub const SOV_STRUCTURE_GROUP_NAMES: [&str; 2] = ["Sovereignty Hub", "Territorial Claim Unit"];
+
+/// Published SDE types in the sovereignty-structure groups.
+pub fn sov_structure_type_ids(
+    sde: &eve_sde::SdeRegistry,
+) -> std::collections::BTreeSet<eve_sde::TypeId> {
+    let groups: std::collections::BTreeSet<u32> = sde
+        .groups
+        .values()
+        .filter(|g| SOV_STRUCTURE_GROUP_NAMES.contains(&g.name.as_str()))
+        .map(|g| g.group_id)
+        .collect();
+    sde.types
+        .values()
+        .filter(|t| t.published && groups.contains(&t.group_id))
+        .map(|t| t.type_id)
+        .collect()
+}
+
 /// SDE type ID for Mercenary Den (`85230`).
 pub use crate::services::quasar_sov_mercden::TYPE_MERCENARY_DEN;
 /// SDE type ID for Infomorph Decryption Key (`85746`).

@@ -271,7 +271,7 @@ pub(super) async fn handle_mission_complete_action(
             .unwrap_or(1.0);
         // NPC corporations charge 0% LP tax; independent 11% NPC-corp (or player-corp) ISK
         // taxation for base reward and time-bonus wallet journal entries (>= 100_000 ISK
-        // threshold for NPC corps) is applied right below by `lp_store::record_lp_reward_log`.
+        // threshold for NPC corps) is applied right below by `record_lp_reward_log`.
         let credited_lp = ((lp_reward.max(0) as f64) * lp_mult).round() as i64;
 
         let mut reward_journal: Option<(IskCents, IskCents)> = None;
@@ -292,7 +292,7 @@ pub(super) async fn handle_mission_complete_action(
             if credited_lp > 0 {
                 let lp_entry = ch.loyalty_points.entry(corp_id).or_insert(0);
                 *lp_entry = lp_entry.saturating_add(credited_lp);
-                if corp_id == crate::services::lp_store_catalog::PARAGON_CORP_ID && is_player_corporation(&ctx.sde, ch.corporation_id) {
+                if corp_id == crate::services::quasar_fleet_navigation_services::PARAGON_CORP_ID && is_player_corporation(&ctx.sde, ch.corporation_id) {
                     let c_lp = snap.corp_lp_balances.entry((ch.corporation_id, corp_id)).or_insert(0);
                     *c_lp = c_lp.saturating_add(credited_lp);
                 }
@@ -318,7 +318,7 @@ pub(super) async fn handle_mission_complete_action(
             );
             snap.wallet_journal_timestamps.insert(jid2, now);
         }
-        crate::services::lp_store::record_lp_reward_log(
+        crate::services::pve_dungeon_runtime::actions::record_lp_reward_log(
             snap,
             char_id,
             corp_id,

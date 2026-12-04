@@ -128,26 +128,9 @@ pub(crate) fn can_bid_match_seller_station(
     (jumps as i64) <= meta.range
 }
 
-pub(crate) fn is_structure_market_online(snap: &eve_db::WorldStateSnapshot, structure_id: i64) -> bool {
-    let Some(st) = snap.structures.get(&structure_id) else { return true };
-    if !crate::services::station_structure::structure_lifecycle::is_operational(&st.state)
-        || st.state == "HullReinforced"
-        || !st.quantum_core_installed
-        || st.fuel_blocks == 0
-    {
-        return false;
-    }
-    if !matches!(st.type_id, 35826 | 35827 | 35833 | 35834 | 35836 | 40340 | 47512..=47516) {
-        return false;
-    }
-    snap.items.values().any(|item| {
-        item.location_id == structure_id
-            && item.type_id == 35_892
-            && (164..=171).contains(&(item.flag as u16))
-            && snap.module_online_states.get(&item.item_id).copied().unwrap_or(true)
-            && item.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
-    })
-}
+pub(crate) use crate::services::structure_profile_services::is_structure_market_online;
+#[cfg(test)]
+pub(crate) use crate::services::structure_profile_services::resolve_structure_broker_rate;
 
 /// Checks whether `char_id` can view market orders at `location_id` (`#553`):
 /// NPC stations always return `true`; Upwell structures enforce online market service,
@@ -167,30 +150,6 @@ pub(crate) fn can_caller_view_upwell_market_orders(
         location_id,
         Some(now_unix),
     )
-}
-
-pub(crate) fn resolve_structure_broker_rate(snap: &eve_db::WorldStateSnapshot, structure_id: i64) -> f64 {
-    let nid = -(1_000_000_000_000_i64.saturating_add(structure_id.abs()));
-    if let Some(note) = snap.owner_notes.get(&nid) {
-        if let Ok(map) = serde_json::from_str::<HashMap<u8, f64>>(&note.note) {
-            if let Some(&owner_rate) = map.get(&0) {
-                if owner_rate.is_finite() && owner_rate >= 0.0 {
-                    return 0.005 + owner_rate.clamp(0.0, 1.0);
-                }
-            }
-        }
-    }
-    if let Some(&bps) = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap)
-        .access_profiles
-        .get(&structure_id)
-        .and_then(|p| {
-            p.service_settings
-                .get(&crate::services::structure_profile_services::SETTING_MARKET_TAX)
-        })
-    {
-        return 0.005 + (bps.max(0) as f64 / 10_000.0).clamp(0.0, 1.0);
-    }
-    0.015
 }
 
 pub(crate) fn structure_owner_broker_share_with_pilot(
