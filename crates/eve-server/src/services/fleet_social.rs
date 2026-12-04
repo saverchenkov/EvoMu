@@ -102,13 +102,7 @@ pub(crate) fn is_in_fleet_boost_scope(
     }
 }
 
-pub(crate) fn is_bookmark_expired_in_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    bookmark_id: i64,
-    now_unix: u64,
-) -> bool {
-    snap.bookmark_expiries.get(&bookmark_id).is_some_and(|&exp| exp > 0 && now_unix >= exp)
-}
+pub(crate) use crate::services::agents_missions::agents_missions_warp::is_bookmark_expired_in_snap;
 
 pub(crate) fn is_bookmark_expired(ctx: &ServerContext, bookmark_id: i64, now_unix: u64) -> bool {
     ctx.db.with_snapshot(|snap| is_bookmark_expired_in_snap(snap, bookmark_id, now_unix))

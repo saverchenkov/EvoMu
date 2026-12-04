@@ -33,17 +33,7 @@ pub(crate) fn shared_bookmark_corp_id(
         .or_else(|| snap.characters.get(&bm.owner_id).map(|c| c.corporation_id))
 }
 
-pub(crate) fn has_corp_bookmark_admin_role(
-    snap: &eve_db::WorldStateSnapshot,
-    _session: &SessionState,
-    char_id: i64,
-    corp_id: i64,
-) -> bool {
-    let (is_ceo, role) = snap.effective_corp_roles_at_db(corp_id, char_id, None, 0);
-    is_ceo
-        || corp_roles::has_role(role, corp_roles::ROLE_DIRECTOR)
-        || corp_roles::has_role(role, corp_roles::ROLE_PERSONNEL_MANAGER)
-}
+pub(crate) use crate::services::agents_missions::agents_missions_warp::has_corp_bookmark_admin_role;
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};
 
