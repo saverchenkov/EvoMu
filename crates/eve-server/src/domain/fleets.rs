@@ -4,7 +4,11 @@
 //! `/characters/{character_id}/fleet`).
 
 use super::DomainError;
+use crate::router::session_transition::{
+    check_session_change_timer_active, record_session_change_timer,
+};
 use crate::router::ServerContext;
+use crate::services::cluster_macho_misc_services::is_character_online;
 use eve_db::{
     ChatChannelRecord, FleetMemberRecord, FleetRecord, FleetRole, FleetSquadRecord,
     FleetWingRecord,
@@ -745,7 +749,7 @@ pub fn invite_fleet_member(
 
     let (target_online, target_in_fleet) = if input.enforce_online_and_capacity_checks {
         (
-            crate::services::character_contacts::is_character_online(ctx, invitee_id),
+            is_character_online(ctx, invitee_id),
             ctx.db.with_snapshot(|snap| {
                 snap.fleets.values().any(|f| {
                     f.members.contains(&invitee_id) || f.member_details.contains_key(&invitee_id)
@@ -942,7 +946,7 @@ pub fn accept_fleet_invite(
             "No active fleet invitation found or invitation expired",
         ));
     }
-    if crate::services::space_destiny::check_session_change_timer_active(
+    if check_session_change_timer_active(
         ctx,
         char_id,
         input.now_unix,
@@ -1081,7 +1085,7 @@ pub fn accept_fleet_invite(
     }
 
     let sys_id = input.current_solar_system_id.unwrap_or(char_sys_id);
-    crate::services::space_destiny::record_session_change_timer(
+    record_session_change_timer(
         ctx,
         char_id,
         input.now_unix,
@@ -1204,7 +1208,7 @@ pub fn move_fleet_member(
 
             if input.enforce_session_change_timer
                 && input.caller_char_id == Some(target_id)
-                && crate::services::space_destiny::check_session_change_timer_active(
+                && check_session_change_timer_active(
                     ctx,
                     target_id,
                     input.now_unix,
@@ -1292,7 +1296,7 @@ pub fn move_fleet_member(
 
     let self_moved = input.caller_char_id == Some(target_id);
     if self_moved && input.enforce_session_change_timer {
-        crate::services::space_destiny::record_session_change_timer(
+        record_session_change_timer(
             ctx,
             target_id,
             input.now_unix,

@@ -11,8 +11,9 @@ use eve_sde::classification::{
 };
 use std::collections::HashMap;
 
+pub use crate::domain::mail::is_blocked_by;
 pub use crate::services::fleet_social::fleet_social_persistence::{
-    is_blocked_by, label_ids_from_mask, label_mask_from_ids, sync_char_contacts_to_db,
+    label_ids_from_mask, label_mask_from_ids, sync_char_contacts_to_db,
 };
 
 #[path = "character_contacts_helpers.rs"]

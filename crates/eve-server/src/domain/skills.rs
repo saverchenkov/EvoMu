@@ -5,13 +5,9 @@
 use crate::domain::DomainError;
 use crate::formulas::sp_for_skill_level;
 use crate::router::{NotificationTarget, ServerContext};
-use crate::services::character_skills::{
-    alpha_skill_cap_for_character, check_skill_type_prerequisites, effective_character_attributes,
-    validate_published_skill_type,
-};
 use crate::services::jump_clone_names::{
-    emit_server_skills_changed, emit_server_skills_removed, skill_queue_entry_duration_with_attrs,
-    skill_queue_rowset,
+    alpha_skill_cap_for_character, effective_character_attributes, emit_server_skills_changed,
+    emit_server_skills_removed, skill_queue_entry_duration_with_attrs, skill_queue_rowset,
 };
 use eve_db::{SkillHistoryEntry, TrainedSkillRecord, WorldRepository, WorldStateSnapshot};
 use eve_sde::{attr_ids, TypeId};
@@ -59,14 +55,60 @@ pub struct ApplyFreeSkillPointsResult {
     pub remaining_free_sp: f64,
 }
 
-fn rpc_err_to_domain(err: eve_proto::BridgeRpcError) -> DomainError {
-    match err.code.as_str() {
-        "InvalidSkillType" | "InvalidSkillPointAmount" => {
-            DomainError::invalid_input(err.code, err.message)
-        }
-        "CharacterNotFound" | "SkillNotFound" => DomainError::not_found(err.code, err.message),
-        _ => DomainError::precondition_failed(err.code, err.message),
+/// Validates that `skill_type_id` exists in `sde` as a published skill (`category_id == 16`).
+pub fn validate_published_skill_type(
+    sde: &eve_sde::SdeRegistry,
+    skill_type_id: TypeId,
+) -> Result<&eve_sde::InvType, DomainError> {
+    let Some(skill_type) = sde.types.get(&skill_type_id) else {
+        return Err(DomainError::invalid_input(
+            "InvalidSkillType",
+            format!("Skill type {skill_type_id} not found in SDE"),
+        ));
+    };
+    if skill_type.category_id != eve_sde::classification::cat_ids::SKILL || !skill_type.published {
+        return Err(DomainError::invalid_input(
+            "InvalidSkillType",
+            format!("Type {skill_type_id} is not a published skill (category 16)"),
+        ));
     }
+    Ok(skill_type)
+}
+
+/// Checks all 6 Dogma prerequisite skill slots of `skill_type` against `level_lookup`.
+pub fn check_skill_type_prerequisites<F>(
+    skill_type: &eve_sde::InvType,
+    level_lookup: F,
+) -> Result<(), DomainError>
+where
+    F: Fn(TypeId) -> u8,
+{
+    for (skill_attr, level_attr) in eve_dogma::REQUIRED_SKILL_ATTR_IDS
+        .into_iter()
+        .zip(eve_dogma::REQUIRED_SKILL_LEVEL_ATTR_IDS)
+    {
+        if let Some(&req_skill_f) = skill_type.default_attributes.get(&skill_attr) {
+            let req_skill_id = req_skill_f as TypeId;
+            if req_skill_id > 0 {
+                let req_lvl = skill_type
+                    .default_attributes
+                    .get(&level_attr)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .max(1.0) as u8;
+                if level_lookup(req_skill_id) < req_lvl {
+                    return Err(DomainError::precondition_failed(
+                        "SkillPrerequisiteNotMet",
+                        format!(
+                            "Skill {} (type {}) requires prerequisite skill {req_skill_id} at level {req_lvl}",
+                            skill_type.name, skill_type.type_id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reconciles `snap.skill_queues` for `char_id` after `skill_type_id` is updated to
@@ -380,7 +422,7 @@ pub fn apply_free_skill_points_to_skill(
             "Requested free skill points to apply must be finite and positive",
         ));
     }
-    let skill_type = validate_published_skill_type(&ctx.sde, skill_type_id).map_err(rpc_err_to_domain)?;
+    let skill_type = validate_published_skill_type(&ctx.sde, skill_type_id)?;
     let rank = skill_type
         .default_attributes
         .get(&attr_ids::SKILL_TIME_CONSTANT)
@@ -418,8 +460,7 @@ pub fn apply_free_skill_points_to_skill(
                     .get(&req_skill_id)
                     .map(|s| s.level)
                     .unwrap_or(0)
-            })
-            .map_err(rpc_err_to_domain)?;
+            })?;
             let max_lvl = if ch_snap.clone_grade <= 1 {
                 alpha_skill_cap_for_character(&ctx.sde, ch_snap.race_id, skill_type_id)
             } else {
