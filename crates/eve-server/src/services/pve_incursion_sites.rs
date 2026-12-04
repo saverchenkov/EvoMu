@@ -16,7 +16,6 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::{SdeRegistry, SolarSystemId};
 use glam::DVec3;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -177,20 +176,7 @@ pub use eve_db::{
 
 pub use crate::services::pve_incursion_lifecycle::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IncursionSystemEffects {
-    pub constellation_id: ConstellationId,
-    pub effect_type_id: u32,
-    pub influence: f64,
-    pub cyno_jammed: bool,
-    pub shield_penalty: f64,
-    pub armor_penalty: f64,
-    pub capacitor_penalty: f64,
-    pub damage_penalty: f64,
-    pub resistance_penalty: f64,
-    pub bounty_penalty: f64,
-    pub lp_penalty: f64,
-}
+pub use crate::router::binding::binding_helpers::IncursionSystemEffects;
 
 pub fn get_sansha_encounter_composition(
     boss_ball_id: i64,

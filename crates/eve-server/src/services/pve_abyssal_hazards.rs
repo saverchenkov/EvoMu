@@ -10,9 +10,8 @@ use crate::services::pve_special_sites::read_abyssal_state;
 use crate::services::pve_special_sites_abyssal::AbyssalWeatherKind;
 use eve_proto::BridgeRpcError;
 use eve_sde::classification::is_abyssal_system as sde_is_abyssal_system;
-use eve_sde::{AttributeId, SolarSystemId, TypeId};
+use eve_sde::{SolarSystemId, TypeId};
 use glam::DVec3;
-use std::collections::HashMap;
 
 type CharacterId = i64;
 type ItemId = i64;
@@ -589,58 +588,7 @@ pub(crate) fn dark_weather_midpocket_turret_mult(
     .unwrap_or(1.0)
 }
 
-/// Declaratively applies Abyssal weather modifiers to an evaluated ship attribute map without mutating persisted
-/// item snapshots.
-pub fn apply_abyssal_weather_to_ship_attrs(
-    weather: AbyssalWeatherKind,
-    penalty_pct: f64,
-    bonus_pct: f64,
-    attrs: &mut HashMap<AttributeId, f64>,
-) {
-    let pen = penalty_pct / 100.0;
-    let bon = bonus_pct / 100.0;
-    let range_mult = (1.0 - pen).max(0.1);
-    let mut modify_attr = |aid: AttributeId, mult: f64, is_res_pen: bool| {
-        if let Some(val) = attrs.get_mut(&aid) {
-            *val = if is_res_pen {
-                (*val * (1.0 + pen)).clamp(0.0, 1.0)
-            } else {
-                *val * mult
-            };
-        }
-    };
-    match weather {
-        AbyssalWeatherKind::Electrical => {
-            modify_attr(271, 1.0, true);
-            modify_attr(267, 1.0, true);
-            modify_attr(113, 1.0, true);
-            modify_attr(55, (1.0 - bon).max(0.1), false);
-        }
-        AbyssalWeatherKind::Dark => {
-            modify_attr(37, 1.0 + bon, false);
-            modify_attr(54, range_mult, false);
-            modify_attr(158, range_mult, false);
-        }
-        AbyssalWeatherKind::Exotic => {
-            modify_attr(273, 1.0, true);
-            modify_attr(269, 1.0, true);
-            modify_attr(109, 1.0, true);
-            modify_attr(564, 1.0 + bon, false);
-        }
-        AbyssalWeatherKind::Firestorm => {
-            modify_attr(265, 1.0 + bon, false);
-            modify_attr(274, 1.0, true);
-            modify_attr(270, 1.0, true);
-            modify_attr(110, 1.0, true);
-        }
-        AbyssalWeatherKind::Gamma => {
-            modify_attr(263, 1.0 + bon, false);
-            modify_attr(272, 1.0, true);
-            modify_attr(268, 1.0, true);
-            modify_attr(111, 1.0, true);
-        }
-    }
-}
+pub use crate::router::binding::binding_helpers::apply_abyssal_weather_to_ship_attrs;
 
 pub(crate) fn is_spatial_hazard_cloud_type(tid: TypeId) -> bool {
     matches!(
