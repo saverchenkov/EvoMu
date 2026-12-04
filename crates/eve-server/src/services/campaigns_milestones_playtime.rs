@@ -37,100 +37,10 @@ fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     }
 }
 
-pub fn load_milestone_state(
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-) -> Option<CharacterMilestoneState> {
-    snap.seasons_and_campaigns
-        .milestone_playtime
-        .get(&char_id)
-        .cloned()
-}
-
-pub fn save_milestone_state(
-    snap: &mut eve_db::WorldStateSnapshot,
-    char_id: i64,
-    state: &CharacterMilestoneState,
-) {
-    snap.seasons_and_campaigns
-        .milestone_playtime
-        .insert(char_id, state.clone());
-}
-
-/// Updates persistent accumulated play time on character logon.
-/// Offline gaps while `active_session == false` are never counted as played time.
-pub fn record_milestone_logon(
-    snap: &mut eve_db::WorldStateSnapshot,
-    char_id: i64,
-    now_unix: u64,
-) -> CharacterMilestoneState {
-    let mut state = match load_milestone_state(snap, char_id) {
-        Some(mut existing) => {
-            if existing.active_session && existing.last_activity_unix > 0 {
-                existing.accumulated_playtime_secs = existing
-                    .accumulated_playtime_secs
-                    .saturating_add(now_unix.saturating_sub(existing.last_activity_unix));
-            }
-            existing.last_activity_unix = now_unix;
-            existing.active_session = true;
-            existing
-        }
-        None => CharacterMilestoneState {
-            first_logon_unix: now_unix,
-            last_activity_unix: now_unix,
-            accumulated_playtime_secs: 0,
-            active_session: true,
-        },
-    };
-    if state.first_logon_unix == 0 {
-        state.first_logon_unix = now_unix;
-    }
-    save_milestone_state(snap, char_id, &state);
-    state
-}
-
-/// Flushes elapsed active-session playtime up to `now_unix` and pauses milestone
-/// accumulation so offline time after disconnect/logoff/eviction is never counted.
-pub fn pause_milestone_playtime_in_snap(
-    snap: &mut eve_db::WorldStateSnapshot,
-    char_id: i64,
-    now_unix: u64,
-) {
-    crate::quasar_gateway::isolate_side_effect(
-        "campaigns_milestones_playtime.pause_milestone_playtime_in_snap",
-        || {
-            let Some(mut existing) = load_milestone_state(snap, char_id) else {
-                return;
-            };
-            if existing.active_session {
-                if existing.last_activity_unix > 0 {
-                    existing.accumulated_playtime_secs = existing
-                        .accumulated_playtime_secs
-                        .saturating_add(now_unix.saturating_sub(existing.last_activity_unix));
-                }
-                existing.last_activity_unix = now_unix;
-                existing.active_session = false;
-                save_milestone_state(snap, char_id, &existing);
-            }
-        },
-    );
-}
-
-/// Persistently flushes and pauses accumulated milestone playtime for `char_id`.
-pub fn pause_milestone_playtime(
-    db: &eve_db::WorldRepository,
-    char_id: i64,
-    now_unix: u64,
-) {
-    crate::quasar_gateway::isolate_side_effect(
-        "campaigns_milestones_playtime.pause_milestone_playtime",
-        || {
-            db.with_mut_snapshot(|snap| {
-                pause_milestone_playtime_in_snap(snap, char_id, now_unix);
-            });
-        },
-    );
-}
+pub use crate::services::serverops_cluster::{
+    load_milestone_state, pause_milestone_playtime, pause_milestone_playtime_in_snap,
+    record_milestone_logon, save_milestone_state,
+};
 
 /// Resolves the active daily login campaign for `char_id` from per-character enrollment,
 /// scheduled campaign state in SQLite, or the V24 SDE catalog (`seasonalcampaignsloginrewards.fsdbinary`).

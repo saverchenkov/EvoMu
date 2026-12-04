@@ -685,6 +685,17 @@ pub fn populate_shipcaster_balls_with_sde(
     }
 }
 
+pub fn is_character_online(ctx: &ServerContext, target_char_id: i64) -> bool {
+    let uid_opt = ctx
+        .db
+        .with_snapshot(|snap| snap.characters.get(&target_char_id).map(|c| c.user_id));
+    uid_opt.is_some_and(|uid| {
+        ctx.db
+            .get_online_session(uid)
+            .is_some_and(|os| os.character_id == Some(target_char_id))
+    })
+}
+
 pub fn get_or_create_offered_load_slot(
     ctx: &ServerContext,
     char_id: i64,
@@ -706,7 +717,7 @@ pub fn get_or_create_offered_load_slot(
     });
     let online_count = chars_in_sys
         .into_iter()
-        .filter(|&cid| crate::services::character_contacts::is_character_online(ctx, cid))
+        .filter(|&cid| is_character_online(ctx, cid))
         .count();
 
     if online_count >= cap {
@@ -730,7 +741,7 @@ pub fn get_or_create_offered_load_slot(
             });
             sys_chars
                 .into_iter()
-                .filter(|&cid| crate::services::character_contacts::is_character_online(ctx, cid))
+                .filter(|&cid| is_character_online(ctx, cid))
                 .count()
         });
         let alt_sys = adj_systems[0];

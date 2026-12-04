@@ -73,54 +73,9 @@ pub(crate) fn industry_acl_fault(err: BridgeRpcError) -> RpcFault {
 pub const ATTR_BLUEPRINT_ME: u16 = 1112;
 pub const ATTR_BLUEPRINT_TE: u16 = 1113;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
-pub struct IndustryJobCostMeta {
-    pub eiv_isk: f64,
-    pub system_cost_index: f64,
-    pub structure_cost_modifier: f64,
-    pub base_job_cost_isk: f64,
-    pub facility_tax_rate: f64,
-    pub facility_tax_isk: f64,
-    pub scc_surcharge_isk: f64,
-    #[serde(default)]
-    pub alpha_clone_tax_isk: f64,
-    pub total_cost_isk: f64,
-    #[serde(default)]
-    pub decryptor_type_id: Option<TypeId>,
-    #[serde(default)]
-    pub product_type_id: TypeId,
-    #[serde(default)]
-    pub invented_runs: i32,
-    #[serde(default)]
-    pub invented_me: f64,
-    #[serde(default)]
-    pub invented_te: f64,
-    #[serde(default)]
-    pub inv_prob: f64,
-    #[serde(default)]
-    pub use_corp: bool,
-    #[serde(default)]
-    pub owner_id: i64,
-    #[serde(default)]
-    pub paused_at_unix: Option<u64>,
-    #[serde(default)]
-    pub blueprint_original_flag: Option<eve_db::InventoryFlag>,
-    /// Consumed BOM quantities recorded in `i64` so multi-run jobs above `i32::MAX` never truncate.
-    #[serde(default)]
-    pub consumed_materials: Vec<(TypeId, i64)>,
-    #[serde(default)]
-    pub blueprint_location_id: i64,
-    #[serde(default)]
-    pub output_location_id: i64,
-    #[serde(default)]
-    pub location_id: i64,
-    #[serde(default)] pub output_flag: Option<eve_db::InventoryFlag>,
-    #[serde(default)] pub ready_before_offline: bool,
-    #[serde(default)]
-    pub completed_unix: Option<u64>,
-    #[serde(default)]
-    pub completed_character_id: Option<i64>,
-}
+pub use crate::services::notify_emitters_character_services::{
+    job_cost_note_id, load_job_cost_meta, save_job_cost_meta, IndustryJobCostMeta,
+};
 
 #[path = "industry_facilities_bps_helpers.rs"]
 mod industry_facilities_bps_helpers;
@@ -218,41 +173,6 @@ pub fn save_facility_taxes(
             },
         );
     }
-}
-
-pub fn job_cost_note_id(job_id: i64) -> i64 {
-    -(2_000_000_000_000_i64.saturating_add(job_id.abs()))
-}
-
-pub fn save_job_cost_meta(
-    snap: &mut eve_db::WorldStateSnapshot,
-    job_id: i64,
-    meta: &IndustryJobCostMeta,
-) {
-    let nid = job_cost_note_id(job_id);
-    if let Ok(js) = serde_json::to_string(meta) {
-        snap.owner_notes.insert(
-            nid,
-            eve_db::OwnerNoteRecord {
-                note_id: nid,
-                character_id: -3,
-                item_id: job_id,
-                label: format!("ind_job_cost:{job_id}"),
-                note: js,
-                timestamp_unix: 0,
-            },
-        );
-    }
-}
-
-pub fn load_job_cost_meta(
-    snap: &eve_db::WorldStateSnapshot,
-    job_id: i64,
-) -> Option<IndustryJobCostMeta> {
-    let nid = job_cost_note_id(job_id);
-    snap.owner_notes
-        .get(&nid)
-        .and_then(|n| serde_json::from_str::<IndustryJobCostMeta>(&n.note).ok())
 }
 
 pub use crate::services::industry_pi::industry_rigs::*;

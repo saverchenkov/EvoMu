@@ -13,10 +13,12 @@ use eve_sde::TypeId;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::industry_facilities_bps::{
-    compute_industry_job_pause_transition, load_job_cost_meta,
-    resolve_facility_modifiers_and_system, IndustryJobCostMeta,
+    compute_industry_job_pause_transition, load_job_cost_meta, IndustryJobCostMeta,
 };
 use super::pi_helpers;
+pub(crate) use crate::services::notify_emitters_character_services::{
+    emit_industry_job, has_corp_monitor_access_in_snap,
+};
 
 pub fn solar_system_jump_distance(ctx: &ServerContext, from_sys: u32, to_sys: u32) -> Option<u32> {
     if from_sys == to_sys {
@@ -185,44 +187,6 @@ fn verify_corp_industry_job_read_access_fault(
         )));
     }
     Ok(())
-}
-
-/// Returns `true` when `char_id` is an active member of player corporation `target_corp_id`
-/// in `snap` and holds CEO status or any role bit in `required_roles` from authoritative DB state.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn has_corp_monitor_access_in_snap(
-    ctx: &ServerContext,
-    snap: &eve_db::WorldStateSnapshot,
-    session: Option<&SessionState>,
-    char_id: i64,
-    target_corp_id: i64,
-    location_id: Option<i64>,
-    required_roles: u64,
-    now_unix: u64,
-) -> bool {
-    if eve_db::is_npc_corporation(&ctx.sde, target_corp_id) {
-        return false;
-    }
-    let char_corp = match session {
-        Some(sess) => caller_corp_id_db_first(snap, sess, char_id),
-        None => snap
-            .characters
-            .get(&char_id)
-            .map(|c| c.corporation_id)
-            .unwrap_or(0),
-    };
-    if char_corp != target_corp_id {
-        return false;
-    }
-    let Some(corp) = snap.corporations.get(&target_corp_id) else {
-        return false;
-    };
-    if eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
-        return false;
-    }
-    let (is_ceo, caller_roles) =
-        snap.effective_corp_roles_at_db(target_corp_id, char_id, location_id, now_unix);
-    is_ceo || (caller_roles & required_roles) != 0
 }
 
 /// Returns `true` when `char_id` is an active member of player corporation `target_corp_id`
@@ -444,43 +408,6 @@ pub(crate) fn restore_blueprint_flag(
         Some(f) if f != InventoryFlag::Locked && f != InventoryFlag::None => f,
         _ if meta.use_corp && bp_owner_id == meta.owner_id => InventoryFlag::CorpSAG1,
         _ => InventoryFlag::Hangar,
-    }
-}
-
-pub(crate) fn emit_industry_job(
-    ctx: &ServerContext,
-    char_id: i64,
-    owner_id: i64,
-    job_id: i64,
-    bp_iid: i64,
-    status: i64,
-    runs: i64,
-) {
-    use crate::router::NotificationTarget;
-    let eff_owner = if owner_id > 0 { owner_id } else { char_id };
-    ctx.emit_typed(
-        NotificationTarget::Character(char_id),
-        crate::router::notify_registry::OnIndustryJob {
-            job_id,
-            owner_id: eff_owner,
-            blueprint_id: bp_iid,
-            installer_id: char_id,
-            status,
-            successful_runs: runs,
-        },
-    );
-    if status == 1 {
-        let fac_sys = ctx.db.with_snapshot(|snap| {
-            snap.industry_jobs.get(&job_id).and_then(|j| {
-                resolve_facility_modifiers_and_system(ctx, snap, j.facility_id)
-                    .map(|fac| fac.solar_system_id)
-            })
-        });
-        if let Some(sys_id) = fac_sys {
-            crate::services::notify_emitters_tournaments_anomalies::emit_system_activity_updated(
-                ctx, sys_id,
-            );
-        }
     }
 }
 

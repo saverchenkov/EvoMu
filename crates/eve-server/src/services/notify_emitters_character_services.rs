@@ -21,9 +21,579 @@ use crate::router::slash_registry::{
 #[cfg(test)]
 use crate::router::slash_registry::parse_slash_invocation;
 use crate::router::{NotificationTarget, ServerContext};
+use eve_db::{UserFastCheckoutState, WorldRepository, WorldStateSnapshot};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
-use std::collections::HashMap;
+use eve_proto::{BridgeRpcError, ItemQty, PyRep};
+use eve_sde::classification::is_solar_system_id;
+use eve_sde::TypeId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct IndustryJobCostMeta {
+    pub eiv_isk: f64,
+    pub system_cost_index: f64,
+    pub structure_cost_modifier: f64,
+    pub base_job_cost_isk: f64,
+    pub facility_tax_rate: f64,
+    pub facility_tax_isk: f64,
+    pub scc_surcharge_isk: f64,
+    #[serde(default)]
+    pub alpha_clone_tax_isk: f64,
+    pub total_cost_isk: f64,
+    #[serde(default)]
+    pub decryptor_type_id: Option<TypeId>,
+    #[serde(default)]
+    pub product_type_id: TypeId,
+    #[serde(default)]
+    pub invented_runs: i32,
+    #[serde(default)]
+    pub invented_me: f64,
+    #[serde(default)]
+    pub invented_te: f64,
+    #[serde(default)]
+    pub inv_prob: f64,
+    #[serde(default)]
+    pub use_corp: bool,
+    #[serde(default)]
+    pub owner_id: i64,
+    #[serde(default)]
+    pub paused_at_unix: Option<u64>,
+    #[serde(default)]
+    pub blueprint_original_flag: Option<eve_db::InventoryFlag>,
+    /// Consumed BOM quantities recorded in `i64` so multi-run jobs above `i32::MAX` never truncate.
+    #[serde(default)]
+    pub consumed_materials: Vec<(TypeId, i64)>,
+    #[serde(default)]
+    pub blueprint_location_id: i64,
+    #[serde(default)]
+    pub output_location_id: i64,
+    #[serde(default)]
+    pub location_id: i64,
+    #[serde(default)]
+    pub output_flag: Option<eve_db::InventoryFlag>,
+    #[serde(default)]
+    pub ready_before_offline: bool,
+    #[serde(default)]
+    pub completed_unix: Option<u64>,
+    #[serde(default)]
+    pub completed_character_id: Option<i64>,
+}
+
+pub fn job_cost_note_id(job_id: i64) -> i64 {
+    -(2_000_000_000_000_i64.saturating_add(job_id.abs()))
+}
+
+pub fn save_job_cost_meta(
+    snap: &mut WorldStateSnapshot,
+    job_id: i64,
+    meta: &IndustryJobCostMeta,
+) {
+    let nid = job_cost_note_id(job_id);
+    if let Ok(js) = serde_json::to_string(meta) {
+        snap.owner_notes.insert(
+            nid,
+            eve_db::OwnerNoteRecord {
+                note_id: nid,
+                character_id: -3,
+                item_id: job_id,
+                label: format!("ind_job_cost:{job_id}"),
+                note: js,
+                timestamp_unix: 0,
+            },
+        );
+    }
+}
+
+pub fn load_job_cost_meta(
+    snap: &WorldStateSnapshot,
+    job_id: i64,
+) -> Option<IndustryJobCostMeta> {
+    let nid = job_cost_note_id(job_id);
+    snap.owner_notes
+        .get(&nid)
+        .and_then(|n| serde_json::from_str::<IndustryJobCostMeta>(&n.note).ok())
+}
+
+/// Returns `true` when `char_id` is an active member of player corporation `target_corp_id`
+/// in `snap` and holds CEO status or any role bit in `required_roles` from authoritative DB state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn has_corp_monitor_access_in_snap(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    session: Option<&SessionState>,
+    char_id: i64,
+    target_corp_id: i64,
+    location_id: Option<i64>,
+    required_roles: u64,
+    now_unix: u64,
+) -> bool {
+    let _ = session;
+    if eve_db::is_npc_corporation(&ctx.sde, target_corp_id) {
+        return false;
+    }
+    let char_corp = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.corporation_id)
+        .filter(|&id| id > 0)
+        .unwrap_or(0);
+    if char_corp != target_corp_id {
+        return false;
+    }
+    let Some(corp) = snap.corporations.get(&target_corp_id) else {
+        return false;
+    };
+    if eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
+        return false;
+    }
+    let (is_ceo, caller_roles) =
+        snap.effective_corp_roles_at_db(target_corp_id, char_id, location_id, now_unix);
+    is_ceo || (caller_roles & required_roles) != 0
+}
+
+fn resolve_industry_facility_solar_system(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    facility_id: i64,
+) -> Option<u32> {
+    if let Some(st) = snap.structures.get(&facility_id) {
+        if st.state == "Destroyed" {
+            return None;
+        }
+        return Some(st.solar_system_id);
+    }
+    if let Some(it) = snap.items.get(&facility_id) {
+        if matches!(
+            it.type_id,
+            35825 | 35826 | 35827 | 35835 | 35836 | 47512..=47516
+        ) {
+            let sys_id = if is_solar_system_id(&ctx.sde, it.location_id) {
+                it.location_id as u32
+            } else {
+                snap.structures
+                    .get(&facility_id)
+                    .or_else(|| snap.structures.get(&it.location_id))
+                    .map(|s| s.solar_system_id)
+                    .or_else(|| ctx.sde.location_solar_system(it.location_id))
+                    .or_else(|| snap.characters.get(&it.owner_id).map(|c| c.solar_system_id))
+                    .or_else(|| {
+                        snap.characters
+                            .characters_by_corporation(it.owner_id)
+                            .next()
+                            .map(|c| c.solar_system_id)
+                    })
+                    .or_else(|| snap.characters.range(..).next().map(|(_, c)| c.solar_system_id))
+                    .unwrap_or(0)
+            };
+            return Some(sys_id);
+        }
+    }
+    if let Some(station) = ctx.sde.stations.get(&facility_id) {
+        return Some(station.solar_system_id);
+    }
+    for sys in ctx.sde.solar_systems.values() {
+        if sys.stations.iter().any(|s| s.station_id == facility_id) {
+            return Some(sys.solar_system_id);
+        }
+    }
+    None
+}
+
+pub(crate) fn emit_industry_job(
+    ctx: &ServerContext,
+    char_id: i64,
+    owner_id: i64,
+    job_id: i64,
+    bp_iid: i64,
+    status: i64,
+    runs: i64,
+) {
+    let eff_owner = if owner_id > 0 { owner_id } else { char_id };
+    ctx.emit_typed(
+        NotificationTarget::Character(char_id),
+        crate::router::notify_registry::OnIndustryJob {
+            job_id,
+            owner_id: eff_owner,
+            blueprint_id: bp_iid,
+            installer_id: char_id,
+            status,
+            successful_runs: runs,
+        },
+    );
+    if status == 1 {
+        let fac_sys = ctx.db.with_snapshot(|snap| {
+            snap.industry_jobs
+                .get(&job_id)
+                .and_then(|j| resolve_industry_facility_solar_system(ctx, snap, j.facility_id))
+        });
+        if let Some(sys_id) = fac_sys {
+            crate::services::notify_emitters_tournaments_anomalies::emit_system_activity_updated(
+                ctx, sys_id,
+            );
+        }
+    }
+}
+
+pub fn load_mutes_from_db(db: &WorldRepository) -> HashMap<u32, (u64, String)> {
+    db.with_snapshot(|snap| {
+        snap.quasar_state_blobs
+            .get("quasar_chat_mutes")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default()
+    })
+}
+
+pub fn save_mutes_to_db_unlocked(db: &WorldRepository, mutes: &HashMap<u32, (u64, String)>) {
+    if mutes.is_empty() {
+        let has_key =
+            db.with_snapshot(|snap| snap.quasar_state_blobs.contains_key("quasar_chat_mutes"));
+        if has_key {
+            let _ = db.try_with_mut_snapshot(|snap| {
+                snap.quasar_state_blobs.remove("quasar_chat_mutes");
+                Ok::<(), String>(())
+            });
+        }
+        return;
+    }
+    if let Ok(json) = serde_json::to_string(mutes) {
+        let already = db.with_snapshot(|snap| {
+            snap.quasar_state_blobs
+                .get("quasar_chat_mutes")
+                .is_some_and(|s| s == &json)
+        });
+        if !already {
+            let _ = db.try_with_mut_snapshot(|snap| {
+                snap.quasar_state_blobs
+                    .insert("quasar_chat_mutes".into(), json);
+                Ok::<(), String>(())
+            });
+        }
+    }
+}
+
+pub fn get_user_fast_checkout_state(ctx: &ServerContext, user_id: u64) -> UserFastCheckoutState {
+    ctx.db.with_snapshot(|snap| {
+        snap.seasons_and_campaigns
+            .fast_checkout_states
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default()
+    })
+}
+
+pub fn save_user_fast_checkout_state(
+    ctx: &ServerContext,
+    user_id: u64,
+    state: &UserFastCheckoutState,
+) {
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.seasons_and_campaigns
+            .fast_checkout_states
+            .insert(user_id, state.clone());
+    });
+}
+
+pub fn set_user_fast_checkout_enabled(ctx: &ServerContext, user_id: u64, enabled: bool) {
+    ctx.db.with_mut_snapshot(|snap| {
+        let st = snap
+            .seasons_and_campaigns
+            .fast_checkout_states
+            .entry(user_id)
+            .or_default();
+        st.enabled = enabled;
+    });
+}
+
+/// Default daily login campaign ID from `res:/staticdata/seasonalcampaignsloginrewards.fsdbinary`
+/// (campaign `2261`: Capsuleer Day XXI, 30-day track with Alpha and Omega item rewards).
+pub const DEFAULT_LOGIN_CAMPAIGN_ID: i64 = 2261;
+
+/// Default daily reward turnover time in seconds past 00:00:00 UTC (11:00:00 EVE downtime).
+pub const DEFAULT_SEASONAL_TURNOVER_SECS: u32 = 11 * 3_600;
+
+/// Formats daily reward turnover seconds-from-midnight as `%H:%M:%S` per V24 `loginrewards/common/const.pyj` (`TIME_STRING_FORMAT`).
+pub fn format_turnover_hms(turnover_secs: u32) -> String {
+    let s = turnover_secs % 86_400;
+    format!("{:02}:{:02}:{:02}", s / 3_600, (s % 3_600) / 60, s % 60)
+}
+
+/// Parses a `%H:%M:%S` daily turnover string into seconds past 00:00:00 UTC.
+pub fn parse_turnover_hms(hms: &str) -> Option<u32> {
+    let parts: Vec<&str> = hms.trim().split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let hh: u32 = parts[0].parse().ok()?;
+    let mm: u32 = parts[1].parse().ok()?;
+    let ss: u32 = parts[2].parse().ok()?;
+    if hh >= 24 || mm >= 60 || ss >= 60 {
+        return None;
+    }
+    Some(hh * 3_600 + mm * 60 + ss)
+}
+
+/// Reward entry decoded from `res:/staticdata/seasonalcampaignsloginrewards.fsdbinary`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdeLoginRewardEntry {
+    pub type_id: u32,
+    pub quantity: u32,
+    pub tier: u32,
+    pub blueprint_runs: Option<u32>,
+    pub blueprint_material_level: Option<u32>,
+    pub blueprint_productivity_level: Option<u32>,
+    pub redeemed_expiry_days: Option<u32>,
+    pub is_auto_injected_booster_or_skin: bool,
+    pub overlay_texture_path: Option<String>,
+}
+
+/// Campaign definition decoded from `res:/staticdata/seasonalcampaignsloginrewards.fsdbinary`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdeLoginCampaign {
+    pub campaign_id: i64,
+    pub campaign_name_id: u32,
+    pub auto_claim: bool,
+    pub retro_claim: bool,
+    pub window_header_background: Option<String>,
+    pub alpha_rewards: BTreeMap<u32, SdeLoginRewardEntry>,
+    pub omega_rewards: BTreeMap<u32, SdeLoginRewardEntry>,
+}
+
+impl SdeLoginCampaign {
+    /// Total reward track length derived from the SDE campaign's reward tables.
+    pub fn track_length(&self) -> i64 {
+        self.alpha_rewards.len().max(self.omega_rewards.len()) as i64
+    }
+}
+
+struct CachedSdeLoginCampaigns(Arc<BTreeMap<i64, SdeLoginCampaign>>);
+
+fn parse_reward_map(val: Option<&serde_json::Value>) -> BTreeMap<u32, SdeLoginRewardEntry> {
+    let mut out = BTreeMap::new();
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (day_str, r) in obj {
+        let Ok(day_idx) = day_str.parse::<u32>() else {
+            continue;
+        };
+        let Some(type_id) = r.get("typeID").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+            continue;
+        };
+        let quantity = r
+            .get("quantity")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| {
+                ItemQty::try_from_u64(v)
+                    .and_then(ItemQty::try_into_stack_i32)
+                    .ok()
+            })
+            .and_then(|q| u32::try_from(q).ok())
+            .unwrap_or(1);
+        let tier = r
+            .get("tier")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32)
+            .unwrap_or(0);
+        out.insert(
+            day_idx,
+            SdeLoginRewardEntry {
+                type_id,
+                quantity,
+                tier,
+                blueprint_runs: r
+                    .get("blueprintRuns")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok()),
+                blueprint_material_level: r
+                    .get("blueprintMaterialLevel")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32),
+                blueprint_productivity_level: r
+                    .get("blueprintProductivityLevel")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32),
+                redeemed_expiry_days: r
+                    .get("redeemedExpiryDays")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32),
+                is_auto_injected_booster_or_skin: r
+                    .get("isAutoInjectedBoosterOrSkin")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    != 0,
+                overlay_texture_path: r
+                    .get("overlayTexturePath")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            },
+        );
+    }
+    out
+}
+
+pub fn get_sde_login_campaigns(sde: &eve_sde::SdeRegistry) -> Arc<BTreeMap<i64, SdeLoginCampaign>> {
+    sde.get_or_init_derived::<CachedSdeLoginCampaigns>(|| {
+        let mut map = BTreeMap::new();
+        if let Ok(raw) = sde.load_cfsd_nested("res:/staticdata/seasonalcampaignsloginrewards.fsdbinary") {
+            for (cid_str, val) in raw {
+                let Ok(campaign_id) = cid_str.parse::<i64>() else {
+                    continue;
+                };
+                let campaign_name_id = val
+                    .get("campaignName")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32)
+                    .unwrap_or(0);
+                let auto_claim = val.get("autoClaim").and_then(|v| v.as_u64()).unwrap_or(0) != 0;
+                let retro_claim = val.get("retroClaim").and_then(|v| v.as_u64()).unwrap_or(0) != 0;
+                let window_header_background = val
+                    .get("windowHeaderBackground")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let alpha_rewards = parse_reward_map(val.get("alphaRewards"));
+                let omega_rewards = parse_reward_map(val.get("omegaRewards"));
+                map.insert(
+                    campaign_id,
+                    SdeLoginCampaign {
+                        campaign_id,
+                        campaign_name_id,
+                        auto_claim,
+                        retro_claim,
+                        window_header_background,
+                        alpha_rewards,
+                        omega_rewards,
+                    },
+                );
+            }
+        }
+        CachedSdeLoginCampaigns(Arc::new(map))
+    })
+    .0
+    .clone()
+}
+
+pub(crate) const COSMETICS_UI_STATE_KEY: i64 = -7_700_002;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkinLicenseEntry {
+    pub skin_id: u32,
+    pub license_type_id: u32,
+    pub activated_at_unix: u64,
+    /// `None` = permanent licence.
+    pub expires_at_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredLinkRecord {
+    pub owner_char_id: i64,
+    pub name: String,
+    /// Opaque client payload, stored verbatim and returned unchanged.
+    pub data: PyRep,
+    #[serde(default)]
+    pub hash: String,
+    #[serde(default)]
+    pub setting_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonalCampaignSchedule {
+    pub campaign_id: i64,
+    pub start_unix: u64,
+    pub end_unix: u64,
+    #[serde(default)]
+    pub turnover_secs: u32,
+}
+
+mod claimed_days_by_char_campaign_serde {
+    use super::*;
+    use serde::ser::SerializeMap;
+
+    pub fn serialize<S: serde::Serializer>(
+        map: &HashMap<(i64, i64), Vec<u64>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_map(Some(map.len()))?;
+        for (&(char_id, campaign_id), days) in map {
+            s.serialize_entry(&format!("{char_id}:{campaign_id}"), days)?;
+        }
+        s.end()
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<(i64, i64), Vec<u64>>, D::Error> {
+        let raw = HashMap::<String, Vec<u64>>::deserialize(deserializer)?;
+        let mut out = HashMap::with_capacity(raw.len());
+        for (k, days) in raw {
+            if let Some((c_str, camp_str)) = k.split_once(':') {
+                if let (Ok(char_id), Ok(campaign_id)) = (c_str.parse::<i64>(), camp_str.parse::<i64>()) {
+                    out.insert((char_id, campaign_id), days);
+                }
+            } else if let Ok(char_id) = k.parse::<i64>() {
+                out.insert((char_id, DEFAULT_LOGIN_CAMPAIGN_ID), days);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CosmeticsUiExtendedState {
+    pub skin_license_entries: HashMap<i64, Vec<SkinLicenseEntry>>,
+    pub next_link_id: i64,
+    pub overview_presets: HashMap<i64, StoredLinkRecord>,
+    pub shared_settings: HashMap<i64, StoredLinkRecord>,
+    pub achievements_by_char: HashMap<i64, Vec<i64>>,
+    pub achievement_counters_by_char: HashMap<i64, HashMap<String, i64>>,
+    pub contextual_offer_events: HashMap<i64, Vec<(String, i64, u64)>>,
+    pub nes_intro_skipped: HashMap<i64, u64>,
+    pub opened_crates: HashMap<i64, u64>,
+    pub claimed_crate_loot: HashMap<i64, Vec<i64>>,
+    pub claimed_milestones: HashMap<i64, Vec<i64>>,
+    #[serde(default)]
+    pub characters_warped: Vec<i64>,
+    #[serde(default, with = "claimed_days_by_char_campaign_serde")]
+    pub login_campaign_claimed_days: HashMap<(i64, i64), Vec<u64>>,
+    #[serde(default)]
+    pub last_login_reward_claim_day_by_char: HashMap<i64, u64>,
+    #[serde(default)]
+    pub seasonal_claimed_days: HashMap<i64, Vec<u64>>,
+    #[serde(default)]
+    pub active_login_campaign_id: Option<i64>,
+    #[serde(default)]
+    pub active_seasonal_campaign_id: Option<i64>,
+    #[serde(default)]
+    pub active_seasonal_schedule: Option<SeasonalCampaignSchedule>,
+    #[serde(default)]
+    pub seasonal_claim_history: HashMap<i64, BTreeMap<i64, Vec<(i64, u8)>>>,
+    #[serde(default)]
+    pub milestone_logons: HashMap<i64, u64>,
+    #[serde(default)]
+    pub community_track_qa_mode: bool,
+    #[serde(default)]
+    pub client_telemetry_events: Vec<String>,
+    #[serde(default)]
+    pub browser_lockdown: bool,
+    #[serde(default)]
+    pub browser_default_home_page: Option<String>,
+    #[serde(default)]
+    pub browser_flagged_sites: Vec<String>,
+}
+
+pub fn load_cosmetics_ui_state(snap: &WorldStateSnapshot) -> CosmeticsUiExtendedState {
+    snap.item_custom_names
+        .get(&COSMETICS_UI_STATE_KEY)
+        .and_then(|raw| serde_json::from_str::<CosmeticsUiExtendedState>(raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_cosmetics_ui_state(snap: &mut WorldStateSnapshot, state: &CosmeticsUiExtendedState) {
+    if let Ok(json) = serde_json::to_string(state) {
+        snap.item_custom_names.insert(COSMETICS_UI_STATE_KEY, json);
+    }
+}
 
 /// Emits `OnModuleAttributeChange` (8-arg V24 `StateManager.OnModuleAttributeChange`)
 /// and, when the item resides inside a ship/container (`loc_id > 0 && loc_id != owner_id`),
@@ -376,7 +946,7 @@ fn can_query_industry_monitor_div(
     let required_roles = eve_db::corp_roles::ROLE_DIRECTOR
         | eve_db::corp_roles::ROLE_FACTORY_MANAGER
         | div_bits;
-    crate::services::industry_pi::has_corp_monitor_access_in_snap(
+    has_corp_monitor_access_in_snap(
         ctx,
         snap,
         None,
@@ -877,10 +1447,10 @@ pub(crate) fn dispatch_achievements_slash(
     let target_cid = parts.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(caller_cid);
     ctx.quasar_gateway.progression.achievements.clear_character(target_cid as u32);
     ctx.db.with_mut_snapshot(|snap| {
-        let mut ext = crate::services::cosmetics_ui_ops::load_cosmetics_ui_state(snap);
+        let mut ext = load_cosmetics_ui_state(snap);
         ext.achievements_by_char.remove(&target_cid);
         ext.achievement_counters_by_char.remove(&target_cid);
-        crate::services::cosmetics_ui_ops::save_cosmetics_ui_state(snap, &ext);
+        save_cosmetics_ui_state(snap, &ext);
     });
     ctx.emit_typed(NotificationTarget::Character(target_cid), OnAchievementsReset {});
     Ok(PyRep::keyval([
@@ -933,7 +1503,7 @@ pub(crate) fn dispatch_chatban_slash(
         mutes.insert(cid_u32, (expiry_unix, reason));
         mutes.clone()
     };
-    crate::services::quasar_social_chat::save_mutes_to_db(&ctx.db, &mutes_snapshot);
+    save_mutes_to_db_unlocked(&ctx.db, &mutes_snapshot);
     if is_perm {
         ctx.emit_typed(NotificationTarget::Character(target_cid), OnCharacterPermanentlyBanned {});
     } else {
@@ -971,7 +1541,7 @@ pub(crate) fn dispatch_chatunban_slash(
             mutes.remove(&cid_u32);
             mutes.clone()
         };
-        crate::services::quasar_social_chat::save_mutes_to_db(&ctx.db, &mutes_snapshot);
+        save_mutes_to_db_unlocked(&ctx.db, &mutes_snapshot);
     }
     ctx.emit_typed(NotificationTarget::Character(target_cid), OnCharacterUnbanned {});
     Ok(PyRep::keyval([
@@ -1003,7 +1573,7 @@ pub(crate) fn dispatch_campaign_slash(
             None if caller_cid > 0 => caller_cid,
             None => return Err(BridgeRpcError { code: "InvalidSlashArguments".into(), message: "character_id is required when no character is selected".into(), client_error: None }),
         };
-        let sde_campaigns = crate::services::campaigns_and_milestones::get_sde_login_campaigns(&ctx.sde);
+        let sde_campaigns = get_sde_login_campaigns(&ctx.sde);
         if !sde_campaigns.is_empty() && !sde_campaigns.contains_key(&campaign_id) {
             return Err(BridgeRpcError { code: "CampaignNotFound".into(), message: format!("Login campaign {campaign_id} not found in SDE seasonalcampaignsloginrewards"), client_error: None });
         }
@@ -1018,13 +1588,6 @@ pub(crate) fn dispatch_campaign_slash(
         ]));
     }
     if sub.eq_ignore_ascii_case("seasonal") {
-        use crate::services::campaigns_and_milestones::{
-            format_turnover_hms, get_sde_login_campaigns, parse_turnover_hms,
-            DEFAULT_SEASONAL_TURNOVER_SECS,
-        };
-        use crate::services::cosmetics_ui_ops::{
-            load_cosmetics_ui_state, save_cosmetics_ui_state, SeasonalCampaignSchedule,
-        };
         if parts.get(1).is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("stop")) {
             ctx.db.with_mut_snapshot(|snap| {
                 let mut ext = load_cosmetics_ui_state(snap);
@@ -1146,9 +1709,9 @@ pub(crate) fn dispatch_fastcheckout_slash(
         .with_snapshot(|s| s.characters.get(&caller_cid).map(|c| c.user_id))
         .unwrap_or(0);
     if uid > 0 {
-        let prev = crate::services::fast_checkout_and_activity::get_user_fast_checkout_state(ctx, uid).enabled;
+        let prev = get_user_fast_checkout_state(ctx, uid).enabled;
         if prev != enabled {
-            crate::services::fast_checkout_and_activity::set_user_fast_checkout_enabled(ctx, uid, enabled);
+            set_user_fast_checkout_enabled(ctx, uid, enabled);
             emit_fast_checkout_enabled_changed(ctx, uid, enabled);
         }
     }
@@ -1240,7 +1803,7 @@ fn exec_advancetime_sync(
     // (`dispatch_advancetime_slash`) also invokes `fast_forward_and_sync_space_clock` so live
     // `SystemActor` capacitor/shield and HUD stay synced.
     ctx.advance_secs_without_sim_clock_rebase(secs);
-    crate::services::space_destiny::clear_session_change_timer(ctx, target_cid);
+    crate::router::session_transition::clear_session_change_timer(ctx, target_cid);
     let rep = PyRep::keyval([
         ("command", PyRep::String(inv.raw.to_string())),
         ("characterID", PyRep::Integer(target_cid)),
@@ -1512,7 +2075,7 @@ pub(crate) fn dispatch_completeindustry_slash(
         matched
             .into_iter()
             .map(|(jid, installer_id, bp_iid, runs)| {
-                let owner_id = crate::services::industry_pi::load_job_cost_meta(snap, jid)
+                let owner_id = load_job_cost_meta(snap, jid)
                     .map(|m| m.owner_id)
                     .filter(|&id| id > 0)
                     .unwrap_or(installer_id);
@@ -1521,11 +2084,11 @@ pub(crate) fn dispatch_completeindustry_slash(
             .collect()
     });
     for (jid, installer_id, owner_id, bp_iid, runs) in &completed_jobs {
-        crate::services::industry_pi::emit_industry_job(
+        emit_industry_job(
             ctx, *installer_id, *owner_id, *jid, *bp_iid, 3, *runs as i64,
         );
         if target_cid != *installer_id {
-            crate::services::industry_pi::emit_industry_job(
+            emit_industry_job(
                 ctx, target_cid, *owner_id, *jid, *bp_iid, 3, *runs as i64,
             );
         }
@@ -1557,7 +2120,7 @@ pub(crate) fn dispatch_cleartimers_slash(
         });
     }
     let now_unix = ctx.now_unix();
-    crate::services::space_destiny::clear_session_change_timer(ctx, target_cid);
+    crate::router::session_transition::clear_session_change_timer(ctx, target_cid);
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&target_cid) {
             ch.last_clone_jump_unix = 0;

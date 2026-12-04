@@ -14,9 +14,46 @@
 use crate::router::ServerContext;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Character slots per account in V24 (three characters per account).
 const ACCOUNT_CHARACTER_SLOTS: i64 = 3;
+
+/// Private JSON side-store key in `item_custom_names`.
+pub(crate) const CHARACTER_LIFECYCLE_STORE_KEY: i64 = -10_000_005;
+
+/// DERIVED: delay between `PrepareCharacterForDelete` and an allowed `DeleteCharacter`.
+/// The live value is not present in the client or SDE; 10 hours is an assumption.
+pub const BIOMASS_DELAY_SECS: u64 = 10 * 3_600;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LifecycleStore {
+    /// characterID -> unix time the delete was prepared.
+    #[serde(default)]
+    pub delete_prepared_unix: HashMap<i64, u64>,
+    /// userID -> validation toggle state (`charUnboundMgr.ToggleValidation`).
+    #[serde(default)]
+    pub validation_toggled_by_user: HashMap<u64, bool>,
+}
+
+pub fn load_lifecycle_store(snap: &eve_db::WorldStateSnapshot) -> LifecycleStore {
+    snap.item_custom_names
+        .get(&CHARACTER_LIFECYCLE_STORE_KEY)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default()
+}
+
+pub fn is_character_delete_pending(snap: &eve_db::WorldStateSnapshot, char_id: i64) -> bool {
+    load_lifecycle_store(snap).delete_prepared_unix.contains_key(&char_id)
+}
+
+pub fn save_lifecycle_store(snap: &mut eve_db::WorldStateSnapshot, store: &LifecycleStore) {
+    if let Ok(json) = serde_json::to_string(store) {
+        snap.item_custom_names
+            .insert(CHARACTER_LIFECYCLE_STORE_KEY, json);
+    }
+}
 
 fn unix_to_filetime(unix_secs: u64) -> i64 {
     (unix_secs as i64 + 11_644_473_600).saturating_mul(10_000_000)
@@ -54,7 +91,7 @@ pub fn get_character_selection_data(
     ])]);
     let (training_details, rows, wars) = ctx.db.with_snapshot(|snap| {
         let store = super::account_services::load_store(snap);
-        let lifecycle_store = super::character_lifecycle::load_store(snap);
+        let lifecycle_store = load_lifecycle_store(snap);
         let mct_slots: Vec<u64> = snap
             .cluster_and_runtime
             .mct_slots
@@ -165,11 +202,7 @@ pub fn get_character_selection_data(
             let delete_prepare_dt = lifecycle_store
                 .delete_prepared_unix
                 .get(&c.character_id)
-                .map(|&prep| {
-                    PyRep::Integer(unix_to_filetime(
-                        prep.saturating_add(super::character_lifecycle::BIOMASS_DELAY_SECS),
-                    ))
-                })
+                .map(|&prep| PyRep::Integer(unix_to_filetime(prep.saturating_add(BIOMASS_DELAY_SECS))))
                 .unwrap_or(PyRep::None);
             rows.push(PyRep::keyval([
                 ("characterID", PyRep::Integer(c.character_id)),

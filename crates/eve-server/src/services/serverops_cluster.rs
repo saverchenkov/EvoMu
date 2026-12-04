@@ -7,12 +7,398 @@
 use crate::router::{NotificationTarget, ServerContext};
 use super::wallet_services_ext::{save_json_note, sweep_expired_raffles};
 use super::wallet_serverops::process_due_automatic_bills;
-use eve_db::{MarketHistoryDayRecord, WorldStateSnapshot};
+use eve_db::{CharacterMilestoneState, MarketHistoryDayRecord, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{is_solar_system_id, is_void_system};
-use eve_sde::SolarSystemId;
-use std::collections::{BTreeSet, HashMap};
+use eve_sde::{SolarSystemId, TypeId};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Rolling 28-day window used for EVE Online System Cost Index calculation (`Manufacturing.md:88`).
+pub const INDUSTRY_COST_INDEX_WINDOW_SECS: u64 = 28 * 86_400;
+
+/// Idle System Cost Index (`1.0%`) matching `compute_canonical_system_cost_index` when no 28-day jobs exist.
+pub const BASELINE_SYSTEM_COST_INDEX: f64 = 0.01;
+
+const ESI_INDUSTRY_ACTIVITIES: [&str; 6] = [
+    "manufacturing",
+    "researching_time_efficiency",
+    "researching_material_efficiency",
+    "copying",
+    "invention",
+    "reaction",
+];
+
+/// Computes EVE's rolling 28-day square-root System Cost Index (`sqrt(sys_work / universe_work)`)
+/// across all SDE solar systems and active facility systems, matching `compute_canonical_system_cost_index`.
+pub fn compute_industry_system_cost_indices(
+    sde: &eve_sde::SdeRegistry,
+    snap: &WorldStateSnapshot,
+    now_unix: u64,
+) -> Vec<serde_json::Value> {
+    let cutoff = now_unix.saturating_sub(INDUSTRY_COST_INDEX_WINDOW_SECS);
+    let mut sys_work: BTreeMap<u32, BTreeMap<&'static str, u64>> = BTreeMap::new();
+    let mut total_activity_work: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for j in snap.industry_jobs.values() {
+        if j.status.eq_ignore_ascii_case("Cancelled")
+            || j.status.eq_ignore_ascii_case("Reverted")
+        {
+            continue;
+        }
+        if j.start_unix > 0 && j.start_unix < cutoff {
+            continue;
+        }
+        let Some(sid) = sde
+            .stations
+            .get(&j.facility_id)
+            .map(|st| st.solar_system_id)
+            .or_else(|| snap.structures.get(&j.facility_id).map(|s| s.solar_system_id))
+        else {
+            continue;
+        };
+        let activity = match j.activity_id {
+            1 => "manufacturing",
+            3 => "researching_time_efficiency",
+            4 => "researching_material_efficiency",
+            5 => "copying",
+            8 => "invention",
+            9 | 11 => "reaction",
+            _ => continue,
+        };
+        // Canonical System Cost Index (`compute_canonical_system_cost_index`): aggregates job duration_seconds over 28d.
+        let work = j.duration_seconds;
+        if work == 0 {
+            continue;
+        }
+        *sys_work.entry(sid).or_default().entry(activity).or_insert(0) += work;
+        *total_activity_work.entry(activity).or_insert(0) += work;
+    }
+
+    let all_sids: BTreeSet<u32> = sde
+        .solar_systems
+        .keys()
+        .copied()
+        .chain(sys_work.keys().copied())
+        .collect();
+
+    all_sids
+        .into_iter()
+        .map(|sid| {
+            let acts = sys_work.get(&sid);
+            let cost_indices: Vec<serde_json::Value> = ESI_INDUSTRY_ACTIVITIES
+                .iter()
+                .map(|&activity| {
+                    let total = total_activity_work.get(activity).copied().unwrap_or(0);
+                    let work = acts.and_then(|m| m.get(activity).copied()).unwrap_or(0);
+                    // DERIVED: floor/ceiling clamp (0.001 to 0.50) matches `compute_canonical_system_cost_index` (`0.01` when idle).
+                    let cost_index = if total > 0 && work > 0 {
+                        ((work as f64) / (total as f64)).sqrt().clamp(0.001, 0.50)
+                    } else {
+                        BASELINE_SYSTEM_COST_INDEX
+                    };
+                    serde_json::json!({
+                        "activity": activity,
+                        "cost_index": cost_index,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "solar_system_id": sid as i64,
+                "cost_indices": cost_indices,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn unix_to_filetime_ticks(unix_secs: u64) -> i64 {
+    eve_db::WallFileTime::from_unix_secs_saturating(unix_secs).as_ticks()
+}
+
+pub(crate) fn resolve_station_solar_system(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    station_id: i64,
+) -> Option<u32> {
+    if let Some(st) = snap.structures.get(&station_id) {
+        return Some(st.solar_system_id);
+    }
+    if let Some(st) = ctx.sde.stations.get(&station_id) {
+        return Some(st.solar_system_id);
+    }
+    for sys in ctx.sde.solar_systems.values() {
+        if sys.stations.iter().any(|s| s.station_id == station_id) {
+            return Some(sys.solar_system_id);
+        }
+    }
+    None
+}
+
+/// Resolves `(solar_system_id, constellation_id)` for a station or structure ID.
+pub(crate) fn resolve_station_solar_and_constellation(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    station_id: i64,
+) -> (u32, u32) {
+    let sys_id = resolve_station_solar_system(ctx, snap, station_id)
+        .or_else(|| {
+            if ctx.sde.solar_systems.contains_key(&(station_id as u32)) {
+                Some(station_id as u32)
+            } else {
+                snap.items
+                    .get(&station_id)
+                    .and_then(|it| resolve_station_solar_system(ctx, snap, it.location_id))
+            }
+        })
+        .unwrap_or(0);
+    let const_id = ctx
+        .sde
+        .solar_systems
+        .get(&sys_id)
+        .map(|s| s.constellation_id)
+        .filter(|&c| c > 0)
+        .unwrap_or(0);
+    (sys_id, const_id)
+}
+
+/// Builds the V24.01 `OnOwnOrdersChanged(orders, reason, isCorp)` notification arguments
+/// where `orders` is a `PyRep::List` of order `KeyVal`s (`marketsvc.pyj:708-827`, `marketbase.pyj:10804`).
+pub(crate) fn build_own_order_changed_payload(
+    ctx: &ServerContext,
+    order_id: i64,
+    reason: &str,
+    is_corp: bool,
+) -> Vec<PyRep> {
+    let now_unix = ctx.now_unix();
+    let order_kv = ctx.db.with_snapshot(|snap| {
+        if let Some(o) = snap.market_orders.get(&order_id) {
+            let meta = crate::world_seeder::load_market_order_meta(snap, o, now_unix);
+            let (sys_id, const_id) =
+                resolve_station_solar_and_constellation(ctx, snap, o.station_id);
+            let state = meta
+                .order_state
+                .unwrap_or(if o.vol_remaining > 0 { 1 } else { 2 }) as i64;
+            PyRep::keyval([
+                ("orderID", PyRep::Integer(o.order_id)),
+                ("typeID", PyRep::Integer(o.type_id as i64)),
+                ("bid", PyRep::Bool(o.is_bid)),
+                ("duration", PyRep::Integer(meta.duration)),
+                ("volRemaining", PyRep::Integer(o.vol_remaining as i64)),
+                ("volEntered", PyRep::Integer(o.vol_entered as i64)),
+                ("minVolume", PyRep::Integer(o.min_volume as i64)),
+                ("price", PyRep::Real(o.price.to_wire_f64())),
+                ("stationID", PyRep::Integer(o.station_id)),
+                ("regionID", PyRep::Integer(o.region_id as i64)),
+                ("solarSystemID", PyRep::Integer(sys_id as i64)),
+                ("constellationID", PyRep::Integer(const_id as i64)),
+                ("range", PyRep::Integer(meta.range)),
+                (
+                    "issueDate",
+                    PyRep::Integer(unix_to_filetime_ticks(meta.issue_unix)),
+                ),
+                ("isCorp", PyRep::Bool(is_corp)),
+                ("orderState", PyRep::Integer(state)),
+            ])
+        } else {
+            let (st_id, reg_id, sys_id, const_id) = snap
+                .market_order_meta
+                .get(&order_id)
+                .and_then(|m| m.issued_by)
+                .and_then(|cid| snap.characters.get(&cid))
+                .map(|c| {
+                    let st = c.station_id.unwrap_or(c.home_station_id);
+                    let (sys, con) = resolve_station_solar_and_constellation(ctx, snap, st);
+                    let sys_actual = if sys > 0 { sys } else { c.solar_system_id };
+                    let con_actual = if con > 0 { con } else { c.constellation_id };
+                    let reg_actual = ctx
+                        .sde
+                        .solar_systems
+                        .get(&sys_actual)
+                        .map(|s| s.region_id as i64)
+                        .unwrap_or(c.region_id as i64);
+                    (st, reg_actual, sys_actual, con_actual)
+                })
+                .unwrap_or((0, 0, 0, 0));
+            PyRep::keyval([
+                ("orderID", PyRep::Integer(order_id)),
+                ("typeID", PyRep::Integer(34)),
+                ("bid", PyRep::Bool(false)),
+                ("duration", PyRep::Integer(90)),
+                ("volRemaining", PyRep::Integer(0)),
+                ("volEntered", PyRep::Integer(1)),
+                ("minVolume", PyRep::Integer(1)),
+                ("price", PyRep::Real(1.0)),
+                ("stationID", PyRep::Integer(st_id)),
+                ("regionID", PyRep::Integer(reg_id)),
+                ("solarSystemID", PyRep::Integer(sys_id as i64)),
+                ("constellationID", PyRep::Integer(const_id as i64)),
+                ("range", PyRep::Integer(-1)),
+                ("issueDate", PyRep::Integer(unix_to_filetime_ticks(now_unix))),
+                ("isCorp", PyRep::Bool(is_corp)),
+                ("orderState", PyRep::Integer(2)),
+            ])
+        }
+    });
+    vec![
+        PyRep::List(vec![order_kv]),
+        PyRep::String(reason.to_string()),
+        PyRep::Bool(is_corp),
+    ]
+}
+
+pub(crate) fn notify_own_order_changed(
+    ctx: &ServerContext,
+    owner_id: i64,
+    fallback_char_id: i64,
+    order_id: i64,
+    reason: &str,
+) {
+    let (is_corp, in_corp) = ctx.db.with_snapshot(|snap| {
+        let is_corp = snap.corporations.contains_key(&owner_id);
+        let in_corp = is_corp
+            && fallback_char_id > 0
+            && snap
+                .corporations
+                .get(&owner_id)
+                .is_some_and(|c| c.members.contains(&fallback_char_id));
+        (is_corp, in_corp)
+    });
+    let payload = build_own_order_changed_payload(ctx, order_id, reason, is_corp);
+    let notif = crate::router::notify_registry::OnOwnOrdersChanged::from_payload(payload);
+    if is_corp {
+        ctx.emit_typed_with_id_type(
+            NotificationTarget::Corporation(owner_id),
+            "corpid",
+            notif.clone(),
+        );
+        if !in_corp && fallback_char_id > 0 {
+            ctx.emit_typed(NotificationTarget::Character(fallback_char_id), notif);
+        }
+    } else {
+        ctx.emit_typed(NotificationTarget::Character(owner_id), notif);
+    }
+}
+
+pub(crate) fn emit_expired_order_notifications(
+    ctx: &ServerContext,
+    expired: &[(i64, i64, bool, TypeId, i64)],
+) {
+    for (oid, owner_id, is_bid, type_id, station_id) in expired {
+        notify_own_order_changed(ctx, *owner_id, 0, *oid, "Expiry");
+        let is_corp = ctx.db.with_snapshot(|snap| snap.corporations.contains_key(owner_id));
+        if !*is_bid {
+            let item_received = crate::router::notify_registry::OnMarketItemReceived {
+                item_id: *oid,
+                type_id: *type_id as i64,
+                flag: 4,
+                location_id: *station_id,
+            };
+            if is_corp {
+                ctx.emit_typed_with_id_type(
+                    NotificationTarget::Corporation(*owner_id),
+                    "corpid",
+                    item_received,
+                );
+            } else {
+                ctx.emit_typed(NotificationTarget::Character(*owner_id), item_received);
+            }
+        }
+    }
+}
+
+pub fn load_milestone_state(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+) -> Option<CharacterMilestoneState> {
+    snap.seasons_and_campaigns
+        .milestone_playtime
+        .get(&char_id)
+        .cloned()
+}
+
+pub fn save_milestone_state(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    state: &CharacterMilestoneState,
+) {
+    snap.seasons_and_campaigns
+        .milestone_playtime
+        .insert(char_id, state.clone());
+}
+
+/// Updates persistent accumulated play time on character logon.
+/// Offline gaps while `active_session == false` are never counted as played time.
+pub fn record_milestone_logon(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    now_unix: u64,
+) -> CharacterMilestoneState {
+    let mut state = match load_milestone_state(snap, char_id) {
+        Some(mut existing) => {
+            if existing.active_session && existing.last_activity_unix > 0 {
+                existing.accumulated_playtime_secs = existing
+                    .accumulated_playtime_secs
+                    .saturating_add(now_unix.saturating_sub(existing.last_activity_unix));
+            }
+            existing.last_activity_unix = now_unix;
+            existing.active_session = true;
+            existing
+        }
+        None => CharacterMilestoneState {
+            first_logon_unix: now_unix,
+            last_activity_unix: now_unix,
+            accumulated_playtime_secs: 0,
+            active_session: true,
+        },
+    };
+    if state.first_logon_unix == 0 {
+        state.first_logon_unix = now_unix;
+    }
+    save_milestone_state(snap, char_id, &state);
+    state
+}
+
+/// Flushes elapsed active-session playtime up to `now_unix` and pauses milestone
+/// accumulation so offline time after disconnect/logoff/eviction is never counted.
+pub fn pause_milestone_playtime_in_snap(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    now_unix: u64,
+) {
+    crate::quasar_gateway::isolate_side_effect(
+        "campaigns_milestones_playtime.pause_milestone_playtime_in_snap",
+        || {
+            let Some(mut existing) = load_milestone_state(snap, char_id) else {
+                return;
+            };
+            if existing.active_session {
+                if existing.last_activity_unix > 0 {
+                    existing.accumulated_playtime_secs = existing
+                        .accumulated_playtime_secs
+                        .saturating_add(now_unix.saturating_sub(existing.last_activity_unix));
+                }
+                existing.last_activity_unix = now_unix;
+                existing.active_session = false;
+                save_milestone_state(snap, char_id, &existing);
+            }
+        },
+    );
+}
+
+/// Persistently flushes and pauses accumulated milestone playtime for `char_id`.
+pub fn pause_milestone_playtime(
+    db: &eve_db::WorldRepository,
+    char_id: i64,
+    now_unix: u64,
+) {
+    crate::quasar_gateway::isolate_side_effect(
+        "campaigns_milestones_playtime.pause_milestone_playtime",
+        || {
+            db.with_mut_snapshot(|snap| {
+                pause_milestone_playtime_in_snap(snap, char_id, now_unix);
+            });
+        },
+    );
+}
 
 /// Countdown warning thresholds in seconds prior to `downtime_utc_secs_of_day` (`60m`, `15m`, `5m`).
 pub const DOWNTIME_WARNING_THRESHOLDS_SECS: [u64; 3] = [3_600, 900, 300];
@@ -1459,9 +1845,7 @@ pub fn initiate_cluster_downtime_shutdown(ctx: &ServerContext) -> usize {
 
     ctx.db.with_mut_snapshot(|snap| {
         for cid in &non_gm_char_ids {
-            crate::services::campaigns_and_milestones::playtime::pause_milestone_playtime_in_snap(
-                snap, *cid, now_unix,
-            );
+            pause_milestone_playtime_in_snap(snap, *cid, now_unix);
         }
         snap.sessions.retain(|&uid, _| gm_uids.contains(&uid));
     });
@@ -1744,8 +2128,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
         let rolled_up_market_pairs = rollup_24h_market_history(ctx, snap, now);
 
         // 3. 28d Industry System Cost Indices Recompute
-        let sci_rows =
-            crate::esi::economy_industry_routes::compute_industry_system_cost_indices(&ctx.sde, snap, now);
+        let sci_rows = compute_industry_system_cost_indices(&ctx.sde, snap, now);
         let active_sci_count = sci_rows
             .iter()
             .filter(|v| {
@@ -1753,8 +2136,8 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
                     arr.iter().any(|e| {
                         let ci = e["cost_index"]
                             .as_f64()
-                            .unwrap_or(crate::esi::economy_industry_routes::BASELINE_SYSTEM_COST_INDEX);
-                        (ci - crate::esi::economy_industry_routes::BASELINE_SYSTEM_COST_INDEX).abs() > 1e-9
+                            .unwrap_or(BASELINE_SYSTEM_COST_INDEX);
+                        (ci - BASELINE_SYSTEM_COST_INDEX).abs() > 1e-9
                     })
                 })
             })
@@ -1771,7 +2154,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
             .set_with_unix(0, "", &meta_val, now);
 
         // 4. Expired Market Orders (Contracts resolved with full client notifications after snapshot unlock)
-        let expired_order_list = super::market_contracts::sweep_expired_orders(snap, now);
+        let expired_order_list = crate::world_seeder::sweep_expired_orders(snap, now);
         let exp_contracts = 0_i64;
 
         // 5. Sovereignty Index Decay across military & industrial indices + ADM vulnerability rollover + stale ESS link cleanup
@@ -1891,7 +2274,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
     });
 
     let expired_orders = expired_order_list.len() as i64;
-    super::market_contracts::emit_expired_order_notifications(ctx, &expired_order_list);
+    emit_expired_order_notifications(ctx, &expired_order_list);
     let expired_contracts =
         expired_contracts.max(super::contracts_service::sweep_expired_contracts_and_notify(ctx, now) as i64);
     for (sys_id, _dev_indices) in changed_sov_notifications {
@@ -2256,6 +2639,17 @@ mod location_classification_regression_tests {
         assert_eq!(resolve_non_void_system_region(&sde, 32_000_001), Some(12_000_001)); // Abyssal
         assert_eq!(resolve_non_void_system_region(&sde, 34_000_001), None); // Void V-001
         assert_eq!(resolve_non_void_system_region(&sde, 36_000_001), None); // Void GPMS-01
+    }
+
+    #[test]
+    fn unix_to_filetime_ticks_matches_wall_filetime_and_saturates() {
+        assert_eq!(unix_to_filetime_ticks(0), eve_db::WallFileTime::UNIX_EPOCH.as_ticks());
+        assert_eq!(
+            unix_to_filetime_ticks(1_700_000_000),
+            eve_db::WallFileTime::from_unix_secs_saturating(1_700_000_000).as_ticks()
+        );
+        assert_eq!(unix_to_filetime_ticks(1_700_000_000), 133_444_736_000_000_000);
+        assert_eq!(unix_to_filetime_ticks(u64::MAX), i64::MAX);
     }
 }
 
