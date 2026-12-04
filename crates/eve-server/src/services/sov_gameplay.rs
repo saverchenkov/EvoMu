@@ -45,7 +45,7 @@ use glam::DVec3;
 use std::sync::{Arc, RwLock};
 
 /// SDE type ID for Mercenary Den (`85230`).
-pub const TYPE_MERCENARY_DEN: u32 = 85_230;
+pub use crate::services::quasar_sov_mercden::TYPE_MERCENARY_DEN;
 /// SDE type ID for Infomorph Decryption Key (`85746`).
 pub const TYPE_INFOMORPH_DECRYPTION_KEY: u32 = 85_746;
 /// Maximum anchoring & extraction distance from a Temperate planet's Orbital Skyhook (`10,000 m`).

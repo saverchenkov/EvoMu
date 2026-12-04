@@ -317,7 +317,14 @@ async fn tales_incursions_system_effects_deathzone_and_expedition_notifications(
         dungeons_entered: vec![],
         journal_entry_template_id: 1,
     };
-    emit_expedition_combat_notifications(&ctx.db, &pend, &tx, None, Some(&esc), None);
+    crate::services::pve_expeditions::emit_expedition_combat_notifications(
+        &ctx.db,
+        &pend,
+        &tx,
+        None,
+        Some(&esc),
+        None,
+    );
     let q = pend.read().unwrap();
     let char_q = q.get(&char_id).expect("queued notifications");
     assert!(char_q.iter().any(|n| n.event == "OnInfluenceUpdate"));

@@ -1074,8 +1074,9 @@ pub async fn handle(
             // Per-target charge, cooldown, and SDE stargate insurgency warzone connectivity (`feat:navigation.deathless-shipcaster-fob`)
             if matches!(pad.faction_id, 500010 | 500011) {
                 let now_u = ctx.now_unix();
-                let campaign_systems: Vec<u32> = crate::services::insurgency_services::read_insurgency_runtime(ctx, |rt| {
-                    rt.campaigns
+                let campaign_systems: Vec<u32> = ctx.db.with_snapshot(|snap| {
+                    snap.insurgency_runtime
+                        .campaigns
                         .values()
                         .filter(|c| c.pirate_faction_id == i64::from(pad.faction_id) && c.winddown_end_unix > now_u)
                         .flat_map(|c| c.systems.iter().copied())

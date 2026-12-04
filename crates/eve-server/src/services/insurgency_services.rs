@@ -18,8 +18,7 @@ use eve_proto::quasar::{GoogleAny, WireField, WireMessage, WireValue, TYPE_GOOGL
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::{BTreeMap, HashMap};
 
-pub const FACTION_GURISTAS: i64 = 500010;
-pub const FACTION_ANGEL_CARTEL: i64 = 500011;
+pub use crate::services::security_mgr::{FACTION_ANGEL_CARTEL, FACTION_GURISTAS};
 
 pub const PIRATE_STRONGHOLD_GURISTAS_TYPE: u32 = 79172;
 pub const PIRATE_STRONGHOLD_ANGEL_TYPE: u32 = 78260;
@@ -370,20 +369,7 @@ pub fn get_campaign_phase_and_timer(campaign: &InsurgencyCampaign, now: u64) -> 
 pub use crate::services::quasar_space_services::insurgency_stage;
 
 /// Returns the active Insurgency corruption stage (`0..=5`) for `sys_id`, or `0` outside active/winddown campaigns.
-pub fn insurgency_system_corruption_stage(ctx: &ServerContext, sys_id: u32) -> u8 {
-    let now = ctx.now_unix();
-    ctx.db.with_snapshot(|snap| {
-        let mut stage = 0u8;
-        let mut covered = false;
-        for c in snap.insurgency_runtime.campaigns.values() {
-            if c.systems.contains(&sys_id) && now >= c.forecasting_end_unix && now < c.winddown_end_unix {
-                covered = true;
-                stage = stage.max(insurgency_stage(c.corruption_points.get(&sys_id).copied().unwrap_or(0)));
-            }
-        }
-        if covered { stage.max(snap.system_states.get(&sys_id).map_or(0, |st| st.insurgency_corruption_stage)) } else { 0 }
-    })
-}
+pub use crate::services::security_mgr::insurgency_system_corruption_stage;
 
 /// Advances corruption points in a system and updates corruption stage (1..5).
 pub fn add_system_corruption(ctx: &ServerContext, campaign_id: i64, sys_id: u32, points: i64) -> (i64, u8) {

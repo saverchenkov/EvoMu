@@ -19,7 +19,7 @@ use crate::quasar_gateway::NoticeScope;
 use crate::router::{NotificationTarget, ServerContext};
 use crate::services::sov_services::{
     require_sov_character, sov_fault_into_bridge_rpc_error, try_sov_mut_snapshot,
-    TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK, TYPE_SUPERIONIC_ICE,
+    TYPE_ORBITAL_SKYHOOK,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord, UpwellStructureRecord, WorldStateSnapshot};
 use eve_destiny::{Ball, MovementMode};
@@ -48,16 +48,7 @@ pub const SKYHOOK_BASE_ARMOR_HP: f64 = SKYHOOK_BASE_SHIELD_HP;
 /// Base hull HP assigned to an anchored Orbital Skyhook.
 pub const SKYHOOK_BASE_HULL_HP: f64 = SKYHOOK_BASE_SHIELD_HP;
 
-/// Maps SDE planet type to extracted Colony Reagent (`orbitalSkyhook/const.pyj`):
-/// ONLY Ice (`12`) -> Superionic Ice (`81144`) and Lava (`2015`) -> Magmatic Gas (`81143`).
-/// Oceanic (`2014`), Temperate (`11`), and Barren (`2016`) planets yield Workforce only.
-pub fn planet_reagent_type(planet_type_id: u32) -> Option<u32> {
-    match planet_type_id {
-        12 => Some(TYPE_SUPERIONIC_ICE),
-        2015 => Some(TYPE_MAGMATIC_GAS),
-        _ => None,
-    }
-}
+pub use crate::services::quasar_sov_skyhook::planet_reagent_type;
 
 pub(crate) fn extract_extra_var(extra: Option<&PyRep>, key: &str) -> Option<i64> {
     match extra {

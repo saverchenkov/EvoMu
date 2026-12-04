@@ -90,24 +90,30 @@ pub struct OperationsPveHooks {
         fn(&ServerContext, Option<&mut SessionState>, i64, u64) -> Result<(u32, u32, bool), BridgeRpcError>,
     pub try_client_npe_event:
         fn(&ServerContext, &mut SessionState, i64, &str, Option<&PyRep>) -> Result<Option<PyRep>, BridgeRpcError>,
+    pub on_server_gameplay_event: fn(&ServerContext, i64, &str, &[(&str, String)]),
 }
 
 /// Registers the PvE/AIR-NPE runtime hooks onto `sde` during `ServerContext` initialization.
 pub fn register_operations_pve_hooks(sde: &eve_sde::SdeRegistry, hooks: OperationsPveHooks) {
-    let _ = sde.get_or_init_derived(|| hooks);
+    sde.set_runtime_hook(hooks);
+}
+
+pub(super) fn try_operations_pve_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<OperationsPveHooks>> {
+    sde.get_runtime_hook::<OperationsPveHooks>()
 }
 
 fn require_operations_pve_hooks(
     sde: &eve_sde::SdeRegistry,
 ) -> Result<std::sync::Arc<OperationsPveHooks>, BridgeRpcError> {
-    sde.try_get_or_init_derived::<OperationsPveHooks>(|| None)
-        .ok_or_else(|| {
-            eve_proto::RpcFault::internal(
-                eve_proto::InternalFaultKind::InvariantViolation,
-                "Operations PvE runtime hooks are not registered",
-            )
-            .into_bridge_rpc_error()
-        })
+    sde.get_runtime_hook::<OperationsPveHooks>().ok_or_else(|| {
+        eve_proto::RpcFault::internal(
+            eve_proto::InternalFaultKind::InvariantViolation,
+            "Operations PvE runtime hooks are not registered",
+        )
+        .into_bridge_rpc_error()
+    })
 }
 
 pub(super) fn push_operation_event(rec: &mut CharacterOperationsRecord, event_name: String, val: i64) {

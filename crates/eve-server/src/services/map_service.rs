@@ -20,6 +20,127 @@ use eve_sde::{SdeRegistry, SolarSystemId};
 
 pub use eve_db::SolarSystemVisitRecord;
 
+/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`map_service`) via [`register_map_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct MapWorldSimHooks {
+    pub active_cyno_beacon_counts: fn(&ServerContext) -> HashMap<i64, i64>,
+    pub is_cyno_inhibited:
+        fn(&ServerContext, &eve_db::WorldStateSnapshot, u32, Option<glam::DVec3>) -> bool,
+    pub deadspace_complex_rows: fn(&ServerContext, Option<u32>) -> Vec<Vec<PyRep>>,
+    pub deadspace_agent_rows: fn(&ServerContext, i64) -> Vec<Vec<PyRep>>,
+    pub collect_all_warzone_systems: fn(&ServerContext) -> Vec<(u32, f64, i64, i64, i64)>,
+}
+
+/// Registers world-sim runtime hooks onto `sde` during `ServerContext` initialization.
+pub fn register_map_world_sim_hooks(sde: &SdeRegistry, hooks: MapWorldSimHooks) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn require_map_world_sim_hooks(
+    sde: &SdeRegistry,
+) -> Result<std::sync::Arc<MapWorldSimHooks>, BridgeRpcError> {
+    sde.get_runtime_hook::<MapWorldSimHooks>().ok_or_else(|| {
+        eve_proto::RpcFault::internal(
+            eve_proto::InternalFaultKind::InvariantViolation,
+            "map_service world-sim hooks are not registered",
+        )
+        .into_bridge_rpc_error()
+    })
+}
+
+fn err_map_disabled_in_abyssal() -> BridgeRpcError {
+    BridgeRpcError::new(
+        "MapDisabledInAbyssalSpace",
+        "Star map queries are disabled inside Abyssal Deadspace",
+    )
+}
+
+/// Returns `true` if `sys_id` is an Abyssal or Void deadspace system (`32_000_000..=32_999_999`).
+pub fn is_abyssal_system(sys_id: u32) -> bool {
+    eve_sde::classification::is_abyssal_system_id_range(sys_id)
+}
+
+/// Returns `true` if `chan_id` targets a disabled Abyssal Deadspace local chat channel.
+pub fn is_abyssal_local_channel_disabled(chan_id: &str, session_sys: Option<u32>) -> bool {
+    let localpart = chan_id.split('@').next().unwrap_or(chan_id);
+    let lower = localpart.to_ascii_lowercase();
+    let rest_opt = lower
+        .strip_prefix("solarsystemid2:")
+        .or_else(|| lower.strip_prefix("solarsystemid2_"))
+        .or_else(|| lower.strip_prefix("solarsystemid_"))
+        .or_else(|| lower.strip_prefix("local_"));
+    if let Some(rest) = rest_opt {
+        if let Ok(sid) = rest.trim().parse::<u32>() {
+            if is_abyssal_system(sid) {
+                return true;
+            }
+        }
+    }
+    session_sys.is_some_and(is_abyssal_system)
+        && (lower == "local"
+            || lower.starts_with("solarsystemid2:")
+            || lower.starts_with("solarsystemid2_")
+            || lower.starts_with("solarsystemid_")
+            || lower.starts_with("local_"))
+}
+
+/// Returns `Err(LocalChannelDisabledInAbyssalSpace)` when either the raw wire channel ID
+/// or its resolved internal key targets a disabled Abyssal Deadspace local chat channel.
+pub(crate) fn check_abyssal_local_channel_access(
+    chan_id: &str,
+    resolved_chan_key: &str,
+    session_sys: Option<u32>,
+) -> Result<(), BridgeRpcError> {
+    if is_abyssal_local_channel_disabled(chan_id, session_sys)
+        || is_abyssal_local_channel_disabled(resolved_chan_key, session_sys)
+    {
+        return Err(BridgeRpcError::new(
+            "LocalChannelDisabledInAbyssalSpace",
+            "Local chat channel is disabled inside Abyssal Deadspace",
+        ));
+    }
+    Ok(())
+}
+
+/// Blocks restricted RPCs (star map, D-scan, Local chat) while a pilot is inside Abyssal Deadspace.
+pub fn check_abyssal_in_pocket_rpc_restrictions(
+    session: &SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    if !session.solar_system_id.is_some_and(is_abyssal_system) {
+        return None;
+    }
+    if service == "map" {
+        return Some(Err(err_map_disabled_in_abyssal()));
+    }
+    if matches!(service, "scanMgr" | "scanSvc") && matches!(method, "DirectionalScan" | "ConeScan")
+    {
+        return Some(Err(BridgeRpcError::from_user_key(
+            eve_proto::UserErrorKey::CannotDscanInThisSystem,
+        )));
+    }
+    let is_lsc_method = (service == "LSC" || service.eq_ignore_ascii_case("lsc"))
+        && matches!(method, "JoinChannel" | "SendMessage");
+    let is_xmpp_method = service == "XmppChatMgr"
+        && matches!(method, "AddCharacterToChannel" | "SendMessage");
+    if is_lsc_method || is_xmpp_method {
+        let chan_opt = match args {
+            [PyRep::String(s), ..] => Some(s.as_str()),
+            [PyRep::List(l) | PyRep::Tuple(l), ..] => l.first().and_then(|x| x.as_str()),
+            _ => None,
+        };
+        if let Some(c) = chan_opt {
+            if let Err(e) = check_abyssal_local_channel_access(c, c, session.solar_system_id) {
+                return Some(Err(e));
+            }
+        }
+    }
+    None
+}
+
 /// Reads persisted `PveSpecialSitesState` from the world repository snapshot.
 pub fn read_pve_special_reg<R>(
     ctx: &ServerContext,
@@ -650,15 +771,18 @@ pub fn handle(
     match (service, method) {
         ("map", "GetBeaconCount") => {
             // V24 MapFilterCynosuralFields unpacks per-system 2-tuples `(module_beacon_count, structure_beacon_count)`.
-            let module_cyno_counts: HashMap<i64, i64> =
-                crate::services::inventory_fitting::fitting_cyno_portal::active_cyno_beacon_counts(ctx);
+            let world_hooks = match require_map_world_sim_hooks(&ctx.sde) {
+                Ok(h) => h,
+                Err(e) => return Some(Err(e)),
+            };
+            let module_cyno_counts: HashMap<i64, i64> = (world_hooks.active_cyno_beacon_counts)(ctx);
             let mut counts: HashMap<i64, (i64, i64)> = module_cyno_counts
                 .into_iter()
                 .map(|(sys_id, cnt)| (sys_id, (cnt, 0)))
                 .collect();
             let now_unix = ctx.now_unix();
             ctx.db.with_snapshot(|snap| {
-                let deploy_st = crate::services::mobile_deployables::read_deployable_state_snap(snap);
+                let deploy_st = &snap.deployable_state;
                 for s in snap.structures.values() {
                     // Pharolux Cyno Beacon structure type 35840 (NOT 35841 Ansiblex Jump Gate)
                     if s.type_id == 35840 && s.state != "Destroyed" {
@@ -680,12 +804,8 @@ pub fn handle(
                                         && now_unix >= r.anchor_start_unix.saturating_add(r.anchor_duration_secs)))
                         });
                         let bpos = snap.item_positions.get(&it.item_id).copied().map(glam::DVec3::from_array);
-                        let inhibited = crate::services::structure_acl_defense_rules::is_cyno_inhibited(
-                            ctx,
-                            snap,
-                            it.location_id as u32,
-                            bpos,
-                        );
+                        let inhibited =
+                            (world_hooks.is_cyno_inhibited)(ctx, snap, it.location_id as u32, bpos);
                         if active && !inhibited {
                             counts.entry(it.location_id).or_insert((0, 0)).0 += 1;
                         }
@@ -742,34 +862,11 @@ pub fn handle(
                 ("difficulty", DbColumnType::I4),
                 ("dungeonName", DbColumnType::WStr),
             ]);
-            let mut rows: Vec<Vec<PyRep>> = crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
-                reg.sites_by_system
-                    .values()
-                    .flatten()
-                    .filter(|s| !s.cleared)
-                    .map(|s| {
-                        vec![
-                            PyRep::Integer(i64::from(s.solar_system_id)),
-                            PyRep::Integer(i64::from(s.dungeon_id)),
-                            PyRep::Integer(i64::from(s.ded_rating.unwrap_or(1))),
-                            PyRep::String(s.dungeon_name.clone()),
-                        ]
-                    })
-                    .collect()
-            });
-            if rows.is_empty() {
-                if let Some(sys_id) = session.solar_system_id {
-                    let sec = ctx.sde.solar_systems.get(&sys_id).map(|s| s.security_status).unwrap_or(0.9);
-                    for (did, name, _, tier, _) in crate::services::pve_exploration::anomaly_dungeons_for_system(&ctx.sde, sys_id, sec) {
-                        rows.push(vec![
-                            PyRep::Integer(i64::from(sys_id)),
-                            PyRep::Integer(i64::from(did)),
-                            PyRep::Integer(i64::from(tier)),
-                            PyRep::String(name.to_string()),
-                        ]);
-                    }
-                }
-            }
+            let hooks = match require_map_world_sim_hooks(&ctx.sde) {
+                Ok(h) => h,
+                Err(e) => return Some(Err(e)),
+            };
+            let rows: Vec<Vec<PyRep>> = (hooks.deadspace_complex_rows)(ctx, session.solar_system_id);
             Some(Ok(desc.build_crowset(rows)))
         }
 
@@ -790,7 +887,11 @@ pub fn handle(
                     other => fac == other,
                 }
             };
-            let systems = crate::services::sov_warzone_dynamic::collect_all_warzone_systems(ctx);
+            let hooks = match require_map_world_sim_hooks(&ctx.sde) {
+                Ok(h) => h,
+                Err(e) => return Some(Err(e)),
+            };
+            let systems = (hooks.collect_all_warzone_systems)(ctx);
             let mut contested_count: i64 = 0;
             let mut controlled_count: i64 = 0;
             let mut systems_rep = Vec::new();
@@ -1103,26 +1204,13 @@ fn handle_get_deadspace_agents_map(
         ("difficulty", DbColumnType::I4),
         ("dungeonName", DbColumnType::WStr),
     ]);
-    let rows: Vec<Vec<PyRep>> = session
-        .character_id
-        .map(|char_id| {
-            crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
-                reg.escalations_by_char
-                    .get(&char_id)
-                    .into_iter()
-                    .flatten()
-                    .map(|e| {
-                        vec![
-                            PyRep::Integer(i64::from(e.destination_solar_system_id)),
-                            PyRep::Integer(i64::from(e.expedition_dungeon_id)),
-                            PyRep::Integer(i64::from(e.step_index.max(1))),
-                            PyRep::String(e.expedition_name.clone()),
-                        ]
-                    })
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
+    let rows: Vec<Vec<PyRep>> = match session.character_id {
+        Some(char_id) => {
+            let hooks = require_map_world_sim_hooks(&ctx.sde)?;
+            (hooks.deadspace_agent_rows)(ctx, char_id)
+        }
+        None => Vec::new(),
+    };
     Ok(desc.build_crowset(rows))
 }
 
@@ -1278,11 +1366,7 @@ fn dispatch_rpc(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    if let Some(res) =
-        crate::services::pve_abyssal_hazards::check_abyssal_in_pocket_rpc_restrictions(
-            session, service, method, args,
-        )
-    {
+    if let Some(res) = check_abyssal_in_pocket_rpc_restrictions(session, service, method, args) {
         return Some(res);
     }
     handle(ctx, session, service, method, args, kwargs)

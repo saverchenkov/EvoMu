@@ -57,9 +57,12 @@ const MTO_DUNGEON_ARCHETYPE_ID: u32 = 80;
 /// SDE dungeon `12356` (`Mercenary Meeting Point`) is the fixed den hub template, not a spawnable MTO site.
 const MTO_DEN_HUB_DUNGEON_ID: u32 = 12_356;
 
+/// SDE type ID for Mercenary Den (`85230`).
+pub const TYPE_MERCENARY_DEN: u32 = 85_230;
+
 /// Reads Mercenary Den (`type_id = 85230`) bay capacity from SDE `sde_types.capacity` (`3,000` m³).
 pub fn den_cargo_capacity(sde: Option<&eve_sde::SdeRegistry>) -> u32 {
-    sde.and_then(|reg| reg.types.get(&super::sov_gameplay::TYPE_MERCENARY_DEN))
+    sde.and_then(|reg| reg.types.get(&TYPE_MERCENARY_DEN))
         .and_then(|t| (t.capacity > 0.0).then_some(t.capacity.round() as u32))
         .unwrap_or(INFOMORPH_CARGO_CAPACITY)
 }
@@ -483,7 +486,7 @@ pub(crate) fn with_mercenary_den_workforce_reconcile<R>(
         .iter()
         .filter(|(_, s)| {
             s.solar_system_id == sys_id
-                && s.type_id == super::sov_services::TYPE_SOVEREIGNTY_HUB
+                && s.type_id == super::quasar_sov_hub::TYPE_SOVEREIGNTY_HUB
                 && !s.state.eq_ignore_ascii_case("destroyed")
         })
         .map(|(id, _)| *id)

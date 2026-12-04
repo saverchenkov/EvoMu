@@ -398,6 +398,59 @@ struct ResolvedStorePayment {
     create_omega_schedule: bool,
 }
 
+pub(crate) fn default_free_plex_pack_offers() -> Vec<eve_db::FastCheckoutOfferRecord> {
+    vec![
+        eve_db::FastCheckoutOfferRecord {
+            offer_id: 1,
+            plex_amount: 100,
+            price_cents: 499,
+            price_plex: 0,
+            name: "100 PLEX".into(),
+            description: "100 PLEX Vault Pack".into(),
+            tags: vec!["plex".into(), "popular".into()],
+            products: Vec::new(),
+            category_id: 0,
+            is_synthetic_default_pack: true,
+        },
+        eve_db::FastCheckoutOfferRecord {
+            offer_id: 2,
+            plex_amount: 250,
+            price_cents: 1_249,
+            price_plex: 0,
+            name: "250 PLEX".into(),
+            description: "250 PLEX Vault Pack".into(),
+            tags: vec!["plex".into()],
+            products: Vec::new(),
+            category_id: 0,
+            is_synthetic_default_pack: true,
+        },
+        eve_db::FastCheckoutOfferRecord {
+            offer_id: 3,
+            plex_amount: 500,
+            price_cents: 2_499,
+            price_plex: 0,
+            name: "500 PLEX".into(),
+            description: "500 PLEX Vault Pack".into(),
+            tags: vec!["plex".into(), "bestseller".into()],
+            products: Vec::new(),
+            category_id: 0,
+            is_synthetic_default_pack: true,
+        },
+        eve_db::FastCheckoutOfferRecord {
+            offer_id: 4,
+            plex_amount: 1100,
+            price_cents: 4_999,
+            price_plex: 0,
+            name: "1100 PLEX".into(),
+            description: "1100 PLEX Vault Pack".into(),
+            tags: vec!["plex".into()],
+            products: Vec::new(),
+            category_id: 0,
+            is_synthetic_default_pack: true,
+        },
+    ]
+}
+
 fn catalog_has_fast_checkout_plex_offer(
     catalog: &StoreCatalog,
     tags_map: &HashMap<u32, Vec<String>>,
@@ -408,7 +461,7 @@ fn catalog_has_fast_checkout_plex_offer(
             && offer.product_ids.iter().any(|pid| {
                 catalog.products.iter().any(|p| {
                     p.id == *pid
-                        && p.type_id == crate::services::market_contracts::PLEX_TYPE_ID
+                        && p.type_id == crate::world_seeder::PLEX_TYPE_ID
                         && offer
                             .effective_product_quantity_checked(p)
                             .is_some_and(|q| q > 0)
@@ -448,7 +501,7 @@ fn resolve_store_purchase_offer(
         if input.fast_checkout_mode {
             for pid in &offer.product_ids {
                 if let Some(prod) = catalog.products.iter().find(|p| p.id == *pid) {
-                    if prod.type_id == crate::services::market_contracts::PLEX_TYPE_ID
+                    if prod.type_id == crate::world_seeder::PLEX_TYPE_ID
                         && prod.quantity > 0
                     {
                         let per_unit = offer
@@ -478,10 +531,9 @@ fn resolve_store_purchase_offer(
     } = input.payment
     {
         if !catalog_has_fast_checkout_plex_offer(&catalog, &tags_map) {
-            if let Some(pack) =
-                crate::services::fast_checkout_and_activity::default_free_plex_pack_offers()
-                    .into_iter()
-                    .find(|p| p.offer_id >= 0 && p.offer_id as u64 == input.offer_id)
+            if let Some(pack) = default_free_plex_pack_offers()
+                .into_iter()
+                .find(|p| p.offer_id >= 0 && p.offer_id as u64 == input.offer_id)
             {
                 let unit_cents = pack.price_cents;
                 let synthetic_offer = StoreOffer {
@@ -700,7 +752,7 @@ fn collect_store_purchase_delivery(
             if prod.type_id > 0
                 && prod.quantity > 0
                 && !(input.fast_checkout_mode
-                    && prod.type_id == crate::services::market_contracts::PLEX_TYPE_ID)
+                    && prod.type_id == crate::world_seeder::PLEX_TYPE_ID)
             {
                 let deliver_qty = offer
                     .effective_product_quantity_checked(prod)

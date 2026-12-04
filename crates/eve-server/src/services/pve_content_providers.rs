@@ -781,6 +781,195 @@ impl SystemContentProvider for WormholeContentProvider {
     }
 }
 
+fn map_deadspace_complex_rows(
+    ctx: &ServerContext,
+    session_sys: Option<u32>,
+) -> Vec<Vec<eve_proto::PyRep>> {
+    use eve_proto::PyRep;
+    let mut rows: Vec<Vec<PyRep>> = super::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
+        reg.sites_by_system
+            .values()
+            .flatten()
+            .filter(|s| !s.cleared)
+            .map(|s| {
+                vec![
+                    PyRep::Integer(i64::from(s.solar_system_id)),
+                    PyRep::Integer(i64::from(s.dungeon_id)),
+                    PyRep::Integer(i64::from(s.ded_rating.unwrap_or(1))),
+                    PyRep::String(s.dungeon_name.clone()),
+                ]
+            })
+            .collect()
+    });
+    if rows.is_empty() {
+        if let Some(sys_id) = session_sys {
+            let sec = ctx
+                .sde
+                .solar_systems
+                .get(&sys_id)
+                .map(|s| s.security_status)
+                .unwrap_or(0.9);
+            for (did, name, _, tier, _) in
+                super::pve_exploration::anomaly_dungeons_for_system(&ctx.sde, sys_id, sec)
+            {
+                rows.push(vec![
+                    PyRep::Integer(i64::from(sys_id)),
+                    PyRep::Integer(i64::from(did)),
+                    PyRep::Integer(i64::from(tier)),
+                    PyRep::String(name.to_string()),
+                ]);
+            }
+        }
+    }
+    rows
+}
+
+fn map_deadspace_agent_rows(ctx: &ServerContext, char_id: i64) -> Vec<Vec<eve_proto::PyRep>> {
+    use eve_proto::PyRep;
+    super::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
+        reg.escalations_by_char
+            .get(&char_id)
+            .into_iter()
+            .flatten()
+            .map(|e| {
+                vec![
+                    PyRep::Integer(i64::from(e.destination_solar_system_id)),
+                    PyRep::Integer(i64::from(e.expedition_dungeon_id)),
+                    PyRep::Integer(i64::from(e.step_index.max(1))),
+                    PyRep::String(e.expedition_name.clone()),
+                ]
+            })
+            .collect()
+    })
+}
+
+fn register_dynamic_cosmic_anomaly_instance(
+    ctx: &ServerContext,
+    sys_id: u32,
+    dungeon_id: u32,
+    now_unix: u64,
+) -> (String, i64, String) {
+    super::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
+        let seq = (reg.sites_by_system.get(&sys_id).map_or(0, Vec::len) + 1) as u32;
+        let out_inst_id = 910_000_000 + i64::from(seq);
+        let out_anom_id = format!("ANM-{sys_id}-{seq:03}");
+        let out_name = format!("Dynamic Combat Anomaly #{seq}");
+        let site = super::pve_exploration::PveSiteInstance {
+            site_id: out_anom_id.clone(),
+            dungeon_id,
+            dungeon_name: out_name.clone(),
+            solar_system_id: sys_id,
+            site_category: "CombatAnomaly".into(),
+            position: [175_000.0, 25_000.0, -40_000.0],
+            signal_strength: 1.0,
+            current_room: 1,
+            total_rooms: 1,
+            current_wave: 1,
+            total_waves: 2,
+            created_unix: now_unix,
+            lifetime_seconds: 86_400,
+            ..Default::default()
+        };
+        reg.sites_by_system.entry(sys_id).or_default().push(site);
+        (out_anom_id, out_inst_id, out_name)
+    })
+}
+
+fn find_active_dungeon_id_for_exit(
+    ctx: &ServerContext,
+    sys_id: u32,
+    ship_pos: [f64; 3],
+) -> Option<u32> {
+    super::pve_dungeon_runtime::find_active_dungeon_id_at_position(ctx, sys_id, ship_pos).or_else(
+        || {
+            super::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
+                reg.sites_by_system.get(&sys_id).and_then(|sites| {
+                    sites
+                        .iter()
+                        .find(|s| {
+                            let dx = s.position[0] - ship_pos[0];
+                            let dy = s.position[1] - ship_pos[1];
+                            let dz = s.position[2] - ship_pos[2];
+                            (dx * dx + dy * dy + dz * dz).sqrt() <= 150_000.0
+                        })
+                        .map(|s| s.dungeon_id)
+                })
+            })
+        },
+    )
+}
+
+fn security_mgr_active_sentry_gun_ball_ids(
+    ctx: &ServerContext,
+    sys_id: u32,
+    type_id: u32,
+) -> Vec<i64> {
+    super::combat_crimewatch::extended_npcs_in_system(ctx, sys_id)
+        .into_iter()
+        .filter(|n| n.type_id == type_id)
+        .map(|n| n.ball_id)
+        .collect()
+}
+
+fn character_services_clear_upwell_timers_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    structure_ids: &[i64],
+    now: u64,
+) {
+    let mut ext = super::station_structure::structure_upwell_ops::load_ext_state(snap);
+    for &sid in structure_ids {
+        if let Some(u) = ext.unanchoring_until_unix.get_mut(&sid) {
+            if *u > now {
+                *u = now;
+            }
+        }
+        if let Some(life) = ext.lifecycle.get_mut(&sid) {
+            if life.repair_until_unix.is_some_and(|t| t > now) {
+                life.repair_until_unix = Some(now);
+            }
+        }
+    }
+    super::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+}
+
+fn fast_checkout_metenox_hourly_materials(
+    sde: &SdeRegistry,
+    snap: &eve_db::WorldStateSnapshot,
+    structure_id: i64,
+    char_id: i64,
+    efficiency: f64,
+    now_unix: u64,
+) -> Result<Vec<(eve_sde::TypeId, u64)>, eve_proto::BridgeRpcError> {
+    super::mining_advanced::mining_compression::inspect_metenox_drill(
+        sde,
+        snap,
+        structure_id,
+        char_id,
+        efficiency,
+        now_unix,
+    )
+    .map(|info| info.hourly_materials)
+}
+
+fn seasons_tactical_break_gate_cloak<'a>(
+    ctx: &'a ServerContext,
+    handle: &'a SystemHandle,
+    char_id: i64,
+    ship_id: i64,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(async move {
+        let events = super::space_destiny::break_ship_protection(
+            ctx,
+            handle,
+            char_id,
+            ship_id,
+            crate::system_actor::ProtectionBreakReason::SubwarpMovement,
+        )
+        .await;
+        events.gate_cloak_broken
+    })
+}
+
 /// Registers default PvE, Homefront, resource, exploration, and wormhole [`SystemContentProvider`]
 /// hooks on `registry` in deterministic activation order (`#1542`). Safe to invoke idempotently.
 pub(crate) fn register_default_pve_content_providers(
@@ -798,6 +987,112 @@ pub(crate) fn register_default_pve_content_providers(
             on_start_tutorial: super::air_npe_nodegraph_runner::on_start_tutorial,
             on_skip_air_npe: super::air_npe_nodegraph_runner::on_skip_air_npe,
             try_client_npe_event: super::air_npe_nodegraph_runner::try_client_npe_event,
+            on_server_gameplay_event: super::air_npe_nodegraph_runner::on_server_gameplay_event,
+        },
+    );
+    crate::services::quasar_career_goals::register_career_goals_homefront_hooks(
+        &sde,
+        crate::services::quasar_career_goals::CareerGoalsHomefrontHooks {
+            on_cap_warfare: super::pve_homefront_sites::on_homefront_cap_warfare_event_sync,
+            on_remote_repair: super::pve_homefront_sites::on_homefront_remote_repair_event_sync,
+        },
+    );
+    crate::services::map_service::register_map_world_sim_hooks(
+        &sde,
+        crate::services::map_service::MapWorldSimHooks {
+            active_cyno_beacon_counts:
+                super::inventory_fitting::fitting_cyno_portal::active_cyno_beacon_counts,
+            is_cyno_inhibited: super::structure_acl_defense_rules::is_cyno_inhibited,
+            deadspace_complex_rows: map_deadspace_complex_rows,
+            deadspace_agent_rows: map_deadspace_agent_rows,
+            collect_all_warzone_systems: super::sov_warzone_dynamic::collect_all_warzone_systems,
+        },
+    );
+    crate::services::notify_emitters_space_dungeons::register_space_dungeon_pve_hooks(
+        &sde,
+        crate::services::notify_emitters_space_dungeons::SpaceDungeonPveHooks {
+            register_dynamic_cosmic_anomaly: register_dynamic_cosmic_anomaly_instance,
+            find_active_dungeon_id_for_exit: find_active_dungeon_id_for_exit,
+            ewar_jamming_type: super::inventory_fitting::fitting_ewar_capital::ewar_jamming_type,
+            remove_projected_remote_assistance:
+                super::tactical_modules::remove_projected_remote_assistance,
+        },
+    );
+    crate::services::security_mgr::register_security_mgr_world_sim_hooks(
+        &sde,
+        crate::services::security_mgr::SecurityMgrWorldSimHooks {
+            update_system_security_status:
+                super::combat_crimewatch::crimewatch_timers::update_system_security_status,
+            active_sentry_gun_ball_ids: security_mgr_active_sentry_gun_ball_ids,
+        },
+    );
+    crate::services::cluster_macho_misc_services::register_misc_waypoints_hooks(
+        &sde,
+        crate::services::cluster_macho_misc_services::MiscWaypointsWorldSimHooks {
+            sync_waypoints_on_login: super::nav_warp_interdiction::sync_waypoints_on_login,
+            sync_waypoints_from_char_settings:
+                super::nav_warp_interdiction::sync_waypoints_from_char_settings,
+        },
+    );
+    crate::services::notify_emitters_missing2::register_brain_effect_tuples_hook(
+        &sde,
+        crate::services::notify_emitters_missing2::BrainEffectTuplesHook {
+            build_character_brain_effect_tuples:
+                super::inventory_fitting::fitting_module_cycles::build_character_brain_effect_tuples,
+        },
+    );
+    crate::services::lookup_svc::register_lookup_world_sim_hooks(
+        &sde,
+        crate::services::lookup_svc::LookupWorldSimHooks {
+            is_in_space_structure_state:
+                super::station_structure::structure_lifecycle::is_in_space_structure_state,
+            evaluate_character_structure_access_in_snap:
+                super::station_structure::structure_upwell_ops::evaluate_character_structure_access_in_snap,
+        },
+    );
+    crate::services::client_login::register_client_login_world_sim_hooks(
+        &sde,
+        crate::services::client_login::ClientLoginWorldSimHooks {
+            handle_get_my_dockable_structures:
+                super::station_structure::structure_profiles_directory::handle_get_my_dockable_structures,
+        },
+    );
+    crate::services::notify_emitters_character_services::register_character_services_world_sim_hooks(
+        &sde,
+        crate::services::notify_emitters_character_services::CharacterServicesWorldSimHooks {
+            add_victory_points: super::fw_services::add_victory_points,
+            clear_upwell_timers_in_snap: character_services_clear_upwell_timers_in_snap,
+            sync_all_structures: |ctx| {
+                let _ = super::station_structure::structure_lifecycle::sync_all_structures(ctx);
+            },
+            gm_set_structure_state:
+                super::station_structure::structure_lifecycle::gm_set_structure_state,
+            emit_crimewatch_timer_notifications:
+                super::combat_crimewatch::crimewatch_timers::emit_crimewatch_timer_notifications,
+        },
+    );
+    crate::services::fast_checkout_and_activity::register_fast_checkout_mining_hooks(
+        &sde,
+        crate::services::fast_checkout_and_activity::FastCheckoutMiningHooks {
+            derive_moon_ores_from_sde: super::mining_advanced::derive_moon_ores_from_sde,
+            metenox_drill_hourly_materials: fast_checkout_metenox_hourly_materials,
+            evaluate_character_structure_access_in_snap:
+                super::station_structure::structure_upwell_ops::evaluate_character_structure_access_in_snap,
+            resolve_structure_moon_id: super::mining_advanced::resolve_structure_moon_id,
+        },
+    );
+    crate::services::notify_emitters_seasons_tactical::register_seasons_tactical_world_sim_hooks(
+        &sde,
+        crate::services::notify_emitters_seasons_tactical::SeasonsTacticalWorldSimHooks {
+            break_gate_cloak_protection: seasons_tactical_break_gate_cloak,
+            extract_id_collection: super::combat_crimewatch::extract_id_collection,
+            is_wear_only_non_singleton_crystal:
+                super::inventory_fitting::fitting_ewar_capital::is_wear_only_non_singleton_crystal,
+            set_modules_reload_until: super::inventory_fitting::set_modules_reload_until,
+            emit_godma_charge_sublocation_prime:
+                super::inventory_fitting::fitting_module_cycles::emit_godma_charge_sublocation_prime,
+            emit_charge_sublocation_quantity_change:
+                super::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change,
         },
     );
     let providers: [Arc<dyn SystemContentProvider>; 5] = [

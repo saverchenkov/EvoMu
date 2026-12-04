@@ -15,6 +15,28 @@ use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
 use tracing::info;
 
+/// World-sim runtime hook port inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`client_login`) via [`register_client_login_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct ClientLoginWorldSimHooks {
+    pub handle_get_my_dockable_structures:
+        fn(&ServerContext, &SessionState, &[PyRep]) -> Result<PyRep, BridgeRpcError>,
+}
+
+/// Registers dockable-structure login hooks onto `sde` during `ServerContext` initialization.
+pub fn register_client_login_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: ClientLoginWorldSimHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_client_login_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<ClientLoginWorldSimHooks>> {
+    sde.get_runtime_hook::<ClientLoginWorldSimHooks>()
+}
+
 /// `alert.LOGGING_BATCHED`: the client counts repeats and delivers them via `BeanDelivery`.
 const LOGGING_BATCHED: &str = "B";
 
@@ -131,7 +153,7 @@ pub fn handle<'a>(
     _kwargs: &'a HashMap<String, PyRep>,
 ) -> crate::router::rpc_registry::RpcBoxFuture<'a> {
     Box::pin(async move {
-    if let Some(res) = crate::services::pve_abyssal_hazards::check_abyssal_in_pocket_rpc_restrictions(
+    if let Some(res) = crate::services::map_service::check_abyssal_in_pocket_rpc_restrictions(
         session, service, method, args,
     ) {
         return Some(res);
@@ -748,7 +770,7 @@ pub fn handle<'a>(
                         _ => Some(1),
                     };
                 }
-                if crate::services::character_lifecycle::is_character_delete_pending(s, char_id) {
+                if crate::services::char_selection::is_character_delete_pending(s, char_id) {
                     return Some(2);
                 }
                 None
@@ -868,7 +890,14 @@ pub fn handle<'a>(
             Some(Ok(PyRep::Integer(state)))
         }
         ("structureDirectory", "GetMyDockableStructures") => {
-            Some(crate::services::station_structure::structure_profiles_directory::handle_get_my_dockable_structures(ctx, session, args))
+            Some(match try_client_login_world_sim_hooks(&ctx.sde) {
+                Some(hooks) => (hooks.handle_get_my_dockable_structures)(ctx, session, args),
+                None => Err(eve_proto::RpcFault::internal(
+                    eve_proto::InternalFaultKind::InvariantViolation,
+                    "client_login world-sim hooks are not registered",
+                )
+                .into_bridge_rpc_error()),
+            })
         }
         ("map", "GetStationInfo") => {
             if let Err(e) = ServerContext::require_auth(session) {
@@ -952,7 +981,7 @@ pub fn handle<'a>(
             };
             let Some((cha, int, mem, per, wil)) = ctx.db.with_snapshot(|snap| {
                 snap.characters.contains_key(&char_id).then(|| {
-                    crate::services::character_skills::effective_character_attributes(
+                    crate::services::jump_clone_names::effective_character_attributes(
                         &ctx.sde, snap, char_id,
                     )
                 })

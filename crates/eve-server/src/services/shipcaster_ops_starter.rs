@@ -405,7 +405,7 @@ pub async fn prevalidate_shipcaster_jump(
         }
     }
 
-    if let Some(active_timer) = crate::services::space_destiny::check_session_change_timer_active(
+    if let Some(active_timer) = crate::router::session_transition::check_session_change_timer_active(
         ctx,
         char_id,
         now_unix,

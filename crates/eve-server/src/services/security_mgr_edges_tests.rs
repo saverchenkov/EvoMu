@@ -11,7 +11,6 @@ use crate::services::combat_crimewatch::{ExtendedNpcEntity, SentryAggressionStat
 use crate::services::npc_runtime_test_helpers::{
     get_sentry_gun_aggression, seed_sentry_gun_aggression,
 };
-use crate::services::insurgency_services::FACTION_ANGEL_CARTEL;
 use eve_db::{
     PersistedIceHeistRecord, PersistedInsurgencyCampaign, PersistedInsurgencySiteRecord,
     SystemDynamicState,

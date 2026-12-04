@@ -585,12 +585,10 @@ pub fn handle_project_discovery(
             });
             if !entitled {
                 if method == "give_tutorial_complete_experience" {
-                    return Some(Err(
-                        crate::services::inventory_fitting::fitting_containers_ships::rpc_err(
-                            "TutorialNotCompleted",
-                            "Project Discovery tutorial has not been completed or reward was already claimed",
-                        ),
-                    ));
+                    return Some(Err(BridgeRpcError::new(
+                        "TutorialNotCompleted",
+                        "Project Discovery tutorial has not been completed or reward was already claimed",
+                    )));
                 }
                 return Some(Ok(PyRep::Bool(false)));
             }

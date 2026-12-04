@@ -322,6 +322,96 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>, sde: Ar
 
 const MAX_LEDGER_ENTRIES: usize = 10_000;
 /// Maximum station / Upwell personal item hangar capacity (`m³`).
+pub const GROUP_MOBILE_DEPOT: u32 = 1246;
+pub const GROUP_CRAB_BEACON: u32 = 4137;
+pub(crate) const TYPE_CARGO_CONTAINER_JETCAN: eve_sde::TypeId = 23;
+pub(crate) const TYPE_CORP_OFFICE: eve_sde::TypeId = 27;
+pub(crate) const GROUP_CARGO_CONTAINER: u32 = 12;
+pub(crate) const GROUP_WRECK: u32 = 186;
+pub(crate) const GROUP_SECURE_CARGO_CONTAINER: u32 = 340;
+pub(crate) const GROUP_AUDIT_LOG_SECURE_CONTAINER: u32 = 448;
+pub(crate) const GROUP_FREIGHT_CONTAINER: u32 = 649;
+pub(crate) const GROUP_MOBILE_SIPHON_UNIT: u32 = 1247;
+pub(crate) const ATTR_SHIP_MAINTENANCE_BAY_CAPACITY: u16 = 908;
+pub(crate) const ATTR_FLEET_HANGAR_CAPACITY: u16 = 912;
+pub(crate) const MAX_IN_SPACE_CONTAINER_RANGE_M: f64 = 2_500.0;
+pub(crate) const MAX_SHIPPING_STORAGE_RANGE_M: f64 = 5_000.0;
+
+/// Semantic classification of container item groups (`AUTHZ-20`, `AUTHZ-34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContainerKind {
+    /// Any inventory container or deployable storage item (`12, 340, 448, 649, 1247`,
+    /// Mobile Depot, CRAB beacon, or Jetcan type `23`).
+    AnyInventoryContainer,
+    /// Inspectable cargo/secure/ALSC/freight container (`12, 340, 448, 649`).
+    InspectableCargoContainer,
+    /// Password- and ALSC-capable secure container (`340, 448`).
+    PasswordCapableSecureContainer,
+}
+
+/// Authoritative container-group predicate with explicit semantic variant (`AUTHZ-20`, `AUTHZ-34`).
+pub(crate) fn matches_container_kind(
+    group_id: u32,
+    type_id: eve_sde::TypeId,
+    kind: ContainerKind,
+) -> bool {
+    match kind {
+        ContainerKind::PasswordCapableSecureContainer => {
+            group_id == GROUP_SECURE_CARGO_CONTAINER
+                || group_id == GROUP_AUDIT_LOG_SECURE_CONTAINER
+        }
+        ContainerKind::InspectableCargoContainer => {
+            group_id == GROUP_CARGO_CONTAINER
+                || group_id == GROUP_SECURE_CARGO_CONTAINER
+                || group_id == GROUP_AUDIT_LOG_SECURE_CONTAINER
+                || group_id == GROUP_FREIGHT_CONTAINER
+        }
+        ContainerKind::AnyInventoryContainer => {
+            type_id == TYPE_CARGO_CONTAINER_JETCAN
+                || group_id == GROUP_CARGO_CONTAINER
+                || group_id == GROUP_SECURE_CARGO_CONTAINER
+                || group_id == GROUP_AUDIT_LOG_SECURE_CONTAINER
+                || group_id == GROUP_FREIGHT_CONTAINER
+                || group_id == GROUP_MOBILE_SIPHON_UNIT
+                || group_id == GROUP_MOBILE_DEPOT
+                || group_id == GROUP_CRAB_BEACON
+        }
+    }
+}
+
+pub(crate) fn is_container_group(group_id: u32, type_id: eve_sde::TypeId) -> bool {
+    matches_container_kind(group_id, type_id, ContainerKind::AnyInventoryContainer)
+}
+
+/// Computes unit volume of an inventory item, respecting packaged hull/container volumes when `!item.singleton`.
+pub(crate) fn effective_item_unit_volume(sde: &SdeRegistry, item: &InventoryItemRecord) -> f64 {
+    let Some(t) = sde.types.get(&item.type_id) else {
+        return 0.0;
+    };
+    if item.singleton {
+        return t.volume;
+    }
+    if t.category_id == eve_sde::classification::cat_ids::SHIP {
+        // Packaged EVE ship volumes by group
+        return match t.group_id {
+            29 | 31 | 237 => 500.0, // Capsule, Shuttle, Corvette
+            25 | 324 | 830 | 831 | 834 | 893 | 1283 | 1527 => 2_500.0, // Frigates
+            463 | 543 => 3_750.0, // Mining Barges & Exhumers
+            420 | 541 | 1305 | 1534 => 5_000.0, // Destroyers
+            26 | 358 | 832 | 833 | 894 | 906 | 963 => 10_000.0, // Cruisers
+            419 | 540 | 1201 => 15_000.0, // Battlecruisers
+            28 | 380 | 1202 => 20_000.0, // Industrials / Haulers
+            27 | 898 | 900 => 50_000.0, // Battleships
+            _ if t.volume > 50_000.0 => (t.volume * 0.05).clamp(50_000.0, 1_000_000.0),
+            _ => t.volume.min(2_500.0),
+        };
+    }
+    if is_container_group(t.group_id, t.type_id) {
+        return (t.volume * 0.1).min(5_000.0);
+    }
+    t.volume
+}
+
 pub const MAX_STATION_HANGAR_CAPACITY_M3: f64 = 9_000_000_000_000_000.0;
 
 fn asset_unit_volume_m3(sde: &SdeRegistry, asset: &AssetRecord) -> f64 {
@@ -335,9 +425,7 @@ fn asset_unit_volume_m3(sde: &SdeRegistry, asset: &AssetRecord) -> f64 {
                 singleton: false,
                 ..Default::default()
             };
-            crate::services::inventory_fitting::fitting_containers_ships::effective_item_unit_volume(
-                sde, &probe,
-            ) * (qty as f64)
+            effective_item_unit_volume(sde, &probe) * (qty as f64)
         })
         .sum()
 }
@@ -389,11 +477,7 @@ fn check_holder_hangar_volume_in_snap(
                     && it.flag == InventoryFlag::Hangar
                     && it.quantity > 0
             })
-            .map(|it| {
-                crate::services::inventory_fitting::fitting_containers_ships::effective_item_unit_volume(
-                    sde, it,
-                ) * (it.quantity as f64)
-            })
+            .map(|it| effective_item_unit_volume(sde, it) * (it.quantity as f64))
             .sum();
         (used, cap)
     } else {

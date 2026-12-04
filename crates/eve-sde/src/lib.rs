@@ -1309,6 +1309,8 @@ pub(crate) struct SdeDerivedCaches {
     pub(crate) shipcaster_components: OnceLock<ShipcasterSdeComponents>,
     pub(crate) discovered_resfiles_dir: OnceLock<PathBuf>,
     extensions: Mutex<HashMap<std::any::TypeId, DerivedExtSlot>>,
+    /// Server-wired runtime hooks preserved across `Arc::make_mut` / `SdeRegistry::clone` (`#1682`).
+    runtime_hooks: Mutex<HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for SdeDerivedCaches {
@@ -1319,7 +1321,15 @@ impl std::fmt::Debug for SdeDerivedCaches {
 
 impl Clone for SdeDerivedCaches {
     fn clone(&self) -> Self {
-        Self::default()
+        let cloned_hooks = self
+            .runtime_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            runtime_hooks: Mutex::new(cloned_hooks),
+            ..Self::default()
+        }
     }
 }
 
@@ -1390,6 +1400,33 @@ impl SdeRegistry {
         let arc_val = Arc::new(built);
         *guard = Some(Arc::clone(&arc_val) as Arc<dyn std::any::Any + Send + Sync>);
         Some(arc_val)
+    }
+
+    /// Registers a runtime hook value of type `T` on this registry, preserving it across
+    /// `SdeRegistry::clone` (`Arc::make_mut`) while keeping cloned registries isolated (`#1682`).
+    pub fn set_runtime_hook<T: Send + Sync + 'static>(&self, hook: T) {
+        let tid = std::any::TypeId::of::<T>();
+        let mut map = self
+            .derived_caches
+            .runtime_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(tid)
+            .or_insert_with(|| Arc::new(hook) as Arc<dyn std::any::Any + Send + Sync>);
+    }
+
+    /// Returns the runtime hook value of type `T` registered on this registry, if any (`#1682`).
+    pub fn get_runtime_hook<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let tid = std::any::TypeId::of::<T>();
+        let existing = {
+            let map = self
+                .derived_caches
+                .runtime_hooks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&tid).cloned()
+        }?;
+        existing.downcast::<T>().ok()
     }
 
     /// Resolves the production path to `data/evomu_sde.sqlite` (overridable via `EVOMU_SDE_PATH`).
@@ -2513,6 +2550,18 @@ mod tests {
         let val_cloned = cloned.get_or_init_derived(|| CacheTag(777));
         assert_eq!(val_cloned.0, 777);
         assert_eq!(sde_a.get_or_init_derived(|| CacheTag(999)).0, 1);
+
+        // Runtime hooks survive cloning (`Arc::make_mut`) while later registrations remain isolated.
+        struct HookVal(u32);
+        assert!(sde_a.get_runtime_hook::<HookVal>().is_none());
+        sde_a.set_runtime_hook(HookVal(12));
+        let mut cloned_with_hook = sde_a.clone();
+        cloned_with_hook.types.clear();
+        assert_eq!(cloned_with_hook.get_runtime_hook::<HookVal>().unwrap().0, 12);
+        struct ChildOnlyHook(u32);
+        cloned_with_hook.set_runtime_hook(ChildOnlyHook(99));
+        assert_eq!(cloned_with_hook.get_runtime_hook::<ChildOnlyHook>().unwrap().0, 99);
+        assert!(sde_a.get_runtime_hook::<ChildOnlyHook>().is_none());
     }
 }
 

@@ -475,24 +475,9 @@ pub fn get_incursion_effects_for_system(
     crate::services::pve_incursion_lifecycle::compute_incursion_system_effects(ctx, solar_system_id)
 }
 
-#[derive(Debug, Clone)]
-pub struct IncursionCompletionResult {
-    pub site_id: String,
-    pub tier: String,
-    pub fleet_size: usize,
-    pub fleet_scale_factor: f64,
-    pub isk_per_pilot: i64,
-    pub concord_lp_per_pilot: i64,
-    pub influence: f64,
-    pub state: String,
-    pub mothership_spawned: bool,
-    pub incursion_ended: bool,
-}
-
-/// Sansha Incursion tale template identifier (`5158`, matching the client dungeon ID of the Sansha
-/// mothership encounter in `talecommon/const.pyj` `INCURSION_INFO_BY_DUNGEONID`) used in `taleMgr`
-/// results and tale notices.
-pub const INCURSION_TALE_TEMPLATE_ID: u64 = 5158;
+pub use crate::services::notify_emitters_tournaments_anomalies::{
+    IncursionCompletionResult, INCURSION_TALE_TEMPLATE_ID,
+};
 
 pub use crate::services::pve_incursion_lifecycle::{
     notify_incursion_site_completed, publish_incursion_tale_notice,

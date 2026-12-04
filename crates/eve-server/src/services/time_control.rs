@@ -108,7 +108,7 @@ fn handle_clear_session_timer(
         None => session.character_id,
     };
     if let Some(cid) = target_cid {
-        crate::services::space_destiny::clear_session_change_timer(ctx, cid);
+        crate::router::session_transition::clear_session_change_timer(ctx, cid);
     }
     Ok(PyRep::Bool(true))
 }
