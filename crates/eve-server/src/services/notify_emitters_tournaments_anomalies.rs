@@ -187,6 +187,122 @@ pub fn emit_probe_warp_end(ctx: &ServerContext, char_id: i64, probe_id: i64) {
     );
 }
 
+/// Resolved SDE dungeon metadata for a cosmic anomaly site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AnomalyDungeonMetadata {
+    pub dungeon_id: u32,
+    pub dungeon_name_id: Option<u32>,
+    pub archetype_id: u32,
+    pub faction_id: u32,
+    pub difficulty: u32,
+    pub scan_strength_attribute: i64,
+}
+
+/// Maps an anomaly's SDE archetype (or fallback anomaly type name) to the client's
+/// `scan*Strength` dogma attribute ID (`208` Radar, `209` Ladar, `210` Magnetometric, `211` Gravimetric).
+pub(crate) fn scan_strength_attribute_for_anomaly(anom_type: &str, archetype_id: u32) -> i64 {
+    match archetype_id {
+        45 => 208, // scanRadarStrength (Data)
+        30 => 209, // scanLadarStrength (Gas)
+        44 => 210, // scanMagnetometricStrength (Relic)
+        27 | 28 => 211, // scanGravimetricStrength (Ore / Ice)
+        _ => match anom_type.trim().to_ascii_lowercase().as_str() {
+            "data" | "data site" => 208,
+            "gas" | "gas site" => 209,
+            "relic" | "relic site" => 210,
+            _ => 211,
+        },
+    }
+}
+
+/// Resolves canonical SDE dungeon metadata (dungeon ID, localized name ID, archetype, faction,
+/// difficulty, and scan strength attribute) for a [`eve_db::CosmicAnomalyRecord`].
+pub(crate) fn resolve_anomaly_dungeon_metadata(
+    sde: &eve_sde::SdeRegistry,
+    anom: &eve_db::CosmicAnomalyRecord,
+) -> AnomalyDungeonMetadata {
+    let parsed_dungeon_id = anom
+        .anomaly_id
+        .strip_prefix("DNG-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|num| num.parse::<u32>().ok())
+        .filter(|&id| id > 0);
+
+    let anom_name = anom.name.trim();
+    let by_id = parsed_dungeon_id.and_then(|id| sde.dungeons.get(&id));
+    let by_name = if by_id.is_none() && !anom_name.is_empty() {
+        sde.dungeons
+            .values()
+            .filter(|d| d.name.trim().eq_ignore_ascii_case(anom_name))
+            .min_by_key(|d| (u8::from(d.archetype_id.is_none()), d.dungeon_id))
+    } else {
+        None
+    };
+
+    let lower_type = anom.anomaly_type.trim().to_ascii_lowercase();
+    let (default_dungeon_id, default_archetype_id, default_faction_id, default_difficulty) =
+        if matches!(lower_type.as_str(), "ore" | "oreanomaly" | "sovore") {
+            (10_778_u32, 27_u32, 500_021_u32, 1_u32)
+        } else if matches!(lower_type.as_str(), "icebelt" | "ice") {
+            (5_496_u32, 28_u32, 500_021_u32, 2_u32)
+        } else if matches!(lower_type.as_str(), "gas" | "gas site") {
+            (1_427_u32, 30_u32, 500_021_u32, 2_u32)
+        } else if matches!(lower_type.as_str(), "relic" | "relic site") {
+            (1_612_u32, 44_u32, 500_011_u32, 2_u32)
+        } else if matches!(lower_type.as_str(), "data" | "data site") {
+            (1_617_u32, 45_u32, 500_010_u32, 2_u32)
+        } else {
+            (2_134_u32, 24_u32, 500_010_u32, 1_u32)
+        };
+
+    let matched = by_id.or(by_name).or_else(|| {
+        sde.dungeons.get(&default_dungeon_id).or_else(|| {
+            sde.dungeons
+                .values()
+                .filter(|d| d.archetype_id == Some(default_archetype_id))
+                .min_by_key(|d| d.dungeon_id)
+        })
+    });
+
+    let (dungeon_id, archetype_id, faction_id, difficulty) = if let Some(d) = matched {
+        (
+            d.dungeon_id,
+            d.archetype_id.unwrap_or(default_archetype_id),
+            d.faction_id.unwrap_or(default_faction_id),
+            d.difficulty.unwrap_or(default_difficulty).clamp(1, 5),
+        )
+    } else {
+        (
+            parsed_dungeon_id.unwrap_or(default_dungeon_id),
+            default_archetype_id,
+            default_faction_id,
+            default_difficulty,
+        )
+    };
+    AnomalyDungeonMetadata {
+        dungeon_id,
+        dungeon_name_id: sde.dungeon_name_id(dungeon_id),
+        archetype_id,
+        faction_id,
+        difficulty,
+        scan_strength_attribute: scan_strength_attribute_for_anomaly(
+            &anom.anomaly_type,
+            archetype_id,
+        ),
+    }
+}
+
+/// Returns `true` when `sig` represents or collides with a cosmic anomaly and
+/// must be excluded from client-facing signature maps/notifications so V24
+/// `SignatureSiteData` never shadows `AnomalyBracket` on `OnSystemScanDone` (#1034).
+pub(crate) fn is_anomaly_colliding_signature(
+    sig: &eve_db::CosmicSignatureRecord,
+    anom_ids: &HashSet<&str>,
+) -> bool {
+    matches!(sig.sig_group.as_str(), "SovOre" | "OreAnomaly" | "IceBelt")
+        || anom_ids.contains(sig.signature_id.as_str())
+}
+
 pub fn emit_signal_tracker_full_state_for_system(
     ctx: &ServerContext,
     char_id: i64,
@@ -212,7 +328,7 @@ pub fn emit_signal_tracker_full_state_for_system(
                     })
                     .enumerate()
                     .map(|(idx, a)| {
-                        let meta = crate::services::fleet_social::fleet_social_scanning::resolve_anomaly_dungeon_metadata(&ctx.sde, a);
+                        let meta = resolve_anomaly_dungeon_metadata(&ctx.sde, a);
                         (
                             PyRep::String(a.anomaly_id.clone()),
                             PyRep::keyval([
@@ -297,7 +413,7 @@ pub fn emit_signal_tracker_full_state_for_system(
         sigs.iter()
             .filter(|s| {
                 !s.collapsed
-                    && !crate::services::fleet_social::fleet_social_scanning::is_anomaly_colliding_signature(
+                    && !is_anomaly_colliding_signature(
                         s,
                         &anom_id_refs,
                     )

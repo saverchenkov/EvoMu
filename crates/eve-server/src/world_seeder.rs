@@ -53,6 +53,14 @@ pub fn round_to_4_sig_figs(price_isk: f64) -> f64 {
     (cents as f64) / 100.0
 }
 
+/// Alias for [`round_to_4_sig_figs`] clamping non-positive inputs to `0.01` ISK.
+pub fn round_to_4_sig_fig_price(price_isk: f64) -> f64 {
+    if !price_isk.is_finite() || price_isk <= 0.0 {
+        return 0.01;
+    }
+    round_to_4_sig_figs(price_isk)
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MarketOrderMeta {
     pub(crate) range: i64,

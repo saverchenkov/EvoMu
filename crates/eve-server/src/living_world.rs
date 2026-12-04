@@ -822,7 +822,7 @@ impl LivingWorldDirector {
                                     .map(|t| t.base_price.max(5.0))
                                     .unwrap_or(5.0);
                                 IskCents::from_f64_isk(
-                                    crate::services::market_contracts::round_to_4_sig_fig_price(raw),
+                                    crate::world_seeder::round_to_4_sig_fig_price(raw),
                                 )
                             });
                         let mut found_order = false;

@@ -47,7 +47,7 @@ pub(crate) async fn handle_mining_and_deactivate(
                     ctx.db.with_snapshot(|snap| snap.structures.contains_key(&ship_id));
                 if is_structure {
                     return Some(
-                        crate::services::notify_emitters_skills_trade_godma::handle_dogma_take_module_offline(
+                        crate::services::fitting_module_online::handle_dogma_take_module_offline(
                             ctx,
                             session,
                             &[PyRep::Integer(ship_id), PyRep::Integer(module_id)],
@@ -55,7 +55,7 @@ pub(crate) async fn handle_mining_and_deactivate(
                         .await,
                     );
                 }
-                let prepared = match crate::services::notify_emitters_skills_trade_godma::prepare_dogma_take_module_offline(
+                let prepared = match crate::services::fitting_module_online::prepare_dogma_take_module_offline(
                     ctx,
                     session,
                     char_id,
@@ -75,7 +75,7 @@ pub(crate) async fn handle_mining_and_deactivate(
                 )
                 .await;
                 return Some(
-                    crate::services::notify_emitters_skills_trade_godma::commit_dogma_take_module_offline(
+                    crate::services::fitting_module_online::commit_dogma_take_module_offline(
                         ctx,
                         session,
                         char_id,

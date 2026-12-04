@@ -44,11 +44,13 @@ pub const DIVISION_SECURITY: u32 = 24;
 pub const DIVISION_HERALDRY: u32 = 37;
 
 /// R&D agent prerequisite and research-point skill type IDs.
-pub const SKILL_SCIENCE: TypeId = 3402;
+pub use crate::services::notify_emitters_skills_trade_godma::{
+    max_affordable_datacores, resolve_datacore_for_research_skill,
+    SKILL_RESEARCH_PROJECT_MANAGEMENT, SKILL_SCIENCE,
+};
 pub const SKILL_MECHANICS: TypeId = 3392;
 pub const SKILL_POWER_GRID_MANAGEMENT: TypeId = 3413;
 pub const SKILL_CPU_MANAGEMENT: TypeId = 3426;
-pub const SKILL_RESEARCH_PROJECT_MANAGEMENT: TypeId = 12179;
 pub const SKILL_NEGOTIATION: TypeId = 3356;
 
 /// Default EVE Online mission offer and accepted expiration windows (7 days).
@@ -2608,36 +2610,6 @@ pub fn has_completed_mission_with_agent(
         .is_some_and(|v| v.contains(&agent_id))
 }
 
-/// Resolves the group-333 Datacore `TypeId` matching a group-270 R&D science field skill via SDE
-/// dogma attribute `182` (`requiredSkill1`). Returns `None` for non-research skills and for science
-/// skills that have no corresponding Datacore in the V24 SDE (`feat:pve.datacore-purchase`).
-pub fn resolve_datacore_for_research_skill(
-    sde: &SdeRegistry,
-    research_type_id: TypeId,
-) -> Option<TypeId> {
-    if research_type_id == SKILL_SCIENCE || research_type_id == SKILL_RESEARCH_PROJECT_MANAGEMENT {
-        return None;
-    }
-    if !sde
-        .types
-        .get(&research_type_id)
-        .is_some_and(|t| t.group_id == eve_sde::classification::group_ids::SCIENCE)
-    {
-        return None;
-    }
-    sde.types
-        .values()
-        .filter(|t| {
-            t.group_id == eve_sde::classification::group_ids::DATACORES
-                && t.published
-                && t.default_attributes
-                    .get(&182)
-                    .is_some_and(|&req_sk| req_sk as u32 == research_type_id)
-        })
-        .min_by_key(|t| t.type_id)
-        .map(|t| t.type_id)
-}
-
 /// Validates all R&D agent access requirements (`feat:pve.research-agent-access-requirements`):
 /// - Docked in the agent's station
 /// - Requested science field skill is offered by this R&D agent (`agent_info.research_skills`) and maps to a valid SDE Datacore
@@ -2862,14 +2834,6 @@ pub fn compute_rnd_rp_per_day(
     let mult = 1.0 + (20.0 + 5.0 * neg_lvl + agent_st) / 100.0;
     let base = (field_skill_lvl.min(5) as f64) + (agent_level as f64);
     mult * base.powi(2)
-}
-
-pub fn max_affordable_datacores(total_rp: f64) -> i32 {
-    if total_rp <= 0.0 {
-        0
-    } else {
-        (total_rp / 100.0).floor() as i32
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
