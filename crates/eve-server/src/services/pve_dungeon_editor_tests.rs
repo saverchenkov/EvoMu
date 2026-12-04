@@ -36,19 +36,145 @@ fn setup_gm_editor_ctx(sys_id: SolarSystemId, char_id: i64, is_gm: bool) -> (Ser
     (ctx, session)
 }
 
+fn first_sde_dungeon_with_seeded_rooms(ctx: &ServerContext) -> eve_sde::DungeonTemplate {
+    ctx.sde
+        .dungeon_asteroids
+        .iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(&did, _)| did)
+        .chain(
+            ctx.sde
+                .dungeon_gas_types
+                .iter()
+                .filter(|(_, gas)| !gas.is_empty())
+                .map(|(&did, _)| did),
+        )
+        .filter_map(|did| ctx.sde.dungeons.get(&did))
+        .min_by_key(|d| d.dungeon_id)
+        .cloned()
+        .expect("SDE has at least one dungeon with seeded rooms")
+}
+
+fn first_sde_dungeon_with_default_objects(ctx: &ServerContext) -> (u32, eve_sde::DungeonTemplate) {
+    let (&did, tmpl) = ctx
+        .sde
+        .dungeons
+        .iter()
+        .filter(|(_, d)| {
+            resolve_dungeon_rooms_readonly(ctx, d)
+                .iter()
+                .any(|r| !r.objects.is_empty())
+        })
+        .min_by_key(|(&id, _)| id)
+        .expect("SDE dungeon with rooms and default objects");
+    (did, tmpl.clone())
+}
+
+fn guaranteed_nonexistent_room_id(ctx: &ServerContext) -> i64 {
+    let max_asteroid_room_id = ctx
+        .sde
+        .dungeon_asteroids
+        .values()
+        .flat_map(|entries| entries.iter().map(|e| i64::from(e.room_id)))
+        .max()
+        .unwrap_or(0);
+    let max_gas_room_id = ctx
+        .sde
+        .dungeon_gas_types
+        .keys()
+        .map(|&did| i64::from(did) * 100 + 1)
+        .max()
+        .unwrap_or(0);
+    let max_dungeon_namespace = ctx
+        .sde
+        .dungeons
+        .keys()
+        .map(|&did| i64::from(did) * 100 + 99)
+        .max()
+        .unwrap_or(0);
+    let max_resolved_room_id = ctx
+        .sde
+        .dungeons
+        .values()
+        .flat_map(|d| resolve_dungeon_rooms_readonly(ctx, d))
+        .map(|r| r.room_id)
+        .max()
+        .unwrap_or(0);
+    let max_store_room_id = read_dungeon_editor_store(ctx, |s| {
+        s.rooms_by_dungeon
+            .values()
+            .flat_map(|rooms| rooms.iter().map(|r| r.room_id))
+            .max()
+            .unwrap_or(0)
+            .max(s.next_custom_room_id)
+    });
+    let bogus_room_id = max_asteroid_room_id
+        .max(max_gas_room_id)
+        .max(max_dungeon_namespace)
+        .max(max_resolved_room_id)
+        .max(max_store_room_id)
+        + 100_000;
+    assert!(
+        !ctx.sde
+            .dungeon_asteroids
+            .values()
+            .any(|entries| entries.iter().any(|e| i64::from(e.room_id) == bogus_room_id)),
+        "bogus_room_id {bogus_room_id} must not collide with any SDE asteroid room"
+    );
+    assert!(
+        !ctx.sde
+            .dungeons
+            .values()
+            .any(|d| resolve_dungeon_rooms_readonly(ctx, d).iter().any(|r| r.room_id == bogus_room_id)),
+        "bogus_room_id {bogus_room_id} must not collide with any resolved SDE dungeon room"
+    );
+    assert!(
+        find_room_dungeon_id(ctx, bogus_room_id).is_none(),
+        "bogus_room_id {bogus_room_id} must not resolve to any dungeon"
+    );
+    bogus_room_id
+}
+
+fn guaranteed_nonexistent_object_id(ctx: &ServerContext) -> i64 {
+    let max_sde_oid = ctx
+        .sde
+        .dungeons
+        .values()
+        .flat_map(|d| resolve_dungeon_rooms_readonly(ctx, d))
+        .flat_map(|r| r.objects.into_iter().map(|o| o.object_id))
+        .max()
+        .unwrap_or(1_960_000_000);
+    let max_store_oid = read_dungeon_editor_store(ctx, |s| {
+        s.rooms_by_dungeon
+            .values()
+            .flat_map(|rooms| rooms.iter().flat_map(|r| r.objects.iter().map(|o| o.object_id)))
+            .max()
+            .unwrap_or(0)
+            .max(s.next_custom_object_id)
+    });
+    let bogus_oid = max_sde_oid.max(max_store_oid).max(1_960_000_000) + 100_000;
+    assert!(
+        !ctx.sde.dungeons.values().any(|d| {
+            resolve_dungeon_rooms_readonly(ctx, d)
+                .iter()
+                .any(|r| r.objects.iter().any(|o| o.object_id == bogus_oid))
+        }),
+        "bogus_oid {bogus_oid} must not collide with any resolved SDE dungeon object"
+    );
+    assert!(
+        read_dungeon_editor_store(ctx, |s| {
+            find_dungeon_object_in_store_or_sde(&ctx.sde, s, bogus_oid).is_none()
+        }),
+        "bogus_oid {bogus_oid} must not resolve to any dungeon object"
+    );
+    bogus_oid
+}
+
 #[test]
 fn dungeon_mwd_override_hierarchy_and_default_room_seeding() {
     let sys_id: SolarSystemId = 30_000_142;
     let (ctx, _) = setup_gm_editor_ctx(sys_id, 90_040_001, true);
-    let template = ctx
-        .sde
-        .dungeon_asteroids
-        .keys()
-        .chain(ctx.sde.dungeon_gas_types.keys())
-        .filter_map(|did| ctx.sde.dungeons.get(did))
-        .next()
-        .cloned()
-        .expect("SDE has at least one dungeon with seeded rooms");
+    let template = first_sde_dungeon_with_seeded_rooms(&ctx);
     let did = template.dungeon_id as i64;
 
     // Pure read resolves default rooms with 0 DB writes; materialization populates store on demand
@@ -73,6 +199,7 @@ fn dungeon_mwd_override_hierarchy_and_default_room_seeding() {
     assert!(set_room_disallow_mwd(&ctx, first_rid, true));
     assert!(is_dungeon_or_room_mwd_disallowed(&ctx, did, Some(first_rid)));
     assert!(!set_room_disallow_mwd(&ctx, -999_999, true));
+    assert!(!set_room_disallow_mwd(&ctx, guaranteed_nonexistent_room_id(&ctx), true));
 
     // When no room matches, dungeon override applies
     assert!(!is_dungeon_or_room_mwd_disallowed(&ctx, did, None));
@@ -93,14 +220,8 @@ async fn gm_dungeon_editor_lifecycle_and_object_crud() {
 
     // GM session full workflow
     let (ctx, mut session) = setup_gm_editor_ctx(sys_id, char_id, true);
-    let any_did = *ctx
-        .sde
-        .dungeon_asteroids
-        .keys()
-        .chain(ctx.sde.dungeon_gas_types.keys())
-        .next()
-        .expect("SDE dungeon with rooms") as i64;
-    let any_tid = *ctx.sde.types.keys().next().expect("SDE type") as i64;
+    let any_did = first_sde_dungeon_with_seeded_rooms(&ctx).dungeon_id as i64;
+    let any_tid = *ctx.sde.types.keys().min().expect("SDE type") as i64;
 
     let bound = handle_gm_dungeon_editor_op(&ctx, &mut session, "Bind", &[], &empty_kw)
         .await
@@ -315,17 +436,8 @@ async fn sde_default_object_getters_are_cold_read_pure_and_setters_materialize_o
     let (ctx, mut session) = setup_gm_editor_ctx(30_000_142, 90_040_003, true);
     let empty_kw = HashMap::new();
 
-    let (&did, tmpl) = ctx
-        .sde
-        .dungeons
-        .iter()
-        .find(|(_, d)| {
-            resolve_dungeon_rooms_readonly(&ctx, d)
-                .iter()
-                .any(|r| !r.objects.is_empty())
-        })
-        .expect("SDE dungeon with rooms and default objects");
-    let rooms = resolve_dungeon_rooms_readonly(&ctx, tmpl);
+    let (did, tmpl) = first_sde_dungeon_with_default_objects(&ctx);
+    let rooms = resolve_dungeon_rooms_readonly(&ctx, &tmpl);
     let room = rooms.iter().find(|r| !r.objects.is_empty()).expect("room with objects");
     let obj = &room.objects[0];
     let oid = obj.object_id;
@@ -422,25 +534,17 @@ async fn mutation_failures_rollback_atomically_without_materialization_or_counte
     let (ctx, mut session) = setup_gm_editor_ctx(30_000_142, 90_040_004, true);
     let empty_kw = HashMap::new();
 
-    let (&did, tmpl) = ctx
-        .sde
-        .dungeons
-        .iter()
-        .find(|(_, d)| {
-            resolve_dungeon_rooms_readonly(&ctx, d)
-                .iter()
-                .any(|r| !r.objects.is_empty())
-        })
-        .expect("SDE dungeon with rooms and default objects");
-    let rooms = resolve_dungeon_rooms_readonly(&ctx, tmpl);
+    let (did, tmpl) = first_sde_dungeon_with_default_objects(&ctx);
+    let rooms = resolve_dungeon_rooms_readonly(&ctx, &tmpl);
     let room = rooms.iter().find(|r| !r.objects.is_empty()).expect("room with objects");
     let valid_type_id = i64::from(room.objects[0].type_id);
+    let bogus_oid = guaranteed_nonexistent_object_id(&ctx);
+    let bogus_room_id = guaranteed_nonexistent_room_id(&ctx);
 
     let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
     let next_oid_0 = read_dungeon_editor_store(&ctx, |s| s.next_custom_object_id);
 
     // 1. Mutating or deleting nonexistent objects returns ObjectNotFound with zero DB commits.
-    let bogus_oid = 9_999_999_991_i64;
     for (method, args) in [
         (
             "SetObjectPosition",
@@ -472,12 +576,24 @@ async fn mutation_failures_rollback_atomically_without_materialization_or_counte
     }
 
     // Also verify asteroid-shadowed gas room synthetic ID is not mistakenly materialized.
-    if let Some((&both_did, _gas)) = ctx.sde.dungeon_asteroids.iter().find(|(d, entries)| {
-        !entries.is_empty()
-            && ctx.sde.dungeons.contains_key(d)
-            && ctx.sde.dungeon_gas_types.get(d).is_some_and(|g| !g.is_empty())
-    }) {
+    if let Some((&both_did, _)) = ctx
+        .sde
+        .dungeon_asteroids
+        .iter()
+        .filter(|(d, entries)| {
+            !entries.is_empty()
+                && ctx.sde.dungeons.contains_key(d)
+                && ctx.sde.dungeon_gas_types.get(d).is_some_and(|g| !g.is_empty())
+        })
+        .min_by_key(|(&d, _)| d)
+    {
         let shadowed_gas_oid = 1_960_000_000 + (i64::from(both_did) * 100 + 1) * 100 + 1;
+        assert!(
+            read_dungeon_editor_store(&ctx, |s| {
+                find_dungeon_object_in_store_or_sde(&ctx.sde, s, shadowed_gas_oid).is_none()
+            }),
+            "shadowed gas ID {shadowed_gas_oid} must not resolve in SDE"
+        );
         let err = handle_gm_dungeon_editor_op(
             &ctx,
             &mut session,
@@ -494,7 +610,6 @@ async fn mutation_failures_rollback_atomically_without_materialization_or_counte
     }
 
     // 2. DropIntoDungeonRoom into nonexistent room fails RoomNotFound with zero leaks.
-    let bogus_room_id = i64::from(did) * 100 + 99;
     let err = handle_gm_dungeon_editor_op(
         &ctx,
         &mut session,
@@ -581,21 +696,58 @@ async fn mutation_failures_rollback_atomically_without_materialization_or_counte
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dungeon_239_bogus_room_id_does_not_collide_with_sde_room_23999() {
+    let (ctx, mut session) = setup_gm_editor_ctx(30_000_142, 90_040_006, true);
+    let empty_kw = HashMap::new();
+
+    // Regression: naive `did * 100 + 99` for did=239 yields 23_999, which collides with
+    // real SDE asteroid room 23_999 in dungeon 5496.
+    let tmpl_239 = ctx
+        .sde
+        .dungeons
+        .get(&239)
+        .expect("canonical SDE contains dungeon 239");
+    let rooms_239 = resolve_dungeon_rooms_readonly(&ctx, tmpl_239);
+    let room_239 = rooms_239
+        .iter()
+        .find(|r| !r.objects.is_empty())
+        .expect("dungeon 239 has default objects");
+    let valid_type_id = i64::from(room_239.objects[0].type_id);
+
+    assert_eq!(find_room_dungeon_id(&ctx, 23_999), Some(5_496));
+
+    let bogus_room_id = guaranteed_nonexistent_room_id(&ctx);
+    assert_ne!(bogus_room_id, 23_999);
+
+    let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let next_oid_0 = read_dungeon_editor_store(&ctx, |s| s.next_custom_object_id);
+
+    let err = handle_gm_dungeon_editor_op(
+        &ctx,
+        &mut session,
+        "DropIntoDungeonRoom",
+        &[PyRep::Integer(bogus_room_id), PyRep::Integer(valid_type_id)],
+        &empty_kw,
+    )
+    .await
+    .expect_err("DropIntoDungeonRoom nonexistent room must fail");
+    assert_eq!(err.code, "RoomNotFound");
+    assert_eq!(ctx.db.state_epoch(), e0);
+    assert_eq!(ctx.db.tx_commit_count(), c0);
+    read_dungeon_editor_store(&ctx, |s| {
+        assert_eq!(s.next_custom_object_id, next_oid_0);
+        assert!(!s.rooms_by_dungeon.contains_key(&239));
+        assert!(!s.rooms_by_dungeon.contains_key(&5_496));
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_finite_coordinates_and_radius_are_rejected_without_state_change() {
     let (ctx, mut session) = setup_gm_editor_ctx(30_000_142, 90_040_005, true);
     let empty_kw = HashMap::new();
 
-    let (&did, tmpl) = ctx
-        .sde
-        .dungeons
-        .iter()
-        .find(|(_, d)| {
-            resolve_dungeon_rooms_readonly(&ctx, d)
-                .iter()
-                .any(|r| !r.objects.is_empty())
-        })
-        .expect("SDE dungeon with rooms and default objects");
-    let rooms = resolve_dungeon_rooms_readonly(&ctx, tmpl);
+    let (did, tmpl) = first_sde_dungeon_with_default_objects(&ctx);
+    let rooms = resolve_dungeon_rooms_readonly(&ctx, &tmpl);
     let room = rooms.iter().find(|r| !r.objects.is_empty()).expect("room with objects");
     let obj = &room.objects[0];
     let oid = obj.object_id;
