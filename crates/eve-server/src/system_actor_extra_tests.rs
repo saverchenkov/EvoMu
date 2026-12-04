@@ -1558,12 +1558,12 @@ async fn npc_ai_combat_destruction_clears_tactical_wubble_debuffs_and_probe_trac
         .unwrap();
     h.record_interdiction_probe_launch(
         97_100_010,
-        crate::services::tactical_module_mechanics::LauncherFireStamp {
+        crate::system_actor::actor_state_types::LauncherFireStamp {
             fired_unix: 10,
             fired_tick: 0,
             fired_sim_s: 0.0,
         },
-        crate::services::tactical_module_mechanics::ActiveInterdictionProbe {
+        crate::system_actor::actor_state_types::ActiveInterdictionProbe {
             probe_id: target_step,
             probe_type_id: 22_778,
             solar_system_id: sys_id,

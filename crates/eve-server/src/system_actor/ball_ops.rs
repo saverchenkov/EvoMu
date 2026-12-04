@@ -1280,7 +1280,7 @@ fn emit_logi_soak_stop_fx_in_actor(
 ) -> Result<(), String> {
     for &npc_id in npc_ids {
         if ctx.ballpark.balls.contains_key(&npc_id) {
-            crate::services::gm_soak_commands::emit_logi_soak_fx_for_npc(
+            crate::system_actor::actor_state_types::emit_logi_soak_fx_for_npc(
                 ctx.ballpark,
                 mod_type_ids,
                 npc_id,
@@ -1298,7 +1298,7 @@ fn step_deadwarps_in_actor(
     ctx: &mut BallOpsCtx<'_>,
     input: StepDeadwarpsActorInput,
 ) -> Result<StepDeadwarpsActorOutput, String> {
-    use crate::services::gm_soak_commands::DeadwarpPhase;
+    use crate::system_actor::actor_state_types::DeadwarpPhase;
 
     let mut out = StepDeadwarpsActorOutput::default();
 
@@ -1423,7 +1423,7 @@ fn step_logi_soak_cycle_in_actor(
         if !ctx.ballpark.balls.contains_key(&nid) {
             continue;
         }
-        crate::services::gm_soak_commands::emit_logi_soak_fx_for_npc(
+        crate::system_actor::actor_state_types::emit_logi_soak_fx_for_npc(
             ctx.ballpark,
             input.mod_type_ids,
             nid,

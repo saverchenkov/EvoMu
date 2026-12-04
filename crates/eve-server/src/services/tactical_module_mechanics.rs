@@ -20,21 +20,7 @@ use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ActiveInterdictionProbe {
-    pub probe_id: i64,
-    pub probe_type_id: u32,
-    pub solar_system_id: u32,
-    pub remaining_s: f64,
-    pub is_wubble: bool,
-}
-
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct LauncherFireStamp {
-    pub fired_unix: u64,
-    pub fired_tick: u64,
-    pub fired_sim_s: f64,
-}
+pub use crate::system_actor::actor_state_types::{ActiveInterdictionProbe, LauncherFireStamp};
 
 /// Validates hull group restrictions and `maxGroupFitted` (`attr 1544`) constraints when fitting modules.
 pub fn validate_module_fitting_constraints(

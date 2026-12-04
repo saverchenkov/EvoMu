@@ -1564,12 +1564,12 @@ fn system_command_all_variants_construct_and_match() {
         },
         SystemCommand::RecordInterdictionProbeLaunch {
             module_id: 2,
-            stamp: crate::services::tactical_module_mechanics::LauncherFireStamp {
+            stamp: crate::system_actor::actor_state_types::LauncherFireStamp {
                 fired_unix: 10,
                 fired_tick: 1,
                 fired_sim_s: 1.0,
             },
-            probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe {
+            probe: crate::system_actor::actor_state_types::ActiveInterdictionProbe {
                 probe_id: 3,
                 probe_type_id: 22_778,
                 solar_system_id: 30_000_142,
@@ -1595,13 +1595,13 @@ fn system_command_all_variants_construct_and_match() {
             reply: oneshot::channel().0,
         },
         SystemCommand::TryInsertMiningCycle {
-            cycle: crate::services::mining_cycle::ActiveMiningCycle {
+            cycle: crate::system_actor::actor_state_types::ActiveMiningCycle {
                 char_id: 1,
                 ship_id: 2,
                 module_id: 3,
                 target_id: 4,
                 solar_system_id: 30_000_142,
-                kind: crate::services::mining_cycle::MiningKind::Asteroid,
+                kind: crate::system_actor::actor_state_types::MiningKind::Asteroid,
                 effect_name: "miningLaser".into(),
                 cycle_start_ms: 0,
                 duration_ms: 60_000,
@@ -1609,13 +1609,13 @@ fn system_command_all_variants_construct_and_match() {
             reply: oneshot::channel().0,
         },
         SystemCommand::UpsertMiningCycle {
-            cycle: crate::services::mining_cycle::ActiveMiningCycle {
+            cycle: crate::system_actor::actor_state_types::ActiveMiningCycle {
                 char_id: 1,
                 ship_id: 2,
                 module_id: 3,
                 target_id: 4,
                 solar_system_id: 30_000_142,
-                kind: crate::services::mining_cycle::MiningKind::Asteroid,
+                kind: crate::system_actor::actor_state_types::MiningKind::Asteroid,
                 effect_name: "miningLaser".into(),
                 cycle_start_ms: 0,
                 duration_ms: 60_000,
@@ -1636,7 +1636,7 @@ fn system_command_all_variants_construct_and_match() {
         },
         SystemCommand::PushProbeScanContext {
             char_id: 1,
-            scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+            scan_ctx: crate::system_actor::actor_state_types::ActiveProbeScanContext {
                 probe_ids: Vec::new(),
                 sys_id: 30_000_142,
                 ship_id: 1,
@@ -1751,7 +1751,7 @@ fn system_command_all_variants_construct_and_match() {
             reply: oneshot::channel().0,
         },
         SystemCommand::SetGmLogiSoak {
-            state: Box::new(crate::services::gm_soak_commands::GmLogiSoakState {
+            state: Box::new(crate::system_actor::actor_state_types::GmLogiSoakState {
                 soak_id: 0,
                 solar_system_id: 30_000_142,
                 target_char_id: 1,
@@ -1780,7 +1780,7 @@ fn system_command_all_variants_construct_and_match() {
         },
         SystemCommand::InsertGmDeadwarp {
             ship_id: 2,
-            state: Box::new(crate::services::gm_soak_commands::GmDeadwarpState {
+            state: Box::new(crate::system_actor::actor_state_types::GmDeadwarpState {
                 deadwarp_id: 0,
                 char_id: 1,
                 solar_system_id: 30_000_142,
@@ -1788,7 +1788,7 @@ fn system_command_all_variants_construct_and_match() {
                 origin_pos: [0.0; 3],
                 anchor_pos: [100.0, 0.0, 0.0],
                 warp_speed_au_s: 3.0,
-                phase: crate::services::gm_soak_commands::DeadwarpPhase::Outbound,
+                phase: crate::system_actor::actor_state_types::DeadwarpPhase::Outbound,
                 started_unix: 1,
                 reached_anchor_unix: None,
             }),
@@ -1980,12 +1980,12 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     .may_mutate_system_view());
     assert!(SystemCommand::RecordInterdictionProbeLaunch {
         module_id: 2,
-        stamp: crate::services::tactical_module_mechanics::LauncherFireStamp {
+        stamp: crate::system_actor::actor_state_types::LauncherFireStamp {
             fired_unix: 10,
             fired_tick: 1,
             fired_sim_s: 1.0,
         },
-        probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe {
+        probe: crate::system_actor::actor_state_types::ActiveInterdictionProbe {
             probe_id: 3,
             probe_type_id: 22_778,
             solar_system_id: 30_000_142,
@@ -2015,13 +2015,13 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     }
     .may_mutate_system_view());
     assert!(SystemCommand::TryInsertMiningCycle {
-        cycle: crate::services::mining_cycle::ActiveMiningCycle {
+        cycle: crate::system_actor::actor_state_types::ActiveMiningCycle {
             char_id: 1,
             ship_id: 2,
             module_id: 3,
             target_id: 4,
             solar_system_id: 30_000_142,
-            kind: crate::services::mining_cycle::MiningKind::Asteroid,
+            kind: crate::system_actor::actor_state_types::MiningKind::Asteroid,
             effect_name: "miningLaser".into(),
             cycle_start_ms: 0,
             duration_ms: 60_000,
@@ -2030,13 +2030,13 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     }
     .may_mutate_system_view());
     assert!(SystemCommand::UpsertMiningCycle {
-        cycle: crate::services::mining_cycle::ActiveMiningCycle {
+        cycle: crate::system_actor::actor_state_types::ActiveMiningCycle {
             char_id: 1,
             ship_id: 2,
             module_id: 3,
             target_id: 4,
             solar_system_id: 30_000_142,
-            kind: crate::services::mining_cycle::MiningKind::Asteroid,
+            kind: crate::system_actor::actor_state_types::MiningKind::Asteroid,
             effect_name: "miningLaser".into(),
             cycle_start_ms: 0,
             duration_ms: 60_000,
@@ -2061,7 +2061,7 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     .may_mutate_system_view());
     assert!(SystemCommand::PushProbeScanContext {
         char_id: 1,
-        scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+        scan_ctx: crate::system_actor::actor_state_types::ActiveProbeScanContext {
             probe_ids: Vec::new(),
             sys_id: 30_000_142,
             ship_id: 1,
@@ -2194,7 +2194,7 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     }
     .may_mutate_system_view());
     assert!(SystemCommand::SetGmLogiSoak {
-        state: Box::new(crate::services::gm_soak_commands::GmLogiSoakState {
+        state: Box::new(crate::system_actor::actor_state_types::GmLogiSoakState {
             soak_id: 0,
             solar_system_id: 30_000_142,
             target_char_id: 1,
@@ -2226,7 +2226,7 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     .may_mutate_system_view());
     assert!(SystemCommand::InsertGmDeadwarp {
         ship_id: 2,
-        state: Box::new(crate::services::gm_soak_commands::GmDeadwarpState {
+        state: Box::new(crate::system_actor::actor_state_types::GmDeadwarpState {
             deadwarp_id: 0,
             char_id: 1,
             solar_system_id: 30_000_142,
@@ -2234,7 +2234,7 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
             origin_pos: [0.0; 3],
             anchor_pos: [100.0, 0.0, 0.0],
             warp_speed_au_s: 3.0,
-            phase: crate::services::gm_soak_commands::DeadwarpPhase::Outbound,
+            phase: crate::system_actor::actor_state_types::DeadwarpPhase::Outbound,
             started_unix: 1,
             reached_anchor_unix: None,
         }),

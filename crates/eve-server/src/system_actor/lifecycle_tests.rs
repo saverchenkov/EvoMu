@@ -2663,7 +2663,7 @@ async fn g3q_r3_p1_02_cold_to_live_wake_and_closed_respawn_retry_across_mutators
     reg.push_probe_scan_context_for_system_sync(
         SYS_B,
         777,
-        crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+        crate::system_actor::actor_state_types::ActiveProbeScanContext {
             probe_ids: vec![998_301],
             sys_id: SYS_B,
             ship_id: 100_000_001,
@@ -2765,7 +2765,7 @@ async fn g3q_r3_p1_02_cold_to_live_wake_and_closed_respawn_retry_across_mutators
     reg.push_probe_scan_context_for_system_sync(
         SYS_B,
         888,
-        crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+        crate::system_actor::actor_state_types::ActiveProbeScanContext {
             probe_ids: vec![998_321],
             sys_id: SYS_B,
             ship_id: 100_000_002,
@@ -2781,7 +2781,7 @@ async fn g3q_r3_p1_02_cold_to_live_wake_and_closed_respawn_retry_across_mutators
     reg.push_probe_scan_context_for_system_sync(
         SYS_C,
         889,
-        crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+        crate::system_actor::actor_state_types::ActiveProbeScanContext {
             probe_ids: vec![998_322],
             sys_id: SYS_C,
             ship_id: 100_000_003,
@@ -4063,8 +4063,8 @@ async fn g3r_ai_cleanup_live_partitions_tracked_npcs_and_preserves_order() {
     assert!(ctx.systems.stop_system(sys_id).await);
 }
 
-fn g3s2b_sample_soak(sys_id: SolarSystemId, char_id: i64, ship_id: i64) -> crate::services::gm_soak_commands::GmLogiSoakState {
-    crate::services::gm_soak_commands::GmLogiSoakState {
+fn g3s2b_sample_soak(sys_id: SolarSystemId, char_id: i64, ship_id: i64) -> crate::system_actor::actor_state_types::GmLogiSoakState {
+    crate::system_actor::actor_state_types::GmLogiSoakState {
         soak_id: 0,
         solar_system_id: sys_id,
         target_char_id: char_id,
@@ -4082,8 +4082,8 @@ fn g3s2b_sample_soak(sys_id: SolarSystemId, char_id: i64, ship_id: i64) -> crate
     }
 }
 
-fn g3s2b_sample_deadwarp(sys_id: SolarSystemId, char_id: i64, ship_id: i64) -> crate::services::gm_soak_commands::GmDeadwarpState {
-    crate::services::gm_soak_commands::GmDeadwarpState {
+fn g3s2b_sample_deadwarp(sys_id: SolarSystemId, char_id: i64, ship_id: i64) -> crate::system_actor::actor_state_types::GmDeadwarpState {
+    crate::system_actor::actor_state_types::GmDeadwarpState {
         deadwarp_id: 0,
         char_id,
         solar_system_id: sys_id,
@@ -4091,7 +4091,7 @@ fn g3s2b_sample_deadwarp(sys_id: SolarSystemId, char_id: i64, ship_id: i64) -> c
         origin_pos: [0.0, 0.0, 0.0],
         anchor_pos: [300_000_000.0, 0.0, 0.0],
         warp_speed_au_s: 3.0,
-        phase: crate::services::gm_soak_commands::DeadwarpPhase::Outbound,
+        phase: crate::system_actor::actor_state_types::DeadwarpPhase::Outbound,
         started_unix: 1_000,
         reached_anchor_unix: None,
     }
@@ -4102,7 +4102,7 @@ async fn g3s2b_view_reflects_every_sentry_soak_and_deadwarp_write_before_return(
     use crate::services::npc_runtime_test_helpers::{
         mutate_sentry_gun_aggression, seed_gm_deadwarp, seed_gm_logi_soak,
     };
-    use crate::services::gm_soak_commands::DeadwarpPhase;
+    use crate::system_actor::actor_state_types::DeadwarpPhase;
 
     // 0. Per-actor ID allocators start at 1 and skip 0 on u64::MAX wrap.
     let mut alloc_st = SystemActorState::default();

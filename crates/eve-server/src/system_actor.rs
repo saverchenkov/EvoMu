@@ -45,6 +45,7 @@ pub use lifecycle::{
     SystemWakeReason,
 };
 mod lifecycle_sm;
+pub(crate) mod actor_state_types;
 mod types;
 pub use types::*;
 mod commands;
@@ -535,7 +536,7 @@ pub struct SystemRegistry {
         RankedRwLock<
             HashMap<
                 SolarSystemId,
-                HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>,
+                HashMap<i64, Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>>,
             >,
             RANK_LEAF,
         >,
@@ -3278,7 +3279,7 @@ impl SystemRegistry {
     pub fn get_mining_cycle(
         &self,
         module_id: i64,
-    ) -> Option<crate::services::mining_cycle::ActiveMiningCycle> {
+    ) -> Option<crate::system_actor::actor_state_types::ActiveMiningCycle> {
         for (_, handle) in self.active_system_handles() {
             if let Some(cycle) = handle.view().mining_cycles.get(&module_id) {
                 return Some(cycle.clone());
@@ -3287,7 +3288,7 @@ impl SystemRegistry {
         None
     }
 
-    pub fn all_mining_cycles(&self) -> Vec<crate::services::mining_cycle::ActiveMiningCycle> {
+    pub fn all_mining_cycles(&self) -> Vec<crate::system_actor::actor_state_types::ActiveMiningCycle> {
         let mut out = Vec::new();
         for (_, handle) in self.active_system_handles() {
             out.extend(handle.view().mining_cycles.values().cloned());
@@ -3298,7 +3299,7 @@ impl SystemRegistry {
     pub fn active_mining_cycles_for_ship(
         &self,
         ship_id: i64,
-    ) -> HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle> {
+    ) -> HashMap<i64, crate::system_actor::actor_state_types::ActiveMiningCycle> {
         if let Some(handle) = self.find_ship_live_handle(ship_id) {
             return handle
                 .view()
@@ -3385,7 +3386,7 @@ impl SystemRegistry {
 
     fn read_cold_scan_contexts_with<R>(
         &self,
-        f: impl FnOnce(&HashMap<SolarSystemId, HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>>) -> R,
+        f: impl FnOnce(&HashMap<SolarSystemId, HashMap<i64, Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>>>) -> R,
     ) -> R {
         if held_lock_ranks().iter().any(|&r| r >= RANK_LEAF) {
             f(&self.cold_probe_scan_contexts.read_unranked().unwrap_or_else(|e| e.into_inner()))
@@ -3431,7 +3432,7 @@ impl SystemRegistry {
         &self,
         solar_system_id: SolarSystemId,
         f: impl FnOnce(
-            &mut HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>,
+            &mut HashMap<i64, Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>>,
         ) -> R,
     ) -> R {
         let mut guard = self
@@ -3452,7 +3453,7 @@ impl SystemRegistry {
     ) -> (
         HashMap<i64, crate::router::ActiveScannerProbe>,
         Vec<crate::router::ActiveMoonSurveyProbe>,
-        HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>,
+        HashMap<i64, Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>>,
         Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
         u64,
         u64,
@@ -3501,7 +3502,7 @@ impl SystemRegistry {
         moon: Vec<crate::router::ActiveMoonSurveyProbe>,
         scan_contexts: HashMap<
             i64,
-            Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+            Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
         >,
         npc_runtime: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
         scanner_epoch: u64,
@@ -4484,7 +4485,7 @@ impl SystemRegistry {
         &self,
         sys_id: SolarSystemId,
         char_id: i64,
-        scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+        scan_ctx: crate::system_actor::actor_state_types::ActiveProbeScanContext,
     ) {
         let _ = self.execute_on_probe_system(
             sys_id,
@@ -4503,7 +4504,7 @@ impl SystemRegistry {
         &self,
         char_id: i64,
         p_ids: &[i64],
-    ) -> Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext> {
+    ) -> Option<crate::system_actor::actor_state_types::ActiveProbeScanContext> {
         let mut matched = None;
         self.run_across_live_and_cold_probe_systems(
             &mut matched,
@@ -4612,7 +4613,7 @@ impl SystemRegistry {
         session_id: u64,
         clear_overlapping_ids: Option<&HashSet<i64>>,
         live_probe_ids: &HashSet<i64>,
-        cur_state: Option<&crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
+        cur_state: Option<&crate::system_actor::actor_state_types::CharSpaceSessionState>,
     ) -> (bool, Vec<Vec<i64>>) {
         let mut out = (false, Vec::new());
         self.run_across_live_and_cold_probe_systems(
@@ -4715,12 +4716,12 @@ impl SystemRegistry {
     pub(crate) fn snapshot_probe_scan_contexts_for_chars(
         &self,
         char_ids: &HashSet<i64>,
-    ) -> HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>
+    ) -> HashMap<i64, Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>>
     {
         self.with_probe_slot_views(|views| {
             let mut out: HashMap<
                 i64,
-                Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+                Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
             > = HashMap::new();
             let mut skip_cold = HashSet::with_capacity(views.len());
             for (sys_id, is_live, view) in views {
@@ -5068,7 +5069,7 @@ impl SystemRegistry {
         &self,
         ship_id: i64,
         char_id: i64,
-    ) -> Option<(SolarSystemId, crate::services::gm_soak_commands::GmDeadwarpState)> {
+    ) -> Option<(SolarSystemId, crate::system_actor::actor_state_types::GmDeadwarpState)> {
         let handles = self.active_system_handles();
         if ship_id > 0 {
             for (sys_id, handle) in &handles {
@@ -5744,7 +5745,7 @@ impl SystemRegistry {
                         SolarSystemId,
                         HashMap<
                             i64,
-                            Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+                            Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
                         >,
                     >,
                     RANK_LEAF,

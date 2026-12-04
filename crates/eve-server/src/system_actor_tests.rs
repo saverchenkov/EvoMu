@@ -2605,7 +2605,7 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
 
     // 4. StepLogiSoakCycle, UpdateBallDbuffs, EmitLogiSoakStopFx, StepDeadwarps, RemoveBallSync
     let soak_id = handle
-        .set_gm_logi_soak(crate::services::gm_soak_commands::GmLogiSoakState {
+        .set_gm_logi_soak(crate::system_actor::actor_state_types::GmLogiSoakState {
             soak_id: 0,
             solar_system_id: 30_000_142,
             target_char_id: char_id,
@@ -2672,7 +2672,7 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
     let dw_ship_id = handle
         .insert_gm_deadwarp(
             ship_id,
-            crate::services::gm_soak_commands::GmDeadwarpState {
+            crate::system_actor::actor_state_types::GmDeadwarpState {
                 deadwarp_id: 0,
                 char_id,
                 solar_system_id: 30_000_142,
@@ -2680,7 +2680,7 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
                 origin_pos: [0.0; 3],
                 anchor_pos: [100_000_000.0, 0.0, 0.0],
                 warp_speed_au_s: 3.0,
-                phase: crate::services::gm_soak_commands::DeadwarpPhase::AtAnchorDelay,
+                phase: crate::system_actor::actor_state_types::DeadwarpPhase::AtAnchorDelay,
                 started_unix: 100,
                 reached_anchor_unix: Some(102),
             },
@@ -2690,7 +2690,7 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
     let dw_missing_id = handle
         .insert_gm_deadwarp(
             missing_id,
-            crate::services::gm_soak_commands::GmDeadwarpState {
+            crate::system_actor::actor_state_types::GmDeadwarpState {
                 deadwarp_id: 0,
                 char_id,
                 solar_system_id: 30_000_142,
@@ -2698,7 +2698,7 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
                 origin_pos: [1_000.0, 0.0, 0.0],
                 anchor_pos: [0.0; 3],
                 warp_speed_au_s: 3.0,
-                phase: crate::services::gm_soak_commands::DeadwarpPhase::AtAnchorDelay,
+                phase: crate::system_actor::actor_state_types::DeadwarpPhase::AtAnchorDelay,
                 started_unix: 100,
                 reached_anchor_unix: Some(102),
             },
@@ -2734,7 +2734,7 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
     assert!(!handle.view().gm_deadwarps.contains_key(&missing_id));
     assert_eq!(
         handle.view().gm_deadwarps.get(&ship_id).map(|d| d.phase),
-        Some(crate::services::gm_soak_commands::DeadwarpPhase::Returning)
+        Some(crate::system_actor::actor_state_types::DeadwarpPhase::Returning)
     );
     assert!(matches!(
         handle.view().movement_mode(ship_id),

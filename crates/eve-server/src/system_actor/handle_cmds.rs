@@ -2348,7 +2348,7 @@ impl SystemHandle {
 
     pub fn try_insert_mining_cycle_sync(
         &self,
-        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+        cycle: crate::system_actor::actor_state_types::ActiveMiningCycle,
     ) -> Result<bool, String> {
         ball_ops::dispatch_actor_sync_with_deadline(
             self,
@@ -2369,7 +2369,7 @@ impl SystemHandle {
 
     pub fn upsert_mining_cycle_sync(
         &self,
-        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+        cycle: crate::system_actor::actor_state_types::ActiveMiningCycle,
     ) -> Result<(), String> {
         ball_ops::dispatch_actor_sync_with_deadline(
             self,
@@ -2391,7 +2391,7 @@ impl SystemHandle {
 
     pub fn update_mining_cycle_if_present_sync(
         &self,
-        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+        cycle: crate::system_actor::actor_state_types::ActiveMiningCycle,
     ) -> Result<bool, String> {
         ball_ops::dispatch_actor_sync_with_deadline(
             self,
@@ -2417,7 +2417,7 @@ impl SystemHandle {
     pub fn remove_mining_cycle_sync(
         &self,
         module_id: i64,
-    ) -> Option<crate::services::mining_cycle::ActiveMiningCycle> {
+    ) -> Option<crate::system_actor::actor_state_types::ActiveMiningCycle> {
         ball_ops::dispatch_actor_sync_reply_with_deadline(
             self,
             "RemoveMiningCycle",
@@ -2444,7 +2444,7 @@ impl SystemHandle {
     #[cfg(any(test, feature = "testkit"))]
     pub fn insert_mining_cycle_for_test(
         &self,
-        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+        cycle: crate::system_actor::actor_state_types::ActiveMiningCycle,
     ) {
         let _ = self.upsert_mining_cycle_sync(cycle);
     }
@@ -2541,12 +2541,12 @@ impl SystemHandle {
     pub(in crate::system_actor) fn try_push_probe_scan_context_sync(
         &self,
         char_id: i64,
-        scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+        scan_ctx: crate::system_actor::actor_state_types::ActiveProbeScanContext,
     ) -> ActorProbeDispatch<
         (),
         (
             i64,
-            crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+            crate::system_actor::actor_state_types::ActiveProbeScanContext,
         ),
     > {
         match ball_ops::dispatch_actor_sync_reply_recover_closed(
@@ -2578,7 +2578,7 @@ impl SystemHandle {
         char_id: i64,
         probe_ids: Vec<i64>,
     ) -> ActorProbeDispatch<
-        Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Option<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
         (),
     > {
         match ball_ops::dispatch_actor_sync_reply_recover_closed(
@@ -2637,7 +2637,7 @@ impl SystemHandle {
         session_id: u64,
         clear_overlapping_ids: Option<HashSet<i64>>,
         live_probe_ids: HashSet<i64>,
-        cur_state: Option<crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
+        cur_state: Option<crate::system_actor::actor_state_types::CharSpaceSessionState>,
     ) -> ActorProbeDispatch<(bool, Vec<Vec<i64>>), ()> {
         match ball_ops::dispatch_actor_sync_reply_recover_closed(
             self,
@@ -3038,7 +3038,7 @@ impl SystemHandle {
     /// Sets or replaces `/soak logi` state on this live actor, returning `Some(soak_id)` or `None` if stopped/closed.
     pub(crate) async fn set_gm_logi_soak(
         &self,
-        state: crate::services::gm_soak_commands::GmLogiSoakState,
+        state: crate::system_actor::actor_state_types::GmLogiSoakState,
     ) -> Option<u64> {
         ball_ops::call_actor_reply_with_deadline(
             self,
@@ -3057,7 +3057,7 @@ impl SystemHandle {
     pub(crate) async fn take_gm_logi_soak(
         &self,
         expected_soak_id: Option<u64>,
-    ) -> Option<crate::services::gm_soak_commands::GmLogiSoakState> {
+    ) -> Option<crate::system_actor::actor_state_types::GmLogiSoakState> {
         ball_ops::call_actor_reply_with_deadline(
             self,
             "TakeGmLogiSoak",
@@ -3076,7 +3076,7 @@ impl SystemHandle {
     pub(crate) fn take_gm_logi_soak_sync(
         &self,
         expected_soak_id: Option<u64>,
-    ) -> Option<crate::services::gm_soak_commands::GmLogiSoakState> {
+    ) -> Option<crate::system_actor::actor_state_types::GmLogiSoakState> {
         ball_ops::dispatch_actor_sync_reply_recover_closed(
             self,
             "TakeGmLogiSoak",
@@ -3117,7 +3117,7 @@ impl SystemHandle {
     pub(crate) async fn insert_gm_deadwarp(
         &self,
         ship_id: i64,
-        state: crate::services::gm_soak_commands::GmDeadwarpState,
+        state: crate::system_actor::actor_state_types::GmDeadwarpState,
     ) -> Option<u64> {
         ball_ops::call_actor_reply_with_deadline(
             self,
@@ -3138,7 +3138,7 @@ impl SystemHandle {
         &self,
         ship_id: i64,
         char_id: Option<i64>,
-    ) -> Option<crate::services::gm_soak_commands::GmDeadwarpState> {
+    ) -> Option<crate::system_actor::actor_state_types::GmDeadwarpState> {
         ball_ops::call_actor_reply_with_deadline(
             self,
             "RemoveGmDeadwarp",
@@ -3253,7 +3253,7 @@ pub(in crate::system_actor) fn reserve_scanner_probe_slots_in_map(
                 base_sensor_strength: 0.0,
                 max_flight_time_s: 0.0,
                 launched_at_unix: 0,
-                state: crate::services::space_destiny::space_probe_scanning::PROBE_STATE_IDLE,
+                state: crate::system_actor::actor_state_types::PROBE_STATE_IDLE,
                 warp_end_ft: None,
             },
         );
@@ -3342,10 +3342,10 @@ pub(in crate::system_actor) fn drain_arrived_moon_probes_in_vec(
 pub(in crate::system_actor) fn push_probe_scan_context_in_map(
     contexts: &mut HashMap<
         i64,
-        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
     >,
     char_id: i64,
-    scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+    scan_ctx: crate::system_actor::actor_state_types::ActiveProbeScanContext,
 ) {
     contexts.entry(char_id).or_default().push(scan_ctx);
 }
@@ -3353,11 +3353,11 @@ pub(in crate::system_actor) fn push_probe_scan_context_in_map(
 pub(in crate::system_actor) fn take_matching_probe_scan_context_in_map(
     contexts: &mut HashMap<
         i64,
-        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
     >,
     char_id: i64,
     p_ids: &[i64],
-) -> Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext> {
+) -> Option<crate::system_actor::actor_state_types::ActiveProbeScanContext> {
     let list = contexts.get_mut(&char_id)?;
     let idx = list.iter().position(|sc| sc.probe_ids == p_ids).or_else(|| {
         if p_ids.is_empty() {
@@ -3377,7 +3377,7 @@ pub(in crate::system_actor) fn take_matching_probe_scan_context_in_map(
 pub(in crate::system_actor) fn prune_probe_ids_from_scan_contexts_in_map(
     contexts: &mut HashMap<
         i64,
-        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
     >,
     char_id: i64,
     removed_ids: &[i64],
@@ -3400,13 +3400,13 @@ pub(in crate::system_actor) fn prune_probe_ids_from_scan_contexts_in_map(
 pub(in crate::system_actor) fn reconcile_probe_scan_contexts_in_map(
     contexts: &mut HashMap<
         i64,
-        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
     >,
     char_id: i64,
     session_id: u64,
     clear_overlapping_ids: Option<&HashSet<i64>>,
     live_probe_ids: &HashSet<i64>,
-    cur_state: Option<&crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
+    cur_state: Option<&crate::system_actor::actor_state_types::CharSpaceSessionState>,
 ) -> (bool, Vec<Vec<i64>>) {
     let had_ctx = contexts.contains_key(&char_id);
     let mut valid_scan_probe_sets = Vec::new();
@@ -3418,7 +3418,7 @@ pub(in crate::system_actor) fn reconcile_probe_scan_contexts_in_map(
             !overlaps_cleared
                 && has_live_probe
                 && sc.rpc_session_id == session_id
-                && crate::services::space_destiny::space_probe_scanning::is_scan_context_valid_for_state(
+                && crate::system_actor::actor_state_types::is_scan_context_valid_for_state(
                     sc, cur_state,
                 )
         });

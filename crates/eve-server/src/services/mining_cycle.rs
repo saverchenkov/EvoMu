@@ -49,17 +49,10 @@ mod attr {
     pub const CRIT_BONUS_YIELD: u16 = 5969;
 }
 
+pub use crate::system_actor::actor_state_types::{ActiveMiningCycle, MiningKind};
+
 /// SDE `categoryID` of asteroid types (ore, ice and moon ore).
 const ASTEROID_CATEGORY: u32 = 25;
-
-/// What a mining module harvests, derived from its SDE default effect and required skills.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MiningKind {
-    /// `miningLaser` effect on a module whose required skills include the target's required skill.
-    Asteroid,
-    /// `miningClouds` effect (gas cloud harvesters).
-    Gas,
-}
 
 /// Why a repeating mining cycle stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,22 +85,6 @@ impl MiningStopReason {
             Self::Deactivated => "Deactivated",
         }
     }
-}
-
-/// One running mining module.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ActiveMiningCycle {
-    pub char_id: i64,
-    pub ship_id: i64,
-    pub module_id: i64,
-    pub target_id: i64,
-    pub solar_system_id: u32,
-    pub kind: MiningKind,
-    pub effect_name: String,
-    /// Server time (ms) at which the current cycle started.
-    pub cycle_start_ms: u64,
-    /// Effective module `duration` (ms) captured when the cycle started.
-    pub duration_ms: u64,
 }
 
 /// Result of one resolved (full or short) cycle.
