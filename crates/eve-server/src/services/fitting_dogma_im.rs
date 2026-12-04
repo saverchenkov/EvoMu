@@ -2485,7 +2485,7 @@ fn dispatch_rpc<'a>(
     Box::pin(async move {
         let res = handle_dogma_im(ctx, session, bound_entry, service, method, args, kwargs).await;
         if matches!(res, Some(Ok(_))) {
-            crate::services::character_skill_ops::post_inventory_fitting_hook(
+            crate::services::space_destiny::space_nav_travel::post_inventory_fitting_hook(
                 ctx,
                 session,
                 bound_entry,

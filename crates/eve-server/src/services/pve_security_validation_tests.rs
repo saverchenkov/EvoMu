@@ -7,7 +7,7 @@ use crate::services::campaigns_and_milestones::{
     self, SdeLoginRewardEntry, deliver_login_reward, get_sde_login_campaigns,
 };
 use crate::services::cosmetics_ui_ops::{load_cosmetics_ui_state, save_cosmetics_ui_state};
-use crate::services::social_corp_fleet::social_corp_projects::{
+use crate::services::quasar_social_corp::corp_projects::{
     CanonicalProjectSpec, create_canonical_project, freelance_uuid,
 };
 use eve_db::{

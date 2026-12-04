@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::social_corp_fleet::social_corp_projects::{
+use crate::services::quasar_social_corp::corp_projects::{
     close_or_delete_canonical_project, corp_goal_uuid, create_canonical_project, freelance_uuid,
-    freelance_uuid_to_project_id, goal_uuid_to_project_id, handle_edit_project,
-    record_server_project_activity, redeem_all_corp_goal_rewards_for_char,
-    redeem_corp_goal_reward_for_char, redeem_freelance_reward_for_char,
-    sweep_expired_corp_projects_in_snap, CanonicalProjectSpec,
+    freelance_uuid_to_project_id, goal_uuid_to_project_id, record_server_project_activity,
+    redeem_all_corp_goal_rewards_for_char, redeem_corp_goal_reward_for_char,
+    redeem_freelance_reward_for_char, sweep_expired_corp_projects_in_snap, CanonicalProjectSpec,
 };
+use crate::services::social_corp_fleet::social_corp_projects::handle_edit_project;
 use crate::services::{air_npe_nodegraph_runner as air, season_manager};
 use eve_db::{
     corp_roles, IskCents, VirtualServerClock, WorldRepository,

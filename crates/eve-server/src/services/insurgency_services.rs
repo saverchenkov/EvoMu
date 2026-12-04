@@ -1244,7 +1244,7 @@ async fn evaluate_system_fw_complex_tick(
                     1,
                     &ctx.quasar_gateway,
                 );
-                crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+                crate::services::quasar_social_corp::corp_projects::record_server_project_activity(
                     ctx, cid, &["CaptureFWComplexes", "DefendFWComplexes"], 1, Some(sys_id as i64),
                 );
             }

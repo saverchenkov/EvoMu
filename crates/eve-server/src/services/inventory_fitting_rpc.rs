@@ -7,9 +7,140 @@ use std::collections::{HashMap, HashSet};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
 use eve_sde::attr_ids;
+use eve_sde::classification::{is_station_id, is_structure_id};
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};
 use crate::router::{BoundObjectEntry, ServerContext};
+
+/// Intercepts `invbroker.List` and `invbroker.Add` when operating on corporation hangar divisions
+/// (`CorpSAG1..=CorpSAG7`) to enforce 24h-delayed division query/take roles
+/// (`feat:corporation.hangar-divisions`).
+pub(in crate::services) fn handle_corp_hangar_invbroker_ops(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&BoundObjectEntry>,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    if service != "invbroker" {
+        return None;
+    }
+    if method == "List" {
+        let list_flag_filter = crate::router::RpcArgs::new(args, kwargs)
+            .get_raw(0, "flag")
+            .and_then(|v| v.as_i64())
+            .filter(|&f| eve_db::is_corp_hangar_flag_id(f))?;
+        let (_, char_id) = match ServerContext::require_character(session) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(bound_loc_id) = bound_entry
+            .map(|b| b.object_id)
+            .or(session.station_id)
+            .or(session.structure_id)
+            .or(session.ship_id)
+        else {
+            let msg = "invbroker.List requires a bound inventory location or active station/ship";
+            return Some(Err(BridgeRpcError::with_client_error(
+                "InvalidLocation",
+                msg,
+                eve_proto::ClientError::CustomInfo(format!("InvalidLocation: {msg}")),
+            )));
+        };
+        if (is_station_id(&ctx.sde, bound_loc_id) || is_structure_id(bound_loc_id))
+            && session.station_id != Some(bound_loc_id)
+            && session.structure_id != Some(bound_loc_id)
+        {
+            let msg = format!(
+                "Character {char_id} is not docked at bound inventory location {bound_loc_id}"
+            );
+            return Some(Err(BridgeRpcError::with_client_error(
+                "BoundObjectOwnershipViolation",
+                msg.clone(),
+                eve_proto::ClientError::SessionMismatch(format!(
+                    "BoundObjectOwnershipViolation: {msg}"
+                )),
+            )));
+        }
+        let corp_id = session
+            .corporation_id
+            .or_else(|| {
+                ctx.db
+                    .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
+            })
+            .unwrap_or(0);
+        let (is_ceo, roles) = super::inventory_bound::get_effective_corp_roles_at_location(
+            ctx,
+            corp_id,
+            char_id,
+            Some(bound_loc_id),
+        );
+        let div_idx = eve_db::corp_division_from_flag_id(list_flag_filter)?;
+        let req_query_role = eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[div_idx];
+        if !is_ceo && !eve_db::corp_roles::has_role(roles, req_query_role) {
+            let msg = format!("Corporation role denied for division {} query", div_idx + 1);
+            return Some(Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(format!("CorpRoleDenied: {msg}")),
+            )));
+        }
+        let rows = ctx.db.with_snapshot(|snap| {
+            snap.items
+                .items_in_location(bound_loc_id)
+                .filter(|i| i.owner_id == corp_id && (i.flag as i64) == list_flag_filter)
+                .map(|i| super::inventory_bound::item_to_packed_cells(ctx, i))
+                .collect()
+        });
+        return Some(Ok(DBRowDescriptor::inv_item_header().build_crowset(rows)));
+    }
+    if method == "Add" {
+        let item_id = crate::router::RpcArgs::positional(args)
+            .get_raw(0, "")
+            .and_then(|a| a.as_i64())?;
+        let (_, char_id) = match ServerContext::require_character(session) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let corp_id = session
+            .corporation_id
+            .or_else(|| {
+                ctx.db
+                    .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
+            })
+            .unwrap_or(0);
+        let src_flag_opt = ctx.db.with_snapshot(|snap| {
+            snap.items.get(&item_id).and_then(|it| {
+                if it.owner_id == corp_id {
+                    eve_db::corp_division_from_flag(it.flag)
+                        .map(|div_idx| (div_idx, it.location_id))
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some((div_idx, src_loc)) = src_flag_opt {
+            let (is_ceo, roles) = super::inventory_bound::get_effective_corp_roles_at_location(
+                ctx,
+                corp_id,
+                char_id,
+                Some(src_loc),
+            );
+            let req_take_role = eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
+            if !is_ceo && !eve_db::corp_roles::has_role(roles, req_take_role) {
+                let msg = format!("Corporation role denied for division {} take", div_idx + 1);
+                return Some(Err(BridgeRpcError::with_client_error(
+                    "CorpRoleDenied",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(format!("CorpRoleDenied: {msg}")),
+                )));
+            }
+        }
+    }
+    None
+}
 
 #[inline]
 pub(crate) fn resolve_launch_probes_alias<'a>(service: &str, method: &'a str) -> &'a str {
@@ -346,7 +477,7 @@ fn dispatch_rpc<'a>(
 ) -> RpcBoxFuture<'a> {
     Box::pin(async move {
         if matches!((service, method), ("invbroker", "List" | "Add")) {
-            if let Some(res) = crate::services::corp_registry_ops::handle_corp_hangar_invbroker(
+            if let Some(res) = handle_corp_hangar_invbroker_ops(
                 ctx,
                 session,
                 bound_entry,
@@ -354,9 +485,7 @@ fn dispatch_rpc<'a>(
                 method,
                 args,
                 kwargs,
-            )
-            .await
-            {
+            ) {
                 return Some(res);
             }
         }
@@ -422,7 +551,7 @@ fn dispatch_rpc<'a>(
             .await
         };
         if matches!(res, Some(Ok(_))) {
-            crate::services::character_skill_ops::post_inventory_fitting_hook(
+            crate::services::space_destiny::space_nav_travel::post_inventory_fitting_hook(
                 ctx,
                 session,
                 bound_entry,

@@ -385,7 +385,7 @@ async fn handle_npc_destroyed_in_space_inner(
     let killer = killer_char_id.unwrap_or(0);
     crate::services::space_mining_harvest::on_wormhole_ore_guard_destroyed_db(db, killed_ball_id);
     if killer > 0 {
-        crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity_in_db(
+        crate::services::quasar_social_corp::corp_projects::record_server_project_activity_in_db(
             db,
             notify_ctx.map(|c| &*c.quasar_gateway),
             killer,
@@ -1800,7 +1800,7 @@ pub fn record_npc_kill_progression(
             ctx.now_unix(),
             &ctx.quasar_gateway,
         );
-        crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+        crate::services::quasar_social_corp::corp_projects::record_server_project_activity(
             ctx,
             killer_char_id,
             &["DamageNPCShips", "DestroyNPCShips"],
