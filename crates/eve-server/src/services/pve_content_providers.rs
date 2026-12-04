@@ -990,13 +990,6 @@ pub(crate) fn register_default_pve_content_providers(
             on_server_gameplay_event: super::air_npe_nodegraph_runner::on_server_gameplay_event,
         },
     );
-    crate::services::quasar_career_goals::register_career_goals_homefront_hooks(
-        &sde,
-        crate::services::quasar_career_goals::CareerGoalsHomefrontHooks {
-            on_cap_warfare: super::pve_homefront_sites::on_homefront_cap_warfare_event_sync,
-            on_remote_repair: super::pve_homefront_sites::on_homefront_remote_repair_event_sync,
-        },
-    );
     crate::services::map_service::register_map_world_sim_hooks(
         &sde,
         crate::services::map_service::MapWorldSimHooks {
@@ -1071,9 +1064,9 @@ pub(crate) fn register_default_pve_content_providers(
                 super::combat_crimewatch::crimewatch_timers::emit_crimewatch_timer_notifications,
         },
     );
-    crate::services::fast_checkout_and_activity::register_fast_checkout_mining_hooks(
+    crate::services::lookup_svc::register_fast_checkout_mining_hooks(
         &sde,
-        crate::services::fast_checkout_and_activity::FastCheckoutMiningHooks {
+        crate::services::lookup_svc::FastCheckoutMiningHooks {
             derive_moon_ores_from_sde: super::mining_advanced::derive_moon_ores_from_sde,
             metenox_drill_hourly_materials: fast_checkout_metenox_hourly_materials,
             evaluate_character_structure_access_in_snap:

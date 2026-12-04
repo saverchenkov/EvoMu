@@ -793,7 +793,9 @@ struct PrecomputedCandidate {
 
 pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
     crate::services::mobile_deployables_ext::step_system_deployables_sync(ctx, solar_system_id);
-    crate::services::gm_soak_commands::step_gm_soak_and_deadwarp_for_system(ctx, solar_system_id);
+    if let Some(hook) = crate::services::lookup_svc::try_gm_soak_step_hook(&ctx.sde) {
+        (hook.step_gm_soak_and_deadwarp_for_system)(ctx, solar_system_id);
+    }
     crate::services::pve_homefront_sites::tick_homefront_operations_for_system_sync(
         ctx,
         solar_system_id,

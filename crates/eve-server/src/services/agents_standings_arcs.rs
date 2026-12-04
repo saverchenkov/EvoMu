@@ -3260,7 +3260,7 @@ pub(crate) fn handle_skip_air_npe(
         Err(e) => return Some(Err(e)),
     };
     let now = ctx.now_unix();
-    match crate::services::character_expert_systems::skip_air_npe_and_stop_graph(ctx, char_id, now) {
+    match crate::services::air_npe_nodegraph_runner::skip_air_npe_and_stop_graph(ctx, char_id, now) {
         Ok((graph_id, curr_node, completed)) => Some(Ok(PyRep::keyval([
             ("nodeGraphID", PyRep::Integer(i64::from(graph_id))),
             ("currentNodeID", PyRep::Integer(i64::from(curr_node))),

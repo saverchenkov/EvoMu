@@ -1699,21 +1699,7 @@ pub fn compute_ship_insurance_reference_value_for_ctx(
     })
 }
 
-/// Checks whether `char_id` holds CEO, Director, or Contract Manager role in `corp_id` at `now_unix`.
-pub(crate) fn has_corp_contract_role(
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-    corp_id: i64,
-    now_unix: u64,
-) -> bool {
-    const CONTRACT_ROLES: u64 =
-        eve_db::corp_roles::ROLE_CONTRACT_MANAGER | eve_db::corp_roles::ROLE_DIRECTOR;
-    if corp_id == 0 || !snap.corporations.contains_key(&corp_id) {
-        return false;
-    }
-    let (is_ceo, roles) = snap.effective_corp_roles_at_db(corp_id, char_id, None, now_unix);
-    is_ceo || (roles & CONTRACT_ROLES) != 0
-}
+pub(crate) use crate::services::sov_services::has_corp_contract_role;
 
 /// Enforces `is_ceo || ROLE_DIRECTOR || (ROLE_ACCOUNTANT && ROLE_ACCOUNT_CAN_TAKE[div_idx])` on corporate spend endpoints.
 pub(crate) fn require_corp_accountant_spend_role(

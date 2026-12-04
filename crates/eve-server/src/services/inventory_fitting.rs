@@ -99,16 +99,6 @@ pub async fn handle(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    if service == "trademgr" && method != "InitiateTrade" {
-        return super::wallet_services_ext::handle_trademgr_rpc(
-            ctx,
-            session,
-            bound_entry,
-            method,
-            args,
-            kwargs,
-        );
-    }
     if service == "dogmaIM" && matches!(method, "Activate" | "Overload") {
         if let Some(res) = crate::router::box_fut(|| {
             try_handle_structure_dogma_weapons(ctx, session, service, method, args, kwargs)

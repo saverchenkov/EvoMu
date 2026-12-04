@@ -1337,6 +1337,24 @@ pub fn on_skip_air_npe(
     Ok((graph_id, curr_node, completed))
 }
 
+/// Marks AIR NPE completed for `char_id`, stops any active AIR NPE client graphs and pocket,
+/// and removes any active NPE node-graph blackboard from `node_graph_state`.
+pub fn skip_air_npe_and_stop_graph(
+    ctx: &ServerContext,
+    char_id: i64,
+    now_unix: u64,
+) -> Result<(u32, u32, bool), BridgeRpcError> {
+    let (graph_id, curr_node, completed) = on_skip_air_npe(ctx, None, char_id, now_unix)?;
+    if graph_id > 0 {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.node_graph_state
+                .node_graph_blackboards
+                .remove(&(char_id, i64::from(graph_id)));
+        });
+    }
+    Ok((graph_id, curr_node, completed))
+}
+
 pub fn complete_air_npe_checked(
     ctx: &ServerContext,
     session: Option<&mut SessionState>,
