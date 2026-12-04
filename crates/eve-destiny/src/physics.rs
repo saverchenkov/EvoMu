@@ -62,6 +62,7 @@ impl Ballpark {
             return Vec::new();
         }
         let dt = dt.min(60.0);
+        self.sim_step_seq = self.sim_step_seq.wrapping_add(1);
         // Only advance `current_tick` per whole `1.0 s` of integrated simulation physics (`#1169`).
         self.sim_tick_accum += dt;
         let whole_sim_secs = if self.sim_tick_accum >= 1.0 - 1e-9 {

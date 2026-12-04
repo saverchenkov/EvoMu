@@ -2787,3 +2787,141 @@ fn scoped_server_context_preserves_weak_db_lifetimes_and_identity_ptr() {
         "WeakWorldRepository must expire once root WorldRepository drops"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_ship_ballpark_stats_ordering_hydrates_unprojected_overrides_before_fit_projection() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let ship_id = 950_777_001_i64;
+    let extender_id = 950_777_002_i64;
+    let extender_type_id = 377_u32; // Small Shield Extender I
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            singleton_item(ship_id, 587, char_id, i64::from(sys_id), InventoryFlag::None),
+        );
+        for tid in [587_u32, extender_type_id] {
+            for (sk_tid, _) in ctx.sde.required_skills_for_type(tid) {
+                snap.skills.entry(char_id).or_default().insert(
+                    sk_tid,
+                    TrainedSkillRecord {
+                        type_id: sk_tid,
+                        level: 5,
+                        skill_points: 256_000.0,
+                    },
+                );
+            }
+        }
+    });
+
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    spawn_ship_ball(&sys_h, ship_id, char_id).await;
+
+    // Seed pre-projection overrides (mirroring spawn-time CombatState writes before any FitProjection).
+    let mut pre_cs = eve_destiny::CombatState::default();
+    pre_cs.shield_hp = 1.0;
+    pre_cs.max_shield_hp = 1.0;
+    pre_cs.base_max_shield_hp = Some(1.0);
+    pre_cs.armor_hp = 1.0;
+    pre_cs.max_armor_hp = 1.0;
+    pre_cs.base_max_armor_hp = Some(1.0);
+    pre_cs.signature_radius = 1.0;
+    pre_cs.base_signature_radius = Some(1.0);
+    let _ = sys_h.set_combat_state(ship_id, pre_cs).await;
+
+    let expected_hull = ctx.build_ship_combat_state(char_id, ship_id, 587);
+    assert!(expected_hull.max_shield_hp > 100.0);
+    assert!(expected_hull.max_armor_hp > 100.0);
+    assert!(expected_hull.signature_radius > 10.0);
+
+    // ServerContext::sync_ship_ballpark_stats must invalidate only the fit cache so the first
+    // SyncShipBallparkStats runs before ApplyFitProjection populates fit_projections.
+    ctx.sync_ship_ballpark_stats(char_id, ship_id);
+    let cs1 = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        (cs1.max_shield_hp - expected_hull.max_shield_hp).abs() < 1e-3,
+        "unprojected max_shield_hp must hydrate to hull fit: got={} expected={}",
+        cs1.max_shield_hp,
+        expected_hull.max_shield_hp
+    );
+    assert!(
+        (cs1.base_max_shield_hp.unwrap_or_default() - expected_hull.max_shield_hp).abs() < 1e-3
+    );
+    assert!(
+        (cs1.max_armor_hp - expected_hull.max_armor_hp).abs() < 1e-3,
+        "unprojected max_armor_hp must hydrate to hull fit: got={} expected={}",
+        cs1.max_armor_hp,
+        expected_hull.max_armor_hp
+    );
+    assert!(
+        (cs1.signature_radius - expected_hull.signature_radius).abs() < 1e-3,
+        "unprojected signature_radius must hydrate to hull fit: got={} expected={}",
+        cs1.signature_radius,
+        expected_hull.signature_radius
+    );
+
+    // Now that fit_projections has recorded the baseline, an explicit post-projection
+    // ExternalOverride must survive an unchanged sync_ship_ballpark_stats call.
+    let mut post_cs = cs1.clone();
+    post_cs.shield_hp = 9_999.0;
+    post_cs.max_shield_hp = 9_999.0;
+    post_cs.base_max_shield_hp = Some(9_999.0);
+    post_cs.armor_hp = 8_888.0;
+    post_cs.max_armor_hp = 8_888.0;
+    post_cs.base_max_armor_hp = Some(8_888.0);
+    let _ = sys_h.set_combat_state(ship_id, post_cs).await;
+
+    ctx.sync_ship_ballpark_stats(char_id, ship_id);
+    let cs2 = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        (cs2.max_shield_hp - 9_999.0).abs() < 1e-3,
+        "unchanged sync must preserve post-projection max_shield_hp override: got={}",
+        cs2.max_shield_hp
+    );
+    assert!(
+        (cs2.max_armor_hp - 8_888.0).abs() < 1e-3,
+        "unchanged sync must preserve post-projection max_armor_hp override: got={}",
+        cs2.max_armor_hp
+    );
+
+    // Fitting an online Small Shield Extender I passively increases max_shield_hp without changing
+    // max_armor_hp: max_shield_hp clears to the new fit while max_armor_hp override persists.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            extender_id,
+            singleton_item(extender_id, extender_type_id, char_id, ship_id, InventoryFlag::MedSlot0),
+        );
+        snap.module_online_states.insert(extender_id, true);
+    });
+    ctx.invalidate_ship_fitting_cache_only(ship_id);
+    let expected_fitted = ctx.build_ship_combat_state(char_id, ship_id, 587);
+    assert!(
+        expected_fitted.max_shield_hp > expected_hull.max_shield_hp + 100.0,
+        "online Small Shield Extender I must raise max_shield_hp baseline: hull={} fitted={}",
+        expected_hull.max_shield_hp,
+        expected_fitted.max_shield_hp
+    );
+    assert!((expected_fitted.max_armor_hp - expected_hull.max_armor_hp).abs() < 1e-6);
+
+    ctx.sync_ship_ballpark_stats(char_id, ship_id);
+    let cs3 = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        (cs3.max_shield_hp - expected_fitted.max_shield_hp).abs() < 1e-3,
+        "max_shield_hp baseline change must clear stale override: got={} expected={}",
+        cs3.max_shield_hp,
+        expected_fitted.max_shield_hp
+    );
+    assert!(
+        (cs3.max_armor_hp - 8_888.0).abs() < 1e-3,
+        "unchanged max_armor_hp baseline must still preserve override: got={}",
+        cs3.max_armor_hp
+    );
+}
