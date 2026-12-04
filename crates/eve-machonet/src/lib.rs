@@ -480,14 +480,22 @@ impl MachoAddress {
             PyRep::Integer(ADDRESS_TYPE_ANY) => "A",
             other => other.as_str()?,
         };
+        let parse_optional_addr_id = |rep: Option<&PyRep>| -> Option<u64> {
+            match rep? {
+                // V24 `MachoTransport.Write` sends non-blocking notifications with `machoNet.nodeID == None`.
+                PyRep::None => Some(0),
+                PyRep::Integer(v) => Some(*v as u64),
+                _ => None,
+            }
+        };
         match tag {
             "N" => Some(Self::Node {
-                node_id: tuple.get(1)?.as_i64()? as u64,
+                node_id: parse_optional_addr_id(tuple.get(1))?,
                 service: tuple.get(2).and_then(|v| v.as_str()).map(ToOwned::to_owned),
                 call_id: tuple.get(3).and_then(|v| v.as_i64()).unwrap_or(0) as u64,
             }),
             "C" => Some(Self::Client {
-                client_id: tuple.get(1)?.as_i64()? as u64,
+                client_id: parse_optional_addr_id(tuple.get(1))?,
                 call_id: tuple.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as u64,
                 service: tuple.get(3).and_then(|v| v.as_str()).map(ToOwned::to_owned),
             }),
