@@ -1292,6 +1292,110 @@ impl From<DomainError> for StructureServiceAccessError {
 /// Domain helper for Reprocessing, Clone Bay, Repair, Industry, Market, and Jump Bridge handlers:
 /// checks per-service ACL (plus delayed profile apply) and returns `Ok(Some(bps))` when a service
 /// ACL rule matched, `Ok(None)` when no per-service ACL was configured, or `Err` when denied.
+fn check_service_domain_acl_and_tax_inner(
+    snap: &WorldStateSnapshot,
+    structure_id: i64,
+    char_id: i64,
+    candidate_setting_ids: &[i64],
+    any_of_candidates: bool,
+    now_unix_opt: Option<u64>,
+) -> Result<Option<i64>, ()> {
+    let ext = load_ext_state(snap);
+    if let Some(prof) = effective_profile_for_structure(&ext, structure_id, now_unix_opt) {
+        if let Some(res) = evaluate_domain_acl_on_profile(
+            snap,
+            &ext,
+            prof,
+            char_id,
+            candidate_setting_ids,
+            any_of_candidates,
+        ) {
+            return res.map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn service_acl_denied_err(
+    snap: &WorldStateSnapshot,
+    structure_id: i64,
+    char_id: i64,
+    service_label: &'static str,
+) -> StructureServiceAccessError {
+    let st_name = snap
+        .structures
+        .get(&structure_id)
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    StructureServiceAccessError::ServiceAccessDenied {
+        structure_id,
+        char_id,
+        structure_name: st_name,
+        service: service_label,
+        reason: "service_access_profile",
+        message: format!(
+            "Character {char_id} is denied {service_label} service on structure {structure_id} by service access profile"
+        ),
+    }
+}
+
+/// Evaluates whether `char_id` is authorized by corp/alliance/standing/war/deny ACL rules to
+/// view or dock at `st`.
+pub fn character_has_structure_acl_access(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    st: &UpwellStructureRecord,
+) -> bool {
+    character_has_structure_acl_access_at(snap, char_id, st, None)
+}
+
+/// Evaluates whether `char_id` is authorized by corp/alliance/standing/war/deny ACL rules to
+/// view or dock at `st`, checking active war/ally windows at `now_unix_opt`.
+pub fn character_has_structure_acl_access_at(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    st: &UpwellStructureRecord,
+    now_unix_opt: Option<u64>,
+) -> bool {
+    if st.state == STATE_DESTROYED {
+        return false;
+    }
+    if snap
+        .structure_docking_acl_denied
+        .get(&st.structure_id)
+        .is_some_and(|set| set.contains(&char_id))
+    {
+        return false;
+    }
+    let Some(ch) = snap.characters.get(&char_id) else {
+        return false;
+    };
+    if ch.corporation_id == st.owner_corp_id {
+        return true;
+    }
+    if ch.alliance_id.is_some()
+        && snap
+            .corporations
+            .get(&st.owner_corp_id)
+            .and_then(|c| c.alliance_id)
+            == ch.alliance_id
+    {
+        return true;
+    }
+    let standing = ch.standings.get(&st.owner_corp_id).copied().unwrap_or(0.0);
+    if standing < 0.0 {
+        return false;
+    }
+    !crate::domain::wars::active_war_between_opt(
+        snap,
+        ch.corporation_id,
+        ch.alliance_id,
+        st.owner_corp_id,
+        None,
+        now_unix_opt,
+    )
+}
+
 pub fn check_service_domain_acl_and_tax_domain(
     snap: &WorldStateSnapshot,
     structure_id: i64,
@@ -1302,44 +1406,26 @@ pub fn check_service_domain_acl_and_tax_domain(
     err_code: &str,
     service_label: &'static str,
 ) -> Result<Option<i64>, StructureServiceAccessError> {
-    let ext = load_ext_state(snap);
-    if let Some(prof) = effective_profile_for_structure(&ext, structure_id, now_unix_opt) {
-        match evaluate_domain_acl_on_profile(
-            snap,
-            &ext,
-            prof,
-            char_id,
-            candidate_setting_ids,
-            any_of_candidates,
-        ) {
-            Some(Ok(bps)) => return Ok(Some(bps)),
-            Some(Err(())) => {
-                let message = format!(
+    check_service_domain_acl_and_tax_inner(
+        snap,
+        structure_id,
+        char_id,
+        candidate_setting_ids,
+        any_of_candidates,
+        now_unix_opt,
+    )
+    .map_err(|()| {
+        if err_code == "StructureServiceAccessDenied" {
+            service_acl_denied_err(snap, structure_id, char_id, service_label)
+        } else {
+            StructureServiceAccessError::Plain(DomainError::forbidden(
+                err_code,
+                format!(
                     "Character {char_id} is denied {service_label} service on structure {structure_id} by service access profile"
-                );
-                if err_code == "StructureServiceAccessDenied" {
-                    let st_name = snap
-                        .structures
-                        .get(&structure_id)
-                        .map(|s| s.name.clone())
-                        .unwrap_or_default();
-                    return Err(StructureServiceAccessError::ServiceAccessDenied {
-                        structure_id,
-                        char_id,
-                        structure_name: st_name,
-                        service: service_label,
-                        reason: "service_access_profile",
-                        message,
-                    });
-                }
-                return Err(StructureServiceAccessError::Plain(DomainError::forbidden(
-                    err_code, message,
-                )));
-            }
-            None => {}
+                ),
+            ))
         }
-    }
-    Ok(None)
+    })
 }
 
 /// Evaluates unified Upwell structure lifecycle, online service module, access list, per-service
@@ -1457,9 +1543,7 @@ pub fn require_structure_service_access_domain_in_snap(
             if !evaluate_character_structure_access_in_snap_at(snap, structure_id, char_id, now_opt)
                 || (char_id > 0
                     && snap.characters.contains_key(&char_id)
-                    && !crate::domain::market_acl::character_has_structure_acl_access_at(
-                        snap, char_id, st, now_opt,
-                    ))
+                    && !character_has_structure_acl_access_at(snap, char_id, st, now_opt))
             {
                 return Err(StructureServiceAccessError::ServiceAccessDenied {
                     structure_id,
@@ -1487,16 +1571,15 @@ pub fn require_structure_service_access_domain_in_snap(
                     });
                 }
             }
-            check_service_domain_acl_and_tax_domain(
+            check_service_domain_acl_and_tax_inner(
                 snap,
                 structure_id,
                 char_id,
                 &[SETTING_MARKET_TAX],
                 false,
                 now_opt,
-                "StructureServiceAccessDenied",
-                "market",
             )
+            .map_err(|()| service_acl_denied_err(snap, structure_id, char_id, "market"))
         }
         StructureServiceKind::Reprocessing => {
             if st.fuel_blocks == 0
@@ -1690,16 +1773,15 @@ pub fn require_structure_service_access_domain_in_snap(
                 9 | 11 => (&[28, 26, 27, 24, 45_537, 45_538, 45_539, 7], true),
                 _ => (&[24, 29], true),
             };
-            check_service_domain_acl_and_tax_domain(
+            check_service_domain_acl_and_tax_inner(
                 snap,
                 structure_id,
                 char_id,
                 cands,
                 any_of,
                 now_opt,
-                "StructureServiceAccessDenied",
-                "industry",
             )
+            .map_err(|()| service_acl_denied_err(snap, structure_id, char_id, "industry"))
         }
         StructureServiceKind::JumpBridge => {
             let has_jb_service = if let Some(c) = ctx {
