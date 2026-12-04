@@ -103,16 +103,6 @@ pub const SLASH_COMMANDS: &[SlashCommandEntry] = &[
             crate::services::notify_emitters_character_services::dispatch_advancetime_slash,
         ),
     ),
-    SlashCommandEntry::exact(
-        "backintime",
-        &[],
-        true,
-        ROLE_GM,
-        "/backintime [me]",
-        Some("/backintime [me] - Reset trained skills and queue back to racial starter profile"),
-        "Reset trained skills and queue back to racial starter profile",
-        SlashHandler::Sync(crate::services::gm_soak_commands::dispatch_backintime_slash),
-    ),
     SlashCommandEntry::icase(
         "campaign",
         &[],
@@ -184,16 +174,6 @@ pub const SLASH_COMMANDS: &[SlashCommandEntry] = &[
         SlashHandler::Sync(
             crate::services::notify_emitters_character_services::dispatch_completeskills_slash,
         ),
-    ),
-    SlashCommandEntry::exact(
-        "deadwarp",
-        &[],
-        true,
-        ROLE_GM,
-        "/deadwarp [status|stop]",
-        Some("/deadwarp [status|stop] - Warp ship to deterministic safe anchor ~2 AU off-grid and return"),
-        "Warp ship to deterministic safe anchor ~2 AU off-grid and return",
-        SlashHandler::Async(crate::services::gm_soak_commands::dispatch_deadwarp_slash),
     ),
     SlashCommandEntry::icase(
         "fastcheckout",
@@ -335,16 +315,6 @@ pub const SLASH_COMMANDS: &[SlashCommandEntry] = &[
             crate::services::notify_emitters_character_services::dispatch_shutdown_slash,
         ),
     ),
-    SlashCommandEntry::exact(
-        "soak",
-        &[],
-        true,
-        ROLE_GM,
-        "/soak logi <count|status|stop>",
-        Some("/soak logi <count|status|stop> - Spawn or manage NPC logistics soak ring around GM ship"),
-        "Spawn or manage NPC logistics soak ring around GM ship",
-        SlashHandler::Async(crate::services::gm_soak_commands::dispatch_soak_slash),
-    ),
     SlashCommandEntry::icase(
         "spawnanomaly",
         &[],
@@ -380,16 +350,6 @@ pub const SLASH_COMMANDS: &[SlashCommandEntry] = &[
         SlashHandler::Sync(
             crate::services::notify_emitters_character_services::dispatch_upwelltimer_slash,
         ),
-    ),
-    SlashCommandEntry::exact(
-        "sysjunkclear",
-        &[],
-        true,
-        ROLE_GM,
-        "/sysjunkclear",
-        Some("/sysjunkclear - Purge wrecks, jetcans, and expired deployables in current solar system"),
-        "Purge wrecks, jetcans, and expired deployables in current solar system",
-        SlashHandler::Async(crate::services::gm_soak_commands::dispatch_sysjunkclear_slash),
     ),
     SlashCommandEntry::icase(
         "trainskills",

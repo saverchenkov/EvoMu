@@ -103,6 +103,10 @@ pub const RPC_MODULES: &[CompiledRpcModule] = &[
         file: "services/crimewatch_timers.rs",
         rpcs: crate::services::combat_crimewatch::crimewatch_timers::RPCS,
     },
+    CompiledRpcModule {
+        file: "services/shipcaster_ops.rs",
+        rpcs: crate::services::shipcaster_ops::RPCS,
+    },
 ];
 
 /// RPC family descriptor for `space`.

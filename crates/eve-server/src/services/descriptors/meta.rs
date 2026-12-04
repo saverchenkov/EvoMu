@@ -10,10 +10,6 @@ use crate::router::slash_registry::{
 /// Compiled RPC modules owned by the `meta` family.
 pub const RPC_MODULES: &[CompiledRpcModule] = &[
     CompiledRpcModule {
-        file: "services/fast_checkout_and_activity.rs",
-        rpcs: crate::services::fast_checkout_and_activity::RPCS,
-    },
-    CompiledRpcModule {
         file: "services/operations_manager.rs",
         rpcs: crate::services::operations_manager::RPCS,
     },
@@ -46,16 +42,8 @@ pub const RPC_MODULES: &[CompiledRpcModule] = &[
         rpcs: crate::services::cosmetics_ui_ops::RPCS,
     },
     CompiledRpcModule {
-        file: "services/hypernet_raffle_ops.rs",
-        rpcs: crate::services::hypernet_raffle_ops::RPCS,
-    },
-    CompiledRpcModule {
         file: "services/implant_plugging.rs",
         rpcs: crate::services::implant_plugging::RPCS,
-    },
-    CompiledRpcModule {
-        file: "services/shipcaster_ops.rs",
-        rpcs: crate::services::shipcaster_ops::RPCS,
     },
 ];
 

@@ -99,6 +99,14 @@ pub const RPC_MODULES: &[CompiledRpcModule] = &[
         file: "services/mining_sites.rs",
         rpcs: crate::services::mining_sites::RPCS,
     },
+    CompiledRpcModule {
+        file: "services/fast_checkout_and_activity.rs",
+        rpcs: crate::services::fast_checkout_and_activity::RPCS,
+    },
+    CompiledRpcModule {
+        file: "services/hypernet_raffle_ops.rs",
+        rpcs: crate::services::hypernet_raffle_ops::RPCS,
+    },
 ];
 
 /// RPC family descriptor for `economy`.
