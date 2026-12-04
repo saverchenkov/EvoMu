@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::fw_gameplay::fw_gameplay_rpc::*;
-use crate::services::fw_gameplay::militia_lp_corp_id;
+use eve_server::router::ServerContext;
+use eve_server::services::fw_gameplay::fw_gameplay_rpc::*;
+use eve_server::services::fw_gameplay::militia_lp_corp_id;
 use eve_db::snapshot_ext::{
     FwSystemOccupationRecord, PersistedFwStatEvent, SocialContactRecord,
 };
@@ -27,7 +27,7 @@ fn test_ctx() -> ServerContext {
         sde,
         Arc::new(eve_db::WorldRepository::with_demo_seed()),
     )
-    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+    .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
 async fn call_facwar(
@@ -191,7 +191,7 @@ async fn supply_sites_ihub_regen_battlefield_wave_and_space_entity_destroyed() {
     ctx.systems
         .wake_for_session_arrival(
             sys_id,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake battlefield system");
     spawn_battlefield_wave_npc(
@@ -204,7 +204,7 @@ async fn supply_sites_ihub_regen_battlefield_wave_and_space_entity_destroyed() {
         DVec3::new(10_000.0, 0.0, 0.0),
     )
     .await;
-    let has_npc = crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, 750_002);
+    let has_npc = eve_server::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, 750_002);
     assert!(has_npc);
 }
 
@@ -607,7 +607,7 @@ async fn cold_system_spawn_battlefield_wave_npc_stays_cold() {
     .await;
 
     assert!(ctx.systems.get_handle(cold_sys).is_none());
-    assert!(!crate::combat::npc_ai::npc_test_helpers::has_npc_entity(
+    assert!(!eve_server::combat::npc_ai::npc_test_helpers::has_npc_entity(
         &ctx, 751_002
     ));
 }

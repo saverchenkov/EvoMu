@@ -1,6 +1,6 @@
 //! Extra unit and mutation-killing tests for `services::quasar_fleet_navigation_services`.
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_NOT_FOUND,
 };
 use eve_db::{IskCents, WorldRepository};
@@ -37,7 +37,7 @@ fn dispatch(
         .descriptors
         .decode_dynamic_or_wire(&proto_name, &req.value)
         .unwrap_or_else(|_| {
-            crate::services::quasar_char_skill_services::decode_wire_dynamic(norm, &req.value)
+            eve_server::services::quasar_char_skill_services::decode_wire_dynamic(norm, &req.value)
         });
     handler(ctx, req, &dyn_msg)
 }
@@ -210,7 +210,7 @@ fn lp_operation_parser_edge_cases_npc_corp_and_overflow_guards() {
     let (router, db) = make_router_and_db();
     let cid = 211200403u32;
     let npc_corp = 1_000_009u32; // < 98_000_000 -> does NOT duplicate Paragon EverMarks to corp
-    let paragon = crate::services::lp_store::PARAGON_CORP_ID as u32;
+    let paragon = eve_server::services::lp_store::PARAGON_CORP_ID as u32;
     seed_char(&db, cid as i64, npc_corp as i64, 1_000_000, 1_000);
 
     let admin = make_ctx(Some(cid), ROLE_PROGRAMMER, 400_000);
@@ -534,7 +534,7 @@ fn bounty_multiplier_zero_sys_id_default_pct_and_exact_boundaries() {
 
 #[test]
 fn register_handlers_and_lp_deposit_withdraw_idempotent_notices_kill_mutants() {
-    use crate::services::quasar_fleet_navigation_services::register_handlers;
+    use eve_server::services::quasar_fleet_navigation_services::register_handlers;
 
     let (router, db) = make_router_and_db();
     register_handlers(
@@ -544,7 +544,7 @@ fn register_handlers_and_lp_deposit_withdraw_idempotent_notices_kill_mutants() {
         Arc::clone(&router.progression.daily_goals),
     );
     let cid = 211_200_499_u32;
-    let paragon = crate::services::lp_store::PARAGON_CORP_ID as u32;
+    let paragon = eve_server::services::lp_store::PARAGON_CORP_ID as u32;
     seed_char(&db, cid as i64, 98_000_499, 1_000_000, 1_000);
     let admin = make_ctx(Some(cid), ROLE_PROGRAMMER, 500_000);
 

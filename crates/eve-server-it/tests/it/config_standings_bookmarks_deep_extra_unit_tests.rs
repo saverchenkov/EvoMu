@@ -5,8 +5,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::{NotificationRecord, ServerContext};
-use crate::services::agents_missions::agents_standings_arcs::{
+use eve_server::router::{NotificationRecord, ServerContext};
+use eve_server::services::agents_missions::agents_standings_arcs::{
     apply_faction_standing_with_derived, apply_mission_completion_standings,
     compute_effective_agent_standing, compute_effective_standing_breakdown,
     get_sde_npc_npc_standings, handle_extended, handle_special_dialogue_action,
@@ -15,12 +15,12 @@ use crate::services::agents_missions::agents_standings_arcs::{
     save_epic_arc_states, save_rnd_research_entries, static_npc_faction_standings,
     EpicArcStateEntry, RndResearchEntry,
 };
-use crate::services::mission_fixture::{self, MissionFixture};
-use crate::services::config_service::{
+use eve_server::services::mission_fixture::{self, MissionFixture};
+use eve_server::services::config_service::{
     get_celestial_statistic, get_map_connections, get_map_objects, get_multi_graphics_ex,
     get_multi_inv_types_ex, get_multi_station_ex, handle as handle_config,
 };
-use crate::services::fleet_social::handle as handle_social;
+use eve_server::services::fleet_social::handle as handle_social;
 use eve_db::{corp_roles, CosmicSignatureRecord, TrainedSkillRecord, VirtualServerClock, WorldRepository};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};

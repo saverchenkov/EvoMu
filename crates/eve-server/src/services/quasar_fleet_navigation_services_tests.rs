@@ -720,7 +720,3 @@ fn fleet_navigation_builders_decode_strictly_with_descriptors() {
         roundtrip(short_type, &any_msg.value);
     }
 }
-
-#[cfg(test)]
-#[path = "quasar_fleet_navigation_services_extra_unit_tests.rs"]
-mod quasar_fleet_navigation_services_extra_unit_tests;

@@ -453,7 +453,3 @@ fn dispatch_mining_gameplay_events_and_resolve_wormhole_ore_site_coverage() {
         let _ = resolve_wormhole_ore_site_with_dungeon(&ctx.sde, def);
     }
 }
-
-#[cfg(test)]
-#[path = "space_mining_harvest_extra_unit_tests.rs"]
-mod extra_unit_tests;

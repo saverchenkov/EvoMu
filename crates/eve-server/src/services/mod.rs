@@ -276,8 +276,6 @@ mod inventory_stacking_extra_unit_tests;
 #[cfg(test)]
 mod pve_dungeon_runtime_extra_unit_tests;
 #[cfg(test)]
-mod pve_ess_reserve_banks_extra_unit_tests;
-#[cfg(test)]
 mod fitting_ship_bays_extra_unit_tests;
 #[cfg(test)]
 mod fitting_ship_jettison_and_holds_unit_tests;
@@ -359,8 +357,6 @@ mod quasar_progression_extra_extra_unit_tests;
 mod quasar_progression_milestones_unit_tests;
 #[cfg(test)]
 mod mining_sites_extra_unit_tests;
-#[cfg(test)]
-mod tourney_service_extra_unit_tests;
 #[cfg(test)]
 mod quasar_space_services_extra_unit_tests;
 #[cfg(test)]
@@ -588,11 +584,7 @@ mod mining_sites_deep_extra_unit_tests;
 #[cfg(test)]
 mod mining_cycle_deep_extra_unit_tests;
 #[cfg(test)]
-mod moon_mining_deep_extra_unit_tests;
-#[cfg(test)]
 mod pve_missions_deep_extra_unit_tests;
-#[cfg(test)]
-mod pve_burners_lp_escalations_deep_extra_unit_tests;
 #[cfg(test)]
 mod wallet_accounting_store_deep_extra_unit_tests;
 #[cfg(test)]
@@ -601,8 +593,6 @@ mod mail_chat_notifications_deep_extra_unit_tests;
 mod auth_login_cluster_deep_extra_unit_tests;
 #[cfg(test)]
 mod station_inventory_stacking_deep_extra_unit_tests;
-#[cfg(test)]
-mod config_standings_bookmarks_deep_extra_unit_tests;
 #[cfg(test)]
 mod corp_gov_votes_sanctions_deep_extra_unit_tests;
 #[cfg(test)]
@@ -613,8 +603,6 @@ mod quasar_cosmetics_skills_deep_extra_unit_tests;
 mod air_npe_season_corp_projects_deep_extra_unit_tests;
 #[cfg(test)]
 mod crab_beacons_filament_arena_deep_extra_unit_tests;
-#[cfg(test)]
-mod pve_dungeon_ess_insurgency_deep_extra_unit_tests;
 #[cfg(test)]
 mod fighters_module_cycles_deep_extra_unit_tests;
 #[cfg(test)]
@@ -656,8 +644,6 @@ mod r6_t3_p1b_fitting_tests;
 mod r6_t3_p1b_cycles_tests;
 pub(crate) mod r6_t1_p1_helpers;
 #[cfg(test)]
-mod r6_t1_p1_security_tests;
-#[cfg(test)]
 mod r6_t1_p1_security_tests_combat;
 #[cfg(test)]
 mod proving_grounds_abyssal_security_tests;
@@ -669,8 +655,6 @@ mod npe_career_docking_security_tests;
 mod quasar_career_goals_extra_unit_tests;
 #[cfg(test)]
 mod space_entity_ops_extra_unit_tests;
-#[cfg(test)]
-mod r6_t4_econ_security_tests;
 #[cfg(test)]
 mod combat_reconnect_npc_concord_security_tests;
 #[cfg(test)]
