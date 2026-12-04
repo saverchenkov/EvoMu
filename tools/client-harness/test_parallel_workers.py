@@ -165,15 +165,16 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
         )
 
         # Verify worker subprocess argv & env preserve --silent, EVOMU_PARALLEL_WORKER=1,
-        # EVOMU_DISABLE_SERVER_GUARDS=1, EVOMU_BACKGROUND_MODE=order_out on darwin, and shard args.
+        # EVOMU_DISABLE_SERVER_GUARDS=1, EVOMU_BACKGROUND_MODE=order_out on darwin,
+        # absolute --client-app/--server-bin paths, and shard args.
         fake_args = types.SimpleNamespace(
             journeys=os.path.join(self.tmp, "journeys.json"),
             host="127.0.0.1",
-            client_app=os.path.join(self.tmp, "EVE.app"),
+            client_app="relative/EVE.app",
             client_login="demo:demo-secret",
             auto_select_character=90000001,
             client_wait=120.0,
-            server_bin="/opt/fake/eve-server",
+            server_bin="relative/target/debug/eve-server",
             launch_real_client=True,
             skip_real_client=False,
             bridge_harness_test=False,
@@ -196,6 +197,10 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--stage-root") + 1], specs[1]["stage_root"])
         self.assertEqual(cmd[cmd.index("--settings-profile") + 1], "evomu_w2")
         self.assertEqual(cmd[cmd.index("--only") + 1], ",".join(specs[1]["journey_ids"]))
+        self.assertEqual(cmd[cmd.index("--client-app") + 1], os.path.abspath("relative/EVE.app"))
+        self.assertEqual(
+            cmd[cmd.index("--server-bin") + 1], os.path.abspath("relative/target/debug/eve-server")
+        )
         self.assertIn("--silent", cmd)
         self.assertIn("--launch-real-client", cmd)
         self.assertIn("--server-bin", cmd)
@@ -217,13 +222,15 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
             captured.append((list(cmd), dict(kw.get("env") or {})))
             return _DummyProc()
 
-        with (
-            mock.patch.object(self.rj, "stage_real_client", return_value=(stage_dir, exe_path)),
-            mock.patch.object(self.rj, "_pids_matching", return_value=set()),
-            mock.patch.object(self.rj.subprocess, "Popen", side_effect=_fake_popen),
-            mock.patch.dict(os.environ, {}, clear=True),
-        ):
-            # Single-worker mode: no /settingsprofile, no EVOMU_PARALLEL_WORKER
+        with mock.patch.object(self.rj, "stage_real_client", return_value=(stage_dir, exe_path)), \
+                mock.patch.object(self.rj, "_pids_matching", return_value=set()), \
+                mock.patch.object(self.rj.subprocess, "Popen", side_effect=_fake_popen), \
+                mock.patch.dict(
+                    os.environ,
+                    {"EVOMU_PARALLEL_WORKER": "1", "EVOMU_SETTINGS_PROFILE": "stale_prof"},
+                    clear=True,
+                ):
+            # Single-worker mode: no /settingsprofile, and clears inherited EVOMU_PARALLEL_WORKER/PROFILE
             p_single = self.rj.launch_real_client(
                 client_app=os.path.join(self.tmp, "EVE.app"),
                 host="127.0.0.1",
@@ -236,6 +243,7 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
             cmd_single, env_single = captured[0]
             self.assertFalse(any(arg.startswith("/settingsprofile=") for arg in cmd_single))
             self.assertNotIn("EVOMU_PARALLEL_WORKER", env_single)
+            self.assertNotIn("EVOMU_SETTINGS_PROFILE", env_single)
             self.assertEqual(env_single.get("EVOMU_DISABLE_SERVER_GUARDS"), "1")
 
             # Parallel worker mode with explicit settings_profile
@@ -263,42 +271,314 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
                     self.rj._SPAWNED.remove(p)
 
     def test_kill_real_client_in_parallel_mode_never_kills_sibling_crashmon(self):
+        # Include ERE metacharacters (`.`, `+`) in stage_dir and a prefix port (`/port:2600` vs `/port:26000`)
+        stage_dir = "/tmp/w1.run+1/stage/client_build_1"
+        logs_dir = "/tmp/w1.run+1/client_logs"
         proc = types.SimpleNamespace(
             pid=55555,
-            evomu_instance="/port:44001",
-            evomu_stage_dir="/tmp/w1/stage/client_build_1",
-            evomu_client_logs_dir="/tmp/w1/client_logs",
+            evomu_instance="/port:2600",
+            evomu_stage_dir=stage_dir,
+            evomu_client_logs_dir=logs_dir,
             evomu_parallel_worker=True,
             evomu_preexisting_crashmon=set(),
             wait=lambda timeout=10: 0,
         )
         killed = []
+        seen_patterns = []
+        expected_port_pat = self.rj._port_flag_pgrep_pattern("/port:2600")
+        expected_stage_pat = self.rj._escape_ere_literal(stage_dir)
+        self.assertIn(r"\.", expected_stage_pat)
+        self.assertIn(r"\+", expected_stage_pat)
+        self.assertIn("([[:space:]]|$)", expected_port_pat)
+
+        # Simulate command-line matching via Python regex equivalent to POSIX ERE `pgrep -f`
+        proc_cmdlines = {
+            7001: "%s/bin64/exefile /server:127.0.0.1 /port:2600 /tools=evomu" % stage_dir,
+            7002: "/tmp/w2/stage/client_build_1/bin64/exefile /server:127.0.0.1 /port:26000 /tools=evomu",
+            8001: "eve_crashmon --database=%s/crashes" % stage_dir,
+            8002: "eve_crashmon --database=/tmp/w2/stage/crashes",
+        }
+
+        import re as _re
 
         def _fake_pids(pattern):
-            # PID 7001 is our own exefile, PID 8001 is our scoped crashmon, PID 8002 belongs to worker_2!
-            if pattern == "/port:44001":
-                return {7001} if 7001 not in killed else set()
-            if pattern == "exefile":
-                return ({7001, 7002} - set(killed))
-            if pattern == "eve_crashmon":
-                return ({8001, 8002} - set(killed))
-            if pattern == "/tmp/w1/stage/client_build_1":
-                return ({7001, 8001} - set(killed))
-            return set()
+            seen_patterns.append(pattern)
+            py_pat = pattern.replace("[[:space:]]", r"\s")
+            rx = _re.compile(py_pat)
+            return set(
+                pid
+                for pid, cmdline in proc_cmdlines.items()
+                if pid not in killed and rx.search(cmdline)
+            )
 
-        with (
-            mock.patch.object(self.rj.os, "killpg", side_effect=lambda *_a: None),
-            mock.patch.object(self.rj.os, "kill", side_effect=lambda pid, _sig: killed.append(pid)),
-            mock.patch.object(self.rj, "_pids_matching", side_effect=_fake_pids),
-            mock.patch.object(self.rj.time, "sleep", return_value=None),
-        ):
+        with mock.patch.object(self.rj.os, "killpg", side_effect=lambda *_a: None), \
+                mock.patch.object(self.rj.os, "kill", side_effect=lambda pid, _sig: killed.append(pid)), \
+                mock.patch.object(self.rj, "_pids_matching", side_effect=_fake_pids), \
+                mock.patch.object(self.rj.time, "sleep", return_value=None):
             self.rj.kill_real_client(proc, "/tmp/EVE.app")
 
+        self.assertIn(expected_port_pat, seen_patterns)
+        self.assertIn(expected_stage_pat, seen_patterns)
         self.assertIn(7001, killed)
         self.assertIn(8001, killed)
-        # Sibling worker's exefile (7002) and eve_crashmon (8002) must remain untouched!
+        # Sibling worker's /port:26000 exefile (7002) and eve_crashmon (8002) must remain untouched!
         self.assertNotIn(7002, killed)
         self.assertNotIn(8002, killed)
+
+    def test_aggregate_destiny_classifications_mixed_docked_inspace_and_stale_failure(self):
+        # Shard 1: docked-only (first_tick=None, last_tick=None, passed=True)
+        docked_cls = {
+            "files": ["/tmp/w1/client_1.log"],
+            "ticks_seen": 0,
+            "first_tick": None,
+            "last_tick": None,
+            "destiny_update_batches": 0,
+            "actions_total": 0,
+            "history_dumps_seen": 0,
+            "history_entries_total": 0,
+            "stale_at_action": 0,
+            "stale_at_history": 0,
+            "discarded_old_states": 0,
+            "desync_warnings": 0,
+            "malformed_lines": 0,
+            "malformed_details": [],
+            "per_entity": {},
+            "stale_action_events": [],
+            "stale_history_events": [],
+            "expect": "parity",
+            "passed": True,
+            "reason": "parity ok (stale-at-action=0)",
+        }
+        # Shard 2: clean in-space shard (int ticks + entity 100001)
+        space_ok_cls = {
+            "files": ["/tmp/w2/client_1.log"],
+            "ticks_seen": 10,
+            "first_tick": 200,
+            "last_tick": 450,
+            "destiny_update_batches": 4,
+            "actions_total": 12,
+            "history_dumps_seen": 1,
+            "history_entries_total": 5,
+            "stale_at_action": 0,
+            "stale_at_history": 1,
+            "discarded_old_states": 0,
+            "desync_warnings": 0,
+            "malformed_lines": 1,
+            "malformed_details": [{"file": "w2", "line": 9, "reason": "bad hdr", "text": "x"}],
+            "per_entity": {
+                "100001": {
+                    "actions": 12,
+                    "stale_at_action": 0,
+                    "history_entries": 5,
+                    "stale_at_history": 1,
+                    "actions_by_name": {"GotoDirection": 7, "SetState": 5},
+                }
+            },
+            "stale_action_events": [],
+            "stale_history_events": [{"file": "w2", "line": 12, "action": "SetState", "stamp": 190}],
+            "expect": "parity",
+            "passed": True,
+            "reason": "parity ok (stale-at-action=0)",
+        }
+        # Shard 3: failing in-space shard (stale_at_action=2, earlier first_tick=120, later last_tick=500)
+        space_stale_cls = {
+            "files": ["/tmp/w3/client_1.log", "/tmp/w2/client_1.log"],
+            "ticks_seen": 15,
+            "first_tick": 120,
+            "last_tick": 500,
+            "destiny_update_batches": 6,
+            "actions_total": 20,
+            "history_dumps_seen": 2,
+            "history_entries_total": 8,
+            "stale_at_action": 2,
+            "stale_at_history": 3,
+            "discarded_old_states": 1,
+            "desync_warnings": 1,
+            "malformed_lines": 2,
+            "malformed_details": [{"file": "w3", "line": 44, "reason": "bad act", "text": "y"}],
+            "per_entity": {
+                "100001": {
+                    "actions": 8,
+                    "stale_at_action": 1,
+                    "history_entries": 3,
+                    "stale_at_history": 1,
+                    "actions_by_name": {"GotoDirection": 3, "Orbit": 5},
+                },
+                "100002": {
+                    "actions": 12,
+                    "stale_at_action": 1,
+                    "history_entries": 5,
+                    "stale_at_history": 2,
+                    "actions_by_name": {"WarpTo": 12},
+                },
+            },
+            "stale_action_events": [
+                {"file": "w3", "line": 50, "action": "Orbit", "stamp": 118},
+                {"file": "w3", "line": 60, "action": "WarpTo", "stamp": 498},
+            ],
+            "stale_history_events": [{"file": "w3", "line": 70, "action": "Orbit", "stamp": 115}],
+            "expect": "parity",
+            "passed": False,
+            "reason": "stale-at-action=2 > 0",
+        }
+
+        agg = self.rj._aggregate_destiny_classifications(
+            [
+                {"destiny_log_classification": docked_cls},
+                {"destiny_log_classification": space_ok_cls},
+                {"destiny_log_classification": space_stale_cls},
+            ]
+        )
+        self.assertIsNotNone(agg)
+        self.assertEqual(agg["files"], ["/tmp/w1/client_1.log", "/tmp/w2/client_1.log", "/tmp/w3/client_1.log"])
+        self.assertEqual(agg["ticks_seen"], 25)
+        self.assertEqual(agg["first_tick"], 120)
+        self.assertEqual(agg["last_tick"], 500)
+        self.assertEqual(agg["destiny_update_batches"], 10)
+        self.assertEqual(agg["actions_total"], 32)
+        self.assertEqual(agg["history_dumps_seen"], 3)
+        self.assertEqual(agg["history_entries_total"], 13)
+        self.assertEqual(agg["stale_at_action"], 2)
+        self.assertEqual(agg["stale_at_history"], 4)
+        self.assertEqual(agg["discarded_old_states"], 1)
+        self.assertEqual(agg["desync_warnings"], 1)
+        self.assertEqual(agg["malformed_lines"], 3)
+        self.assertEqual(len(agg["malformed_details"]), 2)
+        self.assertEqual(len(agg["stale_action_events"]), 2)
+        self.assertEqual(len(agg["stale_history_events"]), 2)
+        # per_entity merges both workers cleanly without dropping worker 2..3
+        self.assertEqual(list(agg["per_entity"].keys()), ["100001", "100002"])
+        self.assertEqual(agg["per_entity"]["100001"]["actions"], 20)
+        self.assertEqual(agg["per_entity"]["100001"]["stale_at_action"], 1)
+        self.assertEqual(agg["per_entity"]["100001"]["history_entries"], 8)
+        self.assertEqual(agg["per_entity"]["100001"]["stale_at_history"], 2)
+        self.assertEqual(
+            agg["per_entity"]["100001"]["actions_by_name"],
+            {"GotoDirection": 10, "Orbit": 5, "SetState": 5},
+        )
+        self.assertEqual(agg["per_entity"]["100002"]["actions"], 12)
+        # Passing worker 1 must NEVER mask failing worker 3
+        self.assertEqual(agg["expect"], "parity")
+        self.assertFalse(agg["passed"])
+        self.assertEqual(agg["reason"], "stale-at-action=2 > 0")
+
+        # All-docked shards keep first_tick=None, last_tick=None and passed=True
+        agg_docked = self.rj._aggregate_destiny_classifications(
+            [{"destiny_log_classification": docked_cls}, {"destiny_log_classification": dict(docked_cls)}]
+        )
+        self.assertIsNone(agg_docked["first_tick"])
+        self.assertIsNone(agg_docked["last_tick"])
+        self.assertTrue(agg_docked["passed"])
+        self.assertEqual(agg_docked["reason"], "parity ok (stale-at-action=0)")
+
+        # Non-stale failure on worker 2 is not masked by passing worker 1
+        fail_empty = dict(docked_cls, passed=False, reason="no destiny ticks parsed")
+        agg_nonstale_fail = self.rj._aggregate_destiny_classifications(
+            [{"destiny_log_classification": docked_cls}, {"destiny_log_classification": fail_empty}]
+        )
+        self.assertFalse(agg_nonstale_fail["passed"])
+        self.assertIn("no destiny ticks parsed", agg_nonstale_fail["reason"])
+
+    def test_terminate_worker_procs_concurrently_fanout_escalation_and_scoped_fallback(self):
+        events = []
+
+        class _FakeWorkerProc:
+            def __init__(self, pid, stubborn=False):
+                self.pid = pid
+                self._stubborn = stubborn
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                if self._rc is not None:
+                    return self._rc
+                raise subprocess.TimeoutExpired("worker", timeout or 0)
+
+        p1 = _FakeWorkerProc(61001, stubborn=False)
+        p2 = _FakeWorkerProc(61002, stubborn=True)
+        w1_spec = {
+            "worker_id": "worker_1",
+            "out_dir": "/tmp/run/workers/worker_1",
+            "stage_root": "/tmp/run/workers/worker_1/stage",
+            "ports": {"macho_port": 31001},
+        }
+        w2_spec = {
+            "worker_id": "worker_2",
+            "out_dir": "/tmp/run/workers/worker_2",
+            "stage_root": "/tmp/run/workers/worker_2/stage",
+            "ports": {"macho_port": 31002},
+        }
+
+        def _fake_killpg(pid, sig):
+            events.append((sig, pid))
+            if sig == signal.SIGTERM and pid == 61001:
+                p1._rc = -15
+            elif sig == signal.SIGKILL and pid == 61002:
+                p2._rc = -9
+
+        orphan_killed = []
+        orphan_cmdlines = {
+            9001: "/tmp/run/workers/worker_1/stage/client_build_1/bin64/exefile /port:31001",
+            9002: "/tmp/run/workers/worker_2/stage/client_build_1/bin64/exefile /port:31002",
+            9003: "eve_crashmon --dir=/tmp/run/workers/worker_2/client_logs",
+            9099: "/tmp/other_run/workers/worker_9/stage/bin64/exefile /port:310020",
+        }
+        import re as _re
+
+        def _fake_pids(pattern):
+            rx = _re.compile(pattern.replace("[[:space:]]", r"\s"))
+            return set(pid for pid, cmd in orphan_cmdlines.items() if pid not in orphan_killed and rx.search(cmd))
+
+        self.rj._SPAWNED.extend([p1, p2])
+        with mock.patch.object(self.rj.os, "killpg", side_effect=_fake_killpg), \
+                mock.patch.object(self.rj.os, "kill", side_effect=lambda pid, _s: orphan_killed.append(pid)), \
+                mock.patch.object(self.rj, "_pids_matching", side_effect=_fake_pids):
+            self.rj._terminate_worker_procs_concurrently([(w1_spec, p1), (w2_spec, p2)], grace_sec=0.05)
+
+        # SIGTERM must be fanned out to BOTH workers before any SIGKILL escalation
+        self.assertEqual(events[:2], [(signal.SIGTERM, 61001), (signal.SIGTERM, 61002)])
+        self.assertEqual(events[2:], [(signal.SIGKILL, 61002)])
+        self.assertNotIn(p1, self.rj._SPAWNED)
+        self.assertNotIn(p2, self.rj._SPAWNED)
+        # Fallback grandchild cleanup kills scoped orphans 9001, 9002, 9003 but NEVER unrelated 9099 (/port:310020)
+        self.assertEqual(sorted(orphan_killed), [9001, 9002, 9003])
+
+    def test_ipc_coordinator_c2_retry_only_on_transport_error(self):
+        ipc = self.rj.IpcCoordinator("127.0.0.1", 26000, os.path.join(self.tmp, "c2_retry.log"), {})
+        try:
+            ensure_calls = []
+
+            def _fake_ensure_c2(force=False):
+                ensure_calls.append(force)
+
+            ipc._ensure_c2 = _fake_ensure_c2
+
+            # Server RPC error (non-transport RuntimeError) must NOT tear down / retry Client 2
+            ipc._run_c2_cmd = lambda _c, _r: (_ for _ in ()).throw(
+                RuntimeError("EvoMu RPC Error [InviteExpired]: expired")
+            )
+            with self.assertRaises(RuntimeError):
+                ipc._handle_cmd({"cmd": "c2_accept_fleet", "fleet_id": 123})
+            self.assertEqual(ensure_calls, [False])
+
+            # Transport EOFError still forces a single reconnect & retry
+            ensure_calls.clear()
+            attempts = [0]
+
+            def _eof_once(_c, _r):
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    raise EOFError("Connection closed")
+                return {"ok": True}
+
+            ipc._run_c2_cmd = _eof_once
+            res = ipc._handle_cmd({"cmd": "c2_accept_fleet", "fleet_id": 123})
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(ensure_calls, [False, True])
+        finally:
+            ipc.close()
 
     def test_merge_worker_results_ordering_exit_codes_sim_dedup_and_default_str(self):
         journeys = [
@@ -691,15 +971,17 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
 
         def _tracking_popen(*a, **kw):
             p = orig_popen(*a, **kw)
-            orig_wait = p.wait
+            cmd_arg = a[0] if a else kw.get("args", ())
+            if isinstance(cmd_arg, (list, tuple)) and sleeper_script in cmd_arg:
+                orig_wait = p.wait
 
-            def _interrupt_wait(*wa, **wkw):
-                if not wa and not wkw:
-                    raise KeyboardInterrupt("simulated coordinator interrupt")
-                return orig_wait(*wa, **wkw)
+                def _interrupt_wait(*wa, **wkw):
+                    if not wa and not wkw:
+                        raise KeyboardInterrupt("simulated coordinator interrupt")
+                    return orig_wait(*wa, **wkw)
 
-            p.wait = _interrupt_wait
-            spawned_procs.append(p)
+                p.wait = _interrupt_wait
+                spawned_procs.append(p)
             return p
 
         with mock.patch.object(self.rj.subprocess, "Popen", side_effect=_tracking_popen):
@@ -728,6 +1010,10 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
             ["--out", out_dir, "--journeys", journeys_file, "--workers", "2", "--bridge-port", "26002"],
             ["--out", out_dir, "--journeys", journeys_file, "--workers", "2", "--xmpp-port", "5222"],
             ["--out", out_dir, "--journeys", journeys_file, "--workers", "2", "--server-log", os.path.join(self.tmp, "s.log")],
+            ["--out", out_dir, "--journeys", journeys_file, "--workers", "2", "--bridge-harness-test"],
+            ["--out", out_dir, "--journeys", journeys_file, "--allocated-ports", "10001,10002"],
+            ["--out", out_dir, "--journeys", journeys_file, "--allocated-ports", "10001,10001,10003,10004,10005"],
+            ["--out", out_dir, "--journeys", journeys_file, "--allocated-ports", "notaport,2,3,4,5"],
         ):
             with self.assertRaises(SystemExit) as ctx:
                 self.rj.main(bad_argv)
@@ -761,31 +1047,25 @@ class PlaytesterParallelSafetyGuardTests(unittest.TestCase):
 
     def test_quartz_mouse_click_blocked_in_parallel_mode_and_allowed_in_single_worker(self):
         # Blocked via EVOMU_PARALLEL_WORKER=1 without calling subprocess.run
-        with (
-            mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False),
-            mock.patch.object(playtester.subprocess, "run") as m_run,
-        ):
+        with mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False), \
+                mock.patch.object(playtester.subprocess, "run") as m_run:
             with self.assertRaises(playtester.ParallelSafetyError) as ctx:
                 playtester.quartz_mouse_click(100, 200)
             self.assertIn("CGEventPost", str(ctx.exception))
             m_run.assert_not_called()
 
         # Blocked via explicit parallel_safe=True even when env is unset
-        with (
-            mock.patch.dict(os.environ, {}, clear=True),
-            mock.patch.object(playtester.subprocess, "run") as m_run,
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(playtester.subprocess, "run") as m_run:
             with self.assertRaises(playtester.ParallelSafetyError):
                 playtester.quartz_mouse_click(100, 200, parallel_safe=True)
             m_run.assert_not_called()
 
         # Single-worker mode retains backward compatibility
         ok_proc = types.SimpleNamespace(returncode=0)
-        with (
-            mock.patch.dict(os.environ, {}, clear=True),
-            mock.patch.object(playtester.os.path, "exists", return_value=True),
-            mock.patch.object(playtester.subprocess, "run", return_value=ok_proc) as m_run,
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(playtester.os.path, "exists", return_value=True), \
+                mock.patch.object(playtester.subprocess, "run", return_value=ok_proc) as m_run:
             self.assertTrue(playtester.quartz_mouse_click(100, 200))
             self.assertEqual(m_run.call_count, 1)
 
@@ -801,11 +1081,9 @@ class PlaytesterParallelSafetyGuardTests(unittest.TestCase):
             return types.SimpleNamespace(returncode=1, stdout="", stderr="window_id_failed")
 
         # Parallel mode via env var: screencapture -l fails -> MUST raise ParallelSafetyError, NEVER run -R
-        with (
-            mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False),
-            mock.patch.object(playtester, "find_exefile_window", return_value=fake_win),
-            mock.patch.object(playtester.subprocess, "run", side_effect=_fail_window_id_only),
-        ):
+        with mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False), \
+                mock.patch.object(playtester, "find_exefile_window", return_value=fake_win), \
+                mock.patch.object(playtester.subprocess, "run", side_effect=_fail_window_id_only):
             with self.assertRaises(playtester.ParallelSafetyError) as ctx:
                 playtester.capture_window_screenshot(self.dest_png, client_pid=1234)
             self.assertIn("screencapture -R", str(ctx.exception))
@@ -814,11 +1092,9 @@ class PlaytesterParallelSafetyGuardTests(unittest.TestCase):
 
         # Parallel mode via explicit parallel_safe=True (env unset): also blocks -R
         seen_cmds.clear()
-        with (
-            mock.patch.dict(os.environ, {}, clear=True),
-            mock.patch.object(playtester, "find_exefile_window", return_value=fake_win),
-            mock.patch.object(playtester.subprocess, "run", side_effect=_fail_window_id_only),
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(playtester, "find_exefile_window", return_value=fake_win), \
+                mock.patch.object(playtester.subprocess, "run", side_effect=_fail_window_id_only):
             with self.assertRaises(playtester.ParallelSafetyError):
                 playtester.capture_window_screenshot(
                     self.dest_png, client_pid=1234, parallel_safe=True
@@ -827,12 +1103,10 @@ class PlaytesterParallelSafetyGuardTests(unittest.TestCase):
 
         # Single-worker mode retains backward-compatible screencapture -R fallback
         seen_cmds.clear()
-        with (
-            mock.patch.dict(os.environ, {}, clear=True),
-            mock.patch.object(playtester, "find_exefile_window", return_value=fake_win),
-            mock.patch.object(playtester, "_downscale_screenshot_if_needed", return_value=None),
-            mock.patch.object(playtester.subprocess, "run", side_effect=_fail_window_id_only),
-        ):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(playtester, "find_exefile_window", return_value=fake_win), \
+                mock.patch.object(playtester, "_downscale_screenshot_if_needed", return_value=None), \
+                mock.patch.object(playtester.subprocess, "run", side_effect=_fail_window_id_only):
             res = playtester.capture_window_screenshot(self.dest_png, client_pid=1234)
             self.assertTrue(res["ok"])
             self.assertEqual(res["mode"], "window_rect")
@@ -849,10 +1123,8 @@ class PlaytesterParallelSafetyGuardTests(unittest.TestCase):
                 return {"ok": True, "mode": "trinity_backbuffer"}
 
         rpc = _FakeRpc()
-        with (
-            mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False),
-            mock.patch.object(playtester, "_downscale_screenshot_if_needed", return_value=None),
-        ):
+        with mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False), \
+                mock.patch.object(playtester, "_downscale_screenshot_if_needed", return_value=None):
             res_trinity = playtester.capture_window_screenshot(
                 self.dest_png,
                 client_pid=None,
@@ -870,26 +1142,26 @@ class PlaytesterParallelSafetyGuardTests(unittest.TestCase):
             Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\nWID")
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        with (
-            mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False),
-            mock.patch.object(playtester, "find_exefile_window", return_value=fake_win),
-            mock.patch.object(playtester, "_downscale_screenshot_if_needed", return_value=None),
-            mock.patch.object(playtester.subprocess, "run", side_effect=_ok_window_id),
-        ):
+        with mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False), \
+                mock.patch.object(playtester, "find_exefile_window", return_value=fake_win), \
+                mock.patch.object(playtester, "_downscale_screenshot_if_needed", return_value=None), \
+                mock.patch.object(playtester.subprocess, "run", side_effect=_ok_window_id):
             res_wid = playtester.capture_window_screenshot(png2, client_pid=2345)
             self.assertTrue(res_wid["ok"])
             self.assertEqual(res_wid["mode"], "window_id")
 
-        # 3. Missing client_pid without working rpc_client in parallel mode raises ParallelSafetyError
-        with mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False):
+        # 3. Missing or zero client_pid without working rpc_client in parallel mode raises ParallelSafetyError
+        with mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False), \
+                mock.patch.object(playtester, "find_exefile_window") as m_find:
             with self.assertRaises(playtester.ParallelSafetyError):
                 playtester.capture_window_screenshot(Path(self.tmp) / "no_pid.png", client_pid=None)
+            with self.assertRaises(playtester.ParallelSafetyError):
+                playtester.capture_window_screenshot(Path(self.tmp) / "zero_pid.png", client_pid=0)
+            m_find.assert_not_called()
 
         # 4. bring_foreground=True and focus_exefile_window raise ParallelSafetyError in parallel mode
-        with (
-            mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False),
-            mock.patch.object(playtester.subprocess, "run") as m_run,
-        ):
+        with mock.patch.dict(os.environ, {"EVOMU_PARALLEL_WORKER": "1"}, clear=False), \
+                mock.patch.object(playtester.subprocess, "run") as m_run:
             with self.assertRaises(playtester.ParallelSafetyError):
                 playtester.capture_window_screenshot(
                     Path(self.tmp) / "fg.png", client_pid=2345, bring_foreground=True
@@ -925,6 +1197,26 @@ class PlaytesterParallelSafetyGuardTests(unittest.TestCase):
         self.assertEqual(env_par.get("EVOMU_BACKGROUND_MODE"), "order_out")
         self.assertEqual(env_par.get("EVOMU_SETTINGS_PROFILE"), "evomu_w3")
         self.assertIn("/settingsprofile=evomu_w3", cmd_par)
+
+        # Inherited EVOMU_PARALLEL_WORKER / EVOMU_SETTINGS_PROFILE are cleared when disabled/empty
+        env_single, cmd_single = playtester.build_client_launch_env_and_cmd(
+            exe,
+            root,
+            cfg,
+            root / "logs",
+            macho_port=26100,
+            gateway_port=26105,
+            rpc_port=26199,
+            sso_token="tok",
+            foreground=False,
+            settings_profile="",
+            parallel_safe=False,
+            base_env={"EVOMU_PARALLEL_WORKER": "1", "EVOMU_SETTINGS_PROFILE": "evomu_w9"},
+            platform_name="darwin",
+        )
+        self.assertNotIn("EVOMU_PARALLEL_WORKER", env_single)
+        self.assertNotIn("EVOMU_SETTINGS_PROFILE", env_single)
+        self.assertFalse(any(a.startswith("/settingsprofile=") for a in cmd_single))
 
         # foreground=True in parallel mode raises ParallelSafetyError
         with self.assertRaises(playtester.ParallelSafetyError):

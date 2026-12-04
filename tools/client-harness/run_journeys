@@ -1099,8 +1099,8 @@ class IpcCoordinator(object):
                 try:
                     self._ensure_c2(force=(attempt > 0))
                     return self._run_c2_cmd(cmd, req)
-                except (OSError, EOFError, RuntimeError):
-                    if attempt > 0:
+                except (OSError, EOFError, RuntimeError) as exc:
+                    if not _is_gm_transport_error(exc) or attempt > 0:
                         raise
 
     def _serve_loop(self):
@@ -1233,10 +1233,14 @@ def launch_real_client(
         env["EVE_PUBLIC_GATEWAY_ADDRESS"] = "%s:%d" % (host, int(quasar_grpc_port))
     if settings_profile:
         env["EVOMU_SETTINGS_PROFILE"] = str(settings_profile)
+    else:
+        env.pop("EVOMU_SETTINGS_PROFILE", None)
     if is_parallel:
         env[PARALLEL_WORKER_ENV] = "1"
         if sys.platform == "darwin" and not str(env.get("EVOMU_BACKGROUND_MODE", "") or "").strip():
             env["EVOMU_BACKGROUND_MODE"] = "order_out"
+    else:
+        env.pop(PARALLEL_WORKER_ENV, None)
 
     preexisting_crashmon = _pids_matching("eve_crashmon")
     with open(log_path, "w") as logf:
@@ -1257,48 +1261,106 @@ def launch_real_client(
     return proc
 
 
+_ERE_META_RE = re.compile(r"([.^$*+?{}\[\]\\|()])")
+
+
+def _escape_ere_literal(text):
+    """Escapes POSIX ERE metacharacters for safe `/usr/bin/pgrep -f` literal matching."""
+    return _ERE_META_RE.sub(r"\\\1", str(text or ""))
+
+
+def _port_flag_pgrep_pattern(port_flag):
+    """Returns an anchored POSIX ERE matching `/port:<N>` as a complete token (never `/port:2600` -> `/port:26000`)."""
+    return r"(^|[[:space:]])%s([[:space:]]|$)" % _escape_ere_literal(port_flag)
+
+
+def _cleanup_worker_residual_grandchildren(worker_spec):
+    """Fallback scoped cleanup for any orphaned `exefile`/`eve_crashmon` matching one worker's stage_root/port."""
+    if not isinstance(worker_spec, dict):
+        return []
+    stage_root = str(worker_spec.get("stage_root") or "")
+    out_dir = str(worker_spec.get("out_dir") or "")
+    client_logs_dir = os.path.join(out_dir, "client_logs") if out_dir else ""
+    macho_port = int((worker_spec.get("ports") or {}).get("macho_port") or 0)
+    killed = []
+    stage_pat = _escape_ere_literal(stage_root) if stage_root else ""
+    logs_pat = _escape_ere_literal(client_logs_dir) if client_logs_dir else ""
+    port_pat = _port_flag_pgrep_pattern("/port:%d" % macho_port) if macho_port > 0 else ""
+
+    ours = set()
+    if port_pat and stage_pat:
+        inst_pids = _pids_matching(port_pat)
+        if inst_pids:
+            ours |= (inst_pids & _pids_matching(stage_pat))
+    cm_pids = _pids_matching("eve_crashmon")
+    if cm_pids:
+        scoped = set()
+        if stage_pat:
+            scoped |= _pids_matching(stage_pat)
+        if logs_pat:
+            scoped |= _pids_matching(logs_pat)
+        ours |= (cm_pids & scoped)
+
+    for pid in sorted(ours):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except Exception:
+            pass
+    return killed
+
+
 def kill_real_client(proc, client_app):
     """Kills only what this harness started: the client's process group, any process whose command
     line carries this run's `/port:<n>` switch, and scoped eve_crashmon helpers."""
     if proc is None:
         return
+    instance = getattr(proc, "evomu_instance", None)
+    stage_dir = getattr(proc, "evomu_stage_dir", "") or ""
+    client_logs_dir = getattr(proc, "evomu_client_logs_dir", "") or ""
+    is_parallel = bool(getattr(proc, "evomu_parallel_worker", False) or _is_parallel_worker_env())
+    wait_timeout = 5 if is_parallel else 10
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except Exception:
         pass
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=wait_timeout)
     except Exception:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except Exception:
             pass
-    instance = getattr(proc, "evomu_instance", None)
-    stage_dir = getattr(proc, "evomu_stage_dir", "") or ""
-    client_logs_dir = getattr(proc, "evomu_client_logs_dir", "") or ""
-    is_parallel = bool(getattr(proc, "evomu_parallel_worker", False) or _is_parallel_worker_env())
     before = getattr(proc, "evomu_preexisting_crashmon", set())
+    inst_pat = _port_flag_pgrep_pattern(instance) if instance else ""
+    stage_pat = _escape_ere_literal(stage_dir) if stage_dir else ""
+    logs_pat = _escape_ere_literal(client_logs_dir) if client_logs_dir else ""
+    app_pat = _escape_ere_literal(client_app) if client_app else ""
     # crashpad re-parents and respawns eve_crashmon when the client dies, so repeat until clean.
     for _ in range(10):
         ours = set()
-        if instance:
-            inst_pids = _pids_matching(instance)
+        if inst_pat:
+            inst_pids = _pids_matching(inst_pat)
             if inst_pids:
-                app_pids = _pids_matching(client_app)
-                if stage_dir:
-                    app_pids |= _pids_matching(stage_dir)
-                app_pids |= _pids_matching("exefile")
-                ours |= set(p for p in inst_pids if p in app_pids)
+                if is_parallel and stage_pat:
+                    # In parallel mode intersect strictly with this worker's unique stage_dir.
+                    ours |= (inst_pids & _pids_matching(stage_pat))
+                else:
+                    app_pids = _pids_matching(app_pat) if app_pat else set()
+                    if stage_pat:
+                        app_pids |= _pids_matching(stage_pat)
+                    app_pids |= _pids_matching("exefile")
+                    ours |= (inst_pids & app_pids)
         if is_parallel:
             # In parallel-worker mode never kill another worker's eve_crashmon; only kill helpers scoped
             # to this worker's unique stage_dir or client_logs_dir.
             cm_pids = _pids_matching("eve_crashmon") - before
             if cm_pids:
                 scoped_pids = set()
-                if stage_dir:
-                    scoped_pids |= _pids_matching(stage_dir)
-                if client_logs_dir:
-                    scoped_pids |= _pids_matching(client_logs_dir)
+                if stage_pat:
+                    scoped_pids |= _pids_matching(stage_pat)
+                if logs_pat:
+                    scoped_pids |= _pids_matching(logs_pat)
                 ours |= (cm_pids & scoped_pids)
         else:
             ours |= _pids_matching("eve_crashmon") - before
@@ -1314,11 +1376,25 @@ def kill_real_client(proc, client_app):
         _SPAWNED.remove(proc)
 
 
-def _terminate_worker_proc(proc, grace_sec=8.0):
-    """Terminates a parallel worker subprocess and its entire process group cleanly."""
-    if proc is None:
+def _terminate_worker_procs_concurrently(entries, grace_sec=20.0):
+    """Sends SIGTERM concurrently to all live parallel worker groups, waits on a shared deadline,
+    escalates remaining groups to SIGKILL, and runs scoped grandchild cleanup fallback."""
+    live = []
+    for item in (entries or ()):
+        if isinstance(item, tuple):
+            spec, proc = item[0], item[1]
+        else:
+            spec, proc = getattr(item, "evomu_worker_spec", None), item
+        if proc is None:
+            continue
+        if proc.poll() is None:
+            live.append((spec, proc))
+        elif proc in _SPAWNED:
+            _SPAWNED.remove(proc)
+    if not live:
         return
-    if proc.poll() is None:
+
+    for _spec, proc in live:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except Exception:
@@ -1326,9 +1402,35 @@ def _terminate_worker_proc(proc, grace_sec=8.0):
                 proc.terminate()
             except Exception:
                 pass
-        try:
-            proc.wait(timeout=grace_sec)
-        except Exception:
+
+    deadline = time.monotonic() + max(0.0, float(grace_sec))
+    pending = list(live)
+    while pending:
+        still_alive = []
+        for spec, proc in pending:
+            if proc.poll() is None:
+                still_alive.append((spec, proc))
+            else:
+                if proc in _SPAWNED:
+                    _SPAWNED.remove(proc)
+        if not still_alive:
+            pending = []
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            pending = still_alive
+            break
+        if len(still_alive) == 1:
+            try:
+                still_alive[0][1].wait(timeout=remaining)
+            except Exception:
+                pass
+        else:
+            time.sleep(min(0.05, remaining))
+        pending = still_alive
+
+    for spec, proc in pending:
+        if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except Exception:
@@ -1340,14 +1442,29 @@ def _terminate_worker_proc(proc, grace_sec=8.0):
                 proc.wait(timeout=5.0)
             except Exception:
                 pass
-    if proc in _SPAWNED:
-        _SPAWNED.remove(proc)
+        if proc in _SPAWNED:
+            _SPAWNED.remove(proc)
+
+    for spec, _proc in live:
+        if isinstance(spec, dict):
+            _cleanup_worker_residual_grandchildren(spec)
+
+
+def _terminate_worker_proc(proc, grace_sec=20.0, worker_spec=None):
+    """Terminates a parallel worker subprocess and its entire process group cleanly."""
+    if proc is None:
+        return
+    spec = worker_spec if worker_spec is not None else getattr(proc, "evomu_worker_spec", None)
+    _terminate_worker_procs_concurrently([(spec, proc)], grace_sec=grace_sec)
 
 
 def _cleanup_spawned(client_app=DEFAULT_CLIENT_APP):
+    worker_procs = [p for p in list(_SPAWNED) if getattr(p, "evomu_worker_pg", False)]
+    if worker_procs:
+        _terminate_worker_procs_concurrently(worker_procs)
     for proc in list(_SPAWNED):
         if getattr(proc, "evomu_worker_pg", False):
-            _terminate_worker_proc(proc)
+            continue
         elif getattr(proc, "evomu_instance", None):
             kill_real_client(proc, client_app)
         else:
@@ -2375,7 +2492,7 @@ def build_worker_command_and_env(
         "--allocated-ports",
         ports_csv,
         "--client-app",
-        str(args.client_app),
+        os.path.abspath(os.path.expanduser(str(args.client_app))),
         "--client-login",
         str(args.client_login),
         "--auto-select-character",
@@ -2386,7 +2503,7 @@ def build_worker_command_and_env(
         ",".join(worker_spec["journey_ids"]),
     ]
     if getattr(args, "server_bin", ""):
-        cmd.extend(["--server-bin", str(args.server_bin)])
+        cmd.extend(["--server-bin", os.path.abspath(os.path.expanduser(str(args.server_bin)))])
     if getattr(args, "launch_real_client", False):
         cmd.append("--launch-real-client")
     if getattr(args, "skip_real_client", False):
@@ -2425,24 +2542,174 @@ def _namespace_worker_sim_injections(worker_id, injections):
     return scoped
 
 
+_DESTINY_SUM_KEYS = (
+    "ticks_seen",
+    "destiny_update_batches",
+    "actions_total",
+    "history_dumps_seen",
+    "history_entries_total",
+    "stale_at_action",
+    "stale_at_history",
+    "discarded_old_states",
+    "desync_warnings",
+    "malformed_lines",
+)
+_DESTINY_ENTITY_SUM_KEYS = (
+    "actions",
+    "stale_at_action",
+    "history_entries",
+    "stale_at_history",
+)
+
+
+def _entity_sort_key(entity_id):
+    k = str(entity_id)
+    if k == "unknown":
+        return (2, 0, k)
+    try:
+        return (0, int(k), k)
+    except ValueError:
+        return (1, 0, k)
+
+
 def _aggregate_destiny_classifications(worker_results):
-    """Aggregates per-worker `destiny_log_classification` dicts into one summary dict or None."""
+    """Aggregates per-worker `ClassificationReport.to_dict()` payloads into one summary dict or None."""
     present = [
         wr["destiny_log_classification"]
-        for wr in worker_results
+        for wr in (worker_results or ())
         if isinstance(wr, dict) and isinstance(wr.get("destiny_log_classification"), dict)
     ]
     if not present:
         return None
-    agg = {}
+
+    files = []
+    seen_files = set()
+    sums = {k: 0 for k in _DESTINY_SUM_KEYS}
+    first_ticks = []
+    last_ticks = []
+    malformed_details = []
+    stale_action_events = []
+    stale_history_events = []
+    per_entity = {}
+    expect = ""
+    worker_fail_reasons = []
+    any_worker_failed = False
+
     for cls in present:
-        for k, v in cls.items():
-            if isinstance(v, bool):
-                agg[k] = bool(agg.get(k, True)) and v
-            elif isinstance(v, (int, float)):
-                agg[k] = agg.get(k, 0) + v
-            elif k not in agg:
-                agg[k] = v
+        for fpath in (cls.get("files") or ()):
+            if fpath not in seen_files:
+                seen_files.add(fpath)
+                files.append(fpath)
+        for k in _DESTINY_SUM_KEYS:
+            val = cls.get(k)
+            if val is not None and not isinstance(val, bool):
+                sums[k] += int(val)
+        ft = cls.get("first_tick")
+        if ft is not None and not isinstance(ft, bool):
+            first_ticks.append(int(ft))
+        lt = cls.get("last_tick")
+        if lt is not None and not isinstance(lt, bool):
+            last_ticks.append(int(lt))
+        malformed_details.extend(list(cls.get("malformed_details") or ()))
+        stale_action_events.extend(list(cls.get("stale_action_events") or ()))
+        stale_history_events.extend(list(cls.get("stale_history_events") or ()))
+        raw_entities = cls.get("per_entity")
+        if isinstance(raw_entities, dict):
+            for eid, estats in raw_entities.items():
+                if not isinstance(estats, dict):
+                    continue
+                ent = per_entity.setdefault(
+                    str(eid),
+                    {
+                        "actions": 0,
+                        "stale_at_action": 0,
+                        "history_entries": 0,
+                        "stale_at_history": 0,
+                        "actions_by_name": {},
+                    },
+                )
+                for ek in _DESTINY_ENTITY_SUM_KEYS:
+                    ev = estats.get(ek)
+                    if ev is not None and not isinstance(ev, bool):
+                        ent[ek] += int(ev)
+                by_name = estats.get("actions_by_name")
+                if isinstance(by_name, dict):
+                    for aname, acnt in by_name.items():
+                        if acnt is not None and not isinstance(acnt, bool):
+                            ent["actions_by_name"][aname] = (
+                                ent["actions_by_name"].get(aname, 0) + int(acnt)
+                            )
+        if not expect and cls.get("expect"):
+            expect = str(cls["expect"])
+        if cls.get("passed") is False:
+            any_worker_failed = True
+            rsn = str(cls.get("reason") or "").strip()
+            if rsn and rsn not in worker_fail_reasons:
+                worker_fail_reasons.append(rsn)
+
+    if not expect:
+        expect = "parity"
+    sorted_per_entity = {}
+    for eid in sorted(per_entity.keys(), key=_entity_sort_key):
+        ent = per_entity[eid]
+        sorted_per_entity[eid] = {
+            "actions": ent["actions"],
+            "stale_at_action": ent["stale_at_action"],
+            "history_entries": ent["history_entries"],
+            "stale_at_history": ent["stale_at_history"],
+            "actions_by_name": {
+                k: ent["actions_by_name"][k] for k in sorted(ent["actions_by_name"].keys())
+            },
+        }
+
+    stale_act = sums["stale_at_action"]
+    stale_hist = sums["stale_at_history"]
+    if expect == "parity":
+        if stale_act > 0:
+            passed = False
+            reason = "stale-at-action=%d > 0" % stale_act
+        elif any_worker_failed:
+            passed = False
+            reason = "; ".join(worker_fail_reasons) if worker_fail_reasons else "worker classification failed"
+        else:
+            passed = True
+            reason = "parity ok (stale-at-action=0)"
+    elif expect == "stale":
+        passed = stale_act > 0
+        reason = (
+            ("stale detected (stale-at-action=%d)" % stale_act)
+            if passed
+            else "expected stale-at-action > 0, got 0"
+        )
+    else:
+        passed = not any_worker_failed
+        if passed:
+            reason = "summary (stale-at-action=%d, stale-at-history=%d)" % (stale_act, stale_hist)
+        else:
+            reason = "; ".join(worker_fail_reasons) if worker_fail_reasons else "worker classification failed"
+
+    agg = {
+        "files": files,
+        "ticks_seen": sums["ticks_seen"],
+        "first_tick": min(first_ticks) if first_ticks else None,
+        "last_tick": max(last_ticks) if last_ticks else None,
+        "destiny_update_batches": sums["destiny_update_batches"],
+        "actions_total": sums["actions_total"],
+        "history_dumps_seen": sums["history_dumps_seen"],
+        "history_entries_total": sums["history_entries_total"],
+        "stale_at_action": stale_act,
+        "stale_at_history": stale_hist,
+        "discarded_old_states": sums["discarded_old_states"],
+        "desync_warnings": sums["desync_warnings"],
+        "malformed_lines": sums["malformed_lines"],
+        "malformed_details": malformed_details,
+        "per_entity": sorted_per_entity,
+        "stale_action_events": stale_action_events,
+        "stale_history_events": stale_history_events,
+        "expect": expect,
+        "passed": passed,
+        "reason": reason,
+    }
     return agg
 
 
@@ -2761,6 +3028,7 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
                 logf.close()
                 raise
             proc.evomu_worker_pg = True
+            proc.evomu_worker_spec = spec
             _SPAWNED.append(proc)
             launched.append((spec, proc, logf, stdio_path))
 
@@ -2772,6 +3040,8 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
                 logf.close()
             except Exception:
                 pass
+            if rc is None or int(rc) < 0:
+                _cleanup_worker_residual_grandchildren(spec)
             loaded_result = None
             load_error = ""
             res_path = spec["result_json"]
@@ -2801,13 +3071,15 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
                 }
             )
     finally:
-        for _spec, proc, logf, _stdio_path in launched:
-            try:
-                if proc.poll() is None:
-                    _terminate_worker_proc(proc)
-                elif proc in _SPAWNED:
+        try:
+            _terminate_worker_procs_concurrently(
+                [(spec, proc) for spec, proc, _logf, _stdio_path in launched],
+                grace_sec=20.0,
+            )
+        finally:
+            for _spec, proc, logf, _stdio_path in launched:
+                if proc in _SPAWNED:
                     _SPAWNED.remove(proc)
-            finally:
                 try:
                     logf.close()
                 except Exception:
@@ -2891,8 +3163,16 @@ def main(argv=None):
             ap.error("--workers > 1 cannot share a fixed --xmpp-port; pass --xmpp-port 0")
         if args.server_log:
             ap.error("--workers > 1 creates per-worker server logs under --out/workers/; omit --server-log")
+        if args.bridge_harness_test:
+            ap.error("--workers > 1 cannot be combined with --bridge-harness-test (run_two_client_bridge_probe is monolithic)")
         if args.allocated_ports:
             ap.error("--allocated-ports is for single-worker shard invocations only")
+    parsed_allocated_ports = None
+    if args.allocated_ports:
+        try:
+            parsed_allocated_ports = _parse_allocated_ports(args.allocated_ports)
+        except ValueError as exc:
+            ap.error(str(exc))
     signal.signal(signal.SIGTERM, _raise_exit)
     signal.signal(signal.SIGINT, _raise_exit)
     out_dir = os.path.abspath(args.out)
@@ -2951,13 +3231,12 @@ def main(argv=None):
     is_parallel_worker = _is_parallel_worker_env()
     try:
         if bridge_port == 0:
-            if args.allocated_ports:
-                alloc = _parse_allocated_ports(args.allocated_ports)
-                macho_port = alloc["macho_port"]
-                bridge_port = alloc["bridge_port"]
-                esi_port = alloc["esi_port"]
-                quasar_grpc_port = alloc["quasar_grpc_port"]
-                xmpp_port = args.xmpp_port if args.xmpp_port > 0 else alloc["xmpp_port"]
+            if parsed_allocated_ports is not None:
+                macho_port = parsed_allocated_ports["macho_port"]
+                bridge_port = parsed_allocated_ports["bridge_port"]
+                esi_port = parsed_allocated_ports["esi_port"]
+                quasar_grpc_port = parsed_allocated_ports["quasar_grpc_port"]
+                xmpp_port = args.xmpp_port if args.xmpp_port > 0 else parsed_allocated_ports["xmpp_port"]
             elif args.xmpp_port > 0:
                 macho_port, bridge_port, esi_port, quasar_grpc_port = allocate_unique_ports(
                     4, host=args.host, exclude=(args.xmpp_port,)

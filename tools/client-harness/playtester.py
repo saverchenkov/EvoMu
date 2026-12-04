@@ -2192,7 +2192,7 @@ def capture_window_screenshot(
         focus_exefile_window(client_pid, parallel_safe=False)
         time.sleep(0.1)
 
-    win = None if (in_parallel and client_pid is None) else find_exefile_window(client_pid)
+    win = None if (in_parallel and not client_pid) else find_exefile_window(client_pid)
     onscreen = bool(win.get("onscreen", True)) if isinstance(win, dict) else False
 
     # 1. Primary fast path: capture directly from EVE.app's Trinity backbuffer via RPC (~30 ms,
@@ -2218,7 +2218,7 @@ def capture_window_screenshot(
         except Exception:
             pass
 
-    if in_parallel and client_pid is None:
+    if in_parallel and not client_pid:
         raise ParallelSafetyError(
             "capture_window_screenshot requires an explicit client_pid for per-window "
             "'screencapture -l <CGWindowID>' in parallel-worker mode (or a working rpc_client "
@@ -2242,7 +2242,7 @@ def capture_window_screenshot(
             pass
 
     # If cached window lookup missed or CGWindowID rotated, refresh once before giving up.
-    if client_pid is not None:
+    if client_pid:
         fresh_win = find_exefile_window(client_pid, force_refresh=True)
         if fresh_win and fresh_win.get("id") and fresh_win.get("id") != (win or {}).get("id"):
             win = fresh_win
@@ -2844,6 +2844,8 @@ def build_client_launch_env_and_cmd(
         )
     if in_parallel:
         env[PARALLEL_WORKER_ENV] = "1"
+    else:
+        env.pop(PARALLEL_WORKER_ENV, None)
     if server_guards_disabled:
         env[guard_registry.DISABLE_SERVER_GUARDS_ENV] = "1"
     else:
@@ -2860,6 +2862,8 @@ def build_client_launch_env_and_cmd(
         env.pop("EVOMU_HOST_GM_PORT", None)
     if settings_profile:
         env["EVOMU_SETTINGS_PROFILE"] = str(settings_profile)
+    else:
+        env.pop("EVOMU_SETTINGS_PROFILE", None)
     eff_platform = platform_name if platform_name is not None else sys.platform
     if eff_platform == "darwin" and not foreground:
         env["EVOMU_BACKGROUND_MODE"] = "order_out"
