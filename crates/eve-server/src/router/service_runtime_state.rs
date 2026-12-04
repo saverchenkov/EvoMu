@@ -504,6 +504,20 @@ pub(crate) fn starter_launcher_to_db(l: &StarterLauncherRecord) -> PersistedStar
     }
 }
 
+/// Options controlling `CreateCharacterWithDoll` behavior (`#1583`, `#1682`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StarterCharOptions {
+    pub(crate) grant_default_starter_plex: bool,
+}
+
+impl Default for StarterCharOptions {
+    fn default() -> Self {
+        Self {
+            grant_default_starter_plex: true,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ClusterMiscRuntimeState {
     pub sde_initialized: bool,
@@ -522,6 +536,16 @@ pub struct ClusterMiscRuntimeState {
     pub target_charges: HashMap<i64, u32>,
     pub zarzakh_toll_quotes: HashMap<i64, PendingZarzakhTollQuote>,
     pub zarzakh_horizon_siege: ZarzakhHorizonSiegeState,
+    /// Monotonic counter allocating distinct synthetic session IDs for in-flight
+    /// `starter_characters::provision_starter_characters` dispatches so concurrent startup
+    /// or test sessions sharing `session_id == 0` never collide on `starter_char_options`
+    /// or share a single RPC rate-limit bucket.
+    pub(crate) next_starter_provision_session_id: u64,
+    /// In-flight startup character provisioning options keyed by `(session_id, user_id)` so
+    /// `starter_characters::provision_starter_characters` can dispatch through
+    /// `charUnboundMgr.CreateCharacterWithDoll` without process-global ambient state (`#1583`)
+    /// or client-controllable kwargs (`#1682`).
+    pub(crate) starter_char_options: HashMap<(u64, u64), StarterCharOptions>,
 }
 
 /// Pirate Insurgency Forward Operating Base landing pads linked to the Zarzakh Deathless Shipcaster.
@@ -697,6 +721,16 @@ fn build_sde_starter_launchers(sde: &SdeRegistry) -> Vec<StarterLauncherRecord> 
 }
 
 impl ClusterMiscRuntimeState {
+    /// Allocates a synthetic session ID strictly outside normal client/test ranges
+    /// (`[1 << 62, (1 << 63) - 1]`, non-zero and positive as `i64`) for startup provisioning.
+    pub(crate) fn alloc_starter_provision_session_id(&mut self) -> u64 {
+        const STARTER_PROVISION_SESSION_ID_BASE: u64 = 1_u64 << 62;
+        const STARTER_PROVISION_SESSION_ID_MASK: u64 = (1_u64 << 62) - 1;
+        let seq = self.next_starter_provision_session_id;
+        self.next_starter_provision_session_id = seq.wrapping_add(1);
+        STARTER_PROVISION_SESSION_ID_BASE | (seq & STARTER_PROVISION_SESSION_ID_MASK)
+    }
+
     /// Deserializes previously persisted cluster miscellaneous settings from the world repository snapshot.
     pub fn from_db(db: &Arc<WorldRepository>) -> Self {
         let mut st = Self {
@@ -713,6 +747,8 @@ impl ClusterMiscRuntimeState {
             target_charges: HashMap::new(),
             zarzakh_toll_quotes: HashMap::new(),
             zarzakh_horizon_siege: ZarzakhHorizonSiegeState::default(),
+            next_starter_provision_session_id: 0,
+            starter_char_options: HashMap::new(),
         };
         let persisted = db.with_snapshot(|snap| snap.cluster_and_runtime.cluster_misc_state.clone());
         if let Some(p) = persisted {

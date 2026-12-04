@@ -4106,3 +4106,240 @@ async fn cold_system_ensure_mission_asteroid_spawned_on_pocket_entry_stays_cold(
     });
 }
 
+#[tokio::test]
+async fn agent_fleet_warp_dispatches_via_fleet_mgr_propagating_errors_zero_warp_and_success() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let char_fc = 91_050_201_i64;
+    let char_wing = 91_050_202_i64;
+    let ship_fc = 962_100_001_i64;
+    let ship_wing = 962_100_002_i64;
+    let fleet_id = 788_950_i64;
+    let mission_id = 96_201_u32;
+    let bm_id = 962_200_001_i64;
+    let kw = HashMap::new();
+
+    let agent_id = ctx
+        .sde
+        .agents
+        .values()
+        .find(|a| a.solar_system_id == Some(sys_id))
+        .expect("Jita must have an SDE agent")
+        .agent_id;
+    let start_pos = glam::DVec3::new(1_000_000.0, 0.0, 0.0);
+    let pocket_pos = glam::DVec3::new(10_000_000.0, 0.0, 0.0);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_fc);
+        let template_ch = snap.characters.values().next().unwrap().clone();
+        let template_acc = snap.accounts.values().next().unwrap().clone();
+        for (idx, (cid, sid)) in [(char_fc, ship_fc), (char_wing, ship_wing)]
+            .into_iter()
+            .enumerate()
+        {
+            let uid = 962_001 + idx as u64;
+            let mut acc = template_acc.clone();
+            acc.user_id = uid;
+            acc.username = format!("agent_fleet_rpc_disp_{idx}");
+            snap.accounts.insert(acc.username.clone(), acc);
+            snap.items.insert(
+                sid,
+                eve_db::InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: sys_id as i64,
+                    flag: eve_db::InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            let mut ch = template_ch.clone();
+            ch.character_id = cid;
+            ch.user_id = uid;
+            ch.active_ship_id = sid;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            snap.characters.insert(cid, ch);
+        }
+        snap.bookmarks.insert(
+            bm_id,
+            eve_db::BookmarkRecord {
+                bookmark_id: bm_id,
+                owner_id: char_fc,
+                solar_system_id: sys_id,
+                label: "Fleet Dispatch Pocket".into(),
+                x: pocket_pos.x,
+                y: pocket_pos.y,
+                z: pocket_pos.z,
+                item_id: None,
+                memo: "Mission Pocket".into(),
+                folder_id: None,
+                is_shared: false,
+            },
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_fc, mission_id, agent_id, sys_id)
+                .current_room_id(1)
+                .bookmark_id(Some(bm_id)),
+        );
+    });
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    for (sid, offset) in [
+        (ship_fc, glam::DVec3::ZERO),
+        (ship_wing, glam::DVec3::new(1_000.0, 0.0, 0.0)),
+    ] {
+        let mut cs = ctx.build_type_combat_state(587);
+        cs.capacitor = 0.0;
+        cs.max_capacitor = 250.0;
+        cs.undock_invulnerable_remaining_ticks = 60;
+        sys_handle
+            .spawn_ball_with_combat(
+                eve_destiny::Ball {
+                    id: sid,
+                    type_id: 587,
+                    position: start_pos + offset,
+                    velocity: glam::DVec3::ZERO,
+                    max_velocity: 300.0,
+                    inertia: 1.0,
+                    mass: 1_000_000.0,
+                    radius: 40.0,
+                    speed_fraction: 0.0,
+                    mode: eve_destiny::MovementMode::Stop,
+                },
+                cs,
+            )
+            .await
+            .unwrap();
+    }
+
+    let now = ctx.now_unix();
+    for (idx, cid) in [char_fc, char_wing].into_iter().enumerate() {
+        ctx.db
+            .acquire_online_lock(962_001 + idx as u64, 962_500 + idx as u64, Some(cid), true, now)
+            .expect("online lock");
+    }
+
+    let mut sess = SessionState {
+        session_id: 962_500,
+        user_id: Some(962_001),
+        character_id: Some(char_fc),
+        corporation_id: Some(1_000_009),
+        solar_system_id: Some(sys_id),
+        station_id: None,
+        ship_id: Some(ship_fc),
+        fleet_id: None,
+        ..Default::default()
+    };
+    let warp_args = [
+        PyRep::String("dungeon".into()),
+        PyRep::Integer(0),
+        PyRep::Real(0.0),
+        PyRep::Bool(true),
+        PyRep::Integer(agent_id),
+    ];
+
+    // 1. Not in fleet -> propagates `NotInFleet` from `fleetMgr.FleetWarp`.
+    let err_no_fleet = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "WarpToLocation", &warp_args, &kw, None)
+        .await
+        .expect_err("caller outside fleet must get NotInFleet");
+    assert_eq!(err_no_fleet.code, "NotInFleet");
+
+    // 2. SquadMember (non-boss) -> propagates `FleetPermissionDenied` from `fleetMgr.FleetWarp`.
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut member_details = HashMap::new();
+        member_details.insert(
+            char_wing,
+            eve_db::FleetMemberRecord {
+                character_id: char_wing,
+                role: eve_db::FleetRole::FleetCommander,
+                takes_fleet_warp: true,
+                ..Default::default()
+            },
+        );
+        member_details.insert(
+            char_fc,
+            eve_db::FleetMemberRecord {
+                character_id: char_fc,
+                role: eve_db::FleetRole::SquadMember,
+                takes_fleet_warp: true,
+                ..Default::default()
+            },
+        );
+        snap.fleets.insert(
+            fleet_id,
+            eve_db::FleetRecord {
+                fleet_id,
+                boss_id: char_wing,
+                members: vec![char_wing, char_fc],
+                member_details,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_fc) {
+            ch.fleet_id = Some(fleet_id);
+        }
+        if let Some(ch) = snap.characters.get_mut(&char_wing) {
+            ch.fleet_id = Some(fleet_id);
+        }
+    });
+    sess.fleet_id = Some(fleet_id);
+    let err_denied = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "WarpToLocation", &warp_args, &kw, None)
+        .await
+        .expect_err("SquadMember caller must get FleetPermissionDenied");
+    assert_eq!(err_denied.code, "FleetPermissionDenied");
+
+    // 3. Promote caller to FleetCommander with 0 GJ cap on both ships -> `Ok(PyRep::Bool(false))`.
+    ctx.db.with_mut_snapshot(|snap| {
+        let f = snap.fleets.get_mut(&fleet_id).unwrap();
+        f.boss_id = char_fc;
+        f.member_details.get_mut(&char_fc).unwrap().role = eve_db::FleetRole::FleetCommander;
+        f.member_details.get_mut(&char_wing).unwrap().role = eve_db::FleetRole::SquadMember;
+    });
+    let res_zero = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "WarpToLocation", &warp_args, &kw, None)
+        .await
+        .expect("zero-warped fleet warp succeeds with Bool(false)");
+    assert_eq!(res_zero, PyRep::Bool(false));
+
+    // 4. Restore capacitor -> `Ok(PyRep::Bool(true))`, both ships warp, and `OnInvulnCancelled`
+    //    is delivered strictly once on `sess.notifications` (no nested dispatch duplication).
+    sys_handle.set_capacitor(ship_fc, 250.0).await.unwrap();
+    sys_handle.set_capacitor(ship_wing, 250.0).await.unwrap();
+    sess.notifications.clear();
+    let _ = ctx.drain_notifications_for_char(char_fc);
+
+    let res_ok = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "WarpToLocation", &warp_args, &kw, None)
+        .await
+        .expect("fleet commander agent warp succeeds");
+    assert_eq!(res_ok, PyRep::Bool(true));
+
+    let (_, fc_ball) = sys_handle.get_ball_snapshot(ship_fc).await.unwrap().unwrap();
+    let (_, wing_ball) = sys_handle.get_ball_snapshot(ship_wing).await.unwrap().unwrap();
+    assert!(matches!(fc_ball.mode, eve_destiny::MovementMode::Warp { .. }));
+    assert!(matches!(wing_ball.mode, eve_destiny::MovementMode::Warp { .. }));
+    let invuln_notifs = sess
+        .notifications
+        .iter()
+        .filter(|(ev, _)| ev == "OnInvulnCancelled")
+        .count();
+    assert_eq!(
+        invuln_notifs, 1,
+        "nested fleetMgr.FleetWarp dispatch must not duplicate session notifications"
+    );
+    let wing_invuln_notifs = ctx
+        .drain_notifications_for_char(char_wing)
+        .into_iter()
+        .filter(|n| n.event == "OnInvulnCancelled")
+        .count();
+    assert_eq!(wing_invuln_notifs, 1);
+}
+

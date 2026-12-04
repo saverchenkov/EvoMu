@@ -20,8 +20,7 @@ pub use super::character_selection_rpc::{
     bloodline_name_pools, handle_char_unbound, is_valid_character_name_syntax,
 };
 pub(crate) use super::character_selection_rpc::{
-    create_character_with_doll_with_options, dispatch_create_character_with_doll,
-    dispatch_select_character_id,
+    dispatch_create_character_with_doll, dispatch_select_character_id,
 };
 #[cfg(test)]
 pub(crate) use super::character_selection_rpc::finalize_displaced_character_selection;

@@ -11,26 +11,88 @@ use crate::config::ServerConfig;
 use crate::router::ServerContext;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
+use std::collections::HashMap;
 use tracing::{info, warn};
 
-/// Options controlling `CreateCharacterWithDoll` behavior.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StarterCharOptions {
-    pub(crate) grant_default_starter_plex: bool,
-}
+pub(crate) use crate::router::service_runtime_state::StarterCharOptions;
 
-impl Default for StarterCharOptions {
-    fn default() -> Self {
-        Self {
-            grant_default_starter_plex: true,
-        }
-    }
+/// Allocates a unique per-`ServerContext` synthetic session ID for startup character provisioning
+/// so concurrent startup or test sessions sharing `session_id == 0` never collide on
+/// `starter_char_options` or RPC rate-limit buckets.
+fn allocate_starter_provision_session_id(ctx: &ServerContext) -> u64 {
+    ctx.cluster_misc_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .alloc_starter_provision_session_id()
 }
 
 /// Returns `true` when `CreateCharacterWithDoll` should apply `feature_flags.starter_plex_balance`
 /// directly (disabled while `provision_starter_characters` runs so `initial_balance_plex` wins).
 pub(crate) fn should_grant_default_starter_plex(options: StarterCharOptions) -> bool {
     options.grant_default_starter_plex
+}
+
+/// Returns the active [`StarterCharOptions`] for `(session.session_id, session.user_id)` on `ctx`,
+/// defaulting to [`StarterCharOptions::default()`] when no startup provisioning scope is active.
+pub(crate) fn starter_char_options_for_session(
+    ctx: &ServerContext,
+    session: &SessionState,
+) -> StarterCharOptions {
+    let Some(user_id) = session.user_id else {
+        return StarterCharOptions::default();
+    };
+    ctx.cluster_misc_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .starter_char_options
+        .get(&(session.session_id, user_id))
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Scoped per-`ServerContext` guard registering [`StarterCharOptions`] for a single
+/// `(session_id, user_id)` across `provision_starter_characters` RPC dispatch and
+/// restoring any prior entry on drop (including early return, cancellation, or panic).
+struct StarterCharOptionsGuard<'a> {
+    ctx: &'a ServerContext,
+    key: (u64, u64),
+    prev: Option<StarterCharOptions>,
+}
+
+impl<'a> StarterCharOptionsGuard<'a> {
+    fn enter(
+        ctx: &'a ServerContext,
+        session_id: u64,
+        user_id: u64,
+        options: StarterCharOptions,
+    ) -> Self {
+        let key = (session_id, user_id);
+        let prev = ctx
+            .cluster_misc_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .starter_char_options
+            .insert(key, options);
+        Self { ctx, key, prev }
+    }
+}
+
+impl Drop for StarterCharOptionsGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self
+            .ctx
+            .cluster_misc_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match self.prev {
+            Some(prev) => {
+                st.starter_char_options.insert(self.key, prev);
+            }
+            None => {
+                st.starter_char_options.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Credits `plex_grant` PLEX (if positive, once per `user_id`) to `(user_id, char_id)` inside an
@@ -117,7 +179,7 @@ pub async fn provision_starter_characters(ctx: &ServerContext, cfg: &ServerConfi
             }
             continue;
         }
-        let mut session = SessionState::new(0);
+        let mut session = SessionState::new(allocate_starter_provision_session_id(ctx));
         session.user_id = Some(account.user_id);
         session.role = account.role;
         let mut args = vec![
@@ -138,14 +200,26 @@ pub async fn provision_starter_characters(ctx: &ServerContext, cfg: &ServerConfi
             args.push(PyRep::None);
             args.push(PyRep::Integer(sys_id));
         }
-        let res = crate::services::character_skills::character_gm_tools::create_character_with_doll_with_options(
-            ctx,
-            &session,
-            &args,
-            StarterCharOptions {
-                grant_default_starter_plex: false,
-            },
-        );
+        let res = {
+            let _starter_opts_guard = StarterCharOptionsGuard::enter(
+                ctx,
+                session.session_id,
+                account.user_id,
+                StarterCharOptions {
+                    grant_default_starter_plex: false,
+                },
+            );
+            ctx.dispatch_rpc(
+                &mut session,
+                "charUnboundMgr",
+                None,
+                "CreateCharacterWithDoll",
+                &args,
+                &HashMap::new(),
+                Some("startup"),
+            )
+            .await
+        };
         match res {
             Ok(rep) => {
                 let char_id = rep.as_i64().unwrap_or_default();

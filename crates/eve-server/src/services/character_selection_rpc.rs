@@ -481,11 +481,10 @@ pub fn handle_char_unbound(
         }
 
         ("charUnboundMgr", "CreateCharacterWithDoll") => {
+            let options =
+                crate::starter_characters::starter_char_options_for_session(ctx, session);
             Some(create_character_with_doll_with_options(
-                ctx,
-                session,
-                args,
-                crate::starter_characters::StarterCharOptions::default(),
+                ctx, session, args, options,
             ))
         }
 
