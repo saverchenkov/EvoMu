@@ -73,7 +73,7 @@ Separate several accounts with commas. Accounts with a starting character and wa
 ### Run the server
 
 ```bash
-cargo run --release -p eve-server
+cargo run --release --bin eve-server
 ```
 
 The first start creates the world database `data/evomu_world.sqlite` and stocks the NPC markets. The server listens on `127.0.0.1`:

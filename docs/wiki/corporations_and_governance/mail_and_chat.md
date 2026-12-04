@@ -145,7 +145,7 @@ It then emits `OnClientEventChatMessageSent` with no arguments to the channel's 
 
 ### Chat: the XMPP listener
 
-[`main.rs`](../../../crates/eve-server/src/main.rs) binds a plain TCP listener on `xmpp_port` (config field, `EVOMU_XMPP_PORT`, or the CLI override). The code comment describes it as an XMPP client sink that stops the client's `XmppChatService.Login` from failing with a refused connection.
+[`main.rs`](../../../crates/eve-server-bin/src/main.rs) binds a plain TCP listener on `xmpp_port` (config field, `EVOMU_XMPP_PORT`, or the CLI override). The code comment describes it as an XMPP client sink that stops the client's `XmppChatService.Login` from failing with a refused connection.
 
 | Constant | Value |
 |---|---|
@@ -213,7 +213,7 @@ Room names map to channel keys: `local_<id>` → `solarsystemid2:<id>`, `corp_<i
 | [`fleet_social_chat_auth_ops.rs`](../../../crates/eve-server/src/services/fleet_social_chat_auth_ops.rs) | channel classification, join and operator authorisation, mute lookup, `charMgr` CSPA and notes |
 | [`fleet_social_chat_acl_helpers.rs`](../../../crates/eve-server/src/services/fleet_social_chat_acl_helpers.rs) | `validate_system_channel_resync`, `validate_and_apply_channel_invite`, `authorize_and_fetch_channel_members` |
 | [`quasar_social_chat.rs`](../../../crates/eve-server/src/services/quasar_social_chat.rs) | Local membership, Local messages, mutes, presence |
-| [`main.rs`](../../../crates/eve-server/src/main.rs) | XMPP listener, stanza framing, `xmpp_stanza_reply_with_ctx_and_auth` |
+| [`main.rs`](../../../crates/eve-server-bin/src/main.rs) | XMPP listener, stanza framing, `xmpp_stanza_reply_with_ctx_and_auth` |
 | [`character_mail_routes.rs`](../../../crates/eve-server/src/esi/character_mail_routes.rs), [`char_social_mail_routes.rs`](../../../crates/eve-server/src/esi/char_social_mail_routes.rs) | ESI mail routes |
 
 `handle_chat_and_social` accepts the service names `LSC`, `XmppChatMgr` and `chatAuthenticationService` (and the aliases `lscservice`, `chat`, `chatmgr`). The shared `LSC` methods are `GetChannels`, `GetMyMessages`, `JoinChannel`, `JoinChannels`, `CreateOrJoinChannel`, `LeaveChannel`, `LeaveChannels`, `SendMessage`, `Invite`, `GetMembers`, `AccessControl`, `RenameChannel`, `SetChannelMOTD`, `SetChannelPassword`, `SetChannelLanguageRestriction` and `DestroyChannel`.
@@ -263,7 +263,7 @@ Auditor rows (`auditor_rows.json`): `feat:corporation.corp-mail-restriction`, `f
 
 Integration tests in [`crates/eve-server/tests/it/`](../../../crates/eve-server/tests/it/): `mail_and_mailing_lists_suite.rs`, `rpc_mail_mgr_complete.rs`, `rpc_mailing_lists_complete.rs`, `notify_mail_emission.rs`, `character_esi_social_mail.rs`, `features_social_chat_rpcs.rs`, `social_chat_mail_and_presence.rs`, `rpc_chat_macho_facility.rs`, `xmpp_social_tourney_edge_coverage.rs`, `fleet_chat_biomass_lifecycle.rs`.
 
-Unit tests next to the sources: `fleet_social_chat_tests.rs`, `fleet_social_chat_channels_tests.rs`, `fleet_social_chat_moderation_unit_tests.rs`, `quasar_social_chat_tests.rs`, `mail_notify_tests.rs` and `mailing_lists_ops_tests.rs` in [`crates/eve-server/src/services/`](../../../crates/eve-server/src/services/); the XMPP stanza tests are in the `tests` module of [`main.rs`](../../../crates/eve-server/src/main.rs).
+Unit tests next to the sources: `fleet_social_chat_tests.rs`, `fleet_social_chat_channels_tests.rs`, `fleet_social_chat_moderation_unit_tests.rs`, `quasar_social_chat_tests.rs`, `mail_notify_tests.rs` and `mailing_lists_ops_tests.rs` in [`crates/eve-server/src/services/`](../../../crates/eve-server/src/services/); the XMPP stanza tests are in the `tests` module of [`main.rs`](../../../crates/eve-server-bin/src/main.rs).
 
 ---
 

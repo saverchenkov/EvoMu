@@ -292,7 +292,7 @@ rounded to two decimals. "Worker nodes" are bookkeeping inside the one process.
 | File | Role |
 |---|---|
 | [`config.rs`](../../../crates/eve-server/src/config.rs) | `ServerConfig`, `FeatureFlagsConfig`, `load_default_or_env`, validation |
-| [`main.rs`](../../../crates/eve-server/src/main.rs) | Startup order, listeners, physics loop, world loop |
+| [`main.rs`](../../../crates/eve-server-bin/src/main.rs) | Startup order, listeners, physics loop, world loop |
 | [`router/context.rs`](../../../crates/eve-server/src/router/context.rs) | `ServerContext::from_config`, account provisioning, `advance_secs_without_sim_clock_rebase` |
 | [`router/dispatch.rs`](../../../crates/eve-server/src/router/dispatch.rs) | GM and QA service gates, `timeControl` RPCs |
 | [`services/auth_cache.rs`](../../../crates/eve-server/src/services/auth_cache.rs) | `required_slash_role`, `record_gm_audit`, command list, account and item commands, `handle_slash_teleport` |

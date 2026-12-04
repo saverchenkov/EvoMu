@@ -76,6 +76,7 @@ fn live_workspace_scan_matches_process_global_ratchet_cleanly() {
             "eve-proto".to_string(),
             "eve-sde".to_string(),
             "eve-server".to_string(),
+            "eve-server-bin".to_string(),
         ]
     );
     assert!(

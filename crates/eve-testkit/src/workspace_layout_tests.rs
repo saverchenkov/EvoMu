@@ -680,19 +680,42 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
     let server_src = server_dir.join("src");
     let server_services = server_src.join("services");
 
+    // Multi-crate scan covers `eve-server` + `eve-server-bin` (`crates/eve-server-bin/src/main.rs`).
     let arch_single = crate::arch_debt_ratchet::scan_arch_debt_in_dir(&server_src).unwrap();
     let arch_ws = crate::arch_debt_ratchet::scan_arch_debt_in_workspace(&root).unwrap();
-    assert_eq!(arch_single, arch_ws);
+    assert_eq!(arch_ws.scanned_files, arch_single.scanned_files + 1);
+    for (pat, single_rep) in &arch_single.patterns {
+        let ws_rep = arch_ws
+            .patterns
+            .get(pat)
+            .unwrap_or_else(|| panic!("missing workspace arch_debt pattern {pat}"));
+        let ws_primary: BTreeMap<String, usize> = ws_rep
+            .per_file
+            .iter()
+            .filter(|(k, _)| !k.starts_with("crates/eve-server-bin/"))
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        assert_eq!(ws_primary, single_rep.per_file, "arch_debt mismatch for {pat}");
+    }
+    assert_eq!(
+        arch_ws
+            .patterns
+            .get("is_write_locked_by_current_thread")
+            .and_then(|r| r.per_file.get("crates/eve-server-bin/src/main.rs"))
+            .copied(),
+        Some(2),
+        "workspace arch_debt scan must cover moved crates/eve-server-bin/src/main.rs"
+    );
 
     let cls_single = crate::classification_ratchet::scan_server_src_dir(&server_src).unwrap();
     let cls_ws = crate::classification_ratchet::scan_workspace(&root).unwrap();
-    assert_eq!(cls_single.files_scanned, cls_ws.files_scanned);
+    assert_eq!(cls_ws.files_scanned, cls_single.files_scanned + 1);
     assert_eq!(cls_single.per_rule_files, cls_ws.per_rule_files);
     assert_eq!(cls_single.lines_by_rule_file, cls_ws.lines_by_rule_file);
 
     let walk_single = crate::full_table_walk_ratchet::scan_server_src_dir(&server_src).unwrap();
     let walk_ws = crate::full_table_walk_ratchet::scan_workspace(&root).unwrap();
-    assert_eq!(walk_single.files_scanned, walk_ws.files_scanned);
+    assert_eq!(walk_ws.files_scanned, walk_single.files_scanned + 1);
     assert_eq!(walk_single.per_rule_files, walk_ws.per_rule_files);
     assert_eq!(walk_single.lines_by_rule_file, walk_ws.lines_by_rule_file);
 
@@ -713,7 +736,8 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
         .unwrap()
         .verify_workspace(&root)
         .unwrap();
-    assert_eq!(life_single, life_ws);
+    assert_eq!(life_ws.scanned_files, life_single.scanned_files + 1);
+    assert_eq!(life_single.rules, life_ws.rules);
 
     let notify_single = crate::notify_ratchet::scan_raw_notify_calls_in_dir(&server_src).unwrap();
     let notify_ws = crate::notify_ratchet::scan_raw_notify_calls_in_workspace(&root).unwrap();
@@ -747,7 +771,47 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
     let layer_ratchet = crate::layer_ratchet::LayerRatchet::load_default().unwrap();
     let layer_single = layer_ratchet.scan(&server_src).unwrap();
     let layer_ws = layer_ratchet.scan_workspace(&root).unwrap();
-    assert_eq!(layer_single, layer_ws);
+    assert_eq!(layer_ws.layers, layer_single.layers);
+    assert_eq!(
+        layer_ws.production.files_scanned,
+        layer_single.production.files_scanned + 1
+    );
+    assert_eq!(
+        layer_ws.test.files_scanned,
+        layer_single.test.files_scanned + 1
+    );
+    assert_eq!(
+        layer_ws
+            .production
+            .file_layers
+            .get("crates/eve-server-bin/src/main.rs")
+            .map(String::as_str),
+        Some("runtime")
+    );
+    assert_eq!(
+        layer_ws
+            .test
+            .file_layers
+            .get("crates/eve-server-bin/src/main_unit_tests.rs")
+            .map(String::as_str),
+        Some("runtime")
+    );
+    let prod_ws_primary: BTreeMap<String, usize> = layer_ws
+        .production
+        .per_file_wrong_direction
+        .iter()
+        .filter(|(k, _)| !k.starts_with("crates/eve-server-bin/"))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    assert_eq!(prod_ws_primary, layer_single.production.per_file_wrong_direction);
+    let test_ws_primary: BTreeMap<String, usize> = layer_ws
+        .test
+        .per_file_wrong_direction
+        .iter()
+        .filter(|(k, _)| !k.starts_with("crates/eve-server-bin/"))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    assert_eq!(test_ws_primary, layer_single.test.per_file_wrong_direction);
 
     let uerr_single =
         crate::client_contract::scan_untyped_user_error_per_file(&server_src).unwrap();
