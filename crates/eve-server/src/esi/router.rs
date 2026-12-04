@@ -6,62 +6,14 @@ use crate::esi::sample_routes::{self, format_iso8601_utc, RouteExecutionResult};
 use crate::esi::{
     compute_etag, format_http_date, if_none_match_matches, EsiHttpRequest, EsiHttpResponse,
 };
+use crate::router::esi_runtime_state::ErrorLimitWindow;
+pub use crate::router::esi_runtime_state::EsiRouterSharedState;
 use crate::router::ServerContext;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 const MAX_ERROR_LIMIT_CLIENTS: usize = 4096;
-
-#[derive(Debug, Clone)]
-struct ErrorLimitWindow {
-    window_start_unix: u64,
-    errors_used: u32,
-}
-
-#[derive(Debug)]
-pub struct EsiRouterSharedState {
-    started_at_unix: AtomicU64,
-    error_windows: RwLock<HashMap<String, ErrorLimitWindow>>,
-    request_seq: AtomicU64,
-}
-
-impl Default for EsiRouterSharedState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EsiRouterSharedState {
-    pub fn new() -> Self {
-        Self {
-            started_at_unix: AtomicU64::new(u64::MAX),
-            error_windows: RwLock::new(HashMap::new()),
-            request_seq: AtomicU64::new(1),
-        }
-    }
-
-    fn with_started_at(started_at_unix: u64) -> Self {
-        Self {
-            started_at_unix: AtomicU64::new(started_at_unix),
-            error_windows: RwLock::new(HashMap::new()),
-            request_seq: AtomicU64::new(1),
-        }
-    }
-
-    fn get_or_init_started_at(&self, now: u64) -> u64 {
-        match self.started_at_unix.compare_exchange(
-            u64::MAX,
-            now,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => now,
-            Err(existing) => existing,
-        }
-    }
-}
 
 pub struct EsiRouter {
     pub ctx: Arc<ServerContext>,
@@ -139,7 +91,7 @@ impl EsiRouter {
     fn current_error_window_snapshot(&self, client_key: &str, now: u64) -> (u32, u64, bool) {
         let mut map = self
             .shared
-            .error_windows
+            .error_windows()
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(client_key) {
@@ -168,7 +120,7 @@ impl EsiRouter {
     fn record_error_and_snapshot(&self, client_key: &str, now: u64) -> (u32, u64) {
         let mut map = self
             .shared
-            .error_windows
+            .error_windows()
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(client_key) {
@@ -250,7 +202,7 @@ impl EsiRouter {
     /// Processes an incoming `EsiHttpRequest` and returns an OpenAPI-conformant `EsiHttpResponse`.
     pub fn handle_request(&self, req: &EsiHttpRequest) -> EsiHttpResponse {
         let now = self.ctx.now_unix();
-        let req_id = self.shared.request_seq.fetch_add(1, Ordering::Relaxed);
+        let req_id = self.shared.next_request_seq();
         let client_key = Self::client_bucket_key(req);
         let (raw_path, query_params) = split_path_and_query(&req.raw_target);
 

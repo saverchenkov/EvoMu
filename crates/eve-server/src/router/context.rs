@@ -127,7 +127,11 @@ pub struct ServerContext {
     pub feature_flags: Arc<RwLock<crate::config::FeatureFlagsConfig>>,
     pub esi_port: Arc<AtomicU16>,
     pub xmpp_port: Arc<AtomicU16>,
-    pub esi_state: Arc<crate::esi::runtime_state::EsiRuntimeState>,
+    pub esi_state: Arc<crate::router::esi_runtime_state::EsiRuntimeState>,
+    /// Injected HTTP handler for delegating non-OAuth SSO HTTP requests to ESI (`#1680`).
+    pub(crate) esi_http_handler: Arc<
+        RankedRwLock<Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>>, RANK_LEAF>,
+    >,
     /// Per-world fleet state not persisted in `WorldRepository` (names, invites, adverts, watchlists).
     pub(crate) fleet_extras: Arc<RankedMutex<crate::services::fleet_social::fleet_social_fleets::FleetExtrasState, RANK_LEAF>>,
     /// Per-world social state not persisted in `WorldRepository` (mailing lists, calendar, chat moderation).
@@ -224,7 +228,10 @@ pub(crate) struct ServerContextWeak {
     feature_flags: std::sync::Weak<RwLock<crate::config::FeatureFlagsConfig>>,
     esi_port: std::sync::Weak<AtomicU16>,
     xmpp_port: std::sync::Weak<AtomicU16>,
-    esi_state: std::sync::Weak<crate::esi::runtime_state::EsiRuntimeState>,
+    esi_state: std::sync::Weak<crate::router::esi_runtime_state::EsiRuntimeState>,
+    esi_http_handler: std::sync::Weak<
+        RankedRwLock<Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>>, RANK_LEAF>,
+    >,
     fleet_extras: std::sync::Weak<RankedMutex<crate::services::fleet_social::fleet_social_fleets::FleetExtrasState, RANK_LEAF>>,
     social_extras: std::sync::Weak<RankedMutex<crate::services::fleet_social::fleet_social_chat::SocialExtrasState, RANK_LEAF>>,
     cluster_misc_state: std::sync::Weak<RankedMutex<crate::services::cluster_macho_misc_services::ClusterMiscRuntimeState, RANK_LEAF>>,
@@ -302,6 +309,7 @@ impl ServerContextWeak {
             esi_port: self.esi_port.upgrade()?,
             xmpp_port: self.xmpp_port.upgrade()?,
             esi_state: self.esi_state.upgrade()?,
+            esi_http_handler: self.esi_http_handler.upgrade()?,
             fleet_extras: self.fleet_extras.upgrade()?,
             social_extras: self.social_extras.upgrade()?,
             cluster_misc_state: self.cluster_misc_state.upgrade()?,
@@ -434,6 +442,34 @@ impl ServerContext {
         self.xmpp_port.store(port, Ordering::Release);
     }
 
+    /// Installs or clears the ESI HTTP delegation handler on this context (`#1680`).
+    pub fn set_esi_http_handler(
+        &self,
+        handler: Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>>,
+    ) {
+        *self
+            .esi_http_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = handler;
+    }
+
+    /// Builder-style helper installing or clearing the ESI HTTP delegation handler (`#1680`).
+    pub fn with_esi_http_handler(
+        self,
+        handler: Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>>,
+    ) -> Self {
+        self.set_esi_http_handler(handler);
+        self
+    }
+
+    /// Returns the active ESI HTTP delegation handler, if configured (`#1680`).
+    pub fn esi_http_handler(&self) -> Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>> {
+        self.esi_http_handler
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     #[inline]
     pub(crate) fn allocate_bound_id(&self) -> u64 {
         self.next_bound_id.fetch_add(1, Ordering::Relaxed)
@@ -551,6 +587,7 @@ impl ServerContext {
             esi_port: Arc::downgrade(&self.esi_port),
             xmpp_port: Arc::downgrade(&self.xmpp_port),
             esi_state: Arc::downgrade(&self.esi_state),
+            esi_http_handler: Arc::downgrade(&self.esi_http_handler),
             fleet_extras: Arc::downgrade(&self.fleet_extras),
             social_extras: Arc::downgrade(&self.social_extras),
             cluster_misc_state: Arc::downgrade(&self.cluster_misc_state),
@@ -742,7 +779,8 @@ impl ServerContext {
             feature_flags: Arc::new(RwLock::new(crate::config::FeatureFlagsConfig::default())),
             esi_port,
             xmpp_port: Arc::new(AtomicU16::new(5222)),
-            esi_state: Arc::new(crate::esi::runtime_state::EsiRuntimeState::new()),
+            esi_state: Arc::new(crate::router::esi_runtime_state::EsiRuntimeState::new()),
+            esi_http_handler: Arc::new(RankedRwLock::new(Some(crate::default_esi_http_handler()))),
             fleet_extras: Arc::new(RankedMutex::new(Default::default())),
             social_extras: Arc::new(RankedMutex::new(crate::services::fleet_social::fleet_social_chat::SocialExtrasState::new())),
             cluster_misc_state: cluster_misc_arc,

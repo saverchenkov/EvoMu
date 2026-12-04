@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::esi::{EsiHttpRequest, EsiRouter};
+use crate::router::esi_http::EsiHttpRequest;
 use crate::router::ServerContext;
 use anyhow::Result;
 use eve_db::{DbError, SsoTokenClaims};
@@ -616,13 +616,22 @@ fn delegate_to_esi_router(
             }),
         );
     };
-    let router = EsiRouter::for_sso(shared_ctx);
+    let Some(handler) = shared_ctx.esi_http_handler() else {
+        return HttpResponse::json(
+            404,
+            "Not Found",
+            json!({
+                "error": "not_found",
+                "error_description": format!("Unknown SSO/ESI endpoint: {method} {target}")
+            }),
+        );
+    };
 
     let mut esi_req = EsiHttpRequest::new(method, target).with_body(body.to_vec());
     for (k, v) in headers {
         esi_req = esi_req.with_header(k.clone(), v.clone());
     }
-    let esi_resp = router.handle_request(&esi_req);
+    let esi_resp = handler.handle_esi_request(&shared_ctx, &esi_req);
     let status_text = match esi_resp.status_code {
         200 => "OK",
         201 => "Created",

@@ -482,7 +482,7 @@ fn safe_logoff_clears_online_lock_and_runs_logoff_hooks_before_hook_callback() {
 
     ctx.esi_state.char_contacts.write().unwrap().insert(
         watcher_id,
-        vec![crate::esi::runtime_state::EsiContactEntry {
+        vec![crate::router::esi_runtime_state::EsiContactEntry {
             contact_id: char_id,
             contact_type: "character".to_string(),
             standing: 0.0,
@@ -620,7 +620,7 @@ async fn safe_logoff_advance_secs_removes_ball_and_clears_lock_watchlist_xmpp_an
 
     ctx.esi_state.char_contacts.write().unwrap().insert(
         watcher_id,
-        vec![crate::esi::runtime_state::EsiContactEntry {
+        vec![crate::router::esi_runtime_state::EsiContactEntry {
             contact_id: char_id,
             contact_type: "character".to_string(),
             standing: 0.0,

@@ -7,30 +7,10 @@ use crate::router::ServerContext;
 use eve_db::SsoTokenClaims;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
-type JumpAdjacencyMap = HashMap<u32, Vec<u32>>;
-
-struct CachedJumpAdjacency(Arc<JumpAdjacencyMap>);
-
-pub(crate) fn cached_base_jump_adjacency(ctx: &ServerContext) -> Arc<JumpAdjacencyMap> {
-    ctx.sde
-        .get_or_init_derived::<CachedJumpAdjacency>(|| {
-            let mut adj: JumpAdjacencyMap = HashMap::new();
-            for j in ctx.sde.jumps.values() {
-                adj.entry(j.from_solar_system_id)
-                    .or_default()
-                    .push(j.to_solar_system_id);
-            }
-            for neighbors in adj.values_mut() {
-                neighbors.sort_unstable();
-                neighbors.dedup();
-            }
-            CachedJumpAdjacency(Arc::new(adj))
-        })
-        .0
-        .clone()
-}
+pub(crate) use crate::services::nav_warp_interdiction::{
+    cached_base_jump_adjacency, JumpAdjacencyMap,
+};
 
 pub use crate::domain::market_acl::{
     character_has_structure_acl_access, character_has_structure_acl_access_at,

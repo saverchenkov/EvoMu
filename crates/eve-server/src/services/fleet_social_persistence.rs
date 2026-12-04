@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::esi::runtime_state::{EsiContactEntry, EsiMailLabel, EsiRuntimeState};
+use crate::router::esi_runtime_state::{
+    EsiContactEntry, EsiContactNotification, EsiMailLabel, EsiRuntimeState,
+};
 use crate::router::ServerContext;
 use eve_db::IskCents;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -236,7 +238,7 @@ pub fn record_contact_notification_entry(
     let send_date_unix = ctx.now_unix();
     if let Ok(mut notif_map) = ctx.esi_state.contact_notifications.write() {
         let list = notif_map.entry(target_contact_id).or_default();
-        list.push(crate::esi::runtime_state::EsiContactNotification {
+        list.push(EsiContactNotification {
             notification_id: nid,
             sender_character_id: sender_char_id,
             send_date_unix,
@@ -301,13 +303,13 @@ pub fn load_contact_notifications_for_char(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
-) -> Vec<crate::esi::runtime_state::EsiContactNotification> {
-    let mut by_id: HashMap<i64, crate::esi::runtime_state::EsiContactNotification> = HashMap::new();
+) -> Vec<EsiContactNotification> {
+    let mut by_id: HashMap<i64, EsiContactNotification> = HashMap::new();
     if let Some(persisted) = snap.char_contact_notifications.get(&char_id) {
         for n in persisted {
             by_id.insert(
                 n.notification_id,
-                crate::esi::runtime_state::EsiContactNotification {
+                EsiContactNotification {
                     notification_id: n.notification_id,
                     sender_character_id: n.sender_character_id,
                     send_date_unix: n.send_date_unix,
@@ -652,7 +654,7 @@ pub fn hydrate_social_state_from_db(ctx: &ServerContext) {
                     ctx.esi_state
                         .next_custom_id
                         .fetch_max(n.notification_id + 1, std::sync::atomic::Ordering::Relaxed);
-                    converted.push(crate::esi::runtime_state::EsiContactNotification {
+                    converted.push(EsiContactNotification {
                         notification_id: n.notification_id,
                         sender_character_id: n.sender_character_id,
                         send_date_unix: n.send_date_unix,

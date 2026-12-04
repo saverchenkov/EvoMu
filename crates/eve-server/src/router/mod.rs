@@ -26,6 +26,8 @@ pub mod delta_projection;
 pub mod destiny_delivery_policy;
 pub mod dispatch;
 mod dispatch_active_char;
+pub mod esi_http;
+pub mod esi_runtime_state;
 pub mod notify_registry;
 pub mod notify_registry_emit;
 #[cfg(any(test, feature = "testkit"))]

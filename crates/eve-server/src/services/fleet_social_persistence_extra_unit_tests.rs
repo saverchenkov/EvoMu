@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::esi::runtime_state::EsiContactNotification;
+use crate::router::esi_runtime_state::EsiContactNotification;
 use crate::router::ServerContext;
 use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
 use crate::services::fleet_social::fleet_social_persistence::{

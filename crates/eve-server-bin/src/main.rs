@@ -118,7 +118,8 @@ async fn run_server(boot_start: std::time::Instant) -> Result<()> {
             static_data.sde,
             static_data.quasar_descriptors,
         )
-        .map_err(|e| anyhow::anyhow!(e))?,
+        .map_err(|e| anyhow::anyhow!(e))?
+        .with_esi_http_handler(Some(eve_server::default_esi_http_handler())),
     );
     ctx.db.set_host_wiki_pve_catalog_autoload(true);
     let _ = eve_server::services::pve_dungeon_content::get_active_wiki_pve_catalog(&ctx);

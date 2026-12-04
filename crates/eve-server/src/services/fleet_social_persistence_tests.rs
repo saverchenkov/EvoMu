@@ -115,7 +115,7 @@ fn vote_evaluation_and_vote_queries() {
 
 #[test]
 fn label_mask_bit_boundaries_contact_notif_merge_exclusions_and_calendar_tombstones() {
-    use crate::esi::runtime_state::EsiContactNotification;
+    use crate::router::esi_runtime_state::EsiContactNotification;
     use eve_db::{
         CalendarEventRecord, FleetRecord, MailingListRecord, SocialContactNotificationRecord,
         SocialContactRecord,
