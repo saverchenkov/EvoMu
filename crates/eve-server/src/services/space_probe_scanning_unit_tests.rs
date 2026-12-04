@@ -2717,7 +2717,7 @@ async fn zero_anomaly_system_read_paths_stay_readonly_after_initialization() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.cosmic_anomalies.remove(&sys_id);
     });
-    let first_reg = crate::services::fleet_social::handle(
+    let first_reg = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",
@@ -2789,7 +2789,7 @@ async fn zero_anomaly_system_read_paths_stay_readonly_after_initialization() {
             sys_id as i64
         );
 
-        let reg = crate::services::fleet_social::handle(
+        let reg = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
             &ctx,
             &mut sess,
             "scanMgr",
@@ -2806,7 +2806,7 @@ async fn zero_anomaly_system_read_paths_stay_readonly_after_initialization() {
             "expected native signatures on read-only SignalTrackerRegister fast path"
         );
 
-        let sigs_rep = crate::services::fleet_social::handle(
+        let sigs_rep = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
             &ctx,
             &mut sess,
             "scanMgr",
@@ -4986,7 +4986,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
     });
     let mut sess_other_sys = sess.clone();
     sess_other_sys.solar_system_id = Some(30_000_142);
-    crate::services::fleet_social::handle(
+    crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess_other_sys,
         "scanMgr",
@@ -5007,7 +5007,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
             }
         }
     });
-    let bare_lp_err = crate::services::fleet_social::handle(
+    let bare_lp_err = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",
@@ -5063,7 +5063,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
         }
     });
     let core_stack_id = core_stack_id_opt.expect("core probe stack present");
-    let cargo_lp_err = crate::services::fleet_social::handle(
+    let cargo_lp_err = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",
@@ -5200,7 +5200,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
             .remove(&(char_id, sys_id, "GHS-BF02".into()));
     });
     let _ = ctx.drain_notifications_for_char(char_id);
-    crate::services::fleet_social::handle(
+    crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",
@@ -5360,7 +5360,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
             },
         );
     });
-    let combat_lp_err = crate::services::fleet_social::handle(
+    let combat_lp_err = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",
@@ -5435,7 +5435,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
             core.quantity = 8;
         }
     });
-    let packaged_lp_err = crate::services::fleet_social::handle(
+    let packaged_lp_err = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",
@@ -5484,7 +5484,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
             sis.quantity = 8;
         }
     });
-    crate::services::fleet_social::handle(
+    crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",
@@ -5621,7 +5621,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
             },
         );
     });
-    crate::services::fleet_social::handle(
+    crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",

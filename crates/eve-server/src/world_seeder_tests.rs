@@ -263,8 +263,8 @@ fn seed_dual_anchor_and_full_catalog_create_tier1_and_tier2_orders_idempotently(
 
         // T1 item 880_010 gets ask (+6%) and bid (-6%) in Jita (hub_mult = 1.00), rounded to 4 sig figs.
         let fair = compute_living_world_fair_price(1_000.0, 0.0, 1.00);
-        let expected_ask = crate::services::market_contracts::round_to_4_sig_figs((fair * 1.06).max(1.0));
-        let expected_bid = crate::services::market_contracts::round_to_4_sig_figs((fair * 0.94).max(0.5));
+        let expected_ask = round_to_4_sig_figs((fair * 1.06).max(1.0));
+        let expected_bid = round_to_4_sig_figs((fair * 0.94).max(0.5));
         let jita_ask = snap
             .market_orders
             .values()
@@ -370,7 +370,7 @@ fn seed_dual_anchor_and_full_catalog_create_tier1_and_tier2_orders_idempotently(
             .expect("fallback item ask");
         assert_eq!(
             ask_fb.price,
-            IskCents::from_f64_isk(crate::services::market_contracts::round_to_4_sig_figs((fair_fb * 1.06).max(1.0)))
+            IskCents::from_f64_isk(round_to_4_sig_figs((fair_fb * 1.06).max(1.0)))
         );
         for order in snap.market_orders.values() {
             assert!(
@@ -381,9 +381,9 @@ fn seed_dual_anchor_and_full_catalog_create_tier1_and_tier2_orders_idempotently(
                 order.price.to_wire_f64()
             );
         }
-        assert_eq!(crate::services::market_contracts::round_to_4_sig_figs(12_560.58), 12_560.0);
+        assert_eq!(round_to_4_sig_figs(12_560.58), 12_560.0);
         assert!(crate::services::market_contracts::is_valid_4_sig_fig_price(
-            crate::services::market_contracts::round_to_4_sig_figs(12_560.58)
+            round_to_4_sig_figs(12_560.58)
         ));
         assert!(snap.market_orders.values().all(|o| {
             !((o.station_id == 60_003_760 || o.station_id == 60_008_494)
@@ -413,7 +413,7 @@ fn persistent_sqlite_world_upgrades_from_v1_to_v2_full_catalog() {
     // seed_dual_anchor_markets still tops them up without re-seeding the full catalog.
     db.with_mut_snapshot(|snap| {
         snap.market_orders
-            .retain(|_, o| !crate::services::market_contracts::is_permanent_npc_sleeper_buy_order(o));
+            .retain(|_, o| !is_permanent_npc_sleeper_buy_order(o));
     });
     assert!(seed_dual_anchor_markets(&db, &sde) > 0);
     assert_eq!(seed_dual_anchor_markets(&db, &sde), 0);

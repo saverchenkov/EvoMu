@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::router::{BoundObjectEntry, ServerContext};
-use crate::services::lp_store_catalog::PARAGON_CORP_ID;
+use crate::services::quasar_fleet_navigation_services::PARAGON_CORP_ID;
 use crate::services::mission_fixture::{self, MissionFixture};
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_machonet::SessionState;

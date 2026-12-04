@@ -743,9 +743,9 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
 
     // 1. /advancetime, /fastforward, /ff + default 3600s + session change timer cleared
     let base_now = ctx.now_unix();
-    crate::services::space_destiny::record_session_change_timer(&ctx, char_id, base_now, sys_id, 0, "test_jump");
+    crate::router::session_transition::record_session_change_timer(&ctx, char_id, base_now, sys_id, 0, "test_jump");
     assert!(
-        crate::services::space_destiny::get_session_change_timer(&ctx, char_id).is_some(),
+        crate::router::session_transition::get_session_change_timer(&ctx, char_id).is_some(),
         "session change timer should be active before /advancetime"
     );
     let adv_default = handle_batch3_gm_slash_cmd(&ctx, char_id, Some(sys_id), "/advancetime")
@@ -756,14 +756,14 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
         adv_default.dict_get("nowUnix"),
         Some(&PyRep::Integer((base_now + 3600) as i64))
     );
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, char_id).is_none());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, char_id).is_none());
 
-    crate::services::space_destiny::record_session_change_timer(&ctx, char_id, ctx.now_unix(), sys_id, 0, "test_jump");
+    crate::router::session_transition::record_session_change_timer(&ctx, char_id, ctx.now_unix(), sys_id, 0, "test_jump");
     let ff_alias = handle_batch3_gm_slash_cmd(&ctx, char_id, Some(sys_id), "/fastforward 120")
         .unwrap()
         .unwrap();
     assert_eq!(ff_alias.dict_get("advancedSeconds"), Some(&PyRep::Integer(120)));
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, char_id).is_none());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, char_id).is_none());
 
     let ff_short = handle_batch3_gm_slash_cmd(&ctx, char_id, Some(sys_id), "/ff 45")
         .unwrap()
@@ -782,7 +782,7 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
     });
     let _ = ctx.drain_notifications_for_char(char_id);
     let pre_large = ctx.now_unix();
-    crate::services::space_destiny::record_session_change_timer(&ctx, char_id, pre_large, sys_id, 0, "test_jump");
+    crate::router::session_transition::record_session_change_timer(&ctx, char_id, pre_large, sys_id, 0, "test_jump");
     let _ = ctx.drain_notifications_for_char(char_id);
 
     let adv_large = handle_batch3_gm_slash_cmd(&ctx, char_id, Some(sys_id), "/advancetime 691200")
@@ -793,7 +793,7 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
         adv_large.dict_get("nowUnix"),
         Some(&PyRep::Integer((pre_large + 691_200) as i64))
     );
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, char_id).is_none());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, char_id).is_none());
     let large_char_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(
         !large_char_notifs
@@ -808,7 +808,7 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
         "#1015: /advancetime 691200 must not emit OnClusterShutdownInitiated"
     );
     let post_large = ctx.now_unix();
-    crate::services::space_destiny::record_session_change_timer(
+    crate::router::session_transition::record_session_change_timer(
         &ctx,
         char_id,
         post_large,
@@ -817,12 +817,12 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
         "board_or_eject",
     );
     assert!(
-        crate::services::space_destiny::check_session_change_timer_active(&ctx, char_id, post_large + 9, None).is_some()
+        crate::router::session_transition::check_session_change_timer_active(&ctx, char_id, post_large + 9, None).is_some()
     );
     assert!(
-        crate::services::space_destiny::check_session_change_timer_active(&ctx, char_id, post_large + 10, None).is_none()
+        crate::router::session_transition::check_session_change_timer_active(&ctx, char_id, post_large + 10, None).is_none()
     );
-    crate::services::space_destiny::clear_session_change_timer(&ctx, char_id);
+    crate::router::session_transition::clear_session_change_timer(&ctx, char_id);
     let _ = ctx.drain_notifications_for_char(char_id);
 
     // 2. /completeskills [all|seconds] + /trainskills + /finishskills
@@ -1160,7 +1160,7 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
     assert_eq!(ind_alias.dict_get("readyJobCount"), Some(&PyRep::Integer(1)));
 
     // 5. /cleartimers
-    crate::services::space_destiny::record_session_change_timer(&ctx, char_id, now, sys_id, 0, "test_dock");
+    crate::router::session_transition::record_session_change_timer(&ctx, char_id, now, sys_id, 0, "test_dock");
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.last_clone_jump_unix = now;
@@ -1182,7 +1182,7 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
         .unwrap()
         .unwrap();
     assert_eq!(clear_res.dict_get("cleared"), Some(&PyRep::Bool(true)));
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, char_id).is_none());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, char_id).is_none());
     ctx.db.with_snapshot(|snap| {
         let ch = &snap.characters[&char_id];
         assert_eq!(ch.last_clone_jump_unix, 0);
@@ -1516,8 +1516,8 @@ fn gm_bridge_batch3_slash_commands_target_explicit_player_char_id() {
     let _ = ctx
         .db
         .acquire_online_lock(2, 502, Some(gm_cid), true, now);
-    crate::services::space_destiny::record_session_change_timer(&ctx, gm_cid, now, gm_sys, 0, "gm");
-    crate::services::space_destiny::record_session_change_timer(&ctx, player_cid, now, player_sys, 0, "pl");
+    crate::router::session_transition::record_session_change_timer(&ctx, gm_cid, now, gm_sys, 0, "gm");
+    crate::router::session_transition::record_session_change_timer(&ctx, player_cid, now, player_sys, 0, "pl");
     ctx.db.with_mut_snapshot(|snap| {
         let cw = snap.combat_crimewatch_state.as_inner_mut();
         cw.npc_timers.insert(player_cid, now + 300);
@@ -1582,8 +1582,8 @@ fn gm_bridge_batch3_slash_commands_target_explicit_player_char_id() {
     .expect("handled")
     .expect("cleartimers target player");
     assert_eq!(clr_res.dict_get("cleared"), Some(&PyRep::Bool(true)));
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, player_cid).is_none());
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, gm_cid).is_some());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, player_cid).is_none());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, gm_cid).is_some());
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.characters[&player_cid].jump_cooldown_until_unix, 0);
         assert!(!snap.item_custom_names.contains_key(&(-8_800_000_i64 - player_cid)));
@@ -1606,7 +1606,7 @@ fn gm_bridge_batch3_slash_commands_target_explicit_player_char_id() {
         Some(&PyRep::Integer(i64::from(player_sys)))
     );
 
-    crate::services::space_destiny::record_session_change_timer(&ctx, player_cid, now, player_sys, 0, "pl2");
+    crate::router::session_transition::record_session_change_timer(&ctx, player_cid, now, player_sys, 0, "pl2");
     let adv_res = handle_batch3_gm_slash_cmd(
         &ctx,
         gm_cid,
@@ -1617,8 +1617,8 @@ fn gm_bridge_batch3_slash_commands_target_explicit_player_char_id() {
     .expect("advancetime target player");
     assert_eq!(adv_res.dict_get("advancedSeconds"), Some(&PyRep::Integer(60)));
     assert_eq!(adv_res.dict_get("characterID"), Some(&PyRep::Integer(player_cid)));
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, player_cid).is_none());
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, gm_cid).is_some());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, player_cid).is_none());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, gm_cid).is_some());
 
     // Fail closed with CharacterNotFound on explicit character-range IDs (>= 3_000_000) absent
     // from snap.characters rather than falling back to caller_cid and parsing them as secs/dungeon_id.
@@ -1639,7 +1639,7 @@ fn gm_bridge_batch3_slash_commands_target_explicit_player_char_id() {
         assert_eq!(err.code, "CharacterNotFound", "for command {bad_cmd}");
     }
     assert_eq!(ctx.now_unix(), pre_unknown_now);
-    assert!(crate::services::space_destiny::get_session_change_timer(&ctx, gm_cid).is_some());
+    assert!(crate::router::session_transition::get_session_change_timer(&ctx, gm_cid).is_some());
 }
 
 #[tokio::test]

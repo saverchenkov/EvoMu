@@ -2215,7 +2215,7 @@ async fn destroy_specialized_npc_with_hint_inner(
                 ctx.now_unix(),
             );
         }
-        crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(ctx, killer_char_id, &["DamageNPCShips", "DestroyNPCShips"], 1, Some(solar_system_id as i64));
+        crate::services::quasar_social_corp::corp_projects::record_server_project_activity(ctx, killer_char_id, &["DamageNPCShips", "DestroyNPCShips"], 1, Some(solar_system_id as i64));
     }
 
     let wreck_type_id = crate::combat::npc_ai_weapons_loot::resolve_npc_wreck_type_id(

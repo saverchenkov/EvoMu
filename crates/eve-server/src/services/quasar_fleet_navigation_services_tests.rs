@@ -317,7 +317,7 @@ fn lp_assetholding_deposit_withdraw_and_idempotency() {
     let (router, db) = make_router_and_db();
     let cid = 211200060u32;
     let corp_id = 98000060u32;
-    let paragon = crate::services::lp_store::PARAGON_CORP_ID as u32;
+    let paragon = PARAGON_CORP_ID as u32;
     seed_char(&db, cid as i64, corp_id as i64, 1_000_000, 1_000);
 
     let user = make_ctx(Some(cid), 0, 300_000);
@@ -534,7 +534,7 @@ fn fleet_navigation_builders_decode_strictly_with_descriptors() {
     let cid = 211_200_777_u32;
     let corp_id = 98_000_777_u32;
     let sys_id = 30_000_142_u32;
-    let paragon = crate::services::lp_store::PARAGON_CORP_ID as u32;
+    let paragon = PARAGON_CORP_ID as u32;
     seed_char(&db, cid as i64, corp_id as i64, 5_000_000, 1_000);
     let admin = make_ctx(Some(cid), ROLE_PROGRAMMER, 200_000);
 

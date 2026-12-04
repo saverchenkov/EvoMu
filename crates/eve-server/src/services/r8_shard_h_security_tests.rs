@@ -5,10 +5,9 @@
 
 use crate::router::ServerContext;
 use crate::services::market_contracts::{JITA_STATION_ID, THE_FORGE_REGION_ID};
-use crate::services::market_trading::{
-    handle_orders_escrow, load_market_order_meta, save_market_order_meta, MarketOrderMeta,
-};
+use crate::services::market_trading::handle_orders_escrow;
 use crate::services::wallet_serverops::create_bill;
+use crate::world_seeder::{load_market_order_meta, save_market_order_meta, MarketOrderMeta};
 use eve_db::{
     corp_roles, CharacterRecord, CorporationRecord, FleetRecord, InventoryFlag,
     InventoryItemRecord, IskCents, MarketOrderRecord, TrainedSkillRecord, UpwellStructureRecord,

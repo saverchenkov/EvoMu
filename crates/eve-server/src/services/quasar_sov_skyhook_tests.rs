@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::quasar_gateway::PublicGatewayRouter;
-use crate::services::sov_services::TYPE_SUPERIONIC_ICE;
+use crate::services::quasar_sov_hub::TYPE_SUPERIONIC_ICE;
 use eve_db::{corp_roles, UpwellStructureRecord};
 use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, QuasarDescriptorRegistry};
 use std::sync::{Arc, OnceLock};
@@ -234,10 +234,10 @@ fn destroyed_skyhook_exclusion_and_lazy_advancement_across_queries() {
         snap.sov_runtime.skyhook_planets.insert(sh_destroyed, temp_planet);
         snap.sov_runtime
             .skyhook_reagents
-            .insert(sh_live_reagent, (crate::services::sov_services::TYPE_MAGMATIC_GAS, 0));
+            .insert(sh_live_reagent, (crate::services::quasar_sov_hub::TYPE_MAGMATIC_GAS, 0));
         snap.sov_runtime.skyhook_reagent_bays.insert(
             sh_live_reagent,
-            (crate::services::sov_services::TYPE_MAGMATIC_GAS, 0, 0, t0),
+            (crate::services::quasar_sov_hub::TYPE_MAGMATIC_GAS, 0, 0, t0),
         );
         snap.sov_runtime.skyhook_last_harvest_unix.insert(sh_live_reagent, t0);
         snap.sov_runtime
@@ -359,7 +359,7 @@ fn destroyed_skyhook_exclusion_and_lazy_advancement_across_queries() {
     let corp_wm = WireMessage::decode(&corp_bytes).unwrap();
     let corp_items = corp_wm.fields.iter().filter(|f| f.field_number == 1).count();
     assert_eq!(corp_items, 2, "destroyed Skyhook must be absent from GetAllByCorporationResponse");
-    let hourly = planet_hourly_reagent_yield(&sde, Some(lava_planet), Some(sys_id), crate::services::sov_services::TYPE_MAGMATIC_GAS);
+    let hourly = planet_hourly_reagent_yield(&sde, Some(lava_planet), Some(sys_id), crate::services::quasar_sov_hub::TYPE_MAGMATIC_GAS);
     db.with_snapshot(|snap| {
         let (_, sec, insec, _) = snap.sov_runtime.skyhook_reagent_bays[&sh_live_reagent];
         assert_eq!(sec + insec, 3 * hourly);
@@ -434,10 +434,10 @@ fn destroyed_skyhook_rejects_activation_and_cleanup_prunes_all_runtime_maps() {
         snap.sov_runtime.skyhook_active.insert(sh_destroyed, true);
         snap.sov_runtime
             .skyhook_reagent_bays
-            .insert(sh_destroyed, (crate::services::sov_services::TYPE_MAGMATIC_GAS, 200, 100, t0));
+            .insert(sh_destroyed, (crate::services::quasar_sov_hub::TYPE_MAGMATIC_GAS, 200, 100, t0));
         snap.sov_runtime
             .skyhook_reagents
-            .insert(sh_destroyed, (crate::services::sov_services::TYPE_MAGMATIC_GAS, 300));
+            .insert(sh_destroyed, (crate::services::quasar_sov_hub::TYPE_MAGMATIC_GAS, 300));
         snap.sov_runtime.skyhook_maturity_rem.insert(sh_destroyed, (100, 50));
         snap.sov_runtime.skyhook_last_harvest_unix.insert(sh_destroyed, t0);
         snap.sov_runtime

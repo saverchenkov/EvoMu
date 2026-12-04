@@ -627,9 +627,9 @@ async fn mutants_cov_clone_offers_dbuff_expiry_abyssal_weather_and_rpcs() {
         );
         snap.module_online_states.insert(vat_mod_id, true);
         snap.module_active_states.insert(vat_mod_id);
-        let mut vat_state = crate::services::character_clone_jump_rules::load_clone_vat_bay_state(snap);
+        let mut vat_state = load_clone_vat_bay_state(snap);
         vat_state.active_by_ship.insert(titan_id, (vat_mod_id, now_unix + 600));
-        crate::services::character_clone_jump_rules::save_clone_vat_bay_state(snap, &vat_state);
+        save_clone_vat_bay_state(snap, &vat_state);
     });
 
     let mut host_sess = SessionState {

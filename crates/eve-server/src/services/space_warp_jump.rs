@@ -496,7 +496,11 @@ fn resolve_bookmark_warp_pos(
         ));
     }
     let now_unix = ctx.now_unix();
-    if crate::services::fleet_social::is_bookmark_expired(ctx, target_id, now_unix) {
+    if ctx.db.with_snapshot(|snap| {
+        crate::services::agents_missions::agents_missions_warp::is_bookmark_expired_in_snap(
+            snap, target_id, now_unix,
+        )
+    }) {
         return Err(bookmark_expired_err(target_id));
     }
     let bm_opt = ctx.db.with_snapshot(|snap| {
@@ -507,9 +511,9 @@ fn resolve_bookmark_warp_pos(
         let can_use = b.owner_id == char_id
             || b.folder_id.is_some_and(|fid| {
                 snap.bookmark_folders.get(&fid).is_some_and(|f| {
-                    crate::services::fleet_social::fleet_social_access_group_bookmarks::folder_access_level(
+                    crate::services::agents_missions::agents_missions_warp::folder_access_level(
                         snap, session, char_id, f,
-                    ) >= crate::services::fleet_social::fleet_social_access_group_bookmarks::AccessLevel::Use
+                    ) >= crate::services::agents_missions::agents_missions_warp::AccessLevel::Use
                 })
             });
         if can_use {
@@ -536,7 +540,12 @@ async fn handle_cmd_warp_to_stuff(
     let (_, char_id) = ServerContext::require_character(session)?;
     if args.first().and_then(|a| a.as_str()) == Some("bookmark") {
         let bm_id = args.get(1).and_then(|a| a.as_i64()).unwrap_or(0);
-        if crate::services::fleet_social::is_bookmark_expired(ctx, bm_id, ctx.now_unix()) {
+        let now_unix = ctx.now_unix();
+        if ctx.db.with_snapshot(|snap| {
+            crate::services::agents_missions::agents_missions_warp::is_bookmark_expired_in_snap(
+                snap, bm_id, now_unix,
+            )
+        }) {
             return Err(bookmark_expired_err(bm_id));
         }
     }

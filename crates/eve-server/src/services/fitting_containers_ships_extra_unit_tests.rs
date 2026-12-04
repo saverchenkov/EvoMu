@@ -876,8 +876,10 @@ async fn containers_ops_clear_charges_fit_fitting_alsc_retrieve_password_and_ite
 #[tokio::test]
 async fn pi_import_export_and_bay_move_boundary_mutants() {
     use crate::services::industry_pi::pi_helpers::{
-        save_orbital_settings, save_pi_network, OrbitalCustomsSettings, PiColonyNetworkState,
-        PiPinState,
+        save_pi_network, PiColonyNetworkState, PiPinState,
+    };
+    use crate::services::station_structure_handlers::{
+        save_orbital_settings, OrbitalCustomsSettings,
     };
 
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());

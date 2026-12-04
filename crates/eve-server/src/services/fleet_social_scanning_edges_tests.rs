@@ -8,7 +8,7 @@ use crate::services::fleet_social::fleet_social_scanning::{
     emit_signal_tracker_structure_delta, emit_signal_tracker_structure_removed_with_snap,
     register_signal_tracker_subscriber, signal_tracker_subscribers_in_snap,
 };
-use crate::services::fleet_social::{handle, AU_IN_METERS};
+use super::{handle_scanning_and_wormholes as handle, AU_IN_METERS};
 use crate::services::space_destiny::{
     wormhole_exit_item_id_for_signature, wormhole_item_id_for_signature,
 };

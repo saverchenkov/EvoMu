@@ -1492,7 +1492,7 @@ async fn legacy_activate_runtime_npc_with_bounty_and_nullsec_ess_credits_once_no
 async fn legacy_activate_pvp_kill_skips_npc_death_hook_projects_and_achievements() {
     use crate::combat::npc_ai::npc_test_helpers::seed_npc_entity;
     use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
-    use crate::services::social_corp_fleet::social_corp_projects::{
+    use crate::services::quasar_social_corp::corp_projects::{
         create_canonical_project, CanonicalProjectSpec,
     };
     use eve_db::IskCents;

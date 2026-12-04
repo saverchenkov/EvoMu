@@ -5723,7 +5723,7 @@ async fn issue_1631_upwell_docked_stub_survives_fleet_and_corp_changes() {
     // 3. `remove_character_from_fleet` -> `emit_fleet_member_removed` passes `station_id.or(structure_id)`
     //    and invalidates `fleetObjectHandler` without disturbing the Upwell-docked simulated stub or `invbroker`.
     let (disbanded, _) =
-        crate::services::fleet_social::fleet_social_notify::remove_character_from_fleet(
+        crate::services::notify_emitters_fleet_combat::remove_character_from_fleet(
             &ctx, fleet_id, char_id,
         );
     assert!(!disbanded);

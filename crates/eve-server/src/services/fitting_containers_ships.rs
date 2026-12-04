@@ -2137,7 +2137,7 @@ pub(crate) fn handle_break_plastic_wrap(
         });
         if has_courier {
             let (cid, issuer_id, _extracted) =
-                crate::services::contracts_service::break_courier_plastic_wrap(snap, char_id, wrap_id, now_unix)?;
+                crate::services::inventory_fitting::fitting_saved_multifit::break_courier_plastic_wrap(snap, char_id, wrap_id, now_unix)?;
             return Ok(Some((cid, issuer_id)));
         }
         if wrap.owner_id != char_id {

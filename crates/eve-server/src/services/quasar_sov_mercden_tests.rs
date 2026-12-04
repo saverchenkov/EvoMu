@@ -115,7 +115,7 @@ fn mercenary_den_mto_exclusivity_clamped_notice_deltas_and_refresh_template_impa
             skyhook_id: 79_000_801,
             solar_system_id: sys_id,
             planet_id: 40_009_080,
-            type_id: crate::services::sov_gameplay::TYPE_MERCENARY_DEN,
+            type_id: TYPE_MERCENARY_DEN,
             enabled: true,
             cargo_extraction_enabled: true,
             development_level: 95,
@@ -405,7 +405,7 @@ async fn tick_sov_gameplay_transitions_mercenary_den_reinforcement_and_shield_re
             den_id,
             eve_db::UpwellStructureRecord {
                 structure_id: den_id,
-                type_id: crate::services::sov_gameplay::TYPE_MERCENARY_DEN,
+                type_id: TYPE_MERCENARY_DEN,
                 owner_corp_id: 98_000_001,
                 solar_system_id: 30_000_142,
                 name: "Reinforced Merc Den".into(),
@@ -450,8 +450,7 @@ fn mercenary_den_anarchy_evolution_admin_modify_and_complete_reconcile_workforce
     use crate::services::quasar_sov_workforce::{
         exported_amount, imports, systems_within_jumps, WORKFORCE_TRANSFER_MAX_JUMPS,
     };
-    use crate::services::sov_gameplay::TYPE_MERCENARY_DEN;
-    use crate::services::sov_services::{
+    use crate::services::quasar_sov_hub::{
         TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB,
     };
     use eve_db::{
@@ -730,11 +729,10 @@ async fn vuln_end_recovery_reenables_mercenary_den_and_reconciles_workforce_expo
         UpgradeDefinition,
     };
     use crate::services::quasar_sov_workforce::{exported_amount, imports};
+    use crate::services::quasar_sov_hub::{TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB};
     use crate::services::sov_gameplay::{
         flush_pending_quasar, tick_mercenary_den_reinforcements_in_snap_with_sde,
-        TYPE_MERCENARY_DEN,
     };
-    use crate::services::sov_services::{TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB};
     use eve_db::durable_domain_types::{PersistedHubUpgrade, PersistedSovHubData};
     use eve_db::{PersistedMercenaryDen, PersistedWorkforceMode, UpwellStructureRecord};
 

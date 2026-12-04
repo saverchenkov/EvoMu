@@ -129,7 +129,7 @@ fn daily_maintenance_jobs_asteroids_market_ohlcv_contracts_sov_ess_and_declines(
             1_030_000_555,
             UpwellStructureRecord {
                 structure_id: 1_030_000_555,
-                type_id: crate::services::sov_services::TYPE_SOVEREIGNTY_HUB,
+                type_id: crate::services::quasar_sov_hub::TYPE_SOVEREIGNTY_HUB,
                 owner_corp_id: 98_000_001,
                 solar_system_id: 30_004_759,
                 name: "Sov Hub".into(),

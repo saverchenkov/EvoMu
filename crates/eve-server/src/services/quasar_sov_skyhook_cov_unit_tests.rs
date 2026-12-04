@@ -5,7 +5,7 @@
 use super::*;
 use crate::quasar_gateway::{PublicGatewayRouter, STATUS_BAD_REQUEST};
 use crate::services::quasar_sov_hub;
-use crate::services::sov_services::{TYPE_MAGMATIC_GAS, TYPE_SUPERIONIC_ICE};
+use crate::services::quasar_sov_hub::{TYPE_MAGMATIC_GAS, TYPE_SUPERIONIC_ICE};
 use eve_db::{corp_roles, UpwellStructureRecord};
 use eve_proto::quasar::{
     AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, QuasarDescriptorRegistry,

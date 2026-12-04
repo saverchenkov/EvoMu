@@ -4,7 +4,7 @@
 
 use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
 use crate::services::crate_loot_service::handle_crate_service;
-use crate::services::social_corp_fleet::social_corp_projects::{
+use crate::services::quasar_social_corp::corp_projects::{
     CanonicalProjectSpec, create_canonical_project, record_server_project_activity,
     redeem_corp_goal_reward_for_char,
 };

@@ -9,10 +9,12 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{
-    AssistLogEntry, ContainerLifetimeEntry, SelfDestructCountdown, SentryAggressionState,
-};
+use crate::services::combat_crimewatch::{SelfDestructCountdown, SentryAggressionState};
 use super::gm_soak_commands::{GmDeadwarpState, GmLogiSoakState};
+use eve_db::durable_domain_types::{
+    PersistedAssistLogEntry as AssistLogEntry,
+    PersistedContainerLifetimeEntry as ContainerLifetimeEntry,
+};
 
 /// Replaces the recorded aggression assist log entries for `ship_id`.
 pub fn seed_assist_log(ctx: &ServerContext, ship_id: i64, entries: Vec<AssistLogEntry>) {

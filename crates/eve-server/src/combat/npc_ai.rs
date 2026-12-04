@@ -2482,7 +2482,7 @@ fn finalize_destroyed_npc_side_effects(
         });
     if res.is_ok() && killer_char_id > 0 {
         if !opts.skip_death_hook_duplicates {
-            crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+            crate::services::quasar_social_corp::corp_projects::record_server_project_activity(
                 ctx,
                 killer_char_id,
                 &["DamageNPCShips", "DestroyNPCShips"],

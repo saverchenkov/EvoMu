@@ -213,7 +213,7 @@ async fn signal_tracker_register_seeds_offgrid_anoms_warp_works_and_cleared_site
         .run_content_maintenance_for_active_systems(ctx.now_unix())
         .expect("run content maintenance");
 
-    let _ = crate::services::fleet_social::handle(
+    let _ = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",
@@ -590,7 +590,7 @@ async fn signal_tracker_register_before_tick_receives_live_anomaly_and_signature
             ship_id: Some(ship_id),
             ..Default::default()
         };
-        let _ = crate::services::fleet_social::handle(&ctx, &mut sess, "scanMgr", "SignalTrackerRegister", &[], &kw)
+        let _ = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(&ctx, &mut sess, "scanMgr", "SignalTrackerRegister", &[], &kw)
             .await.unwrap().expect("SignalTrackerRegister");
         let _ = ctx.drain_notifications_for_char(char_id);
         ctx.systems.run_content_maintenance_for_active_systems(t0 + 1).expect("tick maintenance");

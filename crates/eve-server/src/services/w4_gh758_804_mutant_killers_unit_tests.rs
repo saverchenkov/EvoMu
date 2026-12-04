@@ -1057,7 +1057,7 @@ async fn agent_mission_objective_compat_and_aggression_settings_all_combinations
     sess.user_id = Some(1);
     sess.character_id = Some(ceo_id);
     ctx.sync_session(&mut sess);
-    let eff_ft = crate::sp6_lifecycle::unix_to_filetime(now_unix + 86_400);
+    let eff_ft = crate::router::delta_projection::unix_to_filetime(now_unix + 86_400);
 
     for (current_ff, new_ff, exp_en, exp_dis) in [
         (false, true, PyRep::Integer(eff_ft), PyRep::Integer(0)),
@@ -1122,7 +1122,7 @@ async fn fw_hq_system_ids_and_fleet_member_opt_outs_boundaries() {
             accepts_regroup: regroup,
             join_time_unix: 1_700_000_000,
         };
-        let opt = crate::services::fleet_social::fleet_social_notify::member_opt_outs(&m);
+        let opt = crate::services::notify_emitters_fleet_combat::member_opt_outs(&m);
         assert_eq!(opt.dict_get("acceptsFleetWarp"), Some(&PyRep::Bool(warp)));
         assert_eq!(
             opt.dict_get("acceptsFleetRegroups"),

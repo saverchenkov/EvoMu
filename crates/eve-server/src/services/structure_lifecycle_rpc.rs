@@ -1127,7 +1127,7 @@ pub(crate) fn record_ship_damage_progression(
         })
     });
     if is_ship {
-        crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+        crate::services::quasar_social_corp::corp_projects::record_server_project_activity(
             ctx,
             attacker_char_id,
             &["DamageShips"],

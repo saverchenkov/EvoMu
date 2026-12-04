@@ -78,7 +78,7 @@ async fn fast_checkout_default_paid_vs_free_one_click_behavior() {
                 id: 9101,
                 name: "110 PLEX".into(),
                 description: "110 PLEX Vault Pack".into(),
-                type_id: crate::services::market_contracts::PLEX_TYPE_ID,
+                type_id: crate::world_seeder::PLEX_TYPE_ID,
                 quantity: 110,
                 ..Default::default()
             });
@@ -360,7 +360,7 @@ async fn fast_checkout_consumes_tokens_blocks_negative_vault_and_rejects_unprice
                 id: 9902,
                 name: "110 PLEX".into(),
                 description: "110 PLEX Pack".into(),
-                type_id: crate::services::market_contracts::PLEX_TYPE_ID,
+                type_id: crate::world_seeder::PLEX_TYPE_ID,
                 quantity: 110,
                 ..Default::default()
             });
@@ -399,7 +399,7 @@ async fn fast_checkout_consumes_tokens_blocks_negative_vault_and_rejects_unprice
     });
 
     // Enable FastCheckout for user
-    crate::services::fast_checkout_and_activity::set_user_fast_checkout_enabled(&ctx, uid, true);
+    crate::services::notify_emitters_character_services::set_user_fast_checkout_enabled(&ctx, uid, true);
 
     // 1. PLEX offer more expensive than vault (2 * 500 = 1000 > 600) fails atomically without negative balance
     let over_res = ctx

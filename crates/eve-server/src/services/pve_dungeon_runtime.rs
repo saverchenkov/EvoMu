@@ -703,7 +703,9 @@ fn mission_deadspace_pocket_origin_in_snap(
         return Some(origin);
     }
     mission.bookmark_id.and_then(|bid| {
-        if crate::services::fleet_social::is_bookmark_expired_in_snap(snap, bid, now_unix) {
+        if crate::services::agents_missions::agents_missions_warp::is_bookmark_expired_in_snap(
+            snap, bid, now_unix,
+        ) {
             return None;
         }
         snap.bookmarks
@@ -1148,7 +1150,7 @@ fn resolve_escalation_warp_target(
                 b.owner_id == char_id
                     && b.solar_system_id == sys_id
                     && b.item_id == Some(esc_target_id.as_i64())
-                    && !crate::services::fleet_social::is_bookmark_expired_in_snap(
+                    && !crate::services::agents_missions::agents_missions_warp::is_bookmark_expired_in_snap(
                         snap,
                         b.bookmark_id,
                         now_unix,

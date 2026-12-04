@@ -5,7 +5,7 @@
 
 use crate::probe_test_helpers;
 use crate::router::{ActiveScannerProbe, ServerContext};
-use crate::services::fleet_social;
+use crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes;
 use crate::services::space_destiny::space_docking_cloaking::space_probe_scanning::{
     activate_scan_probe_launcher, compute_probe_max_deviation_au, expire_all_overdue_probes,
     expire_overdue_probes_for_char, handle_scan_and_wormhole_extras, is_combat_scanner_probe,
@@ -463,7 +463,7 @@ async fn probe_expiry_cargo_return_vs_overflow_lost_reconnect_recover_destroy_an
         }).await;
     }
 
-    let narrow_rep = fleet_social::handle(&ctx, &mut session, "scanMgr", "DirectionalScan", &[PyRep::Real(15.0), PyRep::Real(100_000.0)], &kw)
+    let narrow_rep = handle_scanning_and_wormholes(&ctx, &mut session, "scanMgr", "DirectionalScan", &[PyRep::Real(15.0), PyRep::Real(100_000.0)], &kw)
         .await.unwrap().unwrap();
     let PyRep::Rowset { rows: narrow_lines, .. } = narrow_rep else { panic!("expected rowset") };
     let narrow_ids: Vec<i64> = narrow_lines.iter().filter_map(|cols| cols.first().and_then(|v| v.as_i64())).collect();
@@ -471,7 +471,7 @@ async fn probe_expiry_cargo_return_vs_overflow_lost_reconnect_recover_destroy_an
     assert!(!narrow_ids.contains(&side_ball_id));
 
     let mut abyss_sess = make_space_session(char_id, 32_000_001, ship_id);
-    let abyss_err = fleet_social::handle(&ctx, &mut abyss_sess, "scanMgr", "DirectionalScan", &[PyRep::Real(360.0), PyRep::Real(100_000.0)], &kw)
+    let abyss_err = handle_scanning_and_wormholes(&ctx, &mut abyss_sess, "scanMgr", "DirectionalScan", &[PyRep::Real(360.0), PyRep::Real(100_000.0)], &kw)
         .await.unwrap().unwrap_err();
     assert_eq!(abyss_err.code, "CannotDscanInThisSystem");
 }
@@ -563,9 +563,9 @@ async fn recover_probes_clip_vs_cargo_get_system_scan_mgr_tiers_and_launch_forma
     let mut session = make_space_session(char_id, sys_id, ship_id);
     let kw = HashMap::new();
 
-    let over_err = fleet_social::handle(&ctx, &mut session, "scanMgr", "LaunchProbes", &[PyRep::Integer(5)], &kw).await.unwrap().unwrap_err();
+    let over_err = handle_scanning_and_wormholes(&ctx, &mut session, "scanMgr", "LaunchProbes", &[PyRep::Integer(5)], &kw).await.unwrap().unwrap_err();
     assert_eq!(over_err.code, "MaxProbesExceeded");
-    let launch_rep = fleet_social::handle(&ctx, &mut session, "scanMgr", "LaunchProbes", &[PyRep::Integer(4), PyRep::Integer(1)], &kw).await.unwrap().unwrap();
+    let launch_rep = handle_scanning_and_wormholes(&ctx, &mut session, "scanMgr", "LaunchProbes", &[PyRep::Integer(4), PyRep::Integer(1)], &kw).await.unwrap().unwrap();
     assert_eq!(dict_get(&launch_rep, "probeCount").and_then(|v| v.as_i64()), Some(4));
     assert_eq!(dict_get(&launch_rep, "formationName").and_then(|v| v.as_str()), Some("Spread"));
 
@@ -577,8 +577,8 @@ async fn recover_probes_clip_vs_cargo_get_system_scan_mgr_tiers_and_launch_forma
     let PyRep::Dict(sig_dict) = &parts[1] else { panic!("expected signatures Dict in GetFullState") };
     assert!(sig_dict.iter().any(|(k, _)| k.as_str() == Some("LOW-1")));
     assert!(sig_dict.iter().any(|(k, _)| k.as_str() == Some("MID-2")));
-    assert!(fleet_social::handle(&ctx, &mut session, "scanMgr", "SignalTrackerRegister", &[], &kw).await.is_some());
-    assert!(fleet_social::handle(&ctx, &mut session, "scanMgr", "GetSignatures", &[], &kw).await.is_some());
+    assert!(handle_scanning_and_wormholes(&ctx, &mut session, "scanMgr", "SignalTrackerRegister", &[], &kw).await.is_some());
+    assert!(handle_scanning_and_wormholes(&ctx, &mut session, "scanMgr", "GetSignatures", &[], &kw).await.is_some());
 
     set_active_probes_for_char(&ctx, char_id, (1..=9).map(|k| ActiveScannerProbe {
         probe_id: 985_000 + k, probe_type_id: 30013, owner_char_id: char_id, ship_id,
