@@ -7,8 +7,8 @@
 //! (ISK, `next_challenge` wake/insert, docked vs in-space item delivery, Omega goal track),
 //! `get_loot_table_by_typeID`, `get_character_progress_by_character_id`, and `claim_goal_reward`.
 
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
-use crate::services::season_manager::*;
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
+use eve_server::services::season_manager::*;
 use eve_db::{IndustryJobRecord, KillmailRecord, MiningLedgerRecord};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -23,7 +23,7 @@ fn season_sess(char_id: i64, station_id: Option<i64>) -> SessionState {
 }
 
 fn call_sm(
-    ctx: &crate::router::ServerContext,
+    ctx: &eve_server::router::ServerContext,
     sess: &mut SessionState,
     method: &str,
     args: &[PyRep],
@@ -313,7 +313,7 @@ fn claim_challenge_rewards_isk_next_challenge_item_delivery_omega_goals_and_care
     let err = call_sm(&ctx, &mut space_sess, "claim_goal_reward", &[PyRep::Integer(999_999_999)]).unwrap_err();
     assert_eq!(err.code, "ChallengeNotFound");
 
-    let mining_ms = crate::services::quasar_career_goals::default_career_milestones()
+    let mining_ms = eve_server::services::quasar_career_goals::default_career_milestones()
         .into_iter()
         .find(|m| m.career_id == Some(2))
         .unwrap();

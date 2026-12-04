@@ -2,24 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use super::*;
-
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::{
-    clone_char_with, test_ctx_with_clock,
+use crate::service_test_fixtures::{clone_char_with, test_ctx_with_clock};
+use crate::structure_profile_services_extra_unit_tests::make_upwell_struct;
+use eve_server::services::station_structure::structure_upwell_ops::{
+    load_ext_state, save_ext_state, StructureAccessProfile,
 };
-use crate::services::station_structure::structure_upwell_ops::{
-    load_ext_state, save_ext_state, AccessGroupRecord, StructureAccessProfile,
-    StructureExtendedState,
-};
-use crate::services::structure_profile_services::*;
+use eve_server::services::structure_profile_services::*;
 use eve_db::{
     corp_roles, AllianceRecord, CorporationRecord, InventoryFlag, InventoryItemRecord,
-    UpwellStructureRecord,
 };
-use eve_machonet::{service_roles, SessionState};
+use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[test]
 fn v24_service_online_matrix_candidate_settings_market_and_industry_checks() {

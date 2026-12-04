@@ -1,12 +1,12 @@
-use crate::router::ServerContext;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
-use crate::services::pve_abyssal_pylons::step_abyssal_hazards_and_pylons_in_ballpark;
-use crate::services::pve_special_sites_abyssal::{
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
+use eve_server::router::ServerContext;
+use eve_server::services::pve_abyssal_pylons::step_abyssal_hazards_and_pylons_in_ballpark;
+use eve_server::services::pve_special_sites_abyssal::{
     AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind,
 };
-use crate::services::pve_special_sites::with_abyssal_state;
-use crate::services::pvp_filament_arena::handle_pvp_end_gate_activation;
-use crate::services::pvp_filament_mgr::{
+use eve_server::services::pve_special_sites::with_abyssal_state;
+use eve_server::services::pvp_filament_arena::handle_pvp_end_gate_activation;
+use eve_server::services::pvp_filament_mgr::{
     load_pvp_store, save_pvp_store, PvpArenaMatchInstance, PROVING_ARENA_MIN_X_M,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord};
@@ -48,22 +48,18 @@ async fn r7_tc_01_proving_grounds_exit_gate_requires_winner_and_rejects_draw_and
     let ctx = ServerContext::new();
     let (pilot_a, pilot_b) = (90_000_001_i64, 90_000_002_i64);
     let (ship_a, ship_b) = (100_000_001_i64, 100_000_002_i64);
-    let mut sess_a = SessionState {
-        session_id: 101,
-        user_id: Some(1),
-        character_id: Some(pilot_a),
-        solar_system_id: Some(32_000_001),
-        ship_id: Some(ship_a),
-        ..Default::default()
-    };
-    let mut sess_b = SessionState {
-        session_id: 102,
-        user_id: Some(2),
-        character_id: Some(pilot_b),
-        solar_system_id: Some(32_000_001),
-        ship_id: Some(ship_b),
-        ..Default::default()
-    };
+    let mut sess_a = SessionState::default();
+    sess_a.session_id = 101;
+    sess_a.user_id = Some(1);
+    sess_a.character_id = Some(pilot_a);
+    sess_a.solar_system_id = Some(32_000_001);
+    sess_a.ship_id = Some(ship_a);
+    let mut sess_b = SessionState::default();
+    sess_b.session_id = 102;
+    sess_b.user_id = Some(2);
+    sess_b.character_id = Some(pilot_b);
+    sess_b.solar_system_id = Some(32_000_001);
+    sess_b.ship_id = Some(ship_b);
 
     ctx.db.with_mut_snapshot(|snap| {
         for (cid, sid) in [(pilot_a, ship_a), (pilot_b, ship_b)] {

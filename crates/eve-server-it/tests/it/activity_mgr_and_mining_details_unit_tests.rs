@@ -2,10 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::account_services::account_services_tests::{
-    auth_session, test_ctx, PyRepTestExt,
-};
-use crate::services::fast_checkout_and_activity::*;
+use crate::service_test_fixtures::{auth_session, test_ctx, PyRepTestExt};
+use eve_server::services::fast_checkout_and_activity::*;
 use eve_db::{
     AutoMoonMinerRecord, InventoryFlag, InventoryItemRecord, MoonExtractionRecord,
     UpwellStructureRecord,
