@@ -15,6 +15,374 @@ use super::notify_registry::OnTradeCancel;
 use super::session_transition::{SessionTransitionSpec, TransitionKind};
 use super::{NotificationTarget, ServerContext};
 
+/// Distinct service-layer teardown hook slots wired into [`TeardownHookTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TeardownHookId {
+    DeactivateShipModulesOnLeaveSpace,
+    CancelOpenTradesForCharacter,
+    CollectActiveSystemWideEffectsInSystem,
+    EmitSystemWideEffectStopForCharacter,
+    ClearShipCloakActivated,
+    ScheduleHighsecCriminalConcordIfNeeded,
+    EmitUpdateSystemWideEffectsInfo,
+    NotifyWatchlistPresence,
+    FleetSocialOnCharacterLogout,
+    FleetSocialHandleCharacterDisconnect,
+    RevokeXmppAuthToken,
+}
+
+impl TeardownHookId {
+    /// Complete canonical list of required service-layer teardown hook slots.
+    pub const ALL: [Self; 11] = [
+        Self::DeactivateShipModulesOnLeaveSpace,
+        Self::CancelOpenTradesForCharacter,
+        Self::CollectActiveSystemWideEffectsInSystem,
+        Self::EmitSystemWideEffectStopForCharacter,
+        Self::ClearShipCloakActivated,
+        Self::ScheduleHighsecCriminalConcordIfNeeded,
+        Self::EmitUpdateSystemWideEffectsInfo,
+        Self::NotifyWatchlistPresence,
+        Self::FleetSocialOnCharacterLogout,
+        Self::FleetSocialHandleCharacterDisconnect,
+        Self::RevokeXmppAuthToken,
+    ];
+
+    /// Stable identifier used in diagnostics and duplicate-registration errors.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DeactivateShipModulesOnLeaveSpace => "deactivate_ship_modules_on_leave_space",
+            Self::CancelOpenTradesForCharacter => "cancel_open_trades_for_character",
+            Self::CollectActiveSystemWideEffectsInSystem => {
+                "collect_active_system_wide_effects_in_system"
+            }
+            Self::EmitSystemWideEffectStopForCharacter => {
+                "emit_system_wide_effect_stop_for_character"
+            }
+            Self::ClearShipCloakActivated => "clear_ship_cloak_activated",
+            Self::ScheduleHighsecCriminalConcordIfNeeded => {
+                "schedule_highsec_criminal_concord_if_needed"
+            }
+            Self::EmitUpdateSystemWideEffectsInfo => "emit_update_system_wide_effects_info",
+            Self::NotifyWatchlistPresence => "notify_watchlist_presence",
+            Self::FleetSocialOnCharacterLogout => "fleet_social_on_character_logout",
+            Self::FleetSocialHandleCharacterDisconnect => {
+                "fleet_social_handle_character_disconnect"
+            }
+            Self::RevokeXmppAuthToken => "revoke_xmpp_auth_token",
+        }
+    }
+}
+
+/// Typed function pointer variants registered into [`TeardownHookTable`].
+#[derive(Clone, Copy)]
+pub enum TeardownHookHandler {
+    DeactivateShipModules(fn(&ServerContext, i64, i64)),
+    CancelOpenTrades(fn(&ServerContext, i64)),
+    CollectActiveSystemWideEffects(fn(&ServerContext, Option<u32>, bool) -> Vec<(i64, i64, u32)>),
+    EmitSystemWideEffectStop(fn(&ServerContext, i64, i64, i64, i64)),
+    ClearShipCloakActivated(fn(&ServerContext, i64)),
+    ScheduleHighsecCriminalConcord(fn(&ServerContext, i64, i64, u32, u64)),
+    EmitUpdateSystemWideEffectsInfo(fn(&ServerContext, i64, Option<u32>, bool)),
+    NotifyWatchlistPresence(fn(&ServerContext, i64, bool)),
+    FleetSocialOnCharacterLogout(fn(&ServerContext, i64)),
+    FleetSocialHandleCharacterDisconnect(fn(&ServerContext, i64)),
+    RevokeXmppAuthToken(fn(&ServerContext, i64)),
+}
+
+/// Single declarative service hook registration entry for [`TeardownHookTable`].
+#[derive(Clone, Copy)]
+pub struct TeardownHookRegistration {
+    pub id: TeardownHookId,
+    pub handler: TeardownHookHandler,
+}
+
+/// Validation failure returned when assembling [`TeardownHookTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeardownHookTableError {
+    Duplicate(TeardownHookId),
+    HandlerMismatch(TeardownHookId),
+    Missing(TeardownHookId),
+}
+
+impl TeardownHookId {
+    const fn diagnostic_messages(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::DeactivateShipModulesOnLeaveSpace => (
+                "duplicate teardown hook registration: deactivate_ship_modules_on_leave_space",
+                "mismatched teardown hook handler variant: deactivate_ship_modules_on_leave_space",
+                "missing required teardown hook: deactivate_ship_modules_on_leave_space",
+            ),
+            Self::CancelOpenTradesForCharacter => (
+                "duplicate teardown hook registration: cancel_open_trades_for_character",
+                "mismatched teardown hook handler variant: cancel_open_trades_for_character",
+                "missing required teardown hook: cancel_open_trades_for_character",
+            ),
+            Self::CollectActiveSystemWideEffectsInSystem => (
+                "duplicate teardown hook registration: collect_active_system_wide_effects_in_system",
+                "mismatched teardown hook handler variant: collect_active_system_wide_effects_in_system",
+                "missing required teardown hook: collect_active_system_wide_effects_in_system",
+            ),
+            Self::EmitSystemWideEffectStopForCharacter => (
+                "duplicate teardown hook registration: emit_system_wide_effect_stop_for_character",
+                "mismatched teardown hook handler variant: emit_system_wide_effect_stop_for_character",
+                "missing required teardown hook: emit_system_wide_effect_stop_for_character",
+            ),
+            Self::ClearShipCloakActivated => (
+                "duplicate teardown hook registration: clear_ship_cloak_activated",
+                "mismatched teardown hook handler variant: clear_ship_cloak_activated",
+                "missing required teardown hook: clear_ship_cloak_activated",
+            ),
+            Self::ScheduleHighsecCriminalConcordIfNeeded => (
+                "duplicate teardown hook registration: schedule_highsec_criminal_concord_if_needed",
+                "mismatched teardown hook handler variant: schedule_highsec_criminal_concord_if_needed",
+                "missing required teardown hook: schedule_highsec_criminal_concord_if_needed",
+            ),
+            Self::EmitUpdateSystemWideEffectsInfo => (
+                "duplicate teardown hook registration: emit_update_system_wide_effects_info",
+                "mismatched teardown hook handler variant: emit_update_system_wide_effects_info",
+                "missing required teardown hook: emit_update_system_wide_effects_info",
+            ),
+            Self::NotifyWatchlistPresence => (
+                "duplicate teardown hook registration: notify_watchlist_presence",
+                "mismatched teardown hook handler variant: notify_watchlist_presence",
+                "missing required teardown hook: notify_watchlist_presence",
+            ),
+            Self::FleetSocialOnCharacterLogout => (
+                "duplicate teardown hook registration: fleet_social_on_character_logout",
+                "mismatched teardown hook handler variant: fleet_social_on_character_logout",
+                "missing required teardown hook: fleet_social_on_character_logout",
+            ),
+            Self::FleetSocialHandleCharacterDisconnect => (
+                "duplicate teardown hook registration: fleet_social_handle_character_disconnect",
+                "mismatched teardown hook handler variant: fleet_social_handle_character_disconnect",
+                "missing required teardown hook: fleet_social_handle_character_disconnect",
+            ),
+            Self::RevokeXmppAuthToken => (
+                "duplicate teardown hook registration: revoke_xmpp_auth_token",
+                "mismatched teardown hook handler variant: revoke_xmpp_auth_token",
+                "missing required teardown hook: revoke_xmpp_auth_token",
+            ),
+        }
+    }
+}
+
+impl TeardownHookTableError {
+    /// Static diagnostic string usable in compile-time `const` panics.
+    pub const fn as_static_str(self) -> &'static str {
+        match self {
+            Self::Duplicate(id) => id.diagnostic_messages().0,
+            Self::HandlerMismatch(id) => id.diagnostic_messages().1,
+            Self::Missing(id) => id.diagnostic_messages().2,
+        }
+    }
+}
+
+impl std::fmt::Display for TeardownHookTableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Duplicate(id) => write!(f, "duplicate teardown hook registration: {}", id.label()),
+            Self::HandlerMismatch(id) => {
+                write!(f, "mismatched teardown hook handler variant for {}", id.label())
+            }
+            Self::Missing(id) => write!(f, "missing required teardown hook: {}", id.label()),
+        }
+    }
+}
+
+/// Complete typed callback table supplying domain teardown hooks to the runtime teardown engine.
+#[derive(Clone, Copy)]
+pub struct TeardownHookTable {
+    pub deactivate_ship_modules_on_leave_space: fn(&ServerContext, i64, i64),
+    pub cancel_open_trades_for_character: fn(&ServerContext, i64),
+    pub collect_active_system_wide_effects_in_system:
+        fn(&ServerContext, Option<u32>, bool) -> Vec<(i64, i64, u32)>,
+    pub emit_system_wide_effect_stop_for_character: fn(&ServerContext, i64, i64, i64, i64),
+    pub clear_ship_cloak_activated: fn(&ServerContext, i64),
+    pub schedule_highsec_criminal_concord_if_needed: fn(&ServerContext, i64, i64, u32, u64),
+    pub emit_update_system_wide_effects_info: fn(&ServerContext, i64, Option<u32>, bool),
+    pub notify_watchlist_presence: fn(&ServerContext, i64, bool),
+    pub fleet_social_on_character_logout: fn(&ServerContext, i64),
+    pub fleet_social_handle_character_disconnect: fn(&ServerContext, i64),
+    pub revoke_xmpp_auth_token: fn(&ServerContext, i64),
+}
+
+impl TeardownHookTable {
+    /// Validates and builds a [`TeardownHookTable`] at compile time or runtime, rejecting
+    /// duplicate [`TeardownHookId`] entries, mismatched handler variants, and missing slots.
+    pub const fn try_from_registrations_const(
+        entries: &[TeardownHookRegistration],
+    ) -> Result<Self, TeardownHookTableError> {
+        let mut deactivate = None;
+        let mut cancel_trades = None;
+        let mut collect_effects = None;
+        let mut emit_stop = None;
+        let mut clear_cloak = None;
+        let mut schedule_concord = None;
+        let mut emit_effects_info = None;
+        let mut notify_watchlist = None;
+        let mut on_logout = None;
+        let mut handle_disconnect = None;
+        let mut revoke_xmpp = None;
+
+        let mut i = 0;
+        while i < entries.len() {
+            let entry = entries[i];
+            match (entry.id, entry.handler) {
+                (TeardownHookId::DeactivateShipModulesOnLeaveSpace, TeardownHookHandler::DeactivateShipModules(f)) => {
+                    if deactivate.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    deactivate = Some(f);
+                }
+                (TeardownHookId::CancelOpenTradesForCharacter, TeardownHookHandler::CancelOpenTrades(f)) => {
+                    if cancel_trades.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    cancel_trades = Some(f);
+                }
+                (TeardownHookId::CollectActiveSystemWideEffectsInSystem, TeardownHookHandler::CollectActiveSystemWideEffects(f)) => {
+                    if collect_effects.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    collect_effects = Some(f);
+                }
+                (TeardownHookId::EmitSystemWideEffectStopForCharacter, TeardownHookHandler::EmitSystemWideEffectStop(f)) => {
+                    if emit_stop.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    emit_stop = Some(f);
+                }
+                (TeardownHookId::ClearShipCloakActivated, TeardownHookHandler::ClearShipCloakActivated(f)) => {
+                    if clear_cloak.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    clear_cloak = Some(f);
+                }
+                (TeardownHookId::ScheduleHighsecCriminalConcordIfNeeded, TeardownHookHandler::ScheduleHighsecCriminalConcord(f)) => {
+                    if schedule_concord.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    schedule_concord = Some(f);
+                }
+                (TeardownHookId::EmitUpdateSystemWideEffectsInfo, TeardownHookHandler::EmitUpdateSystemWideEffectsInfo(f)) => {
+                    if emit_effects_info.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    emit_effects_info = Some(f);
+                }
+                (TeardownHookId::NotifyWatchlistPresence, TeardownHookHandler::NotifyWatchlistPresence(f)) => {
+                    if notify_watchlist.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    notify_watchlist = Some(f);
+                }
+                (TeardownHookId::FleetSocialOnCharacterLogout, TeardownHookHandler::FleetSocialOnCharacterLogout(f)) => {
+                    if on_logout.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    on_logout = Some(f);
+                }
+                (TeardownHookId::FleetSocialHandleCharacterDisconnect, TeardownHookHandler::FleetSocialHandleCharacterDisconnect(f)) => {
+                    if handle_disconnect.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    handle_disconnect = Some(f);
+                }
+                (TeardownHookId::RevokeXmppAuthToken, TeardownHookHandler::RevokeXmppAuthToken(f)) => {
+                    if revoke_xmpp.is_some() {
+                        return Err(TeardownHookTableError::Duplicate(entry.id));
+                    }
+                    revoke_xmpp = Some(f);
+                }
+                (id, _) => return Err(TeardownHookTableError::HandlerMismatch(id)),
+            }
+            i += 1;
+        }
+
+        let Some(deactivate_ship_modules_on_leave_space) = deactivate else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::DeactivateShipModulesOnLeaveSpace,
+            ));
+        };
+        let Some(cancel_open_trades_for_character) = cancel_trades else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::CancelOpenTradesForCharacter,
+            ));
+        };
+        let Some(collect_active_system_wide_effects_in_system) = collect_effects else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::CollectActiveSystemWideEffectsInSystem,
+            ));
+        };
+        let Some(emit_system_wide_effect_stop_for_character) = emit_stop else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::EmitSystemWideEffectStopForCharacter,
+            ));
+        };
+        let Some(clear_ship_cloak_activated) = clear_cloak else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::ClearShipCloakActivated,
+            ));
+        };
+        let Some(schedule_highsec_criminal_concord_if_needed) = schedule_concord else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::ScheduleHighsecCriminalConcordIfNeeded,
+            ));
+        };
+        let Some(emit_update_system_wide_effects_info) = emit_effects_info else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::EmitUpdateSystemWideEffectsInfo,
+            ));
+        };
+        let Some(notify_watchlist_presence) = notify_watchlist else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::NotifyWatchlistPresence,
+            ));
+        };
+        let Some(fleet_social_on_character_logout) = on_logout else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::FleetSocialOnCharacterLogout,
+            ));
+        };
+        let Some(fleet_social_handle_character_disconnect) = handle_disconnect else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::FleetSocialHandleCharacterDisconnect,
+            ));
+        };
+        let Some(revoke_xmpp_auth_token) = revoke_xmpp else {
+            return Err(TeardownHookTableError::Missing(
+                TeardownHookId::RevokeXmppAuthToken,
+            ));
+        };
+
+        Ok(Self {
+            deactivate_ship_modules_on_leave_space,
+            cancel_open_trades_for_character,
+            collect_active_system_wide_effects_in_system,
+            emit_system_wide_effect_stop_for_character,
+            clear_ship_cloak_activated,
+            schedule_highsec_criminal_concord_if_needed,
+            emit_update_system_wide_effects_info,
+            notify_watchlist_presence,
+            fleet_social_on_character_logout,
+            fleet_social_handle_character_disconnect,
+            revoke_xmpp_auth_token,
+        })
+    }
+
+    /// Validates and constructs a [`TeardownHookTable`], returning descriptive errors on
+    /// duplicates, variant mismatches, or missing slots.
+    pub fn try_from_registrations(entries: &[TeardownHookRegistration]) -> Result<Self, String> {
+        Self::try_from_registrations_const(entries).map_err(|e| e.to_string())
+    }
+
+    /// Panicking convenience wrapper around [`Self::try_from_registrations`].
+    pub fn from_registrations(entries: &[TeardownHookRegistration]) -> Self {
+        Self::try_from_registrations(entries)
+            .unwrap_or_else(|err| panic!("teardown hook table validation failed: {err}"))
+    }
+}
+
 /// Normalized lifecycle triggers handled by the declarative teardown registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransitionTrigger {
@@ -419,11 +787,12 @@ pub fn should_run_departing_ballpark_cleanup(
         )
 }
 
-/// Executes pre-DB transition teardown hooks according to `declared_teardown_policy`.
-pub fn run_pre_transition_teardown_sync(
+/// Executes pre-DB transition teardown hooks using the supplied [`TeardownHookTable`].
+pub fn run_pre_transition_teardown_sync_with_hooks(
     ctx: &ServerContext,
     spec: &SessionTransitionSpec,
     departing: &DepartingSceneSnapshot,
+    hooks: &TeardownHookTable,
 ) {
     use TeardownHookAction as A;
     use TeardownSubsystem as S;
@@ -473,17 +842,33 @@ pub fn run_pre_transition_teardown_sync(
         && spec.deactivate_modules
         && policy_matches(S::ModuleCycles, trigger, A::DeactivateShipModulesWhenLeavingSpace)
     {
-        crate::services::space_navigation_advanced::deactivate_ship_modules_on_leave_space(
-            ctx, spec.char_id, departing.ship_id,
-        );
+        (hooks.deactivate_ship_modules_on_leave_space)(ctx, spec.char_id, departing.ship_id);
     }
     if spec.char_id > 0 {
         ctx.scanners_superweapons.clear_hacking_session_for_char(spec.char_id);
     }
 }
 
-/// Cancels open direct trades via DB mutation when a transition skipped `apply_db` (`#848`).
-pub fn run_non_db_trade_teardown_sync(ctx: &ServerContext, spec: &SessionTransitionSpec) {
+/// Executes pre-DB transition teardown hooks according to `declared_teardown_policy`.
+pub fn run_pre_transition_teardown_sync(
+    ctx: &ServerContext,
+    spec: &SessionTransitionSpec,
+    departing: &DepartingSceneSnapshot,
+) {
+    run_pre_transition_teardown_sync_with_hooks(
+        ctx,
+        spec,
+        departing,
+        crate::default_teardown_hooks(),
+    );
+}
+
+/// Cancels open direct trades via DB mutation using the supplied [`TeardownHookTable`].
+pub fn run_non_db_trade_teardown_sync_with_hooks(
+    ctx: &ServerContext,
+    spec: &SessionTransitionSpec,
+    hooks: &TeardownHookTable,
+) {
     let trigger = TransitionTrigger::from_kind(spec.kind);
     if spec.close_active_trades
         && policy_matches(
@@ -492,8 +877,13 @@ pub fn run_non_db_trade_teardown_sync(ctx: &ServerContext, spec: &SessionTransit
             TeardownHookAction::CancelOpenTrades,
         )
     {
-        crate::services::wallet_services_ext::cancel_open_trades_for_character(ctx, spec.char_id);
+        (hooks.cancel_open_trades_for_character)(ctx, spec.char_id);
     }
+}
+
+/// Cancels open direct trades via DB mutation when a transition skipped `apply_db` (`#848`).
+pub fn run_non_db_trade_teardown_sync(ctx: &ServerContext, spec: &SessionTransitionSpec) {
+    run_non_db_trade_teardown_sync_with_hooks(ctx, spec, crate::default_teardown_hooks());
 }
 
 fn emit_departing_system_wide_stops_if_exited(
@@ -501,17 +891,18 @@ fn emit_departing_system_wide_stops_if_exited(
     char_id: i64,
     departing: &DepartingSceneSnapshot,
     exited_space_scene: bool,
+    hooks: &TeardownHookTable,
 ) {
     if !exited_space_scene {
         return;
     }
-    let active = crate::services::notify_emitters_tournaments_anomalies::collect_active_system_wide_effects_in_system(
+    let active = (hooks.collect_active_system_wide_effects_in_system)(
         ctx,
         Some(departing.sys_id),
         true,
     );
     for (effect_id, source_item_id, source_type_id) in active {
-        crate::services::notify_emitters_tournaments_anomalies::emit_system_wide_effect_stop_for_character(
+        (hooks.emit_system_wide_effect_stop_for_character)(
             ctx,
             char_id,
             effect_id,
@@ -521,13 +912,15 @@ fn emit_departing_system_wide_stops_if_exited(
     }
 }
 
-/// Clears a ship's cloak activation timestamp (for Mobile Observatory targeting) and warp settle deadline.
-pub(crate) fn clear_ship_cloak_and_warp_settle_for_ship(
+/// Clears a ship's cloak activation timestamp (for Mobile Observatory targeting) and warp settle
+/// deadline using the supplied [`TeardownHookTable`].
+pub(crate) fn clear_ship_cloak_and_warp_settle_for_ship_with_hooks(
     ctx: &ServerContext,
     sys_id: u32,
     ship_id: i64,
+    hooks: &TeardownHookTable,
 ) {
-    crate::services::mobile_deployables_ext::clear_ship_cloak_activated(ctx, ship_id);
+    (hooks.clear_ship_cloak_activated)(ctx, ship_id);
     if sys_id != 0 {
         if let Some(handle) = ctx.systems.get_handle(sys_id) {
             handle.clear_warp_stopped_at(ship_id);
@@ -535,8 +928,31 @@ pub(crate) fn clear_ship_cloak_and_warp_settle_for_ship(
     }
 }
 
-fn clear_ship_cloak_and_warp_settle(ctx: &ServerContext, departing: &DepartingSceneSnapshot) {
-    clear_ship_cloak_and_warp_settle_for_ship(ctx, departing.sys_id, departing.ship_id);
+/// Clears a ship's cloak activation timestamp (for Mobile Observatory targeting) and warp settle deadline.
+pub(crate) fn clear_ship_cloak_and_warp_settle_for_ship(
+    ctx: &ServerContext,
+    sys_id: u32,
+    ship_id: i64,
+) {
+    clear_ship_cloak_and_warp_settle_for_ship_with_hooks(
+        ctx,
+        sys_id,
+        ship_id,
+        crate::default_teardown_hooks(),
+    );
+}
+
+fn clear_ship_cloak_and_warp_settle(
+    ctx: &ServerContext,
+    departing: &DepartingSceneSnapshot,
+    hooks: &TeardownHookTable,
+) {
+    clear_ship_cloak_and_warp_settle_for_ship_with_hooks(
+        ctx,
+        departing.sys_id,
+        departing.ship_id,
+        hooks,
+    );
 }
 
 fn prune_alsc_shipping_storage(ctx: &ServerContext, char_id: i64) {
@@ -574,13 +990,13 @@ fn compute_space_exit_state(
     (next_sys_opt, next_in_space, next_ship, exited_space_scene)
 }
 
-/// Executes post-DB / pre-session-finalize registry hooks: `LocalChatMembership`,
-/// `CloakAndTether`, `ConcordResponse`, and departing `SystemWideEffects` stop events.
-pub fn run_post_db_pre_finalize_hooks_sync(
+/// Executes post-DB / pre-session-finalize registry hooks using the supplied [`TeardownHookTable`].
+pub fn run_post_db_pre_finalize_hooks_sync_with_hooks(
     ctx: &ServerContext,
     spec: &SessionTransitionSpec,
     departing: &DepartingSceneSnapshot,
     updated_ch: Option<&CharacterRecord>,
+    hooks: &TeardownHookTable,
 ) {
     let trigger = TransitionTrigger::from_kind(spec.kind);
     let is_logout = matches!(spec.kind, TransitionKind::Logout) || spec.reason == "logout";
@@ -615,7 +1031,7 @@ pub fn run_post_db_pre_finalize_hooks_sync(
         && departing.ship_id > 0
         && (exited_space_scene || (next_ship > 0 && next_ship != departing.ship_id))
     {
-        clear_ship_cloak_and_warp_settle(ctx, departing);
+        clear_ship_cloak_and_warp_settle(ctx, departing, hooks);
     }
 
     if !is_logout
@@ -649,7 +1065,7 @@ pub fn run_post_db_pre_finalize_hooks_sync(
         }
         if let Some(next_sys) = next_sys_opt.filter(|_| !is_logout && next_in_space && next_ship > 0)
         {
-            crate::services::combat_crimewatch::schedule_highsec_criminal_concord_if_needed(
+            (hooks.schedule_highsec_criminal_concord_if_needed)(
                 ctx, spec.char_id, next_ship, next_sys, ctx.now_unix(),
             );
         }
@@ -658,19 +1074,43 @@ pub fn run_post_db_pre_finalize_hooks_sync(
     if spec.emit_system_wide_effect_stop
         && policy_matches(S::SystemWideEffects, trigger, A::EmitDepartingSystemWideEffectsStopAndSyncInfo)
     {
-        emit_departing_system_wide_stops_if_exited(ctx, spec.char_id, departing, exited_space_scene);
+        emit_departing_system_wide_stops_if_exited(
+            ctx,
+            spec.char_id,
+            departing,
+            exited_space_scene,
+            hooks,
+        );
     }
 }
 
-/// Ensures `OnUpdateSystemWideEffectsInfo` is emitted after exiting a space scene even when
-/// `emit_on_session_changed` was skipped (`emit_on_session_changed == false`, empty diff, or `Logout`).
-pub fn run_post_finalize_system_wide_sync(
+/// Executes post-DB / pre-session-finalize registry hooks: `LocalChatMembership`,
+/// `CloakAndTether`, `ConcordResponse`, and departing `SystemWideEffects` stop events.
+pub fn run_post_db_pre_finalize_hooks_sync(
+    ctx: &ServerContext,
+    spec: &SessionTransitionSpec,
+    departing: &DepartingSceneSnapshot,
+    updated_ch: Option<&CharacterRecord>,
+) {
+    run_post_db_pre_finalize_hooks_sync_with_hooks(
+        ctx,
+        spec,
+        departing,
+        updated_ch,
+        crate::default_teardown_hooks(),
+    );
+}
+
+/// Ensures `OnUpdateSystemWideEffectsInfo` is emitted after exiting a space scene using the
+/// supplied [`TeardownHookTable`].
+pub fn run_post_finalize_system_wide_sync_with_hooks(
     ctx: &ServerContext,
     spec: &SessionTransitionSpec,
     departing: &DepartingSceneSnapshot,
     updated_ch: Option<&CharacterRecord>,
     diff: &HashMap<String, (PyRep, PyRep)>,
     emitted_session_changed_to_char: bool,
+    hooks: &TeardownHookTable,
 ) {
     let trigger = TransitionTrigger::from_kind(spec.kind);
     if !spec.emit_system_wide_effect_stop
@@ -698,17 +1138,40 @@ pub fn run_post_finalize_system_wide_sync(
             )
         });
     if !already_synced {
-        crate::services::notify_emitters_tournaments_anomalies::emit_update_system_wide_effects_info(
+        (hooks.emit_update_system_wide_effects_info)(
             ctx, spec.char_id, next_sys_opt, next_in_space,
         );
     }
 }
 
-/// Executes the full declarative `TransitionTrigger::Disconnect` teardown pipeline.
-pub fn run_disconnect_teardown_sync(
+/// Ensures `OnUpdateSystemWideEffectsInfo` is emitted after exiting a space scene even when
+/// `emit_on_session_changed` was skipped (`emit_on_session_changed == false`, empty diff, or `Logout`).
+pub fn run_post_finalize_system_wide_sync(
+    ctx: &ServerContext,
+    spec: &SessionTransitionSpec,
+    departing: &DepartingSceneSnapshot,
+    updated_ch: Option<&CharacterRecord>,
+    diff: &HashMap<String, (PyRep, PyRep)>,
+    emitted_session_changed_to_char: bool,
+) {
+    run_post_finalize_system_wide_sync_with_hooks(
+        ctx,
+        spec,
+        departing,
+        updated_ch,
+        diff,
+        emitted_session_changed_to_char,
+        crate::default_teardown_hooks(),
+    );
+}
+
+/// Executes the full declarative `TransitionTrigger::Disconnect` teardown pipeline using the
+/// supplied [`TeardownHookTable`].
+pub fn run_disconnect_teardown_sync_with_hooks(
     ctx: &ServerContext,
     char_id: i64,
     session_opt: Option<&SessionState>,
+    hooks: &TeardownHookTable,
 ) {
     use TeardownHookAction as A;
     use TeardownSubsystem as S;
@@ -718,15 +1181,13 @@ pub fn run_disconnect_teardown_sync(
 
     let dc = TransitionTrigger::Disconnect;
     if policy_matches(S::TradeSessions, dc, A::CancelOpenTrades) {
-        crate::services::wallet_services_ext::cancel_open_trades_for_character(ctx, char_id);
+        (hooks.cancel_open_trades_for_character)(ctx, char_id);
     }
     if policy_matches(S::SystemWideEffects, dc, A::EmitDepartingSystemWideEffectsStopAndSyncInfo)
         && departing.in_space
     {
-        emit_departing_system_wide_stops_if_exited(ctx, char_id, &departing, true);
-        crate::services::notify_emitters_tournaments_anomalies::emit_update_system_wide_effects_info(
-            ctx, char_id, None, false,
-        );
+        emit_departing_system_wide_stops_if_exited(ctx, char_id, &departing, true, hooks);
+        (hooks.emit_update_system_wide_effects_info)(ctx, char_id, None, false);
     }
     if policy_matches(S::DisconnectPresenceAndControl, dc, A::RunDisconnectPresenceAndControlCleanup)
     {
@@ -736,7 +1197,7 @@ pub fn run_disconnect_teardown_sync(
             && departing.in_space
             && departing.ship_id > 0
         {
-            clear_ship_cloak_and_warp_settle(ctx, &departing);
+            clear_ship_cloak_and_warp_settle(ctx, &departing, hooks);
         }
         if policy_matches(S::SelfDestructTimer, dc, A::AbortSelfDestructTimer)
             && held_ship.is_none()
@@ -752,10 +1213,10 @@ pub fn run_disconnect_teardown_sync(
         {
             prune_alsc_shipping_storage(ctx, char_id);
         }
-        crate::services::character_skills::notify_watchlist_presence(ctx, char_id, false);
-        crate::services::fleet_social::fleet_social_notify::on_character_logout(ctx, char_id);
-        crate::services::fleet_social::fleet_social_notify::handle_character_disconnect(ctx, char_id);
-        crate::services::fleet_social::revoke_xmpp_auth_token(ctx, char_id);
+        (hooks.notify_watchlist_presence)(ctx, char_id, false);
+        (hooks.fleet_social_on_character_logout)(ctx, char_id);
+        (hooks.fleet_social_handle_character_disconnect)(ctx, char_id);
+        (hooks.revoke_xmpp_auth_token)(ctx, char_id);
         if let Ok(mut cn) = ctx.systems.cluster_nodes.write() {
             cn.char_rebased_system_gen.remove(&char_id);
         }
@@ -766,6 +1227,20 @@ pub fn run_disconnect_teardown_sync(
 
     ctx.scanners_superweapons.clear_hacking_session_for_char(char_id);
     ctx.clear_notifications_for_char(char_id);
+}
+
+/// Executes the full declarative `TransitionTrigger::Disconnect` teardown pipeline.
+pub fn run_disconnect_teardown_sync(
+    ctx: &ServerContext,
+    char_id: i64,
+    session_opt: Option<&SessionState>,
+) {
+    run_disconnect_teardown_sync_with_hooks(
+        ctx,
+        char_id,
+        session_opt,
+        crate::default_teardown_hooks(),
+    );
 }
 
 #[cfg(test)]

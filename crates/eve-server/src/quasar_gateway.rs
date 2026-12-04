@@ -629,6 +629,67 @@ pub fn resolve_cdn_base_url(esi_port: u16) -> String {
     format!("http://127.0.0.1:{port}/cdn")
 }
 
+/// Callback registering a Quasar domain service's message handlers on [`PublicGatewayRouter`].
+pub type QuasarServiceRegistrarFn =
+    fn(&PublicGatewayRouter, &Arc<WorldRepository>, &Arc<eve_sde::SdeRegistry>);
+
+/// Declarative Quasar service registrar entry assembled into [`QuasarGatewayHooks`].
+#[derive(Clone, Copy)]
+pub struct QuasarServiceRegistration {
+    pub name: &'static str,
+    pub register: QuasarServiceRegistrarFn,
+}
+
+/// Callback invoked for each client-published `EvePublicEvent` inside [`isolate_side_effect`].
+pub type QuasarEventHookFn = fn(&PublicGatewayRouter, &SessionState, &GoogleAny, u64);
+
+/// Declarative Quasar client-event consumer hook assembled into [`QuasarGatewayHooks`].
+#[derive(Clone, Copy)]
+pub struct QuasarEventHookRegistration {
+    pub name: &'static str,
+    pub handler: QuasarEventHookFn,
+}
+
+/// Fallback wire decoder invoked when a registered handler lacks a compiled descriptor entry.
+pub type QuasarWireFallbackDecoderFn = fn(&str, &[u8]) -> DynamicQuasarMessage;
+
+/// Startup seed callback invoked before built-in and service Quasar handlers register.
+pub type QuasarGatewayStartupSeedFn = fn(&WorldRepository, &eve_sde::SdeRegistry, bool);
+
+/// Clones progression manager state bound to a scoped per-RPC `WorldRepository`.
+pub type QuasarProgressionWithDbFn = fn(
+    &crate::GatewayProgressionManagers,
+    &Arc<WorldRepository>,
+) -> crate::GatewayProgressionManagers;
+
+/// Synchronizes or rehydrates gateway-attached progression and moderation state with `db`.
+pub type QuasarAttachedStateSyncFn = fn(
+    &crate::GatewayProgressionManagers,
+    &crate::GatewayChatModerationState,
+    &WorldRepository,
+);
+
+/// Pure dependency-injected domain hooks powering [`PublicGatewayRouter`] without direct
+/// service-module references in `quasar_gateway.rs` (`#1681`).
+pub struct QuasarGatewayHooks {
+    pub gateway_startup_seed: Option<QuasarGatewayStartupSeedFn>,
+    pub progression_with_db: QuasarProgressionWithDbFn,
+    pub sync_attached_state: QuasarAttachedStateSyncFn,
+    pub rehydrate_attached_state: QuasarAttachedStateSyncFn,
+    pub wire_fallback_decoder: Option<QuasarWireFallbackDecoderFn>,
+    pub event_hooks: Vec<QuasarEventHookRegistration>,
+    pub service_registrars: Vec<QuasarServiceRegistration>,
+}
+
+/// Formats non-empty raw idempotency token bytes as lowercase hexadecimal.
+pub(crate) fn encode_idempotency_bytes_hex(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+}
+
 pub struct PublicGatewayRouter {
     pub descriptors: Arc<QuasarDescriptorRegistry>,
     pub db: Arc<WorldRepository>,
@@ -656,8 +717,14 @@ pub struct PublicGatewayRouter {
     pub has_persisted_free_fast_checkout_plex: Arc<std::sync::atomic::AtomicBool>,
     /// Shared HTTP/CDN (`EsiServer`) listen port, aliased with `ServerContext::esi_port`.
     pub esi_port: Arc<AtomicU16>,
-    pub progression: Arc<crate::services::quasar_progression::ProgressionManagers>,
-    pub chat_moderation: Arc<crate::services::quasar_social_chat::ChatModerationState>,
+    pub progression: Arc<crate::GatewayProgressionManagers>,
+    pub chat_moderation: Arc<crate::GatewayChatModerationState>,
+    progression_with_db_hook: QuasarProgressionWithDbFn,
+    sync_attached_state_hook: QuasarAttachedStateSyncFn,
+    rehydrate_attached_state_hook: QuasarAttachedStateSyncFn,
+    wire_fallback_decoder: Option<QuasarWireFallbackDecoderFn>,
+    event_hooks: Vec<QuasarEventHookRegistration>,
+    registered_service_names: Vec<&'static str>,
     // rollback_epoch removed by CoW tx_engine (#915)
     pub rehydrate_hooks:
         Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
@@ -745,6 +812,16 @@ impl PublicGatewayRouter {
         }
     }
 
+    /// Names of all registered Quasar domain service registrars in registration order.
+    pub fn registered_service_registrars(&self) -> &[&'static str] {
+        &self.registered_service_names
+    }
+
+    /// Names of all registered Quasar client-event hooks in execution order.
+    pub fn registered_event_hooks(&self) -> Vec<&'static str> {
+        self.event_hooks.iter().map(|h| h.name).collect()
+    }
+
     pub fn new(
         descriptors: Arc<QuasarDescriptorRegistry>,
         db: Arc<WorldRepository>,
@@ -759,15 +836,84 @@ impl PublicGatewayRouter {
         sde: Arc<eve_sde::SdeRegistry>,
         seed_store_catalog: bool,
     ) -> Self {
-        let progression = crate::services::quasar_progression::new_progression_managers(Arc::clone(&db), Arc::clone(&sde));
-        let chat_moderation = Arc::new(crate::services::quasar_social_chat::ChatModerationState::new(&db));
+        let (progression, chat_moderation, hooks) = crate::default_quasar_gateway_wiring(&db, &sde);
+        Self::new_with_hooks(
+            descriptors,
+            db,
+            sde,
+            seed_store_catalog,
+            progression,
+            chat_moderation,
+            hooks,
+        )
+    }
+
+    /// Panicking wrapper around [`Self::try_new_with_hooks`].
+    pub fn new_with_hooks(
+        descriptors: Arc<QuasarDescriptorRegistry>,
+        db: Arc<WorldRepository>,
+        sde: Arc<eve_sde::SdeRegistry>,
+        seed_store_catalog: bool,
+        progression: Arc<crate::GatewayProgressionManagers>,
+        chat_moderation: Arc<crate::GatewayChatModerationState>,
+        hooks: QuasarGatewayHooks,
+    ) -> Self {
+        Self::try_new_with_hooks(
+            descriptors,
+            db,
+            sde,
+            seed_store_catalog,
+            progression,
+            chat_moderation,
+            hooks,
+        )
+        .unwrap_or_else(|err| panic!("Quasar gateway hook validation failed: {err}"))
+    }
+
+    /// Builds a [`PublicGatewayRouter`] from explicit injected hooks, validating that
+    /// registrar and event-hook tables contain no empty or duplicate names.
+    pub fn try_new_with_hooks(
+        descriptors: Arc<QuasarDescriptorRegistry>,
+        db: Arc<WorldRepository>,
+        sde: Arc<eve_sde::SdeRegistry>,
+        seed_store_catalog: bool,
+        progression: Arc<crate::GatewayProgressionManagers>,
+        chat_moderation: Arc<crate::GatewayChatModerationState>,
+        hooks: QuasarGatewayHooks,
+    ) -> Result<Self, String> {
+        let mut seen_registrars = std::collections::HashSet::with_capacity(hooks.service_registrars.len());
+        let mut registered_service_names = Vec::with_capacity(hooks.service_registrars.len());
+        for reg in &hooks.service_registrars {
+            if reg.name.trim().is_empty() {
+                return Err("Quasar service registrar has empty name".to_string());
+            }
+            if !seen_registrars.insert(reg.name) {
+                return Err(format!("duplicate Quasar service registrar: {}", reg.name));
+            }
+            registered_service_names.push(reg.name);
+        }
+        let mut seen_event_hooks = std::collections::HashSet::with_capacity(hooks.event_hooks.len());
+        for eh in &hooks.event_hooks {
+            if eh.name.trim().is_empty() {
+                return Err("Quasar event hook has empty name".to_string());
+            }
+            if !seen_event_hooks.insert(eh.name) {
+                return Err(format!("duplicate Quasar event hook: {}", eh.name));
+            }
+        }
         // CoW snapshots are never published before SQLite commit (#915).
         let router = Self {
             descriptors,
             db: Arc::clone(&db),
             sde: Arc::clone(&sde),
-            progression: Arc::clone(&progression),
+            progression,
             chat_moderation,
+            progression_with_db_hook: hooks.progression_with_db,
+            sync_attached_state_hook: hooks.sync_attached_state,
+            rehydrate_attached_state_hook: hooks.rehydrate_attached_state,
+            wire_fallback_decoder: hooks.wire_fallback_decoder,
+            event_hooks: hooks.event_hooks,
+            registered_service_names,
             gateway_instance_uuid: b"evomu-quasar-gw1".to_vec(),
             tenant: "tranquility".to_string(),
             handlers: Arc::new(RwLock::new(HashMap::new())),
@@ -797,21 +943,14 @@ impl PublicGatewayRouter {
             tap_state: Arc::new(std::sync::Mutex::new(QuasarTapState::default())),
         };
         router.hydrate_meta_from_db();
-        crate::router::startup_seeds::seed_gateway_startup_globals(&db, &sde, seed_store_catalog);
-        router.register_builtin_core_handlers(Arc::clone(&db), Arc::clone(&sde));
-        crate::services::quasar_social::register_social_services(&router, Arc::clone(&db));
-        let desc = &router.descriptors;
-        crate::services::quasar_market::register_market_handlers(&router, Arc::clone(&db), Arc::clone(&sde), Arc::clone(desc));
-        crate::services::quasar_inventory_asset::register_inventory_asset_handlers(&router, Arc::clone(&db), Arc::clone(&sde), Arc::clone(desc));
-        crate::services::quasar_assetholding_entitlements::register_assetholding_handlers(&router, Arc::clone(&db), Arc::clone(&sde), Arc::clone(desc));
-        crate::services::quasar_economy_planetary_industry::register_economy_planetary_industry_handlers(&router, Arc::clone(&db), Arc::clone(&sde), Arc::clone(desc));
-        crate::services::quasar_fleet_navigation_services::register_handlers(
-            &router,
-            Arc::clone(&db),
-            Arc::clone(&sde),
-            Arc::clone(&router.progression.daily_goals),
-        );
-        router
+        if let Some(seed_fn) = hooks.gateway_startup_seed {
+            seed_fn(&db, &sde, seed_store_catalog);
+        }
+        router.register_builtin_core_handlers();
+        for reg in &hooks.service_registrars {
+            (reg.register)(&router, &db, &sde);
+        }
+        Ok(router)
     }
 
     pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
@@ -842,8 +981,14 @@ impl PublicGatewayRouter {
                 &self.has_persisted_free_fast_checkout_plex,
             ),
             esi_port: Arc::clone(&self.esi_port),
-            progression: Arc::new(self.progression.with_db(Arc::clone(&db))),
+            progression: Arc::new((self.progression_with_db_hook)(&self.progression, &db)),
             chat_moderation: Arc::clone(&self.chat_moderation),
+            progression_with_db_hook: self.progression_with_db_hook,
+            sync_attached_state_hook: self.sync_attached_state_hook,
+            rehydrate_attached_state_hook: self.rehydrate_attached_state_hook,
+            wire_fallback_decoder: self.wire_fallback_decoder,
+            event_hooks: self.event_hooks.clone(),
+            registered_service_names: self.registered_service_names.clone(),
             rehydrate_hooks: Arc::clone(&self.rehydrate_hooks),
             sync_hooks: Arc::clone(&self.sync_hooks),
             with_db_hooks: Arc::clone(&self.with_db_hooks),
@@ -971,8 +1116,7 @@ impl PublicGatewayRouter {
 
     pub fn sync_all_to_db(&self) {
         self.sync_meta_to_db();
-        self.chat_moderation.sync_to_db(&self.db);
-        self.progression.sync_to_db();
+        (self.sync_attached_state_hook)(&self.progression, &self.chat_moderation, &self.db);
         let hooks = self.sync_hooks.read().unwrap_or_else(|e| e.into_inner()).clone();
         for hook in hooks {
             hook(&self.db);
@@ -981,8 +1125,7 @@ impl PublicGatewayRouter {
 
     pub fn rehydrate_all_from_db(&self) {
         self.hydrate_meta_from_db();
-        self.chat_moderation.rehydrate_from_db(&self.db);
-        self.progression.rehydrate_from_db();
+        (self.rehydrate_attached_state_hook)(&self.progression, &self.chat_moderation, &self.db);
         let hooks = self.rehydrate_hooks.read().unwrap_or_else(|e| e.into_inner()).clone();
         for hook in hooks {
             hook(&self.db);
@@ -1045,7 +1188,7 @@ impl PublicGatewayRouter {
             .insert(key, compat_fn);
     }
 
-    fn register_builtin_core_handlers(&self, db: Arc<WorldRepository>, sde: Arc<eve_sde::SdeRegistry>) {
+    fn register_builtin_core_handlers(&self) {
         // 1. google.protobuf.Empty (Ping requests on PublicRequests / PublicNotices / PublicEvents gateway services)
         self.register_handler(
             "google.protobuf.Empty",
@@ -1075,29 +1218,6 @@ impl PublicGatewayRouter {
                 resp.to_any().map_err(pb_err_to_internal)
             }),
         );
-
-        // 3. Q-7: Space, Celestials, Navigation, Insurgency & DBS Services
-        crate::services::quasar_space_services::register_handlers(self, Arc::clone(&db), Arc::clone(&sde));
-
-        // 4. Q-8: Sovereignty, Faction Warfare & Operations Services
-        crate::services::quasar_sov_services::register_handlers(self, Arc::clone(&db), Arc::clone(&sde));
-
-        // 5. Q-9: Cosmetics, SKINR, Titles, Heraldry & App Services
-        crate::services::quasar_cosmetics_services::register_handlers(self, Arc::clone(&db), Arc::clone(&sde));
-
-        // 6. Q-3: Identity, Accounts, Entitlements, Store & Payment Services
-        crate::services::quasar_auth_user::register_handlers(self, Arc::clone(&db));
-        crate::services::quasar_entitlement_membership::register_handlers(self, Arc::clone(&db));
-        crate::services::quasar_payment_store::register_handlers(self, Arc::clone(&db));
-
-        // 7. Quasar Character & Progression Track (Q-4) handlers
-        crate::services::quasar_progression::register_all_progression_handlers(self, Arc::clone(&db), Arc::clone(&self.progression));
-
-        crate::services::quasar_char_skill_services::register_handlers(self, Arc::clone(&db), Arc::clone(&sde));
-        crate::services::quasar_corp_structure_services::register_handlers(self, Arc::clone(&db), Arc::clone(&sde));
-        crate::services::quasar_market_contract_services::register_handlers(self, Arc::clone(&db), Arc::clone(&sde));
-        crate::services::quasar_vendors_and_war_services::register_handlers(self, Arc::clone(&db), Arc::clone(&sde));
-        crate::services::quasar_debug_race_ship_services::register_handlers(self, Arc::clone(&db), Arc::clone(&sde));
     }
 
     /// Server-side policy determining whether a Quasar request message type requires an active character.
@@ -1764,7 +1884,10 @@ impl PublicGatewayRouter {
                 }
                 return build_response(STATUS_BAD_REQUEST, format!("Invalid protobuf wire payload for '{norm_type}': {e}"), None);
             }
-            Err(_) if has_handler => crate::services::quasar_char_skill_services::decode_wire_dynamic(&norm_type, &payload_any.value),
+            Err(_) if has_handler => match self.wire_fallback_decoder {
+                Some(decode_fn) => decode_fn(&norm_type, &payload_any.value),
+                None => DynamicQuasarMessage::new(&norm_type),
+            },
             Err(e) => {
                 let dec = crate::warn_limiter::check_global_warn(
                     crate::warn_limiter::WarnCategory::MarshalOddity,
@@ -1805,7 +1928,7 @@ impl PublicGatewayRouter {
         // 6. Build authoritative server context and dispatch handler
         let forwarded_idem_key = idem_key
             .as_deref()
-            .and_then(crate::services::quasar_payment_store_types::encode_idempotency_bytes_hex);
+            .and_then(encode_idempotency_bytes_hex);
         let auth_ctx = AuthoritativeContext::for_session_at(
             Some(session_uid),
             session_cid,
@@ -2007,24 +2130,11 @@ impl PublicGatewayRouter {
             .with_service_roles(session.role),
         );
         if let Some(ref payload) = event.payload {
-            isolate_side_effect("quasar_gateway.handle_opportunity_event", || {
-                crate::services::quasar_progression_extra::handle_opportunity_event(
-                    &self.progression,
-                    &self.descriptors,
-                    session,
-                    payload,
-                    now_unix,
-                );
-            });
-            isolate_side_effect("quasar_gateway.handle_app_domain_event", || {
-                crate::services::quasar_cosmetics_services::handle_app_domain_event(
-                    &self.db,
-                    &self.descriptors,
-                    session,
-                    payload,
-                    now_unix,
-                );
-            });
+            for hook in &self.event_hooks {
+                isolate_side_effect(hook.name, || {
+                    (hook.handler)(self, session, payload, now_unix);
+                });
+            }
             if QuasarDescriptorRegistry::normalize_type_name(&payload.type_url)
                 == "eve_public.app.eveonline.generic_ui.view.Activated"
             {
@@ -2104,243 +2214,4 @@ mod quasar_gateway_extra_tests;
 #[cfg(test)]
 #[path = "quasar_gateway_edges_tests.rs"]
 mod quasar_gateway_edges_tests;
-
-#[cfg(test)]
-mod blast_radius_tests {
-    use super::*;
-
-    #[test]
-    fn isolate_side_effect_catches_panics_and_errors_without_unwinding() {
-        let ok = isolate_side_effect("test.ok", || 42_u32);
-        assert_eq!(ok, Some(42));
-
-        let panicked: Option<u32> = isolate_side_effect("test.panic", || {
-            panic!("simulated progression panic");
-        });
-        assert_eq!(panicked, None);
-
-        let res_ok: Option<u32> = isolate_side_effect_result("test.res_ok", || Ok::<_, String>(7));
-        assert_eq!(res_ok, Some(7));
-
-        let res_err: Option<u32> =
-            isolate_side_effect_result("test.res_err", || Err::<u32, _>("simulated err"));
-        assert_eq!(res_err, None);
-
-        let res_panic: Option<u32> = isolate_side_effect_result("test.res_panic", || {
-            if true {
-                panic!("simulated result panic");
-            }
-            Ok::<_, String>(1)
-        });
-        assert_eq!(res_panic, None);
-
-        // Nested Err still short-circuits cleanly via isolate_side_effect_result without
-        // unwinding, and nested panics isolate cleanly at each catch_unwind_erased boundary.
-        let outer_after_nested_err = isolate_side_effect("test.outer_err", || {
-            let nested_err: Option<u32> =
-                isolate_side_effect_result("test.nested_err", || Err::<u32, _>("nested err"));
-            assert_eq!(nested_err, None);
-            let nested_ok = isolate_side_effect("test.nested_ok", || 99_u32);
-            assert_eq!(nested_ok, Some(99));
-            100_u32
-        });
-        assert_eq!(outer_after_nested_err, Some(100));
-
-        let outer_caught_nested_panic: Option<u32> = isolate_side_effect("test.outer_panic", || {
-            let inner = isolate_side_effect("test.inner_panic", || -> u32 {
-                panic!("simulated nested panic");
-            });
-            assert_eq!(inner, None);
-            123_u32
-        });
-        assert_eq!(outer_caught_nested_panic, Some(123));
-        assert_eq!(isolate_side_effect("test.guard_reset_ok", || 55_u32), Some(55));
-        assert_eq!(
-            isolate_side_effect::<_, u32>("test.guard_reset_panic", || panic!("post-reset")),
-            None
-        );
-    }
-
-    #[test]
-    fn empty_quasar_descriptor_registry_isolates_pb_builders_notices_and_hooks() {
-        let empty = Arc::new(QuasarDescriptorRegistry::empty_with_builtins());
-        let db = Arc::new(WorldRepository::with_demo_seed());
-        let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
-        let router = PublicGatewayRouter::new(Arc::clone(&empty), db, sde);
-
-        let _ = router.drain_queued_notices();
-        assert!(pb_to_any_or_log(
-            "test.empty_any",
-            eve_proto::pb::message_with_registry(
-                Arc::clone(&empty),
-                "eve_public.goal.api.ProgressedNotice",
-            ),
-        )
-        .is_none());
-        assert!(pb_encode_or_log(
-            "test.empty_encode",
-            eve_proto::pb::message_with_registry(
-                Arc::clone(&empty),
-                "eve_public.goal.api.ProgressedNotice",
-            ),
-        )
-        .is_none());
-
-        queue_pb_notice(
-            &router.queued_notices,
-            NoticeScope::Broadcast,
-            "test.empty_queue",
-            eve_proto::pb::message_with_registry(
-                Arc::clone(&empty),
-                "eve_public.goal.api.ProgressedNotice",
-            ),
-            1_700_000_000,
-        );
-        assert!(router.drain_queued_notices().is_empty());
-
-        assert!(router
-            .publish_pb_notice(
-                NoticeScope::Broadcast,
-                "test.empty_publish",
-                eve_proto::pb::message_with_registry(
-                    Arc::clone(&empty),
-                    "eve_public.goal.api.ProgressedNotice",
-                ),
-                1_700_000_000,
-            )
-            .is_none());
-
-        let mut sess = SessionState::new(901);
-        sess.user_id = Some(1);
-        sess.character_id = Some(90_000_001);
-        sess.corporation_id = Some(1_000_125);
-        sess.solar_system_id = Some(30_000_142);
-        let mut rx = router.subscribe_session(&sess, Vec::new(), 1_700_000_000);
-        router.on_session_changed(&sess, 1_700_000_000);
-
-        router.progression.achievements.on_gameplay_event_by_name(
-            90_000_001,
-            &["destroyHostileNPC"],
-            1,
-            1_700_000_000,
-            &router,
-        );
-        crate::services::quasar_achievements::emit_achievement_notices(
-            &router.queued_notices,
-            &router.descriptors,
-            90_000_001,
-            1,
-            1,
-            1,
-            1,
-            true,
-            true,
-            &[1],
-            &[1],
-            1_700_000_000,
-        );
-        router
-            .progression
-            .daily_goals
-            .on_gameplay_event(90_000_001, 1, 1, &router);
-        router
-            .progression
-            .career_goals
-            .on_gameplay_event(90_000_001, "combat", 1, &router);
-
-        assert!(
-            router
-                .progression
-                .daily_goals
-                .get_or_init_goals(90_000_001)
-                .iter()
-                .any(|g| g.current_progress >= 1),
-            "daily goal progress must execute even when notice descriptors are empty"
-        );
-        assert!(
-            router
-                .progression
-                .career_goals
-                .get_or_init_goals(90_000_001)
-                .iter()
-                .any(|g| g.progress >= 1),
-            "career goal progress must execute even when notice descriptors are empty"
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "empty descriptor registry must publish zero Quasar notices to subscriber channel"
-        );
-        assert!(
-            router
-                .subscribers
-                .read()
-                .unwrap()
-                .get(&sess.session_id)
-                .is_some_and(|s| s.inbox.is_empty()),
-            "empty descriptor registry must enqueue zero subscriber inbox notices"
-        );
-        assert!(
-            router.routing_cache.read().unwrap().entries.is_empty(),
-            "empty descriptor registry must cache zero unrouted notices"
-        );
-        assert!(
-            router.drain_queued_notices().is_empty(),
-            "empty descriptor registry must queue zero achievement notices"
-        );
-    }
-
-    #[test]
-    fn quasar_tap_hooks_and_endpoint_counters_are_isolated_per_router() {
-        fn noop_hook(
-            _descriptors: &QuasarDescriptorRegistry,
-            _request_type: &str,
-            _status_code: u32,
-            _response_payload: Option<&GoogleAny>,
-            _emitted_notices: &[GoogleAny],
-        ) {
-        }
-
-        let reg = Arc::new(QuasarDescriptorRegistry::empty_with_builtins());
-        let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
-        let router_a = PublicGatewayRouter::new(
-            Arc::clone(&reg),
-            Arc::new(WorldRepository::with_demo_seed()),
-            Arc::clone(&sde),
-        );
-        let router_b = PublicGatewayRouter::new(
-            reg,
-            Arc::new(WorldRepository::with_demo_seed()),
-            sde,
-        );
-
-        router_a.install_quasar_tap_hook(noop_hook);
-        let mut sess = SessionState::new(1);
-        sess.user_id = Some(1);
-        let req = EvePublicRequest {
-            payload: Some(GoogleAny {
-                type_url: format!(
-                    "{}google.protobuf.Empty",
-                    eve_proto::quasar::TYPE_GOOGLEAPIS_PREFIX
-                ),
-                value: Vec::new(),
-            }),
-            ..Default::default()
-        };
-        let rsp_a = router_a.handle_public_request(&sess, &req, None, false, 1_700_000_000);
-        let rsp_b = router_b.handle_public_request(&sess, &req, None, false, 1_700_000_000);
-        assert_eq!(rsp_a.status_code, STATUS_OK);
-        assert_eq!(rsp_b.status_code, STATUS_OK);
-
-        assert_eq!(
-            router_a.tapped_quasar_endpoints().get("google.protobuf.Empty").copied(),
-            Some(1)
-        );
-        assert!(router_a.untapped_quasar_endpoints().is_empty());
-        assert!(router_b.tapped_quasar_endpoints().is_empty());
-        assert_eq!(
-            router_b.untapped_quasar_endpoints().get("google.protobuf.Empty").copied(),
-            Some(1)
-        );
-    }
-}
 

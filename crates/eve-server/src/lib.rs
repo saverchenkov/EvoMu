@@ -36,6 +36,52 @@ pub mod warn_limiter;
 
 pub use services::inventory_fitting::{dna_to_fitting, fitting_to_dna, saved_fitting_to_dna};
 
+pub(crate) use services::runtime_hooks::{
+    GatewayChatModerationState, GatewayProgressionManagers,
+};
+
+#[inline]
+pub(crate) fn default_quasar_gateway_wiring(
+    db: &std::sync::Arc<eve_db::WorldRepository>,
+    sde: &std::sync::Arc<eve_sde::SdeRegistry>,
+) -> (
+    std::sync::Arc<GatewayProgressionManagers>,
+    std::sync::Arc<GatewayChatModerationState>,
+    quasar_gateway::QuasarGatewayHooks,
+) {
+    services::runtime_hooks::default_quasar_gateway_wiring(db, sde)
+}
+
+#[inline]
+pub(crate) fn default_gateway_startup_seeds(
+) -> &'static [router::startup_seeds::GatewayStartupSeedEntry] {
+    services::runtime_hooks::DEFAULT_GATEWAY_STARTUP_SEEDS
+}
+
+#[inline]
+pub(crate) fn default_startup_global_seeds(
+) -> &'static [router::startup_seeds::StartupGlobalSeedEntry] {
+    services::runtime_hooks::DEFAULT_STARTUP_GLOBAL_SEEDS
+}
+
+#[inline]
+pub(crate) fn default_special_site_global_seeds(
+) -> &'static [router::startup_seeds::SpecialSiteGlobalSeedEntry] {
+    services::runtime_hooks::DEFAULT_SPECIAL_SITE_GLOBAL_SEEDS
+}
+
+#[cfg(any(test, feature = "testkit"))]
+#[inline]
+pub(crate) fn default_special_sites_fixture_hooks(
+) -> &'static router::startup_seeds::SpecialSitesFixtureHooks {
+    &services::runtime_hooks::DEFAULT_SPECIAL_SITES_FIXTURE_HOOKS
+}
+
+#[inline]
+pub(crate) fn default_teardown_hooks() -> &'static router::teardown_registry::TeardownHookTable {
+    &services::runtime_hooks::DEFAULT_TEARDOWN_HOOKS
+}
+
 #[cfg(any(test, feature = "testkit"))]
 pub mod probe_test_helpers;
 

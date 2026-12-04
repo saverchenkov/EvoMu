@@ -161,13 +161,7 @@ pub(crate) fn store_purchase_error_to_quasar(err: StorePurchaseError) -> (u32, S
     }
 }
 
-pub(crate) fn encode_idempotency_bytes_hex(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
-        None
-    } else {
-        Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-    }
-}
+pub(crate) use crate::quasar_gateway::encode_idempotency_bytes_hex;
 
 pub(crate) fn extract_quasar_store_idempotency_key(
     dyn_msg: &DynamicQuasarMessage,
