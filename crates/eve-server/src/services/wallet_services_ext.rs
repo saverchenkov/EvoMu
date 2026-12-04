@@ -8,7 +8,7 @@ use crate::router::{BoundObjectEntry, NotificationTarget, ServerContext};
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 pub use crate::services::hypernet_raffle_ops::{
     ALLOWED_RAFFLE_SIZES, HYPERCORE_TYPE_ID, RAFFLE_DURATION_SECS, RaffleStateRecord,
@@ -23,26 +23,10 @@ fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CorpBillRecord {
-    pub bill_id: i64,
-    pub bill_type_id: i64,
-    pub debtor_id: i64,
-    pub creditor_id: i64,
-    pub amount_cents: i64,
-    pub due_unix: u64,
-    pub interest: f64,
-    pub external_id: i64,
-    pub external_id2: i64,
-    pub paid: bool,
-    pub paid_by_division: Option<u16>,
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct CorpAutoPaySettings {
-    pub division_id: u16,
-    pub enabled_bill_types: BTreeMap<i64, bool>,
-}
+pub use crate::services::serverops_cluster::{CorpAutoPaySettings, CorpBillRecord};
+pub(super) use crate::services::serverops_cluster::bill_note_id;
+#[cfg(test)]
+pub(super) use crate::services::serverops_cluster::autopay_note_id;
 
 pub use super::inventory_bound::{initiate_trade_session, TradeSessionState};
 pub(crate) use super::inventory_bound::trade_note_id;
@@ -113,14 +97,6 @@ pub fn cancel_open_trades_for_character(ctx: &ServerContext, char_id: i64) {
         .db
         .with_mut_snapshot(|snap| cancel_open_trades_for_character_in_snap(snap, char_id));
     notify_cancelled_trades(ctx, &cancelled);
-}
-
-pub(super) fn bill_note_id(bill_id: i64) -> i64 {
-    -(7_100_000_000_000_i64.saturating_add(bill_id.abs()))
-}
-
-pub(super) fn autopay_note_id(corp_id: i64) -> i64 {
-    -(7_200_000_000_000_i64.saturating_add(corp_id.abs()))
 }
 
 /// Builds a string-keyed `PyRep::Dict` matching the VGS `storeManager` JSON wire contract.

@@ -22,6 +22,18 @@ use std::sync::Arc;
 
 pub use eve_db::QuasarAclRecord;
 
+/// Computes the Activity Defense Multiplier (ADM) from military, industrial, and strategic indices.
+///
+/// Formula: ADM = 1.0 + mil_bonus + ind_bonus + strat_bonus, clamped between 1.0 and 6.0.
+pub fn calculate_adm(mil_idx: u8, ind_idx: u8, strat_idx: u8) -> f64 {
+    const MIL_IND_BONUS: [f64; 6] = [0.0, 0.6, 1.2, 1.7, 2.1, 2.5];
+    const STRAT_BONUS: [f64; 6] = [0.0, 0.4, 0.6, 0.8, 0.9, 1.0];
+    let mil_b = MIL_IND_BONUS[usize::from(mil_idx.min(5))];
+    let ind_b = MIL_IND_BONUS[usize::from(ind_idx.min(5))];
+    let strat_b = STRAT_BONUS[usize::from(strat_idx.min(5))];
+    ((1.0 + mil_b + ind_b + strat_b).clamp(1.0, 6.0) * 10.0).round() / 10.0
+}
+
 fn load_or_seed_acls(db: &WorldRepository) -> Vec<QuasarAclRecord> {
     db.with_mut_snapshot(|snap| {
         if let Some(records) = snap.quasar_commerce.acl_registry.as_ref() {
@@ -507,7 +519,7 @@ pub fn register_handlers(
                 snap.system_states
                     .get(&sys_id)
                     .map(|st| {
-                        let adm = crate::services::sov_services::calculate_adm(
+                        let adm = calculate_adm(
                             st.military_index,
                             st.industrial_index,
                             st.strategic_index,

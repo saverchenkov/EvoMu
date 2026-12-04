@@ -24,13 +24,13 @@ pub(crate) use contracts_service_ops::{
     is_corp_contract_flag, is_item_in_asset_safety_wrap, is_valid_contract_location,
     lazy_resolve_expired_and_notify, lookup_contract_idempotency,
     parse_contract_availability, parse_contract_idempotency_key, parse_item_ids,
-    parse_requested_items, push_contract_party_chars, resolve_caller_alliance_in_snap,
+    parse_requested_items, resolve_caller_alliance_in_snap,
     resolve_caller_corp_in_snap, resolve_caller_ship_in_snap, resolve_caller_station_in_snap,
     store_contract_idempotency, unix_to_contract_filetime,
 };
 
 use crate::domain::market_acl::ContractAvailability;
-use crate::router::{NotificationTarget, RpcArgs, ServerContext};
+use crate::router::{RpcArgs, ServerContext};
 use eve_db::{ContractRecord, InventoryFlag, InventoryItemRecord, IskCents, TypeId};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ItemQty, PyRep};
@@ -1987,92 +1987,7 @@ pub fn handle(
 
 pub use crate::services::inventory_fitting::fitting_saved_multifit::break_courier_plastic_wrap;
 
-/// Resolves all due expired contracts (`Outstanding` / `InProgress` with `expiration_unix <= now_unix`)
-/// and emits `OnContractExpired`, `OnContractFailed`, `OnContractCompleted`, `OnAccountChange`, and
-/// `OnItemChange` notifications to all affected parties (`#736`).
-pub fn sweep_expired_contracts_and_notify(ctx: &ServerContext, now_unix: u64) -> usize {
-    let has_due = ctx.db.with_snapshot(|snap| {
-        snap.contracts.values().any(|c| {
-            matches!(c.status.as_str(), "Outstanding" | "InProgress")
-                && c.expiration_unix > 0
-                && c.expiration_unix <= now_unix
-        })
-    });
-    if !has_due {
-        return 0;
-    }
-
-    struct ContractNotifyBatch {
-        contract_events: Vec<(i64, &'static str, i64)>,
-        resolved_count: usize,
-    }
-
-    let batch = ctx.db.with_mut_snapshot(|snap| {
-        let mut due_ids: Vec<i64> = snap
-            .contracts
-            .values()
-            .filter(|c| {
-                matches!(c.status.as_str(), "Outstanding" | "InProgress")
-                    && c.expiration_unix > 0
-                    && c.expiration_unix <= now_unix
-            })
-            .map(|c| c.contract_id)
-            .collect();
-        due_ids.sort_unstable();
-
-        let mut contract_events = Vec::new();
-        let mut resolved_count = 0_usize;
-
-        for cid in due_ids {
-            let Some(c_before) = snap.contracts.get(&cid).cloned() else {
-                continue;
-            };
-            let Some(new_status) = snap.resolve_expired_contract(cid, now_unix) else {
-                continue;
-            };
-            resolved_count += 1;
-
-            let event_name = match new_status {
-                "Failed" => "OnContractFailed",
-                "Completed" => "OnContractCompleted",
-                _ => "OnContractCacheCleared",
-            };
-            let mut party_targets = Vec::new();
-            if c_before.issuer_id > 0 {
-                party_targets.push(c_before.issuer_id);
-            }
-            if let Some(aid) = c_before.acceptor_id {
-                push_contract_party_chars(snap, aid, &mut party_targets);
-            }
-            if new_status == "Completed" {
-                if let Some(bid) = c_before.current_bidder_id {
-                    push_contract_party_chars(snap, bid, &mut party_targets);
-                }
-            }
-            for target_id in party_targets {
-                contract_events.push((target_id, event_name, cid));
-            }
-        }
-
-        ContractNotifyBatch {
-            contract_events,
-            resolved_count,
-        }
-    });
-
-    for (target_char, event_name, cid) in batch.contract_events {
-        if event_name == "OnContractCacheCleared" {
-            ctx.emit_typed(
-                NotificationTarget::Character(target_char),
-                crate::router::notify_registry::OnContractCacheCleared,
-            );
-        } else {
-            notify_contract(ctx, target_char, event_name, cid);
-        }
-    }
-
-    batch.resolved_count
-}
+pub use crate::services::serverops_cluster::sweep_expired_contracts_and_notify;
 
 use crate::router::rpc_registry::{
     rpc_entry, rpc_entry_with_caller, RpcCallerClass, RpcDispatchHandler, RpcEntry,

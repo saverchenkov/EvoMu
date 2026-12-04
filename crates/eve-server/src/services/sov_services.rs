@@ -138,17 +138,7 @@ pub fn read_sov_runtime<R>(ctx: &ServerContext, f: impl FnOnce(&SovRuntimeState)
     ctx.db.with_snapshot(|snap| f(&snap.sov_runtime))
 }
 
-/// Computes the Activity Defense Multiplier (ADM) from military, industrial, and strategic indices.
-///
-/// Formula: ADM = 1.0 + mil_bonus + ind_bonus + strat_bonus, clamped between 1.0 and 6.0.
-pub fn calculate_adm(mil_idx: u8, ind_idx: u8, strat_idx: u8) -> f64 {
-    const MIL_IND_BONUS: [f64; 6] = [0.0, 0.6, 1.2, 1.7, 2.1, 2.5];
-    const STRAT_BONUS: [f64; 6] = [0.0, 0.4, 0.6, 0.8, 0.9, 1.0];
-    let mil_b = MIL_IND_BONUS[usize::from(mil_idx.min(5))];
-    let ind_b = MIL_IND_BONUS[usize::from(ind_idx.min(5))];
-    let strat_b = STRAT_BONUS[usize::from(strat_idx.min(5))];
-    ((1.0 + mil_b + ind_b + strat_b).clamp(1.0, 6.0) * 10.0).round() / 10.0
-}
+pub use crate::services::quasar_char_skill_services::calculate_adm;
 
 /// Scales base entosis capture duration by ADM.
 pub fn scale_entosis_capture_seconds(base_seconds: u64, adm: f64) -> u64 {
@@ -353,15 +343,7 @@ pub fn emit_sov_structures_updated(ctx: &ServerContext, sys_id: u32, changed_ids
     });
 }
 
-/// Broadcasts `OnSolarSystemDevIndexChanged` notification (single solarsystemID payload matching V24 client expectation).
-pub fn emit_dev_index_changed(ctx: &ServerContext, sys_id: u32) {
-    ctx.emit_typed(
-        NotificationTarget::SolarSystem(sys_id),
-        crate::router::notify_registry::OnSolarSystemDevIndexChanged {
-            solar_system_id: i64::from(sys_id),
-        },
-    );
-}
+pub use crate::services::serverops_cluster::emit_dev_index_changed;
 
 /// Marks a Skyhook as hackable and emits `OnSkyhookCanBeHacked`.
 pub fn emit_skyhook_can_be_hacked(ctx: &ServerContext, sys_id: u32, skyhook_id: i64) {

@@ -5,7 +5,7 @@
 
 use super::{contract_legacy_bid_div, rpc_err};
 use crate::domain::market_acl::ContractAvailability;
-use crate::router::{NotificationTarget, RpcArgs, ServerContext};
+use crate::router::{RpcArgs, ServerContext};
 use eve_db::{ContractRecord, InventoryFlag, IskCents, TypeId, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -233,99 +233,8 @@ pub(crate) fn cleanup_character_contracts_for_biomass_in_snap(
     Ok(())
 }
 
-pub fn notify_contract(ctx: &ServerContext, char_id: i64, event: &str, cid: i64) {
-    match event {
-        "OnContractCreated" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractCreated,
-            );
-        }
-        "OnContractAssigned" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractAssigned { contract_id: cid },
-            );
-        }
-        "OnContractAccepted" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractAccepted { contract_id: cid },
-            );
-        }
-        "OnContractCompleted" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractCompleted { contract_id: cid },
-            );
-        }
-        "OnContractOutbid" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractOutbid { contract_id: cid },
-            );
-        }
-        "OnContractBuyout" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractBuyout { contract_id: cid },
-            );
-        }
-        "OnContractFailed" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractFailed { contract_id: cid },
-            );
-        }
-        "OnContractRejected" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractRejected { contract_id: cid },
-            );
-        }
-        "OnShowContract" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnShowContract { contract_id: cid },
-            );
-        }
-        "OnContractCacheCleared" => {
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnContractCacheCleared,
-            );
-        }
-        other => {
-            debug_assert!(false, "unhandled contract notification event: {other}");
-        }
-    }
-}
-
-pub(crate) fn push_contract_party_chars(
-    snap: &WorldStateSnapshot,
-    entity_id: i64,
-    out: &mut Vec<i64>,
-) {
-    if entity_id <= 0 {
-        return;
-    }
-    if snap.characters.contains_key(&entity_id) {
-        if !out.contains(&entity_id) {
-            out.push(entity_id);
-        }
-    } else if let Some(corp) = snap.corporations.get(&entity_id) {
-        for &cid in &corp.members {
-            if snap.characters.contains_key(&cid) && !out.contains(&cid) {
-                out.push(cid);
-            }
-        }
-        for ch in snap.characters.values() {
-            if ch.corporation_id == entity_id && !out.contains(&ch.character_id) {
-                out.push(ch.character_id);
-            }
-        }
-    }
-}
+pub use crate::services::serverops_cluster::notify_contract;
+pub(crate) use crate::services::serverops_cluster::push_contract_party_chars;
 
 pub(crate) fn collect_contract_notify_chars(
     snap: &WorldStateSnapshot,

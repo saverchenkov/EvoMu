@@ -15,6 +15,10 @@
 use super::wallet_services_ext;
 pub use super::wallet_services_ext::*;
 pub use super::serverops_cluster::*;
+pub use super::serverops_cluster::{
+    process_due_automatic_bills, CorpAutoPaySettings, CorpBillRecord,
+};
+use super::serverops_cluster::{autopay_note_id, bill_note_id};
 
 use crate::router::{NotificationTarget, RpcArgs, ServerContext};
 use eve_db::{InventoryFlag, IskCents, WorldStateSnapshot};
@@ -660,66 +664,6 @@ pub fn create_bill(
     emit_bill_received(ctx, debtor_id, is_corp_debtor, bill_kv);
     bill_id
 }
-
-/// Processes due corporation bills whose `bill_type_id` has automatic payment enabled.
-pub fn process_due_automatic_bills(ctx: &ServerContext) -> usize {
-    let now = ctx.now_unix();
-    ctx.db.with_mut_snapshot(|snap| {
-        let bills: Vec<CorpBillRecord> = snap
-            .owner_notes
-            .values()
-            .filter(|n| n.character_id == -71)
-            .filter_map(|n| serde_json::from_str::<CorpBillRecord>(&n.note).ok())
-            .filter(|b| !b.paid && b.due_unix <= now)
-            .collect();
-        let mut paid_count = 0;
-        for mut bill in bills {
-            let ap_nid = autopay_note_id(bill.debtor_id);
-            let Some(ap_note) = snap.owner_notes.get(&ap_nid) else {
-                continue;
-            };
-            let Ok(ap) = serde_json::from_str::<CorpAutoPaySettings>(&ap_note.note) else {
-                continue;
-            };
-            if !ap.enabled_bill_types.get(&bill.bill_type_id).copied().unwrap_or(false) {
-                continue;
-            }
-            let div_key = ap.division_id.clamp(1000, 1006);
-            let div_id = u8::try_from(div_key - 999).unwrap_or(1);
-            let amt = IskCents(bill.amount_cents);
-            let Some(corp) = snap.corporations.get_mut(&bill.debtor_id) else {
-                continue;
-            };
-            let Some(debtor_bal) = corp.debit_division(div_id, amt) else {
-                continue;
-            };
-            snap.append_journal(
-                bill.debtor_id,
-                "BillPayment",
-                amt,
-                debtor_bal,
-                format!("Automatic payment of bill {}", bill.bill_id),
-            );
-            if let Some(cred) = snap.corporations.get_mut(&bill.creditor_id) {
-                cred.credit_division(1, amt);
-            }
-            bill.paid = true;
-            bill.paid_by_division = Some(div_key);
-            save_json_note(
-                snap,
-                bill_note_id(bill.bill_id),
-                -71,
-                bill.bill_id,
-                format!("bill:{}", bill.bill_id),
-                &bill,
-                now,
-            );
-            paid_count += 1;
-        }
-        paid_count
-    })
-}
-
 
 pub(super) fn bill_to_row(b: &CorpBillRecord) -> Vec<PyRep> {
     vec![

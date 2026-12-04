@@ -38,14 +38,11 @@ const SKILL_DIPLOMACY: TypeId = 3357;
 const SKILL_CONNECTIONS: TypeId = 3359;
 const SKILL_CRIMINAL_CONNECTIONS: TypeId = 3361;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct RndResearchEntry {
-    pub agent_id: i64,
-    pub research_type_id: TypeId,
-    pub points_per_day: f64,
-    pub initial_points: f64,
-    pub started_unix: u64,
-}
+pub use crate::services::notify_emitters_skills_trade_godma::{
+    load_rnd_research_entries, save_rnd_research_entries, RndResearchEntry,
+};
+#[cfg(test)]
+pub(crate) use crate::services::notify_emitters_skills_trade_godma::rnd_research_note_id;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EpicArcStateEntry {
@@ -57,54 +54,6 @@ pub struct EpicArcStateEntry {
     pub chosen_branch: Option<String>,
     pub completed_at_unix: Option<u64>,
     pub cooldown_until_unix: Option<u64>,
-}
-
-fn rnd_research_note_id(char_id: i64) -> i64 {
-    -(5_100_000_000_000_i64.saturating_add(char_id.abs()))
-}
-
-pub fn load_rnd_research_entries(
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-) -> Vec<RndResearchEntry> {
-    snap.owner_notes
-        .get(&rnd_research_note_id(char_id))
-        .and_then(|n| serde_json::from_str(&n.note).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_rnd_research_entries(
-    snap: &mut eve_db::WorldStateSnapshot,
-    char_id: i64,
-    entries: &[RndResearchEntry],
-) {
-    let nid = rnd_research_note_id(char_id);
-    if let Ok(note) = serde_json::to_string(entries) {
-        snap.owner_notes.insert(
-            nid,
-            eve_db::OwnerNoteRecord {
-                note_id: nid,
-                character_id: -5,
-                item_id: char_id,
-                label: format!("rnd_research:{char_id}"),
-                note,
-                timestamp_unix: 0,
-            },
-        );
-    }
-    snap.char_research_agents.insert(
-        char_id,
-        entries
-            .iter()
-            .map(|e| eve_db::CharacterResearchAgentRecord {
-                agent_id: e.agent_id,
-                skill_type_id: e.research_type_id as u32,
-                started_at_unix: e.started_unix,
-                points_per_day: e.points_per_day,
-                remainder_points: e.initial_points,
-            })
-            .collect(),
-    );
 }
 
 fn epic_arc_note_id(char_id: i64) -> i64 {
