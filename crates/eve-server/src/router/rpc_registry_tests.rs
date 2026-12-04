@@ -733,7 +733,7 @@ fn track_2b_registry_registers_all_modules_without_duplicates() {
         ("services/cosmetics_events.rs", 1),
         ("services/cosmetics_ui_ops.rs", 30),
         ("services/config_service.rs", 20),
-        ("services/hypernet_raffle_ops.rs", 16),
+        ("services/hypernet_raffle_ops.rs", 18),
         ("services/implant_plugging.rs", 3),
         ("services/pve_incursion_sites.rs", 4),
         ("services/security_mgr.rs", 1),
@@ -1729,7 +1729,7 @@ fn track_2d_registry_registers_all_modules_without_duplicates() {
         COMPILED_RPC_MODULES.iter().map(|m| m.file).collect();
     let expected_track_2d = [
         ("services/cluster_macho_misc_services.rs", 2usize),
-        ("services/macho_cluster_mgmt.rs", 31),
+        ("services/macho_cluster_mgmt.rs", 29),
         ("services/serverops_cluster.rs", 12),
         ("services/market_trading.rs", 11),
         ("services/wallet_ledger.rs", 5),
@@ -1758,7 +1758,7 @@ fn track_2d_registry_registers_all_modules_without_duplicates() {
         );
         track_2d_total += expected_len;
     }
-    assert_eq!(track_2d_total, 386);
+    assert_eq!(track_2d_total, 384);
 
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");

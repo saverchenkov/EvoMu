@@ -9,8 +9,9 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{SelfDestructCountdown, SentryAggressionState};
-use super::gm_soak_commands::{GmDeadwarpState, GmLogiSoakState};
+use crate::services::combat_crimewatch::SelfDestructCountdown;
+use crate::system_actor::actor_state_types::{GmDeadwarpState, GmLogiSoakState};
+use crate::system_actor::npc_tactical_state_types::SentryAggressionState;
 use eve_db::durable_domain_types::{
     PersistedAssistLogEntry as AssistLogEntry,
     PersistedContainerLifetimeEntry as ContainerLifetimeEntry,

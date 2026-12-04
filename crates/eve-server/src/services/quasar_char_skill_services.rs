@@ -257,6 +257,7 @@ pub fn register_handlers(
                     .map_err(|_| (STATUS_UNAUTHORIZED, "Invalid character".to_string()))?
             };
             let structure_id = extract_required_i64(msg, 1, "structure identifier")?;
+            let now = ctx.now_unix();
             let rec = db
                 .with_snapshot(|snap| {
                     let st = snap.structures.get(&structure_id)?;
@@ -264,10 +265,11 @@ pub fn register_handlers(
                         return None;
                     }
                     if !is_admin
-                        && !crate::services::station_structure::structure_upwell_ops::evaluate_character_structure_access_in_snap(
+                        && !crate::domain::structure_acl::evaluate_character_structure_access_in_snap_at(
                             snap,
                             st.structure_id,
                             cid,
+                            Some(now),
                         )
                     {
                         return None;

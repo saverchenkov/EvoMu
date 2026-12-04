@@ -478,6 +478,13 @@ pub fn register_economy_planetary_industry_handlers(
     sde: Arc<SdeRegistry>,
     _descriptors: Arc<QuasarDescriptorRegistry>,
 ) {
+    crate::services::serverops_cluster::register_serverops_economy_hooks(
+        &sde,
+        crate::services::serverops_cluster::ServerOpsEconomyHooks {
+            sweep_expired_raffles: crate::services::hypernet_raffle_ops::sweep_expired_raffles,
+        },
+    );
+
     // 1. eve.accounting.character.journal.GetCharacterEntriesRequest
     router.register_db_handler(
         "eve.accounting.character.journal.GetCharacterEntriesRequest",

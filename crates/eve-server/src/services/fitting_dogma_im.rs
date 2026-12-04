@@ -1759,7 +1759,7 @@ pub(crate) async fn handle_dogma_im(
             };
             let _ship_id = args.first().and_then(|a| a.as_i64()).or(session.ship_id).unwrap_or(0);
             Some(
-                crate::services::notify_emitters_skills_trade_godma::handle_dogma_set_module_online(
+                crate::services::fitting_module_online::handle_dogma_set_module_online(
                     ctx, session, args,
                 )
                 .await,
@@ -1768,7 +1768,7 @@ pub(crate) async fn handle_dogma_im(
 
         ("dogmaIM", "TakeModuleOffline") => {
             Some(
-                crate::services::notify_emitters_skills_trade_godma::handle_dogma_take_module_offline(
+                crate::services::fitting_module_online::handle_dogma_take_module_offline(
                     ctx, session, args,
                 )
                 .await,

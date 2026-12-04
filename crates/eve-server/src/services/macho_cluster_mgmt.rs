@@ -560,16 +560,6 @@ pub fn handle(
             Some(handle_session_attribute_update(ctx, session, method, args, kwargs))
         }
 
-        ("raffleMgr", "QA_SeedRaffles") => {
-            Some(crate::services::hypernet_raffle_ops::handle_qa_seed_raffles(ctx, session, args))
-        }
-
-        ("raffleMgr", "character_Seeding") => {
-            Some(crate::services::hypernet_raffle_ops::handle_character_seeding(
-                ctx, session, args, kwargs,
-            ))
-        }
-
         ("DB2", "CallProc") => {
             if let Err(e) = ServerContext::require_auth(session) {
                 return Some(Err(e));
@@ -1874,8 +1864,6 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry_with_caller("sessionMgr", "ConnectToClientService", RpcCallerClass::Gm, RpcDispatchHandler::Sync(dispatch_rpc)),
     rpc_entry_with_caller("sessionMgr", "PerformHorridSessionAttributeUpdate", RpcCallerClass::Gm, RpcDispatchHandler::Sync(dispatch_rpc)),
     rpc_entry_with_caller("sessionMgr", "UpdateSessionAttributes", RpcCallerClass::Gm, RpcDispatchHandler::Sync(dispatch_rpc)),
-    rpc_entry_with_caller("raffleMgr", "QA_SeedRaffles", RpcCallerClass::Qa, RpcDispatchHandler::Sync(dispatch_rpc)),
-    rpc_entry("raffleMgr", "character_Seeding", RpcDispatchHandler::Sync(dispatch_rpc)),
     rpc_entry_with_caller("DB2", "CallProc", RpcCallerClass::Account, RpcDispatchHandler::Sync(dispatch_rpc)),
     rpc_entry("debug", "Exec", RpcDispatchHandler::Sync(dispatch_rpc)),
     rpc_entry_with_caller("machoNet", "GetConnectedClusterMode", RpcCallerClass::Account, RpcDispatchHandler::Sync(dispatch_rpc)),

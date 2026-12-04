@@ -9,6 +9,33 @@ use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
+/// World-sim leave-space snapshot hook inverted from `world-sim` (`pve_content_providers`) into
+/// `platform` (`jump_clone_names`) via [`register_jump_clone_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct JumpCloneWorldSimHooks {
+    pub leave_space_in_snap: fn(
+        &mut eve_db::WorldStateSnapshot,
+        i64,
+        Option<&eve_destiny::CombatState>,
+        Option<u32>,
+        Option<[f64; 3]>,
+    ) -> u64,
+}
+
+/// Registers world-sim jump-clone hooks onto `sde` during `ServerContext` initialization.
+pub fn register_jump_clone_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: JumpCloneWorldSimHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_jump_clone_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<JumpCloneWorldSimHooks>> {
+    sde.get_runtime_hook::<JumpCloneWorldSimHooks>()
+}
+
 /// Private JSON side-store key in `item_custom_names` (jumpCloneID -> label).
 pub(crate) const JUMP_CLONE_NAMES_STORE_KEY: i64 = -10_000_006;
 
@@ -1440,15 +1467,17 @@ pub(crate) async fn handle_qa_move_me_to(
             None => None,
         };
         if let Some(ref t) = taken {
-            ctx.db.with_mut_snapshot(|snap| {
-                crate::sp6_lifecycle::leave_space_in_snap(
-                    snap,
-                    ship_id,
-                    t.combat_state.as_ref(),
-                    Some(dest_sys_id),
-                    None,
-                );
-            });
+            if let Some(hooks) = try_jump_clone_world_sim_hooks(&ctx.sde) {
+                ctx.db.with_mut_snapshot(|snap| {
+                    (hooks.leave_space_in_snap)(
+                        snap,
+                        ship_id,
+                        t.combat_state.as_ref(),
+                        Some(dest_sys_id),
+                        None,
+                    );
+                });
+            }
         }
         let existing_ball = taken.map(|t| t.ball);
         let ship_tid = ctx

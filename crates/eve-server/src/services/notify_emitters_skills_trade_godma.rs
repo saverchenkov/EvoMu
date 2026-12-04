@@ -754,10 +754,6 @@ pub fn emit_sell_repackage_errors(
     );
 }
 
-pub use crate::services::fitting_module_online::{
-    handle_dogma_set_module_online, handle_dogma_take_module_offline,
-};
-
 /// Emits `OnGodmaEffectInfo` for a module activation event.
 // parity: notify:OnGodmaEffectInfo
 pub fn emit_godma_effect_info_for_module(

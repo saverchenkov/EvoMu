@@ -478,7 +478,28 @@ fn collect_pyrep_fields<'a>(rep: &'a PyRep, out: &mut HashMap<&'a str, &'a PyRep
     }
 }
 
-use crate::router::rpc_registry::{rpc_entry, RpcDispatchHandler, RpcEntry};
+use crate::router::rpc_registry::{
+    rpc_entry, rpc_entry_with_caller, RpcCallerClass, RpcDispatchHandler, RpcEntry,
+};
+
+fn dispatch_raffle_mgr_rpc(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    // Preserve macho_cluster_mgmt::handle's pre-dispatch calls_received["raffleMgr"] counter.
+    let _ = crate::services::macho_cluster_mgmt::record_call_if_cluster_service(ctx, service);
+    match (service, method) {
+        ("raffleMgr", "QA_SeedRaffles") => Some(handle_qa_seed_raffles(ctx, session, args)),
+        ("raffleMgr", "character_Seeding") => {
+            Some(handle_character_seeding(ctx, session, args, kwargs))
+        }
+        _ => None,
+    }
+}
 
 pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("raffleProxy", "AmIBanned", RpcDispatchHandler::Sync(handle)),
@@ -497,6 +518,8 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("raffleProxy", "Grab", RpcDispatchHandler::Sync(handle)),
     rpc_entry("raffleProxy", "FilteredGrab", RpcDispatchHandler::Sync(handle)),
     rpc_entry("raffleProxy", "GetMyActiveTickets", RpcDispatchHandler::Sync(handle)),
+    rpc_entry_with_caller("raffleMgr", "QA_SeedRaffles", RpcCallerClass::Qa, RpcDispatchHandler::Sync(dispatch_raffle_mgr_rpc)),
+    rpc_entry("raffleMgr", "character_Seeding", RpcDispatchHandler::Sync(dispatch_raffle_mgr_rpc)),
 ];
 
 pub fn handle(
