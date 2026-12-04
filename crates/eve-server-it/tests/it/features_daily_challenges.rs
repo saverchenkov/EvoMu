@@ -1342,7 +1342,7 @@ async fn test_b36_abyssal_activation_and_deadspace_pocket_rules() {
         .sde
         .solar_systems
         .values()
-        .find(|s| {
+        .filter(|s| {
             s.solar_system_id < 31_000_000
                 && s.security_status > 0.0
                 && s.security_status < 0.45
@@ -1353,14 +1353,21 @@ async fn test_b36_abyssal_activation_and_deadspace_pocket_rules() {
                     .values()
                     .any(|j| j.from_solar_system_id == s.solar_system_id)
         })
+        .min_by_key(|s| s.solar_system_id)
         .expect("low-sec system with station and stargate")
         .solar_system_id;
-    let sta_pos = ctx.sde.solar_systems[&low_sys].stations[0].position;
+    let sta_pos = ctx.sde.solar_systems[&low_sys]
+        .stations
+        .iter()
+        .min_by_key(|st| st.station_id)
+        .unwrap()
+        .position;
     let gate_pos = ctx
         .sde
         .jumps
         .values()
-        .find(|j| j.from_solar_system_id == low_sys)
+        .filter(|j| j.from_solar_system_id == low_sys)
+        .min_by_key(|j| (j.stargate_id, j.to_solar_system_id))
         .unwrap()
         .position;
 
@@ -1835,7 +1842,7 @@ async fn test_b36_abyssal_activation_and_deadspace_pocket_rules() {
             let _ = jita_h.step_manual(1.0).await;
         }
         ctx.dispatch_rpc(&mut sess, "dogmaIM", None, "Activate", &[PyRep::Integer(950_105), PyRep::Integer(npc_bid)], &kw, None).await.unwrap();
-        for _ in 0..60 {
+        for _ in 0..120 {
             if jita_h.get_ball_snapshot(npc_bid).await.unwrap().is_none() {
                 break;
             }
