@@ -94,7 +94,7 @@ pub(super) async fn handle_loot_all(
             let foreign_deployable =
                 matches!(t.group_id, 1246 | 1250) && wreck_item.owner_id != char_id;
             let locked_cont = if matches!(t.group_id, 340 | 448) && wreck_item.owner_id != char_id {
-                use crate::services::inventory_fitting::fitting_containers_ships::{
+                use crate::services::fitting_containers_ships::{
                     container_password_snap, is_container_unlocked_snap,
                 };
                 container_password_snap(snap, wreck_id, 1).is_some()

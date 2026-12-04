@@ -427,7 +427,7 @@ pub async fn handle_ship_or_npc_destruction(
     let is_non_ship_structure_or_deployable = already_cleaned_actor_deployable
         || target_item_cat_id_opt.is_some_and(|cat_id| cat_id != 6);
     if is_non_ship_structure_or_deployable {
-        crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(
+        crate::services::notify_emitters_fleet_combat::clear_destroyed_target_tag(
             ctx,
             target_ball_id,
         );

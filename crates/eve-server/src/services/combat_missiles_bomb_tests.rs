@@ -1,5 +1,6 @@
 use super::combat_missiles_aoe_tests::{make_fighter_item, make_missile_and_aoe_ctx, py_val, spawn_missile_target_ball};
 use super::*;
+use eve_db::InventoryFlag;
 use eve_destiny::{Ball, DamageVector, MovementMode, TargetLock};
 use glam::DVec3;
 use std::collections::HashMap;

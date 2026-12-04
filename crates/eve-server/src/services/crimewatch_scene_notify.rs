@@ -4,7 +4,7 @@
 
 use crate::router::notify_registry::{BallparkScene, OnDamageMessage, OnDamageMessages};
 use crate::router::{NotificationTarget, ServerContext};
-use crate::services::fleet_social::stream_fleet_watchlist_damage;
+use crate::services::notify_emitters_fleet_combat::stream_fleet_watchlist_damage;
 use eve_proto::PyRep;
 
 #[allow(clippy::too_many_arguments)]

@@ -781,54 +781,7 @@ async fn resolve_cycle(ctx: &ServerContext, cycle: &ActiveMiningCycle, fraction:
     })
 }
 
-/// Radius around a cosmic anomaly within which its asteroids are counted (MN-15 site rocks; DERIVED
-/// grouping radius, not an SDE value).
-const SITE_ROCK_RADIUS_M: f64 = 50_000.0;
-
-/// After an asteroid empties, marks every uncleared anomaly near it whose rocks are all empty as
-/// cleared and collapses the matching cosmic signature (MN-15 "despawns after it's cleared").
-pub(crate) fn clear_emptied_sites(ctx: &ServerContext, sys_id: u32, ast_pos: DVec3) {
-    let now = ctx.now_unix_secs();
-    ctx.db.with_mut_snapshot(|snap| {
-        let rock_left_near = |snap: &eve_db::WorldStateSnapshot, center: DVec3| {
-            snap.asteroids.values().any(|a| {
-                a.solar_system_id == sys_id
-                    && a.quantity > 0
-                    && DVec3::new(a.position.0, a.position.1, a.position.2).distance(center) <= SITE_ROCK_RADIUS_M
-            })
-        };
-        let mut cleared = Vec::new();
-        let candidates: Vec<(usize, DVec3)> = snap
-            .cosmic_anomalies
-            .get(&sys_id)
-            .map(|anoms| {
-                anoms
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, a)| !a.cleared && DVec3::from_array(a.position).distance(ast_pos) <= SITE_ROCK_RADIUS_M)
-                    .map(|(i, a)| (i, DVec3::from_array(a.position)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (idx, center) in candidates {
-            if rock_left_near(snap, center) {
-                continue;
-            }
-            if let Some(anom) = snap.cosmic_anomalies.get_mut(&sys_id).and_then(|v| v.get_mut(idx)) {
-                anom.cleared = true;
-                anom.remaining_volume = 0.0;
-                anom.created_unix = now;
-                cleared.push(anom.anomaly_id.clone());
-            }
-        }
-        if let Some(sigs) = snap.cosmic_signatures.get_mut(&sys_id) {
-            for s in sigs.iter_mut().filter(|s| cleared.contains(&s.signature_id)) {
-                s.collapsed = true;
-                s.signal_strength = 0.0;
-            }
-        }
-    });
-}
+pub(crate) use crate::sp6_lifecycle::drone_return::clear_emptied_sites;
 
 /// Resolves the numeric SDE `effectID`, 3D FX `guid`, and `isOffensive` flag for a mining module
 /// so `OnGodmaShipEffect` (`godma.py:1729` -> `dogma.data.get_effect`) receives an integer `effectID`

@@ -2,12 +2,22 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use std::sync::Arc;
+use super::combat_fighters_abilities::{
+    handle_activate_fighter_ability_slots, handle_activate_fighter_ability_slots_on_point,
+    handle_deactivate_fighter_ability_slots,
+};
+use crate::router::{RpcArgs, ServerContext};
 use crate::system_actor::{
     ActiveFighterSquadron, FighterAbilityActorOp, FighterLaunchActorOp, FighterLaunchSpawnInput,
     FighterRecallActorOp, FighterScoopActorOp, FighterTubeOp,
 };
+use eve_db::{InventoryFlag, InventoryItemRecord};
+use eve_destiny::DamageVector;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use glam::DVec3;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 fn resolve_fighter_ship_system_id(
     ctx: &ServerContext,
@@ -103,7 +113,7 @@ pub async fn apply_damage_to_fighter_squadron(
             ctx.remove_projected_ewar_by_module(parent_ship_id, -(fighter_ball_id * 10 + slot));
         }
         let _ = sys_handle.remove_ball(fighter_ball_id).await;
-        crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, fighter_ball_id);
+        crate::services::notify_emitters_fleet_combat::clear_destroyed_target_tag(ctx, fighter_ball_id);
         ctx.emit_typed(
             crate::router::NotificationTarget::Character(owner_char_id),
             crate::router::notify_registry::OnFighterRemovedFromController {

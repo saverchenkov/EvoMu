@@ -1,8 +1,9 @@
-use super::combat_fighters::combat_fighters_tests::{
+use super::super::combat_fighters::combat_fighters_tests::{
     make_fighter_item, make_fighter_sde_registry, make_fighter_type,
 };
 use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
 use super::*;
+use eve_db::InventoryFlag;
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_sde::{FighterAbilityCharges, FighterAbilityInfo, FighterAbilitySlot};
 use glam::DVec3;

@@ -1,6 +1,7 @@
 //! Unit and mutation-killing tests for `crimewatch_bounty`.
 
 use super::*;
+use super::super::create_kill_right;
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_item,
 };

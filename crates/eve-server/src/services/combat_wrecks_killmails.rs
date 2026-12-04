@@ -2,7 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{
+    AssistLogEntry, ContainerLifetimeEntry, JETCAN_DECAY_LIFETIME_SECS,
+    SELF_DESTRUCT_COUNTDOWN_SECS, WRECK_DECAY_LIFETIME_SECS,
+};
+use crate::formulas::{
+    compute_insurance_levels, compute_insurance_quote, compute_ship_insurance_reference_value,
+};
+use crate::router::{RpcArgs, ServerContext};
+use eve_db::{IskCents, KillmailRecord};
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
+use glam::DVec3;
+use std::collections::HashMap;
 
 #[path = "combat_wrecks_loot_ops.rs"]
 mod combat_wrecks_loot_ops;
@@ -395,16 +407,16 @@ pub fn process_ship_insurance_payout(
     };
     if let Some(mid) = settlement.mail_id {
         let recipients = [mail_recipient_id];
-        let sent = crate::services::mail_notify::SentMail {
+        let sent = crate::services::notify_emitters_channel_events::SentMail {
             message_id: mid,
             sender_id: 1_000_132,
             to_character_ids: &recipients,
             to_list_id: None,
             to_corp_or_alliance_id: None,
             title: &settlement.mail_subject,
-            status_mask: crate::services::mail_notify::MAIL_STATUS_AUTOMATED,
+            status_mask: crate::services::notify_emitters_channel_events::MAIL_STATUS_AUTOMATED,
         };
-        crate::services::mail_notify::emit_mail_sent(ctx, &sent, &recipients);
+        crate::services::notify_emitters_channel_events::emit_mail_sent(ctx, &sent, &recipients);
     }
     settlement.payout_isk
 }
@@ -855,7 +867,7 @@ pub fn process_ship_destruction_with_aggression(
     _is_illegal: bool,
 ) -> i64 {
     crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(ctx, ship_id);
-    crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, ship_id);
+    crate::services::notify_emitters_fleet_combat::clear_destroyed_target_tag(ctx, ship_id);
     let hull_val =
         crate::formulas::estimate_item_stack_value_isk(&ctx.sde, ship_type_id, 1, 250_000.0)
             .max(250_000.0);

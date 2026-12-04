@@ -6,8 +6,8 @@
 
 use crate::router::notify_registry::{
     OnChangeFleetBoss, OnChannelLeft, OnFleetJoin, OnFleetLeave, OnFleetMemberChanged,
-    OnFleetMotdChanged, OnFleetOptionsChanged, OnFleetStateChange,
-    OnOrganizationContactsUpdated, OnSessionChanged, OnSetCorpStanding,
+    OnFleetMotdChanged, OnFleetOptionsChanged, OnOrganizationContactsUpdated, OnSessionChanged,
+    OnSetCorpStanding,
 };
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::FleetMemberRecord;
@@ -55,14 +55,7 @@ pub(super) fn member_keyval(m: &FleetMemberRecord) -> PyRep {
     ])
 }
 
-/// Fleet options as `FleetSvc.Clear` initialises them: `KeyVal(isFreeMove, isRegistered, autoJoinSquadID)`.
-pub(crate) fn options_keyval(free_move: bool, registered: bool, auto_join: Option<i64>) -> PyRep {
-    PyRep::keyval([
-        ("isFreeMove", PyRep::Bool(free_move)),
-        ("isRegistered", PyRep::Bool(registered)),
-        ("autoJoinSquadID", auto_join.map(PyRep::Integer).unwrap_or(PyRep::None)),
-    ])
-}
+pub(crate) use crate::services::notify_emitters_fleet_combat::options_keyval;
 
 /// `FleetSvc.OnFleetJoin(member)` to every fleet member (including the joiner, whose client runs
 /// `InitFleet` when `member.charID == session.charid`).
@@ -824,25 +817,7 @@ pub fn get_fleet_options(ctx: &ServerContext, fleet_id: i64) -> (bool, bool) {
     )
 }
 
-pub fn ensure_fleet_watchlist_loaded(ctx: &ServerContext) {
-    {
-        let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        if ex.watchlist_loaded {
-            return;
-        }
-        ex.watchlist_loaded = true;
-    }
-    let persisted = ctx.db.with_snapshot(|snap| {
-        (!snap.fleet_and_social_ops.fleet_watchlist.is_empty())
-            .then(|| snap.fleet_and_social_ops.fleet_watchlist.clone())
-    });
-    if let Some(map) = persisted {
-        let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        for (wid, set) in map {
-            ex.watchlist.entry(wid).or_insert(set);
-        }
-    }
-}
+pub use crate::services::notify_emitters_fleet_combat::ensure_fleet_watchlist_loaded;
 
 pub use super::fleet_social_finder_tactical::handle_fleet_watchlist_ops;
 
@@ -869,137 +844,9 @@ pub fn get_fleet_join_requests(ctx: &ServerContext, fleet_id: i64) -> std::colle
     std::collections::HashSet::new()
 }
 
-pub fn build_fleet_state_keyval(
-    ctx: &ServerContext,
-    fleet_id: Option<i64>,
-    target_char_id: i64,
-    shield_ratio: f64,
-    armor_ratio: f64,
-    hull_ratio: f64,
-) -> PyRep {
-    let (tags_dict, auto_join) = {
-        let ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        let tags = fleet_id
-            .and_then(|fid| ex.target_tags.get(&fid))
-            .map(|m| {
-                m.iter()
-                    .map(|(&tid, tag)| (PyRep::Integer(tid), PyRep::String(tag.clone())))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let aj = fleet_id
-            .and_then(|fid| ex.auto_join_squads.get(&fid))
-            .copied()
-            .flatten();
-        (tags, aj)
-    };
-    let (free_move, registered) = fleet_id
-        .and_then(|fid| {
-            ctx.db
-                .with_snapshot(|snap| snap.fleets.get(&fid).map(|f| (f.free_move, f.is_registered)))
-        })
-        .unwrap_or((false, false));
-    PyRep::keyval([
-        ("targetTags", PyRep::Dict(tags_dict)),
-        ("options", options_keyval(free_move, registered, auto_join)),
-        ("characterID", PyRep::Integer(target_char_id)),
-        ("shieldRatio", PyRep::Real(shield_ratio)),
-        ("armorRatio", PyRep::Real(armor_ratio)),
-        ("hullRatio", PyRep::Real(hull_ratio)),
-        (
-            "damageState",
-            PyRep::Dict(vec![(
-                PyRep::Integer(target_char_id),
-                PyRep::Tuple(vec![
-                    PyRep::Real(shield_ratio),
-                    PyRep::Real(armor_ratio),
-                    PyRep::Real(hull_ratio),
-                ]),
-            )]),
-        ),
-    ])
-}
-
-/// Streams damage updates (`OnFleetStateChange`) to characters watching `target_char_id`.
-pub fn stream_fleet_watchlist_damage(
-    ctx: &ServerContext,
-    target_char_id: i64,
-    shield_ratio: f64,
-    armor_ratio: f64,
-    hull_ratio: f64,
-) {
-    ensure_fleet_watchlist_loaded(ctx);
-    let watchers: Vec<i64> = {
-        let ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        ex.watchlist
-            .iter()
-            .filter_map(|(&watcher_id, targets)| {
-                if targets.contains(&target_char_id) {
-                    Some(watcher_id)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    };
-    if watchers.is_empty() {
-        return;
-    }
-    let (fleet_id, target_space_sys, valid_watchers) = ctx.db.with_snapshot(|snap| {
-        let ch_opt = snap.characters.get(&target_char_id);
-        let space_sys = ch_opt.and_then(|_| ctx.space_char_sys_in_snapshot(snap, target_char_id));
-        let fid_opt = snap
-            .fleets
-            .values()
-            .find(|f| f.members.contains(&target_char_id) || f.member_details.contains_key(&target_char_id))
-            .map(|f| f.fleet_id);
-        let valid: Vec<i64> = if space_sys.is_some() {
-            if let Some(fid) = fid_opt {
-                if let Some(f) = snap.fleets.get(&fid) {
-                    watchers
-                        .into_iter()
-                        .filter(|wid| f.members.contains(wid) || f.member_details.contains_key(wid))
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        (fid_opt, space_sys, valid)
-    });
-    let Some(target_sys) = target_space_sys else {
-        return;
-    };
-    if valid_watchers.is_empty() {
-        return;
-    }
-    let Some(fleet_scene) =
-        crate::router::notify_registry::BallparkScene::try_solar_system(target_sys)
-    else {
-        return;
-    };
-    let fleet_state = build_fleet_state_keyval(
-        ctx,
-        fleet_id,
-        target_char_id,
-        shield_ratio,
-        armor_ratio,
-        hull_ratio,
-    );
-    for watcher_id in valid_watchers {
-        ctx.emit_typed_in_ballpark(
-            NotificationTarget::Character(watcher_id),
-            fleet_scene,
-            OnFleetStateChange {
-                fleet_state: fleet_state.clone(),
-            },
-        );
-    }
-}
+pub use crate::services::notify_emitters_fleet_combat::{
+    build_fleet_state_keyval, stream_fleet_watchlist_damage,
+};
 
 pub fn build_wings_dict(fleet: &eve_db::FleetRecord) -> Vec<(PyRep, PyRep)> {
     let mut wings_dict = Vec::new();

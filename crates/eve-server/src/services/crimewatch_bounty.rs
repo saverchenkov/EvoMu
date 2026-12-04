@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::gm_admin_bounty_action;
 use crate::router::notify_registry::{
     OnBountyPlaced, OnKillRightSellCancel, OnSecurityStatusUpdate,
 };
@@ -782,7 +782,11 @@ pub fn handle_apply_tags_for_sec_status(
         .map(|s| s.security_status)
         .unwrap_or(0.0);
     if !(0.0 < st_sec && st_sec < 0.45)
-        || !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 27)
+        || !ctx
+            .sde
+            .station_operations
+            .get(&st.operation_id)
+            .is_some_and(|op| op.services.contains(&27))
     {
         return Some(Err(BridgeRpcError {
             code: "SecurityOfficeRequired".into(),
@@ -1006,7 +1010,7 @@ pub fn handle_apply_tags_for_sec_status(
             .entry(char_id)
             .or_default();
         if tier_txs.is_empty() {
-            list.push(crate::services::combat_crimewatch::SecStatusTransaction {
+            list.push(eve_db::PersistedSecStatusTransaction {
                 timestamp_unix: now_unix,
                 old_sec: orig_sec,
                 new_sec: cur_sec,
@@ -1019,7 +1023,7 @@ pub fn handle_apply_tags_for_sec_status(
             });
         } else {
             for (tag_type_id, t_old, t_new) in tier_txs {
-                list.push(crate::services::combat_crimewatch::SecStatusTransaction {
+                list.push(eve_db::PersistedSecStatusTransaction {
                     timestamp_unix: now_unix,
                     old_sec: t_old,
                     new_sec: t_new,

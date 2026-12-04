@@ -1845,7 +1845,7 @@ fn apply_ship_death_to_ballpark(
             req.victim_ship_id,
         );
     }
-    crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(
+    crate::services::notify_emitters_fleet_combat::clear_destroyed_target_tag(
         ctx,
         req.victim_ship_id,
     );
@@ -2064,16 +2064,16 @@ fn notify_ship_death(
         };
         if mail_recipient_id > 0 {
             let recipients = [mail_recipient_id];
-            let sent = crate::services::mail_notify::SentMail {
+            let sent = crate::services::notify_emitters_channel_events::SentMail {
                 message_id: *mid,
                 sender_id: PEND_INSURANCE_CORP_ID,
                 to_character_ids: &recipients,
                 to_list_id: None,
                 to_corp_or_alliance_id: None,
                 title: subject,
-                status_mask: crate::services::mail_notify::MAIL_STATUS_AUTOMATED,
+                status_mask: crate::services::notify_emitters_channel_events::MAIL_STATUS_AUTOMATED,
             };
-            crate::services::mail_notify::emit_mail_sent(ctx, &sent, &recipients);
+            crate::services::notify_emitters_channel_events::emit_mail_sent(ctx, &sent, &recipients);
         }
     }
     if committed.bounty_claimed_isk > 0.0 {
@@ -2747,7 +2747,7 @@ fn remove_destroyed_space_item_and_ball_sync(
     sys_handle: Option<&crate::system_actor::SystemHandle>,
     ball_id: i64,
 ) {
-    crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(
+    crate::services::notify_emitters_fleet_combat::clear_destroyed_target_tag(
         ctx,
         ball_id,
     );

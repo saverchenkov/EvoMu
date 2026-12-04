@@ -2,14 +2,20 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{
+    char_safety_level, has_limited_engagement_in_snap, is_legal_war_or_suspect_target, SafetyLevel,
+};
 use crate::router::notify_registry::{
     push_typed_session_notification, OnFighterAbilitySlotActivated,
     OnFighterAbilitySlotDeactivated,
 };
+use crate::router::{RpcArgs, ServerContext};
 use crate::system_actor::{
     ActiveFighterSquadron, FighterAbilityActorOp, FighterAbilityActorOut, SystemHandle,
 };
+use eve_destiny::DamageVector;
+use eve_machonet::SessionState;
+use eve_proto::{BridgeRpcError, PyRep};
 
 async fn check_fighter_and_parent_operational_state(
     ctx: &ServerContext,
@@ -643,7 +649,7 @@ async fn activate_single_fighter_ability(
         let dist = fighter_ball.surface_distance(&target_ball);
         if dist > max_range {
             return Some(Err(BridgeRpcError::target_out_of_range(
-                crate::services::inventory_fitting::resolve_target_display_name(ctx, tid),
+                crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(ctx, tid),
                 fighter.type_id as i64,
                 dist,
                 format!(

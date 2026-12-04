@@ -1056,6 +1056,36 @@ pub fn emit_plex_withdraw_failed(
     );
 }
 
+pub(crate) fn ship_hold_capacity_error_key(flag_u16: u16) -> eve_proto::UserErrorKey {
+    match flag_u16 {
+        87 => eve_proto::UserErrorKey::NotEnoughDroneBaySpace,
+        158 => eve_proto::UserErrorKey::NotEnoughFighterBaySpace,
+        90 | 133..=151 | 155 | 177 | 179 | 181 | 182 | 185 => {
+            eve_proto::UserErrorKey::NotEnoughSpecialBaySpace
+        }
+        _ => eve_proto::UserErrorKey::NotEnoughCargoSpace,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn ship_hold_capacity_error_code(flag_u16: u16) -> &'static str {
+    ship_hold_capacity_error_key(flag_u16).as_str()
+}
+
+pub(crate) fn ship_hold_capacity_error(
+    flag_u16: u16,
+    hold_capacity: f64,
+    used_vol: f64,
+    required_vol: f64,
+) -> BridgeRpcError {
+    let available_vol = (hold_capacity - used_vol).max(0.0);
+    BridgeRpcError::hold_capacity_error(
+        ship_hold_capacity_error_key(flag_u16),
+        required_vol,
+        available_vol,
+    )
+}
+
 use crate::router::rpc_registry::{rpc_entry, RpcDispatchHandler, RpcEntry};
 
 fn dispatch_rpc(

@@ -2,7 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use super::{
+    char_safety_level, emit_combat_log_and_damage_state, emit_crimewatch_timer_notifications,
+    ensure_mutual_limited_engagement_if, has_extended_npc, has_limited_engagement_in_snap,
+    is_legal_war_or_suspect_target, record_killmail_assist_action, ActiveBreacherDot,
+    InFlightMissileState, SafetyLevel,
+};
+use crate::formulas::{breacher_pod_tick_damage, missile_damage_factor};
+use crate::router::{NotificationTarget, ServerContext};
+use eve_destiny::DamageVector;
+use eve_proto::{BridgeRpcError, PyRep};
+use glam::DVec3;
+use std::collections::HashMap;
 
 pub(crate) fn is_combatant_ship_or_entity_ball(ctx: &ServerContext, ball_id: i64, ball_type_id: u32) -> bool {
     if !(40_000_000..80_000_000).contains(&ball_id)
@@ -69,7 +80,7 @@ pub(crate) async fn cleanup_destroyed_non_ship_ball(
     ball_id: i64,
 ) {
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
-    crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, ball_id);
+    crate::services::notify_emitters_fleet_combat::clear_destroyed_target_tag(ctx, ball_id);
     if ctx.db.with_snapshot(|snap| {
         snap.combat_crimewatch_state
             .container_lifetimes
