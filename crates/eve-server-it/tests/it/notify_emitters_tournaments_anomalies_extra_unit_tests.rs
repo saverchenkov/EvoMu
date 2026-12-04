@@ -2,17 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::cache_notifications::PendingMachoNotification;
-use crate::router::ServerContext;
-use crate::services::notify_emitters_tournaments_anomalies::*;
-use crate::services::pve_expeditions::EscalatingPathEntry;
-use crate::services::pve_exploration::{
+use eve_server::router::cache_notifications::PendingMachoNotification;
+use eve_server::router::ServerContext;
+use eve_server::services::notify_emitters_tournaments_anomalies::*;
+use eve_server::services::pve_expeditions::EscalatingPathEntry;
+use eve_server::services::pve_exploration::{
     with_pve_exploration_reg_db, PveSiteInstance,
 };
-use crate::services::pve_incursion_sites::{
+use eve_server::services::pve_incursion_sites::{
     IncursionCompletionResult, IncursionSiteEntry, IncursionTaleRecord,
 };
-use crate::services::pve_special_sites_abyssal::{
+use eve_server::services::pve_special_sites_abyssal::{
     AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind,
 };
 use eve_db::clock::VirtualServerClock;
@@ -230,7 +230,7 @@ fn tournament_dedup_signal_tracker_filtering_and_dungeon_trigger_queue_cap_kill_
         None,
         Some(&tx),
         char_id,
-        crate::router::notify_registry::OnDungeonTriggerMusic {
+        eve_server::router::notify_registry::OnDungeonTriggerMusic {
             dungeon_id: 42,
             music_trigger_id: 0,
         },
@@ -240,7 +240,7 @@ fn tournament_dedup_signal_tracker_filtering_and_dungeon_trigger_queue_cap_kill_
         Some(&pend),
         None,
         char_id,
-        crate::router::notify_registry::OnDungeonTriggerMusic {
+        eve_server::router::notify_registry::OnDungeonTriggerMusic {
             dungeon_id: 42,
             music_trigger_id: 0,
         },
@@ -253,7 +253,7 @@ fn tournament_dedup_signal_tracker_filtering_and_dungeon_trigger_queue_cap_kill_
             Some(&pend),
             Some(&tx),
             char_id,
-            crate::router::notify_registry::OnDungeonTriggerMusic {
+            eve_server::router::notify_registry::OnDungeonTriggerMusic {
                 dungeon_id: 42,
                 music_trigger_id: i,
             },
@@ -310,7 +310,7 @@ fn ore_mined_sim_clock_rebase_incursion_and_expedition_edge_cases_kill_mutations
     );
 
     // 3. emit_incursion_completion_combat_notifications: unknown site_id is no-op; incursion_ended=false skips OnTaleRemove
-    crate::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
+    eve_server::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
         reg.incursions.insert(
             const_id,
             IncursionTaleRecord {
@@ -397,7 +397,7 @@ fn ore_mined_sim_clock_rebase_incursion_and_expedition_edge_cases_kill_mutations
     // 4. emit_expedition_combat_notifications: cleared_site_id collapses old sig & emits OnDungeonInstanceRemoved;
     //    completed escalation (dungeons_entered.len() == total_steps) is skipped
     let exp_inst_id = 77_i64;
-    let old_sig_id = crate::services::pve_expeditions::expedition_sig_id(exp_inst_id, 1);
+    let old_sig_id = eve_server::services::pve_expeditions::expedition_sig_id(exp_inst_id, 1);
     with_pve_exploration_reg_db(&ctx.db, now_u, |reg| {
         reg.sites_by_system
             .entry(sys_id)
@@ -447,7 +447,7 @@ fn ore_mined_sim_clock_rebase_incursion_and_expedition_edge_cases_kill_mutations
         journal_entry_template_id: 1,
     };
     pend.write().unwrap().clear();
-    crate::services::pve_expeditions::emit_expedition_combat_notifications(
+    eve_server::services::pve_expeditions::emit_expedition_combat_notifications(
         &ctx.db,
         &pend,
         &tx,
@@ -497,7 +497,7 @@ async fn deathzone_room_offset_and_system_bounds_kill_mutations() {
         cleared: false,
         gate_unlocked_at_sec: None,
     };
-    crate::services::pve_special_sites::with_abyssal_state(&ctx, |st| {
+    eve_server::services::pve_special_sites::with_abyssal_state(&ctx, |st| {
         st.pockets.insert(
             1,
             AbyssalPocketSession {
@@ -559,7 +559,7 @@ async fn mutant_kill_deathzone_transitions_boundary_and_incursion_tale_remove() 
     let ship_id = 100_000_002_i64;
     let abyss_sys = 32_000_002_u32;
     let const_id = ctx.sde.solar_systems[&30_000_142].constellation_id;
-    let r = crate::services::pve_abyssal_hazards::ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
+    let r = eve_server::services::pve_abyssal_hazards::ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
 
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(c) = snap.characters.get_mut(&char_id) {
@@ -578,7 +578,7 @@ async fn mutant_kill_deathzone_transitions_boundary_and_incursion_tale_remove() 
         cleared: false,
         gate_unlocked_at_sec: None,
     };
-    crate::services::pve_special_sites::with_abyssal_state(&ctx, |st| {
+    eve_server::services::pve_special_sites::with_abyssal_state(&ctx, |st| {
         st.pockets.insert(
             2,
             AbyssalPocketSession {
@@ -611,7 +611,7 @@ async fn mutant_kill_deathzone_transitions_boundary_and_incursion_tale_remove() 
 
     let handle = ctx.systems.get_or_spawn(abyss_sys);
     let center = DVec3::new(10_000.0, 0.0, 50_000.0);
-    async fn set_pos(handle: &crate::system_actor::SystemHandle, ship_id: i64, pos: DVec3) {
+    async fn set_pos(handle: &eve_server::system_actor::SystemHandle, ship_id: i64, pos: DVec3) {
         handle
             .test_with_ballpark_mut_async(move |bp| {
                 bp.balls.insert(
@@ -679,7 +679,7 @@ async fn mutant_kill_deathzone_transitions_boundary_and_incursion_tale_remove() 
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().solar_system_id = 30_000_142;
     });
-    crate::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
+    eve_server::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
         reg.incursions.insert(
             const_id,
             IncursionTaleRecord {

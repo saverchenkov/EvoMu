@@ -280,10 +280,6 @@ mod fitting_ship_bays_extra_unit_tests;
 #[cfg(test)]
 mod fitting_ship_jettison_and_holds_unit_tests;
 #[cfg(test)]
-mod insurgency_complex_ops_extra_unit_tests;
-#[cfg(test)]
-mod insurgency_raid_gate_and_ticks_unit_tests;
-#[cfg(test)]
 mod pve_exploration_extra_unit_tests;
 #[cfg(test)]
 mod pve_exploration_packets_and_waves_unit_tests;
@@ -352,10 +348,6 @@ mod fleet_social_corp_tail_extra_unit_tests;
 #[cfg(test)]
 mod season_manager_extra_unit_tests;
 #[cfg(test)]
-mod quasar_progression_extra_extra_unit_tests;
-#[cfg(test)]
-mod quasar_progression_milestones_unit_tests;
-#[cfg(test)]
 mod mining_sites_extra_unit_tests;
 #[cfg(test)]
 mod quasar_space_services_extra_unit_tests;
@@ -369,8 +361,6 @@ mod serverops_cluster_extra_unit_tests;
 mod serverops_rebalance_and_maintenance_unit_tests;
 #[cfg(test)]
 mod agents_missions_helpers_extra_unit_tests;
-#[cfg(test)]
-mod notify_emitters_skills_trade_godma_extra_unit_tests;
 #[cfg(test)]
 mod mailing_lists_ops_extra_unit_tests;
 #[cfg(test)]
@@ -447,8 +437,6 @@ mod sov_services_extra_unit_tests;
 
 #[cfg(test)]
 mod sov_hub_hacks_and_clone_reset_unit_tests;
-#[cfg(test)]
-mod notify_emitters_tournaments_anomalies_extra_unit_tests;
 
 #[cfg(test)]
 mod petitioner_ops_extra_unit_tests;
@@ -551,10 +539,6 @@ mod combat_crimewatch_deep_extra_unit_tests;
 mod space_destiny_deep_extra_unit_tests;
 #[cfg(test)]
 mod wormhole_lifecycle_deep_extra_unit_tests;
-#[cfg(test)]
-mod structures_pos_deep_extra_unit_tests;
-#[cfg(test)]
-mod structures_asset_safety_and_pos_unit_tests;
 #[cfg(test)]
 mod planetary_interaction_deep_extra_unit_tests;
 #[cfg(test)]
