@@ -1595,32 +1595,32 @@ async fn dispatch_rpc_tr_overlapping_transition_serves_crimewatch_get_client_sta
     sess.ship_id = (ship_id > 0).then_some(ship_id);
     sess.role = eve_machonet::service_roles::ROLE_GM_DEFAULT;
 
-    // 1. Overlapping /tr sequence matching #1209 / #1211:
-    //    /tr me 30000144 (never binding crimewatch in 30000144), followed immediately by /tr me 60003760.
+    // 1. Overlapping teleport sequence matching #1209 / #1211:
+    //    MoveMeTo 30000144 (never binding crimewatch in 30000144), followed immediately by MoveMeTo 60003760.
     ctx.dispatch_rpc(
         &mut sess,
-        "slash",
+        "publicQaToolsServer",
         None,
-        "SlashCmd",
-        &[PyRep::String("/tr me 30000144".into())],
+        "MoveMeTo",
+        &[PyRep::Integer(i64::from(perimeter_sys))],
         &kw,
         Some("machoNet:26000"),
     )
     .await
-    .expect("/tr me 30000144 succeeds");
+    .expect("MoveMeTo 30000144 succeeds");
     assert_eq!(sess.solar_system_id, Some(perimeter_sys));
 
     ctx.dispatch_rpc(
         &mut sess,
-        "slash",
+        "publicQaToolsServer",
         None,
-        "SlashCmd",
-        &[PyRep::String(format!("/tr me {station_jita}"))],
+        "MoveMeTo",
+        &[PyRep::Integer(station_jita)],
         &kw,
         Some("machoNet:26000"),
     )
     .await
-    .expect("/tr me 60003760 succeeds");
+    .expect("MoveMeTo 60003760 succeeds");
     assert_eq!(sess.solar_system_id, Some(jita_sys));
     assert_eq!(sess.station_id, None);
 

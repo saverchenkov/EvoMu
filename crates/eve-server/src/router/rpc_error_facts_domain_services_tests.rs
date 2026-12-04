@@ -2308,19 +2308,19 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         );
     }
 
-    // 2. social_corp_fleet: GMRoleRequired
-    let ally_err = services::social_corp_fleet::handle(
-        &ctx,
-        &mut session,
-        "allianceRegistry",
-        "GMForceAcceptApplication",
-        &[PyRep::Integer(corp_id)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("handled")
-    .expect_err("non-GM GMForceAcceptApplication must fail");
+    // 2. social_corp_fleet: GMRoleRequired (routed through dispatch_rpc; zero social module import)
+    let ally_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "allianceRegistry",
+            None,
+            "GMForceAcceptApplication",
+            &[PyRep::Integer(corp_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM GMForceAcceptApplication must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "allianceRegistry",
         "GMForceAcceptApplication",
@@ -2408,20 +2408,22 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         }
     );
 
-    let npe_err = services::character_expert_systems::handle(
-        &ctx,
-        &mut session,
-        "node_graph",
-        "process_client_graph_message",
-        &[
-            PyRep::Integer(473),
-            PyRep::Integer(0),
-            PyRep::String("complete_air_npe".into()),
-        ],
-        &kw,
-    )
-    .expect("handled")
-    .expect_err("non-GM AIR NPE control message must fail");
+    let npe_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "node_graph",
+            None,
+            "process_client_graph_message",
+            &[
+                PyRep::Integer(473),
+                PyRep::Integer(0),
+                PyRep::String("complete_air_npe".into()),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM AIR NPE control message must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "node_graph",
         "process_client_graph_message",

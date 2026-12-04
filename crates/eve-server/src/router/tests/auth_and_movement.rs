@@ -43,9 +43,9 @@ async fn test_authentication_and_ownership_enforcement() {
     let unauth_res = ctx
         .dispatch_rpc(
             &mut session,
-            "charUnboundMgr",
+            "map",
             None,
-            "GetCharactersToSelect",
+            "GetStationCount",
             &[],
             &HashMap::new(),
             None,

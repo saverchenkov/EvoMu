@@ -198,7 +198,7 @@ async fn c9_typed_handlers_fleet_sov_corpmgr_emit_canonical_wire_shapes() {
     let fleet_id = 77_000_933_i64;
     ctx.fleet_extras.lock().unwrap().adverts.insert(
         fleet_id,
-        crate::services::fleet_social::fleet_social_fleets::FleetAdvertState {
+        crate::router::service_runtime_state::FleetAdvertState {
             fleet_id,
             leader_id: 90_000_001,
             fleet_name: "Roam".into(),

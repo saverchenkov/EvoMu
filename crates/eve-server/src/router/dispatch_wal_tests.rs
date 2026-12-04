@@ -97,20 +97,27 @@ async fn test_issue_874_ignored_try_with_mut_snapshot_failure_poisons_rpc_withou
         .expect("online lock");
     let mut sess = issue_874_make_session(95_874, uid, char_id, corp_id);
 
-    // Abort the corp ISK debit + ad commit inside `corpRecProxy.CreateRecruitmentAd` via SQLite
+    let target_id = 90_000_002i64;
+
+    // Abort the character ISK debit + bounty pool commit inside `bountyProxy.AddToBounty` via SQLite
     // `domain_rows` triggers, ensuring both rollback cleanly and poison any ignored subsequent writes.
-    let ads_before = ctx
-        .db
-        .with_snapshot(|s| s.fleet_and_social_ops.corp_recruitment_ads.len());
-    let gov_ads_before = ctx.db.with_snapshot(|s| {
-        s.corp_governance
-            .get(&corp_id)
-            .map_or(0, |g| g.recruitment_ads.len())
+    let journal_before = ctx.db.with_snapshot(|s| s.wallet_journal.len());
+    let pool_before = ctx.db.with_snapshot(|s| {
+        s.combat_crimewatch_state
+            .player_bounty_pool
+            .get(&target_id)
+            .copied()
+    });
+    let contrib_before = ctx.db.with_snapshot(|s| {
+        s.combat_crimewatch_state
+            .bounty_contributions
+            .get(&target_id)
+            .map_or(0, Vec::len)
     });
     ctx.db.with_sqlite_conn(|conn| {
         conn.execute_batch(
-            "CREATE TRIGGER abort_874_corp_ad_ins BEFORE INSERT ON domain_rows WHEN NEW.domain = 'service_domains.fleet_and_social_ops' BEGIN SELECT RAISE(ABORT, 'abort_874_corp_ad_fee'); END;\
-             CREATE TRIGGER abort_874_corp_ad_upd BEFORE UPDATE ON domain_rows WHEN NEW.domain = 'service_domains.fleet_and_social_ops' BEGIN SELECT RAISE(ABORT, 'abort_874_corp_ad_fee'); END;",
+            "CREATE TRIGGER abort_874_bounty_ins BEFORE INSERT ON domain_rows WHEN NEW.domain = 'corp_crimewatch.crimewatch' BEGIN SELECT RAISE(ABORT, 'abort_874_bounty_fee'); END;\
+             CREATE TRIGGER abort_874_bounty_upd BEFORE UPDATE ON domain_rows WHEN NEW.domain = 'corp_crimewatch.crimewatch' BEGIN SELECT RAISE(ABORT, 'abort_874_bounty_fee'); END;",
         )
         .unwrap();
     });
@@ -118,52 +125,55 @@ async fn test_issue_874_ignored_try_with_mut_snapshot_failure_poisons_rpc_withou
     let err = ctx
         .dispatch_rpc(
             &mut sess,
-            "corpRecProxy",
+            "bountyProxy",
             None,
-            "CreateRecruitmentAd",
+            "AddToBounty",
             &[
-                eve_proto::PyRep::Integer(7),
-                eve_proto::PyRep::Integer(1),
-                eve_proto::PyRep::Integer(1),
-                eve_proto::PyRep::String("Must roll back".into()),
-                eve_proto::PyRep::List(vec![]),
-                eve_proto::PyRep::String("PoisTest Ad".into()),
-                eve_proto::PyRep::Integer(0),
-                eve_proto::PyRep::Integer(0),
-                eve_proto::PyRep::Integer(0),
+                eve_proto::PyRep::Integer(target_id),
+                eve_proto::PyRep::Real(250_000.0),
             ],
             &std::collections::HashMap::new(),
             None,
         )
         .await
-        .expect_err("SQLite trigger abort in CreateRecruitmentAd must roll back and fail dispatch");
+        .expect_err("SQLite trigger abort in AddToBounty must roll back and fail dispatch");
     assert_eq!(err.code, "PersistenceFailure");
-    assert!(err.message.contains("abort_874_corp_ad_fee"));
+    assert!(err.message.contains("abort_874_bounty_fee"));
     assert_eq!(
         ctx.db.get_character(char_id).unwrap().balance,
         eve_db::IskCents::from_isk(5_000_000),
-        "character personal balance must never be touched"
+        "character personal balance must be rolled back"
     );
     assert_eq!(
         ctx.db
             .with_snapshot(|s| s.corporations[&corp_id].division_balance(1)),
         eve_db::IskCents::from_isk(5_000_000),
-        "corp division 1 balance must be rolled back"
+        "corp division 1 balance must never be touched"
     );
     assert_eq!(
-        ctx.db
-            .with_snapshot(|s| s.fleet_and_social_ops.corp_recruitment_ads.len()),
-        ads_before,
-        "failed CreateRecruitmentAd must not commit a free recruitment ad"
+        ctx.db.with_snapshot(|s| s.wallet_journal.len()),
+        journal_before,
+        "failed AddToBounty must not commit a wallet journal row"
     );
     assert_eq!(
         ctx.db.with_snapshot(|s| {
-            s.corp_governance
-                .get(&corp_id)
-                .map_or(0, |g| g.recruitment_ads.len())
+            s.combat_crimewatch_state
+                .player_bounty_pool
+                .get(&target_id)
+                .copied()
         }),
-        gov_ads_before,
-        "corp_governance must not record an ad after aborted CreateRecruitmentAd"
+        pool_before,
+        "failed AddToBounty must not commit a bounty pool increment"
+    );
+    assert_eq!(
+        ctx.db.with_snapshot(|s| {
+            s.combat_crimewatch_state
+                .bounty_contributions
+                .get(&target_id)
+                .map_or(0, Vec::len)
+        }),
+        contrib_before,
+        "failed AddToBounty must not record a bounty contribution"
     );
 
     // Also verify ignored `try_with_mut_snapshot` errors inside a dispatch scope poison subsequent writes.
@@ -177,21 +187,9 @@ async fn test_issue_874_ignored_try_with_mut_snapshot_failure_poisons_rpc_withou
         let _ = scoped_ctx
             .db
             .try_with_mut_snapshot(|s| -> Result<(), eve_proto::BridgeRpcError> {
-                s.fleet_and_social_ops
-                    .corp_recruitment_ads
-                    .push(eve_db::CorpRecruitmentAd {
-                        ad_id: 99_874,
-                        corp_id,
-                        title: "trigger_poison".into(),
-                        description: "trigger_poison".into(),
-                        type_mask: 1,
-                        recruiter_id: char_id,
-                        recruiters: vec![char_id],
-                        created_unix: 0,
-                        expiry_unix: 100,
-                        days: 1,
-                        lang_mask: 0,
-                    });
+                s.combat_crimewatch_state
+                    .player_bounty_pool
+                    .insert(target_id, 123_456.0);
                 Ok(())
             });
         let second_res = scoped_ctx.db.try_with_mut_snapshot(
@@ -217,7 +215,7 @@ async fn test_issue_874_ignored_try_with_mut_snapshot_failure_poisons_rpc_withou
     };
     let poison_err = poison_res.expect_err("ignored try_with_mut_snapshot failure must poison RPC scope");
     assert_eq!(poison_err.code, "PersistenceFailure");
-    assert!(poison_err.message.contains("abort_874_corp_ad_fee"));
+    assert!(poison_err.message.contains("abort_874_bounty_fee"));
     assert!(
         ctx.db
             .with_snapshot(|s| !s.service_state_blobs.contains_key("poison_874_second_write")),
@@ -226,25 +224,18 @@ async fn test_issue_874_ignored_try_with_mut_snapshot_failure_poisons_rpc_withou
 
     // Clear the fault and verify subsequent independent RPCs on the same context/session succeed.
     ctx.db.with_sqlite_conn(|conn| {
-        conn.execute_batch("DROP TRIGGER abort_874_corp_ad_ins; DROP TRIGGER abort_874_corp_ad_upd;")
+        conn.execute_batch("DROP TRIGGER abort_874_bounty_ins; DROP TRIGGER abort_874_bounty_upd;")
             .unwrap();
     });
     let ok_res = ctx
         .dispatch_rpc(
             &mut sess,
-            "corpRecProxy",
+            "bountyProxy",
             None,
-            "CreateRecruitmentAd",
+            "AddToBounty",
             &[
-                eve_proto::PyRep::Integer(7),
-                eve_proto::PyRep::Integer(1),
-                eve_proto::PyRep::Integer(1),
-                eve_proto::PyRep::String("Should succeed".into()),
-                eve_proto::PyRep::List(vec![]),
-                eve_proto::PyRep::String("Clean Ad".into()),
-                eve_proto::PyRep::Integer(0),
-                eve_proto::PyRep::Integer(0),
-                eve_proto::PyRep::Integer(0),
+                eve_proto::PyRep::Integer(target_id),
+                eve_proto::PyRep::Real(250_000.0),
             ],
             &std::collections::HashMap::new(),
             None,
@@ -252,10 +243,13 @@ async fn test_issue_874_ignored_try_with_mut_snapshot_failure_poisons_rpc_withou
         .await;
     assert!(ok_res.is_ok(), "next independent RPC must not remain poisoned: {ok_res:?}");
     let ok_rep = ok_res.unwrap();
-    assert_eq!(ok_rep.dict_get("title").and_then(|v| v.as_str()), Some("Clean Ad"));
+    assert_eq!(ok_rep.dict_get("targetID"), Some(&eve_proto::PyRep::Integer(target_id)));
     assert_eq!(
-        ctx.db
-            .with_snapshot(|s| s.corporations[&corp_id].division_balance(1)),
+        ok_rep.dict_get("addedISK"),
+        Some(&eve_proto::PyRep::Real(250_000.0))
+    );
+    assert_eq!(
+        ctx.db.get_character(char_id).unwrap().balance,
         eve_db::IskCents::from_isk(4_750_000),
     );
 

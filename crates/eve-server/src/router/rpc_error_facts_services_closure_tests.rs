@@ -1409,17 +1409,18 @@ async fn mining_combat_gm_fit_and_remaining_space_handlers_emit_typed_facts() {
         snap.characters.get_mut(&char_id).unwrap().station_id = None;
     });
 
-    let generic_gate_err = services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
-        &ctx,
-        &mut player_sess,
-        "beyonce",
-        "ActivateAccelerationGate",
-        &[PyRep::Integer(99_999_001)],
-        &kw,
-    )
-    .await
-    .expect("handled")
-    .expect_err("generic acceleration gate without ship ball must fail");
+    let generic_gate_err = ctx
+        .dispatch_rpc(
+            &mut player_sess,
+            "beyonce",
+            None,
+            "ActivateAccelerationGate",
+            &[PyRep::Integer(99_999_001)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("generic acceleration gate without ship ball must fail");
     assert_ship_not_in_space(
         "beyonce",
         "ActivateAccelerationGate",

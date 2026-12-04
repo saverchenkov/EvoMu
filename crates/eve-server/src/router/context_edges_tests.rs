@@ -1,7 +1,7 @@
 //! Edge-case behavioral tests for `router::context`.
 
 use super::*;
-use crate::services::character_expert_systems::ExpertSystemRecord;
+use eve_db::ExpertSystemRecord;
 use crate::services::combat_crimewatch::DroneSpaceState;
 use crate::services::drone_test_helpers;
 use crate::services::quasar_auth_user::QuasarIdentityStore;

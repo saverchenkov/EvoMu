@@ -99,7 +99,7 @@ async fn shutdown_gate_exemptions_gm_bypass_and_session_wipe() {
 
     // Non-GM gameplay call fails with ClusterShuttingDown and wipes session identity/location fields
     let err = ctx
-        .dispatch_rpc(&mut player, "skillMgr2", None, "GetSkills", &[], &kw, None)
+        .dispatch_rpc(&mut player, "map", None, "GetStationCount", &[], &kw, None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "ClusterShuttingDown");
@@ -320,9 +320,9 @@ async fn macho_bind_validation_fleet_bound_wrap_quasar_and_location_transition()
         snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_003_761);
     });
     let _ = ctx
-        .dispatch_rpc(&mut player, "skillMgr2", None, "GetSkills", &[], &kw, Some("machoNet:26000"))
+        .dispatch_rpc(&mut player, "map", None, "GetStationCount", &[], &kw, Some("machoNet:26000"))
         .await
-        .expect("GetSkills succeeds");
+        .expect("GetStationCount succeeds");
     assert!(
         !ctx.bound_objects.read().unwrap().contains_key(&bind_id),
         "stale bound object should be invalidated across station change"
@@ -378,7 +378,7 @@ async fn dispatch_and_call_req_collapse_unknown_and_preauth_latency_on_ops() {
     let known_calls = [
         ("machoNet", "GetTime", vec![]),
         ("machoNet", "GetGlobalConfig", vec![]),
-        ("charUnboundMgr", "GetCharactersToSelect", vec![]),
+        ("map", "GetStationCount", vec![]),
         ("beyonce", "MachoBindObject", vec![PyRep::Integer(sys_id)]),
     ];
     for (svc, meth, args) in &known_calls {
@@ -412,8 +412,8 @@ async fn dispatch_and_call_req_collapse_unknown_and_preauth_latency_on_ops() {
             0 => (format!("unknown_svc_{i}"), format!("{pad_64k}_{i}")),
             1 => (format!("unknown_svc_{i}"), format!("unknown_meth_{i}")),
             2 => (
-                "charUnboundMgr".to_string(),
-                "GetCharactersToSelect".to_string(),
+                "map".to_string(),
+                "GetStationCount".to_string(),
             ),
             _ => (
                 format!("unknown_rel_{i}"),
@@ -527,8 +527,8 @@ async fn forged_bound_id_and_kicked_session_probes_collapse_preserving_preauth_r
             "Rowset",
             &[],
         ),
-        ("charUnboundMgr", None, "GetCharactersToSelect", &[]),
-        ("skillMgr2", None, "GetSkills", &[]),
+        ("config", None, "GetMap", &[]),
+        ("map", None, "GetStationCount", &[]),
     ];
     for &(svc, bid, meth, args) in forged_preauth_calls {
         let err = ctx
@@ -610,7 +610,7 @@ async fn forged_bound_id_and_kicked_session_probes_collapse_preserving_preauth_r
             &mut other_sess,
             "beyonce",
             Some(existing_bid),
-            "GetFormations",
+            "GetRelativity",
             &[],
             &kw,
             None,
@@ -670,7 +670,7 @@ async fn forged_bound_id_and_kicked_session_probes_collapse_preserving_preauth_r
             &mut kicked_sess2,
             "beyonce",
             Some(kicked_bid),
-            "GetFormations",
+            "GetRelativity",
             &[],
             &kw,
             None,

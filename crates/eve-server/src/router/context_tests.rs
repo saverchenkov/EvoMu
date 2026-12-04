@@ -132,7 +132,7 @@ fn character_skill_levels_respects_alpha_cap_and_omega() {
         );
     });
     let alpha_levels = ctx.character_skill_levels(char_id);
-    let alpha_cap = crate::services::character_skills::alpha_skill_cap_for_character(
+    let alpha_cap = crate::router::binding::binding_helpers::alpha_skill_cap_for_character(
         &ctx.sde,
         1,
         cap_skill_tid,
