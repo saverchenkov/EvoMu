@@ -1468,7 +1468,7 @@ pub async fn validate_single_item_can_be_opened(
     if grp == 1246 {
         crate::services::mobile_deployables::touch_mobile_depot_interaction(ctx, item_id);
     }
-    crate::services::character_skill_ops::verify_in_space_container_proximity(ctx, char_id, location_id, item_id).await?;
+    crate::services::space_destiny::space_nav_travel::verify_in_space_container_proximity(ctx, char_id, location_id, item_id).await?;
     let pw_locked = ctx.db.with_snapshot(|snap| {
         container_password_snap(snap, item_id, 1).is_some()
             && !is_container_unlocked_snap(snap, item_id, char_id)

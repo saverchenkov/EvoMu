@@ -9,6 +9,7 @@ use crate::system_actor::SystemHandle;
 use eve_db::lock_rank::{RankedMutex, RANK_LEAF};
 use eve_destiny::{Ball, DVec3, TargetLock};
 use eve_dogma::{DogmaItemState, ShipFittingEngine};
+use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::{attr_ids, InvType, TypeId};
 use std::collections::HashMap;
@@ -245,13 +246,48 @@ impl TacticalSystemRuntime {
     }
 }
 
+/// EVE `invGroups` ID for Capital Industrial Ships (Rorqual).
+const GROUP_CAPITAL_INDUSTRIAL_SHIP: u32 = 883;
+/// EVE `invGroups` ID for Command Burst modules.
+const GROUP_COMMAND_BURST: u32 = 1770;
+
+/// Returns `true` iff `host_ship_id` is a Titan (`30`) or Rorqual (`883`) with a currently active Clone Vat Bay cycle.
+pub fn is_ship_clone_vat_bay_active(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    host_ship_id: i64,
+    now_unix: u64,
+) -> bool {
+    let valid_hull = snap
+        .items
+        .get(&host_ship_id)
+        .and_then(|s| ctx.sde.types.get(&s.type_id))
+        .is_some_and(|t| {
+            matches!(
+                t.group_id,
+                eve_sde::classification::group_ids::TITAN | GROUP_CAPITAL_INDUSTRIAL_SHIP
+            )
+        });
+    if !valid_hull {
+        return false;
+    }
+    if let Some(&(mod_id, until_unix)) = snap
+        .cluster_and_runtime
+        .clone_vat_bay_state
+        .active_by_ship
+        .get(&host_ship_id)
+    {
+        return now_unix < until_unix
+            && snap.module_online_states.get(&mod_id).copied().unwrap_or(true)
+            && snap.is_module_active_state(mod_id);
+    }
+    false
+}
+
 /// Returns `true` if `ship_id` has an active Clone Vat Bay cycle at `now_unix` recorded in `WorldStateSnapshot`.
 pub fn is_clone_vat_bay_active_at(ctx: &ServerContext, ship_id: i64, now_unix: u64) -> bool {
-    ctx.db.with_snapshot(|snap| {
-        crate::services::character_clone_jump_rules::is_ship_clone_vat_bay_active(
-            ctx, snap, ship_id, now_unix,
-        )
-    })
+    ctx.db
+        .with_snapshot(|snap| is_ship_clone_vat_bay_active(ctx, snap, ship_id, now_unix))
 }
 
 /// Returns `true` if `ship_id` has an active Clone Vat Bay cycle at the current server time.
@@ -581,7 +617,7 @@ pub fn apply_tactical_module_ship_attributes(ctx: &ServerContext, ship_id: i64, 
             if matches!(item.flag as u16, 11..=34 | 92..=94) {
                 if snap.module_online_states.get(&item.item_id).copied().unwrap_or(true) {
                     onl.push(item.type_id);
-                    if snap.module_active_states.contains(&item.item_id) {
+                    if snap.is_module_active_state(item.item_id) {
                         act.push(item.type_id);
                     }
                 }
@@ -1475,6 +1511,273 @@ pub async fn activate_command_burst(
         ("reloadTimeSeconds", PyRep::Real(reload_time_s)), ("expiresAtUnix", PyRep::Integer(expires_at_unix as i64)),
         ("aoeRangeMeters", PyRep::Real(aoe_range)), ("aoeRange", PyRep::Real(aoe_range)),
     ]))
+}
+
+/// Secure fallback handler for fleet Command Burst (`group 1770`) `dogmaIM.Activate` / `Deactivate`
+/// when the active ship ball is spawned in space without a full hull `InventoryItemRecord` (`#477`).
+///
+/// `in_boost_scope` checks whether a fleetmate falls within the booster's command hierarchy scope
+/// and is evaluated only for `"Activate"`; `"Deactivate"` never projects fleet boosts.
+pub(in crate::services) async fn handle_fleet_burst_fallback_with_scope<F>(
+    ctx: &ServerContext,
+    session: &SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    in_boost_scope: F,
+) -> Option<Result<PyRep, BridgeRpcError>>
+where
+    F: Fn(&eve_db::FleetRecord, i64, i64) -> bool,
+{
+    if service != "dogmaIM"
+        || !matches!(method, "Activate" | "Deactivate")
+        || session.fleet_id.is_none()
+    {
+        return None;
+    }
+    let module_id = crate::router::RpcArgs::positional(args)
+        .get_raw(0, "")
+        .and_then(|a| a.as_i64())
+        .filter(|&id| id > 0)?;
+    let (_, char_id) = match ServerContext::require_character(session) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+
+    let active_ship_opt = session.ship_id.filter(|&id| id > 0);
+    if let Some(sid) = active_ship_opt {
+        if ctx.db.with_snapshot(|s| s.structures.contains_key(&sid))
+            || ctx.get_or_rebuild_ship_fitting(char_id, sid).is_ok()
+        {
+            // Defer to full Upwell / tactical_modules / fitting_module_cycles handling.
+            return None;
+        }
+    }
+
+    let is_burst_module = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .get(&module_id)
+            .and_then(|it| ctx.sde.types.get(&it.type_id))
+            .is_some_and(|t| t.group_id == GROUP_COMMAND_BURST)
+    });
+    if !is_burst_module {
+        return None;
+    }
+
+    if session.station_id.is_some() || session.structure_id.is_some() {
+        let msg = "Cannot activate or deactivate command burst modules while docked";
+        return Some(Err(BridgeRpcError::with_client_error(
+            "ShipDocked",
+            msg,
+            eve_proto::ClientError::CustomInfo(format!("ShipDocked: {msg}")),
+        )));
+    }
+    let Some(active_ship_id) = active_ship_opt else {
+        let msg = "Session has no active ship";
+        return Some(Err(BridgeRpcError::with_client_error(
+            "NoActiveShip",
+            msg,
+            eve_proto::ClientError::CustomInfo(format!("NoActiveShip: {msg}")),
+        )));
+    };
+    let Some(sys_id) = session.solar_system_id.filter(|&id| id > 0) else {
+        let msg = "Session has no active solarSystemID";
+        return Some(Err(BridgeRpcError::with_client_error(
+            "NoSolarSystem",
+            msg,
+            eve_proto::ClientError::CustomInfo(format!("NoSolarSystem: {msg}")),
+        )));
+    };
+
+    let burst_check = ctx.db.with_snapshot(|snap| -> Result<(Option<u32>, f64), BridgeRpcError> {
+        if let Some(ship_item) = snap.items.get(&active_ship_id) {
+            if ship_item.owner_id != char_id {
+                let msg = "Active ship does not belong to caller";
+                return Err(BridgeRpcError::with_client_error(
+                    "ShipOwnershipViolation",
+                    msg,
+                    eve_proto::ClientError::CustomInfo(format!("ShipOwnershipViolation: {msg}")),
+                ));
+            }
+        }
+        let Some(mod_item) = snap.items.get(&module_id) else {
+            return Err(BridgeRpcError::module_not_found(
+                module_id,
+                Some(active_ship_id),
+                None,
+                false,
+                "Command burst module not found",
+            ));
+        };
+        if mod_item.owner_id != char_id || mod_item.location_id != active_ship_id {
+            let msg = "Command burst module is not owned by caller and fitted to active ship";
+            return Err(BridgeRpcError::with_client_error(
+                "ModuleNotOwnedByShip",
+                msg,
+                eve_proto::ClientError::CustomInfo(format!("ModuleNotOwnedByShip: {msg}")),
+            ));
+        }
+        if snap.is_item_locked_in_contract_or_job(module_id)
+            || !eve_sde::classification::classify_slot_flag(mod_item.flag as u16).is_module_slot()
+        {
+            let msg = "Command burst module must be fitted in a high, medium, or low rack slot";
+            return Err(BridgeRpcError::with_client_error(
+                "ModuleNotFitted",
+                msg,
+                eve_proto::ClientError::CustomInfo(format!("ModuleNotFitted: {msg}")),
+            ));
+        }
+        if method == "Activate"
+            && !snap
+                .module_online_states
+                .get(&module_id)
+                .copied()
+                .unwrap_or(true)
+        {
+            let msg = "Command burst module must be online to activate";
+            return Err(BridgeRpcError::with_client_error(
+                "ModuleOffline",
+                msg,
+                eve_proto::ClientError::CustomInfo(format!("ModuleOffline: {msg}")),
+            ));
+        }
+        let Some(mod_type) = ctx.sde.types.get(&mod_item.type_id) else {
+            return Err(BridgeRpcError::module_not_found(
+                module_id,
+                Some(active_ship_id),
+                Some(i64::from(mod_item.type_id)),
+                false,
+                "Command burst module SDE type unknown",
+            ));
+        };
+        let charge_tid = snap
+            .items
+            .items_in_location(active_ship_id)
+            .find(|i| {
+                i.owner_id == char_id
+                    && i.item_id != module_id
+                    && i.flag == mod_item.flag
+                    && i.quantity > 0
+            })
+            .map(|i| i.type_id);
+        let aoe_range = mod_type
+            .default_attributes
+            .get(&54)
+            .copied()
+            .unwrap_or(15_000.0)
+            .max(15_000.0);
+        Ok((charge_tid, aoe_range))
+    });
+
+    let (charge_tid_opt, aoe_range) = match burst_check {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+
+    let Some(sys) = ctx.systems.get_handle(sys_id) else {
+        return Some(Err(BridgeRpcError::ship_not_in_space(
+            active_ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "command_burst",
+            "Active ship ball is not spawned in space",
+        )));
+    };
+    let Some((_, booster_ball)) = sys.get_ball_snapshot(active_ship_id).await.ok().flatten() else {
+        return Some(Err(BridgeRpcError::ship_not_in_space(
+            active_ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "command_burst",
+            "Active ship ball is not spawned in space",
+        )));
+    };
+
+    if method == "Deactivate" {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.clear_module_active_state(module_id);
+        });
+        return Some(Ok(PyRep::keyval([
+            ("moduleID", PyRep::Integer(module_id)),
+            ("active", PyRep::Bool(false)),
+        ])));
+    }
+
+    let fid = session.fleet_id.unwrap_or(0);
+    let candidates: Vec<(i64, i64)> = ctx.db.with_snapshot(|snap| {
+        let mut out = vec![(char_id, active_ship_id)];
+        if let Some(fl) = snap.fleets.get(&fid).filter(|fl| fl.members.contains(&char_id)) {
+            for &m_id in &fl.members {
+                if m_id != char_id && in_boost_scope(fl, char_id, m_id) {
+                    if let Some(ch) = snap.characters.get(&m_id) {
+                        if ch.solar_system_id == sys_id
+                            && ch.station_id.is_none()
+                            && ch.structure_id.is_none()
+                            && ch.active_ship_id > 0
+                        {
+                            out.push((m_id, ch.active_ship_id));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    });
+
+    let booster_pos = booster_ball.position;
+    let mut affected_members = Vec::new();
+    let mut affected_ships = Vec::new();
+    for (mcid, msid) in candidates {
+        let in_range = if msid == active_ship_id {
+            true
+        } else if let Ok(Some((_, mb))) = sys.get_ball_snapshot(msid).await {
+            (mb.position - booster_pos).length() <= aoe_range
+        } else {
+            false
+        };
+        if in_range {
+            affected_members.push(PyRep::Integer(mcid));
+            affected_ships.push(PyRep::Integer(msid));
+        }
+    }
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_active_states.insert(module_id);
+        if let Some(ctid) = charge_tid_opt {
+            snap.module_active_charges.insert(module_id, ctid);
+        }
+    });
+
+    Some(Ok(PyRep::keyval([
+        ("moduleID", PyRep::Integer(module_id)),
+        ("active", PyRep::Bool(true)),
+        (
+            "chargeTypeID",
+            charge_tid_opt
+                .map(|c| PyRep::Integer(c as i64))
+                .unwrap_or(PyRep::None),
+        ),
+        ("affectedMemberIDs", PyRep::List(affected_members)),
+        ("affectedShipIDs", PyRep::List(affected_ships)),
+    ])))
+}
+
+/// Deactivate-only Command Burst fallback entrypoint for space fitting dispatchers that never
+/// project fleet boosts (so they carry zero dependency on social fleet scope helpers).
+pub(in crate::services) async fn handle_fleet_burst_deactivate_fallback(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_fleet_burst_fallback_with_scope(
+        ctx,
+        session,
+        "dogmaIM",
+        "Deactivate",
+        args,
+        |_, _, _| false,
+    )
+    .await
 }
 
 /// Overlays cycle-transient item attributes (RAH/ADC/EHE resonances, mutadaptive spool, rack heat) onto `ItemGetInfo` attributes.

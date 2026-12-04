@@ -62,7 +62,7 @@ pub(crate) fn fold_due_pending_corp_grants_in_snap(
         return Vec::new();
     }
     let dec = |m: u64| -> Vec<String> {
-        crate::esi::corp_governance_routes::decode_corp_roles(m)
+        crate::domain::corp_governance::decode_corp_roles(m)
             .into_iter()
             .map(String::from)
             .collect()

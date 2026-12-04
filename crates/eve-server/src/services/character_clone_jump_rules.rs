@@ -915,29 +915,7 @@ pub fn save_clone_vat_bay_state(snap: &mut eve_db::WorldStateSnapshot, st: &Clon
     snap.cluster_and_runtime.clone_vat_bay_state = st.clone();
 }
 
-/// Returns `true` iff `host_ship_id` is a Titan (`30`) or Rorqual (`883`) with a currently active Clone Vat Bay cycle.
-pub fn is_ship_clone_vat_bay_active(
-    ctx: &ServerContext,
-    snap: &eve_db::WorldStateSnapshot,
-    host_ship_id: i64,
-    now_unix: u64,
-) -> bool {
-    let valid_hull = snap
-        .items
-        .get(&host_ship_id)
-        .and_then(|s| ctx.sde.types.get(&s.type_id))
-        .is_some_and(|t| matches!(t.group_id, 30 | 883));
-    if !valid_hull {
-        return false;
-    }
-    let st = load_clone_vat_bay_state(snap);
-    if let Some(&(mod_id, until_unix)) = st.active_by_ship.get(&host_ship_id) {
-        return now_unix < until_unix
-            && snap.module_online_states.get(&mod_id).copied().unwrap_or(true)
-            && snap.module_active_states.contains(&mod_id);
-    }
-    false
-}
+pub use crate::services::tactical_modules::is_ship_clone_vat_bay_active;
 
 fn collect_clone_vat_bay_fuel_stacks(
     s: &eve_db::WorldStateSnapshot,

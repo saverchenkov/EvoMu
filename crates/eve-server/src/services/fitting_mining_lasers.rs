@@ -1331,8 +1331,8 @@ fn dispatch_rpc<'a>(
     Box::pin(async move {
         let res = if service == "dogmaIM" && method == "Deactivate" {
             if let Some(burst_res) =
-                crate::services::corp_registry_ops::handle_fleet_burst_fallback(
-                    ctx, session, service, method, args,
+                crate::services::tactical_modules::handle_fleet_burst_deactivate_fallback(
+                    ctx, session, args,
                 )
                 .await
             {
@@ -1346,7 +1346,7 @@ fn dispatch_rpc<'a>(
                 .await
         };
         if matches!(&res, Some(Ok(_))) && method == "Deactivate" {
-            crate::services::character_skill_ops::post_inventory_fitting_hook(
+            crate::services::space_destiny::space_nav_travel::post_inventory_fitting_hook(
                 ctx,
                 session,
                 bound_entry,

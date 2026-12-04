@@ -945,7 +945,7 @@ pub(crate) fn finalize_completed_industry_job_response_fault(
     );
     if job.activity_id == 1 {
         crate::quasar_gateway::isolate_side_effect("industry_pi.job_delivery_progression", || {
-            crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+            crate::services::quasar_social_corp::corp_projects::record_server_project_activity(
                 ctx,
                 char_id,
                 &["ManufactureItems"],

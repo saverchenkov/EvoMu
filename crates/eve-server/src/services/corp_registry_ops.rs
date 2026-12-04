@@ -9,26 +9,14 @@ use std::collections::HashMap;
 
 use crate::router::{BoundObjectEntry, ServerContext};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
+use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{
-    classify_owner, is_npc_corporation, is_player_corporation, is_station_id, is_structure_id,
-    OwnerKind,
+    classify_owner, is_npc_corporation, is_player_corporation, OwnerKind,
 };
 
 #[path = "corp_registry_burst_fallback.rs"]
 mod corp_registry_burst_fallback;
 pub(in crate::services) use corp_registry_burst_fallback::handle_fleet_burst_fallback;
-
-fn item_to_packed_cells(ctx: &ServerContext, i: &eve_db::InventoryItemRecord) -> Vec<PyRep> {
-    let (group_id, category_id) = ctx.sde.types.get(&i.type_id).map(|t| (t.group_id as i64, t.category_id as i64)).unwrap_or((0, 0));
-    let qty = if i.is_blueprint_copy { -2 } else if i.singleton { -1 } else { i.quantity as i64 };
-    let custom_name = ctx.db.with_snapshot(|snap| snap.item_custom_names.get(&i.item_id).cloned()).unwrap_or_default();
-    vec![
-        PyRep::Integer(i.item_id), PyRep::Integer(i.type_id as i64), PyRep::Integer(i.owner_id),
-        PyRep::Integer(i.location_id), PyRep::Integer(i.flag as i64), PyRep::Integer(qty),
-        PyRep::Integer(group_id), PyRep::Integer(category_id), PyRep::String(custom_name),
-    ]
-}
 
 /// Intercepts `invbroker.List` and `invbroker.Add` when operating on corporation hangar divisions (`CorpSAG1..=CorpSAG7`)
 /// to enforce 24h-delayed division query/take roles (`feat:corporation.hangar-divisions`), `corpFittingMgr` role gates,
@@ -52,118 +40,15 @@ pub async fn handle_corp_hangar_invbroker(
         return Some(res);
     }
 
-    if service != "invbroker" {
-        return None;
-    }
-    if method == "List" {
-        let list_flag_filter = args
-            .first()
-            .and_then(|a| a.as_i64())
-            .or_else(|| kwargs.get("flag").and_then(|v| v.as_i64()))
-            .filter(|&f| eve_db::is_corp_hangar_flag_id(f))?;
-        let (_, char_id) = match ServerContext::require_character(session) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        let Some(bound_loc_id) = bound_entry
-            .map(|b| b.object_id)
-            .or(session.station_id)
-            .or(session.structure_id)
-            .or(session.ship_id)
-        else {
-            return Some(Err(BridgeRpcError {
-                code: "InvalidLocation".into(),
-                message: "invbroker.List requires a bound inventory location or active station/ship".into(),
-                client_error: None,
-            }));
-        };
-        if (is_station_id(&ctx.sde, bound_loc_id) || is_structure_id(bound_loc_id))
-            && session.station_id != Some(bound_loc_id)
-            && session.structure_id != Some(bound_loc_id)
-        {
-            return Some(Err(BridgeRpcError {
-                code: "BoundObjectOwnershipViolation".into(),
-                message: format!(
-                    "Character {char_id} is not docked at bound inventory location {bound_loc_id}"
-                ),
-                client_error: None,
-            }));
-        }
-        let corp_id = session
-            .corporation_id
-            .or_else(|| {
-                ctx.db
-                    .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
-            })
-            .unwrap_or(0);
-        let (is_ceo, roles) = super::inventory_fitting::get_effective_corp_roles_at_location(
-            ctx,
-            corp_id,
-            char_id,
-            Some(bound_loc_id),
-        );
-        let div_idx = eve_db::corp_division_from_flag_id(list_flag_filter)?;
-        let req_query_role = eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[div_idx];
-        if !is_ceo && !eve_db::corp_roles::has_role(roles, req_query_role) {
-            return Some(Err(BridgeRpcError {
-                code: "CorpRoleDenied".into(),
-                message: format!("Corporation role denied for division {} query", div_idx + 1),
-                client_error: None,
-            }));
-        }
-        let rows = ctx.db.with_snapshot(|snap| {
-            snap.items
-                .values()
-                .filter(|i| {
-                    i.location_id == bound_loc_id
-                        && i.owner_id == corp_id
-                        && (i.flag as i64) == list_flag_filter
-                })
-                .map(|i| item_to_packed_cells(ctx, i))
-                .collect()
-        });
-        return Some(Ok(DBRowDescriptor::inv_item_header().build_crowset(rows)));
-    }
-    if method == "Add" {
-        let item_id = args.first().and_then(|a| a.as_i64())?;
-        let (_, char_id) = match ServerContext::require_character(session) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        let corp_id = session
-            .corporation_id
-            .or_else(|| {
-                ctx.db
-                    .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
-            })
-            .unwrap_or(0);
-        let src_flag_opt = ctx.db.with_snapshot(|snap| {
-            snap.items.get(&item_id).and_then(|it| {
-                if it.owner_id == corp_id {
-                    eve_db::corp_division_from_flag(it.flag).map(|div_idx| (div_idx, it.location_id))
-                } else {
-                    None
-                }
-            })
-        });
-        if let Some((div_idx, src_loc)) = src_flag_opt {
-            let (is_ceo, roles) = super::inventory_fitting::get_effective_corp_roles_at_location(
-                ctx,
-                corp_id,
-                char_id,
-                Some(src_loc),
-            );
-            let req_take_role = eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
-            if !is_ceo && !eve_db::corp_roles::has_role(roles, req_take_role) {
-                return Some(Err(BridgeRpcError {
-                    code: "CorpRoleDenied".into(),
-                    message: format!("Corporation role denied for division {} take", div_idx + 1),
-                    client_error: None,
-                }));
-            }
-        }
-    }
-    None
+    super::inventory_fitting_rpc::handle_corp_hangar_invbroker_ops(
+        ctx,
+        session,
+        bound_entry,
+        service,
+        method,
+        args,
+        kwargs,
+    )
 }
 
 /// Dispatches supplemental `corpRegistry` RPC methods.
@@ -536,7 +421,7 @@ pub fn handle(
                         )
                     };
                     let dec = |m: u64| -> Vec<String> {
-                        crate::esi::corp_governance_routes::decode_corp_roles(m).into_iter().map(String::from).collect()
+                        crate::domain::corp_governance::decode_corp_roles(m).into_iter().map(String::from).collect()
                     };
                     let corp_ally = eve_db::corp_actor::resolve_corp_alliance_id(
                         snap, &ctx.sde, corp_id, None,
