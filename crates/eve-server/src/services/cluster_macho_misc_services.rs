@@ -23,6 +23,24 @@ const MAX_SETTINGS_PER_CHAR: usize = 500;
 const MAX_SETTING_KEY_LEN: usize = 128;
 const MAX_SETTING_VAL_SERIALIZED_BYTES: usize = 4_096;
 
+/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`cluster_macho_misc_services`) via [`register_misc_waypoints_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct MiscWaypointsWorldSimHooks {
+    pub sync_waypoints_on_login: fn(&ServerContext, i64),
+    pub sync_waypoints_from_char_settings:
+        fn(&ServerContext, i64, &PyRep) -> Result<(), BridgeRpcError>,
+}
+
+/// Registers navigation waypoint hooks onto `sde` during `ServerContext` initialization.
+pub fn register_misc_waypoints_hooks(sde: &SdeRegistry, hooks: MiscWaypointsWorldSimHooks) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_misc_waypoints_hooks(sde: &SdeRegistry) -> Option<Arc<MiscWaypointsWorldSimHooks>> {
+    sde.get_runtime_hook::<MiscWaypointsWorldSimHooks>()
+}
+
 /// Dynamic Faction Warfare Landing Pad (Shipcaster Beacon / Constructor) record.
 /// Constructed in-space from SDE `underConstruction` (`75932..=75935`) into `builtLandingPad` (`75928..=75931`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -523,7 +541,9 @@ pub(crate) fn persist_misc_state_arc(
 
 /// Returns the dictionary of saved character UI settings for consumption by `charMgr.GetCharacterSettings`.
 pub(crate) fn get_character_settings_dict(ctx: &ServerContext, char_id: i64) -> PyRep {
-    crate::services::nav_warp_interdiction::sync_waypoints_on_login(ctx, char_id);
+    if let Some(hooks) = try_misc_waypoints_hooks(&ctx.sde) {
+        (hooks.sync_waypoints_on_login)(ctx, char_id);
+    }
     with_misc_state(ctx, |st| {
         let settings = st.char_settings.get(&char_id).cloned().unwrap_or_default();
         let entries: Vec<(PyRep, PyRep)> = settings
@@ -825,11 +845,16 @@ pub async fn handle(
             }
 
             if key == "waypoints" {
-                return Some(
-                    crate::services::nav_warp_interdiction::sync_waypoints_from_char_settings(
-                        ctx, char_id, &val,
+                let Some(hooks) = try_misc_waypoints_hooks(&ctx.sde) else {
+                    return Some(Err(eve_proto::RpcFault::internal(
+                        eve_proto::InternalFaultKind::InvariantViolation,
+                        "misc waypoints world-sim hooks are not registered",
                     )
-                    .map(|()| PyRep::Bool(true)),
+                    .into_bridge_rpc_error()));
+                };
+                return Some(
+                    (hooks.sync_waypoints_from_char_settings)(ctx, char_id, &val)
+                        .map(|()| PyRep::Bool(true)),
                 );
             }
 

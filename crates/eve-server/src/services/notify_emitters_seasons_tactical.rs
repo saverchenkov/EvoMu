@@ -30,6 +30,56 @@ use std::collections::BTreeMap;
 
 const TICKS_PER_DAY_FT: i64 = 86_400 * 10_000_000;
 
+/// Item group ID for Mobile Cynosural Beacon (`4093`).
+pub const GROUP_MOBILE_CYNO_BEACON: u32 = 4093;
+
+/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`notify_emitters_seasons_tactical`) via [`register_seasons_tactical_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct SeasonsTacticalWorldSimHooks {
+    pub break_gate_cloak_protection: for<'a> fn(
+        &'a ServerContext,
+        &'a SystemHandle,
+        i64,
+        i64,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = bool> + Send + 'a>,
+    >,
+    pub extract_id_collection: fn(Option<&PyRep>) -> Vec<i64>,
+    pub is_wear_only_non_singleton_crystal: fn(&eve_db::InventoryItemRecord) -> bool,
+    pub set_modules_reload_until: fn(&ServerContext, &[i64], u64),
+    pub emit_godma_charge_sublocation_prime:
+        fn(&ServerContext, i64, i64, &eve_db::InventoryItemRecord),
+    pub emit_charge_sublocation_quantity_change:
+        fn(&ServerContext, i64, i64, eve_db::InventoryFlag, u32, i32, i32),
+}
+
+/// Registers tactical space/fitting/combat runtime hooks onto `sde` during `ServerContext` initialization.
+pub fn register_seasons_tactical_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: SeasonsTacticalWorldSimHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_seasons_tactical_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<SeasonsTacticalWorldSimHooks>> {
+    sde.get_runtime_hook::<SeasonsTacticalWorldSimHooks>()
+}
+
+fn require_seasons_tactical_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Result<std::sync::Arc<SeasonsTacticalWorldSimHooks>, BridgeRpcError> {
+    try_seasons_tactical_world_sim_hooks(sde).ok_or_else(|| {
+        eve_proto::RpcFault::internal(
+            eve_proto::InternalFaultKind::InvariantViolation,
+            "seasons_tactical world-sim hooks are not registered",
+        )
+        .into_bridge_rpc_error()
+    })
+}
+
 fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
         code: code.into(),
@@ -495,15 +545,10 @@ pub async fn break_gate_cloak_and_notify(
     char_id: i64,
     ship_id: i64,
 ) -> bool {
-    let events = crate::services::space_destiny::break_ship_protection(
-        ctx,
-        handle,
-        char_id,
-        ship_id,
-        crate::system_actor::ProtectionBreakReason::SubwarpMovement,
-    )
-    .await;
-    events.gate_cloak_broken
+    let Some(hooks) = try_seasons_tactical_world_sim_hooks(&ctx.sde) else {
+        return false;
+    };
+    (hooks.break_gate_cloak_protection)(ctx, handle, char_id, ship_id).await
 }
 
 /// Emits `OnChargeLoadedToModule()` and, for any affected grouped weapon bank master,
@@ -566,9 +611,9 @@ pub fn char_fleet_id(ctx: &ServerContext, char_id: i64) -> Option<i64> {
 /// Emits `OnFleetJumpBeaconDeployableChange(..., active=false)` when a Mobile Cyno Beacon is scooped or unanchored.
 pub fn on_deployable_deactivated(ctx: &ServerContext, session_fleet_id: Option<i64>, item_id: i64) {
     let info = ctx.db.with_snapshot(|snap| {
-        let st = crate::services::mobile_deployables::read_deployable_state_snap(snap);
+        let st = &snap.deployable_state;
         if let Some(rec) = st.deployables.get(&item_id) {
-            if rec.group_id != crate::services::mobile_deployables::GROUP_MOBILE_CYNO_BEACON {
+            if rec.group_id != GROUP_MOBILE_CYNO_BEACON {
                 return None;
             }
             let fleet_id = session_fleet_id.or_else(|| {
@@ -581,7 +626,7 @@ pub fn on_deployable_deactivated(ctx: &ServerContext, session_fleet_id: Option<i
         }
         let item = snap.items.get(&item_id)?;
         let item_type = ctx.sde.types.get(&item.type_id)?;
-        if item_type.group_id != crate::services::mobile_deployables::GROUP_MOBILE_CYNO_BEACON {
+        if item_type.group_id != GROUP_MOBILE_CYNO_BEACON {
             return None;
         }
         let sys_id = (item.location_id > 0 && item.location_id < 100_000_000)
@@ -672,9 +717,10 @@ pub(crate) fn handle_load_ammo(
             format!("Ship {ship_id} is not owned by character {char_id}"),
         ));
     }
+    let tactical_hooks = require_seasons_tactical_world_sim_hooks(&ctx.sde)?;
     let requested_module_ids: Vec<i64> = match args.get(1) {
         Some(v) => {
-            let ids = crate::services::combat_crimewatch::extract_id_collection(Some(v));
+            let ids = (tactical_hooks.extract_id_collection)(Some(v));
             if ids.is_empty() {
                 v.as_i64().into_iter().collect()
             } else {
@@ -685,7 +731,7 @@ pub(crate) fn handle_load_ammo(
     };
     let charge_item_ids: Vec<i64> = match args.get(2) {
         Some(v) => {
-            let ids = crate::services::combat_crimewatch::extract_id_collection(Some(v));
+            let ids = (tactical_hooks.extract_id_collection)(Some(v));
             if ids.is_empty() {
                 v.as_i64().into_iter().collect()
             } else {
@@ -984,8 +1030,10 @@ pub(crate) fn handle_load_ammo(
         let is_crystal_type = matches!(charge_group, Some(86 | 374 | 375 | 482 | 663));
         let is_script_type = matches!(charge_group, Some(907..=911 | 1153 | 1400 | 1549..=1551 | 1559 | 1569 | 1701 | 1702));
         let single_mod = mod_allocations.len() == 1 && total_needed == 1 && pre_source.quantity == 1;
-        let is_single_crystal_move = is_crystal_type && single_mod && (pre_source.singleton
-            || crate::services::inventory_fitting::fitting_ewar_capital::is_wear_only_non_singleton_crystal(&pre_source));
+        let is_single_crystal_move = is_crystal_type
+            && single_mod
+            && (pre_source.singleton
+                || (tactical_hooks.is_wear_only_non_singleton_crystal)(&pre_source));
         let is_single_script_move = is_script_type && single_mod && pre_source.singleton;
         let policy = if is_single_crystal_move { eve_db::ItemClassPolicy::ExactAssembledItem }
             else if is_single_script_move { eve_db::ItemClassPolicy::ExactBlueprintOrSingleton }
@@ -1110,7 +1158,7 @@ pub(crate) fn handle_load_ammo(
     let is_script = ctx.sde.types.get(&charge_type_id).is_some_and(|t| t.group_id == 908);
     if is_in_space && !is_script && first_mod_group_id != 481 && reload_time_ms > 0.0 {
         let reload_secs = (reload_time_ms / 1000.0).ceil() as u64;
-        crate::services::inventory_fitting::set_modules_reload_until(
+        (tactical_hooks.set_modules_reload_until)(
             ctx,
             &all_target_modules,
             ctx.now_unix_secs() + reload_secs,
@@ -1134,7 +1182,7 @@ pub(crate) fn handle_load_ammo(
             .iter()
             .any(|n| n.flag == old_flag && n.type_id == old_type_id);
         if !replaced_same_type {
-            crate::services::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
+            (tactical_hooks.emit_charge_sublocation_quantity_change)(
                 ctx,
                 char_id,
                 ship_id,
@@ -1146,13 +1194,8 @@ pub(crate) fn handle_load_ammo(
         }
     }
     for loaded_rec in &loaded_sublocs {
-        crate::services::inventory_fitting::fitting_module_cycles::emit_godma_charge_sublocation_prime(
-            ctx,
-            char_id,
-            ship_id,
-            loaded_rec,
-        );
-        crate::services::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
+        (tactical_hooks.emit_godma_charge_sublocation_prime)(ctx, char_id, ship_id, loaded_rec);
+        (tactical_hooks.emit_charge_sublocation_quantity_change)(
             ctx,
             char_id,
             ship_id,

@@ -1906,11 +1906,9 @@ pub(crate) fn handle_client_has_released_objects(
     {
         if let Some(cid) = session.character_id {
             ctx.clear_space_ballpark_bootstrapped(cid);
-            crate::services::space_destiny::reset_update_state_rate_limit(
-                ctx,
-                session.session_id,
-                cid,
-            );
+            ctx.systems
+                .clear_explicit_update_state_guard(session.session_id, cid);
+            ctx.clear_pending_structure_view_outside_set_state(session.session_id, cid);
         }
     }
     Ok(PyRep::None)

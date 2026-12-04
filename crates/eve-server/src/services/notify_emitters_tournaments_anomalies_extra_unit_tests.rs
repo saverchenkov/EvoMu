@@ -447,7 +447,7 @@ fn ore_mined_sim_clock_rebase_incursion_and_expedition_edge_cases_kill_mutations
         journal_entry_template_id: 1,
     };
     pend.write().unwrap().clear();
-    emit_expedition_combat_notifications(
+    crate::services::pve_expeditions::emit_expedition_combat_notifications(
         &ctx.db,
         &pend,
         &tx,

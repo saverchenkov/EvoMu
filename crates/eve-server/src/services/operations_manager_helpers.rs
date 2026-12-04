@@ -1014,9 +1014,9 @@ pub fn record_server_operation_event(
                 ctx.now_unix(),
             );
             emit_operation_reward_notifications(ctx, char_id, &outcome);
-            crate::services::air_npe_nodegraph_runner::on_server_gameplay_event(
-                ctx, char_id, event_name, params,
-            );
+            if let Some(pve_hooks) = super::operations_manager::try_operations_pve_hooks(&ctx.sde) {
+                (pve_hooks.on_server_gameplay_event)(ctx, char_id, event_name, params);
+            }
             if let Some((cat_id, op_id, tid)) = completed_task {
                 ctx.emit_typed(
                     NotificationTarget::Character(char_id),

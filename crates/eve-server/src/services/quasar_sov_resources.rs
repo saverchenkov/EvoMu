@@ -4,13 +4,13 @@
 
 use super::quasar_sov_hub::{
     planet_yield_for_planet, required_id, star_power, star_power_for_info, transact,
+    TYPE_MAGMATIC_GAS, TYPE_SUPERIONIC_ICE,
 };
 use super::quasar_sov_services::authorize_skyhook;
-use super::quasar_sov_skyhook::planet_hourly_reagent_yield_for_planet;
-use super::sov_gameplay::{
-    planet_reagent_type, REAGENT_SECURED_PERCENTAGE, SKYHOOK_REAGENT_BAY_CAPACITY,
+use super::quasar_sov_skyhook::{
+    planet_hourly_reagent_yield_for_planet, planet_reagent_type, REAGENT_SECURED_PERCENTAGE,
+    SKYHOOK_REAGENT_BAY_CAPACITY,
 };
-use super::sov_services::{TYPE_MAGMATIC_GAS, TYPE_SUPERIONIC_ICE};
 use crate::quasar_gateway::{
     NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_NOT_MODIFIED,
     STATUS_UNAUTHORIZED,

@@ -15,13 +15,12 @@
 #![forbid(unsafe_code)]
 
 use super::quasar_sov_hub::{
-    caller, corp_owned_structure, require_caller_roles, required_id, transact,
+    caller, corp_owned_structure, require_caller_roles, required_id, transact, TYPE_ORBITAL_SKYHOOK,
 };
 use super::quasar_space_services::{
     encode_domain_message, get_identifier_or_int, get_int_field, get_string_field,
     set_domain_attributes,
 };
-use super::sov_services::TYPE_ORBITAL_SKYHOOK;
 use crate::quasar_gateway::{
     require_admin_role, NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_NOT_FOUND,
     STATUS_UNAUTHORIZED,

@@ -596,16 +596,39 @@ pub fn emit_tale_remove_for_constellation(
     }
 }
 
+/// Summary returned after completing a Sansha Incursion site and paying out fleet ISK/LP.
+#[derive(Debug, Clone)]
+pub struct IncursionCompletionResult {
+    pub site_id: String,
+    pub tier: String,
+    pub fleet_size: usize,
+    pub fleet_scale_factor: f64,
+    pub isk_per_pilot: i64,
+    pub concord_lp_per_pilot: i64,
+    pub influence: f64,
+    pub state: String,
+    pub mothership_spawned: bool,
+    pub incursion_ended: bool,
+}
+
+/// Sansha Incursion tale template identifier (`5158`, matching the client dungeon ID of the Sansha
+/// mothership encounter in `talecommon/const.pyj` `INCURSION_INFO_BY_DUNGEONID`) used in `taleMgr`
+/// results and tale notices.
+pub const INCURSION_TALE_TEMPLATE_ID: u64 = 5158;
+
+/// Abyssal Deadspace pocket boundary radius (`75 km`) beyond which ships enter the deathzone.
+pub const ABYSSAL_ROOM_BOUNDARY_RADIUS_M: f64 = 75_000.0;
+
 pub fn emit_incursion_completion_combat_notifications(
     db: &std::sync::Arc<eve_db::WorldRepository>,
     sde: &eve_sde::SdeRegistry,
     pending_notifications: Option<&dyn AnyRwLock<HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>>>,
     notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, crate::router::cache_notifications::PendingMachoNotification)>>,
-    result: &crate::services::pve_incursion_sites::IncursionCompletionResult,
+    result: &IncursionCompletionResult,
 ) {
-    let now_s = db.clock().now_unix_secs();
-    let info = crate::services::pve_special_sites::with_pve_special_reg_db(db, now_s, |reg| {
-        reg.incursions
+    let info = db.with_snapshot(|snap| {
+        snap.pve_special_sites
+            .incursions
             .values()
             .find(|inc| inc.sites.iter().any(|s| s.site_id == result.site_id))
             .map(|inc| (inc.constellation_id, inc.tale_id))
@@ -662,8 +685,7 @@ pub fn emit_incursion_completion_combat_notifications(
                 OnTaleRemove {
                     tale_id,
                     template_class_id: 1,
-                    template_id: crate::services::pve_incursion_sites::INCURSION_TALE_TEMPLATE_ID
-                        as i64,
+                    template_id: INCURSION_TALE_TEMPLATE_ID as i64,
                 },
             );
         }
@@ -967,7 +989,7 @@ pub fn emit_space_white_out_start(ctx: &ServerContext, char_id: i64, solar_syste
 }
 
 pub fn sync_deathzone_state_notifications(ctx: &ServerContext, sys_id: u32) {
-    let boundary_r = crate::services::pve_abyssal_hazards::ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
+    let boundary_r = ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
     if !(32_000_000..=32_999_999).contains(&sys_id) {
         return;
     }
@@ -982,20 +1004,20 @@ pub fn sync_deathzone_state_notifications(ctx: &ServerContext, sys_id: u32) {
         .map(|(&id, b)| (id, b.position))
         .collect();
 
-    let center_by_char: HashMap<i64, DVec3> =
-        crate::services::pve_special_sites::read_abyssal_state(ctx, |st| {
-            st.pockets
-                .values()
-                .filter(|p| p.abyssal_solar_system_id == sys_id && !p.completed && !p.collapsed_destroyed)
-                .map(|p| {
-                    let z = (p.current_room.saturating_sub(1) as f64) * 50_000.0;
-                    (
-                        p.character_id,
-                        DVec3::from_array(p.grid_offset) + DVec3::new(0.0, 0.0, z),
-                    )
-                })
-                .collect()
-        });
+    let center_by_char: HashMap<i64, DVec3> = ctx.db.with_snapshot(|snap| {
+        snap.abyssal_state
+            .pockets
+            .values()
+            .filter(|p| p.abyssal_solar_system_id == sys_id && !p.completed && !p.collapsed_destroyed)
+            .map(|p| {
+                let z = (p.current_room.saturating_sub(1) as f64) * 50_000.0;
+                (
+                    p.character_id,
+                    DVec3::from_array(p.grid_offset) + DVec3::new(0.0, 0.0, z),
+                )
+            })
+            .collect()
+    });
 
     let now_ft = ctx.now_blueos_filetime_ticks();
     let transitions: Vec<(i64, i64, bool)> = ctx.db.with_mut_snapshot(|snap| {
@@ -1050,7 +1072,9 @@ pub fn sync_deathzone_state_notifications(ctx: &ServerContext, sys_id: u32) {
     }
 }
 
-fn push_expedition_sys_notif<N: TypedNotification + Clone>(
+/// Fans out a typed MachoNet notification (`charid`, queue cap `256`) to every undocked pilot
+/// currently located in solar system `sys_id` via explicit notification sinks.
+pub(crate) fn push_system_space_notification_typed<N: TypedNotification + Clone>(
     db: &eve_db::WorldRepository,
     pending_notifications: &dyn AnyRwLock<
         std::collections::HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>,
@@ -1062,140 +1086,26 @@ fn push_expedition_sys_notif<N: TypedNotification + Clone>(
     sys_id: u32,
     notif: N,
 ) {
-    let recipients: Vec<i64> = db.with_snapshot(|snap| {
+    let recipients: Vec<(i64, u64)> = db.with_snapshot(|snap| {
         snap.characters
             .values()
             .filter(|c| c.solar_system_id == sys_id && c.station_id.is_none() && c.structure_id.is_none())
-            .map(|c| c.character_id)
+            .map(|c| (c.character_id, c.user_id))
             .collect()
     });
     let now_ft = db.clock().now_blueos_filetime_ticks();
-    for cid in recipients {
-        let uid_opt = db.with_snapshot(|s| s.characters.get(&cid).map(|c| c.user_id));
+    for (cid, uid) in recipients {
         emit_typed_target_to_char_capped(
             crate::router::cache_notifications::dispatch_scope_from_db(db),
             db.next_notification_seq_id(),
             Some(pending_notifications),
             Some(notify_tx),
             cid,
-            uid_opt,
+            Some(uid),
             "charid",
             now_ft,
             256,
             notif.clone(),
-        );
-    }
-}
-
-pub fn emit_expedition_combat_notifications(
-    db: &eve_db::WorldRepository,
-    pending_notifications: &dyn AnyRwLock<
-        std::collections::HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>,
-    >,
-    notify_tx: &tokio::sync::broadcast::Sender<(
-        i64,
-        crate::router::cache_notifications::PendingMachoNotification,
-    )>,
-    cleared_site_id: Option<&str>,
-    new_escalation: Option<&crate::services::pve_expeditions::EscalatingPathEntry>,
-    advanced_step: Option<&crate::services::pve_expeditions::EscalatingPathEntry>,
-) {
-
-    if let Some(site_id) = cleared_site_id {
-        if let Some(rest) = site_id.strip_prefix("EXP-") {
-            if let Some((inst_s, step_s)) = rest.rsplit_once('-') {
-                if let (Ok(inst_id), Ok(step_idx)) = (inst_s.parse::<i64>(), step_s.parse::<u8>()) {
-                    let old_sig_id = crate::services::pve_expeditions::expedition_sig_id(inst_id, step_idx);
-                    let site_info = db.with_mut_snapshot(|snap| {
-                        let found = snap
-                            .owner_notes
-                            .get(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
-                            .and_then(|n| {
-                                serde_json::from_str::<crate::services::pve_exploration::PveExplorationRegistry>(&n.note).ok()
-                            })
-                            .and_then(|reg| {
-                                reg.sites_by_system.iter().find_map(|(&sys, list)| {
-                                    list.iter()
-                                        .find(|s| s.site_id == site_id)
-                                        .map(|s| (sys, s.dungeon_id))
-                                })
-                            });
-                        if let Some((sys, _)) = found {
-                            if let Some(sigs) = snap.cosmic_signatures.get_mut(&sys) {
-                                for sig in sigs.iter_mut().filter(|s| s.signature_id == old_sig_id) {
-                                    sig.collapsed = true;
-                                }
-                            }
-                        }
-                        found
-                    });
-                    if let Some((sys_id, did)) = site_info {
-                        push_expedition_sys_notif(
-                            db,
-                            pending_notifications,
-                            notify_tx,
-                            sys_id,
-                            OnDungeonInstanceRemoved {
-                                solar_system_id: i64::from(sys_id),
-                                instance_id: inst_id,
-                                signature_id: old_sig_id,
-                                dungeon_id: i64::from(did),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    for esc in [new_escalation, advanced_step]
-        .into_iter()
-        .flatten()
-        .filter(|e| e.dungeons_entered.len() < usize::from(e.total_steps))
-    {
-        let sig_id = crate::services::pve_expeditions::expedition_sig_id(esc.instance_id, esc.step_index);
-        let sys_id = esc.destination_solar_system_id;
-        let now_u = db.clock().now_unix_secs();
-        db.with_mut_snapshot(|snap| {
-            let list = snap.cosmic_signatures.entry(sys_id).or_default();
-            if !list.iter().any(|s| s.signature_id == sig_id) {
-                list.push(eve_db::CosmicSignatureRecord {
-                    signature_id: sig_id.clone(),
-                    solar_system_id: sys_id,
-                    sig_group: "Combat Site".to_string(),
-                    type_name: esc.expedition_name.clone(),
-                    signal_strength: 0.5,
-                    position: [
-                        -45_000_000.0 + (esc.step_index as f64) * 5_000_000.0,
-                        15_000_000.0,
-                        30_000_000.0,
-                    ],
-                    wormhole_type_id: None,
-                    destination_system_id: None,
-                    max_jump_mass_kg: 0.0,
-                    max_mass_kg: 0.0,
-                    remaining_mass_kg: 0.0,
-                    created_unix: now_u,
-                    lifetime_seconds: 86_400,
-                    collapsed: false,
-                });
-            }
-        });
-        let instance = PyRep::keyval([
-            ("instanceID", PyRep::Integer(esc.instance_id)),
-            ("dungeonID", PyRep::Integer(i64::from(esc.expedition_dungeon_id))),
-            ("signatureID", PyRep::String(sig_id)),
-            ("scanStrengthValue", PyRep::Real(0.5)),
-        ]);
-        push_expedition_sys_notif(
-            db,
-            pending_notifications,
-            notify_tx,
-            sys_id,
-            OnDungeonInstanceAdded {
-                solar_system_id: i64::from(sys_id),
-                instance,
-            },
         );
     }
 }

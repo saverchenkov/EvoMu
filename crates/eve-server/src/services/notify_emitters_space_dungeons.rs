@@ -8,6 +8,29 @@ use crate::router::{NotificationTarget, ServerContext};
 use crate::system_actor::ModuleEwarFlushSnapshot;
 use eve_proto::PyRep;
 
+/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`notify_emitters_space_dungeons`) via [`register_space_dungeon_pve_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct SpaceDungeonPveHooks {
+    pub register_dynamic_cosmic_anomaly:
+        fn(&ServerContext, u32, u32, u64) -> (String, i64, String),
+    pub find_active_dungeon_id_for_exit: fn(&ServerContext, u32, [f64; 3]) -> Option<u32>,
+    pub ewar_jamming_type:
+        fn(&eve_sde::InvType, Option<u32>, bool, Option<f64>) -> Option<&'static str>,
+    pub remove_projected_remote_assistance: fn(&ServerContext, i64, i64),
+}
+
+/// Registers space/dungeon runtime hooks onto `sde` during `ServerContext` initialization.
+pub fn register_space_dungeon_pve_hooks(sde: &eve_sde::SdeRegistry, hooks: SpaceDungeonPveHooks) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_space_dungeon_pve_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<SpaceDungeonPveHooks>> {
+    sde.get_runtime_hook::<SpaceDungeonPveHooks>()
+}
+
 /// Builds the V24 `OnDamageStateChange` 3-tuple (`#990`):
 /// `((shieldRatio, shieldTauMs, timestampFt), armorRatio, structureRatio)`,
 /// where `shieldTauMs = recharge_ms / 5.0` and `timestampFt` uses real OS wallclock FILETIME ticks
@@ -217,32 +240,22 @@ pub fn spawn_and_emit_cosmic_anomaly(
     dungeon_id: u32,
 ) -> (String, i64) {
     let now_unix = ctx.now_unix();
-    let mut out_anom_id = String::new();
-    let mut out_inst_id = 0i64;
-    let mut out_name = String::from("Combat Anomaly");
-    crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
-        let seq = (reg.sites_by_system.get(&sys_id).map_or(0, Vec::len) + 1) as u32;
-        out_inst_id = 910_000_000 + i64::from(seq);
-        out_anom_id = format!("ANM-{sys_id}-{seq:03}");
-        out_name = format!("Dynamic Combat Anomaly #{seq}");
-        let site = crate::services::pve_exploration::PveSiteInstance {
-            site_id: out_anom_id.clone(),
-            dungeon_id,
-            dungeon_name: out_name.clone(),
-            solar_system_id: sys_id,
-            site_category: "CombatAnomaly".into(),
-            position: [175_000.0, 25_000.0, -40_000.0],
-            signal_strength: 1.0,
-            current_room: 1,
-            total_rooms: 1,
-            current_wave: 1,
-            total_waves: 2,
-            created_unix: now_unix,
-            lifetime_seconds: 86_400,
-            ..Default::default()
+    let (out_anom_id, out_inst_id, out_name) =
+        if let Some(hooks) = try_space_dungeon_pve_hooks(&ctx.sde) {
+            (hooks.register_dynamic_cosmic_anomaly)(ctx, sys_id, dungeon_id, now_unix)
+        } else {
+            let next_seq = ctx.db.with_snapshot(|snap| {
+                snap.cosmic_anomalies
+                    .get(&sys_id)
+                    .map_or(0, Vec::len)
+                    .saturating_add(1) as u32
+            });
+            (
+                format!("ANM-{sys_id}-{next_seq:03}"),
+                910_000_000 + i64::from(next_seq),
+                format!("Dynamic Combat Anomaly #{next_seq}"),
+            )
         };
-        reg.sites_by_system.entry(sys_id).or_default().push(site);
-    });
     ctx.db.with_mut_snapshot(|snap| {
         let list = snap.cosmic_anomalies.entry(sys_id).or_default();
         if !list.iter().any(|a| a.anomaly_id == out_anom_id) {
@@ -479,23 +492,8 @@ pub fn emit_exiting_dungeon_on_warp_if_present(
     sys_id: u32,
     ship_pos: [f64; 3],
 ) {
-    let found_did =
-        crate::services::pve_dungeon_runtime::find_active_dungeon_id_at_position(ctx, sys_id, ship_pos)
-            .or_else(|| {
-                crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
-                    reg.sites_by_system.get(&sys_id).and_then(|sites| {
-                        sites
-                            .iter()
-                            .find(|s| {
-                                let dx = s.position[0] - ship_pos[0];
-                                let dy = s.position[1] - ship_pos[1];
-                                let dz = s.position[2] - ship_pos[2];
-                                (dx * dx + dy * dy + dz * dz).sqrt() <= 150_000.0
-                            })
-                            .map(|s| s.dungeon_id)
-                    })
-                })
-            });
+    let found_did = try_space_dungeon_pve_hooks(&ctx.sde)
+        .and_then(|hooks| (hooks.find_active_dungeon_id_for_exit)(ctx, sys_id, ship_pos));
     if let Some(dungeon_id) = found_did {
         ctx.emit_typed(
             NotificationTarget::Character(char_id),
@@ -626,17 +624,20 @@ pub(crate) fn finish_flushed_module_ewar(
                         &ctx.sde,
                     )
                     .blocks_mwd;
+                let space_hooks = try_space_dungeon_pve_hooks(&ctx.sde);
                 let jamming_type = ctx
                     .sde
                     .types
                     .get(&target.source_module_type_id)
                     .and_then(|mod_type| {
-                        crate::services::inventory_fitting::fitting_ewar_capital::ewar_jamming_type(
-                            mod_type,
-                            target.charge_type_id,
-                            disables_mwd,
-                            None,
-                        )
+                        space_hooks.as_ref().and_then(|hooks| {
+                            (hooks.ewar_jamming_type)(
+                                mod_type,
+                                target.charge_type_id,
+                                disables_mwd,
+                                None,
+                            )
+                        })
                     })
                     .unwrap_or("electronic");
                 (target.target_ship_id, jamming_type)
@@ -856,6 +857,7 @@ pub fn flush_ship_all_ewar_sync(
             }
         });
     }
+    let space_hooks = try_space_dungeon_pve_hooks(&ctx.sde);
     for &(src_sid, mod_id) in &pairs {
         let src_char = if src_sid == ship_id && char_id > 0 {
             char_id
@@ -865,7 +867,9 @@ pub fn flush_ship_all_ewar_sync(
                 .unwrap_or(0)
         };
         let _ = flush_module_ewar_end(ctx, src_char, solar_system_id, src_sid, mod_id);
-        crate::services::tactical_modules::remove_projected_remote_assistance(ctx, src_sid, mod_id);
+        if let Some(hooks) = space_hooks.as_ref() {
+            (hooks.remove_projected_remote_assistance)(ctx, src_sid, mod_id);
+        }
     }
     pairs
 }

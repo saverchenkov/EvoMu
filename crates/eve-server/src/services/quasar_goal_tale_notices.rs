@@ -602,7 +602,7 @@ pub fn tale_matches_completed_encounter(
     site_category: &str,
     dungeon_id: u32,
 ) -> bool {
-    let inc_tpl = crate::services::pve_incursion_sites::INCURSION_TALE_TEMPLATE_ID as u32;
+    let inc_tpl = crate::services::notify_emitters_tournaments_anomalies::INCURSION_TALE_TEMPLATE_ID as u32;
     let dng_arch = sde.and_then(|s| s.dungeons.get(&tale_template_id)).and_then(|d| d.archetype_id);
     match site_category {
         "Incursion" => {
@@ -682,7 +682,7 @@ pub fn complete_system_tale_encounter(
         .map(|&(tpl_id, _, _)| tpl_id)
         .collect();
     if site_category == "Incursion" {
-        matching_templates.insert(crate::services::pve_incursion_sites::INCURSION_TALE_TEMPLATE_ID as u32);
+        matching_templates.insert(crate::services::notify_emitters_tournaments_anomalies::INCURSION_TALE_TEMPLATE_ID as u32);
     }
     let mut all_progressed = Vec::new();
     let mut newly_completed = Vec::new();

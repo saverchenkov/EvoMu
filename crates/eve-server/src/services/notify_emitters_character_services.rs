@@ -30,6 +30,44 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`notify_emitters_character_services`) via [`register_character_services_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct CharacterServicesWorldSimHooks {
+    pub add_victory_points: fn(&ServerContext, u32, i64) -> (i64, f64),
+    pub clear_upwell_timers_in_snap: fn(&mut WorldStateSnapshot, &[i64], u64),
+    pub sync_all_structures: fn(&ServerContext),
+    pub gm_set_structure_state:
+        fn(&ServerContext, i64, i64) -> Result<(String, String), BridgeRpcError>,
+    pub emit_crimewatch_timer_notifications: fn(&ServerContext, i64, u64),
+}
+
+/// Registers world-sim character/slash runtime hooks onto `sde` during `ServerContext` initialization.
+pub fn register_character_services_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: CharacterServicesWorldSimHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_character_services_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<Arc<CharacterServicesWorldSimHooks>> {
+    sde.get_runtime_hook::<CharacterServicesWorldSimHooks>()
+}
+
+fn require_character_services_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Result<Arc<CharacterServicesWorldSimHooks>, BridgeRpcError> {
+    try_character_services_world_sim_hooks(sde).ok_or_else(|| {
+        eve_proto::RpcFault::internal(
+            eve_proto::InternalFaultKind::InvariantViolation,
+            "character_services world-sim hooks are not registered",
+        )
+        .into_bridge_rpc_error()
+    })
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct IndustryJobCostMeta {
     pub eiv_isk: f64,
@@ -1749,7 +1787,8 @@ pub(crate) fn dispatch_fwcapture_slash(
     let parts: Vec<&str> = inv.rest.split_whitespace().collect();
     let sys_id = parts.first().and_then(|s| s.parse::<u32>().ok()).or(session.solar_system_id).unwrap_or(0);
     let vp = parts.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(75_000);
-    let (new_vp, contested) = crate::services::fw_services::add_victory_points(ctx, sys_id, vp);
+    let hooks = require_character_services_world_sim_hooks(&ctx.sde)?;
+    let (new_vp, contested) = (hooks.add_victory_points)(ctx, sys_id, vp);
     Ok(PyRep::keyval([
         ("solarSystemID", PyRep::Integer(i64::from(sys_id))),
         ("victoryPoints", PyRep::Integer(new_vp)),
@@ -1946,6 +1985,7 @@ pub(crate) fn dispatch_upwelltimer_slash(
     let target_sid_opt = rem.first().and_then(|s| s.parse::<i64>().ok());
     let now = ctx.now_unix();
     let sys_id = resolve_target_solar_system(ctx, caller_cid, session.solar_system_id, target_cid);
+    let world_hooks = require_character_services_world_sim_hooks(&ctx.sde)?;
     let matched_ids: Vec<i64> = ctx.db.with_mut_snapshot(|snap| {
         let mut sids: Vec<i64> = snap
             .structures
@@ -1957,7 +1997,6 @@ pub(crate) fn dispatch_upwelltimer_slash(
             .map(|st| st.structure_id)
             .collect();
         sids.sort_unstable();
-        let mut ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
         for &sid in &sids {
             if let Some(st) = snap.structures.get_mut(&sid) {
                 if st.reinforced_until_unix > now {
@@ -1969,21 +2008,11 @@ pub(crate) fn dispatch_upwelltimer_slash(
                     }
                 }
             }
-            if let Some(u) = ext.unanchoring_until_unix.get_mut(&sid) {
-                if *u > now {
-                    *u = now;
-                }
-            }
-            if let Some(life) = ext.lifecycle.get_mut(&sid) {
-                if life.repair_until_unix.is_some_and(|t| t > now) {
-                    life.repair_until_unix = Some(now);
-                }
-            }
         }
-        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+        (world_hooks.clear_upwell_timers_in_snap)(snap, &sids, now);
         sids
     });
-    let _ = crate::services::station_structure::structure_lifecycle::sync_all_structures(ctx);
+    (world_hooks.sync_all_structures)(ctx);
     let transitions: Vec<PyRep> = ctx.db.with_snapshot(|snap| {
         matched_ids
             .iter()
@@ -2024,12 +2053,8 @@ pub(crate) fn dispatch_structure_slash(
     ) else {
         return Err(BridgeRpcError { code: "InvalidSlashArgument".into(), message: "Usage: /structure state <structure_id> <state_id>".into(), client_error: None });
     };
-    let (old_state, new_state) =
-        crate::services::station_structure::structure_lifecycle::gm_set_structure_state(
-            ctx,
-            structure_id,
-            state_id,
-        )?;
+    let hooks = require_character_services_world_sim_hooks(&ctx.sde)?;
+    let (old_state, new_state) = (hooks.gm_set_structure_state)(ctx, structure_id, state_id)?;
     Ok(PyRep::keyval([
         ("command", PyRep::String(inv.raw.to_string())),
         ("structureID", PyRep::Integer(structure_id)),
@@ -2184,9 +2209,9 @@ pub(crate) fn dispatch_cleartimers_slash(
         targets.sort_unstable();
         targets
     });
-    crate::services::combat_crimewatch::crimewatch_timers::emit_crimewatch_timer_notifications(
-        ctx, target_cid, now_unix,
-    );
+    if let Some(hooks) = try_character_services_world_sim_hooks(&ctx.sde) {
+        (hooks.emit_crimewatch_timer_notifications)(ctx, target_cid, now_unix);
+    }
     for target_id in cleared_engagements {
         ctx.emit_typed(
             NotificationTarget::Character(target_cid),

@@ -10,7 +10,8 @@
 #![forbid(unsafe_code)]
 
 use super::quasar_sov_hub::{
-    any, caller, id_field, require_caller_roles, required_id, RpcError, TYPE_ORBITAL_SKYHOOK,
+    any, caller, id_field, require_caller_roles, required_id, RpcError, TYPE_MAGMATIC_GAS,
+    TYPE_ORBITAL_SKYHOOK, TYPE_SUPERIONIC_ICE,
 };
 use crate::quasar_gateway::{
     require_admin_role, PublicGatewayRouter, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
@@ -34,6 +35,17 @@ pub const SKYHOOK_HOURLY_REAGENT_YIELD: u64 = 50;
 pub const SKYHOOK_REAGENT_BAY_CAPACITY: u64 = 25_000;
 /// Secured harvest split percentage (`0..=100`): `50%` matures immediately to Secure, `50%` enters Surplus.
 pub const REAGENT_SECURED_PERCENTAGE: u64 = 50;
+
+/// Maps SDE planet type to extracted Colony Reagent (`orbitalSkyhook/const.pyj`):
+/// ONLY Ice (`12`) -> Superionic Ice (`81144`) and Lava (`2015`) -> Magmatic Gas (`81143`).
+/// Oceanic (`2014`), Temperate (`11`), and Barren (`2016`) planets yield Workforce only.
+pub fn planet_reagent_type(planet_type_id: u32) -> Option<u32> {
+    match planet_type_id {
+        12 => Some(TYPE_SUPERIONIC_ICE),
+        2015 => Some(TYPE_MAGMATIC_GAS),
+        _ => None,
+    }
+}
 
 /// Nominal hourly reagent harvest yield by planet `type_id` prior to radius scaling.
 ///

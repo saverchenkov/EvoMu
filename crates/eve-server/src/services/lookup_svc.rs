@@ -11,6 +11,26 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::is_player_corporation;
 
+/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`lookup_svc`) via [`register_lookup_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct LookupWorldSimHooks {
+    pub is_in_space_structure_state: fn(&str) -> bool,
+    pub evaluate_character_structure_access_in_snap:
+        fn(&eve_db::WorldStateSnapshot, i64, i64) -> bool,
+}
+
+/// Registers structure lookup hooks onto `sde` during `ServerContext` initialization.
+pub fn register_lookup_world_sim_hooks(sde: &eve_sde::SdeRegistry, hooks: LookupWorldSimHooks) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_lookup_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<LookupWorldSimHooks>> {
+    sde.get_runtime_hook::<LookupWorldSimHooks>()
+}
+
 fn matches_query(text: &str, query: &str, exact: bool) -> bool {
     if exact {
         text.eq_ignore_ascii_case(query)
@@ -620,10 +640,13 @@ pub fn handle(
                                     && caller_matches(w.defender_corp_id)))
                     })
                 };
+                let structure_hooks = try_lookup_world_sim_hooks(&ctx.sde);
                 let is_corp_war_eligible = |corp_id: i64| -> bool {
                     snap.structures.values().any(|s| {
                         s.owner_corp_id == corp_id
-                            && crate::services::station_structure::structure_lifecycle::is_in_space_structure_state(&s.state)
+                            && structure_hooks
+                                .as_ref()
+                                .is_some_and(|h| (h.is_in_space_structure_state)(&s.state))
                     })
                 };
 
@@ -880,13 +903,16 @@ fn search_ids_for_group(
             let Some(char_id) = caller_char_id else {
                 return Vec::new();
             };
+            let Some(structure_hooks) = try_lookup_world_sim_hooks(&ctx.sde) else {
+                return Vec::new();
+            };
             ctx.db.with_snapshot(|snap| {
                 snap.structures
                     .values()
                     .filter(|st| {
-                        crate::services::station_structure::structure_lifecycle::is_in_space_structure_state(&st.state)
+                        (structure_hooks.is_in_space_structure_state)(&st.state)
                             && matches_query(&st.name, query, exact)
-                            && crate::services::station_structure::structure_upwell_ops::evaluate_character_structure_access_in_snap(
+                            && (structure_hooks.evaluate_character_structure_access_in_snap)(
                                 snap,
                                 st.structure_id,
                                 char_id,

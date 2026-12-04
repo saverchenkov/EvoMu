@@ -27,6 +27,40 @@ use std::collections::HashMap;
 
 const MAX_SEEN_ACTIVITIES: usize = 128;
 
+/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `meta` (`fast_checkout_and_activity`) via [`register_fast_checkout_mining_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct FastCheckoutMiningHooks {
+    pub derive_moon_ores_from_sde:
+        fn(&eve_sde::SdeRegistry, u32, i64) -> Vec<(eve_sde::TypeId, f64)>,
+    pub metenox_drill_hourly_materials: fn(
+        &eve_sde::SdeRegistry,
+        &eve_db::WorldStateSnapshot,
+        i64,
+        i64,
+        f64,
+        u64,
+    ) -> Result<Vec<(eve_sde::TypeId, u64)>, BridgeRpcError>,
+    pub evaluate_character_structure_access_in_snap:
+        fn(&eve_db::WorldStateSnapshot, i64, i64) -> bool,
+    pub resolve_structure_moon_id:
+        fn(&eve_sde::SdeRegistry, u32, [f64; 3]) -> Option<i64>,
+}
+
+/// Registers moon-mining / structure-access runtime hooks onto `sde` during `ServerContext` initialization.
+pub fn register_fast_checkout_mining_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: FastCheckoutMiningHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_fast_checkout_mining_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<FastCheckoutMiningHooks>> {
+    sde.get_runtime_hook::<FastCheckoutMiningHooks>()
+}
+
 struct CachedNewActivityIds(std::sync::Arc<std::collections::BTreeSet<i64>>);
 
 fn sde_new_activity_ids(sde: &eve_sde::SdeRegistry) -> std::sync::Arc<std::collections::BTreeSet<i64>> {
@@ -127,7 +161,7 @@ fn load_catalog_plex_offers(snap: &eve_db::WorldStateSnapshot) -> Vec<FastChecko
             for pid in &offer.product_ids {
                 if let Some(p) = catalog.products.iter().find(|prod| prod.id == *pid) {
                     let eff_qty = offer.effective_product_quantity(p);
-                    if p.type_id == crate::services::market_contracts::PLEX_TYPE_ID && eff_qty > 0 {
+                    if p.type_id == crate::world_seeder::PLEX_TYPE_ID && eff_qty > 0 {
                         plex_amount = plex_amount.saturating_add(i64::from(eff_qty));
                     } else if eff_qty > 0 {
                         products.push(FastCheckoutProductRecord {
@@ -153,58 +187,7 @@ fn load_catalog_plex_offers(snap: &eve_db::WorldStateSnapshot) -> Vec<FastChecko
         .collect()
 }
 
-pub(crate) fn default_free_plex_pack_offers() -> Vec<FastCheckoutOfferRecord> {
-    vec![
-        FastCheckoutOfferRecord {
-            offer_id: 1,
-            plex_amount: 100,
-            price_cents: 499,
-            price_plex: 0,
-            name: "100 PLEX".into(),
-            description: "100 PLEX Vault Pack".into(),
-            tags: vec!["plex".into(), "popular".into()],
-            products: Vec::new(),
-            category_id: 0,
-            is_synthetic_default_pack: true,
-        },
-        FastCheckoutOfferRecord {
-            offer_id: 2,
-            plex_amount: 250,
-            price_cents: 1_249,
-            price_plex: 0,
-            name: "250 PLEX".into(),
-            description: "250 PLEX Vault Pack".into(),
-            tags: vec!["plex".into()],
-            products: Vec::new(),
-            category_id: 0,
-            is_synthetic_default_pack: true,
-        },
-        FastCheckoutOfferRecord {
-            offer_id: 3,
-            plex_amount: 500,
-            price_cents: 2_499,
-            price_plex: 0,
-            name: "500 PLEX".into(),
-            description: "500 PLEX Vault Pack".into(),
-            tags: vec!["plex".into(), "bestseller".into()],
-            products: Vec::new(),
-            category_id: 0,
-            is_synthetic_default_pack: true,
-        },
-        FastCheckoutOfferRecord {
-            offer_id: 4,
-            plex_amount: 1100,
-            price_cents: 4_999,
-            price_plex: 0,
-            name: "1100 PLEX".into(),
-            description: "1100 PLEX Vault Pack".into(),
-            tags: vec!["plex".into()],
-            products: Vec::new(),
-            category_id: 0,
-            is_synthetic_default_pack: true,
-        },
-    ]
-}
+pub(crate) use super::store_purchase_engine::default_free_plex_pack_offers;
 
 fn fc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
@@ -378,7 +361,9 @@ pub fn compute_mining_materials_per_cycle(
     let composition: Vec<(u32, f64)> = if !custom_ores.is_empty() {
         custom_ores.to_vec()
     } else if moon_id != 0 {
-        crate::services::mining_advanced::derive_moon_ores_from_sde(sde, solar_system_id, moon_id)
+        try_fast_checkout_mining_hooks(sde)
+            .map(|h| (h.derive_moon_ores_from_sde)(sde, solar_system_id, moon_id))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -468,14 +453,24 @@ fn handle_request_mining_cycle_output(
             .get(&structure_id)
             .map(|r| r.efficiency)
             .unwrap_or(0.40);
-        let info = crate::services::mining_advanced::mining_compression::inspect_metenox_drill(
-            &ctx.sde,
-            snap,
-            structure_id,
-            char_id,
-            efficiency,
-            now,
-        )?;
+        let mining_hooks = try_fast_checkout_mining_hooks(&ctx.sde);
+        let hourly_materials = match mining_hooks.as_ref() {
+            Some(h) => (h.metenox_drill_hourly_materials)(
+                &ctx.sde,
+                snap,
+                structure_id,
+                char_id,
+                efficiency,
+                now,
+            )?,
+            None => {
+                return Err(eve_proto::RpcFault::internal(
+                    eve_proto::InternalFaultKind::InvariantViolation,
+                    "fast_checkout mining hooks are not registered",
+                )
+                .into_bridge_rpc_error())
+            }
+        };
         if let Some(ext) = snap.moon_extractions.get(&structure_id) {
             if !ext.moon_ores.is_empty() {
                 let sys_id = snap
@@ -491,8 +486,7 @@ fn handle_request_mining_cycle_output(
                 )));
             }
         }
-        let tuples: Vec<PyRep> = info
-            .hourly_materials
+        let tuples: Vec<PyRep> = hourly_materials
             .into_iter()
             .map(|(tid, qty)| {
                 let uvol = ctx.sde.types.get(&tid).map(|t| t.volume).unwrap_or(0.1);
@@ -538,6 +532,7 @@ fn handle_request_mining_details(
                 });
             };
 
+            let mining_hooks = try_fast_checkout_mining_hooks(&ctx.sde);
             let caller_corp = snap
                 .characters
                 .get(&char_id)
@@ -545,11 +540,9 @@ fn handle_request_mining_details(
                 .unwrap_or(0);
             let is_corp_member = st.owner_corp_id != 0 && caller_corp == st.owner_corp_id;
             let is_allowed = is_corp_member
-                || crate::services::station_structure::structure_upwell_ops::evaluate_character_structure_access_in_snap(
-                    snap,
-                    structure_id,
-                    char_id,
-                );
+                || mining_hooks.as_ref().is_some_and(|h| {
+                    (h.evaluate_character_structure_access_in_snap)(snap, structure_id, char_id)
+                });
             if !is_allowed {
                 return Err(BridgeRpcError {
                     code: "AccessDenied".into(),
@@ -596,12 +589,10 @@ fn handle_request_mining_details(
             let m_id = if let Some(e) = ext {
                 e.moon_id
             } else {
-                crate::services::mining_advanced::resolve_structure_moon_id(
-                    &ctx.sde,
-                    st.solar_system_id,
-                    st.position,
-                )
-                .unwrap_or(0)
+                mining_hooks
+                    .as_ref()
+                    .and_then(|h| (h.resolve_structure_moon_id)(&ctx.sde, st.solar_system_id, st.position))
+                    .unwrap_or(0)
             };
 
             let next_harvest_unix = if let Some(e) = ext {
@@ -943,7 +934,7 @@ fn handle_get_offers_for_user(
                 prod_reps.push(PyRep::Dict(vec![
                     (
                         PyRep::String("typeId".into()),
-                        PyRep::Integer(i64::from(crate::services::market_contracts::PLEX_TYPE_ID)),
+                        PyRep::Integer(i64::from(crate::world_seeder::PLEX_TYPE_ID)),
                     ),
                     (PyRep::String("quantity".into()), PyRep::Integer(base_qty)),
                 ]));

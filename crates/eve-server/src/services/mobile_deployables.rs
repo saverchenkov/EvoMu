@@ -18,13 +18,12 @@ use glam::DVec3;
 
 // parity: feat:structures.mobile-cyno-beacon, feat:structures.mobile-micro-jump-unit, feat:structures.mobile-observatory-decloak-ping
 // Well-known Mobile Deployable Groups
-pub const GROUP_MOBILE_DEPOT: u32 = 1246;
+pub use crate::services::notify_emitters_seasons_tactical::GROUP_MOBILE_CYNO_BEACON;
+pub use crate::services::quasar_entitlement_ledger::{GROUP_CRAB_BEACON, GROUP_MOBILE_DEPOT};
 pub const GROUP_MOBILE_CYNO_INHIBITOR: u32 = 1249;
 pub const GROUP_MOBILE_TRACTOR: u32 = 1250;
 pub const GROUP_MOBILE_MICRO_JUMP_UNIT: u32 = 1276;
-pub const GROUP_MOBILE_CYNO_BEACON: u32 = 4093;
 pub const GROUP_MOBILE_OBSERVATORY: u32 = 4107;
-pub const GROUP_CRAB_BEACON: u32 = 4137;
 pub const GROUP_MOBILE_WARP_DISRUPTOR: u32 = 361;
 pub const CATEGORY_DEPLOYABLE: u32 = 22;
 pub const SKILL_ANCHORING: u32 = 11584;

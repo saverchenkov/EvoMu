@@ -21,15 +21,40 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::extended_npcs_in_system;
 use eve_machonet::SessionState;
+
+/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`security_mgr`) via [`register_security_mgr_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct SecurityMgrWorldSimHooks {
+    pub update_system_security_status: fn(&ServerContext, u32, f64),
+    pub active_sentry_gun_ball_ids: fn(&ServerContext, u32, u32) -> Vec<i64>,
+}
+
+/// Registers world-sim security/sentry hooks onto `sde` during `ServerContext` initialization.
+pub fn register_security_mgr_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: SecurityMgrWorldSimHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_security_mgr_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<SecurityMgrWorldSimHooks>> {
+    sde.get_runtime_hook::<SecurityMgrWorldSimHooks>()
+}
 use eve_proto::{BridgeRpcError, PyRep};
 use glam::DVec3;
 use std::collections::HashMap;
 
+/// Pirate militia faction IDs for Guristas (`500010`) and Angel Cartel (`500011`).
+pub const FACTION_GURISTAS: i64 = 500_010;
+pub const FACTION_ANGEL_CARTEL: i64 = 500_011;
+
 /// Returns true if `faction_id` is Guristas (`500010`) or Angel Cartel (`500011`).
 pub fn is_pirate_militia_faction(faction_id: i64) -> bool {
-    matches!(faction_id, 500_010 | 500_011)
+    matches!(faction_id, FACTION_GURISTAS | FACTION_ANGEL_CARTEL)
 }
 
 /// Returns true if `faction_id` is one of the 4 Empire FW militias (`500001..=500004`).
@@ -127,7 +152,7 @@ pub fn insurgency_system_suppression_stage_in_snap(
     for c in snap.insurgency_runtime.campaigns.values() {
         if c.systems.contains(&sys_id) && now >= c.forecasting_end_unix && now < c.winddown_end_unix {
             covered = true;
-            stage = stage.max(crate::services::insurgency_services::insurgency_stage(
+            stage = stage.max(crate::services::quasar_space_services::insurgency_stage(
                 c.suppression_points.get(&sys_id).copied().unwrap_or(0),
             ));
         }
@@ -137,6 +162,35 @@ pub fn insurgency_system_suppression_stage_in_snap(
     } else {
         0
     }
+}
+
+/// Snapshot-local variant of [`insurgency_system_corruption_stage`] for callers already holding `ctx.db`.
+pub fn insurgency_system_corruption_stage_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    now: u64,
+    sys_id: u32,
+) -> u8 {
+    let mut stage = 0u8;
+    let mut covered = false;
+    for c in snap.insurgency_runtime.campaigns.values() {
+        if c.systems.contains(&sys_id) && now >= c.forecasting_end_unix && now < c.winddown_end_unix {
+            covered = true;
+            stage = stage.max(crate::services::quasar_space_services::insurgency_stage(
+                c.corruption_points.get(&sys_id).copied().unwrap_or(0),
+            ));
+        }
+    }
+    if covered {
+        stage.max(snap.system_states.get(&sys_id).map_or(0, |st| st.insurgency_corruption_stage))
+    } else {
+        0
+    }
+}
+
+/// Returns the active Insurgency corruption stage (`0..=5`) for `sys_id`, or `0` outside active/winddown campaigns.
+pub fn insurgency_system_corruption_stage(ctx: &ServerContext, sys_id: u32) -> u8 {
+    let now = ctx.now_unix();
+    ctx.db.with_snapshot(|snap| insurgency_system_corruption_stage_in_snap(snap, now, sys_id))
 }
 
 /// Returns the active Insurgency suppression stage (`0..=5`) for `sys_id`, or `0` outside active/winddown campaigns.
@@ -180,7 +234,9 @@ pub fn sync_corruption_security_status_change(
             .map(|s| s.security_status)
             .unwrap_or(0.0)
     };
-    crate::services::combat_crimewatch::crimewatch_timers::update_system_security_status(ctx, sys_id, new_sec);
+    if let Some(hooks) = try_security_mgr_world_sim_hooks(&ctx.sde) {
+        (hooks.update_system_security_status)(ctx, sys_id, new_sec);
+    }
 }
 
 /// Returns true if `char_id` is enlisted in the pirate militia leading an active/winddown insurgency in `sys_id`
@@ -233,7 +289,7 @@ pub fn insurgency_pvp_loot_drop_threshold(
     if is_self_destruct || attacker_char_id <= 0 || victim_char_id <= 0 || attacker_char_id == victim_char_id {
         return base;
     }
-    let c_stage = crate::services::insurgency_services::insurgency_system_corruption_stage(ctx, sys_id);
+    let c_stage = insurgency_system_corruption_stage(ctx, sys_id);
     if c_stage == 0 {
         return base;
     }
@@ -249,7 +305,7 @@ pub fn insurgency_pirate_warp_bonus_au_s(ctx: &ServerContext, char_id: i64, sys_
     if char_id <= 0 {
         return 0.0;
     }
-    let c_stage = crate::services::insurgency_services::insurgency_system_corruption_stage(ctx, sys_id);
+    let c_stage = insurgency_system_corruption_stage(ctx, sys_id);
     if c_stage < 4 {
         return 0.0;
     }
@@ -308,11 +364,9 @@ pub fn insurgency_suppression_web_scram_range_multiplier(ctx: &ServerContext, ch
 
 /// Returns true if `sys_id` currently has at least one live Counter-Insurgency Sentry Gun (`type_id = 79507`) ball in space.
 pub fn has_active_counter_insurgency_sentries(ctx: &ServerContext, sys_id: u32) -> bool {
-    let bids: Vec<i64> = extended_npcs_in_system(ctx, sys_id)
-        .into_iter()
-        .filter(|n| n.type_id == 79_507)
-        .map(|n| n.ball_id)
-        .collect();
+    let bids: Vec<i64> = try_security_mgr_world_sim_hooks(&ctx.sde)
+        .map(|hooks| (hooks.active_sentry_gun_ball_ids)(ctx, sys_id, 79_507))
+        .unwrap_or_default();
     if bids.is_empty() {
         return false;
     }
@@ -493,7 +547,7 @@ pub fn sync_stage_gated_insurgency_sites_in_snap(
             );
         }
 
-        let war_hqs: &[(u32, u32)] = if pirate_fac == crate::services::insurgency_services::FACTION_ANGEL_CARTEL {
+        let war_hqs: &[(u32, u32)] = if pirate_fac == FACTION_ANGEL_CARTEL {
             &[(30_002_974, 500_003), (30_002_055, 500_002)]
         } else {
             &[(30_045_324, 500_001), (30_003_788, 500_004)]

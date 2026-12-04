@@ -1145,6 +1145,120 @@ pub(crate) fn emit_expedition_destruction_notifications(
     }
 }
 
+/// Collapses cleared expedition signatures and registers/notifies destination escalation steps
+/// during combat resolution (`pve_exploration_sites::notify_pve_destruction_events`).
+pub fn emit_expedition_combat_notifications(
+    db: &eve_db::WorldRepository,
+    pending_notifications: &dyn AnyRwLock<
+        std::collections::HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>,
+    >,
+    notify_tx: &tokio::sync::broadcast::Sender<(
+        i64,
+        crate::router::cache_notifications::PendingMachoNotification,
+    )>,
+    cleared_site_id: Option<&str>,
+    new_escalation: Option<&EscalatingPathEntry>,
+    advanced_step: Option<&EscalatingPathEntry>,
+) {
+    if let Some(site_id) = cleared_site_id {
+        if let Some(rest) = site_id.strip_prefix("EXP-") {
+            if let Some((inst_s, step_s)) = rest.rsplit_once('-') {
+                if let (Ok(inst_id), Ok(step_idx)) = (inst_s.parse::<i64>(), step_s.parse::<u8>()) {
+                    let old_sig_id = expedition_sig_id(inst_id, step_idx);
+                    let site_info = db.with_mut_snapshot(|snap| {
+                        let found = snap
+                            .owner_notes
+                            .get(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
+                            .and_then(|n| {
+                                serde_json::from_str::<PveExplorationRegistry>(&n.note).ok()
+                            })
+                            .and_then(|reg| {
+                                reg.sites_by_system.iter().find_map(|(&sys, list)| {
+                                    list.iter()
+                                        .find(|s| s.site_id == site_id)
+                                        .map(|s| (sys, s.dungeon_id))
+                                })
+                            });
+                        if let Some((sys, _)) = found {
+                            if let Some(sigs) = snap.cosmic_signatures.get_mut(&sys) {
+                                for sig in sigs.iter_mut().filter(|s| s.signature_id == old_sig_id) {
+                                    sig.collapsed = true;
+                                }
+                            }
+                        }
+                        found
+                    });
+                    if let Some((sys_id, did)) = site_info {
+                        crate::services::notify_emitters_tournaments_anomalies::push_system_space_notification_typed(
+                            db,
+                            pending_notifications,
+                            notify_tx,
+                            sys_id,
+                            crate::router::notify_registry::OnDungeonInstanceRemoved {
+                                solar_system_id: i64::from(sys_id),
+                                instance_id: inst_id,
+                                signature_id: old_sig_id,
+                                dungeon_id: i64::from(did),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for esc in [new_escalation, advanced_step]
+        .into_iter()
+        .flatten()
+        .filter(|e| e.dungeons_entered.len() < usize::from(e.total_steps))
+    {
+        let sig_id = expedition_sig_id(esc.instance_id, esc.step_index);
+        let sys_id = esc.destination_solar_system_id;
+        let now_u = db.clock().now_unix_secs();
+        db.with_mut_snapshot(|snap| {
+            let list = snap.cosmic_signatures.entry(sys_id).or_default();
+            if !list.iter().any(|s| s.signature_id == sig_id) {
+                list.push(eve_db::CosmicSignatureRecord {
+                    signature_id: sig_id.clone(),
+                    solar_system_id: sys_id,
+                    sig_group: "Combat Site".to_string(),
+                    type_name: esc.expedition_name.clone(),
+                    signal_strength: 0.5,
+                    position: [
+                        -45_000_000.0 + (esc.step_index as f64) * 5_000_000.0,
+                        15_000_000.0,
+                        30_000_000.0,
+                    ],
+                    wormhole_type_id: None,
+                    destination_system_id: None,
+                    max_jump_mass_kg: 0.0,
+                    max_mass_kg: 0.0,
+                    remaining_mass_kg: 0.0,
+                    created_unix: now_u,
+                    lifetime_seconds: 86_400,
+                    collapsed: false,
+                });
+            }
+        });
+        let instance = PyRep::keyval([
+            ("instanceID", PyRep::Integer(esc.instance_id)),
+            ("dungeonID", PyRep::Integer(i64::from(esc.expedition_dungeon_id))),
+            ("signatureID", PyRep::String(sig_id)),
+            ("scanStrengthValue", PyRep::Real(0.5)),
+        ]);
+        crate::services::notify_emitters_tournaments_anomalies::push_system_space_notification_typed(
+            db,
+            pending_notifications,
+            notify_tx,
+            sys_id,
+            crate::router::notify_registry::OnDungeonInstanceAdded {
+                solar_system_id: i64::from(sys_id),
+                instance,
+            },
+        );
+    }
+}
+
 fn dungeon_kv_for_id(sde: &eve_sde::SdeRegistry, dungeon_id: u32, fallback_name: &str) -> PyRep {
     let (name, faction_id, archetype_id) = sde
         .dungeons

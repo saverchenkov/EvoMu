@@ -22,6 +22,27 @@ use eve_proto::PyRep;
 
 pub use crate::services::notify_emitters_skills_trade_godma::emit_skill_bundle_injected;
 
+/// World-sim runtime hook port inverted from `pve` (`pve_content_providers`) into
+/// `foundation` (`notify_emitters_missing2`) via [`register_brain_effect_tuples_hook`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct BrainEffectTuplesHook {
+    pub build_character_brain_effect_tuples: fn(&ServerContext, i64) -> (PyRep, PyRep, PyRep),
+}
+
+/// Registers brain effect tuple hook onto `sde` during `ServerContext` initialization.
+pub fn register_brain_effect_tuples_hook(
+    sde: &eve_sde::SdeRegistry,
+    hooks: BrainEffectTuplesHook,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_brain_effect_tuples_hook(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<BrainEffectTuplesHook>> {
+    sde.get_runtime_hook::<BrainEffectTuplesHook>()
+}
+
 /// Emits `OnOfferReceived(offerID, offer)` (`2` args, `id_type = "charid"`).
 /// Matches `contextualOffers/client/contextualOffersSvc.pyj:ContextualOfferService.OnOfferReceived`.
 pub fn emit_offer_received(
@@ -133,9 +154,15 @@ pub fn emit_recommendations_changed(ctx: &ServerContext, char_id: i64) {
 /// V24 client unpacks `brainVersion, grayMatter = brainData` (`eve/common/script/dogma/baseDogmaLocation.pyj:ProcessBrainData`).
 pub fn emit_server_brain_updated(ctx: &ServerContext, char_id: i64, brain_version: i64) {
     let (char_effects, ship_effects, structure_effects) =
-        crate::services::inventory_fitting::fitting_module_cycles::build_character_brain_effect_tuples(
-            ctx, char_id,
-        );
+        try_brain_effect_tuples_hook(&ctx.sde)
+            .map(|h| (h.build_character_brain_effect_tuples)(ctx, char_id))
+            .unwrap_or_else(|| {
+                (
+                    PyRep::List(Vec::new()),
+                    PyRep::List(Vec::new()),
+                    PyRep::List(Vec::new()),
+                )
+            });
     let gray_matter = eve_proto::marshal::encode(&PyRep::Tuple(vec![
         char_effects,
         ship_effects,

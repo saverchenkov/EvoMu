@@ -12,10 +12,9 @@ use super::quasar_sov_hub::{
     caller, corp_owned_structure, emit_hub_diffs, encode_hub_upgrades,
     enforce_hub_power_overload, hub_views, owned_structure, push_notice, required_id,
     require_caller_roles, run_simulation, same_owner, transact, Caller, HubView, PendingNotices,
-    RpcError, HUB_MANAGER_ROLES,
+    RpcError, HUB_MANAGER_ROLES, TYPE_SOVEREIGNTY_HUB,
 };
 use super::quasar_space_services::{get_identifier_or_int, get_int_field};
-use super::sov_services::TYPE_SOVEREIGNTY_HUB;
 use crate::quasar_gateway::{PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_NOT_FOUND};
 use eve_db::{PersistedSovHubData, PersistedWorkforceMode, WorldRepository, WorldStateSnapshot};
 use eve_proto::pb::{self, ProtoBuilder};

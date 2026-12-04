@@ -640,9 +640,7 @@ pub(crate) fn extract_skills(
             .map(|c| c.clone_grade)
             .unwrap_or(2);
         let eff_attrs = if (train_mult - 1.0).abs() > 1e-9 {
-            Some(super::character_skills::effective_character_attributes(
-                &ctx.sde, snap, char_id,
-            ))
+            Some(effective_character_attributes(&ctx.sde, snap, char_id))
         } else {
             None
         };
@@ -1223,8 +1221,8 @@ pub(crate) fn skill_queue_entry_duration_with_attrs(
         .copied()
         .map(|v| v as u32)
         .unwrap_or(eve_sde::attr_ids::WILLPOWER as u32);
-    let p_val = super::character_skills::lookup_effective_attr_from_tuple(eff_attrs, p_attr_id);
-    let s_val = super::character_skills::lookup_effective_attr_from_tuple(eff_attrs, s_attr_id);
+    let p_val = lookup_effective_attr_from_tuple(eff_attrs, p_attr_id);
+    let s_val = lookup_effective_attr_from_tuple(eff_attrs, s_attr_id);
     let clone_mult = if clone_grade >= 2 { 1.0 } else { 0.5 };
     crate::formulas::skill_training_time_seconds_with_multiplier(
         start_sp,
@@ -1247,7 +1245,7 @@ pub(crate) fn effective_skill_queue_entry_duration_seconds(
     if (train_mult - 1.0).abs() <= 1e-9 && entry.duration_seconds > 0.0 {
         return entry.duration_seconds;
     }
-    let eff_attrs = super::character_skills::effective_character_attributes(&ctx.sde, snap, char_id);
+    let eff_attrs = effective_character_attributes(&ctx.sde, snap, char_id);
     let clone_grade = snap
         .characters
         .get(&char_id)

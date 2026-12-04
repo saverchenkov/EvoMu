@@ -9,9 +9,7 @@ use crate::router::ServerContext;
 use crate::services::pve_special_sites::read_abyssal_state;
 use crate::services::pve_special_sites_abyssal::AbyssalWeatherKind;
 use eve_proto::BridgeRpcError;
-use eve_sde::classification::{
-    is_abyssal_system as sde_is_abyssal_system, is_abyssal_system_id_range,
-};
+use eve_sde::classification::is_abyssal_system as sde_is_abyssal_system;
 use eve_sde::{AttributeId, SolarSystemId, TypeId};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -19,19 +17,17 @@ use std::collections::HashMap;
 type CharacterId = i64;
 type ItemId = i64;
 
+pub(crate) use crate::services::map_service::check_abyssal_local_channel_access;
+pub use crate::services::map_service::{
+    check_abyssal_in_pocket_rpc_restrictions, is_abyssal_local_channel_disabled, is_abyssal_system,
+};
+
 fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
         code: code.into(),
         message: message.into(),
         client_error: None,
     }
-}
-
-fn err_map_disabled_in_abyssal() -> BridgeRpcError {
-    rpc_err(
-        "MapDisabledInAbyssalSpace",
-        "Star map queries are disabled inside Abyssal Deadspace",
-    )
 }
 
 /// Spatial hazard cloud types in Abyssal pockets (SDE group 1971).
@@ -44,7 +40,7 @@ pub const FILAMENT_CLOUD_SMALL_TYPE_ID: TypeId = 47_620; // Small Filament Cloud
 pub const FILAMENT_CLOUD_TYPE_ID: TypeId = 47_472; // Medium Filament Cloud
 pub const FILAMENT_CLOUD_LARGE_TYPE_ID: TypeId = 47_473; // Large Filament Cloud
 pub const SPATIAL_CLOUD_RADIUS_M: f64 = 15_000.0;
-pub const ABYSSAL_ROOM_BOUNDARY_RADIUS_M: f64 = 75_000.0;
+pub use crate::services::notify_emitters_tournaments_anomalies::ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
 
 /// Automated pylon types in Abyssal pockets (SDE group 1981).
 pub const MULTIBODY_TRACKING_PYLON_TYPE_ID: TypeId = 47_469; // Short-Range Multibody Tracking Pylon
@@ -205,88 +201,6 @@ pub async fn check_not_in_deadspace_pocket(
         }
     }
     Ok(())
-}
-
-/// Returns `true` if `sys_id` is an Abyssal or Void deadspace system (`32_000_000..=32_999_999`).
-pub fn is_abyssal_system(sys_id: u32) -> bool {
-    is_abyssal_system_id_range(sys_id)
-}
-
-/// Returns `true` if `chan_id` targets a disabled Abyssal Deadspace local chat channel.
-pub fn is_abyssal_local_channel_disabled(chan_id: &str, session_sys: Option<u32>) -> bool {
-    let localpart = chan_id.split('@').next().unwrap_or(chan_id);
-    let lower = localpart.to_ascii_lowercase();
-    let rest_opt = lower
-        .strip_prefix("solarsystemid2:")
-        .or_else(|| lower.strip_prefix("solarsystemid2_"))
-        .or_else(|| lower.strip_prefix("solarsystemid_"))
-        .or_else(|| lower.strip_prefix("local_"));
-    if let Some(rest) = rest_opt {
-        if let Ok(sid) = rest.trim().parse::<u32>() {
-            if is_abyssal_system(sid) {
-                return true;
-            }
-        }
-    }
-    session_sys.is_some_and(is_abyssal_system)
-        && (lower == "local"
-            || lower.starts_with("solarsystemid2:")
-            || lower.starts_with("solarsystemid2_")
-            || lower.starts_with("solarsystemid_")
-            || lower.starts_with("local_"))
-}
-
-/// Returns `Err(LocalChannelDisabledInAbyssalSpace)` when either the raw wire channel ID
-/// or its resolved internal key targets a disabled Abyssal Deadspace local chat channel.
-pub(crate) fn check_abyssal_local_channel_access(
-    chan_id: &str,
-    resolved_chan_key: &str,
-    session_sys: Option<u32>,
-) -> Result<(), BridgeRpcError> {
-    if is_abyssal_local_channel_disabled(chan_id, session_sys)
-        || is_abyssal_local_channel_disabled(resolved_chan_key, session_sys)
-    {
-        return Err(rpc_err(
-            "LocalChannelDisabledInAbyssalSpace",
-            "Local chat channel is disabled inside Abyssal Deadspace",
-        ));
-    }
-    Ok(())
-}
-
-/// Blocks restricted RPCs (star map, D-scan, Local chat) while a pilot is inside Abyssal Deadspace.
-pub fn check_abyssal_in_pocket_rpc_restrictions(
-    session: &eve_machonet::SessionState,
-    service: &str,
-    method: &str,
-    args: &[eve_proto::PyRep],
-) -> Option<Result<eve_proto::PyRep, BridgeRpcError>> {
-    if !session.solar_system_id.is_some_and(is_abyssal_system) {
-        return None;
-    }
-    if service == "map" {
-        return Some(Err(err_map_disabled_in_abyssal()));
-    }
-    if matches!(service, "scanMgr" | "scanSvc") && matches!(method, "DirectionalScan" | "ConeScan") {
-        return Some(Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CannotDscanInThisSystem)));
-    }
-    let is_lsc_method = (service == "LSC" || service.eq_ignore_ascii_case("lsc"))
-        && matches!(method, "JoinChannel" | "SendMessage");
-    let is_xmpp_method = service == "XmppChatMgr"
-        && matches!(method, "AddCharacterToChannel" | "SendMessage");
-    if is_lsc_method || is_xmpp_method {
-        let chan_opt = match args.first() {
-            Some(eve_proto::PyRep::String(s)) => Some(s.as_str()),
-            Some(eve_proto::PyRep::List(l) | eve_proto::PyRep::Tuple(l)) => l.first().and_then(|x| x.as_str()),
-            _ => None,
-        };
-        if let Some(c) = chan_opt {
-            if let Err(e) = check_abyssal_local_channel_access(c, c, session.solar_system_id) {
-                return Some(Err(e));
-            }
-        }
-    }
-    None
 }
 
 /// Enforces the 1,000 km (`1_000_000.0 m`) filament activation proximity rule against stargates, stations,
