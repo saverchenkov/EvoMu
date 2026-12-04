@@ -1,8 +1,9 @@
-use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
 use eve_db::{
     FwSystemOccupationRecord, KillmailRecord, SystemDynamicState, UpwellStructureRecord,
 };
+use eve_proto::PyRep;
+use eve_server::services::map_service::*;
 use std::collections::HashMap;
 
 #[test]
@@ -106,6 +107,3 @@ fn test_map_service_visits_jumps_and_all_rpc_handlers() {
     }
 }
 
-#[cfg(test)]
-#[path = "map_service_extra_unit_tests.rs"]
-mod map_service_extra_unit_tests;

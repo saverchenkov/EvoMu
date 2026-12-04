@@ -2,17 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::map_service::{
+use eve_server::services::map_service::{
     handle, record_solar_system_jump, record_solar_system_visit, SolarSystemVisitRecord,
 };
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
+use crate::service_test_fixtures::{
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
-use crate::services::mobile_deployables::write_deployable_state_snap;
-use crate::services::pve_exploration::{
+use eve_server::services::mobile_deployables::write_deployable_state_snap;
+use eve_server::services::pve_exploration::{
     with_pve_exploration_reg, EscalatingPathEntry, PveSiteInstance,
 };
-use crate::services::pve_special_sites::with_pve_special_reg;
+use eve_server::services::pve_special_sites::with_pve_special_reg;
 use eve_db::{
     FwSystemOccupationRecord, IncursionTaleRecord, InventoryFlag, KillmailDetailRecord,
     KillmailRecord, MobileDeployableRecord, MobileDeployableRuntimeState, SystemJumpEvent,
@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 fn call_map_rpc(
-    ctx: &crate::router::ServerContext,
+    ctx: &eve_server::router::ServerContext,
     session: &eve_machonet::SessionState,
     method: &str,
     args: &[PyRep],

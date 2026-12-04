@@ -1,6 +1,7 @@
-use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
 use eve_db::{AllianceRecord, CorporationRecord};
+use eve_proto::PyRep;
+use eve_server::services::lookup_svc::*;
 use std::collections::HashMap;
 
 #[test]

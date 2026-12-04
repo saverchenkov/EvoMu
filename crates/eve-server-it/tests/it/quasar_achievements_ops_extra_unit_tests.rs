@@ -2,15 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
     STATUS_PRECONDITION_FAILED,
 };
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
-use crate::services::quasar_achievements::{
+use crate::service_test_fixtures::test_ctx_and_clock;
+use eve_server::services::quasar_achievements::{
     AchievementConditionDef, AchievementDef, AchievementManager,
 };
-use crate::services::quasar_achievements_ops::{
+use eve_server::services::quasar_achievements_ops::{
     publish_achievement_category_milestone_notice, publish_achievement_category_progress_notice,
     publish_achievement_milestone_reached_notice, publish_achievement_version_check_notice,
     register_achievement_handlers,
@@ -544,7 +544,7 @@ fn query_claim_showcase_unclaimed_and_cdn_latest_branches() {
         .find(|f| f.field_number == 1)
         .and_then(|f| f.value.as_varint())
         .expect("crc.crc");
-    let expected_crc = crate::router::cache_notifications::crc32_ieee(&mgr.flatbuffer_bytes()) as u32;
+    let expected_crc = eve_server::router::cache_notifications::crc32_ieee(&mgr.flatbuffer_bytes()) as u32;
     assert_eq!(crc_val as u32, expected_crc);
 
     // b) stale current_version & no_local == false -> identical authoritative checkpoint

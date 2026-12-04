@@ -1,5 +1,6 @@
-use super::*;
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
+use crate::service_test_fixtures::test_ctx_and_clock;
+use eve_server::services::quasar_campaign_state::*;
+use eve_server::services::quasar_progression_extra::ProgressionExtraManager;
 
 #[test]
 fn campaign_state_lifecycle_contributions_commit_resign_and_redemption() {

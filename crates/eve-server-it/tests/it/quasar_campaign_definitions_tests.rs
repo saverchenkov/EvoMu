@@ -1,6 +1,6 @@
-use super::*;
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
-use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage};
+use crate::service_test_fixtures::test_ctx_and_clock;
+use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage, GoogleAny};
+use eve_server::services::quasar_campaign_definitions::*;
 
 #[test]
 fn campaign_definition_wire_encoders_and_gateway_handlers() {

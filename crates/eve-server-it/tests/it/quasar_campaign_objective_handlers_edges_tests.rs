@@ -1,11 +1,14 @@
 //! Edge-case and error-path tests for `quasar_campaign_objective_handlers`.
 
-use super::*;
-use crate::quasar_gateway::STATUS_BAD_REQUEST;
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
-use crate::services::quasar_campaign_state::{
-    CampaignRecord, CampaignTrackRecord, TickingContribution, TickingEvaluation,
+use crate::service_test_fixtures::test_ctx_and_clock;
+use eve_server::quasar_gateway::{STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND};
+use eve_server::services::quasar_campaign_objective_handlers::*;
+use eve_server::services::quasar_campaign_state::{
+    objective_id_to_uuid_bytes, track_id_to_uuid_bytes, CampaignObjectiveRecord, CampaignRecord,
+    CampaignTrackRecord, TickingContribution, TickingEvaluation,
 };
+use eve_server::services::quasar_progression_extra::ProgressionExtraManager;
+use std::sync::Arc;
 use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny};
 use std::collections::HashMap;
 

@@ -537,7 +537,3 @@ fn complete_add_progress_and_category_get_reached_milestones_tap() {
     assert_eq!(dyn_cat_reset.get(1), Some(&DynamicValue::Uint32(0)));
     assert!(dyn_cat_reset.get(2).is_none());
 }
-
-#[cfg(test)]
-#[path = "quasar_achievements_ops_extra_unit_tests.rs"]
-mod quasar_achievements_ops_extra_unit_tests;
