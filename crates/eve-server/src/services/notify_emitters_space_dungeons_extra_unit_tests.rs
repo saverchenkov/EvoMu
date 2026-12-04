@@ -179,25 +179,27 @@ fn ess_bank_links_escalation_fleet_filter_and_dungeon_exit_distance_boundary() {
         assert_eq!(joined.args[4], PyRep::Integer(room_id));
     }
 
-    // 4. Exiting dungeon distance boundary: spawn site at [175_000, 25_000, -40_000]
+    // 4. Exiting dungeon distance boundary (`POCKET_RADIUS_M = 200_000m`, #1515):
+    // spawn site at [175_000, 25_000, -40_000]
+    let pocket_radius = crate::services::pve_dungeon_runtime::POCKET_RADIUS_M;
     let _ = spawn_and_emit_cosmic_anomaly(&ctx, sys_id, 4444);
     let _ = ctx.drain_notifications_for_char(char1);
 
-    // At 150_001m (> 150_000m): does NOT emit OnExitingDungeon
+    // Outside POCKET_RADIUS_M (200_001m > 200_000m): does NOT emit OnExitingDungeon
     emit_exiting_dungeon_on_warp_if_present(
         &ctx,
         char1,
         sys_id,
-        [175_000.0 + 150_001.0, 25_000.0, -40_000.0],
+        [175_000.0 + pocket_radius + 1.0, 25_000.0, -40_000.0],
     );
     assert!(ctx.drain_notifications_for_char(char1).is_empty());
 
-    // At exact 150_000m boundary (<= 150_000m): emits OnExitingDungeon(4444)
+    // At exact POCKET_RADIUS_M boundary (200_000m <= 200_000m): emits OnExitingDungeon(4444)
     emit_exiting_dungeon_on_warp_if_present(
         &ctx,
         char1,
         sys_id,
-        [175_000.0 + 150_000.0, 25_000.0, -40_000.0],
+        [175_000.0 + pocket_radius, 25_000.0, -40_000.0],
     );
     let exit_notifs = ctx.drain_notifications_for_char(char1);
     assert_eq!(exit_notifs.len(), 1);

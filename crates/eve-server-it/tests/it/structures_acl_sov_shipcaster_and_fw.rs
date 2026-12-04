@@ -218,25 +218,45 @@ async fn fuel_and_online_ansiblex_hub(
     assert_eq!(resp.status_code, 200, "hub.upgrade.api.ProcessConfigurationRequest failed: {resp:?}");
 }
 
-async fn hack_board_to_win(ctx: &ServerContext, sess: &mut SessionState, target_id: i64, grid_size: u32) -> Option<PyRep> {
+async fn hack_board_to_win(
+    ctx: &ServerContext,
+    sess: &mut SessionState,
+    target_id: i64,
+    grid_size: u32,
+    initial_virus_strength: i64,
+) -> Option<PyRep> {
     use eve_server::services::pve_hacking_sites::are_hacking_tiles_adjacent;
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
 
     let mut revealed: HashSet<u32> = HashSet::from([0]);
     let mut non_blocking: HashSet<u32> = HashSet::from([0]);
     let mut tile_dist: HashMap<u32, i64> = HashMap::from([(0, 3)]);
     let mut blockers: HashMap<u32, (String, i64)> = HashMap::new();
     let mut core_tile: Option<(u32, i64)> = None;
-    let mut next_util_slot: i64 = 0;
-    let mut held_slots: Vec<i64> = Vec::new();
-    let mut last_eff_str: i64 = 20;
+    let mut occupied_slots: BTreeSet<i64> = BTreeSet::new();
+    let mut last_eff_str: i64 = initial_virus_strength.max(5);
 
     for _step in 0..(grid_size * 12) {
-        let suppressor = blockers.iter().find(|(_, (k, _))| k == "VirusSuppressor").map(|(&t, _)| t);
+        let restorer = blockers
+            .iter()
+            .filter(|(_, (k, _))| k == "RestorationNode")
+            .map(|(&t, _)| t)
+            .min();
+        let suppressor = blockers
+            .iter()
+            .filter(|(_, (k, _))| k == "VirusSuppressor")
+            .map(|(&t, _)| t)
+            .min();
+        // Clear RestorationNode and VirusSuppressor immediately so a healing node never
+        // pairs with strength suppression on difficulty-4 Upwell boards.
         let next_tile = if let Some((ct, _)) = core_tile.filter(|&(_, ccoh)| ccoh <= last_eff_str) {
             ct
+        } else if let Some(rt) = restorer {
+            rt
+        } else if let Some(st) = suppressor {
+            st
         } else if let Some((ct, _)) = core_tile {
-            suppressor.unwrap_or(ct)
+            ct
         } else if let Some(t) = (0..grid_size)
             .filter(|t| !revealed.contains(t) && non_blocking.iter().any(|&adj| are_hacking_tiles_adjacent(adj, *t)))
             .min_by_key(|t| {
@@ -250,10 +270,6 @@ async fn hack_board_to_win(ctx: &ServerContext, sess: &mut SessionState, target_
             })
         {
             t
-        } else if let Some(st) = suppressor {
-            st
-        } else if let Some((&t, _)) = blockers.iter().filter(|(_, (k, _))| k != "RestorationNode").min_by_key(|(&t, (_, coh))| (*coh, t)) {
-            t
         } else if let Some((&t, _)) = blockers.iter().min_by_key(|(&t, (_, coh))| (*coh, t)) {
             t
         } else {
@@ -262,12 +278,12 @@ async fn hack_board_to_win(ctx: &ServerContext, sess: &mut SessionState, target_
 
         if let Some((ct, ccoh)) = core_tile {
             if ct == next_tile && ccoh > last_eff_str {
-                if let Some(slot) = held_slots.pop() {
+                if let Some(slot) = occupied_slots.pop_first() {
                     let _ = rpc(ctx, sess, "hackingMgr", "UsedUtilityElementOnVirus", &[PyRep::Integer(target_id), PyRep::Integer(slot), PyRep::Integer(i64::from(ct))]).await;
                 }
             }
-        } else if blockers.contains_key(&next_tile) && suppressor.is_none() {
-            if let Some(slot) = held_slots.pop() {
+        } else if blockers.contains_key(&next_tile) && suppressor.is_none() && restorer.is_none() {
+            if let Some(slot) = occupied_slots.pop_first() {
                 let _ = rpc(ctx, sess, "hackingMgr", "UsedUtilityElementOnVirus", &[PyRep::Integer(target_id), PyRep::Integer(slot), PyRep::Integer(i64::from(next_tile))]).await;
             }
         }
@@ -305,9 +321,10 @@ async fn hack_board_to_win(ctx: &ServerContext, sess: &mut SessionState, target_
             blockers.remove(&next_tile);
             non_blocking.insert(next_tile);
         }
-        if matches!(kind, "UtilitySubsystem" | "DataCache") && next_util_slot < 3 {
-            held_slots.push(next_util_slot);
-            next_util_slot += 1;
+        if matches!(kind, "UtilitySubsystem" | "DataCache") {
+            if let Some(free_slot) = (0..3_i64).find(|s| !occupied_slots.contains(s)) {
+                occupied_slots.insert(free_slot);
+            }
         }
     }
     None
@@ -625,8 +642,9 @@ async fn test_sov_hub_vuln_window_contested_entosis_decap_hacked_recovery_and_cy
     refresh_session(&ctx, &mut s2, P2).await;
 
     let null_sys = ctx.sde.solar_systems.values()
-        .find(|s| eve_server::services::sov_gameplay::is_claimable_nullsec_system(&ctx.sde, s.solar_system_id))
+        .filter(|s| eve_server::services::sov_gameplay::is_claimable_nullsec_system(&ctx.sde, s.solar_system_id))
         .map(|s| s.solar_system_id)
+        .min()
         .expect("claimable null-sec system");
 
     // Fit P1 and P2 while still docked at station (Entosis Link I + Strontium + Data Analyzer II).
@@ -636,7 +654,7 @@ async fn test_sov_hub_vuln_window_contested_entosis_decap_hacked_recovery_and_cy
     let stront_def = create_item_as_gm(&ctx, &mut s1, "demo", P1, 16_275, 40).await;
     rpc(&ctx, &mut s1, "invbroker", "Add", &[PyRep::Integer(stront_def), PyRep::Integer(P1_SHIP), PyRep::Integer(InventoryFlag::Cargo as i64)])
         .await.expect("Load Strontium on P1");
-    let analyzer_id = create_item_as_gm(&ctx, &mut s2, "other", P2, 22_175, 1).await;
+    let analyzer_id = create_item_as_gm(&ctx, &mut s2, "other", P2, 30_834, 1).await;
     rpc(&ctx, &mut s2, "invbroker", "Add", &[PyRep::Integer(analyzer_id), PyRep::Integer(P2_SHIP), PyRep::Integer(InventoryFlag::MedSlot0 as i64)])
         .await.expect("Fit Data Analyzer II");
     let entosis_atk = create_item_as_gm(&ctx, &mut s2, "other", P2, 34_593, 1).await;
@@ -672,10 +690,11 @@ async fn test_sov_hub_vuln_window_contested_entosis_decap_hacked_recovery_and_cy
     rpc(&ctx, &mut s2, "dogmaIM", "Activate", &[PyRep::Integer(analyzer_id), PyRep::String("dataHacking".into()), PyRep::Integer(hub_id)])
         .await.expect("Activate Data Analyzer II on hub_id");
     let mut hack_won = false;
-    for _attempt in 0..5 {
+    for _attempt in 0..2 {
         let start_hack = rpc(&ctx, &mut s2, "hackingMgr", "StartNewGameInstance", &[PyRep::Integer(hub_id)]).await.expect("StartNewGameInstance on Sov Hub");
         let grid_size = start_hack.dict_get("gridSize").and_then(|v| v.as_i64()).unwrap_or(20) as u32;
-        if hack_board_to_win(&ctx, &mut s2, hub_id, grid_size).await.is_some() {
+        let virus_strength = start_hack.dict_get("virusStrength").and_then(|v| v.as_i64()).unwrap_or(30);
+        if hack_board_to_win(&ctx, &mut s2, hub_id, grid_size, virus_strength).await.is_some() {
             hack_won = true;
             break;
         }
