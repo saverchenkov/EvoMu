@@ -619,7 +619,3 @@ pub fn nearest_sentry_gun_origin(ctx: &ServerContext, sys_id: u32, pos: DVec3) -
 #[path = "security_mgr_tests.rs"]
 mod security_mgr_tests;
 
-#[cfg(test)]
-#[path = "security_mgr_edges_tests.rs"]
-mod security_mgr_edges_tests;
-

@@ -1,5 +1,5 @@
-use crate::router::ServerContext;
-use crate::services::lp_store_catalog::LPOffer;
+use eve_server::router::ServerContext;
+use eve_server::services::lp_store_catalog::LPOffer;
 use eve_db::corp_roles::{
     ROLE_ACCOUNTANT, ROLE_ACCOUNT_CAN_TAKE, ROLE_BRAND_MANAGER, ROLE_DELIVERIES_HANGAR_TAKE,
     ROLE_DIRECTOR, ROLE_HANGAR_CAN_TAKE,
@@ -140,7 +140,7 @@ fn r6_t3_07_corp_lp_store_enforces_roles_24h_delay_wallet_and_division_access() 
             flag: InventoryFlag::CorpSAG7, quantity: 500, singleton: false, ..Default::default()
         });
 
-        super::lp_store::save_corp_lp_balances(snap, corp, &HashMap::from([(npc_corp, 50_000)]));
+        eve_server::services::lp_store::save_corp_lp_balances(snap, corp, &HashMap::from([(npc_corp, 50_000)]));
         let offers = vec![LPOffer {
             offer_id,
             corp_id: npc_corp,
@@ -166,7 +166,7 @@ fn r6_t3_07_corp_lp_store_enforces_roles_24h_delay_wallet_and_division_access() 
         (8004, dir_no_wallet, ROLE_ACCOUNT_CAN_TAKE[0] | ROLE_HANGAR_CAN_TAKE[0]),
     ] {
         let mut s = sess(uid, cid, corp, roles, Some(st), None);
-        let err = super::lp_store::handle(&ctx, &mut s, "LPStoreMgr", "TakeOfferForCorporation", &args, &kw)
+        let err = eve_server::services::lp_store::handle(&ctx, &mut s, "LPStoreMgr", "TakeOfferForCorporation", &args, &kw)
             .unwrap()
             .unwrap_err();
         assert_eq!(err.code, "InsufficientCorporationRole");
@@ -177,7 +177,7 @@ fn r6_t3_07_corp_lp_store_enforces_roles_24h_delay_wallet_and_division_access() 
 
     // CEO succeeds and consumes trade-in from CorpSAG7 + corp ISK wallet
     let mut s_ceo = sess(8000, ceo, corp, u64::MAX, Some(st), None);
-    let ok = super::lp_store::handle(&ctx, &mut s_ceo, "LPStoreMgr", "TakeOfferForCorporation", &args, &kw)
+    let ok = eve_server::services::lp_store::handle(&ctx, &mut s_ceo, "LPStoreMgr", "TakeOfferForCorporation", &args, &kw)
         .unwrap()
         .unwrap();
     assert!(ok.dict_get("deliveredItemID").is_some());
@@ -207,29 +207,35 @@ async fn r6_t3_08_bookmark_location_blocks_cloaked_and_offgrid_dynamic_entities(
     let kw = HashMap::new();
 
     // Cloaked target rejected on bookmark.BookmarkLocation
-    let err_cloak = ctx.dispatch_rpc(
-        &mut s, "bookmark", None, "BookmarkLocation",
-        &[PyRep::Integer(cloaked_ship), PyRep::Integer(0), PyRep::String("CloakRecon".into()), PyRep::String("".into())],
-        &kw, None,
-    ).await.unwrap_err();
+    let err_cloak = crate::common::borrow_wire_harness(&ctx, &mut s)
+        .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+        .call(
+            "bookmark", None, "BookmarkLocation",
+            &[PyRep::Integer(cloaked_ship), PyRep::Integer(0), PyRep::String("CloakRecon".into()), PyRep::String("".into())],
+            &kw,
+        ).await.unwrap_err();
     assert_eq!(err_cloak.code, "UserError");
 
     // Off-grid (> 8,000,000m) target rejected on beyonce.BookmarkLocation
-    let err_far = ctx.dispatch_rpc(
-        &mut s, "beyonce", None, "BookmarkLocation",
-        &[PyRep::Integer(offgrid_ship), PyRep::Integer(0), PyRep::String("FarRecon".into()), PyRep::String("".into())],
-        &kw, None,
-    ).await.unwrap_err();
+    let err_far = crate::common::borrow_wire_harness(&ctx, &mut s)
+        .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+        .call(
+            "beyonce", None, "BookmarkLocation",
+            &[PyRep::Integer(offgrid_ship), PyRep::Integer(0), PyRep::String("FarRecon".into()), PyRep::String("".into())],
+            &kw,
+        ).await.unwrap_err();
     assert_eq!(err_far.code, "UserError");
 
     // Docked caller cannot bookmark dynamic in-space entity
     let mut s_docked = sess(8101, ch1, 1_000_044, 0, Some(60003760), Some(ship1));
     assert_eq!(
-        ctx.dispatch_rpc(
-            &mut s_docked, "bookmark", None, "BookmarkLocation",
-            &[PyRep::Integer(offgrid_ship), PyRep::Integer(0), PyRep::String("Docked".into()), PyRep::String("".into())],
-            &kw, None,
-        ).await.unwrap_err().code,
+        crate::common::borrow_wire_harness(&ctx, &mut s_docked)
+            .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+            .call(
+                "bookmark", None, "BookmarkLocation",
+                &[PyRep::Integer(offgrid_ship), PyRep::Integer(0), PyRep::String("Docked".into()), PyRep::String("".into())],
+                &kw,
+            ).await.unwrap_err().code,
         "UserError"
     );
 }
@@ -276,11 +282,13 @@ async fn r6_t3_09_chat_invite_resync_and_get_members_enforce_acl_and_membership(
 
     // 1. LSC.Invite rejects non-member / denied attacker without auto-adding them
     assert_eq!(
-        ctx.dispatch_rpc(
-            &mut s_att, "LSC", None, "Invite",
-            &[PyRep::Integer(attacker), PyRep::String(priv_chan.clone())],
-            &kw, None,
-        ).await.unwrap_err().code,
+        crate::common::borrow_wire_harness(&ctx, &mut s_att)
+            .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+            .call(
+                "LSC", None, "Invite",
+                &[PyRep::Integer(attacker), PyRep::String(priv_chan.clone())],
+                &kw,
+            ).await.unwrap_err().code,
         "ChannelAccessDenied"
     );
     ctx.db.with_snapshot(|snap| {
@@ -289,37 +297,46 @@ async fn r6_t3_09_chat_invite_resync_and_get_members_enforce_acl_and_membership(
 
     // 2. XmppChatMgr.ResyncSystemChannelAccess rejects private & foreign-system channel arguments
     assert_eq!(
-        ctx.dispatch_rpc(
-            &mut s_att, "XmppChatMgr", None, "ResyncSystemChannelAccess",
-            &[PyRep::String(priv_chan.clone())],
-            &kw, None,
-        ).await.unwrap_err().code,
+        crate::common::borrow_wire_harness(&ctx, &mut s_att)
+            .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+            .call(
+                "XmppChatMgr", None, "ResyncSystemChannelAccess",
+                &[PyRep::String(priv_chan.clone())],
+                &kw,
+            ).await.unwrap_err().code,
         "ChannelAccessDenied"
     );
     assert_eq!(
-        ctx.dispatch_rpc(
-            &mut s_att, "XmppChatMgr", None, "ResyncSystemChannelAccess",
-            &[PyRep::String("solarsystemid2:30002187".into())],
-            &kw, None,
-        ).await.unwrap_err().code,
+        crate::common::borrow_wire_harness(&ctx, &mut s_att)
+            .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+            .call(
+                "XmppChatMgr", None, "ResyncSystemChannelAccess",
+                &[PyRep::String("solarsystemid2:30002187".into())],
+                &kw,
+            ).await.unwrap_err().code,
         "ChannelAccessDenied"
     );
 
     // 3. LSC.GetMembers rejects non-member attacker; allows actual channel owner
     assert_eq!(
-        ctx.dispatch_rpc(
-            &mut s_att, "LSC", None, "GetMembers",
-            &[PyRep::String(priv_chan.clone())],
-            &kw, None,
-        ).await.unwrap_err().code,
+        crate::common::borrow_wire_harness(&ctx, &mut s_att)
+            .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+            .call(
+                "LSC", None, "GetMembers",
+                &[PyRep::String(priv_chan.clone())],
+                &kw,
+            ).await.unwrap_err().code,
         "ChannelAccessDenied"
     );
     let mut s_owner = sess(8200, owner, 1_000_044, 0, Some(60003760), None);
-    assert!(ctx.dispatch_rpc(
-        &mut s_owner, "LSC", None, "GetMembers",
-        &[PyRep::String(priv_chan)],
-        &kw, None,
-    ).await.is_ok());
+    assert!(
+        crate::common::borrow_wire_harness(&ctx, &mut s_owner)
+            .call(
+                "LSC", None, "GetMembers",
+                &[PyRep::String(priv_chan)],
+                &kw,
+            ).await.is_ok()
+    );
 }
 
 #[test]
@@ -344,7 +361,7 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
 
     // #397: SelectCharacterID with charID in kwargs must still enforce lock and pending deletion
     assert_eq!(
-        super::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", &[], &kw_select)
+        eve_server::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", &[], &kw_select)
             .unwrap()
             .unwrap_err()
             .code,
@@ -354,11 +371,11 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
         snap.cluster_and_runtime.character_locks.remove(&cid);
     });
     let kw = HashMap::new();
-    super::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "PrepareCharacterForDelete", &[PyRep::Integer(cid)], &kw)
+    eve_server::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "PrepareCharacterForDelete", &[PyRep::Integer(cid)], &kw)
         .unwrap()
         .unwrap();
     assert_eq!(
-        super::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", &[], &kw_select)
+        eve_server::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", &[], &kw_select)
             .unwrap()
             .unwrap_err()
             .code,
@@ -372,7 +389,7 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
         snap.skills.remove(&cid);
         snap.cluster_and_runtime.account_resculpt_tokens.insert(uid.to_string(), 1);
     });
-    super::character_lifecycle::handle(
+    eve_server::services::character_lifecycle::handle(
         &ctx, &mut s, "charUnboundMgr", "UpdateCharacterBloodline",
         &[PyRep::Integer(cid), PyRep::Integer(minmatar_bl as i64)], &kw,
     ).unwrap().unwrap();
@@ -381,7 +398,7 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
         assert_eq!(snap.characters[&cid].race_id, minmatar_race);
     });
     assert_eq!(
-        super::character_lifecycle::handle(
+        eve_server::services::character_lifecycle::handle(
             &ctx, &mut s, "charUnboundMgr", "UpdateCharacterBloodline",
             &[PyRep::Integer(cid), PyRep::Integer(1)], &kw,
         ).unwrap().unwrap_err().code,
@@ -397,7 +414,7 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
         });
     });
     assert_eq!(
-        super::character_lifecycle::handle(
+        eve_server::services::character_lifecycle::handle(
             &ctx, &mut s, "charUnboundMgr", "UpdateCharacterBloodline",
             &[PyRep::Integer(cid), PyRep::Integer(1)], &kw,
         ).unwrap().unwrap_err().code,

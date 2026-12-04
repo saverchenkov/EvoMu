@@ -5,10 +5,13 @@
 //! multipliers, live counter-insurgency sentries & out-of-range EWAR, SDE dungeon fallbacks,
 //! Angel vs Guristas war HQs, site pruning, and `nearest_sentry_gun_origin`.
 
-use super::*;
-use crate::combat::npc_ai::npc_test_helpers::seed_npc_entity;
-use crate::services::combat_crimewatch::{ExtendedNpcEntity, SentryAggressionState};
-use crate::services::npc_runtime_test_helpers::{
+use eve_machonet::SessionState;
+use eve_server::router::ServerContext;
+use eve_server::services::security_mgr::*;
+use glam::DVec3;
+use eve_server::combat::npc_ai::npc_test_helpers::seed_npc_entity;
+use eve_server::services::combat_crimewatch::{ExtendedNpcEntity, SentryAggressionState};
+use eve_server::services::npc_runtime_test_helpers::{
     get_sentry_gun_aggression, seed_sentry_gun_aggression,
 };
 use eve_db::{

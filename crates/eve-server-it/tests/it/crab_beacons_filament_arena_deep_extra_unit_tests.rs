@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::character_energy::{consume_character_energy, DEFAULT_MAX_ENERGY};
-use crate::services::pve_crab_beacons::{
+use eve_server::router::ServerContext;
+use eve_server::services::character_energy::{consume_character_energy, DEFAULT_MAX_ENERGY};
+use eve_server::services::pve_crab_beacons::{
     check_crab_loot_access, get_system_interference_level_decayed, handle_crab_component_call,
     is_crab_beacon_item, is_eligible_crab_ship, is_ship_crab_linked, on_crab_wave_npc_destroyed,
     on_server_clock_advanced, record_system_interference_activity_with_char, register_crab_beacon,
     tick_all_crab_beacons, validate_crab_deployment_system, CrabBeaconPhase, CRAB_LINK_DURATION_SECS,
     CRAB_SCAN_DURATION_SECS, TYPE_CARRIER_CRAB_BEACON, TYPE_CRAB_BEACON,
 };
-use crate::services::pvp_filament_mgr::{
+use eve_server::services::pvp_filament_mgr::{
     build_character_statistics_for_event, build_leaderboard_rows_for_event, handle as handle_pvp,
     load_pvp_store, record_proving_grounds_combat_result, save_pvp_store, PvpQueueCharacterEntry,
 };
@@ -94,16 +94,15 @@ fn setup_pilot_with_ship(ctx: &ServerContext, char_id: i64, corp_id: i64, sys_id
 }
 
 fn make_space_session(char_id: i64, corp_id: i64, sys_id: u32, ship_id: i64, docked_station: Option<i64>) -> SessionState {
-    SessionState {
-        session_id: char_id as u64,
-        user_id: Some(char_id as u64),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        solar_system_id: Some(sys_id),
-        ship_id: Some(ship_id),
-        station_id: docked_station,
-        ..Default::default()
-    }
+    let mut s = SessionState::default();
+    s.session_id = char_id as u64;
+    s.user_id = Some(char_id as u64);
+    s.character_id = Some(char_id);
+    s.corporation_id = Some(corp_id);
+    s.solar_system_id = Some(sys_id);
+    s.ship_id = Some(ship_id);
+    s.station_id = docked_station;
+    s
 }
 
 fn dict_get<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {

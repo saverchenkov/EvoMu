@@ -1,11 +1,11 @@
-use crate::router::ServerContext;
-use crate::services::pve_abyssal_lifecycle::collapse_abyssal_pocket_and_pod_pilot_at;
-use crate::services::pve_special_sites::{read_abyssal_state, with_abyssal_state};
-use crate::services::pve_special_sites_abyssal::enter_abyssal_pocket_with_trace;
-use crate::services::pvp_filament_mgr::{
+use eve_server::router::ServerContext;
+use eve_server::services::pve_abyssal_lifecycle::collapse_abyssal_pocket_and_pod_pilot_at;
+use eve_server::services::pve_special_sites::{read_abyssal_state, with_abyssal_state};
+use eve_server::services::pve_special_sites_abyssal::enter_abyssal_pocket_with_trace;
+use eve_server::services::pvp_filament_mgr::{
     handle as handle_pvp_filament_mgr, load_pvp_store, PvpEventSchedule,
 };
-use crate::services::tourney_service::{
+use eve_server::services::tourney_service::{
     handle as handle_tourney_mgr, load_store as load_tourney_store,
     save_store as save_tourney_store, TourneyMatch, TourneyMatchState, TourneyPilot,
 };
@@ -58,7 +58,7 @@ async fn r7_tc_p1_445_proving_grounds_ticket_id_collision_and_partial_stack_leav
                 && !t.name.starts_with("Expired")
                 && t.name.contains("1v1")
                 && {
-                    let spec = crate::services::pvp_filament_mgr::get_pvp_filament_match_spec(
+                    let spec = eve_server::services::pvp_filament_mgr::get_pvp_filament_match_spec(
                         &ctx.sde,
                         t.type_id,
                     );
@@ -93,7 +93,7 @@ async fn r7_tc_p1_445_proving_grounds_ticket_id_collision_and_partial_stack_leav
             type_ids: vec![i64::from(filament_type_id)],
         }];
         store.seeded_default_events = true;
-        crate::services::pvp_filament_mgr::save_pvp_store(snap, &store);
+        eve_server::services::pvp_filament_mgr::save_pvp_store(snap, &store);
 
         let tmpl = snap.characters.values().next().unwrap().clone();
         for (cid, sid, iid) in [(char_a, ship_a, item_a), (char_b, ship_b, item_b)] {
@@ -138,22 +138,18 @@ async fn r7_tc_p1_445_proving_grounds_ticket_id_collision_and_partial_stack_leav
     });
 
     let _ = ctx.systems.get_or_spawn(sys_id);
-    let mut sess_a = SessionState {
-        session_id: 4451,
-        user_id: Some(11),
-        character_id: Some(char_a),
-        solar_system_id: Some(sys_id),
-        ship_id: Some(ship_a),
-        ..Default::default()
-    };
-    let mut sess_b = SessionState {
-        session_id: 4452,
-        user_id: Some(12),
-        character_id: Some(char_b),
-        solar_system_id: Some(sys_id),
-        ship_id: Some(ship_b),
-        ..Default::default()
-    };
+    let mut sess_a = SessionState::default();
+    sess_a.session_id = 4451;
+    sess_a.user_id = Some(11);
+    sess_a.character_id = Some(char_a);
+    sess_a.solar_system_id = Some(sys_id);
+    sess_a.ship_id = Some(ship_a);
+    let mut sess_b = SessionState::default();
+    sess_b.session_id = 4452;
+    sess_b.user_id = Some(12);
+    sess_b.character_id = Some(char_b);
+    sess_b.solar_system_id = Some(sys_id);
+    sess_b.ship_id = Some(ship_b);
     let kwargs = HashMap::new();
 
     let res_a = handle_pvp_filament_mgr(
@@ -243,34 +239,26 @@ async fn r7_tc_p1_446_tournament_ban_phase_and_prematch_referee_gating() {
         save_tourney_store(snap, &store, 1_000);
     });
 
-    let mut sess_out = SessionState {
-        session_id: 4461,
-        user_id: Some(21),
-        character_id: Some(outsider),
-        solar_system_id: Some(sys_id),
-        ..Default::default()
-    };
-    let mut sess_ref = SessionState {
-        session_id: 4462,
-        user_id: Some(22),
-        character_id: Some(ref_cid),
-        solar_system_id: Some(sys_id),
-        ..Default::default()
-    };
-    let mut sess_red = SessionState {
-        session_id: 4463,
-        user_id: Some(23),
-        character_id: Some(red_capt),
-        solar_system_id: Some(sys_id),
-        ..Default::default()
-    };
-    let mut sess_blue = SessionState {
-        session_id: 4464,
-        user_id: Some(24),
-        character_id: Some(blue_capt),
-        solar_system_id: Some(sys_id),
-        ..Default::default()
-    };
+    let mut sess_out = SessionState::default();
+    sess_out.session_id = 4461;
+    sess_out.user_id = Some(21);
+    sess_out.character_id = Some(outsider);
+    sess_out.solar_system_id = Some(sys_id);
+    let mut sess_ref = SessionState::default();
+    sess_ref.session_id = 4462;
+    sess_ref.user_id = Some(22);
+    sess_ref.character_id = Some(ref_cid);
+    sess_ref.solar_system_id = Some(sys_id);
+    let mut sess_red = SessionState::default();
+    sess_red.session_id = 4463;
+    sess_red.user_id = Some(23);
+    sess_red.character_id = Some(red_capt);
+    sess_red.solar_system_id = Some(sys_id);
+    let mut sess_blue = SessionState::default();
+    sess_blue.session_id = 4464;
+    sess_blue.user_id = Some(24);
+    sess_blue.character_id = Some(blue_capt);
+    sess_blue.solar_system_id = Some(sys_id);
     let kwargs = HashMap::new();
 
     assert!(handle_tourney_mgr(&ctx, &mut sess_out, "tourneyMgr", "GetFancyDetails", &[PyRep::Integer(match_id)], &kwargs).await.unwrap().is_err());
@@ -367,14 +355,12 @@ async fn r7_tc_p1_447_abyssal_reentry_restores_saved_attrs_and_collapse_pods_all
         }
     });
 
-    let mut sess1 = SessionState {
-        session_id: 4471,
-        user_id: Some(31),
-        character_id: Some(c1),
-        solar_system_id: Some(origin_sys),
-        ship_id: Some(s1),
-        ..Default::default()
-    };
+    let mut sess1 = SessionState::default();
+    sess1.session_id = 4471;
+    sess1.user_id = Some(31);
+    sess1.character_id = Some(c1);
+    sess1.solar_system_id = Some(origin_sys);
+    sess1.ship_id = Some(s1);
 
     enter_abyssal_pocket_with_trace(&ctx, &mut sess1, c1, filament_tid, 1, origin_sys, None).await;
     let first_dyn = ctx.db.with_snapshot(|s| s.items[&s1].dynamic_attributes.clone());

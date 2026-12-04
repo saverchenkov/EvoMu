@@ -586,8 +586,6 @@ mod quasar_cosmetics_skills_deep_extra_unit_tests;
 #[cfg(test)]
 mod air_npe_season_corp_projects_deep_extra_unit_tests;
 #[cfg(test)]
-mod crab_beacons_filament_arena_deep_extra_unit_tests;
-#[cfg(test)]
 mod fighters_module_cycles_deep_extra_unit_tests;
 #[cfg(test)]
 mod structure_lifecycle_control_deep_extra_unit_tests;
@@ -613,15 +611,7 @@ mod r6_t2_p0_security_tests;
 mod r6_t1_p0_security_tests;
 pub(crate) mod fleet_social_chat_acl_helpers;
 #[cfg(test)]
-mod r6_t3_p1_security_tests;
-#[cfg(test)]
-mod r6_t4_p0_security_tests;
-#[cfg(test)]
-mod quasar_grpc_and_corp_security_tests;
-#[cfg(test)]
 mod quasar_r6_plex_skin_regression_tests;
-#[cfg(test)]
-mod r6_t2_p1_security_tests;
 #[cfg(test)]
 mod r6_t3_p1b_fitting_tests;
 #[cfg(test)]
@@ -645,8 +635,6 @@ mod combat_reconnect_npc_concord_security_tests;
 mod combat_drones_propulsion_death_security_tests;
 #[cfg(test)]
 mod discovery_freelance_escrow_security_tests;
-#[cfg(test)]
-mod arena_tourney_abyss_security_tests;
 #[cfg(test)]
 mod insurgency_crab_fob_security_tests;
 #[cfg(test)]

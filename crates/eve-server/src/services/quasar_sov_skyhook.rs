@@ -707,8 +707,4 @@ mod quasar_sov_skyhook_tests;
 #[cfg(test)]
 mod quasar_sov_skyhook_cov_unit_tests;
 
-#[cfg(test)]
-#[path = "r8_shard_c_security_regression_tests.rs"]
-mod r8_shard_c_security_regression_tests;
-
 

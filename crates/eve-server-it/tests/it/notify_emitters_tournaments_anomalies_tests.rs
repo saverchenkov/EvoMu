@@ -1,9 +1,10 @@
 //! Unit tests for `notify_emitters_tournaments_anomalies`.
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::pve_expeditions::EscalatingPathEntry;
-use crate::services::pve_incursion_sites::{
+use eve_server::router::cache_notifications::PendingMachoNotification;
+use eve_server::services::notify_emitters_tournaments_anomalies::*;
+use eve_server::router::ServerContext;
+use eve_server::services::pve_expeditions::EscalatingPathEntry;
+use eve_server::services::pve_incursion_sites::{
     IncursionCompletionResult, IncursionSiteEntry, IncursionTaleRecord,
 };
 use eve_db::clock::VirtualServerClock;
@@ -241,7 +242,7 @@ async fn tales_incursions_system_effects_deathzone_and_expedition_notifications(
             c.solar_system_id = sys_id;
         }
     });
-    crate::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
+    eve_server::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
         reg.incursions.insert(
             const_id,
             IncursionTaleRecord {
@@ -317,7 +318,7 @@ async fn tales_incursions_system_effects_deathzone_and_expedition_notifications(
         dungeons_entered: vec![],
         journal_entry_template_id: 1,
     };
-    crate::services::pve_expeditions::emit_expedition_combat_notifications(
+    eve_server::services::pve_expeditions::emit_expedition_combat_notifications(
         &ctx.db,
         &pend,
         &tx,

@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::r6_t4_p0_security_tests::*;
+use crate::r6_t4_p0_security_tests::*;
 
-use crate::router::ServerContext;
+use eve_server::router::ServerContext;
 use eve_db::{
     ContractRecord, CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents,
     OwnerNoteRecord, UpwellStructureRecord,
@@ -92,8 +92,9 @@ async fn r6_t4_02_certificate_activation_enforces_locks_escrow_trades_location_a
         "ActivateSoulboundMultiTraining",
         "ActivateCharacterReSculpt",
     ] {
-        let err = ctx
-            .dispatch_rpc(&mut sess, "userSvc", None, method, &[], &empty_kw, None)
+        let err = crate::common::borrow_wire_harness(&ctx, &mut sess)
+            .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+            .call("userSvc", None, method, &[], &empty_kw)
             .await
             .unwrap_err();
         assert_eq!(err.code, "UserError", "{method} must reject non-consumable certificates");
@@ -115,7 +116,9 @@ async fn r6_t4_02_certificate_activation_enforces_locks_escrow_trades_location_a
     let mut space_sess = rpc_session(uid, char_id, corp_id, None);
     for method in ["ActivateMultiTraining", "ActivateCharacterReSculpt"] {
         assert!(
-            ctx.dispatch_rpc(&mut space_sess, "userSvc", None, method, &[], &empty_kw, None)
+            crate::common::borrow_wire_harness(&ctx, &mut space_sess)
+                .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly)
+                .call("userSvc", None, method, &[], &empty_kw)
                 .await
                 .is_err(),
             "{method} must reject hangar certificate when character is undocked in space"
@@ -128,10 +131,10 @@ async fn r6_t4_02_certificate_activation_enforces_locks_escrow_trades_location_a
             ch.station_id = Some(jita);
         }
     });
-    assert!(ctx.dispatch_rpc(&mut sess, "userSvc", None, "ActivateMultiTraining", &[], &empty_kw, None).await.is_ok());
-    assert!(ctx.dispatch_rpc(&mut sess, "userSvc", None, "ActivateMultiTraining", &[], &empty_kw, None).await.is_err());
-    assert!(ctx.dispatch_rpc(&mut sess, "userSvc", None, "ActivateCharacterReSculpt", &[], &empty_kw, None).await.is_ok());
-    assert!(ctx.dispatch_rpc(&mut sess, "userSvc", None, "ActivateCharacterReSculpt", &[], &empty_kw, None).await.is_err());
+    assert!(crate::common::borrow_wire_harness(&ctx, &mut sess).call("userSvc", None, "ActivateMultiTraining", &[], &empty_kw).await.is_ok());
+    assert!(crate::common::borrow_wire_harness(&ctx, &mut sess).with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly).call("userSvc", None, "ActivateMultiTraining", &[], &empty_kw).await.is_err());
+    assert!(crate::common::borrow_wire_harness(&ctx, &mut sess).call("userSvc", None, "ActivateCharacterReSculpt", &[], &empty_kw).await.is_ok());
+    assert!(crate::common::borrow_wire_harness(&ctx, &mut sess).with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly).call("userSvc", None, "ActivateCharacterReSculpt", &[], &empty_kw).await.is_err());
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&910_008));
         assert!(!snap.items.contains_key(&910_009));
@@ -140,7 +143,7 @@ async fn r6_t4_02_certificate_activation_enforces_locks_escrow_trades_location_a
 
 #[test]
 fn domain_market_acl_structure_access_market_visibility_and_industry_activity() {
-    use crate::domain::market_acl::{
+    use eve_server::domain::market_acl::{
         can_caller_view_market_location, can_caller_view_market_location_at,
         can_caller_view_structure_acl, character_has_structure_acl_access,
         primary_online_industry_activity, verify_structure_market_query_access,
@@ -460,7 +463,7 @@ fn domain_market_acl_structure_access_market_visibility_and_industry_activity() 
 
 #[test]
 fn domain_market_acl_contract_visibility_party_and_region_resolution() {
-    use crate::domain::market_acl::{
+    use eve_server::domain::market_acl::{
         contract_in_region, is_character_party_to_contract, is_contract_visible_to_character,
         is_public_available_contract,
     };

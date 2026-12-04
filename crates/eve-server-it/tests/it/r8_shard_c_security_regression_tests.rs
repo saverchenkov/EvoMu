@@ -4,16 +4,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN};
-use crate::services::quasar_corp_domain;
-use crate::services::quasar_social_freelance;
-use crate::services::quasar_sov_hub;
-use crate::services::quasar_sov_skyhook::{
-    planet_hourly_reagent_yield, register_query_handlers, TYPE_ORBITAL_SKYHOOK,
+use eve_server::quasar_gateway::{PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN};
+use eve_server::services::quasar_corp_domain;
+use eve_server::services::quasar_social_freelance;
+use eve_server::services::quasar_sov_hub;
+use eve_server::services::quasar_sov_skyhook::{
+    planet_hourly_reagent_yield, register_query_handlers,
 };
-use crate::services::quasar_vendors_and_war_services;
-use crate::services::sov_gameplay::sov_gameplay_skyhook::advance_skyhook_reagents_in_snap;
-use crate::services::sov_services::{TYPE_SOVEREIGNTY_HUB, TYPE_SUPERIONIC_ICE};
+use eve_server::services::quasar_vendors_and_war_services;
+use eve_server::services::sov_gameplay::sov_gameplay_skyhook::advance_skyhook_reagents_in_snap;
+use eve_server::services::sov_services::{
+    TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB, TYPE_SUPERIONIC_ICE,
+};
 use eve_db::{corp_roles, CorporationRecord, IskCents, UpwellStructureRecord, WorldRepository};
 use eve_proto::quasar::{
     AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny,
@@ -46,7 +48,7 @@ impl TestRouterExt for PublicGatewayRouter {
         let dyn_msg = self
             .descriptors
             .decode_dynamic_or_wire(norm, &req.value)
-            .unwrap_or_else(|_| crate::services::quasar_char_skill_services::decode_wire_dynamic(norm, &req.value));
+            .unwrap_or_else(|_| eve_server::services::quasar_char_skill_services::decode_wire_dynamic(norm, &req.value));
         handler(ctx, req, &dyn_msg)
     }
 
@@ -187,7 +189,7 @@ fn r8_503_quasar_corp_freelance_skyhook_vendor_auth_and_stale_role_rejection() {
     assert!(router.dispatch_dyn(&ceo_ctx, "eve_public.freelance.project.api.CreateRequest", &create_msg).is_ok());
     let proj_uuid = db.with_snapshot(|s| {
         let (&pid, _) = s.corp_projects.iter().next().expect("created freelance project");
-        crate::services::social_corp_fleet::social_corp_projects::freelance_uuid(1_700_000_000, pid)
+        eve_server::services::social_corp_fleet::social_corp_projects::freelance_uuid(1_700_000_000, pid)
     });
     let mut mgr_get_msg = DynamicQuasarMessage::new("GetForManagerRequest");
     let mut uuid_msg = DynamicQuasarMessage::new("Uuid");
