@@ -1030,6 +1030,108 @@ fn accounting_journal_filters_strictly_and_returns_newest_200_first() {
     assert_eq!(char_entries[199], (7, "char_entry_007".to_string()));
 }
 
+#[tokio::test]
+async fn register_economy_planetary_industry_handlers_wires_cluster_tick_colony_hook() {
+    use crate::router::ServerContext;
+    use crate::services::industry_pi::pi_helpers::{
+        load_pi_network, save_pi_network, PiColonyNetworkState, PiLinkState, PiPinState,
+        PiRouteState,
+    };
+    use eve_db::PlanetaryColonyRecord;
+    use eve_sde::{PlanetSchematicInfo, PlanetSchematicTypeEntry};
+
+    let mut sde = (*shared_sde()).clone();
+    sde.planet_schematics.insert(
+        65,
+        PlanetSchematicInfo {
+            schematic_id: 65,
+            name: "Water".into(),
+            cycle_time: 1800,
+            types: vec![
+                PlanetSchematicTypeEntry {
+                    type_id: 2268,
+                    quantity: 3000,
+                    is_input: true,
+                },
+                PlanetSchematicTypeEntry {
+                    type_id: 3645,
+                    quantity: 20,
+                    is_input: false,
+                },
+            ],
+            pins: vec![2469],
+        },
+    );
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db);
+    let base_now = 1_750_000_000_u64;
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(base_now)));
+    let char_id = 90_000_001_i64;
+    let planet_id = 40_009_091_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.planetary_colonies.insert(
+            (char_id, planet_id),
+            PlanetaryColonyRecord {
+                planet_id,
+                owner_id: char_id,
+                solar_system_id: 30_000_142,
+                command_center_level: 2,
+                pins_count: 2,
+                extracted_commodities: HashMap::new(),
+                last_extracted_unix: 0,
+            },
+        );
+        let net = PiColonyNetworkState {
+            cpu_max: 12_136.0,
+            pg_max: 12_000.0,
+            pins: vec![
+                PiPinState {
+                    pin_id: 201,
+                    type_id: 2469,
+                    schematic_id: Some(65),
+                    contents: HashMap::from([(2268, 3000)]),
+                    last_cycle_unix: Some(base_now),
+                    ..Default::default()
+                },
+                PiPinState {
+                    pin_id: 202,
+                    type_id: 2256,
+                    ..Default::default()
+                },
+            ],
+            links: vec![PiLinkState {
+                source_pin_id: 201,
+                dest_pin_id: 202,
+                level: 1,
+                bandwidth: 2500.0,
+                ..Default::default()
+            }],
+            routes: vec![PiRouteState {
+                route_id: 1,
+                path: vec![201, 202],
+                commodity_type_id: 3645,
+                quantity: 20,
+            }],
+            ..Default::default()
+        };
+        save_pi_network(snap, char_id, planet_id, &net);
+    });
+
+    ctx.advance_secs(1_800);
+    crate::sp6_lifecycle::tick_background_cluster_with_step(&ctx, 1).await;
+
+    ctx.db.with_snapshot(|snap| {
+        let net = load_pi_network(snap, char_id, planet_id, 2);
+        let launchpad = net.pins.iter().find(|p| p.pin_id == 202).unwrap();
+        assert_eq!(
+            launchpad.contents.get(&3645).copied(),
+            Some(20),
+            "tick_background_cluster must advance planetary colonies via ClusterTickEconomyHooks"
+        );
+    });
+}
+
 #[cfg(test)]
 #[path = "quasar_economy_planetary_industry_extra_unit_tests.rs"]
 mod quasar_economy_planetary_industry_extra_unit_tests;

@@ -6,7 +6,7 @@ use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_item,
 };
-use crate::services::sov_services::{handle_repair_get_quotes, handle_repair_items_in_location};
+use super::super::{handle_repair_get_quotes, handle_repair_items_in_location};
 use crate::services::station_structure::structure_upwell_ops::{
     load_ext_state, save_ext_state, StructureAccessProfile,
 };

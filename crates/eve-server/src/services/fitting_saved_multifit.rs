@@ -20,6 +20,36 @@ fn rpc_err(code: &str, msg: impl Into<String>) -> BridgeRpcError {
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};
 
+/// Economy runtime hook port inverted from `economy` (`quasar_economy_planetary_industry`) into
+/// `world-sim` (`fitting_saved_multifit`) via [`register_repair_service_economy_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct RepairServiceEconomyHooks {
+    pub handle_repair_get_quotes:
+        fn(&ServerContext, &SessionState, &[PyRep]) -> Result<PyRep, BridgeRpcError>,
+    pub handle_repair_items_in_location: for<'a> fn(
+        &'a ServerContext,
+        &'a SessionState,
+        bool,
+        &'a [PyRep],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PyRep, BridgeRpcError>> + Send + 'a>,
+    >,
+}
+
+/// Registers `repairSvc` economy hooks onto `sde` during `ServerContext` initialization.
+pub fn register_repair_service_economy_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: RepairServiceEconomyHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_repair_service_economy_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<RepairServiceEconomyHooks>> {
+    sde.get_runtime_hook::<RepairServiceEconomyHooks>()
+}
+
 fn dispatch_rpc<'a>(
     ctx: &'a ServerContext,
     session: &'a mut SessionState,
@@ -1120,22 +1150,30 @@ pub(crate) async fn handle_ships_and_services(
         }
 
         ("repairSvc", "GetRepairQuotes") => {
-            Some(crate::services::sov_services::handle_repair_get_quotes(ctx, session, args))
+            Some(match try_repair_service_economy_hooks(&ctx.sde) {
+                Some(hooks) => (hooks.handle_repair_get_quotes)(ctx, session, args),
+                None => Err(eve_proto::RpcFault::internal(
+                    eve_proto::InternalFaultKind::InvariantViolation,
+                    "fitting_saved_multifit repair service economy hooks are not registered",
+                )
+                .into_bridge_rpc_error()),
+            })
         }
         ("repairSvc", "RepairItems")
         | ("repairSvc", "RepairItemsInStation")
         | ("repairSvc", "RepairItemsInStructure") => {
             let in_struct = method == "RepairItemsInStructure"
                 || session.structure_id.is_some();
-            Some(
-                crate::services::sov_services::handle_repair_items_in_location(
-                    ctx,
-                    session,
-                    in_struct,
-                    args,
+            Some(match try_repair_service_economy_hooks(&ctx.sde) {
+                Some(hooks) => {
+                    (hooks.handle_repair_items_in_location)(ctx, session, in_struct, args).await
+                }
+                None => Err(eve_proto::RpcFault::internal(
+                    eve_proto::InternalFaultKind::InvariantViolation,
+                    "fitting_saved_multifit repair service economy hooks are not registered",
                 )
-                .await,
-            )
+                .into_bridge_rpc_error()),
+            })
         }
         ("repairSvc", "RepairAll") => {
             Some(fitting_insurance_repair::handle_repair_all(ctx, session, args))

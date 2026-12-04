@@ -24,6 +24,26 @@ use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Economy runtime hook port inverted from `economy` (`quasar_economy_planetary_industry`) into
+/// `world-sim` (`sp6_lifecycle::cluster_tick`) via [`register_cluster_tick_economy_hooks`]
+/// (`#1682`).
+#[derive(Clone, Copy)]
+pub struct ClusterTickEconomyHooks {
+    pub tick_all_colonies_background: fn(&ServerContext, u64),
+}
+
+/// Registers economy background-tick hooks onto `sde` during `ServerContext` initialization.
+pub fn register_cluster_tick_economy_hooks(
+    sde: &SdeRegistry,
+    hooks: ClusterTickEconomyHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_cluster_tick_economy_hooks(sde: &SdeRegistry) -> Option<Arc<ClusterTickEconomyHooks>> {
+    sde.get_runtime_hook::<ClusterTickEconomyHooks>()
+}
+
 fn default_combat_state_for_type(sde: &SdeRegistry, type_id: u32) -> CombatState {
     let a = sde.types.get(&type_id).map(|t| &t.default_attributes);
     let shield = a
@@ -1414,16 +1434,16 @@ pub fn on_advance_secs_internal(
     crate::services::season_manager::sweep_expired_online_challenges(ctx);
     let swept = if ctx
         .db
-        .with_snapshot(|s| crate::services::market_contracts::has_expired_orders(s, now_unix))
+        .with_snapshot(|s| crate::world_seeder::has_expired_orders(s, now_unix))
     {
         ctx.db.with_mut_snapshot(|s| {
-            crate::services::market_contracts::sweep_expired_orders(s, now_unix)
+            crate::world_seeder::sweep_expired_orders(s, now_unix)
         })
     } else {
         Vec::new()
     };
     if !swept.is_empty() {
-        crate::services::market_contracts::emit_expired_order_notifications(ctx, &swept);
+        crate::services::serverops_cluster::emit_expired_order_notifications(ctx, &swept);
     }
 
     let pilot_states: Vec<(i64, crate::combat::CharacterCrimeWatchState)> =
@@ -2468,7 +2488,9 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
             SYSTEM_STEP_ASK_TIMEOUT,
         );
     }
-    crate::services::industry_pi::pi_helpers::tick_all_colonies_background(ctx, now_unix);
+    if let Some(hooks) = try_cluster_tick_economy_hooks(&ctx.sde) {
+        (hooks.tick_all_colonies_background)(ctx, now_unix);
+    }
 
     crate::services::mining_advanced::tick_all_moon_extractions(ctx).await;
     crate::services::mining_phased_autotarget::tick_phased_asteroid_fields(ctx, now_unix).await;

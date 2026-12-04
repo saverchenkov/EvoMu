@@ -478,6 +478,28 @@ pub fn register_economy_planetary_industry_handlers(
     sde: Arc<SdeRegistry>,
     _descriptors: Arc<QuasarDescriptorRegistry>,
 ) {
+    crate::sp6_lifecycle::register_cluster_tick_economy_hooks(
+        &sde,
+        crate::sp6_lifecycle::ClusterTickEconomyHooks {
+            tick_all_colonies_background:
+                crate::services::industry_pi::pi_helpers::tick_all_colonies_background,
+        },
+    );
+    crate::services::inventory_fitting::fitting_saved_multifit::register_repair_service_economy_hooks(
+        &sde,
+        crate::services::inventory_fitting::fitting_saved_multifit::RepairServiceEconomyHooks {
+            handle_repair_get_quotes:
+                crate::services::sov_services::repair_service::handle_repair_get_quotes,
+            handle_repair_items_in_location: |ctx, session, in_struct, args| {
+                Box::pin(
+                    crate::services::sov_services::repair_service::handle_repair_items_in_location(
+                        ctx, session, in_struct, args,
+                    ),
+                )
+            },
+        },
+    );
+
     // 1. eve.accounting.character.journal.GetCharacterEntriesRequest
     router.register_db_handler(
         "eve.accounting.character.journal.GetCharacterEntriesRequest",
