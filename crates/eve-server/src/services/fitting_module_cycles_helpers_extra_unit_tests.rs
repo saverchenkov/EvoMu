@@ -1073,7 +1073,12 @@ async fn try_handle_mercden_remote_shield_repair_covers_all_guards_and_repair() 
     // 4. Sufficient cap (120) -> deducts 50 (leaving 70) and repairs Merc Den shield:
     //    cycle 1 (500 + 1500 = 2000 / 5000 = 40% < 50%) -> denEnabled = false;
     //    cycle 2 (2000 + 1500 = 3500 / 5000 = 70% >= 50%) -> denEnabled = true.
-    let _ = sys.set_capacitor(ship_id, 120.0).await;
+    let _ = sys
+        .modify_combat_state(ship_id, |cs| {
+            cs.max_capacitor = 120.0;
+            cs.capacitor = 120.0;
+        })
+        .await;
     let res1 = try_handle_mercden_remote_shield_repair(&ctx, &sys, sys_id, char_id, ship_id, rep_mod_id, &fm, &mod_t, &fit, "Overload", den_id)
         .await
         .expect("repair 1 ok")

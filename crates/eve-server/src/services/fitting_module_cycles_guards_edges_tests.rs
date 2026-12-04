@@ -93,8 +93,8 @@ fn is_warp_safe_cloak_module_covers_all_predicates() {
         &ctx,
         &inv_type(999_001, 330, "Generic Cloak", vec![980])
     ));
-    // Group 330 with "Covert Ops" in name -> true
-    assert!(is_warp_safe_cloak_module(
+    // Group 330 with "Covert Ops" in name ONLY (no effect 980 / is_warp_safe) -> false (CMB-77)
+    assert!(!is_warp_safe_cloak_module(
         &ctx,
         &inv_type(999_002, 330, "Covert Ops Cloaking Device II", vec![])
     ));
@@ -1422,5 +1422,200 @@ async fn map_atomic_cycle_activation_error_for_ship_populates_cap_warp_and_ship_
             warp_phase: Some("Cruising".into()),
         })
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_actor_rejection_classification_never_misreports_stopped_actor_as_capacitor() {
+    let ctx = make_ctx();
+    let err_ctx = AtomicCycleErrorContext {
+        ship_id: 1_050_099_001,
+        char_id: Some(90_000_001),
+        solar_system_id: Some(30_000_142),
+        required_gj: Some(50.0),
+        available_gj: Some(5.0),
+        warp_phase: None,
+    };
+
+    // RT-64 / RT-84: real SystemActor transport errors (call_actor_reply / ball_ops) AND
+    // legacy strings must map to SystemUnavailable, NEVER NotEnoughCapacitor or ModuleActivationFailed.
+    for msg in [
+        "system 30000142 actor closed",
+        "system 30000142 actor dropped ActivateModuleCycleAtomic reply",
+        "system 30000142 actor timed out queuing ActivateModuleCycleAtomic after 5000ms",
+        "system 30000142 actor timed out awaiting SetWarpMovementModeBreakingProtection after 5000ms",
+        "Solar system actor stopped",
+        "Solar system reply dropped",
+        "actor channel closed unexpectedly",
+    ] {
+        assert_eq!(classify_actor_rejection(msg), ActorRejectionKind::ActorUnavailable);
+        let mapped = map_atomic_cycle_activation_error_with_ctx(&ctx, 439, &err_ctx, msg.into());
+        assert_eq!(mapped.code, "SystemUnavailable", "stopped/timed-out actor msg={msg}");
+        assert_ne!(mapped.code, "NotEnoughCapacitor");
+        assert_ne!(mapped.code, "ModuleActivationFailed");
+    }
+
+    // Real shut-down SystemHandle end-to-end: activate_module_cycle_atomic error maps to SystemUnavailable.
+    let sys_id = 30_000_142_u32;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let real_err = sys
+        .activate_module_cycle_atomic(crate::system_actor::AtomicActivateCycleRequest {
+            char_id: 90_000_001,
+            cycle: crate::system_actor::ActiveModuleCycle {
+                ship_id: err_ctx.ship_id,
+                module_id: 9_999_001,
+                module_type_id: 439,
+                owner_char_id: Some(90_000_001),
+                effect_name: "moduleBonusAfterburner".into(),
+                duration_s: 10.0,
+                cap_need_per_cycle: 50.0,
+                effective_max_capacitor: Some(100.0),
+                rack_idx: 1,
+                ..Default::default()
+            },
+            allow_while_warping: false,
+            allow_while_cloaked: false,
+            replace_existing_cycle: false,
+            break_protection: true,
+            break_reason: crate::system_actor::ProtectionBreakReason::ModuleActivation,
+            require_ball_in_space: true,
+            real_now_unix: 1_776_200_000,
+        })
+        .await
+        .expect_err("stopped SystemHandle must reject");
+    let mapped_real = map_atomic_cycle_activation_error_for_ship(
+        &ctx,
+        &sys,
+        90_000_001,
+        err_ctx.ship_id,
+        439,
+        Some(50.0),
+        Some(100.0),
+        real_err,
+    )
+    .await;
+    assert_eq!(mapped_real.code, "SystemUnavailable");
+
+    // Verify 2008 (Mass Entanglers) vs 2018 (Mutadaptive Remote Armor Repairer) SDE group split.
+    assert!(classify_module_group(2018).is_remote_armor_repairer);
+    assert!(!classify_module_group(2008).is_remote_armor_repairer);
+    assert!(classify_module_group(2008).excludes_weapon_bank_linking);
+    assert!(classify_module_group(2018).excludes_weapon_bank_linking);
+
+    // Missing ball maps to ShipNotInSpace, NEVER NotEnoughCapacitor.
+    let missing_err = map_atomic_cycle_activation_error_with_ctx(
+        &ctx,
+        439,
+        &err_ctx,
+        "Ball 1050099001 not found in system".into(),
+    );
+    assert_eq!(missing_err.code, "ShipNotInSpace");
+
+    // WarpScrambled / CloakedCannotWarp / CannotActivateCloaked / Insufficient capacitor map distinctly.
+    assert_eq!(
+        classify_actor_rejection("WarpScrambled: cannot warp"),
+        ActorRejectionKind::WarpScrambled
+    );
+    assert_eq!(
+        classify_actor_rejection("CloakedCannotWarp: cloak active"),
+        ActorRejectionKind::CloakedCannotWarp
+    );
+    let cloak_err = map_atomic_cycle_activation_error_with_ctx(
+        &ctx,
+        439,
+        &err_ctx,
+        "CannotActivateCloaked: ship cloaked".into(),
+    );
+    assert_eq!(cloak_err.code, "CannotActivateCloaked");
+    assert_eq!(
+        cloak_err.to_client_error("dogmaIM", "Activate").as_user_error().map(|(k, _)| k),
+        Some(eve_proto::UserErrorKey::ShipCloaked)
+    );
+    let cap_err = map_atomic_cycle_activation_error_with_ctx(
+        &ctx,
+        439,
+        &err_ctx,
+        "Insufficient capacitor: need 50.0 GJ".into(),
+    );
+    assert_eq!(cap_err.code, "NotEnoughCapacitor");
+}
+
+#[test]
+fn issue_1509_classify_module_cycle_sde_backed_no_name_matching() {
+    let ctx = make_ctx();
+
+    // Positive SDE-effect classification: MWD (effect 6730), MJD/MJFG (1189/1533/4769 or effect 4921),
+    // Cyno (658), Covert Ops cloak (group 330 + effect 980).
+    let mwd = inv_type(999_101, 46, "Prop Module X", vec![EFFECT_MODULE_BONUS_MWD]);
+    let ab = inv_type(999_102, 46, "Fake Microwarpdrive Afterburner", vec![EFFECT_MODULE_BONUS_AB]);
+    let mjd = inv_type(999_103, 1533, "Jump Generator", vec![EFFECT_MICRO_JUMP_PORTAL_DRIVE]);
+    let fake_mjd = inv_type(999_104, 53, "Micro Jump Laser", vec![10]);
+    let fake_cyno = inv_type(999_105, 53, "Cynosural Blaster", vec![10]);
+    let fake_covops = inv_type(999_106, 330, "Covert Ops Prototype Cloak", vec![981]);
+    let real_covops = inv_type(999_107, 330, "Unnamed Cloak", vec![EFFECT_CLOAKING_WARP_SAFE]);
+
+    assert!(classify_module_cycle(&ctx.sde, &mwd).is_mwd);
+    assert!(!classify_module_cycle(&ctx.sde, &ab).is_mwd);
+    assert!(classify_module_cycle(&ctx.sde, &mjd).is_mjd);
+    assert!(!classify_module_cycle(&ctx.sde, &fake_mjd).is_mjd);
+    assert!(!classify_module_cycle(&ctx.sde, &fake_cyno).is_cyno_generator);
+    assert!(!classify_module_cycle(&ctx.sde, &fake_covops).is_warp_safe_cloak);
+    assert!(classify_module_cycle(&ctx.sde, &real_covops).is_warp_safe_cloak);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_readonly_warp_guard_fails_closed_when_actor_stopped_and_finish_action_preserves_gate_cloak_on_err() {
+    let ctx = make_ctx();
+    let sys_id = 30_000_142;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let char_id = 90_000_001;
+    let ship_id = 1_050_099_101;
+    sys.spawn_ball_with_combat(
+        ship_ball(ship_id, MovementMode::Stop),
+        CombatState {
+            is_cloaked: true,
+            gate_cloak_remaining_ticks: 25,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // RT-65 / CMB-76: finish_space_action_result preserves gate cloak on Err, breaks it on Ok.
+    let err_res = finish_space_action_result(
+        &ctx,
+        &sys,
+        true,
+        char_id,
+        ship_id,
+        Err(BridgeRpcError::user_error("TargetNotFound")),
+    )
+    .await;
+    assert!(err_res.is_err());
+    let cs_after_err = sys.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert_eq!(cs_after_err.gate_cloak_remaining_ticks, 25);
+    assert!(cs_after_err.is_cloaked);
+
+    let ok_res = finish_space_action_result(
+        &ctx,
+        &sys,
+        true,
+        char_id,
+        ship_id,
+        Ok(eve_proto::PyRep::Integer(42)),
+    )
+    .await;
+    assert_eq!(ok_res.unwrap(), eve_proto::PyRep::Integer(42));
+    let cs_after_ok = sys.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert_eq!(cs_after_ok.gate_cloak_remaining_ticks, 0);
+    assert!(!cs_after_ok.is_cloaked);
+
+    // CMB-77: stopped actor fails closed with ShipNotInSpace instead of silently bypassing warp check.
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let ab = inv_type(439, 46, "1MN Afterburner I", vec![EFFECT_MODULE_BONUS_AB]);
+    let stopped_err = check_space_module_cloak_and_warp_readonly(&ctx, &sys, ship_id, &ab)
+        .await
+        .expect_err("stopped actor must fail closed on readonly warp/cloak guard");
+    assert_eq!(stopped_err.code, "ShipNotInSpace");
 }
 

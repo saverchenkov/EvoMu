@@ -1522,3 +1522,646 @@ async fn issue_1675_f01_blocks_unskilled_rig_and_subsystem_bypass_paths() {
     });
     assert!(skilled_sub_cluster_armor > base_t3_cluster_armor * 1.4);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_eco94_eco95_eco96_eco97_online_cap_fail_closed_actor_stop_and_live_cascade() {
+    let (ctx, char_id, sys_id, station_id, ship_id) = setup_test_ctx();
+    let mod_id = 960_900_001_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            mod_id,
+            fitted_item(mod_id, 996_440, char_id, ship_id, InventoryFlag::MedSlot0, 1),
+        );
+        snap.module_online_states.insert(mod_id, false);
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.station_id = None;
+        let sh = snap.items.get_mut(&ship_id).unwrap();
+        sh.location_id = i64::from(sys_id);
+        sh.flag = InventoryFlag::None;
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+
+    let mut space_sess = SessionState {
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(1_000_170),
+        solar_system_id: Some(sys_id),
+        station_id: None,
+        structure_id: None,
+        ship_id: Some(ship_id),
+        ..Default::default()
+    };
+
+    // ECO-95 negative 1: undocked SetModuleOnline fails closed when system actor is absent.
+    let no_sys_err = handle_dogma_set_module_online(
+        &ctx,
+        &mut space_sess,
+        &[PyRep::Integer(ship_id), PyRep::Integer(mod_id)],
+    )
+    .await
+    .expect_err("undocked SetModuleOnline without active system actor must fail closed");
+    assert_eq!(no_sys_err.code, "ShipNotInSpace");
+
+    // ECO-95 negative 2: system exists, but ship ball is not spawned -> fails closed with ShipNotInSpace.
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let no_ball_err = handle_dogma_set_module_online(
+        &ctx,
+        &mut space_sess,
+        &[PyRep::Integer(ship_id), PyRep::Integer(mod_id)],
+    )
+    .await
+    .expect_err("undocked SetModuleOnline without spawned ship combat state must fail closed");
+    assert_eq!(no_ball_err.code, "ShipNotInSpace");
+
+    // Spawn ball with capacitor below SPACE_ONLINE_MIN_CAPACITOR_FRACTION (75%) -> rejects.
+    let mut cs = eve_destiny::CombatState::default();
+    cs.max_capacitor = 200.0;
+    cs.capacitor = 149.0;
+    sys.set_combat_state(ship_id, cs.clone()).await.unwrap();
+    let low_cap_err = handle_dogma_set_module_online(
+        &ctx,
+        &mut space_sess,
+        &[PyRep::Integer(ship_id), PyRep::Integer(mod_id)],
+    )
+    .await
+    .expect_err("undocked SetModuleOnline below 75% capacitor must reject");
+    assert_eq!(low_cap_err.code, "NotEnoughCapacitorToOnline");
+
+    // Positive: at >= 75% cap, SetModuleOnline succeeds.
+    cs.capacitor = 150.0;
+    sys.set_combat_state(ship_id, cs).await.unwrap();
+    let on_ok = handle_dogma_set_module_online(
+        &ctx,
+        &mut space_sess,
+        &[PyRep::Integer(ship_id), PyRep::Integer(mod_id)],
+    )
+    .await
+    .expect("undocked SetModuleOnline at 75% capacitor succeeds");
+    assert_eq!(on_ok.dict_get("online"), Some(&PyRep::Bool(true)));
+
+    // ECO-94 negative: stopping actor cycle against a stopped SystemHandle surfaces SystemUnavailable
+    // BEFORE mutating DB online state.
+    let stopped_sys = sys.clone();
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let mut stopped_mining = HashSet::new();
+    let mut stopped_set = HashSet::new();
+    let mut rem_delay = None;
+    let stop_err = stop_cycles_before_offline_commit(
+        &ctx,
+        Some(&stopped_sys),
+        char_id,
+        ship_id,
+        mod_id,
+        &[mod_id],
+        &mut stopped_mining,
+        &mut stopped_set,
+        &mut rem_delay,
+    )
+    .await
+    .expect_err("stopped actor must surface SystemUnavailable before DB offline commit");
+    assert_eq!(stop_err.code, "SystemUnavailable");
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.module_online_states.get(&mod_id).copied()),
+        Some(true),
+        "DB module_online_states must stay true when actor cycle stop fails"
+    );
+
+    // ECO-97: re-deriving cascade inside commit TX against live snapshot.
+    // Dock ship, create a tight-CPU scenario: Co-Processor (type 2048 or custom +100% CPU bonus)
+    // and two dependent modules; prepare offlining the CPU provider, then concurrently fit a second
+    // CPU provider before commit so the live cascade no longer offlines the dependent module.
+    let mut sde = (*shared_sde()).clone();
+    let mut cpu_boost = sde.types.get(&440).expect("seed module 440").clone();
+    cpu_boost.type_id = 996_950;
+    cpu_boost.category_id = 7;
+    cpu_boost.group_id = 289;
+    cpu_boost.name = "Test CPU Enhancer".into();
+    cpu_boost.default_attributes.clear();
+    const TEST_CPU_BONUS_ATTR: u16 = 335;
+    cpu_boost.default_attributes.insert(attr_ids::CPU, 0.0);
+    cpu_boost.default_attributes.insert(attr_ids::POWER, 0.0);
+    cpu_boost.default_attributes.insert(TEST_CPU_BONUS_ATTR, 100.0);
+    cpu_boost.effect_ids = vec![11, 16];
+    sde.effects.insert(
+        19_950,
+        DogmaEffectType {
+            effect_id: 19_950,
+            name: "testCpuOutputBonus".into(),
+            effect_category: 0,
+            is_offensive: false,
+            is_assistance: false,
+            is_warp_safe: false,
+            disallow_auto_repeat: false,
+            electronic_chance: false,
+            propulsion_chance: false,
+            range_chance: false,
+            guid: None,
+            published: true,
+            modifiers: vec![EffectModifierSpec {
+                domain: "shipID".into(),
+                func: "ItemModifier".into(),
+                modified_attribute_id: attr_ids::CPU_OUTPUT,
+                modifying_attribute_id: TEST_CPU_BONUS_ATTR,
+                operator: 6,
+                group_id: None,
+                skill_type_id: None,
+                effect_id: Some(19_950),
+            }],
+        },
+    );
+    cpu_boost.effect_ids.push(19_950);
+    sde.types.insert(996_950, cpu_boost);
+
+    let mut heavy_mod = sde.types.get(&440).expect("seed module 440").clone();
+    heavy_mod.type_id = 996_951;
+    heavy_mod.category_id = 7;
+    heavy_mod.group_id = 53;
+    heavy_mod.name = "Test Heavy CPU Module".into();
+    heavy_mod.default_attributes.clear();
+    heavy_mod.default_attributes.insert(attr_ids::CPU, 180.0);
+    heavy_mod.default_attributes.insert(attr_ids::POWER, 1.0);
+    heavy_mod.effect_ids = vec![12, 16];
+    sde.types.insert(996_951, heavy_mod);
+
+    let db2 = Arc::new(WorldRepository::new_empty());
+    db2.provision_gm_account("eco97_pilot", "pw", char_id, "Eco97Pilot");
+    let cpu_a_id = 960_950_001_i64;
+    let cpu_b_id = 960_950_002_i64;
+    let heavy_id = 960_950_003_i64;
+    db2.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = Some(station_id);
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            fitted_item(ship_id, 587, char_id, station_id, InventoryFlag::Hangar, 1),
+        );
+        snap.items.insert(
+            cpu_a_id,
+            fitted_item(cpu_a_id, 996_950, char_id, ship_id, InventoryFlag::LoSlot0, 1),
+        );
+        snap.items.insert(
+            heavy_id,
+            fitted_item(heavy_id, 996_951, char_id, ship_id, InventoryFlag::HiSlot0, 1),
+        );
+    });
+    let ctx2 = ServerContext::with_sde_and_repository(Arc::new(sde), db2);
+    let docked_sess = docked_session(char_id, sys_id, station_id, Some(ship_id));
+    let prepared = prepare_dogma_take_module_offline(&ctx2, &docked_sess, char_id, ship_id, cpu_a_id)
+        .await
+        .expect("prepare offlining sole CPU booster");
+    assert!(
+        prepared.offline_mod_ids.contains(&heavy_id),
+        "prepared snapshot should initially expect heavy_id cascade: {:?}",
+        prepared.offline_mod_ids
+    );
+
+    // Concurrently fit a second CPU booster BEFORE commit so heavy_id no longer lacks CPU!
+    ctx2.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            cpu_b_id,
+            fitted_item(cpu_b_id, 996_950, char_id, ship_id, InventoryFlag::LoSlot1, 1),
+        );
+        snap.module_online_states.insert(cpu_b_id, true);
+    });
+
+    commit_dogma_take_module_offline(&ctx2, &docked_sess, char_id, ship_id, cpu_a_id, prepared)
+        .await
+        .expect("commit with live cascade re-derivation");
+    ctx2.db.with_snapshot(|snap| {
+        assert_eq!(snap.module_online_states.get(&cpu_a_id), Some(&false));
+        assert_ne!(
+            snap.module_online_states.get(&heavy_id),
+            Some(&false),
+            "ECO-97: live commit TX re-derivation must NOT offline heavy_id once cpu_b covers CPU"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_gh1509_t1_03_validate_before_stopping_cycles_retry_and_canonical_fit_rebuild() {
+    use eve_db::ShipFitInputsRecord;
+    use eve_destiny::{Ball, CombatState, MovementMode};
+    use glam::DVec3;
+
+    // Build custom SDE with CPU booster, CPU-heavy module, and a T3D stance/charge-aware module.
+    let mut sde = (*shared_sde()).clone();
+    let mut cpu_boost = sde.types.get(&440).expect("seed module 440").clone();
+    cpu_boost.type_id = 996_960;
+    cpu_boost.category_id = 7;
+    cpu_boost.group_id = 289;
+    cpu_boost.name = "Test CPU Booster".into();
+    cpu_boost.default_attributes.clear();
+    const TEST_CPU_BONUS_ATTR: u16 = 335;
+    cpu_boost.default_attributes.insert(attr_ids::CPU, 0.0);
+    cpu_boost.default_attributes.insert(attr_ids::POWER, 0.0);
+    cpu_boost.default_attributes.insert(TEST_CPU_BONUS_ATTR, 100.0);
+    cpu_boost.effect_ids = vec![11, 16];
+    sde.effects.insert(
+        19_960,
+        DogmaEffectType {
+            effect_id: 19_960,
+            name: "testCpuOutputBonusT103".into(),
+            effect_category: 0,
+            is_offensive: false,
+            is_assistance: false,
+            is_warp_safe: false,
+            disallow_auto_repeat: false,
+            electronic_chance: false,
+            propulsion_chance: false,
+            range_chance: false,
+            guid: None,
+            published: true,
+            modifiers: vec![EffectModifierSpec {
+                domain: "shipID".into(),
+                func: "ItemModifier".into(),
+                modified_attribute_id: attr_ids::CPU_OUTPUT,
+                modifying_attribute_id: TEST_CPU_BONUS_ATTR,
+                operator: 6,
+                group_id: None,
+                skill_type_id: None,
+                effect_id: Some(19_960),
+            }],
+        },
+    );
+    cpu_boost.effect_ids.push(19_960);
+    sde.types.insert(996_960, cpu_boost);
+
+    let mut heavy_mod = sde.types.get(&440).expect("seed module 440").clone();
+    heavy_mod.type_id = 996_961;
+    heavy_mod.category_id = 7;
+    heavy_mod.group_id = 53;
+    heavy_mod.name = "Test Heavy CPU Laser".into();
+    heavy_mod.default_attributes.clear();
+    heavy_mod.default_attributes.insert(attr_ids::CPU, 180.0);
+    heavy_mod.default_attributes.insert(attr_ids::POWER, 1.0);
+    heavy_mod.effect_ids = vec![12, 16];
+    sde.types.insert(996_961, heavy_mod);
+
+    let mut charge_t = sde.types.get(&440).expect("seed module 440").clone();
+    charge_t.type_id = 996_800;
+    charge_t.category_id = 8;
+    charge_t.group_id = 83;
+    charge_t.name = "Test Charge T103".into();
+    charge_t.default_attributes.clear();
+    charge_t.effect_ids = vec![];
+    sde.types.insert(996_800, charge_t);
+
+    // 1. Validation failure (moved to Cargo before commit) MUST NOT stop active actor cycles.
+    let db = Arc::new(WorldRepository::new_empty());
+    let char_id = 96_960_001_i64;
+    let sys_id = 30_000_142_u32;
+    let ship_id = 1_509_960_001_i64;
+    let cpu_a_id = 1_509_960_010_i64;
+    let cpu_b_id = 1_509_960_011_i64;
+    let heavy_id = 1_509_960_012_i64;
+    let charge_id = 1_509_960_013_i64;
+    db.provision_gm_account("t103_pilot", "pw", char_id, "T103Pilot");
+    db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            fitted_item(ship_id, 587, char_id, i64::from(sys_id), InventoryFlag::None, 1),
+        );
+        snap.items.insert(
+            cpu_a_id,
+            fitted_item(cpu_a_id, 996_960, char_id, ship_id, InventoryFlag::LoSlot0, 1),
+        );
+        snap.items.insert(
+            heavy_id,
+            fitted_item(heavy_id, 996_961, char_id, ship_id, InventoryFlag::HiSlot0, 1),
+        );
+        snap.items.insert(
+            charge_id,
+            fitted_item(charge_id, 996_800, char_id, ship_id, InventoryFlag::HiSlot0, 10),
+        );
+    });
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db);
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.spawn_ball_with_combat(
+        Ball {
+            id: ship_id,
+            type_id: 587,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1e6,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        },
+        CombatState::default(),
+    )
+    .await
+    .unwrap();
+    let add_cycle = |mid: i64| crate::system_actor::ActiveModuleCycle {
+        ship_id,
+        module_id: mid,
+        module_type_id: 996_961,
+        owner_char_id: Some(char_id),
+        effect_name: "targetAttack".into(),
+        duration_s: 10.0,
+        ..Default::default()
+    };
+    sys.add_module_cycle(add_cycle(heavy_id)).await.unwrap();
+    sys.add_module_cycle(add_cycle(cpu_a_id)).await.unwrap();
+
+    let space_sess = SessionState {
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(1_000_170),
+        solar_system_id: Some(sys_id),
+        station_id: None,
+        structure_id: None,
+        ship_id: Some(ship_id),
+        ..Default::default()
+    };
+
+    // Prepare offlining cpu_a_id (which initially expects heavy_id to cascade), then burn out cpu_a_id in space.
+    let prepared_fail = prepare_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, cpu_a_id)
+        .await
+        .expect("prepare");
+    assert!(prepared_fail.offline_mod_ids.contains(&heavy_id));
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items
+            .get_mut(&cpu_a_id)
+            .unwrap()
+            .dynamic_attributes
+            .insert(attr_ids::DAMAGE, 40.0);
+    });
+    let burn_err = commit_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, cpu_a_id, prepared_fail)
+        .await
+        .expect_err("burned out module must fail validation in commit");
+    assert_eq!(burn_err.code, "ModuleBurnedOut");
+    assert!(
+        sys.has_active_module_cycle_sync(ship_id, cpu_a_id)
+            && sys.has_active_module_cycle_sync(ship_id, heavy_id),
+        "failed validation in commit must NEVER stop actor cycles prematurely"
+    );
+
+    // Clear burnout, concurrently fit cpu_b_id so heavy_id no longer cascades, and commit cpu_a_id offline:
+    // heavy_id's live actor cycle MUST remain running!
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items
+            .get_mut(&cpu_a_id)
+            .unwrap()
+            .dynamic_attributes
+            .remove(&attr_ids::DAMAGE);
+    });
+    let prepared_keep_heavy =
+        prepare_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, cpu_a_id)
+            .await
+            .expect("prepare before concurrent cpu_b");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            cpu_b_id,
+            fitted_item(cpu_b_id, 996_960, char_id, ship_id, InventoryFlag::LoSlot1, 1),
+        );
+        snap.module_online_states.insert(cpu_b_id, true);
+    });
+    commit_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, cpu_a_id, prepared_keep_heavy)
+        .await
+        .expect("commit with resolved cascade");
+    assert!(!sys.has_active_module_cycle_sync(ship_id, cpu_a_id));
+    assert!(
+        sys.has_active_module_cycle_sync(ship_id, heavy_id),
+        "resolved cascade module must keep its active actor cycle running"
+    );
+
+    // 2. Canonical rebuild parity: recompute_take_module_offline_in_snap reflects active states,
+    //    loaded category-8 charges on idle modules, persisted ship_fit_inputs (overload/stance), and snap.skills.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(cpu_a_id, true);
+        snap.module_active_states.insert(heavy_id);
+        snap.ship_fit_inputs.insert(
+            ship_id,
+            ShipFitInputsRecord {
+                overloaded_modules: std::collections::BTreeSet::from([heavy_id]),
+                ..Default::default()
+            },
+        );
+        snap.skills.entry(char_id).or_default().insert(
+            3426,
+            TrainedSkillRecord {
+                type_id: 3426,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+    });
+    let ext = ctx.collect_ship_fitting_external_inputs(char_id, ship_id, 587, &[]);
+    let (rebuilt_fit, _, _, _) = ctx.db.with_snapshot(|snap| {
+        recompute_take_module_offline_in_snap(snap, &ctx, char_id, ship_id, cpu_a_id, 996_960, &ext)
+    })
+    .expect("recompute_take_module_offline_in_snap");
+    let rebuilt_heavy = rebuilt_fit.modules.get(&heavy_id).expect("heavy module present");
+    assert_eq!(rebuilt_heavy.charge_type_id, Some(996_800));
+    assert_eq!(rebuilt_heavy.charge_quantity, 10);
+    assert_eq!(rebuilt_heavy.state, ModuleState::Overloaded);
+    assert_eq!(rebuilt_fit.character_skills.get(&3426).copied(), Some(5));
+
+    // 3. Session without solar_system_id still resolves live v.solar_system_id inside commit TX and
+    //    stops live actor cycles (or fails closed with SystemUnavailable if that system actor stopped).
+    let no_sys_sess = SessionState {
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(1_000_170),
+        solar_system_id: None,
+        station_id: None,
+        structure_id: None,
+        ship_id: Some(ship_id),
+        ..Default::default()
+    };
+    sys.add_module_cycle(add_cycle(cpu_a_id)).await.unwrap();
+    let prep_no_sess_sys =
+        prepare_dogma_take_module_offline(&ctx, &no_sys_sess, char_id, ship_id, cpu_a_id)
+            .await
+            .expect("prepare with session.solar_system_id = None");
+    commit_dogma_take_module_offline(&ctx, &no_sys_sess, char_id, ship_id, cpu_a_id, prep_no_sess_sys)
+        .await
+        .expect("commit with session.solar_system_id = None stops live actor cycle via DB sys_id");
+    assert!(
+        !sys.has_active_module_cycle_sync(ship_id, cpu_a_id),
+        "live actor cycle must be stopped even when session.solar_system_id is None"
+    );
+
+    // 4. stop_cycles_before_offline_commit records (sys_id, mid) ONLY when Some(sys) succeeds;
+    //    cascade offline modules also have their live actor cycles stopped via NeedsActorStop.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(cpu_a_id, true);
+        snap.items.remove(&cpu_b_id);
+        snap.module_online_states.remove(&cpu_b_id);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    // `heavy_id` still has its active cycle from step 2; re-add cycle on `cpu_a_id`.
+    assert!(sys.has_active_module_cycle_sync(ship_id, heavy_id));
+    sys.add_module_cycle(add_cycle(cpu_a_id)).await.unwrap();
+    let prep_cascade =
+        prepare_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, cpu_a_id)
+            .await
+            .expect("prepare cascade");
+    assert!(prep_cascade.offline_mod_ids.contains(&heavy_id));
+    commit_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, cpu_a_id, prep_cascade)
+        .await
+        .expect("commit with cascade");
+    assert!(
+        !sys.has_active_module_cycle_sync(ship_id, cpu_a_id)
+            && !sys.has_active_module_cycle_sync(ship_id, heavy_id),
+        "both primary and cascaded offline modules must have actor cycles stopped before DB commit"
+    );
+
+    let mut stopped_mining = HashSet::new();
+    let mut stopped_actors = HashSet::new();
+    let mut rem_delay = None;
+    stop_cycles_before_offline_commit(
+        &ctx,
+        None,
+        char_id,
+        ship_id,
+        cpu_a_id,
+        &[cpu_a_id],
+        &mut stopped_mining,
+        &mut stopped_actors,
+        &mut rem_delay,
+    )
+    .await
+    .expect("None sys_opt skips actor removal");
+    assert!(
+        !stopped_actors.contains(&(sys_id, cpu_a_id)),
+        "None sys_opt must NOT record (sys_id, mid) in stopped_actor_mods"
+    );
+
+    let stopped_sys = sys.clone();
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let mut stopped_mining2 = HashSet::new();
+    let stopped_err = stop_cycles_before_offline_commit(
+        &ctx,
+        Some(&stopped_sys),
+        char_id,
+        ship_id,
+        cpu_a_id,
+        &[cpu_a_id],
+        &mut stopped_mining2,
+        &mut stopped_actors,
+        &mut rem_delay,
+    )
+    .await
+    .expect_err("stopped actor handle must surface SystemUnavailable");
+    assert_eq!(stopped_err.code, "SystemUnavailable");
+    assert!(
+        !stopped_actors.contains(&(sys_id, cpu_a_id)),
+        "failed remove_module_cycle must NOT record (sys_id, mid) in stopped_actor_mods"
+    );
+
+    // GH1509-T1-R3-02 (1): Failing `mining_cycle::deactivate` must fail closed before recording
+    // `stopped_mining_mods` or committing DB `module_online_states[mid] = false`.
+    let race_sys = ctx.systems.get_or_spawn(sys_id);
+    let race_mid = 960_950_777_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            race_mid,
+            fitted_item(race_mid, 996_960, char_id, ship_id, InventoryFlag::LoSlot1, 1),
+        );
+        snap.module_online_states.insert(race_mid, true);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    let _ = race_sys.try_insert_mining_cycle_sync(crate::services::mining_cycle::ActiveMiningCycle {
+        char_id: char_id + 1,
+        ship_id,
+        module_id: race_mid,
+        target_id: 40_000_001,
+        solar_system_id: sys_id,
+        kind: crate::services::mining_cycle::MiningKind::Asteroid,
+        effect_name: "miningLaser".into(),
+        cycle_start_ms: 0,
+        duration_ms: 60_000,
+    });
+    let mut mining_fail_set = HashSet::new();
+    let mut actor_fail_set = HashSet::new();
+    let mut fail_rem = None;
+    let prep_mining_err =
+        prepare_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, race_mid)
+            .await
+            .expect("prepare mining fail-closed case");
+    let offline_mining_err =
+        commit_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, race_mid, prep_mining_err)
+            .await
+            .expect_err("failing mining deactivation must abort TakeModuleOffline before DB commit");
+    assert!(!offline_mining_err.code.is_empty());
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.module_online_states.get(&race_mid).copied()),
+        Some(true),
+        "DB online state must stay true when mining deactivation errors"
+    );
+    let direct_stop_err = stop_cycles_before_offline_commit(
+        &ctx,
+        Some(&race_sys),
+        char_id,
+        ship_id,
+        race_mid,
+        &[race_mid],
+        &mut mining_fail_set,
+        &mut actor_fail_set,
+        &mut fail_rem,
+    )
+    .await
+    .expect_err("direct stop_cycles_before_offline_commit must propagate mining error");
+    assert!(!direct_stop_err.code.is_empty());
+    assert!(
+        !mining_fail_set.contains(&race_mid),
+        "failed mining deactivation must NOT insert module into stopped_mining_mods"
+    );
+    let _ = race_sys.remove_mining_cycle_sync(race_mid);
+
+    // GH1509-T1-R3-02 (2): Concurrent cycle restart between pre-commit stop and DB commit must
+    // still be cleared by the post-commit sweep so no offline module keeps an active cycle.
+    for _ in 0..8 {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.module_online_states.insert(race_mid, true);
+        });
+        ctx.invalidate_ship_fitting(ship_id);
+        race_sys.add_module_cycle(add_cycle(race_mid)).await.unwrap();
+        let prep_race =
+            prepare_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, race_mid)
+                .await
+                .expect("prepare TOCTOU race");
+        let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_clone = std::sync::Arc::clone(&done_flag);
+        let racer_sys = race_sys.clone();
+        let racer_ctx = ctx.clone();
+        let race_cycle = add_cycle(race_mid);
+        let racer = tokio::spawn(async move {
+            while !done_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                let is_still_online = racer_ctx
+                    .db
+                    .with_snapshot(|s| s.module_online_states.get(&race_mid).copied().unwrap_or(false));
+                if is_still_online {
+                    let _ = racer_sys.add_module_cycle(race_cycle.clone()).await;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let res =
+            commit_dogma_take_module_offline(&ctx, &space_sess, char_id, ship_id, race_mid, prep_race)
+                .await;
+        done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        racer.await.unwrap();
+        if res.is_ok() {
+            assert_eq!(
+                ctx.db.with_snapshot(|s| s.module_online_states.get(&race_mid).copied()),
+                Some(false)
+            );
+            assert!(
+                !race_sys.has_active_module_cycle_sync(ship_id, race_mid),
+                "post-commit sweep must leave zero active actor cycles on an offlined module"
+            );
+        }
+    }
+}

@@ -132,7 +132,7 @@ pub async fn handle(
                     if grp != 186 && grp != 12 && grp != 340 && grp != 448 {
                         return Err(BridgeRpcError { code: "InvalidItemType".into(), message: "Only wrecks and containers in space can be abandoned".into(), client_error: None });
                     }
-                    let is_empty = !snap.items.values().any(|c| c.location_id == tid);
+                    let is_empty = snap.items.items_in_location(tid).next().is_none();
                     let display_name =
                         crate::sp6_lifecycle::resolve_space_item_display_name(snap, &ctx.sde, tid, it.type_id);
                     metas.push((tid, it.type_id, grp, cat, is_empty, it.owner_id, display_name));
@@ -142,7 +142,12 @@ pub async fn handle(
                         it.owner_id = 0;
                         it.version += 1;
                     }
-                    let child_ids: Vec<i64> = snap.items.values().filter(|c| c.location_id == tid && c.owner_id == char_id).map(|c| c.item_id).collect();
+                    let child_ids: Vec<i64> = snap
+                        .items
+                        .items_in_location(tid)
+                        .filter(|c| c.owner_id == char_id)
+                        .map(|c| c.item_id)
+                        .collect();
                     for cid in child_ids {
                         if let Some(c) = snap.items.get_mut(&cid) {
                             c.owner_id = 0;
@@ -777,8 +782,7 @@ pub async fn handle(
                 if cap <= 0.0 {
                     return Some(0.0);
                 }
-                let used: f64 = s.items.values()
-                    .filter(|i| i.location_id == unit_id)
+                let used: f64 = s.items.items_in_location(unit_id)
                     .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.1) * (i.quantity.max(1) as f64))
                     .sum();
                 Some((used / cap).clamp(0.0, 1.0))
@@ -1563,7 +1567,7 @@ async fn handle_open_shipping_unit_storage(
 
     let (item_count, type_id) = ctx.db.with_snapshot(|snap| {
         let tid = snap.items.get(&unit_id).map(|i| i.type_id).unwrap_or(unit_ball.type_id);
-        let count = snap.items.values().filter(|i| i.location_id == unit_id).count();
+        let count = snap.items.items_in_location(unit_id).count();
         (count, tid)
     });
 
@@ -1710,13 +1714,14 @@ fn authorize_space_siphon_or_container(
             "Solar system runtime is not active",
         ));
     };
+    crate::services::inventory_fitting::fitting_module_cycles::enforce_ship_not_cloaked_sync(
+        ctx,
+        Some(caller_sys),
+        Some(ship_id),
+        crate::services::inventory_fitting::fitting_module_cycles::CloakGuardScope::AnyCloakIncludingGate,
+        "Cannot inspect siphon or container while cloaked",
+    )?;
     let view = sys_handle.view();
-    if view.is_ball_cloaked(ship_id) {
-        return Err(rpc_err(
-            "ActionBlockedWhileCloaked",
-            "Cannot inspect siphon or container while cloaked",
-        ));
-    }
     let Some(ship_pos) = view.ball_position(ship_id) else {
         return Err(BridgeRpcError::ship_not_in_space(
             ship_id,

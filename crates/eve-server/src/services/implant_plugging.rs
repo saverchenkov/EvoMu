@@ -254,49 +254,56 @@ pub fn purge_expired_boosters_all(ctx: &ServerContext, now_unix: u64) {
     }
 }
 
+/// Returns active combat booster `type_id`s and their rolled side-effect `effect_id`s from `snap`.
+pub(crate) fn active_combat_boosters_in_snap(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    now_unix: u64,
+) -> (Vec<TypeId>, HashMap<TypeId, Vec<u32>>) {
+    let mut items: Vec<&InventoryItemRecord> = snap
+        .items
+        .items_in_location_with_flag(char_id, InventoryFlag::Booster)
+        .filter(|item| {
+            item.owner_id == char_id
+                && !item
+                    .dynamic_attributes
+                    .get(&DYN_ATTR_BOOSTER_EXPIRY_UNIX)
+                    .is_some_and(|&exp| exp > 0.0 && now_unix >= (exp as u64))
+        })
+        .collect();
+    items.sort_by_key(|i| i.item_id);
+    let mut boosters = Vec::with_capacity(items.len());
+    let mut side_effects: HashMap<TypeId, Vec<u32>> = HashMap::new();
+    for item in items {
+        boosters.push(item.type_id);
+        if item
+            .dynamic_attributes
+            .contains_key(&DYN_ATTR_BOOSTER_ROLLED_FLAG)
+        {
+            let mut eids = Vec::new();
+            for offset in 0..10_u16 {
+                if let Some(&val) = item
+                    .dynamic_attributes
+                    .get(&(DYN_ATTR_BOOSTER_SIDE_EFFECT_BASE + offset))
+                {
+                    if val > 0.0 {
+                        eids.push(val.round() as u32);
+                    }
+                }
+            }
+            side_effects.insert(item.type_id, eids);
+        }
+    }
+    (boosters, side_effects)
+}
+
 /// Returns active combat booster `type_id`s and their rolled side-effect `effect_id`s for `char_id`.
 pub fn active_combat_boosters_for_char(
     db: &WorldRepository,
     char_id: i64,
     now_unix: u64,
 ) -> (Vec<TypeId>, HashMap<TypeId, Vec<u32>>) {
-    db.with_snapshot(|snap| {
-        let mut items: Vec<&InventoryItemRecord> = snap
-            .items
-            .items_in_location_with_flag(char_id, InventoryFlag::Booster)
-            .filter(|item| {
-                item.owner_id == char_id
-                    && !item
-                        .dynamic_attributes
-                        .get(&DYN_ATTR_BOOSTER_EXPIRY_UNIX)
-                        .is_some_and(|&exp| exp > 0.0 && now_unix >= (exp as u64))
-            })
-            .collect();
-        items.sort_by_key(|i| i.item_id);
-        let mut boosters = Vec::with_capacity(items.len());
-        let mut side_effects: HashMap<TypeId, Vec<u32>> = HashMap::new();
-        for item in items {
-            boosters.push(item.type_id);
-            if item
-                .dynamic_attributes
-                .contains_key(&DYN_ATTR_BOOSTER_ROLLED_FLAG)
-            {
-                let mut eids = Vec::new();
-                for offset in 0..10_u16 {
-                    if let Some(&val) = item
-                        .dynamic_attributes
-                        .get(&(DYN_ATTR_BOOSTER_SIDE_EFFECT_BASE + offset))
-                    {
-                        if val > 0.0 {
-                            eids.push(val.round() as u32);
-                        }
-                    }
-                }
-                side_effects.insert(item.type_id, eids);
-            }
-        }
-        (boosters, side_effects)
-    })
+    db.with_snapshot(|snap| active_combat_boosters_in_snap(snap, char_id, now_unix))
 }
 
 /// Synchronizes `InventoryFlag::Implant` items on `char_id` with `snap.active_implants[&char_id]`

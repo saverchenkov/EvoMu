@@ -1489,6 +1489,28 @@ async fn t3a_fitting_validation_failed_and_burned_out_godma_handlers() {
             },
         );
     });
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.spawn_ball_with_combat(
+        eve_destiny::Ball {
+            id: ship_id,
+            type_id: 587,
+            position: glam::DVec3::ZERO,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1e6,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        },
+        eve_destiny::CombatState {
+            capacitor: 250.0,
+            max_capacitor: 250.0,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("spawn active in-space ship ball for t3a fitting test");
 
     let mut session = auth_session(uid, char_id, corp_id, sys_id);
     session.ship_id = Some(ship_id);

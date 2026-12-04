@@ -1103,19 +1103,20 @@ async fn pos_mgr_enforces_corp_roles_and_rejects_cloaked_structure_control() {
     dir_sess.solar_system_id = Some(sys_id);
     dir_sess.ship_id = Some(ship_id);
     let commits_before = ctx.db.tx_commit_count();
-    let blocked_cloaked = "ActionBlockedWhileCloaked";
+    let blocked_cloaked = "CannotActivateCloaked";
     for method in [
         "AssumeStructureControl",
         "RelinquishStructureControl",
         "RunMoonProcessCycleforTower",
     ] {
+        let err = handle(&ctx, &mut dir_sess, "posMgr", method, &[PyRep::Integer(tower_id)], &kw)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, blocked_cloaked, "cloaked {method}");
         assert_eq!(
-            handle(&ctx, &mut dir_sess, "posMgr", method, &[PyRep::Integer(tower_id)], &kw)
-                .unwrap()
-                .unwrap_err()
-                .code,
-            blocked_cloaked,
-            "cloaked {method}"
+            err.to_client_error("posMgr", method).as_user_error().map(|(k, _)| k),
+            Some(eve_proto::UserErrorKey::ShipCloaked),
+            "cloaked {method} user error"
         );
     }
     assert_eq!(ctx.db.tx_commit_count(), commits_before);

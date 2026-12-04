@@ -1625,4 +1625,28 @@ async fn rejected_subwarp_goto_does_not_mutate_and_commit_warp_preserves_cap_wit
         cs_zero.capacitor.abs() < 1e-9,
         "0 GJ capacitor must never become positive on failed warp"
     );
+
+    // Stopped SystemHandle must map ActorUnavailable -> SystemUnavailable (never ERR_DESTINY_COMMAND_FAILED).
+    let stopped_sys = sys_h.clone();
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let stopped_warp_err = commit_warp_with_capacitor(
+        &ctx,
+        &stopped_sys,
+        WarpCommitParams {
+            char_id,
+            ship_id,
+            sys_id,
+            origin_pos: DVec3::ZERO,
+            raw_dest_pos: DVec3::new(1_000_000_000_000.0, 0.0, 0.0),
+            ship_type_id: big_cap_ship_tid,
+            ship_mass: ball.mass,
+            is_covert_cloaked: false,
+            cap_module_label: "Warp Drive",
+            asteroid_belt_target_id: None,
+        },
+    )
+    .await
+    .expect_err("stopped actor must reject warp commit");
+    assert_eq!(stopped_warp_err.code, "SystemUnavailable");
+    assert_ne!(stopped_warp_err.code, ERR_DESTINY_COMMAND_FAILED);
 }

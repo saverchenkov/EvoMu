@@ -119,8 +119,11 @@ pub fn plan_ancillary_module(
     initial_remote_armor: f64,
     overload_mult: f64,
 ) -> AncillaryRepairPrep {
-    let is_asb = matches!(mod_type.group_id, 1156 | 1697);
-    let is_aar = matches!(mod_type.group_id, 1199 | 1698);
+    let class = crate::services::inventory_fitting::fitting_module_cycles::classify_module_cycle(
+        &ctx.sde, mod_type,
+    );
+    let is_asb = class.is_ancillary_shield_booster;
+    let is_aar = class.is_ancillary_armor_repairer;
 
     let unfueled_mod_state = if is_asb || is_aar {
         let mut unfueled_fit = fit.clone();
@@ -138,6 +141,7 @@ pub fn plan_ancillary_module(
         0.0
     };
 
+    let slot_flag = eve_db::InventoryFlag::from_u16(flag_id);
     let mut pending_charge_consume: Option<(i64, i32)> = None;
     let mut cap_need = initial_cap_need;
     if is_asb {
@@ -148,10 +152,9 @@ pub fn plan_ancillary_module(
                 .or_else(|| snap.items.get(&module_id))
                 .map(|s| s.owner_id);
             snap.items
-                .values()
+                .items_in_location_with_flag(ship_id, slot_flag)
                 .filter(|i| {
-                    i.location_id == ship_id
-                        && (i.flag as u16) == flag_id
+                    (i.flag as u16) == flag_id
                         && i.item_id != module_id
                         && i.quantity > 0
                         && is_valid_loaded_assembled_charge(snap, actor_owner, Some(ship_id), i)
@@ -193,12 +196,12 @@ pub fn plan_ancillary_module(
                 .or_else(|| snap.items.get(&module_id))
                 .map(|s| s.owner_id);
             snap.items
-                .values()
+                .items_in_location_with_flag(ship_id, slot_flag)
                 .filter(|i| {
-                    i.location_id == ship_id
-                        && (i.flag as u16) == flag_id
+                    (i.flag as u16) == flag_id
                         && i.item_id != module_id
-                        && i.type_id == 28668
+                        && i.type_id
+                            == crate::services::inventory_fitting::fitting_module_cycles::TYPE_NANITE_REPAIR_PASTE
                         && i.quantity >= aar_paste_rate
                         && is_valid_loaded_assembled_charge(snap, actor_owner, Some(ship_id), i)
                 })
@@ -318,27 +321,45 @@ pub fn pilot_thermodynamics_level(ctx: &ServerContext, char_id: i64) -> u32 {
     })
 }
 
+/// Resolves a module item's structural HP from dynamic attributes or SDE defaults.
+pub(crate) fn module_structure_hp(
+    sde: &eve_sde::SdeRegistry,
+    item: Option<&eve_db::InventoryItemRecord>,
+    fallback_type_id: Option<u32>,
+) -> f64 {
+    let type_id = fallback_type_id.or_else(|| item.map(|i| i.type_id));
+    item.and_then(|i| i.dynamic_attributes.get(&eve_sde::attr_ids::HP_STRUCT).copied())
+        .or_else(|| {
+            type_id
+                .and_then(|tid| sde.types.get(&tid))
+                .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::HP_STRUCT).copied())
+        })
+        .unwrap_or(
+            crate::services::inventory_fitting::fitting_module_cycles::DEFAULT_MODULE_STRUCTURE_HP,
+        )
+}
+
+/// Single server-side burnout predicate (`damage >= hp - 1e-6`) shared across module activation,
+/// online/offline, and nanite repair handlers so module burnout rules cannot diverge.
+pub(crate) fn is_item_record_burned_out(
+    sde: &eve_sde::SdeRegistry,
+    item: Option<&eve_db::InventoryItemRecord>,
+    fallback_type_id: Option<u32>,
+) -> bool {
+    let dmg = item
+        .and_then(|i| i.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE).copied())
+        .unwrap_or(0.0);
+    let hp = module_structure_hp(sde, item, fallback_type_id);
+    dmg >= hp - 1e-6
+}
+
 fn is_snapshot_item_burned_out(
     ctx: &ServerContext,
     item_id: i64,
     fallback_type_id: Option<u32>,
 ) -> bool {
-    ctx.db.with_snapshot(|snap| {
-        let it = snap.items.get(&item_id);
-        let dmg = it
-            .and_then(|i| i.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE).copied())
-            .unwrap_or(0.0);
-        let type_id = fallback_type_id.or_else(|| it.map(|i| i.type_id));
-        let hp = it
-            .and_then(|i| i.dynamic_attributes.get(&eve_sde::attr_ids::HP_STRUCT).copied())
-            .or_else(|| {
-                type_id
-                    .and_then(|tid| ctx.sde.types.get(&tid))
-                    .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::HP_STRUCT).copied())
-            })
-            .unwrap_or(40.0);
-        dmg >= hp - 1e-6
-    })
+    ctx.db
+        .with_snapshot(|snap| is_item_record_burned_out(&ctx.sde, snap.items.get(&item_id), fallback_type_id))
 }
 
 /// Returns true if the fitted module is burned out (`damage >= max_hp - 1e-6`).
@@ -487,6 +508,10 @@ pub async fn handle_active_overload_toggle(
 
 /// Reconciles active and reactivation-delay state for `(ship_id, module_id)` before activation
 /// or overload, clearing any stale `Active` state while preserving `Overloaded`.
+///
+/// Read-only on clean activations: skips DB write transactions unless a stale `module_active_states`
+/// row actually exists to remove, and never re-persists `PersistedFitInputs` when clearing an
+/// in-memory stale `ModuleState::Active` (because `PersistedFitInputs` tracks overload/stance only).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_module_active_state(
     ctx: &ServerContext,
@@ -499,23 +524,39 @@ pub(crate) fn reconcile_module_active_state(
     fit: &mut ShipFittingEngine,
 ) -> (bool, bool) {
     let in_delay = ctx.is_module_in_reactivation_delay(ship_id, module_id);
-    if cleaned_stale || (clear_non_actor_db_active && !in_delay && !in_actor_cycle) {
+    let mut in_db_active = ctx
+        .db
+        .with_snapshot(|s| s.module_active_states.contains(&module_id));
+    if in_db_active
+        && (cleaned_stale || (clear_non_actor_db_active && !in_delay && !in_actor_cycle))
+    {
         ctx.db.with_mut_snapshot(|s| {
             s.module_active_states.remove(&module_id);
         });
+        in_db_active = false;
     }
-    let in_db_active = ctx
-        .db
-        .with_snapshot(|s| s.module_active_states.contains(&module_id));
     // Why: Only clear stale Active state; pre-overloaded idle modules must retain Overloaded across failed activations.
+    // `PersistedFitInputs` persists only overload/stance (not `Active`), so clearing stale in-memory
+    // `Active -> Online` never requires a DB write transaction or fit push.
     if !in_db_active && !in_actor_cycle && m.state == eve_dogma::ModuleState::Active {
         m.state = eve_dogma::ModuleState::Online;
         if let Some(fm) = fit.modules.get_mut(&module_id) {
             fm.state = eve_dogma::ModuleState::Online;
         }
         fit.recalculate_stats(&ctx.sde);
-        ctx.persist_fit_inputs(ship_id, &fit.persisted_inputs());
-        ctx.invalidate_and_push_fit(ship_id);
+        if let Some(cached_fit) = ctx
+            .ship_fittings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&ship_id)
+        {
+            if let Some(cfm) = cached_fit.modules.get_mut(&module_id) {
+                if cfm.state == eve_dogma::ModuleState::Active {
+                    cfm.state = eve_dogma::ModuleState::Online;
+                    cached_fit.recalculate_stats(&ctx.sde);
+                }
+            }
+        }
     }
     let already_active = m.state == eve_dogma::ModuleState::Active
         || in_db_active
@@ -581,7 +622,10 @@ pub(crate) async fn handle_early_targetless_overload(
     m: &mut eve_dogma::FittedModule,
     mut fit: ShipFittingEngine,
 ) -> Result<PyRep, eve_proto::BridgeRpcError> {
-    if matches!(mod_type.group_id, 1327 | 1328 | 1330 | 1331 | 1333 | 1562) {
+    let class = crate::services::inventory_fitting::fitting_module_cycles::classify_module_cycle(
+        &ctx.sde, mod_type,
+    );
+    if class.is_structure_module {
         return Err(crate::services::structure_weapons_ops::cannot_overload_structure_module_error());
     }
     let (actor_cycle_state, cleaned_stale) = sys
@@ -595,7 +639,7 @@ pub(crate) async fn handle_early_targetless_overload(
         actor_cycle_state.is_some(),
         cleaned_stale,
         clear_non_actor_db_active,
-        mod_type.group_id == 1986,
+        class.is_entropic,
         m,
         &mut fit,
     )?;

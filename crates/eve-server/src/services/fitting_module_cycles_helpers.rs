@@ -37,44 +37,39 @@ pub(crate) fn resolve_snapshot_fitted_module(
         }
         let is_online = snap.module_online_states.get(&module_id).copied().unwrap_or(true);
         let mod_type_opt = ctx.sde.types.get(&item.type_id);
-        let charge_item = snap.items.values().find(|c| {
-            if let Some(mod_type) = mod_type_opt {
-                crate::services::inventory_fitting::fitting_module_cycles::is_slot_loaded_charge_or_script_item(
-                    ctx,
-                    mod_type,
-                    c,
-                    ship_id,
-                    flag_u16,
-                    module_id,
-                )
-            } else {
-                c.location_id == ship_id
-                    && c.flag == item.flag
-                    && c.item_id != module_id
-                    && c.quantity > 0
-                    && ctx
-                        .sde
-                        .types
-                        .get(&c.type_id)
-                        .is_some_and(|ct| ct.category_id == 8)
-            }
-        });
+        let charge_item = snap
+            .items
+            .items_in_location_with_flag(ship_id, item.flag)
+            .find(|c| {
+                if let Some(mod_type) = mod_type_opt {
+                    crate::services::inventory_fitting::fitting_module_cycles::is_slot_loaded_charge_or_script_item(
+                        ctx,
+                        mod_type,
+                        c,
+                        ship_id,
+                        flag_u16,
+                        module_id,
+                    )
+                } else {
+                    c.item_id != module_id
+                        && c.quantity > 0
+                        && ctx
+                            .sde
+                            .types
+                            .get(&c.type_id)
+                            .is_some_and(|ct| ct.category_id == 8)
+                }
+            });
         let charge_tid = charge_item
             .map(|c| c.type_id)
             .or_else(|| snap.module_active_charges.get(&module_id).copied());
         let charge_qty = charge_item.map(|c| c.quantity.max(0) as u32).unwrap_or(100);
         let damage_hp = item.dynamic_attributes.get(&attr_ids::DAMAGE).copied().unwrap_or(0.0);
-        let max_hp = item
-            .dynamic_attributes
-            .get(&attr_ids::HP_STRUCT)
-            .copied()
-            .or_else(|| {
-                ctx.sde
-                    .types
-                    .get(&item.type_id)
-                    .and_then(|t| t.default_attributes.get(&attr_ids::HP_STRUCT).copied())
-            })
-            .unwrap_or(40.0);
+        let max_hp = crate::services::fitting_cycles_overheat::module_structure_hp(
+            &ctx.sde,
+            Some(item),
+            None,
+        );
         Some(eve_dogma::FittedModule {
             item_id: module_id,
             type_id: item.type_id,
@@ -431,7 +426,11 @@ pub(crate) fn handle_unload_ammo(
         for &req_id in &requested_module_ids {
             let resolved_mod_id = if snap.items.contains_key(&req_id) {
                 req_id
-            } else if let Some(found) = snap.items.values().find(|i| i.location_id == ship_id && (i.flag as i64) == req_id) {
+            } else if let Some(found) = snap
+                .items
+                .items_in_location(ship_id)
+                .find(|i| (i.flag as i64) == req_id)
+            {
                 found.item_id
             } else {
                 req_id
@@ -569,8 +568,9 @@ pub(crate) fn handle_unload_ammo(
         };
         let mut diffs: Vec<(Option<eve_db::InventoryItemRecord>, Option<eve_db::InventoryItemRecord>)> = Vec::new();
         let mut used_cargo: f64 = if dest_cap.is_some() {
-            snap.items.values()
-                .filter(|i| i.location_id == dest_loc_id && (dest_loc_id != ship_id || i.flag == dest_flag))
+            snap.items
+                .items_in_location(dest_loc_id)
+                .filter(|i| dest_loc_id != ship_id || i.flag == dest_flag)
                 .map(|i| crate::services::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i) * (i.quantity.max(1) as f64))
                 .sum()
         } else {
@@ -581,8 +581,10 @@ pub(crate) fn handle_unload_ammo(
             let Some(mod_item) = snap.items.get(&mod_id).cloned() else { continue };
             if mod_item.location_id != ship_id || !crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(mod_item.flag) { continue; }
             let slot_flag = mod_item.flag;
-            let charges: Vec<(i64, u32, f64)> = snap.items.values()
-                .filter(|i| i.location_id == ship_id && i.flag == slot_flag && i.item_id != mod_id && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8))
+            let charges: Vec<(i64, u32, f64)> = snap
+                .items
+                .items_in_location_with_flag(ship_id, slot_flag)
+                .filter(|i| i.item_id != mod_id && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8))
                 .map(|i| (i.item_id, i.type_id, crate::services::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i) * (i.quantity.max(1) as f64)))
                 .collect();
             if !charges.is_empty() && snap.module_active_states.contains(&mod_id) {
@@ -840,8 +842,8 @@ pub(crate) fn evaluate_ship_dogma_attributes(
                 .map(|it| it.dynamic_attributes.clone())
                 .unwrap_or_default();
             let mut per_mod = HashMap::new();
-            for it in s.items.values() {
-                if it.location_id == ship_id && !it.dynamic_attributes.is_empty() {
+            for it in s.items.items_in_location(ship_id) {
+                if !it.dynamic_attributes.is_empty() {
                     per_mod.insert(it.item_id, it.dynamic_attributes.clone());
                 }
             }
@@ -938,10 +940,9 @@ pub(crate) fn evaluate_ship_dogma_attributes(
     let loaded_charges: Vec<eve_db::InventoryItemRecord> = ctx.db.with_snapshot(|snap| {
         let mut list: Vec<eve_db::InventoryItemRecord> = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(i.flag)
+                crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(i.flag)
                     && i.quantity > 0
                     && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8)
             })
@@ -970,20 +971,17 @@ pub(crate) fn evaluate_ship_dogma_attributes(
 
 /// Builds the `godma` item-info entry map for a docked Upwell structure so `StateManager.UpdateItem`
 /// primes `itemsByLocationID[structure_id]` before priming ships located inside the structure.
-/// Returns `None` when `struct_id` cannot be resolved from persisted structures/items or lacks a
-/// positive solar system ID.
+/// Returns `None` when `struct_id` cannot be resolved from persisted structures/items or lacks an
+/// authoritative persisted solar system ID (never fabricating from caller session state).
 fn build_structure_info_entries(
     ctx: &ServerContext,
-    session_solar_system_id: Option<u32>,
     struct_id: i64,
     now_ft: i64,
     header: &eve_proto::DBRowDescriptor,
 ) -> Option<Vec<(PyRep, PyRep)>> {
     let (type_id, owner_id, solar_system_id, name) = ctx.db.with_snapshot(|snap| {
         if let Some(st) = snap.structures.get(&struct_id) {
-            let sys_id = (st.solar_system_id > 0)
-                .then(|| i64::from(st.solar_system_id))
-                .or_else(|| session_solar_system_id.filter(|&id| id > 0).map(i64::from))?;
+            let sys_id = (st.solar_system_id > 0).then(|| i64::from(st.solar_system_id))?;
             Some((st.type_id, st.owner_corp_id, sys_id, st.name.clone()))
         } else if let Some(it) = snap.items.get(&struct_id) {
             let sys_id = (it.location_id > 0)
@@ -997,8 +995,7 @@ fn build_structure_info_entries(
                         })
                         .map(i64::from)
                 })
-                .flatten()
-                .or_else(|| session_solar_system_id.filter(|&id| id > 0).map(i64::from))?;
+                .flatten()?;
             Some((
                 it.type_id,
                 it.owner_id,
@@ -1254,10 +1251,9 @@ fn emit_godma_prime_location_and_ship_state(
     let extra_charges: Vec<eve_db::InventoryItemRecord> = ctx.db.with_snapshot(|snap| {
         let mut list: Vec<eve_db::InventoryItemRecord> = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(i.flag)
+                crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(i.flag)
                     && i.quantity > 0
                     && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8)
             })
@@ -1281,13 +1277,9 @@ fn emit_godma_prime_location_and_ship_state(
     }
 
     if session.structure_id == Some(ship_location_id) && ship_location_id > 0 {
-        if let Some(structure_entries) = build_structure_info_entries(
-            ctx,
-            session.solar_system_id,
-            ship_location_id,
-            now_ft,
-            header,
-        ) {
+        if let Some(structure_entries) =
+            build_structure_info_entries(ctx, ship_location_id, now_ft, header)
+        {
             ctx.emit_typed(
                 crate::router::NotificationTarget::Character(char_id),
                 crate::router::notify_registry::ProcessGodmaPrimeLocation {
@@ -1487,9 +1479,7 @@ pub(crate) fn build_all_info(
     let structure_info = session
         .structure_id
         .filter(|_| requested_structure_ok)
-        .and_then(|struct_id| {
-            build_structure_info_entries(ctx, session.solar_system_id, struct_id, now_ft, &header)
-        })
+        .and_then(|struct_id| build_structure_info_entries(ctx, struct_id, now_ft, &header))
         .map(PyRep::Dict)
         .unwrap_or(PyRep::None);
 
@@ -1999,7 +1989,11 @@ pub(crate) async fn handle_ecm_or_burst_jammer_activation(
         }
     }
 
-    if mod_type.group_id == 80 || mod_type.group_id == 353 {
+    if crate::services::inventory_fitting::fitting_module_cycles::classify_module_group(
+        mod_type.group_id,
+    )
+    .is_burst_jammer
+    {
         let plan = prepare_burst_jammer_plan(
             ctx, sys, sys_id, char_id, ship_id, mod_type, mod_state, duration_s,
         )
@@ -2111,7 +2105,11 @@ pub(crate) async fn run_pre_notify_instant_module_effects(
     duration_s: f64,
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<Option<PyRep>, BridgeRpcError> {
-    if matches!(mod_type.group_id, 201 | 80 | 353) {
+    let mod_class =
+        crate::services::inventory_fitting::fitting_module_cycles::classify_module_group(
+            mod_type.group_id,
+        );
+    if mod_type.group_id == 201 || mod_class.is_burst_jammer {
         handle_ecm_or_burst_jammer_activation(
             ctx,
             sys,
@@ -2127,7 +2125,7 @@ pub(crate) async fn run_pre_notify_instant_module_effects(
         .await?;
         return Ok(None);
     }
-    if matches!(mod_type.group_id, 72 | 650) {
+    if mod_class.is_smartbomb || mod_type.group_id == 650 {
         return run_pre_notify_tractor_or_aoe_effects(
             ctx,
             sys,
@@ -2147,18 +2145,13 @@ pub(crate) async fn run_pre_notify_instant_module_effects(
 }
 
 fn is_targeted_aggression_cycle_group(group_id: u32) -> bool {
-    matches!(
-        group_id,
-        52 | 53 | 55 | 65 | 68 | 71 | 74 | 201 | 208 | 291 | 379 | 506..=512
-            | 524 | 771 | 899 | 1245 | 1672 | 1674 | 1986 | 4060 | 4500 | 4805 | 4807
-    )
+    crate::services::inventory_fitting::fitting_module_cycles::classify_module_group(group_id)
+        .is_targeted_aggression
 }
 
 fn is_remote_assistance_cycle_group(group_id: u32) -> bool {
-    matches!(
-        group_id,
-        41 | 67 | 209 | 290 | 325 | 585 | 1697 | 1698 | 2018
-    )
+    crate::services::inventory_fitting::fitting_module_cycles::classify_module_group(group_id)
+        .is_remote_assistance
 }
 
 async fn is_target_pod(ctx: &ServerContext, sys: &SystemHandle, target_id: i64) -> bool {
@@ -2199,7 +2192,10 @@ pub(crate) async fn precheck_module_cycle_aggression_or_assistance_safety(
     Ok(())
 }
 
-pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
+/// Applies post-commit Crimewatch aggression / remote-assistance consequences and low-sec sentry
+/// gun response AFTER [`precheck_module_cycle_aggression_or_assistance_safety`] has already passed
+/// and the actor cycle has committed. Never returns an error or triggers post-commit cycle undo.
+pub(crate) async fn record_committed_module_cycle_aggression_or_assistance(
     ctx: &ServerContext,
     sys: &SystemHandle,
     sys_id: u32,
@@ -2207,8 +2203,10 @@ pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
     ship_id: i64,
     group_id: u32,
     target_id_opt: Option<i64>,
-) -> Result<(), BridgeRpcError> {
-    let Some(target_id) = target_id_opt else { return Ok(()); };
+) {
+    let Some(target_id) = target_id_opt else {
+        return;
+    };
     if is_targeted_aggression_cycle_group(group_id) {
         let now_unix = ctx.now_unix();
         let sys_sec = ctx
@@ -2219,7 +2217,13 @@ pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
                     .get(&sys_id)
                     .copied()
             })
-            .unwrap_or_else(|| ctx.sde.solar_systems.get(&sys_id).map(|s| s.security_status).unwrap_or(1.0));
+            .unwrap_or_else(|| {
+                ctx.sde
+                    .solar_systems
+                    .get(&sys_id)
+                    .map(|s| s.security_status)
+                    .unwrap_or(1.0)
+            });
         let trigger_lowsec_sentry = !is_abyssal_system(&ctx.sde, sys_id)
             && sys_sec > 0.0
             && sys_sec < 0.45
@@ -2228,12 +2232,26 @@ pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
                     let vcid = if snap.characters.contains_key(&target_id) {
                         Some(target_id)
                     } else {
-                        snap.characters.values().find(|c| c.active_ship_id == target_id).map(|c| c.character_id)
-                            .or_else(|| snap.items.get(&target_id).and_then(|it| snap.characters.contains_key(&it.owner_id).then_some(it.owner_id)))
+                        snap.characters
+                            .values()
+                            .find(|c| c.active_ship_id == target_id)
+                            .map(|c| c.character_id)
+                            .or_else(|| {
+                                snap.items.get(&target_id).and_then(|it| {
+                                    snap.characters
+                                        .contains_key(&it.owner_id)
+                                        .then_some(it.owner_id)
+                                })
+                            })
                     };
-                    let anchored = snap.sp6_lifecycle.space_object_meta.get(&target_id).is_some_and(|m| m.anchor_start_unix.is_some());
+                    let anchored = snap
+                        .sp6_lifecycle
+                        .space_object_meta
+                        .get(&target_id)
+                        .is_some_and(|m| m.anchor_start_unix.is_some());
                     let it_tid = snap.items.get(&target_id).map(|i| i.type_id).unwrap_or(0);
-                    let is_mobile = crate::services::mobile_deployables::is_mobile_structure(&ctx.sde, it_tid);
+                    let is_mobile =
+                        crate::services::mobile_deployables::is_mobile_structure(&ctx.sde, it_tid);
                     (vcid, (it_tid == 23 && !anchored) || is_mobile)
                 });
                 if let Some(vcid) = vcid_opt.filter(|&v| v != char_id && !is_mobile_or_jetcan) {
@@ -2243,8 +2261,11 @@ pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
                         st.is_suspect(now_unix) || st.is_criminal(now_unix)
                     };
                     let is_legal = ctx.db.with_snapshot(|snap| {
-                        crate::services::combat_crimewatch::is_legal_war_or_suspect_target(snap, char_id, vcid, now_unix)
-                            || crate::services::combat_crimewatch::has_limited_engagement_in_snap(snap, vcid, char_id, now_unix)
+                        crate::services::combat_crimewatch::is_legal_war_or_suspect_target(
+                            snap, char_id, vcid, now_unix,
+                        ) || crate::services::combat_crimewatch::has_limited_engagement_in_snap(
+                            snap, vcid, char_id, now_unix,
+                        )
                     }) || v_suspect_or_crim;
                     !is_legal
                 } else {
@@ -2252,25 +2273,75 @@ pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
                 }
             };
         let is_pod = is_target_pod(ctx, sys, target_id).await;
-        crate::services::combat_crimewatch::crimewatch_timers::evaluate_and_record_pvp_aggression(
+        crate::services::combat_crimewatch::crimewatch_timers::record_committed_pvp_aggression(
             ctx, char_id, ship_id, sys_id, target_id, is_pod,
-        )?;
+        );
         if trigger_lowsec_sentry {
             if let Some((_, ab)) = sys.get_ball_snapshot(ship_id).await.ok().flatten() {
-                if let Some(origin) = crate::services::security_mgr::nearest_sentry_gun_origin(ctx, sys_id, ab.position) {
+                if let Some(origin) =
+                    crate::services::security_mgr::nearest_sentry_gun_origin(ctx, sys_id, ab.position)
+                {
                     let _ = crate::services::combat_crimewatch::crimewatch_timers::step_sentry_gun_grid_aggression(
                         ctx, sys_id, char_id, ship_id, origin, true,
-                    ).await;
+                    )
+                    .await;
                 }
             }
         }
-        Ok(())
     } else if is_remote_assistance_cycle_group(group_id) {
-        crate::services::combat_crimewatch::crimewatch_timers::evaluate_and_record_remote_assistance(
+        crate::services::combat_crimewatch::crimewatch_timers::record_committed_remote_assistance(
             ctx, char_id, ship_id, sys_id, target_id,
-        )
-    } else {
-        Ok(())
+        );
+    }
+}
+
+/// Combined safety precheck + Crimewatch consequence recording helper retained for unit tests.
+/// Production `fitting_module_cycles` splits precheck (pre-commit) and
+/// [`record_committed_module_cycle_aggression_or_assistance`] (post-commit, infallible).
+#[cfg(test)]
+pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
+    ctx: &ServerContext,
+    sys: &SystemHandle,
+    sys_id: u32,
+    char_id: i64,
+    ship_id: i64,
+    group_id: u32,
+    target_id_opt: Option<i64>,
+) -> Result<(), BridgeRpcError> {
+    precheck_module_cycle_aggression_or_assistance_safety(
+        ctx,
+        sys,
+        sys_id,
+        char_id,
+        group_id,
+        target_id_opt,
+    )
+    .await?;
+    record_committed_module_cycle_aggression_or_assistance(
+        ctx,
+        sys,
+        sys_id,
+        char_id,
+        ship_id,
+        group_id,
+        target_id_opt,
+    )
+    .await;
+    Ok(())
+}
+
+fn map_mercden_actor_err(ship_id: i64, char_id: i64, sys_id: u32, err: String) -> BridgeRpcError {
+    match crate::services::inventory_fitting::fitting_module_cycles::classify_actor_rejection(&err) {
+        crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::ShipNotInSpace => {
+            BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "Activate", err)
+        }
+        _ => BridgeRpcError::with_client_error(
+            "SystemUnavailable",
+            format!("System actor unavailable during Mercenary Den remote shield repair for ship {ship_id}: {err}"),
+            eve_proto::ClientError::CustomInfo(
+                "Solar system simulation is temporarily unavailable".to_owned(),
+            ),
+        ),
     }
 }
 
@@ -2287,16 +2358,38 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
     method: &str,
     target_id: i64,
 ) -> Result<Option<PyRep>, BridgeRpcError> {
-    let locks = sys.get_target_locks(ship_id).await.unwrap_or_default();
+    let locks = sys
+        .get_target_locks(ship_id)
+        .await
+        .map_err(|err| map_mercden_actor_err(ship_id, char_id, sys_id, err))?;
     if !locks.iter().any(|l| l.target_id == target_id && l.locked) {
         return Err(crate::services::inventory_fitting::fitting_module_cycles::target_not_locked_rpc_error(format!(
             "Target {target_id} is not locked"
         )));
     }
     if crate::services::inventory_fitting::fitting_module_cycles::is_ship_actively_cloaked(ctx, sys, ship_id).await {
-        return Err(BridgeRpcError { code: "Cloaked".into(), message: "Cannot activate module while cloaked".into(), client_error: None });
+        // Carry canonical V24 `UserErrorKey::ShipCloaked` wire shape; Track 2 aligns the
+        // legacy `"Cloaked"` code once out-of-scope unit tests are updated.
+        return Err(BridgeRpcError::with_client_error(
+            "Cloaked",
+            "Cannot activate module while cloaked",
+            eve_proto::ClientError::user(eve_proto::UserErrorKey::ShipCloaked),
+        ));
     }
-    if sys.get_combat_state(ship_id).await.ok().flatten().is_some_and(|cs| cs.is_tethered) {
+    let Some(cs) = sys
+        .get_combat_state(ship_id)
+        .await
+        .map_err(|err| map_mercden_actor_err(ship_id, char_id, sys_id, err))?
+    else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "Activate",
+            format!("Ship {ship_id} is not spawned in solar system {sys_id}"),
+        ));
+    };
+    if cs.is_tethered {
         return Err(BridgeRpcError { code: "Tethered".into(), message: "Cannot activate remote assistance module while tethered".into(), client_error: None });
     }
     let (is_overloaded, max_range, cap_need) = {
@@ -2308,7 +2401,19 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
         let cap_need = mod_state.get_attribute(attr_ids::CAPACITOR_NEED, &ctx.sde);
         (is_overloaded, max_range, cap_need)
     };
-    let attacker_pos = sys.get_ball_snapshot(ship_id).await.ok().flatten().map(|(_, b)| b.position);
+    let attacker_pos = match sys.get_ball_snapshot(ship_id).await {
+        Ok(Some((_, b))) => Some(b.position),
+        Ok(None) => {
+            return Err(BridgeRpcError::ship_not_in_space(
+                ship_id,
+                Some(char_id),
+                Some(sys_id),
+                "Activate",
+                format!("Ship {ship_id} is not spawned in solar system {sys_id}"),
+            ));
+        }
+        Err(err) => return Err(map_mercden_actor_err(ship_id, char_id, sys_id, err)),
+    };
     let target_info = ctx.db.with_snapshot(|s| {
         s.structures
             .get(&target_id)
@@ -2325,22 +2430,59 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
             ));
         }
     }
+    let mut pre_debit_cap = 0.0_f64;
     if cap_need > 0.0 {
-        let cs = sys.get_combat_state(ship_id).await.ok().flatten();
-        let cur_cap = cs.as_ref().map(|c| c.capacitor).unwrap_or(0.0);
-        if cur_cap < cap_need {
-            return Err(BridgeRpcError::not_enough_capacitor(
-                Some(ship_id),
-                &mod_type.name,
-                cap_need,
-                cur_cap,
-                "Not enough capacitor to activate module",
-            ));
+        match sys.try_debit_capacitor_unclamped(ship_id, cap_need).await {
+            Ok(Some(Ok(prev_cap))) => pre_debit_cap = prev_cap,
+            Ok(Some(Err(cur_cap))) => {
+                return Err(BridgeRpcError::not_enough_capacitor(
+                    Some(ship_id),
+                    &mod_type.name,
+                    cap_need,
+                    cur_cap,
+                    "Not enough capacitor to activate module",
+                ));
+            }
+            Ok(None) => {
+                return Err(BridgeRpcError::ship_not_in_space(
+                    ship_id,
+                    Some(char_id),
+                    Some(sys_id),
+                    "Activate",
+                    format!("Ship {ship_id} is not spawned in solar system {sys_id}"),
+                ));
+            }
+            Err(err) => return Err(map_mercden_actor_err(ship_id, char_id, sys_id, err)),
         }
-        let _ = sys.set_capacitor(ship_id, cur_cap - cap_need).await;
     }
     let rep_hp = mod_type.default_attributes.get(&68).copied().unwrap_or(1_500.0);
-    let (pct, enabled) = crate::services::sov_gameplay::apply_mercenary_den_shield_repair(ctx, sys_id, ship_id, target_id, rep_hp).await?;
+    let (pct, enabled) = match crate::services::sov_gameplay::apply_mercenary_den_shield_repair(
+        ctx, sys_id, ship_id, target_id, rep_hp,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if cap_need > 0.0 {
+                // Restore capacitor using `pre_debit_cap` as the ceiling floor so overcharged
+                // capacitor pools above `max_capacitor` are conserved on rollback.
+                if let Err(refund_err) =
+                    sys.add_capacitor_with_ceiling(ship_id, cap_need, pre_debit_cap).await
+                {
+                    tracing::warn!(
+                        char_id,
+                        ship_id,
+                        sys_id,
+                        target_id,
+                        cap_need,
+                        error = %refund_err,
+                        "failed to refund Mercenary Den remote repair capacitor after repair failure"
+                    );
+                }
+            }
+            return Err(err);
+        }
+    };
     if is_overloaded {
         let mut updated_fit = fit.clone();
         if updated_fit.activate_module(module_id, true, &ctx.sde).is_ok() {

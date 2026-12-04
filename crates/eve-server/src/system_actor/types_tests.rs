@@ -475,6 +475,8 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::ActivateModuleCycleAtomic { .. } => "ActivateModuleCycleAtomic",
             SystemCommand::CommitLancerActivationAtomic { .. } => "CommitLancerActivationAtomic",
             SystemCommand::AddCapacitorClamped { .. } => "AddCapacitorClamped",
+            SystemCommand::TryDebitCapacitorUnclamped { .. } => "TryDebitCapacitorUnclamped",
+            SystemCommand::AddCapacitorWithCeiling { .. } => "AddCapacitorWithCeiling",
             SystemCommand::SetMovementModeBreakingProtection { .. } => "SetMovementModeBreakingProtection",
             SystemCommand::SetWarpMovementModeBreakingProtection { .. } => "SetWarpMovementModeBreakingProtection",
             SystemCommand::SetSpeedFractionBreakingProtection { .. } => "SetSpeedFractionBreakingProtection",

@@ -1580,15 +1580,20 @@ pub fn precheck_pvp_aggression_safety(
     Ok(())
 }
 
-/// Evaluates ship safety, triggers 60s Weapons Timer, applies CrimeWatch Suspect/Criminal/CONCORD/PvP
-/// timers + security-status loss, and creates/refreshes 300s bidirectional Limited Engagements when legal.
-pub fn evaluate_and_record_pvp_aggression(
-    ctx: &ServerContext, attacker_char_id: i64, attacker_ship_id: i64, sys_id: u32, target_id: i64, is_pod_target: bool,
-) -> Result<(), BridgeRpcError> {
+/// Unconditionally records committed PvP aggression consequences (Crimewatch timers, CONCORD
+/// scheduling, security-status loss, kill rights, and Limited Engagements) for an aggression cycle
+/// that already passed safety prechecks and committed (`RT-72`).
+pub fn record_committed_pvp_aggression(
+    ctx: &ServerContext,
+    attacker_char_id: i64,
+    attacker_ship_id: i64,
+    sys_id: u32,
+    target_id: i64,
+    is_pod_target: bool,
+) {
     if (32_000_000..=33_000_000).contains(&sys_id) {
-        return Ok(());
+        return;
     }
-    precheck_pvp_aggression_safety(ctx, attacker_char_id, sys_id, target_id, is_pod_target)?;
     let now_unix = ctx.now_unix();
     let (sys_sec, victim_char_opt, is_anchored_cont, is_secure_cont, is_unanchored_jetcan) =
         resolve_pvp_target_flags(ctx, sys_id, target_id);
@@ -1652,6 +1657,15 @@ pub fn evaluate_and_record_pvp_aggression(
     } else {
         crate::sp6_lifecycle::record_npc_aggression_timer(ctx, attacker_char_id, now_unix);
     }
+}
+
+/// Evaluates ship safety, triggers 60s Weapons Timer, applies CrimeWatch Suspect/Criminal/CONCORD/PvP
+/// timers + security-status loss, and creates/refreshes 300s bidirectional Limited Engagements when legal.
+pub fn evaluate_and_record_pvp_aggression(
+    ctx: &ServerContext, attacker_char_id: i64, attacker_ship_id: i64, sys_id: u32, target_id: i64, is_pod_target: bool,
+) -> Result<(), BridgeRpcError> {
+    precheck_pvp_aggression_safety(ctx, attacker_char_id, sys_id, target_id, is_pod_target)?;
+    record_committed_pvp_aggression(ctx, attacker_char_id, attacker_ship_id, sys_id, target_id, is_pod_target);
     Ok(())
 }
 
@@ -1738,16 +1752,20 @@ pub fn can_perform_remote_assistance_in_safety(
     check_remote_assistance_safety_level(ctx, helper_char_id, sys_sec, ben_criminal, ben_suspect, third_party_interference)
 }
 
-pub fn evaluate_and_record_remote_assistance(
-    ctx: &ServerContext, helper_char_id: i64, helper_ship_id: i64, sys_id: u32, target_id: i64,
-) -> Result<(), BridgeRpcError> {
-    let now_unix = ctx.now_unix();
-    let Some((ben_id, sys_sec, ben_criminal, ben_suspect, ben_le_partners, third_party_interference)) =
-        inspect_remote_assistance_context(ctx, helper_char_id, sys_id, target_id, now_unix)
-    else {
-        return Ok(());
-    };
-    check_remote_assistance_safety_level(ctx, helper_char_id, sys_sec, ben_criminal, ben_suspect, third_party_interference)?;
+#[allow(clippy::too_many_arguments)]
+fn record_remote_assistance_consequences(
+    ctx: &ServerContext,
+    helper_char_id: i64,
+    helper_ship_id: i64,
+    sys_id: u32,
+    ben_id: i64,
+    sys_sec: f64,
+    ben_criminal: bool,
+    ben_suspect: bool,
+    ben_le_partners: &[i64],
+    third_party_interference: bool,
+    now_unix: u64,
+) {
     if (ben_criminal && sys_sec > 0.0) || (third_party_interference && sys_sec >= 0.45) {
         let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
         let _ = cw.handle_criminal_remote_assistance(helper_char_id, ben_id, helper_ship_id, sys_id, sys_sec, now_unix);
@@ -1775,12 +1793,12 @@ pub fn evaluate_and_record_remote_assistance(
     }
     if !ben_le_partners.is_empty() {
         ctx.db.with_mut_snapshot(|snap| {
-            for &pid in &ben_le_partners {
+            for &pid in ben_le_partners {
                 add_mutual_limited_engagement_in_snap(snap, helper_char_id, pid, now_unix);
             }
         });
         let timeout_ft = ctx.now_machonet_wall_filetime().saturating_add_secs(300);
-        for &pid in &ben_le_partners {
+        for &pid in ben_le_partners {
             ctx.emit_typed(
                 NotificationTarget::Character(helper_char_id),
                 OnCrimewatchEngagementCreated {
@@ -1815,6 +1833,61 @@ pub fn evaluate_and_record_remote_assistance(
             }
         }
     }
+}
+
+/// Unconditionally records Crimewatch flag inheritance, timers, CONCORD, and Limited Engagements
+/// for a remote-assistance cycle that already passed safety prechecks and committed (`RT-72`).
+pub fn record_committed_remote_assistance(
+    ctx: &ServerContext,
+    helper_char_id: i64,
+    helper_ship_id: i64,
+    sys_id: u32,
+    target_id: i64,
+) {
+    let now_unix = ctx.now_unix();
+    let Some((ben_id, sys_sec, ben_criminal, ben_suspect, ben_le_partners, third_party_interference)) =
+        inspect_remote_assistance_context(ctx, helper_char_id, sys_id, target_id, now_unix)
+    else {
+        return;
+    };
+    record_remote_assistance_consequences(
+        ctx,
+        helper_char_id,
+        helper_ship_id,
+        sys_id,
+        ben_id,
+        sys_sec,
+        ben_criminal,
+        ben_suspect,
+        &ben_le_partners,
+        third_party_interference,
+        now_unix,
+    );
+}
+
+pub fn evaluate_and_record_remote_assistance(
+    ctx: &ServerContext, helper_char_id: i64, helper_ship_id: i64, sys_id: u32, target_id: i64,
+) -> Result<(), BridgeRpcError> {
+    let now_unix = ctx.now_unix();
+    let Some((ben_id, sys_sec, ben_criminal, ben_suspect, ben_le_partners, third_party_interference)) =
+        inspect_remote_assistance_context(ctx, helper_char_id, sys_id, target_id, now_unix)
+    else {
+        return Ok(());
+    };
+    check_remote_assistance_safety_level(ctx, helper_char_id, sys_sec, ben_criminal, ben_suspect, third_party_interference)?;
+    record_remote_assistance_consequences(
+        ctx,
+        helper_char_id,
+        helper_ship_id,
+        sys_id,
+        ben_id,
+        sys_sec,
+        ben_criminal,
+        ben_suspect,
+        &ben_le_partners,
+        third_party_interference,
+        now_unix,
+    );
     Ok(())
 }
 

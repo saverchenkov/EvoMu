@@ -76,10 +76,9 @@ pub fn validate_module_fitting_constraints(
     if let Some(max_count) = max_group_fitted {
         let fitted_same_group = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && i.item_id != item_id
+                i.item_id != item_id
                     && crate::domain::fitting::is_ship_fitting_slot_flag(i.flag)
                     && ctx
                         .sde
@@ -127,7 +126,16 @@ fn restore_ship_items_backup(
     backup: Vec<(i64, InventoryItemRecord)>,
 ) {
     ctx.db.with_mut_snapshot(|snap| {
-        snap.items.retain(|_, it| it.location_id != ship_id);
+        let backup_ids: std::collections::HashSet<i64> = backup.iter().map(|(k, _)| *k).collect();
+        let added_ids: Vec<i64> = snap
+            .items
+            .items_in_location(ship_id)
+            .filter(|it| !backup_ids.contains(&it.item_id))
+            .map(|it| it.item_id)
+            .collect();
+        for iid in added_ids {
+            snap.remove_system_cleanup_item(iid);
+        }
         for (k, v) in backup {
             snap.items.insert(k, v);
         }
@@ -225,10 +233,9 @@ pub async fn activate_interdiction_sphere_launcher(
 
     let loaded_charge_opt = ctx.db.with_snapshot(|snap| {
         snap.items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && (i.flag as u16) == m.flag_id
+                (i.flag as u16) == m.flag_id
                     && i.item_id != module_id
                     && i.quantity > 0
                     && crate::services::fitting_cycles_overheat::is_valid_loaded_assembled_charge(
@@ -309,9 +316,8 @@ pub async fn activate_interdiction_sphere_launcher(
             };
             let ship_items_backup: Vec<(i64, InventoryItemRecord)> = snap
                 .items
-                .iter()
-                .filter(|(_, it)| it.location_id == ship_id)
-                .map(|(&k, v)| (k, v.clone()))
+                .items_in_location(ship_id)
+                .map(|it| (it.item_id, it.clone()))
                 .collect();
             // Return any excess charges above launcher capacity back to Cargo instead of destroying them.
             if cur_qty > max_probes_in_launcher {
@@ -352,11 +358,9 @@ pub async fn activate_interdiction_sphere_launcher(
                 };
                 let existing_cargo_id = snap
                     .items
-                    .values()
+                    .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
                     .filter(|i| {
                         i.owner_id == char_id
-                            && i.location_id == ship_id
-                            && i.flag == InventoryFlag::Cargo
                             && i.type_id == cur_tid
                             && i.quantity > 0
                             && i.quantity.checked_add(excess).is_some()
@@ -428,19 +432,17 @@ pub async fn activate_interdiction_sphere_launcher(
                 cargo_probe_opts.active_ship_id = Some(ship_id);
                 let is_cargo_probe = |i: &InventoryItemRecord| {
                     i.owner_id == char_id
-                        && i.location_id == ship_id
-                        && i.flag == InventoryFlag::Cargo
                         && i.quantity > 0
                         && snap.validate_item_for_consumption(i, &cargo_probe_opts).is_ok()
                 };
                 let cargo_probe_opt = snap
                     .items
-                    .values()
+                    .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
                     .filter(|i| is_cargo_probe(i) && i.type_id == probe_type_id)
                     .min_by_key(|i| i.item_id)
                     .or_else(|| {
                         snap.items
-                            .values()
+                            .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
                             .filter(|i| {
                                 is_cargo_probe(i)
                                     && ctx
@@ -702,11 +704,9 @@ pub(crate) fn deduct_paste_from_cargo_in_snap(
     }
     let mut stack_ids: Vec<i64> = snap
         .items
-        .values()
+        .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
         .filter(|i| {
             i.owner_id == char_id
-                && i.location_id == ship_id
-                && i.flag == InventoryFlag::Cargo
                 && i.type_id == 28668
                 && i.quantity > 0
                 && !snap.is_item_locked_in_contract_or_job(i.item_id)
@@ -755,7 +755,7 @@ pub(crate) fn ship_free_cargo_m3_in_snap(
     for (&aid, &val) in &ship_item.dynamic_attributes {
         fit.ship.base_attributes.insert(aid, val);
     }
-    for it in snap.items.values().filter(|i| i.location_id == ship_id) {
+    for it in snap.items.items_in_location(ship_id) {
         let flag_u16 = it.flag as u16;
         if crate::domain::fitting::is_ship_fitting_slot_flag(it.flag)
             && sde.types.get(&it.type_id).is_some_and(|t| matches!(t.category_id, 7 | 32))
@@ -771,14 +771,78 @@ pub(crate) fn ship_free_cargo_m3_in_snap(
         .max(sde.types.get(&ship_item.type_id).map(|t| t.capacity).unwrap_or(0.0));
     let used_m3: f64 = snap
         .items
-        .values()
-        .filter(|i| i.location_id == ship_id && i.flag == InventoryFlag::Cargo && i.quantity > 0)
+        .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+        .filter(|i| i.quantity > 0)
         .map(|i| {
             let unit_vol = sde.types.get(&i.type_id).map(|t| t.volume.max(0.0)).unwrap_or(0.0);
             unit_vol * (i.quantity as f64)
         })
         .sum();
     (cap_m3 - used_m3).max(0.0)
+}
+
+/// Unconditionally restores `amount` units of Nanite Repair Paste (`type_id == 28668`) back into
+/// `ship_id`'s cargo hold on transactional failure/rollback, bypassing cargo volume caps because the
+/// paste was already inside cargo prior to the failed deduction (`CMB-79`).
+pub(crate) fn restore_paste_to_cargo_in_snap(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    ship_id: i64,
+    amount: i32,
+) -> i32 {
+    if amount <= 0 || !snap.items.contains_key(&ship_id) {
+        return 0;
+    }
+    let mut existing_stacks: Vec<i64> = snap
+        .items
+        .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+        .filter(|i| {
+            i.owner_id == char_id
+                && i.type_id == 28668
+                && !i.singleton
+                && !snap.is_item_locked_in_contract_or_job(i.item_id)
+        })
+        .map(|i| i.item_id)
+        .collect();
+    // Sort ascending for deterministic stack restoration without risking `i32` overflow.
+    existing_stacks.sort_unstable();
+    let mut rem = amount;
+    for pid in existing_stacks {
+        if rem <= 0 {
+            break;
+        }
+        if let Some(p_item) = snap.items.get_mut(&pid) {
+            let headroom = (i32::MAX - p_item.quantity.max(0)).min(rem);
+            if headroom > 0 {
+                p_item.quantity = p_item.quantity.checked_add(headroom).unwrap_or(i32::MAX);
+                p_item.version += 1;
+                rem -= headroom;
+            }
+        }
+    }
+    if rem > 0 {
+        snap.next_entity_id += 1;
+        let new_id = snap.next_entity_id;
+        snap.items.insert(
+            new_id,
+            InventoryItemRecord {
+                item_id: new_id,
+                type_id: 28668,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: rem,
+                singleton: false,
+                version: 1,
+                dynamic_attributes: HashMap::new(),
+                source_mutaplasmid_id: None,
+                insured_payout_isk: 0.0,
+                is_blueprint_copy: false,
+                blueprint_runs_remaining: None,
+            },
+        );
+    }
+    amount
 }
 
 /// Refunds unconsumed Nanite Repair Paste (`type_id == 28668`) back into the ship's cargo hold,
@@ -801,49 +865,7 @@ pub(crate) fn refund_paste_to_cargo_capped_in_snap(
     let free_m3 = ship_free_cargo_m3_in_snap(snap, sde, ship_id);
     let max_fit = ((free_m3 + 1e-9) / paste_vol).floor().max(0.0) as i32;
     let refund_qty = amount.min(max_fit);
-    if refund_qty <= 0 {
-        return 0;
-    }
-    let existing_stack_id = snap
-        .items
-        .values()
-        .find(|i| {
-            i.owner_id == char_id
-                && i.location_id == ship_id
-                && i.flag == InventoryFlag::Cargo
-                && i.type_id == 28668
-                && !i.singleton
-                && !snap.is_item_locked_in_contract_or_job(i.item_id)
-        })
-        .map(|i| i.item_id);
-    if let Some(pid) = existing_stack_id {
-        if let Some(p_item) = snap.items.get_mut(&pid) {
-            p_item.quantity += refund_qty;
-            p_item.version += 1;
-        }
-    } else {
-        snap.next_entity_id += 1;
-        let new_id = snap.next_entity_id;
-        snap.items.insert(
-            new_id,
-            InventoryItemRecord {
-                item_id: new_id,
-                type_id: 28668,
-                owner_id: char_id,
-                location_id: ship_id,
-                flag: InventoryFlag::Cargo,
-                quantity: refund_qty,
-                singleton: false,
-                version: 1,
-                dynamic_attributes: HashMap::new(),
-                source_mutaplasmid_id: None,
-                insured_payout_isk: 0.0,
-                is_blueprint_copy: false,
-                blueprint_runs_remaining: None,
-            },
-        );
-    }
-    refund_qty
+    restore_paste_to_cargo_in_snap(snap, char_id, ship_id, refund_qty)
 }
 
 /// Canonical ship rack heat Dogma attribute IDs: `[heatHi (1175), heatMed (1176), heatLow (1177)]`.
@@ -884,7 +906,7 @@ pub fn evaluate_ship_thermodynamics(
             fit.ship.base_attributes.insert(aid, val);
         }
         let mut online_hi_mid_low = 0usize;
-        for it in snap.items.values().filter(|i| i.location_id == ship_id) {
+        for it in snap.items.items_in_location(ship_id) {
             let flag_u16 = it.flag as u16;
             if !crate::domain::fitting::is_ship_fitting_slot_flag(it.flag) {
                 continue;
@@ -1288,14 +1310,13 @@ pub(crate) fn apply_overheat_rack_and_damage_on_cycle_collecting(
         }
         let mut mods: Vec<(i64, u16, f64, f64)> = snap
             .items
-            .values()
+            .items_in_location(cycle.ship_id)
             .filter(|i| {
-                i.location_id == cycle.ship_id
-                    && sde_opt
-                        .as_ref()
-                        .and_then(|sde| sde.types.get(&i.type_id))
-                        .map(|t| t.category_id == 7)
-                        .unwrap_or(true)
+                sde_opt
+                    .as_ref()
+                    .and_then(|sde| sde.types.get(&i.type_id))
+                    .map(|t| t.category_id == 7)
+                    .unwrap_or(true)
                     && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
                     && matches!(
                         (r_idx, classify_slot_flag(i.flag as u16)),

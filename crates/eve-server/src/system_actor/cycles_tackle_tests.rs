@@ -4582,3 +4582,103 @@ async fn hull_swap_cap_floor_and_spawn_custom_cap_preserve_provenance_across_fit
     assert!((cs_synced.max_capacitor - 1_368.5).abs() < 1e-6);
 }
 
+#[tokio::test]
+async fn unclamped_capacitor_debit_and_ceiling_refund_preserve_overcharge_and_rt44_provenance() {
+    let reg = SystemRegistry::new();
+    let handle = reg.get_or_spawn(30_000_142);
+    let ship_id: BallId = 920_199;
+    handle
+        .spawn_ball(make_tackle_ball(ship_id, 587, DVec3::ZERO))
+        .await
+        .unwrap();
+
+    let mk_proj = |rev: u64, max_cap: f64| eve_dogma::FitProjection {
+        rev: eve_dogma::FitRev(rev),
+        ship_id,
+        ship_type_id: 587,
+        active_stance_type_id: None,
+        last_stance_switch_ms: None,
+        baseline: eve_dogma::CombatBaseline {
+            max_velocity: 350.0,
+            mass: 1_200_000.0,
+            agility: 2.5,
+            signature_radius: 40.0,
+            max_shield_hp: 400.0,
+            max_armor_hp: 500.0,
+            max_structure_hp: 400.0,
+            max_capacitor: max_cap,
+            shield_recharge_time_ms: 100_000.0,
+            capacitor_recharge_time_ms: 90_000.0,
+            shield_resonance: [1.0; 4],
+            armor_resonance: [1.0; 4],
+            structure_resonance: [1.0; 4],
+            warp_speed_au_s: 5.0,
+            max_locked_targets: 4,
+            max_target_range: 25_000.0,
+            scan_resolution: 500.0,
+        },
+        propulsion: None,
+        modules: HashMap::new(),
+    };
+
+    // 1. Unhydrated `Uninitialized` ship (`CombatState::default()` 250/250) with a 500 GJ FitProjection:
+    //    - Failed debit leaves `cs` and `base_max_capacitor` unhydrated;
+    //    - Successful debit hydrates cap -> 500 -> 300, sets `ModuleCapHydration`, and subsequent
+    //      FitProjection refit updates `max_capacitor` cleanly instead of locking `ExternalOverride`.
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(1, 500.0)).await);
+    handle.set_combat_state(ship_id, CombatState::default()).await.unwrap();
+
+    let short = handle.try_debit_capacitor_unclamped(ship_id, 600.0).await.unwrap().unwrap();
+    assert!((short.unwrap_err() - 500.0).abs() < 1e-6);
+    let cs_after_short = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_after_short.max_capacitor - 250.0).abs() < 1e-6);
+    assert!((cs_after_short.capacitor - 250.0).abs() < 1e-6);
+    // `set_combat_state(CombatState::default())` captured `Some(250.0)` via `recompute_ball_attributes`
+    // while keeping `Uninitialized` provenance; failed debit must leave it at `250.0` (not `500.0`).
+    assert_eq!(cs_after_short.base_max_capacitor, Some(250.0));
+
+    let pre = handle.try_debit_capacitor_unclamped(ship_id, 200.0).await.unwrap().unwrap().unwrap();
+    assert!((pre - 500.0).abs() < 1e-6);
+    let cs_hydrated = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_hydrated.max_capacitor - 500.0).abs() < 1e-6);
+    assert!((cs_hydrated.base_max_capacitor.unwrap() - 500.0).abs() < 1e-6);
+    assert!((cs_hydrated.capacitor - 300.0).abs() < 1e-6);
+
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(2, 320.0)).await);
+    let cs_refit = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_refit.max_capacitor - 320.0).abs() < 1e-6);
+    assert!((cs_refit.base_max_capacitor.unwrap() - 320.0).abs() < 1e-6);
+
+    // 2. Overcharged pool on a `FitOrHull` ship (`480.0` above `max_capacitor = 320.0`) is never
+    //    clamped down by debit or ceiling refund.
+    handle.set_capacitor(ship_id, 480.0).await.unwrap();
+    let pre_over = handle.try_debit_capacitor_unclamped(ship_id, 50.0).await.unwrap().unwrap().unwrap();
+    assert!((pre_over - 480.0).abs() < 1e-6);
+    let cs_debited = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_debited.capacitor - 430.0).abs() < 1e-6);
+    assert!((cs_debited.max_capacitor - 320.0).abs() < 1e-6);
+    let refunded = handle.add_capacitor_with_ceiling(ship_id, 50.0, pre_over).await.unwrap();
+    assert!((refunded - 480.0).abs() < 1e-6);
+    let cs_restored = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_restored.capacitor - 480.0).abs() < 1e-6);
+    assert!((cs_restored.max_capacitor - 320.0).abs() < 1e-6);
+    assert!((cs_restored.base_max_capacitor.unwrap() - 320.0).abs() < 1e-6);
+
+    // 3. Unhydrated `Uninitialized` ship already overcharged (`300.0` > `250.0` default and `150.0` fit cap)
+    //    preserves overcharge while hydrating `max_capacitor` + `ModuleCapHydration` provenance.
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(3, 150.0)).await);
+    handle.set_combat_state(ship_id, CombatState::default()).await.unwrap();
+    handle.set_capacitor(ship_id, 300.0).await.unwrap();
+    let pre_unhyd_over = handle.try_debit_capacitor_unclamped(ship_id, 50.0).await.unwrap().unwrap().unwrap();
+    assert!((pre_unhyd_over - 300.0).abs() < 1e-6);
+    let cs_unhyd_debited = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_unhyd_debited.capacitor - 250.0).abs() < 1e-6);
+    assert!((cs_unhyd_debited.max_capacitor - 150.0).abs() < 1e-6);
+    assert!((cs_unhyd_debited.base_max_capacitor.unwrap() - 150.0).abs() < 1e-6);
+    let refunded_unhyd = handle.add_capacitor_with_ceiling(ship_id, 50.0, pre_unhyd_over).await.unwrap();
+    assert!((refunded_unhyd - 300.0).abs() < 1e-6);
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(4, 220.0)).await);
+    let cs_final = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs_final.max_capacitor - 220.0).abs() < 1e-6);
+    assert!((cs_final.base_max_capacitor.unwrap() - 220.0).abs() < 1e-6);
+}

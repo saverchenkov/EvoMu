@@ -734,12 +734,11 @@ async fn wave4_ess_boundary_thresholds_tax_exempt_and_autopayout_edges() {
     );
     prop_mod.effect_ids.clear();
     prop_mod.name = "Synthetic 50MN Microwarpdrive".into();
-    assert_eq!(
+    assert!(
         check_ess_module_activation_allowed(&ctx, null_sys, ship_id, &prop_mod, "")
             .await
-            .unwrap_err()
-            .code,
-        "EssIntrusionBubbleMwdBlocked"
+            .is_ok(),
+        "RT-66: name-only 'Microwarpdrive' without SDE effect 6730 or MWD attrs must NOT be classified as MWD"
     );
 
     // 3. ESS gate exact 2_500.0m boundary + force uncloak on eligible hull activation
@@ -2767,12 +2766,13 @@ async fn ess_gate_force_decloak_preserves_concurrent_shield_armor_cap_tackle_and
     };
     sys.add_module_cycle(web_cycle).await.unwrap();
 
-    let ((), dmg_res, cap_res, scram_res) = tokio::join!(
+    let (decloak_res, dmg_res, cap_res, scram_res) = tokio::join!(
         force_decloak_on_ess_gate_activation(&ctx, &sys, null_sys, def_char_id, def_ship_id),
         sys.apply_true_damage(def_ship_id, 350.0),
         sys.set_capacitor(def_ship_id, 415.0),
         sys.add_module_cycle(scram_cycle),
     );
+    decloak_res.unwrap();
     dmg_res.unwrap();
     cap_res.unwrap();
     scram_res.unwrap();
@@ -2885,7 +2885,9 @@ async fn ess_gate_force_decloak_preserves_concurrent_shield_armor_cap_tackle_and
     invuln_cs.undock_invulnerable_remaining_ticks = 19;
     invuln_cs.warp_exit_invulnerable_remaining_ticks = 7;
     sys.set_combat_state(def_ship_id, invuln_cs).await.unwrap();
-    force_decloak_on_ess_gate_activation(&ctx, &sys, null_sys, def_char_id, def_ship_id).await;
+    force_decloak_on_ess_gate_activation(&ctx, &sys, null_sys, def_char_id, def_ship_id)
+        .await
+        .expect("gate cloak ESS decloak succeeds");
     let post_invuln_cs = sys.get_combat_state(def_ship_id).await.unwrap().unwrap();
     assert!(!post_invuln_cs.is_cloaked);
     assert_eq!(post_invuln_cs.gate_cloak_remaining_ticks, 0);
@@ -3047,4 +3049,112 @@ async fn ess_reserve_bank_expiry_clears_unlock_window_and_unlinked_state() {
             None
         );
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_pve130_pve131_pve171_pve172_ess_decloak_error_propagation_and_plan_truth_table() {
+    // PVE-172: pure plan_ess_decloak_notifications truth table.
+    let no_cloak = crate::system_actor::ProtectionBreakEvents::default();
+    let plan_none = plan_ess_decloak_notifications(&no_cloak, false, &[]);
+    assert!(!plan_none.decloaked);
+    assert!(!plan_none.emit_cloak_ball_off);
+    assert!(!plan_none.emit_special_fx_off);
+    assert!(!plan_none.emit_jump_cloak_cancelled);
+    assert!(!plan_none.emit_proximity_force_deactivated);
+    assert!(plan_none.fallback_godma_cloaks.is_empty());
+
+    let gate_only = crate::system_actor::ProtectionBreakEvents {
+        gate_cloak_broken: true,
+        ..Default::default()
+    };
+    let plan_gate = plan_ess_decloak_notifications(&gate_only, true, &[]);
+    assert!(plan_gate.decloaked);
+    assert!(!plan_gate.emit_cloak_ball_off);
+    assert!(!plan_gate.emit_special_fx_off);
+    assert!(plan_gate.emit_jump_cloak_cancelled);
+    assert!(!plan_gate.emit_proximity_force_deactivated);
+
+    let mod_cloak = crate::system_actor::ProtectionBreakEvents {
+        non_gate_cloak_broken: true,
+        ..Default::default()
+    };
+    let plan_mod = plan_ess_decloak_notifications(&mod_cloak, false, &[(777, 11_577, false, false)]);
+    assert!(plan_mod.decloaked);
+    assert!(plan_mod.emit_cloak_ball_off);
+    assert!(plan_mod.emit_special_fx_off);
+    assert!(!plan_mod.emit_jump_cloak_cancelled);
+    assert!(plan_mod.emit_proximity_force_deactivated);
+    assert_eq!(plan_mod.fallback_godma_cloaks, vec![(777, 11_577, false)]);
+    assert_eq!(ESS_DECLOAK_PROXIMITY_REASON, "DecloakProximityOrDeactivation");
+    assert!((ESS_DECLOAK_PROXIMITY_DISTANCE_M - 2_000.0).abs() < 1e-6);
+
+    // PVE-130 / PVE-171: stopped actor propagates SystemUnavailable instead of silently continuing.
+    let sde = shared_sde();
+    let null_sys: SolarSystemId = sde
+        .solar_systems
+        .values()
+        .filter(|s| s.solar_system_id < 31_000_000 && s.security_status <= 0.0)
+        .min_by_key(|s| s.solar_system_id)
+        .map(|s| s.solar_system_id)
+        .expect("SDE has K-space null-sec system");
+    let char_id = 90_509_001_i64;
+    let ship_id = 1_509_500_001_i64;
+    let db = Arc::new(WorldRepository::new_empty());
+    db.provision_gm_account("ess_err_pilot", "pw", char_id, "EssErrPilot");
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), db);
+    let sys = ctx.systems.get_or_spawn(null_sys);
+    let stopped_sys = sys.clone();
+    assert!(ctx.systems.stop_system(null_sys).await);
+    let err = force_decloak_on_ess_gate_activation(&ctx, &stopped_sys, null_sys, char_id, ship_id)
+        .await
+        .expect_err("stopped actor force_decloak must propagate error instead of silent return");
+    assert_eq!(err.code, "SystemUnavailable");
+
+    // RT-66: check_ess_module_activation_allowed classifies via SDE effects/groups, not names.
+    let live_sys = ctx.systems.get_or_spawn(null_sys);
+    ensure_ess_intrusion_site_balls(&ctx, null_sys).await;
+    let beacon_pos = live_sys
+        .list_balls()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| is_ess_beacon_ball(b, null_sys))
+        .expect("ESS beacon ball")
+        .position;
+    live_sys
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 622,
+                position: beacon_pos + DVec3::new(1_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1e7,
+                radius: 100.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            eve_destiny::CombatState::default(),
+        )
+        .await
+        .unwrap();
+    let mut mjfg = sde.types.get(&439).expect("seed module").clone();
+    mjfg.type_id = 999_509_1;
+    mjfg.group_id = 1533;
+    mjfg.name = "Jump Field".into();
+    mjfg.effect_ids = vec![6208];
+    let mjfg_err = check_ess_module_activation_allowed(&ctx, null_sys, ship_id, &mjfg, "jump")
+        .await
+        .expect_err("MJFG group 1533 must be blocked inside ESS bubble");
+    assert_eq!(mjfg_err.code, "EssIntrusionBubbleMjdBlocked");
+
+    let mut fake_name = sde.types.get(&439).expect("seed module").clone();
+    fake_name.type_id = 999_509_2;
+    fake_name.group_id = 53;
+    fake_name.name = "Micro Jump Cynosural Microwarpdrive Laser".into();
+    fake_name.effect_ids = vec![10];
+    check_ess_module_activation_allowed(&ctx, null_sys, ship_id, &fake_name, "targetAttack")
+        .await
+        .expect("non-MWD/MJD/Cyno module with matching name must NOT be blocked by name");
 }

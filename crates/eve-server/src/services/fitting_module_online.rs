@@ -4,6 +4,10 @@
 #![forbid(unsafe_code)]
 
 use crate::router::{NotificationTarget, RpcArgs, ServerContext};
+use crate::services::fitting_cycles_overheat::is_item_record_burned_out;
+use crate::services::inventory_fitting::fitting_module_cycles::{
+    ATTR_REACTIVATION_DELAY, EFFECT_ONLINE,
+};
 use crate::services::notify_emitters_skills_trade_godma::{
     emit_ship_fitting_attr_changes, snapshot_ship_fitting_attrs,
 };
@@ -11,7 +15,10 @@ use crate::services::notify_emitters_space_dungeons::flush_module_ewar_end;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorArg, UserErrorKey};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+/// Minimum capacitor fraction required to online a fitted module in space (`75%`, `ECO-95`).
+pub(crate) const SPACE_ONLINE_MIN_CAPACITOR_FRACTION: f64 = 0.75;
 
 #[derive(Clone, Copy)]
 struct ValidatedShipModule {
@@ -19,6 +26,14 @@ struct ValidatedShipModule {
     solar_system_id: u32,
     is_docked: bool,
     is_burned: bool,
+}
+
+fn system_unavailable_err(message: String) -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "SystemUnavailable",
+        message,
+        ClientError::CustomInfo("Solar system simulation is temporarily unavailable".to_owned()),
+    )
 }
 
 fn ship_ownership_err(message: String) -> BridgeRpcError {
@@ -54,8 +69,9 @@ fn module_burned_out_err(message: String) -> BridgeRpcError {
 }
 
 fn not_enough_capacitor_err(capacitor: f64, max_capacitor: f64) -> BridgeRpcError {
+    let min_pct = (SPACE_ONLINE_MIN_CAPACITOR_FRACTION * 100.0).round() as u32;
     let msg = format!(
-        "Capacitor level ({capacitor:.1} GJ / {max_capacitor:.1} GJ) is below 75% requirement to online modules in space"
+        "Capacitor level ({capacitor:.1} GJ / {max_capacitor:.1} GJ) is below {min_pct}% requirement to online modules in space"
     );
     BridgeRpcError::with_client_error(
         "NotEnoughCapacitorToOnline",
@@ -64,11 +80,65 @@ fn not_enough_capacitor_err(capacitor: f64, max_capacitor: f64) -> BridgeRpcErro
             UserErrorKey::NotEnoughEnergy,
             [
                 ("effectname", UserErrorArg::Str("online".to_owned())),
-                ("need", UserErrorArg::Real(0.75 * max_capacitor)),
+                (
+                    "need",
+                    UserErrorArg::Real(SPACE_ONLINE_MIN_CAPACITOR_FRACTION * max_capacitor),
+                ),
                 ("got", UserErrorArg::Real(capacitor)),
             ],
         ),
     )
+}
+
+/// Fail-closed capacitor gate for onlining ship modules in space (`ECO-95`).
+///
+/// Rejects when the ship has no active solar system handle, has no live combat state in the
+/// actor, the actor fails to answer, or live capacitor is below [`SPACE_ONLINE_MIN_CAPACITOR_FRACTION`].
+pub(crate) async fn enforce_space_online_capacitor(
+    ctx: &ServerContext,
+    char_id: i64,
+    ship_id: i64,
+    solar_system_id: u32,
+    caller: &str,
+) -> Result<(), BridgeRpcError> {
+    if solar_system_id == 0 {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            None,
+            caller,
+            format!("Active ship {ship_id} has no solar system for in-space onlining"),
+        ));
+    }
+    let Some(sys) = ctx.systems.get_handle(solar_system_id) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(solar_system_id),
+            caller,
+            format!("Solar system {solar_system_id} is not active for in-space onlining"),
+        ));
+    };
+    match sys.get_combat_state(ship_id).await {
+        Ok(Some(cs)) => {
+            if cs.max_capacitor > 0.0
+                && cs.capacitor < SPACE_ONLINE_MIN_CAPACITOR_FRACTION * cs.max_capacitor
+            {
+                return Err(not_enough_capacitor_err(cs.capacitor, cs.max_capacitor));
+            }
+            Ok(())
+        }
+        Ok(None) => Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(solar_system_id),
+            caller,
+            format!("Active ship {ship_id} is not spawned in system {solar_system_id}"),
+        )),
+        Err(err) => Err(system_unavailable_err(format!(
+            "System actor unavailable while checking capacitor for ship {ship_id} in {caller}: {err}"
+        ))),
+    }
 }
 
 fn module_not_fitted_err(
@@ -138,17 +208,7 @@ fn parse_ship_and_module_ids(
 }
 
 fn is_module_burned_out(ctx: &ServerContext, item: Option<&InventoryItemRecord>) -> bool {
-    let dmg = item
-        .and_then(|i| i.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE).copied())
-        .unwrap_or(0.0);
-    let hp = item
-        .and_then(|i| i.dynamic_attributes.get(&eve_sde::attr_ids::HP_STRUCT).copied())
-        .or_else(|| {
-            item.and_then(|i| ctx.sde.types.get(&i.type_id))
-                .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::HP_STRUCT).copied())
-        })
-        .unwrap_or(40.0);
-    dmg >= hp - 1e-6
+    is_item_record_burned_out(&ctx.sde, item, None)
 }
 
 fn is_ship_fitted_module_slot(flag: InventoryFlag) -> bool {
@@ -309,11 +369,104 @@ fn validate_ship_module_online_offline_in_snap(
 /// Pre-validated state computed read-only before taking a ship module offline (`#1351`).
 pub(crate) struct PreparedTakeModuleOffline {
     fit: eve_dogma::ShipFittingEngine,
-    before_ship_attrs: BTreeMap<u16, f64>,
-    after_ship_attrs: BTreeMap<u16, f64>,
     mod_type_id: u32,
     was_active_type: Option<u32>,
+    #[allow(dead_code)]
     offline_mod_ids: Vec<i64>,
+}
+
+fn fitting_validation_err_for_module(
+    ctx: &ServerContext,
+    ship_id: i64,
+    module_id: i64,
+    mod_type_id: u32,
+    reason: String,
+) -> BridgeRpcError {
+    let module_name = (mod_type_id > 0)
+        .then(|| ctx.sde.types.get(&mod_type_id))
+        .flatten()
+        .map(|t| t.name.as_str())
+        .unwrap_or("Module");
+    BridgeRpcError::fitting_validation_failed(
+        Some(ship_id),
+        Some(module_id),
+        (mod_type_id > 0).then_some(i64::from(mod_type_id)),
+        module_name,
+        reason,
+    )
+}
+
+/// Re-derives the live ship fitting and CPU/PG offline cascade directly from the commit
+/// transaction snapshot (`ECO-97`) using [`ServerContext::build_ship_fitting_from_snapshot`] so
+/// concurrent fitting changes, active states, loaded charges, stances, overload, and fresh skills
+/// are evaluated identically to `get_or_rebuild_ship_fitting`.
+#[allow(clippy::type_complexity)]
+fn recompute_take_module_offline_in_snap(
+    snap: &WorldStateSnapshot,
+    ctx: &ServerContext,
+    char_id: i64,
+    ship_id: i64,
+    module_id: i64,
+    fallback_mod_type_id: u32,
+    external: &crate::router::ShipFittingExternalInputs,
+) -> Result<
+    (
+        eve_dogma::ShipFittingEngine,
+        BTreeMap<u16, f64>,
+        BTreeMap<u16, f64>,
+        Vec<i64>,
+    ),
+    BridgeRpcError,
+> {
+    let (mut live_fit, auto_offlined) =
+        ctx.build_ship_fitting_from_snapshot(snap, char_id, ship_id, external)?;
+    let before_ship_attrs = snapshot_ship_fitting_attrs(ctx, &live_fit);
+    let previously_not_offline: HashSet<i64> = live_fit
+        .modules
+        .values()
+        .filter(|m| m.item_id != module_id && m.state != eve_dogma::ModuleState::Offline)
+        .map(|m| m.item_id)
+        .collect();
+    if let Err(e) = live_fit.take_module_offline(module_id, &ctx.sde) {
+        let eff_tid = live_fit
+            .modules
+            .get(&module_id)
+            .map(|m| m.type_id)
+            .filter(|&tid| tid > 0)
+            .unwrap_or(fallback_mod_type_id);
+        return Err(fitting_validation_err_for_module(
+            ctx, ship_id, module_id, eff_tid, e,
+        ));
+    }
+    let after_ship_attrs = snapshot_ship_fitting_attrs(ctx, &live_fit);
+    let mut cascade_offline_ids: Vec<i64> = live_fit
+        .modules
+        .values()
+        .filter(|m| {
+            m.item_id != module_id
+                && m.state == eve_dogma::ModuleState::Offline
+                && (previously_not_offline.contains(&m.item_id)
+                    || auto_offlined.contains(&m.item_id))
+                && is_valid_fitted_ship_module_in_snap(snap, ctx, char_id, ship_id, m.item_id)
+                    .is_some()
+        })
+        .map(|m| m.item_id)
+        .collect();
+    for mid in auto_offlined {
+        if mid != module_id
+            && is_valid_fitted_ship_module_in_snap(snap, ctx, char_id, ship_id, mid).is_some()
+        {
+            cascade_offline_ids.push(mid);
+        }
+    }
+    cascade_offline_ids.sort_unstable();
+    cascade_offline_ids.dedup();
+    Ok((
+        live_fit,
+        before_ship_attrs,
+        after_ship_attrs,
+        cascade_offline_ids,
+    ))
 }
 
 /// Validates active ship, location, DB-fitted slot, space burnout, active space cloak, and
@@ -341,7 +494,6 @@ pub(crate) async fn prepare_dogma_take_module_offline(
     .await?;
 
     let mut fit = ctx.get_or_rebuild_ship_fitting(char_id, ship_id)?;
-    let before_ship_attrs = snapshot_ship_fitting_attrs(ctx, &fit);
     let mod_type_id = fit.modules.get(&module_id).map(|m| m.type_id).unwrap_or(0);
     let was_active_type = fit
         .modules
@@ -353,7 +505,7 @@ pub(crate) async fn prepare_dogma_take_module_offline(
             )
         })
         .map(|m| m.type_id);
-    let previously_not_offline: std::collections::HashSet<i64> = fit
+    let previously_not_offline: HashSet<i64> = fit
         .modules
         .values()
         .filter(|m| m.item_id != module_id && m.state != eve_dogma::ModuleState::Offline)
@@ -365,20 +517,14 @@ pub(crate) async fn prepare_dogma_take_module_offline(
         } else {
             validated.mod_type_id
         };
-        let module_name = (eff_mod_type_id > 0)
-            .then(|| ctx.sde.types.get(&eff_mod_type_id))
-            .flatten()
-            .map(|t| t.name.as_str())
-            .unwrap_or("Module");
-        return Err(BridgeRpcError::fitting_validation_failed(
-            Some(ship_id),
-            Some(module_id),
-            (eff_mod_type_id > 0).then_some(i64::from(eff_mod_type_id)),
-            module_name,
+        return Err(fitting_validation_err_for_module(
+            ctx,
+            ship_id,
+            module_id,
+            eff_mod_type_id,
             e,
         ));
     }
-    let after_ship_attrs = snapshot_ship_fitting_attrs(ctx, &fit);
     let offline_mod_ids = fit
         .modules
         .values()
@@ -392,12 +538,106 @@ pub(crate) async fn prepare_dogma_take_module_offline(
 
     Ok(PreparedTakeModuleOffline {
         fit,
-        before_ship_attrs,
-        after_ship_attrs,
         mod_type_id,
         was_active_type,
         offline_mod_ids,
     })
+}
+
+async fn stop_cycles_before_offline_commit(
+    ctx: &ServerContext,
+    sys_opt: Option<&crate::system_actor::SystemHandle>,
+    char_id: i64,
+    ship_id: i64,
+    primary_module_id: i64,
+    module_ids: &[i64],
+    stopped_mining_mods: &mut HashSet<i64>,
+    stopped_actor_mods: &mut HashSet<(u32, i64)>,
+    primary_rem_delay: &mut Option<f64>,
+) -> Result<(), BridgeRpcError> {
+    for &mid in module_ids {
+        if !stopped_mining_mods.contains(&mid) {
+            // Only mark stopped after mining deactivation succeeds; fail closed on `Some(Err)`.
+            match crate::services::mining_cycle::deactivate(ctx, char_id, Some(ship_id), mid).await
+            {
+                Some(Err(err)) => return Err(err),
+                None | Some(Ok(_)) => {
+                    stopped_mining_mods.insert(mid);
+                }
+            }
+        }
+        if let Some(sys) = sys_opt {
+            if stopped_actor_mods.contains(&(sys.solar_system_id, mid)) {
+                continue;
+            }
+            match sys.remove_module_cycle(ship_id, mid).await {
+                Ok(Some(rem_delay)) if mid == primary_module_id => {
+                    *primary_rem_delay = Some(rem_delay);
+                    stopped_actor_mods.insert((sys.solar_system_id, mid));
+                }
+                Ok(_) => {
+                    stopped_actor_mods.insert((sys.solar_system_id, mid));
+                }
+                Err(err) => {
+                    return Err(system_unavailable_err(format!(
+                        "Failed to stop active cycle for module {mid} on ship {ship_id} before offlining: {err}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates and derives the live cascade offline list from a read-only snapshot view.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn validate_and_derive_offline_cascade_in_snap(
+    snap: &WorldStateSnapshot,
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    ship_id: i64,
+    module_id: i64,
+    external: &crate::router::ShipFittingExternalInputs,
+) -> Result<
+    (
+        ValidatedShipModule,
+        eve_dogma::ShipFittingEngine,
+        BTreeMap<u16, f64>,
+        BTreeMap<u16, f64>,
+        Vec<i64>,
+        Option<u32>,
+    ),
+    BridgeRpcError,
+> {
+    let v =
+        validate_ship_module_online_offline_in_snap(snap, ctx, session, char_id, ship_id, module_id)?;
+    if v.is_burned && !v.is_docked {
+        return Err(module_burned_out_err(format!(
+            "Module {module_id} is burned out and cannot be offlined in space"
+        )));
+    }
+    let (live_fit, before_attrs, after_attrs, live_offline_ids) =
+        recompute_take_module_offline_in_snap(
+            snap,
+            ctx,
+            char_id,
+            ship_id,
+            module_id,
+            v.mod_type_id,
+            external,
+        )?;
+    let commit_sys_id = session
+        .solar_system_id
+        .or((v.solar_system_id > 0).then_some(v.solar_system_id));
+    Ok((
+        v,
+        live_fit,
+        before_attrs,
+        after_attrs,
+        live_offline_ids,
+        commit_sys_id,
+    ))
 }
 
 /// Persists a validated `TakeModuleOffline` transition and emits cycle/EWAR/Godma updates.
@@ -409,80 +649,210 @@ pub(crate) async fn commit_dogma_take_module_offline(
     module_id: i64,
     prepared: PreparedTakeModuleOffline,
 ) -> Result<PyRep, BridgeRpcError> {
+    const MAX_OFFLINE_COMMIT_ATTEMPTS: u8 = 4;
     let PreparedTakeModuleOffline {
         fit,
-        before_ship_attrs,
-        after_ship_attrs,
         mod_type_id,
         was_active_type,
-        offline_mod_ids,
+        offline_mod_ids: _,
     } = prepared;
 
-    let (committed, committed_offline_ids) = ctx.db.try_with_mut_snapshot(
-        |snap| -> Result<(ValidatedShipModule, Vec<i64>), BridgeRpcError> {
-            let v = validate_ship_module_online_offline_in_snap(
-                snap, ctx, session, char_id, ship_id, module_id,
-            )?;
-            if v.is_burned && !v.is_docked {
-                return Err(module_burned_out_err(format!(
-                    "Module {module_id} is burned out and cannot be offlined in space"
-                )));
-            }
-            snap.module_online_states.insert(module_id, false);
-            snap.clear_module_active_state(module_id);
-            ServerContext::clear_persisted_module_overload(snap, ship_id, module_id);
-            let mut committed_offline_ids = Vec::new();
-            for &mid in &offline_mod_ids {
-                if mid == module_id
-                    || committed_offline_ids.contains(&mid)
-                    || is_valid_fitted_ship_module_in_snap(snap, ctx, char_id, ship_id, mid)
-                        .is_none()
-                {
-                    continue;
-                }
-                snap.module_online_states.insert(mid, false);
-                snap.clear_module_active_state(mid);
-                ServerContext::clear_persisted_module_overload(snap, ship_id, mid);
-                committed_offline_ids.push(mid);
-            }
-            Ok((v, committed_offline_ids))
+    enum OfflineCommitOutcome {
+        NeedsActorStop {
+            stop_mod_ids: Vec<i64>,
+            eff_sys_id: Option<u32>,
         },
-    )?;
+        Committed {
+            validated: ValidatedShipModule,
+            live_fit: eve_dogma::ShipFittingEngine,
+            before_ship_attrs: BTreeMap<u16, f64>,
+            after_ship_attrs: BTreeMap<u16, f64>,
+            committed_offline_ids: Vec<i64>,
+        },
+    }
+
+    let mut stopped_mining_mods: HashSet<i64> = HashSet::new();
+    let mut stopped_actor_mods: HashSet<(u32, i64)> = HashSet::new();
+    let mut last_checked_absent_sys_id: Option<u32> = None;
+    let mut primary_rem_delay: Option<f64> = None;
+    let mut attempt = 0_u8;
+    let (committed, live_fit, before_ship_attrs, after_ship_attrs, committed_offline_ids) = loop {
+        if let Some(absent_sid) = last_checked_absent_sys_id {
+            if ctx.systems.get_handle(absent_sid).is_some() {
+                last_checked_absent_sys_id = None;
+            }
+        }
+        let external = ctx.collect_ship_fitting_external_inputs(
+            char_id,
+            ship_id,
+            fit.ship.type_id,
+            &fit.gang_bursts,
+        );
+        // Attempt 0 runs read-only without acquiring the DB writer mutex because no cycles have
+        // been stopped yet; subsequent attempts take `try_with_mut_snapshot` to commit atomically.
+        let outcome = if attempt == 0 {
+            ctx.db.with_snapshot(|snap| -> Result<OfflineCommitOutcome, BridgeRpcError> {
+                let (_, _, _, _, live_offline_ids, commit_sys_id) =
+                    validate_and_derive_offline_cascade_in_snap(
+                        snap, ctx, session, char_id, ship_id, module_id, &external,
+                    )?;
+                let mut stop_mod_ids = Vec::with_capacity(1 + live_offline_ids.len());
+                stop_mod_ids.push(module_id);
+                stop_mod_ids.extend(live_offline_ids);
+                Ok(OfflineCommitOutcome::NeedsActorStop {
+                    stop_mod_ids,
+                    eff_sys_id: commit_sys_id,
+                })
+            })?
+        } else {
+            ctx.db.try_with_mut_snapshot(
+                |snap| -> Result<OfflineCommitOutcome, BridgeRpcError> {
+                    // ECO-94 / ECO-97: validate and recompute the live cascade BEFORE stopping any
+                    // mining or actor cycles so failed commits and resolved cascades never kill live cycles.
+                    let (v, live_fit, before_attrs, after_attrs, live_offline_ids, commit_sys_id) =
+                        validate_and_derive_offline_cascade_in_snap(
+                            snap, ctx, session, char_id, ship_id, module_id, &external,
+                        )?;
+                    let mut missing = Vec::new();
+                    for mid in std::iter::once(module_id).chain(live_offline_ids.iter().copied()) {
+                        if !stopped_mining_mods.contains(&mid)
+                            || commit_sys_id.is_some_and(|sid| {
+                                last_checked_absent_sys_id != Some(sid)
+                                    && !stopped_actor_mods.contains(&(sid, mid))
+                            })
+                        {
+                            missing.push(mid);
+                        }
+                    }
+                    if !missing.is_empty() {
+                        if attempt + 1 >= MAX_OFFLINE_COMMIT_ATTEMPTS {
+                            let msg = format!(
+                                "Ship {ship_id} fitting changed concurrently while stopping cycles for module {module_id}; please retry"
+                            );
+                            return Err(BridgeRpcError::with_client_error(
+                                "FittingConflictRetry",
+                                msg.clone(),
+                                ClientError::CustomInfo(msg),
+                            ));
+                        }
+                        return Ok(OfflineCommitOutcome::NeedsActorStop {
+                            stop_mod_ids: missing,
+                            eff_sys_id: commit_sys_id,
+                        });
+                    }
+                    snap.module_online_states.insert(module_id, false);
+                    snap.clear_module_active_state(module_id);
+                    ServerContext::clear_persisted_module_overload(snap, ship_id, module_id);
+                    for &mid in &live_offline_ids {
+                        snap.module_online_states.insert(mid, false);
+                        snap.clear_module_active_state(mid);
+                        ServerContext::clear_persisted_module_overload(snap, ship_id, mid);
+                    }
+                    if snap
+                        .sov_runtime
+                        .entosis_active_links
+                        .get(&ship_id)
+                        .is_some_and(|l| {
+                            l.module_id == module_id || live_offline_ids.contains(&l.module_id)
+                        })
+                    {
+                        if let Some(link) = snap.sov_runtime.entosis_active_links.remove(&ship_id) {
+                            snap.sov_runtime
+                                .entosis_target_cycles
+                                .remove(&(link.target_id, ship_id));
+                        }
+                    }
+                    Ok(OfflineCommitOutcome::Committed {
+                        validated: v,
+                        live_fit,
+                        before_ship_attrs: before_attrs,
+                        after_ship_attrs: after_attrs,
+                        committed_offline_ids: live_offline_ids,
+                    })
+                },
+            )?
+        };
+        match outcome {
+            OfflineCommitOutcome::NeedsActorStop {
+                stop_mod_ids,
+                eff_sys_id,
+            } => {
+                let sys_opt = eff_sys_id.and_then(|sys_id| ctx.systems.get_handle(sys_id));
+                if eff_sys_id.is_some() && sys_opt.is_none() {
+                    last_checked_absent_sys_id = eff_sys_id;
+                }
+                stop_cycles_before_offline_commit(
+                    ctx,
+                    sys_opt.as_ref(),
+                    char_id,
+                    ship_id,
+                    module_id,
+                    &stop_mod_ids,
+                    &mut stopped_mining_mods,
+                    &mut stopped_actor_mods,
+                    &mut primary_rem_delay,
+                )
+                .await?;
+                attempt += 1;
+            }
+            OfflineCommitOutcome::Committed {
+                validated,
+                live_fit,
+                before_ship_attrs,
+                after_ship_attrs,
+                committed_offline_ids,
+            } => break (validated, live_fit, before_ship_attrs, after_ship_attrs, committed_offline_ids),
+        }
+    };
+
+    // Immediately drop cached fit before post-commit sweeps so concurrent `Activate` sees offline state.
+    ctx.invalidate_ship_fitting_cache_only(ship_id);
+
     if let Some(m_tid) = was_active_type {
-        let mod_state = fit.build_effective_module_state(module_id, m_tid, false, &ctx.sde);
-        let react_delay_ms = mod_state.get_attribute(669, &ctx.sde);
+        let mod_state = live_fit.build_effective_module_state(module_id, m_tid, false, &ctx.sde);
+        let react_delay_ms = mod_state.get_attribute(ATTR_REACTIVATION_DELAY, &ctx.sde);
         if react_delay_ms > 0.0 {
             ctx.record_module_reactivation_delay(ship_id, module_id, react_delay_ms / 1000.0);
         }
     }
-    let mut cleanup_mods = vec![module_id];
+    let mut cleanup_mods = Vec::with_capacity(1 + committed_offline_ids.len());
+    cleanup_mods.push(module_id);
     cleanup_mods.extend(committed_offline_ids.iter().copied());
     let eff_sys_id = session
         .solar_system_id
         .or((committed.solar_system_id > 0).then_some(committed.solar_system_id));
+    let eff_sys_handle = eff_sys_id.and_then(|sys_id| ctx.systems.get_handle(sys_id));
+    // Post-commit idempotent cycle cleanup closes any TOCTOU window where an `Activate` started a
+    // cycle between pre-commit stop and the DB commit (`GH1509-T1-R3-02`).
     for &mid in &cleanup_mods {
-        let _ = crate::services::mining_cycle::deactivate(ctx, char_id, Some(ship_id), mid).await;
-        let has_entosis_link = ctx.db.with_snapshot(|snap| {
-            snap.sov_runtime
-                .entosis_active_links
-                .get(&ship_id)
-                .is_some_and(|l| l.module_id == mid)
-        });
-        if has_entosis_link {
-            ctx.db.with_mut_snapshot(|snap| {
-                if snap
-                    .sov_runtime
-                    .entosis_active_links
-                    .get(&ship_id)
-                    .is_some_and(|l| l.module_id == mid)
-                {
-                    if let Some(link) = snap.sov_runtime.entosis_active_links.remove(&ship_id) {
-                        snap.sov_runtime
-                            .entosis_target_cycles
-                            .remove(&(link.target_id, ship_id));
-                    }
+        if let Some(Err(err)) =
+            crate::services::mining_cycle::deactivate(ctx, char_id, Some(ship_id), mid).await
+        {
+            tracing::warn!(
+                char_id,
+                ship_id,
+                module_id = mid,
+                code = %err.code,
+                error = %err.message,
+                "TakeModuleOffline post-commit mining cycle cleanup failed"
+            );
+        }
+        if let Some(ref sys) = eff_sys_handle {
+            match sys.remove_module_cycle(ship_id, mid).await {
+                Ok(Some(rem_delay)) if mid == module_id && primary_rem_delay.is_none() => {
+                    primary_rem_delay = Some(rem_delay);
                 }
-            });
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        char_id,
+                        ship_id,
+                        module_id = mid,
+                        error = %err,
+                        "TakeModuleOffline post-commit actor cycle cleanup failed"
+                    );
+                }
+            }
         }
         if let Some(sys_id) = eff_sys_id {
             ctx.systems
@@ -504,22 +874,19 @@ pub(crate) async fn commit_dogma_take_module_offline(
         ));
         crate::services::tactical_modules::remove_projected_remote_assistance(ctx, ship_id, mid);
     }
-    if let Some(sys) = eff_sys_id.and_then(|sys_id| ctx.systems.get_handle(sys_id)) {
+    if let Some(rem_delay) = primary_rem_delay.filter(|d| *d > 0.0) {
         let is_cycle_gated = ctx
-            .db
-            .with_snapshot(|s| s.items.get(&module_id).map(|i| i.type_id))
-            .and_then(|tid| ctx.sde.types.get(&tid))
+            .sde
+            .types
+            .get(&committed.mod_type_id)
             .is_some_and(|t| {
                 crate::services::inventory_fitting::fitting_module_cycles::is_cycle_gated_module_group(t.group_id)
             });
-        if let Ok(Some(rem_delay)) = sys.remove_module_cycle(ship_id, module_id).await {
-            if is_cycle_gated && rem_delay > 0.0 {
-                ctx.record_module_reactivation_delay(ship_id, module_id, rem_delay);
-            }
+        if is_cycle_gated {
+            ctx.record_module_reactivation_delay(ship_id, module_id, rem_delay);
         }
-        for &mid in &committed_offline_ids {
-            let _ = sys.remove_module_cycle(ship_id, mid).await;
-        }
+    }
+    if let Some(sys) = eff_sys_id.and_then(|sys_id| ctx.systems.get_handle(sys_id)) {
         for tid in affected_ewar {
             let tp_mult = ctx.effective_target_painter_multiplier(tid);
             sys.try_recompute_combat_attributes(tid, move |t_cs| {
@@ -528,7 +895,17 @@ pub(crate) async fn commit_dogma_take_module_offline(
         }
     }
 
-    let _ = ctx.notify_module_online_state(char_id, module_id, false);
+    if ctx
+        .notify_module_online_state(char_id, module_id, false)
+        .is_empty()
+    {
+        tracing::debug!(
+            char_id,
+            ship_id,
+            module_id,
+            "TakeModuleOffline emitted 0 online-state notifications (no active listener)"
+        );
+    }
     emit_ship_fitting_attr_changes(ctx, char_id, ship_id, &before_ship_attrs, &after_ship_attrs);
     let eff_tid = if mod_type_id > 0 {
         mod_type_id
@@ -538,15 +915,26 @@ pub(crate) async fn commit_dogma_take_module_offline(
     if eff_tid > 0 {
         let eff_id = ctx
             .effect_id_for_module(eff_tid, Some("online"))
-            .unwrap_or(16) as i32;
-        let _ = ctx.notify_godma_ship_effect(
-            NotificationTarget::Character(char_id),
-            module_id,
-            eff_id,
-            false,
-            0,
-            0,
-        );
+            .unwrap_or(i64::from(EFFECT_ONLINE)) as i32;
+        if ctx
+            .notify_godma_ship_effect(
+                NotificationTarget::Character(char_id),
+                module_id,
+                eff_id,
+                false,
+                0,
+                0,
+            )
+            .is_empty()
+        {
+            tracing::debug!(
+                char_id,
+                ship_id,
+                module_id,
+                eff_id,
+                "TakeModuleOffline emitted 0 OnGodmaShipEffect notifications"
+            );
+        }
     }
 
     Ok(PyRep::keyval([
@@ -584,14 +972,15 @@ pub async fn handle_dogma_set_module_online(
     )
     .await?;
 
-    if !validated.is_docked && validated.solar_system_id > 0 {
-        if let Some(sys) = ctx.systems.get_handle(validated.solar_system_id) {
-            if let Ok(Some(cs)) = sys.get_combat_state(ship_id).await {
-                if cs.max_capacitor > 0.0 && cs.capacitor < 0.75 * cs.max_capacitor {
-                    return Err(not_enough_capacitor_err(cs.capacitor, cs.max_capacitor));
-                }
-            }
-        }
+    if !validated.is_docked {
+        enforce_space_online_capacitor(
+            ctx,
+            char_id,
+            ship_id,
+            validated.solar_system_id,
+            "SetModuleOnline",
+        )
+        .await?;
     }
 
     let mut fit = ctx.get_or_rebuild_ship_fitting(char_id, ship_id)?;
@@ -605,16 +994,11 @@ pub async fn handle_dogma_set_module_online(
             .get(&module_id)
             .map(|m| m.type_id)
             .unwrap_or(validated.mod_type_id);
-        let module_name = (eff_mod_type_id > 0)
-            .then(|| ctx.sde.types.get(&eff_mod_type_id))
-            .flatten()
-            .map(|t| t.name.as_str())
-            .unwrap_or("Module");
-        return Err(BridgeRpcError::fitting_validation_failed(
-            Some(ship_id),
-            Some(module_id),
-            (eff_mod_type_id > 0).then_some(i64::from(eff_mod_type_id)),
-            module_name,
+        return Err(fitting_validation_err_for_module(
+            ctx,
+            ship_id,
+            module_id,
+            eff_mod_type_id,
             e,
         ));
     }
@@ -633,7 +1017,17 @@ pub async fn handle_dogma_set_module_online(
     })?;
     ctx.invalidate_and_push_fit(ship_id);
 
-    let _ = ctx.notify_module_online_state(char_id, module_id, true);
+    if ctx
+        .notify_module_online_state(char_id, module_id, true)
+        .is_empty()
+    {
+        tracing::debug!(
+            char_id,
+            ship_id,
+            module_id,
+            "SetModuleOnline emitted 0 online-state notifications (no active listener)"
+        );
+    }
     emit_ship_fitting_attr_changes(ctx, char_id, ship_id, &before_ship_attrs, &after_ship_attrs);
     let eff_tid = if committed_mod_type_id > 0 {
         committed_mod_type_id
@@ -643,15 +1037,26 @@ pub async fn handle_dogma_set_module_online(
     if eff_tid > 0 {
         let eff_id = ctx
             .effect_id_for_module(eff_tid, Some("online"))
-            .unwrap_or(16) as i32;
-        let _ = ctx.notify_godma_ship_effect(
-            NotificationTarget::Character(char_id),
-            module_id,
-            eff_id,
-            true,
-            0,
-            0,
-        );
+            .unwrap_or(i64::from(EFFECT_ONLINE)) as i32;
+        if ctx
+            .notify_godma_ship_effect(
+                NotificationTarget::Character(char_id),
+                module_id,
+                eff_id,
+                true,
+                0,
+                0,
+            )
+            .is_empty()
+        {
+            tracing::debug!(
+                char_id,
+                ship_id,
+                module_id,
+                eff_id,
+                "SetModuleOnline emitted 0 OnGodmaShipEffect notifications"
+            );
+        }
     }
 
     Ok(PyRep::keyval([

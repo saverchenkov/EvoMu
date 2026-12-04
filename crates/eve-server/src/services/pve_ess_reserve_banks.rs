@@ -35,6 +35,10 @@ pub const ESS_BEACON_ID_BASE: i64 = 820_000_000;
 pub const ESS_GATE_ID_BASE: i64 = 821_000_000;
 pub const ESS_BEACON_TYPE_ID: TypeId = 32882;
 pub const ESS_GATE_TYPE_ID: TypeId = 17831;
+/// Client cloak-deactivation reason code emitted when entering an ESS acceleration gate (`PVE-131`).
+pub const ESS_DECLOAK_PROXIMITY_REASON: &str = "DecloakProximityOrDeactivation";
+/// Canonical proximity decloak radius (`2,000 m`) reported with ESS gate decloak notifications (`PVE-131`).
+pub const ESS_DECLOAK_PROXIMITY_DISTANCE_M: f64 = 2_000.0;
 
 /// SDE combat ship `group_id`s eligible for the null-sec ESS acceleration gate:
 /// Tactical Destroyers (`1305`), Cruisers/HACs/Logistics/Recons/HICs/T3Cs/Flag Cruisers
@@ -254,17 +258,60 @@ fn emit_ess_fallback_cloak_deactivation(
     }
 }
 
+/// Pure notification decision plan for ESS acceleration-gate decloak (`PVE-172`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EssDecloakNotificationPlan {
+    decloaked: bool,
+    emit_cloak_ball_off: bool,
+    emit_special_fx_off: bool,
+    emit_jump_cloak_cancelled: bool,
+    emit_proximity_force_deactivated: bool,
+    fallback_godma_cloaks: Vec<(i64, TypeId, bool)>,
+}
+
+fn plan_ess_decloak_notifications(
+    events: &crate::system_actor::ProtectionBreakEvents,
+    pre_was_ballpark_cloaked: bool,
+    all_cloaks: &[(i64, TypeId, bool, bool)],
+) -> EssDecloakNotificationPlan {
+    let has_module_cloaks = !all_cloaks.is_empty();
+    let decloaked = events.any_cloak_broken() || has_module_cloaks;
+    let non_gate_module_decloaked = has_module_cloaks
+        || (!events.gate_cloak_broken
+            && (events.non_gate_cloak_broken || events.covert_cloak_broken));
+    let fallback_godma_cloaks = if decloaked {
+        all_cloaks
+            .iter()
+            .filter(|&&(_, _, _, notified_by_hook)| !notified_by_hook)
+            .map(|&(mid, mtid, is_covert, _)| (mid, mtid, is_covert))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    EssDecloakNotificationPlan {
+        decloaked,
+        emit_cloak_ball_off: decloaked && !pre_was_ballpark_cloaked && !events.gate_cloak_broken,
+        emit_special_fx_off: decloaked && !events.gate_cloak_broken && non_gate_module_decloaked,
+        emit_jump_cloak_cancelled: decloaked && events.should_emit_jump_cloak_cancelled(),
+        emit_proximity_force_deactivated: decloaked && non_gate_module_decloaked,
+        fallback_godma_cloaks,
+    }
+}
+
 /// Force-decloaks an eligible ship entering an ESS acceleration gate atomically via
 /// `SystemHandle::force_decloak`, clearing cloak cycles, `ball_slim_meta.is_cloaked`, and fitted
 /// cloak `module_active_states` without overwriting concurrent HP, capacitor, or tackle state,
 /// while applying effective Attr 669 reactivation delay and emitting Destiny/Godma notifications.
+///
+/// Propagates actor errors (`PVE-130`/`PVE-171`) so the ship cannot warp into the ESS grid while
+/// actor decloak failed.
 async fn force_decloak_on_ess_gate_activation(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     sys_id: u32,
     char_id: i64,
     ship_id: i64,
-) {
+) -> Result<(), BridgeRpcError> {
     let (pre_was_ballpark_cloaked, pre_has_slim_identity) = {
         let view = sys_handle.view();
         (
@@ -287,17 +334,18 @@ async fn force_decloak_on_ess_gate_activation(
         .then(|| ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok())
         .flatten();
     let compute_react_delay_s = |mid: i64, mtid: TypeId| -> f64 {
+        let react_attr = crate::services::inventory_fitting::fitting_module_cycles::ATTR_REACTIVATION_DELAY;
         let react_delay_ms = ship_fit
             .as_ref()
             .map(|fit| {
                 fit.build_effective_module_state(mid, mtid, false, &ctx.sde)
-                    .get_attribute(669, &ctx.sde)
+                    .get_attribute(react_attr, &ctx.sde)
             })
             .or_else(|| {
                 ctx.sde
                     .types
                     .get(&mtid)
-                    .and_then(|t| t.default_attributes.get(&669).copied())
+                    .and_then(|t| t.default_attributes.get(&react_attr).copied())
             })
             .unwrap_or(0.0);
         if react_delay_ms.is_finite() && react_delay_ms > 0.0 {
@@ -307,7 +355,7 @@ async fn force_decloak_on_ess_gate_activation(
         }
     };
 
-    let Ok(events) = sys_handle
+    let events = sys_handle
         .force_decloak(
             ship_id,
             Some(char_id),
@@ -315,9 +363,22 @@ async fn force_decloak_on_ess_gate_activation(
             ctx.now_unix(),
         )
         .await
-    else {
-        return;
-    };
+        .map_err(|err| {
+            tracing::warn!(
+                sys_id,
+                char_id,
+                ship_id,
+                error = %err,
+                "ESS acceleration gate force_decloak actor call failed"
+            );
+            BridgeRpcError::with_client_error(
+                "SystemUnavailable",
+                format!("Failed to decloak ship {ship_id} before ESS gate activation: {err}"),
+                eve_proto::ClientError::CustomInfo(
+                    "Solar system simulation is temporarily unavailable".to_owned(),
+                ),
+            )
+        })?;
 
     let hook_installed = ctx
         .systems
@@ -380,13 +441,13 @@ async fn force_decloak_on_ess_gate_activation(
         }
     }
 
-    let decloaked = events.any_cloak_broken() || !all_cloaks.is_empty();
-    if !decloaked {
-        return;
+    let plan = plan_ess_decloak_notifications(&events, pre_was_ballpark_cloaked, &all_cloaks);
+    if !plan.decloaked {
+        return Ok(());
     }
 
-    if !pre_was_ballpark_cloaked && !events.gate_cloak_broken {
-        let _ = sys_handle
+    if plan.emit_cloak_ball_off {
+        if !sys_handle
             .emit_destiny_event(
                 ship_id,
                 eve_destiny::DestinyEvent::CloakBall {
@@ -394,12 +455,18 @@ async fn force_decloak_on_ess_gate_activation(
                     cloaked: 0,
                 },
             )
-            .await;
+            .await
+        {
+            tracing::warn!(
+                sys_id,
+                char_id,
+                ship_id,
+                "ESS gate decloak failed to emit CloakBall(0) destiny event"
+            );
+        }
     }
-    if !events.gate_cloak_broken
-        && (events.non_gate_cloak_broken || events.covert_cloak_broken || !all_cloaks.is_empty())
-    {
-        let _ = sys_handle
+    if plan.emit_special_fx_off {
+        if !sys_handle
             .emit_destiny_event(
                 ship_id,
                 eve_destiny::DestinyEvent::OnSpecialFX {
@@ -409,16 +476,22 @@ async fn force_decloak_on_ess_gate_activation(
                     is_active: false,
                 },
             )
-            .await;
-    }
-
-    for &(mid, mtid, is_covert, notified_by_hook) in &all_cloaks {
-        if !notified_by_hook {
-            emit_ess_fallback_cloak_deactivation(ctx, sys_id, char_id, ship_id, mid, mtid, is_covert);
+            .await
+        {
+            tracing::warn!(
+                sys_id,
+                char_id,
+                ship_id,
+                "ESS gate decloak failed to emit OnSpecialFX off destiny event"
+            );
         }
     }
 
-    if events.should_emit_jump_cloak_cancelled() {
+    for &(mid, mtid, is_covert) in &plan.fallback_godma_cloaks {
+        emit_ess_fallback_cloak_deactivation(ctx, sys_id, char_id, ship_id, mid, mtid, is_covert);
+    }
+
+    if plan.emit_jump_cloak_cancelled {
         crate::services::notify_emitters_space_dungeons::emit_warp_cloak_or_invuln_cancelled(
             ctx, char_id, ship_id, true, false,
         );
@@ -432,17 +505,25 @@ async fn force_decloak_on_ess_gate_activation(
     if cloak_recorded {
         crate::services::mobile_deployables_ext::clear_ship_cloak_activated(ctx, ship_id);
     }
-    let deactivated_non_gate_cloak = !all_cloaks.is_empty()
-        || (!events.gate_cloak_broken
-            && (events.non_gate_cloak_broken || events.covert_cloak_broken));
-    if deactivated_non_gate_cloak {
+    if plan.emit_proximity_force_deactivated {
         crate::services::notify_emitters_space_dungeons::emit_cloak_module_force_deactivated(
             ctx,
             char_id,
-            "DecloakProximityOrDeactivation",
-            2000.0,
+            ESS_DECLOAK_PROXIMITY_REASON,
+            ESS_DECLOAK_PROXIMITY_DISTANCE_M,
         );
     }
+    Ok(())
+}
+
+fn ess_system_unavailable_err(message: String) -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "SystemUnavailable",
+        message,
+        eve_proto::ClientError::CustomInfo(
+            "Solar system simulation is temporarily unavailable".to_owned(),
+        ),
+    )
 }
 
 pub async fn try_activate_ess_acceleration_gate(
@@ -519,8 +600,19 @@ pub async fn try_activate_ess_acceleration_gate(
             client_error: None,
         }));
     }
-    force_decloak_on_ess_gate_activation(ctx, &sys_handle, sys_id, char_id, ship_id).await;
-    let balls = sys_handle.list_balls().await.unwrap_or_default();
+    if let Err(err) =
+        force_decloak_on_ess_gate_activation(ctx, &sys_handle, sys_id, char_id, ship_id).await
+    {
+        return Some(Err(err));
+    }
+    let balls = match sys_handle.list_balls().await {
+        Ok(balls) => balls,
+        Err(err) => {
+            return Some(Err(ess_system_unavailable_err(format!(
+                "Failed to inspect ESS gate grid balls for ship {ship_id}: {err}"
+            ))));
+        }
+    };
     let ess_pos = balls
         .iter()
         .find(|b| is_ess_beacon_ball(b, sys_id))
@@ -531,17 +623,54 @@ pub async fn try_activate_ess_acceleration_gate(
     if let MovementMode::Warp { ref mut phase, .. } = warp_mode {
         *phase = eve_destiny::WarpPhase::Accelerating;
     }
-    if sys_handle
+    if let Err(err) = sys_handle
         .set_warp_movement_mode(
             ship_id,
             warp_mode,
             crate::system_actor::WarpProvenance::PlayerOrFleetWarp,
         )
         .await
-        .is_ok()
     {
-        crate::services::space_destiny::track_player_or_fleet_warp(&sys_handle, ship_id, char_id);
+        if let Some(warp_err) = crate::services::nav_warp_interdiction::map_actor_warp_rejection(
+            eve_proto::WarpCommand::WarpTo,
+            Some(ship_id),
+            "ActivateEssGate",
+            None,
+            &err,
+        ) {
+            return Some(Err(warp_err));
+        }
+        let mapped = match crate::services::inventory_fitting::fitting_module_cycles::classify_actor_rejection(&err) {
+            crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::WarpScrambled => {
+                BridgeRpcError::with_client_error(
+                    "WarpScrambled",
+                    err,
+                    eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpScrambled),
+                )
+            }
+            crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::CloakedCannotWarp => {
+                BridgeRpcError::with_client_error(
+                    "CloakedCannotWarp",
+                    err,
+                    eve_proto::ClientError::user(eve_proto::UserErrorKey::ShipCloaked),
+                )
+            }
+            crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::ShipNotInSpace => {
+                BridgeRpcError::ship_not_in_space(
+                    ship_id,
+                    Some(char_id),
+                    Some(sys_id),
+                    "ActivateEssGate",
+                    err,
+                )
+            }
+            _ => ess_system_unavailable_err(format!(
+                "Failed to initiate ESS gate warp for ship {ship_id}: {err}"
+            )),
+        };
+        return Some(Err(mapped));
     }
+    crate::services::space_destiny::track_player_or_fleet_warp(&sys_handle, ship_id, char_id);
     Some(Ok(PyRep::keyval([
         ("success", PyRep::Bool(true)),
         ("gateID", PyRep::Integer(gate_id)),
@@ -650,19 +779,16 @@ pub async fn check_ess_module_activation_allowed(
     mod_type: &eve_sde::InvType,
     effect_name: &str,
 ) -> Result<(), BridgeRpcError> {
-    let is_mwd = effect_name == "moduleBonusMicrowarpdrive"
-        || (mod_type.group_id == 46
-            && (mod_type.effect_ids.contains(&6730)
-                || mod_type.default_attributes.get(&554).copied().unwrap_or(0.0) > 0.0
-                || mod_type.default_attributes.get(&986).copied().unwrap_or(0.0) > 0.0
-                || mod_type.name.contains("Microwarpdrive")));
-    let action = if mod_type.group_id == 330 {
+    let class = crate::services::inventory_fitting::fitting_module_cycles::classify_module_cycle(
+        &ctx.sde, mod_type,
+    );
+    let action = if class.is_cloaking_device {
         Some("cloak")
-    } else if mod_type.group_id == 658 || mod_type.name.contains("Cynosural") {
+    } else if class.is_cyno_generator {
         Some("cyno")
-    } else if matches!(mod_type.group_id, 1189 | 1310) || mod_type.name.contains("Micro Jump") {
+    } else if class.is_mjd {
         Some("mjd")
-    } else if is_mwd {
+    } else if class.is_mwd || effect_name == "moduleBonusMicrowarpdrive" {
         Some("mwd")
     } else {
         None

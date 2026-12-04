@@ -281,7 +281,7 @@ async fn beyonce_siphon_and_container_expiry_enforce_type_cloak_and_grid_range()
     let foreign_id = 90_000_002_i64;
     let sys_id = 30_000_142_u32;
     let invalid_target = "InvalidContainerTarget";
-    let blocked_cloaked = "ActionBlockedWhileCloaked";
+    let blocked_cloaked = "CannotActivateCloaked";
     let ship_id = 98_400_100_i64;
     let foreign_ship_id = 98_400_101_i64;
     let siphon_id = 98_400_200_i64;
