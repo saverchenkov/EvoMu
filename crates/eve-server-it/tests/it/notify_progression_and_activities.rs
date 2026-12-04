@@ -2065,7 +2065,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use glam::DVec3;
 use std::collections::HashMap;

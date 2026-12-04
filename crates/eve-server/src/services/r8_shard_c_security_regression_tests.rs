@@ -1,12 +1,10 @@
 //! Adversarial regression tests for Round-8 Shard C security/mechanics issues:
-//! `#503` (Quasar live corp/role/admin auth), `#522` (Bookmark & ESI folder ACLs),
+//! `#503` (Quasar live corp/role/admin auth),
 //! `#525` (Skyhook V24 planet-scaled reagent yield), `#526` (Sov Hub startup fuel enforcement).
 
 #![forbid(unsafe_code)]
 
-use crate::esi::char_social_routes::dispatch_char_social_route_with_claims;
 use crate::quasar_gateway::{PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN};
-use crate::router::ServerContext;
 use crate::services::quasar_corp_domain;
 use crate::services::quasar_social_freelance;
 use crate::services::quasar_sov_hub;
@@ -16,29 +14,19 @@ use crate::services::quasar_sov_skyhook::{
 use crate::services::quasar_vendors_and_war_services;
 use crate::services::sov_gameplay::sov_gameplay_skyhook::advance_skyhook_reagents_in_snap;
 use crate::services::sov_services::{TYPE_SOVEREIGNTY_HUB, TYPE_SUPERIONIC_ICE};
-use eve_db::{
-    corp_roles, BookmarkFolderRecord, BookmarkRecord, CorporationRecord, IskCents, SsoTokenClaims,
-    UpwellStructureRecord, WorldRepository,
-};
-use eve_machonet::SessionState;
+use eve_db::{corp_roles, CorporationRecord, IskCents, UpwellStructureRecord, WorldRepository};
 use eve_proto::quasar::{
     AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny,
     QuasarDescriptorRegistry, WireField, WireMessage, WireValue, TYPE_GOOGLEAPIS_PREFIX,
 };
-use eve_proto::PyRep;
 use eve_sde::SdeRegistry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
 fn shared_sde() -> Arc<SdeRegistry> {
     Arc::clone(SHARED_SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())))
-}
-
-fn make_ctx() -> ServerContext {
-    ServerContext::with_sde_and_repository(shared_sde(), Arc::new(WorldRepository::with_demo_seed()))
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
 }
 
 trait TestRouterExt {
@@ -216,120 +204,6 @@ fn r8_503_quasar_corp_freelance_skyhook_vendor_auth_and_stale_role_rejection() {
     ] {
         assert!(router.dispatch(&ceo_ctx, &GoogleAny { type_url: format!("type.googleapis.com/{ok_type}"), value: corp_req_bytes.clone() }).is_ok());
     }
-}
-
-#[tokio::test]
-async fn r8_522_bookmark_rpcs_and_esi_enforce_access_group_folder_acls() {
-    let ctx = make_ctx();
-    let (corp_id, other_corp_id) = (98_522_001_i64, 98_522_002_i64);
-    let (admin_cid, viewer_cid, zero_acl_cid, outsider_cid) = (90_000_001_i64, 90_000_002, 90_000_003, 90_000_004);
-    let (admin_gid, view_gid, locked_fid, secret_bm_id) = (522_10_i64, 522_11, 522_20, 522_30);
-
-    ctx.db.with_mut_snapshot(|snap| {
-        let base = snap.characters.get(&admin_cid).cloned().unwrap();
-        for (cid, c_corp) in [(admin_cid, corp_id), (viewer_cid, corp_id), (zero_acl_cid, corp_id), (outsider_cid, other_corp_id)] {
-            let mut ch = base.clone();
-            ch.character_id = cid;
-            ch.corporation_id = c_corp;
-            ch.solar_system_id = 30_000_142;
-            ch.station_id = Some(60_003_760);
-            snap.characters.insert(cid, ch);
-        }
-        let mut corp = { let mut __corp = CorporationRecord::default();
-            __corp.corporation_id = corp_id;
-            __corp.ceo_id = admin_cid;
-            __corp };
-        corp.members.extend([admin_cid, viewer_cid, zero_acl_cid]);
-        snap.corporations.insert(corp_id, corp);
-        snap.corporations.insert(other_corp_id, { let mut __corp = CorporationRecord::default();
-            __corp.corporation_id = other_corp_id;
-            __corp.ceo_id = outsider_cid;
-            __corp });
-        snap.access_groups.insert(admin_gid, vec![admin_cid]);
-        snap.access_groups.insert(view_gid, vec![viewer_cid]);
-        snap.bookmark_folders.insert(
-            locked_fid,
-            BookmarkFolderRecord {
-                folder_id: locked_fid,
-                owner_id: admin_cid,
-                folder_name: "BlackOps Staging".into(),
-                is_shared: true,
-                corporation_id: Some(corp_id),
-                admin_group_id: Some(admin_gid),
-                view_group_id: Some(view_gid),
-                ..Default::default()
-            },
-        );
-        snap.bookmarks.insert(
-            secret_bm_id,
-            BookmarkRecord {
-                bookmark_id: secret_bm_id,
-                owner_id: admin_cid,
-                label: "Titan Safe".into(),
-                solar_system_id: 30_000_142,
-                x: 1000.0,
-                y: 2000.0,
-                z: 3000.0,
-                item_id: None,
-                memo: "classified".into(),
-                folder_id: Some(locked_fid),
-                is_shared: true,
-            },
-        );
-    });
-
-    let kw = HashMap::new();
-    let mut zero_sess = SessionState { user_id: Some(3), character_id: Some(zero_acl_cid), corporation_id: Some(corp_id), solar_system_id: Some(30_000_142), station_id: Some(60_003_760), ..Default::default() };
-    let mut viewer_sess = SessionState { user_id: Some(2), character_id: Some(viewer_cid), corporation_id: Some(corp_id), solar_system_id: Some(30_000_142), station_id: Some(60_003_760), ..Default::default() };
-
-    let z_flds = ctx.dispatch_rpc(&mut zero_sess, "bookmark", None, "GetFolders", &[], &kw, None).await.unwrap();
-    let z_bms = ctx.dispatch_rpc(&mut zero_sess, "bookmark", None, "GetBookmarks", &[], &kw, None).await.unwrap();
-    assert!(!format!("{z_flds:?}").contains("BlackOps Staging"));
-    assert!(!format!("{z_bms:?}").contains("Titan Safe"));
-    assert!(ctx.dispatch_rpc(&mut zero_sess, "bookmark", None, "AddToKnownFolders", &[PyRep::Integer(locked_fid), PyRep::Bool(true)], &kw, None).await.is_err());
-    assert!(ctx.dispatch_rpc(&mut zero_sess, "bookmark", None, "CopyBookmarksToFolderAndSubfolder", &[PyRep::List(vec![PyRep::Integer(secret_bm_id)]), PyRep::None], &kw, None).await.is_err());
-    assert!(ctx.dispatch_rpc(&mut zero_sess, "bookmark", None, "BookmarkLocation", &[PyRep::String("Injected".into()), PyRep::String(String::new()), PyRep::Integer(locked_fid)], &kw, None).await.is_err());
-
-    let v_bms = ctx.dispatch_rpc(&mut viewer_sess, "bookmark", None, "GetBookmarks", &[], &kw, None).await.unwrap();
-    assert!(format!("{v_bms:?}").contains("Titan Safe"));
-    assert!(ctx.dispatch_rpc(&mut viewer_sess, "bookmark", None, "AddToKnownFolders", &[PyRep::Integer(locked_fid), PyRep::Bool(true)], &kw, None).await.is_ok());
-    let copied = ctx.dispatch_rpc(&mut viewer_sess, "bookmark", None, "CopyBookmarksToFolderAndSubfolder", &[PyRep::List(vec![PyRep::Integer(secret_bm_id)]), PyRep::None], &kw, None).await.expect("viewer copy");
-    let copied_bm_id = match copied.dict_get("bookmarkIDs") {
-        Some(PyRep::List(v)) => v[0].as_i64().unwrap(),
-        other => panic!("unexpected bookmarkIDs: {other:?}"),
-    };
-    assert!(ctx.dispatch_rpc(&mut viewer_sess, "bookmark", None, "MoveBookmarksToFolderAndSubfolder", &[PyRep::List(vec![PyRep::Integer(copied_bm_id)]), PyRep::Integer(locked_fid)], &kw, None).await.is_err());
-
-    let mut p_corp = HashMap::new();
-    p_corp.insert("corporation_id".into(), corp_id.to_string());
-    let empty_q = HashMap::new();
-    let mk_claims = |cid: i64| SsoTokenClaims {
-        sub: format!("CHARACTER:EVE:{cid}"),
-        name: "Test".into(),
-        owner: "owner".into(),
-        user_id: 1,
-        character_id: cid,
-        scp: vec!["esi-bookmarks.read_corporation_bookmarks.v1".into()],
-        iss: "evomu".into(),
-        aud: vec!["EVE Online".into()],
-        iat: 1_700_000_000,
-        exp: 1_900_000_000,
-        jti: "jti".into(),
-    };
-
-    assert_eq!(
-        dispatch_char_social_route_with_claims(&ctx, "GET", "/corporations/{corporation_id}/bookmarks", &p_corp, &empty_q, Some(&mk_claims(outsider_cid)), b"").unwrap().status_code,
-        403
-    );
-    for ep in ["/corporations/{corporation_id}/bookmarks", "/corporations/{corporation_id}/bookmarks/folders"] {
-        let z_res = dispatch_char_social_route_with_claims(&ctx, "GET", ep, &p_corp, &empty_q, Some(&mk_claims(zero_acl_cid)), b"").unwrap();
-        assert_eq!(z_res.body.unwrap(), serde_json::json!([]));
-    }
-    let v_res = dispatch_char_social_route_with_claims(&ctx, "GET", "/corporations/{corporation_id}/bookmarks", &p_corp, &empty_q, Some(&mk_claims(viewer_cid)), b"").unwrap();
-    let v_body = v_res.body.unwrap();
-    let v_arr = v_body.as_array().unwrap();
-    assert_eq!(v_arr.len(), 1);
-    assert_eq!(v_arr[0]["bookmark_id"], secret_bm_id);
 }
 
 #[test]

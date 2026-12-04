@@ -10,7 +10,7 @@ use eve_db::{
 use eve_destiny::{Ball, DVec3, MovementMode, TargetLock};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use eve_testkit::client_harness::ClientHarness;
 use std::collections::HashMap;

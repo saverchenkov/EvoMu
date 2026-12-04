@@ -478,8 +478,8 @@ async fn test_authentic_achievements_and_cdn_metadata() {
     let crc_val = crc_wm.fields.iter().find(|f| f.field_number == 1).and_then(|f| f.value.as_varint()).expect("crc val");
     assert!(crc_val > 0, "CRC32 checksum must be non-zero");
     assert!(cdn_path.ends_with(".fb"), "CDN path must serve .fb FlatBuffer: {cdn_path}");
-    let esi = eve_server::esi::router::EsiRouter::new(std::sync::Arc::clone(&ctx));
-    let cdn_http = esi.handle_request(&eve_server::esi::EsiHttpRequest::new("GET", cdn_path));
+    let esi = eve_esi::esi::router::EsiRouter::new(std::sync::Arc::clone(&ctx));
+    let cdn_http = esi.handle_request(&eve_esi::esi::EsiHttpRequest::new("GET", cdn_path));
     assert_eq!(cdn_http.status_code, 200, "EsiRouter must serve /cdn/achievements FlatBuffer");
     assert_eq!(cdn_http.header("content-type"), Some("application/octet-stream"));
     assert_eq!(cdn_http.body.get(4..8), Some(b"ACHV".as_slice()));

@@ -180,6 +180,24 @@
       "rationale": "Process-wide CLI startup flag override for --quarantine-unreadable sqlite recovery policy."
     },
     {
+      "crate_name": "eve-esi",
+      "rel_file": "esi/char_social_routes.rs",
+      "symbol": "LEGACY_OPS",
+      "kind": "static_sync",
+      "group": "set_once_infra",
+      "max_count": 1,
+      "rationale": "Immutable OnceLock table of legacy ESI character/social OpenAPI operation specs."
+    },
+    {
+      "crate_name": "eve-esi",
+      "rel_file": "esi/openapi.rs",
+      "symbol": "PINNED_SPEC",
+      "kind": "static_sync",
+      "group": "set_once_infra",
+      "max_count": 1,
+      "rationale": "Immutable OnceLock parsed and $ref-resolved pinned ESI OpenAPI specification."
+    },
+    {
       "crate_name": "eve-machonet",
       "rel_file": "lib.rs",
       "symbol": "SESSION_CHANGE_DROPPED_KEYS_TOTAL",
@@ -232,24 +250,6 @@
       "group": "G_process_wide_allowlist",
       "max_count": 1,
       "rationale": "Log-once deduplication set suppressing repeated fallback NPC behavior warnings per typeID."
-    },
-    {
-      "crate_name": "eve-server",
-      "rel_file": "esi/char_social_routes.rs",
-      "symbol": "LEGACY_OPS",
-      "kind": "static_sync",
-      "group": "set_once_infra",
-      "max_count": 1,
-      "rationale": "Immutable OnceLock table of legacy ESI character/social OpenAPI operation specs."
-    },
-    {
-      "crate_name": "eve-server",
-      "rel_file": "esi/openapi.rs",
-      "symbol": "PINNED_SPEC",
-      "kind": "static_sync",
-      "group": "set_once_infra",
-      "max_count": 1,
-      "rationale": "Immutable OnceLock parsed and $ref-resolved pinned ESI OpenAPI specification."
     },
     {
       "crate_name": "eve-server",

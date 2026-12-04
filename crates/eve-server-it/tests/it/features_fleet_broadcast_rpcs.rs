@@ -1217,7 +1217,7 @@ use eve_db::{
 use eve_machonet::SessionState;
 use eve_proto::quasar::{encode_bytes_field, encode_varint_field, QuasarDescriptorRegistry};
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::quasar_gateway::STATUS_OK;
 use eve_server::router::ServerContext;
 use std::sync::Arc;

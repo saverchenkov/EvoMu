@@ -503,7 +503,7 @@ fn load_calendar_events_preserves_db_soft_delete_over_stale_social_extras_cache(
         );
     });
     {
-        let mut s = ctx.social_extras.lock().unwrap();
+        let mut s = crate::services::fleet_social::social_extras(&ctx).lock().unwrap();
         s.calendar_events.insert(
             ev_id,
             crate::services::fleet_social::fleet_social_persistence::CalendarEventState {

@@ -11,7 +11,8 @@ use std::collections::{BTreeSet, HashMap};
 #[path = "fleet_social_bookmarks.rs"]
 pub(crate) mod fleet_social_bookmarks;
 #[path = "fleet_social_access_group_bookmarks.rs"]
-pub(crate) mod fleet_social_access_group_bookmarks;
+#[doc(hidden)]
+pub mod fleet_social_access_group_bookmarks;
 #[path = "fleet_social_access_group_bookmarks_ops.rs"]
 pub(crate) mod fleet_social_access_group_bookmarks_ops;
 #[path = "fleet_social_calendar_ops.rs"]
@@ -39,7 +40,8 @@ pub mod fleet_social_finder_tactical;
 #[path = "fleet_social_fleet_ops.rs"]
 pub(crate) mod fleet_social_fleet_ops;
 #[path = "fleet_social_fleets.rs"]
-pub(crate) mod fleet_social_fleets;
+#[doc(hidden)]
+pub mod fleet_social_fleets;
 #[path = "fleet_social_mail.rs"]
 pub(crate) mod fleet_social_mail;
 #[path = "fleet_social_notify.rs"]
@@ -52,7 +54,11 @@ pub(crate) mod fleet_social_scanning;
 pub use fleet_social_notify::stream_fleet_watchlist_damage;
 pub use fleet_social_persistence::{hydrate_social_state_from_db, persist_social_state};
 pub use fleet_social_scanning::build_signal_tracker_signature_kv;
-pub(crate) use fleet_social_persistence::update_calendar_response_from_esi;
+pub use fleet_social_persistence::update_calendar_response_from_esi;
+#[doc(hidden)]
+pub use fleet_social_fleets::fleet_extras;
+#[doc(hidden)]
+pub use fleet_social_persistence::social_extras;
 pub use fleet_social_corp_tail::{
     execute_pending_auto_kicks_for_docked_char, execute_pending_auto_kicks_on_downtime,
 };

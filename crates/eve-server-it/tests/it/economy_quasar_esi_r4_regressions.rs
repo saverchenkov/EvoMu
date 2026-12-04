@@ -624,7 +624,7 @@ async fn test_r4_192_personal_contracts_excluded_from_corp_contract_queries() {
     );
 
     // 2. ESI GET /corporations/{corporation_id}/contracts returns only corp_cid
-    let esi_res = eve_server::esi::economy_routes::dispatch_economy_route(
+    let esi_res = eve_esi::esi::economy_routes::dispatch_economy_route(
         &ctx,
         "GET",
         "/corporations/{corporation_id}/contracts",
@@ -1012,7 +1012,7 @@ async fn test_r4_197_esi_calendar_blocks_uninvited_rsvp_and_allows_corp_event_ac
     });
 
     // 1. Fellow corporation member c2 CAN view the event details and attendees even though attendees is non-empty ([c1])
-    let c2_get = eve_server::esi::char_social_routes::dispatch_char_social_route(
+    let c2_get = eve_esi::esi::char_social_routes::dispatch_char_social_route(
         &ctx,
         "GET",
         "/characters/{character_id}/calendar/{event_id}",
@@ -1030,7 +1030,7 @@ async fn test_r4_197_esi_calendar_blocks_uninvited_rsvp_and_allows_corp_event_ac
     );
 
     // 2. Uninvited stranger in a different corp CANNOT RSVP via PUT /characters/{stranger}/calendar/{corp_ev_id}
-    let stranger_put = eve_server::esi::char_social_routes::dispatch_char_social_route(
+    let stranger_put = eve_esi::esi::char_social_routes::dispatch_char_social_route(
         &ctx,
         "PUT",
         "/characters/{character_id}/calendar/{event_id}",

@@ -9,7 +9,7 @@ use eve_db::{
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::{
     passive_shield_recharge_rate_hps, step_passive_shield_recharge, step_wreck_and_jetcan_decay,

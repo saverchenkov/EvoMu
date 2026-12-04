@@ -91,7 +91,7 @@ fn owner_name_resolution_social_extras_merge_and_negative_date_clamp() {
     });
 
     // Override 7101 in social_extras
-    if let Ok(mut s) = ctx.social_extras.lock() {
+    if let Ok(mut s) = crate::services::fleet_social::social_extras(&ctx).lock() {
         s.calendar_events.insert(
             7101,
             crate::services::fleet_social::fleet_social_persistence::CalendarEventState {

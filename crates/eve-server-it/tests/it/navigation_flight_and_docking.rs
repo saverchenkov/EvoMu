@@ -1485,7 +1485,7 @@ use crate::common;
 use eve_db::CosmicSignatureRecord;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use eve_server::services::nav_warp_interdiction::calculate_route_with_waypoints;
 use eve_server::services::wormhole_lifecycle_ops::{
@@ -3554,7 +3554,7 @@ use eve_proto::quasar::{
     GoogleTimestamp, QuasarMessage, TYPE_GOOGLEAPIS_PREFIX,
 };
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::quasar_gateway::STATUS_OK;
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::combat_npc_ai::destroy_specialized_npc_and_queue_bounty;

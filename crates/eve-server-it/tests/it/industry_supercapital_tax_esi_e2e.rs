@@ -22,7 +22,7 @@ use eve_db::corp_roles;
 use eve_destiny::{DVec3, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::station_structure::structure_lifecycle as life;
 use eve_server::world_seeder::seed_full_market_catalog;

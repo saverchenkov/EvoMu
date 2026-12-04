@@ -731,16 +731,17 @@ pub fn dispatch_character_mail_routes(
                     );
                     let mut notify_targets = vec![char_id];
                     notify_targets.extend(out.notify_recipient_ids);
-                    let sent = crate::services::mail_notify::SentMail {
-                        message_id: out.mail_id,
-                        sender_id: char_id,
-                        to_character_ids: &out.to_character_ids,
-                        to_list_id: out.to_list_id,
-                        to_corp_or_alliance_id: out.to_corp_or_alliance_id,
-                        title: subject,
-                        status_mask: 0,
-                    };
-                    crate::services::mail_notify::emit_mail_sent(ctx, &sent, &notify_targets);
+                    crate::services::mail_notify::emit_esi_mail_sent(
+                        ctx,
+                        out.mail_id,
+                        char_id,
+                        &out.to_character_ids,
+                        out.to_list_id,
+                        out.to_corp_or_alliance_id,
+                        subject,
+                        0,
+                        &notify_targets,
+                    );
                     crate::services::quasar_career_goals::record_career_sub_kind(
                         ctx,
                         char_id,

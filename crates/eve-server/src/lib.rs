@@ -8,7 +8,6 @@ pub mod combat;
 pub mod config;
 pub mod critical_log;
 pub mod domain;
-pub mod esi;
 pub mod flight_recorder;
 pub mod formulas;
 pub mod living_world;
@@ -79,15 +78,6 @@ pub(crate) fn default_special_sites_fixture_hooks(
 #[inline]
 pub(crate) fn default_teardown_hooks() -> &'static router::teardown_registry::TeardownHookTable {
     &services::runtime_hooks::DEFAULT_TEARDOWN_HOOKS
-}
-
-/// Default ESI HTTP request delegation hook wired into [`router::ServerContext`] and
-/// [`eve_server_bin`] until `crates/eve-esi` is extracted out of `eve-server` (`#1680`).
-#[inline]
-pub fn default_esi_http_handler() -> std::sync::Arc<dyn router::esi_http::EsiHttpHandler> {
-    std::sync::Arc::new(router::esi_http::EsiHttpDelegate(
-        esi::handle_sso_delegated_esi_request,
-    ))
 }
 
 use services::descriptors as service_descriptors;

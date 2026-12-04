@@ -111,7 +111,7 @@ pub(crate) fn resolve_caller_facility_id(
 }
 
 /// Fixed NPC station industry facility tax rate (0.25% per `wiki:Manufacturing`), shared with ESI `/industry/facilities` and `InstallJob`.
-pub(crate) const NPC_STATION_INDUSTRY_TAX_RATE: f64 = 0.0025;
+pub const NPC_STATION_INDUSTRY_TAX_RATE: f64 = 0.0025;
 
 pub fn load_facility_taxes(snap: &eve_db::WorldStateSnapshot, facility_id: i64) -> HashMap<u8, f64> {
     load_facility_taxes_with_sde(None, snap, facility_id)

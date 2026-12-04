@@ -786,7 +786,7 @@ fn mail_meta_auto_seeded_lists_dedup_limits_and_cspa_boundaries() {
 
     // mail_notify::record_mail_meta populated mail_headers_meta with deduped recipient IDs.
     {
-        let se = ctx.social_extras.lock().unwrap();
+        let se = crate::services::fleet_social::social_extras(&ctx).lock().unwrap();
         let meta = se
             .mail_headers_meta
             .get(&mail_id)
@@ -852,7 +852,7 @@ fn mail_meta_auto_seeded_lists_dedup_limits_and_cspa_boundaries() {
     });
     if ctx.db.with_snapshot(|s| !s.mailing_lists.is_empty()) {
         assert!(
-            ctx.social_extras
+            crate::services::fleet_social::social_extras(&ctx)
                 .lock()
                 .unwrap()
                 .mailing_lists
@@ -862,7 +862,7 @@ fn mail_meta_auto_seeded_lists_dedup_limits_and_cspa_boundaries() {
         // Plant a decoy entry in social_extras; POST /mail must NOT lazily call
         // ensure_social_extras_mailing_lists_seeded or mutate social_extras.
         {
-            let mut se = ctx.social_extras.lock().unwrap();
+            let mut se = crate::services::fleet_social::social_extras(&ctx).lock().unwrap();
             se.mailing_lists.clear();
             se.mailing_lists.insert(
                 999_999,
@@ -896,7 +896,7 @@ fn mail_meta_auto_seeded_lists_dedup_limits_and_cspa_boundaries() {
             .unwrap(),
         )
         .unwrap();
-        let se = ctx.social_extras.lock().unwrap();
+        let se = crate::services::fleet_social::social_extras(&ctx).lock().unwrap();
         assert!(
             se.mailing_lists.contains_key(&999_999),
             "POST /mail handler must not lazily re-seed social_extras.mailing_lists"
@@ -1679,7 +1679,7 @@ fn dispatch_mail_routes_post_dedup_kinds_mailing_list_refresh_and_cspa_standing(
     let bal_after_mix = ctx.db.with_snapshot(|s| s.characters[&char_id].balance.0);
     assert_eq!(bal_before_mix - bal_after_mix, IskCents::from_isk(3_500).0);
     {
-        let se = ctx.social_extras.lock().unwrap();
+        let se = crate::services::fleet_social::social_extras(&ctx).lock().unwrap();
         let meta = se.mail_headers_meta.get(&mix_mail_id).unwrap();
         assert_eq!(meta.to_list_id, Some(shared_id));
         assert!(meta.to_character_ids.contains(&shared_id));
@@ -1706,7 +1706,7 @@ fn dispatch_mail_routes_post_dedup_kinds_mailing_list_refresh_and_cspa_standing(
     assert_eq!(corp_ok.status_code, 201);
     let corp_mid = body(&corp_ok).as_i64().unwrap();
     assert_eq!(
-        ctx.social_extras.lock().unwrap().mail_headers_meta[&corp_mid].to_corp_or_alliance_id,
+        crate::services::fleet_social::social_extras(&ctx).lock().unwrap().mail_headers_meta[&corp_mid].to_corp_or_alliance_id,
         Some(corp_id)
     );
 
@@ -1729,7 +1729,7 @@ fn dispatch_mail_routes_post_dedup_kinds_mailing_list_refresh_and_cspa_standing(
     assert_eq!(al_ok.status_code, 201);
     let al_mid = body(&al_ok).as_i64().unwrap();
     assert_eq!(
-        ctx.social_extras.lock().unwrap().mail_headers_meta[&al_mid].to_corp_or_alliance_id,
+        crate::services::fleet_social::social_extras(&ctx).lock().unwrap().mail_headers_meta[&al_mid].to_corp_or_alliance_id,
         Some(alliance_id)
     );
 
@@ -1737,7 +1737,7 @@ fn dispatch_mail_routes_post_dedup_kinds_mailing_list_refresh_and_cspa_standing(
     //    (a) Stale social_extras mailing list (default_access=0, other owner) gets refreshed from DB when sending to mailing_list.
     //    (b) Ephemeral social_extras mailing list is NOT wiped when sending solely to character.
     {
-        let mut se = ctx.social_extras.lock().unwrap();
+        let mut se = crate::services::fleet_social::social_extras(&ctx).lock().unwrap();
         se.mailing_lists.insert(
             synced_list_id,
             crate::services::fleet_social::fleet_social_persistence::MailingListState {
@@ -1773,7 +1773,7 @@ fn dispatch_mail_routes_post_dedup_kinds_mailing_list_refresh_and_cspa_standing(
     assert_eq!(ml_refresh_res.status_code, 201);
 
     {
-        let mut se = ctx.social_extras.lock().unwrap();
+        let mut se = crate::services::fleet_social::social_extras(&ctx).lock().unwrap();
         se.mailing_lists.insert(
             ephem_list_id,
             crate::services::fleet_social::fleet_social_persistence::MailingListState {
@@ -1809,7 +1809,7 @@ fn dispatch_mail_routes_post_dedup_kinds_mailing_list_refresh_and_cspa_standing(
     .unwrap();
     assert_eq!(char_only_res.status_code, 201);
     assert!(
-        ctx.social_extras
+        crate::services::fleet_social::social_extras(&ctx)
             .lock()
             .unwrap()
             .mailing_lists

@@ -303,6 +303,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "eve-esi"
+version = "0.1.0"
+dependencies = [
+ "eve-db",
+ "eve-destiny",
+ "eve-dogma",
+ "eve-machonet",
+ "eve-proto",
+ "eve-sde",
+ "eve-server",
+ "eve-testkit",
+ "glam",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "eve-machonet"
 version = "0.1.0"
 dependencies = [
@@ -336,6 +357,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "eve-db",
+ "eve-esi",
  "eve-machonet",
  "eve-proto",
  "eve-server",
@@ -400,6 +422,7 @@ dependencies = [
  "anyhow",
  "eve-db",
  "eve-destiny",
+ "eve-esi",
  "eve-machonet",
  "eve-proto",
  "eve-quasar-grpc",
@@ -421,6 +444,7 @@ dependencies = [
  "eve-db",
  "eve-destiny",
  "eve-dogma",
+ "eve-esi",
  "eve-machonet",
  "eve-proto",
  "eve-quasar-grpc",

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::cluster_macho_misc_services::{with_misc_state, OfferedLoadSlot};
 use eve_server::services::lp_store::{save_lp_store_offers, LPOffer};

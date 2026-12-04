@@ -1807,7 +1807,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, TrainedSkillRecord, T
 use eve_machonet::SessionState;
 use eve_proto::quasar::{encode_bytes_field, encode_string_field, encode_varint_field};
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use std::collections::HashMap;
 use std::sync::Arc;

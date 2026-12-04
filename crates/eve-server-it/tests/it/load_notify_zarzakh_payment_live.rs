@@ -9,7 +9,7 @@ use eve_db::{corp_roles::{ROLE_DIRECTOR, ROLE_STATION_MANAGER}, service_roles::R
 use eve_machonet::SessionState;
 use eve_proto::quasar::{encode_bytes_field, encode_string_field, encode_varint_field, DynamicValue, EvePublicNotice, EvePublicRequest, GoogleAny, GoogleTimestamp, QuasarDescriptorRegistry, WireMessage, TYPE_GOOGLEAPIS_PREFIX};
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::quasar_gateway::{STATUS_NOT_FOUND, STATUS_OK, STATUS_UNAUTHORIZED};
 use eve_server::router::ServerContext;
 use eve_server::services::quasar_payment_store_types::{register_user_payment_token, PaymentTokenRecord};

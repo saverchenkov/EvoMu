@@ -722,7 +722,7 @@ fn fleet_routes_machonet_notifications_db_sync_and_none_boundaries() {
 
     // 3. PUT /fleets/{id}: OnFleetMotdChanged + OnFleetOptionsChanged + sync_fleet_options_to_db
     {
-        let mut ex = ctx.fleet_extras.lock().unwrap();
+        let mut ex = crate::services::fleet_social::fleet_extras(&ctx).lock().unwrap();
         ex.voice_enabled.insert(1, true);
         ex.loot_logging.insert(1, true);
     }

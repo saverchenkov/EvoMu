@@ -23,7 +23,7 @@ pub struct MailHeaderMeta {
     pub to_character_ids: Vec<i64>,
 }
 
-pub(crate) fn record_mail_meta(
+pub fn record_mail_meta(
     ctx: &ServerContext,
     mid: i64,
     to_chars: &[i64],
@@ -56,7 +56,7 @@ pub(crate) use crate::services::notify_emitters_channel_events::{
 };
 
 /// `mailSvc.OnMailDeleted(messageIDs)`: the mail was deleted outside the client (ESI).
-pub(crate) fn emit_mail_deleted(ctx: &ServerContext, char_id: i64, message_ids: &[i64]) {
+pub fn emit_mail_deleted(ctx: &ServerContext, char_id: i64, message_ids: &[i64]) {
     ctx.emit_typed(
         NotificationTarget::Character(char_id),
         OnMailDeleted {
@@ -68,7 +68,7 @@ pub(crate) fn emit_mail_deleted(ctx: &ServerContext, char_id: i64, message_ids: 
 /// `mailSvc.OnMailUpdatedByExternal(messageIDs, is_read, new_label)`: read flag and/or label mask
 /// changed outside the client; `None` leaves that field alone, `new_label` is a label bitmask
 /// (the client applies it with `ReplaceLabels(messageIDs, new_label, notifyServer=False)`).
-pub(crate) fn emit_mail_updated_by_external(
+pub fn emit_mail_updated_by_external(
     ctx: &ServerContext,
     char_id: i64,
     message_ids: &[i64],
@@ -87,7 +87,7 @@ pub(crate) fn emit_mail_updated_by_external(
 
 /// `mailSvc.OnLabelsCreatedByExternal(label)`: unpacks `label.labelID`, `label.name`, `label.color`
 /// when a custom mail label is created via ESI `POST /characters/{character_id}/mail/labels`.
-pub(crate) fn emit_labels_created_by_external(
+pub fn emit_labels_created_by_external(
     ctx: &ServerContext,
     char_id: i64,
     label_id: i64,
@@ -156,7 +156,7 @@ pub(crate) fn emit_mailing_list_leave(ctx: &ServerContext, list_id: i64, kicked_
 
 /// `eveCalendarsvc.OnEventResponseByExternal(eventID, eventKV, response)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_event_response_by_external(
+pub fn emit_event_response_by_external(
     ctx: &ServerContext,
     char_id: i64,
     event_id: i64,
@@ -579,6 +579,32 @@ pub fn check_mails_authorized(
         return true;
     }
     mids.iter().all(|&mid| is_mail_authorized(ctx, snap, mid, char_id))
+}
+
+/// Cross-crate helper for `eve-esi` mail send notification without widening internal `SentMail`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn emit_esi_mail_sent(
+    ctx: &ServerContext,
+    message_id: i64,
+    sender_id: i64,
+    to_character_ids: &[i64],
+    to_list_id: Option<i64>,
+    to_corp_or_alliance_id: Option<i64>,
+    title: &str,
+    status_mask: i64,
+    recipients: &[i64],
+) {
+    let sent = SentMail {
+        message_id,
+        sender_id,
+        to_character_ids,
+        to_list_id,
+        to_corp_or_alliance_id,
+        title,
+        status_mask,
+    };
+    emit_mail_sent(ctx, &sent, recipients);
 }
 
 #[cfg(test)]

@@ -215,6 +215,16 @@ mod tests {
         assert_eq!(missing.status_code, 404);
     }
 
+    fn default_esi_stub(_ctx: &Arc<ServerContext>, req: &EsiHttpRequest) -> EsiHttpResponse {
+        let mut headers = HashMap::new();
+        headers.insert("X-Default-Handler".to_string(), req.raw_target.clone());
+        EsiHttpResponse {
+            status_code: 200,
+            headers,
+            body: br#"{"status":"ok"}"#.to_vec(),
+        }
+    }
+
     #[test]
     fn weak_server_context_survives_handler_replacement_and_clearing() {
         let ctx = ServerContext::new();
@@ -222,7 +232,7 @@ mod tests {
 
         // Replacing the default handler (as `eve-server-bin` does during startup) must keep
         // previously downgraded weak handles valid rather than dropping the backing `Arc`.
-        let ctx = Arc::new(ctx.with_esi_http_handler(Some(crate::default_esi_http_handler())));
+        let ctx = Arc::new(ctx.with_esi_http_handler(Some(Arc::new(EsiHttpDelegate(default_esi_stub)))));
         let upgraded_default = weak
             .upgrade()
             .expect("weak ServerContext must still upgrade after with_esi_http_handler");

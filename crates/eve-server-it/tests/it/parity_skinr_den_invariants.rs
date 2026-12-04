@@ -24,7 +24,7 @@ use eve_proto::quasar::{
     encode_bytes_field, encode_string_field, encode_varint_field, WireMessage,
 };
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::quasar_gateway::STATUS_OK;
 use eve_server::router::ServerContext;
 use eve_server::services::quasar_cosmetics_market::PARAGON_CORP_ID;

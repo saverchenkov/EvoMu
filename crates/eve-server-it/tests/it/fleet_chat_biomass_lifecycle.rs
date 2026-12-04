@@ -13,8 +13,8 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_server::esi::char_social_mail_routes::dispatch_char_social_mail_route;
-use eve_server::esi::char_social_routes::dispatch_char_social_route;
+use eve_esi::esi::char_social_mail_routes::dispatch_char_social_mail_route;
+use eve_esi::esi::char_social_routes::dispatch_char_social_route;
 use eve_server::router::{cache_notifications::PendingMachoNotification, ServerContext};
 use eve_server::services::{
     account_services::set_subscription_expiry,

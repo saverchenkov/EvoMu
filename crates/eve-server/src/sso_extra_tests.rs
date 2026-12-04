@@ -437,7 +437,9 @@ async fn test_sso_tcp_empty_eof_oversized_headers_and_bug_attachment_limit() {
 
 #[tokio::test]
 async fn test_sso_esi_delegation_authorize_edge_branches_and_tcp_100_continue_body_timeout() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(
+        ServerContext::new().with_esi_http_handler(Some(super::sso_tests::mock_esi_delegation_handler())),
+    );
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let (verifier, challenge) = test_pkce_pair();
     let empty_hdrs = HashMap::new();
@@ -472,8 +474,10 @@ async fn test_sso_esi_delegation_authorize_edge_branches_and_tcp_100_continue_bo
         handle_http_request_with_ctx(&ctx, "GET", "/v1/does_not_exist_endpoint", &empty_hdrs, b"");
     assert_eq!(r_esi_404.status_code, 404);
 
-    // Switching ServerContext swaps the cached EsiRouter cleanly
-    let ctx2 = Arc::new(ServerContext::new());
+    // Switching ServerContext swaps the delegated handler cleanly
+    let ctx2 = Arc::new(
+        ServerContext::new().with_esi_http_handler(Some(super::sso_tests::mock_esi_delegation_handler())),
+    );
     let r_ctx2 = handle_http_request_with_ctx(&ctx2, "GET", "/latest/status", &empty_hdrs, b"");
     assert_eq!(r_ctx2.status_code, 200);
 

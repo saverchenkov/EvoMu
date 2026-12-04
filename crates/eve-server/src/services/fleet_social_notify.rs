@@ -19,8 +19,9 @@ pub use crate::services::notify_emitters_fleet_combat::{
     remove_character_from_all_fleets, remove_character_from_fleet, sync_fleet_join_requests_to_db,
     sync_fleet_watchlist_to_db, FLEET_DISCONNECT_GRACE_SECS, FLEET_INVITE_EXPIRY_SECS,
 };
-pub(crate) use crate::services::notify_emitters_fleet_combat::{
-    emit_fleet_member_removed, emit_leave, emit_member_changed, member_opt_outs, options_keyval,
+pub(crate) use crate::services::notify_emitters_fleet_combat::{emit_leave, member_opt_outs};
+pub use crate::services::notify_emitters_fleet_combat::{
+    emit_fleet_member_removed, emit_member_changed, options_keyval,
 };
 
 /// Expires pending fleet invitations (`>= 120s`) and disconnected fleet members (`>= 120s`).
@@ -105,7 +106,7 @@ pub(crate) fn emit_join(ctx: &ServerContext, fleet_id: i64, char_id: i64) {
 }
 
 /// `FleetSvc.OnFleetOptionsChanged(oldOptions, options)` to the whole fleet.
-pub(crate) fn emit_options_changed(ctx: &ServerContext, fleet_id: i64, old: PyRep, new: PyRep) {
+pub fn emit_options_changed(ctx: &ServerContext, fleet_id: i64, old: PyRep, new: PyRep) {
     ctx.emit_typed(
         NotificationTarget::Fleet(fleet_id),
         OnFleetOptionsChanged {
@@ -117,7 +118,7 @@ pub(crate) fn emit_options_changed(ctx: &ServerContext, fleet_id: i64, old: PyRe
 
 /// `FleetSvc.OnFleetMotdChanged(motd, reloadMotd)`; `reloadMotd` makes the client push the text into
 /// the fleet chat window (`SetMotd`).
-pub(crate) fn emit_motd(ctx: &ServerContext, target: NotificationTarget, motd: &str, reload: bool) {
+pub fn emit_motd(ctx: &ServerContext, target: NotificationTarget, motd: &str, reload: bool) {
     let notif = OnFleetMotdChanged {
         motd: motd.to_string(),
         reload_motd: reload,
@@ -155,7 +156,7 @@ pub fn is_character_online_for_fleet(ctx: &ServerContext, char_id: i64) -> bool 
     crate::services::character_contacts::is_character_online(ctx, char_id)
 }
 
-pub(crate) fn emit_fleet_session_cleared(
+pub fn emit_fleet_session_cleared(
     ctx: &ServerContext,
     fleet_id: i64,
     target_id: i64,

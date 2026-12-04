@@ -8,7 +8,7 @@ use eve_proto::quasar::{
     GoogleAny, GoogleTimestamp, QuasarMessage, TYPE_GOOGLEAPIS_PREFIX,
 };
 use eve_proto::PyRep;
-use eve_server::esi::{send_raw_esi_request, EsiHttpRequest, EsiServer};
+use eve_esi::esi::{send_raw_esi_request, EsiHttpRequest, EsiServer};
 use eve_server::quasar_gateway::STATUS_OK;
 use eve_server::router::ServerContext;
 use std::collections::HashMap;

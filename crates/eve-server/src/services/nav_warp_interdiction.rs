@@ -18,13 +18,13 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
-pub(crate) type JumpAdjacencyMap = HashMap<u32, Vec<u32>>;
+pub type JumpAdjacencyMap = HashMap<u32, Vec<u32>>;
 
 struct CachedJumpAdjacency(Arc<JumpAdjacencyMap>);
 
 /// Builds and caches the sorted stargate jump adjacency map on `ctx.sde` using
 /// `SdeRegistry::get_or_init_derived` (zero process-global state).
-pub(crate) fn cached_base_jump_adjacency(ctx: &ServerContext) -> Arc<JumpAdjacencyMap> {
+pub fn cached_base_jump_adjacency(ctx: &ServerContext) -> Arc<JumpAdjacencyMap> {
     ctx.sde
         .get_or_init_derived::<CachedJumpAdjacency>(|| {
             let mut adj: JumpAdjacencyMap = HashMap::new();

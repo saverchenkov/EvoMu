@@ -464,9 +464,9 @@ fn test_b35_esi_localization_fsd_accept_language() {
     let main_bundle = ctx.sde.load_localization_main().expect("load_localization_main");
     assert_eq!(main_bundle.labels.len(), 32_801);
     assert_eq!(main_bundle.languages.len(), 9);
-    let router = eve_server::esi::EsiRouter::new(std::sync::Arc::clone(&ctx));
+    let router = eve_esi::esi::EsiRouter::new(std::sync::Arc::clone(&ctx));
 
-    let req_en = eve_server::esi::EsiHttpRequest::new("GET", "/v1/universe/types/587/")
+    let req_en = eve_esi::esi::EsiHttpRequest::new("GET", "/v1/universe/types/587/")
         .with_header("Accept-Language", "en-us");
     let resp_en = router.handle_request(&req_en);
     assert_eq!(resp_en.status_code, 200);
@@ -475,7 +475,7 @@ fn test_b35_esi_localization_fsd_accept_language() {
     assert_eq!(en_json["name"].as_str(), Some("Rifter"));
 
     for lang in ["de", "es", "fr", "ja", "ko", "ru", "zh"] {
-        let req_type = eve_server::esi::EsiHttpRequest::new(
+        let req_type = eve_esi::esi::EsiHttpRequest::new(
             "GET",
             &format!("/v1/universe/types/587/?language={lang}"),
         );
@@ -488,7 +488,7 @@ fn test_b35_esi_localization_fsd_accept_language() {
         assert_eq!(type_json["name"].as_str(), Some(expected_type.as_str()));
         assert_eq!(type_json["description"].as_str(), Some(expected_desc.as_str()));
 
-        let req_grp = eve_server::esi::EsiHttpRequest::new("GET", "/v1/universe/groups/25/")
+        let req_grp = eve_esi::esi::EsiHttpRequest::new("GET", "/v1/universe/groups/25/")
             .with_header("Accept-Language", lang);
         let resp_grp = router.handle_request(&req_grp);
         assert_eq!(resp_grp.status_code, 200);
@@ -496,7 +496,7 @@ fn test_b35_esi_localization_fsd_accept_language() {
         let expected_grp = ctx.sde.localized_group_name(lang, 25).expect("localized group 25");
         assert_eq!(grp_json["name"].as_str(), Some(expected_grp.as_str()));
 
-        let req_cat = eve_server::esi::EsiHttpRequest::new("GET", "/v1/universe/categories/6/")
+        let req_cat = eve_esi::esi::EsiHttpRequest::new("GET", "/v1/universe/categories/6/")
             .with_header("Accept-Language", lang);
         let resp_cat = router.handle_request(&req_cat);
         assert_eq!(resp_cat.status_code, 200);
@@ -505,7 +505,7 @@ fn test_b35_esi_localization_fsd_accept_language() {
         let expected_cat = ctx.sde.localized_category_name(lang, 6).expect("localized category 6");
         assert_eq!(cat_json["name"].as_str(), Some(expected_cat.as_str()));
 
-        let req_mg = eve_server::esi::EsiHttpRequest::new("GET", "/v1/markets/groups/4/")
+        let req_mg = eve_esi::esi::EsiHttpRequest::new("GET", "/v1/markets/groups/4/")
             .with_header("Accept-Language", lang);
         let resp_mg = router.handle_request(&req_mg);
         assert_eq!(resp_mg.status_code, 200);

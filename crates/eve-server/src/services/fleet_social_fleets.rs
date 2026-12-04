@@ -28,7 +28,7 @@ pub(crate) struct FleetAdvertState {
 pub(crate) use eve_db::FleetSetupRecord;
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FleetExtrasState {
+pub struct FleetExtrasState {
     pub(crate) fleet_names: HashMap<i64, String>,
     pub(crate) max_sizes: HashMap<i64, u16>,
     pub(crate) auto_join_squads: HashMap<i64, Option<i64>>,
@@ -44,14 +44,22 @@ pub(crate) struct FleetExtrasState {
     pub(crate) options: HashMap<i64, PyRep>,
     pub(crate) wing_squad_hierarchy: HashMap<i64, (Vec<i64>, Vec<i64>)>,
     pub(crate) join_requests: HashMap<i64, HashSet<i64>>,
-    pub(crate) voice_enabled: HashMap<i64, bool>,
-    pub(crate) loot_logging: HashMap<i64, bool>,
+    pub voice_enabled: HashMap<i64, bool>,
+    pub loot_logging: HashMap<i64, bool>,
     pub(crate) watchlist_loaded: bool,
     pub(crate) saved_setups: HashMap<i64, HashMap<String, FleetSetupRecord>>,
     pub(crate) stored_formations: HashMap<i64, (i64, f64, f64)>,
     pub(crate) broadcast_filters: HashMap<i64, HashSet<String>>,
     pub(crate) last_broadcast: HashMap<i64, (u64, String, i64, i64, Option<i64>)>,
     pub(crate) broadcast_history: HashMap<i64, Vec<(u64, i64, String, i64, Option<i64>, Option<i64>)>>,
+}
+
+/// Cross-crate accessor for `eve-esi` tests without adding `runtime -> social` layer edges.
+#[doc(hidden)]
+pub fn fleet_extras(
+    ctx: &ServerContext,
+) -> &eve_db::lock_rank::RankedMutex<FleetExtrasState, { eve_db::lock_rank::RANK_LEAF }> {
+    &ctx.fleet_extras
 }
 
 /// The fleet holding a pending invite for `char_id`; `hint` (a fleetID argument) wins when it matches.
