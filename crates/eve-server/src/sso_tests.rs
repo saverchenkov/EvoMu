@@ -87,6 +87,61 @@ pub(super) fn pkce_challenge_s256(verifier: &str) -> String {
     eve_db::base64url_encode_no_pad(&sha256_digest(verifier.as_bytes()))
 }
 
+pub(super) fn mock_esi_delegation_handler() -> Arc<dyn crate::router::esi_http::EsiHttpHandler> {
+    use crate::router::esi_http::{EsiHttpDelegate, EsiHttpRequest, EsiHttpResponse};
+    fn handle(ctx: &Arc<ServerContext>, req: &EsiHttpRequest) -> EsiHttpResponse {
+        let mut headers = HashMap::new();
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        headers.insert("Content-Length".to_string(), "2".to_string());
+        if req.raw_target.contains("datasource=invalid") {
+            let seq = ctx.esi_state.sso_router_state.next_request_seq();
+            let remain = 100u64.saturating_sub(seq).to_string();
+            headers.insert("X-Esi-Error-Limit-Remain".to_string(), remain);
+            headers.insert("X-Esi-Request-Id".to_string(), format!("evomu-esi-{seq:08}"));
+            return EsiHttpResponse {
+                status_code: 400,
+                headers,
+                body: br#"{"error":"invalid datasource"}"#.to_vec(),
+            };
+        }
+        if req.raw_target.contains("page=0") {
+            return EsiHttpResponse {
+                status_code: 400,
+                headers,
+                body: br#"{"error":"bad page"}"#.to_vec(),
+            };
+        }
+        if req.raw_target.contains("/wallet") {
+            return EsiHttpResponse {
+                status_code: 401,
+                headers,
+                body: br#"{"error":"unauthorized"}"#.to_vec(),
+            };
+        }
+        let path = req.raw_target.split('?').next().unwrap_or(&req.raw_target);
+        if matches!(path, "/latest/status" | "/latest/status/" | "/v1/status" | "/v1/status/") {
+            if req.method == "GET" {
+                return EsiHttpResponse {
+                    status_code: 200,
+                    headers,
+                    body: br#"{"players":1}"#.to_vec(),
+                };
+            }
+            return EsiHttpResponse {
+                status_code: 405,
+                headers,
+                body: br#"{"error":"method not allowed"}"#.to_vec(),
+            };
+        }
+        EsiHttpResponse {
+            status_code: 404,
+            headers,
+            body: br#"{"error":"not found"}"#.to_vec(),
+        }
+    }
+    Arc::new(EsiHttpDelegate(handle))
+}
+
 pub(super) fn encode_base64_std(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

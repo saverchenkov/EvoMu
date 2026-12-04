@@ -7,7 +7,7 @@ use eve_db::{
     CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents, JumpCloneRecord,
     SkillQueueEntry, UpwellStructureRecord,
 };
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -472,7 +472,7 @@ async fn test_esi4_character_clones_skills_location_fittings_assets_wallet_loyal
         .as_str()
         .expect("jump_fatigue_expire_date");
     let cooldown_iso =
-        eve_server::esi::sample_routes::format_iso8601_utc(jump_cooldown_until_unix);
+        eve_esi::esi::sample_routes::format_iso8601_utc(jump_cooldown_until_unix);
     assert_eq!(
         last_update_date, last_jump_date,
         "last_update_date must be the jump timestamp, never jump_cooldown_until_unix"
@@ -508,7 +508,7 @@ async fn test_esi4_character_clones_skills_location_fittings_assets_wallet_loyal
     );
     assert_ne!(
         fatigue_zero["last_update_date"],
-        json!(eve_server::esi::sample_routes::format_iso8601_utc(
+        json!(eve_esi::esi::sample_routes::format_iso8601_utc(
             now + 900
         )),
         "last_update_date must NEVER equal jump_cooldown_until_unix"
@@ -1029,7 +1029,7 @@ async fn test_esi4_character_clones_skills_location_fittings_assets_wallet_loyal
         .unwrap()
         .entry(90_000_002)
         .or_default()
-        .push(eve_server::esi::runtime_state::EsiContactEntry {
+        .push(eve_esi::esi::runtime_state::EsiContactEntry {
             contact_id: 90_000_001,
             contact_type: "character".to_string(),
             standing: 5.0,

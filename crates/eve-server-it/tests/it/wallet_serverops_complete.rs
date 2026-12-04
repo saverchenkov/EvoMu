@@ -4,7 +4,7 @@ use crate::common;
 use eve_db::{IskCents, MarketOrderRecord, TrainedSkillRecord, TypeId};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::collections::HashMap;

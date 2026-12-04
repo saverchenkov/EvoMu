@@ -514,8 +514,8 @@ async fn achievements_cat5_and_live_daily_damage_ships_capsuleer_vs_npc() {
         .strip_prefix("http://127.0.0.1:26004")
         .expect("local CDN HTTP URL");
 
-    let esi = eve_server::esi::EsiRouter::new(Arc::clone(&ctx));
-    let fb_resp = esi.handle_request(&eve_server::esi::EsiHttpRequest::new("GET", cdn_path));
+    let esi = eve_esi::esi::EsiRouter::new(Arc::clone(&ctx));
+    let fb_resp = esi.handle_request(&eve_esi::esi::EsiHttpRequest::new("GET", cdn_path));
     assert_eq!(fb_resp.status_code, 200, "CDN FlatBuffer route failed for {cdn_path}");
     let fb = &fb_resp.body;
     assert!(fb.len() >= 12 && &fb[4..8] == b"ACHV", "expected ACHV FlatBuffer header");

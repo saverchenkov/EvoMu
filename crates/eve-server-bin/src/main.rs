@@ -41,6 +41,7 @@ const MAX_XMPP_STANZA_BYTES: usize = 64 * 1024;
 const DEFAULT_TRACING_INFO_TARGETS: &[&str] = &[
     "eve_server",
     "eve_quasar_grpc",
+    "eve_esi",
     "eve_destiny",
 ];
 
@@ -119,7 +120,7 @@ async fn run_server(boot_start: std::time::Instant) -> Result<()> {
             static_data.quasar_descriptors,
         )
         .map_err(|e| anyhow::anyhow!(e))?
-        .with_esi_http_handler(Some(eve_server::default_esi_http_handler())),
+        .with_esi_http_handler(Some(eve_esi::default_esi_http_handler())),
     );
     ctx.db.set_host_wiki_pve_catalog_autoload(true);
     let _ = eve_server::services::pve_dungeon_content::get_active_wiki_pve_catalog(&ctx);
@@ -2077,7 +2078,10 @@ mod tests {
         assert_eq!(env!("CARGO_CRATE_NAME"), "eve_server");
         assert!(DEFAULT_TRACING_INFO_TARGETS.contains(&env!("CARGO_CRATE_NAME")));
         let directive = default_tracing_env_filter_directive();
-        assert_eq!(directive, "eve_server=info,eve_quasar_grpc=info,eve_destiny=info");
+        assert_eq!(
+            directive,
+            "eve_server=info,eve_quasar_grpc=info,eve_esi=info,eve_destiny=info"
+        );
         let filter = tracing_subscriber::EnvFilter::try_new(&directive)
             .expect("default tracing EnvFilter directive must parse cleanly");
 
@@ -2090,6 +2094,7 @@ mod tests {
             tracing::info!("bin_target_visible");
             tracing::info!(target: "eve_server::startup", "server_target_visible");
             tracing::info!(target: "eve_quasar_grpc::quasar_grpc", "quasar_grpc_target_visible");
+            tracing::info!(target: "eve_esi::esi", "esi_target_visible");
             tracing::info!(target: "eve_destiny::ballpark", "destiny_target_visible");
             tracing::info!(target: "unrelated_noisy_crate", "unrelated_filtered_out");
         });
@@ -2098,6 +2103,7 @@ mod tests {
         assert!(rendered.iter().any(|m| m.contains("bin_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("server_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("quasar_grpc_target_visible")));
+        assert!(rendered.iter().any(|m| m.contains("esi_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("destiny_target_visible")));
         assert!(!rendered.iter().any(|m| m.contains("unrelated_filtered_out")));
     }

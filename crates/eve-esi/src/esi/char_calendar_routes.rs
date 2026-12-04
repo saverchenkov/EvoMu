@@ -50,7 +50,7 @@ fn load_calendar_events_from_game_state(
     snap: &eve_db::WorldStateSnapshot,
 ) -> (HashMap<i64, UnifiedCalendarEvent>, HashMap<(i64, i64), String>) {
     let mut merged = snap.calendar_events.as_inner().clone();
-    if let Ok(s) = ctx.social_extras.lock() {
+    if let Ok(s) = crate::services::fleet_social::social_extras(ctx).lock() {
         for (&eid, ev) in &s.calendar_events {
             // Preserve DB-authoritative soft-deletes (e.g. cancelled automated moon extraction events)
             // even if `social_extras` previously hydrated an earlier non-deleted copy.

@@ -21,7 +21,11 @@ use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
 
 pub(crate) use crate::services::agents_missions::agents_missions_warp::{
-    effective_char_corp_and_alliance, folder_access_level, is_in_access_group, AccessLevel,
+    effective_char_corp_and_alliance, is_in_access_group,
+};
+#[doc(hidden)]
+pub use crate::services::agents_missions::agents_missions_warp::{
+    folder_access_level, AccessLevel,
 };
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};

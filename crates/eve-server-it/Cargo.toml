@@ -8,13 +8,14 @@ autotests = false
 
 [features]
 default = []
-lock-rank = ["eve-server/lock-rank", "eve-quasar-grpc/lock-rank"]
+lock-rank = ["eve-server/lock-rank", "eve-quasar-grpc/lock-rank", "eve-esi/lock-rank"]
 
 [dev-dependencies]
 eve-proto = { path = "../eve-proto", features = ["testkit"] }
 eve-db = { path = "../eve-db", features = ["demo-seed", "testkit"] }
 eve-server = { path = "../eve-server", features = ["demo-seed", "testkit"] }
 eve-quasar-grpc = { path = "../eve-quasar-grpc", features = ["demo-seed", "testkit"] }
+eve-esi = { path = "../eve-esi", features = ["demo-seed", "testkit"] }
 eve-testkit = { path = "../eve-testkit" }
 eve-machonet = { path = "../eve-machonet" }
 eve-sde = { path = "../eve-sde" }

@@ -26,7 +26,7 @@ use eve_db::corp_roles;
 use eve_machonet::SessionState;
 use eve_proto::quasar::{encode_bytes_field, encode_varint_field};
 use eve_proto::PyRep;
-use eve_server::esi::{EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::quasar_gateway::STATUS_FORBIDDEN;
 use eve_server::router::ServerContext;
 use eve_server::services::mission_fixture;

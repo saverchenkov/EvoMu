@@ -155,7 +155,7 @@ async fn test_xmpp_chat_mgr_and_macho_net() {
         .unwrap()
         .entry(PILOT_2)
         .or_default()
-        .push(eve_server::esi::runtime_state::EsiContactEntry {
+        .push(eve_esi::esi::runtime_state::EsiContactEntry {
             contact_id: PILOT_1,
             contact_type: "character".into(),
             standing: 0.0,

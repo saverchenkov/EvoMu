@@ -72,6 +72,7 @@ fn live_workspace_scan_matches_process_global_ratchet_cleanly() {
             "eve-db".to_string(),
             "eve-destiny".to_string(),
             "eve-dogma".to_string(),
+            "eve-esi".to_string(),
             "eve-machonet".to_string(),
             "eve-proto".to_string(),
             "eve-quasar-grpc".to_string(),

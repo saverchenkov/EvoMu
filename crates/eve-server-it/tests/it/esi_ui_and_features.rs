@@ -13,7 +13,7 @@ use eve_db::{
     UpwellStructureRecord,
 };
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};

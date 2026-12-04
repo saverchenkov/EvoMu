@@ -13,8 +13,8 @@ use eve_db::{
     AllianceRecord, ContractRecord, CorporationRecord, FleetRecord, InventoryFlag,
     InventoryItemRecord, IskCents, MailRecord, SavedFittingRecord, WarRecord,
 };
-use eve_server::esi::openapi::{validate_value_against_schema, OpenApiSpec};
-use eve_server::esi::{
+use eve_esi::esi::openapi::{validate_value_against_schema, OpenApiSpec};
+use eve_esi::esi::{
     compute_etag, if_none_match_matches, send_raw_esi_request, EsiHttpRequest, EsiHttpResponse,
     EsiRouter, EsiServer,
 };

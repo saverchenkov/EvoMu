@@ -68,7 +68,7 @@ pub(crate) fn emit_leave(ctx: &ServerContext, fleet_id: i64, char_id: i64) {
 /// `FleetSvc.OnFleetMemberChanged(charID, fleetID, oldWingID, oldSquadID, oldRole, oldJob,
 /// oldMemberOptOuts, newWingID, newSquadID, newRole, newJob, newMemberOptOuts, isOnlyMember)`.
 /// The client never reads `isOnlyMember`; DERIVED: sent as "this member is the fleet's only member".
-pub(crate) fn emit_member_changed(
+pub fn emit_member_changed(
     ctx: &ServerContext,
     fleet_id: i64,
     old: &FleetMemberRecord,
@@ -111,7 +111,7 @@ pub fn sync_fleet_watchlist_to_db(ctx: &ServerContext) {
 
 /// Persists fleet join/watchlist DB state and emits notifications after
 /// [`crate::domain::fleets::remove_character_from_fleet_domain`].
-pub(crate) fn emit_fleet_member_removed(
+pub fn emit_fleet_member_removed(
     ctx: &ServerContext,
     outcome: &crate::domain::fleets::RemoveFleetMemberOutcome,
 ) {
@@ -507,7 +507,7 @@ pub fn emit_ship_death(ctx: &ServerContext, char_id: i64) {
 }
 
 /// Fleet options as `FleetSvc.Clear` initialises them: `KeyVal(isFreeMove, isRegistered, autoJoinSquadID)`.
-pub(crate) fn options_keyval(free_move: bool, registered: bool, auto_join: Option<i64>) -> PyRep {
+pub fn options_keyval(free_move: bool, registered: bool, auto_join: Option<i64>) -> PyRep {
     PyRep::keyval([
         ("isFreeMove", PyRep::Bool(free_move)),
         ("isRegistered", PyRep::Bool(registered)),

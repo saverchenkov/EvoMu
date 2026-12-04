@@ -70,7 +70,7 @@ pub(super) async fn rpc(ctx: &ServerContext, sess: &mut SessionState, service: &
 
 pub(super) fn esi_get(ctx: &ServerContext, pattern: &str, params: &[(&str, i64)]) -> Value {
     let pp: HashMap<String, String> = params.iter().map(|(k, v)| ((*k).to_string(), v.to_string())).collect();
-    let res = eve_server::esi::sample_routes::dispatch_operation(ctx, ctx.now_unix(), "GET", pattern, &pp, &HashMap::new(), None, 1, &[]);
+    let res = eve_esi::esi::sample_routes::dispatch_operation(ctx, ctx.now_unix(), "GET", pattern, &pp, &HashMap::new(), None, 1, &[]);
     assert_eq!(res.status_code, 200, "ESI GET {pattern} failed: {res:?}");
     res.body.expect("ESI JSON body")
 }
@@ -508,7 +508,7 @@ async fn test_d6_crimewatch_timers_and_combat_crimewatch_persist_lazy_expire_and
 
         ctx2.db.with_snapshot(|s| {
             let st = &s.structures[&1_000_000_700_001];
-            assert!(!eve_server::esi::universe_routes::character_has_structure_acl_access(s, PILOT, st));
+            assert!(!eve_esi::esi::universe_routes::character_has_structure_acl_access(s, PILOT, st));
             assert_eq!(s.combat_crimewatch_state.drone_settings.get(&PILOT), Some(&(true, true)));
             assert_eq!(s.combat_crimewatch_state.player_bounty_pool.get(&OTHER).copied(), Some(5_000_000.0));
             assert!(s.combat_crimewatch_state.kill_right_expires_unix.values().any(|&exp| exp == t0 + 30 * 86_400));

@@ -9,8 +9,8 @@ use eve_db::{
     CorporationRecord, InventoryFlag, IskCents, KillmailRecord, SavedFittingRecord, WarRecord,
 };
 use eve_proto::PyRep;
-use eve_server::esi::sample_routes::compute_killmail_hash;
-use eve_server::esi::{EsiHttpRequest, EsiHttpResponse, EsiRouter, OpenApiSpec};
+use eve_esi::esi::sample_routes::compute_killmail_hash;
+use eve_esi::esi::{EsiHttpRequest, EsiHttpResponse, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -516,11 +516,11 @@ async fn test_esi_war_killmails_pagination_caching_and_world_state() {
     let now = ctx.now_unix();
     assert_eq!(
         p1.header("Last-Modified").unwrap(),
-        eve_server::esi::format_http_date(now)
+        eve_esi::esi::format_http_date(now)
     );
     assert_eq!(
         p1.header("Expires").unwrap(),
-        eve_server::esi::format_http_date(now + 3600)
+        eve_esi::esi::format_http_date(now + 3600)
     );
 
     // Page 2: the single oldest kill; page 3 is a 404 Error; malformed page is a 400 Error.

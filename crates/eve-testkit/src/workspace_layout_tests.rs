@@ -680,10 +680,10 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
     let server_src = server_dir.join("src");
     let server_services = server_src.join("services");
 
-    // Multi-crate scan covers `eve-server` + `eve-server-bin` (1 file) + `eve-quasar-grpc` (3 prod files).
+    // Multi-crate scan covers `eve-server` + `eve-server-bin` (1 prod file) + `eve-quasar-grpc` (3 prod files) + `eve-esi` (20 prod files).
     let arch_single = crate::arch_debt_ratchet::scan_arch_debt_in_dir(&server_src).unwrap();
     let arch_ws = crate::arch_debt_ratchet::scan_arch_debt_in_workspace(&root).unwrap();
-    assert_eq!(arch_ws.scanned_files, arch_single.scanned_files + 4);
+    assert_eq!(arch_ws.scanned_files, arch_single.scanned_files + 24);
     for (pat, single_rep) in &arch_single.patterns {
         let ws_rep = arch_ws
             .patterns
@@ -693,7 +693,9 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
             .per_file
             .iter()
             .filter(|(k, _)| {
-                !k.starts_with("crates/eve-server-bin/") && !k.starts_with("crates/eve-quasar-grpc/")
+                !k.starts_with("crates/eve-server-bin/")
+                    && !k.starts_with("crates/eve-quasar-grpc/")
+                    && !k.starts_with("crates/eve-esi/")
             })
             .map(|(k, &v)| (k.clone(), v))
             .collect();
@@ -717,18 +719,84 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
         Some(1),
         "workspace arch_debt scan must cover moved crates/eve-quasar-grpc/src/quasar_grpc/mod.rs"
     );
+    assert_eq!(
+        arch_ws
+            .patterns
+            .get("slash_command_prefix_parse")
+            .and_then(|r| r.per_file.get("crates/eve-esi/src/esi/router.rs"))
+            .copied(),
+        Some(4),
+        "workspace arch_debt scan must cover moved crates/eve-esi/src/esi/router.rs"
+    );
+
+    let is_moved_prod_key = |k: &str| {
+        k.starts_with("crates/eve-server-bin/")
+            || k.starts_with("crates/eve-quasar-grpc/")
+            || k.starts_with("crates/eve-esi/")
+    };
+    let filter_primary_nested =
+        |map: &BTreeMap<String, BTreeMap<String, usize>>| -> BTreeMap<String, BTreeMap<String, usize>> {
+            map.iter()
+                .map(|(rule, files)| {
+                    let kept: BTreeMap<String, usize> = files
+                        .iter()
+                        .filter(|(k, _)| !is_moved_prod_key(k))
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    (rule.clone(), kept)
+                })
+                .filter(|(_, files)| !files.is_empty())
+                .collect()
+        };
+    let filter_primary_lines =
+        |map: &BTreeMap<(String, String), Vec<usize>>| -> BTreeMap<(String, String), Vec<usize>> {
+            map.iter()
+                .filter(|((_, k), _)| !is_moved_prod_key(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
 
     let cls_single = crate::classification_ratchet::scan_server_src_dir(&server_src).unwrap();
     let cls_ws = crate::classification_ratchet::scan_workspace(&root).unwrap();
-    assert_eq!(cls_ws.files_scanned, cls_single.files_scanned + 4);
-    assert_eq!(cls_single.per_rule_files, cls_ws.per_rule_files);
-    assert_eq!(cls_single.lines_by_rule_file, cls_ws.lines_by_rule_file);
+    assert_eq!(cls_ws.files_scanned, cls_single.files_scanned + 24);
+    assert_eq!(
+        cls_single.per_rule_files,
+        filter_primary_nested(&cls_ws.per_rule_files)
+    );
+    assert_eq!(
+        cls_ws
+            .per_rule_files
+            .get("group_or_category_literal_cmp")
+            .and_then(|m| m.get("crates/eve-esi/src/esi/universe_routes.rs"))
+            .copied(),
+        Some(6),
+        "workspace classification scan must cover moved crates/eve-esi/src/esi/universe_routes.rs"
+    );
+    assert_eq!(
+        cls_single.lines_by_rule_file,
+        filter_primary_lines(&cls_ws.lines_by_rule_file)
+    );
 
     let walk_single = crate::full_table_walk_ratchet::scan_server_src_dir(&server_src).unwrap();
     let walk_ws = crate::full_table_walk_ratchet::scan_workspace(&root).unwrap();
-    assert_eq!(walk_ws.files_scanned, walk_single.files_scanned + 4);
-    assert_eq!(walk_single.per_rule_files, walk_ws.per_rule_files);
-    assert_eq!(walk_single.lines_by_rule_file, walk_ws.lines_by_rule_file);
+    assert_eq!(walk_ws.files_scanned, walk_single.files_scanned + 24);
+    assert_eq!(
+        walk_single.per_rule_files,
+        filter_primary_nested(&walk_ws.per_rule_files)
+    );
+    assert_eq!(
+        walk_ws
+            .per_rule_files
+            .get("character_table_walks")
+            .and_then(|m| m.get("crates/eve-esi/src/esi/fw_universe_routes.rs"))
+            .copied(),
+        Some(5),
+        "workspace full_table_walk scan must cover moved crates/eve-esi/src/esi/fw_universe_routes.rs"
+    );
+    assert_eq!(
+        walk_single.lines_by_rule_file,
+        filter_primary_lines(&walk_ws.lines_by_rule_file)
+    );
 
     let qty_single =
         crate::quantity_cast_ratchet::scan_services_dir_for_quantity_casts(&server_services)
@@ -747,7 +815,7 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
         .unwrap()
         .verify_workspace(&root)
         .unwrap();
-    assert_eq!(life_ws.scanned_files, life_single.scanned_files + 4);
+    assert_eq!(life_ws.scanned_files, life_single.scanned_files + 24);
     assert_eq!(life_single.rules, life_ws.rules);
 
     let notify_single = crate::notify_ratchet::scan_raw_notify_calls_in_dir(&server_src).unwrap();
@@ -766,9 +834,28 @@ fn live_workspace_single_crate_and_multicrate_server_ratchets_agree() {
         slash_ws.scanned_domain_modules
     );
     assert_eq!(
-        slash_single.domain_non_gm_caller_counts,
-        slash_ws.domain_non_gm_caller_counts
+        slash_single
+            .domain_non_gm_caller_counts
+            .keys()
+            .collect::<Vec<_>>(),
+        slash_ws
+            .domain_non_gm_caller_counts
+            .keys()
+            .collect::<Vec<_>>()
     );
+    for (module, &single_count) in &slash_single.domain_non_gm_caller_counts {
+        let ws_count = slash_ws.domain_non_gm_caller_counts[module];
+        assert!(
+            ws_count >= single_count,
+            "workspace slash guard lost non-GM caller count for domain::{module}: {ws_count} < {single_count}"
+        );
+    }
+    assert!(
+        slash_ws.domain_non_gm_caller_counts["mail"]
+            > slash_single.domain_non_gm_caller_counts["mail"],
+        "workspace slash guard must include extracted eve-esi domain::mail callers"
+    );
+    assert_eq!(slash_single.violations, slash_ws.violations);
 }
 
 #[test]
@@ -785,11 +872,11 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
     assert_eq!(layer_ws.layers, layer_single.layers);
     assert_eq!(
         layer_ws.production.files_scanned,
-        layer_single.production.files_scanned + 4
+        layer_single.production.files_scanned + 24
     );
     assert_eq!(
         layer_ws.test.files_scanned,
-        layer_single.test.files_scanned + 8
+        layer_single.test.files_scanned + 56
     );
     assert_eq!(
         layer_ws
@@ -809,6 +896,14 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
     );
     assert_eq!(
         layer_ws
+            .production
+            .file_layers
+            .get("crates/eve-esi/src/esi/router.rs")
+            .map(String::as_str),
+        Some("esi")
+    );
+    assert_eq!(
+        layer_ws
             .test
             .file_layers
             .get("crates/eve-server-bin/src/main_unit_tests.rs")
@@ -823,12 +918,22 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
             .map(String::as_str),
         Some("runtime")
     );
+    assert_eq!(
+        layer_ws
+            .test
+            .file_layers
+            .get("crates/eve-esi/src/esi/router_edges_tests.rs")
+            .map(String::as_str),
+        Some("esi")
+    );
     let prod_ws_primary: BTreeMap<String, usize> = layer_ws
         .production
         .per_file_wrong_direction
         .iter()
         .filter(|(k, _)| {
-            !k.starts_with("crates/eve-server-bin/") && !k.starts_with("crates/eve-quasar-grpc/")
+            !k.starts_with("crates/eve-server-bin/")
+                && !k.starts_with("crates/eve-quasar-grpc/")
+                && !k.starts_with("crates/eve-esi/")
         })
         .map(|(k, &v)| (k.clone(), v))
         .collect();
@@ -838,7 +943,9 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
         .per_file_wrong_direction
         .iter()
         .filter(|(k, _)| {
-            !k.starts_with("crates/eve-server-bin/") && !k.starts_with("crates/eve-quasar-grpc/")
+            !k.starts_with("crates/eve-server-bin/")
+                && !k.starts_with("crates/eve-quasar-grpc/")
+                && !k.starts_with("crates/eve-esi/")
         })
         .map(|(k, &v)| (k.clone(), v))
         .collect();

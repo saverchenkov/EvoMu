@@ -7,7 +7,7 @@
 use crate::common;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::station_structure::structure_lifecycle as life;
 use eve_server::world_seeder::seed_full_market_catalog;

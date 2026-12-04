@@ -390,7 +390,7 @@ fn r7_469_mail_enforces_blocklists_corp_alliance_permissions_and_cspa() {
         gov.restrict_corp_mails = true;
         snap.corp_governance.insert(corp_id, gov);
     });
-    ctx.social_extras.lock().unwrap().blocked.entry(stranger_id).or_default().insert(line_member_id);
+    crate::services::fleet_social::social_extras(&ctx).lock().unwrap().blocked.entry(stranger_id).or_default().insert(line_member_id);
 
     let router = EsiRouter::new(Arc::clone(&ctx));
     assert_eq!(

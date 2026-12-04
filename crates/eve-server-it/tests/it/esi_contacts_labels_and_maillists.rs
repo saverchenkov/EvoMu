@@ -14,7 +14,7 @@ use eve_db::{AllianceRecord, CorporationRecord, IskCents, WorldRepository};
 use eve_machonet::service_roles::ROLE_PLAYER_DEFAULT;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};

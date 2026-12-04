@@ -12,8 +12,8 @@ use eve_db::{
     CorpWalletDivisionRecord, CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents,
     StarbaseDetailSettings, StructureEsiTimerMeta, TrainedSkillRecord, UpwellStructureRecord,
 };
-use eve_server::esi::sample_routes::format_iso8601_utc;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::sample_routes::format_iso8601_utc;
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};

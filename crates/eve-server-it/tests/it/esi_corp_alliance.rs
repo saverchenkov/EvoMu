@@ -8,8 +8,8 @@ use eve_db::{
     AllianceRecord, CharacterLoginStats, CorporationRecord, InventoryFlag, InventoryItemRecord,
     IskCents,
 };
-use eve_server::esi::sample_routes::format_iso8601_utc;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::sample_routes::format_iso8601_utc;
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -647,8 +647,8 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::sample_routes::format_iso8601_utc;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::sample_routes::format_iso8601_utc;
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -1188,8 +1188,8 @@ use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::sample_routes::is_operation_implemented;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::sample_routes::is_operation_implemented;
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use glam::DVec3;
 use serde_json::{json, Value};

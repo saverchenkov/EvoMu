@@ -2479,7 +2479,7 @@ async fn test_feat_corporation_member_audit_e2e() {
 
     let mut pp = HashMap::new();
     pp.insert("corporation_id".to_string(), corp_id.to_string());
-    let esi_rsp = eve_server::esi::sample_routes::dispatch_operation(
+    let esi_rsp = eve_esi::esi::sample_routes::dispatch_operation(
         &ctx,
         ctx.now_unix(),
         "GET",

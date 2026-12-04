@@ -719,7 +719,17 @@ async fn system_actor_cycles_tackle_celestials_and_disruptors_comprehensive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn macho_listener_resolve_req_errors_session_change_and_sso_proxy() {
+    use crate::router::esi_http::{EsiHttpDelegate, EsiHttpRequest, EsiHttpResponse};
+    fn status_stub(_ctx: &Arc<ServerContext>, _req: &EsiHttpRequest) -> EsiHttpResponse {
+        EsiHttpResponse {
+            status_code: 200,
+            headers: HashMap::new(),
+            body: br#"{"players":1}"#.to_vec(),
+        }
+    }
+
     let ctx = fresh_ctx();
+    ctx.set_esi_http_handler(Some(Arc::new(EsiHttpDelegate(status_stub))));
     let token = mint_access_token(&ctx, 90_000_001);
 
     let mut auth_hdr = HashMap::new();

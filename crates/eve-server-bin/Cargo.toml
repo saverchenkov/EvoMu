@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 eve-db = { path = "../eve-db" }
+eve-esi = { path = "../eve-esi" }
 eve-machonet = { path = "../eve-machonet" }
 eve-proto = { path = "../eve-proto" }
 eve-quasar-grpc = { path = "../eve-quasar-grpc" }
@@ -24,9 +25,9 @@ tracing-subscriber.workspace = true
 
 [features]
 default = []
-demo-seed = ["eve-server/demo-seed", "eve-quasar-grpc/demo-seed", "eve-db/demo-seed"]
-lock-rank = ["eve-server/lock-rank", "eve-quasar-grpc/lock-rank", "eve-db/lock-rank"]
-testkit = ["eve-server/testkit", "eve-quasar-grpc/testkit"]
+demo-seed = ["eve-server/demo-seed", "eve-quasar-grpc/demo-seed", "eve-esi/demo-seed", "eve-db/demo-seed"]
+lock-rank = ["eve-server/lock-rank", "eve-quasar-grpc/lock-rank", "eve-esi/lock-rank", "eve-db/lock-rank"]
+testkit = ["eve-server/testkit", "eve-quasar-grpc/testkit", "eve-esi/testkit"]
 
 [dev-dependencies]
 eve-db = { path = "../eve-db", features = ["demo-seed", "testkit"] }

@@ -727,9 +727,6 @@ impl ServerContext {
         let cyno_portal_state =
             crate::services::inventory_fitting::fitting_cyno_portal::init_cyno_portal_slot(&db);
         let esi_state = Arc::new(crate::router::esi_runtime_state::EsiRuntimeState::new());
-        esi_state
-            .esi_http_handler
-            .set(Some(crate::default_esi_http_handler()));
         let ctx = Self {
             instance_id,
             sde,

@@ -158,7 +158,7 @@ pub(crate) fn is_in_access_group(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum AccessLevel {
+pub enum AccessLevel {
     None = 0,
     View = 1,
     Use = 2,
@@ -166,7 +166,7 @@ pub(crate) enum AccessLevel {
     Admin = 4,
 }
 
-pub(crate) fn folder_access_level(
+pub fn folder_access_level(
     snap: &WorldStateSnapshot,
     session: &SessionState,
     char_id: i64,

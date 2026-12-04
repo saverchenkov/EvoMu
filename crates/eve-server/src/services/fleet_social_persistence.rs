@@ -13,46 +13,46 @@ use eve_sde::classification::{classify_owner, OwnerKind};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MailingListState {
-    pub(crate) list_id: i64,
-    pub(crate) name: String,
-    pub(crate) owner_id: i64,
-    pub(crate) default_access: i64,
-    pub(crate) default_role: i64,
-    pub(crate) cost: i64,
-    pub(crate) members: HashMap<i64, i64>,
-    pub(crate) entity_access: HashMap<i64, i64>,
-    pub(crate) welcome_mail: Option<(String, String)>,
-    pub(crate) mail_ids: HashSet<i64>,
+pub struct MailingListState {
+    pub list_id: i64,
+    pub name: String,
+    pub owner_id: i64,
+    pub default_access: i64,
+    pub default_role: i64,
+    pub cost: i64,
+    pub members: HashMap<i64, i64>,
+    pub entity_access: HashMap<i64, i64>,
+    pub welcome_mail: Option<(String, String)>,
+    pub mail_ids: HashSet<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CalendarEventState {
-    pub(crate) event_id: i64,
-    pub(crate) owner_id: i64,
-    pub(crate) creator_id: i64,
-    pub(crate) event_date_time: i64,
-    pub(crate) duration: i64,
-    pub(crate) importance: i64,
-    pub(crate) title: String,
-    pub(crate) description: String,
-    pub(crate) _scope: String,
-    pub(crate) responses: HashMap<i64, i64>,
-    pub(crate) is_deleted: bool,
+pub struct CalendarEventState {
+    pub event_id: i64,
+    pub owner_id: i64,
+    pub creator_id: i64,
+    pub event_date_time: i64,
+    pub duration: i64,
+    pub importance: i64,
+    pub title: String,
+    pub description: String,
+    pub _scope: String,
+    pub responses: HashMap<i64, i64>,
+    pub is_deleted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SocialExtrasState {
+pub struct SocialExtrasState {
     pub(crate) next_id: i64,
     pub(crate) mailing_lists_seeded: bool,
     pub(crate) cspa_charges: HashMap<i64, IskCents>,
     pub(crate) trashed_mails: HashSet<(i64, i64)>,
-    pub(crate) mailing_lists: HashMap<i64, MailingListState>,
-    pub(crate) mail_headers_meta: HashMap<i64, crate::services::mail_notify::MailHeaderMeta>,
+    pub mailing_lists: HashMap<i64, MailingListState>,
+    pub mail_headers_meta: HashMap<i64, crate::services::mail_notify::MailHeaderMeta>,
     pub(crate) contacts: HashMap<i64, HashMap<i64, (f64, bool, u64)>>,
-    pub(crate) blocked: HashMap<i64, HashSet<i64>>,
+    pub blocked: HashMap<i64, HashSet<i64>>,
     pub(crate) char_notes: HashMap<(i64, i64), String>,
-    pub(crate) calendar_events: HashMap<i64, CalendarEventState>,
+    pub calendar_events: HashMap<i64, CalendarEventState>,
     pub(crate) muted_in_channel: HashMap<(String, i64), (u64, String)>,
     pub(crate) blocked_in_channel: HashMap<String, HashSet<i64>>,
     pub(crate) delayed_local_speakers: HashMap<String, HashSet<i64>>,
@@ -77,6 +77,14 @@ impl SocialExtrasState {
 pub(crate) fn with_social_state<R>(ctx: &ServerContext, f: impl FnOnce(&mut SocialExtrasState) -> R) -> R {
     let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut s)
+}
+
+/// Cross-crate accessor for `eve-esi` without adding `runtime -> social` layer edges.
+#[doc(hidden)]
+pub fn social_extras(
+    ctx: &ServerContext,
+) -> &eve_db::lock_rank::RankedMutex<SocialExtrasState, { eve_db::lock_rank::RANK_LEAF }> {
+    &ctx.social_extras
 }
 
 /// Records an authoritative corp/alliance/role sync target alongside the DB baseline at queue time
@@ -436,7 +444,7 @@ pub(crate) fn sync_calendar_events_to_db(ctx: &ServerContext) {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct CalendarEventResponseMeta {
+pub struct CalendarEventResponseMeta {
     pub owner_id: i64,
     pub event_date_time: i64,
     pub duration: i64,
@@ -444,7 +452,7 @@ pub(crate) struct CalendarEventResponseMeta {
     pub importance: i64,
 }
 
-pub(crate) fn update_calendar_response_from_esi(
+pub fn update_calendar_response_from_esi(
     ctx: &ServerContext,
     char_id: i64,
     event_id: i64,

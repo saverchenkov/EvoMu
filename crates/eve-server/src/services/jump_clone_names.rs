@@ -1186,7 +1186,7 @@ pub fn lookup_effective_attr_from_tuple(attrs: (f64, f64, f64, f64, f64), attr_i
 /// Preserves positive stored durations at vanilla `1.0x` so pre-seeded/test queues do not drift,
 /// while recomputing dynamically when `skill_training_multiplier != 1.0` so pre-existing queued
 /// entries reflect configured rate multipliers across queue displays, catch-up, and ticks.
-pub(crate) fn skill_queue_entry_duration_with_attrs(
+pub fn skill_queue_entry_duration_with_attrs(
     ctx: &ServerContext,
     type_id: u32,
     start_sp: f64,

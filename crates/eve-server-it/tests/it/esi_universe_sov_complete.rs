@@ -8,8 +8,8 @@
 use eve_db::{
     AllianceRecord, CorporationRecord, IskCents, SystemDynamicState, UpwellStructureRecord,
 };
-use eve_server::esi::sov_fw_routes::{activity_defense_multiplier, sov_structure_type_ids};
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::sov_fw_routes::{activity_defense_multiplier, sov_structure_type_ids};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -359,7 +359,7 @@ async fn test_esi_sovereignty_structures_reflect_live_sov_state() {
     // ADM from the live indices per the wiki table: 1.0 + 1.7 (mil 3) + 0.6 (ind 1) + 1.0 (strat 5).
     assert_eq!(activity_defense_multiplier(mil, ind, strat), 4.3);
     assert_eq!(a1["vulnerability_occupancy_level"], json!(4.3));
-    let fmt = eve_server::esi::sample_routes::format_iso8601_utc;
+    let fmt = eve_esi::esi::sample_routes::format_iso8601_utc;
     assert_eq!(a1["vulnerable_start_time"], json!(fmt(window.0)));
     assert_eq!(a1["vulnerable_end_time"], json!(fmt(window.1)));
     let b1 = after

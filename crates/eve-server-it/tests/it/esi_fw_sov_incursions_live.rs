@@ -8,7 +8,7 @@ use eve_db::InventoryFlag;
 use eve_destiny::DamageVector;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use eve_server::services::pve_special_sites::{ensure_special_sites_spawned, with_pve_special_reg};
 use glam::DVec3;

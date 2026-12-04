@@ -61,8 +61,10 @@ fn sso_wire_bytes_discovery_fallback_esi_delegation_and_bugs_routing() {
     let no_arc = handle_http_request(&ctx, "GET", "/v1/status/", &empty_hdrs, b"");
     assert_eq!(no_arc.status_code, 404);
 
-    // 4. handle_http_request_with_ctx delegates to EsiRouter (200 OK on /v1/status/ and 404 on unknown).
-    let arc_ctx = Arc::new(ctx);
+    // 4. handle_http_request_with_ctx delegates to installed EsiHttpHandler (200 OK on /v1/status/ and 404 on unknown).
+    let arc_ctx = Arc::new(
+        ctx.with_esi_http_handler(Some(super::sso_tests::mock_esi_delegation_handler())),
+    );
     let esi_status = handle_http_request_with_ctx(&arc_ctx, "GET", "/v1/status/", &empty_hdrs, b"");
     assert_eq!(esi_status.status_code, 200);
     assert_eq!(esi_status.status_text, "OK");

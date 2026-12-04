@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents};
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -578,8 +578,8 @@ use crate::character_esi_social_mail::{
     assert_etag_and_304, issue_token_with_scopes, validate_and_json,
 };
 use eve_db::{CorporationRecord, IskCents};
-use eve_server::esi::runtime_state::{EsiContactNotification, EsiCorpHistoryEntry};
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::runtime_state::{EsiContactNotification, EsiCorpHistoryEntry};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -917,7 +917,7 @@ use eve_db::corp_roles::ROLE_DIRECTOR;
 use eve_db::{AllianceRecord, CorporationRecord, IskCents, WorldRepository};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};

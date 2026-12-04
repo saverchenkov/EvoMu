@@ -9,6 +9,7 @@ members = [
     "crates/eve-db",
     "crates/eve-server",
     "crates/eve-quasar-grpc",
+    "crates/eve-esi",
     "crates/eve-server-bin",
     "crates/eve-server-it",
     "crates/eve-testkit",

@@ -7,9 +7,13 @@ use tokio::net::TcpListener;
 
 #[test]
 fn sso_esi_router_delegation_and_user_token_verify_edges() {
-    let ctx1 = Arc::new(ServerContext::new());
+    let ctx1 = Arc::new(
+        ServerContext::new().with_esi_http_handler(Some(super::sso_tests::mock_esi_delegation_handler())),
+    );
     ctx1.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
-    let ctx2 = Arc::new(ServerContext::new());
+    let ctx2 = Arc::new(
+        ServerContext::new().with_esi_http_handler(Some(super::sso_tests::mock_esi_delegation_handler())),
+    );
     ctx2.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let empty_hdrs = HashMap::new();
 
@@ -150,9 +154,13 @@ async fn sso_tcp_header_and_body_read_timeouts() {
 
 #[test]
 fn bug_attachment_semaphore_and_esi_router_state_are_isolated_per_context() {
-    let ctx1 = Arc::new(ServerContext::new());
+    let ctx1 = Arc::new(
+        ServerContext::new().with_esi_http_handler(Some(super::sso_tests::mock_esi_delegation_handler())),
+    );
     ctx1.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
-    let ctx2 = Arc::new(ServerContext::new());
+    let ctx2 = Arc::new(
+        ServerContext::new().with_esi_http_handler(Some(super::sso_tests::mock_esi_delegation_handler())),
+    );
     ctx2.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_100)));
 
     let mut held = Vec::new();

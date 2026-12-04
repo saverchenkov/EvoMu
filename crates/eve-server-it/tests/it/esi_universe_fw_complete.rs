@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use eve_db::{CorporationRecord, InventoryItemRecord, WarRecord};
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -309,7 +309,7 @@ async fn test_esi_faction_warfare_routes_reflect_live_state() {
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let now = ctx.now_unix();
-    let fmt = eve_server::esi::sample_routes::format_iso8601_utc;
+    let fmt = eve_esi::esi::sample_routes::format_iso8601_utc;
 
     let char_id = 90_000_001_i64;
     let other_char_id = 90_000_002_i64;
@@ -742,7 +742,7 @@ use eve_db::{
     CorporationRecord, KillmailDetailRecord, KillmailRecord, SystemJumpEvent, SystemKillEvent,
     UpwellStructureRecord,
 };
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::collections::HashSet;

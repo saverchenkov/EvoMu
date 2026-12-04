@@ -179,7 +179,7 @@ async fn precheck_entosis_activation_fault(
     if has_expired_hack {
         ctx.db.with_mut_snapshot(|snap| expire_hacked_hubs_in_snap(snap, &ctx.sde, now));
     }
-    let sov_types = crate::esi::sov_fw_routes::sov_structure_type_ids(&ctx.sde);
+    let sov_types = crate::services::sov_gameplay::sov_structure_type_ids(&ctx.sde);
     let info = ctx.db.with_snapshot(|snap| -> Result<Option<_>, RpcFault> {
         let is_hub = snap
             .structures
@@ -1138,7 +1138,7 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
         {
             return Vec::new();
         }
-        let sov_types = crate::esi::sov_fw_routes::sov_structure_type_ids(&ctx.sde);
+        let sov_types = crate::services::sov_gameplay::sov_structure_type_ids(&ctx.sde);
         snap.structures
             .values()
             .filter(|st| {

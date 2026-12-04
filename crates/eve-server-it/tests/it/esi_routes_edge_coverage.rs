@@ -20,7 +20,7 @@ use eve_db::types::{
 use eve_db::WorldRepository;
 use eve_machonet::SessionState;
 use eve_sde::SdeRegistry;
-use eve_server::esi::{EsiHttpRequest, EsiHttpResponse, EsiRouter, EsiServer, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiHttpResponse, EsiRouter, EsiServer, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
