@@ -19,7 +19,6 @@ use eve_db::WorldStateSnapshot;
 use eve_destiny::{DamageVector, TargetLock};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::is_npc_corp_id_range;
 use glam::DVec3;
 
 /// Maximum boarding proximity (m) beyond structure radius for FLEX structures (`2,500 m`).
@@ -95,25 +94,7 @@ fn queue_forced_corp_sync_local(
     s.forced_session_corp_sync_db_baseline.insert(char_id, val);
 }
 
-pub(crate) fn is_structure_combat_operational(
-    ctx_opt: Option<&ServerContext>,
-    st: &eve_db::UpwellStructureRecord,
-) -> bool {
-    if !matches!(
-        st.state.as_str(),
-        "ShieldVulnerable" | "ArmorReinforced" | "ArmorVulnerable" | "HullReinforced" | "HullVulnerable"
-    ) {
-        return false;
-    }
-    if st.quantum_core_installed {
-        return true;
-    }
-    if let Some(ctx) = ctx_opt {
-        structure_profile(ctx, st.type_id).is_some_and(|p| p.hull_class == HullClass::Flex && p.core_type_id.is_none())
-    } else {
-        matches!(st.type_id, 35_840 | 35_841 | 37_534 | 81_826)
-    }
-}
+pub(crate) use crate::domain::structure_acl::is_structure_combat_operational;
 
 pub(crate) fn can_character_control_structure_with_profile(
     snap: &WorldStateSnapshot,
@@ -144,55 +125,14 @@ fn verify_control_acl_or_role_with_profile(
     verify_control_acl_or_role_with_profile_at(snap, None, ext, st, prof_opt, char_id, 0)
 }
 
-fn resolve_verified_defense_acl_corp_and_alliance(
-    snap: &WorldStateSnapshot, sde_opt: Option<&eve_sde::SdeRegistry>, char_id: i64,
-) -> (i64, i64) {
-    if let Some(sde) = sde_opt {
-        let actor = eve_db::CorpActor::resolve(snap, sde, char_id, 0);
-        return if actor.is_player_corp_member() { (actor.corp_id, actor.alliance_id.unwrap_or(0)) } else { (0, 0) };
-    }
-    let Some(ch) = snap.characters.get(&char_id) else { return (0, 0); };
-    let corp_id = ch.corporation_id;
-    if corp_id <= 0 || is_npc_corp_id_range(corp_id) { return (0, 0); }
-    let Some(corp) = snap.corporations.get(&corp_id) else { return (0, 0); };
-    if eve_db::is_excluded_corp_member(corp, char_id) { return (0, 0); }
-    let ally = snap.alliances.alliance_of_corp(corp_id).unwrap_or(0);
-    (corp_id, ally)
-}
-
 fn has_defense_acl_permission_with_sde(
     snap: &WorldStateSnapshot, sde_opt: Option<&eve_sde::SdeRegistry>, ext: &ops::StructureExtendedState,
     prof_opt: Option<&ops::StructureAccessProfile>, char_id: i64,
 ) -> Result<bool, BridgeRpcError> {
-    let Some(p) = prof_opt else { return Ok(false); };
-    let raw_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
-    let (verified_corp, verified_ally) = resolve_verified_defense_acl_corp_and_alliance(snap, sde_opt, char_id);
-    if p.blocked_characters.contains(&char_id) || p.defense_blocked_characters.contains(&char_id)
-        || (raw_corp > 0 && p.blocked_corporations.contains(&raw_corp))
-        || (verified_ally > 0 && p.blocked_alliances.contains(&verified_ally))
-    {
-        return Err(err("DefenseAccessDenied", format!("Character {char_id} (corp {raw_corp}, alliance {verified_ally}) is blocked by structure profile")));
-    }
-    use crate::services::structure_acl_defense_rules::{is_acl_role_allowed, is_acl_role_excluded};
-    for &gid in &p.defense_group_ids {
-        if let Some(grp) = ext.owner_groups.get(&gid) {
-            if grp.members.get(&char_id).copied().is_some_and(is_acl_role_excluded)
-                || (raw_corp > 0 && grp.members.get(&raw_corp).copied().is_some_and(is_acl_role_excluded))
-                || (verified_ally > 0 && grp.members.get(&verified_ally).copied().is_some_and(is_acl_role_excluded))
-            {
-                return Err(err("DefenseAccessDenied", format!("Character {char_id} is blocked in defense access group {gid}")));
-            }
-        }
-    }
-    Ok(p.defense_allowed_characters.contains(&char_id)
-        || p.defense_group_ids.iter().any(|gid| {
-            ext.owner_groups.get(gid).is_some_and(|g| {
-                g.members.get(&0).copied().is_some_and(is_acl_role_allowed)
-                    || g.members.get(&char_id).copied().is_some_and(is_acl_role_allowed)
-                    || (verified_corp > 0 && g.members.get(&verified_corp).copied().is_some_and(is_acl_role_allowed))
-                    || (verified_ally > 0 && g.members.get(&verified_ally).copied().is_some_and(is_acl_role_allowed))
-            })
-        }))
+    crate::domain::structure_acl::has_defense_acl_permission_with_sde_domain(
+        snap, sde_opt, ext, prof_opt, char_id,
+    )
+    .map_err(|e| BridgeRpcError::new(e.code, e.message))
 }
 
 pub(crate) fn verify_control_acl_or_role_with_profile_at(
@@ -204,26 +144,10 @@ pub(crate) fn verify_control_acl_or_role_with_profile_at(
     char_id: i64,
     now_unix: u64,
 ) -> Result<(), BridgeRpcError> {
-    if !has_defense_acl_permission_with_sde(snap, sde_opt, ext, prof_opt, char_id)? {
-        let caller_corp = snap
-            .characters
-            .get(&char_id)
-            .map(|c| c.corporation_id)
-            .unwrap_or(0);
-        if st.owner_corp_id != caller_corp {
-            return Err(err(
-                "DefenseAccessDenied",
-                format!(
-                    "Character {char_id} does not belong to owning corp {} of structure {} and has no defense ACL permission",
-                    st.owner_corp_id, st.structure_id
-                ),
-            ));
-        }
-        crate::services::station_structure::structure_upwell_ops::require_structure_control_role_at(
-            snap, char_id, st, now_unix,
-        )?;
-    }
-    Ok(())
+    crate::domain::structure_acl::verify_control_acl_or_role_with_profile_at_domain(
+        snap, sde_opt, ext, st, prof_opt, char_id, now_unix,
+    )
+    .map_err(|e| BridgeRpcError::new(e.code, e.message))
 }
 
 async fn engage_structure_control(

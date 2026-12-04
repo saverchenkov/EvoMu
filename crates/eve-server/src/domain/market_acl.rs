@@ -2,74 +2,21 @@
 
 #![forbid(unsafe_code)]
 
+use crate::domain::structure_acl::{
+    check_upwell_market_access_and_rate_domain, evaluate_character_structure_access_in_snap_at,
+    is_structure_industry_service_online, is_structure_market_online,
+    require_structure_service_access_domain_in_snap, structure_allows_market_orders,
+    StructureServiceKind,
+};
+pub use crate::domain::structure_acl::{
+    character_has_structure_acl_access, character_has_structure_acl_access_at,
+};
 use crate::domain::DomainError;
 use crate::router::ServerContext;
-use crate::services::market_trading::is_structure_market_online;
-use crate::services::station_structure::structure_upwell_ops::{
-    evaluate_character_structure_access_in_snap_at,
-    structure_allows_market_orders,
-};
 use eve_db::{ContractRecord, UpwellStructureRecord, WorldStateSnapshot};
 use eve_sde::SdeRegistry;
 
 pub const INDUSTRY_FACILITY_ACTIVITIES: [u8; 6] = [1, 3, 4, 5, 8, 9];
-
-/// Evaluates whether `char_id` is authorized by corp/alliance/standing/war/deny ACL rules to
-/// view or dock at `st`.
-pub fn character_has_structure_acl_access(
-    snap: &WorldStateSnapshot,
-    char_id: i64,
-    st: &UpwellStructureRecord,
-) -> bool {
-    character_has_structure_acl_access_at(snap, char_id, st, None)
-}
-
-/// Evaluates whether `char_id` is authorized by corp/alliance/standing/war/deny ACL rules to
-/// view or dock at `st`, checking active war/ally windows at `now_unix_opt`.
-pub fn character_has_structure_acl_access_at(
-    snap: &WorldStateSnapshot,
-    char_id: i64,
-    st: &UpwellStructureRecord,
-    now_unix_opt: Option<u64>,
-) -> bool {
-    if st.state == "Destroyed" {
-        return false;
-    }
-    if snap
-        .structure_docking_acl_denied
-        .get(&st.structure_id)
-        .is_some_and(|set| set.contains(&char_id))
-    {
-        return false;
-    }
-    let Some(ch) = snap.characters.get(&char_id) else {
-        return false;
-    };
-    if ch.corporation_id == st.owner_corp_id {
-        return true;
-    }
-    if ch.alliance_id.is_some()
-        && snap
-            .corporations
-            .get(&st.owner_corp_id)
-            .and_then(|c| c.alliance_id)
-            == ch.alliance_id
-    {
-        return true;
-    }
-    let standing = ch.standings.get(&st.owner_corp_id).copied().unwrap_or(0.0);
-    if standing < 0.0 {
-        return false;
-    }
-    !crate::domain::wars::active_war_between_opt(
-        snap,
-        ch.corporation_id,
-        ch.alliance_id,
-        st.owner_corp_id,
-        None,
-        now_unix_opt,
-    )
-}
 
 /// Evaluates both basic Upwell ACL rules and full structure access profile rules
 /// (`structure_upwell_ops`) for `caller_char_id` at `location_id`.
@@ -130,12 +77,12 @@ pub fn can_caller_view_market_location_at(
     {
         return false;
     }
-    if crate::services::structure_profile_services::require_structure_service_access_in_snap(
+    if require_structure_service_access_domain_in_snap(
         ctx,
         snap,
         location_id,
         caller_char_id.max(0),
-        crate::services::structure_profile_services::StructureServiceKind::Market,
+        StructureServiceKind::Market,
         now_unix_opt.unwrap_or(0),
     )
     .is_err()
@@ -143,7 +90,7 @@ pub fn can_caller_view_market_location_at(
         return false;
     }
     if let (Some(c), Some(now_unix)) = (ctx, now_unix_opt) {
-        return crate::services::structure_profile_services::check_upwell_market_access_and_rate(
+        return check_upwell_market_access_and_rate_domain(
             c,
             snap,
             location_id,
@@ -214,13 +161,9 @@ pub fn primary_online_industry_activity(snap: &WorldStateSnapshot, st: &UpwellSt
     if st.state == "Destroyed" {
         return None;
     }
-    INDUSTRY_FACILITY_ACTIVITIES.into_iter().find(|&act| {
-        crate::services::industry_pi::industry_facilities_bps::is_structure_industry_service_online(
-            snap,
-            st.structure_id,
-            act,
-        )
-    })
+    INDUSTRY_FACILITY_ACTIVITIES
+        .into_iter()
+        .find(|&act| is_structure_industry_service_online(snap, st.structure_id, act))
 }
 
 /// Returns `true` if `c` is a publicly listed unassigned contract.

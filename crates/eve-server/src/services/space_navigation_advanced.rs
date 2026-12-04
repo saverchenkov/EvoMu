@@ -319,43 +319,9 @@ pub fn validate_npc_station_docking(
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct DeactivatedShipModules {
-    pub active_mods: Vec<i64>,
-    pub cleared_overloads: bool,
-    pub prev_active_charges: Vec<(i64, u32)>,
-    pub prev_ship_fit_inputs: Option<eve_db::ShipFitInputsRecord>,
-}
-
-pub(crate) fn deactivate_ship_modules_in_snap(
-    snap: &mut eve_db::WorldStateSnapshot,
-    ship_id: i64,
-) -> DeactivatedShipModules {
-    let active_mods: Vec<i64> = snap
-        .items
-        .values()
-        .filter(|it| {
-            it.location_id == ship_id && snap.module_active_states.contains(&it.item_id)
-        })
-        .map(|it| it.item_id)
-        .collect();
-    let mut prev_active_charges = Vec::new();
-    for &mid in &active_mods {
-        snap.module_active_states.remove(&mid);
-        if let Some(charge_tid) = snap.module_active_charges.remove(&mid) {
-            prev_active_charges.push((mid, charge_tid));
-        }
-    }
-    let prev_ship_fit_inputs = snap.ship_fit_inputs.get(&ship_id).cloned();
-    let cleared_overloads =
-        crate::router::ServerContext::clear_all_persisted_ship_overloads(snap, ship_id);
-    DeactivatedShipModules {
-        active_mods,
-        cleared_overloads,
-        prev_active_charges,
-        prev_ship_fit_inputs,
-    }
-}
+pub(crate) use crate::domain::transitions::{
+    deactivate_ship_modules_in_snap, DeactivatedShipModules,
+};
 
 pub(crate) fn finish_deactivate_ship_modules_effects(
     ctx: &ServerContext,

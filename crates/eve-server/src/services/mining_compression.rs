@@ -193,35 +193,7 @@ pub fn has_active_compressor_burst(
     best_range.map(|r| (c_ship_id, r))
 }
 
-/// Checks whether an Upwell structure is operational, cored, fueled, and has an online
-/// Standup Reprocessing Facility I (`35899`) fitted in a service or module slot (`it.flag != InventoryFlag::Hangar`).
-pub fn structure_has_online_reprocessing_service(
-    _sde: &SdeRegistry,
-    snap: &WorldStateSnapshot,
-    structure_id: i64,
-    _st_type_id: TypeId,
-) -> bool {
-    let Some(st) = snap.structures.get(&structure_id) else {
-        return false;
-    };
-    if !crate::services::station_structure::structure_lifecycle::is_operational(&st.state)
-        || matches!(
-            st.state.as_str(),
-            "HullReinforce" | "HullReinforced" | "Unanchored" | "Offline"
-        )
-        || !st.quantum_core_installed
-        || st.fuel_blocks == 0
-    {
-        return false;
-    }
-    snap.items.values().any(|it| {
-        it.location_id == structure_id
-            && it.type_id == 35899
-            && it.flag != InventoryFlag::Hangar
-            && (it.flag.is_service_slot() || matches!(it.flag as u16, 11..=34))
-            && snap.module_online_states.get(&it.item_id).copied().unwrap_or(false)
-    })
-}
+pub use crate::domain::structure_acl::structure_has_online_reprocessing_service;
 
 /// Handles `inSpaceCompressionMgr.CompressItemInSpace`.
 pub async fn handle_in_space_compression_mgr(

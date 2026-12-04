@@ -18,71 +18,60 @@ use crate::services::station_structure::{
     },
 };
 
-// V24 `structures/settings.pyj` & `ownergroups/ownergroupConst.pyj` IDs:
-pub const NO_GROUP_ID: i64 = 0;
-pub const CATEGORY_HULL_DEFENSE: i64 = 1003;
-pub const SETTING_REPROCESSING_TAX: i64 = 3;
-pub const SETTING_MARKET_TAX: i64 = 4;
-pub const SETTING_DEFENSE_CAN_CONTROL_STRUCTURE: i64 = 17;
-pub const SETTING_HOUSING_CAN_DOCK: i64 = 19;
-pub const SETTING_CORP_RENT_OFFICE: i64 = 20;
-pub const SETTING_CLONINGBAY_TAX: i64 = 23;
-pub const SETTING_INDUSTRY_TAX: i64 = 24;
-pub const SETTING_REACTION_BIOCHEMICAL_TAX: i64 = 26;
-pub const SETTING_REACTION_HYBRID_TAX: i64 = 27;
-pub const SETTING_REACTION_COMPOSITE_TAX: i64 = 28;
-pub const SETTING_MANUFACTURING_TAX: i64 = 29;
-pub const SETTING_MANUFACTURING_CAPITAL_TAX: i64 = 30;
-pub const SETTING_MANUFACTURING_SUPERCAPITAL_TAX: i64 = 31;
-pub const SETTING_RESEARCH_TAX: i64 = 32;
-pub const SETTING_INVENTION_TAX: i64 = 33;
-pub const SETTING_JUMP_BRIDGE_ACTIVATION: i64 = 34;
-pub const SETTING_CYNO_BEACON: i64 = 35;
-pub const SETTING_AUTOMOONMINING: i64 = 36;
+pub use crate::domain::structure_acl::{
+    effective_profile_for_structure, evaluate_domain_acl_on_profile,
+    is_v24_or_legacy_service_online, is_v24_or_legacy_service_online_at,
+    StructureServiceKind, CATEGORY_HULL_DEFENSE, NO_GROUP_ID, SERVICE_AUTOMOONMINING,
+    SERVICE_CYNO_BEACON, SERVICE_DOCKING, SERVICE_FITTING, SERVICE_INDUSTRY,
+    SERVICE_JUMP_BRIDGE, SERVICE_JUMP_CLONE, SERVICE_LABORATORY,
+    SERVICE_LABORATORY_COPYING, SERVICE_LABORATORY_INVENTION,
+    SERVICE_LABORATORY_RESEARCH_MATERIAL, SERVICE_LABORATORY_RESEARCH_TIME,
+    SERVICE_MANUFACTURING, SERVICE_MANUFACTURING_BASIC, SERVICE_MANUFACTURING_CAPITAL,
+    SERVICE_MANUFACTURING_SUPERCAPITAL, SERVICE_MARKET, SERVICE_MEDICAL, SERVICE_MOONMINING,
+    SERVICE_OFFICES, SERVICE_REACTIONS, SERVICE_REACTIONS_BIOCHEMICAL,
+    SERVICE_REACTIONS_COMPOSITE, SERVICE_REACTIONS_HYBRID, SERVICE_REPAIR,
+    SERVICE_REPROCESSING, SETTING_AUTOMOONMINING, SETTING_CLONINGBAY_TAX,
+    SETTING_CORP_RENT_OFFICE, SETTING_CYNO_BEACON, SETTING_DEFENSE_CAN_CONTROL_STRUCTURE,
+    SETTING_HOUSING_CAN_DOCK, SETTING_INDUSTRY_TAX, SETTING_INVENTION_TAX,
+    SETTING_JUMP_BRIDGE_ACTIVATION, SETTING_MANUFACTURING_CAPITAL_TAX,
+    SETTING_MANUFACTURING_SUPERCAPITAL_TAX, SETTING_MANUFACTURING_TAX, SETTING_MARKET_TAX,
+    SETTING_REACTION_BIOCHEMICAL_TAX, SETTING_REACTION_COMPOSITE_TAX,
+    SETTING_REACTION_HYBRID_TAX, SETTING_REPROCESSING_TAX, SETTING_RESEARCH_TAX,
+};
+pub(crate) use crate::domain::structure_acl::is_structure_market_online;
+#[cfg(test)]
+pub(crate) use crate::domain::structure_acl::resolve_structure_broker_rate;
 
-// V24 `structures/services.pyj` service IDs:
-pub const SERVICE_DOCKING: i64 = 1;
-pub const SERVICE_FITTING: i64 = 2;
-pub const SERVICE_OFFICES: i64 = 3;
-pub const SERVICE_REPROCESSING: i64 = 4;
-pub const SERVICE_MARKET: i64 = 5;
-pub const SERVICE_MEDICAL: i64 = 6;
-pub const SERVICE_REPAIR: i64 = 8;
-pub const SERVICE_JUMP_CLONE: i64 = 10;
-pub const SERVICE_MOONMINING: i64 = 14;
-pub const SERVICE_JUMP_BRIDGE: i64 = 15;
-pub const SERVICE_CYNO_BEACON: i64 = 16;
-pub const SERVICE_AUTOMOONMINING: i64 = 18;
-pub const SERVICE_INDUSTRY: i64 = 20;
-pub const SERVICE_MANUFACTURING: i64 = 21;
-pub const SERVICE_MANUFACTURING_BASIC: i64 = 22;
-pub const SERVICE_MANUFACTURING_CAPITAL: i64 = 23;
-pub const SERVICE_MANUFACTURING_SUPERCAPITAL: i64 = 24;
-pub const SERVICE_LABORATORY: i64 = 30;
-pub const SERVICE_LABORATORY_RESEARCH_TIME: i64 = 31;
-pub const SERVICE_LABORATORY_RESEARCH_MATERIAL: i64 = 32;
-pub const SERVICE_LABORATORY_COPYING: i64 = 33;
-pub const SERVICE_LABORATORY_INVENTION: i64 = 34;
-pub const SERVICE_REACTIONS: i64 = 40;
-pub const SERVICE_REACTIONS_COMPOSITE: i64 = 41;
-pub const SERVICE_REACTIONS_BIOCHEMICAL: i64 = 42;
-pub const SERVICE_REACTIONS_HYBRID: i64 = 43;
-
-/// Resolves the active `StructureAccessProfile` for `structure_id`, honoring due delayed
-/// `ChangeProfiles` transitions (`pending_profile_applications`) at `now_unix_opt`.
-pub fn effective_profile_for_structure<'a>(
-    ext: &'a StructureExtendedState,
-    structure_id: i64,
-    now_unix_opt: Option<u64>,
-) -> Option<&'a StructureAccessProfile> {
-    now_unix_opt
-        .and_then(|now| {
-            ext.pending_profile_applications
-                .get(&structure_id)
-                .filter(|&&(_, apply_at)| now >= apply_at)
-                .and_then(|&(pid, _)| ext.profiles_by_id.get(&pid))
-        })
-        .or_else(|| ext.access_profiles.get(&structure_id))
+fn structure_access_err_to_rpc(err: crate::domain::structure_acl::StructureServiceAccessError) -> BridgeRpcError {
+    match err {
+        crate::domain::structure_acl::StructureServiceAccessError::Plain(de) => {
+            BridgeRpcError::new(de.code, de.message)
+        }
+        crate::domain::structure_acl::StructureServiceAccessError::ServiceAccessDenied {
+            structure_id,
+            char_id,
+            structure_name,
+            service,
+            reason,
+            message,
+        } => BridgeRpcError::structure_service_access_denied(
+            structure_id,
+            char_id,
+            &structure_name,
+            service,
+            reason,
+            message,
+        ),
+        crate::domain::structure_acl::StructureServiceAccessError::QuantumCoreRequiredRepair {
+            structure_id,
+            structure_name,
+            message,
+        } => BridgeRpcError::quantum_core_required_repair(
+            structure_id,
+            &structure_name,
+            message,
+        ),
+    }
 }
 
 /// Validates and encodes a profile service setting rate/fee into `1/10_000` basis units.
@@ -159,181 +148,7 @@ pub fn apply_service_acls_to_profile(
     }
 }
 
-/// Evaluates `(char_id, char_corp, char_ally)` against a single `rules: &[(group_id, value_bps)]` slice.
-/// Returns `None` if blocked or no ACL group matches; returns `Some(min_value_bps)` if allowed.
-fn evaluate_rule_slice(
-    ext: &StructureExtendedState,
-    rules: &[(i64, i64)],
-    char_id: i64,
-    char_corp: i64,
-    char_ally: i64,
-) -> Option<i64> {
-    if rules.is_empty() {
-        return None;
-    }
-    use crate::services::structure_acl_defense_rules::{is_acl_role_allowed, is_acl_role_excluded};
-    for &(gid, _) in rules {
-        if gid > 0 {
-            if let Some(grp) = ext.owner_groups.get(&gid) {
-                if grp.members.get(&char_id).copied().is_some_and(is_acl_role_excluded)
-                    || (char_corp > 0 && grp.members.get(&char_corp).copied().is_some_and(is_acl_role_excluded))
-                    || (char_ally > 0 && grp.members.get(&char_ally).copied().is_some_and(is_acl_role_excluded))
-                {
-                    return None;
-                }
-            }
-        }
-    }
-    let mut best_bps: Option<i64> = None;
-    for &(gid, bps) in rules {
-        let matched = if gid == 0 {
-            true
-        } else if let Some(grp) = ext.owner_groups.get(&gid) {
-            grp.members.get(&0).copied().is_some_and(is_acl_role_allowed)
-                || grp.members.get(&char_id).copied().is_some_and(is_acl_role_allowed)
-                || (char_corp > 0 && grp.members.get(&char_corp).copied().is_some_and(is_acl_role_allowed))
-                || (char_ally > 0 && grp.members.get(&char_ally).copied().is_some_and(is_acl_role_allowed))
-        } else {
-            false
-        };
-        if matched {
-            best_bps = Some(best_bps.map_or(bps, |cur| cur.min(bps)));
-        }
-    }
-    best_bps
-}
-
-fn pilot_corp_and_ally(snap: &WorldStateSnapshot, char_id: i64) -> (i64, i64) {
-    snap.characters
-        .get(&char_id)
-        .map(|c| {
-            let corp = c.corporation_id;
-            let ally = c
-                .alliance_id
-                .or_else(|| snap.corporations.get(&corp).and_then(|cr| cr.alliance_id))
-                .unwrap_or(0);
-            (corp, ally)
-        })
-        .unwrap_or((0, 0))
-}
-
-/// Evaluates pilot access + minimum ACL-group tax/fee across `candidate_setting_ids` on `prof`.
-/// - Returns `Some(Ok(Some(bps)))` when at least one candidate setting has `service_acl_rules` configured and grants access.
-/// - Returns `Some(Err(()))` when `service_acl_rules` is configured for this service domain and denies `char_id`.
-/// - Returns `None` when NO per-service ACL rules were configured for this service domain (caller falls back to legacy flat `service_settings`).
-pub fn evaluate_domain_acl_on_profile(
-    snap: &WorldStateSnapshot,
-    ext: &StructureExtendedState,
-    prof: &StructureAccessProfile,
-    char_id: i64,
-    candidate_setting_ids: &[i64],
-    any_of_candidates: bool,
-) -> Option<Result<i64, ()>> {
-    let (char_corp, char_ally) = pilot_corp_and_ally(snap, char_id);
-    if any_of_candidates {
-        let mut saw_configured = false;
-        let mut best: Option<i64> = None;
-        for &cid in candidate_setting_ids {
-            if let Some(rules) = prof.service_acl_rules.get(&cid) {
-                saw_configured = true;
-                if let Some(bps) = evaluate_rule_slice(ext, rules, char_id, char_corp, char_ally) {
-                    best = Some(best.map_or(bps, |cur| cur.min(bps)));
-                }
-            }
-        }
-        if !saw_configured {
-            return None;
-        }
-        return Some(best.ok_or(()));
-    }
-    for &cid in candidate_setting_ids {
-        if let Some(rules) = prof.service_acl_rules.get(&cid) {
-            return Some(evaluate_rule_slice(ext, rules, char_id, char_corp, char_ally).ok_or(()));
-        }
-    }
-    None
-}
-
-fn is_dockable_upwell_hull(ctx: &ServerContext, st: &eve_db::UpwellStructureRecord) -> bool {
-    !matches!(
-        st.type_id,
-        35_840 | 35_841 | 37_534 | 81_826 | 2_233 | 3_962 | 46_363 | 46_364 | 32_226
-    ) && ctx.sde.types.get(&st.type_id).is_some_and(|t| {
-        t.category_id == life::CATEGORY_STRUCTURE && matches!(t.group_id, 1404 | 1406 | 1657)
-    })
-}
-
-/// Checks whether `service_id` (supporting both V24 `structures/services.pyj` constants and EvoMu
-/// module/legacy IDs) is online at `structure_id` using `ctx.now_unix()`.
-pub fn is_v24_or_legacy_service_online(
-    ctx: &ServerContext,
-    snap: &WorldStateSnapshot,
-    structure_id: i64,
-    service_id: i64,
-) -> bool {
-    is_v24_or_legacy_service_online_at(ctx, snap, structure_id, service_id, None)
-}
-
-/// Checks whether `service_id` (supporting both V24 `structures/services.pyj` constants and EvoMu
-/// module/legacy IDs) is online at `structure_id` at `now_unix_opt` (defaulting to `ctx.now_unix()`).
-pub fn is_v24_or_legacy_service_online_at(
-    ctx: &ServerContext,
-    snap: &WorldStateSnapshot,
-    structure_id: i64,
-    service_id: i64,
-    now_unix_opt: Option<u64>,
-) -> bool {
-    let Some(st) = snap.structures.get(&structure_id) else {
-        return false;
-    };
-    if !life::is_operational(&st.state) {
-        return false;
-    }
-    if matches!(service_id, SERVICE_REPAIR | 13) {
-        if !st.quantum_core_installed || !is_dockable_upwell_hull(ctx, st) {
-            return false;
-        }
-        let now_unix = now_unix_opt.unwrap_or_else(|| ctx.now_unix());
-        let ext = load_ext_state(snap);
-        return !matches!(
-            life::power_state(ctx, snap, &ext, st, now_unix),
-            life::PowerState::Abandoned | life::PowerState::NotOperational
-        );
-    }
-    if ops::is_structure_service_online(ctx, snap, structure_id, service_id) {
-        return true;
-    }
-    let online = life::online_service_type_ids(ctx, snap, structure_id);
-    match service_id {
-        SERVICE_DOCKING => is_dockable_upwell_hull(ctx, st),
-        SERVICE_FITTING | SERVICE_OFFICES => {
-            st.quantum_core_installed && is_dockable_upwell_hull(ctx, st)
-        }
-        SERVICE_MARKET => online.contains(&35_892),
-        SERVICE_REPROCESSING => online.contains(&35_899),
-        SERVICE_MEDICAL | SERVICE_JUMP_CLONE => online.contains(&35_894),
-        SERVICE_MOONMINING => online.contains(&45_009),
-        SERVICE_JUMP_BRIDGE => {
-            (st.type_id == 35_841 && st.quantum_core_installed && st.fuel_blocks > 0)
-                || online.contains(&35_913)
-        }
-        SERVICE_CYNO_BEACON => st.type_id == 35_840 && st.quantum_core_installed && st.fuel_blocks > 0,
-        SERVICE_AUTOMOONMINING => st.type_id == 81_826 && st.quantum_core_installed && st.fuel_blocks > 0,
-        SERVICE_INDUSTRY => online.iter().any(|&t| matches!(t, 35_878 | 35_891 | 35_886 | 45_537..=45_539)),
-        SERVICE_MANUFACTURING | SERVICE_MANUFACTURING_BASIC | SERVICE_MANUFACTURING_CAPITAL | SERVICE_MANUFACTURING_SUPERCAPITAL => {
-            online.contains(&35_878)
-        }
-        SERVICE_LABORATORY => online.iter().any(|&t| matches!(t, 35_891 | 35_886)),
-        SERVICE_LABORATORY_RESEARCH_TIME | SERVICE_LABORATORY_RESEARCH_MATERIAL | SERVICE_LABORATORY_COPYING => {
-            online.contains(&35_891)
-        }
-        SERVICE_LABORATORY_INVENTION => online.contains(&35_886),
-        SERVICE_REACTIONS | SERVICE_REACTIONS_COMPOSITE | SERVICE_REACTIONS_BIOCHEMICAL | SERVICE_REACTIONS_HYBRID => {
-            online.iter().any(|&t| (45_537..=45_539).contains(&t))
-        }
-        _ => false,
-    }
-}
+pub use crate::domain::structure_acl::check_service_domain_acl_and_tax_domain;
 
 fn candidate_settings_for_service_query(
     _ctx: &ServerContext,
@@ -608,57 +423,19 @@ pub fn check_service_domain_acl_and_tax(
     any_of_candidates: bool,
     now_unix_opt: Option<u64>,
     err_code: &str,
-    service_label: &str,
+    service_label: &'static str,
 ) -> Result<Option<i64>, BridgeRpcError> {
-    let ext = load_ext_state(snap);
-    if let Some(prof) = effective_profile_for_structure(&ext, structure_id, now_unix_opt) {
-        match evaluate_domain_acl_on_profile(
-            snap,
-            &ext,
-            prof,
-            char_id,
-            candidate_setting_ids,
-            any_of_candidates,
-        ) {
-            Some(Ok(bps)) => return Ok(Some(bps)),
-            Some(Err(())) => {
-                let message = format!(
-                    "Character {char_id} is denied {service_label} service on structure {structure_id} by service access profile"
-                );
-                if err_code == "StructureServiceAccessDenied" {
-                    let st_name = snap
-                        .structures
-                        .get(&structure_id)
-                        .map(|s| s.name.as_str())
-                        .unwrap_or("");
-                    return Err(BridgeRpcError::structure_service_access_denied(
-                        structure_id,
-                        char_id,
-                        st_name,
-                        service_label,
-                        "service_access_profile",
-                        message,
-                    ));
-                }
-                return Err(err(err_code, message));
-            }
-            None => {}
-        }
-    }
-    Ok(None)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StructureServiceKind {
-    Docking,
-    Market,
-    Reprocessing,
-    CloneBay,
-    Repair,
-    Industry { activity_id: u8 },
-    JumpBridge,
-    StructureControl,
-    CorpManagement,
+    check_service_domain_acl_and_tax_domain(
+        snap,
+        structure_id,
+        char_id,
+        candidate_setting_ids,
+        any_of_candidates,
+        now_unix_opt,
+        err_code,
+        service_label,
+    )
+    .map_err(structure_access_err_to_rpc)
 }
 
 /// Evaluates unified Upwell structure lifecycle, online service module, access list, per-service
@@ -673,466 +450,15 @@ pub fn require_structure_service_access_in_snap(
     service_kind: StructureServiceKind,
     now_unix: u64,
 ) -> Result<Option<i64>, BridgeRpcError> {
-    let Some(st) = snap.structures.get(&structure_id) else {
-        if service_kind == StructureServiceKind::CloneBay {
-            return Err(err(
-                "StructureAccessDenied",
-                format!("Access to structure {structure_id} clone bay is denied by access list"),
-            ));
-        }
-        return Err(err(
-            "StructureNotFound",
-            format!("Structure {structure_id} not found"),
-        ));
-    };
-
-    if st.state == "Destroyed" {
-        return Err(match service_kind {
-            StructureServiceKind::Market => err(
-                "StructureMarketOffline",
-                format!("Standup Market Hub I service module at structure {structure_id} is offline"),
-            ),
-            StructureServiceKind::Reprocessing => err(
-                "ReprocessingServiceOffline",
-                format!("Structure {structure_id} does not have an online Reprocessing service"),
-            ),
-            StructureServiceKind::Repair => err(
-                "StructureNotOperational",
-                format!("Structure {structure_id} is not operational for repairs"),
-            ),
-            StructureServiceKind::CloneBay => err(
-                "StructureAccessDenied",
-                format!("Access to structure {structure_id} clone bay is denied by access list"),
-            ),
-            StructureServiceKind::StructureControl | StructureServiceKind::CorpManagement => err(
-                "StructureDestroyed",
-                format!("Structure {structure_id} has been destroyed"),
-            ),
-            kind => {
-                let service = match kind {
-                    StructureServiceKind::Docking => "docking",
-                    StructureServiceKind::Industry { .. } => "industry",
-                    StructureServiceKind::JumpBridge => "jump_bridge",
-                    _ => "service",
-                };
-                BridgeRpcError::structure_service_access_denied(
-                    structure_id,
-                    char_id,
-                    &st.name,
-                    service,
-                    "structure_destroyed",
-                    format!("Structure {structure_id} has been destroyed"),
-                )
-            }
-        });
-    }
-
-    let now_opt = (now_unix > 0).then_some(now_unix);
-
-    match service_kind {
-        StructureServiceKind::Docking => {
-            if !ops::evaluate_character_structure_access_in_snap_at(snap, structure_id, char_id, now_opt)
-            {
-                return Err(BridgeRpcError::structure_service_access_denied(
-                    structure_id,
-                    char_id,
-                    &st.name,
-                    "docking",
-                    "docking_acl_denied",
-                    format!("Character {char_id} is denied docking access to structure {structure_id}"),
-                ));
-            }
-            Ok(None)
-        }
-        StructureServiceKind::Market => {
-            let market_online =
-                is_structure_market_online(snap, structure_id)
-                    && ctx.is_none_or(|c| ops::structure_allows_market_orders(c, snap, structure_id));
-            if !market_online {
-                return Err(err(
-                    "StructureMarketOffline",
-                    format!("Standup Market Hub I service module at structure {structure_id} is offline"),
-                ));
-            }
-            if !ops::evaluate_character_structure_access_in_snap_at(
-                snap,
-                structure_id,
-                char_id,
-                now_opt,
-            ) || (char_id > 0
-                && snap.characters.contains_key(&char_id)
-                && !crate::domain::market_acl::character_has_structure_acl_access_at(
-                    snap, char_id, st, now_opt,
-                ))
-            {
-                return Err(BridgeRpcError::structure_service_access_denied(
-                    structure_id,
-                    char_id,
-                    &st.name,
-                    "market",
-                    "acl_excluded",
-                    format!("Character {char_id} is excluded by structure {structure_id} access list"),
-                ));
-            }
-            let ext = load_ext_state(snap);
-            if let Some(prof) = effective_profile_for_structure(&ext, structure_id, now_opt) {
-                if prof.general_settings.get(&SETTING_MARKET_TAX) == Some(&false) {
-                    return Err(BridgeRpcError::structure_service_access_denied(
-                        structure_id,
-                        char_id,
-                        &st.name,
-                        "market",
-                        "profile_setting_disabled",
-                        format!(
-                            "Character {char_id} is denied market service on structure {structure_id} by service access profile"
-                        ),
-                    ));
-                }
-            }
-            check_service_domain_acl_and_tax(
-                snap,
-                structure_id,
-                char_id,
-                &[SETTING_MARKET_TAX],
-                false,
-                now_opt,
-                "StructureServiceAccessDenied",
-                "market",
-            )
-        }
-        StructureServiceKind::Reprocessing => {
-            if st.fuel_blocks == 0
-                || ctx.is_some_and(|c| {
-                    !crate::services::mining_advanced::mining_compression::structure_has_online_reprocessing_service(
-                        &c.sde,
-                        snap,
-                        structure_id,
-                        st.type_id,
-                    )
-                })
-            {
-                return Err(err(
-                    "ReprocessingServiceOffline",
-                    format!("Structure {structure_id} does not have an online Reprocessing service"),
-                ));
-            }
-            if !ops::evaluate_character_structure_access_in_snap_at(
-                snap,
-                structure_id,
-                char_id,
-                now_opt,
-            ) {
-                return Err(err(
-                    "AccessDenied",
-                    format!(
-                        "Character {char_id} is denied access to structure {structure_id} by its access profile"
-                    ),
-                ));
-            }
-            check_service_domain_acl_and_tax(
-                snap,
-                structure_id,
-                char_id,
-                &[SETTING_REPROCESSING_TAX, 35_899],
-                false,
-                now_opt,
-                "AccessDenied",
-                "reprocessing",
-            )
-        }
-        StructureServiceKind::CloneBay => {
-            if !ops::evaluate_character_structure_access_in_snap_at(
-                snap,
-                structure_id,
-                char_id,
-                now_opt,
-            ) {
-                return Err(err(
-                    "StructureAccessDenied",
-                    format!("Access to structure {structure_id} clone bay is denied by access list"),
-                ));
-            }
-            let ext = load_ext_state(snap);
-            if let Some(prof) = effective_profile_for_structure(&ext, structure_id, now_opt) {
-                if prof.general_settings.get(&SETTING_CLONINGBAY_TAX) == Some(&false)
-                    || prof.general_settings.get(&35_894) == Some(&false)
-                {
-                    return Err(err(
-                        "StructureAccessDenied",
-                        format!(
-                            "Clone bay service on structure {structure_id} is denied by profile settings"
-                        ),
-                    ));
-                }
-            }
-            if let Some(bps) = check_service_domain_acl_and_tax(
-                snap,
-                structure_id,
-                char_id,
-                &[SETTING_CLONINGBAY_TAX, 35_894],
-                false,
-                now_opt,
-                "StructureAccessDenied",
-                "clone bay",
-            )? {
-                return Ok(Some(bps));
-            }
-            if let Some(prof) = effective_profile_for_structure(&ext, structure_id, now_opt) {
-                if let Some(&bps) = prof.service_settings.get(&SETTING_CLONINGBAY_TAX) {
-                    return Ok(Some(bps.max(0)));
-                }
-            }
-            Ok(None)
-        }
-        StructureServiceKind::Repair => {
-            if !life::is_operational(&st.state) {
-                return Err(err(
-                    "StructureNotOperational",
-                    format!("Structure {structure_id} is not operational for repairs"),
-                ));
-            }
-            if let Some(ctx) = ctx {
-                let requires_core = life::structure_profile(ctx, st.type_id)
-                    .map(|p| p.core_type_id.is_some())
-                    .unwrap_or(true);
-                if requires_core && !st.quantum_core_installed {
-                    return Err(BridgeRpcError::quantum_core_required_repair(
-                        structure_id,
-                        &st.name,
-                        format!("Structure {structure_id} requires a quantum core for repairs"),
-                    ));
-                }
-            } else if !st.quantum_core_installed {
-                return Err(BridgeRpcError::quantum_core_required_repair(
-                    structure_id,
-                    &st.name,
-                    format!("Structure {structure_id} requires a quantum core for repairs"),
-                ));
-            }
-            let ext = load_ext_state(snap);
-            if let Some(ctx) = ctx {
-                match life::power_state(ctx, snap, &ext, st, now_unix) {
-                    life::PowerState::FullPower | life::PowerState::LowPower => {}
-                    life::PowerState::Abandoned => {
-                        return Err(err(
-                            "StructureAbandoned",
-                            format!("Abandoned structure {structure_id} does not offer repair services"),
-                        ));
-                    }
-                    life::PowerState::NotOperational => {
-                        return Err(err(
-                            "StructureNotOperational",
-                            format!(
-                                "Structure {structure_id} is not operational and cannot offer repair services"
-                            ),
-                        ));
-                    }
-                }
-            }
-            let caller_corp = snap
-                .characters
-                .get(&char_id)
-                .map(|c| c.corporation_id)
-                .unwrap_or(0);
-            if caller_corp != st.owner_corp_id
-                && !ops::evaluate_character_structure_access_in_snap_at(
-                    snap,
-                    structure_id,
-                    char_id,
-                    Some(now_unix),
-                )
-            {
-                return Err(err(
-                    "StructureRepairAccessDenied",
-                    format!("Character {char_id} lacks ACL access to repair at structure {structure_id}"),
-                ));
-            }
-            if let Some(bps) = check_service_domain_acl_and_tax(
-                snap,
-                structure_id,
-                char_id,
-                &[13, 8],
-                false,
-                Some(now_unix),
-                "StructureRepairAccessDenied",
-                "repair",
-            )? {
-                return Ok(Some(bps.max(0)));
-            }
-            let default_bps = effective_profile_for_structure(&ext, structure_id, Some(now_unix))
-                .and_then(|p| p.service_settings.get(&13).or_else(|| p.service_settings.get(&0)).copied())
-                .unwrap_or(0)
-                .max(0);
-            Ok(Some(default_bps))
-        }
-        StructureServiceKind::Industry { activity_id } => {
-            if !ops::evaluate_character_structure_access_in_snap_at(
-                snap,
-                structure_id,
-                char_id,
-                now_opt,
-            ) {
-                return Err(BridgeRpcError::structure_service_access_denied(
-                    structure_id,
-                    char_id,
-                    &st.name,
-                    "industry",
-                    "acl_denied",
-                    format!("Character {char_id} is denied access to structure {structure_id}"),
-                ));
-            }
-            let (cands, any_of): (&[i64], bool) = match activity_id {
-                1 => (&[29, 30, 31, 24, 35_878], false),
-                3..=5 => (&[32, 24, 35_891], false),
-                8 => (&[33, 24, 35_886], false),
-                9 | 11 => (&[28, 26, 27, 24, 45_537, 45_538, 45_539, 7], true),
-                _ => (&[24, 29], true),
-            };
-            check_service_domain_acl_and_tax(
-                snap,
-                structure_id,
-                char_id,
-                cands,
-                any_of,
-                now_opt,
-                "StructureServiceAccessDenied",
-                "industry",
-            )
-        }
-        StructureServiceKind::JumpBridge => {
-            let has_jb_service = if let Some(c) = ctx {
-                is_v24_or_legacy_service_online(c, snap, structure_id, SERVICE_JUMP_BRIDGE)
-            } else {
-                life::is_operational(&st.state)
-                    && ((st.type_id == 35_841 && st.quantum_core_installed && st.fuel_blocks > 0)
-                        || (st.quantum_core_installed
-                            && snap.items.values().any(|it| {
-                                it.location_id == structure_id
-                                    && it.type_id == 35_913
-                                    && it.quantity > 0
-                                    && (164..=171).contains(&(it.flag as u16))
-                                    && snap
-                                        .module_online_states
-                                        .get(&it.item_id)
-                                        .copied()
-                                        .unwrap_or(false)
-                            })))
-            };
-            if !has_jb_service {
-                return Err(BridgeRpcError::structure_service_access_denied(
-                    structure_id,
-                    char_id,
-                    &st.name,
-                    "jump_bridge",
-                    "service_offline",
-                    format!("Structure {structure_id} does not have an online jump bridge service"),
-                ));
-            }
-            let ext = load_ext_state(snap);
-            if let Some(prof) = effective_profile_for_structure(&ext, structure_id, now_opt) {
-                if prof.blocked_characters.contains(&char_id) {
-                    return Err(BridgeRpcError::structure_service_access_denied(
-                        structure_id,
-                        char_id,
-                        &st.name,
-                        "jump_bridge",
-                        "character_blocked",
-                        format!("Character {char_id} is blocked from jump bridge {structure_id}"),
-                    ));
-                }
-                let (char_corp, char_ally) = pilot_corp_and_ally(snap, char_id);
-                if (char_corp > 0 && prof.blocked_corporations.contains(&char_corp))
-                    || (char_ally > 0 && prof.blocked_alliances.contains(&char_ally))
-                {
-                    return Err(BridgeRpcError::structure_service_access_denied(
-                        structure_id,
-                        char_id,
-                        &st.name,
-                        "jump_bridge",
-                        "corp_or_alliance_blocked",
-                        format!("Character {char_id} is blocked from jump bridge {structure_id}"),
-                    ));
-                }
-                if let Some(res) = evaluate_domain_acl_on_profile(
-                    snap,
-                    &ext,
-                    prof,
-                    char_id,
-                    &[SETTING_JUMP_BRIDGE_ACTIVATION, 35_913, 35_841, SERVICE_JUMP_BRIDGE, 9],
-                    false,
-                ) {
-                    return match res {
-                        Ok(bps) => Ok(Some(bps)),
-                        Err(()) => Err(BridgeRpcError::structure_service_access_denied(
-                            structure_id,
-                            char_id,
-                            &st.name,
-                            "jump_bridge",
-                            "service_access_profile",
-                            format!("Character {char_id} is denied jump bridge {structure_id}"),
-                        )),
-                    };
-                }
-            }
-            if !ops::evaluate_character_structure_access_in_snap_at(
-                snap,
-                structure_id,
-                char_id,
-                now_opt,
-            ) {
-                return Err(BridgeRpcError::structure_service_access_denied(
-                    structure_id,
-                    char_id,
-                    &st.name,
-                    "jump_bridge",
-                    "acl_denied",
-                    format!("Character {char_id} is denied jump bridge {structure_id}"),
-                ));
-            }
-            Ok(None)
-        }
-        StructureServiceKind::StructureControl => {
-            if !crate::services::structure_control_ops::is_structure_combat_operational(ctx, st) {
-                return Err(err(
-                    "StructureNotOperational",
-                    format!(
-                        "Structure {structure_id} is in state '{}' (cored={}) and cannot be controlled",
-                        st.state, st.quantum_core_installed
-                    ),
-                ));
-            }
-            let ext = load_ext_state(snap);
-            let prof_opt = effective_profile_for_structure(&ext, structure_id, now_opt);
-            crate::services::structure_control_ops::verify_control_acl_or_role_with_profile_at(
-                snap, ctx.map(|c| &*c.sde), &ext, st, prof_opt, char_id, now_unix,
-            )?;
-            Ok(None)
-        }
-        StructureServiceKind::CorpManagement => {
-            let char_corp = snap
-                .characters
-                .get(&char_id)
-                .map(|c| c.corporation_id)
-                .unwrap_or(0);
-            // Reject unowned (`owner_corp_id <= 0`) structures rather than treating missing ownership as open access.
-            if st.owner_corp_id <= 0 || char_corp != st.owner_corp_id {
-                return Err(err(
-                    "StructureOwnershipViolation",
-                    "Caller does not belong to the owning corporation",
-                ));
-            }
-            let req = eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_STATION_MANAGER;
-            let (is_ceo, roles) =
-                snap.effective_corp_roles_at_db(st.owner_corp_id, char_id, Some(structure_id), now_unix);
-            if !is_ceo && (roles & req) == 0 {
-                return Err(err(
-                    "InsufficientCorpRoles",
-                    "Structure profile and ACL configuration requires Director or Station Manager role",
-                ));
-            }
-            Ok(None)
-        }
-    }
+    crate::domain::structure_acl::require_structure_service_access_domain_in_snap(
+        ctx,
+        snap,
+        structure_id,
+        char_id,
+        service_kind,
+        now_unix,
+    )
+    .map_err(structure_access_err_to_rpc)
 }
 
 /// Evaluates [`require_structure_service_access_in_snap`] using `ctx` and `ctx.now_unix()`.
@@ -1205,83 +531,15 @@ pub fn check_upwell_market_access_and_rate(
     now_unix: u64,
     offline_err_code: &str,
 ) -> Result<Option<(i64, f64, Option<i64>)>, BridgeRpcError> {
-    let Some(st) = snap.structures.get(&structure_id) else {
-        return Ok(None);
-    };
-    let pilot_bps = require_structure_service_access_in_snap(
-        Some(ctx),
+    crate::domain::structure_acl::check_upwell_market_access_and_rate_domain(
+        ctx,
         snap,
         structure_id,
         char_id,
-        StructureServiceKind::Market,
         now_unix,
+        offline_err_code,
     )
-    .map_err(|mut e| {
-        if e.code == "StructureMarketOffline" {
-            e.code = offline_err_code.into();
-        }
-        e
-    })?;
-    let broker_rate = pilot_bps
-        .map(|bps| 0.005 + (bps.max(0) as f64 / 10_000.0).clamp(0.0, 1.0))
-        .unwrap_or_else(|| resolve_structure_broker_rate(snap, structure_id));
-    Ok(Some((st.owner_corp_id, broker_rate, pilot_bps)))
-}
-
-/// Returns whether an Upwell structure has an operational, cored, fueled, online Standup Market Hub I
-/// service module (`35892`); non-structure IDs (NPC stations) return `true`.
-pub(crate) fn is_structure_market_online(snap: &WorldStateSnapshot, structure_id: i64) -> bool {
-    const TYPE_STANDUP_MARKET_HUB_I: u32 = 35_892;
-    let Some(st) = snap.structures.get(&structure_id) else {
-        return true;
-    };
-    if !life::is_operational(&st.state)
-        || st.state == "HullReinforced"
-        || !st.quantum_core_installed
-        || st.fuel_blocks == 0
-    {
-        return false;
-    }
-    if !matches!(
-        st.type_id,
-        35826 | 35827 | 35833 | 35834 | 35836 | 40340 | 47512..=47516
-    ) {
-        return false;
-    }
-    snap.items.items_in_location(structure_id).any(|item| {
-        item.type_id == TYPE_STANDUP_MARKET_HUB_I
-            && item.flag.is_service_slot()
-            && snap
-                .module_online_states
-                .get(&item.item_id)
-                .copied()
-                .unwrap_or(true)
-            && item.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
-    })
-}
-
-/// Resolves the fallback broker fee rate (`0.005` SCC surcharge + structure owner tax) for
-/// `structure_id` from persisted owner notes or structure profile `SETTING_MARKET_TAX`, defaulting
-/// to `1.5%` (`0.015`).
-pub(crate) fn resolve_structure_broker_rate(snap: &WorldStateSnapshot, structure_id: i64) -> f64 {
-    let nid = -(1_000_000_000_000_i64.saturating_add(structure_id.abs()));
-    if let Some(note) = snap.owner_notes.get(&nid) {
-        if let Ok(map) = serde_json::from_str::<HashMap<u8, f64>>(&note.note) {
-            if let Some(&owner_rate) = map.get(&0) {
-                if owner_rate.is_finite() && owner_rate >= 0.0 {
-                    return 0.005 + owner_rate.clamp(0.0, 1.0);
-                }
-            }
-        }
-    }
-    if let Some(&bps) = load_ext_state(snap)
-        .access_profiles
-        .get(&structure_id)
-        .and_then(|p| p.service_settings.get(&SETTING_MARKET_TAX))
-    {
-        return 0.005 + (bps.max(0) as f64 / 10_000.0).clamp(0.0, 1.0);
-    }
-    0.015
+    .map_err(structure_access_err_to_rpc)
 }
 
 /// Applies any due delayed structure profile transitions in `snap` and runs `check_upwell_market_access_and_rate`.

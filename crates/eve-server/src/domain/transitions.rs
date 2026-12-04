@@ -279,6 +279,66 @@ async fn rollback_failed_destination(
     }
 }
 
+/// Clears all active, reconnect-return, deferred-finish, and actor warp provenance tracking for
+/// `ship_id` (`#1175`, `#1541`).
+pub(crate) fn clear_warp_tracking(sys_handle: &SystemHandle, ship_id: i64) {
+    sys_handle.clear_warp_tracking(ship_id);
+}
+
+/// Applies captured pre-jump ship combat state onto the newly spawned destination state (`#368`).
+pub(crate) fn apply_preserved_combat_state(dest: &mut CombatState, prev_opt: Option<CombatState>) {
+    let Some(prev) = prev_opt else {
+        return;
+    };
+    let s_frac = (prev.shield_hp / prev.max_shield_hp.max(1.0)).clamp(0.0, 1.0);
+    let a_frac = (prev.armor_hp / prev.max_armor_hp.max(1.0)).clamp(0.0, 1.0);
+    let h_frac = (prev.structure_hp / prev.max_structure_hp.max(1.0)).clamp(0.0, 1.0);
+    let c_frac = (prev.capacitor / prev.max_capacitor.max(1.0)).clamp(0.0, 1.0);
+    dest.shield_hp = (dest.max_shield_hp * s_frac).min(dest.max_shield_hp);
+    dest.armor_hp = (dest.max_armor_hp * a_frac).min(dest.max_armor_hp);
+    dest.structure_hp = (dest.max_structure_hp * h_frac).min(dest.max_structure_hp);
+    dest.capacitor = (dest.max_capacitor * c_frac).min(dest.max_capacitor);
+    dest.active_breacher_dot = prev.active_breacher_dot;
+    dest.entropic_spool_cycles = prev.entropic_spool_cycles;
+}
+
+/// Snapshot of active module IDs, active charges, and fit inputs cleared when leaving space.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DeactivatedShipModules {
+    pub active_mods: Vec<i64>,
+    pub cleared_overloads: bool,
+    pub prev_active_charges: Vec<(i64, u32)>,
+    pub prev_ship_fit_inputs: Option<eve_db::ShipFitInputsRecord>,
+}
+
+/// Clears persisted module active states, active charges, and overloads for `ship_id` in `snap`.
+pub(crate) fn deactivate_ship_modules_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    ship_id: i64,
+) -> DeactivatedShipModules {
+    let active_mods: Vec<i64> = snap
+        .items
+        .items_in_location(ship_id)
+        .filter(|it| snap.is_module_active_state(it.item_id))
+        .map(|it| it.item_id)
+        .collect();
+    let mut prev_active_charges = Vec::new();
+    for &mid in &active_mods {
+        if let Some(charge_tid) = snap.module_active_charges.get(&mid).copied() {
+            prev_active_charges.push((mid, charge_tid));
+        }
+        snap.clear_module_active_state(mid);
+    }
+    let prev_ship_fit_inputs = snap.ship_fit_inputs.get(&ship_id).cloned();
+    let cleared_overloads = ServerContext::clear_all_persisted_ship_overloads(snap, ship_id);
+    DeactivatedShipModules {
+        active_mods,
+        cleared_overloads,
+        prev_active_charges,
+        prev_ship_fit_inputs,
+    }
+}
+
 async fn detect_and_stop_warp(handle: &SystemHandle, ship_id: i64, flush_peers: bool) -> bool {
     let tracked_warp = handle.is_active_warp(ship_id) || handle.is_return_warp(ship_id);
     let ball_warping = handle
@@ -291,7 +351,7 @@ async fn detect_and_stop_warp(handle: &SystemHandle, ship_id: i64, flush_peers: 
         return false;
     }
     let _ = handle.force_stop_warp(ship_id);
-    crate::services::space_destiny::clear_warp_tracking(handle, ship_id);
+    clear_warp_tracking(handle, ship_id);
     if flush_peers {
         let _ = handle.flush_peer_observer_updates(None).await;
     }
@@ -317,7 +377,7 @@ fn apply_arrival_combat_and_cloak_policy(
     match preservation {
         CombatStatePreservation::Fresh => {}
         CombatStatePreservation::PreserveNormalized { fallback } => {
-            crate::services::r6_t1_p1_helpers::apply_preserved_combat_state(
+            apply_preserved_combat_state(
                 &mut combat_state,
                 taken_cs.or_else(|| fallback.clone()),
             );
@@ -718,10 +778,7 @@ where
 
     if effective_ship_id > 0 && req.cleanup.deactivate_modules {
         let deact = ctx.db.with_mut_snapshot(|snap| {
-            crate::services::space_navigation_advanced::deactivate_ship_modules_in_snap(
-                snap,
-                effective_ship_id,
-            )
+            deactivate_ship_modules_in_snap(snap, effective_ship_id)
         });
         if !deact.active_mods.is_empty() || deact.cleared_overloads {
             ctx.invalidate_ship_fitting_cache_only(effective_ship_id);

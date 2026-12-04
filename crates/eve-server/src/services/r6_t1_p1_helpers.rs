@@ -282,22 +282,7 @@ pub(crate) async fn step_active_breacher_dots(
     }
 }
 
-/// Applies captured pre-jump ship combat state onto the newly spawned destination state (`#368`).
-pub(crate) fn apply_preserved_combat_state(dest: &mut CombatState, prev_opt: Option<CombatState>) {
-    let Some(prev) = prev_opt else {
-        return;
-    };
-    let s_frac = (prev.shield_hp / prev.max_shield_hp.max(1.0)).clamp(0.0, 1.0);
-    let a_frac = (prev.armor_hp / prev.max_armor_hp.max(1.0)).clamp(0.0, 1.0);
-    let h_frac = (prev.structure_hp / prev.max_structure_hp.max(1.0)).clamp(0.0, 1.0);
-    let c_frac = (prev.capacitor / prev.max_capacitor.max(1.0)).clamp(0.0, 1.0);
-    dest.shield_hp = (dest.max_shield_hp * s_frac).min(dest.max_shield_hp);
-    dest.armor_hp = (dest.max_armor_hp * a_frac).min(dest.max_armor_hp);
-    dest.structure_hp = (dest.max_structure_hp * h_frac).min(dest.max_structure_hp);
-    dest.capacitor = (dest.max_capacitor * c_frac).min(dest.max_capacitor);
-    dest.active_breacher_dot = prev.active_breacher_dot;
-    dest.entropic_spool_cycles = prev.entropic_spool_cycles;
-}
+pub(crate) use crate::domain::transitions::apply_preserved_combat_state;
 
 /// Spawns a distinct exit wormhole ball in `dest_sys_id` and records its reverse link (`#368`).
 pub(crate) async fn spawn_distinct_exit_wormhole(
