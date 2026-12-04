@@ -282,15 +282,29 @@ async fn load_slot_expiry_cooldown_recharge_char_settings_500_cap_and_shipcaster
     .unwrap_err();
     assert_eq!(err_501.code, "CustomError");
 
-    // Fallthrough to shipcaster_ops::handle
-    let all_pads = call_misc(
+    // `cluster_macho_misc_services::handle` no longer falls through upward into `shipcaster_ops`;
+    // shipcaster RPCs route directly through `rpc_registry` (`shipcaster_ops::RPCS`).
+    assert!(handle(
         &ctx,
         &mut sess,
         "shipCasterLandingPadMgr",
         "GetAllLandingPads",
         &[],
+        &HashMap::new(),
     )
     .await
-    .unwrap();
+    .is_none());
+    let all_pads = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "shipCasterLandingPadMgr",
+            None,
+            "GetAllLandingPads",
+            &[],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
     assert!(!matches!(all_pads, PyRep::None));
 }
