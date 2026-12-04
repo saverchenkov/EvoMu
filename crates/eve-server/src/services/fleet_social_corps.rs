@@ -2060,96 +2060,11 @@ pub(crate) fn handle_corps(
             super::fleet_social_corp_gov::handle_get_wallet_divisions_info(ctx, session, args)
         }
 
-        ("account", "GiveCashFromCorpAccount") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let Some(corp_id) = resolve_db_corp_id(ctx, char_id) else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoCorporation".into(),
-                    message: "Character has no active corporation".into(),
-                    client_error: None,
-                }));
-            };
-            let rpc = crate::router::RpcArgs::new(args, kwargs);
-            let from_div_i = match rpc.req_i64(0, "fromDivision") {
-                Ok(v) => v,
-                Err(e) => {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidTransferDivision".into(),
-                        message: e.message,
-                        client_error: None,
-                    }));
-                }
-            };
-            let to_div_i = match rpc.req_i64(1, "toDivision") {
-                Ok(v) => v,
-                Err(e) => {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidTransferDivision".into(),
-                        message: e.message,
-                        client_error: None,
-                    }));
-                }
-            };
-            let amount_isk = match rpc.req_positive_f64(2, "amountISK") {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let (Ok(from_div), Ok(to_div)) = (u8::try_from(from_div_i), u8::try_from(to_div_i)) else {
-                return Some(Err(BridgeRpcError { code: "InvalidTransferDivision".into(), message: "Source and target wallet divisions must be distinct (1..=7)".into(), client_error: None }));
-            };
-            if from_div == to_div || !(1..=7).contains(&from_div) || !(1..=7).contains(&to_div) {
-                return Some(Err(BridgeRpcError { code: "InvalidTransferDivision".into(), message: "Source and target wallet divisions must be distinct (1..=7)".into(), client_error: None }));
-            }
-            let transfer_amount = match crate::services::wallet_ledger::parse_transfer_isk_cents(amount_isk) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            if let Err(e) = crate::services::wallet_ledger::extract_wallet_reason(&rpc, 3) {
-                return Some(Err(e));
-            }
-            let now_unix = ctx.now_unix();
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                let actor = eve_db::CorpActor::resolve_for_corp(
-                    snap, &ctx.sde, corp_id, char_id, None, now_unix,
-                );
-                if !snap.corporations.contains_key(&corp_id) {
-                    return Err(corp_actor_denied_error(
-                        eve_db::CorpActorDenied::CorporationNotFound,
-                        corp_id,
-                    ));
-                }
-                let take_bit = corp_roles::ROLE_ACCOUNT_CAN_TAKE[usize::from(from_div - 1)];
-                if !actor.has_any_role(corp_roles::ROLE_DIRECTOR | take_bit) {
-                    return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Transferring between corp wallet divisions requires Director or source wallet division take role".into(), client_error: None });
-                }
-                let corp = snap.corporations.get_mut(&corp_id).unwrap();
-                corp.ensure_wallet_divisions();
-                let source_bal = corp.division_balance(from_div);
-                let new_source = source_bal.checked_sub(transfer_amount)
-                    .ok_or_else(|| BridgeRpcError { code: "InsufficientDivisionFunds".into(), message: "Insufficient funds in source wallet division".into(), client_error: None })?;
-                corp.set_division_balance(from_div, new_source);
-                let new_target = corp.credit_division(to_div, transfer_amount);
-                snap.next_entity_id += 2;
-                let eid = snap.next_entity_id;
-                let reason = format!("Corp wallet division transfer div {from_div} -> div {to_div}");
-                snap.corp_wallet_journals.entry((corp_id, i64::from(from_div))).or_default().push(eve_db::CorpWalletJournalRecord {
-                    id: eid - 1, date_unix: now_unix, ref_type: "corporation_account_withdrawal".into(),
-                    first_party_id: Some(corp_id), second_party_id: Some(corp_id), amount: -amount_isk, balance: new_source.to_wire_f64(), description: reason.clone(), reason: Some(reason.clone()),
-                });
-                snap.corp_wallet_journals.entry((corp_id, i64::from(to_div))).or_default().push(eve_db::CorpWalletJournalRecord {
-                    id: eid, date_unix: now_unix, ref_type: "corporation_account_withdrawal".into(),
-                    first_party_id: Some(corp_id), second_party_id: Some(corp_id), amount: amount_isk, balance: new_target.to_wire_f64(), description: reason.clone(), reason: Some(reason),
-                });
-                Ok(())
-            });
-            match res {
-                Ok(()) => Some(Ok(PyRep::keyval([("fromDivisionID", PyRep::Integer(from_div as i64)), ("toDivisionID", PyRep::Integer(to_div as i64)), ("transferredISK", PyRep::Real(amount_isk))]))),
-                Err(e) => Some(Err(e)),
-            }
-        }
+        ("account", "GiveCashFromCorpAccount") => Some(
+            crate::services::wallet_ledger::give_cash_between_corp_divisions(
+                ctx, session, args, kwargs,
+            ),
+        ),
 
         _ => super::fleet_social_corp_gov::handle_corp_gov(ctx, session, service, method, args, kwargs),
     }

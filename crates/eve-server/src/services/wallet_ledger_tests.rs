@@ -861,3 +861,102 @@ fn withdraw_plex_v24_four_and_five_arg_returns_tx_ref_matching_notify_and_valida
         vec![PyRep::Integer(cargo_item_id), PyRep::Integer(ship_ref)]
     );
 }
+
+#[test]
+fn dispatch_give_cash_from_corp_handles_three_arg_division_transfers_and_errors() {
+    let ctx = make_test_context();
+    let ceo_id = 90_000_001;
+    let member_id = 90_000_002;
+    let corp_id = 98_000_001;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&ceo_id) {
+            ch.corporation_id = corp_id;
+        }
+        let mut mem = snap.characters[&ceo_id].clone();
+        mem.character_id = member_id;
+        mem.user_id = 502;
+        mem.name = "Regular Member".into();
+        mem.corporation_id = corp_id;
+        snap.characters.insert(member_id, mem);
+
+        let mut corp = CorporationRecord::new(corp_id, "Ledger Div Corp", "LDC", ceo_id);
+        corp.members.insert(ceo_id);
+        corp.members.insert(member_id);
+        corp.ensure_wallet_divisions();
+        corp.set_division_balance(1, IskCents::from_isk(500_000));
+        corp.set_division_balance(2, IskCents::from_isk(10_000));
+        snap.corporations.insert(corp_id, corp);
+    });
+
+    let kw = HashMap::new();
+    let mut ceo_sess = char_session(ceo_id, corp_id);
+    let mut mem_sess = char_session(member_id, corp_id);
+
+    // Non-director member without source division take bit is rejected with CorpRoleDenied.
+    let role_err = dispatch_give_cash_from_corp(
+        &ctx,
+        &mut mem_sess,
+        "account",
+        "GiveCashFromCorpAccount",
+        &[PyRep::Integer(1), PyRep::Integer(2), PyRep::Real(1_000.0)],
+        &kw,
+    )
+    .expect("handled")
+    .unwrap_err();
+    assert_eq!(role_err.code, "CorpRoleDenied");
+
+    // Same division, out-of-range division, and non-integer target fail with InvalidTransferDivision.
+    for bad_args in [
+        vec![PyRep::Integer(1), PyRep::Integer(1), PyRep::Real(100.0)],
+        vec![PyRep::Integer(1), PyRep::Integer(8), PyRep::Real(100.0)],
+        vec![PyRep::Integer(1), PyRep::String("bad".into()), PyRep::Real(100.0)],
+    ] {
+        let err = dispatch_give_cash_from_corp(
+            &ctx,
+            &mut ceo_sess,
+            "account",
+            "GiveCashFromCorpAccount",
+            &bad_args,
+            &kw,
+        )
+        .expect("handled")
+        .unwrap_err();
+        assert_eq!(err.code, "InvalidTransferDivision");
+    }
+
+    // Amount exceeding source division balance fails with InsufficientDivisionFunds.
+    let funds_err = dispatch_give_cash_from_corp(
+        &ctx,
+        &mut ceo_sess,
+        "account",
+        "GiveCashFromCorpAccount",
+        &[PyRep::Integer(1), PyRep::Integer(2), PyRep::Real(900_000.0)],
+        &kw,
+    )
+    .expect("handled")
+    .unwrap_err();
+    assert_eq!(funds_err.code, "InsufficientDivisionFunds");
+
+    // Valid 3-arg division transfer updates both divisions and appends both corp journal entries.
+    let ok = dispatch_give_cash_from_corp(
+        &ctx,
+        &mut ceo_sess,
+        "account",
+        "GiveCashFromCorpAccount",
+        &[PyRep::Integer(1), PyRep::Integer(2), PyRep::Real(125_000.0)],
+        &kw,
+    )
+    .expect("handled")
+    .expect("3-arg division transfer succeeds");
+    assert_eq!(ok.dict_get("fromDivisionID"), Some(&PyRep::Integer(1)));
+    assert_eq!(ok.dict_get("toDivisionID"), Some(&PyRep::Integer(2)));
+    assert_eq!(ok.dict_get("transferredISK"), Some(&PyRep::Real(125_000.0)));
+    ctx.db.with_snapshot(|snap| {
+        let corp = &snap.corporations[&corp_id];
+        assert_eq!(corp.division_balance(1), IskCents::from_isk(375_000));
+        assert_eq!(corp.division_balance(2), IskCents::from_isk(135_000));
+        assert_eq!(snap.corp_wallet_journals.get(&(corp_id, 1)).map_or(0, Vec::len), 1);
+        assert_eq!(snap.corp_wallet_journals.get(&(corp_id, 2)).map_or(0, Vec::len), 1);
+    });
+}

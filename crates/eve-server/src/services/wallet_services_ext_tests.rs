@@ -678,29 +678,32 @@ fn station_direct_trade_rejects_offline_duplicate_and_blocked_and_cleans_bounds(
         .acquire_online_lock(502, 902, Some(char_b), false, ctx.now_unix())
         .unwrap();
 
-    // 2. Contact blocklist rejects InitiateTrade when partner blocked initiator
-    ctx.esi_state.char_contacts.write().unwrap().insert(
-        char_b,
-        vec![crate::esi::runtime_state::EsiContactEntry {
-            contact_id: char_a,
-            standing: -10.0,
-            contact_type: "character".into(),
-            is_watched: false,
-            is_blocked: true,
-            label_ids: vec![],
-        }],
-    );
-    let blocked_err = handle(
-        &ctx,
-        &mut sess_a,
-        "trademgr",
-        "InitiateTrade",
-        &[PyRep::Integer(char_b)],
-        &HashMap::new(),
-    )
-    .unwrap()
-    .unwrap_err();
-    assert_eq!(blocked_err.code, "ContactBlocked");
+    // 2. Contact blocklist rejects InitiateTrade when either partner or initiator blocked the other
+    for (owner, blocked_peer) in [(char_b, char_a), (char_a, char_b)] {
+        ctx.esi_state.char_contacts.write().unwrap().clear();
+        ctx.esi_state.char_contacts.write().unwrap().insert(
+            owner,
+            vec![crate::esi::runtime_state::EsiContactEntry {
+                contact_id: blocked_peer,
+                standing: -10.0,
+                contact_type: "character".into(),
+                is_watched: false,
+                is_blocked: true,
+                label_ids: vec![],
+            }],
+        );
+        let blocked_err = handle(
+            &ctx,
+            &mut sess_a,
+            "trademgr",
+            "InitiateTrade",
+            &[PyRep::Integer(char_b)],
+            &HashMap::new(),
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(blocked_err.code, "ContactBlocked");
+    }
     ctx.esi_state.char_contacts.write().unwrap().clear();
 
     // 3. Successful trade emits OnTradeInitiate ONLY to partner, and blocks duplicates for both parties
@@ -1358,5 +1361,117 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
     assert_eq!(
         ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.free_skill_points)),
         Some(1_000.0)
+    );
+}
+
+#[test]
+fn initiate_trade_enforces_social_extras_and_db_contact_blocks_bidirectionally() {
+    let ctx = make_test_context();
+    let char_a = 90_000_001;
+    let char_b = 90_000_002;
+    let station_id = 60_003_760;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(mut acc) = snap.accounts.values().next().cloned() {
+            for (uid, uname) in [(501_u64, "tb_501"), (502_u64, "tb_502")] {
+                acc.user_id = uid;
+                acc.username = uname.into();
+                snap.accounts.insert(uname.into(), acc.clone());
+            }
+        }
+        if let Some(ca) = snap.characters.get_mut(&char_a) {
+            ca.user_id = 501;
+            ca.station_id = Some(station_id);
+        }
+        let mut cb = snap.characters[&char_a].clone();
+        cb.character_id = char_b;
+        cb.user_id = 502;
+        cb.name = "Blocked Partner".into();
+        cb.station_id = Some(station_id);
+        snap.characters.insert(char_b, cb);
+    });
+    ctx.db
+        .acquire_online_lock(501, 901, Some(char_a), false, ctx.now_unix())
+        .unwrap();
+    ctx.db
+        .acquire_online_lock(502, 902, Some(char_b), false, ctx.now_unix())
+        .unwrap();
+
+    let mut sess_a = char_session(char_a, 98_000_001);
+    sess_a.user_id = Some(501);
+    sess_a.station_id = Some(station_id);
+    let kw = HashMap::new();
+
+    // 1. In-memory social_extras block (partner blocks initiator) -> ContactBlocked
+    ctx.social_extras
+        .lock()
+        .unwrap()
+        .blocked
+        .entry(char_b)
+        .or_default()
+        .insert(char_a);
+    let err = handle(&ctx, &mut sess_a, "trademgr", "InitiateTrade", &[PyRep::Integer(char_b)], &kw)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, "ContactBlocked");
+    ctx.social_extras.lock().unwrap().blocked.clear();
+
+    // 2. In-memory social_extras block (initiator blocks partner) -> ContactBlocked
+    ctx.social_extras
+        .lock()
+        .unwrap()
+        .blocked
+        .entry(char_a)
+        .or_default()
+        .insert(char_b);
+    let err = handle(&ctx, &mut sess_a, "trademgr", "InitiateTrade", &[PyRep::Integer(char_b)], &kw)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, "ContactBlocked");
+    ctx.social_extras.lock().unwrap().blocked.clear();
+
+    // 3. Persisted snap.char_contacts block (partner blocks initiator, then initiator blocks partner) -> ContactBlocked
+    for (owner, blocked_peer) in [(char_b, char_a), (char_a, char_b)] {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.char_contacts.clear();
+            snap.char_contacts.insert(
+                owner,
+                vec![eve_db::SocialContactRecord {
+                    contact_id: blocked_peer,
+                    contact_type: "character".into(),
+                    standing: -10.0,
+                    is_watched: false,
+                    is_blocked: true,
+                    label_ids: vec![],
+                }],
+            );
+        });
+        let err = handle(&ctx, &mut sess_a, "trademgr", "InitiateTrade", &[PyRep::Integer(char_b)], &kw)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "ContactBlocked");
+    }
+
+    // 4. Non-blocked persisted contact does not block InitiateTrade
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.char_contacts.clear();
+        snap.char_contacts.insert(
+            char_b,
+            vec![eve_db::SocialContactRecord {
+                contact_id: char_a,
+                contact_type: "character".into(),
+                standing: 5.0,
+                is_watched: true,
+                is_blocked: false,
+                label_ids: vec![],
+            }],
+        );
+    });
+    let init = handle(&ctx, &mut sess_a, "trademgr", "InitiateTrade", &[PyRep::Integer(char_b)], &kw)
+        .unwrap()
+        .unwrap();
+    assert!(
+        eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init).is_some(),
+        "unblocked contact must allow direct trade initiation"
     );
 }
