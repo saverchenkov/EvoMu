@@ -148,7 +148,7 @@ pub(super) fn handle_insure_ship(
                     format!("Ship {ship_id} is not owned by corporation {caller_corp_id}"),
                 ));
             }
-            crate::services::market_trading::market_orders_corp_auth::require_corp_accountant_spend_role(
+            super::require_corp_accountant_spend_role(
                 snap,
                 caller_corp_id,
                 char_id,
@@ -187,17 +187,12 @@ pub(super) fn handle_insure_ship(
                 ));
             }
         }
-        let live_prices =
-            crate::services::industry_pi::industry_rigs::collect_live_market_adjusted_prices_with_sde(
-                &ctx.sde,
-                snap,
-            );
-        let ref_val =
-            crate::services::industry_pi::industry_rigs::compute_ship_insurance_reference_value_with_prices(
-                &ctx.sde,
-                &live_prices,
-                ship.type_id,
-            );
+        let live_prices = super::collect_live_market_adjusted_prices_with_sde(&ctx.sde, snap);
+        let ref_val = super::compute_ship_insurance_reference_value_with_prices(
+            &ctx.sde,
+            &live_prices,
+            ship.type_id,
+        );
         if !ref_val.is_finite() || ref_val <= 0.0 {
             return Err(BridgeRpcError::from_user_key(
                 eve_proto::UserErrorKey::InsureShipInvalidCost,

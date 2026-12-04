@@ -91,36 +91,7 @@ pub(crate) fn require_corp_market_order_role(
     Ok(())
 }
 
-/// Enforces `is_ceo || ROLE_DIRECTOR || (ROLE_ACCOUNTANT && ROLE_ACCOUNT_CAN_TAKE[div_idx])` on corporate spend endpoints.
-pub(crate) fn require_corp_accountant_spend_role(
-    snap: &WorldStateSnapshot,
-    corp_id: i64,
-    char_id: i64,
-    account_key: u16,
-    now_unix: u64,
-    denied_code: &str,
-) -> Result<(), BridgeRpcError> {
-    if !snap.corporations.contains_key(&corp_id) {
-        return Err(err(
-            "CorporationNotFound",
-            format!("Corporation {corp_id} not found"),
-        ));
-    }
-    let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(corp_id, char_id, None, now_unix);
-    let div_idx = usize::from(account_key.clamp(1000, 1006).saturating_sub(1000)).min(6);
-    let take_bit = corp_roles::ROLE_ACCOUNT_CAN_TAKE[div_idx];
-    let allowed = is_ceo
-        || corp_roles::has_role(eff_roles, corp_roles::ROLE_DIRECTOR)
-        || (corp_roles::has_role(eff_roles, corp_roles::ROLE_ACCOUNTANT)
-            && (eff_roles & take_bit) != 0);
-    if !allowed {
-        return Err(err(
-            denied_code,
-            "Character requires CEO, Director, or Full Accountant + division Wallet Take role",
-        ));
-    }
-    Ok(())
-}
+pub(crate) use crate::services::inventory_fitting::fitting_saved_multifit::require_corp_accountant_spend_role;
 
 /// Validates whether `item` can be liquidated via `PlaceMultiSellOrder` (`#489`).
 #[allow(clippy::too_many_arguments)]

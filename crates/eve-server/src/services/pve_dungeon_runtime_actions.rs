@@ -310,13 +310,124 @@ fn grant_reward_in_snap(
         snap.wallet_journal_timestamps.insert(jid, now_unix);
     }
     if let (true, Some(cid)) = (lp_ok && lp > 0, eff_corp) {
-        crate::services::lp_store::record_lp_reward_log(snap, recip, cid, lp, format!("Dungeon {did} reward"), now_unix);
+        record_lp_reward_log(snap, recip, cid, lp, format!("Dungeon {did} reward"), now_unix);
     }
     if let Some((from_id, delta)) = standing_opt {
         let eid = snap.alloc_entity_id();
         snap.standing_transactions.entry(recip).or_default().push(StandingTransactionRecord {
             event_id: eid, from_id, to_id: recip, modification: delta, event_type_id: if standing_milli > 0 { 150 } else { 151 },
         });
+    }
+}
+
+/// Appends an LP reward log entry, applies mission ISK corporation taxation when `reason` is a
+/// mission reward, and records `EarnLoyaltyPoints` progress against active corporation projects.
+pub fn record_lp_reward_log(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    amount: i64,
+    reason: String,
+    timestamp_unix: u64,
+) {
+    if reason.starts_with("Mission ") {
+        let char_corp_id = snap
+            .characters
+            .get(&char_id)
+            .map(|c| c.corporation_id)
+            .unwrap_or(0);
+        let (is_player_corp, tax_rate) = match snap.corporations.get(&char_corp_id) {
+            Some(c) => (true, c.tax_rate.clamp(0.0, 1.0)),
+            None if char_corp_id > 0
+                && !matches!(char_corp_id, 1_000_179..=1_000_182 | 1_000_436 | 1_000_437) =>
+            {
+                (false, 0.11)
+            }
+            None => (false, 0.0),
+        };
+        if tax_rate > 0.0 {
+            let recent_rewards: Vec<(i64, String, IskCents, String)> = snap
+                .wallet_journal
+                .iter()
+                .rev()
+                .filter(|e| e.character_id == char_id)
+                .take(4)
+                .filter(|e| {
+                    matches!(
+                        e.entry_type.as_str(),
+                        "agent_mission_reward" | "agent_mission_time_bonus_reward"
+                    ) && !snap
+                        .fleet_and_social_ops
+                        .mission_taxed_journal
+                        .contains(&e.entry_id)
+                })
+                .map(|e| (e.entry_id, e.entry_type.clone(), e.amount, e.reason.clone()))
+                .collect();
+            for (eid, etype, gross_amt, ereason) in recent_rewards.into_iter().rev() {
+                snap.fleet_and_social_ops.mission_taxed_journal.insert(eid);
+                if !is_player_corp && gross_amt < IskCents::from_isk(100_000) {
+                    continue;
+                }
+                let tax_cents = if is_player_corp {
+                    IskCents::from_f64_isk(gross_amt.to_wire_f64() * tax_rate)
+                } else {
+                    IskCents::from_raw_cents((gross_amt.raw_cents().saturating_mul(11) + 50) / 100)
+                };
+                if tax_cents.raw_cents() <= 0 {
+                    continue;
+                }
+                let bal_after = if let Some(ch) = snap.characters.get_mut(&char_id) {
+                    ch.balance = ch.balance.checked_sub(tax_cents).unwrap_or(IskCents::ZERO);
+                    ch.balance
+                } else {
+                    IskCents::ZERO
+                };
+                if is_player_corp {
+                    if let Some(corp) = snap.corporations.get_mut(&char_corp_id) {
+                        let cur = corp.division_balance(1);
+                        corp.set_division_balance(1, cur.checked_add(tax_cents).unwrap_or(cur));
+                    }
+                }
+                snap.next_entity_id += 1;
+                let tax_jid = snap.next_entity_id;
+                let tax_type = if etype == "agent_mission_time_bonus_reward" {
+                    "agent_mission_time_bonus_reward_corporation_tax"
+                } else {
+                    "agent_mission_reward_corporation_tax"
+                };
+                snap.wallet_journal.push(WalletJournalEntry {
+                    entry_id: tax_jid,
+                    character_id: char_id,
+                    entry_type: tax_type.to_string(),
+                    amount: IskCents::from_raw_cents(-tax_cents.raw_cents()),
+                    balance_after: bal_after,
+                    reason: format!("Corporation tax ({:.0}%) on {ereason}", tax_rate * 100.0),
+                });
+                snap.wallet_journal_timestamps.insert(tax_jid, timestamp_unix);
+            }
+        }
+    }
+    snap.next_entity_id += 1;
+    let log_id = snap.next_entity_id;
+    snap.char_lp_logs
+        .entry(char_id)
+        .or_default()
+        .push(eve_db::LpRewardLogEntry {
+            log_id,
+            corp_id,
+            amount,
+            reason,
+            timestamp_unix,
+        });
+    if amount > 0 {
+        let _ = crate::services::quasar_social_corp::corp_projects::record_server_project_activity_in_snap(
+            snap,
+            char_id,
+            &["EarnLoyaltyPoints"],
+            amount as u64,
+            Some(corp_id),
+            timestamp_unix,
+        );
     }
 }
 

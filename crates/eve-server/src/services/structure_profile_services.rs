@@ -746,7 +746,7 @@ pub fn require_structure_service_access_in_snap(
         }
         StructureServiceKind::Market => {
             let market_online =
-                crate::services::market_trading::is_structure_market_online(snap, structure_id)
+                is_structure_market_online(snap, structure_id)
                     && ctx.is_none_or(|c| ops::structure_allows_market_orders(c, snap, structure_id));
             if !market_online {
                 return Err(err(
@@ -1224,8 +1224,64 @@ pub fn check_upwell_market_access_and_rate(
     })?;
     let broker_rate = pilot_bps
         .map(|bps| 0.005 + (bps.max(0) as f64 / 10_000.0).clamp(0.0, 1.0))
-        .unwrap_or_else(|| crate::services::market_trading::resolve_structure_broker_rate(snap, structure_id));
+        .unwrap_or_else(|| resolve_structure_broker_rate(snap, structure_id));
     Ok(Some((st.owner_corp_id, broker_rate, pilot_bps)))
+}
+
+/// Returns whether an Upwell structure has an operational, cored, fueled, online Standup Market Hub I
+/// service module (`35892`); non-structure IDs (NPC stations) return `true`.
+pub(crate) fn is_structure_market_online(snap: &WorldStateSnapshot, structure_id: i64) -> bool {
+    const TYPE_STANDUP_MARKET_HUB_I: u32 = 35_892;
+    let Some(st) = snap.structures.get(&structure_id) else {
+        return true;
+    };
+    if !life::is_operational(&st.state)
+        || st.state == "HullReinforced"
+        || !st.quantum_core_installed
+        || st.fuel_blocks == 0
+    {
+        return false;
+    }
+    if !matches!(
+        st.type_id,
+        35826 | 35827 | 35833 | 35834 | 35836 | 40340 | 47512..=47516
+    ) {
+        return false;
+    }
+    snap.items.items_in_location(structure_id).any(|item| {
+        item.type_id == TYPE_STANDUP_MARKET_HUB_I
+            && item.flag.is_service_slot()
+            && snap
+                .module_online_states
+                .get(&item.item_id)
+                .copied()
+                .unwrap_or(true)
+            && item.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
+    })
+}
+
+/// Resolves the fallback broker fee rate (`0.005` SCC surcharge + structure owner tax) for
+/// `structure_id` from persisted owner notes or structure profile `SETTING_MARKET_TAX`, defaulting
+/// to `1.5%` (`0.015`).
+pub(crate) fn resolve_structure_broker_rate(snap: &WorldStateSnapshot, structure_id: i64) -> f64 {
+    let nid = -(1_000_000_000_000_i64.saturating_add(structure_id.abs()));
+    if let Some(note) = snap.owner_notes.get(&nid) {
+        if let Ok(map) = serde_json::from_str::<HashMap<u8, f64>>(&note.note) {
+            if let Some(&owner_rate) = map.get(&0) {
+                if owner_rate.is_finite() && owner_rate >= 0.0 {
+                    return 0.005 + owner_rate.clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    if let Some(&bps) = load_ext_state(snap)
+        .access_profiles
+        .get(&structure_id)
+        .and_then(|p| p.service_settings.get(&SETTING_MARKET_TAX))
+    {
+        return 0.005 + (bps.max(0) as f64 / 10_000.0).clamp(0.0, 1.0);
+    }
+    0.015
 }
 
 /// Applies any due delayed structure profile transitions in `snap` and runs `check_upwell_market_access_and_rate`.

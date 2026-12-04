@@ -7,27 +7,8 @@ use crate::esi::sample_routes::{format_iso8601_utc, RouteExecutionResult};
 use crate::router::ServerContext;
 use eve_sde::{SdeRegistry, TypeId};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 
-/// SDE group names whose published types are sovereignty structures reported by ESI.
-/// `Sovereignty Hub` (formerly Infrastructure Hub) and `Territorial Claim Unit`; the type IDs are
-/// read from the SDE, so QA/test hubs (unpublished) are excluded automatically.
-pub const SOV_STRUCTURE_GROUP_NAMES: [&str; 2] = ["Sovereignty Hub", "Territorial Claim Unit"];
-
-/// Published SDE types in the sovereignty-structure groups.
-pub fn sov_structure_type_ids(sde: &SdeRegistry) -> BTreeSet<TypeId> {
-    let groups: BTreeSet<u32> = sde
-        .groups
-        .values()
-        .filter(|g| SOV_STRUCTURE_GROUP_NAMES.contains(&g.name.as_str()))
-        .map(|g| g.group_id)
-        .collect();
-    sde.types
-        .values()
-        .filter(|t| t.published && groups.contains(&t.group_id))
-        .map(|t| t.type_id)
-        .collect()
-}
+pub use crate::services::sov_gameplay::{sov_structure_type_ids, SOV_STRUCTURE_GROUP_NAMES};
 
 /// Returns `"tcu_defense"` if `type_id` belongs to SDE group `"Territorial Claim Unit"`,
 /// otherwise `"ihub_defense"`.

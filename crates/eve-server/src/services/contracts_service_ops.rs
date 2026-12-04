@@ -873,20 +873,7 @@ pub(crate) fn effective_corp_roles_at_location(
     snap.effective_corp_roles_at_db(corp_id, char_id, location_id, now_unix)
 }
 
-pub(crate) fn has_corp_contract_role(
-    snap: &WorldStateSnapshot,
-    char_id: i64,
-    corp_id: i64,
-    now_unix: u64,
-) -> bool {
-    const CONTRACT_ROLES: u64 =
-        eve_db::corp_roles::ROLE_CONTRACT_MANAGER | eve_db::corp_roles::ROLE_DIRECTOR;
-    if corp_id == 0 || !snap.corporations.contains_key(&corp_id) {
-        return false;
-    }
-    let (is_ceo, roles) = effective_corp_roles_at_location(snap, corp_id, char_id, None, now_unix);
-    is_ceo || (roles & CONTRACT_ROLES) != 0
-}
+pub(crate) use crate::services::inventory_fitting::fitting_saved_multifit::has_corp_contract_role;
 
 pub(crate) fn has_corp_wallet_take_role(
     snap: &WorldStateSnapshot,

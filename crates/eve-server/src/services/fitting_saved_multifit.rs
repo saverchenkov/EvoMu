@@ -110,7 +110,7 @@ pub(crate) async fn handle_ships_and_services(
                     }
                 }
             };
-            let ref_val = crate::services::industry_pi::industry_rigs::compute_ship_insurance_reference_value_for_ctx(ctx, type_id);
+            let ref_val = compute_ship_insurance_reference_value_for_ctx(ctx, type_id);
             Some(Ok(PyRep::Real(ref_val)))
         }
 
@@ -326,11 +326,17 @@ pub(crate) async fn handle_ships_and_services(
             // expecting `{typeID: referencePrice}` matching `GetInsurancePrice(typeID)`.
             let mut seen_types = std::collections::HashSet::new();
             ship_type_ids.retain(|tid| seen_types.insert(*tid));
-            let live_prices = ctx.db.with_snapshot(|snap| crate::services::industry_pi::industry_rigs::collect_live_market_adjusted_prices_with_sde(&ctx.sde, snap));
+            let live_prices = ctx
+                .db
+                .with_snapshot(|snap| collect_live_market_adjusted_prices_with_sde(&ctx.sde, snap));
             let entries: Vec<(PyRep, PyRep)> = ship_type_ids
                 .into_iter()
                 .filter_map(|type_id| {
-                    let ref_val = crate::services::industry_pi::industry_rigs::compute_ship_insurance_reference_value_with_prices(&ctx.sde, &live_prices, type_id);
+                    let ref_val = compute_ship_insurance_reference_value_with_prices(
+                        &ctx.sde,
+                        &live_prices,
+                        type_id,
+                    );
                     if ref_val <= 0.0 {
                         return None;
                     }
@@ -817,9 +823,7 @@ pub(crate) async fn handle_ships_and_services(
                 let mut broken_wraps = Vec::new();
                 for &wrap_id in &wrap_ids {
                     let (cid, issuer_id, extracted) =
-                        crate::services::contracts_service::break_courier_plastic_wrap(
-                            snap, char_id, wrap_id, now_unix,
-                        )?;
+                        break_courier_plastic_wrap(snap, char_id, wrap_id, now_unix)?;
                     broken_wraps.push((wrap_id, cid, issuer_id, extracted));
                 }
 
@@ -847,7 +851,12 @@ pub(crate) async fn handle_ships_and_services(
                             crate::services::quasar_cosmetics_live::strip_ship_cosmetics_for_ships(&ctx.db, extracted);
                         }
                         if cid > 0 {
-                            crate::services::contracts_service::notify_contract(ctx, issuer_id, "OnContractFailed", cid);
+                            ctx.emit_typed(
+                                crate::router::NotificationTarget::Character(issuer_id),
+                                crate::router::notify_registry::OnContractFailed {
+                                    contract_id: cid,
+                                },
+                            );
                         }
                     }
                     for &item_id in &normal_ids {
@@ -1349,6 +1358,503 @@ pub const CLIENT_DERIVED_DOGMA_SCATTER_EVENTS: &[&str] = &[
     "OnModuleUnfitted",
     "OnTargets",
 ];
+
+#[derive(Default)]
+struct CachedAdjustedPriceOverrides(
+    std::sync::RwLock<std::collections::HashMap<eve_sde::TypeId, f64>>,
+);
+
+/// Overrides or sets market adjusted prices cache on `sde` (`feat:industry.eiv-adjusted-prices`).
+pub fn set_sde_adjusted_prices(
+    sde: &eve_sde::SdeRegistry,
+    prices: std::collections::HashMap<eve_sde::TypeId, f64>,
+) {
+    let slot = sde.get_or_init_derived::<CachedAdjustedPriceOverrides>(
+        CachedAdjustedPriceOverrides::default,
+    );
+    *slot.0.write().unwrap_or_else(|e| e.into_inner()) = prices;
+}
+
+/// Sets an individual type's adjusted price in `sde`'s adjusted price cache (`feat:industry.eiv-adjusted-prices`).
+pub fn set_sde_adjusted_price(sde: &eve_sde::SdeRegistry, type_id: eve_sde::TypeId, price: f64) {
+    let slot = sde.get_or_init_derived::<CachedAdjustedPriceOverrides>(
+        CachedAdjustedPriceOverrides::default,
+    );
+    slot.0
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(type_id, price);
+}
+
+/// Clears cached market adjusted price overrides on `sde` (`feat:industry.eiv-adjusted-prices`).
+pub fn clear_sde_adjusted_prices(sde: &eve_sde::SdeRegistry) {
+    let slot = sde.get_or_init_derived::<CachedAdjustedPriceOverrides>(
+        CachedAdjustedPriceOverrides::default,
+    );
+    slot.0.write().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[inline]
+fn sde_base_price_for_type(sde: &eve_sde::SdeRegistry, type_id: eve_sde::TypeId) -> Option<f64> {
+    sde.types
+        .get(&type_id)
+        .map(|t| t.base_price)
+        .filter(|&p| p.is_finite() && p > 0.0)
+}
+
+#[inline]
+fn utc_calendar_day(date: &str) -> &str {
+    let trimmed = date.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        &trimmed[..10]
+    } else {
+        trimmed
+    }
+}
+
+/// Computes a single type's cluster-wide UTC-day volume-weighted, SDE-anchored, volume-gated,
+/// daily-clamped 28-day EMA from market history records across all regions.
+fn compute_adjusted_price_from_history<'a>(
+    sde_base_price: Option<f64>,
+    records: impl Iterator<Item = &'a eve_db::MarketHistoryDayRecord>,
+) -> Option<f64> {
+    let mut by_day: std::collections::BTreeMap<&str, (f64, u128)> =
+        std::collections::BTreeMap::new();
+    for h in records {
+        if !h.average.is_finite() || h.average <= 0.0 || h.volume <= 0 {
+            continue;
+        }
+        let day_key = utc_calendar_day(&h.date);
+        if day_key.is_empty() {
+            continue;
+        }
+        let vol = h.volume as u128;
+        let entry = by_day.entry(day_key).or_insert((0.0, 0));
+        let new_total = entry.1.saturating_add(vol);
+        if new_total == 0 {
+            continue;
+        }
+        let weight = (vol as f64) / (new_total as f64);
+        entry.0 += (h.average - entry.0) * weight;
+        entry.1 = new_total;
+    }
+    if by_day.is_empty() {
+        return None;
+    }
+
+    let skip = by_day
+        .len()
+        .saturating_sub(crate::formulas::ADJUSTED_PRICE_EMA_WINDOW_DAYS);
+    let recent_28 = by_day.into_values().skip(skip);
+    let min_vol = crate::formulas::min_adjusted_price_daily_volume(sde_base_price);
+    let alpha = crate::formulas::ADJUSTED_PRICE_EMA_ALPHA;
+    let band = crate::formulas::ADJUSTED_PRICE_DAILY_BAND;
+
+    let mut rolling_adj = sde_base_price.filter(|&p| p.is_finite() && p > 0.0);
+    for (daily_avg, daily_vol) in recent_28 {
+        if !daily_avg.is_finite() || daily_avg <= 0.0 || daily_vol < min_vol {
+            continue;
+        }
+        rolling_adj = Some(match rolling_adj {
+            None => daily_avg,
+            Some(prev) => {
+                let ema = prev + alpha * (daily_avg - prev);
+                ema.clamp(prev * (1.0 - band), prev * (1.0 + band))
+            }
+        });
+    }
+    rolling_adj.filter(|&p| p.is_finite() && p > 0.0)
+}
+
+fn collect_live_market_adjusted_prices_with_lookup(
+    snap: &eve_db::WorldStateSnapshot,
+    sde_opt: Option<&eve_sde::SdeRegistry>,
+    base_lookup: impl Fn(eve_sde::TypeId) -> Option<f64>,
+) -> std::collections::HashMap<eve_sde::TypeId, f64> {
+    let mut hist_by_type: std::collections::HashMap<
+        eve_sde::TypeId,
+        Vec<&eve_db::MarketHistoryDayRecord>,
+    > = std::collections::HashMap::new();
+    for ((_reg_id, tid), days) in &snap.market_history {
+        if days
+            .iter()
+            .any(|h| h.average.is_finite() && h.average > 0.0 && h.volume > 0)
+        {
+            hist_by_type.entry(*tid).or_default().extend(days.iter());
+        }
+    }
+    let mut out = std::collections::HashMap::with_capacity(hist_by_type.len());
+    for (tid, days) in hist_by_type {
+        if let Some(adj) = compute_adjusted_price_from_history(base_lookup(tid), days.into_iter()) {
+            out.insert(tid, adj);
+        }
+    }
+    if let Some(sde) = sde_opt {
+        let slot = sde.get_or_init_derived::<CachedAdjustedPriceOverrides>(
+            CachedAdjustedPriceOverrides::default,
+        );
+        if let Ok(map) = slot.0.read() {
+            for (&tid, &price) in map.iter() {
+                if price.is_finite() && price > 0.0 {
+                    out.insert(tid, price);
+                }
+            }
+        };
+    }
+    out
+}
+
+fn compute_market_adjusted_price_with_lookup(
+    snap: &eve_db::WorldStateSnapshot,
+    sde_opt: Option<&eve_sde::SdeRegistry>,
+    type_id: eve_sde::TypeId,
+    base_lookup: impl Fn(eve_sde::TypeId) -> Option<f64>,
+) -> Option<f64> {
+    if let Some(sde) = sde_opt {
+        let slot = sde.get_or_init_derived::<CachedAdjustedPriceOverrides>(
+            CachedAdjustedPriceOverrides::default,
+        );
+        if let Ok(map) = slot.0.read() {
+            if let Some(&price) = map.get(&type_id) {
+                if price.is_finite() && price > 0.0 {
+                    return Some(price);
+                }
+            }
+        };
+    }
+    compute_adjusted_price_from_history(
+        base_lookup(type_id),
+        snap.market_history
+            .iter()
+            .filter(|((_, tid), _)| *tid == type_id)
+            .flat_map(|(_, v)| v.iter()),
+    )
+}
+
+/// Computes all active rolling market adjusted prices (`feat:industry.eiv-adjusted-prices`, `feat:esi.market.prices`)
+/// using an explicit [`eve_sde::SdeRegistry`] for SDE `base_price` anchoring and volume thresholds.
+pub fn collect_live_market_adjusted_prices_with_sde(
+    sde: &eve_sde::SdeRegistry,
+    snap: &eve_db::WorldStateSnapshot,
+) -> std::collections::HashMap<eve_sde::TypeId, f64> {
+    collect_live_market_adjusted_prices_with_lookup(snap, Some(sde), |tid| {
+        sde_base_price_for_type(sde, tid)
+    })
+}
+
+/// Computes all active rolling market adjusted prices (`feat:industry.eiv-adjusted-prices`, `feat:esi.market.prices`)
+/// from 28-day clamped rolling EMA over executed `snap.market_history`, anchored to canonical SDE
+/// `base_price` and aggregated cluster-wide per UTC day.
+pub fn collect_live_market_adjusted_prices(
+    snap: &eve_db::WorldStateSnapshot,
+) -> std::collections::HashMap<eve_sde::TypeId, f64> {
+    if let Ok(base_prices) =
+        crate::with_default_sde_db_path(|p| eve_sde::SdeRegistry::load_type_base_prices(p))
+    {
+        return collect_live_market_adjusted_prices_with_lookup(snap, None, |tid| {
+            base_prices.get(&tid).copied()
+        });
+    }
+    collect_live_market_adjusted_prices_with_lookup(snap, None, |_| None)
+}
+
+/// Resolves a type's live rolling market adjusted price using an explicit [`eve_sde::SdeRegistry`]
+/// for SDE `base_price` anchoring (`None` if untraded).
+pub fn compute_market_adjusted_price_from_snap_with_sde(
+    sde: &eve_sde::SdeRegistry,
+    snap: &eve_db::WorldStateSnapshot,
+    type_id: eve_sde::TypeId,
+) -> Option<f64> {
+    compute_market_adjusted_price_with_lookup(snap, Some(sde), type_id, |tid| {
+        sde_base_price_for_type(sde, tid)
+    })
+}
+
+/// Resolves a type's live rolling market adjusted price if trade history or cache exists (`None` if untraded).
+pub fn compute_market_adjusted_price_from_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    type_id: eve_sde::TypeId,
+) -> Option<f64> {
+    if let Ok(base_prices) =
+        crate::with_default_sde_db_path(|p| eve_sde::SdeRegistry::load_type_base_prices(p))
+    {
+        return compute_market_adjusted_price_with_lookup(snap, None, type_id, |tid| {
+            base_prices.get(&tid).copied()
+        });
+    }
+    compute_market_adjusted_price_with_lookup(snap, None, type_id, |_| None)
+}
+
+/// Resolves a material's adjusted price for EIV calculation (`feat:industry.eiv-adjusted-prices`):
+/// 1. Cached adjusted prices from `sde_adjusted_prices` / market price cache.
+/// 2. 28-day cluster-wide UTC-day collapsed, volume-gated, SDE-anchored clamped EMA over `snap.market_history`.
+/// 3. SDE `base_price` baseline when no live trades have executed yet.
+pub fn resolve_material_adjusted_price(
+    ctx: &ServerContext,
+    snap: Option<&eve_db::WorldStateSnapshot>,
+    type_id: eve_sde::TypeId,
+) -> f64 {
+    let maybe_price = match snap {
+        Some(s) => compute_market_adjusted_price_from_snap_with_sde(&ctx.sde, s, type_id),
+        None => ctx.db.with_snapshot(|s| {
+            compute_market_adjusted_price_from_snap_with_sde(&ctx.sde, s, type_id)
+        }),
+    };
+    if let Some(price) = maybe_price {
+        return price;
+    }
+    ctx.sde
+        .types
+        .get(&type_id)
+        .map(|t| if t.base_price > 0.0 { t.base_price } else { 10.0 })
+        .unwrap_or(10.0)
+}
+
+/// Computes ship insurance reference value incorporating bounded live rolling market adjusted prices
+/// of the ship's ME-0 manufacturing material basket (shared with `/markets/prices` and blueprint EIV),
+/// clamped strictly around SDE `base_price` (`[0.50x, 1.20x]`, or `0.0` if `base_price <= 0.0`).
+pub fn compute_ship_insurance_reference_value_with_prices(
+    sde: &eve_sde::SdeRegistry,
+    live_prices: &std::collections::HashMap<eve_sde::TypeId, f64>,
+    ship_type_id: eve_sde::TypeId,
+) -> f64 {
+    let base_hull_price = crate::formulas::compute_ship_insurance_reference_value(sde, ship_type_id);
+    if !base_hull_price.is_finite() || base_hull_price <= 0.0 {
+        return 0.0;
+    }
+    if live_prices.is_empty() {
+        return base_hull_price;
+    }
+    if let Some(bp) = sde
+        .blueprints
+        .values()
+        .filter(|b| b.product_type_id == ship_type_id)
+        .min_by_key(|b| b.blueprint_type_id)
+    {
+        let mats: Vec<(eve_sde::TypeId, u64)> = if !bp.materials.is_empty() {
+            bp.materials.iter().map(|m| (m.type_id, m.quantity)).collect()
+        } else {
+            bp.activities
+                .get("manufacturing")
+                .or_else(|| bp.activities.get("1"))
+                .map(|a| a.materials.iter().map(|m| (m.type_id, m.quantity)).collect())
+                .unwrap_or_default()
+        };
+        if !mats.is_empty() && mats.iter().any(|(tid, _)| live_prices.contains_key(tid)) {
+            let mut base_sum = 0.0_f64;
+            let mut live_sum = 0.0_f64;
+            for (tid, qty) in mats {
+                let b_px = sde
+                    .types
+                    .get(&tid)
+                    .map(|t| {
+                        if t.base_price.is_finite() && t.base_price > 0.0 {
+                            t.base_price
+                        } else {
+                            10.0
+                        }
+                    })
+                    .unwrap_or(10.0);
+                let l_px = live_prices
+                    .get(&tid)
+                    .copied()
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .map(|p| {
+                        p.clamp(
+                            b_px * crate::formulas::INSURANCE_MATERIAL_MIN_MULT,
+                            b_px * crate::formulas::INSURANCE_MATERIAL_MAX_MULT,
+                        )
+                    })
+                    .unwrap_or(b_px);
+                base_sum += (qty as f64) * b_px;
+                live_sum += (qty as f64) * l_px;
+            }
+            if base_sum.is_finite() && base_sum > 0.0 && live_sum.is_finite() && live_sum > 0.0 {
+                return crate::formulas::clamp_ship_insurance_reference_value(
+                    base_hull_price,
+                    base_hull_price * (live_sum / base_sum),
+                );
+            }
+        }
+    }
+    if let Some(&hull_adj) = live_prices.get(&ship_type_id) {
+        if hull_adj.is_finite() && hull_adj > 0.0 {
+            return crate::formulas::clamp_ship_insurance_reference_value(
+                base_hull_price,
+                hull_adj,
+            );
+        }
+    }
+    base_hull_price
+}
+
+pub fn compute_ship_insurance_reference_value_for_ctx(
+    ctx: &ServerContext,
+    ship_type_id: eve_sde::TypeId,
+) -> f64 {
+    ctx.db.with_snapshot(|snap| {
+        let live_prices = collect_live_market_adjusted_prices_with_sde(&ctx.sde, snap);
+        compute_ship_insurance_reference_value_with_prices(&ctx.sde, &live_prices, ship_type_id)
+    })
+}
+
+/// Checks whether `char_id` holds CEO, Director, or Contract Manager role in `corp_id` at `now_unix`.
+pub(crate) fn has_corp_contract_role(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    now_unix: u64,
+) -> bool {
+    const CONTRACT_ROLES: u64 =
+        eve_db::corp_roles::ROLE_CONTRACT_MANAGER | eve_db::corp_roles::ROLE_DIRECTOR;
+    if corp_id == 0 || !snap.corporations.contains_key(&corp_id) {
+        return false;
+    }
+    let (is_ceo, roles) = snap.effective_corp_roles_at_db(corp_id, char_id, None, now_unix);
+    is_ceo || (roles & CONTRACT_ROLES) != 0
+}
+
+/// Enforces `is_ceo || ROLE_DIRECTOR || (ROLE_ACCOUNTANT && ROLE_ACCOUNT_CAN_TAKE[div_idx])` on corporate spend endpoints.
+pub(crate) fn require_corp_accountant_spend_role(
+    snap: &eve_db::WorldStateSnapshot,
+    corp_id: i64,
+    char_id: i64,
+    account_key: u16,
+    now_unix: u64,
+    denied_code: &str,
+) -> Result<(), BridgeRpcError> {
+    if !snap.corporations.contains_key(&corp_id) {
+        let msg = format!("Corporation {corp_id} not found");
+        return Err(BridgeRpcError::with_client_error(
+            "CorporationNotFound",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    }
+    let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(corp_id, char_id, None, now_unix);
+    let div_idx = usize::from(account_key.clamp(1000, 1006).saturating_sub(1000)).min(6);
+    let take_bit = eve_db::corp_roles::ROLE_ACCOUNT_CAN_TAKE[div_idx];
+    let allowed = is_ceo
+        || eve_db::corp_roles::has_role(eff_roles, eve_db::corp_roles::ROLE_DIRECTOR)
+        || (eve_db::corp_roles::has_role(eff_roles, eve_db::corp_roles::ROLE_ACCOUNTANT)
+            && (eff_roles & take_bit) != 0);
+    if !allowed {
+        return Err(BridgeRpcError::with_client_error(
+            denied_code,
+            "Character requires CEO, Director, or Full Accountant + division Wallet Take role",
+            eve_proto::ClientError::user(eve_proto::UserErrorKey::AccessDenied),
+        ));
+    }
+    Ok(())
+}
+
+/// Breaks a Courier Plastic Wrap item in the hauler's hangar (`feat:contracts.courier-plastic-wrap-break`).
+/// Extracts wrapped items into hauler's hangar, marks the courier contract as Failed,
+/// and transfers escrowed collateral to contract issuer via `fail_courier_contract`.
+pub fn break_courier_plastic_wrap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    char_id: i64,
+    wrap_id: i64,
+    now_unix: u64,
+) -> Result<(i64, i64, Vec<i64>), BridgeRpcError> {
+    let Some(wrap_item) = snap.items.get(&wrap_id).cloned() else {
+        return Err(BridgeRpcError::with_client_error(
+            "ItemNotFound",
+            format!("Plastic Wrap {wrap_id} not found"),
+            eve_proto::ClientError::user(eve_proto::UserErrorKey::ItemNotFound),
+        ));
+    };
+    let can_break = wrap_item.type_id == eve_sde::classification::type_ids::PLASTIC_WRAP
+        && (wrap_item.owner_id == char_id
+            || has_corp_contract_role(snap, char_id, wrap_item.owner_id, now_unix));
+    if !can_break {
+        let msg = format!("Item {wrap_id} is not a Courier Plastic Wrap accessible to {char_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidPlasticWrap",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    }
+    let ch_opt = snap.characters.get(&char_id);
+    let char_loc = ch_opt.and_then(|c| c.station_id.or(c.structure_id));
+    let char_ship = ch_opt.map(|c| c.active_ship_id).filter(|&id| id > 0);
+    if char_loc != Some(wrap_item.location_id) && char_ship != Some(wrap_item.location_id) {
+        return Err(BridgeRpcError::custom_info(format!(
+            "Must be docked at location or in ship {} where Plastic Wrap {wrap_id} is located",
+            wrap_item.location_id
+        )));
+    }
+    let cid_opt = snap
+        .contracts
+        .values()
+        .find(|c| {
+            c.contract_type == "Courier"
+                && c.status == "InProgress"
+                && (c.acceptor_id == Some(char_id)
+                    || c.acceptor_id.is_some_and(|aid| {
+                        aid == wrap_item.owner_id
+                            && has_corp_contract_role(snap, char_id, aid, now_unix)
+                    }))
+                && c.item_ids
+                    .iter()
+                    .any(|iid| snap.items.get(iid).is_some_and(|it| it.location_id == wrap_id))
+        })
+        .map(|c| {
+            (
+                c.contract_id,
+                c.issuer_id,
+                c.acceptor_id.unwrap_or(char_id),
+                c.item_ids.clone(),
+            )
+        });
+    let Some((cid, issuer_id, acceptor_owner_id, item_ids)) = cid_opt else {
+        return Err(BridgeRpcError::with_client_error(
+            "ContractNotFound",
+            format!("No active InProgress courier contract found for Plastic Wrap {wrap_id}"),
+            eve_proto::ClientError::user(eve_proto::UserErrorKey::ConContractNotFound),
+        ));
+    };
+    snap.fail_courier_contract(cid, now_unix);
+    snap.remove_system_cleanup_item(wrap_id);
+    let target_flag = if snap.items.contains_key(&wrap_item.location_id) {
+        InventoryFlag::Cargo
+    } else if snap.corporations.contains_key(&acceptor_owner_id) {
+        InventoryFlag::CorpDeliveries
+    } else {
+        InventoryFlag::Hangar
+    };
+    let mut transferred_ids = Vec::new();
+    for iid in &item_ids {
+        let needs_move = snap.items.get(iid).is_some_and(|it| {
+            it.owner_id != acceptor_owner_id
+                || it.location_id != wrap_item.location_id
+                || it.flag != target_flag
+        });
+        if needs_move {
+            if snap
+                .items
+                .get(iid)
+                .is_some_and(|it| it.owner_id != acceptor_owner_id)
+            {
+                transferred_ids.push(*iid);
+            }
+            let mut spec = eve_db::TransferItemSpec::move_whole(
+                None,
+                None,
+                Some(acceptor_owner_id),
+                wrap_item.location_id,
+                target_flag,
+            );
+            spec.reject_fitted = false;
+            let _ = snap.transfer_inventory_item(*iid, spec);
+        }
+    }
+    if !transferred_ids.is_empty() {
+        snap.strip_ship_cosmetics(&transferred_ids);
+    }
+    Ok((cid, issuer_id, item_ids))
+}
 
 #[cfg(test)]
 #[path = "fitting_saved_multifit_tests.rs"]
