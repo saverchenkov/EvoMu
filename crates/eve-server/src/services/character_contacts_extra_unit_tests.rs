@@ -724,7 +724,7 @@ fn contact_labels_edit_agent_max_contacts_and_home_station_structure_branches() 
         let start = 91_000_000_i64;
         let mut k = 0i64;
         while list.len() < 1_024 {
-            list.push(crate::esi::runtime_state::EsiContactEntry {
+            list.push(crate::router::esi_runtime_state::EsiContactEntry {
                 contact_id: start + k,
                 contact_type: "character".into(),
                 standing: 0.0,

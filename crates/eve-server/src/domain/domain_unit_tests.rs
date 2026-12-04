@@ -921,7 +921,7 @@ mod mail_tests {
         CspaCalculationInput, MailRecipientKind, MailRecipientSpec, SendMailInput,
         calculate_cspa_fee, charge_cspa_action, send_mail,
     };
-    use crate::esi::runtime_state::EsiContactEntry;
+    use crate::router::esi_runtime_state::EsiContactEntry;
     use crate::services::fleet_social::fleet_social_persistence::MailingListState;
     use eve_db::corp_roles;
     use eve_db::durable_domain_types::CorpGovState;

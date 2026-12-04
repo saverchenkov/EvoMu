@@ -1,4 +1,4 @@
-//! Behavioral edge-case unit tests for `esi::runtime_state`.
+//! Behavioral edge-case unit tests for `router::esi_runtime_state`.
 
 #![forbid(unsafe_code)]
 

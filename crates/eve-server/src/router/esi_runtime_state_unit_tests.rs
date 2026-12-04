@@ -1,4 +1,4 @@
-//! Unit and mutation-killing tests for `esi::runtime_state`.
+//! Unit and mutation-killing tests for `router::esi_runtime_state`.
 
 use super::*;
 use serde_json::json;

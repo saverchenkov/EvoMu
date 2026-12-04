@@ -403,7 +403,7 @@ fn contacts_block_labels_limits_and_notification_edges() {
     if let Ok(mut guard) = ctx.esi_state.char_contacts.write() {
         let mut esi_list = Vec::with_capacity(1_024);
         for cid in 80_000_000..80_001_024_i64 {
-            esi_list.push(crate::esi::runtime_state::EsiContactEntry {
+            esi_list.push(crate::router::esi_runtime_state::EsiContactEntry {
                 contact_id: cid,
                 contact_type: "character".into(),
                 standing: 0.0,

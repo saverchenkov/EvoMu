@@ -288,7 +288,7 @@ pub(crate) fn handle_update_members(
         }
 
         let dec = |m: u64| -> Vec<String> {
-            crate::esi::corp_governance_routes::decode_corp_roles(m)
+            crate::domain::corp_governance::decode_corp_roles(m)
                 .into_iter()
                 .map(String::from)
                 .collect()

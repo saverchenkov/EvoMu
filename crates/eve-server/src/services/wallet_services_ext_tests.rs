@@ -683,7 +683,7 @@ fn station_direct_trade_rejects_offline_duplicate_and_blocked_and_cleans_bounds(
         ctx.esi_state.char_contacts.write().unwrap().clear();
         ctx.esi_state.char_contacts.write().unwrap().insert(
             owner,
-            vec![crate::esi::runtime_state::EsiContactEntry {
+            vec![crate::router::esi_runtime_state::EsiContactEntry {
                 contact_id: blocked_peer,
                 standing: -10.0,
                 contact_type: "character".into(),

@@ -20,8 +20,20 @@ pub mod sov_fw_routes;
 pub mod ui_routes;
 pub mod universe_routes;
 
+pub use crate::router::esi_http::{
+    http_reason_phrase, EsiHttpDelegate, EsiHttpHandler, EsiHttpHandlerFn, EsiHttpRequest,
+    EsiHttpResponse,
+};
 pub use openapi::OpenApiSpec;
 pub use router::EsiRouter;
+
+/// Default [`EsiHttpHandlerFn`] backing SSO HTTP delegation via [`EsiRouter::for_sso`] (`#1680`).
+pub fn handle_sso_delegated_esi_request(
+    ctx: &Arc<ServerContext>,
+    req: &EsiHttpRequest,
+) -> EsiHttpResponse {
+    EsiRouter::for_sso(Arc::clone(ctx)).handle_request(req)
+}
 
 pub(crate) fn domain_err_to_esi(
     err: crate::domain::DomainError,
@@ -29,9 +41,8 @@ pub(crate) fn domain_err_to_esi(
     sample_routes::RouteExecutionResult::error(err.http_status(), err.message)
 }
 
-use crate::esi::sample_routes::civil_from_unix;
+use crate::lifecycle::civil_from_unix;
 use crate::router::ServerContext;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -45,129 +56,6 @@ const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP_HEADER_LINE_BYTES: u64 = 8 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
-
-/// Parsed HTTP/1.1 request targeting an ESI endpoint.
-#[derive(Debug, Clone)]
-pub struct EsiHttpRequest {
-    pub method: String,
-    pub raw_target: String,
-    pub headers: HashMap<String, String>,
-    pub body: Vec<u8>,
-    pub peer_ip: String,
-}
-
-impl EsiHttpRequest {
-    pub fn new(method: impl Into<String>, raw_target: impl Into<String>) -> Self {
-        Self {
-            method: method.into(),
-            raw_target: raw_target.into(),
-            headers: HashMap::new(),
-            body: Vec::new(),
-            peer_ip: "127.0.0.1".to_string(),
-        }
-    }
-
-    pub fn with_peer_ip(mut self, peer_ip: impl Into<String>) -> Self {
-        self.peer_ip = peer_ip.into();
-        self
-    }
-
-    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.insert(name.into(), value.into());
-        self
-    }
-
-    pub fn with_bearer_token(self, token: &str) -> Self {
-        self.with_header("Authorization", format!("Bearer {token}"))
-    }
-
-    pub fn with_body(mut self, body: Vec<u8>) -> Self {
-        self.body = body;
-        self
-    }
-
-    /// Case-insensitive header lookup.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-/// Serialized HTTP/1.1 response returned by the ESI router.
-#[derive(Debug, Clone)]
-pub struct EsiHttpResponse {
-    pub status_code: u16,
-    pub headers: HashMap<String, String>,
-    pub body: Vec<u8>,
-}
-
-impl EsiHttpResponse {
-    /// Case-insensitive header lookup.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// Parses the response body as JSON.
-    pub fn json(&self) -> Result<Value, String> {
-        serde_json::from_slice(&self.body).map_err(|e| format!("Invalid JSON body: {e}"))
-    }
-
-    pub fn reason_phrase(&self) -> &'static str {
-        http_reason_phrase(self.status_code)
-    }
-
-    /// Serializes the response into a wire-level HTTP/1.1 byte buffer.
-    pub fn to_http11_bytes(&self) -> Vec<u8> {
-        let reason = self.reason_phrase();
-        let mut head = format!("HTTP/1.1 {} {}\r\n", self.status_code, reason);
-        let mut sorted_hdrs: Vec<(&String, &String)> = self.headers.iter().collect();
-        sorted_hdrs.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (k, v) in sorted_hdrs {
-            if !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("connection") {
-                head.push_str(&format!("{k}: {v}\r\n"));
-            }
-        }
-        let content_len = if self.status_code == 204 || self.status_code == 304 {
-            0
-        } else {
-            self.body.len()
-        };
-        head.push_str(&format!("Content-Length: {content_len}\r\n"));
-        head.push_str("Connection: close\r\n\r\n");
-
-        let mut out = head.into_bytes();
-        if content_len > 0 {
-            out.extend_from_slice(&self.body);
-        }
-        out
-    }
-}
-
-pub fn http_reason_phrase(status_code: u16) -> &'static str {
-    match status_code {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        413 => "Payload Too Large",
-        420 => "Error Limited",
-        422 => "Unprocessable Entity",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        503 => "Service Unavailable",
-        _ => "Response",
-    }
-}
 
 /// Computes a deterministic 64-bit FNV-1a strong ETag (`"\"<16-hex-digits>\""`) over `body`.
 pub fn compute_etag(body: &[u8]) -> String {

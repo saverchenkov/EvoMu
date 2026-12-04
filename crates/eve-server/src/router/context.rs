@@ -127,7 +127,7 @@ pub struct ServerContext {
     pub feature_flags: Arc<RwLock<crate::config::FeatureFlagsConfig>>,
     pub esi_port: Arc<AtomicU16>,
     pub xmpp_port: Arc<AtomicU16>,
-    pub esi_state: Arc<crate::esi::runtime_state::EsiRuntimeState>,
+    pub esi_state: Arc<crate::router::esi_runtime_state::EsiRuntimeState>,
     /// Per-world fleet state not persisted in `WorldRepository` (names, invites, adverts, watchlists).
     pub(crate) fleet_extras: Arc<RankedMutex<crate::services::fleet_social::fleet_social_fleets::FleetExtrasState, RANK_LEAF>>,
     /// Per-world social state not persisted in `WorldRepository` (mailing lists, calendar, chat moderation).
@@ -224,7 +224,7 @@ pub(crate) struct ServerContextWeak {
     feature_flags: std::sync::Weak<RwLock<crate::config::FeatureFlagsConfig>>,
     esi_port: std::sync::Weak<AtomicU16>,
     xmpp_port: std::sync::Weak<AtomicU16>,
-    esi_state: std::sync::Weak<crate::esi::runtime_state::EsiRuntimeState>,
+    esi_state: std::sync::Weak<crate::router::esi_runtime_state::EsiRuntimeState>,
     fleet_extras: std::sync::Weak<RankedMutex<crate::services::fleet_social::fleet_social_fleets::FleetExtrasState, RANK_LEAF>>,
     social_extras: std::sync::Weak<RankedMutex<crate::services::fleet_social::fleet_social_chat::SocialExtrasState, RANK_LEAF>>,
     cluster_misc_state: std::sync::Weak<RankedMutex<crate::services::cluster_macho_misc_services::ClusterMiscRuntimeState, RANK_LEAF>>,
@@ -432,6 +432,28 @@ impl ServerContext {
     #[inline]
     pub fn set_xmpp_port(&self, port: u16) {
         self.xmpp_port.store(port, Ordering::Release);
+    }
+
+    /// Installs or clears the ESI HTTP delegation handler on this context (`#1680`).
+    pub fn set_esi_http_handler(
+        &self,
+        handler: Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>>,
+    ) {
+        self.esi_state.esi_http_handler.set(handler);
+    }
+
+    /// Builder-style helper installing or clearing the ESI HTTP delegation handler (`#1680`).
+    pub fn with_esi_http_handler(
+        self,
+        handler: Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>>,
+    ) -> Self {
+        self.set_esi_http_handler(handler);
+        self
+    }
+
+    /// Returns the active ESI HTTP delegation handler, if configured (`#1680`).
+    pub fn esi_http_handler(&self) -> Option<Arc<dyn crate::router::esi_http::EsiHttpHandler>> {
+        self.esi_state.esi_http_handler.get()
     }
 
     #[inline]
@@ -704,6 +726,10 @@ impl ServerContext {
         let esi_port = Arc::clone(&quasar_gateway.esi_port);
         let cyno_portal_state =
             crate::services::inventory_fitting::fitting_cyno_portal::init_cyno_portal_slot(&db);
+        let esi_state = Arc::new(crate::router::esi_runtime_state::EsiRuntimeState::new());
+        esi_state
+            .esi_http_handler
+            .set(Some(crate::default_esi_http_handler()));
         let ctx = Self {
             instance_id,
             sde,
@@ -742,7 +768,7 @@ impl ServerContext {
             feature_flags: Arc::new(RwLock::new(crate::config::FeatureFlagsConfig::default())),
             esi_port,
             xmpp_port: Arc::new(AtomicU16::new(5222)),
-            esi_state: Arc::new(crate::esi::runtime_state::EsiRuntimeState::new()),
+            esi_state,
             fleet_extras: Arc::new(RankedMutex::new(Default::default())),
             social_extras: Arc::new(RankedMutex::new(crate::services::fleet_social::fleet_social_chat::SocialExtrasState::new())),
             cluster_misc_state: cluster_misc_arc,

@@ -81,6 +81,15 @@ pub(crate) fn default_teardown_hooks() -> &'static router::teardown_registry::Te
     &services::runtime_hooks::DEFAULT_TEARDOWN_HOOKS
 }
 
+/// Default ESI HTTP request delegation hook wired into [`router::ServerContext`] and
+/// [`eve_server_bin`] until `crates/eve-esi` is extracted out of `eve-server` (`#1680`).
+#[inline]
+pub fn default_esi_http_handler() -> std::sync::Arc<dyn router::esi_http::EsiHttpHandler> {
+    std::sync::Arc::new(router::esi_http::EsiHttpDelegate(
+        esi::handle_sso_delegated_esi_request,
+    ))
+}
+
 use services::descriptors as service_descriptors;
 
 /// Returns all compiled per-family RPC descriptors for the workspace (`#1681`).

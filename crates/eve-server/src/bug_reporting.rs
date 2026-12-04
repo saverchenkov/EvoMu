@@ -495,7 +495,7 @@ impl BugIncidentBundle {
     ) -> Self {
         let now_millis = eve_db::WallUnixMs::system_now().as_millis();
 
-        let iso_time = crate::esi::sample_routes::format_iso8601_utc(now_millis / 1000);
+        let iso_time = crate::lifecycle::format_iso8601_utc(now_millis / 1000);
         let incident_id = Uuid::new_v4().to_string();
 
         let mut sess_snap = BugSessionSnapshot {
@@ -1356,7 +1356,7 @@ fn handle_post_bug_issue(
         .unwrap_or_else(|| (raw_description.trim().to_string(), ""));
 
     let now_millis = eve_db::WallUnixMs::system_now().as_millis();
-    let iso_time = crate::esi::sample_routes::format_iso8601_utc(now_millis / 1000);
+    let iso_time = crate::lifecycle::format_iso8601_utc(now_millis / 1000);
     let incident_id = Uuid::new_v4().to_string();
     let seq = ctx.bug_reporting.next_seq();
     let report_key = format!("EBR-{seq:04}-{}", &incident_id[..6].to_ascii_uppercase());

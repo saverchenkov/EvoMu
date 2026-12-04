@@ -89,15 +89,42 @@ pub fn set_last_tick_lateness_ms(lateness_ms: i64) {
         .store(lateness_ms, Ordering::Relaxed);
 }
 
+/// Formats a Unix epoch timestamp (seconds) as an ISO-8601 / RFC 3339 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_iso8601_utc(unix_secs: u64) -> String {
+    let (year, month, day, hour, min, sec) = civil_from_unix(unix_secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Converts Unix epoch seconds into `(year, month, day, hour, minute, second)` in UTC.
+pub fn civil_from_unix(unix_secs: u64) -> (i32, u32, u32, u32, u32, u32) {
+    let secs_of_day = (unix_secs % 86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m, d, hour, min, sec)
+}
+
 /// Formats `unix_secs` as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_utc_iso8601(unix_secs: u64) -> String {
-    crate::esi::sample_routes::format_iso8601_utc(unix_secs)
+    format_iso8601_utc(unix_secs)
 }
 
 /// Formats the hourly archive filename (`lifecycle-YYYYMMDD-HH.jsonl`) for `hour_bucket = unix_secs / 3600`.
 pub fn hourly_archive_filename(hour_bucket: u64) -> String {
     let unix_secs = hour_bucket.saturating_mul(3600);
-    let (year, month, day, hh, _mm, _ss) = crate::esi::sample_routes::civil_from_unix(unix_secs);
+    let (year, month, day, hh, _mm, _ss) = civil_from_unix(unix_secs);
     format!("lifecycle-{year:04}{month:02}{day:02}-{hh:02}.jsonl")
 }
 

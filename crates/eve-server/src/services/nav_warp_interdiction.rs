@@ -16,6 +16,32 @@ use eve_proto::{
 use glam::DVec3;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
+
+pub(crate) type JumpAdjacencyMap = HashMap<u32, Vec<u32>>;
+
+struct CachedJumpAdjacency(Arc<JumpAdjacencyMap>);
+
+/// Builds and caches the sorted stargate jump adjacency map on `ctx.sde` using
+/// `SdeRegistry::get_or_init_derived` (zero process-global state).
+pub(crate) fn cached_base_jump_adjacency(ctx: &ServerContext) -> Arc<JumpAdjacencyMap> {
+    ctx.sde
+        .get_or_init_derived::<CachedJumpAdjacency>(|| {
+            let mut adj: JumpAdjacencyMap = HashMap::new();
+            for j in ctx.sde.jumps.values() {
+                adj.entry(j.from_solar_system_id)
+                    .or_default()
+                    .push(j.to_solar_system_id);
+            }
+            for neighbors in adj.values_mut() {
+                neighbors.sort_unstable();
+                neighbors.dedup();
+            }
+            CachedJumpAdjacency(Arc::new(adj))
+        })
+        .0
+        .clone()
+}
 
 /// Zero Point Envelope landing standoff (`0 m` outside target ball radius, so `<= 2,500 m` warp jitter lands inside the `radius + 2,500 m` docking perimeter).
 pub const STATION_DOCKING_RING_STANDOFF_M: f64 = 0.0;
@@ -572,7 +598,7 @@ pub fn calculate_route_with_waypoints(
         return Ok(vec![origin_sys]);
     }
 
-    let base_adj = crate::esi::universe_routes::cached_base_jump_adjacency(ctx);
+    let base_adj = cached_base_jump_adjacency(ctx);
     let mut full_route = vec![origin_sys];
     let mut current_sys = origin_sys;
 
