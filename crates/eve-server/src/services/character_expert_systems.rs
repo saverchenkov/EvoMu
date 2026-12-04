@@ -685,24 +685,7 @@ pub fn stop_active_operation_node_graph(ctx: &ServerContext, char_id: i64, cat_i
     crate::services::notify_emitters_operations_nodegraph::stop_active_operation_node_graph_for_category(ctx, char_id, cat_id);
 }
 
-/// Marks AIR NPE completed for `char_id`, stops any active AIR NPE client graphs and pocket,
-/// and removes any active NPE node-graph blackboard from `node_graph_state`.
-pub fn skip_air_npe_and_stop_graph(
-    ctx: &ServerContext,
-    char_id: i64,
-    now_unix: u64,
-) -> Result<(u32, u32, bool), BridgeRpcError> {
-    let (graph_id, curr_node, completed) =
-        crate::services::air_npe_nodegraph_runner::on_skip_air_npe(ctx, None, char_id, now_unix)?;
-    if graph_id > 0 {
-        ctx.db.with_mut_snapshot(|snap| {
-            snap.node_graph_state
-                .node_graph_blackboards
-                .remove(&(char_id, i64::from(graph_id)));
-        });
-    }
-    Ok((graph_id, curr_node, completed))
-}
+pub use crate::services::air_npe_nodegraph_runner::skip_air_npe_and_stop_graph;
 
 #[cfg(test)] #[path = "character_expert_systems_tests.rs"] mod character_expert_systems_tests;
 

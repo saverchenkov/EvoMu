@@ -623,6 +623,12 @@ async fn handle_soak_parsed(
         total_armor_repaired: 0.0,
     };
 
+    crate::services::lookup_svc::register_gm_soak_step_hook(
+        &ctx.sde,
+        crate::services::lookup_svc::GmSoakStepHook {
+            step_gm_soak_and_deadwarp_for_system,
+        },
+    );
     let Some(assigned_soak_id) = sys_handle.set_gm_logi_soak(soak_state.clone()).await else {
         let _ = crate::domain::combat_ops::despawn_entities_in_ballpark(
             ctx,
@@ -835,6 +841,12 @@ async fn handle_deadwarp_parsed(
         started_unix: ctx.now_unix(),
         reached_anchor_unix: None,
     };
+    crate::services::lookup_svc::register_gm_soak_step_hook(
+        &ctx.sde,
+        crate::services::lookup_svc::GmSoakStepHook {
+            step_gm_soak_and_deadwarp_for_system,
+        },
+    );
     let Some(assigned_deadwarp_id) = sys_handle.insert_gm_deadwarp(ship_id, state.clone()).await
     else {
         crate::services::space_destiny::clear_warp_tracking(&sys_handle, ship_id);

@@ -23,28 +23,6 @@ use eve_sde::classification::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-/// Homefront site progress hook ports inverted from `pve` (`pve_content_providers`) into
-/// `quasar` (`quasar_career_goals`) via [`register_career_goals_homefront_hooks`] (`#1682`).
-#[derive(Clone, Copy)]
-pub struct CareerGoalsHomefrontHooks {
-    pub on_cap_warfare: fn(&crate::router::ServerContext, i64, Option<u32>, i64, f64, bool),
-    pub on_remote_repair: fn(&crate::router::ServerContext, i64, Option<u32>, i64, f64),
-}
-
-/// Registers Homefront combat-event hooks onto `sde` during `ServerContext` initialization.
-pub fn register_career_goals_homefront_hooks(
-    sde: &eve_sde::SdeRegistry,
-    hooks: CareerGoalsHomefrontHooks,
-) {
-    sde.set_runtime_hook(hooks);
-}
-
-fn try_career_goals_homefront_hooks(
-    sde: &eve_sde::SdeRegistry,
-) -> Option<std::sync::Arc<CareerGoalsHomefrontHooks>> {
-    sde.get_runtime_hook::<CareerGoalsHomefrontHooks>()
-}
-
 /// Authentic V24 `res:/staticdata/careerpaths.fsdbinary` base localization message IDs `(nameID, descriptionID)`:
 /// - `1` (`CAREER_EXPLORATION`, FSD key 4 `"Explorer"`): `(582_516, 582_517)`
 /// - `2` (`CAREER_INDUSTRIALIST`, FSD key 5 `"Industrialist"`): `(582_518, 582_519)`
@@ -2385,16 +2363,6 @@ pub(crate) fn record_cap_warfare_career(
     {
         return;
     }
-    if let Some(homefront_hooks) = try_career_goals_homefront_hooks(&ctx.sde) {
-        (homefront_hooks.on_cap_warfare)(
-            ctx,
-            actor_char_id,
-            None,
-            target_id,
-            gj_amount,
-            kind.is_cap_transfer(),
-        );
-    }
     if !is_capsuleer_ship_ball_target(&ctx.db, &ctx.sde, target_id, actor_char_id) {
         return;
     }
@@ -2420,9 +2388,6 @@ pub(crate) fn record_remote_repair_career(
 ) {
     if !hp_amount.is_finite() || hp_amount <= 0.0 {
         return;
-    }
-    if let Some(homefront_hooks) = try_career_goals_homefront_hooks(&ctx.sde) {
-        (homefront_hooks.on_remote_repair)(ctx, actor_char_id, None, target_id, hp_amount);
     }
     if !is_capsuleer_ship_ball_target(&ctx.db, &ctx.sde, target_id, actor_char_id) {
         return;

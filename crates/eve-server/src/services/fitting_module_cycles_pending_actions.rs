@@ -876,6 +876,21 @@ fn handle_career_progress_event_action(
             );
         }
         crate::system_actor::CareerProgressKind::CapWarfare(cap_kind) => {
+            if char_id > 0
+                && target_id > 0
+                && target_id != source_ship_id
+                && amount.is_finite()
+                && amount > 0.0
+            {
+                crate::services::pve_homefront_sites::on_homefront_cap_warfare_event_sync(
+                    ctx,
+                    char_id,
+                    None,
+                    target_id,
+                    amount,
+                    cap_kind.is_cap_transfer(),
+                );
+            }
             crate::services::quasar_career_goals::record_cap_warfare_career(
                 ctx,
                 char_id,
@@ -886,6 +901,11 @@ fn handle_career_progress_event_action(
             );
         }
         crate::system_actor::CareerProgressKind::RemoteRepair(rep_kind) => {
+            if amount.is_finite() && amount > 0.0 {
+                crate::services::pve_homefront_sites::on_homefront_remote_repair_event_sync(
+                    ctx, char_id, None, target_id, amount,
+                );
+            }
             crate::services::quasar_career_goals::record_remote_repair_career(
                 ctx, char_id, target_id, rep_kind, amount,
             );

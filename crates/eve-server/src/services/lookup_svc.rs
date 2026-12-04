@@ -31,6 +31,59 @@ fn try_lookup_world_sim_hooks(
     sde.get_runtime_hook::<LookupWorldSimHooks>()
 }
 
+/// World-sim moon-mining & structure-access hook ports hosted in `foundation` (`platform`) so
+/// `world-sim` (`pve_content_providers`) registers downward and `economy`
+/// (`fast_checkout_and_activity`) consumes downward without a `world-sim -> economy` edge (`#1682`).
+#[derive(Clone, Copy)]
+pub struct FastCheckoutMiningHooks {
+    pub derive_moon_ores_from_sde:
+        fn(&eve_sde::SdeRegistry, u32, i64) -> Vec<(eve_sde::TypeId, f64)>,
+    pub metenox_drill_hourly_materials: fn(
+        &eve_sde::SdeRegistry,
+        &eve_db::WorldStateSnapshot,
+        i64,
+        i64,
+        f64,
+        u64,
+    ) -> Result<Vec<(eve_sde::TypeId, u64)>, BridgeRpcError>,
+    pub evaluate_character_structure_access_in_snap:
+        fn(&eve_db::WorldStateSnapshot, i64, i64) -> bool,
+    pub resolve_structure_moon_id: fn(&eve_sde::SdeRegistry, u32, [f64; 3]) -> Option<i64>,
+}
+
+/// Registers moon-mining / structure-access runtime hooks onto `sde` during `ServerContext` initialization.
+pub fn register_fast_checkout_mining_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: FastCheckoutMiningHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+pub(crate) fn try_fast_checkout_mining_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<FastCheckoutMiningHooks>> {
+    sde.get_runtime_hook::<FastCheckoutMiningHooks>()
+}
+
+/// Runtime hook port for per-system GM `/soak logi` and `/deadwarp` stepping hosted in
+/// `foundation` (`platform`) so `social` (`gm_soak_commands`) registers downward when activating
+/// a soak/deadwarp and `world-sim` (`combat_npc_ai`) dispatches downward (`#1682`).
+#[derive(Clone, Copy)]
+pub struct GmSoakStepHook {
+    pub step_gm_soak_and_deadwarp_for_system: fn(&ServerContext, u32),
+}
+
+/// Registers the GM soak/deadwarp system tick stepper onto `sde`.
+pub fn register_gm_soak_step_hook(sde: &eve_sde::SdeRegistry, hook: GmSoakStepHook) {
+    sde.set_runtime_hook(hook);
+}
+
+pub(crate) fn try_gm_soak_step_hook(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<GmSoakStepHook>> {
+    sde.get_runtime_hook::<GmSoakStepHook>()
+}
+
 fn matches_query(text: &str, query: &str, exact: bool) -> bool {
     if exact {
         text.eq_ignore_ascii_case(query)

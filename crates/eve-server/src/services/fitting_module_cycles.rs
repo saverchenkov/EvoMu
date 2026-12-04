@@ -1248,6 +1248,32 @@ async fn fetch_weapon_volley_actions(
     }
 }
 
+fn is_in_fleet_command_boost_scope(
+    fleet: &eve_db::FleetRecord,
+    booster_char_id: i64,
+    target_char_id: i64,
+) -> bool {
+    if booster_char_id == target_char_id {
+        return true;
+    }
+    let Some(booster) = fleet.member_details.get(&booster_char_id) else {
+        return false;
+    };
+    let Some(target) = fleet.member_details.get(&target_char_id) else {
+        return false;
+    };
+    match booster.role {
+        eve_db::FleetRole::FleetCommander => true,
+        eve_db::FleetRole::WingCommander => {
+            booster.wing_id.is_some() && booster.wing_id == target.wing_id
+        }
+        eve_db::FleetRole::SquadCommander => {
+            booster.squad_id.is_some() && booster.squad_id == target.squad_id
+        }
+        eve_db::FleetRole::SquadMember => false,
+    }
+}
+
 fn dispatch_dogma_module_rpc<'a>(
     ctx: &'a ServerContext,
     session: &'a mut SessionState,
@@ -1258,10 +1284,16 @@ fn dispatch_dogma_module_rpc<'a>(
     kwargs: &'a HashMap<String, PyRep>,
 ) -> crate::router::rpc_registry::RpcBoxFuture<'a> {
     Box::pin(async move {
-        if let Some(res) = crate::services::corp_registry_ops::handle_fleet_burst_fallback(
-            ctx, session, service, method, args,
-        )
-        .await
+        if let Some(res) =
+            crate::services::tactical_modules::handle_fleet_burst_fallback_with_scope(
+                ctx,
+                session,
+                service,
+                method,
+                args,
+                is_in_fleet_command_boost_scope,
+            )
+            .await
         {
             return Some(res);
         }
@@ -1269,7 +1301,7 @@ fn dispatch_dogma_module_rpc<'a>(
             super::handle(ctx, session, bound_entry, service, method, args, kwargs).await
         {
             if res.is_ok() {
-                crate::services::character_skill_ops::post_inventory_fitting_hook(
+                crate::services::space_destiny::space_nav_travel::post_inventory_fitting_hook(
                     ctx,
                     session,
                     bound_entry,
@@ -2273,7 +2305,7 @@ fn activate_post_cycle_snapshot_and_fit_sync(
     let mut slot_still_has_charge = true;
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(tf) = snap.items.get(&module_id).map(|i| i.flag) {
-            snap.module_active_states.insert(module_id);
+            mark_module_active_in_snap(snap, module_id);
             let has_item = snap
                 .items
                 .items_in_location_with_flag(ship_id, tf)
@@ -2289,6 +2321,10 @@ fn activate_post_cycle_snapshot_and_fit_sync(
     fit.pending_overload_modules.remove(&module_id);
     let _ = fit.activate_module(module_id, is_overloaded, &ctx.sde);
     slot_still_has_charge
+}
+
+pub(crate) fn mark_module_active_in_snap(snap: &mut eve_db::WorldStateSnapshot, module_id: i64) {
+    snap.module_active_states.insert(module_id);
 }
 
 #[inline(never)]
@@ -2465,6 +2501,11 @@ fn finalize_target_combat_hooks(
     remote_shield_amount: f64,
 ) {
     if drained > 0.0 {
+        if char_id > 0 && target_id > 0 && target_id != ship_id && drained.is_finite() {
+            crate::services::pve_homefront_sites::on_homefront_cap_warfare_event_sync(
+                ctx, char_id, None, target_id, drained, false,
+            );
+        }
         crate::services::quasar_career_goals::record_cap_warfare_career(
             ctx,
             char_id,
@@ -2475,6 +2516,11 @@ fn finalize_target_combat_hooks(
         );
     }
     if remote_shield_amount > 0.0 {
+        if boosted.is_finite() && boosted > 0.0 {
+            crate::services::pve_homefront_sites::on_homefront_remote_repair_event_sync(
+                ctx, char_id, None, target_id, boosted,
+            );
+        }
         crate::services::quasar_career_goals::record_remote_repair_career(
             ctx,
             char_id,

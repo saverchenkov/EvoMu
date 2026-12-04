@@ -16,7 +16,6 @@ use eve_sde::classification::{
 
 #[path = "corp_registry_burst_fallback.rs"]
 mod corp_registry_burst_fallback;
-pub(in crate::services) use corp_registry_burst_fallback::handle_fleet_burst_fallback;
 
 /// Intercepts `invbroker.List` and `invbroker.Add` when operating on corporation hangar divisions (`CorpSAG1..=CorpSAG7`)
 /// to enforce 24h-delayed division query/take roles (`feat:corporation.hangar-divisions`), `corpFittingMgr` role gates,

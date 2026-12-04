@@ -27,39 +27,10 @@ use std::collections::HashMap;
 
 const MAX_SEEN_ACTIVITIES: usize = 128;
 
-/// World-sim runtime hook ports inverted from `pve` (`pve_content_providers`) into
-/// `meta` (`fast_checkout_and_activity`) via [`register_fast_checkout_mining_hooks`] (`#1682`).
-#[derive(Clone, Copy)]
-pub struct FastCheckoutMiningHooks {
-    pub derive_moon_ores_from_sde:
-        fn(&eve_sde::SdeRegistry, u32, i64) -> Vec<(eve_sde::TypeId, f64)>,
-    pub metenox_drill_hourly_materials: fn(
-        &eve_sde::SdeRegistry,
-        &eve_db::WorldStateSnapshot,
-        i64,
-        i64,
-        f64,
-        u64,
-    ) -> Result<Vec<(eve_sde::TypeId, u64)>, BridgeRpcError>,
-    pub evaluate_character_structure_access_in_snap:
-        fn(&eve_db::WorldStateSnapshot, i64, i64) -> bool,
-    pub resolve_structure_moon_id:
-        fn(&eve_sde::SdeRegistry, u32, [f64; 3]) -> Option<i64>,
-}
-
-/// Registers moon-mining / structure-access runtime hooks onto `sde` during `ServerContext` initialization.
-pub fn register_fast_checkout_mining_hooks(
-    sde: &eve_sde::SdeRegistry,
-    hooks: FastCheckoutMiningHooks,
-) {
-    sde.set_runtime_hook(hooks);
-}
-
-fn try_fast_checkout_mining_hooks(
-    sde: &eve_sde::SdeRegistry,
-) -> Option<std::sync::Arc<FastCheckoutMiningHooks>> {
-    sde.get_runtime_hook::<FastCheckoutMiningHooks>()
-}
+pub use crate::services::lookup_svc::{
+    register_fast_checkout_mining_hooks, FastCheckoutMiningHooks,
+};
+use crate::services::lookup_svc::try_fast_checkout_mining_hooks;
 
 struct CachedNewActivityIds(std::sync::Arc<std::collections::BTreeSet<i64>>);
 

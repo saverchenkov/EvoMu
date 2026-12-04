@@ -23,6 +23,11 @@ use eve_proto::BridgeRpcError;
 use eve_sde::classification::{classify_system, is_structure_id, SystemClass};
 use std::collections::{HashMap, HashSet};
 
+fn set_forced_ship_sync(ctx: &ServerContext, char_id: i64, entry: (i64, Option<i64>)) {
+    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+    s.forced_session_ship_sync.insert(char_id, entry);
+}
+
 // ---- SDE dogma attribute IDs (sde_dogma_attributes) ----
 pub const ATTR_HP: u16 = 9; pub const ATTR_LOW_SLOTS: u16 = 12; pub const ATTR_MED_SLOTS: u16 = 13; pub const ATTR_HI_SLOTS: u16 = 14;
 pub const ATTR_SHIELD_CAPACITY: u16 = 263; pub const ATTR_ARMOR_HP: u16 = 265; pub const ATTR_RIG_SLOTS: u16 = 1137; pub const ATTR_RIG_SIZE: u16 = 1547;
@@ -971,9 +976,7 @@ fn evacuate_structure_on_leave_space(
         );
         *ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
         let new_ship_opt = (restored_ship > 0).then_some(restored_ship);
-        crate::services::fleet_social::fleet_social_persistence::with_social_state(ctx, |s| {
-            s.forced_session_ship_sync.insert(pilot_id, (structure_id, new_ship_opt));
-        });
+        set_forced_ship_sync(ctx, pilot_id, (structure_id, new_ship_opt));
         let new_py = new_ship_opt.map(eve_proto::PyRep::Integer).unwrap_or(eve_proto::PyRep::None);
         let sess_rep = eve_proto::PyRep::keyval([
             ("charid", eve_proto::PyRep::Integer(pilot_id)),
@@ -1135,9 +1138,7 @@ fn evacuate_structure_on_leave_space(
             };
 
         if cur_active != ship_id || cur_active == structure_id {
-            crate::services::fleet_social::fleet_social_persistence::with_social_state(ctx, |s| {
-                s.forced_session_ship_sync.insert(cid, (structure_id, Some(ship_id)));
-            });
+            set_forced_ship_sync(ctx, cid, (structure_id, Some(ship_id)));
         }
 
         if let Some(ref handle) = handle_opt {
@@ -1796,15 +1797,14 @@ fn any_structure_or_industry_needs_sync(
         if j.status != "Active" && j.status != "Paused" {
             continue;
         }
-        let online =
-            crate::services::industry_pi::industry_facilities_bps::is_structure_industry_service_online(
-                snap,
-                j.facility_id,
-                j.activity_id,
-            );
+        let online = super::structure_lifecycle_rpc::is_structure_industry_service_online(
+            snap,
+            j.facility_id,
+            j.activity_id,
+        );
         if !online && j.status == "Active" {
             let meta =
-                crate::services::industry_pi::industry_facilities_bps::load_job_cost_meta(snap, jid)
+                crate::services::notify_emitters_character_services::load_job_cost_meta(snap, jid)
                     .unwrap_or_default();
             if !meta.ready_before_offline {
                 return true;
@@ -1908,7 +1908,7 @@ pub fn sync_all_structures(ctx: &ServerContext) -> Vec<(i64, DisposalOutcome)> {
             }
         }
         save_ext_state(snap, &ext);
-        crate::services::industry_pi::industry_facilities_bps::sync_industry_job_pause_states(snap, now);
+        super::structure_lifecycle_rpc::sync_industry_job_pause_states(snap, now);
         (gone, released, state_transitions)
     });
     emit_structure_state_transition_notifs(ctx, state_transitions);

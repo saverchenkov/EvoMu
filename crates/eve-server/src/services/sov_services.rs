@@ -1232,6 +1232,22 @@ fn effective_contract_helper_corp_roles(
 
 /// `contractProxy.DeleteContractNotification(contractID, forCorp)` and
 /// `contractProxy.DeleteNotification(contractID, forCorp)` (`contracts.pyj:881,1032`).
+/// Checks whether `char_id` holds CEO, Director, or Contract Manager role in `corp_id` at `now_unix`.
+pub(crate) fn has_corp_contract_role(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    now_unix: u64,
+) -> bool {
+    const CONTRACT_ROLES: u64 =
+        eve_db::corp_roles::ROLE_CONTRACT_MANAGER | eve_db::corp_roles::ROLE_DIRECTOR;
+    if corp_id == 0 || !snap.corporations.contains_key(&corp_id) {
+        return false;
+    }
+    let (is_ceo, roles) = snap.effective_corp_roles_at_db(corp_id, char_id, None, now_unix);
+    is_ceo || (roles & CONTRACT_ROLES) != 0
+}
+
 pub fn handle_contract_delete_notif(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1280,12 +1296,7 @@ fn handle_contract_delete_notif_fault(
                     )],
                 )));
             }
-            if !crate::services::contracts_service::has_corp_contract_role(
-                snap,
-                char_id,
-                effective_caller_corp,
-                now_unix,
-            ) {
+            if !has_corp_contract_role(snap, char_id, effective_caller_corp, now_unix) {
                 return Err(RpcFault::client(ClientError::user_with_args(
                     UserErrorKey::CrpAccessDenied,
                     [(
@@ -1371,12 +1382,7 @@ fn handle_contract_delete_multiple_fault(
     let now_unix = ctx.now_unix();
     let (deleted, failed, transferred_ids) = try_sov_mut_snapshot(&ctx.db, |snap| {
         let effective_caller_corp = resolve_contract_caller_corp(snap, char_id, session_corp_id);
-        let corp_mgr = crate::services::contracts_service::has_corp_contract_role(
-            snap,
-            char_id,
-            effective_caller_corp,
-            now_unix,
-        );
+        let corp_mgr = has_corp_contract_role(snap, char_id, effective_caller_corp, now_unix);
         let mut del = Vec::new();
         let mut fail = Vec::new();
         let mut transferred_ids = Vec::new();
