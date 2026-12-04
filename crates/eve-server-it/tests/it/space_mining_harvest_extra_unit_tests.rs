@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::space_mining_harvest::*;
+use eve_server::router::ServerContext;
+use eve_server::services::space_mining_harvest::*;
 use eve_db::{
     AsteroidRecord, CosmicAnomalyRecord, InventoryFlag, InventoryItemRecord, UpwellStructureRecord,
 };
@@ -20,7 +20,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -533,7 +533,7 @@ async fn tick_all_ice_belt_respawns_matrix_and_wormhole_ore_guard_slim_meta() {
     let cleared_ore_sys = 30_003_495_u32;
 
     for sys in [ready_sys, ore_only_sys, partial_sys, recent_sys, cleared_ore_sys] {
-        if let Some(Ok(site)) = crate::services::mining_sites::resolve_regional_ice_belt(&ctx.sde, sys) {
+        if let Some(Ok(site)) = eve_server::services::mining_sites::resolve_regional_ice_belt(&ctx.sde, sys) {
             for a in &site.asteroids {
                 ensure_type(&mut ctx.sde, a.type_id, 465, 1_000.0, 120.0);
             }
@@ -636,7 +636,7 @@ async fn tick_all_ice_belt_respawns_matrix_and_wormhole_ore_guard_slim_meta() {
                 signal_strength: 1.0,
                 ore_types: vec![16264],
                 remaining_volume: 0.0,
-                created_unix: now.saturating_sub(crate::services::mining_sites::ICE_BELT_RESPAWN_DELAY_SECS + 60),
+                created_unix: now.saturating_sub(eve_server::services::mining_sites::ICE_BELT_RESPAWN_DELAY_SECS + 60),
                 lifetime_seconds: 14_400,
                 cleared: true,
             }],

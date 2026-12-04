@@ -4,12 +4,12 @@
 //! storyline mission selection & militia/InterBus exclusions, ESS gate & bubble restrictions,
 //! Main Bank multi-contributor remainder conservation, Reserve Bank link severance, and bounty splits.
 
-use crate::router::ServerContext;
-use crate::services::agents_missions::agents_standings_arcs::{
+use eve_server::router::ServerContext;
+use eve_server::services::agents_missions::agents_standings_arcs::{
     save_rnd_research_entries, RndResearchEntry,
 };
-use crate::services::mission_fixture::{self, MissionFixture};
-use crate::services::pve_ess_reserve_banks::*;
+use eve_server::services::mission_fixture::{self, MissionFixture};
+use eve_server::services::pve_ess_reserve_banks::*;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{
     CorporationRecord, IskCents, TrainedSkillRecord, WorldRepository, WorldStateSnapshot,
@@ -233,7 +233,7 @@ fn storyline_selection_militia_exclusion_and_ess_pulse_edge_cases() {
     // 3. ensure_ess_reserve_bank_not_already_unlocked when reserve_linked_character_id is Some
     let mut snap = WorldStateSnapshot::default();
     let sys_id = 30_004_759;
-    let pulse_st = crate::services::space_destiny::EssReservePulseState {
+    let pulse_st = eve_server::services::space_destiny::EssReservePulseState {
         pulses_total: 15,
         pulses_remaining: 10,
         last_pulse_sec: None,
@@ -242,7 +242,7 @@ fn storyline_selection_militia_exclusion_and_ess_pulse_edge_cases() {
         link_started_unix: Some(1_000),
         unlocked_until_unix: 2_000,
     };
-    crate::services::space_destiny::set_ess_reserve_pulses(&mut snap, sys_id, &pulse_st);
+    eve_server::services::space_destiny::set_ess_reserve_pulses(&mut snap, sys_id, &pulse_st);
     assert_eq!(
         ensure_ess_reserve_bank_not_already_unlocked(&snap, sys_id, 1_500, 0)
             .unwrap_err()
@@ -432,7 +432,7 @@ async fn ess_gate_restrictions_module_checks_autopayout_tiebreak_and_reserve_lin
     // 5. Reserve Bank link severance when ship moves > 2,500m away from ESS beacon
     let _ = sys_handle.set_ball_position(ship_id, ess_pos + DVec3::new(10_000.0, 0.0, 0.0)).await;
     ctx.db.with_mut_snapshot(|snap| {
-        let pulse_st = crate::services::space_destiny::EssReservePulseState {
+        let pulse_st = eve_server::services::space_destiny::EssReservePulseState {
             pulses_total: 15,
             pulses_remaining: 5,
             last_pulse_sec: None,
@@ -441,11 +441,11 @@ async fn ess_gate_restrictions_module_checks_autopayout_tiebreak_and_reserve_lin
             link_started_unix: Some(now_unix),
             unlocked_until_unix: now_unix + 3_600,
         };
-        crate::services::space_destiny::set_ess_reserve_pulses(snap, null_sys, &pulse_st);
+        eve_server::services::space_destiny::set_ess_reserve_pulses(snap, null_sys, &pulse_st);
     });
     assert_eq!(tick_ess_reserve_bank_links(&ctx, now_unix + 60).await, 0);
     ctx.db.with_snapshot(|snap| {
-        let pulse_st = crate::services::space_destiny::get_ess_reserve_pulses(snap, null_sys);
+        let pulse_st = eve_server::services::space_destiny::get_ess_reserve_pulses(snap, null_sys);
         assert!(pulse_st.reserve_linked_character_id.is_none(), "out-of-range link must be severed");
     });
 }

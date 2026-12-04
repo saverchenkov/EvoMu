@@ -1,7 +1,7 @@
-use crate::router::ServerContext;
-use crate::services::lp_store::CONCORD_CORP_ID;
-use crate::services::mission_fixture::{self, MissionFixture};
-use crate::services::pve_expeditions::{
+use eve_server::router::ServerContext;
+use eve_server::services::lp_store::CONCORD_CORP_ID;
+use eve_server::services::mission_fixture::{self, MissionFixture};
+use eve_server::services::pve_expeditions::{
     advance_expedition_step, create_escalation_expedition, get_my_escalating_path_details_rowset,
 };
 use eve_db::{
@@ -195,7 +195,7 @@ async fn call_keeper_gate(
     sess: &mut SessionState,
     mission_id: u32,
 ) -> Option<Result<PyRep, eve_proto::BridgeRpcError>> {
-    crate::services::agents_missions::agents_standings_arcs::handle_extended(
+    eve_server::services::agents_missions::agents_standings_arcs::handle_extended(
         ctx,
         sess,
         "keeper",
@@ -362,7 +362,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
     sess.station_id = Some(station_id);
     sess.ship_id = Some(ship_id);
 
-    let err_missing = crate::services::lp_store::handle(
+    let err_missing = eve_server::services::lp_store::handle(
         &ctx,
         &mut sess,
         "LPStoreMgr",
@@ -374,7 +374,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
     .unwrap_err();
     assert_eq!(err_missing.code, "MissingRequiredItems");
 
-    let ok_take = crate::services::lp_store::handle(
+    let ok_take = eve_server::services::lp_store::handle(
         &ctx,
         &mut sess,
         "LPStoreMgr",
@@ -392,7 +392,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
         assert!(snap.items.contains_key(&6_001));
     });
 
-    let empire_ex = crate::services::lp_store::handle(
+    let empire_ex = eve_server::services::lp_store::handle(
         &ctx,
         &mut sess,
         "LPStoreMgr",
@@ -405,7 +405,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
     assert_eq!(empire_ex.dict_get("convertedLP").and_then(|v| v.as_i64()), Some(80));
     assert_eq!(empire_ex.dict_get("remainingConcordLP").and_then(|v| v.as_i64()), Some(100));
 
-    let ore_ex = crate::services::lp_store::handle(
+    let ore_ex = eve_server::services::lp_store::handle(
         &ctx,
         &mut sess,
         "LPStoreMgr",

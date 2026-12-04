@@ -1,5 +1,5 @@
-use crate::router::ServerContext;
-use crate::services::mining_advanced::{tick_all_metenox_moon_drills, tick_all_moon_extractions};
+use eve_server::router::ServerContext;
+use eve_server::services::mining_advanced::{tick_all_metenox_moon_drills, tick_all_moon_extractions};
 use eve_db::{
     AutoMoonMinerRecord, CharacterRecord, CorporationRecord, InventoryFlag, InventoryItemRecord,
     IskCents, MoonExtractionRecord, NeuralAttributes, ServerClock, UpwellStructureRecord,
@@ -204,7 +204,7 @@ async fn test_moon_extraction_validation_fracture_decay_and_auto_fracture() {
     sess.solar_system_id = Some(sys_id);
     sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
 
-    let too_short = crate::services::mining_advanced::handle(
+    let too_short = eve_server::services::mining_advanced::handle(
         &ctx,
         &mut sess,
         "moonExtractions",
@@ -217,7 +217,7 @@ async fn test_moon_extraction_validation_fracture_decay_and_auto_fracture() {
     .unwrap_err();
     assert_eq!(too_short.code, "InvalidExtractionDuration");
 
-    let started = crate::services::mining_advanced::handle(
+    let started = eve_server::services::mining_advanced::handle(
         &ctx,
         &mut sess,
         "moonExtractions",
@@ -230,7 +230,7 @@ async fn test_moon_extraction_validation_fracture_decay_and_auto_fracture() {
     .expect("start extraction");
     assert_eq!(started.dict_get("status").and_then(|v| v.as_str()), Some("Started"));
 
-    let early_frac = crate::services::mining_advanced::handle(
+    let early_frac = eve_server::services::mining_advanced::handle(
         &ctx,
         &mut sess,
         "moonExtractions",
@@ -244,7 +244,7 @@ async fn test_moon_extraction_validation_fracture_decay_and_auto_fracture() {
     assert_eq!(early_frac.code, "ChunkNotReadyToFracture");
 
     clock.advance_secs(518_400);
-    let fractured = crate::services::mining_advanced::handle(
+    let fractured = eve_server::services::mining_advanced::handle(
         &ctx,
         &mut sess,
         "moonExtractions",

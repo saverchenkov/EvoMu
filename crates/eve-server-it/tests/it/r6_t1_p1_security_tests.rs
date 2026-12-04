@@ -1,9 +1,10 @@
 //! Exploit and security regression tests for Round 6 Track 1 P1 issues (#363-#365).
 #![forbid(unsafe_code)]
 
-use crate::router::{ActiveFighterSquadron, ServerContext};
-use crate::services::combat_crimewatch::combat_fighters::{fighter_test_helpers, handle_fighters};
-use crate::services::combat_crimewatch::combat_npcs_drones::handle_npcs_drones;
+use eve_server::router::{ActiveFighterSquadron, ServerContext};
+use eve_server::services::combat_crimewatch::combat_fighters::handle_fighters;
+use eve_server::services::combat_crimewatch::combat_npcs_drones::handle_npcs_drones;
+use eve_server::services::fighter_test_helpers;
 use eve_db::{InventoryFlag, InventoryItemRecord, ServerClock, VirtualServerClock, WorldRepository};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;

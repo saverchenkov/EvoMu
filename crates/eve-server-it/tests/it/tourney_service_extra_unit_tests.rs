@@ -10,9 +10,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::tourney_service::*;
-use crate::sp6_lifecycle::PersistedSpaceObjectMeta;
+use eve_server::router::ServerContext;
+use eve_server::services::tourney_service::*;
+use eve_server::sp6_lifecycle::PersistedSpaceObjectMeta;
 use eve_db::{FleetRecord, InventoryFlag, InventoryItemRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -28,7 +28,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -645,7 +645,7 @@ async fn cold_system_tourney_cleanup_and_departing_teleport_do_not_wake_cold_ori
     assert!(ctx.systems.get_handle(cold_cleanup_sys).is_none());
     assert_eq!(
         ctx.systems.system_lifecycle_state(cold_cleanup_sys),
-        crate::system_actor::SystemLifecycleState::Cold
+        eve_server::system_actor::SystemLifecycleState::Cold
     );
 
     let mut kw = HashMap::new();
@@ -708,6 +708,6 @@ async fn cold_system_tourney_cleanup_and_departing_teleport_do_not_wake_cold_ori
     assert!(ctx.systems.get_handle(cold_origin_sys).is_none());
     assert_eq!(
         ctx.systems.system_lifecycle_state(cold_origin_sys),
-        crate::system_actor::SystemLifecycleState::Cold
+        eve_server::system_actor::SystemLifecycleState::Cold
     );
 }

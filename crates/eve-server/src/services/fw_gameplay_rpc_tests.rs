@@ -707,7 +707,3 @@ fn fw_gameplay_rpc_stats_alliance_errors_supply_defense_and_ihub_regen() {
     assert_eq!(rt.block_on(handle(&ctx, &mut sess_exec, "facWarMgr", "JoinFactionAsAlliance", &[PyRep::Integer(500_001)], &kw)).unwrap().unwrap_err().code, "AllianceNotFound");
     assert_eq!(rt.block_on(handle(&ctx, &mut sess_exec, "facWarMgr", "LeaveFactionAsAlliance", &[], &kw)).unwrap().unwrap_err().code, "AllianceNotFound");
 }
-
-#[cfg(test)]
-#[path = "fw_gameplay_rpc_extra_unit_tests.rs"]
-mod fw_gameplay_rpc_extra_unit_tests;
