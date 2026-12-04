@@ -66,8 +66,8 @@ pub const NPE_DUNGEON_EVACUATION_POINT_ID: u32 = 9_105;
 
 /// `AirNpeState.DISABLED = 0`
 pub const AIR_NPE_STATE_DISABLED: i64 = 0;
-/// `AirNpeState.ACTIVE = 1`
-pub const AIR_NPE_STATE_ACTIVE: i64 = 1;
+/// `AirNpeState.ACTIVE = 1` (canonical definition in `operations_manager`).
+pub use crate::services::operations_manager::AIR_NPE_STATE_ACTIVE;
 /// `AirNpeState.COMPLETED = 2`
 pub const AIR_NPE_STATE_COMPLETED: i64 = 2;
 /// `AirNpeState.SKIPPED = 3`

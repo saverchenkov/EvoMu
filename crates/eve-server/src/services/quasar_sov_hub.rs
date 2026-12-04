@@ -12,16 +12,13 @@
 #![forbid(unsafe_code)]
 
 use super::quasar_space_services::{get_identifier_or_int, get_int_field};
-use super::sov_services::{
-    TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB, TYPE_SUPERIONIC_ICE,
-};
 use crate::quasar_gateway::{
     NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_INTERNAL_ERROR,
     STATUS_NOT_FOUND, STATUS_UNAUTHORIZED,
 };
 use eve_db::{
-    corp_roles, FromWalError, InventoryItemRecord, PersistedHubUpgrade, PersistedSovHubData,
-    UpwellStructureRecord, WorldRepository, WorldStateSnapshot,
+    corp_roles, FromWalError, InventoryFlag, InventoryItemRecord, PersistedHubUpgrade,
+    PersistedSovHubData, UpwellStructureRecord, WorldRepository, WorldStateSnapshot,
 };
 use eve_proto::pb::{self, ProtoBuilder};
 use eve_proto::quasar::{
@@ -31,7 +28,8 @@ use eve_proto::quasar::{
 use eve_proto::ItemQty;
 use eve_sde::classification::is_npc_corp_id_range;
 use eve_sde::SdeRegistry;
-use std::collections::{BTreeMap, BTreeSet};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
 
 pub(crate) type PendingNotices = Arc<RwLock<Vec<(NoticeScope, GoogleAny)>>>;
@@ -44,6 +42,181 @@ const GROUP_SUN: u32 = 6;
 const GROUP_PLANET: u32 = 7;
 /// Corporation roles allowed to operate a Sovereignty Hub.
 pub const HUB_MANAGER_ROLES: u64 = corp_roles::ROLE_DIRECTOR | corp_roles::ROLE_STATION_MANAGER;
+/// SDE Type ID for Orbital Skyhook.
+pub const TYPE_ORBITAL_SKYHOOK: u32 = 81080;
+/// SDE Type ID for Sovereignty Hub.
+pub const TYPE_SOVEREIGNTY_HUB: u32 = 32458;
+/// Reagents produced by Skyhooks: Magmatic Gas (`81143`) and Superionic Ice (`81144`).
+pub const TYPE_MAGMATIC_GAS: u32 = 81143;
+pub const TYPE_SUPERIONIC_ICE: u32 = 81144;
+
+/// OwnerNote/custom-name storage key for `StructureExtendedState` (`structure_upwell_ops`).
+const STRUCT_EXT_STATE_KEY: i64 = -7_700_001;
+const ACL_ROLE_MEMBER: i64 = 0;
+const ACL_ROLE_MANAGER: i64 = 1;
+const ACL_ROLE_ADMIN: i64 = 2;
+const ACL_ROLE_EXCLUDED: i64 = 3;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FuelAccessGroupRecord {
+    creator_id: i64,
+    owner_corp_id: i64,
+    members: HashMap<i64, i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FuelExtStateOwnerGroups {
+    owner_groups: HashMap<i64, FuelAccessGroupRecord>,
+}
+
+#[inline]
+fn is_acl_role_excluded(role: i64) -> bool {
+    role == ACL_ROLE_EXCLUDED || role < 0
+}
+
+#[inline]
+fn is_acl_role_allowed(role: i64) -> bool {
+    matches!(role, ACL_ROLE_MEMBER | ACL_ROLE_MANAGER | ACL_ROLE_ADMIN)
+}
+
+#[inline]
+fn is_acl_creator_active_for_corp(
+    char_id: i64,
+    char_corp: i64,
+    grp: &FuelAccessGroupRecord,
+) -> bool {
+    grp.creator_id == char_id
+        && (grp.owner_corp_id == 0 || char_corp == grp.owner_corp_id)
+        && !grp
+            .members
+            .get(&char_id)
+            .copied()
+            .is_some_and(is_acl_role_excluded)
+}
+
+/// Evaluates whether `(char_id, corp_id, alliance_id)` is permitted to access fuel on `hub_id`.
+///
+/// When `fuel_access_groups[&hub_id]` references an existing access group in
+/// `StructureExtendedState.owner_groups`, membership is strictly evaluated with character > corp >
+/// alliance precedence (`ACL_ROLE_EXCLUDED` / `< 0` denies). When no fuel ACL is configured (`0`),
+/// owning-corp (or, for `allow_alliance_mgr_when_unset`, owning-alliance) `ROLE_DIRECTOR | ROLE_STATION_MANAGER`
+/// / CEO is required.
+pub fn can_access_sov_hub_fuel(
+    snap: &WorldStateSnapshot,
+    hub_id: i64,
+    char_id: i64,
+    corp_id: i64,
+    alliance_id: Option<i64>,
+    extra_roles: u64,
+    allow_alliance_mgr_when_unset: bool,
+) -> bool {
+    let Some(st) = snap
+        .structures
+        .get(&hub_id)
+        .filter(|s| s.type_id == TYPE_SOVEREIGNTY_HUB && !s.state.eq_ignore_ascii_case("destroyed"))
+    else {
+        return false;
+    };
+    let acl_group_id = snap
+        .sov_runtime
+        .fuel_access_groups
+        .get(&hub_id)
+        .copied()
+        .unwrap_or(0);
+    if acl_group_id > 0 {
+        let owner_groups = snap
+            .item_custom_names
+            .get(&STRUCT_EXT_STATE_KEY)
+            .and_then(|raw| serde_json::from_str::<FuelExtStateOwnerGroups>(raw).ok())
+            .map(|ext| ext.owner_groups)
+            .unwrap_or_default();
+        if let Some(grp) = owner_groups.get(&acl_group_id) {
+            if let Some(&r) = grp.members.get(&char_id) {
+                return is_acl_role_allowed(r)
+                    && (grp.owner_corp_id == 0
+                        || char_id != grp.creator_id
+                        || corp_id == grp.owner_corp_id);
+            }
+            if is_acl_creator_active_for_corp(char_id, corp_id, grp) {
+                return true;
+            }
+            if let Some(&r) = grp.members.get(&corp_id) {
+                return is_acl_role_allowed(r);
+            }
+            if let Some(aid) = alliance_id.filter(|&a| a > 0) {
+                if let Some(&r) = grp.members.get(&aid) {
+                    return is_acl_role_allowed(r);
+                }
+            }
+            return false;
+        }
+    }
+    let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(corp_id, char_id, None, 0);
+    let combined = eff_roles | extra_roles;
+    let has_mgr = is_ceo
+        || (combined & (corp_roles::ROLE_DIRECTOR | corp_roles::ROLE_STATION_MANAGER)) != 0;
+    if !has_mgr {
+        return false;
+    }
+    if st.owner_corp_id == corp_id {
+        return true;
+    }
+    if acl_group_id == 0 && allow_alliance_mgr_when_unset {
+        let hub_ally = snap
+            .corporations
+            .get(&st.owner_corp_id)
+            .and_then(|c| c.alliance_id);
+        return alliance_id.is_some() && alliance_id == hub_ally;
+    }
+    false
+}
+
+/// Checks whether `char_id` can take a loose item from a corporation hangar division at `location_id`
+/// (`#552`: no `ROLE_CONTAINER_CAN_TAKE`, no unverified `session_corp_role`, and location-scoped + stasis-enforced roles).
+pub fn caller_can_take_corp_hangar_item_at(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    flag: InventoryFlag,
+    location_id: Option<i64>,
+    now_unix: u64,
+) -> bool {
+    let div_idx: usize = match flag {
+        InventoryFlag::CorpSAG1 | InventoryFlag::Hangar => 0,
+        InventoryFlag::CorpSAG2 => 1,
+        InventoryFlag::CorpSAG3 => 2,
+        InventoryFlag::CorpSAG4 => 3,
+        InventoryFlag::CorpSAG5 => 4,
+        InventoryFlag::CorpSAG6 => 5,
+        InventoryFlag::CorpSAG7 => 6,
+        _ => return false,
+    };
+    let Some(corp) = snap.corporations.get(&corp_id) else {
+        return false;
+    };
+    if corp.ceo_id == char_id {
+        return true;
+    }
+    let take_mask = corp_roles::ROLE_DIRECTOR | corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
+    let (is_ceo, role) = snap.effective_corp_roles_at_db(corp_id, char_id, location_id, now_unix);
+    is_ceo || (role & take_mask) != 0
+}
+
+/// Snapshot-only convenience wrapper around [`caller_can_take_corp_hangar_item_at`] when no
+/// location-scoped office check or time-based stasis evaluation applies.
+pub fn caller_can_take_corp_hangar_item(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    flag: InventoryFlag,
+) -> bool {
+    if !snap.corporations.contains_key(&corp_id) {
+        return false;
+    }
+    caller_can_take_corp_hangar_item_at(snap, char_id, corp_id, flag, None, 0)
+}
 
 pub(crate) fn any(name: &str, value: Vec<u8>) -> GoogleAny {
     GoogleAny { type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}{name}"), value }
@@ -1060,7 +1233,7 @@ pub(crate) fn item_at_hub(snap: &WorldStateSnapshot, caller: &Caller, it: &Inven
                 | eve_db::InventoryFlag::CorpSAG5
                 | eve_db::InventoryFlag::CorpSAG6
                 | eve_db::InventoryFlag::CorpSAG7
-        ) && crate::services::mining_advanced::mining_compression::caller_can_take_corp_hangar_item(
+        ) && caller_can_take_corp_hangar_item(
             snap,
             caller.cid,
             caller.corp,
@@ -1212,7 +1385,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
                         .filter(|s| s.type_id == TYPE_SOVEREIGNTY_HUB && !s.state.eq_ignore_ascii_case("destroyed"))
                         .ok_or((STATUS_NOT_FOUND, format!("Sovereignty hub {hub_id} not found")))?;
                     let sys = hub_st.solar_system_id;
-                    if !super::sov_services::can_access_sov_hub_fuel(
+                    if !can_access_sov_hub_fuel(
                         snap,
                         hub_id,
                         c.cid,

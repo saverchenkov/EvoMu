@@ -30,14 +30,11 @@ use eve_proto::{
 };
 use glam::DVec3;
 
-/// Skyhook reagent maturity cycle (24 hours = 86,400 seconds).
-pub const SKYHOOK_MATURITY_CYCLE_SECS: u64 = 24 * 3_600;
-/// Fallback hourly planetary reagent yield constant (non-reagent or unlinked planets harvest `0`).
-pub const SKYHOOK_HOURLY_REAGENT_YIELD: u64 = 50;
-/// Secured and unsecured bay capacities on an Orbital Skyhook (`orbitalSkyhook/const.pyj` / Quasar `Definition`).
-pub const SKYHOOK_REAGENT_BAY_CAPACITY: u64 = 25_000;
-/// Secured harvest split percentage (`0..=100`): `50%` matures immediately to Secure, `50%` enters Surplus.
-pub const REAGENT_SECURED_PERCENTAGE: u64 = 50;
+pub use crate::services::quasar_sov_skyhook::{
+    advance_skyhook_reagents_in_snap, advance_skyhook_theft_window_in_snap,
+    next_skyhook_theft_window, REAGENT_SECURED_PERCENTAGE, SKYHOOK_HOURLY_REAGENT_YIELD,
+    SKYHOOK_MATURITY_CYCLE_SECS, SKYHOOK_REAGENT_BAY_CAPACITY,
+};
 /// Orbital Skyhook Reagent Silo ship-link duration (10 minutes = 600 seconds, `Orbital_Skyhook.md`).
 pub const SKYHOOK_SILO_LINK_DURATION_SECS: u64 = 600;
 /// Maximum ship-to-Skyhook range to initiate and maintain a Reagent Silo link (`15,000 m`).
@@ -76,50 +73,6 @@ pub(crate) fn extract_extra_var(extra: Option<&PyRep>, key: &str) -> Option<i64>
     }
 }
 
-/// Computes the next 2-hour Skyhook reagent theft vulnerability window `(start, start + 7_200)`
-/// every 3–4 days (`72h..=96h`) centered around the defender corporation's configured `reinforce_hour`
-/// (`Orbital_Skyhook.md`).
-pub fn next_skyhook_theft_window(
-    skyhook_id: i64,
-    prev_start: u64,
-    reinforce_hour: Option<u8>,
-    now_unix: u64,
-) -> (u64, u64) {
-    let mut start = prev_start;
-    let mut cycle = 0u64;
-    while start.saturating_add(7_200) <= now_unix || cycle == 0 {
-        let hash = (skyhook_id.unsigned_abs())
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(cycle.saturating_add(1).wrapping_mul(1_442_695_040_888_963_407));
-        let days = if (hash >> 8) % 2 == 0 { 3 } else { 4 };
-        let mut next = start.saturating_add(days * 86_400);
-        if let Some(rh) = reinforce_hour {
-            // Align to UTC day boundary + defender reinforce_hour ± 1h bell jitter, clamped inside 3–4d cadence.
-            let day_base = (next / 86_400) * 86_400;
-            let jitter_secs = match hash % 3 {
-                0 => -3_600i64,
-                1 => 0i64,
-                _ => 3_600i64,
-            };
-            let target = (day_base as i64)
-                .saturating_add(i64::from(rh % 24) * 3_600)
-                .saturating_add(jitter_secs)
-                .max(0) as u64;
-            if target >= start.saturating_add(259_200) && target <= start.saturating_add(345_600) {
-                next = target;
-            }
-        }
-        start = next;
-        cycle = cycle.saturating_add(1);
-        if cycle > 10_000 {
-            let interval = 302_400u64;
-            start = prev_start + ((now_unix.saturating_sub(prev_start) / interval) + 1) * interval;
-            break;
-        }
-    }
-    (start, start.saturating_add(7_200))
-}
-
 fn has_skyhook_runtime_state(snap: &WorldStateSnapshot, skyhook_id: i64) -> bool {
     let rt = &snap.sov_runtime;
     rt.skyhook_planets.contains_key(&skyhook_id)
@@ -144,142 +97,6 @@ pub(crate) fn cleanup_destroyed_skyhook_in_snap(snap: &mut WorldStateSnapshot, s
     snap.sov_runtime.skyhook_theft_windows.remove(&skyhook_id);
     snap.sov_runtime.skyhook_hackable.remove(&skyhook_id);
     snap.sov_runtime.skyhook_silo_links.remove(&skyhook_id);
-}
-
-/// Rolls an expired 2-hour Skyhook theft window forward to its next 3–4 day window and clears stale hackable state.
-pub fn advance_skyhook_theft_window_in_snap(
-    snap: &mut WorldStateSnapshot,
-    skyhook_id: i64,
-    now_unix: u64,
-) -> Option<(u64, u64)> {
-    let reinforce_hour = snap
-        .structures
-        .get(&skyhook_id)
-        .and_then(|st| snap.corp_governance.get(&st.owner_corp_id))
-        .map(|g| g.reinforce_hour);
-    let sov_rt = &mut *snap.sov_runtime;
-    let window = sov_rt.skyhook_theft_windows.get_mut(&skyhook_id)?;
-    if now_unix >= window.1 {
-        *window = next_skyhook_theft_window(skyhook_id, window.0, reinforce_hour, now_unix);
-        if now_unix < window.0 {
-            sov_rt.skyhook_hackable.insert(skyhook_id, false);
-        }
-    }
-    Some(*window)
-}
-
-/// Advances hourly planetary reagent harvesting into `insecure_qty` and linear 24h maturity from
-/// `insecure_qty` into `secure_qty` using persisted `(batch_qty, rem)` remainder state so 1 Hz
-/// ticks never integer-truncate maturity progress, and advances expired 3–4 day theft windows.
-pub fn advance_skyhook_reagents_in_snap(
-    snap: &mut WorldStateSnapshot,
-    sde: &eve_sde::SdeRegistry,
-    skyhook_id: i64,
-    now_unix: u64,
-) -> Option<(u32, u64, u64)> {
-    let is_active = snap
-        .sov_runtime
-        .skyhook_active
-        .get(&skyhook_id)
-        .copied()
-        .unwrap_or(true)
-        && snap
-            .structures
-            .get(&skyhook_id)
-            .is_none_or(|st| !st.state.eq_ignore_ascii_case("destroyed"));
-
-    let mut harvested_now = 0u64;
-    if is_active {
-        if let Some(&(bay_reagent_type, _, _, bay_ts)) =
-            snap.sov_runtime.skyhook_reagent_bays.get(&skyhook_id)
-        {
-            let planet_id = snap.sov_runtime.skyhook_planets.get(&skyhook_id).copied();
-            let sys_id = snap.structures.get(&skyhook_id).map(|s| s.solar_system_id);
-            let hourly_yield = crate::services::quasar_sov_skyhook::planet_hourly_reagent_yield(
-                sde,
-                planet_id,
-                sys_id,
-                bay_reagent_type,
-            );
-            let last_h = snap
-                .sov_runtime
-                .skyhook_last_harvest_unix
-                .entry(skyhook_id)
-                .or_insert(if bay_ts > 0 { bay_ts } else { now_unix });
-            if now_unix >= last_h.saturating_add(3_600) {
-                let hours = (now_unix - *last_h) / 3_600;
-                *last_h = last_h.saturating_add(hours * 3_600);
-                harvested_now = hours.saturating_mul(hourly_yield);
-            }
-        }
-    }
-
-    let (reagent_type, mut secure_qty, mut insecure_qty, mut last_ts) =
-        snap.sov_runtime.skyhook_reagent_bays.get(&skyhook_id).copied()?;
-    if last_ts == 0 {
-        last_ts = now_unix;
-    }
-    let elapsed = now_unix.saturating_sub(last_ts);
-    let (mut batch_qty, mut rem) = snap
-        .sov_runtime
-        .skyhook_maturity_rem
-        .get(&skyhook_id)
-        .copied()
-        .unwrap_or((0, 0));
-
-    if elapsed > 0 && insecure_qty > 0 {
-        if batch_qty == 0 {
-            batch_qty = insecure_qty;
-        }
-        let cycle = u128::from(SKYHOOK_MATURITY_CYCLE_SECS);
-        let numer = u128::from(batch_qty)
-            .saturating_mul(u128::from(elapsed))
-            .saturating_add(rem);
-        let cap_matured = (numer / cycle)
-            .min(u128::from(insecure_qty))
-            .min(u128::from(SKYHOOK_REAGENT_BAY_CAPACITY.saturating_sub(secure_qty))) as u64;
-        insecure_qty -= cap_matured;
-        secure_qty = secure_qty.saturating_add(cap_matured);
-        if insecure_qty == 0 {
-            batch_qty = 0;
-            rem = 0;
-        } else {
-            rem = numer % cycle;
-        }
-    }
-    if harvested_now > 0 {
-        let to_secure = (harvested_now.saturating_mul(REAGENT_SECURED_PERCENTAGE)) / 100;
-        let to_surplus = harvested_now - to_secure;
-        let sec_room = SKYHOOK_REAGENT_BAY_CAPACITY.saturating_sub(secure_qty);
-        let sec_add = to_secure.min(sec_room);
-        let sec_spill = to_secure - sec_add;
-        secure_qty = secure_qty.saturating_add(sec_add);
-
-        let desired_insec = to_surplus.saturating_add(sec_spill);
-        let insec_room = SKYHOOK_REAGENT_BAY_CAPACITY.saturating_sub(insecure_qty);
-        let insec_add = desired_insec.min(insec_room);
-        let insec_spill = desired_insec - insec_add;
-        insecure_qty = insecure_qty.saturating_add(insec_add);
-
-        if insec_spill > 0 {
-            let extra_sec_room = SKYHOOK_REAGENT_BAY_CAPACITY.saturating_sub(secure_qty);
-            secure_qty = secure_qty.saturating_add(insec_spill.min(extra_sec_room));
-        }
-        batch_qty = insecure_qty;
-    }
-    last_ts = now_unix;
-
-    snap.sov_runtime
-        .skyhook_reagent_bays
-        .insert(skyhook_id, (reagent_type, secure_qty, insecure_qty, last_ts));
-    snap.sov_runtime
-        .skyhook_maturity_rem
-        .insert(skyhook_id, (batch_qty, rem));
-    snap.sov_runtime
-        .skyhook_reagents
-        .insert(skyhook_id, (reagent_type, secure_qty.saturating_add(insecure_qty)));
-    let _ = advance_skyhook_theft_window_in_snap(snap, skyhook_id, now_unix);
-    Some((reagent_type, secure_qty, insecure_qty))
 }
 
 /// Returns `true` while `ship_id` has an active 10-minute Skyhook Reagent Silo link (`SkyhookLinkActive`).

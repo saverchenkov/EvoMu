@@ -43,8 +43,19 @@ pub fn effective_roles(ctx: &AuthoritativeContext) -> u64 {
 }
 
 /// V24 Havoc five-stage Insurgency Corruption / Suppression thresholds (`200..=1_000` normalized
-/// scale corresponding to `20% / 40% / 60% / 80% / 100%` stage progress in `insurgency_services`).
+/// scale corresponding to `20% / 40% / 60% / 80% / 100%` stage progress).
 pub const INSURGENCY_STAGE_THRESHOLDS: [u64; 5] = [200, 400, 600, 800, 1000];
+
+/// Zarzakh solar system ID (mirrors the V24 client constant `solarSystemZarzakh`).
+pub const SOLAR_SYSTEM_ZARZAKH: u32 = 30_100_000;
+
+/// Insurgency stage (0..=5) for corruption / suppression points.
+///
+/// Five equal 200-point stages (`20%` per stage on the normalized `0..=1,000` scale), mirrored by
+/// [`INSURGENCY_STAGE_THRESHOLDS`].
+pub fn insurgency_stage(points: i64) -> u8 {
+    ((points.max(0) as f64 / 200.0).ceil() as u8).min(5)
+}
 
 /// Authenticated character id, or `STATUS_UNAUTHORIZED`.
 fn require_character(ctx: &AuthoritativeContext) -> Result<i64, (u32, String)> {
@@ -582,8 +593,8 @@ pub fn register_handlers(
                     .with_snapshot(|snap| snap.insurgency_runtime.campaigns.get(&req_id).cloned())
                     .ok_or_else(|| (STATUS_NOT_FOUND, format!("Insurgency campaign {req_id} not found")))?;
                 let warzone_id: u64 = if matches!(camp.target_faction_id, 500_002 | 500_003) { 2 } else { 1 };
-                let pirate_won = camp.corruption_points.values().any(|&p| crate::services::insurgency_services::insurgency_stage(p) >= 5);
-                let anti_pirate_won = camp.suppression_points.values().any(|&p| crate::services::insurgency_services::insurgency_stage(p) >= 5);
+                let pirate_won = camp.corruption_points.values().any(|&p| insurgency_stage(p) >= 5);
+                let anti_pirate_won = camp.suppression_points.values().any(|&p| insurgency_stage(p) >= 5);
                 let state_enum: u64 = if pirate_won {
                     3 // PIRATE_VICTORY
                 } else if anti_pirate_won {
@@ -727,7 +738,7 @@ pub fn register_handlers(
                     }
                     let st = snap.system_states.get(&sys_id);
                     let stage = st.map(|s| s.insurgency_corruption_stage as u32).unwrap_or(0)
-                        .max(u32::from(crate::services::insurgency_services::insurgency_stage(pts)));
+                        .max(u32::from(insurgency_stage(pts)));
                     (pts, stage)
                 });
                 let pts_num = c_pts.max(0) as u64;
@@ -783,7 +794,7 @@ pub fn register_handlers(
                     }
                     let st = snap.system_states.get(&sys_id);
                     let stage = st.map(|s| s.insurgency_suppression_stage as u32).unwrap_or(0)
-                        .max(u32::from(crate::services::insurgency_services::insurgency_stage(pts)));
+                        .max(u32::from(insurgency_stage(pts)));
                     (pts, stage)
                 });
                 let pts_num = s_pts.max(0) as u64;
@@ -962,7 +973,7 @@ pub fn register_handlers(
                 let now = ctx.now_unix();
                 let lock_info = db.with_snapshot(|snap| {
                     if let Some(sys) = req_sys_id {
-                        if sys != 30_100_000 {
+                        if sys != i64::from(SOLAR_SYSTEM_ZARZAKH) {
                             return None;
                         }
                     }
@@ -1000,12 +1011,7 @@ pub fn register_handlers(
                 let msg = pb::message("eve_public.stargate.lock.api.GetRestrictedSystemsResponse")
                     .when(locked, |b| {
                         b.add_with("solarsystems", |s| {
-                            s.set(
-                                "sequential",
-                                u64::from(
-                                    crate::services::space_destiny::space_warp_jump::SOLAR_SYSTEM_ZARZAKH,
-                                ),
-                            )
+                            s.set("sequential", u64::from(SOLAR_SYSTEM_ZARZAKH))
                         })
                     });
                 msg.to_any()
