@@ -574,7 +574,7 @@ fn station_direct_trade_completes_when_current_trade_item_is_escrowed_and_emits_
         .unwrap();
     assert!(ctx.db.with_snapshot(|s| s.is_item_locked_excluding_trade(item_id, None)));
     let _ = ctx.drain_notifications_for_char(char_b);
-    crate::services::fleet_social::fleet_social_notify::on_character_logout(&ctx, char_a);
+    (crate::default_teardown_hooks().fleet_social_on_character_logout)(&ctx, char_a);
     assert!(!ctx.db.with_snapshot(|s| s.is_item_locked_excluding_trade(item_id, None)));
     assert!(ctx.db.with_snapshot(|s| !s.owner_notes.contains_key(&super::trade_note_id(trade_id3))));
     assert!(handle(&ctx, &mut sess_b, "trademgr", "List", &[PyRep::Integer(trade_id3)], &HashMap::new()).unwrap().is_err());

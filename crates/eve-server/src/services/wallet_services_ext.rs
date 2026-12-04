@@ -35,30 +35,7 @@ pub use crate::router::binding::binding_helpers::{
 };
 pub(crate) use crate::router::binding::binding_helpers::trade_note_id;
 
-pub fn cancel_open_trades_for_character_in_snap(
-    snap: &mut eve_db::WorldStateSnapshot,
-    char_id: i64,
-) -> Vec<(i64, i64, i64)> {
-    let mut removed = Vec::new();
-    let mut to_remove = Vec::new();
-    for (&nid, note) in &snap.owner_notes {
-        if note.character_id != -73 {
-            continue;
-        }
-        if let Ok(tr) = serde_json::from_str::<TradeSessionState>(&note.note) {
-            if tr.completed || tr.cancelled {
-                to_remove.push(nid);
-            } else if tr.char_a == char_id || tr.char_b == char_id {
-                to_remove.push(nid);
-                removed.push((tr.trade_id, tr.char_a, tr.char_b));
-            }
-        }
-    }
-    for nid in to_remove {
-        snap.owner_notes.remove(&nid);
-    }
-    removed
-}
+pub use crate::router::session_transition::cancel_open_trades_for_character_in_snap;
 
 /// Releases `trademgr` bound objects and emits `OnTradeCancel` for each cancelled trade tuple
 /// `(trade_id, char_a, char_b)`. Call strictly after DB transaction commit.
