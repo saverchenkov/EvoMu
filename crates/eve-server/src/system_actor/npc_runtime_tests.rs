@@ -4,17 +4,17 @@
 #![forbid(unsafe_code)]
 
 use super::super::*;
-use crate::combat::npc_ai::npc_test_helpers::enable_behavior_debugging;
-use crate::combat::npc_ai_weapons_loot::{
-    store_extended_npc_weapon_runtime, ExtendedNpcWeaponRuntime, NpcCombatProfile,
+use crate::system_actor::npc_tactical_state_types::{
+    EncounterWaveDirector, ExtendedNpcWeaponRuntime, NpcCombatProfile, SystemNpcRuntime,
 };
+use crate::combat::npc_ai::npc_test_helpers::enable_behavior_debugging;
+use crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime;
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
 use crate::services::combat_crimewatch::{
     commit_extended_npc_ai_step, insert_extended_npc, mutate_extended_npc, remove_extended_npc,
-    retain_extended_npcs_in_system, EncounterWaveDirector,
+    retain_extended_npcs_in_system,
 };
-use crate::services::npc_runtime_store::SystemNpcRuntime;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, WorldRepository};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode, SlimItemMeta};

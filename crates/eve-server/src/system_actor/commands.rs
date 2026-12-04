@@ -559,9 +559,11 @@ pub enum SystemCommand {
     ApplyNpcAiStepEffects {
         mechanic_rng: Arc<crate::rng::MechanicRng>,
         target_sigs: HashMap<BallId, f64>,
-        mode_updates: Vec<crate::combat::npc_ai::ModeUpdate>,
-        dmg_actions: Vec<crate::combat::npc_ai::AiDamageAction>,
-        reply: oneshot::Sender<Result<crate::combat::npc_ai::NpcAiWorldEffectsOutput, String>>,
+        mode_updates: Vec<crate::system_actor::npc_tactical_state_types::ModeUpdate>,
+        dmg_actions: Vec<crate::system_actor::npc_tactical_state_types::AiDamageAction>,
+        reply: oneshot::Sender<
+            Result<crate::system_actor::npc_tactical_state_types::NpcAiWorldEffectsOutput, String>,
+        >,
     },
     ApplyNpcRemoteRepairs {
         peer_ids: Vec<BallId>,
@@ -1133,7 +1135,8 @@ pub enum SystemCommand {
         module_id: i64,
         stamp: crate::system_actor::actor_state_types::LauncherFireStamp,
         probe: crate::system_actor::actor_state_types::ActiveInterdictionProbe,
-        pending_wubble: Option<crate::services::tactical_modules::PendingWubbleProbe>,
+        pending_wubble:
+            Option<crate::system_actor::npc_tactical_state_types::PendingWubbleProbe>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     ClearTacticalRuntime {
@@ -1146,7 +1149,7 @@ pub enum SystemCommand {
     #[cfg(test)]
     InsertActiveWubbleDebuff {
         ship_id: i64,
-        debuff: crate::services::tactical_modules::ActiveWubbleDebuff,
+        debuff: crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff,
         reply: oneshot::Sender<Result<(), String>>,
     },
     TryInsertMiningCycle {
@@ -1241,32 +1244,37 @@ pub enum SystemCommand {
             Vec<(u32, &'static str, u32, DVec3)>,
         )>,
     },
-    /// Commits spawned [`crate::combat::npc_ai::NpcCombatEntity`] records into `NpcSpawnManager` (`G3r`, `#1541`).
+    /// Commits spawned [`crate::system_actor::npc_tactical_state_types::NpcCombatEntity`] records into `NpcSpawnManager` (`G3r`, `#1541`).
     NpcSpawnsCommitEntities {
-        entities: Vec<(i64, crate::combat::npc_ai::NpcCombatEntity)>,
+        entities: Vec<(i64, crate::system_actor::npc_tactical_state_types::NpcCombatEntity)>,
         reply: oneshot::Sender<()>,
     },
     /// Evaluates NPC AI state transitions and combat actions for `npc_ids` (`G3r`, `#1541`).
     NpcSpawnsPlanAiStep {
         npc_ids: HashSet<i64>,
-        ball_kinematics: HashMap<i64, crate::combat::npc_ai::AiBallKinematics>,
+        ball_kinematics:
+            HashMap<i64, crate::system_actor::npc_tactical_state_types::AiBallKinematics>,
         player_targets: Vec<(i64, DVec3, f64)>,
         current_tick: u64,
         dt: f64,
-        reply: oneshot::Sender<crate::combat::npc_ai::AiStepPlan>,
+        reply: oneshot::Sender<crate::system_actor::npc_tactical_state_types::AiStepPlan>,
     },
     /// Removes dead/destroyed NPCs and records respawn cooldowns after AI step world effects (`G3r`, `#1541`).
     NpcSpawnsApplyAiCleanup {
         to_remove: Vec<i64>,
         destroyed_target_ids: Vec<i64>,
         now_unix: u64,
-        reply: oneshot::Sender<crate::combat::npc_ai::AiActorCleanupResult>,
+        reply: oneshot::Sender<
+            crate::system_actor::npc_tactical_state_types::AiActorCleanupResult,
+        >,
     },
     /// Removes a tracked NPC by ball ID and records its respawn cooldown (`G3r`, `#1541`).
     NpcSpawnsRemoveAndCooldown {
         npc_ball_id: i64,
         now_unix: u64,
-        reply: oneshot::Sender<Option<(crate::combat::npc_ai::NpcCombatEntity, Option<u64>)>>,
+        reply: oneshot::Sender<
+            Option<(crate::system_actor::npc_tactical_state_types::NpcCombatEntity, Option<u64>)>,
+        >,
     },
     /// Removes a tracked NPC and records its group respawn cooldown when the group empties (`G3r`, `#1541`).
     NpcSpawnsRemoveWithGroupRespawn {
@@ -1330,7 +1338,7 @@ pub enum SystemCommand {
     },
     /// Replaces this system's NPC runtime partition with monotonic epoch guarding (`G3s-N2b`, `#1541`).
     ReplaceNpcRuntime {
-        state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+        state: Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
         epoch: u64,
         recover_on_late_shutdown: bool,
         reply: oneshot::Sender<()>,
@@ -1455,17 +1463,24 @@ impl ScannerProbeMutOp {
 }
 
 pub struct NpcRuntimeMutOp(
-    pub(crate) Box<dyn FnOnce(&mut crate::services::npc_runtime_store::SystemNpcRuntime) + Send>,
+    pub(crate) Box<
+        dyn FnOnce(&mut crate::system_actor::npc_tactical_state_types::SystemNpcRuntime) + Send,
+    >,
 );
 
 impl NpcRuntimeMutOp {
     pub(crate) fn new(
-        op: impl FnOnce(&mut crate::services::npc_runtime_store::SystemNpcRuntime) + Send + 'static,
+        op: impl FnOnce(&mut crate::system_actor::npc_tactical_state_types::SystemNpcRuntime)
+            + Send
+            + 'static,
     ) -> Self {
         Self(Box::new(op))
     }
 
-    pub(crate) fn run(self, part: &mut crate::services::npc_runtime_store::SystemNpcRuntime) {
+    pub(crate) fn run(
+        self,
+        part: &mut crate::system_actor::npc_tactical_state_types::SystemNpcRuntime,
+    ) {
         (self.0)(part);
     }
 }

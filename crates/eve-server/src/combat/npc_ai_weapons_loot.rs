@@ -48,28 +48,10 @@ pub(crate) fn fallback_log_registry() -> &'static Mutex<HashSet<u32>> {
     LOGGED_FALLBACK_NPC_TYPES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NpcWeaponKind {
-    Laser,
-    Hybrid,
-    Projectile,
-    Missile,
-    TriglavianBeam,
-    Vorton,
-}
-
-impl NpcWeaponKind {
-    pub fn fx_guid(self) -> &'static str {
-        match self {
-            Self::Laser => "effects.Laser",
-            Self::Hybrid => "effects.HybridFired",
-            Self::Projectile => "effects.ProjectileFired",
-            Self::Missile => "effects.MissileDeployment",
-            Self::TriglavianBeam => "effects.TriglavianBeam",
-            Self::Vorton => "effects.AttackMode",
-        }
-    }
-}
+pub use crate::system_actor::npc_tactical_state_types::{
+    EdencomHostilityMeta, ExtendedNpcWeaponRuntime, NpcCombatProfile, NpcMissileProfile,
+    NpcTurretProfile, NpcWeaponKind,
+};
 
 /// Resolves an NPC weapon's `OnSpecialFX` GUID using SDE effect metadata (`sde.effects.guid`)
 /// when available, while preserving turret graphic overrides (`Hybrid`/`Projectile`) where
@@ -164,78 +146,7 @@ fn resolve_npc_weapon_fx_guid(
     kind.fx_guid().to_string()
 }
 
-#[derive(Debug, Clone)]
-pub struct NpcTurretProfile {
-    pub kind: NpcWeaponKind,
-    pub fx_guid: String,
-    pub gfx_type_id: Option<u32>,
-    pub shot_damage: DamageVector,
-    pub cycle_duration_s: f64,
-    pub optimal_range: f64,
-    pub falloff_range: f64,
-    pub tracking_speed: f64,
-    pub signature_resolution: f64,
-    pub vorton_explosion_radius: f64,
-    pub vorton_explosion_velocity: f64,
-    pub vorton_drf: f64,
-}
 
-impl NpcTurretProfile {
-    pub(crate) fn max_effective_range(&self) -> f64 {
-        if self.kind == NpcWeaponKind::Vorton {
-            // Vorton Projectors apply only within optimal range.
-            self.optimal_range
-        } else if self.falloff_range > 0.0 {
-            self.optimal_range + 3.0 * self.falloff_range
-        } else {
-            self.optimal_range
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct NpcMissileProfile {
-    pub missile_type_id: u32,
-    pub fx_guid: String,
-    pub volley_damage: DamageVector,
-    pub cycle_duration_s: f64,
-    pub max_flight_range: f64,
-    pub explosion_radius: f64,
-    pub explosion_velocity: f64,
-    pub damage_reduction_factor: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct NpcCombatProfile {
-    pub bounty_isk: f64,
-    pub max_velocity: f64,
-    pub cruise_velocity: f64,
-    pub orbit_range: f64,
-    pub engagement_optimal_range: f64,
-    pub total_nominal_dps: f64,
-    pub nominal_damage_vector: DamageVector,
-    pub turret: Option<NpcTurretProfile>,
-    pub missile: Option<NpcMissileProfile>,
-    pub is_synthetic_fallback: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct ExtendedNpcWeaponRuntime {
-    pub npc_type_id: u32,
-    pub profile: NpcCombatProfile,
-    pub uses_synthetic_legacy: bool,
-    pub baseline_damage_vector: DamageVector,
-    pub baseline_optimal_range: f64,
-    pub turret_cooldown_s: f64,
-    pub missile_cooldown_s: f64,
-}
-
-impl ExtendedNpcWeaponRuntime {
-    pub(crate) fn decay_cooldowns(&mut self, elapsed_s: f64) {
-        self.turret_cooldown_s = (self.turret_cooldown_s - elapsed_s).max(0.0);
-        self.missile_cooldown_s = (self.missile_cooldown_s - elapsed_s).max(0.0);
-    }
-}
 
 pub(crate) type ExtendedNpcWeaponRuntimeMap = HashMap<i64, ExtendedNpcWeaponRuntime>;
 
@@ -1732,13 +1643,7 @@ pub(crate) fn store_extended_npc_weapon_runtime(
     });
 }
 
-/// Pre-collected hostility lookup metadata for EDENCOM Vorton chaining so `Ballpark` write locks
-/// never inspect `ctx.db` or `npc_runtime`.
-pub struct EdencomHostilityMeta {
-    ship_owners: HashMap<i64, (Option<i64>, HashMap<i64, f64>)>,
-    drone_owners: HashMap<i64, (i64, Option<i64>, HashMap<i64, f64>)>,
-    hostile_npc_ids: HashSet<i64>,
-}
+
 
 impl EdencomHostilityMeta {
     pub(crate) fn collect(ctx: &ServerContext, solar_system_id: u32, ball_ids: &[i64]) -> Self {

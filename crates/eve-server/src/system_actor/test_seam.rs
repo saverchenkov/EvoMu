@@ -141,7 +141,7 @@ impl super::SystemRegistry {
     fn put_npc_spawn_manager_for_test(
         &self,
         solar_system_id: eve_sde::SolarSystemId,
-        mgr: crate::combat::npc_ai::NpcSpawnManager,
+        mgr: crate::system_actor::npc_tactical_state_types::NpcSpawnManager,
         merge_concurrent: bool,
         keep_if_empty_on_cold: bool,
     ) {
@@ -215,7 +215,7 @@ impl super::SystemRegistry {
     pub fn test_insert_npc_spawn_manager(
         &self,
         solar_system_id: eve_sde::SolarSystemId,
-        mgr: crate::combat::npc_ai::NpcSpawnManager,
+        mgr: crate::system_actor::npc_tactical_state_types::NpcSpawnManager,
     ) {
         self.put_npc_spawn_manager_for_test(solar_system_id, mgr, false, true);
     }
@@ -224,7 +224,7 @@ impl super::SystemRegistry {
     pub fn test_snapshot_npc_spawn_manager(
         &self,
         solar_system_id: eve_sde::SolarSystemId,
-    ) -> Option<crate::combat::npc_ai::NpcSpawnManager> {
+    ) -> Option<crate::system_actor::npc_tactical_state_types::NpcSpawnManager> {
         self.execute_on_probe_system(
             solar_system_id,
             (),
@@ -250,7 +250,7 @@ impl super::SystemRegistry {
         &self,
         solar_system_id: eve_sde::SolarSystemId,
         create_if_missing: bool,
-    ) -> Option<crate::combat::npc_ai::NpcSpawnManager> {
+    ) -> Option<crate::system_actor::npc_tactical_state_types::NpcSpawnManager> {
         self.execute_on_probe_system(
             solar_system_id,
             (),
@@ -272,7 +272,7 @@ impl super::SystemRegistry {
                     .unwrap_or_else(|e| e.into_inner());
                 match guard.remove(&solar_system_id) {
                     Some(mgr) => Some(mgr),
-                    None if create_if_missing => Some(crate::combat::npc_ai::NpcSpawnManager::new()),
+                    None if create_if_missing => Some(crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new()),
                     None => None,
                 }
             },
@@ -284,7 +284,7 @@ impl super::SystemRegistry {
     pub fn test_restore_npc_spawn_manager(
         &self,
         solar_system_id: eve_sde::SolarSystemId,
-        mgr: crate::combat::npc_ai::NpcSpawnManager,
+        mgr: crate::system_actor::npc_tactical_state_types::NpcSpawnManager,
         keep_if_empty_on_cold: bool,
     ) {
         self.put_npc_spawn_manager_for_test(solar_system_id, mgr, true, keep_if_empty_on_cold);

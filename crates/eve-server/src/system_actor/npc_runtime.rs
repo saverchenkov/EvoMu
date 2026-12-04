@@ -13,8 +13,9 @@ use super::{
     npc_runtime_arc_is_empty, ColdProbeStore, NpcRuntimeMutOp, SolarSystemId, SystemHandle,
     SystemRegistry, RANK_LEAF,
 };
-use crate::services::combat_crimewatch::ExtendedNpcEntity;
-use crate::services::npc_runtime_store::{assert_partition_system_invariant, SystemNpcRuntime};
+use super::npc_tactical_state_types::{
+    assert_partition_system_invariant, ExtendedNpcEntity, SystemNpcRuntime,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 

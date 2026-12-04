@@ -1058,9 +1058,9 @@ pub(in crate::system_actor) struct AdoptedColdProbes {
     >,
     pub scanner_epoch: u64,
     pub moon_epoch: u64,
-    pub npc_runtime: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    pub npc_runtime: Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
     pub npc_runtime_epoch: u64,
-    pub npc_spawns: Option<crate::combat::npc_ai::NpcSpawnManager>,
+    pub npc_spawns: Option<crate::system_actor::npc_tactical_state_types::NpcSpawnManager>,
     pub npc_spawn_entity_ids: Arc<HashSet<i64>>,
 }
 
@@ -1093,7 +1093,7 @@ pub(crate) struct SystemActorState {
     /// Monotonic bulk-replacement epoch applied to `active_moon_probes` (`#1541`).
     pub moon_probe_epoch: u64,
     /// Actor-owned per-system NPC runtime partition (`G3s-N2b`, `#1541`).
-    pub(crate) npc_runtime: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    pub(crate) npc_runtime: Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
     /// Monotonic bulk-replacement epoch applied to `npc_runtime` (`G3s-N2b`, `#1541`).
     pub(crate) npc_runtime_epoch: u64,
     /// Shared Cold -> Live handoff slot read inside `view_tx.send_modify` (`#1541`).
@@ -1112,7 +1112,7 @@ pub(crate) struct SystemActorState {
     pub mechanic_rng_opt: Option<Arc<crate::rng::MechanicRng>>,
     pub sim_elapsed_secs: f64,
     pub pending_cycle_actions: Vec<PendingCycleAction>,
-    pub tactical: crate::services::tactical_modules::TacticalSystemRuntime,
+    pub tactical: crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime,
     pub ewar_state: super::ActorEwarState,
     pub module_cooldowns: super::ActorModuleCooldownState,
     pub module_cooldown_checkpoint_dirty: bool,
@@ -1181,12 +1181,12 @@ pub(crate) struct SystemActorState {
     pub(crate) weapon_effects_removed_pre_hydration: super::WeaponEffectsRemovedPreHydration,
     pub(crate) weapon_effects_coord: Arc<super::WeaponEffectsFlushCoord>,
     /// System-local NPC spawn manager and cooldowns (`G3r`, `#1541`).
-    pub(crate) npc_spawns: crate::combat::npc_ai::NpcSpawnManager,
+    pub(crate) npc_spawns: crate::system_actor::npc_tactical_state_types::NpcSpawnManager,
     /// Tracks whether `npc_spawns` has been adopted or explicitly initialized by a test helper.
     pub(crate) npc_spawns_initialized: bool,
     /// Ephemeral gate/station sentry-gun grid aggression state keyed by offender ship ID (`G3s-2b`, `#1541`).
     pub(crate) sentry_gun_aggression:
-        HashMap<i64, crate::services::combat_crimewatch::SentryAggressionState>,
+        HashMap<i64, crate::system_actor::npc_tactical_state_types::SentryAggressionState>,
     /// Ephemeral active `/soak logi` encounter state in this solar system (`G3s-2b`, `#1541`).
     pub(crate) gm_logi_soak: Option<crate::system_actor::actor_state_types::GmLogiSoakState>,
     /// Monotonic non-zero counter for `/soak logi` encounters in this actor (`G3s-2b`, `#1541`).
@@ -1257,7 +1257,8 @@ pub struct TakenBall {
     pub cycles_cleared: usize,
     pub removed_own_cycles: Vec<ActiveModuleCycle>,
     pub pre_cleanup_combat_flags: Option<TakenBallPreCleanupCombatFlags>,
-    pub active_wubble_debuff: Option<crate::services::tactical_modules::ActiveWubbleDebuff>,
+    pub active_wubble_debuff:
+        Option<crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff>,
 }
 
 /// Result of non-blocking [`SystemHandle::try_repair_combat_state_sync`] (`#1167`).
@@ -1278,15 +1279,16 @@ pub enum TryRepairCombatOutcome {
 pub struct ExtendedNpcAttackActorInput {
     pub sde: Arc<SdeRegistry>,
     pub mechanic_rng: Arc<crate::rng::MechanicRng>,
-    pub npc: crate::services::combat_crimewatch::ExtendedNpcEntity,
-    pub weapon_rt: crate::combat::npc_ai::ExtendedNpcWeaponRuntime,
+    pub npc: crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity,
+    pub weapon_rt: crate::system_actor::npc_tactical_state_types::ExtendedNpcWeaponRuntime,
     pub target_id: BallId,
     pub target_radius: f64,
     pub dist: f64,
     pub target_sig_radii: Arc<HashMap<BallId, f64>>,
     pub is_capital_target: bool,
     pub sleeper_sentry_can_fire: bool,
-    pub edencom_meta: Option<Arc<crate::combat::npc_ai::EdencomHostilityMeta>>,
+    pub edencom_meta:
+        Option<Arc<crate::system_actor::npc_tactical_state_types::EdencomHostilityMeta>>,
     pub destroyed_in_call: HashSet<BallId>,
     pub target_already_scrammed: bool,
 }
@@ -1294,8 +1296,8 @@ pub struct ExtendedNpcAttackActorInput {
 /// Result payload returned by [`super::SystemCommand::ExecuteExtendedNpcAttack`] (`#1342`).
 #[derive(Debug, Clone)]
 pub struct ExtendedNpcAttackActorOutput {
-    pub npc: crate::services::combat_crimewatch::ExtendedNpcEntity,
-    pub weapon_rt: crate::combat::npc_ai::ExtendedNpcWeaponRuntime,
+    pub npc: crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity,
+    pub weapon_rt: crate::system_actor::npc_tactical_state_types::ExtendedNpcWeaponRuntime,
     pub destroyed_in_tick: Vec<(BallId, BallId, Ball)>,
     pub homefront_damage_events: Vec<(BallId, BallId, f64)>,
     pub scrammed_target: bool,

@@ -6,163 +6,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::combat::npc_ai_weapons_loot::ExtendedNpcWeaponRuntime;
-use crate::services::combat_crimewatch::{EncounterWaveDirector, ExtendedNpcEntity};
-use std::collections::{HashMap, HashSet};
-
-/// Per-solar-system partition of in-memory runtime state for specialized/PvE NPCs and encounter
-/// waves (`#1541` Track G3s-N2b).
-///
-/// Only `npc_entities` and `encounter_waves` are checkpointed across restarts; the remaining
-/// four parts are runtime-only and start empty on restart or checkpoint clear.
-#[derive(Debug, Default, Clone)]
-pub struct SystemNpcRuntime {
-    pub npc_entities: HashMap<i64, ExtendedNpcEntity>,
-    pub encounter_waves: HashMap<u32, EncounterWaveDirector>,
-    pub behavior_debugging_active: HashSet<i64>,
-    pub destroyed_npc_cache: HashMap<i64, ExtendedNpcEntity>,
-    pub npc_scrambled_ships: HashSet<i64>,
-    pub extended_npc_weapon_runtime: HashMap<i64, ExtendedNpcWeaponRuntime>,
-}
-
-impl SystemNpcRuntime {
-    /// Returns `true` when all six runtime collections in this solar-system partition are empty.
-    pub fn is_empty(&self) -> bool {
-        self.npc_entities.is_empty()
-            && self.encounter_waves.is_empty()
-            && self.behavior_debugging_active.is_empty()
-            && self.destroyed_npc_cache.is_empty()
-            && self.npc_scrambled_ships.is_empty()
-            && self.extended_npc_weapon_runtime.is_empty()
-    }
-
-    /// Inserts or replaces an [`ExtendedNpcEntity`] in this system partition, asserting that
-    /// `entity.solar_system_id == solar_system_id`.
-    pub fn insert_npc_entity(&mut self, solar_system_id: u32, entity: ExtendedNpcEntity) {
-        debug_assert_eq!(
-            entity.solar_system_id, solar_system_id,
-            "ExtendedNpcEntity {} inserted into partition {solar_system_id} has solar_system_id {}",
-            entity.ball_id, entity.solar_system_id
-        );
-        self.npc_entities.insert(entity.ball_id, entity);
-    }
-
-    /// Inserts or replaces an [`EncounterWaveDirector`] in this system partition, asserting that
-    /// `encounter.solar_system_id == solar_system_id`.
-    pub fn insert_encounter_wave(
-        &mut self,
-        solar_system_id: u32,
-        encounter: EncounterWaveDirector,
-    ) {
-        debug_assert_eq!(
-            encounter.solar_system_id, solar_system_id,
-            "EncounterWaveDirector {} inserted into partition {solar_system_id} has solar_system_id {}",
-            encounter.encounter_id, encounter.solar_system_id
-        );
-        self.encounter_waves.insert(encounter.encounter_id, encounter);
-    }
-
-    /// Removes `ball_id` from `npc_entities` in this partition and drops any corresponding
-    /// `extended_npc_weapon_runtime` entry.
-    pub fn remove_npc_entity(&mut self, ball_id: i64) -> Option<ExtendedNpcEntity> {
-        let removed = self.npc_entities.remove(&ball_id);
-        self.extended_npc_weapon_runtime.remove(&ball_id);
-        removed
-    }
-
-    /// Removes each `ball_id` in this partition and cleans corresponding weapon-runtime entries.
-    pub fn remove_npc_entities<I>(&mut self, ball_ids: I) -> Vec<ExtendedNpcEntity>
-    where
-        I: IntoIterator<Item = i64>,
-    {
-        let mut removed = Vec::new();
-        for ball_id in ball_ids {
-            if let Some(ent) = self.remove_npc_entity(ball_id) {
-                removed.push(ent);
-            }
-        }
-        removed
-    }
-
-    /// Retains only NPC entities in this partition for which `keep` returns `true`, removes
-    /// `extended_npc_weapon_runtime` entries for pruned NPCs, and returns the pruned ball IDs.
-    pub fn retain_npc_entities(
-        &mut self,
-        mut keep: impl FnMut(&i64, &mut ExtendedNpcEntity) -> bool,
-    ) -> Vec<i64> {
-        let mut removed_ids = Vec::new();
-        self.npc_entities.retain(|bid, entity| {
-            if keep(bid, entity) {
-                true
-            } else {
-                removed_ids.push(*bid);
-                false
-            }
-        });
-        for &ball_id in &removed_ids {
-            self.extended_npc_weapon_runtime.remove(&ball_id);
-        }
-        removed_ids
-    }
-
-    /// Merges older Cold entries into `self` without clobbering concurrent live mutations made
-    /// prior to Cold -> Live adoption (`#1541` Track G3s-N2b).
-    ///
-    /// For map collections, Cold entries are inserted only where `self` does not already hold
-    /// that key. For set collections (`behavior_debugging_active`, `npc_scrambled_ships`), entries
-    /// are unioned so neither live nor Cold entries are lost.
-    pub(crate) fn merge_from_cold(&mut self, older_cold: &SystemNpcRuntime) {
-        for (&k, v) in &older_cold.npc_entities {
-            self.npc_entities.entry(k).or_insert_with(|| v.clone());
-        }
-        for (&k, v) in &older_cold.encounter_waves {
-            self.encounter_waves.entry(k).or_insert_with(|| v.clone());
-        }
-        self.behavior_debugging_active
-            .extend(older_cold.behavior_debugging_active.iter().copied());
-        for (&k, v) in &older_cold.destroyed_npc_cache {
-            self.destroyed_npc_cache
-                .entry(k)
-                .or_insert_with(|| v.clone());
-        }
-        self.npc_scrambled_ships
-            .extend(older_cold.npc_scrambled_ships.iter().copied());
-        for (&k, v) in &older_cold.extended_npc_weapon_runtime {
-            self.extended_npc_weapon_runtime
-                .entry(k)
-                .or_insert_with(|| v.clone());
-        }
-    }
-}
-
-/// Asserts that every system-tagged entry in `part` belongs to `solar_system_id`.
-pub(crate) fn assert_partition_system_invariant(solar_system_id: u32, part: &SystemNpcRuntime) {
-    debug_assert!(
-        part.npc_entities
-            .values()
-            .all(|e| e.solar_system_id == solar_system_id),
-        "npc_entities partition {solar_system_id} contains entity from another solar system"
-    );
-    debug_assert!(
-        part.encounter_waves
-            .values()
-            .all(|w| w.solar_system_id == solar_system_id),
-        "encounter_waves partition {solar_system_id} contains encounter from another solar system"
-    );
-    debug_assert!(
-        part.destroyed_npc_cache
-            .values()
-            .all(|e| e.solar_system_id == solar_system_id),
-        "destroyed_npc_cache partition {solar_system_id} contains destroyed NPC from another solar system"
-    );
-}
+pub use crate::system_actor::npc_tactical_state_types::SystemNpcRuntime;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use crate::system_actor::npc_tactical_state_types::assert_partition_system_invariant;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::combat::npc_ai_weapons_loot::NpcCombatProfile;
+    use crate::combat::npc_ai_weapons_loot::{ExtendedNpcWeaponRuntime, NpcCombatProfile};
+    use crate::services::combat_crimewatch::{EncounterWaveDirector, ExtendedNpcEntity};
     use eve_destiny::DamageVector;
     use glam::DVec3;
+    use std::collections::{HashMap, HashSet};
 
     fn make_npc(
         ball_id: i64,

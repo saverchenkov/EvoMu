@@ -2102,7 +2102,7 @@ impl SystemHandle {
         module_id: i64,
         stamp: crate::system_actor::actor_state_types::LauncherFireStamp,
         probe: crate::system_actor::actor_state_types::ActiveInterdictionProbe,
-        pending_wubble: Option<crate::services::tactical_modules::PendingWubbleProbe>,
+        pending_wubble: Option<crate::system_actor::npc_tactical_state_types::PendingWubbleProbe>,
     ) -> Result<(), String> {
         super::ball_ops::call_actor_result_with_deadline(
             self,
@@ -2280,7 +2280,7 @@ impl SystemHandle {
     pub(crate) fn insert_active_wubble_debuff_sync(
         &self,
         ship_id: i64,
-        debuff: crate::services::tactical_modules::ActiveWubbleDebuff,
+        debuff: crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff,
     ) -> Result<(), String> {
         super::ball_ops::dispatch_actor_sync_with_deadline(
             self,

@@ -425,7 +425,7 @@ fn step_cycles_covers_tether_nanite_disruptors_rah_ehe_asb_aar_cap_booster_and_r
         &sde_opt,
         &db_opt,
         &None,
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut pending_actions,
         5.0,
         None,

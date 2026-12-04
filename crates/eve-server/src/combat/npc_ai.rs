@@ -9,14 +9,11 @@ use eve_sde::SdeRegistry;
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 
-/// AI state machine for spawned NPC combat ships.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NpcAiState {
-    Idle,
-    Chase,
-    Orbit,
-    Attack,
-}
+pub use crate::system_actor::npc_tactical_state_types::{
+    AiActorCleanupResult, AiBallKinematics, AiDamageAction, AiStepPlan, ModeUpdate, NpcAiState,
+    NpcAiWorldEffectsOutput, NpcCombatEntity, NpcSpawnManager,
+};
+pub(crate) use crate::system_actor::npc_tactical_state_types::NpcRuntimeCombatState;
 
 /// Computes faction-specific damage profile (`feat:npc.npc-damage-types`).
 pub fn faction_damage_vector(faction_id: u32, total_dps: f64) -> DamageVector {
@@ -196,105 +193,7 @@ pub fn compute_sec_status_gain(current_sec: f64, bounty: f64) -> f64 {
     (headroom * 0.01 * scale).clamp(0.001, 0.5).min(headroom)
 }
 
-/// In-memory runtime tracking for an active NPC combat entity in a solar system.
-#[derive(Debug, Clone)]
-pub struct NpcCombatEntity {
-    pub ball_id: i64,
-    pub type_id: u32,
-    pub faction_id: u32,
-    pub state: NpcAiState,
-    pub spawn_group_id: u32,
-    pub spawn_pos: DVec3,
-    pub target_id: Option<i64>,
-    pub bounty_isk: f64,
-    pub optimal_range: f64,
-    pub orbit_range: f64,
-    pub base_dps: f64,
-    pub damage_vector: DamageVector,
-    pub last_attack_tick: u64,
-    pub has_shield_rep: bool,
-    pub has_armor_rep: bool,
-}
 
-/// System-level NPC spawner and AI director.
-#[derive(Debug, Default, Clone)]
-pub struct NpcSpawnManager {
-    pub entities: HashMap<i64, NpcCombatEntity>,
-    /// Tracks cleared spawn groups and their respawn cooldown timestamp: `(system_id, spawn_group_id) -> respawn_after_unix`.
-    pub respawn_timers: HashMap<(u32, u32), u64>,
-    /// Tracks Clone Soldier respawn cooldown per low-sec solar system: `system_id -> respawn_after_unix`.
-    pub clone_soldier_respawn_timers: HashMap<u32, u64>,
-    /// Per-anchor respawn cooldown timestamps (`(system_id, location_slot, spawn_group_id) -> until`),
-    /// keeping Belt 1/2/3 and stargate cooldowns decoupled even when locations share a group ID.
-    belt_slot_respawn_timers: HashMap<(u32, u8, u32), u64>,
-    /// Per-entity SDE combat profile & sub-tick weapon cooldown state (`#1396`).
-    runtime: HashMap<i64, NpcRuntimeCombatState>,
-}
-
-impl NpcSpawnManager {
-    /// Returns `true` when all five internal tracking/cooldown maps are empty (`#1541`).
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entities.is_empty()
-            && self.respawn_timers.is_empty()
-            && self.clone_soldier_respawn_timers.is_empty()
-            && self.belt_slot_respawn_timers.is_empty()
-            && self.runtime.is_empty()
-    }
-
-    /// Merges any entries from `other` that are missing in `self` (taking the later cooldown timestamp).
-    pub(crate) fn merge_from(&mut self, other: NpcSpawnManager) {
-        for (id, entity) in other.entities {
-            self.entities.entry(id).or_insert(entity);
-        }
-        for (k, until) in other.respawn_timers {
-            self.respawn_timers
-                .entry(k)
-                .and_modify(|cur| *cur = (*cur).max(until))
-                .or_insert(until);
-        }
-        for (sys_id, until) in other.clone_soldier_respawn_timers {
-            self.clone_soldier_respawn_timers
-                .entry(sys_id)
-                .and_modify(|cur| *cur = (*cur).max(until))
-                .or_insert(until);
-        }
-        for (k, until) in other.belt_slot_respawn_timers {
-            self.belt_slot_respawn_timers
-                .entry(k)
-                .and_modify(|cur| *cur = (*cur).max(until))
-                .or_insert(until);
-        }
-        for (id, rt) in other.runtime {
-            self.runtime.entry(id).or_insert(rt);
-        }
-    }
-
-    /// Removes `ball_id` from both `entities` and `runtime`, returning the entity if tracked.
-    pub(crate) fn remove_tracked_entity(&mut self, ball_id: i64) -> Option<NpcCombatEntity> {
-        self.runtime.remove(&ball_id);
-        self.entities.remove(&ball_id)
-    }
-
-    /// Removes `npc_ball_id` and records a group respawn timer if its `spawn_group_id` is now empty.
-    /// Returns `None` if untracked, or `Some(faction_id.filter(|&f| f > 0))` when removed (`#1541`).
-    pub(crate) fn remove_entity_and_maybe_set_group_respawn(
-        &mut self,
-        sys_id: u32,
-        npc_ball_id: i64,
-        respawn_at: u64,
-    ) -> Option<Option<u32>> {
-        let removed = self.remove_tracked_entity(npc_ball_id)?;
-        let group_empty = !self
-            .entities
-            .values()
-            .any(|e| e.spawn_group_id == removed.spawn_group_id);
-        if group_empty {
-            self.respawn_timers
-                .insert((sys_id, removed.spawn_group_id), respawn_at);
-        }
-        Some((removed.faction_id > 0).then_some(removed.faction_id))
-    }
-}
 
 #[cfg(test)]
 pub(crate) use super::npc_ai_weapons_loot::fallback_log_registry;
@@ -309,20 +208,7 @@ pub(crate) use super::npc_ai_weapons_loot::{
     NpcSizeClass,
 };
 
-#[derive(Debug, Clone)]
-struct NpcRuntimeCombatState {
-    profile: NpcCombatProfile,
-    uses_synthetic_legacy: bool,
-    baseline_damage_vector: DamageVector,
-    baseline_optimal_range: f64,
-    turret_cooldown_s: f64,
-    missile_cooldown_s: f64,
-}
-
 impl NpcSpawnManager {
-    pub fn new() -> Self {
-        Self::default()
-    }
 
     /// Spawns an SDE NPC spawn group (e.g. Guristas / Blood Raider / Serpentis pirate patrol)
     /// at the given belt or gate position.
@@ -1574,88 +1460,7 @@ pub(crate) struct DestroyedNpcOutcome {
     pub killmail_id: i64,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct AiBallKinematics {
-    pub(crate) position: DVec3,
-    pub(crate) radius: f64,
-    pub(crate) target_sig_radius: f64,
-}
 
-#[derive(Debug, Clone)]
-pub struct ModeUpdate {
-    pub ball_id: i64,
-    pub mode: MovementMode,
-    pub speed_fraction: f64,
-}
-
-#[derive(Debug, Clone)]
-pub enum AiDamageAction {
-    Turret {
-        attacker_id: i64,
-        npc_type_id: u32,
-        target_id: i64,
-        module_type_id: Option<u32>,
-        fx_guid: String,
-        cycle_duration_s: f64,
-        shot_damage: DamageVector,
-        optimal_range: f64,
-        falloff_range: f64,
-        tracking_speed: f64,
-        sig_resolution: f64,
-        max_effective_range: f64,
-    },
-    Vorton {
-        attacker_id: i64,
-        npc_type_id: u32,
-        target_id: i64,
-        module_type_id: Option<u32>,
-        fx_guid: String,
-        cycle_duration_s: f64,
-        shot_damage: DamageVector,
-        optimal_range: f64,
-        explosion_radius: f64,
-        explosion_velocity: f64,
-        drf: f64,
-    },
-    Missile {
-        attacker_id: i64,
-        npc_type_id: u32,
-        target_id: i64,
-        missile_type_id: u32,
-        fx_guid: String,
-        cycle_duration_s: f64,
-        volley_damage: DamageVector,
-        max_flight_range: f64,
-        explosion_radius: f64,
-        explosion_velocity: f64,
-        drf: f64,
-    },
-    Synthetic {
-        attacker_id: i64,
-        npc_type_id: u32,
-        target_id: i64,
-        dmg: DamageVector,
-    },
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct NpcAiWorldEffectsOutput {
-    pub applied_hits: Vec<(i64, u32, i64, f64, bool, f64, f64, f64)>,
-    pub destroyed_balls: Vec<(i64, i64, Ball)>,
-    pub damaged_target_ids: Vec<i64>,
-}
-
-pub struct AiStepPlan {
-    pub(crate) to_remove: Vec<i64>,
-    pub(crate) mode_updates: Vec<ModeUpdate>,
-    pub(crate) dmg_actions: Vec<AiDamageAction>,
-}
-
-#[derive(Debug)]
-pub struct AiActorCleanupResult {
-    pub(crate) clone_soldier_cooldowns: Vec<u64>,
-    pub(crate) destroyed_tracked_npcs: Vec<(usize, NpcCombatEntity)>,
-}
 
 pub struct AiCleanupActions {
     pub(crate) clone_soldier_cooldowns: Vec<u64>,

@@ -3605,7 +3605,7 @@ fn drone_web_cycle_parsing_range_orphan_pruning_and_parent_unlock() {
 
 #[test]
 fn minion_cycle_deactivation_suppressed_on_physics_step_and_remove_ball() {
-    use crate::services::tactical_modules::TacticalSystemRuntime;
+    use crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime;
 
     let sde_opt = Some(make_tackle_sde());
     let base_scram = HashMap::new();

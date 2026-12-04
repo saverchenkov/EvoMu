@@ -245,7 +245,7 @@ fn tethered_heat_repair_nanite_paste_anchoring_disruptor_and_capital_rr_impedanc
         &sde_opt,
         &Some(Arc::clone(&db)),
         &None,
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut pending_actions,
         1.0,
         None,
@@ -484,7 +484,7 @@ fn rah_mutadaptive_nosferatu_override_ehe_burnout_asb_aar_and_salvager_cycles() 
         &sde_opt,
         &Some(Arc::clone(&db)),
         &None,
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut pending_actions,
         1.0,
         None,
@@ -555,7 +555,7 @@ fn mjd_disabled_guard_cleanup_removed_cycle_and_overload_transition_boundaries()
 
     let sde_opt = Some(Arc::new(sde));
     let db_opt = Some(Arc::clone(&db));
-    let mut tact = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    let mut tact = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
 
     let ship_id = 88_100_001_i64;
     let tgt_id = 88_100_002_i64;
@@ -1087,7 +1087,7 @@ fn cycles_nanite_exhaustion_crystal_reload_asb_aar_cap_booster_overload_and_lanc
     let mut pending_actions = Vec::new();
     let mut rah_accum = HashMap::new();
     let mut heat = HashMap::new();
-    let mut tac = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    let mut tac = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
 
     // Tick 1: nanite halts after 1 paste; turret auto-reloads; crystal decrements 2->1; lance requeues as Beam
     let _ = step_cycles_and_capacitor(
@@ -1484,7 +1484,7 @@ async fn cycles_grappler_autotarget_repeat_burnout_and_full_tick_hooks() {
         &sde_opt,
         &Some(Arc::clone(&db)),
         &rng_arc,
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut pending_actions,
         1.0,
         None,
@@ -1575,7 +1575,7 @@ async fn w4_mutant_killers_cycles_cloak_turret_missile_rah_reload_cleanup_and_fl
     db.set_clock(clk);
     let db_opt = Some(Arc::clone(&db));
     let rng_opt = Some(Arc::new(crate::rng::MechanicRng::seeded(7)));
-    let mut tac = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    let mut tac = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
 
     let char_atk = 91_201_i64;
     let char_vic = 91_202_i64;

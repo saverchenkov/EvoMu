@@ -12,17 +12,18 @@ use super::context::{
     ActiveFighterSquadron, ActiveMoonSurveyProbe, ActiveScannerProbe, ModuleCooldownEntry,
     ServerContext,
 };
-use crate::services::combat_crimewatch::{EncounterWaveDirector, ExtendedNpcEntity};
+use crate::system_actor::npc_tactical_state_types::{
+    ActiveWubbleDebuff, EncounterWaveDirector, ExtendedNpcEntity, PendingWubbleProbe,
+    SystemNpcRuntime,
+};
 use crate::router::service_runtime_state::FleetAdvertState;
 use eve_db::FleetSetupRecord;
 use crate::services::fleet_social::fleet_social_persistence::{
     hydrate_social_state_from_db, persist_social_state,
 };
-use crate::services::npc_runtime_store;
 use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
 use crate::services::tactical_module_mechanics::{ActiveInterdictionProbe, LauncherFireStamp};
 use crate::services::tactical_modules::ProjectedRemoteAssistance;
-use crate::services::tactical_modules_probes::{ActiveWubbleDebuff, PendingWubbleProbe};
 use eve_db::sqlite_store::domain_rows::{from_checked_domain_json, to_checked_domain_json};
 use eve_db::sqlite_store::system_checkpoint::{
     current_unix_secs, ensure_system_checkpoint_schema, has_any_system_checkpoints,
@@ -701,7 +702,7 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
         Err(err) => return CheckpointLoadOutcome::Error(err),
     };
 
-    let mut partitions: HashMap<u32, npc_runtime_store::SystemNpcRuntime> = HashMap::new();
+    let mut partitions: HashMap<u32, SystemNpcRuntime> = HashMap::new();
     for (sys_id, key, raw_json) in raw_ext_npcs {
         match from_checked_domain_json::<ExtendedNpcEntity>(&raw_json) {
             Ok(mut entity) => {
@@ -1974,7 +1975,7 @@ mod tests {
         h_locked
             .insert_active_wubble_debuff_sync(
                 777_001,
-                crate::services::tactical_modules::ActiveWubbleDebuff {
+                crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff {
                     remaining_s: 15.0,
                     velocity_multiplier: 0.70,
                 },
