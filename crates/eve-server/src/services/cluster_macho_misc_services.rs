@@ -1,11 +1,9 @@
-//! Cluster Miscellaneous and Shipcaster Space Travel RPC Service Handlers.
+//! Cluster Miscellaneous & Shipcaster Shared State + `charMgr` Settings RPC Handlers.
 //!
 //! Provides SDE-backed, persisted implementations for:
 //! - `charMgr.SaveCharacterSetting` and `charMgr.DeleteCharacterSetting`
-//! - `shipCasterLandingPadMgr.GetAllLandingPads` and `shipCasterLandingPadMgr.GetFactionLandingPads`
-//! - `shipCasterLauncherMgr.GetFactionsWithShipcaster`
-//! - `starterShipcasterTravelMgr.CanCharacterJump` and `starterShipcasterTravelMgr.CmdJumpThroughStarterShipcaster`
-//! - `shipcasterTravelMgr.CmdJumpThroughShipcaster`
+//! - Shared shipcaster state, Zarzakh Horizon Siege state, and ballpark object helpers
+//!   (shipcaster RPCs dispatch directly via `services::shipcaster_ops::RPCS`)
 
 #![forbid(unsafe_code)]
 
@@ -905,25 +903,16 @@ pub async fn handle(
             Some(Ok(PyRep::Bool(true)))
         }
 
-        // --------------------------------------------------------------------
-        // shipCasterLandingPadMgr, shipCasterLauncherMgr, starterShipcasterTravelMgr,
-        // shipcasterTravelMgr: Interstellar and Starter Shipcaster Operations
-        // --------------------------------------------------------------------
-        _ => {
-            if let Some(res) = crate::services::notify_emitters_skills_trade_godma::handle_misc_batch9(
-                ctx,
-                session,
-                service,
-                method,
-                args,
-            ) {
-                return Some(res);
-            }
-            Box::pin(crate::services::shipcaster_ops::handle(
-                ctx, session, service, method, args, _kwargs,
-            ))
-            .await
-        }
+        // Shipcaster RPCs (`shipCasterLandingPadMgr`, `shipCasterLauncherMgr`,
+        // `starterShipcasterTravelMgr`, `shipcasterTravelMgr`) dispatch directly via
+        // `services::shipcaster_ops::RPCS` (`rpc_registry`); keep only same-layer fallback.
+        _ => crate::services::notify_emitters_skills_trade_godma::handle_misc_batch9(
+            ctx,
+            session,
+            service,
+            method,
+            args,
+        ),
     }
 }
 

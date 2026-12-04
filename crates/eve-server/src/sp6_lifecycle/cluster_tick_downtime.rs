@@ -460,10 +460,13 @@ fn finalize_safe_logoff_sessions_inner<F>(
         ctx.disconnect_session(sid, "SafeLogoff", "Safe logoff completed");
         ctx.release_session_bindings(sid);
     }
-    crate::services::character_skills::notify_watchlist_presence(ctx, char_id, false);
-    crate::services::fleet_social::fleet_social_notify::on_character_logout(ctx, char_id);
-    crate::services::fleet_social::fleet_social_notify::handle_character_disconnect(ctx, char_id);
-    crate::services::fleet_social::revoke_xmpp_auth_token(ctx, char_id);
+    // Route social/watchlist/XMPP logoff cleanup through the pre-wired runtime teardown hooks
+    // (`DEFAULT_TEARDOWN_HOOKS`) so `sp6_lifecycle` avoids upward `world-sim -> social` edges (#1682).
+    let hooks = crate::default_teardown_hooks();
+    (hooks.notify_watchlist_presence)(ctx, char_id, false);
+    (hooks.fleet_social_on_character_logout)(ctx, char_id);
+    (hooks.fleet_social_handle_character_disconnect)(ctx, char_id);
+    (hooks.revoke_xmpp_auth_token)(ctx, char_id);
     if let Ok(mut cn) = ctx.systems.cluster_nodes.write() {
         cn.char_rebased_system_gen.remove(&char_id);
     }
