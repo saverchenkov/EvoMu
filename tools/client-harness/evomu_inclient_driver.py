@@ -102,35 +102,57 @@ def _emit_client_marker(cfg, tag, jid, extra=""):
         pass
 
 
+try:
+    _TEXT_TYPE = unicode  # noqa: F821
+except NameError:
+    _TEXT_TYPE = str
+
+
+def _safe_text(value):
+    """Converts any value to unicode (Py2) / str (Py3) without ASCII encode or UTF-8 decode errors."""
+    if isinstance(value, _TEXT_TYPE):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
+    try:
+        out = _TEXT_TYPE(value)
+        if isinstance(out, bytes):
+            return out.decode("utf-8", "replace")
+        return out
+    except Exception:
+        try:
+            raw = repr(value)
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", "replace")
+            return _TEXT_TYPE(raw)
+        except Exception:
+            return _TEXT_TYPE("<unrepresentable>")
+
+
 def _json_safe(value, _depth=0):
     """Recursively converts EVE KeyVal/Row/non-JSON objects into JSON-serializable primitives."""
     if value is None or isinstance(value, (bool, float)) or isinstance(value, _INT_TYPES):
         return value
-    if isinstance(value, str):
+    if isinstance(value, _TEXT_TYPE):
         return value
-    try:
-        if isinstance(value, unicode):  # noqa: F821
-            return value
-    except NameError:
-        pass
-    if isinstance(value, bytes):
-        return value.decode("utf-8", "replace")
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
     if _depth >= 8:
-        return str(value)
+        return _safe_text(value)
     if isinstance(value, dict):
-        return dict((str(k), _json_safe(v, _depth + 1)) for k, v in value.items())
+        return dict((_safe_text(k), _json_safe(v, _depth + 1)) for k, v in value.items())
     if isinstance(value, (list, tuple, set)):
         return [_json_safe(v, _depth + 1) for v in value]
     obj_dict = getattr(value, "__dict__", None)
     if isinstance(obj_dict, dict) and obj_dict:
-        public_items = [
-            (str(k), _json_safe(v, _depth + 1))
-            for k, v in obj_dict.items()
-            if not str(k).startswith("_")
-        ]
+        public_items = []
+        for k, v in obj_dict.items():
+            k_txt = _safe_text(k)
+            if not k_txt.startswith("_"):
+                public_items.append((k_txt, _json_safe(v, _depth + 1)))
         if public_items:
             return dict(public_items)
-    return str(value)
+    return _safe_text(value)
 
 
 def _extract_entity_id(rep, keys=("itemID", "spawnedID", "npcID", "contractID", "eventID", "id")):
@@ -779,8 +801,8 @@ def _journey_mining_loop(ctx):
             _wait_session_attr("solarsystemid2", 30000142, timeout_sec=3.0, raise_on_timeout=True)
             _ensure_view(sm, "inflight")
             _wait_view_settled(sm)
-            b_jita_ret = _get_beyonce(sm, 30000142)
-            _warp_full(sm, b_jita_ret, 60003760, ipc=ipc)
+        b_jita_ret = _get_beyonce(sm, 30000142)
+        _warp_full(sm, b_jita_ret, 60003760, ipc=ipc)
         _dock_station(sm, 60003760, ipc=ipc)
         if venture_id:
             inv_hangar, _ = sm.RemoteSvc("invbroker").MachoBindObject(60003760, None)
@@ -902,6 +924,7 @@ def _journey_missions(ctx):
             val = _get_field(row, "solarSystemID", 0)
         return int(val or 0)
 
+    non_requestable_types = (4, 6, 7, 9, 11)
     for r in (agents_rows or []):
         ag_type = int(_get_field(r, "agentTypeID", 2) or 2)
         ag_sys = _agent_sys(r)
@@ -909,16 +932,23 @@ def _journey_missions(ctx):
         if (
             int(_get_field(r, "level", 0) or 0) == 1
             and ag_sys == 30000142
-            and ag_type not in (6, 7, 11)
+            and ag_type not in non_requestable_types
         ):
             sec_ag_id = int(_get_field(r, "agentID", 0))
             sec_ag_station_id = ag_station or (60015169 if sec_ag_id == 3020034 else 0)
             sec_ag_sys_id = ag_sys
             break
     if not sec_ag_id and agents_rows:
-        sec_ag_id = int(_get_field(agents_rows[0], "agentID", 0))
-        sec_ag_station_id = int(_get_field(agents_rows[0], "stationID", 0) or (60015169 if sec_ag_id == 3020034 else 0))
-        sec_ag_sys_id = _agent_sys(agents_rows[0])
+        fallback_row = next(
+            (
+                r for r in agents_rows
+                if int(_get_field(r, "agentTypeID", 2) or 2) not in non_requestable_types
+            ),
+            agents_rows[0],
+        )
+        sec_ag_id = int(_get_field(fallback_row, "agentID", 0))
+        sec_ag_station_id = int(_get_field(fallback_row, "stationID", 0) or (60015169 if sec_ag_id == 3020034 else 0))
+        sec_ag_sys_id = _agent_sys(fallback_row)
     ag_action = None
     lp_offers = None
     moved_ag_station = False
@@ -1682,20 +1712,19 @@ def _journey_mail_notifications(ctx):
     cal_id = sm.RemoteSvc("calendarMgr").CreatePersonalEvent(
         cal_start_ft, 60, "Fleet Briefing", "Jita 4-4", 1, []
     )
-    mail_id_val = _extract_entity_id(mail_id, ("mailID", "id")) or _json_safe(mail_id)
+    mail_id_int = _extract_entity_id(mail_id, ("mailID", "id"))
+    if mail_id_int <= 0:
+        raise RuntimeError("mailMgr.SendMail returned invalid mailID: %r" % (mail_id,))
     lbl_id_val = _extract_entity_id(lbl_id, ("labelID", "id")) or _json_safe(lbl_id)
     cal_id_val = _extract_entity_id(cal_id, ("eventID", "id")) or _json_safe(cal_id)
     _require_ipc_ok(
         ipc,
-        {
-            "cmd": "c2_read_mail",
-            "mail_id": int(mail_id_val) if (not isinstance(mail_id_val, bool) and isinstance(mail_id_val, _INT_TYPES)) else 1,
-        },
+        {"cmd": "c2_read_mail", "mail_id": mail_id_int},
         context="mail_notifications",
     )
-    passed = mail_id is not None and cal_id is not None
+    passed = mail_id_int > 0 and cal_id is not None
     return passed, {
-        "mail_id": mail_id_val,
+        "mail_id": mail_id_int,
         "label_id": lbl_id_val,
         "calendar_event_id": cal_id_val,
         "char2_id": char2_id,
@@ -1863,7 +1892,7 @@ def _format_evidence(passed, rpcs_sent, metrics, shot_path, tb_str):
             rpc_names.append("...")
         parts.append("calls=[%s]" % ", ".join(rpc_names))
     if metrics:
-        parts.append("metrics=%s" % json.dumps(_json_safe(metrics), sort_keys=True, default=str))
+        parts.append("metrics=%s" % json.dumps(_json_safe(metrics), sort_keys=True, default=_safe_text))
     if shot_path:
         parts.append("screenshot=%s" % shot_path)
     if not passed and tb_str:
@@ -2028,9 +2057,10 @@ def _execute_all_journeys(cfg, ipc):
     boot_entry = _collect_guard_telemetry(0, max_seq=boot_guard_cursor)
     boot_entry["boot_guard_cursor"] = int(boot_guard_cursor)
     boot_entry["attributed_to_journey"] = "launch_login" if will_run_launch_login else None
+    safe_boot_entry = _json_safe(boot_entry)
     if boot_telemetry_path:
-        _atomic_write_json(boot_telemetry_path, boot_entry)
-    ipc.notify({"cmd": "boot_guard_telemetry", "entry": boot_entry})
+        _atomic_write_json(boot_telemetry_path, safe_boot_entry)
+    ipc.notify({"cmd": "boot_guard_telemetry", "entry": safe_boot_entry})
 
     first_journey = True
     for jid, handler in _JOURNEY_HANDLERS:
@@ -2079,10 +2109,11 @@ def _execute_all_journeys(cfg, ipc):
             }
             entry.update(guard_info)
             entry.update(sim_info)
-            outcomes[jid] = entry
+            safe_entry = _json_safe(entry)
+            outcomes[jid] = safe_entry
             if outcomes_path:
                 _atomic_write_json(outcomes_path, outcomes)
-            ipc.notify({"cmd": "journey_progress", "id": jid, "entry": entry})
+            ipc.notify({"cmd": "journey_progress", "id": jid, "entry": safe_entry})
             _emit_client_marker(cfg, "EVOMU_JOURNEY_END", jid, "passed=False rpcs=0 pre_reset_failed=True")
             ipc.notify({"cmd": "journey_end", "id": jid, "passed": False})
             continue

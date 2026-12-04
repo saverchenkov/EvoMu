@@ -210,6 +210,97 @@ class DriverSerializerAndHelpersTests(_BaseDriverTest):
         self.assertIn('"mailID": 42', ev)
         self.assertIn("<SlottedToken x>", ev)
 
+    def test_json_safe_handles_non_utf8_bytes_non_ascii_unicode_and_bad_str(self):
+        """Regression for F-02: non-UTF-8 bytes, non-ASCII dict keys/values, and raising __str__."""
+        class _RaisingStr(object):
+            def __str__(self):
+                raise UnicodeEncodeError("ascii", "\u2603", 0, 1, "ordinal not in range")
+
+            def __repr__(self):
+                return "<RaisingStr \u2603>"
+
+        payload = {
+            "raw_bytes": b"\xff\xfe\x80abc",
+            "raw_bytearray": bytearray(b"\xffok"),
+            "caf\xe9": "\u2603 snowman",
+            _KeyVal(label="\u00fc"): b"\x80\xff",
+            "bad_str": _RaisingStr(),
+        }
+        safe = drv._json_safe(payload)
+        encoded = json.dumps(safe, sort_keys=True)
+        decoded = json.loads(encoded)
+        self.assertEqual(decoded["raw_bytes"], "\ufffd\ufffd\ufffdabc")
+        self.assertEqual(decoded["raw_bytearray"], "\ufffdok")
+        self.assertEqual(decoded["caf\xe9"], "\u2603 snowman")
+        self.assertIn("bad_str", decoded)
+        self.assertIn("RaisingStr", decoded["bad_str"])
+        # Verify _safe_text handles non-UTF-8 bytes even when _TEXT_TYPE is distinct from bytes (Py2.7 simulation).
+        self.assertEqual(drv._safe_text(b"\xff\xfe"), "\ufffd\ufffd")
+        self.assertEqual(drv._safe_text("\u2603"), "\u2603")
+
+    def test_execute_all_journeys_pre_reset_failure_sanitizes_keyval_telemetry(self):
+        """Regression for F-02: pre_reset_tb failure path must also sanitize entry before JSON/IPC."""
+        sess = _FakeSession()
+        sm = _SimpleSM(
+            remote_map={
+                "invbroker": types.SimpleNamespace(MachoBindObject=lambda *_a: (None, [])),
+            },
+            local_map={"publicGatewaySvc": object()},
+        )
+        self._install_env(sess, sm)
+        ipc = _FakeIPC()
+        executed = []
+        reset_calls = [0]
+
+        def flaky_reset(*_a, **_kw):
+            reset_calls[0] += 1
+            if reset_calls[0] == 1:
+                raise RuntimeError("pre-reset boom")
+
+        def j_first(_ctx):
+            executed.append("first")
+            return True, {}
+
+        def j_second(_ctx):
+            executed.append("second")
+            return True, {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "real_client_outcomes.json")
+            cfg = {
+                "out_dir": tmpdir,
+                "silent": True,
+                "only_journeys": ["launch_login", "gm_tools"],
+            }
+            fake_handlers = [
+                ("launch_login", j_first),
+                ("gm_tools", j_second),
+            ]
+            with mock.patch.object(drv, "_JOURNEY_HANDLERS", fake_handlers), \
+                 mock.patch.object(drv, "_wait_for_session", return_value=90000001), \
+                 mock.patch.object(drv, "_sync_quasar_gateway", return_value=None), \
+                 mock.patch.object(drv, "_configure_host_gm_bridge", lambda **_kw: None), \
+                 mock.patch.object(drv, "_reset_baseline_state", side_effect=flaky_reset), \
+                 mock.patch.object(drv, "_install_rpc_recorder", return_value=[None]), \
+                 mock.patch.object(
+                     drv,
+                     "collect_sim_time_telemetry",
+                     return_value={"sim_kv": _KeyVal(raw=b"\xff\xfe", slot=_SlottedToken("pre"))},
+                 ):
+                outcomes = drv._execute_all_journeys(cfg, ipc)
+
+            # First journey failed in pre_reset_tb with KeyVal telemetry; second still ran cleanly!
+            self.assertEqual(executed, ["second"])
+            self.assertFalse(outcomes["launch_login"]["passed"])
+            self.assertTrue(outcomes["launch_login"]["metrics"]["pre_reset_failed"])
+            self.assertEqual(outcomes["launch_login"]["sim_kv"]["raw"], "\ufffd\ufffd")
+            self.assertEqual(outcomes["launch_login"]["sim_kv"]["slot"], "<SlottedToken pre>")
+            self.assertTrue(outcomes["gm_tools"]["passed"])
+            with open(out_path, "r") as f:
+                persisted = json.load(f)
+            self.assertEqual(persisted["launch_login"]["sim_kv"]["raw"], "\ufffd\ufffd")
+            self.assertTrue(persisted["gm_tools"]["passed"])
+
     def test_execute_all_journeys_survives_keyval_metrics_and_continues_to_next_journey(self):
         """Regression for mail_notifications KeyVal crash aborting all subsequent journeys."""
         sess = _FakeSession()
@@ -300,13 +391,26 @@ class DriverNineClearBugsTests(_BaseDriverTest):
         # Strictly JSON-serializable even without default=str.
         json.dumps(metrics)
 
-        # Unkeyed KeyVal still serializes safely instead of crashing.
+        # Unkeyed KeyVal on calendar event still serializes safely instead of crashing.
         cal_svc_unkeyed = types.SimpleNamespace(CreatePersonalEvent=lambda *_a: _KeyVal(customCode="EV-7"))
         sm2 = _SimpleSM({"mailMgr": mail_svc, "calendarMgr": cal_svc_unkeyed, "machoNet": macho})
         passed2, metrics2 = drv._journey_mail_notifications({"sm": sm2, "ipc": ipc, "char2_id": 90000002})
         self.assertTrue(passed2)
         self.assertEqual(metrics2["calendar_event_id"], {"customCode": "EV-7"})
         json.dumps(metrics2)
+
+        # Negative (P2-2): invalid/missing mailID from SendMail must fail closed instead of falling back to mail_id=1.
+        for bad_mail in (None, 0, False, {"ok": True}, _KeyVal(status="sent")):
+            bad_ipc = _FakeIPC()
+            bad_mail_svc = types.SimpleNamespace(
+                SendMail=lambda *_a, _rep=bad_mail: _rep,
+                CreateLabel=lambda *_a: 16,
+            )
+            sm_bad = _SimpleSM({"mailMgr": bad_mail_svc, "calendarMgr": cal_svc, "machoNet": macho})
+            with self.assertRaises(RuntimeError) as ctx_err:
+                drv._journey_mail_notifications({"sm": sm_bad, "ipc": bad_ipc, "char2_id": 90000002})
+            self.assertIn("invalid mailID", str(ctx_err.exception))
+            self.assertEqual(bad_ipc.requests, [])
 
     def test_bug2_structures_unpacks_two_element_load_list_and_fails_on_empty(self):
         ipc = _FakeIPC()
@@ -643,17 +747,20 @@ class DriverNineClearBugsTests(_BaseDriverTest):
         self.assertGreaterEqual(advance_calls[0], 100)
 
     def test_bug3_mining_loop_warps_to_jita_belt_when_present(self):
-        """If Jita has an asteroid belt (groupID=9), driver warps there directly without jumping to Perimeter."""
+        """Regression for F-01: Jita-belt branch warps to belt AND warps back to Jita 4-4 (60003760) before docking."""
         sess = _FakeSession(ship_id=100001, station_id=60003760, sys_id=30000142)
         ipc = _FakeIPC()
         venture_id, miner_id = 200700, 200701
+        station_pos = (0.0, 0.0, 0.0)
         belt_pos = (2.0e11, 0.0, 0.0)
-        bp_jita = _FakeBallpark(venture_id, ship_pos=(0.0, 0.0, 0.0))
+        bp_jita = _FakeBallpark(venture_id, ship_pos=station_pos)
+        bp_jita.add_entity(60003760, station_pos, category_id=3, group_id=15, type_id=52678, radius=1000.0)
         bp_jita.add_entity(40009999, belt_pos, category_id=2, group_id=9, type_id=15)
         bp_jita.add_entity(750007001, (belt_pos[0] + 500.0, 0.0, 0.0), category_id=25, group_id=462, type_id=1228)
         michelle = types.SimpleNamespace(_Michelle__bp=bp_jita)
         warped = []
         jumped = []
+        docked = []
 
         inv_bound = types.SimpleNamespace(Add=lambda *_a, **_kw: {"ok": True})
         sm = _SimpleSM(
@@ -694,11 +801,20 @@ class DriverNineClearBugsTests(_BaseDriverTest):
             warped.append(dest)
             if dest == 40009999:
                 bp_jita.move_ship(belt_pos)
+            elif dest == 60003760:
+                bp_jita.move_ship(station_pos)
+
+        def fake_dock(_sm, station_id, **_kw):
+            dist = bp_jita.GetSurfaceDist(venture_id, station_id)
+            if dist is None or dist > 2500.0:
+                raise RuntimeError("outside_docking_perimeter: dist=%.0f m" % (dist or 9e12))
+            docked.append(station_id)
+            sess.stationid = station_id
 
         with mock.patch.object(drv, "_try_slash", return_value={"itemID": 200799}), \
              mock.patch.object(drv, "_board_station_ship", lambda _sm, sid, **_kw: setattr(sess, "shipid", sid)), \
              mock.patch.object(drv, "_undock_ship", lambda *_a, **_kw: setattr(sess, "stationid", None)), \
-             mock.patch.object(drv, "_dock_station", lambda *_a, **_kw: setattr(sess, "stationid", 60003760)), \
+             mock.patch.object(drv, "_dock_station", side_effect=fake_dock), \
              mock.patch.object(drv, "_get_beyonce", lambda *_a, **_kw: types.SimpleNamespace()), \
              mock.patch.object(drv, "_warp_full", side_effect=fake_warp), \
              mock.patch.object(drv, "_advance_clock", lambda *_a, **_kw: None), \
@@ -711,6 +827,9 @@ class DriverNineClearBugsTests(_BaseDriverTest):
 
         self.assertTrue(passed)
         self.assertIn(40009999, warped)
+        self.assertIn(60003760, warped)
+        self.assertLess(warped.index(40009999), warped.index(60003760))
+        self.assertEqual(docked, [60003760])
         self.assertEqual(jumped, [])
 
     def test_bug3_mining_loop_fails_loudly_when_no_asteroids_exist(self):
@@ -1326,8 +1445,11 @@ class DriverTriagedContractFixesTests(_BaseDriverTest):
         agents_rows = [
             # Non-Jita agent first (previously selected by fallback when camelCase solarSystemID missed!)
             _KeyVal(agentID=3008416, level=1, agentTypeID=2, solarsystemID=30000145, stationID=60003754),
-            # Jita Storyline (6) and Aura (11) must be skipped
+            # Jita Research (4), Storyline (6), Event (7), FW (9), and Aura (11) must all be skipped
+            _KeyVal(agentID=3010000, level=1, agentTypeID=4, solarsystemID=30000142, stationID=60003760),
             _KeyVal(agentID=3010001, level=1, agentTypeID=6, solarsystemID=30000142, stationID=60003760),
+            _KeyVal(agentID=3010003, level=1, agentTypeID=7, solarsystemID=30000142, stationID=60003760),
+            _KeyVal(agentID=3010004, level=1, agentTypeID=9, solarsystemID=30000142, stationID=60003760),
             _KeyVal(agentID=3010002, level=1, agentTypeID=11, solarsystemID=30000142, stationID=60003760),
             # Valid Jita L1 Heraldry agent at 60015169
             _KeyVal(agentID=3020034, level=1, agentTypeID=13, solarsystemID=30000142, stationID=60015169),
@@ -1368,6 +1490,33 @@ class DriverTriagedContractFixesTests(_BaseDriverTest):
         self.assertEqual(bound_agents, [3020034])
         self.assertEqual(metrics["agent_id"], 3020034)
         self.assertEqual(docked_stations, [60015169, 60003760])
+
+    def test_triage14_missions_fallback_skips_non_requestable_agent_types(self):
+        """P2-1: fallback selection when no Jita L1 agent matches still skips agentTypeID in (4, 6, 7, 9, 11)."""
+        sess = _FakeSession(station_id=60003760, sys_id=30000142)
+        ipc = _FakeIPC()
+        bound_agents = []
+        fallback_rows = [
+            _KeyVal(agentID=3011001, level=2, agentTypeID=4, solarsystemID=30000142, stationID=60003760),
+            _KeyVal(agentID=3011002, level=2, agentTypeID=9, solarsystemID=30000142, stationID=60003760),
+            _KeyVal(agentID=3011003, level=2, agentTypeID=2, solarsystemID=30000142, stationID=60003760),
+        ]
+        sm = _SimpleSM({
+            "agentMgr": types.SimpleNamespace(
+                GetAgents=lambda: fallback_rows,
+                MachoBindObject=lambda ag_id, _c: (
+                    bound_agents.append(ag_id) or types.SimpleNamespace(DoAction=lambda a: {"action": a}),
+                    None,
+                ),
+            ),
+            "LPStoreMgr": types.SimpleNamespace(GetAvailableOffersFromCorp=lambda *_a: [{"offerID": 1}]),
+        })
+        self._install_env(sess, sm)
+        with mock.patch.object(drv, "_ensure_home_ship", lambda *_a, **_kw: None):
+            passed, metrics = drv._journey_missions({"sm": sm, "ipc": ipc, "primary_ship_id": 100001})
+        self.assertTrue(passed)
+        self.assertEqual(bound_agents, [3011003])
+        self.assertEqual(metrics["agent_id"], 3011003)
 
 
 if __name__ == "__main__":
