@@ -396,22 +396,23 @@ async fn handle_agent_warp_to_location(
             PyRep::Real(landing_pos.z),
             PyRep::Real(parsed.warp_range),
         ];
-        let fleet_reply = match crate::services::fleet_social::fleet_social_fleet_ops::handle_fleet_warp(
-            ctx,
-            session,
-            &fleet_args,
-            &fleet_kwargs,
-        )
-        .await
-        {
-            Some(res) => res?,
-            None => return Ok(PyRep::Bool(false)),
-        };
+        let mut fleet_session = session.clone();
+        let fleet_reply = ctx
+            .dispatch_rpc(
+                &mut fleet_session,
+                "fleetMgr",
+                None,
+                "FleetWarp",
+                &fleet_args,
+                &fleet_kwargs,
+                None,
+            )
+            .await?;
         let (warp_count, landing_positions) = extract_fleet_warp_outcome(&fleet_reply);
         if warp_count <= 0 {
             return Ok(PyRep::Bool(false));
         }
-        // `handle_fleet_warp` already ran `on_warp_initiated_hooks` and
+        // `fleetMgr.FleetWarp` already ran `on_warp_initiated_hooks` and
         // `on_warp_start_leave_dungeon_if_needed` for every warped fleet member.
         (Vec::new(), landing_positions)
     } else {
