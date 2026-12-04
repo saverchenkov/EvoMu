@@ -718,3 +718,5 @@ pub(crate) fn domain_err_to_rpc(err: crate::domain::DomainError) -> eve_proto::B
         client_error: None,
     }
 }
+
+pub(crate) mod runtime_hooks;

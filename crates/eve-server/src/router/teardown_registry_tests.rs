@@ -1183,3 +1183,135 @@ fn transition_and_disconnect_teardown_clears_hacking_session_only_for_departing_
         assert!(!st.hacking_states.contains_key(&cont_b));
     });
 }
+
+#[test]
+fn teardown_hook_table_matches_expected_registrations_and_rejects_duplicates_or_missing() {
+    let regs = crate::services::runtime_hooks::TEARDOWN_HOOK_REGISTRATIONS;
+    let ids: Vec<TeardownHookId> = regs.iter().map(|r| r.id).collect();
+    assert_eq!(ids, TeardownHookId::ALL);
+
+    let table = TeardownHookTable::from_registrations(regs);
+    let defaults = crate::default_teardown_hooks();
+    assert_eq!(
+        table.deactivate_ship_modules_on_leave_space as usize,
+        defaults.deactivate_ship_modules_on_leave_space as usize
+    );
+    assert_eq!(
+        table.cancel_open_trades_for_character as usize,
+        defaults.cancel_open_trades_for_character as usize
+    );
+    assert_eq!(
+        table.collect_active_system_wide_effects_in_system as usize,
+        defaults.collect_active_system_wide_effects_in_system as usize
+    );
+    assert_eq!(
+        table.emit_system_wide_effect_stop_for_character as usize,
+        defaults.emit_system_wide_effect_stop_for_character as usize
+    );
+    assert_eq!(
+        table.clear_ship_cloak_activated as usize,
+        defaults.clear_ship_cloak_activated as usize
+    );
+    assert_eq!(
+        table.schedule_highsec_criminal_concord_if_needed as usize,
+        defaults.schedule_highsec_criminal_concord_if_needed as usize
+    );
+    assert_eq!(
+        table.emit_update_system_wide_effects_info as usize,
+        defaults.emit_update_system_wide_effects_info as usize
+    );
+    assert_eq!(
+        table.notify_watchlist_presence as usize,
+        defaults.notify_watchlist_presence as usize
+    );
+    assert_eq!(
+        table.fleet_social_on_character_logout as usize,
+        defaults.fleet_social_on_character_logout as usize
+    );
+    assert_eq!(
+        table.fleet_social_handle_character_disconnect as usize,
+        defaults.fleet_social_handle_character_disconnect as usize
+    );
+    assert_eq!(
+        table.revoke_xmpp_auth_token as usize,
+        defaults.revoke_xmpp_auth_token as usize
+    );
+
+    // Custom stub hook execution via `*_with_hooks` dispatches injected callback without default services.
+    fn record_trade_cancel_stub(ctx: &ServerContext, char_id: i64) {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.owner_notes.insert(
+                -999_999,
+                eve_db::OwnerNoteRecord {
+                    note_id: -999_999,
+                    character_id: char_id,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    let ctx = test_ctx();
+    let (jita_sys, _) = jita_station_and_sys(&ctx);
+    let mut custom_hooks = table;
+    custom_hooks.cancel_open_trades_for_character = record_trade_cancel_stub;
+    let spec = SessionTransitionSpec::for_kind(
+        888_001,
+        TransitionKind::Undock {
+            solar_system_id: jita_sys,
+        },
+        "custom_hook_undock",
+    );
+    run_non_db_trade_teardown_sync_with_hooks(&ctx, &spec, &custom_hooks);
+    assert_eq!(
+        ctx.db
+            .with_snapshot(|snap| snap.owner_notes.get(&-999_999).map(|n| n.character_id)),
+        Some(888_001)
+    );
+
+    // Duplicate registration fails cleanly and surfaces hook label.
+    let mut dup = regs.to_vec();
+    dup.push(regs[0]);
+    let dup_err = TeardownHookTable::try_from_registrations_const(&dup)
+        .err()
+        .expect("duplicate teardown hook id must fail");
+    assert!(dup_err.as_static_str().contains(regs[0].id.label()));
+    assert!(dup_err.to_string().contains("duplicate"));
+
+    // Mismatched handler variant fails cleanly and surfaces hook label.
+    let mut mismatch = regs.to_vec();
+    mismatch[0] = TeardownHookRegistration {
+        id: regs[0].id,
+        handler: regs[1].handler,
+    };
+    let mismatch_err = TeardownHookTable::try_from_registrations_const(&mismatch)
+        .err()
+        .expect("mismatched teardown hook handler variant must fail");
+    assert!(mismatch_err.as_static_str().contains(regs[0].id.label()));
+    assert!(mismatch_err.to_string().contains("mismatched"));
+
+    // Missing required hook fails cleanly and surfaces hook label.
+    let last_id = regs[regs.len() - 1].id;
+    let missing = &regs[..regs.len() - 1];
+    let missing_err = TeardownHookTable::try_from_registrations_const(missing)
+        .err()
+        .expect("missing teardown hook must fail");
+    assert!(missing_err.as_static_str().contains(last_id.label()));
+    assert!(missing_err.to_string().contains("missing"));
+    assert_eq!(
+        TeardownHookTable::try_from_registrations(missing).err(),
+        Some(missing_err.to_string())
+    );
+}
+
+#[test]
+fn teardown_registry_rs_has_zero_production_services_imports() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("router")
+        .join("teardown_registry.rs");
+    let raw = std::fs::read_to_string(&path).expect("read teardown_registry.rs");
+    assert!(
+        !raw.contains("services::"),
+        "router/teardown_registry.rs must not reference crate::services::*"
+    );
+}

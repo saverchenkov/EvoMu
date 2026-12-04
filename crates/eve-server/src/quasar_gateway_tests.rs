@@ -410,3 +410,349 @@ fn gateway_policies_and_notice_subscription_lifecycle() {
     assert!(!router.has_subscriber(1));
     assert!(router.has_subscriber(999_001));
 }
+
+#[test]
+fn assembled_quasar_gateway_registrations_are_complete_and_reject_duplicates() {
+    let reg = Arc::new(QuasarDescriptorRegistry::empty_with_builtins());
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let sde = shared_sde();
+    let router = PublicGatewayRouter::new(Arc::clone(&reg), Arc::clone(&db), Arc::clone(&sde));
+
+    assert_eq!(
+        router.registered_service_registrars(),
+        &[
+            "quasar_space_services",
+            "quasar_sov_services",
+            "quasar_cosmetics_services",
+            "quasar_auth_user",
+            "quasar_entitlement_membership",
+            "quasar_payment_store",
+            "quasar_progression",
+            "quasar_char_skill_services",
+            "quasar_corp_structure_services",
+            "quasar_market_contract_services",
+            "quasar_vendors_and_war_services",
+            "quasar_debug_race_ship_services",
+            "quasar_social",
+            "quasar_market",
+            "quasar_inventory_asset",
+            "quasar_assetholding_entitlements",
+            "quasar_economy_planetary_industry",
+            "quasar_fleet_navigation_services",
+        ]
+    );
+    assert_eq!(
+        router.registered_event_hooks(),
+        vec![
+            "quasar_gateway.handle_opportunity_event",
+            "quasar_gateway.handle_app_domain_event",
+        ]
+    );
+
+    // Core built-in routes and representative handlers across assembled service registrars are bound.
+    let db_handlers = router.db_handlers.read().unwrap();
+    for expected_route in [
+        "google.protobuf.Empty",
+        "eve_public.character.GetNamesByUserRequest",
+        "eve_public.store.offer.api.GetAllRequest",
+        "eve_public.dailygoal.api.GetAllCurrentRequest",
+        "eve_public.cosmetic.market.component.listing.api.GetAllRequest",
+        "eve_public.sovereignty.hub.api.GetResourcesRequest",
+        "eve_public.chat.local.api.BroadcastMessageRequest",
+    ] {
+        assert!(
+            db_handlers.contains_key(expected_route),
+            "missing assembled Quasar route {expected_route}"
+        );
+    }
+    drop(db_handlers);
+
+    // Duplicate service registrar names fail loudly.
+    let (prog, chat_mod, mut dup_reg_hooks) = crate::default_quasar_gateway_wiring(&db, &sde);
+    dup_reg_hooks.service_registrars = vec![
+        dup_reg_hooks.service_registrars[0],
+        dup_reg_hooks.service_registrars[0],
+    ];
+    let dup_reg_err = PublicGatewayRouter::try_new_with_hooks(
+        Arc::clone(&reg),
+        Arc::clone(&db),
+        Arc::clone(&sde),
+        false,
+        prog,
+        chat_mod,
+        dup_reg_hooks,
+    )
+    .err()
+    .expect("duplicate Quasar service registrar must fail");
+    assert!(
+        dup_reg_err.contains("duplicate Quasar service registrar"),
+        "unexpected error: {dup_reg_err}"
+    );
+
+    // Duplicate event hook names fail loudly.
+    let (prog2, chat_mod2, mut dup_eh_hooks) = crate::default_quasar_gateway_wiring(&db, &sde);
+    dup_eh_hooks.event_hooks = vec![dup_eh_hooks.event_hooks[0], dup_eh_hooks.event_hooks[0]];
+    let dup_eh_err = PublicGatewayRouter::try_new_with_hooks(
+        reg,
+        db,
+        sde,
+        false,
+        prog2,
+        chat_mod2,
+        dup_eh_hooks,
+    )
+    .err()
+    .expect("duplicate Quasar event hook must fail");
+    assert!(
+        dup_eh_err.contains("duplicate Quasar event hook"),
+        "unexpected error: {dup_eh_err}"
+    );
+}
+
+#[test]
+fn quasar_gateway_rs_has_zero_production_services_imports() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("quasar_gateway.rs");
+    let raw = std::fs::read_to_string(&path).expect("read quasar_gateway.rs");
+    assert!(
+        !raw.contains("services::"),
+        "quasar_gateway.rs must not reference crate::services::*"
+    );
+}
+
+mod blast_radius_tests {
+    use super::*;
+
+#[test]
+fn isolate_side_effect_catches_panics_and_errors_without_unwinding() {
+    let ok = isolate_side_effect("test.ok", || 42_u32);
+    assert_eq!(ok, Some(42));
+
+    let panicked: Option<u32> = isolate_side_effect("test.panic", || {
+        panic!("simulated progression panic");
+    });
+    assert_eq!(panicked, None);
+
+    let res_ok: Option<u32> = isolate_side_effect_result("test.res_ok", || Ok::<_, String>(7));
+    assert_eq!(res_ok, Some(7));
+
+    let res_err: Option<u32> =
+        isolate_side_effect_result("test.res_err", || Err::<u32, _>("simulated err"));
+    assert_eq!(res_err, None);
+
+    let res_panic: Option<u32> = isolate_side_effect_result("test.res_panic", || {
+        if true {
+            panic!("simulated result panic");
+        }
+        Ok::<_, String>(1)
+    });
+    assert_eq!(res_panic, None);
+
+    let outer_after_nested_err = isolate_side_effect("test.outer_err", || {
+        let nested_err: Option<u32> =
+            isolate_side_effect_result("test.nested_err", || Err::<u32, _>("nested err"));
+        assert_eq!(nested_err, None);
+        let nested_ok = isolate_side_effect("test.nested_ok", || 99_u32);
+        assert_eq!(nested_ok, Some(99));
+        100_u32
+    });
+    assert_eq!(outer_after_nested_err, Some(100));
+
+    let outer_caught_nested_panic: Option<u32> = isolate_side_effect("test.outer_panic", || {
+        let inner = isolate_side_effect("test.inner_panic", || -> u32 {
+            panic!("simulated nested panic");
+        });
+        assert_eq!(inner, None);
+        123_u32
+    });
+    assert_eq!(outer_caught_nested_panic, Some(123));
+    assert_eq!(isolate_side_effect("test.guard_reset_ok", || 55_u32), Some(55));
+    assert_eq!(
+        isolate_side_effect::<_, u32>("test.guard_reset_panic", || panic!("post-reset")),
+        None
+    );
+}
+
+#[test]
+fn empty_quasar_descriptor_registry_isolates_pb_builders_notices_and_hooks() {
+    let empty = Arc::new(QuasarDescriptorRegistry::empty_with_builtins());
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let sde = shared_sde();
+    let router = PublicGatewayRouter::new(Arc::clone(&empty), db, sde);
+
+    let _ = router.drain_queued_notices();
+    assert!(pb_to_any_or_log(
+        "test.empty_any",
+        eve_proto::pb::message_with_registry(
+            Arc::clone(&empty),
+            "eve_public.goal.api.ProgressedNotice",
+        ),
+    )
+    .is_none());
+    assert!(pb_encode_or_log(
+        "test.empty_encode",
+        eve_proto::pb::message_with_registry(
+            Arc::clone(&empty),
+            "eve_public.goal.api.ProgressedNotice",
+        ),
+    )
+    .is_none());
+
+    queue_pb_notice(
+        &router.queued_notices,
+        NoticeScope::Broadcast,
+        "test.empty_queue",
+        eve_proto::pb::message_with_registry(
+            Arc::clone(&empty),
+            "eve_public.goal.api.ProgressedNotice",
+        ),
+        1_700_000_000,
+    );
+    assert!(router.drain_queued_notices().is_empty());
+
+    assert!(router
+        .publish_pb_notice(
+            NoticeScope::Broadcast,
+            "test.empty_publish",
+            eve_proto::pb::message_with_registry(
+                Arc::clone(&empty),
+                "eve_public.goal.api.ProgressedNotice",
+            ),
+            1_700_000_000,
+        )
+        .is_none());
+
+    let mut sess = SessionState::new(901);
+    sess.user_id = Some(1);
+    sess.character_id = Some(90_000_001);
+    sess.corporation_id = Some(1_000_125);
+    sess.solar_system_id = Some(30_000_142);
+    let mut rx = router.subscribe_session(&sess, Vec::new(), 1_700_000_000);
+    router.on_session_changed(&sess, 1_700_000_000);
+
+    router.progression.achievements.on_gameplay_event_by_name(
+        90_000_001,
+        &["destroyHostileNPC"],
+        1,
+        1_700_000_000,
+        &router,
+    );
+    crate::services::quasar_achievements::emit_achievement_notices(
+        &router.queued_notices,
+        &router.descriptors,
+        90_000_001,
+        1,
+        1,
+        1,
+        1,
+        true,
+        true,
+        &[1],
+        &[1],
+        1_700_000_000,
+    );
+    router
+        .progression
+        .daily_goals
+        .on_gameplay_event(90_000_001, 1, 1, &router);
+    router
+        .progression
+        .career_goals
+        .on_gameplay_event(90_000_001, "combat", 1, &router);
+
+    assert!(
+        router
+            .progression
+            .daily_goals
+            .get_or_init_goals(90_000_001)
+            .iter()
+            .any(|g| g.current_progress >= 1),
+        "daily goal progress must execute even when notice descriptors are empty"
+    );
+    assert!(
+        router
+            .progression
+            .career_goals
+            .get_or_init_goals(90_000_001)
+            .iter()
+            .any(|g| g.progress >= 1),
+        "career goal progress must execute even when notice descriptors are empty"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "empty descriptor registry must publish zero Quasar notices to subscriber channel"
+    );
+    assert!(
+        router
+            .subscribers
+            .read()
+            .unwrap()
+            .get(&sess.session_id)
+            .is_some_and(|s| s.inbox.is_empty()),
+        "empty descriptor registry must enqueue zero subscriber inbox notices"
+    );
+    assert!(
+        router.routing_cache.read().unwrap().entries.is_empty(),
+        "empty descriptor registry must cache zero unrouted notices"
+    );
+    assert!(
+        router.drain_queued_notices().is_empty(),
+        "empty descriptor registry must queue zero achievement notices"
+    );
+}
+
+#[test]
+fn quasar_tap_hooks_and_endpoint_counters_are_isolated_per_router() {
+    fn noop_hook(
+        _descriptors: &QuasarDescriptorRegistry,
+        _request_type: &str,
+        _status_code: u32,
+        _response_payload: Option<&GoogleAny>,
+        _emitted_notices: &[GoogleAny],
+    ) {
+    }
+
+    let reg = Arc::new(QuasarDescriptorRegistry::empty_with_builtins());
+    let sde = shared_sde();
+    let router_a = PublicGatewayRouter::new(
+        Arc::clone(&reg),
+        Arc::new(WorldRepository::with_demo_seed()),
+        Arc::clone(&sde),
+    );
+    let router_b = PublicGatewayRouter::new(
+        reg,
+        Arc::new(WorldRepository::with_demo_seed()),
+        sde,
+    );
+
+    router_a.install_quasar_tap_hook(noop_hook);
+    let mut sess = SessionState::new(1);
+    sess.user_id = Some(1);
+    let req = EvePublicRequest {
+        payload: Some(GoogleAny {
+            type_url: format!(
+                "{}google.protobuf.Empty",
+                eve_proto::quasar::TYPE_GOOGLEAPIS_PREFIX
+            ),
+            value: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let rsp_a = router_a.handle_public_request(&sess, &req, None, false, 1_700_000_000);
+    let rsp_b = router_b.handle_public_request(&sess, &req, None, false, 1_700_000_000);
+    assert_eq!(rsp_a.status_code, STATUS_OK);
+    assert_eq!(rsp_b.status_code, STATUS_OK);
+
+    assert_eq!(
+        router_a.tapped_quasar_endpoints().get("google.protobuf.Empty").copied(),
+        Some(1)
+    );
+    assert!(router_a.untapped_quasar_endpoints().is_empty());
+    assert!(router_b.tapped_quasar_endpoints().is_empty());
+    assert_eq!(
+        router_b.untapped_quasar_endpoints().get("google.protobuf.Empty").copied(),
+        Some(1)
+    );
+}
+}
