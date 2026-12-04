@@ -192,7 +192,7 @@ pub fn is_wormhole_system(sys_id: u32) -> bool {
 }
 
 pub fn is_delayed_local_system(sys_id: u32) -> bool {
-    is_wormhole_system(sys_id) || sys_id == 30_100_000
+    crate::router::ServerContext::is_delayed_local_system(sys_id)
 }
 
 pub fn get_solar_system_members(

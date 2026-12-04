@@ -24,13 +24,7 @@ use fleet_social_chat_auth_ops::{
 pub(crate) use super::fleet_social_persistence::CalendarEventState;
 
 pub(crate) fn get_delayed_local_speakers(ctx: &ServerContext, chan_id: &str) -> Vec<i64> {
-    ctx.social_extras
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .delayed_local_speakers
-        .get(chan_id)
-        .map(|s| s.iter().copied().collect())
-        .unwrap_or_default()
+    ctx.get_delayed_local_speakers(chan_id)
 }
 
 pub(crate) fn collect_wh_local_witness_speakers_to_drop_in_snap(
@@ -40,20 +34,13 @@ pub(crate) fn collect_wh_local_witness_speakers_to_drop_in_snap(
     remaining_members: &HashSet<i64>,
     candidate_speakers: &[i64],
 ) -> Vec<i64> {
-    let mut dropped = Vec::new();
-    for &spk in candidate_speakers {
-        let wit_key = format!("{chan_id}:{spk}");
-        let mut keep = remaining_members.contains(&spk);
-        if let Some(wit) = snap.fleet_and_social_ops.wh_local_witnesses.get_mut(&wit_key) {
-            wit.remove(&leaving_char_id);
-            keep = keep || wit.iter().any(|m| remaining_members.contains(m));
-        }
-        if !keep {
-            snap.fleet_and_social_ops.wh_local_witnesses.remove(&wit_key);
-            dropped.push(spk);
-        }
-    }
-    dropped
+    ServerContext::collect_wh_local_witness_speakers_to_drop_in_snap(
+        snap,
+        chan_id,
+        leaving_char_id,
+        remaining_members,
+        candidate_speakers,
+    )
 }
 
 pub(crate) fn remove_delayed_local_speakers(
@@ -61,15 +48,7 @@ pub(crate) fn remove_delayed_local_speakers(
     chan_id: &str,
     dropped_speakers: &[i64],
 ) {
-    if dropped_speakers.is_empty() {
-        return;
-    }
-    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(speakers) = s.delayed_local_speakers.get_mut(chan_id) {
-        for spk in dropped_speakers {
-            speakers.remove(spk);
-        }
-    }
+    ctx.remove_delayed_local_speakers(chan_id, dropped_speakers);
 }
 
 #[allow(dead_code)]

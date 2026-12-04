@@ -1667,6 +1667,56 @@ impl ServerContext {
         )
     }
 
+    /// Returns `true` if `sys_id` uses delayed local chat (wormhole space or Zarzakh `30_100_000`).
+    pub(crate) fn is_delayed_local_system(sys_id: u32) -> bool {
+        eve_sde::classification::is_wormhole_system_id_range(sys_id) || sys_id == 30_100_000
+    }
+
+    pub(crate) fn get_delayed_local_speakers(&self, chan_id: &str) -> Vec<i64> {
+        self.social_extras
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delayed_local_speakers
+            .get(chan_id)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn collect_wh_local_witness_speakers_to_drop_in_snap(
+        snap: &mut eve_db::WorldStateSnapshot,
+        chan_id: &str,
+        leaving_char_id: i64,
+        remaining_members: &HashSet<i64>,
+        candidate_speakers: &[i64],
+    ) -> Vec<i64> {
+        let mut dropped = Vec::new();
+        for &spk in candidate_speakers {
+            let wit_key = format!("{chan_id}:{spk}");
+            let mut keep = remaining_members.contains(&spk);
+            if let Some(wit) = snap.fleet_and_social_ops.wh_local_witnesses.get_mut(&wit_key) {
+                wit.remove(&leaving_char_id);
+                keep = keep || wit.iter().any(|m| remaining_members.contains(m));
+            }
+            if !keep {
+                snap.fleet_and_social_ops.wh_local_witnesses.remove(&wit_key);
+                dropped.push(spk);
+            }
+        }
+        dropped
+    }
+
+    pub(crate) fn remove_delayed_local_speakers(&self, chan_id: &str, dropped_speakers: &[i64]) {
+        if dropped_speakers.is_empty() {
+            return;
+        }
+        let mut s = self.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(speakers) = s.delayed_local_speakers.get_mut(chan_id) {
+            for spk in dropped_speakers {
+                speakers.remove(spk);
+            }
+        }
+    }
+
     /// Synchronizes local chat membership for a character when entering or changing solar systems (SO-3).
     pub fn sync_character_local_chat(
         &self,
@@ -1679,11 +1729,7 @@ impl ServerContext {
             .map(|old| format!("solarsystemid2:{old}"));
         let candidate_speakers = old_chan_opt
             .as_deref()
-            .map(|cid| {
-                crate::services::fleet_social::fleet_social_chat::get_delayed_local_speakers(
-                    self, cid,
-                )
-            })
+            .map(|cid| self.get_delayed_local_speakers(cid))
             .unwrap_or_default();
         let mut dropped_speakers = Vec::new();
         let _ = self.db.try_with_mut_snapshot(|snap| {
@@ -1691,13 +1737,14 @@ impl ServerContext {
                 if let Some(chan) = snap.chat_channels.get_mut(old_chan_id) {
                     chan.members.remove(&char_id);
                     let rem_set = chan.members.clone();
-                    dropped_speakers = crate::services::fleet_social::fleet_social_chat::collect_wh_local_witness_speakers_to_drop_in_snap(
-                        snap,
-                        old_chan_id,
-                        char_id,
-                        &rem_set,
-                        &candidate_speakers,
-                    );
+                    dropped_speakers =
+                        ServerContext::collect_wh_local_witness_speakers_to_drop_in_snap(
+                            snap,
+                            old_chan_id,
+                            char_id,
+                            &rem_set,
+                            &candidate_speakers,
+                        );
                 }
             }
             let new_chan_id = format!("solarsystemid2:{}", new_sys);
@@ -1705,17 +1752,13 @@ impl ServerContext {
                 channel_id: new_chan_id.clone(), name: format!("Local: {}", new_sys), motd: String::new(),
                 owner_id: None, members: std::collections::HashSet::new(), is_system_local: true,
                 solar_system_id: Some(new_sys), is_private: false, operators: std::collections::HashSet::new(),
-                password: None, is_delayed_local: crate::services::quasar_social_chat::is_delayed_local_system(new_sys),
+                password: None, is_delayed_local: ServerContext::is_delayed_local_system(new_sys),
             });
             chan.members.insert(char_id);
             Ok::<(), std::convert::Infallible>(())
         });
         if let Some(ref old_chan_id) = old_chan_opt {
-            crate::services::fleet_social::fleet_social_chat::remove_delayed_local_speakers(
-                self,
-                old_chan_id,
-                &dropped_speakers,
-            );
+            self.remove_delayed_local_speakers(old_chan_id, &dropped_speakers);
         }
 
         if old_sys.is_none() {
@@ -1760,7 +1803,7 @@ impl ServerContext {
             }
         }
 
-        if !crate::services::quasar_social_chat::is_delayed_local_system(new_sys) {
+        if !ServerContext::is_delayed_local_system(new_sys) {
             self.emit_typed(
                 NotificationTarget::SolarSystem(new_sys),
                 crate::router::notify_registry::OnChannelJoined {
