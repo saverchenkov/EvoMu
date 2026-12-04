@@ -3,10 +3,14 @@
 #![forbid(unsafe_code)]
 
 use crate::router::rpc_registry::{CompiledRpcModule, RpcFamilyDescriptor};
+use crate::router::service_layer_bundle::{
+    ContextLifecycleHook, ContextTickHook, ServiceLayerBundle,
+};
 use crate::router::slash_registry::{
     SlashCommandEntry, SlashFamilyDescriptor, SlashHandler, ROLE_GM, ROLE_HIGH_GM, ROLE_QA_GM,
     ROLE_SPAWN_GM,
 };
+use crate::router::ServerContext;
 use crate::services::character_gm_auth_slash as gm_auth_slash;
 
 /// Compiled RPC modules owned by the `social` family (characters, skills, corps, fleets, mail, chat).
@@ -586,3 +590,289 @@ pub const SLASH_DESCRIPTOR: SlashFamilyDescriptor = SlashFamilyDescriptor {
     family: "social",
     commands: SLASH_COMMANDS,
 };
+
+fn run_pending_auto_kicks_on_downtime(ctx: &ServerContext) {
+    let _ = crate::services::fleet_social::execute_pending_auto_kicks_on_downtime(ctx);
+}
+
+fn run_sweep_expired_expert_systems_all(ctx: &ServerContext, _now_unix: i64) {
+    crate::services::character_expert_systems::sweep_expired_expert_systems_all(
+        ctx,
+        ctx.now_blueos_filetime_ticks(),
+    );
+}
+
+fn run_tick_fleet_lifecycle(ctx: &ServerContext, _now_unix: i64) {
+    crate::services::fleet_social::fleet_social_notify::tick_fleet_lifecycle(ctx);
+}
+
+fn run_sweep_expired_bookmarks_and_notify(ctx: &ServerContext, now_unix: i64) {
+    let _ = crate::services::fleet_social::sweep_expired_bookmarks_and_notify(
+        ctx,
+        u64::try_from(now_unix).unwrap_or(0),
+    );
+}
+
+fn run_sync_all_alliance_timers(ctx: &ServerContext, _now_unix: i64) {
+    crate::services::social_corp_fleet::sync_all_alliance_timers(ctx);
+}
+
+fn run_promote_all_due_corp_grants(ctx: &ServerContext, _now_unix: i64) {
+    crate::services::fleet_social::fleet_social_corps::promote_all_due_corp_grants(ctx);
+}
+
+fn run_sync_wars(ctx: &ServerContext, _now_unix: i64) {
+    crate::services::social_corp_fleet::social_wars::social_wars_helpers::sync_wars(ctx);
+}
+
+/// Ordered `ServerContext` startup hooks owned by the `social` service layer.
+///
+/// Order is preserved strictly: hydrate persisted social state into `social_extras` before
+/// pruning offline fleets and channels.
+pub const SOCIAL_CONTEXT_STARTUP_HOOKS: &[ContextLifecycleHook] = &[
+    ContextLifecycleHook {
+        name: "social.hydrate_social_state_from_db",
+        handler: crate::services::fleet_social::hydrate_social_state_from_db,
+    },
+    ContextLifecycleHook {
+        name: "social.prune_offline_fleets_and_channels",
+        handler: crate::services::fleet_social::fleet_social_notify::prune_offline_fleets_and_channels,
+    },
+];
+
+/// Ordered daily downtime hooks owned by the `social` service layer.
+pub const SOCIAL_DOWNTIME_HOOKS: &[ContextLifecycleHook] = &[ContextLifecycleHook {
+    name: "social.execute_pending_auto_kicks_on_downtime",
+    handler: run_pending_auto_kicks_on_downtime,
+}];
+
+/// Ordered periodic server-clock tick hooks owned by the `social` service layer.
+pub const SOCIAL_PERIODIC_TICK_HOOKS: &[ContextTickHook] = &[
+    ContextTickHook {
+        name: "social.sweep_expired_expert_systems_all",
+        handler: run_sweep_expired_expert_systems_all,
+    },
+    ContextTickHook {
+        name: "social.tick_fleet_lifecycle",
+        handler: run_tick_fleet_lifecycle,
+    },
+    ContextTickHook {
+        name: "social.sweep_expired_bookmarks_and_notify",
+        handler: run_sweep_expired_bookmarks_and_notify,
+    },
+    ContextTickHook {
+        name: "social.sync_all_alliance_timers",
+        handler: run_sync_all_alliance_timers,
+    },
+    ContextTickHook {
+        name: "social.promote_all_due_corp_grants",
+        handler: run_promote_all_due_corp_grants,
+    },
+    ContextTickHook {
+        name: "social.sync_wars",
+        handler: run_sync_wars,
+    },
+];
+
+/// Pre-extraction [`ServiceLayerBundle`] carrying only `social` lifecycle, downtime, and periodic
+/// tick hooks (`#1682` Track 5a-2a).
+///
+/// RPC/slash/teardown descriptors stay wired via defaults until Track 5b extracts
+/// `crates/eve-server-social/` so zero duplicate registrations occur.
+pub const fn social_lifecycle_bundle() -> ServiceLayerBundle {
+    ServiceLayerBundle::new("social_lifecycle")
+        .with_context_startup_hooks(SOCIAL_CONTEXT_STARTUP_HOOKS)
+        .with_downtime_hooks(SOCIAL_DOWNTIME_HOOKS)
+        .with_periodic_tick_hooks(SOCIAL_PERIODIC_TICK_HOOKS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::Arc;
+
+    use eve_db::{
+        BookmarkRecord, CorpGovState, ExpertSystemRecord, FleetRecord, MailingListRecord,
+        WorldRepository,
+    };
+    use eve_sde::SdeRegistry;
+
+    #[test]
+    fn social_lifecycle_bundle_exposes_only_lifecycle_and_tick_hooks() {
+        let bundle = social_lifecycle_bundle();
+        assert_eq!(bundle.name, "social_lifecycle");
+        assert!(bundle.rpc_descriptors.is_empty());
+        assert!(bundle.slash_descriptors.is_empty());
+        assert!(bundle.startup_hooks.is_empty());
+        assert!(bundle.gateway_startup_hooks.is_empty());
+        assert!(bundle.teardown_registrations.is_empty());
+        assert!(bundle.teardown_hooks.is_empty());
+        assert!(bundle.quasar_service_registrars.is_empty());
+        assert!(bundle.quasar_event_hooks.is_empty());
+        assert_eq!(
+            bundle
+                .context_startup_hooks
+                .iter()
+                .map(|h| h.name)
+                .collect::<Vec<_>>(),
+            vec![
+                "social.hydrate_social_state_from_db",
+                "social.prune_offline_fleets_and_channels",
+            ]
+        );
+        assert_eq!(
+            bundle
+                .downtime_hooks
+                .iter()
+                .map(|h| h.name)
+                .collect::<Vec<_>>(),
+            vec!["social.execute_pending_auto_kicks_on_downtime"]
+        );
+        assert_eq!(
+            bundle
+                .periodic_tick_hooks
+                .iter()
+                .map(|h| h.name)
+                .collect::<Vec<_>>(),
+            vec![
+                "social.sweep_expired_expert_systems_all",
+                "social.tick_fleet_lifecycle",
+                "social.sweep_expired_bookmarks_and_notify",
+                "social.sync_all_alliance_timers",
+                "social.promote_all_due_corp_grants",
+                "social.sync_wars",
+            ]
+        );
+    }
+
+    #[test]
+    fn default_server_constructors_install_social_lifecycle_and_run_startup_downtime_and_tick_hooks() {
+        let db = Arc::new(WorldRepository::new_empty());
+        let now_unix = db.clock().now_unix_secs();
+        let now_ft = (now_unix as i64 + 11_644_473_600) * 10_000_000;
+        let test_cid = 90_000_001_i64;
+        let kick_cid = 90_777_888_i64;
+        let test_corp_id = 98_000_001_i64;
+        db.with_mut_snapshot(|snap| {
+            eve_db::WorldRepository::populate_demo_snapshot(snap);
+            if let Some(mut kicked_ch) = snap.characters.get(&test_cid).cloned() {
+                kicked_ch.character_id = kick_cid;
+                kicked_ch.corporation_id = test_corp_id;
+                kicked_ch.bloodline_id = 1;
+                snap.characters.insert(kick_cid, kicked_ch);
+            }
+            if let Some(corp) = snap.corporations.get_mut(&test_corp_id) {
+                corp.members.insert(kick_cid);
+            }
+            // Persisted mailing list must be hydrated into `social_extras` during startup.
+            snap.mailing_lists.insert(
+                880_001,
+                MailingListRecord {
+                    list_id: 880_001,
+                    name: "BundleHydrateList".to_string(),
+                    owner_id: test_corp_id,
+                    default_access: 1,
+                    default_role: 0,
+                    cost: 0,
+                    members: HashMap::from([(test_cid, 2)]),
+                    entity_access: HashMap::new(),
+                    welcome_mail: None,
+                    mail_ids: HashSet::new(),
+                },
+            );
+            // Stale offline fleet must be pruned during startup by `prune_offline_fleets_and_channels`.
+            snap.fleets.insert(
+                770_001,
+                FleetRecord {
+                    fleet_id: 770_001,
+                    boss_id: test_cid,
+                    motd: String::new(),
+                    free_move: false,
+                    ..Default::default()
+                },
+            );
+            // Bookmark expiring in 60s to verify periodic tick hook execution on `advance_secs`.
+            snap.bookmarks.insert(
+                550_001,
+                BookmarkRecord {
+                    bookmark_id: 550_001,
+                    owner_id: test_cid,
+                    label: "expiring".to_string(),
+                    solar_system_id: 30_000_142,
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    item_id: Some(60_003_760),
+                    memo: String::new(),
+                    folder_id: None,
+                    is_shared: false,
+                },
+            );
+            snap.bookmark_expiries.insert(550_001, now_unix + 60);
+            // Queued auto-kick on a member to verify downtime hook runs across `advance_secs(86_400)`.
+            let mut gov = CorpGovState::default();
+            gov.pending_auto_kicks.insert(kick_cid, now_unix);
+            snap.corp_governance.insert(test_corp_id, gov);
+            // Expiring expert system to verify expert system sweep hook runs via periodic tick.
+            snap.node_graph_state.expert_systems.insert(
+                test_cid,
+                BTreeMap::from([(
+                    57_452,
+                    ExpertSystemRecord {
+                        type_id: 57_452,
+                        inserted_at_ft: now_ft - 1_000,
+                        expires_at_ft: now_ft + 30 * 10_000_000,
+                        skills_granted: BTreeMap::from([(3300, 4)]),
+                    },
+                )]),
+            );
+        });
+
+        let ctx_repo = ServerContext::with_repository(Arc::clone(&db));
+        assert_eq!(
+            ctx_repo.installed_service_layer_bundles(),
+            vec!["social_lifecycle"]
+        );
+        assert!(ctx_repo
+            .social_extras
+            .lock()
+            .unwrap()
+            .mailing_lists
+            .contains_key(&880_001));
+        assert!(ctx_repo.db.with_snapshot(|s| !s.fleets.contains_key(&770_001)));
+
+        // Advance past bookmark/expert-system expiry and across a daily downtime boundary.
+        ctx_repo.advance_secs(86_400);
+        ctx_repo.db.with_snapshot(|snap| {
+            assert!(!snap.bookmarks.contains_key(&550_001));
+            assert!(snap
+                .node_graph_state
+                .expert_systems
+                .get(&test_cid)
+                .is_none_or(|m| m.is_empty()));
+            assert!(snap
+                .corp_governance
+                .get(&test_corp_id)
+                .is_none_or(|g| !g.pending_auto_kicks.contains_key(&kick_cid)));
+            assert!(snap
+                .corporations
+                .get(&test_corp_id)
+                .is_none_or(|c| !c.members.contains(&kick_cid)));
+        });
+
+        let ctx_default = ServerContext::new();
+        assert_eq!(
+            ctx_default.installed_service_layer_bundles(),
+            vec!["social_lifecycle"]
+        );
+        let ctx_sde = ServerContext::with_sde_and_repository(
+            Arc::new(SdeRegistry::with_canonical_seed()),
+            Arc::new(WorldRepository::new_empty()),
+        );
+        assert_eq!(
+            ctx_sde.installed_service_layer_bundles(),
+            vec!["social_lifecycle"]
+        );
+    }
+}
