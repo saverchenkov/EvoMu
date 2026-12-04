@@ -1021,4 +1021,86 @@ members = [
         svc_reexport_err.contains("production platform->social: observed 1 > budget 0"),
         "got: {svc_reexport_err}"
     );
+
+    // Real-layout regression check: primary eve-server owns `services/descriptors/mod.rs`
+    // (`runtime`) alongside `eve-server-economy`'s `services/descriptors.rs` (`economy`). A downward
+    // `crate::services::descriptors::*` import inside `eve-server-platform` (via `eve_server::*`)
+    // must resolve to primary `runtime`, never false-positive as `platform->economy`. Also test
+    // unclassified nested split stems and conservative highest-rank tiebreaking on colliding
+    // split-crate stems (`helpers.rs` in both platform and social).
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/services/descriptors/mod.rs",
+        "pub const DESC_RUNTIME: usize = 1;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/services/mod.rs",
+        "pub mod descriptors;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/lib.rs",
+        "pub mod router;\npub mod combat;\npub mod services;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-social/src/services/sub_ns/nested_social.rs",
+        "pub const NESTED_SOCIAL: usize = 9;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-social/src/services/sub_ns/mod.rs",
+        "pub mod nested_social;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-social/src/services/helpers.rs",
+        "pub const SOCIAL_HELPER: usize = 2;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-platform/src/services/helpers.rs",
+        "pub const PLATFORM_HELPER: usize = 1;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-platform/src/services/mod.rs",
+        "pub mod helpers;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-social/src/services/mod.rs",
+        "pub mod fleet_social;\npub mod custom_helper;\npub mod descriptors;\npub mod helpers;\npub mod sub_ns;\n#[cfg(test)]\nmod fleet_social_tests;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/services/unclassified_econ.rs",
+        "pub const ECON_FLAG: usize = 7;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-platform/src/lib.rs",
+        "#[allow(unused_imports)]\npub(crate) use eve_server::*;\npub mod services;\npub fn init() {}\npub fn ok_desc() -> usize { crate::services::descriptors::DESC_RUNTIME }\n",
+    );
+    let desc_clean = ratchet
+        .verify_workspace(ws.path())
+        .expect("primary services/descriptors alongside split descriptors passes without false platform->economy");
+    assert_eq!(desc_clean.production.wrong_direction_total, 0);
+
+    // Unclassified nested split module referenced via crate::services::sub_ns::nested_social must
+    // resolve to social, and colliding split stem `helpers` referenced from world-sim must
+    // conservatively resolve to social (highest rank) rather than alphabetical first-wins platform.
+    write_rel(
+        ws.path(),
+        "crates/eve-server-world-sim/src/lib.rs",
+        "pub fn bad_nested() -> usize { eve_server_social::services::sub_ns::nested_social::NESTED_SOCIAL + crate::services::helpers::SOCIAL_HELPER }\n",
+    );
+    let collision_err = ratchet
+        .verify_workspace(ws.path())
+        .expect_err("unclassified nested split stem and colliding split stem must fail world-sim->social");
+    assert!(
+        collision_err.contains("production world-sim->social: observed 2 > budget 0"),
+        "got: {collision_err}"
+    );
 }

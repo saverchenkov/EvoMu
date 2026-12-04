@@ -233,7 +233,6 @@ pub(crate) struct StagedServiceLayerCommit {
 /// atomic validation and installation of [`ServiceLayerBundle`]s.
 pub(crate) struct ServiceLayerRuntimeState {
     state: RankedRwLock<ServiceLayerRegistryState, RANK_LEAF>,
-    baseline_rpc_registry: Arc<RpcRegistry>,
     seed_store_catalog: bool,
 }
 
@@ -245,7 +244,7 @@ impl ServiceLayerRuntimeState {
             state: RankedRwLock::new(ServiceLayerRegistryState {
                 installed_bundles: Vec::new(),
                 installed_bundle_names: HashSet::new(),
-                rpc_registry: Arc::clone(&rpc_registry),
+                rpc_registry,
                 slash_registry: None,
                 teardown_hooks: *crate::default_teardown_hooks(),
                 claimed_teardown_slots: HashSet::new(),
@@ -254,7 +253,6 @@ impl ServiceLayerRuntimeState {
                 extra_startup_hook_names: HashSet::new(),
                 extra_gateway_startup_hook_names: HashSet::new(),
             }),
-            baseline_rpc_registry: rpc_registry,
             seed_store_catalog,
         }
     }
@@ -267,9 +265,6 @@ impl ServiceLayerRuntimeState {
     /// Returns `true` only when `candidate` was explicitly replaced on [`ServerContext`] outside
     /// [`ServiceLayerRuntimeState`] (for example test-only `ctx.rpc_registry = Arc::new(...)`).
     pub(crate) fn is_custom_rpc_override(&self, candidate: &Arc<RpcRegistry>) -> bool {
-        if Arc::ptr_eq(candidate, &self.baseline_rpc_registry) {
-            return false;
-        }
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         !Arc::ptr_eq(candidate, &guard.rpc_registry)
     }

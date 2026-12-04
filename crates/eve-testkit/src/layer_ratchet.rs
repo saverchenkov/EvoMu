@@ -185,7 +185,7 @@ struct ScanIndex {
     nested_service_prod_stems: BTreeSet<String>,
     service_file_is_test: BTreeMap<String, bool>,
     crate_service_stems: BTreeMap<String, BTreeSet<String>>,
-    service_file_split_crate: BTreeMap<String, String>,
+    service_stem_owners: BTreeMap<String, BTreeSet<String>>,
     server_crate_idents: BTreeMap<String, String>,
 }
 
@@ -339,12 +339,11 @@ impl LayerRatchet {
                         .entry(root.crate_name.clone())
                         .or_default()
                         .insert(stem.to_string());
-                    if !root.is_primary_server() {
-                        index
-                            .service_file_split_crate
-                            .entry(stem.to_string())
-                            .or_insert_with(|| root.crate_name.clone());
-                    }
+                    index
+                        .service_stem_owners
+                        .entry(stem.to_string())
+                        .or_default()
+                        .insert(root.crate_name.clone());
                     if !is_test {
                         index.service_prod_stems.insert(stem.to_string());
                     }
@@ -355,12 +354,11 @@ impl LayerRatchet {
                         .entry(root.crate_name.clone())
                         .or_default()
                         .insert(nested.to_string());
-                    if !root.is_primary_server() {
-                        index
-                            .service_file_split_crate
-                            .entry(nested.to_string())
-                            .or_insert_with(|| root.crate_name.clone());
-                    }
+                    index
+                        .service_stem_owners
+                        .entry(nested.to_string())
+                        .or_default()
+                        .insert(root.crate_name.clone());
                     if !is_test {
                         index.nested_service_prod_stems.insert(nested.to_string());
                     }
@@ -763,6 +761,46 @@ impl LayerRatchet {
         self.resolve_nested_service_layer(&nested, is_target_test, index)
     }
 
+    fn layer_rank(&self, layer: &str) -> usize {
+        self.layers
+            .iter()
+            .position(|l| l == layer)
+            .unwrap_or(0)
+    }
+
+    fn resolve_service_owner_fallback(
+        &self,
+        stem: &str,
+        owner_crate: Option<&str>,
+        index: &ScanIndex,
+    ) -> Option<String> {
+        if let Some(c) = owner_crate {
+            if index
+                .crate_service_stems
+                .get(c)
+                .is_some_and(|stems| stems.contains(stem))
+            {
+                return (c != crate::workspace_layout::PRIMARY_SERVER_CRATE)
+                    .then(|| self.resolve_crate_fallback_layer(c))
+                    .flatten();
+            }
+        }
+        if let Some(owners) = index.service_stem_owners.get(stem) {
+            if owners.contains(crate::workspace_layout::PRIMARY_SERVER_CRATE) {
+                return None;
+            }
+            // Conservatively pick the highest-ranked owning split-crate layer so multi-crate
+            // unclassified stem collisions cannot mask upward dependency violations.
+            return owners
+                .iter()
+                .filter_map(|c| self.resolve_crate_fallback_layer(c))
+                .max_by_key(|layer| self.layer_rank(layer));
+        }
+        owner_crate
+            .filter(|c| *c != crate::workspace_layout::PRIMARY_SERVER_CRATE)
+            .and_then(|c| self.resolve_crate_fallback_layer(c))
+    }
+
     fn resolve_service_segments_for_crate(
         &self,
         segments: &[&str],
@@ -786,27 +824,16 @@ impl LayerRatchet {
                         last_layer = Some(layer);
                         continue;
                     }
+                    if let Some(fallback) =
+                        self.resolve_service_owner_fallback(&nested, owner_crate, index)
+                    {
+                        last_layer = Some(fallback);
+                        continue;
+                    }
                 }
             }
             if let Some(&is_target_test) = index.service_file_is_test.get(mapped) {
-                let target_crate = match owner_crate {
-                    Some(c)
-                        if index
-                            .crate_service_stems
-                            .get(c)
-                            .is_some_and(|stems| stems.contains(mapped)) =>
-                    {
-                        Some(c)
-                    }
-                    _ => index
-                        .service_file_split_crate
-                        .get(mapped)
-                        .map(String::as_str)
-                        .or(owner_crate),
-                };
-                let fallback = target_crate
-                    .filter(|c| *c != crate::workspace_layout::PRIMARY_SERVER_CRATE)
-                    .and_then(|c| self.resolve_crate_fallback_layer(c));
+                let fallback = self.resolve_service_owner_fallback(mapped, owner_crate, index);
                 last_layer = Some(self.resolve_service_stem_layer_with_fallback(
                     mapped,
                     is_target_test,

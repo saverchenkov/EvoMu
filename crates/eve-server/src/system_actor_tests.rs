@@ -4107,7 +4107,8 @@ fn non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patte
             "try_write_unranked",
         ];
         let is_target_lock_call = |expr_compact: &str| -> bool {
-            let allow_inner = rel_path == "system_actor/celestials.rs";
+            let allow_inner = rel_path == "system_actor/celestials.rs"
+                || rel_path.ends_with("/src/system_actor/celestials.rs");
             let has_recv = receivers
                 .iter()
                 .any(|r| expr_compact.contains(r))
@@ -4133,7 +4134,9 @@ fn non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patte
                 }
             }
         }
-        if rel_path == "system_actor/celestials.rs" {
+        if rel_path == "system_actor/celestials.rs"
+            || rel_path.ends_with("/src/system_actor/celestials.rs")
+        {
             for meth in lock_methods {
                 let needle = format!("self.inner.{meth}().ok()");
                 if compact.contains(&needle) {
@@ -4372,12 +4375,7 @@ fn non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patte
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             let prod = strip_comments_strings_and_cfg_test(&raw);
             let display_rel = root.ratchet_key_for_src_rel(&rel_str);
-            let check_key = if rel_str == "system_actor/celestials.rs" {
-                rel_str.as_str()
-            } else {
-                display_rel.as_str()
-            };
-            violations.extend(find_poison_dropping_lock_violations(check_key, &prod));
+            violations.extend(find_poison_dropping_lock_violations(&display_rel, &prod));
         }
     }
     assert!(

@@ -489,12 +489,17 @@ impl ServerContext {
             ));
         }
 
+        let preserve_custom_rpc = bundle.rpc_descriptors.is_empty()
+            && self.service_layers.is_custom_rpc_override(&self.rpc_registry);
         let staged = self.service_layers.try_stage_bundle(bundle)?;
         self.quasar_gateway.reserve_extra_registrations(
             bundle.quasar_service_registrars,
             bundle.quasar_event_hooks,
         )?;
-        self.rpc_registry = self.service_layers.commit_staged_bundle(bundle, staged);
+        let committed_rpc = self.service_layers.commit_staged_bundle(bundle, staged);
+        if !preserve_custom_rpc {
+            self.rpc_registry = committed_rpc;
+        }
 
         if !bundle.gateway_startup_hooks.is_empty() {
             crate::router::startup_seeds::seed_gateway_startup_globals_with(
