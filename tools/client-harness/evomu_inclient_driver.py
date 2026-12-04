@@ -14,6 +14,7 @@ try:
 except ImportError:
     import builtins as __builtin__
 import json
+import math
 import os
 import sys
 import time
@@ -25,6 +26,7 @@ except ImportError:
 
 from evomu_inclient_helpers import (
     _INT_TYPES,
+    _STR_TYPES,
     IpcClient,
     _advance_clock,
     _assert_ui_rendered,
@@ -98,6 +100,158 @@ def _emit_client_marker(cfg, tag, jid, extra=""):
                 log_fn(line)
     except Exception:
         pass
+
+
+try:
+    _TEXT_TYPE = unicode  # noqa: F821
+except NameError:
+    _TEXT_TYPE = str
+
+
+def _safe_text(value):
+    """Converts any value to unicode (Py2) / str (Py3) without ASCII encode or UTF-8 decode errors."""
+    if isinstance(value, _TEXT_TYPE):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
+    try:
+        out = _TEXT_TYPE(value)
+        if isinstance(out, bytes):
+            return out.decode("utf-8", "replace")
+        return out
+    except Exception:
+        try:
+            raw = repr(value)
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", "replace")
+            return _TEXT_TYPE(raw)
+        except Exception:
+            return _TEXT_TYPE("<unrepresentable>")
+
+
+def _json_safe(value, _depth=0):
+    """Recursively converts EVE KeyVal/Row/non-JSON objects into JSON-serializable primitives."""
+    if value is None or isinstance(value, (bool, float)) or isinstance(value, _INT_TYPES):
+        return value
+    if isinstance(value, _TEXT_TYPE):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", "replace")
+    if _depth >= 8:
+        return _safe_text(value)
+    if isinstance(value, dict):
+        return dict((_safe_text(k), _json_safe(v, _depth + 1)) for k, v in value.items())
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v, _depth + 1) for v in value]
+    obj_dict = getattr(value, "__dict__", None)
+    if isinstance(obj_dict, dict) and obj_dict:
+        public_items = []
+        for k, v in obj_dict.items():
+            k_txt = _safe_text(k)
+            if not k_txt.startswith("_"):
+                public_items.append((k_txt, _json_safe(v, _depth + 1)))
+        if public_items:
+            return dict(public_items)
+    return _safe_text(value)
+
+
+def _extract_entity_id(rep, keys=("itemID", "spawnedID", "npcID", "contractID", "eventID", "id")):
+    """Extracts a positive integer entity ID from ints, dicts, KeyVals, or [id, {...}] lists."""
+    if rep is None or isinstance(rep, bool):
+        return 0
+    if isinstance(rep, _INT_TYPES):
+        return int(rep) if int(rep) > 0 else 0
+    for key in keys:
+        val = _get_field(rep, key, None)
+        if val is not None and not isinstance(val, bool) and isinstance(val, _INT_TYPES):
+            if int(val) > 0:
+                return int(val)
+    if isinstance(rep, (list, tuple)):
+        for elem in rep:
+            eid = _extract_entity_id(elem, keys=keys)
+            if eid > 0:
+                return eid
+    return 0
+
+
+def _ball_surface_distance_m(bp, ship_id, target_id):
+    """Returns surface distance in meters between ship_id and target_id, or None if unavailable."""
+    if bp is None:
+        return None
+    get_dist = getattr(bp, "GetSurfaceDist", None)
+    if callable(get_dist):
+        try:
+            dist = get_dist(ship_id, target_id)
+            if dist is not None and not isinstance(dist, bool):
+                dist_f = float(dist)
+                if not math.isnan(dist_f) and not math.isinf(dist_f) and dist_f >= 0.0:
+                    return dist_f
+        except Exception:
+            pass
+    sb, tb = None, None
+    get_ball = getattr(bp, "GetBall", None)
+    if callable(get_ball):
+        try:
+            sb = get_ball(ship_id)
+            tb = get_ball(target_id)
+        except Exception:
+            sb, tb = None, None
+    if sb is None or tb is None:
+        balls_map = getattr(bp, "balls", None)
+        if isinstance(balls_map, dict):
+            if sb is None:
+                sb = balls_map.get(ship_id)
+            if tb is None:
+                tb = balls_map.get(target_id)
+    if sb is not None and tb is not None:
+        sx = getattr(sb, "x", None)
+        sy = getattr(sb, "y", None)
+        sz = getattr(sb, "z", None)
+        tx = getattr(tb, "x", None)
+        ty = getattr(tb, "y", None)
+        tz = getattr(tb, "z", None)
+        if None not in (sx, sy, sz, tx, ty, tz):
+            dx = float(sx) - float(tx)
+            dy = float(sy) - float(ty)
+            dz = float(sz) - float(tz)
+            center = math.sqrt(dx * dx + dy * dy + dz * dz)
+            sr = float(getattr(sb, "radius", 0.0) or 0.0)
+            tr = float(getattr(tb, "radius", 0.0) or 0.0)
+            return max(0.0, center - sr - tr)
+    return None
+
+
+def _find_nearest_asteroid(bp, active_ship_id, max_dist_m=None):
+    """Finds the nearest category 25 asteroid ball in bp (optionally bounded by max_dist_m)."""
+    if bp is None:
+        return 0, None
+    best_id = 0
+    best_dist = None
+    fallback_id = 0
+    measured_any = False
+    for bid in list(getattr(bp, "balls", {}).keys()):
+        bid_i = int(bid)
+        if bid_i == int(active_ship_id):
+            continue
+        slim_m = bp.GetInvItem(bid)
+        if slim_m is None or int(getattr(slim_m, "categoryID", 0) or 0) != 25:
+            continue
+        dist = _ball_surface_distance_m(bp, active_ship_id, bid_i)
+        if dist is None:
+            if not fallback_id:
+                fallback_id = bid_i
+            continue
+        measured_any = True
+        if max_dist_m is not None and dist > float(max_dist_m):
+            continue
+        if best_id == 0 or best_dist is None or dist < best_dist:
+            best_id = bid_i
+            best_dist = dist
+    if best_id:
+        return best_id, best_dist
+    if measured_any and max_dist_m is not None:
+        return 0, None
+    return fallback_id, None
 
 
 def _find_hangar_item(sm, station_id, type_id, exclude_id=0, min_qty=1, reverse=True):
@@ -344,9 +498,16 @@ def _journey_local_chat(ctx):
     char2_id = ctx["char2_id"]
     sys_chans = sm.RemoteSvc("XmppChatMgr").ResyncSystemChannelAccess(30000142)
     owned_chan = sm.RemoteSvc("XmppChatMgr").CreatePlayerOwnedChannel(
-        "SquadChannel", "Tactical Channel"
+        "SquadChannel", None, "Tactical Channel"
     )
-    cid_chan = str(_get_field(owned_chan, "channelID", 1))
+    # V24 XmppChatMgr.CreatePlayerOwnedChannel returns the wire channel ID string directly.
+    if isinstance(owned_chan, _STR_TYPES):
+        cid_chan = owned_chan.decode("utf-8", "replace") if (bytes is not str and isinstance(owned_chan, bytes)) else str(owned_chan)
+    else:
+        raw_cid = _get_field(owned_chan, "channelID", "")
+        cid_chan = str(raw_cid) if raw_cid else ""
+    if not cid_chan:
+        raise RuntimeError("CreatePlayerOwnedChannel returned empty channelID: %r" % (owned_chan,))
     sm.RemoteSvc("XmppChatMgr").AddCharacterToChannel(cid_chan, char2_id, 1)
     chat_c2 = _require_ipc_ok(
         ipc,
@@ -385,10 +546,19 @@ def _journey_multiplayer_presence(ctx):
     c2_trade_res = None
     if trit_id:
         t_res = sm.RemoteSvc("trademgr").InitiateTrade(char2_id, 60003760)
-        trade_id = int(_get_field(t_res, "tradeContainerID", 0))
-        sm.RemoteSvc("trademgr").AddItem(trade_id, trit_id)
-        sm.RemoteSvc("trademgr").OfferMoney(trade_id, 5000.0)
-        sm.RemoteSvc("trademgr").MakeOffer(trade_id)
+        # V24 trademgr.InitiateTrade returns a bound tradeSession proxy whose List() holds tradeContainerID.
+        list_fn = getattr(t_res, "List", None)
+        if callable(list_fn):
+            t_info = list_fn()
+            trade_id = _extract_entity_id(t_info, ("tradeContainerID", "tradeID", "id"))
+            t_res.AddItem(trit_id)
+            t_res.OfferMoney(5000.0)
+            t_res.MakeOffer()
+        else:
+            trade_id = _extract_entity_id(t_res, ("tradeContainerID", "tradeID", "id"))
+            sm.RemoteSvc("trademgr").AddItem(trade_id, trit_id)
+            sm.RemoteSvc("trademgr").OfferMoney(trade_id, 5000.0)
+            sm.RemoteSvc("trademgr").MakeOffer(trade_id)
         c2_trade_res = _require_ipc_ok(
             ipc,
             {"cmd": "c2_complete_trade", "char1_id": char_id, "trade_id": trade_id},
@@ -414,8 +584,13 @@ def _journey_skills_training(ctx):
     ipc = ctx["ipc"]
     char_id = ctx["char_id"]
     sm.GetService("shipTree")
+    # Grant prerequisites (Gunnery V, Science V, Cybernetics V) and reset 3301/3302
+    # so they are not already trained; /giveskill <id> 0 un-injects per #1137/#1138,
+    # so inject them cleanly at level 0 via PurchaseSkills before SaveSkillQueue.
     for sk_id, lvl in ((3300, 5), (3402, 5), (3411, 5), (3301, 0), (3302, 0)):
         _try_slash(sm, "/giveskill %d %d" % (sk_id, lvl))
+    sm.RemoteSvc("skillMgr2").PurchaseSkills([3301, 3302])
+    _sleep_ms(150)
     bound_skill, _ = sm.RemoteSvc("skillMgr2").MachoBindObject(char_id, None)
     bound_skill.SaveSkillQueue([(3301, 1), (3302, 1)])
     bound_skill.GetSkillQueue()
@@ -443,7 +618,7 @@ def _journey_market_trade(ctx):
     sm = ctx["sm"]
     ipc = ctx["ipc"]
     market_tid = 19658
-    sell_mkt_id = int(_get_field(_try_slash(sm, "/createitem %d 200" % market_tid), "itemID", 0) or 0)
+    sell_mkt_id = _extract_entity_id(_try_slash(sm, "/createitem %d 200" % market_tid), ("itemID",))
     if not sell_mkt_id:
         sell_mkt_id, _ = _find_hangar_item(sm, 60003760, market_tid, min_qty=50, reverse=True)
     placed_orders = sm.RemoteSvc("marketProxy").PlaceMultiSellOrder(
@@ -468,7 +643,8 @@ def _journey_market_trade(ctx):
         context="market_trade",
     )
     txs = sm.RemoteSvc("marketProxy").CharGetTransactions()
-    hist = sm.RemoteSvc("marketProxy").GetOldPriceHistory(market_tid)
+    # Same-day UTC trades live in GetNewPriceHistory; GetOldPriceHistory holds strictly pre-today days.
+    hist = sm.RemoteSvc("marketProxy").GetNewPriceHistory(market_tid)
     has_mkt_tx = any(int(_get_field(tx, "typeID", 0)) == market_tid for tx in (txs or []))
     passed = bool(orders is not None and has_mkt_tx and hist is not None and len(hist) > 0)
     return passed, {
@@ -484,9 +660,9 @@ def _journey_contracts(ctx):
     ipc = ctx["ipc"]
     char_id = ctx["char_id"]
     char2_id = ctx["char2_id"]
-    it_ex = int(_get_field(_try_slash(sm, "/createitem 34 20"), "itemID", 0) or 0)
-    it_auc = int(_get_field(_try_slash(sm, "/createitem 34 20"), "itemID", 0) or 0)
-    it_cour = int(_get_field(_try_slash(sm, "/createitem 34 20"), "itemID", 0) or 0)
+    it_ex = _extract_entity_id(_try_slash(sm, "/createitem 34 20"), ("itemID",))
+    it_auc = _extract_entity_id(_try_slash(sm, "/createitem 34 20"), ("itemID",))
+    it_cour = _extract_entity_id(_try_slash(sm, "/createitem 34 20"), ("itemID",))
     if not (it_ex and it_auc and it_cour):
         fallback_trit, _ = _find_hangar_item(sm, 60003760, 34, min_qty=5, reverse=True)
         it_ex = it_ex or fallback_trit
@@ -501,9 +677,15 @@ def _journey_contracts(ctx):
     c_cour = sm.RemoteSvc("contractProxy").CreateContract(
         3, 0, char2_id, 1440, 1, 60003760, 60003760, 0.0, 15000.0, 5000.0, "Courier", "", [(it_cour, 5)]
     )
-    c_ex_id = int(_get_field(c_ex, "contractID", c_ex))
-    c_auc_id = int(_get_field(c_auc, "contractID", c_auc))
-    c_cour_id = int(_get_field(c_cour, "contractID", c_cour))
+    # V24 contractProxy.CreateContract returns a list of created contractIDs ([cid]).
+    c_ex_id = _extract_entity_id(c_ex, ("contractID", "id"))
+    c_auc_id = _extract_entity_id(c_auc, ("contractID", "id"))
+    c_cour_id = _extract_entity_id(c_cour, ("contractID", "id"))
+    if not (c_ex_id and c_auc_id and c_cour_id):
+        raise RuntimeError(
+            "CreateContract returned missing contractID(s): ex=%r auc=%r cour=%r"
+            % (c_ex, c_auc, c_cour)
+        )
     _require_ipc_ok(
         ipc,
         {
@@ -539,6 +721,7 @@ def _journey_mining_loop(ctx):
     reproc_quotes = None
     reproc_res = None
     body_failed = False
+    mining_range_m = 10000.0
     try:
         if venture_id:
             _board_station_ship(sm, venture_id, assemble=True)
@@ -550,12 +733,22 @@ def _journey_mining_loop(ctx):
         _undock_ship(sm)
         active_mine_ship = venture_id or primary_ship_id
         bp_mine = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
-        if bp_mine is not None:
+        # Only accept an asteroid already within Miner I range; otherwise warp to a belt first
+        # so we never try to lock a 3 AU asteroid from Jita 4-4 undock (TargetTooFar).
+        rock_id, rock_dist = _find_nearest_asteroid(bp_mine, active_mine_ship, max_dist_m=mining_range_m)
+        if not rock_id and bp_mine is not None:
+            jita_belt_id = 0
             for bid in list(bp_mine.balls.keys()):
-                slim_m = bp_mine.GetInvItem(bid)
-                if int(bid) != active_mine_ship and slim_m is not None and int(getattr(slim_m, "categoryID", 0) or 0) == 25:
-                    rock_id = int(bid)
+                slim_b = bp_mine.GetInvItem(bid)
+                if slim_b is not None and int(getattr(slim_b, "groupID", 0) or 0) == 9:
+                    jita_belt_id = int(bid)
                     break
+            if jita_belt_id:
+                b_jita_belt = _get_beyonce(sm, 30000142)
+                _warp_full(sm, b_jita_belt, jita_belt_id, ipc=ipc)
+                _wait_view_settled(sm)
+                bp_mine = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
+                rock_id, rock_dist = _find_nearest_asteroid(bp_mine, active_mine_ship, max_dist_m=mining_range_m)
         if not rock_id:
             b_jita_mine = _get_beyonce(sm, 30000142)
             _warp_full(sm, b_jita_mine, 50001249, ipc=ipc)
@@ -576,15 +769,23 @@ def _journey_mining_loop(ctx):
             _warp_full(sm, b_perim_mine, belt_id, ipc=ipc)
             _wait_view_settled(sm)
             bp_mine = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
-            if bp_mine is not None:
-                for bid in list(bp_mine.balls.keys()):
-                    slim_m = bp_mine.GetInvItem(bid)
-                    if int(bid) != active_mine_ship and slim_m is not None and int(getattr(slim_m, "categoryID", 0) or 0) == 25:
-                        rock_id = int(bid)
-                        break
+            rock_id, rock_dist = _find_nearest_asteroid(bp_mine, active_mine_ship, max_dist_m=mining_range_m)
+            if not rock_id and bp_mine is not None:
+                # If the closest rock at the belt landed slightly beyond 10 km, approach it within range.
+                near_id, near_dist = _find_nearest_asteroid(bp_mine, active_mine_ship, max_dist_m=150000.0)
+                if near_id:
+                    approach_secs = max(30, min(180, int(((near_dist or 15000.0) - 8000.0) / 200.0) + 15))
+                    b_perim_mine.CmdSetSpeedFraction(1.0)
+                    b_perim_mine.CmdFollowBall(near_id, 2500.0)
+                    _advance_clock(sm, ipc, approach_secs)
+                    b_perim_mine.CmdStop()
+                    rock_id, rock_dist = near_id, near_dist
         if not rock_id:
             raise RuntimeError("No asteroid rock found in Jita or Perimeter belt")
         sm.RemoteSvc("dogmaIM").AddTarget(rock_id)
+        # Allow async server target lock (lock_time_ms) to complete before activating Miner I.
+        _advance_clock(sm, ipc, 6)
+        _sleep_ms(150)
         if venture_id and miner_id:
             dogma_mine, _ = sm.RemoteSvc("dogmaIM").MachoBindObject(venture_id, None)
             mine_rep = dogma_mine.Activate(miner_id, "mining", rock_id)
@@ -600,8 +801,8 @@ def _journey_mining_loop(ctx):
             _wait_session_attr("solarsystemid2", 30000142, timeout_sec=3.0, raise_on_timeout=True)
             _ensure_view(sm, "inflight")
             _wait_view_settled(sm)
-            b_jita_ret = _get_beyonce(sm, 30000142)
-            _warp_full(sm, b_jita_ret, 60003760, ipc=ipc)
+        b_jita_ret = _get_beyonce(sm, 30000142)
+        _warp_full(sm, b_jita_ret, 60003760, ipc=ipc)
         _dock_station(sm, 60003760, ipc=ipc)
         if venture_id:
             inv_hangar, _ = sm.RemoteSvc("invbroker").MachoBindObject(60003760, None)
@@ -639,8 +840,8 @@ def _journey_mining_loop(ctx):
             if int(_live_session_attr("stationid", 0) or 0) != 60003760:
                 if not int(_live_session_attr("stationid", 0) or 0):
                     b_jita_ret = _get_beyonce(sm, 30000142)
-                    _warp_full(sm, b_jita_ret, 60003760)
-                    _dock_station(sm, 60003760)
+                    _warp_full(sm, b_jita_ret, 60003760, ipc=ipc)
+                    _dock_station(sm, 60003760, ipc=ipc)
         except Exception as exc:
             cleanup_errors.append("return_to_jita: %s" % exc)
         try:
@@ -715,27 +916,50 @@ def _journey_missions(ctx):
     sec_ag_id = None
     sec_ag_station_id = 0
     sec_ag_sys_id = 0
+
+    def _agent_sys(row):
+        # V24 agentMgr.GetAgents rowset uses lowercase `solarsystemID` (agents.pyj:110-117).
+        val = _get_field(row, "solarsystemID", None)
+        if val is None:
+            val = _get_field(row, "solarSystemID", 0)
+        return int(val or 0)
+
+    non_requestable_types = (4, 6, 7, 9, 11)
     for r in (agents_rows or []):
-        if int(_get_field(r, "level", 0)) == 1 and int(_get_field(r, "solarSystemID", 0)) == 30000142:
+        ag_type = int(_get_field(r, "agentTypeID", 2) or 2)
+        ag_sys = _agent_sys(r)
+        ag_station = int(_get_field(r, "stationID", 0) or 0)
+        if (
+            int(_get_field(r, "level", 0) or 0) == 1
+            and ag_sys == 30000142
+            and ag_type not in non_requestable_types
+        ):
             sec_ag_id = int(_get_field(r, "agentID", 0))
-            sec_ag_station_id = int(_get_field(r, "stationID", 0) or (60015169 if sec_ag_id == 3020034 else 0))
-            sec_ag_sys_id = int(_get_field(r, "solarSystemID", 0) or 0)
+            sec_ag_station_id = ag_station or (60015169 if sec_ag_id == 3020034 else 0)
+            sec_ag_sys_id = ag_sys
             break
     if not sec_ag_id and agents_rows:
-        sec_ag_id = int(_get_field(agents_rows[0], "agentID", 0))
-        sec_ag_station_id = int(_get_field(agents_rows[0], "stationID", 0) or (60015169 if sec_ag_id == 3020034 else 0))
-        sec_ag_sys_id = int(_get_field(agents_rows[0], "solarSystemID", 0) or 0)
+        fallback_row = next(
+            (
+                r for r in agents_rows
+                if int(_get_field(r, "agentTypeID", 2) or 2) not in non_requestable_types
+            ),
+            agents_rows[0],
+        )
+        sec_ag_id = int(_get_field(fallback_row, "agentID", 0))
+        sec_ag_station_id = int(_get_field(fallback_row, "stationID", 0) or (60015169 if sec_ag_id == 3020034 else 0))
+        sec_ag_sys_id = _agent_sys(fallback_row)
     ag_action = None
     lp_offers = None
     moved_ag_station = False
     body_failed = False
     try:
         if sec_ag_station_id and sec_ag_station_id != 60003760 and sec_ag_sys_id == 30000142:
-            _undock_ship(sm)
+            _undock_ship(sm, ipc=ipc)
             moved_ag_station = True
             b_ag = _get_beyonce(sm, 30000142)
-            _warp_full(sm, b_ag, sec_ag_station_id)
-            _dock_station(sm, sec_ag_station_id)
+            _warp_full(sm, b_ag, sec_ag_station_id, ipc=ipc)
+            _dock_station(sm, sec_ag_station_id, ipc=ipc)
         if sec_ag_id:
             bound_ag, _ = sm.RemoteSvc("agentMgr").MachoBindObject(sec_ag_id, None)
             ag_action = bound_ag.DoAction(2)
@@ -749,10 +973,10 @@ def _journey_missions(ctx):
             try:
                 if int(_live_session_attr("stationid", 0) or 0) != 60003760:
                     if int(_live_session_attr("stationid", 0) or 0):
-                        _undock_ship(sm)
+                        _undock_ship(sm, ipc=ipc)
                     b_ag_ret = _get_beyonce(sm, 30000142)
-                    _warp_full(sm, b_ag_ret, 60003760)
-                    _dock_station(sm, 60003760)
+                    _warp_full(sm, b_ag_ret, 60003760, ipc=ipc)
+                    _dock_station(sm, 60003760, ipc=ipc)
             except Exception as exc:
                 cleanup_errors.append("return_to_jita: %s" % exc)
             try:
@@ -776,27 +1000,34 @@ def _journey_exploration(ctx):
     ship_id = int(_live_session_attr("shipid", ctx["primary_ship_id"]) or ctx["primary_ship_id"])
     for sk_exp in (3402, 3412, 3413, 3426, 3432, 13278, 21718, 25810, 25811, 25812):
         _try_slash(sm, "/giveskill %d 5" % sk_exp)
-    _try_slash(sm, "/createitem 22175 1")
-    _try_slash(sm, "/createitem 17938 1")
-    _try_slash(sm, "/createitem 30013 8")
-    _, inv_exp = sm.RemoteSvc("invbroker").MachoBindObject(60003760, ("List", (), {}))
-    da_id, launcher_id, probe_id = 0, 0, 0
-    for it in (inv_exp or []):
-        t_exp = int(_get_field(it, "typeID", 0))
-        i_exp = int(_get_field(it, "itemID", 0))
-        if t_exp == 22175 and not da_id:
-            da_id = i_exp
-        elif t_exp == 17938 and not launcher_id:
-            launcher_id = i_exp
-        elif t_exp == 30013 and not probe_id:
-            probe_id = i_exp
+    da_id = _extract_entity_id(_try_slash(sm, "/createitem 22175 1"), ("itemID",))
+    launcher_id = _extract_entity_id(_try_slash(sm, "/createitem 17938 1"), ("itemID",))
+    probe_id = _extract_entity_id(_try_slash(sm, "/createitem 30013 8"), ("itemID",))
+    if not (da_id and launcher_id and probe_id):
+        if not da_id:
+            da_id, _ = _find_hangar_item(sm, 60003760, 22175, reverse=True)
+        if not launcher_id:
+            launcher_id, _ = _find_hangar_item(sm, 60003760, 17938, reverse=True)
+        if not probe_id:
+            probe_id, _ = _find_hangar_item(sm, 60003760, 30013, min_qty=8, reverse=True)
+    # Pick unoccupied Med/High slot flags so we never collide with starter HiSlot0 (27).
+    _, ship_fitted = sm.RemoteSvc("invbroker").MachoBindObject(ship_id, ("List", (), {}))
+    occupied_flags = set()
+    for it in (ship_fitted or []):
+        flg = _get_field(it, "flagID", None)
+        if flg is None:
+            flg = _get_field(it, "flag", 0)
+        if flg:
+            occupied_flags.add(int(flg))
+    med_flag = next((f for f in range(19, 27) if f not in occupied_flags), 19)
+    hi_flag = next((f for f in range(27, 35) if f not in occupied_flags), 27)
     inv_ship_exp, _ = sm.RemoteSvc("invbroker").MachoBindObject(ship_id, None)
     if da_id:
-        inv_ship_exp.Add(da_id, 60003760, flag=19)
+        inv_ship_exp.Add(da_id, 60003760, flag=med_flag)
     if launcher_id:
-        inv_ship_exp.Add(launcher_id, 60003760, flag=27)
+        inv_ship_exp.Add(launcher_id, 60003760, flag=hi_flag)
     if probe_id:
-        inv_ship_exp.Add(probe_id, 60003760, flag=27)
+        inv_ship_exp.Add(probe_id, 60003760, flag=hi_flag)
     if launcher_id:
         dogma_dock_exp, _ = sm.RemoteSvc("dogmaIM").MachoBindObject(ship_id, None)
         dogma_dock_exp.SetModuleOnline(ship_id, launcher_id)
@@ -833,23 +1064,20 @@ def _journey_wormholes_filaments(ctx):
     cfg = ctx["cfg"]
     char_id = ctx["char_id"]
     ship_id = int(_live_session_attr("shipid", ctx["primary_ship_id"]) or ctx["primary_ship_id"])
-    _try_slash(sm, "/createitem 53977 1")
-    _try_slash(sm, "/createitem 56131 3")
-    _, inv_fil = sm.RemoteSvc("invbroker").MachoBindObject(60003760, ("List", (), {}))
-    nj_id, aby_id = 0, 0
-    for it in (inv_fil or []):
-        tid = int(_get_field(it, "typeID", 0))
-        iid = int(_get_field(it, "itemID", 0))
-        if tid == 53977 and not nj_id:
-            nj_id = iid
-        elif tid == 56131 and not aby_id:
-            aby_id = iid
+    nj_id = _extract_entity_id(_try_slash(sm, "/createitem 53977 1"), ("itemID",))
+    aby_id = _extract_entity_id(_try_slash(sm, "/createitem 56131 3"), ("itemID",))
+    if not (nj_id and aby_id):
+        if not nj_id:
+            nj_id, _ = _find_hangar_item(sm, 60003760, 53977, reverse=True)
+        if not aby_id:
+            aby_id, _ = _find_hangar_item(sm, 60003760, 56131, reverse=True)
     if nj_id or aby_id:
         inv_ship_fil, _ = sm.RemoteSvc("invbroker").MachoBindObject(ship_id, None)
+        # Explicit flag=5 (InventoryFlag::Cargo) so ActivateRandomJumpFilament finds the filament in Cargo.
         if nj_id:
-            inv_ship_fil.Add(nj_id, 60003760)
+            inv_ship_fil.Add(nj_id, 60003760, flag=5)
         if aby_id:
-            inv_ship_fil.Add(aby_id, 60003760)
+            inv_ship_fil.Add(aby_id, 60003760, flag=5)
     dest_sys = 30000142
     aby_ent = None
     fil_res = None
@@ -1064,6 +1292,7 @@ def _journey_planetary(ctx):
     primary_ship_id = ctx["primary_ship_id"]
     _try_slash(sm, "/giveskill 2505 4")
     _try_slash(sm, "/giveskill 3342 5")
+    _try_slash(sm, "/giveskill 13279 5")  # Remote Sensing (required for GetPlanetResourceInfo)
     _try_slash(sm, "/giveskill 20342 1")
     _try_slash(sm, "/giveskill 20526 1")
     _try_slash(sm, "/createitem 20185 1")
@@ -1174,6 +1403,8 @@ def _journey_fleet(ctx):
         fl_handler.Init(fleet_svc.GetMyShipTypeID(), None, None)
         fleet_svc.InitFleet()
         sm.RemoteSvc("fleetMgr").Invite(char2_id, None, None, 4)
+        # Clear Client 2's login session-change timer before AcceptInvite (character_selection_rpc.rs:746).
+        _clear_session_timer(sm, ipc=ipc, target_char_id=char2_id, raise_on_error=False)
         _require_ipc_ok(ipc, {"cmd": "c2_accept_fleet", "fleet_id": fleet_id}, context="fleet")
         fleet_svc.InitFleet()
         fl_handler.SetMotdEx("Fleet Operations")
@@ -1260,7 +1491,7 @@ def _journey_structures(ctx):
             anc_res = sm.RemoteSvc("structureDeployment").Anchor(cit_id, "Station Citadel")
             struct_id = int(_extract_id(anc_res) or cit_id)
             core_rep = _try_slash(sm, "/load me 56201 1")
-            core_id = int(_get_field(core_rep, "itemID", 0) or 0)
+            core_id = _extract_entity_id(core_rep, ("itemID",))
             if core_id <= 0:
                 raise RuntimeError(
                     "Failed to spawn Quantum Core for structure %d (rep=%r)" % (struct_id, core_rep)
@@ -1431,7 +1662,10 @@ def _journey_cosmetics_store(ctx):
             if rifter_id:
                 _board_station_ship(sm, rifter_id, assemble=False)
                 cos_ship_id = rifter_id
-        sm.RemoteSvc("shipCosmeticsMgr").GiveSkin(170)
+        # Activate permanent Rifter Krusual SKIN license (34748 -> skinID 170) via player-role RPC
+        # instead of GM-only shipCosmeticsMgr.GiveSkin (hardened in Wave F1/F2).
+        _try_slash(sm, "/createitem 34748 1")
+        sm.RemoteSvc("shipCosmeticsMgr").ActivateSkinLicense(34748)
         sm.RemoteSvc("shipCosmeticsMgr").ApplySkinToShip(cos_ship_id, 170)
         skins = sm.RemoteSvc("shipCosmeticsMgr").GetLicencedSkins()
     except Exception:
@@ -1478,16 +1712,21 @@ def _journey_mail_notifications(ctx):
     cal_id = sm.RemoteSvc("calendarMgr").CreatePersonalEvent(
         cal_start_ft, 60, "Fleet Briefing", "Jita 4-4", 1, []
     )
+    mail_id_int = _extract_entity_id(mail_id, ("mailID", "id"))
+    if mail_id_int <= 0:
+        raise RuntimeError("mailMgr.SendMail returned invalid mailID: %r" % (mail_id,))
+    lbl_id_val = _extract_entity_id(lbl_id, ("labelID", "id")) or _json_safe(lbl_id)
+    cal_id_val = _extract_entity_id(cal_id, ("eventID", "id")) or _json_safe(cal_id)
     _require_ipc_ok(
         ipc,
-        {"cmd": "c2_read_mail", "mail_id": int(mail_id) if isinstance(mail_id, _INT_TYPES) else 1},
+        {"cmd": "c2_read_mail", "mail_id": mail_id_int},
         context="mail_notifications",
     )
-    passed = mail_id is not None and cal_id is not None
+    passed = mail_id_int > 0 and cal_id is not None
     return passed, {
-        "mail_id": mail_id,
-        "label_id": lbl_id,
-        "calendar_event_id": cal_id,
+        "mail_id": mail_id_int,
+        "label_id": lbl_id_val,
+        "calendar_event_id": cal_id_val,
         "char2_id": char2_id,
     }
 
@@ -1653,7 +1892,7 @@ def _format_evidence(passed, rpcs_sent, metrics, shot_path, tb_str):
             rpc_names.append("...")
         parts.append("calls=[%s]" % ", ".join(rpc_names))
     if metrics:
-        parts.append("metrics=%s" % json.dumps(metrics, sort_keys=True))
+        parts.append("metrics=%s" % json.dumps(_json_safe(metrics), sort_keys=True, default=_safe_text))
     if shot_path:
         parts.append("screenshot=%s" % shot_path)
     if not passed and tb_str:
@@ -1818,9 +2057,10 @@ def _execute_all_journeys(cfg, ipc):
     boot_entry = _collect_guard_telemetry(0, max_seq=boot_guard_cursor)
     boot_entry["boot_guard_cursor"] = int(boot_guard_cursor)
     boot_entry["attributed_to_journey"] = "launch_login" if will_run_launch_login else None
+    safe_boot_entry = _json_safe(boot_entry)
     if boot_telemetry_path:
-        _atomic_write_json(boot_telemetry_path, boot_entry)
-    ipc.notify({"cmd": "boot_guard_telemetry", "entry": boot_entry})
+        _atomic_write_json(boot_telemetry_path, safe_boot_entry)
+    ipc.notify({"cmd": "boot_guard_telemetry", "entry": safe_boot_entry})
 
     first_journey = True
     for jid, handler in _JOURNEY_HANDLERS:
@@ -1869,10 +2109,11 @@ def _execute_all_journeys(cfg, ipc):
             }
             entry.update(guard_info)
             entry.update(sim_info)
-            outcomes[jid] = entry
+            safe_entry = _json_safe(entry)
+            outcomes[jid] = safe_entry
             if outcomes_path:
                 _atomic_write_json(outcomes_path, outcomes)
-            ipc.notify({"cmd": "journey_progress", "id": jid, "entry": entry})
+            ipc.notify({"cmd": "journey_progress", "id": jid, "entry": safe_entry})
             _emit_client_marker(cfg, "EVOMU_JOURNEY_END", jid, "passed=False rpcs=0 pre_reset_failed=True")
             ipc.notify({"cmd": "journey_end", "id": jid, "passed": False})
             continue
@@ -1921,6 +2162,7 @@ def _execute_all_journeys(cfg, ipc):
             metrics["post_reset_failed"] = True
             tb_str = ("%s\n%s" % (tb_str, post_tb)) if tb_str else post_tb
 
+        safe_metrics = _json_safe(metrics)
         guard_info = _collect_guard_telemetry(guard_seq_before)
         sim_info = collect_sim_time_telemetry(sim_seq_before)
         entry = {
@@ -1928,17 +2170,18 @@ def _execute_all_journeys(cfg, ipc):
             "bridge_verified": bool(passed),
             "real_client_verified": bool(passed),
             "rpcs_sent": list(j_rpcs),
-            "metrics": metrics,
+            "metrics": safe_metrics,
             "screenshot": shot_path,
             "traceback": tb_str,
-            "evidence": _format_evidence(bool(passed), j_rpcs, metrics, shot_path, tb_str),
+            "evidence": _format_evidence(bool(passed), j_rpcs, safe_metrics, shot_path, tb_str),
         }
         entry.update(guard_info)
         entry.update(sim_info)
-        outcomes[jid] = entry
+        safe_entry = _json_safe(entry)
+        outcomes[jid] = safe_entry
         if outcomes_path:
             _atomic_write_json(outcomes_path, outcomes)
-        ipc.notify({"cmd": "journey_progress", "id": jid, "entry": entry})
+        ipc.notify({"cmd": "journey_progress", "id": jid, "entry": safe_entry})
         _trace(cfg, "done %s: passed=%r" % (jid, bool(passed)))
         try:
             sys.stdout.write("[client-1] done %s: passed=%r\n" % (jid, bool(passed)))
