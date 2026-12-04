@@ -6,7 +6,7 @@
 //! into an O(1) lookup table owned by [`ServerContext`], panicking loudly at startup if
 //! two entries claim the same `(service, method)` pair.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -294,6 +294,7 @@ pub fn compiled_rpc_pairs() -> Vec<(&'static str, &'static str)> {
 pub struct RpcRegistry {
     entries: Vec<RpcEntry>,
     by_service_method: HashMap<&'static str, HashMap<&'static str, usize>>,
+    registered_module_files: HashSet<&'static str>,
 }
 
 impl Default for RpcRegistry {
@@ -343,10 +344,29 @@ impl RpcRegistry {
         reg
     }
 
-    /// Builds a registry by concatenating per-family [`RpcFamilyDescriptor`]s, returning `Err` on
-    /// duplicate `(service, method)` entries (within a single family or across families), empty
-    /// family/module paths, duplicate module paths, or caller/scene invariant violations (`#1681`).
-    pub fn try_from_descriptors(descriptors: &[RpcFamilyDescriptor]) -> Result<Self, String> {
+    /// Returns an empty [`RpcRegistry`] suitable for programmatic composition via
+    /// [`Self::try_extend_from_descriptors`] or [`Self::with_extra_descriptors`].
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            by_service_method: HashMap::new(),
+            registered_module_files: HashSet::new(),
+        }
+    }
+
+    /// Returns the set of compiled module file paths registered via descriptor APIs.
+    #[inline]
+    pub fn registered_module_files(&self) -> &HashSet<&'static str> {
+        &self.registered_module_files
+    }
+
+    /// Extends this registry atomically with additional per-family [`RpcFamilyDescriptor`]s,
+    /// returning `Err` without mutating `self` on duplicate `(service, method)` entries,
+    /// duplicate module paths, empty family/file names, or caller/scene invariant violations.
+    pub fn try_extend_from_descriptors(
+        &mut self,
+        descriptors: &[RpcFamilyDescriptor],
+    ) -> Result<(), String> {
         let mut slices = Vec::new();
         for descriptor in descriptors {
             if descriptor.family.trim().is_empty() {
@@ -362,11 +382,14 @@ impl RpcRegistry {
                 slices.push(module.rpcs);
             }
         }
-        let reg = Self::try_from_slices(&slices)?;
-        let mut seen_files = std::collections::HashSet::with_capacity(slices.len());
+        let (new_entries, staged) =
+            Self::stage_slices_against(&self.by_service_method, self.entries.len(), &slices)?;
+        let mut seen_new_files = HashSet::with_capacity(slices.len());
         for descriptor in descriptors {
             for module in descriptor.modules {
-                if !seen_files.insert(module.file) {
+                if self.registered_module_files.contains(module.file)
+                    || !seen_new_files.insert(module.file)
+                {
                     return Err(format!(
                         "duplicate compiled RPC module path across descriptors: {}",
                         module.file
@@ -374,6 +397,41 @@ impl RpcRegistry {
                 }
             }
         }
+        self.commit_staged(new_entries, staged);
+        self.registered_module_files.extend(seen_new_files);
+        Ok(())
+    }
+
+    /// Extends this registry with additional per-family [`RpcFamilyDescriptor`]s, panicking loudly
+    /// on duplicate `(service, method)` entries, duplicate module paths, empty family/file names,
+    /// or caller/scene invariant violations.
+    pub fn extend_from_descriptors(&mut self, descriptors: &[RpcFamilyDescriptor]) {
+        self.try_extend_from_descriptors(descriptors)
+            .unwrap_or_else(|err| panic!("compiled RPC registry validation failed: {err}"));
+    }
+
+    /// Consumes `self` and returns a registry extended with additional [`RpcFamilyDescriptor`]s.
+    pub fn try_with_extra_descriptors(
+        mut self,
+        descriptors: &[RpcFamilyDescriptor],
+    ) -> Result<Self, String> {
+        self.try_extend_from_descriptors(descriptors)?;
+        Ok(self)
+    }
+
+    /// Consumes `self` and returns a registry extended with additional [`RpcFamilyDescriptor`]s,
+    /// panicking loudly on any invariant violation.
+    pub fn with_extra_descriptors(mut self, descriptors: &[RpcFamilyDescriptor]) -> Self {
+        self.extend_from_descriptors(descriptors);
+        self
+    }
+
+    /// Builds a registry by concatenating per-family [`RpcFamilyDescriptor`]s, returning `Err` on
+    /// duplicate `(service, method)` entries (within a single family or across families), empty
+    /// family/module paths, duplicate module paths, or caller/scene invariant violations (`#1681`).
+    pub fn try_from_descriptors(descriptors: &[RpcFamilyDescriptor]) -> Result<Self, String> {
+        let mut reg = Self::empty();
+        reg.try_extend_from_descriptors(descriptors)?;
         Ok(reg)
     }
 
@@ -466,34 +524,60 @@ impl RpcRegistry {
         Ok(())
     }
 
-    /// Builds a registry from `&'static [RpcEntry]` slices, returning `Err` on duplicate `(service, method)`
-    /// or caller naming-invariant violations.
-    pub fn try_from_slices(slices: &[&'static [RpcEntry]]) -> Result<Self, String> {
+    #[allow(clippy::type_complexity)]
+    fn stage_slices_against(
+        existing: &HashMap<&'static str, HashMap<&'static str, usize>>,
+        base_idx: usize,
+        slices: &[&'static [RpcEntry]],
+    ) -> Result<(Vec<RpcEntry>, HashMap<&'static str, HashMap<&'static str, usize>>), String> {
         let total_len: usize = slices.iter().map(|s| s.len()).sum();
-        let mut entries = Vec::with_capacity(total_len);
-        let mut by_service_method: HashMap<&'static str, HashMap<&'static str, usize>> =
+        let mut new_entries = Vec::with_capacity(total_len);
+        let mut staged_by_service_method: HashMap<&'static str, HashMap<&'static str, usize>> =
             HashMap::new();
 
         for slice in slices {
             for &entry in *slice {
                 Self::validate_entry_caller(&entry)?;
-                let methods = by_service_method.entry(entry.service).or_default();
-                if methods.contains_key(entry.method) {
+                let already_registered = existing
+                    .get(entry.service)
+                    .is_some_and(|methods| methods.contains_key(entry.method));
+                let staged_methods = staged_by_service_method.entry(entry.service).or_default();
+                if already_registered || staged_methods.contains_key(entry.method) {
                     return Err(format!(
                         "duplicate compiled RPC registration: {}.{}",
                         entry.service, entry.method
                     ));
                 }
-                let idx = entries.len();
-                entries.push(entry);
-                methods.insert(entry.method, idx);
+                let idx = base_idx + new_entries.len();
+                new_entries.push(entry);
+                staged_methods.insert(entry.method, idx);
             }
         }
 
-        Ok(Self {
-            entries,
-            by_service_method,
-        })
+        Ok((new_entries, staged_by_service_method))
+    }
+
+    fn commit_staged(
+        &mut self,
+        new_entries: Vec<RpcEntry>,
+        staged_by_service_method: HashMap<&'static str, HashMap<&'static str, usize>>,
+    ) {
+        self.entries.extend(new_entries);
+        for (service, methods) in staged_by_service_method {
+            self.by_service_method
+                .entry(service)
+                .or_default()
+                .extend(methods);
+        }
+    }
+
+    /// Builds a registry from `&'static [RpcEntry]` slices, returning `Err` on duplicate `(service, method)`
+    /// or caller naming-invariant violations.
+    pub fn try_from_slices(slices: &[&'static [RpcEntry]]) -> Result<Self, String> {
+        let mut reg = Self::empty();
+        let (new_entries, staged) = Self::stage_slices_against(&reg.by_service_method, 0, slices)?;
+        reg.commit_staged(new_entries, staged);
+        Ok(reg)
     }
 
     /// Builds a registry from `&'static [RpcEntry]` slices and marks every `(service, method)` pair
@@ -624,3 +708,176 @@ mod rpc_registry_track2f_tests;
 #[cfg(test)]
 #[path = "rpc_registry_track2g_tests.rs"]
 mod rpc_registry_track2g_tests;
+
+#[cfg(test)]
+mod extra_extension_tests {
+    use super::*;
+
+    fn test_sync_handler(
+        _ctx: &ServerContext,
+        _session: &mut SessionState,
+        _service: &str,
+        _method: &str,
+        _args: &[PyRep],
+        _kwargs: &HashMap<String, PyRep>,
+    ) -> Option<Result<PyRep, BridgeRpcError>> {
+        Some(Ok(PyRep::None))
+    }
+
+    static BASE_RPCS: &[RpcEntry] = &[rpc_entry(
+        "lookupSvc",
+        "LookupCharacters",
+        RpcDispatchHandler::Sync(test_sync_handler),
+    )];
+
+    static EXTRA_RPCS: &[RpcEntry] = &[rpc_entry(
+        "beyonce",
+        "CmdStop",
+        RpcDispatchHandler::Sync(test_sync_handler),
+    )
+    .read_only()];
+
+    static EXTRA_QA_RPCS: &[RpcEntry] = &[rpc_entry_with_caller(
+        "publicQaToolsServer",
+        "CanGiveItemForMultifit",
+        RpcCallerClass::Character,
+        RpcDispatchHandler::Sync(test_sync_handler),
+    )];
+
+    static BAD_GM_RPCS: &[RpcEntry] = &[rpc_entry_with_caller(
+        // rpc-lint: allow test-only naming invariant violation fixture verifying GM_ prefix rejection
+        "beyonce",
+        "GM_CmdStop",
+        RpcCallerClass::Character,
+        RpcDispatchHandler::Sync(test_sync_handler),
+    )];
+
+    static BASE_MODULES: &[CompiledRpcModule] = &[CompiledRpcModule {
+        file: "services/base_ext_test.rs",
+        rpcs: BASE_RPCS,
+    }];
+
+    static EXTRA_MODULES: &[CompiledRpcModule] = &[
+        CompiledRpcModule {
+            file: "services/extra_ext_test.rs",
+            rpcs: EXTRA_RPCS,
+        },
+        CompiledRpcModule {
+            file: "services/extra_qa_ext_test.rs",
+            rpcs: EXTRA_QA_RPCS,
+        },
+    ];
+
+    static BASE_DESCRIPTORS: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+        family: "base_family",
+        modules: BASE_MODULES,
+    }];
+
+    static EXTRA_DESCRIPTORS: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+        family: "extra_family",
+        modules: EXTRA_MODULES,
+    }];
+
+    #[test]
+    fn extend_and_with_extra_descriptors_preserve_order_and_lookup() {
+        let mut reg = RpcRegistry::from_descriptors(BASE_DESCRIPTORS);
+        assert_eq!(reg.all_entries().len(), 1);
+        assert!(reg.lookup("lookupSvc", "LookupCharacters").is_some());
+        assert!(reg.lookup("beyonce", "CmdStop").is_none());
+
+        reg.extend_from_descriptors(EXTRA_DESCRIPTORS);
+        assert_eq!(reg.all_entries().len(), 3);
+        assert_eq!(reg.all_entries()[0].service, "lookupSvc");
+        assert_eq!(reg.all_entries()[1].service, "beyonce");
+        assert_eq!(reg.all_entries()[1].access, RpcAccess::Read);
+        assert_eq!(reg.all_entries()[2].service, "publicQaToolsServer");
+        assert!(reg.lookup("lookupSvc", "LookupCharacters").is_some());
+        assert!(reg.lookup("beyonce", "CmdStop").is_some());
+        assert!(reg.lookup("publicQaToolsServer", "CanGiveItemForMultifit").is_some());
+        assert!(reg.registered_module_files().contains("services/base_ext_test.rs"));
+        assert!(reg.registered_module_files().contains("services/extra_ext_test.rs"));
+
+        let chained = RpcRegistry::from_descriptors(BASE_DESCRIPTORS)
+            .with_extra_descriptors(EXTRA_DESCRIPTORS);
+        assert_eq!(chained.all_entries().len(), reg.all_entries().len());
+        assert_eq!(chained.all_entries()[1].method, "CmdStop");
+    }
+
+    #[test]
+    fn try_extend_from_descriptors_is_atomic_on_error() {
+        let mut reg = RpcRegistry::from_descriptors(BASE_DESCRIPTORS);
+
+        static DUP_AGAINST_BASE_MODULES: &[CompiledRpcModule] = &[
+            CompiledRpcModule {
+                file: "services/new_before_dup.rs",
+                rpcs: EXTRA_RPCS,
+            },
+            CompiledRpcModule {
+                file: "services/dup_rpc_against_base.rs",
+                rpcs: BASE_RPCS,
+            },
+        ];
+        static DUP_RPC_DESC: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+            family: "dup_family",
+            modules: DUP_AGAINST_BASE_MODULES,
+        }];
+        let err = reg
+            .try_extend_from_descriptors(DUP_RPC_DESC)
+            .expect_err("duplicate (service, method) must fail");
+        assert!(err.contains("duplicate compiled RPC registration: lookupSvc.LookupCharacters"));
+        assert_eq!(reg.all_entries().len(), 1);
+        assert!(reg.lookup("beyonce", "CmdStop").is_none());
+        assert!(!reg.registered_module_files().contains("services/new_before_dup.rs"));
+
+        static DUP_FILE_MODULES: &[CompiledRpcModule] = &[CompiledRpcModule {
+            file: "services/base_ext_test.rs",
+            rpcs: EXTRA_RPCS,
+        }];
+        static DUP_FILE_DESC: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+            family: "dup_file_family",
+            modules: DUP_FILE_MODULES,
+        }];
+        let file_err = reg
+            .try_extend_from_descriptors(DUP_FILE_DESC)
+            .expect_err("duplicate module file path must fail");
+        assert!(file_err.contains("duplicate compiled RPC module path across descriptors"));
+        assert_eq!(reg.all_entries().len(), 1);
+        assert!(reg.lookup("beyonce", "CmdStop").is_none());
+
+        static BAD_CALLER_MODULES: &[CompiledRpcModule] = &[CompiledRpcModule {
+            file: "services/bad_caller_ext.rs",
+            rpcs: BAD_GM_RPCS,
+        }];
+        static BAD_CALLER_DESC: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+            family: "bad_caller_family",
+            modules: BAD_CALLER_MODULES,
+        }];
+        let caller_err = reg
+            .try_extend_from_descriptors(BAD_CALLER_DESC)
+            .expect_err("GM_ prefix without GM caller must fail");
+        assert!(caller_err.contains("must be Gm or SeniorGm"));
+        assert_eq!(reg.all_entries().len(), 1);
+
+        static EMPTY_FAMILY_DESC: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+            family: "   ",
+            modules: EXTRA_MODULES,
+        }];
+        assert!(reg.try_extend_from_descriptors(EMPTY_FAMILY_DESC).is_err());
+        assert_eq!(reg.all_entries().len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate compiled RPC registration: lookupSvc.LookupCharacters")]
+    fn extend_from_descriptors_panics_on_duplicate_rpc() {
+        let mut reg = RpcRegistry::from_descriptors(BASE_DESCRIPTORS);
+        static DUP_MODS: &[CompiledRpcModule] = &[CompiledRpcModule {
+            file: "services/another_file_same_rpc.rs",
+            rpcs: BASE_RPCS,
+        }];
+        static DUP_DESC: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+            family: "dup_panic_family",
+            modules: DUP_MODS,
+        }];
+        reg.extend_from_descriptors(DUP_DESC);
+    }
+}

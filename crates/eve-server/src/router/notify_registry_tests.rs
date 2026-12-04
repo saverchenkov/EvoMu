@@ -890,8 +890,20 @@ fn raw_notify_ratchet_holds_and_migrated_files_stay_clean() {
         "services/space_nav_travel.rs",
         "services/tactical_modules.rs",
     ];
+    let lookup_count = |rel: &str| -> usize {
+        if let Some(&n) = report.per_file_raw_notify.get(rel) {
+            return n;
+        }
+        let suffix = format!("/src/{rel}");
+        report
+            .per_file_raw_notify
+            .iter()
+            .filter(|(k, _)| k.ends_with(&suffix))
+            .map(|(_, &n)| n)
+            .sum()
+    };
     for rel in zero_raw_files {
-        let count = report.per_file_raw_notify.get(rel).copied().unwrap_or(0);
+        let count = lookup_count(rel);
         assert_eq!(
             count, 0,
             "migrated file {rel} must have 0 raw untyped notify calls, found {count}"
@@ -905,7 +917,7 @@ fn raw_notify_ratchet_holds_and_migrated_files_stay_clean() {
         "services/notify_emitters_tournaments_anomalies.rs",
     ];
     for rel in dynamic_helper_files {
-        let count = report.per_file_raw_notify.get(rel).copied().unwrap_or(0);
+        let count = lookup_count(rel);
         assert!(
             count <= 1,
             "file {rel} must only keep its 1 dynamic helper call, found {count}"

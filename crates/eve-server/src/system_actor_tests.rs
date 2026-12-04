@@ -4338,34 +4338,56 @@ fn non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patte
     )
     .is_empty());
 
-    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
-    files.sort();
-    assert!(!files.is_empty(), "expected Rust source files under eve-server/src");
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root from CARGO_MANIFEST_DIR");
+    let roots = eve_testkit::workspace_layout::server_source_roots(workspace_root)
+        .unwrap_or_else(|e| panic!("failed to discover server crate source roots: {e}"));
+    assert!(
+        !roots.is_empty(),
+        "expected server-family crate source roots under workspace"
+    );
 
+    let mut scanned_files = 0usize;
     let mut violations = Vec::new();
-    for path in files {
-        let Ok(rel) = path.strip_prefix(&src_root) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.ends_with("_tests.rs")
-            || rel_str.ends_with("_unit_tests.rs")
-            || rel_str.ends_with("_test.rs")
-            || rel_str.ends_with("_test_shims.rs")
-        {
-            continue;
+    for root in roots {
+        let mut files = Vec::new();
+        collect_rs_files(&root.src_dir, &mut files);
+        files.sort();
+        for path in files {
+            let Ok(rel) = path.strip_prefix(&root.src_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str.ends_with("_tests.rs")
+                || rel_str.ends_with("_unit_tests.rs")
+                || rel_str.ends_with("_test.rs")
+                || rel_str.ends_with("_test_shims.rs")
+            {
+                continue;
+            }
+            scanned_files += 1;
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let prod = strip_comments_strings_and_cfg_test(&raw);
+            let display_rel = root.ratchet_key_for_src_rel(&rel_str);
+            let check_key = if rel_str == "system_actor/celestials.rs" {
+                rel_str.as_str()
+            } else {
+                display_rel.as_str()
+            };
+            violations.extend(find_poison_dropping_lock_violations(check_key, &prod));
         }
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-        let prod = strip_comments_strings_and_cfg_test(&raw);
-        violations.extend(find_poison_dropping_lock_violations(&rel_str, &prod));
     }
+    assert!(
+        scanned_files > 0,
+        "expected Rust source files across workspace server crates"
+    );
 
     assert!(
         violations.is_empty(),
-        "found forbidden poison-dropping ballpark/actor_state lock patterns in non-test eve-server code:\n{}",
+        "found forbidden poison-dropping ballpark/actor_state lock patterns in non-test server code:\n{}",
         violations.join("\n")
     );
 }

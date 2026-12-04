@@ -288,7 +288,25 @@ impl Default for SlashRegistry {
     }
 }
 
+struct StagedSlashAdditions {
+    entries: Vec<SlashCommandEntry>,
+    advertised_names: Vec<&'static str>,
+    exact_heads: Vec<(&'static str, usize)>,
+    lower_heads: HashMap<String, usize>,
+}
+
 impl SlashRegistry {
+    /// Returns an empty [`SlashRegistry`] suitable for programmatic composition via
+    /// [`Self::try_extend_from_descriptors`] or [`Self::with_extra_descriptors`].
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            advertised_names: Vec::new(),
+            by_exact_head: HashMap::new(),
+            by_lower_head: HashMap::new(),
+        }
+    }
+
     /// Builds the default production slash registry from `crate::default_slash_family_descriptors()`.
     pub fn default_compiled() -> Self {
         Self::from_descriptors(crate::default_slash_family_descriptors())
@@ -301,15 +319,16 @@ impl SlashRegistry {
             .unwrap_or_else(|err| panic!("compiled slash registry validation failed: {err}"))
     }
 
-    /// Builds a slash registry by concatenating per-family [`SlashFamilyDescriptor`]s, returning
-    /// `Err` on duplicate command names or aliases (within a family or across families), empty
-    /// family/usage/description fields, or malformed command names (`#1681`).
-    pub fn try_from_descriptors(descriptors: &[SlashFamilyDescriptor]) -> Result<Self, String> {
+    fn stage_descriptors_against(
+        existing_entries_len: usize,
+        existing_lower_heads: &HashMap<String, usize>,
+        descriptors: &[SlashFamilyDescriptor],
+    ) -> Result<StagedSlashAdditions, String> {
         let total_len: usize = descriptors.iter().map(|d| d.commands.len()).sum();
         let mut entries = Vec::with_capacity(total_len);
         let mut advertised_names = Vec::with_capacity(total_len);
-        let mut by_exact_head: HashMap<&'static str, usize> = HashMap::with_capacity(total_len);
-        let mut by_lower_head: HashMap<String, usize> = HashMap::with_capacity(total_len);
+        let mut exact_heads = Vec::with_capacity(total_len);
+        let mut lower_heads: HashMap<String, usize> = HashMap::with_capacity(total_len);
 
         for descriptor in descriptors {
             if descriptor.family.trim().is_empty() {
@@ -339,16 +358,18 @@ impl SlashRegistry {
                     ));
                 }
                 let lower_name = entry.name.to_ascii_lowercase();
-                if by_lower_head.contains_key(&lower_name) {
+                if existing_lower_heads.contains_key(&lower_name)
+                    || lower_heads.contains_key(&lower_name)
+                {
                     return Err(format!(
                         "duplicate slash command registration: '{}'",
                         entry.name
                     ));
                 }
-                let idx = entries.len();
+                let idx = existing_entries_len + entries.len();
                 entries.push(entry);
-                by_exact_head.insert(entry.name, idx);
-                by_lower_head.insert(lower_name, idx);
+                exact_heads.push((entry.name, idx));
+                lower_heads.insert(lower_name, idx);
                 if entry.advertised {
                     advertised_names.push(entry.name);
                 }
@@ -364,28 +385,84 @@ impl SlashRegistry {
                         ));
                     }
                     let lower_alias = alias.to_ascii_lowercase();
-                    if by_lower_head.contains_key(&lower_alias) {
+                    if existing_lower_heads.contains_key(&lower_alias)
+                        || lower_heads.contains_key(&lower_alias)
+                    {
                         return Err(format!(
                             "duplicate slash command alias '{}' on '{}'",
                             alias, entry.name
                         ));
                     }
-                    by_exact_head.insert(alias, idx);
-                    by_lower_head.insert(lower_alias, idx);
+                    exact_heads.push((alias, idx));
+                    lower_heads.insert(lower_alias, idx);
                 }
             }
         }
 
-        advertised_names.sort_unstable();
-        entries.shrink_to_fit();
-        advertised_names.shrink_to_fit();
-
-        Ok(Self {
+        Ok(StagedSlashAdditions {
             entries,
             advertised_names,
-            by_exact_head,
-            by_lower_head,
+            exact_heads,
+            lower_heads,
         })
+    }
+
+    /// Atomically extends this slash registry with additional per-family
+    /// [`SlashFamilyDescriptor`]s, returning `Err` without mutating `self` on duplicate command
+    /// names/aliases or invalid metadata.
+    pub fn try_extend_from_descriptors(
+        &mut self,
+        descriptors: &[SlashFamilyDescriptor],
+    ) -> Result<(), String> {
+        let staged = Self::stage_descriptors_against(
+            self.entries.len(),
+            &self.by_lower_head,
+            descriptors,
+        )?;
+        self.entries.extend(staged.entries);
+        for (head, idx) in staged.exact_heads {
+            self.by_exact_head.insert(head, idx);
+        }
+        self.by_lower_head.extend(staged.lower_heads);
+        if !staged.advertised_names.is_empty() {
+            self.advertised_names.extend(staged.advertised_names);
+            self.advertised_names.sort_unstable();
+        }
+        Ok(())
+    }
+
+    /// Extends this slash registry with additional per-family [`SlashFamilyDescriptor`]s,
+    /// panicking loudly on duplicate command names/aliases or invalid metadata.
+    pub fn extend_from_descriptors(&mut self, descriptors: &[SlashFamilyDescriptor]) {
+        self.try_extend_from_descriptors(descriptors)
+            .unwrap_or_else(|err| panic!("compiled slash registry validation failed: {err}"));
+    }
+
+    /// Consumes `self` and returns a slash registry extended with extra descriptors.
+    pub fn try_with_extra_descriptors(
+        mut self,
+        descriptors: &[SlashFamilyDescriptor],
+    ) -> Result<Self, String> {
+        self.try_extend_from_descriptors(descriptors)?;
+        Ok(self)
+    }
+
+    /// Consumes `self` and returns a slash registry extended with extra descriptors, panicking
+    /// loudly on duplicate command names/aliases or invalid metadata.
+    pub fn with_extra_descriptors(mut self, descriptors: &[SlashFamilyDescriptor]) -> Self {
+        self.extend_from_descriptors(descriptors);
+        self
+    }
+
+    /// Builds a slash registry by concatenating per-family [`SlashFamilyDescriptor`]s, returning
+    /// `Err` on duplicate command names or aliases (within a family or across families), empty
+    /// family/usage/description fields, or malformed command names (`#1681`).
+    pub fn try_from_descriptors(descriptors: &[SlashFamilyDescriptor]) -> Result<Self, String> {
+        let mut reg = Self::empty();
+        reg.try_extend_from_descriptors(descriptors)?;
+        reg.entries.shrink_to_fit();
+        reg.advertised_names.shrink_to_fit();
+        Ok(reg)
     }
 
     /// Returns all registered slash command entries.
@@ -2035,18 +2112,8 @@ pub fn dispatch_slash_command(
     service: &str,
     args: &[PyRep],
 ) -> SlashDispatchOutcome {
-    let cmd = extract_slash_arg(args);
-    let prepared = prepare_slash_dispatch_with(
-        ctx,
-        session,
-        service,
-        cmd,
-        lookup_slash_entry,
-        lookup_slash_entry_icase,
-        required_slash_role,
-        format_remote_command_list_reason,
-    );
-    execute_prepared_slash_sync(ctx, session, prepared)
+    let registry = ctx.slash_registry();
+    registry.dispatch_slash_command(ctx, session, service, args)
 }
 
 /// Central single-entry asynchronous dispatcher for `slash.SlashCmd` and
@@ -2061,18 +2128,10 @@ pub async fn dispatch_slash_command_async(
     service: &str,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let cmd = extract_slash_arg(args);
-    let prepared = prepare_slash_dispatch_with(
-        ctx,
-        session,
-        service,
-        cmd,
-        lookup_slash_entry,
-        lookup_slash_entry_icase,
-        required_slash_role,
-        format_remote_command_list_reason,
-    );
-    execute_prepared_slash_async(ctx, session, prepared).await
+    let registry = ctx.slash_registry();
+    registry
+        .dispatch_slash_command_async(ctx, session, service, args)
+        .await
 }
 
 #[cfg(test)]
@@ -2101,8 +2160,12 @@ pub(crate) async fn dispatch_registered_for_test(
     session: &mut eve_machonet::SessionState,
     inv: &SlashInvocation<'_>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let entry = lookup_slash_entry(inv.head_raw)
-        .or_else(|| lookup_slash_entry_icase(inv.head_raw).filter(|e| e.case_insensitive))?;
+    let registry = ctx.slash_registry();
+    let entry = *registry.lookup_entry(inv.head_raw).or_else(|| {
+        registry
+            .lookup_entry_icase(inv.head_raw)
+            .filter(|e| e.case_insensitive)
+    })?;
     let res = match entry.handler {
         SlashHandler::Sync(f) => f(ctx, session, inv),
         SlashHandler::SyncMut(f) => f(ctx, session, inv),
@@ -2114,3 +2177,184 @@ pub(crate) async fn dispatch_registered_for_test(
 #[cfg(test)]
 #[path = "slash_registry_tests.rs"]
 mod slash_registry_tests;
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    fn test_sync_slash(
+        _ctx: &crate::router::ServerContext,
+        _session: &eve_machonet::SessionState,
+        inv: &SlashInvocation<'_>,
+    ) -> Result<PyRep, BridgeRpcError> {
+        Ok(PyRep::String(format!("sync:{}", inv.head_raw)))
+    }
+
+    static BASE_COMMANDS: &[SlashCommandEntry] = &[SlashCommandEntry {
+        name: "zeta",
+        aliases: &["zeta_alias"],
+        min_role: ROLE_GM,
+        advertised: true,
+        case_insensitive: true,
+        usage: "/zeta",
+        description: "Base zeta command",
+        detailed_usage: Some("Usage: /zeta"),
+        handler: SlashHandler::Sync(test_sync_slash),
+    }];
+
+    static EXTRA_COMMANDS: &[SlashCommandEntry] = &[
+        SlashCommandEntry {
+            name: "alpha",
+            aliases: &["AlphaAlias"],
+            min_role: ROLE_QA_GM,
+            advertised: true,
+            case_insensitive: false,
+            usage: "/alpha",
+            description: "Extra alpha command",
+            detailed_usage: Some("Usage: /alpha"),
+            handler: SlashHandler::Sync(test_sync_slash),
+        },
+        SlashCommandEntry {
+            name: "hidden_cmd",
+            aliases: &[],
+            min_role: ROLE_GM,
+            advertised: false,
+            case_insensitive: true,
+            usage: "/hidden_cmd",
+            description: "Extra unadvertised command",
+            detailed_usage: None,
+            handler: SlashHandler::Sync(test_sync_slash),
+        },
+    ];
+
+    static BASE_DESC: &[SlashFamilyDescriptor] = &[SlashFamilyDescriptor {
+        family: "base_slash_family",
+        commands: BASE_COMMANDS,
+    }];
+
+    static EXTRA_DESC: &[SlashFamilyDescriptor] = &[SlashFamilyDescriptor {
+        family: "extra_slash_family",
+        commands: EXTRA_COMMANDS,
+    }];
+
+    #[test]
+    fn extend_from_descriptors_adds_commands_aliases_and_keeps_sorted_order() {
+        let mut reg = SlashRegistry::from_descriptors(BASE_DESC);
+        assert_eq!(reg.all_remote_slash_commands(), &["zeta"]);
+
+        reg.extend_from_descriptors(EXTRA_DESC);
+        assert_eq!(reg.all_entries().len(), 3);
+        assert_eq!(reg.all_remote_slash_commands(), &["alpha", "zeta"]);
+        assert_eq!(
+            reg.lookup_entry("/AlphaAlias").map(|e| e.name),
+            Some("alpha")
+        );
+        assert_eq!(
+            reg.lookup_entry_icase("/alphaalias").map(|e| e.name),
+            Some("alpha")
+        );
+        assert_eq!(
+            reg.lookup_entry("/hidden_cmd").map(|e| e.name),
+            Some("hidden_cmd")
+        );
+        assert_eq!(reg.required_slash_role("/alpha"), ROLE_QA_GM);
+        assert_eq!(
+            reg.format_remote_command_list_reason(eve_machonet::service_roles::ROLE_QA),
+            "Commands: ['alpha']"
+        );
+        assert_eq!(
+            reg.format_remote_command_list_reason(ROLE_QA_GM),
+            "Commands: ['alpha', 'zeta']"
+        );
+        assert_eq!(reg.slash_command_usage("alpha"), Some("Usage: /alpha"));
+
+        let chained = SlashRegistry::from_descriptors(BASE_DESC).with_extra_descriptors(EXTRA_DESC);
+        assert_eq!(chained.all_remote_slash_commands(), &["alpha", "zeta"]);
+    }
+
+    #[test]
+    fn try_extend_from_descriptors_rejects_duplicates_and_bad_metadata_atomically() {
+        let mut reg = SlashRegistry::from_descriptors(BASE_DESC);
+
+        static DUP_NAME_CMDS: &[SlashCommandEntry] = &[
+            SlashCommandEntry {
+                name: "fresh_before_dup",
+                aliases: &[],
+                min_role: ROLE_GM,
+                advertised: true,
+                case_insensitive: false,
+                usage: "/fresh_before_dup",
+                description: "Fresh command before collision",
+                detailed_usage: None,
+                handler: SlashHandler::Sync(test_sync_slash),
+            },
+            SlashCommandEntry {
+                name: "zeta",
+                aliases: &[],
+                min_role: ROLE_GM,
+                advertised: true,
+                case_insensitive: false,
+                usage: "/zeta",
+                description: "Duplicate zeta",
+                detailed_usage: None,
+                handler: SlashHandler::Sync(test_sync_slash),
+            },
+        ];
+        static DUP_NAME_DESC: &[SlashFamilyDescriptor] = &[SlashFamilyDescriptor {
+            family: "dup_slash_family",
+            commands: DUP_NAME_CMDS,
+        }];
+        let err = reg
+            .try_extend_from_descriptors(DUP_NAME_DESC)
+            .expect_err("duplicate command name must fail");
+        assert!(err.contains("duplicate slash command registration: 'zeta'"));
+        assert_eq!(reg.all_entries().len(), 1);
+        assert!(reg.lookup_entry("/fresh_before_dup").is_none());
+
+        static DUP_ALIAS_CMDS: &[SlashCommandEntry] = &[SlashCommandEntry {
+            name: "other_cmd",
+            aliases: &["ZETA_ALIAS"],
+            min_role: ROLE_GM,
+            advertised: true,
+            case_insensitive: false,
+            usage: "/other_cmd",
+            description: "Collides case-insensitively with zeta alias",
+            detailed_usage: None,
+            handler: SlashHandler::Sync(test_sync_slash),
+        }];
+        static DUP_ALIAS_DESC: &[SlashFamilyDescriptor] = &[SlashFamilyDescriptor {
+            family: "dup_alias_family",
+            commands: DUP_ALIAS_CMDS,
+        }];
+        let alias_err = reg
+            .try_extend_from_descriptors(DUP_ALIAS_DESC)
+            .expect_err("case-insensitive alias collision must fail");
+        assert!(alias_err.contains("duplicate slash command alias 'ZETA_ALIAS'"));
+        assert_eq!(reg.all_entries().len(), 1);
+
+        static UPPERCASE_CMDS: &[SlashCommandEntry] = &[SlashCommandEntry {
+            name: "BadUpper",
+            aliases: &[],
+            min_role: ROLE_GM,
+            advertised: false,
+            case_insensitive: false,
+            usage: "/badupper",
+            description: "Invalid uppercase command name",
+            detailed_usage: None,
+            handler: SlashHandler::Sync(test_sync_slash),
+        }];
+        static UPPERCASE_DESC: &[SlashFamilyDescriptor] = &[SlashFamilyDescriptor {
+            family: "bad_upper_family",
+            commands: UPPERCASE_CMDS,
+        }];
+        assert!(reg.try_extend_from_descriptors(UPPERCASE_DESC).is_err());
+        assert_eq!(reg.all_entries().len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate slash command registration: 'zeta'")]
+    fn extend_from_descriptors_panics_on_duplicate_command() {
+        let mut reg = SlashRegistry::from_descriptors(BASE_DESC);
+        reg.extend_from_descriptors(BASE_DESC);
+    }
+}

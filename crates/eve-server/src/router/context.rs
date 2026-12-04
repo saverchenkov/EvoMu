@@ -128,6 +128,8 @@ pub struct ServerContext {
     pub esi_port: Arc<AtomicU16>,
     pub xmpp_port: Arc<AtomicU16>,
     pub esi_state: Arc<crate::router::esi_runtime_state::EsiRuntimeState>,
+    pub(crate) service_layers:
+        Arc<crate::router::service_layer_bundle::ServiceLayerRuntimeState>,
     /// Per-world fleet state not persisted in `WorldRepository` (names, invites, adverts, watchlists).
     pub(crate) fleet_extras: Arc<RankedMutex<crate::router::service_runtime_state::FleetExtrasState, RANK_LEAF>>,
     /// Per-world social state not persisted in `WorldRepository` (mailing lists, calendar, chat moderation).
@@ -225,6 +227,8 @@ pub(crate) struct ServerContextWeak {
     esi_port: std::sync::Weak<AtomicU16>,
     xmpp_port: std::sync::Weak<AtomicU16>,
     esi_state: std::sync::Weak<crate::router::esi_runtime_state::EsiRuntimeState>,
+    service_layers:
+        std::sync::Weak<crate::router::service_layer_bundle::ServiceLayerRuntimeState>,
     fleet_extras: std::sync::Weak<RankedMutex<crate::router::service_runtime_state::FleetExtrasState, RANK_LEAF>>,
     social_extras: std::sync::Weak<RankedMutex<crate::router::service_runtime_state::SocialExtrasState, RANK_LEAF>>,
     cluster_misc_state: std::sync::Weak<RankedMutex<crate::router::service_runtime_state::ClusterMiscRuntimeState, RANK_LEAF>>,
@@ -265,6 +269,11 @@ pub(crate) struct ServerContextWeak {
 
 impl ServerContextWeak {
     pub(crate) fn upgrade(&self) -> Option<ServerContext> {
+        let service_layers = self.service_layers.upgrade()?;
+        let rpc_registry = self
+            .rpc_registry
+            .upgrade()
+            .unwrap_or_else(|| service_layers.rpc_registry());
         Some(ServerContext {
             instance_id: self.instance_id,
             sde: self.sde.upgrade()?,
@@ -276,7 +285,7 @@ impl ServerContextWeak {
             root_quasar_gateway: None,
             cataloged_services: self.cataloged_services.upgrade()?,
             quasar_domains: self.quasar_domains.upgrade()?,
-            rpc_registry: self.rpc_registry.upgrade()?,
+            rpc_registry,
             bound_objects: self.bound_objects.upgrade()?,
             next_bound_id: self.next_bound_id.upgrade()?,
             next_fighter_res_id: self.next_fighter_res_id.upgrade()?,
@@ -302,6 +311,7 @@ impl ServerContextWeak {
             esi_port: self.esi_port.upgrade()?,
             xmpp_port: self.xmpp_port.upgrade()?,
             esi_state: self.esi_state.upgrade()?,
+            service_layers,
             fleet_extras: self.fleet_extras.upgrade()?,
             social_extras: self.social_extras.upgrade()?,
             cluster_misc_state: self.cluster_misc_state.upgrade()?,
@@ -456,6 +466,115 @@ impl ServerContext {
         self.esi_state.esi_http_handler.get()
     }
 
+    /// Validates and atomically installs a [`ServiceLayerBundle`] onto this context, extending its
+    /// RPC registry, slash registry, startup seeds, teardown hooks, and Quasar gateway hooks (`#1682`).
+    pub fn try_install_service_layer_bundle(
+        &mut self,
+        bundle: crate::router::service_layer_bundle::ServiceLayerBundle,
+    ) -> Result<(), String> {
+        let next_rpc = self
+            .service_layers
+            .try_stage_and_commit(bundle, &self.quasar_gateway)?;
+        self.rpc_registry = next_rpc;
+        if !bundle.gateway_startup_hooks.is_empty() {
+            crate::router::startup_seeds::seed_gateway_startup_globals_with(
+                bundle.gateway_startup_hooks,
+                &self.db,
+                &self.sde,
+                self.service_layers.seed_store_catalog(),
+            );
+        }
+        self.quasar_gateway
+            .try_install_service_registrars(bundle.quasar_service_registrars)?;
+        self.quasar_gateway
+            .try_install_event_hooks(bundle.quasar_event_hooks)?;
+        if !bundle.startup_hooks.is_empty() {
+            crate::router::startup_seeds::run_startup_global_seeds_with(
+                bundle.startup_hooks,
+                self,
+            );
+        }
+        Ok(())
+    }
+
+    /// Installs a [`ServiceLayerBundle`] onto this context, panicking loudly on duplicate bundle
+    /// names or conflicting RPC, slash, startup, teardown, or Quasar registrations (`#1682`).
+    pub fn install_service_layer_bundle(
+        &mut self,
+        bundle: crate::router::service_layer_bundle::ServiceLayerBundle,
+    ) {
+        self.try_install_service_layer_bundle(bundle)
+            .unwrap_or_else(|err| panic!("service layer bundle installation failed: {err}"));
+    }
+
+    /// Consumes `self`, installs one [`ServiceLayerBundle`], and returns the updated context.
+    pub fn try_with_service_layer_bundle(
+        mut self,
+        bundle: crate::router::service_layer_bundle::ServiceLayerBundle,
+    ) -> Result<Self, String> {
+        self.try_install_service_layer_bundle(bundle)?;
+        Ok(self)
+    }
+
+    /// Consumes `self`, installs one [`ServiceLayerBundle`] (panicking on error), and returns `self`.
+    pub fn with_service_layer_bundle(
+        mut self,
+        bundle: crate::router::service_layer_bundle::ServiceLayerBundle,
+    ) -> Self {
+        self.install_service_layer_bundle(bundle);
+        self
+    }
+
+    /// Consumes `self` and installs a sequence of [`ServiceLayerBundle`]s in order (`#1682`).
+    pub fn try_with_layer_bundles<I>(mut self, bundles: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = crate::router::service_layer_bundle::ServiceLayerBundle>,
+    {
+        for bundle in bundles {
+            self.try_install_service_layer_bundle(bundle)?;
+        }
+        Ok(self)
+    }
+
+    /// Consumes `self` and installs a sequence of [`ServiceLayerBundle`]s in order, panicking
+    /// loudly on any validation or duplicate-registration error (`#1682`).
+    pub fn with_layer_bundles<I>(mut self, bundles: I) -> Self
+    where
+        I: IntoIterator<Item = crate::router::service_layer_bundle::ServiceLayerBundle>,
+    {
+        for bundle in bundles {
+            self.install_service_layer_bundle(bundle);
+        }
+        self
+    }
+
+    /// Returns the active [`SlashRegistry`](crate::router::slash_registry::SlashRegistry)
+    /// combining crate defaults and any installed [`ServiceLayerBundle`]s.
+    pub fn slash_registry(&self) -> Arc<crate::router::slash_registry::SlashRegistry> {
+        self.service_layers.slash_registry()
+    }
+
+    /// Returns the active [`TeardownHookTable`](crate::router::teardown_registry::TeardownHookTable)
+    /// incorporating any bundle-supplied slot registrations.
+    pub fn teardown_hooks(&self) -> crate::router::teardown_registry::TeardownHookTable {
+        self.service_layers.teardown_hooks()
+    }
+
+    /// Returns the names of installed [`ServiceLayerBundle`]s in installation order.
+    pub fn installed_service_layer_bundles(&self) -> Vec<&'static str> {
+        self.service_layers.installed_bundles()
+    }
+
+    /// Executes additive [`ServiceTeardownHook`] callbacks registered by installed bundles.
+    pub(crate) fn invoke_service_teardown_hooks(
+        &self,
+        trigger: crate::router::service_layer_bundle::ServiceTeardownTrigger,
+        char_id: i64,
+    ) {
+        self.service_layers
+            .invoke_teardown_hooks(self, trigger, char_id);
+    }
+
     #[inline]
     pub(crate) fn allocate_bound_id(&self) -> u64 {
         self.next_bound_id.fetch_add(1, Ordering::Relaxed)
@@ -573,6 +692,7 @@ impl ServerContext {
             esi_port: Arc::downgrade(&self.esi_port),
             xmpp_port: Arc::downgrade(&self.xmpp_port),
             esi_state: Arc::downgrade(&self.esi_state),
+            service_layers: Arc::downgrade(&self.service_layers),
             fleet_extras: Arc::downgrade(&self.fleet_extras),
             social_extras: Arc::downgrade(&self.social_extras),
             cluster_misc_state: Arc::downgrade(&self.cluster_misc_state),
@@ -726,6 +846,12 @@ impl ServerContext {
         let cyno_portal_state =
             crate::router::service_runtime_state::init_cyno_portal_slot(&db);
         let esi_state = Arc::new(crate::router::esi_runtime_state::EsiRuntimeState::new());
+        let service_layers = Arc::new(
+            crate::router::service_layer_bundle::ServiceLayerRuntimeState::new(
+                Arc::clone(&rpc_registry),
+                seed_store_catalog,
+            ),
+        );
         let ctx = Self {
             instance_id,
             sde,
@@ -765,6 +891,7 @@ impl ServerContext {
             esi_port,
             xmpp_port: Arc::new(AtomicU16::new(5222)),
             esi_state,
+            service_layers,
             fleet_extras: Arc::new(RankedMutex::new(Default::default())),
             social_extras: Arc::new(RankedMutex::new(crate::router::service_runtime_state::SocialExtrasState::new())),
             cluster_misc_state: cluster_misc_arc,

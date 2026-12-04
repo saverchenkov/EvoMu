@@ -38,11 +38,12 @@ pub mod rpc_args;
 pub mod rpc_fault_policy;
 pub mod rpc_read_set;
 pub mod rpc_registry;
+pub mod service_layer_bundle;
 pub mod service_runtime_state;
 pub mod session;
 pub mod session_transition;
 pub mod slash_registry;
-pub(crate) mod startup_seeds;
+pub mod startup_seeds;
 pub mod teardown_registry;
 #[cfg(any(test, feature = "testkit"))]
 pub mod fixture_census;
@@ -68,6 +69,9 @@ pub use eve_proto::{
 };
 pub use reply_registry::{into_client_reply, ToClient};
 pub use rpc_args::{check_str_bounds, check_str_rep_max, RpcArgs};
+pub use service_layer_bundle::{
+    ServiceLayerBundle, ServiceTeardownHook, ServiceTeardownTrigger,
+};
 pub use session_transition::*;
 pub use teardown_registry::*;
 
