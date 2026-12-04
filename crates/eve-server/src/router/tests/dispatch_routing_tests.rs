@@ -1,8 +1,10 @@
 //! Unit tests for RPC dispatch gates, `MachoBindObject`, Quasar gateway routing, and Sov/mining seeding.
 
-use crate::router::dispatch::{seed_system_mining_sites_from_sde, tick_sov_prospecting_deposit_respawn};
 use crate::router::ServerContext;
-use crate::services::mining_sites::SOV_PROSPECTING_DEPOSITS;
+use crate::services::mining_sites::{
+    seed_system_mining_sites_from_sde, tick_sov_prospecting_deposit_respawn,
+    SOV_PROSPECTING_DEPOSITS,
+};
 use eve_db::{
     CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag, InventoryItemRecord,
     UpwellStructureRecord,

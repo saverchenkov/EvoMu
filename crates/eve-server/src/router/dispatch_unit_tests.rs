@@ -4,6 +4,9 @@
 
 use super::*;
 use crate::router::ServerContext;
+use crate::services::mining_sites::{
+    seed_system_mining_sites_from_sde, tick_sov_prospecting_deposit_respawn,
+};
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::PyRep;
 use std::collections::HashMap;
