@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::quasar_gateway::PublicGatewayRouter;
-use crate::services::sov_services::TYPE_ORBITAL_SKYHOOK;
+use crate::services::quasar_sov_hub::TYPE_ORBITAL_SKYHOOK;
 use eve_db::{corp_roles, UpwellStructureRecord};
 use eve_proto::pb;
 use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, QuasarDescriptorRegistry};

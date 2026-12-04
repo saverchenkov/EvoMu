@@ -143,7 +143,7 @@ fn skyhook_deactivate_and_activate_reconcile_sov_hub_network_and_notices() {
         compute_hub_resources, planet_yield_for_planet, star_power_for_system, PendingNotices,
     };
     use super::super::quasar_sov_workforce::{exported_amount, systems_within_jumps};
-    use super::super::sov_services::TYPE_SOVEREIGNTY_HUB;
+    use crate::services::quasar_sov_hub::TYPE_SOVEREIGNTY_HUB;
     use eve_db::{PersistedHubUpgrade, PersistedSovHubData, PersistedWorkforceMode};
 
     let sde = shared_sde();

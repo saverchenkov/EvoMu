@@ -1020,7 +1020,7 @@ async fn agents_missions_push_over_90_regions() {
         let mut s = char_session(char_id, dc_ag.solar_system_id, dc_ag.station_id);
         let _ = call_agent_mgr(&ctx, &mut s, "DoAction", &[PyRep::Integer(2), PyRep::Integer(dc_ag.agent_id)], &kw).await;
     }
-    if let Some(para_ag) = ctx.sde.agents.values().filter(|a| a.corporation_id == crate::services::lp_store_catalog::PARAGON_CORP_ID && a.solar_system_id.is_some()).min_by_key(|a| a.agent_id).cloned() {
+    if let Some(para_ag) = ctx.sde.agents.values().filter(|a| a.corporation_id == crate::services::quasar_fleet_navigation_services::PARAGON_CORP_ID && a.solar_system_id.is_some()).min_by_key(|a| a.agent_id).cloned() {
         let p_sys = para_ag.solar_system_id.unwrap();
         let pmid = sorted_mids[4];
         ctx.db.with_mut_snapshot(|snap| {

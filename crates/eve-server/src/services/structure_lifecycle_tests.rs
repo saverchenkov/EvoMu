@@ -748,14 +748,14 @@ fn sync_all_structures_pauses_industry_jobs_when_fuel_depletes_and_marks_ready()
                 > 0
         );
         assert_eq!(snap.industry_jobs[&active_jid].status, "Paused");
-        let active_meta = crate::services::industry_pi::industry_facilities_bps::load_job_cost_meta(
+        let active_meta = crate::services::notify_emitters_character_services::load_job_cost_meta(
             snap, active_jid,
         )
         .expect("in-progress job gets paused meta immediately on fuel outage");
         assert!(active_meta.paused_at_unix.is_some());
         assert!(!active_meta.ready_before_offline);
 
-        let ready_meta = crate::services::industry_pi::industry_facilities_bps::load_job_cost_meta(
+        let ready_meta = crate::services::notify_emitters_character_services::load_job_cost_meta(
             snap, ready_jid,
         )
         .expect("already-completed job gets ready_before_offline meta");

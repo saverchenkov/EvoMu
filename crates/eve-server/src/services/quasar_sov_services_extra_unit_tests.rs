@@ -10,7 +10,7 @@ use crate::services::quasar_sov_services::{
     authorize_skyhook, publish_stargate_lock_activated_notice,
     publish_stargate_lock_deactivated_notice, register_handlers,
 };
-use crate::services::sov_services::TYPE_ORBITAL_SKYHOOK;
+use crate::services::quasar_sov_hub::TYPE_ORBITAL_SKYHOOK;
 use eve_db::{
     corp_roles, PersistedInsurgencyCampaign, SystemDynamicState, UpwellStructureRecord,
     WorldRepository,

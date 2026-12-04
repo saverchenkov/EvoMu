@@ -1498,7 +1498,7 @@ pub(crate) fn build_all_info(
     let char_info = if prime_char {
         let char_type_id = 1373u32;
         let (cha, int, mem, per, wil) = ctx.db.with_snapshot(|snap| {
-            crate::services::character_skills::effective_character_attributes(&ctx.sde, snap, char_id)
+            crate::services::jump_clone_names::effective_character_attributes(&ctx.sde, snap, char_id)
         });
         let (char_grp, char_cat) = ctx
             .sde

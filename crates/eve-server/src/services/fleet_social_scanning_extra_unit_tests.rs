@@ -9,7 +9,7 @@ use crate::services::fleet_social::fleet_social_scanning::{
     emit_signal_tracker_structure_removed_with_snap, register_signal_tracker_subscriber,
     signal_tracker_subscribers_in_snap,
 };
-use crate::services::fleet_social::{handle, AU_IN_METERS};
+use super::super::{handle_scanning_and_wormholes as handle, AU_IN_METERS};
 use eve_db::{
     CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag, InventoryItemRecord,
     TrainedSkillRecord, UpwellStructureRecord,

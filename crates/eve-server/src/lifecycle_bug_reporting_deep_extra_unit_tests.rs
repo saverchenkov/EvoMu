@@ -10,14 +10,15 @@ use crate::bug_reporting::{
 use crate::probe_test_helpers;
 use crate::router::{ActiveFighterSquadron, ActiveMoonSurveyProbe, ActiveScannerProbe, ServerContext};
 use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
-use crate::services::combat_crimewatch::DroneSpaceState;
 use crate::services::drone_test_helpers;
-use crate::services::mobile_deployables::{write_deployable_state_snap, MobileDeployableRecord};
-use crate::services::pve_special_sites::{with_abyssal_state, AbyssalTraceRecord};
+use crate::services::mobile_deployables::write_deployable_state_snap;
+use crate::services::pve_special_sites::with_abyssal_state;
 use crate::sp6_lifecycle::*;
+use crate::system_actor::DroneSpaceState;
 use eve_db::{
-    CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag, InventoryItemRecord,
-    PersistedCombatHp, ServerClock, VirtualServerClock, WorldRepository,
+    AbyssalTraceRecord, CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag,
+    InventoryItemRecord, MobileDeployableRecord, PersistedCombatHp, ServerClock,
+    VirtualServerClock, WorldRepository,
 };
 use eve_destiny::{CombatState, DamageVector, MovementMode};
 use eve_dogma::{FittedModule, ModuleState, ShipFittingEngine};
@@ -124,9 +125,9 @@ async fn sp6_lifecycle_state_helpers_safe_logoff_conditions_and_abort_paths() {
     assert_eq!((restored_cs.shield_hp, restored_cs.armor_hp, restored_cs.structure_hp), (42.5, 80.0, 120.0));
 
     // Filament session-change timer rejection ("clone_jump" rejected; "login" allowed)
-    crate::services::space_destiny::record_session_change_timer(&ctx, char_id, now, sys_id, 0, "clone_jump");
+    crate::router::session_transition::record_session_change_timer(&ctx, char_id, now, sys_id, 0, "clone_jump");
     assert_eq!(require_ship_ready_for_filament_jump(&ctx, char_id, ship_id, sys_id).unwrap_err().code, "SessionChangeInProgress");
-    crate::services::space_destiny::record_session_change_timer(&ctx, char_id, now, sys_id, 0, "login");
+    crate::router::session_transition::record_session_change_timer(&ctx, char_id, now, sys_id, 0, "login");
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     sys_handle
         .test_with_ballpark_mut_async(move |bp| {

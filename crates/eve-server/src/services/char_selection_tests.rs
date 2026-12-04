@@ -229,9 +229,9 @@ fn get_character_selection_data_delete_prepare_datetime_and_corp_alliance_fallba
     // Prepare delete + corp alliance fallback when character.alliance_id is None
     let prep_unix = 1_700_000_000_u64;
     ctx.db.with_mut_snapshot(|snap| {
-        let mut lc = crate::services::character_lifecycle::load_store(snap);
+        let mut lc = load_lifecycle_store(snap);
         lc.delete_prepared_unix.insert(cid, prep_unix);
-        crate::services::character_lifecycle::save_store(snap, &lc);
+        save_lifecycle_store(snap, &lc);
 
         if let Some(ch) = snap.characters.get_mut(&cid) {
             ch.corporation_id = corp_id;
@@ -248,7 +248,7 @@ fn get_character_selection_data_delete_prepare_datetime_and_corp_alliance_fallba
     assert_eq!(
         row.dict_get("deletePrepareDateTime"),
         Some(&PyRep::Integer(unix_to_filetime(
-            prep_unix + crate::services::character_lifecycle::BIOMASS_DELAY_SECS
+            prep_unix + BIOMASS_DELAY_SECS
         )))
     );
     assert_eq!(
@@ -258,9 +258,9 @@ fn get_character_selection_data_delete_prepare_datetime_and_corp_alliance_fallba
 
     // Character alliance_id overrides corp alliance_id, and clearing delete timer restores None
     ctx.db.with_mut_snapshot(|snap| {
-        let mut lc = crate::services::character_lifecycle::load_store(snap);
+        let mut lc = load_lifecycle_store(snap);
         lc.delete_prepared_unix.remove(&cid);
-        crate::services::character_lifecycle::save_store(snap, &lc);
+        save_lifecycle_store(snap, &lc);
         if let Some(ch) = snap.characters.get_mut(&cid) {
             ch.alliance_id = Some(99_000_777);
         }

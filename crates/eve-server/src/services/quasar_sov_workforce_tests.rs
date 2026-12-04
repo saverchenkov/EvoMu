@@ -43,7 +43,7 @@ fn seed_workforce_skyhook(
         skyhook_id,
         UpwellStructureRecord {
             structure_id: skyhook_id,
-            type_id: super::super::sov_services::TYPE_ORBITAL_SKYHOOK,
+            type_id: crate::services::quasar_sov_hub::TYPE_ORBITAL_SKYHOOK,
             owner_corp_id: corp_id,
             solar_system_id: sys_id,
             name: format!("Workforce Skyhook {skyhook_id}"),
@@ -704,7 +704,7 @@ fn workforce_mecha_tooling_local_only_and_mutation_reconcile_clamping() {
         planet_yield_for_planet, register_handlers as register_hub_handlers, run_simulation,
         star_power_for_system,
     };
-    use crate::services::sov_services::{TYPE_ORBITAL_SKYHOOK, TYPE_SUPERIONIC_ICE};
+    use crate::services::quasar_sov_hub::{TYPE_ORBITAL_SKYHOOK, TYPE_SUPERIONIC_ICE};
     use eve_db::{InventoryFlag, InventoryItemRecord};
     use eve_proto::quasar::GoogleTimestamp;
 

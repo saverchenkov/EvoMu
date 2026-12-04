@@ -187,7 +187,8 @@ fn tale_matching_and_community_track_progression() {
     let mut event_tpls = HashSet::new();
     event_tpls.insert(8888);
 
-    let inc_tpl = crate::services::pve_incursion_sites::INCURSION_TALE_TEMPLATE_ID as u32;
+    let inc_tpl =
+        crate::services::notify_emitters_tournaments_anomalies::INCURSION_TALE_TEMPLATE_ID as u32;
     assert!(tale_matches_completed_encounter(Some(&sde), &event_tpls, inc_tpl, "Incursion", 0));
     assert!(tale_matches_completed_encounter(Some(&sde), &event_tpls, 400, "Triglavian", 400));
     assert!(tale_matches_completed_encounter(Some(&sde), &event_tpls, 500, "Data", 500));

@@ -4,12 +4,11 @@
 
 use crate::quasar_gateway::{PublicGatewayRouter, STATUS_FORBIDDEN};
 use crate::router::ServerContext;
-use crate::services::mining_advanced::mining_compression::{
-    caller_can_take_corp_hangar_item, inspect_metenox_drill,
+use crate::services::mining_advanced::mining_compression::inspect_metenox_drill;
+use crate::services::quasar_sov_hub::{
+    caller_can_take_corp_hangar_item, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB,
 };
-use crate::services::sov_services::{
-    handle_contract_delete_multiple, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB,
-};
+use crate::services::sov_services::handle_contract_delete_multiple;
 use eve_db::corp_roles::{
     ROLE_CONTRACT_MANAGER, ROLE_DIRECTOR, ROLE_HANGAR_CAN_TAKE, ROLE_STATION_MANAGER,
 };

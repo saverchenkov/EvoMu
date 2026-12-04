@@ -2263,7 +2263,7 @@ fn notify_ship_death(
             && req.attacker_char_id > 0
             && req.attacker_char_id != plan.victim_char_id
         {
-            crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+            crate::services::quasar_social_corp::corp_projects::record_server_project_activity(
                 ctx,
                 req.attacker_char_id,
                 &["DestroyCapsuleerShips"],

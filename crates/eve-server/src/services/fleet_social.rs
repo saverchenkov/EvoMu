@@ -87,6 +87,7 @@ pub(crate) use crate::services::tactical_modules::is_in_fleet_boost_scope;
 
 pub(crate) use crate::services::agents_missions::agents_missions_warp::is_bookmark_expired_in_snap;
 
+#[cfg(test)]
 pub(crate) fn is_bookmark_expired(ctx: &ServerContext, bookmark_id: i64, now_unix: u64) -> bool {
     ctx.db.with_snapshot(|snap| is_bookmark_expired_in_snap(snap, bookmark_id, now_unix))
 }

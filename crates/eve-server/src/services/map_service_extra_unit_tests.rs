@@ -8,15 +8,14 @@ use crate::services::map_service::{
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
-use crate::services::mobile_deployables::{
-    write_deployable_state_snap, MobileDeployableRecord, MobileDeployableRuntimeState,
-};
+use crate::services::mobile_deployables::write_deployable_state_snap;
 use crate::services::pve_exploration::{
     with_pve_exploration_reg, EscalatingPathEntry, PveSiteInstance,
 };
-use crate::services::pve_special_sites::{with_pve_special_reg, IncursionTaleRecord};
+use crate::services::pve_special_sites::with_pve_special_reg;
 use eve_db::{
-    FwSystemOccupationRecord, InventoryFlag, KillmailDetailRecord, KillmailRecord, SystemJumpEvent,
+    FwSystemOccupationRecord, IncursionTaleRecord, InventoryFlag, KillmailDetailRecord,
+    KillmailRecord, MobileDeployableRecord, MobileDeployableRuntimeState, SystemJumpEvent,
     SystemKillEvent, UpwellStructureRecord,
 };
 use eve_proto::PyRep;

@@ -137,7 +137,7 @@ fn relay_tiebreakers_destroyed_hubs_alliance_sharing_and_codecs() {
                 sh_id,
                 eve_db::UpwellStructureRecord {
                     structure_id: sh_id,
-                    type_id: crate::services::sov_services::TYPE_ORBITAL_SKYHOOK,
+                    type_id: crate::services::quasar_sov_hub::TYPE_ORBITAL_SKYHOOK,
                     owner_corp_id: corp1,
                     solar_system_id: sys_a,
                     name: "EdgeTest Skyhook".into(),

@@ -5,8 +5,9 @@
 use super::*;
 use crate::router::{BoundObjectEntry, ServerContext};
 use crate::services::account_services::account_services_tests::PyRepTestExt;
-use crate::sp6_lifecycle::PersistedSpaceObjectMeta;
-use eve_db::{FleetRecord, InventoryFlag, InventoryItemRecord, WorldRepository};
+use eve_db::{
+    FleetRecord, InventoryFlag, InventoryItemRecord, PersistedSpaceObjectMeta, WorldRepository,
+};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};

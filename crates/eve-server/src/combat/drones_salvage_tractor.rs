@@ -930,7 +930,7 @@ pub async fn attempt_salvage_wreck(
 }
 
 fn record_wreck_salvage_progression(ctx: &ServerContext, sys_id: u32, char_id: i64) {
-    crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+    crate::services::quasar_social_corp::corp_projects::record_server_project_activity(
         ctx,
         char_id,
         &["SalvageWrecks", "SalvageMaterials"],

@@ -6,9 +6,6 @@ use crate::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_UNAUTHORIZED,
 };
 use crate::services::quasar_sov_hub::*;
-use crate::services::sov_services::{
-    TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB, TYPE_SUPERIONIC_ICE,
-};
 use eve_db::{
     corp_roles, CorporationRecord, InventoryFlag, InventoryItemRecord, PersistedHubUpgrade,
     PersistedMercenaryDen, PersistedSovHubData, UpwellStructureRecord, WorldRepository,
