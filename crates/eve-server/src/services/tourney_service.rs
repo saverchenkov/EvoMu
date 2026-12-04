@@ -1500,10 +1500,6 @@ mod tourney_service_tests;
 mod tourney_service_cov_unit_tests;
 
 #[cfg(test)]
-#[path = "r8_shard_c_exploit_regression_tests.rs"]
-mod r8_shard_c_exploit_regression_tests;
-
-#[cfg(test)]
 #[path = "tourney_service_edges2_tests.rs"]
 mod tourney_service_edges2_tests;
 

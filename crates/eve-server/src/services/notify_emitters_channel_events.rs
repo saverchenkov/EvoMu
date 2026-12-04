@@ -313,11 +313,3 @@ pub(crate) fn emit_mail_sent(ctx: &ServerContext, mail: &SentMail<'_>, recipient
     }
 }
 
-#[cfg(test)]
-#[path = "notify_emitters_channel_events_tests.rs"]
-mod notify_emitters_channel_events_tests;
-
-#[cfg(test)]
-#[path = "notify_emitters_channel_events_edges_tests.rs"]
-mod notify_emitters_channel_events_edges_tests;
-

@@ -1226,7 +1226,3 @@ pub(crate) fn push_system_space_notification_typed<N: TypedNotification + Clone>
     }
 }
 
-#[cfg(test)]
-#[path = "notify_emitters_tournaments_anomalies_tests.rs"]
-mod notify_emitters_tournaments_anomalies_tests;
-

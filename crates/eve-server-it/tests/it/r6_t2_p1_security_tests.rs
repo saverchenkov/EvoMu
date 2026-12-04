@@ -2,10 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::fw_gameplay::fw_gameplay_rpc::donate_lp_to_fw_ihub;
-use crate::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state, StructureAccessProfile};
-use crate::services::structure_weapons_ops::trigger_structure_auto_defense_on_grid;
+use eve_server::router::ServerContext;
+use eve_server::services::fw_gameplay::fw_gameplay_rpc::donate_lp_to_fw_ihub;
+use eve_server::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state, StructureAccessProfile};
+use eve_server::services::structure_weapons_ops::trigger_structure_auto_defense_on_grid;
 use eve_db::corp_roles::ROLE_DIRECTOR;
 use eve_db::{
     AllianceRecord, ContractRecord, CorporationRecord, FwSystemOccupationRecord, InventoryFlag,
@@ -120,14 +120,18 @@ fn seed_struct(snap: &mut WorldStateSnapshot, sid: i64, tid: u32, corp: i64, sys
 }
 
 fn sess(char_id: i64, corp_id: i64, ally_id: Option<i64>, sys_id: u32, ship_id: i64) -> SessionState {
-    SessionState {
-        user_id: Some(char_id as u64), character_id: Some(char_id), corporation_id: Some(corp_id),
-        alliance_id: ally_id, solar_system_id: Some(sys_id), ship_id: Some(ship_id),
-        corp_role: ROLE_DIRECTOR, ..Default::default()
-    }
+    let mut s = SessionState::default();
+    s.user_id = Some(char_id as u64);
+    s.character_id = Some(char_id);
+    s.corporation_id = Some(corp_id);
+    s.alliance_id = ally_id;
+    s.solar_system_id = Some(sys_id);
+    s.ship_id = Some(ship_id);
+    s.corp_role = ROLE_DIRECTOR;
+    s
 }
 
-async fn spawn_target_ship(sys: &crate::system_actor::SystemHandle, sid: i64, pos: DVec3, cloaked: bool) {
+async fn spawn_target_ship(sys: &eve_server::system_actor::SystemHandle, sid: i64, pos: DVec3, cloaked: bool) {
     let _ = sys.spawn_ball(Ball {
         id: sid, type_id: 587, position: pos, velocity: DVec3::ZERO, max_velocity: 300.0,
         inertia: 1.0, mass: 1_000_000.0, radius: 40.0, speed_fraction: 0.0, mode: MovementMode::Rigid,
@@ -190,16 +194,16 @@ async fn r6_t2_08_transfer_corp_asset_ownership_transfers_fit_resets_acl_and_enf
 
     let mut sess_a = sess(char_a, corp_a, Some(ally_1), sys_id, 999_001);
     let empty = HashMap::new();
-    let e1 = ctx.dispatch_rpc(&mut sess_a, "beyonce", None, "CmdTransferCorpAssetOwnership", &[PyRep::Integer(st_id), PyRep::Integer(corp_b)], &empty, None).await.unwrap_err();
+    let e1 = crate::common::borrow_wire_harness(&ctx, &mut sess_a).with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly).call("beyonce", None, "CmdTransferCorpAssetOwnership", &[PyRep::Integer(st_id), PyRep::Integer(corp_b)], &empty).await.unwrap_err();
     assert_eq!(e1.code, "StructureTransferForbidden");
 
-    let e2 = ctx.dispatch_rpc(&mut sess_a, "beyonce", None, "CmdTransferCorpAssetOwnership", &[PyRep::Integer(hub_id), PyRep::Integer(corp_c)], &empty, None).await.unwrap_err();
+    let e2 = crate::common::borrow_wire_harness(&ctx, &mut sess_a).with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly).call("beyonce", None, "CmdTransferCorpAssetOwnership", &[PyRep::Integer(hub_id), PyRep::Integer(corp_c)], &empty).await.unwrap_err();
     assert_eq!(e2.code, "SovHubAllianceMismatch");
 
-    ctx.dispatch_rpc(&mut sess_a, "beyonce", None, "CmdTransferCorpAssetOwnership", &[PyRep::Integer(hub_id), PyRep::Integer(corp_b)], &empty, None).await.expect("same-ally hub ok");
+    crate::common::borrow_wire_harness(&ctx, &mut sess_a).call("beyonce", None, "CmdTransferCorpAssetOwnership", &[PyRep::Integer(hub_id), PyRep::Integer(corp_b)], &empty).await.expect("same-ally hub ok");
 
     ctx.db.with_mut_snapshot(|snap| { snap.structures.get_mut(&st_id).unwrap().state = "ShieldVulnerable".into(); });
-    ctx.dispatch_rpc(&mut sess_a, "beyonce", None, "CmdTransferCorpAssetOwnership", &[PyRep::Integer(st_id), PyRep::Integer(corp_b)], &empty, None).await.expect("online struct ok");
+    crate::common::borrow_wire_harness(&ctx, &mut sess_a).call("beyonce", None, "CmdTransferCorpAssetOwnership", &[PyRep::Integer(st_id), PyRep::Integer(corp_b)], &empty).await.expect("online struct ok");
 
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.structures[&st_id].owner_corp_id, corp_b);
@@ -255,7 +259,7 @@ async fn r6_t2_09_standup_missiles_and_auto_defense_damage_attrs_and_death_pipel
 
     let mut g_sess = sess(gunner, corp_a, None, sys_id, st_id);
     let empty = HashMap::new();
-    let res = ctx.dispatch_rpc(&mut g_sess, "dogmaIM", None, "Activate", &[PyRep::Integer(mod_id), PyRep::String("missileLauncherOperation".into()), PyRep::Integer(ship_1)], &empty, None).await.expect("fire ok");
+    let res = crate::common::borrow_wire_harness(&ctx, &mut g_sess).call("dogmaIM", None, "Activate", &[PyRep::Integer(mod_id), PyRep::String("missileLauncherOperation".into()), PyRep::Integer(ship_1)], &empty).await.expect("fire ok");
     let dealt = match res { PyRep::KeyVal(kv) => kv.get("damageDealt").and_then(PyRep::as_f64).unwrap_or(0.0), _ => 0.0 };
     assert!(dealt >= 99.9);
     assert!(sys.get_ball_snapshot(ship_1).await.unwrap().is_none());
@@ -265,12 +269,12 @@ async fn r6_t2_09_standup_missiles_and_auto_defense_damage_attrs_and_death_pipel
         ext.standup_module_cycle_until_unix.clear();
         save_ext_state(snap, &ext);
         seed_item(snap, 1_010_000_020_012, charge_tid, corp_a, st_id, InventoryFlag::HiSlot0, 5);
-        crate::services::structure_acl_defense_rules::load_defense_settings(snap, st_id)
+        eve_server::services::structure_acl_defense_rules::load_defense_settings(snap, st_id)
     });
     def.auto_defense_enabled = true;
     def.auto_target_attackers = true;
     def.known_attackers.push(victim_2);
-    ctx.db.with_mut_snapshot(|snap| crate::services::structure_acl_defense_rules::save_defense_settings(snap, &def));
+    ctx.db.with_mut_snapshot(|snap| eve_server::services::structure_acl_defense_rules::save_defense_settings(snap, &def));
     trigger_structure_auto_defense_on_grid(&ctx, &sys, sys_id, st_id, Some(victim_2), ctx.now_unix()).await;
     assert!(sys.get_ball_snapshot(ship_2).await.unwrap().is_none());
 
@@ -319,11 +323,11 @@ async fn r6_t2_10_standup_weapons_never_consume_guest_or_locked_ammo() {
 
     let mut g_sess = sess(gunner, corp_a, None, sys_id, st_id);
     let empty = HashMap::new();
-    let err = ctx.dispatch_rpc(&mut g_sess, "dogmaIM", None, "Activate", &[PyRep::Integer(mod_id), PyRep::String("missileLauncherOperation".into()), PyRep::Integer(ship_id)], &empty, None).await.unwrap_err();
+    let err = crate::common::borrow_wire_harness(&ctx, &mut g_sess).call("dogmaIM", None, "Activate", &[PyRep::Integer(mod_id), PyRep::String("missileLauncherOperation".into()), PyRep::Integer(ship_id)], &empty).await.unwrap_err();
     assert_eq!(err.code, "NoChargesLoaded");
 
     ctx.db.with_mut_snapshot(|snap| { snap.contracts.clear(); });
-    ctx.dispatch_rpc(&mut g_sess, "dogmaIM", None, "Activate", &[PyRep::Integer(mod_id), PyRep::String("missileLauncherOperation".into()), PyRep::Integer(ship_id)], &empty, None).await.expect("unlocked ammo succeeds");
+    crate::common::borrow_wire_harness(&ctx, &mut g_sess).call("dogmaIM", None, "Activate", &[PyRep::Integer(mod_id), PyRep::String("missileLauncherOperation".into()), PyRep::Integer(ship_id)], &empty).await.expect("unlocked ammo succeeds");
     ctx.db.with_snapshot(|snap| {
         assert_eq!((snap.items[&1_010_000_030_023].quantity, snap.items[&1_010_000_030_023].version), (4, 2));
         for unchanged in [1_010_000_030_020_i64, 1_010_000_030_021, 1_010_000_030_022] {
@@ -356,19 +360,19 @@ async fn r6_t2_11_and_12_fw_alliance_guards_direct_enlist_and_ihub_lp_cap() {
     let mut member_sess = sess(member_ceo, corp_b, Some(ally_id), sys_id, 999_102);
     let empty = HashMap::new();
 
-    let cd_err = ctx.dispatch_rpc(&mut exec_sess, "facWarMgr", None, "JoinFactionAsAlliance", &[PyRep::Integer(500_001)], &empty, None).await.unwrap_err();
+    let cd_err = crate::common::borrow_wire_harness(&ctx, &mut exec_sess).with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly).call("facWarMgr", None, "JoinFactionAsAlliance", &[PyRep::Integer(500_001)], &empty).await.unwrap_err();
     assert_eq!(cd_err.code, "MilitiaCooldownActive");
     ctx.db.with_snapshot(|s| assert!(!s.fw_runtime.corp_war_factions.contains_key(&corp_a)));
 
     ctx.db.with_mut_snapshot(|s| { s.fw_corp_enlisted_on.clear(); });
-    ctx.dispatch_rpc(&mut exec_sess, "facWarMgr", None, "JoinFactionAsAlliance", &[PyRep::Integer(500_001)], &empty, None).await.expect("ally join ok");
+    crate::common::borrow_wire_harness(&ctx, &mut exec_sess).call("facWarMgr", None, "JoinFactionAsAlliance", &[PyRep::Integer(500_001)], &empty).await.expect("ally join ok");
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.characters[&direct_pilot].war_faction_id, Some(500_001));
         assert!(!s.fw_runtime.direct_enlisted_chars.contains_key(&direct_pilot));
     });
 
-    assert_eq!(ctx.dispatch_rpc(&mut exec_sess, "facWarMgr", None, "LeaveFactionAsCorporation", &[], &empty, None).await.unwrap_err().code, "AllianceEnlisted");
-    assert_eq!(ctx.dispatch_rpc(&mut member_sess, "facWarMgr", None, "LeaveFactionAsCorporation", &[], &empty, None).await.unwrap_err().code, "AllianceEnlisted");
+    assert_eq!(crate::common::borrow_wire_harness(&ctx, &mut exec_sess).with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly).call("facWarMgr", None, "LeaveFactionAsCorporation", &[], &empty).await.unwrap_err().code, "AllianceEnlisted");
+    assert_eq!(crate::common::borrow_wire_harness(&ctx, &mut member_sess).with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly).call("facWarMgr", None, "LeaveFactionAsCorporation", &[], &empty).await.unwrap_err().code, "AllianceEnlisted");
 
     ctx.db.with_mut_snapshot(|s| {
         let ch = s.characters.get_mut(&exec_ceo).unwrap();
@@ -407,14 +411,14 @@ async fn r6_t2_13_and_14_cone_scan_cloaked_and_map_data_acl() {
 
     let mut s = sess(scanner, corp_a, None, sys_id, s_ship);
     let empty = HashMap::new();
-    let scan_res = ctx.dispatch_rpc(&mut s, "scanSvc", None, "ConeScan", &[PyRep::Real(0.5), PyRep::Real(1.0e9), PyRep::Tuple(vec![PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(1.0)])], &empty, None).await.expect("cone scan");
+    let scan_res = crate::common::borrow_wire_harness(&ctx, &mut s).call("scanSvc", None, "ConeScan", &[PyRep::Real(0.5), PyRep::Real(1.0e9), PyRep::Tuple(vec![PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(1.0)])], &empty).await.expect("cone scan");
     let ids: Vec<i64> = match scan_res {
         PyRep::List(items) => items.into_iter().filter_map(|r| match r { PyRep::KeyVal(kv) => kv.get("itemID").and_then(PyRep::as_i64), _ => None }).filter(|id| [s_ship, in_cone, behind, cloaked].contains(id)).collect(),
         _ => Vec::new(),
     };
     assert_eq!(ids, vec![in_cone]);
 
-    let map_res = ctx.dispatch_rpc(&mut s, "structureDirectory", None, "GetStructureMapData", &[PyRep::Integer(i64::from(sys_id))], &empty, None).await.expect("map data");
+    let map_res = crate::common::borrow_wire_harness(&ctx, &mut s).call("structureDirectory", None, "GetStructureMapData", &[PyRep::Integer(i64::from(sys_id))], &empty).await.expect("map data");
     let st_ids: Vec<i64> = match map_res {
         PyRep::List(items) => items.into_iter().filter_map(|r| match r { PyRep::List(cols) => cols.get(2).and_then(PyRep::as_i64), _ => None }).filter(|id| [1_010_000_090_101, 1_010_000_090_102].contains(id)).collect(),
         _ => Vec::new(),
