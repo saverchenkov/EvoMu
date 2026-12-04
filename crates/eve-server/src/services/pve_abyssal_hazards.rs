@@ -315,7 +315,7 @@ pub async fn validate_abyssal_filaments_with_mode(
     }
     let (_ship_tid, _ship_gid, max_ships) = validate_abyssal_hull_and_capacity(ctx, ship_id)?;
     let required_filaments = max_ships as i32;
-    let initial_fleet_id = crate::services::fleet_social::fleet_social_notify::character_active_fleet_id(ctx, char_id);
+    let initial_fleet_id = crate::services::notify_emitters_fleet_combat::character_active_fleet_id(ctx, char_id);
     if max_ships > 1 && initial_fleet_id.is_none() {
         return Err(rpc_err(
             "NotInFleet",

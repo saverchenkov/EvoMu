@@ -77,30 +77,7 @@ pub fn get_trashed_mails(ctx: &ServerContext) -> std::collections::HashSet<(i64,
     set
 }
 
-#[allow(dead_code)]
-pub(crate) fn is_in_fleet_boost_scope(
-    fleet: &eve_db::FleetRecord,
-    booster_char_id: i64,
-    target_char_id: i64,
-) -> bool {
-    if booster_char_id == target_char_id {
-        return true;
-    }
-    let Some(booster) = fleet.member_details.get(&booster_char_id) else {
-        return false;
-    };
-    let Some(target) = fleet.member_details.get(&target_char_id) else {
-        return false;
-    };
-    match booster.role {
-        FleetRole::FleetCommander => true,
-        FleetRole::WingCommander => booster.wing_id.is_some() && booster.wing_id == target.wing_id,
-        FleetRole::SquadCommander => {
-            booster.squad_id.is_some() && booster.squad_id == target.squad_id
-        }
-        FleetRole::SquadMember => false,
-    }
-}
+pub(crate) use crate::services::tactical_modules::is_in_fleet_boost_scope;
 
 pub(crate) use crate::services::agents_missions::agents_missions_warp::is_bookmark_expired_in_snap;
 

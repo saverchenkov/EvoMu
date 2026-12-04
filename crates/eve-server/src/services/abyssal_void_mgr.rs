@@ -99,7 +99,7 @@ pub(crate) fn validate_allowed_ship_hull(
 }
 
 fn is_in_trace_fleet(ctx: &ServerContext, caller_id: i64, owner_id: i64) -> bool {
-    crate::services::fleet_social::fleet_social_notify::tick_fleet_lifecycle(ctx);
+    crate::services::notify_emitters_fleet_combat::tick_fleet_lifecycle(ctx);
     ctx.db.with_snapshot(|snap| {
         snap.fleets.values().any(|f| {
             (f.members.contains(&caller_id) || f.member_details.contains_key(&caller_id))
@@ -484,7 +484,7 @@ async fn activate_trace(
         }
     } else {
         let caller_fleet_id =
-            crate::services::fleet_social::fleet_social_notify::character_active_fleet_id(ctx, char_id);
+            crate::services::notify_emitters_fleet_combat::character_active_fleet_id(ctx, char_id);
         let Some(caller_fid) = caller_fleet_id else {
             return Err(BridgeRpcError {
                 code: "NotInFleet".into(),

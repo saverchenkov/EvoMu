@@ -22,7 +22,7 @@ pub(super) use crate::services::corp_gov_delegation::{
 };
 use super::fleet_social_corps::{handle_insert_vote_case, with_corp_gov};
 use super::fleet_social_notify::handle_corp_contacts_and_labels;
-use crate::services::space_entity_ops::{handle_corp_bulletins, handle_corp_medals};
+use crate::services::corp_medals_bulletins::{handle_corp_bulletins, handle_corp_medals};
 use super::fleet_social_persistence::{
     eval_vote_case_winner, handle_vote_queries, label_mask_from_ids,
 };

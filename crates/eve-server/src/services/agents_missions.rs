@@ -1826,7 +1826,7 @@ async fn handle_get_mission_info(
             let bm_sys = m
                 .bookmark_id
                 .filter(|bid| {
-                    !crate::services::fleet_social::is_bookmark_expired_in_snap(snap, *bid, now)
+                    !agents_missions_warp::is_bookmark_expired_in_snap(snap, *bid, now)
                 })
                 .and_then(|bid| snap.bookmarks.get(&bid))
                 .filter(|b| b.item_id.is_none() && b.solar_system_id > 0)

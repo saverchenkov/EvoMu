@@ -21,6 +21,35 @@ pub use crate::system_actor::ProjectedRemoteAssistance;
 
 pub use eve_db::ActiveEntosisLinkRecord as ActiveEntosisLinkState;
 
+/// Returns `true` when `target_char_id` is within `booster_char_id`'s Command Burst fleet
+/// boost hierarchy (`FleetCommander` -> whole fleet, `WingCommander` -> same wing,
+/// `SquadCommander` -> same squad, `SquadMember` -> self only).
+pub(crate) fn is_in_fleet_boost_scope(
+    fleet: &eve_db::FleetRecord,
+    booster_char_id: i64,
+    target_char_id: i64,
+) -> bool {
+    if booster_char_id == target_char_id {
+        return true;
+    }
+    let Some(booster) = fleet.member_details.get(&booster_char_id) else {
+        return false;
+    };
+    let Some(target) = fleet.member_details.get(&target_char_id) else {
+        return false;
+    };
+    match booster.role {
+        eve_db::FleetRole::FleetCommander => true,
+        eve_db::FleetRole::WingCommander => {
+            booster.wing_id.is_some() && booster.wing_id == target.wing_id
+        }
+        eve_db::FleetRole::SquadCommander => {
+            booster.squad_id.is_some() && booster.squad_id == target.squad_id
+        }
+        eve_db::FleetRole::SquadMember => false,
+    }
+}
+
 #[derive(Debug, Default)]
 struct ActiveFuelReserveEntry {
     in_flight_reserves: usize,
@@ -1380,7 +1409,7 @@ pub async fn activate_command_burst(
         let mut fleet_chars = vec![char_id];
         for fl in snap.fleets.values().filter(|fl| fl.members.contains(&char_id)) {
             for &m_id in &fl.members {
-                if !fleet_chars.contains(&m_id) && (fl.member_details.is_empty() || super::fleet_social::is_in_fleet_boost_scope(fl, char_id, m_id)) {
+                if !fleet_chars.contains(&m_id) && (fl.member_details.is_empty() || is_in_fleet_boost_scope(fl, char_id, m_id)) {
                     fleet_chars.push(m_id);
                 }
             }

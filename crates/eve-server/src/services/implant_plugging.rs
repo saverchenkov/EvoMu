@@ -1146,7 +1146,7 @@ fn handle_check_and_send_skill_notifications(
     session: &SessionState,
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    crate::services::character_skills::catch_up_skill_queue(ctx, char_id);
+    crate::services::jump_clone_names::catch_up_skill_queue(ctx, char_id);
     Ok(PyRep::None)
 }
 

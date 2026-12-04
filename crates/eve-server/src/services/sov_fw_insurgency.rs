@@ -583,7 +583,7 @@ pub async fn handle(
                     ch.version += 1;
                 }
                 let released = if let Some((old_cid, new_cid)) = new_corp_opt {
-                    crate::services::fleet_social::fleet_social_corps::record_corp_join_in_snap_pub(
+                    crate::services::fw_enlistment::record_employment_history_and_release_controllers_in_snap(
                         snap,
                         char_id,
                         old_cid,
