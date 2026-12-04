@@ -1480,6 +1480,8 @@ fn typed_giveitem_argument_parser_enforces_contract() {
         .resolve(&ctx.sde, |id| id == other_cid)
         .expect_err("unknown charID with valid SDE typeID must fail");
     assert_eq!(missing_char.code, "CharacterNotFound");
+    assert_eq!(missing_char.message, "Character 999888777 not found");
+    assert!(missing_char.client_error.is_none());
 
     for bad in [
         "",
@@ -2802,7 +2804,7 @@ fn slash_registry_source_has_zero_direct_service_references() {
         .copied()
         .unwrap_or(0);
     assert_eq!(
-        wrong, 1,
-        "router/slash_registry.rs should have only the single `use crate::domain::DomainError;` ref (1), got {wrong}"
+        wrong, 0,
+        "router/slash_registry.rs must have 0 wrong-direction layer_ratchet edges, got {wrong}"
     );
 }

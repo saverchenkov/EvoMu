@@ -434,20 +434,7 @@ pub fn self_destruct_generation_in_snap(
 }
 
 /// Increments and returns the monotonic self-destruct generation counter for `ship_id` (`#1174`, `#1541`).
-pub fn bump_self_destruct_generation_in_snap(
-    snap: &mut eve_db::WorldStateSnapshot,
-    ship_id: i64,
-) -> u64 {
-    let gens = &mut snap.sp6_lifecycle.as_inner_mut().self_destruct_generations;
-    let next = gens
-        .get(&ship_id)
-        .copied()
-        .unwrap_or(0)
-        .wrapping_add(1)
-        .max(1);
-    gens.insert(ship_id, next);
-    next
-}
+pub use crate::router::teardown_registry::bump_self_destruct_generation_in_snap;
 
 // System-keyed facade over actor/Cold `SystemNpcRuntime` storage owned by `SystemRegistry` (`#1541`).
 //

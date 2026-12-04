@@ -2234,20 +2234,7 @@ pub fn abort_self_destruct_countdown(ctx: &ServerContext, ship_id: i64) -> bool 
 
 /// Aborts any active self-destruct countdown for `ship_id` in persisted SP6 state atomically
 /// (`#539`, `#1174`, `#1541`).
-pub fn abort_self_destruct_for_ship(ctx: &ServerContext, ship_id: i64) -> bool {
-    ctx.db.with_mut_snapshot(|snap| {
-        let aborted = snap
-            .sp6_lifecycle
-            .as_inner_mut()
-            .self_destructs
-            .remove(&ship_id)
-            .is_some();
-        if aborted {
-            crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(snap, ship_id);
-        }
-        aborted
-    })
-}
+pub use crate::router::teardown_registry::abort_self_destruct_for_ship;
 
 /// Persists an active Abyssal Deadspace pocket session (`20m` = `1200s` collapse timer)
 /// so the server collapses the pocket and destroys the ship + pod even if the pilot disconnects

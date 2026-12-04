@@ -361,11 +361,7 @@ pub fn spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
 }
 
 /// Clears any stored safe-logoff state for `char_id` on login, undock, ship board, or action.
-pub fn clear_safe_logoff(db: &std::sync::Arc<eve_db::WorldRepository>, char_id: i64) {
-    super::with_mut_sp6_state(db, |st| {
-        st.safe_logoffs.remove(&char_id);
-    });
-}
+pub use crate::router::teardown_registry::clear_safe_logoff;
 
 /// Transitions live client sessions to character selection (or disconnects headless/stale
 /// sessions) and releases character bindings/locks for `char_id` after safe logoff (#1360).
