@@ -1661,9 +1661,7 @@ pub(super) fn compute_emergency_warp_destination(current_pos: DVec3, char_id: i6
 }
 
 /// Returns `true` if `char_id` already has a persisted in-space `DisconnectedShipEntry` (`#851` / `B13`).
-pub fn has_active_disconnected_ship(db: &Arc<WorldRepository>, char_id: i64) -> bool {
-    with_sp6_state(db, |st| st.disconnected_ships.contains_key(&char_id))
-}
+pub use crate::router::dispatch::has_active_disconnected_ship;
 
 /// Synchronously handles ungraceful logoff, kick, ban, downtime, or dropped/panicked socket
 /// connection while in space (`plan:SP-6`, `#851` / `B13`):

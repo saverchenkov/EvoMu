@@ -417,7 +417,7 @@ async fn test_sqlite_context_charges_skill_queue_and_dispatch_edges() {
             remaining_volume: 0.0,
         });
     });
-    super::dispatch::tick_sov_prospecting_deposit_respawn(&ctx, null_sys).await;
+    crate::services::mining_sites::tick_sov_prospecting_deposit_respawn(&ctx, null_sys).await;
 }
 
 #[tokio::test]

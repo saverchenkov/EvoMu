@@ -8,6 +8,13 @@ use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
 use tracing::{info, warn};
 
+#[path = "dispatch_social_helpers.rs"]
+pub(crate) mod dispatch_social_helpers;
+pub(crate) use dispatch_social_helpers::execute_pending_auto_kicks_on_downtime;
+pub use dispatch_social_helpers::{
+    has_active_disconnected_ship, register_dispatch_social_hooks, DispatchSocialHooks,
+};
+
 /// Slow-work warning threshold (ms) for RPC handlers and `after_call` hooks (`#1087`).
 pub const SLOW_RPC_THRESHOLD_MS: u64 = 100;
 
@@ -431,7 +438,7 @@ impl ServerContext {
                                 }
                             }
                         }
-                        crate::services::fleet_social::execute_pending_auto_kicks_for_docked_char(
+                        dispatch_social_helpers::execute_pending_auto_kicks_for_docked_char(
                             active_ctx, session, cid,
                         );
                     }
@@ -441,7 +448,7 @@ impl ServerContext {
                 && matches!(method, "Dock" | "CmdDock")
             {
                 if let Some(cid) = session.character_id {
-                    crate::services::fleet_social::execute_pending_auto_kicks_for_docked_char(
+                    dispatch_social_helpers::execute_pending_auto_kicks_for_docked_char(
                         active_ctx, session, cid,
                     );
                 }
@@ -1082,9 +1089,7 @@ impl ServerContext {
                         let _ = self.db.release_online_lock(uid, session.session_id);
                         if let Some(cid) = session.character_id {
                             if !self.is_character_online(cid, uid)
-                                && !crate::sp6_lifecycle::has_active_disconnected_ship(
-                                    &self.db, cid,
-                                )
+                                && !has_active_disconnected_ship(&self.db, cid)
                             {
                                 self.logoff_character_sync(cid, Some(session));
                             } else {
@@ -1115,7 +1120,7 @@ impl ServerContext {
 
         // Synchronize active character's ship/station/structure/solar-system state from DB
         if let Some(cid) = session.character_id {
-            crate::services::fleet_social::fleet_social_notify::sync_session_fleet(self, session, cid);
+            dispatch_social_helpers::sync_session_fleet(self, session, cid);
             if let Ok(ch) = self.db.get_character(cid) {
                 crate::router::apply_session_from_character(session, &ch, None, Some(&self.sde));
             }
@@ -1568,9 +1573,11 @@ impl ServerContext {
 const MAX_UNIMPLEMENTED_LOG_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB cap
 
 
-pub use crate::services::mining_sites::{
-    seed_system_mining_sites_from_sde, tick_sov_prospecting_deposit_respawn,
-};
+#[cfg(any(test, feature = "testkit"))]
+#[path = "dispatch_test_helpers.rs"]
+mod dispatch_test_helpers;
+#[cfg(any(test, feature = "testkit"))]
+pub use dispatch_test_helpers::seed_system_mining_sites_from_sde;
 
 /// Emits a single `DoSimClockRebase` before ballpark bootstrap when logging into a solar
 /// system whose simulation clock lags behind wallclock (`#1083`, `#1085`).

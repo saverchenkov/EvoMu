@@ -6,9 +6,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::dispatch::tick_sov_prospecting_deposit_respawn;
 use super::ServerContext;
-use crate::services::mining_sites::{seed_system_mining_sites_from_sde, SOV_PROSPECTING_DEPOSITS};
+use crate::services::mining_sites::{
+    seed_system_mining_sites_from_sde, tick_sov_prospecting_deposit_respawn,
+    SOV_PROSPECTING_DEPOSITS,
+};
 use eve_db::{
     AsteroidRecord, CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag, InventoryItemRecord,
     UpwellStructureRecord, VirtualServerClock, WorldRepository,

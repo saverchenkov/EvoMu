@@ -651,6 +651,17 @@ pub fn hydrate_social_state_from_db(ctx: &ServerContext) {
         ex.voice_enabled = voice_enabled;
         ex.loot_logging = loot_logging;
     }
+
+    crate::router::dispatch::register_dispatch_social_hooks(
+        &ctx.db,
+        crate::router::dispatch::DispatchSocialHooks {
+            execute_pending_auto_kicks_for_docked_char:
+                super::fleet_social_corp_tail::execute_pending_auto_kicks_for_docked_char,
+            execute_pending_auto_kicks_on_downtime:
+                super::fleet_social_corp_tail::execute_pending_auto_kicks_on_downtime,
+            sync_session_fleet: super::fleet_social_notify::sync_session_fleet,
+        },
+    );
 }
 
 pub(crate) use super::fleet_social_corp_tail::{handle_kick_out_members, handle_update_members};
