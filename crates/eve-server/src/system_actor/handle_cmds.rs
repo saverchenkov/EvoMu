@@ -285,7 +285,7 @@ pub(in crate::system_actor) fn remove_ball_sync_in_ctx(
     {
         ctx.actor_st.asteroids.remove(&ball_id);
     }
-    crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+    super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
         ctx.ballpark,
         &mut ctx.actor_st.tactical,
         ball_id,
@@ -940,7 +940,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         notify_tx_opt.as_ref(), deact_hook_guard.as_ref(), &dead_ids, post_unlock_ops,
     );
     for &(target_ball_id, _) in &destroyed {
-        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+        super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
             bp, tactical, target_ball_id,
         );
         if let Some(db) = db_opt.as_ref() {

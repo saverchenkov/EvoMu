@@ -47,6 +47,7 @@ pub use lifecycle::{
 mod lifecycle_sm;
 pub(crate) mod actor_state_types;
 pub(crate) mod npc_tactical_state_types;
+pub(crate) mod tactical_ballpark_helpers;
 mod types;
 pub use types::*;
 mod commands;
@@ -1650,7 +1651,7 @@ fn handle_remaining_actor_command(
                                         });
                                     }
                                     for &(target_ball_id, _) in &volley_destroyed {
-                                        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+                                        tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
                                             ballpark,
                                             tactical,
                                             target_ball_id,

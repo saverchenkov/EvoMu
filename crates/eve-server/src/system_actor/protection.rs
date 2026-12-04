@@ -833,7 +833,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                         exec_ctx.post_unlock_ops,
                     );
                 }
-                crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+                super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
                     exec_ctx.ballpark,
                     &mut exec_ctx.actor_st.tactical,
                     ball_id,
@@ -930,7 +930,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             *exec_ctx.removed_checkpoint_ball = Some(ball_id);
             let combat_state = exec_ctx.ballpark.combat_states.get(&ball_id).cloned();
             let slim_meta = exec_ctx.ballpark.ball_slim_meta.get(&ball_id).cloned();
-            crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+            super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
                 exec_ctx.ballpark,
                 &mut exec_ctx.actor_st.tactical,
                 ball_id,

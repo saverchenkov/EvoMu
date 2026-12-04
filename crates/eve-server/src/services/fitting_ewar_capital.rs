@@ -2067,39 +2067,7 @@ async fn apply_deferred_actor_effects(
     }
 }
 
-pub(crate) fn ewar_jamming_type(
-    mod_type: &eve_sde::InvType,
-    charge_type_id: Option<u32>,
-    disables_target_mwd_mjd: bool,
-    hic_bubble_radius_m: Option<f64>,
-) -> Option<&'static str> {
-    match mod_type.group_id {
-        52 => Some(if disables_target_mwd_mjd {
-            "warpScramblerMWD"
-        } else {
-            "warpScrambler"
-        }),
-        899 if hic_bubble_radius_m.is_none() => Some(if charge_type_id == Some(45010) {
-            "warpScramblerMWD"
-        } else {
-            "focusedWarpScrambler"
-        }),
-        65 | 1672 => Some("webify"),
-        201 => Some("electronic"),
-        208 => Some("ewRemoteSensorDamp"),
-        291 => Some(
-            if mod_type.effect_ids.contains(&6425) || mod_type.name.contains("Guidance") {
-                "ewGuidanceDisrupt"
-            } else {
-                "ewTrackingDisrupt"
-            },
-        ),
-        379 => Some("ewTargetPaint"),
-        71 => Some("ewEnergyNeut"),
-        68 => Some("ewEnergyVampire"),
-        _ => None,
-    }
-}
+pub(crate) use crate::system_actor::tactical_ballpark_helpers::ewar_jamming_type;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_committed_ewar_and_system_wide_notifications(

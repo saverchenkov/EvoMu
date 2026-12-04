@@ -2,7 +2,7 @@
 
 use super::*;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
-use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
+use eve_destiny::{Ball, Ballpark, CombatState, MovementMode, SlimItemMeta};
 use eve_sde::{InvType, SdeRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};

@@ -628,14 +628,14 @@ pub(crate) fn step_cycles_with_reservations_collecting(
     };
     let mut destroyed_balls = Vec::new();
     let mut virtual_paste_used: HashMap<BallId, i32> = HashMap::new();
-    crate::services::tactical_modules::step_wubble_probes_and_debuffs(
+    super::tactical_ballpark_helpers::step_wubble_probes_and_debuffs(
         ballpark,
         sde_opt,
         db_opt,
         tactical,
         dt,
     );
-    crate::services::tactical_module_mechanics::step_interdiction_probes_lifetime(
+    super::tactical_ballpark_helpers::step_interdiction_probes_lifetime(
         ballpark,
         tactical,
         dt,
@@ -643,7 +643,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
 
     // Per-tick rack heat generation (`sum(heatAbsorbtionRateModifier)` * evaluated `heatGenerationMultiplier`)
     // and passive exponential dissipation (`feat:modules.overheat-rack-heat-generation`)
-    crate::services::tactical_module_mechanics::step_rack_heat_per_tick_collecting(
+    super::tactical_ballpark_helpers::step_rack_heat_per_tick_collecting(
         ship_rack_heat,
         active_module_cycles,
         sde_opt,
@@ -743,7 +743,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
     let mut auto_target_aggressors: HashMap<BallId, Vec<BallId>> = HashMap::new();
     for c in active_module_cycles.iter() {
         if let Some(tid) = c.target_id.filter(|&tid| tid != c.ship_id) {
-            if crate::services::mining_phased_autotarget::is_offensive_aggressor_cycle(c, sde_opt.as_deref()) {
+            if super::tactical_ballpark_helpers::is_offensive_aggressor_cycle(c, sde_opt.as_deref()) {
                 auto_target_aggressors.entry(tid).or_default().push(c.ship_id);
             }
         }
@@ -1152,7 +1152,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                 }
                 if let Some(cid) = cycle.owner_char_id {
                     if let Some(mt) = sde_opt.as_ref().and_then(|s| s.types.get(&cycle.module_type_id)) {
-                        if let Some(ewar_kind) = crate::services::inventory_fitting::fitting_ewar_capital::ewar_jamming_type(
+                        if let Some(ewar_kind) = super::tactical_ballpark_helpers::ewar_jamming_type(
                             mt,
                             cycle.ammo_type_id,
                             cycle.disables_target_mwd_mjd,
@@ -1185,7 +1185,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                 }
             }
             if cycle.is_overloaded {
-                crate::services::tactical_module_mechanics::apply_overheat_rack_and_damage_on_cycle_collecting(
+                super::tactical_ballpark_helpers::apply_overheat_rack_and_damage_on_cycle_collecting(
                     cycle,
                     ship_rack_heat,
                     sde_opt,
@@ -1551,7 +1551,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
         let is_lance = matches!(finished.effect_name.as_str(), "superWeaponLanceWarmup" | "superWeaponLanceBeam");
         if is_lance && finished.elapsed_s >= finished.duration_s {
             let prev_len = destroyed_balls.len();
-            crate::services::tactical_modules::fire_lance_warmup_in_ballpark(
+            super::tactical_ballpark_helpers::fire_lance_warmup_in_ballpark(
                 ballpark, &finished, sde_opt, db_opt, pending_cycle_actions, &mut destroyed_balls,
             );
             if let Some(outbox) = pending_destroyed_outbox {

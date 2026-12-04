@@ -520,7 +520,7 @@ fn apply_npc_ai_step_effects_in_actor(
         dmg_actions,
     );
     for &(_, dead_id, _) in &out.destroyed_balls {
-        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+        super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
             ctx.ballpark,
             &mut ctx.actor_st.tactical,
             dead_id,
@@ -683,7 +683,7 @@ fn execute_extended_npc_attack_in_actor(
             &mut homefront_damage_events,
         );
     for &(_, dead_id, _) in &destroyed_in_tick {
-        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+        super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
             ctx.ballpark,
             &mut ctx.actor_st.tactical,
             dead_id,
@@ -812,7 +812,7 @@ fn reconnect_live_ship_in_space_in_actor(
     }
     let mut started_return_warp = false;
     if req.pre_warp_eligible
-        && crate::services::space_nav_movement_guard::can_warp_in_ballpark(ctx.ballpark, ship_id)
+        && super::tactical_ballpark_helpers::can_warp_in_ballpark(ctx.ballpark, ship_id)
     {
         if let Some(orig_arr) = req.pre_warp_pos_opt {
             let orig_pos = DVec3::from_array(orig_arr);
@@ -917,7 +917,7 @@ fn spawn_reconnected_ship_in_space_in_actor(
 
     let mut started_return_warp = false;
     if pre_warp_eligible
-        && crate::services::space_nav_movement_guard::can_warp_in_ballpark(ctx.ballpark, ship_id)
+        && super::tactical_ballpark_helpers::can_warp_in_ballpark(ctx.ballpark, ship_id)
     {
         if let Some(orig_arr) = pre_warp_pos_opt {
             let orig_pos = DVec3::from_array(orig_arr);
@@ -1167,7 +1167,7 @@ pub(in crate::system_actor) fn remove_ball_in_actor(
     ball_id: BallId,
     preserve_own_db: bool,
 ) -> Option<Ball> {
-    crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+    super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
         ctx.ballpark,
         &mut ctx.actor_st.tactical,
         ball_id,
