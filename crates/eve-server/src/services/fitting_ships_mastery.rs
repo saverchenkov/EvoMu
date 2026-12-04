@@ -684,7 +684,7 @@ async fn handle_ship_eject_or_leave(
                 .into_bridge_rpc_error());
             }
         }
-        if crate::services::inventory_fitting::fitting_cyno_portal::is_ship_cyno_active(ctx, old_ship_id) {
+        if fitting_cyno_portal::is_ship_cyno_active(ctx, old_ship_id) {
             return Err(BridgeRpcError {
                 code: "CynosuralFieldActive".into(),
                 message: "Cannot eject from ship while a Cynosural Field Generator is active".into(),
@@ -1788,6 +1788,157 @@ fn handle_get_required_skill_levels(
     ]))
 }
 
+/// Loads persistent certificate state for `char_id` from `snap.node_graph_state.certificates`.
+pub fn load_certificate_state(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+) -> eve_db::CharacterCertificateState {
+    snap.node_graph_state
+        .certificates
+        .get(&char_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Derives certificate levels (`0..=5`) for a character from their trained skill levels and SDE.
+pub fn derive_certificate_levels(
+    ctx: &ServerContext,
+    char_id: i64,
+) -> HashMap<u32, u8> {
+    let trained_skills = ctx.character_skill_levels(char_id);
+    let mut cert_levels = HashMap::new();
+
+    if let Ok(bundle) = ctx.sde.load_certificates_and_masteries() {
+        for (&cid, cert) in &bundle.certificates {
+            if cert.skill_types.is_empty() {
+                continue;
+            }
+            let mut cert_level = 0u8;
+            for lvl in (1u8..=5u8).rev() {
+                let tier_idx = (lvl - 1) as usize;
+                let has_any_req = cert
+                    .skill_types
+                    .values()
+                    .any(|req_levels| req_levels[tier_idx] > 0);
+                let all_met = has_any_req
+                    && cert.skill_types.iter().all(|(&req_skill_id, req_levels)| {
+                        let req_lvl = req_levels[tier_idx];
+                        req_lvl == 0
+                            || trained_skills.get(&req_skill_id).copied().unwrap_or(0) >= req_lvl
+                    });
+                if all_met {
+                    cert_level = lvl;
+                    break;
+                }
+            }
+            if cert_level > 0 {
+                cert_levels.insert(cid, cert_level);
+            }
+        }
+    }
+
+    cert_levels
+}
+
+/// Derives ship mastery tier (`0..=5`) for `ship_type_id` from the character's derived certificate levels.
+pub fn derive_ship_mastery_level(
+    ctx: &ServerContext,
+    char_id: i64,
+    ship_type_id: u32,
+) -> u8 {
+    let Ok(bundle) = ctx.sde.load_certificates_and_masteries() else {
+        return 0;
+    };
+    let Some(levels) = bundle.masteries_by_ship_type.get(&ship_type_id) else {
+        return 0;
+    };
+    let cert_levels = derive_certificate_levels(ctx, char_id);
+    let mut mastery = 0u8;
+    for (idx, req_certs) in levels.iter().enumerate() {
+        let target_lvl = (idx as u8).saturating_add(1);
+        if req_certs.is_empty() {
+            break;
+        }
+        let all_met = req_certs
+            .iter()
+            .all(|cid| cert_levels.get(cid).copied().unwrap_or(0) >= target_lvl);
+        if all_met {
+            mastery = target_lvl;
+        } else {
+            break;
+        }
+    }
+    mastery
+}
+
+/// Returns `(certificate_ids, required_skills)` for `ship_type_id` at `req_mastery_level` (`1..=5`) from SDE.
+pub fn ship_mastery_tier_requirements(
+    ctx: &ServerContext,
+    ship_type_id: u32,
+    req_mastery_level: u8,
+) -> (Vec<u32>, Vec<(u32, u8)>) {
+    let tier_idx = (req_mastery_level.clamp(1, 5) - 1) as usize;
+    let Ok(bundle) = ctx.sde.load_certificates_and_masteries() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(cert_ids) = bundle
+        .masteries_by_ship_type
+        .get(&ship_type_id)
+        .and_then(|lvls| lvls.get(tier_idx))
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut req_map: std::collections::BTreeMap<u32, u8> = std::collections::BTreeMap::new();
+    for cid in cert_ids {
+        if let Some(cert) = bundle.certificates.get(cid) {
+            for (&sk_id, req_levels) in &cert.skill_types {
+                let req_lvl = req_levels[tier_idx];
+                if req_lvl > 0 {
+                    req_map
+                        .entry(sk_id)
+                        .and_modify(|cur| *cur = (*cur).max(req_lvl))
+                        .or_insert(req_lvl);
+                }
+            }
+        }
+    }
+    (cert_ids.clone(), req_map.into_iter().collect())
+}
+
+/// Builds the `GetMyCertificates` keyval payload for the active session character.
+pub fn get_my_certificates_pyrep(
+    ctx: &ServerContext,
+    session: &SessionState,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let mut cert_map = derive_certificate_levels(ctx, char_id);
+    if session.has_gm_role() {
+        ctx.db.with_snapshot(|snap| {
+            let state = load_certificate_state(snap, char_id);
+            for (cid, lvl) in state.certificates {
+                cert_map
+                    .entry(cid)
+                    .and_modify(|cur| *cur = (*cur).max(lvl))
+                    .or_insert(lvl);
+            }
+        });
+    }
+    let entries: Vec<(PyRep, PyRep)> = cert_map
+        .into_iter()
+        .map(|(cid, lvl)| (PyRep::Integer(cid as i64), PyRep::Integer(lvl as i64)))
+        .collect();
+    let flags_map = ctx.db.with_snapshot(|snap| load_certificate_state(snap, char_id).flags);
+    let flag_entries: Vec<(PyRep, PyRep)> = flags_map
+        .into_iter()
+        .map(|(cid, f)| (PyRep::Integer(cid as i64), PyRep::Integer(f as i64)))
+        .collect();
+    Ok(PyRep::keyval([
+        ("characterID", PyRep::Integer(char_id)),
+        ("certificates", PyRep::Dict(entries)),
+        ("certificateFlags", PyRep::Dict(flag_entries)),
+    ]))
+}
+
 fn handle_get_curr_char_mastery_level(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1802,7 +1953,7 @@ fn handle_get_curr_char_mastery_level(
     else {
         return Err(BridgeRpcError::user_error("InvalidShipTypeID"));
     };
-    let level = crate::services::character_certificates::derive_ship_mastery_level(ctx, char_id, ship_type_id);
+    let level = derive_ship_mastery_level(ctx, char_id, ship_type_id);
     Ok(PyRep::Integer(level as i64))
 }
 
@@ -1821,8 +1972,8 @@ fn handle_get_certificates_for_ship_by_mastery_level(
         return Err(BridgeRpcError::user_error("InvalidShipTypeID"));
     };
     let req_mastery_level = args.get(1).and_then(|a| a.as_i64()).unwrap_or(1).clamp(1, 5) as u8;
-    let (cids, _) = crate::services::character_certificates::ship_mastery_tier_requirements(ctx, ship_type_id, req_mastery_level);
-    let mastery_level = crate::services::character_certificates::derive_ship_mastery_level(ctx, char_id, ship_type_id);
+    let (cids, _) = ship_mastery_tier_requirements(ctx, ship_type_id, req_mastery_level);
+    let mastery_level = derive_ship_mastery_level(ctx, char_id, ship_type_id);
     Ok(PyRep::keyval([
         ("shipTypeID", PyRep::Integer(ship_type_id as i64)),
         ("masteryLevel", PyRep::Integer(mastery_level as i64)),
@@ -1846,8 +1997,8 @@ fn handle_get_skills_required_for_mastery_level(
         return Err(BridgeRpcError::user_error("InvalidShipTypeID"));
     };
     let req_mastery_level = args.get(1).and_then(|a| a.as_i64()).unwrap_or(1).clamp(1, 5) as u8;
-    let (_, req_skills) = crate::services::character_certificates::ship_mastery_tier_requirements(ctx, ship_type_id, req_mastery_level);
-    let mastery_level = crate::services::character_certificates::derive_ship_mastery_level(ctx, char_id, ship_type_id);
+    let (_, req_skills) = ship_mastery_tier_requirements(ctx, ship_type_id, req_mastery_level);
+    let mastery_level = derive_ship_mastery_level(ctx, char_id, ship_type_id);
     let skills_for_tier = req_skills.into_iter().map(|(sk, lvl)| (PyRep::Integer(sk as i64), PyRep::Integer(lvl as i64))).collect();
     Ok(PyRep::keyval([
         ("shipTypeID", PyRep::Integer(ship_type_id as i64)),
@@ -2464,7 +2615,7 @@ fn handle_get_my_certificates(
     ctx: &ServerContext,
     session: &SessionState,
 ) -> Result<PyRep, BridgeRpcError> {
-    crate::services::character_certificates::get_my_certificates_pyrep(ctx, session)
+    get_my_certificates_pyrep(ctx, session)
 }
 
 /// Builds the unmanned [`eve_destiny::SlimItemMeta`] (`char_id = None`) for a ship vacated via

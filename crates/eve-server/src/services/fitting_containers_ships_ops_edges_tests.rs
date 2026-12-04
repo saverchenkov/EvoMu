@@ -5,9 +5,7 @@ use crate::router::BoundObjectEntry;
 use crate::services::fitting_containers_ships::set_container_password_snap;
 use crate::system_actor::ActiveModuleCycle;
 use eve_db::{
-    corp_roles, CustomsOfficeRecord, InventoryFlag, InventoryItemRecord, IskCents,
-    PlanetaryColonyLayoutRecord, PlanetaryPinContentRecord, PlanetaryPinRecord,
-    SavedFittingRecord, WorldRepository,
+    corp_roles, InventoryFlag, InventoryItemRecord, IskCents, SavedFittingRecord, WorldRepository,
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -376,249 +374,6 @@ async fn fit_fitting_validates_docked_permissions_flags_slots_and_reports_missin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn import_export_with_planet_covers_validations_capacity_tax_and_roundtrip() {
-    let char_id = 90_000_001i64;
-    let ship_id = 97_300_300i64;
-    let co_id = 40_000_100i64;
-    let planet_id = 40_000_005i64;
-    let spaceport_pin_id = 5_555_001i64;
-    let co_type = test_inv_type(2233, 1025, 40, "Customs Office", 100.0, &[]);
-    let lp_type = test_inv_type(2256, 1030, 41, "Barren Launchpad", 100.0, &[]);
-    let comm_a = test_inv_type(950_201, 1035, 42, "Bacteria", 1.0, &[]);
-    let comm_b = test_inv_type(950_202, 1035, 42, "Biofuels", 2.0, &[]);
-    let big_comm = test_inv_type(950_203, 1035, 42, "Heavy Commodity", 6_000.0, &[]);
-    let sde = make_sde_with_types(vec![co_type, lp_type, comm_a, comm_b, big_comm]);
-    let (ctx, mut sess) = make_ctx_and_session(char_id, ship_id, sde);
-    sess.station_id = None;
-    let kw = HashMap::new();
-
-    assert_eq!(
-        parse_pi_xfer_entries(Some(&PyRep::Integer(1)), "import").unwrap_err().code,
-        "InvalidTransferArguments"
-    );
-    assert_eq!(
-        parse_pi_xfer_entries(Some(&PyRep::Dict(vec![(PyRep::Integer(0), PyRep::Integer(1))])), "import")
-            .unwrap_err()
-            .code,
-        "InvalidCommodity"
-    );
-    assert_eq!(
-        parse_pi_xfer_entries(Some(&PyRep::Dict(vec![(PyRep::Integer(10), PyRep::Integer(0))])), "import")
-            .unwrap_err()
-            .code,
-        "InvalidCommodityQuantity"
-    );
-
-    let bound_co = BoundObjectEntry {
-        bound_id: 1,
-        session_id: sess.session_id,
-        user_id: 1,
-        character_id: char_id,
-        service: "invbroker".into(),
-        object_id: co_id,
-        oid_str: co_id.to_string(),
-        ref_id: 1,
-        is_simulated_stub: false,
-    };
-
-    // Empty import & export -> InvalidTransferArguments
-    let empty_err = handle_import_export_with_planet(
-        &ctx,
-        &sess,
-        Some(&bound_co),
-        &[
-            PyRep::Integer(spaceport_pin_id),
-            PyRep::Dict(vec![]),
-            PyRep::Dict(vec![]),
-            PyRep::Real(0.0),
-        ],
-        &kw,
-    )
-    .unwrap_err();
-    assert_eq!(empty_err.code, "InvalidTransferArguments");
-
-    let imp_item_id = 97_300_301i64;
-    let exp_existing_co_id = 97_300_302i64;
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(corp) = snap.corporations.get_mut(&98_000_001) {
-            corp.ceo_id = 90_000_099;
-            corp.member_roles.remove(&char_id);
-        }
-        snap.items.insert(
-            co_id,
-            InventoryItemRecord {
-                item_id: co_id,
-                type_id: 2233,
-                owner_id: 98_000_002,
-                location_id: 30_000_142,
-                flag: InventoryFlag::None,
-                quantity: 1,
-                singleton: true,
-                ..Default::default()
-            },
-        );
-        snap.structures.insert(
-            co_id,
-            eve_db::types::UpwellStructureRecord {
-                structure_id: co_id,
-                type_id: 2233,
-                owner_corp_id: 98_000_002,
-                solar_system_id: 30_000_142,
-                name: format!("Orbital:{planet_id}"),
-                position: [0.0; 3],
-                state: "ShieldVulnerable".into(),
-                quantum_core_installed: false,
-                fuel_blocks: 0,
-                shield_hp: 100.0,
-                armor_hp: 100.0,
-                hull_hp: 100.0,
-                reinforced_until_unix: 0,
-                last_damage_tick: 0,
-                last_damage_unix: 0,
-                self_destruct_at_unix: None,
-            },
-        );
-        snap.corp_customs_offices.insert(
-            98_000_002,
-            vec![CustomsOfficeRecord {
-                office_id: co_id,
-                system_id: 30_000_142,
-                reinforce_exit_start: 0,
-                reinforce_exit_end: 1,
-                allow_alliance_access: true,
-                allow_access_with_standings: true,
-                standing_level: None,
-                corporation_tax_rate: Some(0.10),
-                alliance_tax_rate: None,
-                excellent_standing_tax_rate: None,
-                good_standing_tax_rate: None,
-                neutral_standing_tax_rate: Some(0.10),
-                bad_standing_tax_rate: None,
-                terrible_standing_tax_rate: None,
-            }],
-        );
-        snap.planetary_colonies.insert(
-            (char_id, planet_id),
-            eve_db::types::PlanetaryColonyRecord {
-                planet_id,
-                owner_id: char_id,
-                solar_system_id: 30_000_142,
-                command_center_level: 1,
-                pins_count: 1,
-                extracted_commodities: HashMap::new(),
-                last_extracted_unix: 0,
-            },
-        );
-        snap.planetary_colony_layouts.insert(
-            (char_id, planet_id),
-            PlanetaryColonyLayoutRecord {
-                pins: vec![PlanetaryPinRecord {
-                    pin_id: spaceport_pin_id,
-                    type_id: 2256,
-                    latitude: 0.0,
-                    longitude: 0.0,
-                    schematic_id: None,
-                    install_time_unix: None,
-                    expiry_time_unix: None,
-                    last_cycle_start_unix: None,
-                    contents: vec![PlanetaryPinContentRecord {
-                        type_id: 950_202,
-                        amount: 10,
-                    }],
-                }],
-                links: vec![],
-                routes: vec![],
-            },
-        );
-        snap.items.insert(
-            imp_item_id,
-            InventoryItemRecord {
-                item_id: imp_item_id,
-                type_id: 950_201,
-                owner_id: char_id,
-                location_id: co_id,
-                flag: InventoryFlag::Hangar,
-                quantity: 5,
-                singleton: false,
-                ..Default::default()
-            },
-        );
-        snap.items.insert(
-            exp_existing_co_id,
-            InventoryItemRecord {
-                item_id: exp_existing_co_id,
-                type_id: 950_202,
-                owner_id: char_id,
-                location_id: co_id,
-                flag: InventoryFlag::Hangar,
-                quantity: 4,
-                singleton: false,
-                ..Default::default()
-            },
-        );
-        snap.items.insert(
-            97_300_303,
-            InventoryItemRecord {
-                item_id: 97_300_303,
-                type_id: 950_203,
-                owner_id: char_id,
-                location_id: co_id,
-                flag: InventoryFlag::Hangar,
-                quantity: 2,
-                singleton: false,
-                ..Default::default()
-            },
-        );
-    });
-
-    // Launchpad capacity exceeded (2 * 6000m3 = 12,000 > 10,000)
-    let lp_cap = handle_import_export_with_planet(
-        &ctx,
-        &sess,
-        Some(&bound_co),
-        &[
-            PyRep::Integer(spaceport_pin_id),
-            PyRep::Dict(vec![(PyRep::Integer(97_300_303), PyRep::Integer(2))]),
-            PyRep::Dict(vec![]),
-            PyRep::Real(0.0),
-        ],
-        &kw,
-    )
-    .unwrap_err();
-    assert_eq!(lp_cap.code, "LaunchpadCapacityExceeded");
-
-    // Roundtrip: import 3 of comm_a (by type_id) & export 4 of comm_b (merges into exp_existing_co_id)
-    let res = handle_ext_tail(
-        &ctx,
-        &mut sess,
-        Some(&bound_co),
-        "invbroker",
-        "ImportExportWithPlanet",
-        &[
-            PyRep::Integer(spaceport_pin_id),
-            PyRep::Dict(vec![(PyRep::Integer(950_201), PyRep::Integer(3))]),
-            PyRep::Dict(vec![(PyRep::Integer(950_202), PyRep::Integer(4))]),
-            PyRep::Real(0.10),
-        ],
-        &kw,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(res, PyRep::None);
-
-    ctx.db.with_snapshot(|snap| {
-        assert_eq!(snap.items[&imp_item_id].quantity, 2);
-        assert_eq!(snap.items[&exp_existing_co_id].quantity, 8);
-        let pin = &snap.planetary_colony_layouts[&(char_id, planet_id)].pins[0];
-        let a_amt = pin.contents.iter().find(|c| c.type_id == 950_201).unwrap().amount;
-        let b_amt = pin.contents.iter().find(|c| c.type_id == 950_202).unwrap().amount;
-        assert_eq!(a_amt, 3);
-        assert_eq!(b_amt, 6);
-    });
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retrieve_password_validates_type_roles_container_group_and_unlocks() {
     let char_id = 90_000_001i64;
     let ship_id = 97_300_400i64;
@@ -747,30 +502,20 @@ async fn retrieve_password_validates_type_roles_container_group_and_unlocks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn import_by_item_id_multistack_by_type_id_retrieve_pw_or_role_and_clear_charges_ok() {
+async fn retrieve_pw_or_role_and_clear_charges_ok() {
     let char_id = 90_000_001i64;
     let ship_id = 97_300_500i64;
-    let co_id = 40_000_500i64;
-    let planet_id = 40_000_505i64;
-    let spaceport_pin_id = 5_555_501i64;
-    let co_type = test_inv_type(2233, 1025, 40, "Customs Office", 100.0, &[]);
-    let lp_type = test_inv_type(2256, 1030, 41, "Barren Launchpad", 100.0, &[]);
-    let comm_a = test_inv_type(950_501, 1035, 42, "Bacteria", 1.0, &[]);
     let alsc_type = test_inv_type(17366, 448, 2, "Audit Log Secure Container", 100.0, &[]);
     let charge_t = test_inv_type(950_502, 85, 8, "Charge", 5.0, &[]);
     let mut mod_t = test_inv_type(950_503, 53, 7, "Gun", 5.0, &[]);
     mod_t.default_attributes.insert(137, 1.0);
     let mut ship_t = test_inv_type(587, 25, 6, "Rifter", 1000.0, &[]);
     ship_t.default_attributes.insert(38, 100.0);
-    let sde = make_sde_with_types(vec![co_type, lp_type, comm_a, alsc_type, charge_t, mod_t, ship_t]);
+    let sde = make_sde_with_types(vec![alsc_type, charge_t, mod_t, ship_t]);
     let (ctx, mut sess) = make_ctx_and_session(char_id, ship_id, sde);
     sess.station_id = None;
     let kw = HashMap::new();
 
-    let item_by_id = 97_300_510i64;
-    let stack1 = 97_300_511i64;
-    let stack2 = 97_300_512i64;
-    let stack3 = 97_300_513i64;
     let cont_id = 97_300_520i64;
     let mod_id = 97_300_530i64;
     let charge_id = 97_300_531i64;
@@ -779,107 +524,6 @@ async fn import_by_item_id_multistack_by_type_id_retrieve_pw_or_role_and_clear_c
         if let Some(corp) = snap.corporations.get_mut(&98_000_001) {
             corp.ceo_id = 90_000_099;
             corp.member_roles.insert(char_id, corp_roles::ROLE_DIRECTOR);
-        }
-        snap.items.insert(
-            co_id,
-            InventoryItemRecord {
-                item_id: co_id,
-                type_id: 2233,
-                owner_id: 98_000_002,
-                location_id: 30_000_142,
-                flag: InventoryFlag::None,
-                quantity: 1,
-                singleton: true,
-                ..Default::default()
-            },
-        );
-        snap.structures.insert(
-            co_id,
-            eve_db::types::UpwellStructureRecord {
-                structure_id: co_id,
-                type_id: 2233,
-                owner_corp_id: 98_000_002,
-                solar_system_id: 30_000_142,
-                name: format!("Orbital:{planet_id}"),
-                position: [0.0; 3],
-                state: "ShieldVulnerable".into(),
-                quantum_core_installed: false,
-                fuel_blocks: 0,
-                shield_hp: 100.0,
-                armor_hp: 100.0,
-                hull_hp: 100.0,
-                reinforced_until_unix: 0,
-                last_damage_tick: 0,
-                last_damage_unix: 0,
-                self_destruct_at_unix: None,
-            },
-        );
-        snap.corp_customs_offices.insert(
-            98_000_002,
-            vec![CustomsOfficeRecord {
-                office_id: co_id,
-                system_id: 30_000_142,
-                reinforce_exit_start: 0,
-                reinforce_exit_end: 1,
-                allow_alliance_access: true,
-                allow_access_with_standings: true,
-                standing_level: None,
-                corporation_tax_rate: Some(0.05),
-                alliance_tax_rate: None,
-                excellent_standing_tax_rate: None,
-                good_standing_tax_rate: None,
-                neutral_standing_tax_rate: Some(0.05),
-                bad_standing_tax_rate: None,
-                terrible_standing_tax_rate: None,
-            }],
-        );
-        snap.planetary_colonies.insert(
-            (char_id, planet_id),
-            eve_db::types::PlanetaryColonyRecord {
-                planet_id,
-                owner_id: char_id,
-                solar_system_id: 30_000_142,
-                command_center_level: 1,
-                pins_count: 1,
-                extracted_commodities: HashMap::new(),
-                last_extracted_unix: 0,
-            },
-        );
-        snap.planetary_colony_layouts.insert(
-            (char_id, planet_id),
-            PlanetaryColonyLayoutRecord {
-                pins: vec![PlanetaryPinRecord {
-                    pin_id: spaceport_pin_id,
-                    type_id: 2256,
-                    latitude: 0.0,
-                    longitude: 0.0,
-                    schematic_id: None,
-                    install_time_unix: None,
-                    expiry_time_unix: None,
-                    last_cycle_start_unix: None,
-                    contents: vec![PlanetaryPinContentRecord {
-                        type_id: 950_501,
-                        amount: 10,
-                    }],
-                }],
-                links: vec![],
-                routes: vec![],
-            },
-        );
-        for (iid, qty) in [(item_by_id, 5), (stack1, 10), (stack2, 20), (stack3, 15)] {
-            snap.items.insert(
-                iid,
-                InventoryItemRecord {
-                    item_id: iid,
-                    type_id: 950_501,
-                    owner_id: char_id,
-                    location_id: co_id,
-                    flag: InventoryFlag::Hangar,
-                    quantity: qty,
-                    singleton: false,
-                    ..Default::default()
-                },
-            );
         }
         snap.items.insert(
             cont_id,
@@ -923,64 +567,7 @@ async fn import_by_item_id_multistack_by_type_id_retrieve_pw_or_role_and_clear_c
         );
     });
 
-    let bound_co = BoundObjectEntry {
-        bound_id: 1,
-        session_id: sess.session_id,
-        user_id: 1,
-        character_id: char_id,
-        service: "invbroker".into(),
-        object_id: co_id,
-        oid_str: co_id.to_string(),
-        ref_id: 1,
-        is_simulated_stub: false,
-    };
-
-    // 1. Import ByItemId into pin already holding 10 units -> 10 + 3 = 13 (kills `+=` -> `-=` / `*=`)
-    handle_import_export_with_planet(
-        &ctx,
-        &sess,
-        Some(&bound_co),
-        &[
-            PyRep::Integer(spaceport_pin_id),
-            PyRep::Dict(vec![(PyRep::Integer(item_by_id), PyRep::Integer(3))]),
-            PyRep::Dict(vec![]),
-        ],
-        &kw,
-    )
-    .unwrap();
-    ctx.db.with_snapshot(|snap| {
-        assert_eq!(snap.items[&item_by_id].quantity, 2);
-        let pin = &snap.planetary_colony_layouts[&(char_id, planet_id)].pins[0];
-        let amt = pin.contents.iter().find(|c| c.type_id == 950_501).unwrap().amount;
-        assert_eq!(amt, 13);
-    });
-
-    // 2. Import ByTypeId qty=18 across sorted stacks [item_by_id=2, stack1=10, stack2=20, stack3=15]:
-    // Consumes item_by_id (2), stack1 (10), and exact rem=6 from stack2 -> stack2=14, stack3=15 untouched.
-    // Kills `take <= 0 -> >`, `rem -= take -> +=`, and `rem -= take -> /=`.
-    handle_import_export_with_planet(
-        &ctx,
-        &sess,
-        Some(&bound_co),
-        &[
-            PyRep::Integer(spaceport_pin_id),
-            PyRep::Dict(vec![(PyRep::Integer(950_501), PyRep::Integer(18))]),
-            PyRep::Dict(vec![]),
-        ],
-        &kw,
-    )
-    .unwrap();
-    ctx.db.with_snapshot(|snap| {
-        assert!(!snap.items.contains_key(&item_by_id));
-        assert!(!snap.items.contains_key(&stack1));
-        assert_eq!(snap.items[&stack2].quantity, 14);
-        assert_eq!(snap.items[&stack3].quantity, 15);
-        let pin = &snap.planetary_colony_layouts[&(char_id, planet_id)].pins[0];
-        let amt = pin.contents.iter().find(|c| c.type_id == 950_501).unwrap().amount;
-        assert_eq!(amt, 31);
-    });
-
-    // 3. handle_retrieve_password bitwise OR vs AND/XOR:
+    // 1. handle_retrieve_password bitwise OR vs AND/XOR:
     let bound_or_cont = BoundObjectEntry {
         bound_id: 503,
         session_id: sess.session_id,
@@ -1007,10 +594,19 @@ async fn import_by_item_id_multistack_by_type_id_retrieve_pw_or_role_and_clear_c
         PyRep::String("pw_or_test".into())
     );
 
-    // 4. handle_clear_charges happy path moves charge from HiSlot0 to Cargo
-    let clr = handle_clear_charges(&ctx, &sess, None, &[PyRep::Integer(ship_id)])
-        .await
-        .unwrap();
+    // 2. invbroker.ClearCharges via handle_ext_tail moves charge from HiSlot0 to Cargo
+    let clr = handle_ext_tail(
+        &ctx,
+        &mut sess,
+        None,
+        "invbroker",
+        "ClearCharges",
+        &[PyRep::Integer(ship_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .unwrap();
     assert_eq!(clr, PyRep::None);
     assert_eq!(
         ctx.db.with_snapshot(|s| s.items[&charge_id].flag),

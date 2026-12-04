@@ -20,8 +20,56 @@ pub(crate) mod inventory_stacking_ops;
 pub(super) use inventory_stacking_ops::handle_stack_ops;
 use super::fitting_containers_ships::{
     edge_distance_in_space_snap, foreign_ship_deny_err, list_with_optional_ship_unlock,
-    verify_nested_unit_list_in_snap, verify_ship_proximity_in_snap,
+    verify_ship_proximity_in_snap,
 };
+
+pub(crate) fn verify_nested_unit_list_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    session: &SessionState,
+    char_id: i64,
+    bound_loc_id: i64,
+    supplied_pw_opt: Option<&str>,
+) -> Result<Option<i64>, BridgeRpcError> {
+    let Some(it) = snap.items.get(&bound_loc_id) else {
+        let msg = format!("Container {bound_loc_id} no longer exists");
+        return Err(BridgeRpcError::with_client_error(
+            "BoundObjectOwnershipViolation",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    };
+    if session.has_gm_role() {
+        return Ok(None);
+    }
+    if let Some((host_ship, _)) = super::inventory_bound::find_ship_bay_ancestor_in_snap(
+        ctx, snap, it.location_id, it.flag as u16,
+    ) {
+        if host_ship.owner_id != char_id {
+            let live_host_id = super::inventory_bound::check_foreign_ship_bay_ancestor_chain_in_snap(
+                ctx, snap, session, char_id, it.location_id, it.flag as u16, supplied_pw_opt, false,
+            )?;
+            if !verify_ship_proximity_in_snap(ctx, snap, session, char_id, host_ship, bound_loc_id, true)? {
+                let msg = format!("Character {char_id} lacks spatial access to container {bound_loc_id}'s host ship");
+                return Err(BridgeRpcError::with_client_error(
+                    "BoundObjectOwnershipViolation",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            }
+            return Ok(live_host_id);
+        }
+    }
+    if it.owner_id != char_id && it.owner_id != 0 {
+        let msg = format!("Character {char_id} lacks access to container {bound_loc_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "BoundObjectOwnershipViolation",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    }
+    Ok(None)
+}
 
 fn validate_multi_add_dest_flag(flag_u16: u16) -> Result<(), BridgeRpcError> {
     if matches!(flag_u16, 11..=34 | 89 | 92..=94 | 125..=132 | 164..=171) {

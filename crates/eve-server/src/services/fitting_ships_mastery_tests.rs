@@ -1034,13 +1034,43 @@ async fn ship_board_uses_surface_distance_for_large_titan_hull() {
     );
 }
 
+fn mastery_test_ctx_with_clock(ts: u64) -> ServerContext {
+    let clock = Arc::new(eve_db::VirtualServerClock::with_fixed_base(ts));
+    let ctx = ServerContext::new();
+    ctx.set_clock(clock);
+    ctx
+}
+
+fn mastery_clone_char_with(
+    snap: &eve_db::WorldStateSnapshot,
+    cid: i64,
+    name: &str,
+    corp_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+) -> eve_db::CharacterRecord {
+    let mut ch = snap
+        .characters
+        .values()
+        .next()
+        .expect("demo char seeded")
+        .clone();
+    ch.character_id = cid;
+    ch.user_id = cid as u64;
+    ch.name = name.to_string();
+    ch.corporation_id = corp_id;
+    ch.alliance_id = None;
+    ch.station_id = None;
+    ch.structure_id = None;
+    ch.solar_system_id = sys_id;
+    ch.active_ship_id = ship_id;
+    ch.balance = eve_db::IskCents::from_isk(100_000_000);
+    ch
+}
+
 #[tokio::test]
 async fn eject_in_space_missing_hull_ball_rejects_without_mutating_db_or_spawning_origin_pod() {
-    use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::{
-        clone_char_with, test_ctx_with_clock,
-    };
-
-    let ctx = test_ctx_with_clock(1_800_000_000);
+    let ctx = mastery_test_ctx_with_clock(1_800_000_000);
     let sys_id = 30_000_142_u32;
     let char_id = 9_850_001_i64;
     let corp_id = 98_600_850_i64;
@@ -1055,7 +1085,7 @@ async fn eject_in_space_missing_hull_ball_rejects_without_mutating_db_or_spawnin
         .unwrap_or(587);
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut ch = clone_char_with(snap, char_id, "Missing Ball Eject", corp_id, sys_id, ship_id);
+        let mut ch = mastery_clone_char_with(snap, char_id, "Missing Ball Eject", corp_id, sys_id, ship_id);
         ch.station_id = None;
         ch.structure_id = None;
         snap.characters.insert(char_id, ch);
@@ -1129,11 +1159,7 @@ async fn eject_in_space_missing_hull_ball_rejects_without_mutating_db_or_spawnin
 
 #[tokio::test]
 async fn active_cloak_and_invalid_args_reject_eject_cleanly_while_gate_cloak_allows() {
-    use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::{
-        clone_char_with, test_ctx_with_clock,
-    };
-
-    let ctx = test_ctx_with_clock(1_800_000_000);
+    let ctx = mastery_test_ctx_with_clock(1_800_000_000);
     let sys_id = 30_000_142_u32;
     let char_id = 9_860_001_i64;
     let corp_id = 98_600_860_i64;
@@ -1148,7 +1174,7 @@ async fn active_cloak_and_invalid_args_reject_eject_cleanly_while_gate_cloak_all
         .unwrap_or(587);
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut ch = clone_char_with(snap, char_id, "Cloak Eject", corp_id, sys_id, ship_id);
+        let mut ch = mastery_clone_char_with(snap, char_id, "Cloak Eject", corp_id, sys_id, ship_id);
         ch.station_id = None;
         ch.structure_id = None;
         snap.characters.insert(char_id, ch);
