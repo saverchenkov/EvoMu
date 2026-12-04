@@ -52,6 +52,9 @@ fn load_calendar_events_from_game_state(
     let mut merged = snap.calendar_events.as_inner().clone();
     if let Ok(s) = ctx.social_extras.lock() {
         for (&eid, ev) in &s.calendar_events {
+            // Preserve DB-authoritative soft-deletes (e.g. cancelled automated moon extraction events)
+            // even if `social_extras` previously hydrated an earlier non-deleted copy.
+            let db_deleted = merged.get(&eid).is_some_and(|db_ev| db_ev.is_deleted);
             merged.insert(
                 eid,
                 eve_db::CalendarEventRecord {
@@ -65,7 +68,7 @@ fn load_calendar_events_from_game_state(
                     description: ev.description.clone(),
                     scope: ev._scope.clone(),
                     responses: ev.responses.clone(),
-                    is_deleted: ev.is_deleted,
+                    is_deleted: ev.is_deleted || db_deleted,
                 },
             );
         }

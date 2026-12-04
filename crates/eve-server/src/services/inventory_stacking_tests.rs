@@ -5019,7 +5019,7 @@ async fn multi_add_and_auto_fit_enforce_alsc_lock_and_commit_logs_atomically() {
 #[test]
 fn bf_1180_list_nested_ship_bay_unlock_and_concurrent_acl_revocation_fail_closed() {
     use crate::services::inventory_fitting::fitting_containers_ships::{
-        verify_nested_unit_list_in_snap, ContainerConfig, ShipAccessConfig,
+        ContainerConfig, ShipAccessConfig,
     };
 
     let ctx = test_ctx();
@@ -5282,9 +5282,7 @@ async fn bf_1180_multi_add_and_move_enforce_foreign_corp_and_password_per_action
 
 #[test]
 fn bf_1180_undocked_caller_cannot_list_docked_foreign_ship_or_nested_bay() {
-    use crate::services::inventory_fitting::fitting_containers_ships::{
-        verify_nested_unit_list_in_snap, ShipAccessConfig,
-    };
+    use crate::services::inventory_fitting::fitting_containers_ships::ShipAccessConfig;
 
     let ctx = test_ctx();
     let owner_id = 92_880_011_i64;

@@ -637,25 +637,13 @@ pub async fn handle(
                 };
 
                 snap.moon_extractions.insert(structure_id, record);
-                Ok((structure_id, moon_id, start_time, arrival_time, decay_time, event_id, moon_ores, st_corp, arrival_ft, decay_mins, ev_title, ev_desc))
+                Ok((structure_id, moon_id, start_time, arrival_time, decay_time, event_id, moon_ores, st_corp, arrival_ft, decay_mins, ev_title))
             });
 
             match res {
-                Ok((s_id, m_id, st, arr, dec, ev_id, ores, st_corp, arrival_ft, decay_mins, ev_title, ev_desc)) => {
-                    {
-                        let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
-                        s.next_id = s.next_id.max(ev_id);
-                        s.calendar_events.insert(
-                            ev_id,
-                            crate::services::fleet_social::fleet_social_persistence::CalendarEventState {
-                                event_id: ev_id, owner_id: st_corp, creator_id: char_id,
-                                event_date_time: arrival_ft, duration: decay_mins, importance: 1,
-                                title: ev_title.clone(), description: ev_desc,
-                                _scope: "Automated".into(), responses: HashMap::new(), is_deleted: false,
-                            },
-                        );
-                    }
-                    crate::services::fleet_social::persist_social_state(ctx);
+                Ok((s_id, m_id, st, arr, dec, ev_id, ores, st_corp, arrival_ft, decay_mins, ev_title)) => {
+                    // Calendar event is persisted atomically in `snap.calendar_events` above;
+                    // `calendarMgr` and ESI calendar routes merge directly from DB without cross-layer social writes.
                     ctx.emit_typed(
                         NotificationTarget::Corporation(st_corp),
                         crate::router::notify_registry::OnNewCalendarEvent {
@@ -768,10 +756,8 @@ pub async fn handle(
 
             match res {
                 Ok((ev_id, caller_corp, arrival_ft)) => {
-                    if let Some(cev) = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner()).calendar_events.get_mut(&ev_id) {
-                        cev.is_deleted = true;
-                    }
-                    crate::services::fleet_social::persist_social_state(ctx);
+                    // Soft-deletion is persisted atomically in `snap.calendar_events` above;
+                    // `calendarMgr` and ESI calendar routes propagate DB `is_deleted` when reading.
                     ctx.emit_typed(
                         NotificationTarget::Corporation(caller_corp),
                         crate::router::notify_registry::OnRemoveCalendarEvent {

@@ -471,3 +471,102 @@ fn dispatch_calendar_list_detail_put_and_attendees_branches() {
     assert_eq!(list_filtered.status_code, 200);
     assert!(!body(&list_filtered).as_array().unwrap().is_empty());
 }
+
+#[test]
+fn load_calendar_events_preserves_db_soft_delete_over_stale_social_extras_cache() {
+    let ctx = ServerContext::with_sde_and_repository(
+        std::sync::Arc::new(eve_sde::SdeRegistry::with_canonical_seed()),
+        std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed()),
+    );
+    let char_id = 90_000_001i64;
+    let ev_id = 88_001i64;
+    let future_ft = (1_800_000_000i64 + 11_644_473_600) * 10_000_000;
+
+    // Simulate a moon extraction calendar event previously hydrated into `social_extras`
+    // and then soft-deleted atomically in `snap.calendar_events` by `CancelExtraction`.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.calendar_events.insert(
+            ev_id,
+            eve_db::CalendarEventRecord {
+                event_id: ev_id,
+                owner_id: char_id,
+                creator_id: char_id,
+                event_date_time: future_ft,
+                duration: 2880,
+                importance: 1,
+                title: "Moon Extraction Ready".to_string(),
+                description: "Cancelled extraction".to_string(),
+                scope: "Automated".to_string(),
+                responses: HashMap::new(),
+                is_deleted: true,
+            },
+        );
+    });
+    {
+        let mut s = ctx.social_extras.lock().unwrap();
+        s.calendar_events.insert(
+            ev_id,
+            crate::services::fleet_social::fleet_social_persistence::CalendarEventState {
+                event_id: ev_id,
+                owner_id: char_id,
+                creator_id: char_id,
+                event_date_time: future_ft,
+                duration: 2880,
+                importance: 1,
+                title: "Moon Extraction Ready".to_string(),
+                description: "Stale cached copy".to_string(),
+                _scope: "Automated".to_string(),
+                responses: HashMap::new(),
+                is_deleted: false,
+            },
+        );
+    }
+
+    let empty_q = HashMap::new();
+    let p_char = params(&[("character_id", &char_id.to_string())]);
+    let p_ev = params(&[
+        ("character_id", &char_id.to_string()),
+        ("event_id", &ev_id.to_string()),
+    ]);
+
+    let list_res = dispatch_char_calendar_route(
+        &ctx,
+        "GET",
+        "/characters/{character_id}/calendar",
+        &p_char,
+        &empty_q,
+        b"",
+    )
+    .unwrap();
+    assert_eq!(list_res.status_code, 200);
+    assert!(
+        !body(&list_res)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["event_id"] == ev_id),
+        "DB soft-deleted event must not leak from stale social_extras cache into GET /calendar"
+    );
+
+    let detail_res = dispatch_char_calendar_route(
+        &ctx,
+        "GET",
+        "/characters/{character_id}/calendar/{event_id}",
+        &p_ev,
+        &empty_q,
+        b"",
+    )
+    .unwrap();
+    assert_eq!(detail_res.status_code, 404);
+
+    let put_res = dispatch_char_calendar_route(
+        &ctx,
+        "PUT",
+        "/characters/{character_id}/calendar/{event_id}",
+        &p_ev,
+        &empty_q,
+        br#"{"response":"accepted"}"#,
+    )
+    .unwrap();
+    assert_eq!(put_res.status_code, 404);
+}

@@ -1931,6 +1931,670 @@ pub(crate) fn handle_pi_orbitals_fault(
     }
 }
 
+fn parse_pi_xfer_entries(
+    rep: Option<&PyRep>,
+    field_name: &str,
+) -> Result<BTreeMap<i64, u64>, BridgeRpcError> {
+    let mut out = BTreeMap::new();
+    match rep {
+        None | Some(PyRep::None) => Ok(out),
+        Some(PyRep::Dict(entries)) => {
+            for (k, v) in entries {
+                let key = k.as_i64().filter(|&id| id > 0).ok_or_else(|| {
+                    BridgeRpcError::new(
+                        "InvalidCommodity",
+                        format!("{field_name} keys must be positive integer item/type IDs"),
+                    )
+                })?;
+                let qty = v.as_i64().filter(|&q| q > 0).ok_or_else(|| {
+                    BridgeRpcError::new(
+                        "InvalidCommodityQuantity",
+                        format!("{field_name} quantities must be positive integers"),
+                    )
+                })?;
+                let slot = out.entry(key).or_insert(0);
+                *slot = slot.checked_add(qty as u64).ok_or_else(|| {
+                    BridgeRpcError::new(
+                        "InvalidCommodityQuantity",
+                        format!("{field_name} quantity overflow"),
+                    )
+                })?;
+            }
+            Ok(out)
+        }
+        Some(PyRep::KeyVal(entries)) => {
+            for (k, v) in entries {
+                let key = k.parse::<i64>().ok().filter(|&id| id > 0).ok_or_else(|| {
+                    BridgeRpcError::new(
+                        "InvalidCommodity",
+                        format!("{field_name} keys must be positive integer item/type IDs"),
+                    )
+                })?;
+                let qty = v.as_i64().filter(|&q| q > 0).ok_or_else(|| {
+                    BridgeRpcError::new(
+                        "InvalidCommodityQuantity",
+                        format!("{field_name} quantities must be positive integers"),
+                    )
+                })?;
+                let slot = out.entry(key).or_insert(0);
+                *slot = slot.checked_add(qty as u64).ok_or_else(|| {
+                    BridgeRpcError::new(
+                        "InvalidCommodityQuantity",
+                        format!("{field_name} quantity overflow"),
+                    )
+                })?;
+            }
+            Ok(out)
+        }
+        _ => Err(BridgeRpcError::new(
+            "InvalidTransferArguments",
+            format!("{field_name} must be a dict or None"),
+        )),
+    }
+}
+
+struct PlannedPocoImports {
+    consumptions: Vec<(i64, i32)>,
+    pin_additions: Vec<(TypeId, u64)>,
+    total_vol_m3: f64,
+    total_base_isk: f64,
+}
+
+fn is_in_poco_or_ship_import_location(
+    it: &InventoryItemRecord,
+    customs_office_loc_id: i64,
+    planet_id: i64,
+    orbital_id_opt: Option<i64>,
+    ship_id_opt: Option<i64>,
+) -> bool {
+    let in_poco_hangar = (it.location_id == customs_office_loc_id
+        || it.location_id == planet_id
+        || orbital_id_opt.is_some_and(|oid| it.location_id == oid))
+        && it.flag == InventoryFlag::Hangar;
+    let in_ship_cargo = ship_id_opt.is_some_and(|sid| it.location_id == sid)
+        && matches!(
+            it.flag,
+            InventoryFlag::Cargo | InventoryFlag::SpecializedPlanetaryCommoditiesHold
+        );
+    in_poco_hangar || in_ship_cargo
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_poco_import_transfers(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    import_map: &BTreeMap<i64, u64>,
+    customs_office_loc_id: i64,
+    planet_id: i64,
+    orbital_id_opt: Option<i64>,
+    ship_id_opt: Option<i64>,
+    commodity_opts: &eve_db::ConsumeExactOptions,
+) -> Result<PlannedPocoImports, BridgeRpcError> {
+    let mut consumptions = Vec::new();
+    let mut pin_additions = Vec::with_capacity(import_map.len());
+    let mut reserved_by_item: HashMap<i64, i32> = HashMap::new();
+    let mut total_vol_m3 = 0.0_f64;
+    let mut total_base_isk = 0.0_f64;
+
+    for (&key_id, &qty) in import_map {
+        let qty_i32 = i32::try_from(qty).map_err(|_| {
+            BridgeRpcError::new(
+                "InvalidCommodityQuantity",
+                format!("Import quantity {qty} overflows i32"),
+            )
+        })?;
+        let tid = if let Some(item) = snap.items.get(&key_id) {
+            if item.owner_id != char_id {
+                return Err(BridgeRpcError::new(
+                    "ItemNotFound",
+                    format!("Import item {key_id} not found or not owned"),
+                ));
+            }
+            ensure_valid_pi_commodity_type(&ctx.sde, item.type_id)?;
+            if item.flag == InventoryFlag::Locked
+                || snap.is_item_or_ancestor_locked_or_impounded(item.item_id)
+            {
+                return Err(BridgeRpcError::new(
+                    "ItemLocked",
+                    format!("Import item {key_id} is locked"),
+                ));
+            }
+            if !is_in_poco_or_ship_import_location(
+                item,
+                customs_office_loc_id,
+                planet_id,
+                orbital_id_opt,
+                ship_id_opt,
+            ) {
+                return Err(BridgeRpcError::new(
+                    "ColocationRequired",
+                    format!(
+                        "Import item {key_id} must be in customs office hangar or active ship cargo"
+                    ),
+                ));
+            }
+            snap.validate_item_for_consumption(item, commodity_opts)
+                .map_err(|err| {
+                    BridgeRpcError::new(
+                        "InvalidCommodityItemState",
+                        format!("Import item {key_id} cannot be imported ({err})"),
+                    )
+                })?;
+            let reserved = reserved_by_item.get(&key_id).copied().unwrap_or(0);
+            let remaining_avail =
+                u64::try_from(item.quantity.saturating_sub(reserved)).unwrap_or(0);
+            if remaining_avail < qty {
+                return Err(BridgeRpcError::new(
+                    "InsufficientCommodityQuantity",
+                    format!(
+                        "Import item {key_id} has quantity {remaining_avail}, cannot import {qty}"
+                    ),
+                ));
+            }
+            reserved_by_item.insert(key_id, reserved.saturating_add(qty_i32));
+            consumptions.push((key_id, qty_i32));
+            pin_additions.push((item.type_id, qty));
+            item.type_id
+        } else {
+            let Some(tid) = u32::try_from(key_id)
+                .ok()
+                .filter(|&t| ctx.sde.types.contains_key(&t) || is_valid_pi_commodity_type(&ctx.sde, t))
+            else {
+                return Err(BridgeRpcError::new(
+                    "ItemNotFound",
+                    format!("Import commodity/item {key_id} not found"),
+                ));
+            };
+            ensure_valid_pi_commodity_type(&ctx.sde, tid)?;
+
+            let mut matching_ids: Vec<i64> = Vec::new();
+            let mut first_locked_id: Option<i64> = None;
+            let mut first_invalid_state_err: Option<String> = None;
+            for it in snap.items.items_owned_by(char_id) {
+                if it.type_id != tid
+                    || it.quantity <= 0
+                    || !is_in_poco_or_ship_import_location(
+                        it,
+                        customs_office_loc_id,
+                        planet_id,
+                        orbital_id_opt,
+                        ship_id_opt,
+                    )
+                {
+                    continue;
+                }
+                if it.flag == InventoryFlag::Locked
+                    || snap.is_item_or_ancestor_locked_or_impounded(it.item_id)
+                {
+                    if first_locked_id.is_none() {
+                        first_locked_id = Some(it.item_id);
+                    }
+                    continue;
+                }
+                if let Err(err) = snap.validate_item_for_consumption(it, commodity_opts) {
+                    if first_invalid_state_err.is_none() {
+                        first_invalid_state_err = Some(err.to_string());
+                    }
+                    continue;
+                }
+                matching_ids.push(it.item_id);
+            }
+            matching_ids.sort();
+
+            let avail_u128: u128 = matching_ids
+                .iter()
+                .filter_map(|iid| snap.items.get(iid))
+                .filter_map(|it| {
+                    let res = reserved_by_item.get(&it.item_id).copied().unwrap_or(0);
+                    u64::try_from(it.quantity.saturating_sub(res)).ok()
+                })
+                .map(u128::from)
+                .sum();
+            if avail_u128 < u128::from(qty) {
+                if let Some(reason) = first_invalid_state_err {
+                    return Err(BridgeRpcError::new(
+                        "InvalidCommodityItemState",
+                        format!(
+                            "Commodity type {tid} cannot be imported because matching items are non-stackable, locked, or modified ({reason})"
+                        ),
+                    ));
+                }
+                if let Some(locked_id) = first_locked_id {
+                    return Err(BridgeRpcError::new(
+                        "ItemLocked",
+                        format!("Commodity type {tid} stack {locked_id} is locked"),
+                    ));
+                }
+                if avail_u128 == 0 {
+                    return Err(BridgeRpcError::new(
+                        "ItemNotFound",
+                        format!(
+                            "Commodity type {tid} not found in customs office hangar or ship cargo"
+                        ),
+                    ));
+                }
+                return Err(BridgeRpcError::new(
+                    "InsufficientCommodityQuantity",
+                    format!(
+                        "Available quantity ({avail_u128}) of type {tid} is less than import quantity ({qty})"
+                    ),
+                ));
+            }
+
+            let mut rem = qty;
+            for iid in matching_ids {
+                if rem == 0 {
+                    break;
+                }
+                let Some(it) = snap.items.get(&iid) else {
+                    continue;
+                };
+                let res = reserved_by_item.get(&iid).copied().unwrap_or(0);
+                let avail_i32 = it.quantity.saturating_sub(res);
+                let Ok(avail_u64) = u64::try_from(avail_i32) else {
+                    continue;
+                };
+                let take_u64 = avail_u64.min(rem);
+                if take_u64 == 0 {
+                    continue;
+                }
+                let take_i32 = i32::try_from(take_u64).map_err(|_| {
+                    BridgeRpcError::new(
+                        "InvalidCommodityQuantity",
+                        format!("Import quantity {take_u64} overflows i32"),
+                    )
+                })?;
+                reserved_by_item.insert(iid, res.saturating_add(take_i32));
+                consumptions.push((iid, take_i32));
+                rem -= take_u64;
+            }
+            if rem > 0 {
+                return Err(BridgeRpcError::new(
+                    "InsufficientCommodityQuantity",
+                    format!("Unable to allocate {qty} units of commodity type {tid}"),
+                ));
+            }
+            pin_additions.push((tid, qty));
+            tid
+        };
+
+        let unit_vol = ctx
+            .sde
+            .types
+            .get(&tid)
+            .map(|t| t.volume.max(0.005))
+            .unwrap_or(0.38);
+        total_vol_m3 += unit_vol * (qty as f64);
+        total_base_isk += pi_commodity_tier_base_cost(&ctx.sde, tid) * (qty as f64);
+    }
+
+    Ok(PlannedPocoImports {
+        consumptions,
+        pin_additions,
+        total_vol_m3,
+        total_base_isk,
+    })
+}
+
+/// Handles `invbroker.ImportExportWithPlanet` customs office planetary commodity transfers.
+pub(crate) fn handle_import_export_with_planet(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+
+    let (co_id_opt, spaceport_pin_id, import_rep, export_rep) = match args {
+        [a0, a1, a2, rest @ ..]
+            if a0.as_i64().is_some()
+                && a1.as_i64().is_some()
+                && matches!(a2, PyRep::Dict(_) | PyRep::KeyVal(_) | PyRep::None) =>
+        {
+            (
+                a0.as_i64(),
+                a1.as_i64().unwrap_or(0),
+                Some(a2),
+                rest.first(),
+            )
+        }
+        _ => {
+            let (arg0, arg1, arg2) = match args {
+                [a0, a1, a2, ..] => (Some(a0), Some(a1), Some(a2)),
+                [a0, a1] => (Some(a0), Some(a1), None),
+                [a0] => (Some(a0), None, None),
+                [] => (None, None, None),
+            };
+            (
+                bound_entry
+                    .map(|b| b.object_id)
+                    .or_else(|| kwargs.get("customsOfficeID").and_then(|v| v.as_i64())),
+                arg0.and_then(|a| a.as_i64())
+                    .or_else(|| kwargs.get("spaceportPinID").and_then(|v| v.as_i64()))
+                    .unwrap_or(0),
+                arg1.or_else(|| kwargs.get("importData")),
+                arg2.or_else(|| kwargs.get("exportData")),
+            )
+        }
+    };
+
+    if spaceport_pin_id <= 0 {
+        return Err(BridgeRpcError::new(
+            "PinNotFound",
+            "ImportExportWithPlanet requires a valid spaceportPinID",
+        ));
+    }
+
+    let import_map = parse_pi_xfer_entries(import_rep, "importData")?;
+    let export_map = parse_pi_xfer_entries(export_rep, "exportData")?;
+    if import_map.is_empty() && export_map.is_empty() {
+        return Err(BridgeRpcError::new(
+            "InvalidTransferArguments",
+            "ImportExportWithPlanet requires non-empty importData or exportData",
+        ));
+    }
+
+    let current_sys_id = session.solar_system_id;
+    let ship_id_opt = session.ship_id;
+    let notify_loc_id = ctx.db.try_with_mut_snapshot(|snap| -> Result<i64, BridgeRpcError> {
+        let (orbital_id_opt, planet_id) = if let Some(raw_co_id) = co_id_opt {
+            let (orb_opt, pid) = resolve_orbital_and_planet(snap, raw_co_id);
+            if snap.planetary_colonies.contains_key(&(char_id, pid)) {
+                (orb_opt, pid)
+            } else {
+                // If bound to a customs office structure whose name is not `Orbital:<pid>`,
+                // try locating the caller's colony containing `spaceport_pin_id` on that planet or system.
+                let found_pid = snap
+                    .planetary_colonies
+                    .iter()
+                    .find(|&(&(cid, _), col)| {
+                        cid == char_id
+                            && load_pi_network(snap, char_id, col.planet_id, col.command_center_level)
+                                .pins
+                                .iter()
+                                .any(|p| p.pin_id == spaceport_pin_id)
+                    })
+                    .map(|(&(_, pid), _)| pid);
+                let Some(matched_pid) = found_pid else {
+                    return Err(BridgeRpcError::new(
+                        "ColonyNotFound",
+                        format!(
+                            "No planetary colony found for character {char_id} matching customs office {raw_co_id}"
+                        ),
+                    ));
+                };
+                if orb_opt.is_none()
+                    && !snap.structures.get(&raw_co_id).is_some_and(|st| {
+                        snap.planetary_colonies
+                            .get(&(char_id, matched_pid))
+                            .is_some_and(|c| c.solar_system_id == st.solar_system_id)
+                    })
+                    && raw_co_id != matched_pid
+                {
+                    return Err(BridgeRpcError::new(
+                        "InvalidCustomsOffice",
+                        format!(
+                            "Object {raw_co_id} is not a customs office for planet {matched_pid}"
+                        ),
+                    ));
+                }
+                (
+                    orb_opt.or_else(|| snap.structures.contains_key(&raw_co_id).then_some(raw_co_id)),
+                    matched_pid,
+                )
+            }
+        } else {
+            let found_pid = snap
+                .planetary_colonies
+                .iter()
+                .find(|&(&(cid, _), col)| {
+                    cid == char_id
+                        && load_pi_network(snap, char_id, col.planet_id, col.command_center_level)
+                            .pins
+                            .iter()
+                            .any(|p| p.pin_id == spaceport_pin_id)
+                })
+                .map(|(&(_, pid), _)| pid)
+                .ok_or_else(|| {
+                    BridgeRpcError::new(
+                        "ColonyNotFound",
+                        format!(
+                            "No planetary colony found for character {char_id} and spaceport pin {spaceport_pin_id}"
+                        ),
+                    )
+                })?;
+            resolve_orbital_and_planet(snap, found_pid)
+        };
+
+        let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
+            return Err(BridgeRpcError::new(
+                "ColonyNotFound",
+                format!("No colony found for character {char_id} on planet {planet_id}"),
+            ));
+        };
+        if current_sys_id != Some(col.solar_system_id) {
+            return Err(BridgeRpcError::new(
+                "ColonyNotInCurrentSystem",
+                format!(
+                    "Planetary colony {planet_id} is in solar system {}, not {:?}",
+                    col.solar_system_id, current_sys_id
+                ),
+            ));
+        }
+
+        let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
+        let pin_idx = net
+            .pins
+            .iter()
+            .position(|p| p.pin_id == spaceport_pin_id)
+            .ok_or_else(|| {
+                BridgeRpcError::new(
+                    "PinNotFound",
+                    format!("Spaceport pin {spaceport_pin_id} not found on planet {planet_id}"),
+                )
+            })?;
+        if !is_launchpad_pin(&ctx.sde, net.pins[pin_idx].type_id) {
+            return Err(BridgeRpcError::new(
+                "InvalidPinTypeForLaunch",
+                format!(
+                    "Pin {spaceport_pin_id} (type {}) is not a planetary launchpad/spaceport",
+                    net.pins[pin_idx].type_id
+                ),
+            ));
+        }
+
+        let customs_office_loc_id = orbital_id_opt.unwrap_or(planet_id);
+        let commodity_opts = eve_db::ConsumeExactOptions {
+            active_ship_id: ship_id_opt,
+            ..eve_db::ConsumeExactOptions::for_character_commodity(char_id)
+        };
+        let planned_imports = plan_poco_import_transfers(
+            ctx,
+            snap,
+            char_id,
+            &import_map,
+            customs_office_loc_id,
+            planet_id,
+            orbital_id_opt,
+            ship_id_opt,
+            &commodity_opts,
+        )?;
+        let import_vol_m3 = planned_imports.total_vol_m3;
+        let import_base_isk = planned_imports.total_base_isk;
+
+        // Plan & validate exports (`type_id -> qty`)
+        let mut planned_exports: Vec<(TypeId, u64, i32)> = Vec::with_capacity(export_map.len());
+        let mut export_vol_m3 = 0.0_f64;
+        let mut export_base_isk = 0.0_f64;
+        for (&tid_raw, &qty) in &export_map {
+            let tid = u32::try_from(tid_raw).map_err(|_| {
+                BridgeRpcError::new(
+                    "InvalidCommodity",
+                    format!("Unknown commodity typeID {tid_raw}"),
+                )
+            })?;
+            ensure_valid_pi_commodity_type(&ctx.sde, tid)?;
+            let qty_i32 = i32::try_from(qty).map_err(|_| {
+                BridgeRpcError::new(
+                    "InvalidCommodityQuantity",
+                    format!("Export quantity {qty} overflows i32"),
+                )
+            })?;
+            let avail = net.pins[pin_idx].contents.get(&tid).copied().unwrap_or(0);
+            if avail < qty {
+                return Err(BridgeRpcError::new(
+                    "InsufficientCommoditiesForRouting",
+                    format!(
+                        "Spaceport pin {spaceport_pin_id} has {avail} of type {tid}, cannot export {qty}"
+                    ),
+                ));
+            }
+            let unit_vol = ctx
+                .sde
+                .types
+                .get(&tid)
+                .map(|t| t.volume.max(0.005))
+                .unwrap_or(0.38);
+            export_vol_m3 += unit_vol * (qty as f64);
+            export_base_isk += pi_commodity_tier_base_cost(&ctx.sde, tid) * (qty as f64);
+            planned_exports.push((tid, qty, qty_i32));
+        }
+
+        // Capacity validation: launchpad (10,000 m3) and customs office hangar (35,000 m3)
+        let pin_cap_m3 = pin_storage_capacity_m3(&ctx.sde, net.pins[pin_idx].type_id);
+        let pin_cur_vol = pin_contents_volume_m3(&ctx.sde, &net.pins[pin_idx]);
+        if import_vol_m3 > 0.0
+            && (pin_cur_vol - export_vol_m3).max(0.0) + import_vol_m3 > pin_cap_m3 + 1e-6
+        {
+            return Err(BridgeRpcError::new(
+                "LaunchpadCapacityExceeded",
+                format!(
+                    "Cannot import {import_vol_m3:.1} m3 into spaceport {spaceport_pin_id} (capacity {pin_cap_m3:.0} m3)"
+                ),
+            ));
+        }
+        if export_vol_m3 > 0.0 {
+            let mut co_locs = vec![customs_office_loc_id];
+            if planet_id != customs_office_loc_id {
+                co_locs.push(planet_id);
+            }
+            if let Some(oid) = orbital_id_opt {
+                if oid != customs_office_loc_id && oid != planet_id {
+                    co_locs.push(oid);
+                }
+            }
+            let mut co_cur_vol = 0.0_f64;
+            for loc in co_locs {
+                for it in snap
+                    .items
+                    .items_in_location_with_flag(loc, InventoryFlag::Hangar)
+                {
+                    if it.owner_id == char_id {
+                        let v = ctx
+                            .sde
+                            .types
+                            .get(&it.type_id)
+                            .map(|t| t.volume)
+                            .unwrap_or(0.38);
+                        co_cur_vol += v * (it.quantity.max(0) as f64);
+                    }
+                }
+            }
+            const CUSTOMS_OFFICE_CAPACITY_M3: f64 = 35_000.0;
+            if (co_cur_vol - import_vol_m3).max(0.0) + export_vol_m3
+                > CUSTOMS_OFFICE_CAPACITY_M3 + 1e-6
+            {
+                return Err(BridgeRpcError::new(
+                    "CustomsOfficeCapacityExceeded",
+                    format!(
+                        "Cannot export {export_vol_m3:.1} m3 to customs office {customs_office_loc_id} (capacity {CUSTOMS_OFFICE_CAPACITY_M3:.0} m3)"
+                    ),
+                ));
+            }
+        }
+
+        // Pre-validate POCO access and tax affordability read-only before mutating any state.
+        let prepared_tax = prepare_poco_commodity_tax(
+            ctx,
+            snap,
+            char_id,
+            planet_id,
+            col.solar_system_id,
+            0.5 * import_base_isk + export_base_isk,
+            1.0,
+            "import/export",
+        )?;
+
+        // Apply import consumptions atomically (propagate errors so tx rolls back).
+        for (iid, take_i32) in planned_imports.consumptions {
+            snap.consume_exact_item_quantity(iid, take_i32, commodity_opts)
+                .map_err(|err| {
+                    BridgeRpcError::new(
+                        "InvalidCommodityItemState",
+                        format!("Failed to consume import commodity item {iid}: {err}"),
+                    )
+                })?;
+        }
+        for (tid, qty) in planned_imports.pin_additions {
+            let entry = net.pins[pin_idx].contents.entry(tid).or_insert(0);
+            *entry = entry.checked_add(qty).ok_or_else(|| {
+                BridgeRpcError::new(
+                    "InvalidCommodityQuantity",
+                    format!("Launchpad commodity quantity overflow for type {tid}"),
+                )
+            })?;
+        }
+
+        // Apply export deductions & customs office hangar spawns/merges into clean commodity stacks only.
+        for (tid, qty, qty_i32) in planned_exports {
+            if let Some(cnt) = net.pins[pin_idx].contents.get_mut(&tid) {
+                if *cnt <= qty {
+                    net.pins[pin_idx].contents.remove(&tid);
+                } else {
+                    *cnt -= qty;
+                }
+            }
+            snap.mint_inventory_item_in_snap(eve_db::MintItemSpec {
+                type_id: tid,
+                owner_id: char_id,
+                location_id: customs_office_loc_id,
+                flag: InventoryFlag::Hangar,
+                quantity: qty_i32,
+                singleton: false,
+                is_blueprint_copy: false,
+                blueprint_runs_remaining: None,
+                merge_existing_stack: true,
+            })
+            .map_err(|err| {
+                BridgeRpcError::new(
+                    "InvalidCommodityQuantity",
+                    format!("Export quantity {qty_i32} failed for customs office {customs_office_loc_id}: {err}"),
+                )
+            })?;
+        }
+
+        commit_poco_commodity_tax(
+            snap,
+            char_id,
+            planet_id,
+            prepared_tax,
+            format!("POCO import/export tax on planet {planet_id}"),
+            "import/export",
+        )?;
+        save_pi_network(snap, char_id, planet_id, &net);
+        Ok(customs_office_loc_id)
+    })?;
+
+    crate::services::notify_emitters_fleet_combat::emit_invalidate_cache_for_locations(
+        ctx,
+        crate::router::NotificationTarget::Character(char_id),
+        &[notify_loc_id],
+    );
+    Ok(PyRep::None)
+}
+
 #[cfg(test)]
 #[path = "pi_orbitals_tests.rs"]
 mod pi_orbitals_tests;
