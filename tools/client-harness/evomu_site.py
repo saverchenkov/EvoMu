@@ -34,6 +34,8 @@ _HOOKED_CAMERA_GUARD_TARGETS = set()
 _DRIVER_SCHEDULED = False
 _META_HOOK_INSTALLED = False
 _BG_COCOA_GUARD_INSTALLED = False
+_BG_COCOA_GUARD_FAILED = False
+_BG_COCOA_INSTALLING = False
 _BG_COCOA_STATE = None
 _RECENT_EXCEPTIONS = []
 _EXC_SEQ = 0
@@ -3506,15 +3508,34 @@ def _is_darwin_background_mode_enabled():
 
 def _apply_darwin_background_cocoa_state():
     """Re-enforce NSApplicationActivationPolicyAccessory, deactivate, and window orderOut."""
-    state = _BG_COCOA_STATE
-    if not state or not _is_darwin_background_mode_enabled():
+    if not _is_darwin_background_mode_enabled():
+        return False
+    with _GUARD_LOCK:
+        state = _BG_COCOA_STATE
+    if not state:
         return False
     try:
+        pthread_main_fn = state.get("pthread_main_np")
+        if pthread_main_fn is not None and int(pthread_main_fn() or 0) == 0:
+            return False
+        if not bool(state["fn_bool"](state["nsthread_cls"], state["s_is_main_thread"])):
+            return False
+    except Exception:
+        return False
+
+    pool_push = state.get("pool_push")
+    pool_pop = state.get("pool_pop")
+    pool_token = None
+    pool_pushed = False
+    try:
+        if pool_push is not None and pool_pop is not None:
+            pool_token = pool_push()
+            pool_pushed = True
         app = state["fn_ptr"](state["nsapp_cls"], state["s_shared"])
         if not app:
             return False
         state["fn_set_long"](app, state["s_policy"], 1)
-        state["fn_ptr"](app, state["s_deact"])
+        state["fn_void"](app, state["s_deact"])
         wins = state["fn_ptr"](app, state["s_wins"])
         if wins:
             count = int(state["fn_ulong"](wins, state["s_count"]) or 0)
@@ -3525,27 +3546,60 @@ def _apply_darwin_background_cocoa_state():
         return True
     except Exception:
         return False
+    finally:
+        if pool_pushed and pool_pop is not None:
+            try:
+                pool_pop(pool_token)
+            except Exception:
+                pass
 
 
 def _install_darwin_background_cocoa_guard(
     libobjc=None,
     appkit=None,
     msg_factory=None,
+    libsystem=None,
 ):
     """Swizzle AppKit window ordering/activation IMPs before NSWindow creation on macOS."""
-    global _BG_COCOA_GUARD_INSTALLED, _BG_COCOA_STATE
+    global _BG_COCOA_GUARD_INSTALLED, _BG_COCOA_GUARD_FAILED, _BG_COCOA_INSTALLING, _BG_COCOA_STATE
     if not _is_darwin_background_mode_enabled():
         return False
-    if _BG_COCOA_GUARD_INSTALLED and _BG_COCOA_STATE is not None:
+    with _GUARD_LOCK:
+        if _BG_COCOA_GUARD_INSTALLED and _BG_COCOA_STATE is not None:
+            installed_now = True
+        elif _BG_COCOA_INSTALLING or _BG_COCOA_GUARD_FAILED:
+            return False
+        else:
+            _BG_COCOA_INSTALLING = True
+            installed_now = False
+    if installed_now:
         _apply_darwin_background_cocoa_state()
         return True
+
+    success = False
+    new_state = None
     try:
         import ctypes
 
         if libobjc is None:
             libobjc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+            # Resolve pthread_main_np from already-loaded libSystem only in real runtime
+            # (or when libsystem is explicitly injected) so off-Darwin tests stay hermetic.
+            if libsystem is None:
+                try:
+                    libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                except Exception:
+                    libsystem = None
         if appkit is None:
-            ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+            appkit = ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+
+        pthread_main_np = None
+        if libsystem is not None:
+            cand_pthread_main = getattr(libsystem, "pthread_main_np", None)
+            if cand_pthread_main is not None:
+                cand_pthread_main.restype = ctypes.c_int
+                cand_pthread_main.argtypes = []
+                pthread_main_np = cand_pthread_main
 
         objc_get_class = libobjc.objc_getClass
         objc_get_class.restype = ctypes.c_void_p
@@ -3563,6 +3617,25 @@ def _install_darwin_background_cocoa_guard(
         method_set_imp.restype = ctypes.c_void_p
         method_set_imp.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
+        pool_push = getattr(libobjc, "objc_autoreleasePoolPush", None)
+        pool_pop = getattr(libobjc, "objc_autoreleasePoolPop", None)
+        if pool_push is not None and pool_pop is not None:
+            try:
+                pool_push.restype = ctypes.c_void_p
+                pool_push.argtypes = []
+                pool_pop.restype = None
+                pool_pop.argtypes = [ctypes.c_void_p]
+            except Exception:
+                pool_push = None
+                pool_pop = None
+
+        nsapp_cls = objc_get_class(b"NSApplication")
+        nswin_cls = objc_get_class(b"NSWindow")
+        nsobj_cls = objc_get_class(b"NSObject")
+        nsthread_cls = objc_get_class(b"NSThread")
+        if not nsapp_cls or not nswin_cls or not nsobj_cls or not nsthread_cls:
+            return False
+
         if msg_factory is None:
             msg_addr = ctypes.cast(libobjc.objc_msgSend, ctypes.c_void_p).value
 
@@ -3570,12 +3643,6 @@ def _install_darwin_background_cocoa_guard(
                 return ctypes.CFUNCTYPE(restype, *argtypes)(msg_addr)
         else:
             _bind = msg_factory
-
-        nsapp_cls = objc_get_class(b"NSApplication")
-        nswin_cls = objc_get_class(b"NSWindow")
-        nsobj_cls = objc_get_class(b"NSObject")
-        if not nsapp_cls or not nswin_cls or not nsobj_cls:
-            return False
 
         def _get_imp(cls_ptr, sel_name):
             m = class_get_inst_m(cls_ptr, sel_reg(sel_name))
@@ -3598,9 +3665,11 @@ def _install_darwin_background_cocoa_guard(
             for app_sel in (b"activateIgnoringOtherApps:", b"activate"):
                 _set_imp(nsapp_cls, app_sel, noop_imp)
 
-        _BG_COCOA_STATE = {
+        new_state = {
             "nsapp_cls": nsapp_cls,
+            "nsthread_cls": nsthread_cls,
             "s_shared": sel_reg(b"sharedApplication"),
+            "s_is_main_thread": sel_reg(b"isMainThread"),
             "s_policy": sel_reg(b"setActivationPolicy:"),
             "s_deact": sel_reg(b"deactivate"),
             "s_wins": sel_reg(b"windows"),
@@ -3608,21 +3677,45 @@ def _install_darwin_background_cocoa_guard(
             "s_obj": sel_reg(b"objectAtIndex:"),
             "s_order_out": sel_reg(b"orderOut:"),
             "fn_ptr": _bind(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_bool": _bind(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_void": _bind(None, ctypes.c_void_p, ctypes.c_void_p),
             "fn_set_long": _bind(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long),
             "fn_void_ptr": _bind(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
             "fn_ulong": _bind(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p),
             "fn_ptr_ulong": _bind(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong),
+            "pthread_main_np": pthread_main_np,
+            "pool_push": pool_push,
+            "pool_pop": pool_pop,
         }
-        _BG_COCOA_GUARD_INSTALLED = True
-        _apply_darwin_background_cocoa_state()
+        success = True
         return True
     except Exception:
+        success = False
         return False
+    finally:
+        with _GUARD_LOCK:
+            if success and new_state is not None:
+                _BG_COCOA_STATE = new_state
+                _BG_COCOA_GUARD_INSTALLED = True
+                _BG_COCOA_GUARD_FAILED = False
+            else:
+                _BG_COCOA_GUARD_FAILED = True
+            _BG_COCOA_INSTALLING = False
+        if success:
+            _apply_darwin_background_cocoa_state()
 
 
 class _EvomuMetaHook(object):
     def find_module(self, fullname, path=None):
-        _install_darwin_background_cocoa_guard()
+        mod_name = "" if fullname is None else str(fullname)
+        if (
+            not _BG_COCOA_INSTALLING
+            and not _BG_COCOA_GUARD_FAILED
+            and mod_name != "ctypes"
+            and not mod_name.startswith("ctypes.")
+            and mod_name != "_ctypes"
+        ):
+            _install_darwin_background_cocoa_guard()
         _install_logmodule_hook()
         _install_xmpp_plaintext_guard()
         _install_xmpp_port_guard()
