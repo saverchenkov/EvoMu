@@ -216,7 +216,7 @@ fn step_cycles_handles_range_warp_mjd_nosferatu_grappler_and_lethality() {
         &sde_opt,
         &None,
         &None,
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut pending_actions,
         5.0,
         Some(&hook),
@@ -499,7 +499,7 @@ fn repeating_weapon_cycles_apply_turret_and_missile_mitigation() {
         &sde_opt,
         &None,
         &Some(rng),
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut Vec::new(),
         1.0,
         None,
@@ -714,7 +714,7 @@ fn w3_mutant_killers_crystal_volatility_infinite_crystal_and_cargo_autoreload() 
         &sde_opt,
         &db_opt,
         &None,
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut Vec::new(),
         1.0,
         None,
@@ -1524,7 +1524,7 @@ fn tethered_ship_without_heat_damage_skips_mut_snapshot_1207() {
             &sde_opt,
             &db_opt,
             &None,
-            &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+            &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
             &mut Vec::new(),
             1.0,
             None,
@@ -1557,7 +1557,7 @@ fn tethered_ship_without_heat_damage_skips_mut_snapshot_1207() {
         &sde_opt,
         &db_opt,
         &None,
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut Vec::new(),
         1.0,
         None,
@@ -1579,7 +1579,7 @@ fn turret_uses_surface_distance_for_large_titan_hull_and_emits_miss_notification
     let sde_opt = Some(make_sde_for_cycles());
     let db_opt = Some(Arc::clone(&db));
     let rng = Some(Arc::new(crate::rng::MechanicRng::seeded(7)));
-    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    let mut tactical = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
     let q_p: RwLock<HashMap<i64, Vec<crate::router::PendingMachoNotification>>> =
         RwLock::new(HashMap::new());
 
@@ -1960,7 +1960,7 @@ fn cycle_damage_skips_oor_turret_and_npc_corp_ids_do_not_queue_notifications_124
     let sde_opt = Some(make_sde_for_cycles());
     let db_opt = Some(Arc::clone(&db));
     let rng = Some(Arc::new(crate::rng::MechanicRng::seeded(11)));
-    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    let mut tactical = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
     let q_p: RwLock<HashMap<i64, Vec<crate::router::PendingMachoNotification>>> =
         RwLock::new(HashMap::new());
 
@@ -2234,7 +2234,7 @@ fn vorton_surface_distance_and_oor_no_miss_1247() {
     let sde_opt = Some(make_sde_for_cycles());
     let db_opt = Some(Arc::clone(&db));
     let rng = Some(Arc::new(crate::rng::MechanicRng::seeded(0x1247_4060)));
-    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    let mut tactical = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
 
     let atk_ship = 986_001_i64;
     let atk_char = 986_101_i64;
@@ -2593,7 +2593,7 @@ fn remote_cap_transfer_rollover_emits_typed_career_progress_event() {
         &sde_opt,
         &db_opt,
         &rng_opt,
-        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
+        &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default(),
         &mut pending_actions,
         1.0,
         None,

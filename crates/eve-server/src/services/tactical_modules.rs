@@ -51,32 +51,7 @@ pub(crate) fn is_in_fleet_boost_scope(
 
 pub use crate::router::service_runtime_state::{ActiveFuelReserveGuard, ActiveFuelReserveTracker};
 
-/// Per-system runtime state for launched interdiction and Stasis Webification probes plus
-/// launcher firing cadence stamps, owned directly inside [`crate::system_actor::SystemActorState`].
-#[derive(Debug, Clone, Default)]
-pub struct TacticalSystemRuntime {
-    pub pending_wubble_probes: Vec<PendingWubbleProbe>,
-    pub active_wubble_debuffs: HashMap<i64, ActiveWubbleDebuff>,
-    pub active_interdiction_probes:
-        HashMap<i64, super::tactical_module_mechanics::ActiveInterdictionProbe>,
-    pub launcher_last_fire: HashMap<i64, super::tactical_module_mechanics::LauncherFireStamp>,
-}
-
-impl TacticalSystemRuntime {
-    pub fn clear(&mut self) {
-        self.pending_wubble_probes.clear();
-        self.active_wubble_debuffs.clear();
-        self.active_interdiction_probes.clear();
-        self.launcher_last_fire.clear();
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pending_wubble_probes.is_empty()
-            && self.active_wubble_debuffs.is_empty()
-            && self.active_interdiction_probes.is_empty()
-            && self.launcher_last_fire.is_empty()
-    }
-}
+pub use crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime;
 
 /// EVE `invGroups` ID for Capital Industrial Ships (Rorqual).
 const GROUP_CAPITAL_INDUSTRIAL_SHIP: u32 = 883;

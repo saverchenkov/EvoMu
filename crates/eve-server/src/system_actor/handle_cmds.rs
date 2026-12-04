@@ -1339,7 +1339,7 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
         }
         SystemCommand::MutateNpcRuntime { op, reply } => {
             op.run(Arc::make_mut(&mut exec_ctx.actor_st.npc_runtime));
-            crate::services::npc_runtime_store::assert_partition_system_invariant(
+            crate::system_actor::npc_tactical_state_types::assert_partition_system_invariant(
                 exec_ctx.solar_system_id,
                 &exec_ctx.actor_st.npc_runtime,
             );
@@ -1541,7 +1541,8 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
                     .actor_st
                     .sentry_gun_aggression
                     .entry(offender_ship_id)
-                    .or_insert(crate::services::combat_crimewatch::SentryAggressionState {
+                    .or_insert(
+                        crate::system_actor::npc_tactical_state_types::SentryAggressionState {
                         solar_system_id,
                         offender_char_id,
                         offender_ship_id,
@@ -2776,7 +2777,7 @@ impl SystemHandle {
 
     pub(in crate::system_actor) fn replace_npc_runtime_sync_with_epoch_recover(
         &self,
-        state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+        state: Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
         epoch: u64,
         on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
     ) -> bool {
@@ -2830,7 +2831,7 @@ impl SystemHandle {
     /// Commits spawned belt/GM NPC entities into this live system's actor (`false` if stopped/closed).
     pub(crate) async fn npc_spawns_commit_entities(
         &self,
-        entities: Vec<(i64, crate::combat::npc_ai::NpcCombatEntity)>,
+        entities: Vec<(i64, crate::system_actor::npc_tactical_state_types::NpcCombatEntity)>,
     ) -> bool {
         ball_ops::call_actor_reply_with_deadline(
             self,
@@ -2846,11 +2847,12 @@ impl SystemHandle {
     pub(crate) fn npc_spawns_plan_ai_step_sync(
         &self,
         npc_ids: HashSet<i64>,
-        ball_kinematics: HashMap<i64, crate::combat::npc_ai::AiBallKinematics>,
+        ball_kinematics:
+            HashMap<i64, crate::system_actor::npc_tactical_state_types::AiBallKinematics>,
         player_targets: Vec<(i64, DVec3, f64)>,
         current_tick: u64,
         dt: f64,
-    ) -> Option<crate::combat::npc_ai::AiStepPlan> {
+    ) -> Option<crate::system_actor::npc_tactical_state_types::AiStepPlan> {
         ball_ops::dispatch_actor_sync_reply_recover_closed(
             self,
             "NpcSpawnsPlanAiStep",
@@ -2877,7 +2879,7 @@ impl SystemHandle {
         to_remove: Vec<i64>,
         destroyed_target_ids: Vec<i64>,
         now_unix: u64,
-    ) -> Option<crate::combat::npc_ai::AiActorCleanupResult> {
+    ) -> Option<crate::system_actor::npc_tactical_state_types::AiActorCleanupResult> {
         ball_ops::dispatch_actor_sync_reply_recover_closed(
             self,
             "NpcSpawnsApplyAiCleanup",
@@ -2901,7 +2903,7 @@ impl SystemHandle {
         &self,
         npc_ball_id: i64,
         now_unix: u64,
-    ) -> Option<(crate::combat::npc_ai::NpcCombatEntity, Option<u64>)> {
+    ) -> Option<(crate::system_actor::npc_tactical_state_types::NpcCombatEntity, Option<u64>)> {
         ball_ops::call_actor_reply_with_deadline(
             self,
             "NpcSpawnsRemoveAndCooldown",
@@ -2922,7 +2924,7 @@ impl SystemHandle {
         &self,
         npc_ball_id: i64,
         now_unix: u64,
-    ) -> Option<(crate::combat::npc_ai::NpcCombatEntity, Option<u64>)> {
+    ) -> Option<(crate::system_actor::npc_tactical_state_types::NpcCombatEntity, Option<u64>)> {
         ball_ops::dispatch_actor_sync_reply_recover_closed(
             self,
             "NpcSpawnsRemoveAndCooldown",
@@ -3190,10 +3192,13 @@ pub(in crate::system_actor) fn apply_replace_moon_probes_in_state(
 pub(in crate::system_actor) fn apply_replace_npc_runtime_in_state(
     actor_st: &mut SystemActorState,
     solar_system_id: SolarSystemId,
-    state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    state: Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
     epoch: u64,
 ) -> bool {
-    crate::services::npc_runtime_store::assert_partition_system_invariant(solar_system_id, &state);
+    crate::system_actor::npc_tactical_state_types::assert_partition_system_invariant(
+        solar_system_id,
+        &state,
+    );
     if epoch == 0 || epoch > actor_st.npc_runtime_epoch {
         actor_st.npc_runtime = state;
         if epoch > 0 {

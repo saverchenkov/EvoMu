@@ -46,6 +46,7 @@ pub use lifecycle::{
 };
 mod lifecycle_sm;
 pub(crate) mod actor_state_types;
+pub(crate) mod npc_tactical_state_types;
 mod types;
 pub use types::*;
 mod commands;
@@ -541,9 +542,9 @@ pub struct SystemRegistry {
             RANK_LEAF,
         >,
     >,
-    /// Non-empty [`crate::combat::npc_ai::NpcSpawnManager`] state parked across Cold periods (`G3r`, `#1541`).
+    /// Non-empty [`crate::system_actor::npc_tactical_state_types::NpcSpawnManager`] state parked across Cold periods (`G3r`, `#1541`).
     pub(crate) parked_npc_spawns:
-        Arc<RankedRwLock<HashMap<SolarSystemId, crate::combat::npc_ai::NpcSpawnManager>, RANK_LEAF>>,
+        Arc<RankedRwLock<HashMap<SolarSystemId, crate::system_actor::npc_tactical_state_types::NpcSpawnManager>, RANK_LEAF>>,
     /// Monotonic bulk-replacement epoch for scanner probes (`#1541`).
     pub(in crate::system_actor) scanner_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Committed Cold map epoch for scanner probes (`#1541`).
@@ -583,7 +584,7 @@ pub struct SystemRegistry {
     /// NPC runtime partitions parked for currently-Cold (or non-live) solar systems (`G3s-N2b`, `#1541`).
     pub(in crate::system_actor) cold_npc_runtime: Arc<
         RankedRwLock<
-            ColdProbeStore<Arc<crate::services::npc_runtime_store::SystemNpcRuntime>>,
+            ColdProbeStore<Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>>,
             RANK_LEAF,
         >,
     >,
@@ -1869,7 +1870,7 @@ fn handle_remaining_actor_command(
 pub(in crate::system_actor) fn advance_sim_elapsed_secs_parts(
     sim_elapsed_secs: &mut f64,
     module_cooldowns: &mut module_cooldowns::ActorModuleCooldownState,
-    tactical: &mut crate::services::tactical_modules::TacticalSystemRuntime,
+    tactical: &mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime,
     sim_s: f64,
 ) -> bool {
     if !(sim_s.is_finite() && sim_s > *sim_elapsed_secs) {
@@ -2770,13 +2771,13 @@ fn make_moon_probe_replace_recovery(
 }
 
 pub(in crate::system_actor) fn npc_runtime_arc_is_empty(
-    v: &Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    v: &Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
 ) -> bool {
     v.is_empty()
 }
 
 fn make_npc_runtime_replace_cmd(
-    state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    state: Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
     epoch: u64,
 ) -> SystemCommand {
     let (reply, _) = tokio::sync::oneshot::channel();
@@ -2790,7 +2791,7 @@ fn make_npc_runtime_replace_cmd(
 
 fn extract_npc_runtime_replace_cmd(
     cmd: SystemCommand,
-) -> Option<Arc<crate::services::npc_runtime_store::SystemNpcRuntime>> {
+) -> Option<Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>> {
     match cmd {
         SystemCommand::ReplaceNpcRuntime { state, .. } => Some(state),
         _ => None,
@@ -2804,7 +2805,7 @@ pub(in crate::system_actor) fn make_npc_runtime_replace_recovery(
     >,
     cold_npc_runtime: Arc<
         RankedRwLock<
-            ColdProbeStore<Arc<crate::services::npc_runtime_store::SystemNpcRuntime>>,
+            ColdProbeStore<Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>>,
             RANK_LEAF,
         >,
     >,
@@ -3264,7 +3265,7 @@ impl SystemRegistry {
     pub fn active_wubble_debuff_for_ship(
         &self,
         ship_id: i64,
-    ) -> Option<crate::services::tactical_modules::ActiveWubbleDebuff> {
+    ) -> Option<crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff> {
         if let Some(handle) = self.find_ship_live_handle(ship_id) {
             return handle.view().tactical.active_wubble_debuffs.get(&ship_id).copied();
         }
@@ -3454,7 +3455,7 @@ impl SystemRegistry {
         HashMap<i64, crate::router::ActiveScannerProbe>,
         Vec<crate::router::ActiveMoonSurveyProbe>,
         HashMap<i64, Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>>,
-        Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+        Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
         u64,
         u64,
         u64,
@@ -3504,7 +3505,7 @@ impl SystemRegistry {
             i64,
             Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
         >,
-        npc_runtime: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+        npc_runtime: Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>,
         scanner_epoch: u64,
         moon_epoch: u64,
         npc_runtime_epoch: u64,
@@ -3565,7 +3566,7 @@ impl SystemRegistry {
     pub(in crate::system_actor) fn drain_parked_npc_spawns_for_publish(
         &self,
         solar_system_id: SolarSystemId,
-    ) -> Option<crate::combat::npc_ai::NpcSpawnManager> {
+    ) -> Option<crate::system_actor::npc_tactical_state_types::NpcSpawnManager> {
         self.parked_npc_spawns
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -3575,7 +3576,7 @@ impl SystemRegistry {
     pub(in crate::system_actor) fn restore_parked_npc_spawns_after_closed_publish(
         &self,
         solar_system_id: SolarSystemId,
-        npc_spawns: Option<crate::combat::npc_ai::NpcSpawnManager>,
+        npc_spawns: Option<crate::system_actor::npc_tactical_state_types::NpcSpawnManager>,
     ) {
         if let Some(mgr) = npc_spawns.filter(|m| !m.is_empty()) {
             let mut guard = self
@@ -3593,7 +3594,7 @@ impl SystemRegistry {
 
     fn with_parked_npc_spawns_read<R>(
         &self,
-        f: impl FnOnce(&HashMap<SolarSystemId, crate::combat::npc_ai::NpcSpawnManager>) -> R,
+        f: impl FnOnce(&HashMap<SolarSystemId, crate::system_actor::npc_tactical_state_types::NpcSpawnManager>) -> R,
     ) -> R {
         if held_lock_ranks().iter().any(|&r| r >= RANK_LEAF) {
             let guard = self
@@ -5735,7 +5736,7 @@ impl SystemRegistry {
             >,
             cold_npc_runtime: Arc<
                 RankedRwLock<
-                    ColdProbeStore<Arc<crate::services::npc_runtime_store::SystemNpcRuntime>>,
+                    ColdProbeStore<Arc<crate::system_actor::npc_tactical_state_types::SystemNpcRuntime>>,
                     RANK_LEAF,
                 >,
             >,
@@ -5752,7 +5753,7 @@ impl SystemRegistry {
                 >,
             >,
             parked_npc_spawns: Arc<
-                RankedRwLock<HashMap<SolarSystemId, crate::combat::npc_ai::NpcSpawnManager>, RANK_LEAF>,
+                RankedRwLock<HashMap<SolarSystemId, crate::system_actor::npc_tactical_state_types::NpcSpawnManager>, RANK_LEAF>,
             >,
             scanner_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
             cold_scanner_probe_epoch: Arc<std::sync::atomic::AtomicU64>,

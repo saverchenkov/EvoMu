@@ -80,23 +80,7 @@ pub fn is_player_ship_ball(
     false
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct PendingWubbleProbe {
-    pub probe_id: i64,
-    pub solar_system_id: u32,
-    pub position: DVec3,
-    pub radius_m: f64,
-    pub remaining_arming_s: f64,
-    pub duration_s: f64,
-    pub velocity_multiplier: f64,
-    pub detonated: bool,
-}
-
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct ActiveWubbleDebuff {
-    pub remaining_s: f64,
-    pub velocity_multiplier: f64,
-}
+pub use crate::system_actor::npc_tactical_state_types::{ActiveWubbleDebuff, PendingWubbleProbe};
 
 /// Returns active Stasis Webification Probe velocity multipliers (`0.05..=1.0`) currently affecting balls in `ballpark`.
 pub fn active_wubble_multipliers_for_ballpark(

@@ -509,9 +509,9 @@ fn apply_npc_ai_step_effects_in_actor(
     ctx: &mut BallOpsCtx<'_>,
     mechanic_rng: &crate::rng::MechanicRng,
     target_sigs: &HashMap<BallId, f64>,
-    mode_updates: Vec<crate::combat::npc_ai::ModeUpdate>,
-    dmg_actions: Vec<crate::combat::npc_ai::AiDamageAction>,
-) -> Result<crate::combat::npc_ai::NpcAiWorldEffectsOutput, String> {
+    mode_updates: Vec<crate::system_actor::npc_tactical_state_types::ModeUpdate>,
+    dmg_actions: Vec<crate::system_actor::npc_tactical_state_types::AiDamageAction>,
+) -> Result<crate::system_actor::npc_tactical_state_types::NpcAiWorldEffectsOutput, String> {
     let out = crate::combat::npc_ai::apply_npc_ai_world_effects_in_actor(
         ctx.ballpark,
         mechanic_rng,
@@ -1931,9 +1931,9 @@ impl SystemHandle {
         &self,
         mechanic_rng: Arc<crate::rng::MechanicRng>,
         target_sigs: HashMap<BallId, f64>,
-        mode_updates: Vec<crate::combat::npc_ai::ModeUpdate>,
-        dmg_actions: Vec<crate::combat::npc_ai::AiDamageAction>,
-    ) -> Result<crate::combat::npc_ai::NpcAiWorldEffectsOutput, String> {
+        mode_updates: Vec<crate::system_actor::npc_tactical_state_types::ModeUpdate>,
+        dmg_actions: Vec<crate::system_actor::npc_tactical_state_types::AiDamageAction>,
+    ) -> Result<crate::system_actor::npc_tactical_state_types::NpcAiWorldEffectsOutput, String> {
         dispatch_actor_sync_with_deadline(
             self,
             "ApplyNpcAiStepEffects",

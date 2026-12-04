@@ -842,7 +842,7 @@ fn system_command_all_variants_construct_and_match() {
             input: Box::new(super::ExtendedNpcAttackActorInput {
                 sde: std::sync::Arc::new(eve_sde::SdeRegistry::default()),
                 mechanic_rng: std::sync::Arc::new(crate::rng::MechanicRng::os()),
-                npc: crate::services::combat_crimewatch::ExtendedNpcEntity {
+                npc: crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity {
                     ball_id: 10,
                     type_id: 587,
                     faction_id: 500_010,
@@ -873,9 +873,9 @@ fn system_command_all_variants_construct_and_match() {
                     sleeper_wh_class: 0,
                     custom_cargo_loot: None,
                 },
-                weapon_rt: crate::combat::npc_ai::ExtendedNpcWeaponRuntime {
+                weapon_rt: crate::system_actor::npc_tactical_state_types::ExtendedNpcWeaponRuntime {
                     npc_type_id: 587,
-                    profile: crate::combat::npc_ai::NpcCombatProfile {
+                    profile: crate::system_actor::npc_tactical_state_types::NpcCombatProfile {
                         bounty_isk: 1_000.0,
                         max_velocity: 300.0,
                         cruise_velocity: 150.0,
@@ -1588,7 +1588,7 @@ fn system_command_all_variants_construct_and_match() {
         },
         SystemCommand::InsertActiveWubbleDebuff {
             ship_id: 1,
-            debuff: crate::services::tactical_modules::ActiveWubbleDebuff {
+            debuff: crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff {
                 remaining_s: 5.0,
                 velocity_multiplier: 0.7,
             },
@@ -2007,7 +2007,7 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     .may_mutate_system_view());
     assert!(SystemCommand::InsertActiveWubbleDebuff {
         ship_id: 1,
-        debuff: crate::services::tactical_modules::ActiveWubbleDebuff {
+        debuff: crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff {
             remaining_s: 5.0,
             velocity_multiplier: 0.7,
         },

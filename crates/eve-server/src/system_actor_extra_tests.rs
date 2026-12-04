@@ -1548,7 +1548,7 @@ async fn npc_ai_combat_destruction_clears_tactical_wubble_debuffs_and_probe_trac
             .unwrap();
     }
 
-    let debuff = crate::services::tactical_modules::ActiveWubbleDebuff {
+    let debuff = crate::system_actor::npc_tactical_state_types::ActiveWubbleDebuff {
         remaining_s: 20.0,
         velocity_multiplier: 0.70,
     };
@@ -1570,7 +1570,7 @@ async fn npc_ai_combat_destruction_clears_tactical_wubble_debuffs_and_probe_trac
             remaining_s: 60.0,
             is_wubble: true,
         },
-        Some(crate::services::tactical_modules::PendingWubbleProbe {
+        Some(crate::system_actor::npc_tactical_state_types::PendingWubbleProbe {
             probe_id: target_step,
             solar_system_id: sys_id,
             position: DVec3::new(1_000.0, 0.0, 0.0),
@@ -1590,7 +1590,7 @@ async fn npc_ai_combat_destruction_clears_tactical_wubble_debuffs_and_probe_trac
             Arc::new(crate::rng::MechanicRng::seeded(1)),
             HashMap::from([(target_step, 40.0)]),
             Vec::new(),
-            vec![crate::combat::npc_ai::AiDamageAction::Synthetic {
+            vec![crate::system_actor::npc_tactical_state_types::AiDamageAction::Synthetic {
                 attacker_id: npc_id,
                 npc_type_id: 587,
                 target_id: target_step,
@@ -1610,7 +1610,7 @@ async fn npc_ai_combat_destruction_clears_tactical_wubble_debuffs_and_probe_trac
         .execute_extended_npc_attack_sync(ExtendedNpcAttackActorInput {
             sde: Arc::clone(&sde),
             mechanic_rng: Arc::new(crate::rng::MechanicRng::seeded(2)),
-            npc: crate::services::combat_crimewatch::ExtendedNpcEntity {
+            npc: crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity {
                 ball_id: npc_id,
                 type_id: 587,
                 faction_id: 500_001,
@@ -1641,9 +1641,9 @@ async fn npc_ai_combat_destruction_clears_tactical_wubble_debuffs_and_probe_trac
                 sleeper_wh_class: 0,
                 custom_cargo_loot: None,
             },
-            weapon_rt: crate::combat::npc_ai::ExtendedNpcWeaponRuntime {
+            weapon_rt: crate::system_actor::npc_tactical_state_types::ExtendedNpcWeaponRuntime {
                 npc_type_id: 587,
-                profile: crate::combat::npc_ai::NpcCombatProfile {
+                profile: crate::system_actor::npc_tactical_state_types::NpcCombatProfile {
                     bounty_isk: 0.0,
                     max_velocity: 300.0,
                     cruise_velocity: 150.0,

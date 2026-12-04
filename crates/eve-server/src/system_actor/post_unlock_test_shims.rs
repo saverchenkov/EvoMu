@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 type DbOpt = Option<Arc<eve_db::WorldRepository>>;
 type SdeOpt = Option<Arc<eve_sde::SdeRegistry>>;
-type TacLock<'a> = &'a mut crate::services::tactical_modules::TacticalSystemRuntime;
+type TacLock<'a> = &'a mut crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime;
 
 fn drain_test_ops(db_opt: &DbOpt, ops: PostUnlockOps, hook: Option<&ModuleDeactivationHook>, actions: Option<&mut Vec<PendingCycleAction>>) {
     if !ops.is_empty() { let extra = execute_post_unlock_ops(db_opt.as_ref(), None, ops, hook, None); if let Some(out) = actions { out.extend(extra); } }

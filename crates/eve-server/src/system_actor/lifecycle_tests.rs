@@ -3226,12 +3226,12 @@ fn make_g3r_npc_entity(
     faction_id: u32,
     spawn_group_id: u32,
     spawn_pos: DVec3,
-) -> crate::combat::npc_ai::NpcCombatEntity {
-    crate::combat::npc_ai::NpcCombatEntity {
+) -> crate::system_actor::npc_tactical_state_types::NpcCombatEntity {
+    crate::system_actor::npc_tactical_state_types::NpcCombatEntity {
         ball_id,
         type_id,
         faction_id,
-        state: crate::combat::npc_ai::NpcAiState::Idle,
+        state: crate::system_actor::npc_tactical_state_types::NpcAiState::Idle,
         spawn_group_id,
         spawn_pos,
         target_id: None,
@@ -3607,7 +3607,7 @@ fn g3r_no_cold_wake_for_npc_paths() {
 
     let before_summary = crate::ops_telemetry::compute_startup_presence_summary(&ctx, 1);
 
-    let mut mgr = crate::combat::npc_ai::NpcSpawnManager::new();
+    let mut mgr = crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new();
     mgr.entities.insert(
         npc_ball_id,
         make_g3r_npc_entity(npc_ball_id, 597, 500_010, 12, DVec3::ZERO),
@@ -3758,7 +3758,7 @@ async fn g3r_test_helpers_live_and_parked_parity_and_caller_thread() {
             assert!(h_live.view().npc_spawn_entity_ids.contains(&e2));
         }
 
-        let mut replacement = crate::combat::npc_ai::NpcSpawnManager::new();
+        let mut replacement = crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new();
         replacement
             .entities
             .insert(e3, make_g3r_npc_entity(e3, 597, 500_010, 12, DVec3::ZERO));
@@ -3782,7 +3782,7 @@ async fn g3r_test_helpers_live_and_parked_parity_and_caller_thread() {
         .wake_for_session_arrival_async(empty_sys, SessionArrivalWakeReason::Undock)
         .await
         .expect("wake empty_sys");
-    insert_npc_spawn_manager(&ctx, empty_sys, crate::combat::npc_ai::NpcSpawnManager::new());
+    insert_npc_spawn_manager(&ctx, empty_sys, crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new());
     assert!(with_npc_spawn_manager(&ctx, empty_sys, |m| m.is_empty()) == Some(true));
     drop(h_empty);
     assert!(ctx.systems.stop_system(empty_sys).await);
@@ -3950,7 +3950,7 @@ async fn g3r_ai_cleanup_live_partitions_tracked_npcs_and_preserves_order() {
 
     // Duplicate target_id edge case in partition_ai_cleanup_actions / apply_ai_step_cleanup_ids_with_sde:
     // first index removes tracked NPC; duplicate second index stays in remaining_destructions.
-    let mut dup_mgr = crate::combat::npc_ai::NpcSpawnManager::new();
+    let mut dup_mgr = crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new();
     dup_mgr.entities.insert(
         npc_killed_1,
         make_g3r_npc_entity(npc_killed_1, 597, 500_010, 10, pos_1),
@@ -4010,7 +4010,7 @@ async fn g3r_ai_cleanup_live_partitions_tracked_npcs_and_preserves_order() {
         .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
         .await
         .expect("wake sys_id");
-    let mut live_mgr = crate::combat::npc_ai::NpcSpawnManager::new();
+    let mut live_mgr = crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new();
     for (nid, pos) in [
         (npc_stale, pos_1),
         (npc_killed_1, pos_1),
@@ -4465,7 +4465,7 @@ async fn g3s2b_stopped_actor_and_cold_system_return_none_or_false_without_spawni
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn g3s2b_eviction_drops_all_three_and_rewake_starts_empty() {
-    use crate::services::combat_crimewatch::SentryAggressionState;
+    use crate::system_actor::npc_tactical_state_types::SentryAggressionState;
     use crate::services::npc_runtime_test_helpers::{
         get_gm_deadwarp, get_gm_logi_soak, get_sentry_gun_aggression, seed_gm_deadwarp,
         seed_gm_logi_soak, seed_sentry_gun_aggression, sentry_gun_aggression_count,

@@ -181,15 +181,9 @@ pub struct SelfDestructCountdown {
 
 pub use eve_db::PersistedSecStatusTransaction as SecStatusTransaction;
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SentryAggressionState {
-    pub solar_system_id: u32,
-    pub offender_char_id: i64,
-    pub offender_ship_id: i64,
-    pub sentry_origin: DVec3,
-    pub active_on_grid: bool,
-    pub total_sentry_damage_dealt: f64,
-}
+pub use crate::system_actor::npc_tactical_state_types::{
+    EncounterWaveDirector, ExtendedNpcEntity, SentryAggressionState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SafetyLevel {
@@ -369,53 +363,7 @@ pub fn char_sec_status_transactions(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ExtendedNpcEntity {
-    pub ball_id: i64,
-    pub type_id: u32,
-    pub faction_id: u32,
-    pub archetype: String,
-    pub solar_system_id: u32,
-    pub spawn_group_id: u32,
-    pub target_id: Option<i64>,
-    pub aggression_threat: HashMap<i64, f64>,
-    pub threat_table: HashMap<i64, f64>,
-    pub bounty_isk: f64,
-    pub optimal_range: f64,
-    pub orbit_range: f64,
-    pub damage_vector: DamageVector,
-    pub entropic_cycles: u32,
-    pub drifter_overshield_hp: f64,
-    pub drifter_doomsday_fired: bool,
-    pub web_speed_factor: f64,
-    pub web_range: f64,
-    pub scram_strength: f64,
-    pub scram_range: f64,
-    pub neut_amount: f64,
-    pub ecm_jammed: bool,
-    pub remote_shield_rep: f64,
-    pub remote_armor_rep: f64,
-    pub remote_rep_range: f64,
-    pub tag_drop_type_id: Option<u32>,
-    pub spawn_position: DVec3,
-    pub sleeper_wh_class: u8,
-    pub custom_cargo_loot: Option<(u32, i64)>,
-}
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct EncounterWaveDirector {
-    pub encounter_id: u32,
-    pub solar_system_id: u32,
-    pub current_wave: u32,
-    pub max_waves: u32,
-    pub trigger_ball_id: i64,
-    pub npc_type_id: u32,
-    pub active_wave_ball_ids: Vec<i64>,
-    pub completed: bool,
-    pub wave_npc_types: Vec<Vec<u32>>,
-    pub origin_position: DVec3,
-    pub next_wave_pending: bool,
-}
 
 pub use crate::system_actor::{
     ActiveBreacherDot, DroneMiningState, DroneSpaceState, EntropicSpoolState, InFlightMissileState,
