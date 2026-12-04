@@ -57,7 +57,7 @@ mod sqlite_reload_and_contract_edges_tests;
 mod sqlite_error_and_wal_delta_tests;
 
 pub use accounts::service_roles;
-pub use accounts::{base64url_decode_no_pad, base64url_encode_no_pad};
+pub use accounts::{base64url_decode_no_pad, base64url_encode_no_pad, SessionRevocation};
 pub use clock::{
     DestinyStamp, ServerClock, SimDilatedMs, SimFileTime, SolarSystemSimClock, VirtualServerClock,
     WallFileTime, WallUnixMs,

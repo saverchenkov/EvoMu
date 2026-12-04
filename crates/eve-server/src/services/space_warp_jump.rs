@@ -158,8 +158,8 @@ fn map_session_lease_error(
         eve_db::accounts::SessionLeaseError::LostAccountBinding => {
             crate::router::binding::session_kicked_error(lost_binding_msg)
         }
-        eve_db::accounts::SessionLeaseError::Revoked { code, message } => {
-            crate::router::binding::session_revoked_error(code, message)
+        eve_db::accounts::SessionLeaseError::Revoked(rev) => {
+            crate::router::binding::session_revoked_error(rev)
         }
         eve_db::accounts::SessionLeaseError::DisplacedOrClosed => {
             crate::router::binding::session_kicked_error(

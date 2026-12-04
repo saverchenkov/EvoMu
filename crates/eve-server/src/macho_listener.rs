@@ -58,8 +58,7 @@ fn record_and_warn_handshake_failure(
     server_boot_build: u32,
     closed: &GPSTransportClosed,
 ) {
-    let is_build_mismatch = closed.reason.contains("Boot Build Mismatch")
-        || closed.reason_code.as_deref() == Some("HANDSHAKE_INCOMPATIBLEBUILD");
+    let is_build_mismatch = closed.is_build_mismatch();
     ctx.flight_recorder.record_handshake_builds(
         session_id,
         user_id,
@@ -1377,7 +1376,7 @@ fn session_owns_char_notifications(ctx: &ServerContext, session: &SessionState) 
     let now_unix = ctx.now_unix_secs();
     if ctx
         .db
-        .check_session_revoked(uid, session.session_id, now_unix)
+        .check_session_revoked_reason(uid, session.session_id, now_unix)
         .is_some()
     {
         return false;
@@ -1500,6 +1499,17 @@ pub async fn execute_call_req_wire(
     .await
 }
 
+/// Resolves the effective MachoNet RPC `call_id`, preferring `destination` when non-zero
+/// and falling back to `source`.
+fn extract_rpc_call_id(destination: &MachoAddress, source: &MachoAddress) -> u64 {
+    let dest_id = destination.call_id();
+    if dest_id != 0 {
+        dest_id
+    } else {
+        source.call_id()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_call_req_wire_inner(
     ctx: &ServerContext,
@@ -1515,21 +1525,7 @@ async fn execute_call_req_wire_inner(
     ask_timeout: std::time::Duration,
 ) -> CallReqWireOutcome {
     let call_started_at = std::time::Instant::now();
-    let call_id = match (req_dest, req_source) {
-        (
-            MachoAddress::Node { call_id, .. }
-            | MachoAddress::Any { call_id, .. }
-            | MachoAddress::Client { call_id, .. },
-            _,
-        ) if *call_id != 0 => *call_id,
-        (
-            _,
-            MachoAddress::Client { call_id, .. }
-            | MachoAddress::Node { call_id, .. }
-            | MachoAddress::Any { call_id, .. },
-        ) => *call_id,
-        _ => 0,
-    };
+    let call_id = extract_rpc_call_id(req_dest, req_source);
     let mut drained_char_notifications = Vec::new();
     let mut pre_rpc_notifs = Vec::new();
     if session_owns_char_notifications(ctx, session) {
@@ -2711,7 +2707,7 @@ fn resolve_safe_logoff_teardown_grace(
     let now_unix = ctx.now_unix_secs();
     if ctx
         .db
-        .check_session_revoked(uid, session.session_id, now_unix)
+        .check_session_revoked_reason(uid, session.session_id, now_unix)
         .is_some()
     {
         clear_safe_logoff_teardown_grace(ctx, session.session_id, grace);
@@ -2755,21 +2751,7 @@ async fn dispatch_safe_logoff_teardown_grace_rpc<W: AsyncWriteExt + Unpin>(
     call_args: &[PyRep],
     call_kwargs: &HashMap<String, PyRep>,
 ) -> Result<bool> {
-    let call_id = match (destination, source) {
-        (
-            MachoAddress::Node { call_id, .. }
-            | MachoAddress::Any { call_id, .. }
-            | MachoAddress::Client { call_id, .. },
-            _,
-        ) if *call_id != 0 => *call_id,
-        (
-            _,
-            MachoAddress::Client { call_id, .. }
-            | MachoAddress::Node { call_id, .. }
-            | MachoAddress::Any { call_id, .. },
-        ) => *call_id,
-        _ => 0,
-    };
+    let call_id = extract_rpc_call_id(destination, source);
     let user_id_before = session.user_id;
     let mut grace_session = session.clone();
     grace_session.character_id = Some(grace_char_id);
@@ -2866,12 +2848,12 @@ async fn handle_safe_logoff_to_charsel<W: AsyncWriteExt + Unpin>(
     session: &mut SessionState,
     wire: &mut SafeLogoffWireContext<'_>,
     writer: &mut W,
-    reason: &str,
+    target_char_id: Option<i64>,
 ) -> Result<()> {
     let Some(cid) = session.character_id else {
         return Ok(());
     };
-    if let Ok(target_cid) = reason.trim().parse::<i64>() {
+    if let Some(target_cid) = target_char_id {
         if target_cid != cid {
             return Ok(());
         }
@@ -2882,22 +2864,19 @@ async fn handle_safe_logoff_to_charsel<W: AsyncWriteExt + Unpin>(
         return Ok(());
     }
 
-    let pending_notifs: Vec<_> = if session_owns_charsel_transition(ctx, session) {
-        ctx.drain_notifications_for_char(cid)
-            .into_iter()
-            .filter(|notif| notif.event != "OnSessionChanged")
-            .map(|notif| {
-                build_typed_notification(
-                    notif.event,
-                    Some(&notif.id_type),
-                    notif.args,
-                    notif.scene_scope,
-                )
-            })
-            .collect()
-    } else {
-        return Ok(());
-    };
+    let pending_notifs: Vec<_> = ctx
+        .drain_notifications_for_char(cid)
+        .into_iter()
+        .filter(|notif| notif.event != "OnSessionChanged")
+        .map(|notif| {
+            build_typed_notification(
+                notif.event,
+                Some(&notif.id_type),
+                notif.args,
+                notif.scene_scope,
+            )
+        })
+        .collect();
     if !pending_notifs.is_empty() {
         emit_typed_notifications(
             ctx,
@@ -2944,14 +2923,7 @@ async fn handle_safe_logoff_to_charsel<W: AsyncWriteExt + Unpin>(
     *wire.deferred_ship_id = None;
     *wire.pending_dock = None;
 
-    session.character_id = None;
-    session.corporation_id = None;
-    session.alliance_id = None;
-    session.war_faction_id = None;
-    session.corp_role = 0;
-    session.corp_account_key = 1000;
-    session.fleet_id = None;
-    crate::router::clear_session_character_state(session);
+    session.clear_character();
 
     ctx.release_session_bindings(session.session_id);
     clear_safe_logoff_teardown_grace(ctx, session.session_id, wire.safe_logoff_teardown);
@@ -2967,7 +2939,7 @@ async fn handle_safe_logoff_to_charsel<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Processes a single control signal received on `close_rx`.
+/// Processes a single typed [`crate::router::SessionCloseEvent`] received on `close_rx`.
 /// Returns `Ok(true)` if the connection stays open at character selection, or `Ok(false)`
 /// if `GPSTransportClosed` was sent and the connection loop should exit.
 async fn handle_session_closer_event<W: AsyncWriteExt + Unpin>(
@@ -2975,17 +2947,17 @@ async fn handle_session_closer_event<W: AsyncWriteExt + Unpin>(
     session: &mut SessionState,
     wire: &mut SafeLogoffWireContext<'_>,
     writer: &mut W,
-    reason_code: String,
-    reason: String,
+    event: crate::router::SessionCloseEvent,
 ) -> Result<bool> {
-    if reason_code == "SafeLogoffCharsel" {
-        handle_safe_logoff_to_charsel(ctx, session, wire, writer, &reason).await?;
-        Ok(true)
-    } else {
-        clear_safe_logoff_teardown_grace(ctx, session.session_id, wire.safe_logoff_teardown);
-        *wire.sys_rx = None;
-        *wire.subscribed_sys_id = None;
-        if reason_code == "SafeLogoff" {
+    match event {
+        crate::router::SessionCloseEvent::SafeLogoffToCharsel { target_char_id } => {
+            handle_safe_logoff_to_charsel(ctx, session, wire, writer, target_char_id).await?;
+            Ok(true)
+        }
+        crate::router::SessionCloseEvent::SafeLogoffDisconnect { reason } => {
+            clear_safe_logoff_teardown_grace(ctx, session.session_id, wire.safe_logoff_teardown);
+            *wire.sys_rx = None;
+            *wire.subscribed_sys_id = None;
             let owned_by_other = session.user_id.is_some_and(|uid| {
                 ctx.db
                     .get_online_session(uid)
@@ -2994,10 +2966,35 @@ async fn handle_session_closer_event<W: AsyncWriteExt + Unpin>(
             if owned_by_other {
                 session.character_id = None;
             }
+            let closed = GPSTransportClosed::new(
+                reason,
+                crate::router::SessionCloseEvent::CODE_SAFE_LOGOFF,
+            );
+            let _ = write_framed_pyrep(writer, &closed.to_pyrep()).await;
+            Ok(false)
         }
-        let closed = GPSTransportClosed::new(reason, reason_code);
-        let _ = write_framed_pyrep(writer, &closed.to_pyrep()).await;
-        Ok(false)
+        crate::router::SessionCloseEvent::Displaced { reason } => {
+            clear_safe_logoff_teardown_grace(ctx, session.session_id, wire.safe_logoff_teardown);
+            *wire.sys_rx = None;
+            *wire.subscribed_sys_id = None;
+            let closed = GPSTransportClosed::new(
+                reason,
+                crate::router::SessionCloseEvent::CODE_DISPLACED,
+            );
+            let _ = write_framed_pyrep(writer, &closed.to_pyrep()).await;
+            Ok(false)
+        }
+        crate::router::SessionCloseEvent::TransportClosed {
+            reason_code,
+            reason,
+        } => {
+            clear_safe_logoff_teardown_grace(ctx, session.session_id, wire.safe_logoff_teardown);
+            *wire.sys_rx = None;
+            *wire.subscribed_sys_id = None;
+            let closed = GPSTransportClosed::new(reason, reason_code);
+            let _ = write_framed_pyrep(writer, &closed.to_pyrep()).await;
+            Ok(false)
+        }
     }
 }
 
@@ -3255,14 +3252,15 @@ pub async fn handle_macho_client_with_tracker(
                     pending_dock: &mut pending_dock,
                     safe_logoff_teardown: &mut safe_logoff_teardown,
                 };
+                let close_event =
+                    crate::router::SessionCloseEvent::from_wire_signal(reason_code, reason);
                 if !matches!(
                     handle_session_closer_event(
                         &ctx,
                         &mut session,
                         &mut safe_wire,
                         &mut writer,
-                        reason_code,
-                        reason,
+                        close_event,
                     )
                     .await,
                     Ok(true)
@@ -3755,7 +3753,7 @@ pub async fn handle_macho_client_with_tracker(
                                 &mut session,
                                 &mut safe_wire,
                                 &mut writer,
-                                &cid.to_string(),
+                                Some(cid),
                             )
                             .await
                             .is_err()
@@ -3884,7 +3882,7 @@ pub async fn handle_macho_client_with_tracker(
                             let auth_res = match ctx.db.authenticate_at(username, token, now_unix) {
                                 Ok(acc) => {
                                     if ctx.is_shutting_down()
-                                        && (acc.role & eve_machonet::service_roles::ROLE_GMS) == 0
+                                        && !eve_machonet::service_roles::has_gm_role(acc.role)
                                     {
                                         Err(GPSTransportClosed::new(
                                             "Cluster shutdown in progress. Non-GM logins are rejected.",
@@ -3972,7 +3970,7 @@ pub async fn handle_macho_client_with_tracker(
                             let auth_started = std::time::Instant::now();
                             let now_unix = ctx.now_unix();
                             if ctx.is_shutting_down()
-                                && (identity.role & eve_machonet::service_roles::ROLE_GMS) == 0
+                                && !eve_machonet::service_roles::has_gm_role(identity.role)
                             {
                                 let closed = GPSTransportClosed::new(
                                     "Cluster shutdown in progress. Non-GM logins are rejected.",
@@ -4087,14 +4085,15 @@ pub async fn handle_macho_client_with_tracker(
                         pending_dock: &mut pending_dock,
                         safe_logoff_teardown: &mut safe_logoff_teardown,
                     };
+                    let close_event =
+                        crate::router::SessionCloseEvent::from_wire_signal(reason_code, reason);
                     if !matches!(
                         handle_session_closer_event(
                             &ctx,
                             &mut session,
                             &mut safe_wire,
                             &mut writer,
-                            reason_code,
-                            reason,
+                            close_event,
                         )
                         .await,
                         Ok(true)
@@ -4132,11 +4131,15 @@ pub async fn handle_macho_client_with_tracker(
                 };
 
                 if let Some(uid) = session.user_id {
-                    if let Some((reason_code, reason)) =
-                        ctx.db.check_session_revoked(uid, session_id, ctx.now_unix())
+                    if let Some(revocation) =
+                        ctx.db
+                            .check_session_revoked_reason(uid, session_id, ctx.now_unix())
                     {
-                        if reason_code != "MultiLoginBlocked" {
-                            let closed = GPSTransportClosed::new(reason, reason_code);
+                        if !revocation.is_multi_login_blocked() {
+                            let closed = GPSTransportClosed::new(
+                                revocation.message(),
+                                revocation.code(),
+                            );
                             let _ = write_framed_pyrep(&mut writer, &closed.to_pyrep()).await;
                             break;
                         }
@@ -4495,6 +4498,7 @@ pub async fn handle_macho_client_with_tracker(
         .clear_explicit_update_state_guards_for_session(session_id);
     ctx.clear_pending_structure_view_outside_set_state_for_session(session_id);
     ctx.cleanup_disconnected_client_session(&mut session).await;
+    session_guard.disarm();
     crate::lifecycle::set_open_sessions(ctx.db.online_session_count() as usize);
 
     Ok(())

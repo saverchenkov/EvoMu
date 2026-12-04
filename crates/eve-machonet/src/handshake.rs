@@ -80,6 +80,9 @@ pub struct GPSTransportClosed {
 }
 
 impl GPSTransportClosed {
+    /// Canonical reason code emitted when the client's boot build fails server compatibility checks.
+    pub const CODE_HANDSHAKE_INCOMPATIBLE_BUILD: &'static str = "HANDSHAKE_INCOMPATIBLEBUILD";
+
     pub fn new(reason: impl Into<String>, reason_code: impl Into<String>) -> Self {
         let ver = VersionExchange::default();
         Self {
@@ -93,6 +96,11 @@ impl GPSTransportClosed {
             region: ver.region().to_string(),
             logged_on_user_count: ver.user_count,
         }
+    }
+
+    /// Returns `true` when this transport close represents an incompatible client boot build.
+    pub fn is_build_mismatch(&self) -> bool {
+        self.reason_code.as_deref() == Some(Self::CODE_HANDSHAKE_INCOMPATIBLE_BUILD)
     }
 
     pub fn with_arg(mut self, key: impl Into<String>, val: PyRep) -> Self {
@@ -515,7 +523,7 @@ impl CryptoChallengePacket {
                     "Handshake Failed - Boot Build Mismatch - Boot Build is {} but should be at least {}",
                     self.boot_build, expected.build_version
                 ),
-                "HANDSHAKE_INCOMPATIBLEBUILD",
+                GPSTransportClosed::CODE_HANDSHAKE_INCOMPATIBLE_BUILD,
             ));
         }
         Ok(())

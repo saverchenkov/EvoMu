@@ -650,27 +650,62 @@ impl WorldRepository {
         location_id: i64,
         ship_id: i64,
         is_structure: bool,
-    ) {
-        if let Some(ch) = guard.characters.get_mut(&character_id) {
-            if is_structure {
-                ch.structure_id = Some(location_id);
-                ch.station_id = None;
-            } else {
-                ch.station_id = Some(location_id);
-                ch.structure_id = None;
-            }
-            ch.version += 1;
-            ch.system_epoch += 1;
+    ) -> Result<(), DbError> {
+        let ch = guard
+            .characters
+            .get_mut(&character_id)
+            .ok_or(DbError::CharacterNotFound(character_id))?;
+        if is_structure {
+            ch.structure_id = Some(location_id);
+            ch.station_id = None;
+        } else {
+            ch.station_id = Some(location_id);
+            ch.structure_id = None;
         }
+        ch.version += 1;
+        ch.system_epoch += 1;
         if let Some(ship) = guard.items.get_mut(&ship_id) {
             ship.location_id = location_id;
             ship.flag = InventoryFlag::Hangar;
             ship.version += 1;
         }
+        Ok(())
     }
 
-    /// Compensating transaction to restore docked NPC station or Upwell structure state
-    /// when the caller already knows whether `location_id` is a structure.
+    /// Fallible compensating transaction to restore docked NPC station or Upwell structure state
+    /// when the caller already knows whether `location_id` is a structure, logging and surfacing
+    /// any transaction or missing-character failure.
+    pub fn try_rollback_undock_at(
+        &self,
+        character_id: i64,
+        location_id: i64,
+        ship_id: i64,
+        is_structure: bool,
+    ) -> Result<(), DbError> {
+        let res = self.try_with_mut_snapshot(|guard| {
+            Self::apply_rollback_undock_in_snap(
+                guard,
+                character_id,
+                location_id,
+                ship_id,
+                is_structure,
+            )
+        });
+        if let Err(ref err) = res {
+            tracing::error!(
+                character_id,
+                location_id,
+                ship_id,
+                is_structure,
+                error = %err,
+                "undock rollback compensating transaction failed"
+            );
+        }
+        res
+    }
+
+    /// Legacy wrapper around [`Self::try_rollback_undock_at`] that logs compensating-transaction
+    /// failures instead of silently discarding them while callers migrate to the `Result` API.
     pub fn rollback_undock_at(
         &self,
         character_id: i64,
@@ -678,34 +713,38 @@ impl WorldRepository {
         ship_id: i64,
         is_structure: bool,
     ) {
-        let _ = self.try_with_mut_snapshot(|guard| {
-            Self::apply_rollback_undock_in_snap(
-                guard,
-                character_id,
-                location_id,
-                ship_id,
-                is_structure,
-            );
-            Ok::<(), std::convert::Infallible>(())
-        });
+        let _ = self.try_rollback_undock_at(character_id, location_id, ship_id, is_structure);
     }
 
     /// Compensating transaction to restore docked station or Upwell structure state if
-    /// solar-system actor spawn fails. Distinguishes Upwell structures (`guard.structures`
-    /// entry or `station_id >= 1_000_000_000_000`) from NPC stations.
-    pub fn rollback_undock(&self, character_id: i64, station_id: i64, ship_id: i64) {
-        let _ = self.try_with_mut_snapshot(|guard| {
-            let is_structure =
-                guard.structures.contains_key(&station_id) || station_id >= 1_000_000_000_000;
+    /// solar-system actor spawn fails. Distinguishes Upwell structures strictly via the
+    /// `structures` table (`guard.structures.contains_key`), logging and returning any error.
+    pub fn rollback_undock(
+        &self,
+        character_id: i64,
+        station_id: i64,
+        ship_id: i64,
+    ) -> Result<(), DbError> {
+        let res = self.try_with_mut_snapshot(|guard| {
+            let is_structure = guard.structures.contains_key(&station_id);
             Self::apply_rollback_undock_in_snap(
                 guard,
                 character_id,
                 station_id,
                 ship_id,
                 is_structure,
-            );
-            Ok::<(), std::convert::Infallible>(())
+            )
         });
+        if let Err(ref err) = res {
+            tracing::error!(
+                character_id,
+                station_id,
+                ship_id,
+                error = %err,
+                "undock rollback compensating transaction failed"
+            );
+        }
+        res
     }
 
     /// Updates a character's solar system (e.g. after Stargate Jump, Cyno Jump, Wormhole, or Filament).

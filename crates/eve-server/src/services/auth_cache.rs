@@ -353,7 +353,7 @@ pub async fn handle(
 
             if (ctx.is_shutting_down()
                 || crate::services::serverops_cluster::is_downtime_active_in_db(ctx))
-                && (acc.role & eve_machonet::service_roles::ROLE_GMS == 0)
+                && !eve_machonet::service_roles::has_gm_role(acc.role)
             {
                 return Some(Err(BridgeRpcError {
                     code: "ClusterShuttingDown".into(),
@@ -383,13 +383,7 @@ pub async fn handle(
             let prev_role = session.role;
             session.user_id = Some(acc.user_id);
             session.role = acc.role;
-            session.character_id = None;
-            session.corporation_id = None;
-            session.alliance_id = None;
-            crate::router::clear_session_character_state(session);
-            session.corp_role = 0;
-            session.fleet_id = None;
-            session.war_faction_id = None;
+            session.clear_character();
 
             Some(Ok(PyRep::keyval([
                 ("userID", PyRep::Integer(acc.user_id as i64)),

@@ -744,17 +744,9 @@ pub(crate) fn resolve_character_bloodline_and_race(
     )
 }
 
-/// Clears all character/spatial attributes on a `SessionState` (used on logoff / character clear).
+/// Clears all character-scoped attributes on a `SessionState` via [`SessionState::clear_character`].
 pub fn clear_session_character_state(session: &mut SessionState) {
-    session.station_id = None;
-    session.structure_id = None;
-    session.solar_system_id = None;
-    session.constellation_id = None;
-    session.region_id = None;
-    session.ship_id = None;
-    session.race_id = None;
-    session.bloodline_id = None;
-    session.gender_id = None;
+    session.clear_character();
 }
 
 /// Synchronizes all spatial, active-ship, and character-identity attributes on `SessionState`
@@ -1051,7 +1043,11 @@ fn sync_session_from_character_with_override(
     }
     let diff = prev.compute_diff(session);
     if emit_changed && !diff.is_empty() {
-        if let Some(cid) = session.character_id.or_else(|| ch_opt.map(|c| c.character_id)) {
+        if let Some(cid) = session
+            .character_id
+            .or_else(|| ch_opt.map(|c| c.character_id))
+            .or(prev.character_id)
+        {
             let snap_s = session.clone();
             emit_on_session_changed(ctx, Some(session), &snap_s, cid, &diff);
         }
@@ -1184,7 +1180,11 @@ fn finalize_transition_session_and_epoch(
     let mut emitted_to_char = false;
     if spec.emit_on_session_changed && !diff.is_empty() {
         if let Some(sess) = session {
-            if let Some(cid) = sess.character_id.or_else(|| updated_ch.map(|c| c.character_id)) {
+            if let Some(cid) = sess
+                .character_id
+                .or_else(|| updated_ch.map(|c| c.character_id))
+                .or(prev_session.character_id)
+            {
                 emit_on_session_changed(ctx, Some(sess), &next_snapshot, cid, &diff);
                 emitted_to_char = true;
             }
@@ -2660,5 +2660,53 @@ mod tests {
             .expect("sync transition succeeds");
         assert_eq!(sess.ship_id, Some(888_888));
         assert!(!res_sync.diff.contains_key("shipid"));
+    }
+
+    #[test]
+    fn logout_transition_with_live_session_emits_on_session_changed() {
+        let ctx = test_ctx();
+        let char_id = 93_051;
+        let ship_id = 93_151;
+        let jita_station = 60_003_760;
+        seed_test_character_and_ship(&ctx, char_id, ship_id, jita_station);
+        let ch = ctx.db.get_character(char_id).unwrap();
+
+        let mut sess = SessionState::new(93_551);
+        sess.user_id = Some(ch.user_id);
+        sess.character_id = Some(char_id);
+        sess.corporation_id = Some(ch.corporation_id);
+        sess.alliance_id = ch.alliance_id;
+        ctx.db
+            .acquire_online_lock(ch.user_id, sess.session_id, Some(char_id), false, ctx.now_unix())
+            .expect("online lock");
+        apply_session_from_character(&mut sess, &ch, None, Some(&ctx.sde));
+        assert_eq!(sess.character_id, Some(char_id));
+        assert_eq!(sess.station_id, Some(jita_station));
+
+        let res = ctx
+            .execute_session_transition_sync(
+                Some(&mut sess),
+                SessionTransitionSpec::for_kind(char_id, TransitionKind::Logout, "logout")
+                    .with_emit_on_session_changed(true),
+            )
+            .expect("logout transition succeeds");
+
+        assert_eq!(sess.user_id, Some(ch.user_id));
+        assert_eq!(sess.character_id, None);
+        assert_eq!(sess.corporation_id, None);
+        assert_eq!(sess.station_id, None);
+        assert_eq!(sess.solar_system_id, None);
+        assert_eq!(sess.ship_id, None);
+        assert!(res.diff.contains_key("charid"));
+
+        let sess_notifs = sess.drain_notifications();
+        assert_eq!(sess_notifs.len(), 1);
+        assert_eq!(sess_notifs[0].0, "OnSessionChanged");
+
+        let char_notifs = ctx.drain_notifications(char_id);
+        assert!(
+            char_notifs.iter().any(|n| n.event == "OnSessionChanged"),
+            "expected OnSessionChanged in character notifications, got {char_notifs:?}"
+        );
     }
 }

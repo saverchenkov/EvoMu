@@ -391,14 +391,14 @@ fn resolve_bundle_handshake(
                 hs.build_mismatch = hs
                     .client_boot_build
                     .zip(hs.server_boot_build)
-                    .map(|(c, s)| c < s);
+                    .map(|(c, s)| c != s);
             }
             Some(hs)
         }
         None => Some(HandshakeBuildMetadata {
             client_boot_build: fallback_client_build,
             server_boot_build: Some(server_build),
-            build_mismatch: fallback_client_build.map(|c| c < server_build),
+            build_mismatch: fallback_client_build.map(|c| c != server_build),
         }),
     }
 }

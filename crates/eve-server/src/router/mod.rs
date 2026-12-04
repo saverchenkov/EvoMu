@@ -46,7 +46,7 @@ pub mod fixture_census;
 #[cfg(any(test, feature = "testkit"))]
 pub mod test_context;
 
-pub use binding::SessionCleanupGuard;
+pub use binding::{SessionCleanupGuard, SessionCloseEvent, SessionEndReason};
 pub use cache_notifications::*;
 pub use context::*;
 #[cfg(any(test, feature = "testkit"))]

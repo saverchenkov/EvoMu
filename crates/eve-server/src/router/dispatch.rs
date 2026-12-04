@@ -1051,10 +1051,7 @@ impl ServerContext {
             );
             session.user_id = None;
             session.role = 0;
-            session.character_id = None;
-            session.corporation_id = None;
-            session.alliance_id = None;
-            crate::router::clear_session_character_state(session);
+            session.clear_character();
             return Err(BridgeRpcError {
                 code: "ClusterShuttingDown".into(),
                 message: "Cluster is undergoing scheduled daily downtime; non-GM gameplay RPCs are rejected".into(),
@@ -1064,18 +1061,22 @@ impl ServerContext {
 
         if !is_exempt_auth_call && !is_exempt_petitioner_call {
             if let Some(uid) = session.user_id {
-                if let Some((code, msg)) =
+                if let Some(revocation) =
                     self.db
-                        .check_session_revoked(uid, session.session_id, self.now_unix())
+                        .check_session_revoked_reason(uid, session.session_id, self.now_unix())
                 {
                     self.release_session_bindings(session.session_id);
                     self.clear_pending_structure_view_outside_set_state_for_session(
                         session.session_id,
                     );
                     self.quasar_gateway.unsubscribe_session(session.session_id);
-                    if code == "MultiLoginBlocked" {
+                    if revocation.is_multi_login_blocked() {
                         if !is_multi_login_blocker_call {
-                            return Err(BridgeRpcError { code, message: msg, client_error: None });
+                            return Err(BridgeRpcError {
+                                code: revocation.code().into(),
+                                message: revocation.message(),
+                                client_error: None,
+                            });
                         }
                     } else {
                         let _ = self.db.release_online_lock(uid, session.session_id);
@@ -1101,11 +1102,12 @@ impl ServerContext {
                         }
                         session.user_id = None;
                         session.role = 0;
-                        session.character_id = None;
-                        session.corporation_id = None;
-                        session.alliance_id = None;
-                        crate::router::clear_session_character_state(session);
-                        return Err(BridgeRpcError { code, message: msg, client_error: None });
+                        session.clear_character();
+                        return Err(BridgeRpcError {
+                            code: revocation.code().into(),
+                            message: revocation.message(),
+                            client_error: None,
+                        });
                     }
                 }
             }

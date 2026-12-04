@@ -91,7 +91,8 @@ fn test_atomic_undock_and_rollback() {
         Err(DbError::NotDocked(90_000_001))
     ));
 
-    repo.rollback_undock(90_000_001, station_id, ship.item_id);
+    repo.rollback_undock(90_000_001, station_id, ship.item_id)
+        .expect("rollback undock");
     let restored = repo.select_character_for_user(1, 90_000_001).unwrap();
     assert_eq!(restored.station_id, Some(60_003_760));
 }

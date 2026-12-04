@@ -31,10 +31,12 @@ pub(crate) fn session_kicked_error(message: impl Into<String>) -> BridgeRpcError
     )
 }
 
-/// Constructs a [`BridgeRpcError`] from a `check_session_revoked` pair, attaching
-/// [`eve_proto::ClientError::SessionMismatch`] for kick/multi-login displacement codes.
-pub(crate) fn session_revoked_error(code: String, message: String) -> BridgeRpcError {
-    if matches!(code.as_str(), "SessionKicked" | "MultiLoginBlocked") {
+/// Constructs a [`BridgeRpcError`] from a typed [`eve_db::SessionRevocation`], attaching
+/// [`eve_proto::ClientError::SessionMismatch`] for kick and multi-login displacement variants.
+pub(crate) fn session_revoked_error(revocation: eve_db::SessionRevocation) -> BridgeRpcError {
+    let code = revocation.code().to_string();
+    let message = revocation.message();
+    if revocation.is_session_mismatch() {
         BridgeRpcError::with_client_error(
             code,
             message.clone(),
@@ -47,6 +49,68 @@ pub(crate) fn session_revoked_error(code: String, message: String) -> BridgeRpcE
             client_error: None,
         }
     }
+}
+
+/// Typed session control/close event carried across `session_closers` notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCloseEvent {
+    /// Safe logoff returning an authenticated TCP connection to character selection without
+    /// sending `GPSTransportClosed`.
+    SafeLogoffToCharsel { target_char_id: Option<i64> },
+    /// Safe logoff closing the TCP transport (`GPSTransportClosed`).
+    SafeLogoffDisconnect { reason: String },
+    /// Displaced by a concurrent login on the same account.
+    Displaced { reason: String },
+    /// Transport close for any other administrative/lifecycle reason.
+    TransportClosed { reason_code: String, reason: String },
+}
+
+impl SessionCloseEvent {
+    pub const CODE_SAFE_LOGOFF_CHARSEL: &'static str = "SafeLogoffCharsel";
+    pub const CODE_SAFE_LOGOFF: &'static str = "SafeLogoff";
+    pub const CODE_DISPLACED: &'static str = "ACL_DISPLACED";
+
+    /// Decodes a legacy `(reason_code, reason)` tuple at the `close_rx` boundary into a typed event.
+    pub fn from_wire_signal(reason_code: String, reason: String) -> Self {
+        match reason_code.as_str() {
+            Self::CODE_SAFE_LOGOFF_CHARSEL => Self::SafeLogoffToCharsel {
+                target_char_id: reason.trim().parse::<i64>().ok(),
+            },
+            Self::CODE_SAFE_LOGOFF => Self::SafeLogoffDisconnect { reason },
+            Self::CODE_DISPLACED => Self::Displaced { reason },
+            _ => Self::TransportClosed {
+                reason_code,
+                reason,
+            },
+        }
+    }
+
+    /// Encodes this typed event onto the `session_closers` channel tuple format.
+    pub fn into_wire_signal(self) -> (String, String) {
+        match self {
+            Self::SafeLogoffToCharsel { target_char_id } => (
+                Self::CODE_SAFE_LOGOFF_CHARSEL.to_string(),
+                target_char_id.map(|id| id.to_string()).unwrap_or_default(),
+            ),
+            Self::SafeLogoffDisconnect { reason } => (Self::CODE_SAFE_LOGOFF.to_string(), reason),
+            Self::Displaced { reason } => (Self::CODE_DISPLACED.to_string(), reason),
+            Self::TransportClosed {
+                reason_code,
+                reason,
+            } => (reason_code, reason),
+        }
+    }
+}
+
+/// Reason why a transport or headless session is ending via [`ServerContext::end_session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEndReason {
+    /// Normal async disconnect teardown at the end of a client connection loop.
+    ClientDisconnect,
+    /// Deferred async teardown spawned by [`SessionCleanupGuard::drop`] on early return, panic, or abort.
+    GuardDrop,
+    /// Server-initiated headless disconnect (`disconnect_session` when no live closer exists).
+    ServerDisconnect,
 }
 
 /// Maximum concurrent bound objects retained per client session (`#882` / `C20`, raised to 512 for V24 GC headroom).
@@ -213,14 +277,20 @@ fn evict_excess_bound_objects_for_insert(
     }
 }
 
-/// RAII guard for TCP client connection tasks (`machoNet` and Python Client Bridge) ensuring
-/// synchronous session state (`session_closers`, `bound_objects`, and `PublicGatewayRouter`
-/// notice subscribers/receivers), online lock release, and in-space logoff handling are always
-/// cleaned up, even if the connection future returns early, panics, or is aborted/dropped mid-await.
+/// RAII guard for TCP client connection tasks (`machoNet` and Python Client Bridge).
+///
+/// On drop (when not disarmed by explicit async cleanup), aborts the reader task, detaches
+/// in-memory transport handles (`session_closers`, `bound_objects`, rate bucket, Quasar gateway
+/// subscriber, scene epoch) without touching any DB/SQLite locks, and spawns an async task to run
+/// the unified [`ServerContext::end_session`] online-lock release and character logoff teardown off
+/// the unwinding thread.
 pub struct SessionCleanupGuard {
     ctx: Arc<ServerContext>,
     session_id: u64,
     reader_abort: Option<tokio::task::AbortHandle>,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    armed: bool,
+    completion_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl SessionCleanupGuard {
@@ -229,11 +299,34 @@ impl SessionCleanupGuard {
             ctx,
             session_id,
             reader_abort: None,
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
+            armed: true,
+            completion_tx: None,
         }
     }
 
     pub fn set_reader_abort(&mut self, abort_handle: tokio::task::AbortHandle) {
         self.reader_abort = Some(abort_handle);
+    }
+
+    /// Disarms the guard after explicit async teardown (`cleanup_disconnected_client_session`)
+    /// has completed so `Drop` does not spawn redundant cleanup work.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+        if let Some(tx) = self.completion_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Returns a oneshot receiver signaled when the guard's deferred async cleanup finishes
+    /// (or immediately when disarmed / dropped without a Tokio runtime).
+    #[cfg(test)]
+    pub(crate) fn subscribe_async_cleanup_done(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.completion_tx = Some(tx);
+        rx
     }
 }
 
@@ -242,36 +335,43 @@ impl Drop for SessionCleanupGuard {
         if let Some(ref handle) = self.reader_abort {
             handle.abort();
         }
-        self.ctx.unregister_session_closer(self.session_id);
-        self.ctx.release_session_bindings(self.session_id);
-        self.ctx.release_session_rate_bucket(self.session_id);
-        self.ctx.quasar_gateway.unsubscribe_session(self.session_id);
-        let pending_displaced = self.ctx.take_pending_displaced_logoff(self.session_id);
-        let active_for_session = self.ctx.db.with_snapshot(|snap| {
-            snap.sessions
-                .values()
-                .find(|os| os.session_id == self.session_id)
-                .map(|os| (os.user_id, os.character_id))
-        });
-        let mut ran_active_release = false;
-        if let Some((uid, char_opt)) = active_for_session {
-            if self.ctx.db.release_online_lock(uid, self.session_id) {
-                ran_active_release = true;
-                if let Some(cid) = char_opt {
-                    self.ctx.logoff_character_sync(cid, None);
+        if !self.armed {
+            if let Some(tx) = self.completion_tx.take() {
+                let _ = tx.send(());
+            }
+            return;
+        }
+        // Detach purely in-memory handles synchronously (zero DB/SQLite I/O) so aborted tasks
+        // release closers, bindings, gateway streams, and scene epochs immediately.
+        self.ctx.detach_session_handles_in_memory(self.session_id, None);
+
+        let ctx = Arc::clone(&self.ctx);
+        let session_id = self.session_id;
+        let completion_tx = self.completion_tx.take();
+        let rt = self
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = rt {
+            handle.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    ctx.end_session(session_id, SessionEndReason::GuardDrop, None);
+                })
+                .await;
+                if let Some(tx) = completion_tx {
+                    let _ = tx.send(());
                 }
+            });
+        } else {
+            tracing::warn!(
+                session_id,
+                panicking = std::thread::panicking(),
+                "SessionCleanupGuard dropped without an active Tokio runtime; skipped async DB teardown"
+            );
+            if let Some(tx) = completion_tx {
+                let _ = tx.send(());
             }
         }
-        if !ran_active_release {
-            if let Some((uid, cid)) = pending_displaced {
-                if !crate::sp6_lifecycle::has_active_disconnected_ship(&self.ctx.db, cid)
-                    && !self.ctx.is_character_online(cid, uid)
-                {
-                    self.ctx.logoff_character_sync(cid, None);
-                }
-            }
-        }
-        self.ctx.clear_session_scene_epoch(self.session_id);
     }
 }
 
@@ -296,11 +396,121 @@ impl ServerContext {
             .remove(&session_id);
     }
 
-    /// Actively signals an open TCP session (`session_id`) to send `GPSTransportClosed` and close its socket,
-    /// releasing bound objects and unsubscribing any Quasar gateway notice stream/receiver.
-    /// When no live TCP closer is registered (or sending fails), releases any active online lock
-    /// for `session_id` and runs `logoff_character_sync` synchronously.
-    pub fn disconnect_session(&self, session_id: u64, reason_code: &str, reason: &str) -> bool {
+    /// Detaches all purely in-memory transport/session handles for `session_id` without acquiring
+    /// database snapshot or SQLite write locks.
+    fn detach_session_handles_in_memory(&self, session_id: u64, scoped_user_id: Option<u64>) {
+        self.unregister_session_closer(session_id);
+        if let Some(uid) = scoped_user_id {
+            let notif_slot = self.notification_bound_ids_slot();
+            {
+                let mut map = self
+                    .bound_objects
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.retain(|_, v| {
+                    !(v.session_id == session_id && (v.user_id == 0 || v.user_id == uid))
+                });
+                self.prune_notification_bound_ids_locked(&notif_slot, &map);
+            }
+            self.purge_transition_grace_for_session(session_id);
+            crate::services::inventory_bound::prune_simulated_ship_stubs_for_session(
+                self,
+                session_id,
+            );
+        } else {
+            self.release_session_bindings(session_id);
+        }
+        self.release_session_rate_bucket(session_id);
+        self.quasar_gateway.unsubscribe_session(session_id);
+        self.clear_session_scene_epoch(session_id);
+    }
+
+    /// Single unified teardown for ending a session (`ClientDisconnect`, `GuardDrop`, or headless
+    /// `ServerDisconnect`): detaches in-memory handles, consumes any pending displaced-logoff
+    /// obligation, releases the account online lock if still held by `session_id`, and runs
+    /// `logoff_character_sync` under one consistent ownership & displacement rule.
+    pub fn end_session(
+        &self,
+        session_id: u64,
+        reason: SessionEndReason,
+        mut session: Option<&mut SessionState>,
+    ) {
+        // Detach in-memory handles (including `session_closers`) BEFORE consuming
+        // `pending_displaced_logoffs`: any concurrent `disconnect_displaced_session` that won
+        // `session_closers.remove` already published its pending obligation beforehand, while any
+        // caller arriving afterwards sees `!sent_to_live` and runs headless `end_session` itself.
+        let scoped_uid = session.as_ref().and_then(|s| s.user_id);
+        self.detach_session_handles_in_memory(session_id, scoped_uid);
+        let pending_displaced = self.take_pending_displaced_logoff(session_id);
+
+        let (uid_opt, session_char_opt) = match session.as_ref() {
+            Some(s) => (s.user_id, s.character_id),
+            None => match self.db.find_online_session_by_id(session_id) {
+                Some(os) => (Some(os.user_id), os.character_id),
+                None => (None, None),
+            },
+        };
+        tracing::debug!(
+            session_id,
+            ?reason,
+            user_id = ?uid_opt,
+            character_id = ?session_char_opt,
+            has_pending_displaced = pending_displaced.is_some(),
+            "Ending session via unified teardown"
+        );
+
+        if let Some(uid) = uid_opt {
+            let released = self.db.release_online_lock(uid, session_id);
+            // `release_online_lock` leaves `displaced_sessions[session_id]` intact when
+            // `released == false`, so checking typed revocation post-release cleanly distinguishes
+            // multi-login displacement from an administrative kick.
+            let is_displaced_revocation = !released
+                && pending_displaced.is_none()
+                && self
+                    .db
+                    .check_session_revoked_reason(uid, session_id, self.now_unix())
+                    .is_some_and(|rev| rev.is_displaced());
+            if !is_displaced_revocation {
+                let effective_cid = session_char_opt.or_else(|| {
+                    pending_displaced.and_then(|(pending_uid, pending_cid)| {
+                        (pending_uid == uid).then_some(pending_cid)
+                    })
+                });
+                if let Some(cid) = effective_cid {
+                    let char_owned_elsewhere = self.is_character_online(cid, uid);
+                    let needs_logoff = (released
+                        || !crate::sp6_lifecycle::has_active_disconnected_ship(&self.db, cid))
+                        && !char_owned_elsewhere;
+                    if needs_logoff {
+                        let pass_session = if released { session.take() } else { None };
+                        self.logoff_character_sync(cid, pass_session);
+                    } else if !char_owned_elsewhere {
+                        self.clear_notifications_for_char(cid);
+                    }
+                }
+            }
+        } else if let Some((uid, cid)) = pending_displaced {
+            let effective_uid = self
+                .db
+                .with_snapshot(|snap| snap.characters.get(&cid).map(|c| c.user_id))
+                .unwrap_or(uid);
+            let char_owned_elsewhere = self.is_character_online(cid, effective_uid);
+            if !crate::sp6_lifecycle::has_active_disconnected_ship(&self.db, cid)
+                && !char_owned_elsewhere
+            {
+                self.logoff_character_sync(cid, None);
+            }
+        }
+        self.db.prune_displaced_sessions(self.now_unix());
+    }
+
+    /// Signals a typed [`SessionCloseEvent`] to an open TCP session (`session_id`), falling back
+    /// to unified headless teardown ([`Self::end_session`]) when no live closer is active.
+    pub fn disconnect_session_with_event(
+        &self,
+        session_id: u64,
+        event: SessionCloseEvent,
+    ) -> bool {
         self.release_session_bindings(session_id);
         self.quasar_gateway.unsubscribe_session(session_id);
         let tx = self
@@ -309,29 +519,21 @@ impl ServerContext {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session_id);
         let sent_to_live = tx
-            .map(|sender| {
-                sender
-                    .send((reason_code.to_string(), reason.to_string()))
-                    .is_ok()
-            })
+            .map(|sender| sender.send(event.into_wire_signal()).is_ok())
             .unwrap_or(false);
         if !sent_to_live {
-            let active_for_session = self.db.with_snapshot(|snap| {
-                snap.sessions
-                    .values()
-                    .find(|os| os.session_id == session_id)
-                    .map(|os| (os.user_id, os.character_id))
-            });
-            if let Some((uid, char_opt)) = active_for_session {
-                if self.db.release_online_lock(uid, session_id) {
-                    if let Some(cid) = char_opt {
-                        self.logoff_character_sync(cid, None);
-                    }
-                }
-            }
-            self.clear_session_scene_epoch(session_id);
+            self.end_session(session_id, SessionEndReason::ServerDisconnect, None);
         }
         sent_to_live
+    }
+
+    /// Actively signals an open TCP session (`session_id`) to send `GPSTransportClosed` and close its socket,
+    /// releasing bound objects and unsubscribing any Quasar gateway notice stream/receiver.
+    /// When no live TCP closer is registered (or sending fails), invokes [`Self::end_session`]
+    /// to release any active online lock and run `logoff_character_sync` under the unified rule.
+    pub fn disconnect_session(&self, session_id: u64, reason_code: &str, reason: &str) -> bool {
+        let event = SessionCloseEvent::from_wire_signal(reason_code.to_string(), reason.to_string());
+        self.disconnect_session_with_event(session_id, event)
     }
 
     /// Signals closure and releases bound objects for a displaced online session, deferring
@@ -346,7 +548,9 @@ impl ServerContext {
             return;
         }
         // Publish the deferred logoff obligation before signaling `close_tx` so a fast-unwinding
-        // displaced task entering `SessionCleanupGuard::drop` concurrently always observes it.
+        // displaced task entering `SessionCleanupGuard::drop` concurrently always observes it;
+        // when no live closer exists, `disconnect_session_with_event` runs `end_session` and
+        // consumes the recorded obligation immediately.
         if let Some(disp_cid) = displaced.character_id {
             self.record_pending_displaced_logoff(
                 displaced.session_id,
@@ -354,24 +558,12 @@ impl ServerContext {
                 disp_cid,
             );
         }
-        let sent_to_live = self.disconnect_session(
+        let _ = self.disconnect_session_with_event(
             displaced.session_id,
-            "ACL_DISPLACED",
-            "Displaced by concurrent login on same account",
+            SessionCloseEvent::Displaced {
+                reason: "Displaced by concurrent login on same account".to_string(),
+            },
         );
-        if !sent_to_live {
-            if let Some((uid, disp_cid)) = self.take_pending_displaced_logoff(displaced.session_id) {
-                let effective_uid = self
-                    .db
-                    .with_snapshot(|snap| snap.characters.get(&disp_cid).map(|c| c.user_id))
-                    .unwrap_or(uid);
-                if !self.is_character_online(disp_cid, effective_uid)
-                    && !crate::sp6_lifecycle::has_active_disconnected_ship(&self.db, disp_cid)
-                {
-                    self.logoff_character_sync(disp_cid, None);
-                }
-            }
-        }
     }
 
     /// Releases all bound objects associated with `session_id` (called on disconnect or re-login).
@@ -442,78 +634,13 @@ impl ServerContext {
     /// Unified disconnect cleanup shared by both native `machoNet` TCP (`handle_macho_client`)
     /// and Python Client Bridge TCP (`handle_bridge_client`) listeners.
     ///
-    /// Unregisters the session closer, releases all bound objects, unsubscribes any
-    /// `PublicGatewayRouter` notice subscriber and stream receiver for `session.session_id`,
-    /// and—if this session still held the account's active online lock (or was revoked via
-    /// `/kick`, `/ban`, or downtime without another session taking over)—releases structure
-    /// control, persists in-space ship ball coordinates, runs in-space logoff/disconnect
-    /// lifecycle, purges pending notifications, and notifies watchlist and fleet/social presence listeners.
+    /// Delegates to [`Self::end_session`] with [`SessionEndReason::ClientDisconnect`].
     pub async fn cleanup_disconnected_client_session(&self, session: &mut SessionState) {
-        let session_id = session.session_id;
-        let pending_displaced = self.take_pending_displaced_logoff(session_id);
-        self.unregister_session_closer(session_id);
-        if let Some(uid) = session.user_id {
-            let notif_slot = self.notification_bound_ids_slot();
-            {
-                let mut map = self
-                    .bound_objects
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.retain(|_, v| {
-                    !(v.session_id == session_id && (v.user_id == 0 || v.user_id == uid))
-                });
-                self.prune_notification_bound_ids_locked(&notif_slot, &map);
-            }
-            self.purge_transition_grace_for_session(session_id);
-            crate::services::inventory_bound::prune_simulated_ship_stubs_for_session(
-                self,
-                session_id,
-            );
-        } else {
-            self.release_session_bindings(session_id);
-        }
-        self.clear_session_scene_epoch(session_id);
-        self.quasar_gateway.unsubscribe_session(session_id);
-        if let Some(uid) = session.user_id {
-            // Capture revocation BEFORE `release_online_lock`, because `release_online_lock`
-            // unconditionally deletes `displaced_sessions[session_id]` even when `released == false`.
-            let pre_release_revoked =
-                self.db
-                    .check_session_revoked(uid, session_id, self.now_unix());
-            let kicked_before_release = self.db.kicked_reason(uid).is_some();
-            let released = self.db.release_online_lock(uid, session_id);
-            let is_displaced_revocation = !released
-                && pending_displaced.is_none()
-                && !kicked_before_release
-                && pre_release_revoked.as_ref().is_some_and(|(code, _)| {
-                    matches!(code.as_str(), "SessionKicked" | "MultiLoginBlocked")
-                });
-            if !is_displaced_revocation {
-                let effective_cid = session.character_id.or_else(|| {
-                    pending_displaced.and_then(|(pending_uid, pending_cid)| {
-                        (pending_uid == uid).then_some(pending_cid)
-                    })
-                });
-                if let Some(cid) = effective_cid {
-                    let char_owned_elsewhere = self.is_character_online(cid, uid);
-                    let needs_logoff = (released
-                        || !crate::sp6_lifecycle::has_active_disconnected_ship(&self.db, cid))
-                        && !char_owned_elsewhere;
-                    if needs_logoff {
-                        self.logoff_character_sync(cid, released.then_some(session));
-                    } else if !char_owned_elsewhere {
-                        self.clear_notifications_for_char(cid);
-                    }
-                }
-            }
-        } else if let Some((uid, cid)) = pending_displaced {
-            let char_owned_elsewhere = self.is_character_online(cid, uid);
-            if !crate::sp6_lifecycle::has_active_disconnected_ship(&self.db, cid)
-                && !char_owned_elsewhere
-            {
-                self.logoff_character_sync(cid, None);
-            }
-        }
+        self.end_session(
+            session.session_id,
+            SessionEndReason::ClientDisconnect,
+            Some(session),
+        );
     }
 
     /// Binds a stateful remote object scoped to `(session_id, user_id, character_id)`.

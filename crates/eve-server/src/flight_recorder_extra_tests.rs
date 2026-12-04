@@ -150,3 +150,117 @@ fn flight_recorder_session_and_entry_exact_boundaries_and_poisoned_lock() {
     assert!(recorder.get_history(77, 0, 10).is_empty());
     recorder.record(77, "svc", None, "op", &[], &kw, Duration::from_micros(1), "OK");
 }
+
+#[test]
+fn bounded_maps_evict_deterministically_in_fifo_order_and_clean_preauth_and_mismatch() {
+    let recorder = FlightRecorder::new();
+    let kw = HashMap::new();
+
+    // 1. Deterministic FIFO eviction across bounded session/telemetry maps when exceeding MAX_TRACKED_SESSIONS.
+    let overflow = 5_usize;
+    let total = MAX_TRACKED_SESSIONS + overflow;
+    for sid in 1..=(total as u64) {
+        recorder.record(
+            sid,
+            "machoNet",
+            None,
+            "Ping",
+            &[],
+            &kw,
+            Duration::from_micros(10),
+            "OK",
+        );
+        recorder.record_outbound(
+            sid,
+            OutboundDisposition::Sent,
+            "CallRsp",
+            16,
+            None,
+            "ok",
+            None,
+            false,
+        );
+        recorder.record_handshake_builds(
+            sid,
+            Some(sid),
+            Some(eve_machonet::V24_BOOT_BUILD),
+            eve_machonet::V24_BOOT_BUILD,
+            false,
+        );
+    }
+
+    // Oldest `overflow` sessions (1..=5) must be deterministically evicted; newer sessions preserved.
+    for evicted_sid in 1..=(overflow as u64) {
+        assert!(
+            recorder.get_history(evicted_sid, 0, 5).is_empty(),
+            "oldest session {evicted_sid} must be deterministically evicted"
+        );
+        assert!(recorder.get_outbound_ledger(evicted_sid, 5).is_empty());
+        let tel = recorder.get_session_telemetry(evicted_sid, None);
+        assert_eq!(tel.server_request_count, 0);
+        assert!(tel.handshake.is_none());
+    }
+    for kept_sid in (overflow as u64 + 1)..=(total as u64) {
+        assert_eq!(
+            recorder.get_history(kept_sid, 0, 5).len(),
+            1,
+            "newer live session {kept_sid} must not be evicted"
+        );
+        assert_eq!(recorder.get_outbound_ledger(kept_sid, 5).len(), 1);
+        let tel = recorder.get_session_telemetry(kept_sid, None);
+        assert_eq!(tel.server_request_count, 1);
+        assert!(tel.handshake.is_some());
+    }
+
+    // 2. Remove + re-insert of a recycled session_id must NOT be prematurely evicted ahead of older keys.
+    let mut map: BoundedOrderedMap<u64, u64> = BoundedOrderedMap::new(3);
+    map.insert(1, 10);
+    map.insert(2, 20);
+    map.insert(3, 30);
+    assert_eq!(map.remove(&1), Some(10));
+    map.insert(1, 100); // re-inserted as newest
+    map.insert(4, 40); // must evict oldest live key (2), keeping 3, 1, 4
+    assert_eq!(map.get(&2), None);
+    assert_eq!(map.get(&1), Some(&100));
+    assert_eq!(map.get(&3), Some(&30));
+    assert_eq!(map.get(&4), Some(&40));
+
+    // 3. `remove_session_telemetry` clears `preauth_handshakes` on unauthenticated disconnect.
+    let preauth_sid = 77_001_u64;
+    recorder.record_handshake_builds(
+        preauth_sid,
+        None,
+        Some(eve_machonet::V24_BOOT_BUILD),
+        eve_machonet::V24_BOOT_BUILD,
+        false,
+    );
+    assert!(recorder.get_session_telemetry(preauth_sid, None).handshake.is_some());
+    recorder.remove_session_telemetry(preauth_sid);
+    assert!(
+        recorder.get_session_telemetry(preauth_sid, None).handshake.is_none(),
+        "remove_session_telemetry must remove preauth_handshakes entry on disconnect"
+    );
+
+    // 4. `build_mismatch` uses strict inequality (`client != server`), flagging both older AND newer clients.
+    let server_build = eve_machonet::V24_BOOT_BUILD;
+    recorder.record_handshake_builds(88_001, Some(88_001), Some(server_build + 42), server_build, false);
+    let newer_hs = recorder
+        .get_session_telemetry(88_001, Some(88_001))
+        .handshake
+        .expect("newer client handshake");
+    assert_eq!(
+        newer_hs.build_mismatch,
+        Some(true),
+        "client newer than server must report build_mismatch = Some(true)"
+    );
+    recorder.record_handshake_builds(88_002, Some(88_002), Some(server_build - 1), server_build, false);
+    assert_eq!(
+        recorder.get_session_telemetry(88_002, Some(88_002)).handshake.unwrap().build_mismatch,
+        Some(true)
+    );
+    recorder.record_handshake_builds(88_003, Some(88_003), Some(server_build), server_build, false);
+    assert_eq!(
+        recorder.get_session_telemetry(88_003, Some(88_003)).handshake.unwrap().build_mismatch,
+        Some(false)
+    );
+}

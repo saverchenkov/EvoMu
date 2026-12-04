@@ -185,18 +185,105 @@ pub struct WireSessionSnapshot {
     pub solar_system_id: Option<u32>,
 }
 
+/// Bounded map with deterministic FIFO insertion-order eviction of the oldest live entry.
+#[derive(Debug)]
+struct BoundedOrderedMap<K, V>
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    entries: HashMap<K, (u64, V)>,
+    order: VecDeque<(u64, K)>,
+    next_seq: u64,
+    cap: usize,
+}
+
+impl<K, V> BoundedOrderedMap<K, V>
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 1,
+            cap: cap.max(1),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(_, v)| v)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|(_, v)| v)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.entries.remove(key).map(|(_, v)| v);
+        if self.order.len() > self.cap.saturating_mul(4) {
+            self.compact_order();
+        }
+        removed
+    }
+
+    fn compact_order(&mut self) {
+        self.order
+            .retain(|(seq, key)| self.entries.get(key).is_some_and(|(cur, _)| *cur == *seq));
+    }
+
+    fn evict_oldest_live_if_full(&mut self, incoming_key: &K) {
+        if self.entries.len() < self.cap || self.entries.contains_key(incoming_key) {
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some((seq, candidate)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&candidate)
+                .is_some_and(|(cur_seq, _)| *cur_seq == seq)
+            {
+                self.entries.remove(&candidate);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some((_, existing)) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        self.evict_oldest_live_if_full(&key);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(key, (seq, value));
+        self.order.push_back((seq, key));
+    }
+
+    fn get_or_insert_with(&mut self, key: K, make_default: impl FnOnce() -> V) -> &mut V {
+        if !self.entries.contains_key(&key) {
+            self.evict_oldest_live_if_full(&key);
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.entries.insert(key, (seq, make_default()));
+            self.order.push_back((seq, key));
+        }
+        &mut self.entries.get_mut(&key).expect("key inserted").1
+    }
+}
+
 fn push_bounded_session_queue<T>(
-    map: &mut HashMap<u64, VecDeque<T>>,
+    map: &mut BoundedOrderedMap<u64, VecDeque<T>>,
     session_id: u64,
     cap: usize,
     entry: T,
 ) {
-    if map.len() >= MAX_TRACKED_SESSIONS && !map.contains_key(&session_id) {
-        if let Some(oldest) = map.keys().next().copied() {
-            map.remove(&oldest);
-        }
-    }
-    let queue = map.entry(session_id).or_default();
+    let queue = map.get_or_insert_with(session_id, VecDeque::new);
     if queue.len() >= cap {
         queue.pop_front();
     }
@@ -204,7 +291,7 @@ fn push_bounded_session_queue<T>(
 }
 
 fn read_bounded_session_queue<T: Clone>(
-    lock: &RwLock<HashMap<u64, VecDeque<T>>>,
+    lock: &RwLock<BoundedOrderedMap<u64, VecDeque<T>>>,
     session_id: u64,
     limit: usize,
 ) -> Vec<T> {
@@ -386,21 +473,21 @@ pub struct SessionRpcTelemetry {
 }
 
 pub struct FlightRecorder {
-    sessions: RwLock<HashMap<u64, VecDeque<FlightRecorderEntry>>>,
-    outbound_ledgers: RwLock<HashMap<u64, VecDeque<OutboundLedgerEntry>>>,
-    destiny_stamps: RwLock<HashMap<u64, VecDeque<DestinyStampRecord>>>,
-    wire_states: RwLock<HashMap<u64, WireSessionSnapshot>>,
+    sessions: RwLock<BoundedOrderedMap<u64, VecDeque<FlightRecorderEntry>>>,
+    outbound_ledgers: RwLock<BoundedOrderedMap<u64, VecDeque<OutboundLedgerEntry>>>,
+    destiny_stamps: RwLock<BoundedOrderedMap<u64, VecDeque<DestinyStampRecord>>>,
+    wire_states: RwLock<BoundedOrderedMap<u64, WireSessionSnapshot>>,
     latency_histograms: RwLock<LatencyHistogramState>,
     packet_perf_warnings: RwLock<VecDeque<PacketPerfWarning>>,
-    sequencer_counters: RwLock<HashMap<u64, SessionSequencerCounters>>,
-    invariant_violations: RwLock<HashMap<u64, VecDeque<SequencerInvariantViolationRecord>>>,
-    prevented_jolts: RwLock<HashMap<u64, VecDeque<PreventedJoltRecord>>>,
-    session_request_counts: RwLock<HashMap<u64, u64>>,
-    session_gateway_counts: RwLock<HashMap<u64, u64>>,
-    user_gateway_counts: RwLock<HashMap<u64, u64>>,
-    session_handshakes: RwLock<HashMap<u64, HandshakeBuildMetadata>>,
-    preauth_handshakes: RwLock<HashMap<u64, HandshakeBuildMetadata>>,
-    user_handshakes: RwLock<HashMap<u64, HandshakeBuildMetadata>>,
+    sequencer_counters: RwLock<BoundedOrderedMap<u64, SessionSequencerCounters>>,
+    invariant_violations: RwLock<BoundedOrderedMap<u64, VecDeque<SequencerInvariantViolationRecord>>>,
+    prevented_jolts: RwLock<BoundedOrderedMap<u64, VecDeque<PreventedJoltRecord>>>,
+    session_request_counts: RwLock<BoundedOrderedMap<u64, u64>>,
+    session_gateway_counts: RwLock<BoundedOrderedMap<u64, u64>>,
+    user_gateway_counts: RwLock<BoundedOrderedMap<u64, u64>>,
+    session_handshakes: RwLock<BoundedOrderedMap<u64, HandshakeBuildMetadata>>,
+    preauth_handshakes: RwLock<BoundedOrderedMap<u64, HandshakeBuildMetadata>>,
+    user_handshakes: RwLock<BoundedOrderedMap<u64, HandshakeBuildMetadata>>,
     quasar_unauth_warn_times: RwLock<HashMap<(Option<IpAddr>, &'static str), u64>>,
     quasar_unauth_warn_fallback_unix: AtomicU64,
     unmapped_custom_info_fallback_total: AtomicU64,
@@ -422,21 +509,21 @@ impl std::fmt::Debug for FlightRecorder {
 impl FlightRecorder {
     pub fn new() -> Self {
         Self {
-            sessions: RwLock::new(HashMap::new()),
-            outbound_ledgers: RwLock::new(HashMap::new()),
-            destiny_stamps: RwLock::new(HashMap::new()),
-            wire_states: RwLock::new(HashMap::new()),
+            sessions: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            outbound_ledgers: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            destiny_stamps: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            wire_states: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
             latency_histograms: RwLock::new(LatencyHistogramState::default()),
             packet_perf_warnings: RwLock::new(VecDeque::new()),
-            sequencer_counters: RwLock::new(HashMap::new()),
-            invariant_violations: RwLock::new(HashMap::new()),
-            prevented_jolts: RwLock::new(HashMap::new()),
-            session_request_counts: RwLock::new(HashMap::new()),
-            session_gateway_counts: RwLock::new(HashMap::new()),
-            user_gateway_counts: RwLock::new(HashMap::new()),
-            session_handshakes: RwLock::new(HashMap::new()),
-            preauth_handshakes: RwLock::new(HashMap::new()),
-            user_handshakes: RwLock::new(HashMap::new()),
+            sequencer_counters: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            invariant_violations: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            prevented_jolts: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            session_request_counts: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            session_gateway_counts: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            user_gateway_counts: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            session_handshakes: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            preauth_handshakes: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
+            user_handshakes: RwLock::new(BoundedOrderedMap::new(MAX_TRACKED_SESSIONS)),
             quasar_unauth_warn_times: RwLock::new(HashMap::new()),
             quasar_unauth_warn_fallback_unix: AtomicU64::new(0),
             unmapped_custom_info_fallback_total: AtomicU64::new(0),
@@ -472,17 +559,7 @@ impl FlightRecorder {
         };
 
         if let Ok(mut lock) = self.sessions.write() {
-            if lock.len() >= MAX_TRACKED_SESSIONS && !lock.contains_key(&session_id) {
-                // Prune arbitrary oldest session
-                if let Some(oldest) = lock.keys().next().copied() {
-                    lock.remove(&oldest);
-                }
-            }
-            let queue = lock.entry(session_id).or_default();
-            if queue.len() >= MAX_HISTORY_PER_SESSION {
-                queue.pop_front();
-            }
-            queue.push_back(entry);
+            push_bounded_session_queue(&mut lock, session_id, MAX_HISTORY_PER_SESSION, entry);
         }
 
         Self::increment_bounded_counter(&self.session_request_counts, session_id);
@@ -556,16 +633,12 @@ impl FlightRecorder {
             bootstrap,
         };
         if let Ok(mut lock) = self.outbound_ledgers.write() {
-            if lock.len() >= MAX_TRACKED_SESSIONS && !lock.contains_key(&session_id) {
-                if let Some(oldest) = lock.keys().next().copied() {
-                    lock.remove(&oldest);
-                }
-            }
-            let queue = lock.entry(session_id).or_default();
-            if queue.len() >= MAX_OUTBOUND_LEDGER_PER_SESSION {
-                queue.pop_front();
-            }
-            queue.push_back(entry);
+            push_bounded_session_queue(
+                &mut lock,
+                session_id,
+                MAX_OUTBOUND_LEDGER_PER_SESSION,
+                entry,
+            );
         }
     }
 
@@ -596,12 +669,7 @@ impl FlightRecorder {
         let triples = extract_destiny_stamp_triples(default_stamp, updates);
         let now_millis = now_unix_millis();
         if let Ok(mut lock) = self.destiny_stamps.write() {
-            if lock.len() >= MAX_TRACKED_SESSIONS && !lock.contains_key(&session_id) {
-                if let Some(oldest) = lock.keys().next().copied() {
-                    lock.remove(&oldest);
-                }
-            }
-            let queue = lock.entry(session_id).or_default();
+            let queue = lock.get_or_insert_with(session_id, VecDeque::new);
             for (stamp, action, entity_id) in triples {
                 if queue.len() >= MAX_DESTINY_STAMPS_PER_SESSION {
                     queue.pop_front();
@@ -746,12 +814,7 @@ impl FlightRecorder {
 
     fn update_session_counters(&self, session_id: u64, f: impl FnOnce(&mut SessionSequencerCounters)) {
         if let Ok(mut lock) = self.sequencer_counters.write() {
-            if lock.len() >= MAX_TRACKED_SESSIONS && !lock.contains_key(&session_id) {
-                if let Some(oldest) = lock.keys().next().copied() {
-                    lock.remove(&oldest);
-                }
-            }
-            let entry = lock.entry(session_id).or_default();
+            let entry = lock.get_or_insert_with(session_id, SessionSequencerCounters::default);
             f(entry);
         }
     }
@@ -935,11 +998,6 @@ impl FlightRecorder {
             solar_system_id: wire_state.solar_system_id,
         };
         if let Ok(mut lock) = self.wire_states.write() {
-            if lock.len() >= MAX_TRACKED_SESSIONS && !lock.contains_key(&wire_state.session_id) {
-                if let Some(oldest) = lock.keys().next().copied() {
-                    lock.remove(&oldest);
-                }
-            }
             lock.insert(wire_state.session_id, snap);
         }
     }
@@ -959,31 +1017,21 @@ impl FlightRecorder {
             .and_then(|lock| lock.get(&session_id).cloned())
     }
 
-    fn increment_bounded_counter(map: &RwLock<HashMap<u64, u64>>, key: u64) {
+    fn increment_bounded_counter(map: &RwLock<BoundedOrderedMap<u64, u64>>, key: u64) {
         if let Ok(mut lock) = map.write() {
-            if lock.len() >= MAX_TRACKED_SESSIONS && !lock.contains_key(&key) {
-                if let Some(oldest) = lock.keys().next().copied() {
-                    lock.remove(&oldest);
-                }
-            }
-            *lock.entry(key).or_insert(0) += 1;
+            *lock.get_or_insert_with(key, || 0) += 1;
         }
     }
 
     fn upsert_bounded_handshake(
-        map: &RwLock<HashMap<u64, HandshakeBuildMetadata>>,
+        map: &RwLock<BoundedOrderedMap<u64, HandshakeBuildMetadata>>,
         key: u64,
         client_boot_build: Option<u32>,
         server_boot_build: u32,
         build_mismatch: bool,
     ) {
         if let Ok(mut lock) = map.write() {
-            if lock.len() >= MAX_TRACKED_SESSIONS && !lock.contains_key(&key) {
-                if let Some(oldest) = lock.keys().next().copied() {
-                    lock.remove(&oldest);
-                }
-            }
-            let entry = lock.entry(key).or_default();
+            let entry = lock.get_or_insert_with(key, HandshakeBuildMetadata::default);
             if let Some(cb) = client_boot_build {
                 entry.client_boot_build = Some(cb);
             }
@@ -992,7 +1040,7 @@ impl FlightRecorder {
             entry.build_mismatch = if build_mismatch {
                 Some(true)
             } else if let Some(cb) = client_boot_build.or(entry.client_boot_build) {
-                Some(cb < server_boot_build)
+                Some(cb != server_boot_build)
             } else {
                 None
             };
@@ -1012,7 +1060,8 @@ impl FlightRecorder {
         }
     }
 
-    /// Removes per-session telemetry maps on disconnect alongside `remove_wire_state` (`BF-1344-02`, `BF-1344-03`).
+    /// Removes per-session telemetry maps (including unauthenticated `preauth_handshakes`) on
+    /// disconnect alongside `remove_wire_state` (`BF-1344-02`, `BF-1344-03`).
     pub fn remove_session_telemetry(&self, session_id: u64) {
         if let Ok(mut lock) = self.session_request_counts.write() {
             lock.remove(&session_id);
@@ -1021,6 +1070,9 @@ impl FlightRecorder {
             lock.remove(&session_id);
         }
         if let Ok(mut lock) = self.session_handshakes.write() {
+            lock.remove(&session_id);
+        }
+        if let Ok(mut lock) = self.preauth_handshakes.write() {
             lock.remove(&session_id);
         }
     }

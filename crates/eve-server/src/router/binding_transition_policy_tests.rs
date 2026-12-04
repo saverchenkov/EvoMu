@@ -3034,3 +3034,47 @@ async fn zero_system_actor_steps_and_flushes_without_panic_and_drops_ballpark_no
     );
     assert!(q_p.read().unwrap().get(&pilot_cid).is_none_or(|v| v.is_empty()));
 }
+
+#[test]
+fn pending_displaced_logoffs_are_timestamped_and_pruned_after_ttl() {
+    use eve_db::ServerClock as _;
+
+    let ctx = test_ctx();
+    let vclock = Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000));
+    ctx.set_clock(Arc::clone(&vclock) as Arc<dyn eve_db::ServerClock>);
+
+    let sid_a = 88_101_u64;
+    let sid_b = 88_102_u64;
+    let sid_c = 88_103_u64;
+
+    ctx.record_pending_displaced_logoff(sid_a, 1, 90_000_001);
+    assert_eq!(ctx.pending_displaced_logoff_count(), 1);
+
+    // Within TTL: entry remains active and retrievable.
+    vclock.advance_secs(super::PENDING_DISPLACED_LOGOFF_TTL_SECS - 1);
+    assert_eq!(ctx.take_pending_displaced_logoff(sid_a), Some((1, 90_000_001)));
+    assert_eq!(ctx.pending_displaced_logoff_count(), 0);
+
+    // Record an orphaned entry whose cleanup never runs; advancing past TTL must prune it
+    // both on subsequent `record_pending_displaced_logoff` and on direct `take_pending_displaced_logoff`.
+    ctx.record_pending_displaced_logoff(sid_b, 1, 90_000_001);
+    assert_eq!(ctx.pending_displaced_logoff_count(), 1);
+    vclock.advance_secs(super::PENDING_DISPLACED_LOGOFF_TTL_SECS + 5);
+    assert_eq!(
+        ctx.take_pending_displaced_logoff(sid_b),
+        None,
+        "expired orphaned pending_displaced_logoff must not be returned after TTL"
+    );
+    assert_eq!(ctx.pending_displaced_logoff_count(), 0);
+
+    // Recording a fresh entry also sweeps any stale orphaned entries.
+    ctx.record_pending_displaced_logoff(sid_b, 1, 90_000_001);
+    vclock.advance_secs(super::PENDING_DISPLACED_LOGOFF_TTL_SECS + 10);
+    ctx.record_pending_displaced_logoff(sid_c, 2, 90_000_002);
+    assert_eq!(
+        ctx.pending_displaced_logoff_count(),
+        1,
+        "stale pending_displaced_logoff entry must be swept when fresh entries are recorded"
+    );
+    assert_eq!(ctx.take_pending_displaced_logoff(sid_c), Some((2, 90_000_002)));
+}

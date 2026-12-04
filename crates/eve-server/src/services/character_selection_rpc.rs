@@ -16,13 +16,7 @@ use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
 use std::collections::HashMap;
 
 fn clear_session_selection_state(session: &mut SessionState) {
-    session.character_id = None;
-    session.corporation_id = None;
-    session.alliance_id = None;
-    session.war_faction_id = None;
-    session.corp_role = 0;
-    session.fleet_id = None;
-    crate::router::clear_session_character_state(session);
+    session.clear_character();
 }
 
 fn displaced_selection_error(
@@ -30,11 +24,14 @@ fn displaced_selection_error(
     user_id: u64,
     session_id: u64,
 ) -> BridgeRpcError {
-    match ctx.db.check_session_revoked(user_id, session_id, ctx.now_unix()) {
-        Some((code, msg)) if code == "MultiLoginBlocked" => {
-            crate::router::binding::session_kicked_error(msg)
+    match ctx
+        .db
+        .check_session_revoked_reason(user_id, session_id, ctx.now_unix())
+    {
+        Some(rev) if rev.is_multi_login_blocked() => {
+            crate::router::binding::session_kicked_error(rev.message())
         }
-        Some((code, msg)) => crate::router::binding::session_revoked_error(code, msg),
+        Some(rev) => crate::router::binding::session_revoked_error(rev),
         None => crate::router::binding::session_kicked_error(
             "Session displaced before character selection completed",
         ),
@@ -536,15 +533,15 @@ pub fn handle_char_unbound(
                 }
                 holds_online_lock = true;
             }
-            if let Some((code, msg)) =
+            if let Some(rev) =
                 ctx.db
-                    .check_session_revoked(user_id, session.session_id, ctx.now_unix())
+                    .check_session_revoked_reason(user_id, session.session_id, ctx.now_unix())
             {
                 clear_session_selection_state(session);
-                return Some(Err(if code == "MultiLoginBlocked" {
-                    crate::router::binding::session_kicked_error(msg)
+                return Some(Err(if rev.is_multi_login_blocked() {
+                    crate::router::binding::session_kicked_error(rev.message())
                 } else {
-                    crate::router::binding::session_revoked_error(code, msg)
+                    crate::router::binding::session_revoked_error(rev)
                 }));
             }
             if let Some(prev_cid) = prev_cid {
@@ -681,7 +678,7 @@ pub fn handle_char_unbound(
             ctx.record_prelogoff_hold_session(c.character_id, None);
             let displaced_during_reconnect = ctx
                 .db
-                .check_session_revoked(user_id, session.session_id, ctx.now_unix())
+                .check_session_revoked_reason(user_id, session.session_id, ctx.now_unix())
                 .is_some()
                 || match ctx.db.get_online_session(user_id) {
                     Some(os) => {

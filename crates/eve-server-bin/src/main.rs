@@ -172,10 +172,11 @@ async fn run_server(boot_start: std::time::Instant) -> Result<()> {
                 }
                 let raw_elapsed = last_step.elapsed();
                 let lateness_ms = (raw_elapsed.as_millis() as i64).saturating_sub(1_000);
-                let total_elapsed = raw_elapsed.saturating_add(subsec_remainder);
-                let raw_full_secs = total_elapsed.as_secs();
-                let (_clamped_steps, next_remainder) =
-                    eve_server::sp6_lifecycle::accumulate_physics_ticker_steps(
+                // Pass unclamped whole seconds to `step_active_systems_physics_tick_with_budget`:
+                // the step runner clamps executed steps internally to `MAX_PHYSICS_BACKLOG_STEPS`
+                // while using the skipped overrun seconds to emit `DoSimClockRebase`.
+                let (raw_full_secs, next_remainder) =
+                    eve_server::sp6_lifecycle::accumulate_physics_ticker_elapsed_secs(
                         raw_elapsed,
                         subsec_remainder,
                     );
@@ -1155,6 +1156,7 @@ async fn handle_bridge_client(stream: TcpStream, ctx: Arc<ServerContext>) -> Res
     ctx.systems
         .clear_explicit_update_state_guards_for_session(session.session_id);
     ctx.cleanup_disconnected_client_session(&mut session).await;
+    session_guard.disarm();
     res
 }
 

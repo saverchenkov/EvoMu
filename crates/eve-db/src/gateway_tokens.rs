@@ -665,7 +665,7 @@ impl WorldRepository {
                     || (rec_ip == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
                         && norm_peer_ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)))
         });
-        if rt.displaced_sessions.contains_key(&os.session_id) || !peer_ip_matches {
+        if rt.active_displaced_reason(os.session_id, now_unix).is_some() || !peer_ip_matches {
             return Err(DbError::InvalidCredentials);
         }
 
@@ -988,7 +988,7 @@ impl WorldRepository {
             .ok_or(DbError::InvalidCredentials)?;
         if claims.exp < os.connected_at_unix
             || self
-                .check_session_revoked(claims.user_id, os.session_id, now_unix)
+                .check_session_revoked_reason(claims.user_id, os.session_id, now_unix)
                 .is_some()
         {
             return Err(DbError::InvalidCredentials);
