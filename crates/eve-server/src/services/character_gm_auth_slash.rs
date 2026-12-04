@@ -498,8 +498,7 @@ pub(crate) fn dispatch_giveitem_slash(
         .db
         .with_snapshot(|snap| {
             parsed.resolve(&ctx.sde, |target_id| snap.characters.contains_key(&target_id))
-        })
-        .map_err(crate::services::domain_err_to_rpc)?;
+        })?;
     let granted = crate::domain::items::grant_character_item_tx(
         ctx,
         "gm_giveitem",

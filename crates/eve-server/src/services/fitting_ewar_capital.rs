@@ -35,10 +35,7 @@ pub(crate) struct DeferredPostCycleEffects {
 }
 
 pub(crate) fn is_wear_only_non_singleton_crystal(item: &eve_db::InventoryItemRecord) -> bool {
-    !item.singleton && item.quantity == 1 && item.source_mutaplasmid_id.is_none()
-        && item.insured_payout_isk.is_finite() && item.insured_payout_isk == 0.0
-        && !item.dynamic_attributes.is_empty()
-        && item.dynamic_attributes.keys().all(|k| *k == eve_sde::attr_ids::DAMAGE || *k == eve_sde::attr_ids::HP_STRUCT)
+    ServerContext::is_wear_only_non_singleton_crystal(item)
 }
 
 fn is_weapon_autoload_stack_consumable(

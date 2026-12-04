@@ -561,8 +561,8 @@ async fn test_e2e_journeys_13_to_18_and_catalog_coverage() {
         now_u,
     );
     assert_eq!(proj_rsp.status_code, crate::quasar_gateway::STATUS_OK, "{}", proj_rsp.status_message);
-    let pid = crate::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id(&proj_rsp.payload.unwrap().value[4..20]).unwrap();
-    crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(&ctx, 90_000_001, &["MineMaterials"], 500, None);
+    let pid = crate::services::quasar_social_corp::corp_projects::goal_uuid_to_project_id(&proj_rsp.payload.unwrap().value[4..20]).unwrap();
+    crate::services::quasar_social_corp::corp_projects::record_server_project_activity(&ctx, 90_000_001, &["MineMaterials"], 500, None);
     assert_eq!(ctx.db.with_snapshot(|s| s.corp_projects[&pid].current_quantity), 500);
 
     // Undock via RPC and verify AbyssalEntranceDeployment returns UnimplementedRPC

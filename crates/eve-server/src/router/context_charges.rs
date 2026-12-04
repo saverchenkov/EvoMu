@@ -64,6 +64,19 @@ fn map_charge_consume_err(
 }
 
 impl ServerContext {
+    pub(crate) fn is_wear_only_non_singleton_crystal(item: &eve_db::InventoryItemRecord) -> bool {
+        !item.singleton
+            && item.quantity == 1
+            && item.source_mutaplasmid_id.is_none()
+            && item.insured_payout_isk.is_finite()
+            && item.insured_payout_isk == 0.0
+            && !item.dynamic_attributes.is_empty()
+            && item
+                .dynamic_attributes
+                .keys()
+                .all(|k| *k == eve_sde::attr_ids::DAMAGE || *k == eve_sde::attr_ids::HP_STRUCT)
+    }
+
     pub fn is_charge_compatible_with_weapon(
         weapon_type: &eve_sde::InvType,
         charge_type: &eve_sde::InvType,
@@ -260,7 +273,7 @@ impl ServerContext {
 
             let is_crystal_type = is_crystal_charge_group(charge_type.group_id);
             let is_script_type = is_script_charge_group(charge_type.group_id);
-            let is_wear_only_crystal = crate::services::inventory_fitting::fitting_ewar_capital::is_wear_only_non_singleton_crystal(&src_charge);
+            let is_wear_only_crystal = Self::is_wear_only_non_singleton_crystal(&src_charge);
             let is_single_crystal_move = is_crystal_type
                 && src_charge.quantity == 1
                 && (src_charge.singleton || is_wear_only_crystal);

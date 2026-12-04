@@ -19,7 +19,6 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::domain::DomainError;
 use eve_machonet::service_roles;
 use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorArg, UserErrorKey};
 
@@ -716,15 +715,7 @@ pub(crate) fn invalid_arguments_error(msg: impl Into<String>) -> BridgeRpcError 
 }
 
 pub(crate) fn char_not_found_error(char_id: i64) -> BridgeRpcError {
-    let err = DomainError::not_found(
-        "CharacterNotFound",
-        format!("Character {char_id} not found"),
-    );
-    BridgeRpcError {
-        code: err.code,
-        message: err.message,
-        client_error: None,
-    }
+    BridgeRpcError::new("CharacterNotFound", format!("Character {char_id} not found"))
 }
 
 fn parse_slash_tokens(rest: &str) -> Vec<String> {
@@ -970,7 +961,7 @@ impl GiveItemArgs {
         self,
         sde: &eve_sde::SdeRegistry,
         char_exists: impl FnOnce(i64) -> bool,
-    ) -> Result<ResolvedGiveItemArgs, DomainError> {
+    ) -> Result<ResolvedGiveItemArgs, BridgeRpcError> {
         match self {
             Self::Explicit {
                 target_char_id,
@@ -1001,10 +992,7 @@ impl GiveItemArgs {
                     .ok()
                     .is_some_and(|t| sde.types.contains_key(&t));
                 if !first_is_known_type && second_is_valid_type {
-                    return Err(DomainError::not_found(
-                        "CharacterNotFound",
-                        format!("Character {first} not found"),
-                    ));
+                    return Err(char_not_found_error(first));
                 }
                 if let Ok(type_id) = u32::try_from(first) {
                     Ok(ResolvedGiveItemArgs {
@@ -1013,10 +1001,7 @@ impl GiveItemArgs {
                         quantity: second,
                     })
                 } else {
-                    Err(DomainError::not_found(
-                        "CharacterNotFound",
-                        format!("Character {first} not found"),
-                    ))
+                    Err(char_not_found_error(first))
                 }
             }
         }

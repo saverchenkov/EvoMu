@@ -787,6 +787,46 @@ pub fn should_run_departing_ballpark_cleanup(
         )
 }
 
+/// Clears any stored safe-logoff state for `char_id` on login, undock, ship board, or action.
+pub fn clear_safe_logoff(db: &std::sync::Arc<eve_db::WorldRepository>, char_id: i64) {
+    db.with_mut_snapshot(|snap| {
+        snap.sp6_lifecycle.as_inner_mut().safe_logoffs.remove(&char_id);
+    });
+}
+
+/// Increments and returns the monotonic self-destruct generation counter for `ship_id` (`#1174`, `#1541`).
+pub fn bump_self_destruct_generation_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    ship_id: i64,
+) -> u64 {
+    let gens = &mut snap.sp6_lifecycle.as_inner_mut().self_destruct_generations;
+    let next = gens
+        .get(&ship_id)
+        .copied()
+        .unwrap_or(0)
+        .wrapping_add(1)
+        .max(1);
+    gens.insert(ship_id, next);
+    next
+}
+
+/// Aborts any active self-destruct countdown for `ship_id` in persisted SP6 state atomically
+/// (`#539`, `#1174`, `#1541`).
+pub fn abort_self_destruct_for_ship(ctx: &ServerContext, ship_id: i64) -> bool {
+    ctx.db.with_mut_snapshot(|snap| {
+        let aborted = snap
+            .sp6_lifecycle
+            .as_inner_mut()
+            .self_destructs
+            .remove(&ship_id)
+            .is_some();
+        if aborted {
+            bump_self_destruct_generation_in_snap(snap, ship_id);
+        }
+        aborted
+    })
+}
+
 /// Executes pre-DB transition teardown hooks using the supplied [`TeardownHookTable`].
 pub fn run_pre_transition_teardown_sync_with_hooks(
     ctx: &ServerContext,
@@ -827,11 +867,11 @@ pub fn run_pre_transition_teardown_sync_with_hooks(
 
     if spec.abort_self_destruct && policy_matches(S::SelfDestructTimer, trigger, A::AbortSelfDestructTimer) {
         if departing.ship_id > 0 {
-            crate::sp6_lifecycle::abort_self_destruct_for_ship(ctx, departing.ship_id);
+            abort_self_destruct_for_ship(ctx, departing.ship_id);
         }
         if let Some(target_sid) = spec.kind.target_ship_id() {
             if target_sid > 0 && target_sid != departing.ship_id {
-                crate::sp6_lifecycle::abort_self_destruct_for_ship(ctx, target_sid);
+                abort_self_destruct_for_ship(ctx, target_sid);
             }
         }
     }
@@ -1009,7 +1049,7 @@ pub fn run_post_db_pre_finalize_hooks_sync_with_hooks(
     if spec.clear_completed_safe_logoff
         && policy_matches(S::SafeLogoffState, trigger, A::ClearSafeLogoffSilent)
     {
-        crate::sp6_lifecycle::clear_safe_logoff(&ctx.db, spec.char_id);
+        clear_safe_logoff(&ctx.db, spec.char_id);
     }
 
     if spec.sync_local_chat
@@ -1203,10 +1243,10 @@ pub fn run_disconnect_teardown_sync_with_hooks(
             && held_ship.is_none()
             && departing.ship_id > 0
         {
-            crate::sp6_lifecycle::abort_self_destruct_for_ship(ctx, departing.ship_id);
+            abort_self_destruct_for_ship(ctx, departing.ship_id);
         }
         if policy_matches(S::SafeLogoffState, dc, A::ClearSafeLogoffSilent) {
-            crate::sp6_lifecycle::clear_safe_logoff(&ctx.db, char_id);
+            clear_safe_logoff(&ctx.db, char_id);
         }
         if policy_matches(S::ConcordResponse, dc, A::CleanupCombatStorageAndSyncConcord)
             && departing.in_space
