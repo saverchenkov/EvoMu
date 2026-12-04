@@ -3323,13 +3323,67 @@ async fn committed_warp_emits_gate_cloak_and_invuln_cancelled_while_rejected_war
 #[tokio::test]
 async fn fleet_warp_skips_caller_and_tourney_restrictions_preserve_invuln_and_safelogoff_gh_1351() {
     let ctx = test_ctx();
-    let (_fleet_id, mut fc_sess) =
-        crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::seed_multi_member_fleet(&ctx).await;
-    let fc_char_id = fc_sess.character_id.unwrap();
-    let fc_ship_id = fc_sess.ship_id.unwrap();
+    let fc_char_id = 90_000_001_i64;
+    let fc_ship_id = 100_000_001_i64;
+    let mate_char_id = 90_000_002_i64;
+    let mate_ship_id = 100_000_002_i64;
+    let fleet_id = 700_001_i64;
     let sys_id = 30_000_142_u32;
-    fc_sess.station_id = None;
-    fc_sess.solar_system_id = Some(sys_id);
+    spawn_ship_in_space(&ctx, fc_char_id, fc_ship_id, 587, sys_id, DVec3::ZERO);
+    spawn_ship_in_space(
+        &ctx,
+        mate_char_id,
+        mate_ship_id,
+        588,
+        sys_id,
+        DVec3::new(15_000.0, 0.0, 0.0),
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut member_details = HashMap::new();
+        member_details.insert(
+            fc_char_id,
+            eve_db::FleetMemberRecord {
+                character_id: fc_char_id,
+                role: eve_db::FleetRole::FleetCommander,
+                takes_fleet_warp: true,
+                ..Default::default()
+            },
+        );
+        member_details.insert(
+            mate_char_id,
+            eve_db::FleetMemberRecord {
+                character_id: mate_char_id,
+                role: eve_db::FleetRole::WingCommander,
+                takes_fleet_warp: true,
+                ..Default::default()
+            },
+        );
+        snap.fleets.insert(
+            fleet_id,
+            eve_db::FleetRecord {
+                fleet_id,
+                boss_id: fc_char_id,
+                members: vec![fc_char_id, mate_char_id],
+                member_details,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&fc_char_id) {
+            ch.fleet_id = Some(fleet_id);
+        }
+        if let Some(ch) = snap.characters.get_mut(&mate_char_id) {
+            ch.fleet_id = Some(fleet_id);
+        }
+    });
+    let mut fc_sess = SessionState {
+        session_id: 1,
+        character_id: Some(fc_char_id),
+        corporation_id: Some(98_000_001),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(fc_ship_id),
+        fleet_id: Some(fleet_id),
+        ..Default::default()
+    };
     mark_char_online(&ctx, &mut fc_sess, fc_char_id);
     let beyonce_id = ctx
         .bind_object(&mut fc_sess, "beyonce", sys_id as i64)
