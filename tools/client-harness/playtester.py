@@ -77,7 +77,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -2073,8 +2073,41 @@ def find_exefile_window(
     return None
 
 
-def focus_exefile_window(pid: Optional[int] = None) -> bool:
+PARALLEL_WORKER_ENV = "EVOMU_PARALLEL_WORKER"
+
+
+class ParallelSafetyError(RuntimeError):
+    """Raised when OS-global input, focus hijack, or screen-rect capture is attempted in parallel-worker mode."""
+
+
+def is_parallel_worker_mode(
+    parallel_safe: Optional[bool] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True when parallel-worker safety guards are enforced.
+
+    Active when `parallel_safe=True` is passed explicitly, or (when `parallel_safe is None`)
+    when `EVOMU_PARALLEL_WORKER` is set to a truthy value (`1`, `true`, `yes`, `on`).
+    Passing `parallel_safe=False` explicitly overrides the environment variable.
+    """
+    if parallel_safe is not None:
+        return bool(parallel_safe)
+    src = os.environ if env is None else env
+    val = str(src.get(PARALLEL_WORKER_ENV, "") or "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def focus_exefile_window(
+    pid: Optional[int] = None,
+    parallel_safe: Optional[bool] = None,
+) -> bool:
     """Bring the EVE client window to foreground if allowed."""
+    if is_parallel_worker_mode(parallel_safe=parallel_safe):
+        raise ParallelSafetyError(
+            "focus_exefile_window (osascript frontmost focus hijack) is forbidden in parallel-worker mode "
+            "(EVOMU_PARALLEL_WORKER=1 / parallel_safe=True); keep EVE.app ordered-out and use focus-free "
+            "in-process uicore dispatch."
+        )
     if not pid:
         return False
     try:
@@ -2144,14 +2177,22 @@ def capture_window_screenshot(
     bring_foreground: bool = False,
     rpc_client: Optional[Any] = None,
     max_dim: int = 1024,
+    parallel_safe: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Capture the live EVE.app window PNG via `screencapture -l` or in-engine Trinity `SaveRenderTarget`."""
+    """Capture the live EVE.app window PNG via in-engine Trinity `SaveRenderTarget` or `screencapture -l`."""
+    in_parallel = is_parallel_worker_mode(parallel_safe=parallel_safe)
+    if bring_foreground and in_parallel:
+        raise ParallelSafetyError(
+            "capture_window_screenshot(bring_foreground=True) is forbidden in parallel-worker mode "
+            "(EVOMU_PARALLEL_WORKER=1 / parallel_safe=True); use Trinity SaveRenderTarget or per-window "
+            "'screencapture -l <CGWindowID>' without stealing window focus."
+        )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if bring_foreground and client_pid:
-        focus_exefile_window(client_pid)
+        focus_exefile_window(client_pid, parallel_safe=False)
         time.sleep(0.1)
 
-    win = find_exefile_window(client_pid)
+    win = None if (in_parallel and not client_pid) else find_exefile_window(client_pid)
     onscreen = bool(win.get("onscreen", True)) if isinstance(win, dict) else False
 
     # 1. Primary fast path: capture directly from EVE.app's Trinity backbuffer via RPC (~30 ms,
@@ -2177,6 +2218,13 @@ def capture_window_screenshot(
         except Exception:
             pass
 
+    if in_parallel and not client_pid:
+        raise ParallelSafetyError(
+            "capture_window_screenshot requires an explicit client_pid for per-window "
+            "'screencapture -l <CGWindowID>' in parallel-worker mode (or a working rpc_client "
+            "for Trinity SaveRenderTarget) so sibling workers' windows are never captured."
+        )
+
     # 2. Fallback: macOS window-ID capture (`screencapture -l <CGWindowID>`)
     if win and win.get("id"):
         win_id = win["id"]
@@ -2194,7 +2242,7 @@ def capture_window_screenshot(
             pass
 
     # If cached window lookup missed or CGWindowID rotated, refresh once before giving up.
-    if client_pid is not None:
+    if client_pid:
         fresh_win = find_exefile_window(client_pid, force_refresh=True)
         if fresh_win and fresh_win.get("id") and fresh_win.get("id") != (win or {}).get("id"):
             win = fresh_win
@@ -2215,7 +2263,16 @@ def capture_window_screenshot(
     # 3. Only use bounding-box / screen capture fallback if EVE.app is actually onscreen on the active Space!
     # Never capture the active screen when EVE.app is on a different Desktop Space (`onscreen == False`),
     # because that would screenshot the user's IDE/desktop instead of EVE.app.
+    # In parallel-worker mode (`EVOMU_PARALLEL_WORKER=1` / `parallel_safe=True`), global rect capture
+    # (`screencapture -R`) is strictly forbidden because overlapping worker windows would capture the wrong window.
     if win and onscreen:
+        if in_parallel:
+            raise ParallelSafetyError(
+                "Global screen-rect fallback ('screencapture -R') is forbidden in parallel-worker mode "
+                "(EVOMU_PARALLEL_WORKER=1 / parallel_safe=True) because concurrent workers may overlap "
+                "and capture the wrong window; use Trinity SaveRenderTarget (rpc_client) or per-window "
+                "'screencapture -l <CGWindowID>' instead."
+            )
         rx, ry, rw, rh = win["x"], win["y"], win["width"], win["height"]
         res = subprocess.run(
             ["screencapture", "-R", f"{rx},{ry},{rw},{rh}", "-x", str(dest_path)],
@@ -2237,8 +2294,15 @@ def quartz_mouse_click(
     double_click: bool = False,
     win_bounds: Optional[Dict[str, Any]] = None,
     client_desktop_size: Optional[Tuple[int, int]] = None,
+    parallel_safe: Optional[bool] = None,
 ) -> bool:
     """Send an OS-level mouse click at client coordinates (mapped to screen coordinates)."""
+    if is_parallel_worker_mode(parallel_safe=parallel_safe):
+        raise ParallelSafetyError(
+            "Global OS mouse dispatch ('Quartz.CGEventPost') is forbidden in parallel-worker mode "
+            "(EVOMU_PARALLEL_WORKER=1 / parallel_safe=True) because it hijacks cursor focus across "
+            "concurrent workers; use focus-free in-process uicore OnClick dispatch instead."
+        )
     screen_x, screen_y = x, y
     if win_bounds:
         wx = int(win_bounds.get("x", 0))
@@ -2765,11 +2829,23 @@ def build_client_launch_env_and_cmd(
     server_guards_disabled: bool = False,
     foreground: bool = False,
     silent: bool = False,
+    settings_profile: str = "",
+    parallel_safe: Optional[bool] = None,
     base_env: Optional[Dict[str, str]] = None,
     platform_name: Optional[str] = None,
 ) -> Tuple[Dict[str, str], List[str]]:
     """Build shared child environment and `exefile` argv with macOS zero-popup default."""
     env = dict(base_env if base_env is not None else os.environ)
+    in_parallel = is_parallel_worker_mode(parallel_safe=parallel_safe, env=env)
+    if in_parallel and foreground:
+        raise ParallelSafetyError(
+            "foreground=True is forbidden in parallel-worker mode (EVOMU_PARALLEL_WORKER=1 / "
+            "parallel_safe=True); keep EVE.app ordered-out via EVOMU_BACKGROUND_MODE=order_out."
+        )
+    if in_parallel:
+        env[PARALLEL_WORKER_ENV] = "1"
+    else:
+        env.pop(PARALLEL_WORKER_ENV, None)
     if server_guards_disabled:
         env[guard_registry.DISABLE_SERVER_GUARDS_ENV] = "1"
     else:
@@ -2784,6 +2860,10 @@ def build_client_launch_env_and_cmd(
         env["EVOMU_HOST_GM_PORT"] = str(host_gm_port)
     else:
         env.pop("EVOMU_HOST_GM_PORT", None)
+    if settings_profile:
+        env["EVOMU_SETTINGS_PROFILE"] = str(settings_profile)
+    else:
+        env.pop("EVOMU_SETTINGS_PROFILE", None)
     eff_platform = platform_name if platform_name is not None else sys.platform
     if eff_platform == "darwin" and not foreground:
         env["EVOMU_BACKGROUND_MODE"] = "order_out"
@@ -2800,6 +2880,8 @@ def build_client_launch_env_and_cmd(
     ]
     if silent:
         cmd.append("/silent")
+    if settings_profile:
+        cmd.append(f"/settingsprofile={settings_profile}")
     cmd.append(f"/ssoToken={sso_token}")
     return env, cmd
 
@@ -18817,6 +18899,13 @@ def validate_exploratory_action(
 class PlaytesterRunner:
     def __init__(self, args: argparse.Namespace):
         self.args = args
+        if is_parallel_worker_mode(
+            parallel_safe=(True if getattr(args, "parallel_safe", False) else None)
+        ) and getattr(args, "os_input_fallback", False):
+            raise ParallelSafetyError(
+                "--os-input-fallback (Quartz.CGEventPost) cannot be enabled in parallel-worker mode "
+                "(EVOMU_PARALLEL_WORKER=1 / --parallel-safe); use focus-free in-process uicore dispatch."
+            )
         self.worktree_dir = Path(args.worktree).resolve()
         self.runtime_dir = self.worktree_dir / ".playtester"
         self.world_dir = self.runtime_dir / "world"
@@ -20488,6 +20577,8 @@ class PlaytesterRunner:
             server_guards_disabled=False,
             foreground=bool(getattr(self.args, "foreground", False)),
             silent=bool(getattr(self.args, "silent", False)),
+            settings_profile=str(getattr(self.args, "settings_profile", "") or ""),
+            parallel_safe=(True if getattr(self.args, "parallel_safe", False) else None),
         )
         self._pre_crashmon_pids = self._crashmon_pids()
         log_info(f"Launching live EVE.app client (RPC bridge port {self.ports['rpc']})...")
@@ -20824,6 +20915,7 @@ class PlaytesterRunner:
                 bring_foreground=self.args.foreground,
                 rpc_client=self.rpc,
                 max_dim=self.screenshot_max_dim,
+                parallel_safe=(True if getattr(self.args, "parallel_safe", False) else None),
             )
             if dest is None:
                 cap_meta = meta
@@ -21291,6 +21383,7 @@ class PlaytesterRunner:
                 double_click=bool(action.get("double_click")),
                 win_bounds=cap_meta.get("window"),
                 client_desktop_size=d_size,
+                parallel_safe=(True if getattr(self.args, "parallel_safe", False) else None),
             )
 
         hook_captured_bursts = (
@@ -21309,6 +21402,7 @@ class PlaytesterRunner:
                     bring_foreground=False,
                     rpc_client=self.rpc,
                     max_dim=self.screenshot_max_dim,
+                    parallel_safe=(True if getattr(self.args, "parallel_safe", False) else None),
                 )
                 if bp.exists():
                     burst_paths.append(bp)
@@ -23701,6 +23795,8 @@ class ScenarioRunner(PlaytesterRunner):
             server_guards_disabled=True,
             foreground=bool(getattr(self.args, "foreground", False)),
             silent=bool(getattr(self.args, "silent", False)),
+            settings_profile=str(getattr(self.args, "settings_profile", "") or ""),
+            parallel_safe=(True if getattr(self.args, "parallel_safe", False) else None),
         )
         self._pre_crashmon_pids = self._crashmon_pids()
         self.client_proc = subprocess.Popen(
@@ -24099,17 +24195,35 @@ class ScenarioRunner(PlaytesterRunner):
         return None
 
     def _capture_failure_screenshot(self, dest_path: Path) -> Optional[str]:
+        bring_fg = bool(getattr(self.args, "foreground", False))
+        parallel_safe = True if getattr(self.args, "parallel_safe", False) else None
+        in_parallel = is_parallel_worker_mode(parallel_safe=parallel_safe)
+        if bring_fg and in_parallel:
+            raise ParallelSafetyError(
+                "ScenarioRunner._capture_failure_screenshot(foreground=True) is forbidden in "
+                "parallel-worker mode (EVOMU_PARALLEL_WORKER=1 / parallel_safe=True); keep EVE.app "
+                "ordered-out and capture via Trinity SaveRenderTarget or per-window screencapture -l."
+            )
+        if in_parallel:
+            if self.client_proc is None:
+                return None
+            poll_fn = getattr(self.client_proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is not None:
+                return None
         try:
             pid = self.client_proc.pid if self.client_proc is not None else None
             cap = capture_window_screenshot(
                 dest_path,
                 client_pid=pid,
-                bring_foreground=bool(getattr(self.args, "foreground", False)),
+                bring_foreground=bring_fg,
                 rpc_client=self.rpc,
                 max_dim=self.screenshot_max_dim,
+                parallel_safe=parallel_safe,
             )
             if isinstance(cap, dict) and cap.get("ok"):
                 return str(dest_path)
+        except ParallelSafetyError:
+            raise
         except Exception:
             pass
         return None
@@ -24856,6 +24970,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Enable Quartz OS mouse click fallback for coordinate actions (default: False; in-process uicore dispatch is used instead so cursor focus is never stolen)",
+    )
+    p.add_argument(
+        "--parallel-safe",
+        action="store_true",
+        default=False,
+        help="Enforce parallel-worker safety guards: forbid Quartz.CGEventPost OS clicks, foreground focus stealing, and global screencapture -R rect fallback (also enabled when EVOMU_PARALLEL_WORKER=1)",
+    )
+    p.add_argument(
+        "--settings-profile",
+        default="",
+        help="Optional EVE.app /settingsprofile=<name> flag for isolated parallel client settings",
     )
     p.add_argument(
         "--no-github-sync",
