@@ -286,17 +286,20 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
         killed = []
         seen_patterns = []
         expected_port_pat = self.rj._port_flag_pgrep_pattern("/port:2600")
-        expected_stage_pat = self.rj._escape_ere_literal(stage_dir)
+        expected_stage_pat = self.rj._path_pgrep_pattern(stage_dir)
         self.assertIn(r"\.", expected_stage_pat)
         self.assertIn(r"\+", expected_stage_pat)
         self.assertIn("([[:space:]]|$)", expected_port_pat)
+        self.assertTrue(expected_stage_pat.endswith("(/|[[:space:]]|$)"))
 
         # Simulate command-line matching via Python regex equivalent to POSIX ERE `pgrep -f`
         proc_cmdlines = {
             7001: "%s/bin64/exefile /server:127.0.0.1 /port:2600 /tools=evomu" % stage_dir,
             7002: "/tmp/w2/stage/client_build_1/bin64/exefile /server:127.0.0.1 /port:26000 /tools=evomu",
+            7003: "%s0/bin64/exefile /server:127.0.0.1 /port:2600 /tools=evomu" % stage_dir,
             8001: "eve_crashmon --database=%s/crashes" % stage_dir,
             8002: "eve_crashmon --database=/tmp/w2/stage/crashes",
+            8003: "eve_crashmon --database=%s0/crashes" % stage_dir,
         }
 
         import re as _re
@@ -321,9 +324,11 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
         self.assertIn(expected_stage_pat, seen_patterns)
         self.assertIn(7001, killed)
         self.assertIn(8001, killed)
-        # Sibling worker's /port:26000 exefile (7002) and eve_crashmon (8002) must remain untouched!
+        # Sibling worker's /port:26000 (7002), prefix-colliding client_build_10 (7003/8003), and crashmon (8002) untouched!
         self.assertNotIn(7002, killed)
+        self.assertNotIn(7003, killed)
         self.assertNotIn(8002, killed)
+        self.assertNotIn(8003, killed)
 
     def test_aggregate_destiny_classifications_mixed_docked_inspace_and_stale_failure(self):
         # Shard 1: docked-only (first_tick=None, last_tick=None, passed=True)
@@ -501,13 +506,13 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
         w1_spec = {
             "worker_id": "worker_1",
             "out_dir": "/tmp/run/workers/worker_1",
-            "stage_root": "/tmp/run/workers/worker_1/stage",
+            "stage_root": "/tmp/run/stage/worker_1",
             "ports": {"macho_port": 31001},
         }
         w2_spec = {
             "worker_id": "worker_2",
             "out_dir": "/tmp/run/workers/worker_2",
-            "stage_root": "/tmp/run/workers/worker_2/stage",
+            "stage_root": "/tmp/run/stage/worker_2",
             "ports": {"macho_port": 31002},
         }
 
@@ -520,9 +525,10 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
 
         orphan_killed = []
         orphan_cmdlines = {
-            9001: "/tmp/run/workers/worker_1/stage/client_build_1/bin64/exefile /port:31001",
-            9002: "/tmp/run/workers/worker_2/stage/client_build_1/bin64/exefile /port:31002",
+            9001: "/tmp/run/stage/worker_1/client_build_1/bin64/exefile /port:31001",
+            9002: "/tmp/run/stage/worker_2/client_build_1/bin64/exefile /port:31002",
             9003: "eve_crashmon --dir=/tmp/run/workers/worker_2/client_logs",
+            9010: "eve_crashmon --dir=/tmp/run/stage/worker_10/crashes",
             9099: "/tmp/other_run/workers/worker_9/stage/bin64/exefile /port:310020",
         }
         import re as _re
@@ -542,7 +548,7 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
         self.assertEqual(events[2:], [(signal.SIGKILL, 61002)])
         self.assertNotIn(p1, self.rj._SPAWNED)
         self.assertNotIn(p2, self.rj._SPAWNED)
-        # Fallback grandchild cleanup kills scoped orphans 9001, 9002, 9003 but NEVER unrelated 9099 (/port:310020)
+        # Fallback grandchild cleanup kills scoped orphans 9001, 9002, 9003 but NEVER worker_10 (9010) or /port:310020 (9099)
         self.assertEqual(sorted(orphan_killed), [9001, 9002, 9003])
 
     def test_ipc_coordinator_c2_retry_only_on_transport_error(self):
@@ -1000,6 +1006,133 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
             self.assertIsNotNone(p.poll(), "worker subprocess must be terminated and reaped on interrupt")
             self.assertNotIn(p, self.rj._SPAWNED)
 
+    def test_run_parallel_workers_unlinks_stale_result_json_on_worker_crash(self):
+        # BF-02: Reusing an --out directory containing stale passing result.json must NOT leak stale passes
+        # when a worker crashes before writing a fresh result.json.
+        crash_on_w1_script = os.path.join(self.tmp, "crash_w1_worker.py")
+        Path(crash_on_w1_script).write_text(
+            textwrap.dedent(
+                """\
+                import argparse, json, os, sys
+                ap = argparse.ArgumentParser()
+                ap.add_argument("--out", required=True)
+                ap.add_argument("--only", default="")
+                ap.add_argument("--worker-id", default="")
+                args, _ = ap.parse_known_args()
+                if args.worker_id == "worker_1":
+                    sys.stderr.write("simulated early crash before result.json\\n")
+                    sys.exit(1)
+                os.makedirs(args.out, exist_ok=True)
+                jids = [j for j in args.only.split(",") if j]
+                journeys = {}
+                for jid in jids:
+                    journeys[jid] = {
+                        "passed": True,
+                        "title": jid,
+                        "bridge_verified": True,
+                        "real_client_verified": True,
+                        "client_app_present": True,
+                        "log_errors": [],
+                        "traceback": None,
+                        "rpcs_sent": [],
+                        "metrics": {},
+                        "screenshot": None,
+                        "client_log_excerpt": [],
+                        "server_log_excerpt": [],
+                        "evidence": "ok",
+                        "client_guards_off": True,
+                        "guard_hits_count": 0,
+                        "guard_hits_by_guard": {},
+                        "client_only_guard_hits": 0,
+                        "client_only_guard_hits_by_guard": {},
+                        "sim_time_injected_sec": 0.0,
+                        "sim_time_injection_count": 0,
+                        "sim_time_injections": [],
+                    }
+                srv_log = os.path.join(args.out, "server.log")
+                with open(srv_log, "w", encoding="utf-8") as sf:
+                    sf.write("INFO ok\\n")
+                with open(os.path.join(args.out, "result.json"), "w", encoding="utf-8") as rf:
+                    json.dump(
+                        {
+                            "journeys": journeys,
+                            "server_log": srv_log,
+                            "client_logs": [],
+                            "concurrent_clients_tested": 1,
+                            "log_errors": [],
+                            "unattributed_log_errors": [],
+                            "stale_errors": [],
+                            "driver_errors": [],
+                            "client_guards_off": True,
+                            "guard_hits_count": 0,
+                            "guard_hits_by_guard": {},
+                            "client_only_guard_hits": 0,
+                            "client_only_guard_hits_by_guard": {},
+                            "sim_time_injections": [],
+                        },
+                        rf,
+                    )
+                sys.exit(0)
+                """
+            ),
+            encoding="utf-8",
+        )
+        journeys = [{"id": "j_stale_1"}, {"id": "j_ok_2"}]
+        journeys_file = os.path.join(self.tmp, "j_stale.json")
+        Path(journeys_file).write_text(json.dumps({"journeys": journeys}), encoding="utf-8")
+        out_dir = os.path.join(self.tmp, "reused_out")
+        specs = self.rj.build_worker_plan(out_dir=out_dir, journey_list=journeys, workers=2)
+        # Pre-seed a stale passing result.json for worker_1 from a prior run
+        os.makedirs(specs[0]["out_dir"], exist_ok=True)
+        Path(specs[0]["result_json"]).write_text(
+            json.dumps(
+                {
+                    "journeys": {
+                        "j_stale_1": {
+                            "passed": True,
+                            "title": "j_stale_1",
+                            "bridge_verified": True,
+                            "real_client_verified": True,
+                            "evidence": "STALE_PASS_FROM_PRIOR_RUN",
+                        }
+                    },
+                    "client_guards_off": True,
+                    "log_errors": [],
+                    "driver_errors": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_args = types.SimpleNamespace(
+            journeys=journeys_file,
+            host="127.0.0.1",
+            client_app=self.tmp,
+            client_login="demo:demo-secret",
+            auto_select_character=90000001,
+            client_wait=30.0,
+            server_bin="",
+            launch_real_client=False,
+            skip_real_client=False,
+            bridge_harness_test=False,
+            silent=True,
+            workers=2,
+        )
+        res, rc = self.rj.run_parallel_workers(
+            args=fake_args,
+            out_dir=out_dir,
+            journey_list=journeys,
+            worker_specs=specs,
+            build_info={"build": "3698585", "version": "24.02"},
+            script_path=crash_on_w1_script,
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.exists(specs[0]["result_json"]))
+        self.assertFalse(res["journeys"]["j_stale_1"]["passed"])
+        self.assertNotIn("STALE_PASS_FROM_PRIOR_RUN", str(res["journeys"]["j_stale_1"].get("evidence", "")))
+        self.assertTrue(res["journeys"]["j_ok_2"]["passed"])
+        self.assertTrue(res["driver_errors"])
+        self.assertFalse(res["client_guards_off"])
+
     def test_main_cli_validation_for_workers_flag(self):
         journeys_file = os.path.join(self.tmp, "j.json")
         Path(journeys_file).write_text(json.dumps({"journeys": [{"id": "launch_login"}]}), encoding="utf-8")
@@ -1011,6 +1144,7 @@ class ParallelWorkerShardingAndIsolationTests(unittest.TestCase):
             ["--out", out_dir, "--journeys", journeys_file, "--workers", "2", "--xmpp-port", "5222"],
             ["--out", out_dir, "--journeys", journeys_file, "--workers", "2", "--server-log", os.path.join(self.tmp, "s.log")],
             ["--out", out_dir, "--journeys", journeys_file, "--workers", "2", "--bridge-harness-test"],
+            ["--out", out_dir, "--journeys", journeys_file, "--workers", "2", "--allocated-ports", "26101,26102,26103,26104,26105"],
             ["--out", out_dir, "--journeys", journeys_file, "--allocated-ports", "10001,10002"],
             ["--out", out_dir, "--journeys", journeys_file, "--allocated-ports", "10001,10001,10003,10004,10005"],
             ["--out", out_dir, "--journeys", journeys_file, "--allocated-ports", "notaport,2,3,4,5"],
@@ -1248,12 +1382,21 @@ class PlaytesterParallelSafetyGuardTests(unittest.TestCase):
         with self.assertRaises(playtester.ParallelSafetyError):
             playtester.PlaytesterRunner(bad_args)
 
-        # ScenarioRunner._capture_failure_screenshot propagates ParallelSafetyError instead of swallowing it
+        # ScenarioRunner._capture_failure_screenshot:
+        # 1) BF-01: returns None cleanly when client_proc is None or already exited (e.g., start_client() failed)
         sr = object.__new__(playtester.ScenarioRunner)
-        sr.args = types.SimpleNamespace(foreground=True, parallel_safe=True)
-        sr.client_proc = types.SimpleNamespace(pid=4321)
+        sr.args = types.SimpleNamespace(foreground=False, parallel_safe=True)
+        sr.client_proc = None
         sr.rpc = None
         sr.screenshot_max_dim = 1024
+        self.assertIsNone(sr._capture_failure_screenshot(root / "no_client_shot.png"))
+
+        sr.client_proc = types.SimpleNamespace(pid=4321, poll=lambda: 1)
+        self.assertIsNone(sr._capture_failure_screenshot(root / "exited_client_shot.png"))
+
+        # 2) Still propagates ParallelSafetyError when foreground=True in parallel-safe mode
+        sr.args = types.SimpleNamespace(foreground=True, parallel_safe=True)
+        sr.client_proc = types.SimpleNamespace(pid=4321, poll=lambda: None)
         with self.assertRaises(playtester.ParallelSafetyError):
             sr._capture_failure_screenshot(root / "fail_shot.png")
 

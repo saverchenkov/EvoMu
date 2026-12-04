@@ -1274,6 +1274,14 @@ def _port_flag_pgrep_pattern(port_flag):
     return r"(^|[[:space:]])%s([[:space:]]|$)" % _escape_ere_literal(port_flag)
 
 
+def _path_pgrep_pattern(path_str):
+    """Returns a boundary-anchored POSIX ERE matching `path_str` so `worker_1` never prefix-matches `worker_10`."""
+    norm = str(path_str or "").rstrip(os.sep)
+    if not norm:
+        return ""
+    return r"%s(/|[[:space:]]|$)" % _escape_ere_literal(norm)
+
+
 def _cleanup_worker_residual_grandchildren(worker_spec):
     """Fallback scoped cleanup for any orphaned `exefile`/`eve_crashmon` matching one worker's stage_root/port."""
     if not isinstance(worker_spec, dict):
@@ -1283,8 +1291,8 @@ def _cleanup_worker_residual_grandchildren(worker_spec):
     client_logs_dir = os.path.join(out_dir, "client_logs") if out_dir else ""
     macho_port = int((worker_spec.get("ports") or {}).get("macho_port") or 0)
     killed = []
-    stage_pat = _escape_ere_literal(stage_root) if stage_root else ""
-    logs_pat = _escape_ere_literal(client_logs_dir) if client_logs_dir else ""
+    stage_pat = _path_pgrep_pattern(stage_root)
+    logs_pat = _path_pgrep_pattern(client_logs_dir)
     port_pat = _port_flag_pgrep_pattern("/port:%d" % macho_port) if macho_port > 0 else ""
 
     ours = set()
@@ -1333,9 +1341,9 @@ def kill_real_client(proc, client_app):
             pass
     before = getattr(proc, "evomu_preexisting_crashmon", set())
     inst_pat = _port_flag_pgrep_pattern(instance) if instance else ""
-    stage_pat = _escape_ere_literal(stage_dir) if stage_dir else ""
-    logs_pat = _escape_ere_literal(client_logs_dir) if client_logs_dir else ""
-    app_pat = _escape_ere_literal(client_app) if client_app else ""
+    stage_pat = _path_pgrep_pattern(stage_dir)
+    logs_pat = _path_pgrep_pattern(client_logs_dir)
+    app_pat = _path_pgrep_pattern(client_app)
     # crashpad re-parents and respawns eve_crashmon when the client dies, so repeat until clean.
     for _ in range(10):
         ours = set()
@@ -3012,6 +3020,9 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
     try:
         for spec in worker_specs:
             os.makedirs(spec["out_dir"], exist_ok=True)
+            stale_res = spec["result_json"]
+            if os.path.exists(stale_res):
+                os.remove(stale_res)
             cmd, env = build_worker_command_and_env(args, spec, script_path=script_path)
             stdio_path = os.path.join(spec["out_dir"], "worker_stdio.log")
             logf = open(stdio_path, "w", encoding="utf-8")

@@ -24195,15 +24195,30 @@ class ScenarioRunner(PlaytesterRunner):
         return None
 
     def _capture_failure_screenshot(self, dest_path: Path) -> Optional[str]:
+        bring_fg = bool(getattr(self.args, "foreground", False))
+        parallel_safe = True if getattr(self.args, "parallel_safe", False) else None
+        in_parallel = is_parallel_worker_mode(parallel_safe=parallel_safe)
+        if bring_fg and in_parallel:
+            raise ParallelSafetyError(
+                "ScenarioRunner._capture_failure_screenshot(foreground=True) is forbidden in "
+                "parallel-worker mode (EVOMU_PARALLEL_WORKER=1 / parallel_safe=True); keep EVE.app "
+                "ordered-out and capture via Trinity SaveRenderTarget or per-window screencapture -l."
+            )
+        if in_parallel:
+            if self.client_proc is None:
+                return None
+            poll_fn = getattr(self.client_proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is not None:
+                return None
         try:
             pid = self.client_proc.pid if self.client_proc is not None else None
             cap = capture_window_screenshot(
                 dest_path,
                 client_pid=pid,
-                bring_foreground=bool(getattr(self.args, "foreground", False)),
+                bring_foreground=bring_fg,
                 rpc_client=self.rpc,
                 max_dim=self.screenshot_max_dim,
-                parallel_safe=(True if getattr(self.args, "parallel_safe", False) else None),
+                parallel_safe=parallel_safe,
             )
             if isinstance(cap, dict) and cap.get("ok"):
                 return str(dest_path)
