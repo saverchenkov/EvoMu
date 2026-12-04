@@ -1762,7 +1762,14 @@ pub fn break_courier_plastic_wrap(
         return Err(BridgeRpcError::with_client_error(
             "ItemNotFound",
             format!("Plastic Wrap {wrap_id} not found"),
-            eve_proto::ClientError::user(eve_proto::UserErrorKey::ItemNotFound),
+            eve_proto::ClientError::rejected(
+                eve_proto::UserErrorKey::ItemNotFound,
+                eve_proto::RejectionFacts::InventoryNotAccessible {
+                    item_id: Some(wrap_id),
+                    char_id: Some(char_id),
+                    location_id: None,
+                },
+            ),
         ));
     };
     let can_break = wrap_item.type_id == eve_sde::classification::type_ids::PLASTIC_WRAP
