@@ -27,8 +27,8 @@ pub(crate) fn transition_ready_at_filetime_ticks(ctx: &ServerContext) -> i64 {
         .saturating_add(TRANSITION_COOLDOWN_MS * 10_000)
 }
 
-/// Zarzakh solar system ID (mirrors the V24 client constant `solarSystemZarzakh`).
-pub(crate) const SOLAR_SYSTEM_ZARZAKH: u32 = 30_100_000;
+/// Zarzakh solar system ID (canonical definition in `quasar_space_services`).
+pub(crate) use crate::services::quasar_space_services::SOLAR_SYSTEM_ZARZAKH;
 /// Zarzakh entry-gate lock duration: 6 hours (EVE wiki `Zarzakh.md`).
 const ZARZAKH_GATE_LOCK_SECS: u64 = 21_600;
 

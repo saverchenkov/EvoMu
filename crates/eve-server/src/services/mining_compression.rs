@@ -1332,51 +1332,9 @@ pub(crate) struct MetenoxDrillInspection {
     pub(crate) hourly_materials: Vec<(TypeId, u64)>,
 }
 
-/// Checks whether `char_id` can take a loose item from a corporation hangar division at `location_id`
-/// (`#552`: no `ROLE_CONTAINER_CAN_TAKE`, no unverified `session_corp_role`, and location-scoped + stasis-enforced roles).
-pub fn caller_can_take_corp_hangar_item_at(
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-    corp_id: i64,
-    flag: InventoryFlag,
-    location_id: Option<i64>,
-    now_unix: u64,
-) -> bool {
-    let div_idx: usize = match flag {
-        InventoryFlag::CorpSAG1 | InventoryFlag::Hangar => 0,
-        InventoryFlag::CorpSAG2 => 1,
-        InventoryFlag::CorpSAG3 => 2,
-        InventoryFlag::CorpSAG4 => 3,
-        InventoryFlag::CorpSAG5 => 4,
-        InventoryFlag::CorpSAG6 => 5,
-        InventoryFlag::CorpSAG7 => 6,
-        _ => return false,
-    };
-    let Some(corp) = snap.corporations.get(&corp_id) else {
-        return false;
-    };
-    if corp.ceo_id == char_id {
-        return true;
-    }
-    let take_mask = eve_db::corp_roles::ROLE_DIRECTOR
-        | eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
-    let (is_ceo, role) =
-        crate::services::inventory_bound::get_effective_corp_roles_at_location_in_snap_at(
-            snap,
-            corp_id,
-            char_id,
-            location_id,
-            now_unix,
-        );
-    is_ceo || (role & take_mask) != 0
-}
-
-pub fn caller_can_take_corp_hangar_item(snap: &eve_db::WorldStateSnapshot, char_id: i64, corp_id: i64, flag: InventoryFlag) -> bool {
-    if !snap.corporations.contains_key(&corp_id) {
-        return false;
-    }
-    caller_can_take_corp_hangar_item_at(snap, char_id, corp_id, flag, None, 0)
-}
+pub use crate::services::quasar_sov_hub::{
+    caller_can_take_corp_hangar_item, caller_can_take_corp_hangar_item_at,
+};
 
 pub(crate) fn caller_has_structure_extraction_role(
     snap: &eve_db::WorldStateSnapshot,

@@ -366,13 +366,8 @@ pub fn get_campaign_phase_and_timer(campaign: &InsurgencyCampaign, now: u64) -> 
     }
 }
 
-/// Insurgency stage (0..=5) for corruption / suppression points.
-///
-/// Five equal 200-point stages (`20%` per stage on the normalized `0..=1,000` scale), mirrored by
-/// `quasar_space_services::INSURGENCY_STAGE_THRESHOLDS`.
-pub fn insurgency_stage(points: i64) -> u8 {
-    ((points.max(0) as f64 / 200.0).ceil() as u8).min(5)
-}
+/// Insurgency stage (0..=5) for corruption / suppression points (canonical definition in `quasar_space_services`).
+pub use crate::services::quasar_space_services::insurgency_stage;
 
 /// Returns the active Insurgency corruption stage (`0..=5`) for `sys_id`, or `0` outside active/winddown campaigns.
 pub fn insurgency_system_corruption_stage(ctx: &ServerContext, sys_id: u32) -> u8 {

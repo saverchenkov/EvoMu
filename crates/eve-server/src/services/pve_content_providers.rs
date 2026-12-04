@@ -789,6 +789,17 @@ pub(crate) fn register_default_pve_content_providers(
     db: Arc<WorldRepository>,
     mechanic_rng: Arc<MechanicRng>,
 ) -> Result<(), SystemActivationError> {
+    crate::services::operations_manager::register_operations_pve_hooks(
+        &sde,
+        crate::services::operations_manager::OperationsPveHooks {
+            register_operation_dungeon_instance:
+                super::pve_dungeon_runtime_rpc::register_sde_operation_dungeon_instance,
+            validate_npe_start_or_entry: super::air_npe_nodegraph_pocket::validate_npe_start_or_entry,
+            on_start_tutorial: super::air_npe_nodegraph_runner::on_start_tutorial,
+            on_skip_air_npe: super::air_npe_nodegraph_runner::on_skip_air_npe,
+            try_client_npe_event: super::air_npe_nodegraph_runner::try_client_npe_event,
+        },
+    );
     let providers: [Arc<dyn SystemContentProvider>; 5] = [
         Arc::new(SpecialSitesContentProvider {
             sde: Arc::clone(&sde),

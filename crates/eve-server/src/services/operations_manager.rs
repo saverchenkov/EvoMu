@@ -76,6 +76,40 @@ pub type AirNpeRecord = eve_db::NpeProgressRecord;
 pub const MAX_AVOIDANCE_SYSTEMS: usize = 256;
 pub const MAX_OPERATION_EVENTS: usize = 128;
 
+/// `AirNpeState.ACTIVE = 1` (mirrors V24 client `airNpeController.pyj`).
+pub const AIR_NPE_STATE_ACTIVE: i64 = 1;
+
+/// PvE / AIR-NPE runtime hook ports inverted from `pve` (`pve_content_providers`) into
+/// `meta` (`operations_manager`) via [`register_operations_pve_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct OperationsPveHooks {
+    pub register_operation_dungeon_instance: fn(&ServerContext, i64, u32, u32) -> i64,
+    pub validate_npe_start_or_entry: fn(&ServerContext, i64) -> Result<(), BridgeRpcError>,
+    pub on_start_tutorial: fn(&ServerContext, &mut SessionState, i64, i64, Option<i64>),
+    pub on_skip_air_npe:
+        fn(&ServerContext, Option<&mut SessionState>, i64, u64) -> Result<(u32, u32, bool), BridgeRpcError>,
+    pub try_client_npe_event:
+        fn(&ServerContext, &mut SessionState, i64, &str, Option<&PyRep>) -> Result<Option<PyRep>, BridgeRpcError>,
+}
+
+/// Registers the PvE/AIR-NPE runtime hooks onto `sde` during `ServerContext` initialization.
+pub fn register_operations_pve_hooks(sde: &eve_sde::SdeRegistry, hooks: OperationsPveHooks) {
+    let _ = sde.get_or_init_derived(|| hooks);
+}
+
+fn require_operations_pve_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Result<std::sync::Arc<OperationsPveHooks>, BridgeRpcError> {
+    sde.try_get_or_init_derived::<OperationsPveHooks>(|| None)
+        .ok_or_else(|| {
+            eve_proto::RpcFault::internal(
+                eve_proto::InternalFaultKind::InvariantViolation,
+                "Operations PvE runtime hooks are not registered",
+            )
+            .into_bridge_rpc_error()
+        })
+}
+
 pub(super) fn push_operation_event(rec: &mut CharacterOperationsRecord, event_name: String, val: i64) {
     rec.operation_events.push((event_name, val));
     if rec.operation_events.len() > MAX_OPERATION_EVENTS {
@@ -541,7 +575,11 @@ pub fn handle(
                 Err(e) => return Some(Err(e)),
             };
             emit_operation_reward_notifications(ctx, target_cid, &outcome);
-            crate::services::character_expert_systems::stop_active_operation_node_graph(ctx, target_cid, cat_id);
+            crate::services::notify_emitters_operations_nodegraph::stop_active_operation_node_graph_for_category(
+                ctx,
+                target_cid,
+                cat_id,
+            );
             ctx.emit_typed(
                 NotificationTarget::Character(target_cid),
                 crate::router::notify_registry::OnOperationCategoryCompleted {
@@ -781,7 +819,8 @@ pub fn handle(
                     },
                 );
             }
-            crate::services::character_expert_systems::start_client_node_graph_for_operation(ctx, char_id, op_id, cat_id, op_sys);
+            // DATA GAP: V24 operation node graph mappings are Tranquility server-only;
+            // do not emit OnStartClientNodeGraph with guessed graph IDs.
             ctx.emit_typed(
                 NotificationTarget::Character(char_id),
                 crate::router::notify_registry::OnOperationCategoryChanged {
@@ -1044,9 +1083,11 @@ pub fn handle(
                     )));
                 }
             }
-            let _ = crate::services::pve_dungeon_runtime_rpc::register_sde_operation_dungeon_instance(
-                ctx, char_id, sys_id, d_id,
-            );
+            let pve_hooks = match require_operations_pve_hooks(&ctx.sde) {
+                Ok(h) => h,
+                Err(e) => return Some(Err(e)),
+            };
+            let _ = (pve_hooks.register_operation_dungeon_instance)(ctx, char_id, sys_id, d_id);
             let now = ctx.now_unix();
             ctx.db.with_mut_snapshot(|snap| {
                 let loc = snap
@@ -1160,11 +1201,11 @@ pub fn handle(
             }
 
             if event_name == "start_tutorial" {
-                if let Err(err) =
-                    crate::services::air_npe_nodegraph_pocket::validate_npe_start_or_entry(
-                        ctx, char_id,
-                    )
-                {
+                let pve_hooks = match require_operations_pve_hooks(&ctx.sde) {
+                    Ok(h) => h,
+                    Err(e) => return Some(Err(e)),
+                };
+                if let Err(err) = (pve_hooks.validate_npe_start_or_entry)(ctx, char_id) {
                     return Some(Err(err));
                 }
                 let (state_id, path_id) = match extra_data {
@@ -1198,36 +1239,32 @@ pub fn handle(
                         args.get(2).and_then(|a| a.as_i64()),
                     ),
                 };
-                if state_id <= 0
-                    || (!session.has_gm_role()
-                        && state_id
-                            != crate::services::air_npe_nodegraph_runner::AIR_NPE_STATE_ACTIVE)
-                {
+                if state_id <= 0 || (!session.has_gm_role() && state_id != AIR_NPE_STATE_ACTIVE) {
                     return Some(Err(BridgeRpcError::user_error("InvalidTutorialState")));
                 }
-                crate::services::air_npe_nodegraph_runner::on_start_tutorial(
-                    ctx, session, char_id, state_id, path_id,
-                );
+                (pve_hooks.on_start_tutorial)(ctx, session, char_id, state_id, path_id);
                 return Some(Ok(PyRep::Bool(true)));
             }
 
             if event_name == "skip_tutorial" {
+                let pve_hooks = match require_operations_pve_hooks(&ctx.sde) {
+                    Ok(h) => h,
+                    Err(e) => return Some(Err(e)),
+                };
                 let had_active = ctx.db.with_snapshot(|snap| {
                     let store = load_store(snap);
                     store.by_character.get(&char_id).is_some_and(|rec| {
                         rec.tutorial_finished == Some(false) || rec.active_site_id.is_some()
                     })
                 });
-                if let Err(err) = crate::services::air_npe_nodegraph_runner::on_skip_air_npe(
-                    ctx,
-                    Some(session),
-                    char_id,
-                    now,
-                ) {
+                if let Err(err) = (pve_hooks.on_skip_air_npe)(ctx, Some(session), char_id, now) {
                     return Some(Err(err));
                 }
                 if had_active {
-                    crate::services::notify_emitters_tournaments_anomalies::emit_progression_left(ctx, char_id);
+                    ctx.emit_typed(
+                        NotificationTarget::Character(char_id),
+                        crate::router::notify_registry::OnProgressionLeft {},
+                    );
                 }
                 return Some(Ok(PyRep::Bool(true)));
             }
@@ -1368,7 +1405,11 @@ pub fn handle(
                 )));
             }
 
-            match crate::services::air_npe_nodegraph_runner::try_client_npe_event(
+            let pve_hooks = match require_operations_pve_hooks(&ctx.sde) {
+                Ok(h) => h,
+                Err(e) => return Some(Err(e)),
+            };
+            match (pve_hooks.try_client_npe_event)(
                 ctx,
                 session,
                 char_id,

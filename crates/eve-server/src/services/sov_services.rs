@@ -123,17 +123,12 @@ pub(crate) fn sov_fault_into_bridge_rpc_error(fault: RpcFault) -> BridgeRpcError
     }
 }
 
-/// SDE Type ID for Orbital Skyhook.
-pub const TYPE_ORBITAL_SKYHOOK: u32 = 81080;
-/// SDE Type ID for Sovereignty Hub.
-pub const TYPE_SOVEREIGNTY_HUB: u32 = 32458;
+pub use super::quasar_sov_hub::{
+    TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB, TYPE_SUPERIONIC_ICE,
+};
 /// SDE Type ID for Pharolux Cyno Beacon.
 pub const TYPE_PHAROLUX_CYNO_BEACON: u32 = 35840;
 pub const TYPE_TENEBREX_CYNO_JAMMER: u32 = 37534;
-
-/// Reagents produced by Skyhooks: Magmatic Gas (81143) and Superionic Ice (81144).
-pub const TYPE_MAGMATIC_GAS: u32 = 81143;
-pub const TYPE_SUPERIONIC_ICE: u32 = 81144;
 
 pub fn with_sov_runtime<R>(ctx: &ServerContext, f: impl FnOnce(&mut SovRuntimeState) -> R) -> R {
     ctx.db.with_mut_snapshot(|snap| f(&mut snap.sov_runtime))
@@ -325,74 +320,7 @@ fn session_can_access_sov_hub_fuel(
     can_access_sov_hub_fuel(snap, hub_id, char_id, char_corp, char_alliance, effective_roles, false)
 }
 
-/// Evaluates whether `(char_id, corp_id, alliance_id)` is permitted to access fuel on `hub_id`.
-///
-/// When `fuel_access_groups[&hub_id]` references an existing [`AccessGroupRecord`] in
-/// `StructureExtendedState.owner_groups`, membership is strictly evaluated with character > corp >
-/// alliance precedence (`ACL_ROLE_BLOCKED = -1` denies). When no fuel ACL is configured (`0`),
-/// owning-corp (or, for `allow_alliance_mgr_when_unset`, owning-alliance) `ROLE_DIRECTOR | ROLE_STATION_MANAGER`
-/// / CEO is required.
-pub(crate) fn can_access_sov_hub_fuel(
-    snap: &eve_db::WorldStateSnapshot,
-    hub_id: i64,
-    char_id: i64,
-    corp_id: i64,
-    alliance_id: Option<i64>,
-    extra_roles: u64,
-    allow_alliance_mgr_when_unset: bool,
-) -> bool {
-    let Some(st) = snap
-        .structures
-        .get(&hub_id)
-        .filter(|s| s.type_id == TYPE_SOVEREIGNTY_HUB && !s.state.eq_ignore_ascii_case("destroyed"))
-    else {
-        return false;
-    };
-    let group_id = snap.sov_runtime.fuel_access_groups.get(&hub_id).copied().unwrap_or(0);
-    if group_id > 0 {
-        let ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
-        if let Some(grp) = ext.owner_groups.get(&group_id) {
-            use crate::services::structure_acl_defense_rules::{
-                is_acl_creator_active_for_corp, is_acl_role_allowed,
-            };
-            if let Some(&r) = grp.members.get(&char_id) {
-                return is_acl_role_allowed(r)
-                    && (grp.owner_corp_id == 0
-                        || char_id != grp.creator_id
-                        || corp_id == grp.owner_corp_id);
-            }
-            if is_acl_creator_active_for_corp(char_id, corp_id, grp) {
-                return true;
-            }
-            if let Some(&r) = grp.members.get(&corp_id) {
-                return is_acl_role_allowed(r);
-            }
-            if let Some(aid) = alliance_id.filter(|&a| a > 0) {
-                if let Some(&r) = grp.members.get(&aid) {
-                    return is_acl_role_allowed(r);
-                }
-            }
-            return false;
-        }
-    }
-    let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(corp_id, char_id, None, 0);
-    let combined = eff_roles | extra_roles;
-    let has_mgr = is_ceo
-        || (combined
-            & (eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_STATION_MANAGER))
-            != 0;
-    if !has_mgr {
-        return false;
-    }
-    if st.owner_corp_id == corp_id {
-        return true;
-    }
-    if group_id == 0 && allow_alliance_mgr_when_unset {
-        let hub_ally = snap.corporations.get(&st.owner_corp_id).and_then(|c| c.alliance_id);
-        return alliance_id.is_some() && alliance_id == hub_ally;
-    }
-    false
-}
+pub(crate) use super::quasar_sov_hub::can_access_sov_hub_fuel;
 
 pub fn emit_sov_structures_updated_with_snap(
     ctx: &ServerContext,
