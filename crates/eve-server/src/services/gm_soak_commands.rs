@@ -12,7 +12,7 @@ use crate::services::mobile_deployables::{
     GROUP_MOBILE_OBSERVATORY, GROUP_MOBILE_TRACTOR, GROUP_MOBILE_WARP_DISRUPTOR,
 };
 use crate::services::mobile_deployables_ext::{GROUP_MOBILE_SCAN_INHIBITOR, GROUP_MOBILE_SIPHON};
-use eve_destiny::{unix_to_filetime, DestinyEvent, MovementMode, SpecialFxWireMeta};
+use eve_destiny::{unix_to_filetime, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use glam::DVec3;
@@ -27,10 +27,12 @@ const SOAK_LOGI_DBUFF_TTL_SECS: u64 = 30;
 const GM_LOGI_SOAK_DBUFF_SOURCE_ID: i64 = -1_088_001;
 const DEFAULT_LOGI_SOAK_SHIELD_MOD_TYPE_ID: u32 = 3_596;
 const DEFAULT_LOGI_SOAK_ARMOR_MOD_TYPE_ID: u32 = 11_357;
-const SOAK_LOGI_FX_SLOTS: [(&str, u8); 2] = [
-    ("effects.ShieldTransfer", 0),
-    ("effects.RemoteArmourRepair", 1),
-];
+pub use crate::system_actor::actor_state_types::{DeadwarpPhase, GmDeadwarpState, GmLogiSoakState};
+#[allow(unused_imports)]
+pub(crate) use crate::system_actor::actor_state_types::{
+    emit_logi_soak_fx_for_npc, logi_soak_synthetic_module_id, SOAK_LOGI_FX_SLOTS,
+};
+
 const DEADWARP_DISTANCE_AU: f64 = 2.0;
 const DEADWARP_ARRIVAL_TOLERANCE_M: f64 = 150_000.0;
 const DEFAULT_SESSION_LEDGER_LIMIT: usize = 50;
@@ -45,60 +47,6 @@ const SOAK_LOGI_COMMAND_BURST_DBUFFS: [(u32, f64); 4] = [
     (13, 15.0),  // Armor Burst: Armor Energizing
     (14, -15.0), // Armor Burst: Rapid Repair
 ];
-
-/// Active `/soak logi` encounter state tracked per live solar system in `SystemActorState`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct GmLogiSoakState {
-    #[serde(default)]
-    pub soak_id: u64,
-    pub solar_system_id: u32,
-    pub target_char_id: i64,
-    pub target_ship_id: i64,
-    pub npc_type_id: u32,
-    pub npc_ids: Vec<i64>,
-    pub seed: u64,
-    pub cycle_count: u64,
-    pub cycle_interval_ticks: u64,
-    pub last_cycle_tick: u64,
-    pub started_unix: u64,
-    pub last_cycle_unix: u64,
-    pub total_shield_repaired: f64,
-    pub total_armor_repaired: f64,
-}
-
-/// Phase state machine for multi-tick `/deadwarp` round trips.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DeadwarpPhase {
-    Outbound,
-    AtAnchorDelay,
-    Returning,
-}
-
-impl DeadwarpPhase {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Outbound => "Outbound",
-            Self::AtAnchorDelay => "AtAnchorDelay",
-            Self::Returning => "Returning",
-        }
-    }
-}
-
-/// Active `/deadwarp` state tracked per ship ID in the owning live `SystemActorState`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct GmDeadwarpState {
-    #[serde(default)]
-    pub deadwarp_id: u64,
-    pub char_id: i64,
-    pub solar_system_id: u32,
-    pub ship_id: i64,
-    pub origin_pos: [f64; 3],
-    pub anchor_pos: [f64; 3],
-    pub warp_speed_au_s: f64,
-    pub phase: DeadwarpPhase,
-    pub started_unix: u64,
-    pub reached_anchor_unix: Option<u64>,
-}
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
@@ -205,58 +153,12 @@ pub(crate) fn pick_logi_soak_module_type_id(sde: &eve_sde::SdeRegistry, guid: &s
     default_tid
 }
 
-/// Derives a deterministic synthetic module ID for an NPC logi FX slot and alternating cycle parity.
-pub(crate) fn logi_soak_synthetic_module_id(npc_id: i64, slot: u8, parity: u8) -> i64 {
-    let encoded = (npc_id.unsigned_abs() % 100_000_000_000)
-        .saturating_mul(4)
-        .saturating_add(u64::from(slot & 1).saturating_mul(2))
-        .saturating_add(u64::from(parity & 1))
-        .saturating_add(2_000_000);
-    -(encoded as i64)
-}
-
 /// Resolves both `/soak logi` remote-repair module type IDs ordered by [`SOAK_LOGI_FX_SLOTS`].
 fn logi_soak_fx_module_type_ids(sde: &eve_sde::SdeRegistry) -> [u32; 2] {
     [
         pick_logi_soak_module_type_id(sde, "effects.ShieldTransfer"),
         pick_logi_soak_module_type_id(sde, "effects.RemoteArmourRepair"),
     ]
-}
-
-/// Registers `special_fx_meta` and emits `DestinyEvent::OnSpecialFX` for all FX slots on one NPC.
-pub(crate) fn emit_logi_soak_fx_for_npc(
-    bp: &mut eve_destiny::Ballpark,
-    mod_type_ids: [u32; 2],
-    npc_id: i64,
-    target_ship_id: i64,
-    duration_ms: f64,
-    parity: u8,
-    is_active: bool,
-) {
-    for (guid, slot) in SOAK_LOGI_FX_SLOTS {
-        let mod_id = logi_soak_synthetic_module_id(npc_id, slot, parity);
-        let mod_type_id = mod_type_ids[usize::from(slot)];
-        bp.special_fx_meta.insert(
-            (npc_id, Some(mod_id), guid.to_string()),
-            SpecialFxWireMeta {
-                module_type_id: Some(mod_type_id),
-                target_id: Some(target_ship_id),
-                other_type_id: None,
-                is_offensive: false,
-                duration_ms: Some(duration_ms),
-                repeat: Some(0),
-            },
-        );
-        bp.emit_event(
-            Some(npc_id),
-            DestinyEvent::OnSpecialFX {
-                ball_id: npc_id,
-                module_id: Some(mod_id),
-                guid: guid.to_string(),
-                is_active,
-            },
-        );
-    }
 }
 
 fn resolve_gm_soak_space_ship(

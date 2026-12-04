@@ -899,12 +899,12 @@ async fn advance_sim_elapsed_secs_rebases_live_tidi_cooldowns_reloads_and_launch
         .unwrap();
     h.record_interdiction_probe_launch(
         launcher_mod_id,
-        crate::services::tactical_module_mechanics::LauncherFireStamp {
+        crate::system_actor::actor_state_types::LauncherFireStamp {
             fired_unix: clock.now_unix_secs(),
             fired_tick: 40,
             fired_sim_s: 10.0,
         },
-        crate::services::tactical_module_mechanics::ActiveInterdictionProbe {
+        crate::system_actor::actor_state_types::ActiveInterdictionProbe {
             probe_id,
             probe_type_id: 22_778,
             solar_system_id: jita,

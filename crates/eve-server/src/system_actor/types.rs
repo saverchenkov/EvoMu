@@ -1054,7 +1054,7 @@ pub(in crate::system_actor) struct AdoptedColdProbes {
     pub moon: Vec<crate::router::ActiveMoonSurveyProbe>,
     pub scan_contexts: HashMap<
         i64,
-        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
     >,
     pub scanner_epoch: u64,
     pub moon_epoch: u64,
@@ -1078,7 +1078,7 @@ pub(crate) struct SystemActorState {
     pub active_module_cycles: Vec<ActiveModuleCycle>,
     pub external_active_modules: std::collections::HashSet<(BallId, ItemId)>,
     /// Active repeating mining-module cycles for ships in this solar system (`MN-04`, `#1541`).
-    pub mining_cycles: HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>,
+    pub mining_cycles: HashMap<i64, crate::system_actor::actor_state_types::ActiveMiningCycle>,
     /// Live scanner probes launched in this solar system (`#1541`).
     pub active_scanner_probes: HashMap<i64, crate::router::ActiveScannerProbe>,
     /// Monotonic bulk-replacement epoch applied to `active_scanner_probes` (`#1541`).
@@ -1086,7 +1086,7 @@ pub(crate) struct SystemActorState {
     /// Ephemeral (`crash-lost`) per-character probe scan contexts in this solar system (`#1541`).
     pub(crate) active_probe_scan_contexts: HashMap<
         i64,
-        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
     >,
     /// Live moon survey probes launched in this solar system (`#1541`).
     pub active_moon_probes: Vec<crate::router::ActiveMoonSurveyProbe>,
@@ -1188,11 +1188,11 @@ pub(crate) struct SystemActorState {
     pub(crate) sentry_gun_aggression:
         HashMap<i64, crate::services::combat_crimewatch::SentryAggressionState>,
     /// Ephemeral active `/soak logi` encounter state in this solar system (`G3s-2b`, `#1541`).
-    pub(crate) gm_logi_soak: Option<crate::services::gm_soak_commands::GmLogiSoakState>,
+    pub(crate) gm_logi_soak: Option<crate::system_actor::actor_state_types::GmLogiSoakState>,
     /// Monotonic non-zero counter for `/soak logi` encounters in this actor (`G3s-2b`, `#1541`).
     pub(crate) next_gm_logi_soak_id: u64,
     /// Ephemeral active `/deadwarp` round-trip states keyed by ship ID in this solar system (`G3s-2b`, `#1541`).
-    pub(crate) gm_deadwarps: HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>,
+    pub(crate) gm_deadwarps: HashMap<i64, crate::system_actor::actor_state_types::GmDeadwarpState>,
     /// Monotonic non-zero counter for `/deadwarp` entries in this actor (`G3s-2b`, `#1541`).
     pub(crate) next_gm_deadwarp_id: u64,
 }
@@ -1355,7 +1355,7 @@ pub struct StepDeadwarpsActorInput {
     pub to_remove: Vec<(
         BallId,
         u64,
-        crate::services::gm_soak_commands::DeadwarpPhase,
+        crate::system_actor::actor_state_types::DeadwarpPhase,
         Option<[f64; 3]>,
     )>,
 }

@@ -18,8 +18,11 @@ use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub const PROBE_STATE_INACTIVE: i32 = 0; pub const PROBE_STATE_IDLE: i32 = 1; pub const PROBE_STATE_MOVING: i32 = 2;
-pub const PROBE_STATE_WARPING: i32 = 3; pub const PROBE_STATE_SCANNING: i32 = 4; pub const PROBE_STATE_RETURNING: i32 = 5;
+pub use crate::system_actor::actor_state_types::{
+    ActiveProbeScanContext, CharSpaceSessionState, PROBE_STATE_IDLE, PROBE_STATE_INACTIVE,
+    PROBE_STATE_MOVING, PROBE_STATE_RETURNING, PROBE_STATE_SCANNING, PROBE_STATE_WARPING,
+};
+pub(crate) use crate::system_actor::actor_state_types::is_scan_context_valid_for_state;
 const MAX_ACTIVE_SCANNER_PROBES: usize = 8;
 
 fn resolve_caller_solar_system(ctx: &ServerContext, session: &SessionState, char_id: i64) -> u32 {
@@ -3600,26 +3603,6 @@ async fn handle_destroy_probe(
     ])))
 }
 
-/// Emits `OnProbeWarpEnd`, `OnProbeStateChanged`, and `OnSystemScanStopped` as probe timers elapse.
-#[derive(Clone, Debug)]
-pub struct ActiveProbeScanContext {
-    pub(crate) probe_ids: Vec<i64>,
-    pub(crate) sys_id: u32,
-    pub(crate) ship_id: i64,
-    pub(crate) system_epoch: u64,
-    pub(crate) online_session_id: Option<u64>,
-    pub(crate) rpc_session_id: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct CharSpaceSessionState {
-    pub(crate) in_space: bool,
-    pub(crate) solar_system_id: u32,
-    pub(crate) active_ship_id: i64,
-    pub(crate) system_epoch: u64,
-    pub(crate) online_session_id: Option<u64>,
-}
-
 pub(crate) fn char_space_session_state(
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
@@ -3637,22 +3620,6 @@ pub(crate) fn char_space_session_state(
         system_epoch: ch.system_epoch,
         online_session_id,
     })
-}
-
-pub(crate) fn is_scan_context_valid_for_state(
-    scan_ctx: &ActiveProbeScanContext,
-    st: Option<&CharSpaceSessionState>,
-) -> bool {
-    let Some(st) = st else {
-        return false;
-    };
-    st.in_space
-        && st.solar_system_id == scan_ctx.sys_id
-        && st.system_epoch == scan_ctx.system_epoch
-        && (scan_ctx.ship_id == 0
-            || st.active_ship_id == 0
-            || st.active_ship_id == scan_ctx.ship_id)
-        && st.online_session_id == scan_ctx.online_session_id
 }
 
 fn extract_probe_id_from_pyrep(rep: &PyRep) -> Option<i64> {

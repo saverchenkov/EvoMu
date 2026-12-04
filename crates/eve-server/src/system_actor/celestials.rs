@@ -2087,7 +2087,7 @@ impl SystemHandle {
     pub async fn get_interdiction_launcher_last_fire(
         &self,
         module_id: i64,
-    ) -> Result<Option<crate::services::tactical_module_mechanics::LauncherFireStamp>, String> {
+    ) -> Result<Option<crate::system_actor::actor_state_types::LauncherFireStamp>, String> {
         super::ball_ops::call_actor_result_with_deadline(
             self,
             "GetInterdictionLauncherLastFire",
@@ -2100,8 +2100,8 @@ impl SystemHandle {
     pub async fn record_interdiction_probe_launch(
         &self,
         module_id: i64,
-        stamp: crate::services::tactical_module_mechanics::LauncherFireStamp,
-        probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe,
+        stamp: crate::system_actor::actor_state_types::LauncherFireStamp,
+        probe: crate::system_actor::actor_state_types::ActiveInterdictionProbe,
         pending_wubble: Option<crate::services::tactical_modules::PendingWubbleProbe>,
     ) -> Result<(), String> {
         super::ball_ops::call_actor_result_with_deadline(

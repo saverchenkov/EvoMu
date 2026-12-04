@@ -77,12 +77,12 @@ pub struct SystemView {
     pub stargate_activation_states: BTreeMap<BallId, eve_destiny::StargateActivationState>,
     pub active_module_cycles: Vec<ActiveModuleCycle>,
     pub external_active_modules: HashSet<(BallId, ItemId)>,
-    pub mining_cycles: HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>,
+    pub mining_cycles: HashMap<i64, crate::system_actor::actor_state_types::ActiveMiningCycle>,
     pub active_scanner_probes: HashMap<i64, crate::router::ActiveScannerProbe>,
     pub scanner_probe_epoch: u64,
     pub(crate) active_probe_scan_contexts: HashMap<
         i64,
-        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
     >,
     pub active_moon_probes: Vec<crate::router::ActiveMoonSurveyProbe>,
     pub moon_probe_epoch: u64,
@@ -104,8 +104,8 @@ pub struct SystemView {
     pub npc_spawn_entity_ids: Arc<HashSet<i64>>,
     pub sentry_gun_aggression:
         Arc<HashMap<i64, crate::services::combat_crimewatch::SentryAggressionState>>,
-    pub gm_logi_soak: Arc<Option<crate::services::gm_soak_commands::GmLogiSoakState>>,
-    pub gm_deadwarps: Arc<HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>>,
+    pub gm_logi_soak: Arc<Option<crate::system_actor::actor_state_types::GmLogiSoakState>>,
+    pub gm_deadwarps: Arc<HashMap<i64, crate::system_actor::actor_state_types::GmDeadwarpState>>,
 }
 
 impl Default for SystemView {
@@ -202,12 +202,12 @@ struct ViewActorSnapshot {
     active_drones_needs_sqlite_hydration: bool,
     active_module_cycles: Vec<ActiveModuleCycle>,
     external_active_modules: HashSet<(BallId, ItemId)>,
-    mining_cycles: HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>,
+    mining_cycles: HashMap<i64, crate::system_actor::actor_state_types::ActiveMiningCycle>,
     active_scanner_probes: HashMap<i64, crate::router::ActiveScannerProbe>,
     scanner_probe_epoch: u64,
     active_probe_scan_contexts: HashMap<
         i64,
-        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        Vec<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
     >,
     active_moon_probes: Vec<crate::router::ActiveMoonSurveyProbe>,
     moon_probe_epoch: u64,
@@ -229,8 +229,8 @@ struct ViewActorSnapshot {
     npc_spawn_entity_ids: Arc<HashSet<i64>>,
     sentry_gun_aggression:
         Arc<HashMap<i64, crate::services::combat_crimewatch::SentryAggressionState>>,
-    gm_logi_soak: Arc<Option<crate::services::gm_soak_commands::GmLogiSoakState>>,
-    gm_deadwarps: Arc<HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>>,
+    gm_logi_soak: Arc<Option<crate::system_actor::actor_state_types::GmLogiSoakState>>,
+    gm_deadwarps: Arc<HashMap<i64, crate::system_actor::actor_state_types::GmDeadwarpState>>,
 }
 
 impl SystemView {

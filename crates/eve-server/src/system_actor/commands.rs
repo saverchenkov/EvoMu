@@ -1126,13 +1126,13 @@ pub enum SystemCommand {
     GetInterdictionLauncherLastFire {
         module_id: i64,
         reply: oneshot::Sender<
-            Result<Option<crate::services::tactical_module_mechanics::LauncherFireStamp>, String>,
+            Result<Option<crate::system_actor::actor_state_types::LauncherFireStamp>, String>,
         >,
     },
     RecordInterdictionProbeLaunch {
         module_id: i64,
-        stamp: crate::services::tactical_module_mechanics::LauncherFireStamp,
-        probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe,
+        stamp: crate::system_actor::actor_state_types::LauncherFireStamp,
+        probe: crate::system_actor::actor_state_types::ActiveInterdictionProbe,
         pending_wubble: Option<crate::services::tactical_modules::PendingWubbleProbe>,
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -1150,17 +1150,17 @@ pub enum SystemCommand {
         reply: oneshot::Sender<Result<(), String>>,
     },
     TryInsertMiningCycle {
-        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+        cycle: crate::system_actor::actor_state_types::ActiveMiningCycle,
         reply: oneshot::Sender<Result<bool, String>>,
     },
     UpsertMiningCycle {
-        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+        cycle: crate::system_actor::actor_state_types::ActiveMiningCycle,
         only_if_present: bool,
         reply: oneshot::Sender<Result<bool, String>>,
     },
     RemoveMiningCycle {
         module_id: i64,
-        reply: oneshot::Sender<Option<crate::services::mining_cycle::ActiveMiningCycle>>,
+        reply: oneshot::Sender<Option<crate::system_actor::actor_state_types::ActiveMiningCycle>>,
     },
     ClearMiningCycles {
         reply: oneshot::Sender<()>,
@@ -1180,7 +1180,7 @@ pub enum SystemCommand {
     /// Records an ephemeral per-character probe scan context on this live system actor (`#1541`).
     PushProbeScanContext {
         char_id: i64,
-        scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+        scan_ctx: crate::system_actor::actor_state_types::ActiveProbeScanContext,
         reply: oneshot::Sender<()>,
     },
     /// Removes and returns the first matching ephemeral probe scan context for `char_id` (`#1541`).
@@ -1188,7 +1188,7 @@ pub enum SystemCommand {
         char_id: i64,
         probe_ids: Vec<i64>,
         reply: oneshot::Sender<
-            Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+            Option<crate::system_actor::actor_state_types::ActiveProbeScanContext>,
         >,
     },
     /// Prunes recovered or destroyed probe IDs from pending scan contexts for `char_id` (`#1541`).
@@ -1203,7 +1203,7 @@ pub enum SystemCommand {
         session_id: u64,
         clear_overlapping_ids: Option<HashSet<i64>>,
         live_probe_ids: HashSet<i64>,
-        cur_state: Option<crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
+        cur_state: Option<crate::system_actor::actor_state_types::CharSpaceSessionState>,
         reply: oneshot::Sender<(bool, Vec<Vec<i64>>)>,
     },
     /// Clears all ephemeral probe scan contexts on this live system actor (`#1541`).
@@ -1297,13 +1297,13 @@ pub enum SystemCommand {
     },
     /// Sets or replaces the `/soak logi` state for this solar system, returning the actor-assigned `soak_id` (`G3s-2b`, `#1541`).
     SetGmLogiSoak {
-        state: Box<crate::services::gm_soak_commands::GmLogiSoakState>,
+        state: Box<crate::system_actor::actor_state_types::GmLogiSoakState>,
         reply: oneshot::Sender<u64>,
     },
     /// Removes and returns the `/soak logi` state for this solar system when `expected_soak_id` matches (`G3s-2b`, `#1541`).
     TakeGmLogiSoak {
         expected_soak_id: Option<u64>,
-        reply: oneshot::Sender<Option<crate::services::gm_soak_commands::GmLogiSoakState>>,
+        reply: oneshot::Sender<Option<crate::system_actor::actor_state_types::GmLogiSoakState>>,
     },
     /// Updates live `npc_ids` on an existing `/soak logi` entry matching `expected_soak_id` (`G3s-2b`, `#1541`).
     UpdateGmLogiSoakNpcIds {
@@ -1314,14 +1314,14 @@ pub enum SystemCommand {
     /// Inserts or replaces a `/deadwarp` state for `ship_id`, returning the actor-assigned `deadwarp_id` (`G3s-2b`, `#1541`).
     InsertGmDeadwarp {
         ship_id: i64,
-        state: Box<crate::services::gm_soak_commands::GmDeadwarpState>,
+        state: Box<crate::system_actor::actor_state_types::GmDeadwarpState>,
         reply: oneshot::Sender<u64>,
     },
     /// Removes a `/deadwarp` entry matching `ship_id` first or `char_id` if provided (`G3s-2b`, `#1541`).
     RemoveGmDeadwarp {
         ship_id: i64,
         char_id: Option<i64>,
-        reply: oneshot::Sender<Option<crate::services::gm_soak_commands::GmDeadwarpState>>,
+        reply: oneshot::Sender<Option<crate::system_actor::actor_state_types::GmDeadwarpState>>,
     },
     /// Mutates actor-owned `npc_runtime` atomically (`G3s-N2b`, `#1541`).
     MutateNpcRuntime {
