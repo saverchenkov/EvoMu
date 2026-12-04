@@ -371,7 +371,7 @@ async fn cyno_beacon_validation_group_jump_same_system_and_cone_scan_inhibitor_e
 
     // ConeScan edges: Docked error & Mobile Scan Inhibitor hides targets inside 30 km
     sess.station_id = Some(60_003_760);
-    let dscan_docked = handle_cone_scan(&ctx, &sess, None, "ConeScan", &[])
+    let dscan_docked = handle_cone_scan(&ctx, &sess, None, &[])
         .await
         .unwrap()
         .unwrap_err();
@@ -417,7 +417,6 @@ async fn cyno_beacon_validation_group_jump_same_system_and_cone_scan_inhibitor_e
         &ctx,
         &sess,
         None,
-        "ConeScan",
         &[
             PyRep::Real(std::f64::consts::TAU),
             PyRep::Real(1_000_000.0),

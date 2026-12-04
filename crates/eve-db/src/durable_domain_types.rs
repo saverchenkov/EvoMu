@@ -815,6 +815,11 @@ pub struct PersistedSovState {
     /// Active Sovereignty Hub Threat Detection anomaly NPC entity IDs (`ball_id`) persisted across restarts.
     #[serde(default)]
     pub sov_upgrade_combat_npcs: BTreeSet<i64>,
+    /// Allocated space entity IDs spawned per Sovereignty Hub upgrade site (`anomaly_id -> Vec<ball_id>`),
+    /// persisted so despawning and anomaly-clear checks track exact spawned entities rather than
+    /// recomputing arithmetic ID ranges.
+    #[serde(default)]
+    pub sov_upgrade_site_entities: HashMap<String, Vec<i64>>,
     /// Last unix timestamp when Sovereignty Development Indices (Military/Industrial) were decayed for `solar_system_id`.
     #[serde(default)]
     pub sov_dev_decay_last_unix: HashMap<u32, u64>,

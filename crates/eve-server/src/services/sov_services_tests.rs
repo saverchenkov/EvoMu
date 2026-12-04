@@ -2377,3 +2377,89 @@ async fn sov_services_rejections_populate_v24_typed_client_errors() {
         UserErrorKey::InsufficientRoles,
     );
 }
+
+#[test]
+fn sov_services_structure_state_enum_excludes_mixed_case_destroyed_uniformly() {
+    use eve_db::{corp_roles, CharacterRecord, CorporationRecord, StructureState, UpwellStructureRecord};
+
+    let ctx = test_ctx();
+    let sys_id: u32 = 30_000_669;
+    let corp_id: i64 = 98_912_345;
+    let char_id: i64 = 2_119_123_456;
+    let hub_lower: i64 = 1_092_000_001;
+    let hub_upper: i64 = 1_092_000_002;
+    let hub_live: i64 = 1_092_000_003;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            CharacterRecord {
+                character_id: char_id,
+                user_id: char_id as u64,
+                name: "Sov State Tester".into(),
+                corporation_id: corp_id,
+                solar_system_id: sys_id,
+                ..Default::default()
+            },
+        );
+        let mut corp = CorporationRecord::new(corp_id, "State Corp", "STC", char_id);
+        corp.members.insert(char_id);
+        corp.member_roles.insert(char_id, corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(corp_id, corp);
+
+        for (hid, state_str) in [
+            (hub_lower, "destroyed"),
+            (hub_upper, "DESTROYED"),
+            (hub_live, StructureState::ShieldVulnerable.as_str()),
+        ] {
+            snap.structures.insert(
+                hid,
+                UpwellStructureRecord {
+                    structure_id: hid,
+                    type_id: TYPE_SOVEREIGNTY_HUB,
+                    owner_corp_id: corp_id,
+                    solar_system_id: sys_id,
+                    name: format!("Hub {hid}"),
+                    state: state_str.into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(resolve_sov_hub_id(snap, Some(hub_lower), Some(sys_id)), None);
+        assert_eq!(resolve_sov_hub_id(snap, Some(hub_upper), Some(sys_id)), None);
+        assert_eq!(resolve_sov_hub_id(snap, Some(hub_live), Some(sys_id)), Some(hub_live));
+        assert_eq!(resolve_sov_hub_id(snap, None, Some(sys_id)), Some(hub_live));
+        assert!(!can_access_sov_hub_fuel(
+            snap,
+            hub_lower,
+            char_id,
+            corp_id,
+            None,
+            corp_roles::ROLE_DIRECTOR,
+            false,
+        ));
+        assert!(!can_access_sov_hub_fuel(
+            snap,
+            hub_upper,
+            char_id,
+            corp_id,
+            None,
+            corp_roles::ROLE_DIRECTOR,
+            false,
+        ));
+        assert!(can_access_sov_hub_fuel(
+            snap,
+            hub_live,
+            char_id,
+            corp_id,
+            None,
+            corp_roles::ROLE_DIRECTOR,
+            false,
+        ));
+        let collected = collect_sov_structures_from_snap(snap, sys_id);
+        assert_eq!(collected.len(), 1, "only live hub should appear in sov structure list");
+    });
+}

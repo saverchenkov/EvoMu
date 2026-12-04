@@ -594,12 +594,7 @@ async fn test_dungeon_and_escalation_room_entry_completion_and_exit_notification
             .unwrap();
         (s.position, s.expedition_instance_id.unwrap(), i64::from(s.dungeon_id))
     });
-    let probes: Vec<PyRep> = (0..8)
-        .map(|_| PyRep::List(vec![PyRep::Real(dsg_pos[0]), PyRep::Real(dsg_pos[1]), PyRep::Real(dsg_pos[2])]))
-        .collect();
-    ctx.dispatch_rpc(&mut sess, "scanMgr", None, "RequestScans", &[PyRep::Real(600_000_000_000.0), PyRep::Real(120.0), PyRep::List(probes)], &kw, None)
-        .await
-        .unwrap();
+    crate::common::probe_scan(&ctx, &mut sess, DVec3::from_array(dsg_pos), 0.25 * 149_597_870_700.0).await;
     ctx.dispatch_rpc(&mut sess, "beyonce", None, "CmdWarpToStuff", &[PyRep::String("scan".into()), PyRep::String("DSG-30000142".into())], &kw, None)
         .await
         .unwrap();

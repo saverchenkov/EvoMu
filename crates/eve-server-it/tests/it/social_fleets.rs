@@ -1001,11 +1001,52 @@ async fn test_so6_cosmic_signatures_generation_and_probing_math() {
         (sig.signature_id.clone(), sig.position)
     });
 
-    // 2. Undock into space before wide probe scan (16 AU)
+    // 2. Undock into space with fitted Core Probe Launcher I + probes & Astrometrics V before wide probe scan (16 AU)
     ctx.dispatch_rpc(&mut sess, "stationSvc", None, "Undock", &[], &kw, None)
         .await
         .expect("Undock");
     ctx.advance_secs(12);
+    let ship_id = sess.ship_id.expect("undocked active ship");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(90_000_001).or_default().insert(
+            3412,
+            eve_db::TrainedSkillRecord {
+                type_id: 3412,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+        let lid = snap.next_entity_id + 1;
+        let pid = snap.next_entity_id + 2;
+        snap.next_entity_id += 2;
+        snap.items.insert(
+            lid,
+            eve_db::InventoryItemRecord {
+                item_id: lid,
+                type_id: 17938,
+                owner_id: 90_000_001,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            pid,
+            eve_db::InventoryItemRecord {
+                item_id: pid,
+                type_id: 30013,
+                owner_id: 90_000_001,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+    ctx.invalidate_ship_fitting(ship_id);
     let wide_scan = ctx
         .dispatch_rpc(
             &mut sess,
@@ -1056,15 +1097,20 @@ async fn test_so6_cosmic_signatures_generation_and_probing_math() {
             .expect("RequestScans Pinpoint");
     }
 
-    // Verify signature is 100% resolved in DB snapshot
+    // Verify signature is 100% resolved for this pilot (without mutating shared sig.signal_strength)
+    assert_eq!(
+        ctx.get_character_scan_progress(90_000_001, 30_000_142, &wh_sig_id),
+        Some(1.0),
+        "Wormhole signature must reach 100% per-pilot scan progress"
+    );
     ctx.db.with_snapshot(|snap| {
         let sig = snap.cosmic_signatures[&30_000_142]
             .iter()
             .find(|s| s.signature_id == wh_sig_id)
             .unwrap();
         assert_eq!(
-            sig.signal_strength, 1.0,
-            "Wormhole signature must reach 100% signal strength"
+            sig.signal_strength, 0.0,
+            "Shared cosmic signature strength must remain unmutated"
         );
         assert_eq!(sig.type_name, "Unstable Wormhole (K162)");
     });

@@ -186,7 +186,7 @@ fn find_live_sov_hub_in_system(snap: &eve_db::WorldStateSnapshot, sys_id: u32) -
         .filter(|(_, s)| {
             s.solar_system_id == sys_id
                 && s.type_id == TYPE_SOVEREIGNTY_HUB
-                && !s.state.eq_ignore_ascii_case("destroyed")
+                && !s.is_destroyed()
         })
         .min_by_key(|(&hid, _)| (!snap.sov_runtime.sov_hubs.contains_key(&hid), hid))
         .map(|(&hid, _)| hid)
@@ -199,9 +199,7 @@ pub(crate) fn resolve_sov_hub_id(
 ) -> Option<i64> {
     if let Some(raw) = arg_id_or_sys {
         if let Some(st) = snap.structures.get(&raw) {
-            return (st.type_id == TYPE_SOVEREIGNTY_HUB
-                && !st.state.eq_ignore_ascii_case("destroyed"))
-            .then_some(raw);
+            return (st.type_id == TYPE_SOVEREIGNTY_HUB && !st.is_destroyed()).then_some(raw);
         }
         return u32::try_from(raw)
             .ok()
@@ -225,7 +223,7 @@ fn session_is_sov_hub_owner_manager(
     let Some(st) = snap
         .structures
         .get(&hub_id)
-        .filter(|s| s.type_id == TYPE_SOVEREIGNTY_HUB && !s.state.eq_ignore_ascii_case("destroyed"))
+        .filter(|s| s.type_id == TYPE_SOVEREIGNTY_HUB && !s.is_destroyed())
     else {
         return false;
     };
@@ -545,7 +543,7 @@ pub fn collect_sov_structures_from_snap(snap: &eve_db::WorldStateSnapshot, sys_i
     let aid = snap.system_states.get(&sys_id).and_then(|s| s.sov_alliance_id);
     snap.structures
         .values()
-        .filter(|s| s.solar_system_id == sys_id && !s.state.eq_ignore_ascii_case("destroyed"))
+        .filter(|s| s.solar_system_id == sys_id && !s.is_destroyed())
         .map(|s| {
             let vuln = snap
                 .structure_vulnerability_windows
@@ -765,8 +763,7 @@ pub(crate) async fn handle_fault(
                     std::collections::BTreeMap::new();
                 for sid in requested_skyhook_ids {
                     let Some(s) = snap.structures.get(&sid).filter(|s| {
-                        s.type_id == TYPE_ORBITAL_SKYHOOK
-                            && !s.state.eq_ignore_ascii_case("destroyed")
+                        s.type_id == TYPE_ORBITAL_SKYHOOK && !s.is_destroyed()
                     }) else {
                         return Err(RpcFault::internal(
                             InternalFaultKind::NotFound,
@@ -928,7 +925,7 @@ pub(crate) async fn handle_fault(
                     .filter(|s| {
                         s.type_id == TYPE_ORBITAL_SKYHOOK
                             && s.owner_corp_id == corp_id
-                            && !s.state.eq_ignore_ascii_case("destroyed")
+                            && !s.is_destroyed()
                     })
                     .map(|s| {
                         let reagents = snap
@@ -1095,7 +1092,7 @@ pub(crate) async fn handle_fault(
                                     .find(|s| {
                                         s.solar_system_id == sys_id
                                             && s.type_id == 32226
-                                            && !s.state.eq_ignore_ascii_case("destroyed")
+                                            && !s.is_destroyed()
                                     })
                                     .map(|s| s.structure_id)
                             });

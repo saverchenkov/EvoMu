@@ -115,7 +115,7 @@ pub fn can_access_sov_hub_fuel(
     let Some(st) = snap
         .structures
         .get(&hub_id)
-        .filter(|s| s.type_id == TYPE_SOVEREIGNTY_HUB && !s.state.eq_ignore_ascii_case("destroyed"))
+        .filter(|s| s.type_id == TYPE_SOVEREIGNTY_HUB && !s.is_destroyed())
     else {
         return false;
     };

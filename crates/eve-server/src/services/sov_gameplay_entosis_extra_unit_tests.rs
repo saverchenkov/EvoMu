@@ -410,8 +410,8 @@ fn rat_kills_mining_activity_and_anomaly_npc_site_clearing() {
     let sys_id = 30_000_142_u32;
     let hub_id = 1_085_000_999_i64;
     let upg_tid = UPGRADE_MAJOR_THREAT_DETECTION;
-    let base = 1_940_000_000 + (hub_id.unsigned_abs() as i64 % 100_000) * 100 + i64::from(upg_tid % 100) * 10;
-    let npc_ball_id = base + 1;
+    let anchor_id = 1_940_099_900_i64;
+    let npc_ball_id = anchor_id + 1;
     let sig_id = format!("SOV-{hub_id}-{upg_tid}");
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -452,6 +452,9 @@ fn rat_kills_mining_activity_and_anomaly_npc_site_clearing() {
                 lifetime_seconds: 86_400,
                 cleared: false,
             });
+        snap.sov_runtime
+            .sov_upgrade_site_entities
+            .insert(sig_id.clone(), vec![anchor_id, npc_ball_id]);
         snap.sov_runtime.sov_upgrade_combat_npcs.insert(npc_ball_id);
     });
 

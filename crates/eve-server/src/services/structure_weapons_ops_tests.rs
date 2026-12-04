@@ -18,7 +18,11 @@ async fn structure_defense_volley_target_locking_weapon_activation_and_auto_defe
         .sde
         .solar_systems
         .values()
-        .find(|s| s.security_status < -0.2 && s.solar_system_id < 31_000_000)
+        .filter(|s| {
+            eve_sde::classification::is_null_sec_system(&ctx.sde, s.solar_system_id)
+                && s.security_status < -0.2
+        })
+        .min_by_key(|s| s.solar_system_id)
         .map(|s| s.solar_system_id)
         .unwrap();
 
@@ -334,7 +338,11 @@ async fn cold_system_structure_add_target_and_module_activate_reject_without_wak
         .sde
         .solar_systems
         .values()
-        .find(|s| s.security_status < -0.2 && s.solar_system_id < 31_000_000)
+        .filter(|s| {
+            eve_sde::classification::is_null_sec_system(&ctx.sde, s.solar_system_id)
+                && s.security_status < -0.2
+        })
+        .min_by_key(|s| s.solar_system_id)
         .map(|s| s.solar_system_id)
         .unwrap();
     let (launcher_tid, _) = ctx

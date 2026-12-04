@@ -609,10 +609,18 @@ impl ServerContext {
                             && cs.warp_scramble_strength >= cs.warp_core_strength)
                 })
             } else if let Some(ref sys_handle) = sys_handle_opt {
+                // Fail closed when live tackle verification errors rather than trusting a potentially
+                // stale `scrambled_balls` cache (AUTHZ-125).
                 sys_handle
                     .is_ball_scrambled(ship_id)
                     .await
-                    .unwrap_or_else(|_| sys_handle.is_ball_scrambled_sync(ship_id))
+                    .map_err(|err| BridgeRpcError {
+                        code: "DestinyQueryFailed".into(),
+                        message: format!(
+                            "Failed to verify warp scramble state for ship {ship_id}: {err}"
+                        ),
+                        client_error: None,
+                    })?
             } else {
                 false
             };

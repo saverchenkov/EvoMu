@@ -1712,12 +1712,7 @@ async fn test_b36_abyssal_activation_and_deadspace_pocket_rules() {
             .unwrap()
             .position
     });
-    let probes: Vec<PyRep> = (0..8)
-        .map(|_| PyRep::List(vec![PyRep::Real(dsg_pos[0]), PyRep::Real(dsg_pos[1]), PyRep::Real(dsg_pos[2])]))
-        .collect();
-    ctx.dispatch_rpc(&mut sess, "scanMgr", None, "RequestScans", &[PyRep::Real(600_000_000_000.0), PyRep::Real(120.0), PyRep::List(probes)], &kw, None)
-        .await
-        .unwrap();
+    crate::common::probe_scan(&ctx, &mut sess, glam::DVec3::from_array(dsg_pos), 0.25 * 149_597_870_700.0).await;
     let agency_rep = ctx
         .dispatch_rpc(&mut sess, "custom_agency_provider", None, "get_content_data", &[], &kw, None)
         .await

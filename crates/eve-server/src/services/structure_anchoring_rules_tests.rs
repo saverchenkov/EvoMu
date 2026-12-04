@@ -31,7 +31,11 @@ fn trade_hub_and_anchor_position_restrictions() {
         .sde
         .solar_systems
         .values()
-        .find(|s| s.security_status < -0.2 && s.solar_system_id < 31_000_000 && s.region_id != POCHVEN_REGION_ID)
+        .filter(|s| {
+            eve_sde::classification::is_null_sec_system(&ctx.sde, s.solar_system_id)
+                && s.security_status < -0.2
+        })
+        .min_by_key(|s| s.solar_system_id)
         .map(|s| s.solar_system_id)
         .unwrap();
     let poch_sys = ctx
@@ -193,7 +197,11 @@ fn flex_sovereignty_corp_age_adm_and_pochven_customs_standing() {
         .sde
         .solar_systems
         .values()
-        .find(|s| s.security_status < -0.2 && s.solar_system_id < 31_000_000 && s.region_id != POCHVEN_REGION_ID)
+        .filter(|s| {
+            eve_sde::classification::is_null_sec_system(&ctx.sde, s.solar_system_id)
+                && s.security_status < -0.2
+        })
+        .min_by_key(|s| s.solar_system_id)
         .map(|s| s.solar_system_id)
         .unwrap();
     let poch_sys = ctx

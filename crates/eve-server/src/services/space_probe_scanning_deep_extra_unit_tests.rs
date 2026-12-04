@@ -463,7 +463,7 @@ async fn probe_expiry_cargo_return_vs_overflow_lost_reconnect_recover_destroy_an
         }).await;
     }
 
-    let narrow_rep = fleet_social::handle(&ctx, &mut session, "scanMgr", "ConeScan", &[PyRep::Real(15.0), PyRep::Real(100_000.0)], &kw)
+    let narrow_rep = fleet_social::handle(&ctx, &mut session, "scanMgr", "DirectionalScan", &[PyRep::Real(15.0), PyRep::Real(100_000.0)], &kw)
         .await.unwrap().unwrap();
     let PyRep::Rowset { rows: narrow_lines, .. } = narrow_rep else { panic!("expected rowset") };
     let narrow_ids: Vec<i64> = narrow_lines.iter().filter_map(|cols| cols.first().and_then(|v| v.as_i64())).collect();
@@ -471,7 +471,7 @@ async fn probe_expiry_cargo_return_vs_overflow_lost_reconnect_recover_destroy_an
     assert!(!narrow_ids.contains(&side_ball_id));
 
     let mut abyss_sess = make_space_session(char_id, 32_000_001, ship_id);
-    let abyss_err = fleet_social::handle(&ctx, &mut abyss_sess, "scanMgr", "ConeScan", &[PyRep::Real(360.0), PyRep::Real(100_000.0)], &kw)
+    let abyss_err = fleet_social::handle(&ctx, &mut abyss_sess, "scanMgr", "DirectionalScan", &[PyRep::Real(360.0), PyRep::Real(100_000.0)], &kw)
         .await.unwrap().unwrap_err();
     assert_eq!(abyss_err.code, "CannotDscanInThisSystem");
 }
@@ -552,7 +552,7 @@ async fn recover_probes_clip_vs_cargo_get_system_scan_mgr_tiers_and_launch_forma
         }
         snap.items.insert(ship_id, make_item(ship_id, 587, char_id, sys_id as i64, InventoryFlag::None, 1, true));
         snap.items.insert(launcher_id, make_item(launcher_id, 17938, char_id, ship_id, InventoryFlag::HiSlot0, 1, true));
-        snap.items.insert(cargo_probe_id, make_item(cargo_probe_id, 30013, char_id, ship_id, InventoryFlag::Cargo, 4, false));
+        snap.items.insert(cargo_probe_id, make_item(cargo_probe_id, 30013, char_id, ship_id, InventoryFlag::HiSlot0, 4, false));
         snap.skills.entry(char_id).or_default().insert(3412, TrainedSkillRecord { type_id: 3412, level: 0, skill_points: 0.0 });
         snap.cosmic_signatures.insert(sys_id, vec![
             CosmicSignatureRecord { signature_id: "LOW-1".into(), solar_system_id: sys_id, sig_group: "Relic".into(), type_name: "Ruined Site".into(), signal_strength: 0.10, position: [1_000.0; 3], destination_system_id: None, wormhole_type_id: None, remaining_mass_kg: 0.0, max_mass_kg: 0.0, max_jump_mass_kg: 0.0, created_unix: now_unix, lifetime_seconds: 86_400, collapsed: false },

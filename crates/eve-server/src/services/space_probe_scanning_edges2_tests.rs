@@ -513,11 +513,14 @@ async fn request_scans_recover_reconnect_destroy_and_tick_warp_end() {
     let ship_id = 100_000_001_i64;
     let kw = HashMap::new();
 
-    // 1. Unbound empty args returns None; NoActiveProbes when non-empty
-    assert!(
+    // 1. Unbound empty args returns NoActiveProbes directly (single canonical handler, never None)
+    assert_eq!(
         handle_scan_and_wormhole_extras(&ctx, &mut sess, None, "scanMgr", "RequestScans", &[], &kw)
             .await
-            .is_none()
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "NoActiveProbes"
     );
     assert_eq!(
         handle_scan_and_wormhole_extras(&ctx, &mut sess, None, "scanMgr", "RequestScans", &[PyRep::Dict(vec![])], &kw)

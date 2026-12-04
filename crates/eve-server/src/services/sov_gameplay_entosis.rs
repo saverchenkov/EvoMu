@@ -208,7 +208,10 @@ async fn precheck_entosis_activation_fault(
         let is_hub = snap
             .structures
             .get(&target_id)
-            .is_some_and(|st| (st.type_id == TYPE_SOVEREIGNTY_HUB || sov_types.contains(&st.type_id)) && st.state != "Destroyed");
+            .is_some_and(|st| {
+                (st.type_id == TYPE_SOVEREIGNTY_HUB || sov_types.contains(&st.type_id))
+                    && !st.is_destroyed()
+            });
         let node = snap.sov_runtime.command_nodes.get(&target_id).copied();
         if !is_hub && node.is_none() {
             return Ok(None);
@@ -450,29 +453,16 @@ pub fn on_space_entity_destroyed_ext(
         if snap.sov_runtime.sov_upgrade_combat_npcs.remove(&target_ball_id) {
             was_upg_npc = true;
             let cleared_sigs: Vec<String> = snap
-                .structures
-                .values()
-                .filter(|s| s.solar_system_id == solar_system_id && s.type_id == TYPE_SOVEREIGNTY_HUB)
-                .flat_map(|s| {
-                    let hid = s.structure_id;
-                    snap.sov_runtime
-                        .sov_hubs
-                        .get(&hid)
-                        .into_iter()
-                        .flat_map(move |h| h.upgrades.iter().map(move |u| (hid, u.type_id)))
-                })
-                .flat_map(|(hid, tid)| {
-                    // Same ID layout as the upgrade-site spawner: `base + s_idx * 10 + 1..=9` per site.
-                    let base = 1_940_000_000 + (hid.unsigned_abs() as i64 % 100_000) * 100 + i64::from(tid % 100) * 10;
-                    let npcs = &snap.sov_runtime.sov_upgrade_combat_npcs;
-                    (0..8i64).filter_map(move |s_idx| {
-                        let site = base + s_idx * 10;
-                        let matched = (site + 1..=site + 9).contains(&target_ball_id);
-                        let any_left = (site + 1..=site + 9).any(|n| npcs.contains(&n));
-                        (matched && !any_left).then(|| {
-                            if s_idx == 0 { format!("SOV-{hid}-{tid}") } else { format!("SOV-{hid}-{tid}-{s_idx}") }
-                        })
-                    })
+                .sov_runtime
+                .sov_upgrade_site_entities
+                .iter()
+                .filter_map(|(sig, ids)| {
+                    let npc_ids = ids.get(1..).unwrap_or(&[]);
+                    let matched = npc_ids.contains(&target_ball_id);
+                    let any_left = npc_ids
+                        .iter()
+                        .any(|n| snap.sov_runtime.sov_upgrade_combat_npcs.contains(n));
+                    (matched && !any_left).then(|| sig.clone())
                 })
                 .collect();
             if let Some(list) = snap.cosmic_anomalies.get_mut(&solar_system_id) {
@@ -499,7 +489,7 @@ pub fn on_space_entity_destroyed_ext(
                     .filter(|s| {
                         s.solar_system_id == a.solar_system_id
                             && s.type_id == TYPE_SOVEREIGNTY_HUB
-                            && !s.state.eq_ignore_ascii_case("destroyed")
+                            && !s.is_destroyed()
                     })
                     .map(|s| s.structure_id)
                     .collect();
@@ -664,7 +654,7 @@ fn require_flex_sov_upgrade_online_fault(
             .find(|st| {
                 st.solar_system_id == solar_system_id
                     && st.type_id == TYPE_SOVEREIGNTY_HUB
-                    && st.state != "Destroyed"
+                    && !st.is_destroyed()
             })
             .map(|st| st.structure_id)
             .ok_or_else(|| {
@@ -712,7 +702,7 @@ pub fn is_tenebrex_jammer_active_in_snap(
     let Some(hid) = snap
         .structures
         .values()
-        .find(|s| s.solar_system_id == solar_system_id && s.type_id == TYPE_SOVEREIGNTY_HUB && s.state != "Destroyed")
+        .find(|s| s.solar_system_id == solar_system_id && s.type_id == TYPE_SOVEREIGNTY_HUB && !s.is_destroyed())
         .map(|s| s.structure_id)
     else {
         return false;
@@ -747,6 +737,36 @@ pub fn is_tenebrex_jammer_active_in_snap(
 }
 
 /// 1 Hz sovereignty gameplay background tick wired into `cluster_tick.rs`.
+/// Allocates `count` unique, non-colliding entity IDs for a Sovereignty Hub upgrade site.
+///
+/// Starts at the hub's deterministic base (`1_940_000_000 + (hub_id % 100_000) * 100`) and
+/// advances sequentially past every ID already recorded in `used_ids`, preventing collisions
+/// across >9 units per site, >8 sites, colliding upgrade type IDs, or colliding hub IDs.
+pub(crate) fn allocate_sov_upgrade_entity_ids(
+    hub_id: i64,
+    count: usize,
+    used_ids: &mut std::collections::HashSet<i64>,
+) -> Vec<i64> {
+    let mut next_id = 1_940_000_000 + (hub_id.unsigned_abs() as i64 % 100_000) * 100;
+    let mut allocated = Vec::with_capacity(count);
+    while allocated.len() < count {
+        if used_ids.insert(next_id) {
+            allocated.push(next_id);
+        }
+        next_id += 1;
+    }
+    allocated
+}
+
+struct UpgradeSiteSpawn {
+    sys_id: u32,
+    arch: &'static str,
+    ores: Vec<u32>,
+    pos: [f64; 3],
+    entity_ids: Vec<i64>,
+    live_combat_npcs: Vec<(usize, i64)>,
+}
+
 pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
     tick_skyhooks(ctx, now_unix).await;
 
@@ -765,6 +785,7 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
                 .values()
                 .any(|&until| now_unix >= until)
             || !snap.sov_runtime.sov_hubs.is_empty()
+            || !snap.sov_runtime.sov_upgrade_site_entities.is_empty()
             || snap.structures.values().any(|s| {
                 s.type_id == super::TYPE_MERCENARY_DEN
                     && matches!(s.state.as_str(), "HullReinforced" | "HullVulnerable")
@@ -837,22 +858,33 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
             .map(|(bid, sys)| (sys, bid))
             .collect();
         expire_hacked_hubs_in_snap(snap, &ctx.sde, now_unix);
-        let hub_ids: Vec<(i64, u32)> = snap
+        let mut hub_ids: Vec<(i64, u32)> = snap
             .sov_runtime
             .sov_hubs
             .keys()
             .filter_map(|&hid| {
                 snap.structures
                     .get(&hid)
-                    .filter(|s| !s.state.eq_ignore_ascii_case("destroyed"))
+                    .filter(|s| !s.is_destroyed())
                     .map(|s| (hid, s.solar_system_id))
             })
             .collect();
+        hub_ids.sort_unstable();
+        let hub_systems: std::collections::HashMap<i64, u32> = hub_ids.iter().copied().collect();
         let just_hub_ids: Vec<i64> = hub_ids.iter().map(|&(hid, _)| hid).collect();
         clamp_and_reconcile_hubs_in_snap(snap, &ctx.sde, &pending, &just_hub_ids);
-        let mut upg_spawns: Vec<(u32, i64, &'static str, Vec<u32>, [f64; 3], usize, Vec<i64>)> = Vec::new();
+        let mut used_ids: std::collections::HashSet<i64> = snap
+            .sov_runtime
+            .sov_upgrade_site_entities
+            .values()
+            .flatten()
+            .copied()
+            .chain(snap.sov_runtime.sov_upgrade_combat_npcs.iter().copied())
+            .collect();
+        let mut active_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut upg_spawns: Vec<UpgradeSiteSpawn> = Vec::new();
         let mut upg_despawns: Vec<(u32, Vec<i64>)> = Vec::new();
-        for (hid, hsys) in hub_ids {
+        for &(hid, hsys) in &hub_ids {
             let hub_hacked = snap.sov_runtime.hacked_hubs.get(&hid).is_some_and(|&u| now_unix < u);
             let upgrades = snap
                 .sov_runtime
@@ -866,7 +898,6 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
                 .get(&hsys)
                 .map(|s| s.security_status)
                 .unwrap_or(-0.5);
-            let mut active_sigs = Vec::new();
             for u in &upgrades {
                 let Some(t) = ctx.sde.types.get(&u.type_id).filter(|t| t.group_id == 4768) else {
                     continue;
@@ -875,7 +906,6 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
                 if specs.is_empty() {
                     continue;
                 }
-                let base_id = 1_940_000_000 + (hid.unsigned_abs() as i64 % 100_000) * 100 + i64::from(u.type_id % 100) * 10;
                 if !hub_hacked && u.online && !u.low_power {
                     for (s_idx, (arch, site_name, pos, ores, unit_cnt)) in specs.into_iter().enumerate() {
                         let sig = if s_idx == 0 {
@@ -883,9 +913,9 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
                         } else {
                             format!("SOV-{hid}-{}-{s_idx}", u.type_id)
                         };
-                        active_sigs.push(sig.clone());
-                        let site_base_id = base_id + (s_idx as i64) * 10;
+                        active_sigs.insert(sig.clone());
                         let mut seed_combat = false;
+                        let anom_cleared;
                         {
                             let list = snap.cosmic_anomalies.entry(hsys).or_default();
                             if let Some(anom) = list.iter_mut().find(|a| a.anomaly_id == sig) {
@@ -894,9 +924,10 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
                                     anom.created_unix = now_unix;
                                     seed_combat = true;
                                 }
+                                anom_cleared = anom.cleared;
                             } else {
                                 list.push(CosmicAnomalyRecord {
-                                    anomaly_id: sig,
+                                    anomaly_id: sig.clone(),
                                     solar_system_id: hsys,
                                     name: site_name,
                                     anomaly_type: arch.into(),
@@ -909,42 +940,138 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
                                     cleared: false,
                                 });
                                 seed_combat = arch == "Combat";
+                                anom_cleared = false;
                             }
                         }
+                        let expected_count: usize = match arch {
+                            "Combat" => 1 + unit_cnt,
+                            "Ore" if !ores.is_empty() => unit_cnt,
+                            "Data" | "Relic" => 1,
+                            _ => 0,
+                        };
+                        let entity_ids: Vec<i64> = if expected_count == 0 {
+                            if let Some(old_ids) = snap.sov_runtime.sov_upgrade_site_entities.remove(&sig) {
+                                for &bid in &old_ids {
+                                    snap.sov_runtime.sov_upgrade_combat_npcs.remove(&bid);
+                                }
+                                if !old_ids.is_empty() {
+                                    upg_despawns.push((hsys, old_ids));
+                                }
+                            }
+                            Vec::new()
+                        } else {
+                            let (entity_ids, excess_ids, new_combat_npcs) = {
+                                let entry = snap
+                                    .sov_runtime
+                                    .sov_upgrade_site_entities
+                                    .entry(sig.clone())
+                                    .or_default();
+                                let mut excess_ids = Vec::new();
+                                let mut new_combat_npcs = Vec::new();
+                                if entry.len() > expected_count {
+                                    excess_ids = entry.split_off(expected_count);
+                                } else if entry.len() < expected_count {
+                                    let old_len = entry.len();
+                                    let added = allocate_sov_upgrade_entity_ids(
+                                        hid,
+                                        expected_count - old_len,
+                                        &mut used_ids,
+                                    );
+                                    if arch == "Combat" && !anom_cleared && !seed_combat {
+                                        let npc_start = usize::from(old_len == 0);
+                                        new_combat_npcs
+                                            .extend_from_slice(added.get(npc_start..).unwrap_or(&[]));
+                                    }
+                                    entry.extend(added);
+                                }
+                                (entry.clone(), excess_ids, new_combat_npcs)
+                            };
+                            if !excess_ids.is_empty() {
+                                for &bid in &excess_ids {
+                                    snap.sov_runtime.sov_upgrade_combat_npcs.remove(&bid);
+                                }
+                                upg_despawns.push((hsys, excess_ids));
+                            }
+                            for nid in new_combat_npcs {
+                                snap.sov_runtime.sov_upgrade_combat_npcs.insert(nid);
+                            }
+                            entity_ids
+                        };
                         if seed_combat {
-                            for off in 1..=(unit_cnt as i64) {
-                                snap.sov_runtime.sov_upgrade_combat_npcs.insert(site_base_id + off);
+                            for &nid in entity_ids.get(1..).unwrap_or(&[]) {
+                                snap.sov_runtime.sov_upgrade_combat_npcs.insert(nid);
                             }
                         }
-                        let combat_nids: Vec<i64> = if arch == "Combat" {
-                            (1..=(unit_cnt as i64))
-                                .map(|off| site_base_id + off)
-                                .filter(|nid| snap.sov_runtime.sov_upgrade_combat_npcs.contains(nid))
+                        let live_combat_npcs: Vec<(usize, i64)> = if arch == "Combat" {
+                            entity_ids
+                                .get(1..)
+                                .unwrap_or(&[])
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, &nid)| {
+                                    snap.sov_runtime
+                                        .sov_upgrade_combat_npcs
+                                        .contains(&nid)
+                                        .then_some((idx, nid))
+                                })
                                 .collect()
                         } else {
                             Vec::new()
                         };
-                        upg_spawns.push((hsys, site_base_id, arch, ores, pos, unit_cnt, combat_nids));
+                        upg_spawns.push(UpgradeSiteSpawn {
+                            sys_id: hsys,
+                            arch,
+                            ores,
+                            pos,
+                            entity_ids,
+                            live_combat_npcs,
+                        });
                     }
-                } else {
-                    let mut despawn_ids = Vec::new();
-                    for (s_idx, (_arch, _site_name, _pos, _ores, unit_cnt)) in
-                        specs.into_iter().enumerate()
-                    {
-                        let site_base_id = base_id + (s_idx as i64) * 10;
-                        despawn_ids.push(site_base_id);
-                        for off in 1..=(unit_cnt.max(1) as i64) {
-                            let bid = site_base_id + off;
-                            snap.sov_runtime.sov_upgrade_combat_npcs.remove(&bid);
-                            despawn_ids.push(bid);
-                        }
-                    }
-                    upg_despawns.push((hsys, despawn_ids));
                 }
             }
             let prefix = format!("SOV-{hid}-");
             if let Some(list) = snap.cosmic_anomalies.get_mut(&hsys) {
                 list.retain(|a| !a.anomaly_id.starts_with(&prefix) || active_sigs.contains(&a.anomaly_id));
+            }
+        }
+        let mut stale_sigs: Vec<String> = snap
+            .sov_runtime
+            .sov_upgrade_site_entities
+            .keys()
+            .filter(|sig| !active_sigs.contains(sig.as_str()))
+            .cloned()
+            .collect();
+        stale_sigs.sort();
+        for sig in stale_sigs {
+            let Some(old_ids) = snap.sov_runtime.sov_upgrade_site_entities.remove(&sig) else {
+                continue;
+            };
+            for &bid in &old_ids {
+                snap.sov_runtime.sov_upgrade_combat_npcs.remove(&bid);
+            }
+            let parsed_hid = sig
+                .strip_prefix("SOV-")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|raw| raw.parse::<i64>().ok());
+            let stale_sys = parsed_hid
+                .and_then(|hid| {
+                    hub_systems
+                        .get(&hid)
+                        .copied()
+                        .or_else(|| snap.structures.get(&hid).map(|s| s.solar_system_id))
+                })
+                .or_else(|| {
+                    snap.cosmic_anomalies.iter().find_map(|(&sys_id, list)| {
+                        list.iter().any(|a| a.anomaly_id == sig).then_some(sys_id)
+                    })
+                });
+            if let Some(sys_id) = stale_sys {
+                if let Some(list) = snap.cosmic_anomalies.get_mut(&sys_id) {
+                    list.retain(|a| a.anomaly_id != sig);
+                }
+                if !old_ids.is_empty() {
+                    upg_despawns.push((sys_id, old_ids));
+                }
             }
         }
 
@@ -1072,15 +1199,14 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
         }
         crate::services::combat_crimewatch::remove_extended_npcs(ctx, sys_id, &despawn_ids);
     }
-    for (sys_id, base_id, arch, ores, pos, unit_cnt, combat_nids) in upg_spawns {
-        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+    for spawn in upg_spawns {
+        let Some(sys_handle) = ctx.systems.get_handle(spawn.sys_id) else {
             continue;
         };
-        let p0 = DVec3::from_array(pos);
-        if arch == "Ore" && !ores.is_empty() {
-            for idx in 0..unit_cnt {
-                let otid = ores[idx % ores.len()];
-                let aid = base_id + (idx as i64) + 1;
+        let p0 = DVec3::from_array(spawn.pos);
+        if spawn.arch == "Ore" && !spawn.ores.is_empty() {
+            for (idx, aid) in spawn.entity_ids.into_iter().enumerate() {
+                let otid = spawn.ores[idx % spawn.ores.len()];
                 if sys_handle.get_ball_snapshot(aid).await.ok().flatten().is_none() {
                     let apos = p0 + DVec3::new((idx as f64) * 500.0, ((idx % 2) as f64) * 250.0, 0.0);
                     let uvol = ctx.sde.types.get(&otid).map(|t| t.volume).unwrap_or(0.1).max(0.01);
@@ -1109,35 +1235,37 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
                     let _ = sys_handle.spawn_asteroid(st, ball).await;
                 }
             }
-        } else if arch == "Combat" {
-            for nid in combat_nids {
-                if sys_handle.get_ball_snapshot(nid).await.ok().flatten().is_none() {
-                    let idx = (nid - base_id - 1).max(0);
-                    let npos = p0 + DVec3::new((idx as f64) * 1_500.0, ((idx % 2) as f64) * 500.0, 0.0);
-                    crate::services::fw_gameplay::spawn_battlefield_wave_npc(
-                        ctx, sys_id, base_id, nid, 37_453, 500_010, npos,
-                    )
-                    .await;
+        } else if spawn.arch == "Combat" {
+            if let Some(&anchor_id) = spawn.entity_ids.first() {
+                for (idx, nid) in spawn.live_combat_npcs {
+                    if sys_handle.get_ball_snapshot(nid).await.ok().flatten().is_none() {
+                        let npos = p0 + DVec3::new((idx as f64) * 1_500.0, ((idx % 2) as f64) * 500.0, 0.0);
+                        crate::services::fw_gameplay::spawn_battlefield_wave_npc(
+                            ctx, spawn.sys_id, anchor_id, nid, 37_453, 500_010, npos,
+                        )
+                        .await;
+                    }
                 }
             }
-        } else if matches!(arch, "Data" | "Relic") {
-            let cid = base_id + 1;
-            let ctype = if arch == "Relic" { 28_729 } else { 28_730 };
-            if sys_handle.get_ball_snapshot(cid).await.ok().flatten().is_none() {
-                let _ = sys_handle
-                    .spawn_ball(Ball {
-                        id: cid,
-                        type_id: ctype,
-                        position: p0,
-                        velocity: DVec3::ZERO,
-                        max_velocity: 0.0,
-                        inertia: 0.0,
-                        mass: 2_500.0,
-                        radius: 40.0,
-                        speed_fraction: 0.0,
-                        mode: MovementMode::Rigid,
-                    })
-                    .await;
+        } else if matches!(spawn.arch, "Data" | "Relic") {
+            if let Some(&cid) = spawn.entity_ids.first() {
+                let ctype = if spawn.arch == "Relic" { 28_729 } else { 28_730 };
+                if sys_handle.get_ball_snapshot(cid).await.ok().flatten().is_none() {
+                    let _ = sys_handle
+                        .spawn_ball(Ball {
+                            id: cid,
+                            type_id: ctype,
+                            position: p0,
+                            velocity: DVec3::ZERO,
+                            max_velocity: 0.0,
+                            inertia: 0.0,
+                            mass: 2_500.0,
+                            radius: 40.0,
+                            speed_fraction: 0.0,
+                            mode: MovementMode::Rigid,
+                        })
+                        .await;
+                }
             }
         }
     }

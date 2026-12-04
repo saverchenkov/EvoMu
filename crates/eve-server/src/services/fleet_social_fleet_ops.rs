@@ -6,7 +6,7 @@ use eve_db::{FleetMemberRecord, FleetRole};
 use eve_destiny::MovementMode;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::is_abyssal_system;
+use eve_sde::classification::{is_abyssal_system, is_zarzakh_system};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -1433,7 +1433,7 @@ pub(crate) async fn handle_fleet_warp(
         b.position
     } else if let Some(bm_res) = ctx.db.with_snapshot(|snap| {
         let bm = snap.bookmarks.get(&dest_id)?;
-        if sys_id == 30_100_000 || bm.solar_system_id == 30_100_000 {
+        if is_zarzakh_system(&ctx.sde, sys_id) || is_zarzakh_system(&ctx.sde, bm.solar_system_id) {
             return Some(Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::DunBlacklistCannotWarp)));
         }
         if super::is_bookmark_expired_in_snap(snap, dest_id, now_unix)

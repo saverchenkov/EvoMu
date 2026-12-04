@@ -234,7 +234,7 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
     let kw = HashMap::new();
 
     let mut no_sys = make_scan_session(Some(char_id), None, Some(ship_id));
-    // Empty or single Real arg delegates to space_probe_scanning (returns None here)
+    // RequestScans is owned exclusively by space_probe_scanning (fleet_social_scanning returns None).
     assert!(handle(&ctx, &mut no_sys, "scanMgr", "RequestScans", &[], &kw)
         .await
         .is_none());
@@ -249,10 +249,32 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
     .await
     .is_none());
 
-    // Two args with no solar system -> NoSolarSystem
-    let err = handle(
+    // Two args while docked in DB -> NotInSpace; undocked with no solar system -> NoSolarSystem
+    let err_docked = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut no_sys,
+        None,
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::Real(2.0 * AU_IN_METERS), PyRep::Real(60.0)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err_docked.code, "NotInSpace");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = 0;
+        }
+    });
+    let err = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut no_sys,
+        None,
         "scanMgr",
         "RequestScans",
         &[PyRep::Real(2.0 * AU_IN_METERS), PyRep::Real(60.0)],
@@ -262,6 +284,11 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
     .unwrap()
     .unwrap_err();
     assert_eq!(err.code, "NoSolarSystem");
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+        }
+    });
 
     // Seed a Ghost site + a distant normal site
     ctx.db.with_mut_snapshot(|snap| {
@@ -294,9 +321,39 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
         );
     });
 
-    // Clear active probes and scan with explicit List(probes) as arg 0:
+    // Clear active probes, fit a launcher + probes on ship_id, and scan with explicit List(probes):
     // Cover both Dict probe descriptor and bare [x, y, z] list descriptor.
     probe_test_helpers::clear_probes(&ctx);
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            eve_db::InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938, // Core Probe Launcher I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            eve_db::InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013, // Core Scanner Probe I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
     let probe_dict = PyRep::Dict(vec![
         (PyRep::String("probeID".into()), PyRep::Integer(801)),
         (
@@ -315,15 +372,16 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
         PyRep::Real(0.0),
     ]);
     let mut sess = make_scan_session(Some(char_id), Some(sys_id), Some(ship_id));
-    let res = handle(
+    let res = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
+        None,
         "scanMgr",
         "RequestScans",
         &[
-            PyRep::List(vec![probe_dict, probe_pos_list]),
             PyRep::Real(4.0 * AU_IN_METERS),
             PyRep::Real(90.0),
+            PyRep::List(vec![probe_dict, probe_pos_list]),
         ],
         &kw,
     )
@@ -332,13 +390,14 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
     .unwrap();
     assert!(!matches!(res, PyRep::None));
 
-    // Also invoke RequestScans with empty probe list -> triggers 8-probe formation fallback
-    let fallback_res = handle(
+    // Also invoke RequestScans with empty probe list -> triggers default formation fallback
+    let fallback_res = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
+        None,
         "scanMgr",
         "RequestScans",
-        &[PyRep::List(vec![]), PyRep::Real(2.0 * AU_IN_METERS), PyRep::Real(40.0)],
+        &[PyRep::Real(2.0 * AU_IN_METERS), PyRep::Real(40.0), PyRep::List(vec![])],
         &kw,
     )
     .await
@@ -381,7 +440,7 @@ async fn dscan_zero_velocity_angle_360_and_range_clamping_edges() {
         &ctx,
         &mut sess,
         "scanMgr",
-        "ConeScan",
+        "DirectionalScan",
         &[PyRep::Real(360.0), PyRep::Real(50.0 * AU_IN_METERS)],
         &kw,
     )
@@ -389,7 +448,7 @@ async fn dscan_zero_velocity_angle_360_and_range_clamping_edges() {
     .unwrap()
     .unwrap();
     let PyRep::Rowset { rows, .. } = full else {
-        panic!("expected Rowset from ConeScan");
+        panic!("expected Rowset from DirectionalScan");
     };
     assert!(rows.iter().any(|r| r.contains(&PyRep::Integer(300_001))));
     assert!(!rows.iter().any(|r| r.contains(&PyRep::Integer(300_002))));

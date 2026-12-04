@@ -3792,21 +3792,14 @@ async fn test_deadspace_pocket_rules_and_mwd_restriction() {
     });
     assert_eq!(dsg_did, 98, "Caldari high-sec deadspace signature must use SDE Guristas Scout Outpost (98)");
 
-    // Scan DSG-30000142 to 100% via scanMgr.RequestScans and warp to it via beyonce.CmdWarpToStuff
-    let probes: Vec<PyRep> = (0..8)
-        .map(|_| PyRep::List(vec![PyRep::Real(dsg_pos[0]), PyRep::Real(dsg_pos[1]), PyRep::Real(dsg_pos[2])]))
-        .collect();
-    ctx.dispatch_rpc(
+    // Scan DSG-30000142 to 100% via launched probes + scanMgr.RequestScans and warp via CmdWarpToStuff
+    crate::common::probe_scan(
+        &ctx,
         &mut sess,
-        "scanMgr",
-        None,
-        "RequestScans",
-        &[PyRep::Real(600_000_000_000.0), PyRep::Real(120.0), PyRep::List(probes)],
-        &kw,
-        None,
+        DVec3::from_array(dsg_pos),
+        0.25 * 149_597_870_700.0,
     )
-    .await
-    .expect("RequestScans pinpoints DSG-30000142");
+    .await;
 
     ctx.dispatch_rpc(
         &mut sess,
@@ -4040,12 +4033,7 @@ async fn test_dungeon_system_rooms_triggers_and_despawn_on_completion() {
             .unwrap();
         (s.position, s.expedition_instance_id.unwrap())
     });
-    let probes: Vec<PyRep> = (0..8)
-        .map(|_| PyRep::List(vec![PyRep::Real(dsg_pos[0]), PyRep::Real(dsg_pos[1]), PyRep::Real(dsg_pos[2])]))
-        .collect();
-    ctx.dispatch_rpc(&mut sess, "scanMgr", None, "RequestScans", &[PyRep::Real(600_000_000_000.0), PyRep::Real(120.0), PyRep::List(probes)], &kw, None)
-        .await
-        .unwrap();
+    crate::common::probe_scan(&ctx, &mut sess, DVec3::from_array(dsg_pos), 0.25 * 149_597_870_700.0).await;
     ctx.dispatch_rpc(&mut sess, "beyonce", None, "CmdWarpToStuff", &[PyRep::String("scan".into()), PyRep::String("DSG-30000142".into())], &kw, None)
         .await
         .unwrap();
@@ -5815,18 +5803,27 @@ async fn test_pve_dungeon_system_authentic_lifecycle() {
     assert_eq!(dsg_row_pre.get(2), Some(&PyRep::String("Unidentified Signature".into())));
     assert_eq!(dsg_row_pre.get(3), Some(&PyRep::Real(0.0)));
 
-    let probes: Vec<PyRep> = (0..8)
-        .map(|_| PyRep::List(vec![PyRep::Real(dsg_pos[0]), PyRep::Real(dsg_pos[1]), PyRep::Real(dsg_pos[2])]))
-        .collect();
-    rpc(
-        &ctx,
-        &mut sess,
-        "scanMgr",
-        "RequestScans",
-        &[PyRep::Real(600_000_000_000.0), PyRep::Real(120.0), PyRep::List(probes)],
-    )
-    .await
-    .expect("RequestScans pinpoints DSG-30000142");
+    let launcher_id = ctx.db.with_mut_snapshot(|snap| {
+        let sk = snap.skills.entry(PILOT_A).or_default();
+        sk.insert(3412, eve_db::TrainedSkillRecord { type_id: 3412, level: 5, skill_points: 256_000.0 });
+        let lid = snap.next_entity_id + 1;
+        let pid = snap.next_entity_id + 2;
+        snap.next_entity_id += 2;
+        snap.items.insert(lid, eve_db::InventoryItemRecord {
+            item_id: lid, type_id: 17938, owner_id: PILOT_A, location_id: ship_id,
+            flag: eve_db::InventoryFlag::HiSlot7, quantity: 1, singleton: true, ..Default::default()
+        });
+        snap.items.insert(pid, eve_db::InventoryItemRecord {
+            item_id: pid, type_id: 30013, owner_id: PILOT_A, location_id: ship_id,
+            flag: eve_db::InventoryFlag::HiSlot7, quantity: 8, singleton: false, ..Default::default()
+        });
+        lid
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    rpc(&ctx, &mut sess, "dogmaIM", "Activate", &[PyRep::Integer(launcher_id), PyRep::String("launchScanners".into()), PyRep::None, PyRep::Integer(0)])
+        .await
+        .expect("Launch probes for DSG-30000142 scan");
+    crate::common::probe_scan(&ctx, &mut sess, DVec3::from_array(dsg_pos), 0.25 * 149_597_870_700.0).await;
     let full_post = crate::common::borrow_wire_harness(&ctx, &mut sess)
         .call_ok("scanMgr", Some(scan_pre_bid), "GetFullState", &[], &HashMap::new())
         .await;
