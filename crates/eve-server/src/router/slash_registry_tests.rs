@@ -2447,3 +2447,362 @@ async fn spawn_and_spawnwreck_three_arg_unknown_char_returns_character_not_found
         .expect_err("unknown 3-arg /spawnwreck target must reject");
     assert_eq!(wreck_err.code, "CharacterNotFound"); // rpc-lint: allow MachoNet error code assertion
 }
+
+fn dummy_slash_sync_handler(
+    _ctx: &crate::router::ServerContext,
+    _session: &eve_machonet::SessionState,
+    _inv: &SlashInvocation<'_>,
+) -> Result<PyRep, BridgeRpcError> {
+    Ok(PyRep::None)
+}
+
+#[tokio::test]
+async fn slash_family_descriptors_assemble_identical_registry_and_route_every_family() {
+    let descriptors = crate::default_slash_family_descriptors();
+    let families: Vec<&str> = descriptors.iter().map(|d| d.family).collect();
+    assert_eq!(
+        families,
+        vec![
+            "foundation",
+            "quasar",
+            "meta",
+            "pve",
+            "structures",
+            "space",
+            "economy",
+            "social",
+        ]
+    );
+
+    let reg = SlashRegistry::try_from_descriptors(descriptors)
+        .expect("default slash family descriptors must assemble cleanly");
+    let reg_default = SlashRegistry::default_compiled();
+    assert_eq!(reg.all_entries().len(), SLASH_COMMAND_REGISTRY.len());
+    assert_eq!(reg_default.all_entries().len(), 72);
+    assert_eq!(reg.all_remote_slash_commands(), all_remote_slash_commands());
+
+    for role_mask in [
+        0_u64,
+        service_roles::ROLE_PLAYER_DEFAULT,
+        service_roles::ROLE_QA,
+        service_roles::ROLE_SPAWN,
+        ROLE_STRUCTURE_GM,
+        ROLE_HIGH_GM,
+        ROLE_GM,
+        u64::MAX,
+    ] {
+        assert_eq!(
+            reg.remote_slash_commands_for_role(role_mask),
+            remote_slash_commands_for_role(role_mask),
+            "remote_slash_commands_for_role parity mismatch for 0x{role_mask:x}"
+        );
+        assert_eq!(
+            reg.format_remote_command_list_reason(role_mask),
+            format_remote_command_list_reason(role_mask),
+            "format_remote_command_list_reason parity mismatch for 0x{role_mask:x}"
+        );
+        assert_eq!(
+            reg.format_slash_help(role_mask, None),
+            format_slash_help(role_mask, None),
+            "format_slash_help(None) parity mismatch for 0x{role_mask:x}"
+        );
+        for topic in ["giveisk", "role", "structure", "nonexistent"] {
+            assert_eq!(
+                reg.format_slash_help(role_mask, Some(topic)),
+                format_slash_help(role_mask, Some(topic)),
+                "format_slash_help({topic}) parity mismatch for 0x{role_mask:x}"
+            );
+        }
+    }
+
+    for entry in SLASH_COMMAND_REGISTRY {
+        let cmd = format!("/{} 1", entry.name);
+        assert_eq!(reg.required_slash_role(&cmd), required_slash_role(&cmd));
+        assert_eq!(
+            reg.slash_command_usage(entry.name),
+            slash_command_usage(entry.name)
+        );
+        assert_eq!(
+            reg.lookup_entry(&cmd).map(|e| e.name),
+            Some(entry.name)
+        );
+    }
+
+    // Route commands from every slash-owning family (foundation, meta, social) via SlashRegistry
+    // and confirm exact parity with module-level dispatch_slash_command / _async.
+    let ctx = test_ctx();
+    let demo_uid = ctx
+        .db
+        .with_snapshot(|s| s.accounts.values().next().map(|a| a.user_id))
+        .expect("seeded account");
+    let cid = 90_000_001_i64;
+    let mut sess = auth_session(demo_uid, cid, 98_000_001, 30_000_142);
+    sess.role = service_roles::ROLE_GM_MASK | service_roles::ROLE_QA | service_roles::ROLE_SPAWN;
+
+    for (svc, cmd) in [
+        // foundation family
+        ("publicQaToolsServer", "/operation reveal_ui"),
+        ("slash", "/cleartimers"),
+        // meta family
+        ("slash", "/survey schedule 9902 3600 34:5"),
+        // social family
+        ("slash", "/whoami"),
+        ("slash", "/help giveisk"),
+    ] {
+        let args = [PyRep::String(cmd.into())];
+        let SlashDispatchOutcome::Handled(reg_sync) =
+            reg.dispatch_slash_command(&ctx, &sess, svc, &args)
+        else {
+            panic!("expected sync Handled from SlashRegistry for {cmd}");
+        };
+        let SlashDispatchOutcome::Handled(free_sync) =
+            dispatch_slash_command(&ctx, &sess, svc, &args)
+        else {
+            panic!("expected sync Handled from dispatch_slash_command for {cmd}");
+        };
+        assert_eq!(
+            reg_sync.as_ref().map_err(|e| &e.code),
+            free_sync.as_ref().map_err(|e| &e.code),
+            "sync dispatch parity mismatch for {cmd}"
+        );
+        assert!(reg_sync.is_ok(), "expected Ok for {cmd}, got {reg_sync:?}");
+
+        let reg_async = reg
+            .dispatch_slash_command_async(&ctx, &mut sess, svc, &args)
+            .await;
+        assert!(reg_async.is_ok(), "expected async Ok for {cmd}, got {reg_async:?}");
+    }
+
+    // Case-insensitive vs exact-case and unknown command parity on SlashRegistry.
+    let upper_whoami_err = reg
+        .dispatch_slash_command_async(&ctx, &mut sess, "slash", &[PyRep::String("/WHOAMI".into())])
+        .await
+        .expect_err("/WHOAMI must remain exact-case rejected");
+    assert_eq!(upper_whoami_err.code, "UnknownSlashCommand"); // rpc-lint: allow MachoNet error code assertion
+
+    let unknown_err = reg
+        .dispatch_slash_command_async(
+            &ctx,
+            &mut sess,
+            "slash",
+            &[PyRep::String("/definitely_unknown_cmd".into())],
+        )
+        .await
+        .expect_err("unknown slash command must be rejected");
+    assert_eq!(unknown_err.code, "UnknownSlashCommand"); // rpc-lint: allow MachoNet error code assertion
+
+    let upper_cleartimers = reg
+        .dispatch_slash_command_async(
+            &ctx,
+            &mut sess,
+            "slash",
+            &[PyRep::String("/CLEARTIMERS".into())],
+        )
+        .await
+        .expect("/CLEARTIMERS must match case-insensitively");
+    assert_ne!(upper_cleartimers, PyRep::Bool(false));
+}
+
+#[test]
+fn slash_family_descriptors_reject_duplicates_across_families_and_invalid_entries() {
+    static CMDS_A: &[SlashCommandEntry] = &[SlashCommandEntry::exact(
+        "alpha",
+        &["alp"],
+        true,
+        ROLE_GM,
+        "/alpha",
+        None,
+        "Alpha test command",
+        SlashHandler::Sync(dummy_slash_sync_handler),
+    )];
+    static CMDS_B: &[SlashCommandEntry] = &[SlashCommandEntry::exact(
+        "beta",
+        &[],
+        true,
+        ROLE_QA_GM,
+        "/beta",
+        None,
+        "Beta test command",
+        SlashHandler::Sync(dummy_slash_sync_handler),
+    )];
+    static CMDS_DUP_ALPHA: &[SlashCommandEntry] = &[SlashCommandEntry::exact(
+        "alpha",
+        &[],
+        true,
+        ROLE_GM,
+        "/alpha",
+        None,
+        "Duplicate alpha command",
+        SlashHandler::Sync(dummy_slash_sync_handler),
+    )];
+    static CMDS_ALIAS_COLLISION: &[SlashCommandEntry] = &[SlashCommandEntry::exact(
+        "gamma",
+        &["ALP"],
+        true,
+        ROLE_GM,
+        "/gamma",
+        None,
+        "Alias collision command",
+        SlashHandler::Sync(dummy_slash_sync_handler),
+    )];
+    static CMDS_BAD_NAME: &[SlashCommandEntry] = &[SlashCommandEntry::exact(
+        "/leading_slash",
+        &[],
+        true,
+        ROLE_GM,
+        "/leading_slash",
+        None,
+        "Invalid leading slash name",
+        SlashHandler::Sync(dummy_slash_sync_handler),
+    )];
+    static CMDS_BAD_USAGE: &[SlashCommandEntry] = &[SlashCommandEntry::exact(
+        "nousage",
+        &[],
+        true,
+        ROLE_GM,
+        "   ",
+        None,
+        "Missing usage",
+        SlashHandler::Sync(dummy_slash_sync_handler),
+    )];
+
+    // Disjoint families + empty family assemble cleanly with sorted advertised list and alias lookup.
+    let reg = SlashRegistry::try_from_descriptors(&[
+        SlashFamilyDescriptor {
+            family: "fam_b",
+            commands: CMDS_B,
+        },
+        SlashFamilyDescriptor {
+            family: "fam_empty",
+            commands: &[],
+        },
+        SlashFamilyDescriptor {
+            family: "fam_a",
+            commands: CMDS_A,
+        },
+    ])
+    .expect("disjoint slash descriptors must succeed");
+    assert_eq!(reg.all_remote_slash_commands(), &["alpha", "beta"]);
+    assert_eq!(reg.lookup_entry("/alp").map(|e| e.name), Some("alpha"));
+    assert_eq!(reg.lookup_entry_icase("/ALP").map(|e| e.name), Some("alpha"));
+
+    // Duplicate command across two distinct families fails.
+    let dup_err = SlashRegistry::try_from_descriptors(&[
+        SlashFamilyDescriptor {
+            family: "fam_a",
+            commands: CMDS_A,
+        },
+        SlashFamilyDescriptor {
+            family: "fam_dup",
+            commands: CMDS_DUP_ALPHA,
+        },
+    ])
+    .expect_err("duplicate slash command across families must fail");
+    assert!(
+        dup_err.contains("duplicate slash command registration: 'alpha'"),
+        "unexpected error: {dup_err}"
+    );
+
+    // Case-insensitive alias collision across families fails.
+    let alias_err = SlashRegistry::try_from_descriptors(&[
+        SlashFamilyDescriptor {
+            family: "fam_a",
+            commands: CMDS_A,
+        },
+        SlashFamilyDescriptor {
+            family: "fam_gamma",
+            commands: CMDS_ALIAS_COLLISION,
+        },
+    ])
+    .expect_err("duplicate slash alias across families must fail");
+    assert!(
+        alias_err.contains("duplicate slash command alias 'ALP'"),
+        "unexpected error: {alias_err}"
+    );
+
+    // Invalid metadata fails cleanly.
+    assert!(SlashRegistry::try_from_descriptors(&[SlashFamilyDescriptor {
+        family: "",
+        commands: CMDS_A,
+    }])
+    .is_err());
+    assert!(SlashRegistry::try_from_descriptors(&[SlashFamilyDescriptor {
+        family: "bad_name",
+        commands: CMDS_BAD_NAME,
+    }])
+    .is_err());
+    assert!(SlashRegistry::try_from_descriptors(&[SlashFamilyDescriptor {
+        family: "bad_usage",
+        commands: CMDS_BAD_USAGE,
+    }])
+    .is_err());
+}
+
+#[test]
+#[should_panic(expected = "duplicate slash command registration: 'dupcmd'")]
+fn slash_family_descriptors_duplicate_across_families_panics_on_from_descriptors() {
+    static CMDS_1: &[SlashCommandEntry] = &[SlashCommandEntry::exact(
+        "dupcmd",
+        &[],
+        true,
+        ROLE_GM,
+        "/dupcmd",
+        None,
+        "First dupcmd",
+        SlashHandler::Sync(dummy_slash_sync_handler),
+    )];
+    static CMDS_2: &[SlashCommandEntry] = &[SlashCommandEntry::exact(
+        "dupcmd",
+        &[],
+        true,
+        ROLE_GM,
+        "/dupcmd",
+        None,
+        "Second dupcmd",
+        SlashHandler::Sync(dummy_slash_sync_handler),
+    )];
+
+    let _ = SlashRegistry::from_descriptors(&[
+        SlashFamilyDescriptor {
+            family: "fam_one",
+            commands: CMDS_1,
+        },
+        SlashFamilyDescriptor {
+            family: "fam_two",
+            commands: CMDS_2,
+        },
+    ]);
+}
+
+#[test]
+fn slash_registry_source_has_zero_direct_service_references() {
+    let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let raw = fs::read_to_string(src_root.join("router/slash_registry.rs"))
+        .expect("read router/slash_registry.rs");
+    let prod = eve_testkit::classification_ratchet::clean_non_test_source(&raw);
+    assert!(
+        !prod.contains("crate::services::")
+            && !prod.contains("services::")
+            && !prod.contains("gm_auth_slash"),
+        "router/slash_registry.rs production source must contain zero direct service module references"
+    );
+
+    let ratchet = eve_testkit::layer_ratchet::LayerRatchet::load_default()
+        .expect("load layer_ratchet.json");
+    let report = ratchet.scan(&src_root).expect("scan crates/eve-server/src");
+    let key = "crates/eve-server/src/router/slash_registry.rs";
+    assert!(
+        report.production.file_layers.contains_key(key),
+        "layer_ratchet report missing scanned key {key}"
+    );
+    let wrong = report
+        .production
+        .per_file_wrong_direction
+        .get(key)
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(
+        wrong, 1,
+        "router/slash_registry.rs should have only the single `use crate::domain::DomainError;` ref (1), got {wrong}"
+    );
+}

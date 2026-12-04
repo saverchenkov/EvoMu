@@ -2562,3 +2562,300 @@ fn rpc_registry_scene_class_with_scene_and_startup_invariant() {
         );
     }
 }
+
+#[test]
+fn rpc_family_descriptors_assemble_identical_set_to_default_compiled_and_catalog() {
+    let descriptors = crate::default_rpc_family_descriptors();
+    let families: Vec<&str> = descriptors.iter().map(|d| d.family).collect();
+    assert_eq!(
+        families,
+        vec![
+            "foundation",
+            "quasar",
+            "meta",
+            "pve",
+            "structures",
+            "space",
+            "economy",
+            "social",
+        ]
+    );
+
+    let total_modules: usize = descriptors.iter().map(RpcFamilyDescriptor::module_count).sum();
+    let total_rpcs: usize = descriptors.iter().map(RpcFamilyDescriptor::rpc_count).sum();
+    assert_eq!(total_modules, COMPILED_RPC_MODULES.len());
+
+    let default_reg = RpcRegistry::default_compiled();
+    assert_eq!(total_rpcs, default_reg.all_entries().len());
+
+    let from_desc = RpcRegistry::from_descriptors(descriptors);
+    let with_reads = RpcRegistry::try_from_descriptors_with_reads(
+        descriptors,
+        crate::router::rpc_read_set::READ_ONLY_RPCS,
+    )
+    .expect("try_from_descriptors_with_reads must succeed");
+
+    assert_eq!(from_desc.all_entries().len(), default_reg.all_entries().len());
+    assert_eq!(with_reads.all_entries().len(), default_reg.all_entries().len());
+
+    let default_pairs: BTreeSet<(&str, &str)> = default_reg
+        .all_entries()
+        .iter()
+        .map(|e| (e.service, e.method))
+        .collect();
+    let desc_pairs: BTreeSet<(&str, &str)> = with_reads
+        .all_entries()
+        .iter()
+        .map(|e| (e.service, e.method))
+        .collect();
+    assert_eq!(desc_pairs, default_pairs);
+
+    for entry in default_reg.all_entries() {
+        let assembled = with_reads
+            .lookup(entry.service, entry.method)
+            .unwrap_or_else(|| panic!("missing {}.{} in descriptor registry", entry.service, entry.method));
+        assert_eq!(assembled.caller, entry.caller);
+        assert_eq!(assembled.scene, entry.scene);
+        assert_eq!(assembled.access, entry.access);
+    }
+
+    // Verify descriptor-assembled services cover all active cataloged services.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let catalog_raw = std::fs::read_to_string(root.join("docs/index/rpc_service_catalog.json"))
+        .expect("read docs/index/rpc_service_catalog.json");
+    let catalog_val: serde_json::Value =
+        serde_json::from_str(&catalog_raw).expect("parse rpc_service_catalog.json");
+    let catalog_map = catalog_val
+        .as_object()
+        .expect("rpc_service_catalog.json root object");
+    let registered_services: BTreeSet<&str> =
+        with_reads.all_entries().iter().map(|e| e.service).collect();
+    let bindable: BTreeSet<&str> = crate::router::binding_auth::BINDABLE_SERVICES
+        .iter()
+        .copied()
+        .collect();
+    let exempt_unimpl: BTreeSet<&str> = [
+        "abyssal_content_manager",
+        "inventoryAssetHoldingMgr",
+        "missionMgr",
+        "planetBaseBroker",
+    ]
+    .into_iter()
+    .collect();
+    let missing_active: Vec<&str> = catalog_map
+        .iter()
+        .filter(|(_, meta)| {
+            meta.get("surface_category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("v24_active")
+                != "crucible_legacy_only"
+        })
+        .map(|(svc, _)| svc.as_str())
+        .filter(|svc| {
+            !registered_services.contains(svc)
+                && !bindable.contains(svc)
+                && !exempt_unimpl.contains(svc)
+        })
+        .collect();
+    assert!(
+        missing_active.is_empty(),
+        "v24_active catalog services missing from descriptor-assembled RpcRegistry: {missing_active:?}"
+    );
+}
+
+#[test]
+fn rpc_family_descriptors_reject_duplicates_and_invalid_metadata() {
+    static SLICE_A: &[RpcEntry] = &[rpc_entry(
+        "testDescSvc", // rpc-lint: allow synthetic unit test RPC fixture
+        "PingA",
+        RpcDispatchHandler::Sync(dummy_sync_handler),
+    )];
+    static SLICE_B: &[RpcEntry] = &[rpc_entry(
+        "testDescSvc", // rpc-lint: allow synthetic unit test RPC fixture
+        "PingB",
+        RpcDispatchHandler::Sync(dummy_sync_handler),
+    )];
+    static SLICE_DUP: &[RpcEntry] = &[rpc_entry(
+        "testDescSvc", // rpc-lint: allow synthetic unit test RPC fixture
+        "PingA",
+        RpcDispatchHandler::Sync(dummy_sync_handler),
+    )];
+
+    static MODS_A: &[CompiledRpcModule] = &[CompiledRpcModule {
+        file: "services/test_a.rs",
+        rpcs: SLICE_A,
+    }];
+    static MODS_B: &[CompiledRpcModule] = &[CompiledRpcModule {
+        file: "services/test_b.rs",
+        rpcs: SLICE_B,
+    }];
+    static MODS_DUP_RPC: &[CompiledRpcModule] = &[CompiledRpcModule {
+        file: "services/test_dup.rs",
+        rpcs: SLICE_DUP,
+    }];
+    static MODS_SAME_FILE: &[CompiledRpcModule] = &[CompiledRpcModule {
+        file: "services/test_a.rs",
+        rpcs: SLICE_B,
+    }];
+    static MODS_EMPTY_FILE: &[CompiledRpcModule] = &[CompiledRpcModule {
+        file: "",
+        rpcs: SLICE_A,
+    }];
+    static MODS_INTERNAL_DUP: &[CompiledRpcModule] = &[
+        CompiledRpcModule {
+            file: "services/test_a.rs",
+            rpcs: SLICE_A,
+        },
+        CompiledRpcModule {
+            file: "services/test_dup.rs",
+            rpcs: SLICE_DUP,
+        },
+    ];
+
+    // Disjoint families + empty family succeed.
+    let ok = RpcRegistry::try_from_descriptors(&[
+        RpcFamilyDescriptor {
+            family: "fam_a",
+            modules: MODS_A,
+        },
+        RpcFamilyDescriptor {
+            family: "fam_empty",
+            modules: &[],
+        },
+        RpcFamilyDescriptor {
+            family: "fam_b",
+            modules: MODS_B,
+        },
+    ])
+    .expect("disjoint family descriptors must succeed");
+    assert_eq!(ok.all_entries().len(), 2);
+    assert!(ok.lookup("testDescSvc", "PingA").is_some()); // rpc-lint: allow synthetic unit test RPC fixture
+    assert!(ok.lookup("testDescSvc", "PingB").is_some()); // rpc-lint: allow synthetic unit test RPC fixture
+
+    // Duplicate (service, method) within a single family fails.
+    let within_err = RpcRegistry::try_from_descriptors(&[RpcFamilyDescriptor {
+        family: "fam_dup",
+        modules: MODS_INTERNAL_DUP,
+    }])
+    .expect_err("duplicate RPC within one family descriptor must fail");
+    assert!(
+        within_err.contains("duplicate compiled RPC registration: testDescSvc.PingA"),
+        "unexpected error: {within_err}"
+    );
+
+    // Duplicate (service, method) across two distinct families fails.
+    let across_err = RpcRegistry::try_from_descriptors(&[
+        RpcFamilyDescriptor {
+            family: "fam_a",
+            modules: MODS_A,
+        },
+        RpcFamilyDescriptor {
+            family: "fam_b",
+            modules: MODS_DUP_RPC,
+        },
+    ])
+    .expect_err("duplicate RPC across distinct family descriptors must fail");
+    assert!(
+        across_err.contains("duplicate compiled RPC registration: testDescSvc.PingA"),
+        "unexpected error: {across_err}"
+    );
+
+    // Duplicate module path across distinct families fails.
+    let dup_file_err = RpcRegistry::try_from_descriptors(&[
+        RpcFamilyDescriptor {
+            family: "fam_a",
+            modules: MODS_A,
+        },
+        RpcFamilyDescriptor {
+            family: "fam_b",
+            modules: MODS_SAME_FILE,
+        },
+    ])
+    .expect_err("duplicate module file path across descriptors must fail");
+    assert!(
+        dup_file_err.contains("duplicate compiled RPC module path"),
+        "unexpected error: {dup_file_err}"
+    );
+
+    // Empty family name and empty file path fail.
+    assert!(RpcRegistry::try_from_descriptors(&[RpcFamilyDescriptor {
+        family: "",
+        modules: MODS_A,
+    }])
+    .is_err());
+    assert!(RpcRegistry::try_from_descriptors(&[RpcFamilyDescriptor {
+        family: "fam_bad_file",
+        modules: MODS_EMPTY_FILE,
+    }])
+    .is_err());
+}
+
+#[test]
+#[should_panic(expected = "duplicate compiled RPC registration: testDescSvc.DupAcross")]
+fn rpc_family_descriptors_duplicate_across_families_panics_on_from_descriptors() {
+    static SLICE_1: &[RpcEntry] = &[rpc_entry(
+        "testDescSvc", // rpc-lint: allow synthetic unit test RPC fixture
+        "DupAcross",
+        RpcDispatchHandler::Sync(dummy_sync_handler),
+    )];
+    static SLICE_2: &[RpcEntry] = &[rpc_entry(
+        "testDescSvc", // rpc-lint: allow synthetic unit test RPC fixture
+        "DupAcross",
+        RpcDispatchHandler::Sync(dummy_sync_handler),
+    )];
+    static MODS_1: &[CompiledRpcModule] = &[CompiledRpcModule {
+        file: "services/test_1.rs",
+        rpcs: SLICE_1,
+    }];
+    static MODS_2: &[CompiledRpcModule] = &[CompiledRpcModule {
+        file: "services/test_2.rs",
+        rpcs: SLICE_2,
+    }];
+
+    let _ = RpcRegistry::from_descriptors(&[
+        RpcFamilyDescriptor {
+            family: "fam_one",
+            modules: MODS_1,
+        },
+        RpcFamilyDescriptor {
+            family: "fam_two",
+            modules: MODS_2,
+        },
+    ]);
+}
+
+#[test]
+fn rpc_registry_source_has_zero_direct_service_references_and_zero_layer_ratchet_edges() {
+    let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let raw = std::fs::read_to_string(src_root.join("router/rpc_registry.rs"))
+        .expect("read router/rpc_registry.rs");
+    let prod = eve_testkit::classification_ratchet::clean_non_test_source(&raw);
+    assert!(
+        !prod.contains("crate::services::")
+            && !prod.contains("services::")
+            && !prod.contains("crate::quasar_gateway::"),
+        "router/rpc_registry.rs production source must contain zero direct service/quasar module references"
+    );
+
+    let ratchet = eve_testkit::layer_ratchet::LayerRatchet::load_default()
+        .expect("load layer_ratchet.json");
+    let report = ratchet.scan(&src_root).expect("scan crates/eve-server/src");
+    let key = "crates/eve-server/src/router/rpc_registry.rs";
+    assert!(
+        report.production.file_layers.contains_key(key),
+        "layer_ratchet report missing scanned key {key}"
+    );
+    let wrong = report
+        .production
+        .per_file_wrong_direction
+        .get(key)
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(
+        wrong, 0,
+        "router/rpc_registry.rs must have 0 wrong-direction layer_ratchet edges, got {wrong}"
+    );
+}
