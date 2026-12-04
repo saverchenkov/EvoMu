@@ -21,7 +21,7 @@ use crate::services::season_manager::{
     clear_all_season_sessions_initialized, clear_season_session_initialized, default_fsd_seasons,
     ensure_character_challenges, load_challenge_definitions_with_sde, load_season_state_from_blobs,
     load_seasons_catalog, save_season_state_to_blobs, sync_character_challenges_with_defs,
-    with_season_state, SeasonConfig,
+    SeasonConfig,
 };
 use crate::system_actor::SystemHandle;
 use eve_machonet::SessionState;
@@ -247,32 +247,7 @@ pub fn emit_expired_challenges(ctx: &ServerContext, char_id: i64, expired: Vec<(
     }
 }
 
-/// Handles `seasonManager.select_season(None | 0)` to clear the character's selected season.
-pub fn handle_select_season_clear_if_none_or_zero(
-    ctx: &ServerContext,
-    char_id: i64,
-    arg0: Option<&PyRep>,
-) -> Option<Result<PyRep, BridgeRpcError>> {
-    if !matches!(arg0, Some(PyRep::None) | Some(PyRep::Integer(0))) {
-        return None;
-    }
-    let res = with_season_state(ctx, char_id, |st, snap| {
-        st.selected_season_id = 0;
-        snap.seasons_and_campaigns.active_seasons.remove(&char_id);
-        Ok(())
-    });
-    match res {
-        Ok(()) => {
-            clear_season_session_initialized(ctx, char_id);
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                OnSeasonSelectionCleared {},
-            );
-            Some(Ok(PyRep::Bool(true)))
-        }
-        Err(e) => Some(Err(e)),
-    }
-}
+pub use crate::services::season_manager::handle_select_season_clear_if_none_or_zero;
 
 fn start_season_impl(
     ctx: &ServerContext,

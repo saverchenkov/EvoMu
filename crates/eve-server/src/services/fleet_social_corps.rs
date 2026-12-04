@@ -252,6 +252,7 @@ pub(super) fn compute_corp_member_limit(
     crate::domain::corp_governance::corp_member_limit_from_skills(&ctx.sde, snap, ceo_id) as usize
 }
 
+#[allow(dead_code)]
 pub(crate) fn record_corp_join_in_snap_pub(
     snap: &mut eve_db::WorldStateSnapshot,
     char_id: i64,
@@ -269,37 +270,22 @@ pub(super) fn record_corp_join_in_snap(
     corp_id: i64,
     now_unix: u64,
 ) -> Vec<(i64, i64, u32, i64)> {
-    let mut released = Vec::new();
     if old_corp_id > 0 && old_corp_id != corp_id {
         if let Some(g) = snap.corp_governance.get_mut(&old_corp_id) {
             g.pending_role_grants.remove(&char_id);
             g.pending_title_role_grants.remove(&char_id);
             g.pending_scoped_role_grants.remove(&char_id);
-            g.pending_auto_kicks.remove(&char_id);
             g.member_titles.remove(&char_id);
-            g.member_divisions.remove(&char_id);
-            g.member_bases.remove(&char_id);
-            g.member_account_keys.remove(&char_id);
-            g.role_drop_timestamps.remove(&char_id);
         }
         snap.corp_role_assignments.remove(&(old_corp_id, char_id));
-        snap.char_scoped_roles.remove(&char_id);
-        snap.corp_member_titles.remove(&(old_corp_id, char_id));
-        released = crate::services::structure_control_ops::release_unauthorized_structure_controllers_in_snap(snap);
     }
-    let list = snap.employment_history.entry(char_id).or_default();
-    if list.is_empty() {
-        let cdate = snap.characters.get(&char_id).map(|c| c.create_date_unix).unwrap_or(0);
-        if old_corp_id > 0 {
-            list.push((old_corp_id, cdate, Some(now_unix)));
-        }
-    } else if let Some(last) = list.last_mut() {
-        if last.2.is_none() {
-            last.2 = Some(now_unix);
-        }
-    }
-    list.push((corp_id, now_unix, None));
-    released
+    crate::services::fw_enlistment::record_employment_history_and_release_controllers_in_snap(
+        snap,
+        char_id,
+        old_corp_id,
+        corp_id,
+        now_unix,
+    )
 }
 
 const MEMBER_COLS: [&str; 24] = [

@@ -6,8 +6,8 @@
 use crate::router::notify_registry::{
     OnChallengeCompleted, OnChallengeExpired, OnChallengeProgressUpdate,
     OnChallengeRewardsGranted, OnRedeemingQueueUpdated, OnRedeemingTokensUpdated,
-    OnSeasonOmegaRewardsClaimed, OnSeasonSelected, OnSeasonalGoalCompleted,
-    OnSeasonalPointsUpdated, OnSeasonsFsdDataChanged,
+    OnSeasonOmegaRewardsClaimed, OnSeasonSelected, OnSeasonSelectionCleared,
+    OnSeasonalGoalCompleted, OnSeasonalPointsUpdated, OnSeasonsFsdDataChanged,
 };
 use crate::router::{NotificationTarget, ServerContext};
 use eve_machonet::SessionState;
@@ -55,6 +55,33 @@ fn sorted_challenge_dict(
             )
         })
         .collect()
+}
+
+/// Handles `seasonManager.select_season(None | 0)` to clear the character's selected season.
+pub fn handle_select_season_clear_if_none_or_zero(
+    ctx: &ServerContext,
+    char_id: i64,
+    arg0: Option<&PyRep>,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    if !matches!(arg0, Some(PyRep::None) | Some(PyRep::Integer(0))) {
+        return None;
+    }
+    let res = with_season_state(ctx, char_id, |st, snap| {
+        st.selected_season_id = 0;
+        snap.seasons_and_campaigns.active_seasons.remove(&char_id);
+        Ok(())
+    });
+    match res {
+        Ok(()) => {
+            clear_season_session_initialized(ctx, char_id);
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                OnSeasonSelectionCleared {},
+            );
+            Some(Ok(PyRep::Bool(true)))
+        }
+        Err(e) => Some(Err(e)),
+    }
 }
 
 fn emit_expired_challenges(
@@ -726,7 +753,7 @@ pub fn handle_season_manager(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if let Some(res) = crate::services::notify_emitters_seasons_tactical::handle_select_season_clear_if_none_or_zero(ctx, char_id, args.first()) {
+            if let Some(res) = handle_select_season_clear_if_none_or_zero(ctx, char_id, args.first()) {
                 return Some(res);
             }
             let Some(season_id) = args.first().and_then(|a| a.as_i64()) else {

@@ -44,6 +44,49 @@ pub(crate) struct FwEnlistmentStore {
 /// Tuple `(char_id, old_wf, new_eff, new_direct, active_ship_id, ship_type_id)` returned on corp FW mutations.
 pub(crate) type FwMemberMutation = (i64, Option<i64>, Option<i64>, Option<i64>, i64, u32);
 
+/// Records a corporation membership transition in `snap.employment_history`, clears non-role
+/// per-member governance state from `old_corp_id`, and releases any structure control invalidated
+/// by leaving `old_corp_id`.
+///
+/// Called directly by NPC-to-NPC FW militia enlistment/unenlistment transitions (where
+/// `!snap.corporations.contains_key(&old_corp_id)`, so no player-corporation role/title grant
+/// tables apply) and by `fleet_social_corps::record_corp_join_in_snap` after clearing player-corp
+/// role/title tables.
+pub(crate) fn record_employment_history_and_release_controllers_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    char_id: i64,
+    old_corp_id: i64,
+    corp_id: i64,
+    now_unix: u64,
+) -> Vec<(i64, i64, u32, i64)> {
+    let mut released = Vec::new();
+    if old_corp_id > 0 && old_corp_id != corp_id {
+        if let Some(g) = snap.corp_governance.get_mut(&old_corp_id) {
+            g.pending_auto_kicks.remove(&char_id);
+            g.member_divisions.remove(&char_id);
+            g.member_bases.remove(&char_id);
+            g.member_account_keys.remove(&char_id);
+            g.role_drop_timestamps.remove(&char_id);
+        }
+        snap.char_scoped_roles.remove(&char_id);
+        snap.corp_member_titles.remove(&(old_corp_id, char_id));
+        released = crate::services::structure_control_ops::release_unauthorized_structure_controllers_in_snap(snap);
+    }
+    let list = snap.employment_history.entry(char_id).or_default();
+    if list.is_empty() {
+        let cdate = snap.characters.get(&char_id).map(|c| c.create_date_unix).unwrap_or(0);
+        if old_corp_id > 0 {
+            list.push((old_corp_id, cdate, Some(now_unix)));
+        }
+    } else if let Some(last) = list.last_mut() {
+        if last.2.is_none() {
+            last.2 = Some(now_unix);
+        }
+    }
+    list.push((corp_id, now_unix, None));
+    released
+}
+
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError { code: code.into(), message: message.into(), client_error: None }
 }
@@ -508,7 +551,7 @@ fn create_direct(
         }
         ch.version += 1;
         let released = if let Some((old_cid, new_cid)) = new_corp_opt {
-            crate::services::fleet_social::fleet_social_corps::record_corp_join_in_snap_pub(
+            record_employment_history_and_release_controllers_in_snap(
                 snap,
                 char_id,
                 old_cid,
@@ -611,7 +654,7 @@ fn remove_direct(ctx: &ServerContext, session: &mut SessionState) -> Result<PyRe
             }
         }
         let released = if let Some((old_cid, new_cid)) = new_corp_opt {
-            crate::services::fleet_social::fleet_social_corps::record_corp_join_in_snap_pub(
+            record_employment_history_and_release_controllers_in_snap(
                 snap,
                 char_id,
                 old_cid,

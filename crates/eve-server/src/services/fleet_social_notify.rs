@@ -5,9 +5,8 @@
 //! / `fleetProxy` code paths right after the fleet state change commits to `WorldRepository`.
 
 use crate::router::notify_registry::{
-    OnChangeFleetBoss, OnChannelLeft, OnFleetJoin, OnFleetLeave, OnFleetMemberChanged,
-    OnFleetMotdChanged, OnFleetOptionsChanged, OnOrganizationContactsUpdated, OnSessionChanged,
-    OnSetCorpStanding,
+    OnChangeFleetBoss, OnChannelLeft, OnFleetJoin, OnFleetMotdChanged, OnFleetOptionsChanged,
+    OnOrganizationContactsUpdated, OnSessionChanged, OnSetCorpStanding,
 };
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::FleetMemberRecord;
@@ -16,10 +15,42 @@ use eve_proto::PyRep;
 
 use super::fleet_social_fleets::{ensure_fleet_channel_member, role_to_i64};
 
-/// Bounded grace window (seconds) a socket-disconnected member stays in their fleet (`SO-2`).
-pub const FLEET_DISCONNECT_GRACE_SECS: u64 = 120;
-/// Bounded lifetime (seconds) of a pending fleet invitation before automatic expiry (`SO-2`).
-pub const FLEET_INVITE_EXPIRY_SECS: u64 = 120;
+pub use crate::services::notify_emitters_fleet_combat::{
+    remove_character_from_all_fleets, remove_character_from_fleet, sync_fleet_join_requests_to_db,
+    sync_fleet_watchlist_to_db, FLEET_DISCONNECT_GRACE_SECS, FLEET_INVITE_EXPIRY_SECS,
+};
+pub(crate) use crate::services::notify_emitters_fleet_combat::{
+    emit_fleet_member_removed, emit_leave, emit_member_changed, member_opt_outs, options_keyval,
+};
+
+/// Expires pending fleet invitations (`>= 120s`) and disconnected fleet members (`>= 120s`).
+///
+/// Keeps the `fleet_extras` lock site recorded in `crates/eve-db/lock_rank_ratchet.txt` while
+/// delegating expiry collection and removal to [`crate::services::notify_emitters_fleet_combat`].
+pub fn tick_fleet_lifecycle(ctx: &ServerContext) {
+    let now = ctx.now_unix();
+    let (expired_invites, expired_members) = {
+        let mut guard = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
+        let ex = &mut *guard;
+        crate::services::notify_emitters_fleet_combat::collect_expired_fleet_lifecycle(
+            &mut ex.invite_timestamps,
+            &mut ex.invite_details,
+            &mut ex.disconnected_members,
+            now,
+        )
+    };
+    crate::services::notify_emitters_fleet_combat::apply_expired_fleet_lifecycle(
+        ctx,
+        expired_invites,
+        expired_members,
+    );
+}
+
+/// Returns the active `fleet_id` that `char_id` belongs to (after ticking lifecycle timers), if any.
+pub fn character_active_fleet_id(ctx: &ServerContext, char_id: i64) -> Option<i64> {
+    tick_fleet_lifecycle(ctx);
+    crate::services::notify_emitters_fleet_combat::lookup_character_active_fleet_id(ctx, char_id)
+}
 
 /// `evefleet/const.pyj`: `fleetJobCreator = 2` (fleet boss bit in `member.job`).
 pub(super) const FLEET_JOB_CREATOR: u32 = 2;
@@ -28,18 +59,6 @@ pub(super) const REJECT_INVITE_ALREADY_IN_FLEET: i64 = 2;
 /// `evefleet/const.pyj`: `BROADCAST_DOWN = 1`, `BROADCAST_UP = 2` (broadcast group scope).
 pub(super) const BROADCAST_DOWN: i64 = 1;
 pub(super) const BROADCAST_UP: i64 = 2;
-
-/// `evefleet/members.pyj` `GetNewMemberOptOutsKeyval(acceptsFleetWarp)`: `KeyVal(acceptsFleetWarp,
-/// acceptsConduitJumps=True, acceptsFleetRegroups=True)`. `FleetMemberRecord` stores one flag, so the
-/// conduit/regroup opt-outs use that function's defaults.
-pub(crate) fn member_opt_outs(m: &FleetMemberRecord) -> PyRep {
-    PyRep::keyval([
-        ("acceptsFleetWarp", PyRep::Bool(m.takes_fleet_warp)),
-        ("acceptsConduitJumps", PyRep::Bool(m.accepts_conduit_jumps)),
-        ("acceptsFleetRegroups", PyRep::Bool(m.accepts_regroup)),
-        ("acceptsRegroup", PyRep::Bool(m.accepts_regroup)),
-    ])
-}
 
 /// Fleet member record as `FleetSvc.members[charID]`: `OnFleetJoin` reads `member.charID`,
 /// `fleetbroadcastexports.GetRankName` reads `member.job`/`member.role`, and
@@ -54,8 +73,6 @@ pub(super) fn member_keyval(m: &FleetMemberRecord) -> PyRep {
         ("memberOptOuts", member_opt_outs(m)),
     ])
 }
-
-pub(crate) use crate::services::notify_emitters_fleet_combat::options_keyval;
 
 /// `FleetSvc.OnFleetJoin(member)` to every fleet member (including the joiner, whose client runs
 /// `InitFleet` when `member.charID == session.charid`).
@@ -85,47 +102,6 @@ pub(crate) fn emit_join(ctx: &ServerContext, fleet_id: i64, char_id: i64) {
             );
         }
     }
-}
-
-/// `FleetSvc.OnFleetLeave(charID)` to the leaver (client `Clear()`s when `charID == session.charid`)
-/// and to the remaining members (already removed from `WorldRepository` when this runs).
-pub(crate) fn emit_leave(ctx: &ServerContext, fleet_id: i64, char_id: i64) {
-    ctx.emit_typed_with_id_type(
-        NotificationTarget::Character(char_id),
-        "charid",
-        OnFleetLeave { char_id },
-    );
-    ctx.emit_typed(NotificationTarget::Fleet(fleet_id), OnFleetLeave { char_id });
-}
-
-/// `FleetSvc.OnFleetMemberChanged(charID, fleetID, oldWingID, oldSquadID, oldRole, oldJob,
-/// oldMemberOptOuts, newWingID, newSquadID, newRole, newJob, newMemberOptOuts, isOnlyMember)`.
-/// The client never reads `isOnlyMember`; DERIVED: sent as "this member is the fleet's only member".
-pub(crate) fn emit_member_changed(
-    ctx: &ServerContext,
-    fleet_id: i64,
-    old: &FleetMemberRecord,
-    new: &FleetMemberRecord,
-    is_only_member: bool,
-) {
-    ctx.emit_typed(
-        NotificationTarget::Fleet(fleet_id),
-        OnFleetMemberChanged {
-            char_id: new.character_id,
-            fleet_id,
-            old_wing_id: old.wing_id,
-            old_squad_id: old.squad_id,
-            old_role: role_to_i64(old.role),
-            old_job: old.job as i64,
-            old_member_opt_outs: member_opt_outs(old),
-            new_wing_id: new.wing_id,
-            new_squad_id: new.squad_id,
-            new_role: role_to_i64(new.role),
-            new_job: new.job as i64,
-            new_member_opt_outs: member_opt_outs(new),
-            is_only_member,
-        },
-    );
 }
 
 /// `FleetSvc.OnFleetOptionsChanged(oldOptions, options)` to the whole fleet.
@@ -179,80 +155,6 @@ pub fn is_character_online_for_fleet(ctx: &ServerContext, char_id: i64) -> bool 
     crate::services::character_contacts::is_character_online(ctx, char_id)
 }
 
-/// Returns the active `fleet_id` that `char_id` belongs to (after ticking lifecycle timers), if any.
-pub fn character_active_fleet_id(ctx: &ServerContext, char_id: i64) -> Option<i64> {
-    tick_fleet_lifecycle(ctx);
-    ctx.db.with_snapshot(|snap| {
-        snap.fleets
-            .values()
-            .filter(|f| f.members.contains(&char_id) || f.member_details.contains_key(&char_id))
-            .map(|f| f.fleet_id)
-            .max()
-    })
-}
-
-/// Removes `char_id` from `fleet_id` (`members`, `member_details`, wing/squad commander slots,
-/// and `fleetid:{fleet_id}` chat channel), promotes a successor boss if needed, or deletes the
-/// fleet and its channel when empty. Emits `OnFleetLeave` and (on boss handover) `OnFleetMemberChanged`
-/// and invalidates bound `fleetObjectHandler` objects via `"fleet_change"`.
-pub fn remove_character_from_fleet(
-    ctx: &ServerContext,
-    fleet_id: i64,
-    char_id: i64,
-) -> (bool, Option<i64>) {
-    let outcome = crate::domain::fleets::remove_character_from_fleet_domain(ctx, fleet_id, char_id);
-    emit_fleet_member_removed(ctx, &outcome);
-    (
-        outcome.disbanded,
-        outcome.handover.map(|(_, n, _)| n.character_id),
-    )
-}
-
-/// Persists fleet join/watchlist DB state and emits notifications after
-/// [`crate::domain::fleets::remove_character_from_fleet_domain`].
-pub(crate) fn emit_fleet_member_removed(
-    ctx: &ServerContext,
-    outcome: &crate::domain::fleets::RemoveFleetMemberOutcome,
-) {
-    sync_fleet_join_requests_to_db(ctx);
-    sync_fleet_watchlist_to_db(ctx);
-
-    if outcome.was_member {
-        if let Ok(mut subs) = ctx.quasar_gateway.subscribers.write() {
-            for sub in subs.values_mut() {
-                if sub.character_id == Some(outcome.removed_char_id as u32)
-                    && (sub.fleet_id == Some(outcome.fleet_id) || outcome.disbanded)
-                {
-                    sub.fleet_id = None;
-                }
-            }
-        }
-        let (c_sys, c_dock) = ctx.db.with_snapshot(|snap| {
-            snap.characters
-                .get(&outcome.removed_char_id)
-                .map(|ch| (ch.solar_system_id, ch.station_id.or(ch.structure_id)))
-                .unwrap_or((30_000_142, None))
-        });
-        ctx.invalidate_bound_objects_for_session_transition(
-            outcome.removed_char_id,
-            c_sys,
-            c_dock,
-            "fleet_change",
-        );
-        emit_leave(ctx, outcome.fleet_id, outcome.removed_char_id);
-        if let Some((old, new, only)) = &outcome.handover {
-            emit_member_changed(ctx, outcome.fleet_id, old, new, *only);
-            ctx.emit_typed(
-                NotificationTarget::Fleet(outcome.fleet_id),
-                OnChangeFleetBoss {
-                    char_id: outcome.removed_char_id,
-                    respond_to_node_id: new.character_id,
-                },
-            );
-        }
-    }
-}
-
 pub(crate) fn emit_fleet_session_cleared(
     ctx: &ServerContext,
     fleet_id: i64,
@@ -282,35 +184,6 @@ pub(crate) fn emit_fleet_session_cleared(
             change: sess_change,
         },
     );
-}
-
-/// Removes `char_id` from all fleets and pending fleet invites.
-pub fn remove_character_from_all_fleets(
-    ctx: &ServerContext,
-    char_id: i64,
-) -> Vec<(i64, bool, Option<i64>)> {
-    {
-        let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        ex.disconnected_members.remove(&char_id);
-        ex.invite_details.retain(|&(_, cid), _| cid != char_id);
-        ex.invite_timestamps.retain(|&(_, cid), _| cid != char_id);
-    }
-    let fleet_ids: Vec<i64> = ctx.db.with_mut_snapshot(|snap| {
-        for f in snap.fleets.values_mut() {
-            f.invites.remove(&char_id);
-        }
-        snap.fleets
-            .values()
-            .filter(|f| f.members.contains(&char_id) || f.member_details.contains_key(&char_id))
-            .map(|f| f.fleet_id)
-            .collect()
-    });
-    let mut out = Vec::new();
-    for fid in fleet_ids {
-        let (disbanded, new_boss) = remove_character_from_fleet(ctx, fid, char_id);
-        out.push((fid, disbanded, new_boss));
-    }
-    out
 }
 
 /// Removes `char_id` from joined chat channels (`solarsystemid2:*` Local and other channels;
@@ -535,48 +408,6 @@ pub fn handle_fleet_member_disconnect(ctx: &ServerContext, session: &mut Session
     session.fleet_id = None;
 }
 
-/// Expires pending fleet invitations (`>= 120s`) and disconnected fleet members (`>= 120s`).
-pub fn tick_fleet_lifecycle(ctx: &ServerContext) {
-    let now = ctx.now_unix();
-    let (expired_invites, expired_members) = {
-        let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        let exp_inv: Vec<(i64, i64)> = ex
-            .invite_timestamps
-            .iter()
-            .filter(|(_, &ts)| now.saturating_sub(ts) >= FLEET_INVITE_EXPIRY_SECS)
-            .map(|(&k, _)| k)
-            .collect();
-        for k in &exp_inv {
-            ex.invite_timestamps.remove(k);
-            ex.invite_details.remove(k);
-        }
-        let exp_mem: Vec<i64> = ex
-            .disconnected_members
-            .iter()
-            .filter(|(_, &ts)| now.saturating_sub(ts) >= FLEET_DISCONNECT_GRACE_SECS)
-            .map(|(&cid, _)| cid)
-            .collect();
-        for cid in &exp_mem {
-            ex.disconnected_members.remove(cid);
-        }
-        (exp_inv, exp_mem)
-    };
-
-    if !expired_invites.is_empty() {
-        ctx.db.with_mut_snapshot(|snap| {
-            for (fid, cid) in expired_invites {
-                if let Some(fleet) = snap.fleets.get_mut(&fid) {
-                    fleet.invites.remove(&cid);
-                }
-            }
-        });
-    }
-
-    for cid in expired_members {
-        remove_character_from_all_fleets(ctx, cid);
-    }
-}
-
 /// Reconciles fleet state on `SelectCharacterID`:
 /// - Runs `tick_fleet_lifecycle`.
 /// - If `char_id` was within disconnect grace (`disconnected_members`) or already online in a fleet,
@@ -752,20 +583,6 @@ pub fn prune_offline_fleets_and_channels(ctx: &ServerContext) {
         sync_fleet_join_requests_to_db(ctx);
         sync_fleet_options_to_db(ctx);
     }
-}
-
-pub fn sync_fleet_join_requests_to_db(ctx: &ServerContext) {
-    let map = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner()).join_requests.clone();
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.fleet_and_social_ops.fleet_join_requests = map;
-    });
-}
-
-pub fn sync_fleet_watchlist_to_db(ctx: &ServerContext) {
-    let map = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner()).watchlist.clone();
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.fleet_and_social_ops.fleet_watchlist = map;
-    });
 }
 
 pub fn sync_fleet_options_to_db(ctx: &ServerContext) {

@@ -350,7 +350,7 @@ pub(crate) fn extract_skills(
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    crate::services::character_skills::catch_up_skill_queue(ctx, char_id);
+    catch_up_skill_queue(ctx, char_id);
 
     // 1. Validate extractor item ID argument first (R-SKX-02)
     let Some(extractor_item_id) = args.get(1).and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
@@ -1512,6 +1512,328 @@ pub(crate) async fn handle_qa_move_me_to(
         ("regionID", PyRep::Integer(updated_ch.region_id as i64)),
         ("moved", PyRep::Bool(true)),
     ]))
+}
+
+/// Returns `true` iff `type_id` is currently injected in `skills_map` and is a published skill.
+pub(crate) fn is_trainable_injected_skill(
+    sde: &eve_sde::SdeRegistry,
+    skills_map: &HashMap<TypeId, eve_db::TrainedSkillRecord>,
+    type_id: TypeId,
+) -> bool {
+    skills_map.contains_key(&type_id)
+        && sde
+            .types
+            .get(&type_id)
+            .is_some_and(|t| t.category_id == eve_sde::classification::cat_ids::SKILL && t.published)
+}
+
+fn downgrade_lapsed_account_chars_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    char_id: i64,
+    user_id: u64,
+    account_char_ids: &[i64],
+) {
+    let mut touched_self = false;
+    for &cid in account_char_ids {
+        if let Some(c) = snap.characters.get_mut(&cid) {
+            if c.user_id == user_id {
+                if c.clone_grade != 1 {
+                    c.clone_grade = 1;
+                    c.version += 1;
+                }
+                snap.paused_skill_queues.insert(c.character_id);
+                if cid == char_id {
+                    touched_self = true;
+                }
+            }
+        }
+    }
+    if !touched_self {
+        if let Some(c) = snap.characters.get_mut(&char_id) {
+            if c.clone_grade != 1 {
+                c.clone_grade = 1;
+                c.version += 1;
+            }
+            snap.paused_skill_queues.insert(c.character_id);
+        }
+    }
+}
+
+/// Offline / login skill queue catch-up (`feat:skills.skill-catch-up`):
+/// computes elapsed time since `started_at_unix` on the head of `char_id`'s queue,
+/// completes any finished skill levels in order, and advances partial SP on the current training skill.
+pub fn catch_up_skill_queue(ctx: &ServerContext, char_id: i64) {
+    let now_unix = ctx.now_unix();
+    let now_ft = ctx.now_blueos_filetime_ticks();
+    let sde = ctx.sde.clone();
+    let train_mult = ctx.skill_training_multiplier();
+    // Resolve account-wide character IDs only when Omega has lapsed so the hot path performs
+    // zero character table walks and the lapse path mutates characters via point `get_mut`.
+    let lapsed_account_char_ids: Vec<i64> = ctx
+        .db
+        .with_snapshot(|snap| {
+            let ch = snap.characters.get(&char_id)?;
+            let exp_opt =
+                crate::services::account_services::subscription_expiry_for_user(snap, ch.user_id);
+            exp_opt
+                .filter(|&until| until <= now_unix && ch.clone_grade >= 2)
+                .map(|_| ch.user_id)
+        })
+        .map(|uid| {
+            ctx.db
+                .get_characters_for_user(uid)
+                .into_iter()
+                .map(|c| c.character_id)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (ship_to_invalidate, completed_events, paused_by_lapse) =
+        ctx.db.with_mut_snapshot(|snap| {
+            let Some(ch) = snap.characters.get(&char_id).cloned() else {
+                return (None, Vec::new(), false);
+            };
+            let exp_opt =
+                crate::services::account_services::subscription_expiry_for_user(snap, ch.user_id);
+            let omega_lapsed_at = exp_opt.filter(|&until| until <= now_unix && ch.clone_grade >= 2);
+
+            if snap.paused_skill_queues.contains(&char_id) {
+                if omega_lapsed_at.is_some() {
+                    downgrade_lapsed_account_chars_in_snap(
+                        snap,
+                        char_id,
+                        ch.user_id,
+                        &lapsed_account_char_ids,
+                    );
+                }
+                return (None, Vec::new(), false);
+            }
+            let Some(started_unix) = snap
+                .skill_queues
+                .get(&char_id)
+                .and_then(|q| q.first())
+                .and_then(|q| q.started_at_unix)
+            else {
+                if omega_lapsed_at.is_some() {
+                    downgrade_lapsed_account_chars_in_snap(
+                        snap,
+                        char_id,
+                        ch.user_id,
+                        &lapsed_account_char_ids,
+                    );
+                }
+                return (None, Vec::new(), omega_lapsed_at.is_some());
+            };
+            let effective_end_unix = omega_lapsed_at.unwrap_or(now_unix);
+            if effective_end_unix <= started_unix && omega_lapsed_at.is_none() {
+                return (None, Vec::new(), false);
+            }
+            let elapsed_secs = effective_end_unix.saturating_sub(started_unix) as f64;
+            let is_alpha = omega_lapsed_at.is_none() && ch.clone_grade <= 1;
+            let current_char_sp = ch.skill_points + ch.free_skill_points;
+            if is_alpha && current_char_sp >= 5_000_000.0 {
+                snap.mutate_skill_queue(char_id, |q| {
+                    if let Some(head) = q.first_mut() {
+                        head.started_at_unix = Some(now_unix);
+                    }
+                });
+                snap.paused_skill_queues.insert(char_id);
+                return (None, Vec::new(), false);
+            }
+
+            let eff_attrs = effective_character_attributes(&sde, snap, char_id);
+            let queue = snap.skill_queues.get(&char_id).cloned().unwrap_or_default();
+            let mut rem_secs = elapsed_secs;
+            let mut remaining_queue = Vec::new();
+            let mut total_sp_gained = 0.0;
+            let mut completed = Vec::new();
+            let mut history_to_append = Vec::new();
+            let mut hit_alpha_cap = false;
+            let skills_map = snap.skills.entry(char_id).or_default();
+
+            for mut q in queue {
+                if !is_trainable_injected_skill(&sde, skills_map, q.type_id) {
+                    continue;
+                }
+                if rem_secs <= 0.0 {
+                    remaining_queue.push(q);
+                    continue;
+                }
+                if is_alpha && (current_char_sp + total_sp_gained) >= 5_000_000.0 {
+                    rem_secs = 0.0;
+                    hit_alpha_cap = true;
+                    remaining_queue.push(q);
+                    continue;
+                }
+                if is_alpha {
+                    let alpha_cap = alpha_skill_cap_for_character(&sde, ch.race_id, q.type_id);
+                    if q.target_level > alpha_cap {
+                        rem_secs = 0.0;
+                        hit_alpha_cap = true;
+                        remaining_queue.push(q);
+                        continue;
+                    }
+                }
+
+                let skill_type = sde.types.get(&q.type_id);
+                let p_attr_id = skill_type
+                    .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::PRIMARY_ATTRIBUTE))
+                    .copied()
+                    .map(|v| v as u32)
+                    .unwrap_or(eve_sde::attr_ids::PERCEPTION as u32);
+                let s_attr_id = skill_type
+                    .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::SECONDARY_ATTRIBUTE))
+                    .copied()
+                    .map(|v| v as u32)
+                    .unwrap_or(eve_sde::attr_ids::WILLPOWER as u32);
+                let p_val = lookup_effective_attr_from_tuple(eff_attrs, p_attr_id);
+                let s_val = lookup_effective_attr_from_tuple(eff_attrs, s_attr_id);
+                let clone_mult = if !is_alpha { 1.0 } else { 0.5 };
+                let sp_min = crate::formulas::sp_per_minute_with_multiplier(
+                    p_val,
+                    s_val,
+                    clone_mult,
+                    train_mult,
+                )
+                .max(1e-6);
+                let sp_sec = sp_min / 60.0;
+
+                let needed_sp = (q.end_sp - q.start_sp).max(0.0);
+                let time_for_needed = (needed_sp / sp_sec).max(0.0);
+                let max_allowed_sp = if is_alpha {
+                    (5_000_000.0 - (current_char_sp + total_sp_gained)).max(0.0)
+                } else {
+                    f64::INFINITY
+                };
+
+                if rem_secs >= time_for_needed && needed_sp <= max_allowed_sp {
+                    let prev_lvl = skills_map.get(&q.type_id).map(|s| s.level).unwrap_or(0);
+                    rem_secs = (rem_secs - time_for_needed).max(0.0);
+                    total_sp_gained += needed_sp;
+                    skills_map.insert(
+                        q.type_id,
+                        eve_db::TrainedSkillRecord {
+                            type_id: q.type_id,
+                            level: q.target_level,
+                            skill_points: q.end_sp,
+                        },
+                    );
+                    completed.push((q.type_id, q.target_level, prev_lvl, q.end_sp));
+                    history_to_append.push(eve_db::SkillHistoryEntry {
+                        log_date_ft: now_ft,
+                        event_type_id: 37,
+                        skill_type_id: q.type_id,
+                        skill_level: q.target_level,
+                        absolute_points: q.end_sp,
+                    });
+                } else {
+                    let mut sp_advance = (rem_secs * sp_sec).min(needed_sp);
+                    if sp_advance > max_allowed_sp {
+                        sp_advance = max_allowed_sp;
+                    }
+                    rem_secs = 0.0;
+                    q.start_sp += sp_advance;
+                    let rem_sp = (q.end_sp - q.start_sp).max(0.0);
+                    q.duration_seconds = rem_sp / sp_sec;
+                    q.started_at_unix = Some(effective_end_unix);
+                    total_sp_gained += sp_advance;
+
+                    let current_lvl = skills_map.get(&q.type_id).map(|s| s.level).unwrap_or(0);
+                    let mut achieved_lvl = current_lvl;
+                    if let Some(rank) = skill_type.and_then(|t| {
+                        t.default_attributes
+                            .get(&eve_sde::attr_ids::SKILL_TIME_CONSTANT)
+                            .copied()
+                    }) {
+                        for lvl in (current_lvl + 1)..=q.target_level {
+                            if q.start_sp + 0.5 >= crate::formulas::sp_for_skill_level(rank, lvl) {
+                                achieved_lvl = lvl;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if achieved_lvl > current_lvl {
+                        completed.push((q.type_id, achieved_lvl, current_lvl, q.start_sp));
+                        history_to_append.push(eve_db::SkillHistoryEntry {
+                            log_date_ft: now_ft,
+                            event_type_id: 37,
+                            skill_type_id: q.type_id,
+                            skill_level: achieved_lvl,
+                            absolute_points: q.start_sp,
+                        });
+                    }
+                    skills_map.insert(
+                        q.type_id,
+                        eve_db::TrainedSkillRecord {
+                            type_id: q.type_id,
+                            level: achieved_lvl,
+                            skill_points: q.start_sp,
+                        },
+                    );
+                    remaining_queue.push(q);
+                }
+            }
+            if let Some(head) = remaining_queue.first_mut() {
+                head.started_at_unix = Some(effective_end_unix);
+            }
+            snap.set_skill_queue(char_id, remaining_queue);
+            if !history_to_append.is_empty() {
+                snap.skill_history
+                    .entry(char_id)
+                    .or_default()
+                    .extend(history_to_append);
+            }
+            let mut ship_inv = None;
+            if total_sp_gained > 0.0 {
+                if let Some(ch_mut) = snap.characters.get_mut(&char_id) {
+                    ch_mut.skill_points += total_sp_gained;
+                    ship_inv = Some(ch_mut.active_ship_id);
+                }
+            }
+            if omega_lapsed_at.is_some() {
+                downgrade_lapsed_account_chars_in_snap(
+                    snap,
+                    char_id,
+                    ch.user_id,
+                    &lapsed_account_char_ids,
+                );
+            } else if hit_alpha_cap {
+                snap.paused_skill_queues.insert(char_id);
+            }
+            (
+                ship_inv,
+                completed,
+                omega_lapsed_at.is_some() || hit_alpha_cap,
+            )
+        });
+
+    if paused_by_lapse {
+        let _ = ctx.notify_skill_queue_paused_server(char_id);
+    }
+    if !completed_events.is_empty() {
+        let trained_details: Vec<(u32, u8, u8, f64)> = completed_events
+            .iter()
+            .map(|&(tid, lvl, prev, sp)| (tid, prev, lvl, sp))
+            .collect();
+        super::notify_emitters_character_services::emit_logon_skills_trained(
+            ctx,
+            char_id,
+            &trained_details,
+            !paused_by_lapse,
+        );
+    }
+    let had_completed_skill = !completed_events.is_empty();
+    for (skill_type_id, lvl, _, _) in completed_events {
+        let _ = ctx.notify_skill_trained(char_id, 0, skill_type_id, lvl);
+        emit_server_skills_changed(ctx, char_id, &[skill_type_id], Some("SkillTrained"));
+    }
+    if had_completed_skill {
+        ctx.push_brain_update(char_id);
+    }
+    if let Some(ship_id) = ship_to_invalidate {
+        ctx.invalidate_and_push_fit(ship_id);
+    }
 }
 
 #[cfg(test)] #[path = "jump_clone_names_tests.rs"] mod jump_clone_names_tests;

@@ -387,7 +387,7 @@ pub async fn handle(
                     tags.insert(target_id, tag_str);
                 }
             }
-            let fleet_state = crate::services::fleet_social::fleet_social_notify::build_fleet_state_keyval(ctx, Some(fid), char_id, 1.0, 1.0, 1.0);
+            let fleet_state = crate::services::notify_emitters_fleet_combat::build_fleet_state_keyval(ctx, Some(fid), char_id, 1.0, 1.0, 1.0);
             ctx.emit_typed_with_id_type(
                 crate::router::NotificationTarget::Fleet(fid),
                 "fleetid",
@@ -447,7 +447,7 @@ pub async fn handle(
                         client_error: None,
                     });
                 };
-                if crate::services::fleet_social::is_bookmark_expired_in_snap(s, bm_id, now_unix) {
+                if crate::services::agents_missions::agents_missions_warp::is_bookmark_expired_in_snap(s, bm_id, now_unix) {
                     return Err(BridgeRpcError {
                         code: "BookmarkExpired".into(),
                         message: format!("Bookmark {bm_id} has expired"),
@@ -459,9 +459,9 @@ pub async fn handle(
                     .or_else(|| s.characters.get(&char_id).map(|c| c.corporation_id))
                     .unwrap_or(0);
                 let has_acl = bm.folder_id.and_then(|fid| s.bookmark_folders.get(&fid)).is_some_and(|f| {
-                    crate::services::fleet_social::fleet_social_access_group_bookmarks::folder_access_level(
+                    crate::services::agents_missions::agents_missions_warp::folder_access_level(
                         s, session, char_id, f,
-                    ) >= crate::services::fleet_social::fleet_social_access_group_bookmarks::AccessLevel::Use
+                    ) >= crate::services::agents_missions::agents_missions_warp::AccessLevel::Use
                 });
                 let can_access = bm.owner_id == char_id
                     || (caller_corp != 0 && caller_corp == bm.owner_id)
@@ -1579,8 +1579,6 @@ async fn handle_open_shipping_unit_storage(
         ("distance", PyRep::Real(dist)),
     ]))
 }
-
-pub(crate) use crate::services::corp_medals_bulletins::{handle_corp_bulletins, handle_corp_medals};
 
 fn resolve_item_solar_system_in_snap(
     ctx: &ServerContext,
