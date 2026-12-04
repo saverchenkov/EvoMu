@@ -2,9 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::living_world::{LivingWorldConvoy, NpcArchetype};
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use crate::service_test_fixtures::{auth_session, test_ctx};
+use eve_server::living_world::{LivingWorldConvoy, NpcArchetype};
+use eve_server::router::ServerContext;
+use eve_server::services::cosmetics_events::*;
 use eve_db::{AccountRecord, CharacterRecord, InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_machonet::{service_roles, SessionState};
@@ -748,7 +749,7 @@ async fn gm_materialize_system_lod2_wakes_cold_system_with_gm_reason() {
     assert!(ctx.systems.get_handle(sys_id).is_some());
     assert_eq!(
         ctx.systems.last_wake_reason(sys_id),
-        Some(crate::system_actor::SystemWakeReason::GmCommand(
+        Some(eve_server::system_actor::SystemWakeReason::GmCommand(
             "materialize_system_lod2".to_string()
         ))
     );

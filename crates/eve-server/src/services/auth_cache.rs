@@ -634,5 +634,4 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry_with_caller("loginRewardFacilities", "get_my_clone_grade", RpcCallerClass::Account, RpcDispatchHandler::Async(dispatch_rpc)),
 ];
 
-#[cfg(test)] #[path = "auth_cache_tests.rs"] mod auth_cache_tests;
 

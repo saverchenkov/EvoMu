@@ -2,11 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::{
-    clone_char_with, test_ctx_with_clock,
+use crate::service_test_fixtures::{clone_char_with, test_ctx_with_clock};
+use eve_server::services::station_structure::structure_lifecycle::{
+    structure_profile, ANCHORING_SECS, POCHVEN_REGION_ID,
 };
-use crate::services::station_structure::structure_lifecycle::structure_profile;
+use eve_server::services::structure_anchoring_rules::*;
+use glam::DVec3;
 use eve_db::{
     CorpGovState, CorporationRecord, SystemDynamicState, TrainedSkillRecord,
     UpwellStructureRecord,
@@ -276,7 +277,7 @@ fn flex_sovereignty_corp_age_adm_and_pochven_customs_standing() {
             1_000_000_910_001,
             UpwellStructureRecord {
                 structure_id: 1_000_000_910_001,
-                type_id: crate::services::sov_services::TYPE_SOVEREIGNTY_HUB,
+                type_id: eve_server::services::sov_services::TYPE_SOVEREIGNTY_HUB,
                 owner_corp_id: corp_id,
                 solar_system_id: null_sys,
                 name: "Sov Hub".into(),

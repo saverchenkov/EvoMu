@@ -1391,7 +1391,4 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("map", "GetTriglavianMinorVictorySystems", RpcDispatchHandler::SyncReadOnlySession(dispatch_rpc)),
 ];
 
-#[cfg(test)]
-#[path = "map_service_tests.rs"]
-mod map_service_tests;
 

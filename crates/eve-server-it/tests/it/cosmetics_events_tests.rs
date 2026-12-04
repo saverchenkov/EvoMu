@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use crate::service_test_fixtures::{auth_session, test_ctx};
 use eve_db::{InventoryFlag, InventoryItemRecord};
-use eve_machonet::service_roles;
+use eve_destiny::{Ball, MovementMode};
+use eve_machonet::{service_roles, SessionState};
 use eve_proto::PyRep;
+use eve_server::services::cosmetics_events::*;
+use glam::DVec3;
 use std::collections::HashMap;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -324,7 +326,7 @@ async fn lod2_materialization_convoy_interdiction_and_skin_grants() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interdict_convoy_ballpark_range_and_happy_path() {
-    use crate::living_world::LivingWorldConvoy;
+    use eve_server::living_world::LivingWorldConvoy;
     let ctx = test_ctx();
     let cid = 90_000_001_i64;
     let sys_id = 30_000_142_u32;
@@ -338,7 +340,7 @@ async fn interdict_convoy_ballpark_range_and_happy_path() {
     let convoy_id = 880_000_101_i64;
     ctx.living_world.register_convoy(LivingWorldConvoy {
         convoy_id,
-        archetype: crate::living_world::NpcArchetype::HaulerConvoy,
+        archetype: eve_server::living_world::NpcArchetype::HaulerConvoy,
         ship_type_id: 1944,
         origin_system_id: sys_id,
         current_system_id: 30_000_144,
@@ -362,7 +364,7 @@ async fn interdict_convoy_ballpark_range_and_happy_path() {
     let convoy_id2 = 880_000_102_i64;
     ctx.living_world.register_convoy(LivingWorldConvoy {
         convoy_id: convoy_id2,
-        archetype: crate::living_world::NpcArchetype::HaulerConvoy,
+        archetype: eve_server::living_world::NpcArchetype::HaulerConvoy,
         ship_type_id: 1944,
         origin_system_id: sys_id,
         current_system_id: sys_id,

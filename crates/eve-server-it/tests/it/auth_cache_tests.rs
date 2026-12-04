@@ -2,16 +2,32 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{
-    auth_session, test_ctx, PyRepTestExt,
-};
+use crate::service_test_fixtures::{auth_session, test_ctx, PyRepTestExt};
 use eve_db::{AccountRecord, InventoryFlag};
 use eve_destiny::{Ball, MovementMode};
-use eve_machonet::service_roles;
+use eve_machonet::{service_roles, SessionState};
 use eve_proto::PyRep;
+use eve_server::router::ServerContext;
+use eve_server::services::auth_cache::*;
 use glam::DVec3;
 use std::collections::HashMap;
+
+async fn wire_rpc(
+    ctx: &ServerContext,
+    sess: &mut SessionState,
+    service: &str,
+    bound_id: Option<u64>,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, eve_testkit::client_harness::ClientErrorResponse> {
+    let mut harness = crate::common::borrow_wire_harness(ctx, sess);
+    harness.transport_mut().preserve_char_notifications = true;
+    harness
+        .call_exchange(service, bound_id, method, args, kwargs)
+        .await
+        .result
+}
 
 #[tokio::test]
 async fn machonet_cache_authentication_and_subscription_rpcs() {
@@ -1463,7 +1479,7 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_advance_clock() {
     let kw = HashMap::new();
     let five_secs_ticks: i64 = 5 * 10_000_000;
 
-    let wall_before = crate::router::context::host_wall_blueos_filetime_ticks();
+    let wall_before = eve_server::router::context::host_wall_blueos_filetime_ticks();
     let t_initial = handle(&ctx, &mut sess, "machoNet", "GetTime", &[], &kw)
         .await
         .unwrap()
@@ -1479,18 +1495,18 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_advance_clock() {
     // DoSimClockRebase. machoNet.GetTime must keep returning host wallclock (matching CCP
     // blue.os.GetWallclockTimeNow()) so client ClockSyncDaemon never drives timeSyncAdjustFactor
     // to 0.95 (1.95x client clock speed vs 1.0x server physics).
-    ctx.dispatch_rpc(
+    wire_rpc(
+        &ctx,
         &mut sess,
         "timeControl",
         None,
         "AdvanceClock",
         &[PyRep::Integer(120)],
         &kw,
-        None,
     )
     .await
     .expect("AdvanceClock +120s");
-    let wall_mid = crate::router::context::host_wall_blueos_filetime_ticks();
+    let wall_mid = eve_server::router::context::host_wall_blueos_filetime_ticks();
     let t_after_adv = handle(&ctx, &mut sess, "machoNet", "GetTime", &[], &kw)
         .await
         .unwrap()
@@ -1506,18 +1522,18 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_advance_clock() {
         "server ctx.clock() should advance by +120s independently of machoNet.GetTime"
     );
 
-    ctx.dispatch_rpc(
+    wire_rpc(
+        &ctx,
         &mut sess,
         "slash",
         None,
         "SlashCmd",
         &[PyRep::String("/advancetime 3600".to_string())],
         &kw,
-        None,
     )
     .await
     .expect("/advancetime +3600s");
-    let wall_after = crate::router::context::host_wall_blueos_filetime_ticks();
+    let wall_after = eve_server::router::context::host_wall_blueos_filetime_ticks();
     let t_after_slash = handle(&ctx, &mut sess, "machoNet", "GetTime", &[], &kw)
         .await
         .unwrap()
@@ -1570,19 +1586,15 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
         let db1 = std::sync::Arc::new(
             eve_db::WorldRepository::open_sqlite(&db_path).expect("open sqlite boot 1"),
         );
-        let ctx1 = crate::router::ServerContext::with_sde_and_repository(
+        let ctx1 = eve_server::router::ServerContext::with_sde_and_repository(
             std::sync::Arc::clone(&sde),
             db1,
         );
         ctx1.advance_secs_without_sim_clock_rebase(791_825);
         ctx1.advance_virtual_clock(120);
         assert_eq!(ctx1.clock().offset_secs(), 791_945);
-        assert_eq!(
-            ctx1.unrebased_clock_offset_secs
-                .load(std::sync::atomic::Ordering::Acquire),
-            791_825
-        );
-        crate::sp6_lifecycle::flush_all_systems_final_checkpoints(&ctx1).await;
+        assert_eq!(ctx1.unrebased_clock_offset_secs(), 791_825);
+        eve_server::sp6_lifecycle::flush_all_systems_final_checkpoints(&ctx1).await;
     }
 
     // Boot 2: reopening SQLite restores both clock_offset_secs and unrebased_clock_offset_secs,
@@ -1597,17 +1609,13 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
                 .expect("persisted unrebased offset"),
             791_825
         );
-        let ctx2 = crate::router::ServerContext::with_sde_and_repository(
+        let ctx2 = eve_server::router::ServerContext::with_sde_and_repository(
             std::sync::Arc::clone(&sde),
             db2,
         );
-        assert_eq!(
-            ctx2.unrebased_clock_offset_secs
-                .load(std::sync::atomic::Ordering::Acquire),
-            791_825
-        );
+        assert_eq!(ctx2.unrebased_clock_offset_secs(), 791_825);
         let mut sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
-        let wall_before = crate::router::context::host_wall_blueos_filetime_ticks();
+        let wall_before = eve_server::router::context::host_wall_blueos_filetime_ticks();
         let reply = handle(&ctx2, &mut sess, "machoNet", "GetTime", &[], &kw)
             .await
             .expect("GetTime handled")
@@ -1647,9 +1655,9 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
                 .expect("migrated unrebased offset"),
             791_945
         );
-        let ctx3 = crate::router::ServerContext::with_sde_and_repository(sde, db3);
+        let ctx3 = eve_server::router::ServerContext::with_sde_and_repository(sde, db3);
         let mut sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
-        let wall_before = crate::router::context::host_wall_blueos_filetime_ticks();
+        let wall_before = eve_server::router::context::host_wall_blueos_filetime_ticks();
         let reply = handle(&ctx3, &mut sess, "machoNet", "GetTime", &[], &kw)
             .await
             .expect("GetTime handled")
@@ -1694,16 +1702,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
 
     // 1. Granting 3335 (Amarr Cruiser) emits OnServerSkillsChanged for 3335 only;
     //    3333 (Minmatar Cruiser, required by Rupture 629) stays absent until granted.
-    let rep_amarr = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveskill 3335 5".into())],
-            &kw,
-            None,
-        )
+    let rep_amarr = wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveskill 3335 5".into())],
+        &kw,
+    )
         .await
         .expect("/giveskill 3335 5");
     assert_eq!(rep_amarr.dict_get("skillID"), Some(&PyRep::Integer(3335)));
@@ -1738,16 +1745,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
         Some(&PyRep::Real(1_280_000.0))
     );
 
-    let wire_skills = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "skillMgr2",
-            None,
-            "GetSkills",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
+    let wire_skills = wire_rpc(
+        &ctx,
+        &mut sess,
+        "skillMgr2",
+        None,
+        "GetSkills",
+        &[],
+        &kw,
+    )
         .await
         .expect("skillMgr2.GetSkills");
     let PyRep::Dict(wire_dict) = wire_skills else {
@@ -1756,16 +1762,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
     assert!(wire_dict.iter().any(|(k, _)| *k == PyRep::Integer(3335)));
     assert!(!wire_dict.iter().any(|(k, _)| *k == PyRep::Integer(3333)));
 
-    let rep_minmatar = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveskill 3333 5".into())],
-            &kw,
-            None,
-        )
+    let rep_minmatar = wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveskill 3333 5".into())],
+        &kw,
+    )
         .await
         .expect("/giveskill 3333 5");
     assert_eq!(
@@ -1780,16 +1785,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
 
     // 2. Removing a previously trained skill with level 0 must emit negative SP (-1.0)
     //    so V24 SkillsSvc deletes it instead of retaining the previous trained level.
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/setskill 3335 0".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/setskill 3335 0".into())],
+        &kw,
+    )
         .await
         .expect("/setskill 3335 0");
     assert!(ctx.db.with_snapshot(|s| {
@@ -1817,16 +1821,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
     assert_eq!(rem_info.dict_get("virtualSkillLevel"), Some(&PyRep::None));
 
     // Repeating level 0 for an already-absent skill must not emit a bogus removal notice.
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveskill 3335 0".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveskill 3335 0".into())],
+        &kw,
+    )
         .await
         .expect("/giveskill 3335 0 repeat");
     assert!(
@@ -1837,16 +1840,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
     );
 
     // 3. [me|<characterID>] targeting updates target_cid cleanly and sends notices to target_cid.
-    let rep_other = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String(format!("/giveskill {other_cid} 3300 3"))],
-            &kw,
-            None,
-        )
+    let rep_other = wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String(format!("/giveskill {other_cid} 3300 3"))],
+        &kw,
+    )
         .await
         .expect("/giveskill <other_cid> 3300 3");
     assert_eq!(
@@ -1867,16 +1869,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
         .iter()
         .any(|n| n.event == "OnServerSkillsChanged"));
 
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveskill me 3300 1".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveskill me 3300 1".into())],
+        &kw,
+    )
         .await
         .expect("/giveskill me 3300 1");
     assert_eq!(
@@ -1889,16 +1890,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
     // 4. Skill queue reconciliation drops completed levels, updates head timestamps,
     //    prunes downstream entries whose prerequisites break on /setskill 0, and emits OnNewSkillQueueSaved.
     let now_u = ctx.now_unix();
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveskill 3327 5".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveskill 3327 5".into())],
+        &kw,
+    )
         .await
         .expect("/giveskill 3327 5");
     let _ = ctx.drain_notifications_for_char(cid);
@@ -1934,16 +1934,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
             ],
         );
     });
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveskill 3300 2".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveskill 3300 2".into())],
+        &kw,
+    )
         .await
         .expect("/giveskill 3300 2");
     ctx.db.with_snapshot(|snap| {
@@ -1959,16 +1958,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
         .any(|n| n.event == "OnNewSkillQueueSaved"));
 
     // Removing Spaceship Command (3327 -> 0) drops dependent Amarr Frigate (3331, req 3327 I).
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/setskill 3327 0".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/setskill 3327 0".into())],
+        &kw,
+    )
         .await
         .expect("/setskill 3327 0");
     ctx.db.with_snapshot(|snap| {
@@ -1989,16 +1987,15 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
         "/giveskill badtarget 3300 3",
         "/giveskill 3300 3 extra",
     ] {
-        let err = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "slash",
-                None,
-                "SlashCmd",
-                &[PyRep::String(bad.into())],
-                &kw,
-                None,
-            )
+        let err = wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String(bad.into())],
+        &kw,
+    )
             .await
             .unwrap_err();
         assert_eq!(err.code, "InvalidSlashArgument", "for {bad}");
@@ -2161,7 +2158,7 @@ async fn slash_moveme_from_docked_upwell_structure_undocks_ship_notifies_and_rel
         reg.types.insert(35_832, st_type);
     }
 
-    let _ = crate::services::structure_control_ops::handle_take_control(
+    let _ = eve_server::services::structure_control_ops::handle_take_control(
         &ctx,
         &mut sess,
         &[PyRep::Integer(struct_id)],
@@ -2189,7 +2186,7 @@ async fn slash_moveme_from_docked_upwell_structure_undocks_ship_notifies_and_rel
     assert_eq!(sess.station_id, None);
     assert_eq!(sess.ship_id, Some(ship_id));
     assert_eq!(
-        crate::services::structure_control_ops::handle_get_structure_pilot(
+        eve_server::services::structure_control_ops::handle_get_structure_pilot(
             &ctx,
             &auth_session(2, peer_cid, 98_000_001, 30_000_144),
             &[PyRep::Integer(struct_id)],
@@ -2299,14 +2296,14 @@ async fn authentication_login_displacement_defers_logoff_for_live_session_and_lo
         .expect("S1 must receive ACL_DISPLACED close notification");
     assert_eq!(kick_code, "ACL_DISPLACED");
     assert!(
-        !crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, cid),
+        !eve_server::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, cid),
         "displacing a live session must not insert disconnected_ships before S1 exits"
     );
 
     // Once S1 exits its task loop and runs cleanup (S2 has not selected cid yet), deferred logoff runs.
     ctx.cleanup_disconnected_client_session(&mut sess_s1).await;
     assert!(
-        crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, cid),
+        eve_server::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, cid),
         "S1 disconnect cleanup must run deferred logoff when S2 does not own cid"
     );
 
@@ -2350,7 +2347,7 @@ async fn authentication_login_displacement_defers_logoff_for_live_session_and_lo
     .expect("S4 Login handled")
     .expect("S4 Login succeeds");
     assert!(
-        crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, cid),
+        eve_server::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, cid),
         "displacing a headless session without a closer must still log off synchronously"
     );
 }
@@ -2373,16 +2370,15 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
 
     // Seed prerequisites cleanly via /giveskill.
     for cmd in ["/giveskill 3300 1", "/giveskill 3327 5"] {
-        let _ = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "slash",
-                None,
-                "SlashCmd",
-                &[PyRep::String(cmd.into())],
-                &kw,
-                None,
-            )
+        wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String(cmd.into())],
+        &kw,
+    )
             .await
             .expect(cmd);
     }
@@ -2426,16 +2422,15 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
         );
     });
     let _ = ctx.drain_notifications_for_char(cid);
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveskill 3300 2".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveskill 3300 2".into())],
+        &kw,
+    )
         .await
         .expect("/giveskill 3300 2");
     assert!(
@@ -2462,16 +2457,15 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
         );
     });
     let _ = ctx.drain_notifications_for_char(cid);
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/setskill 3327 0".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/setskill 3327 0".into())],
+        &kw,
+    )
         .await
         .expect("/setskill 3327 0");
     assert!(
@@ -2497,16 +2491,15 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
         );
     });
     let _ = ctx.drain_notifications_for_char(cid);
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/setskill 3300 0".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/setskill 3300 0".into())],
+        &kw,
+    )
         .await
         .expect("/setskill 3300 0");
     assert!(
@@ -2524,16 +2517,15 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
         snap.paused_skill_queues.insert(cid);
     });
     let _ = ctx.drain_notifications_for_char(cid);
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveskill 3300 1".into())],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveskill 3300 1".into())],
+        &kw,
+    )
         .await
         .expect("/giveskill 3300 1 on stale empty queue");
     assert!(
@@ -2550,7 +2542,8 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
 
     // 5. /setskill emptying a paused queue clears paused_skill_queues so the next created queue
     // starts active rather than inheriting a stale paused flag (`ECO-104`).
-    ctx.dispatch_rpc(
+    wire_rpc(
+        &ctx,
         &mut sess,
         "skillMgr2",
         None,
@@ -2560,25 +2553,24 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
             PyRep::Integer(2),
         ])])],
         &kw,
-        None,
     )
     .await
     .expect("SaveSkillQueue [3300 L2]");
-    ctx.dispatch_rpc(&mut sess, "skillMgr2", None, "AbortTraining", &[], &kw, None)
+    wire_rpc(&ctx, &mut sess, "skillMgr2", None, "AbortTraining", &[], &kw)
         .await
         .expect("pause skill queue via AbortTraining");
     assert!(
         ctx.db.with_snapshot(|s| s.paused_skill_queues.contains(&cid)),
         "queue must be paused after AbortTraining"
     );
-    ctx.dispatch_rpc(
+    wire_rpc(
+        &ctx,
         &mut sess,
         "slash",
         None,
         "SlashCmd",
         &[PyRep::String("/setskill 3300 0".into())],
         &kw,
-        None,
     )
     .await
     .expect("/setskill 3300 0 while queue paused");
@@ -2600,7 +2592,8 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
             },
         );
     });
-    ctx.dispatch_rpc(
+    wire_rpc(
+        &ctx,
         &mut sess,
         "skillMgr2",
         None,
@@ -2610,7 +2603,6 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
             PyRep::Integer(1),
         ])])],
         &kw,
-        None,
     )
     .await
     .expect("SaveSkillQueue after /setskill cleared queue");
@@ -2651,16 +2643,15 @@ async fn gm_giveisk_routes_through_tx_projects_on_account_change_and_records_jou
     let _ = ctx.drain_notifications_for_char(other_cid);
 
     let self_before = ctx.db.with_snapshot(|s| s.characters[&cid].balance);
-    let rep_self = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/giveisk me 2500".into())],
-            &kw,
-            None,
-        )
+    let rep_self = wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/giveisk me 2500".into())],
+        &kw,
+    )
         .await
         .expect("/giveisk me 2500");
     assert_eq!(
@@ -2679,16 +2670,15 @@ async fn gm_giveisk_routes_through_tx_projects_on_account_change_and_records_jou
     );
 
     let other_before = ctx.db.with_snapshot(|s| s.characters[&other_cid].balance);
-    let _ = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String(format!("/giveisk {other_cid} 500"))],
-            &kw,
-            None,
-        )
+    wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String(format!("/giveisk {other_cid} 500"))],
+        &kw,
+    )
         .await
         .expect("/giveisk <other_cid> 500");
     let other_notifs = ctx.drain_notifications_for_char(other_cid);
@@ -2725,16 +2715,15 @@ async fn gm_giveisk_routes_through_tx_projects_on_account_change_and_records_jou
         ("/giveisk 922337203685477580", "BalanceOverflow"),
         ("/giveisk 999888777 100", "CharacterNotFound"),
     ] {
-        let err = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "slash",
-                None,
-                "SlashCmd",
-                &[PyRep::String(bad_cmd.into())],
-                &kw,
-                None,
-            )
+        let err = wire_rpc(
+        &ctx,
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String(bad_cmd.into())],
+        &kw,
+    )
             .await
             .unwrap_err();
         assert_eq!(err.code, expected_code, "for {bad_cmd}");

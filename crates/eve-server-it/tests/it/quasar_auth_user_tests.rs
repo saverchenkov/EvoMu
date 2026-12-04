@@ -1,6 +1,7 @@
-use super::*;
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
-use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage};
+use crate::service_test_fixtures::test_ctx_and_clock;
+use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny};
+use eve_server::services::quasar_auth_user::*;
+use std::sync::Arc;
 
 #[test]
 fn identity_store_omega_license_and_auth_user_handlers() {
@@ -194,7 +195,7 @@ fn omega_user_license_notices_and_get_request_use_v2402_license_type() {
         &bogus_req,
     )
     .unwrap_err();
-    assert_eq!(bogus_err.0, crate::quasar_gateway::STATUS_NOT_FOUND);
+    assert_eq!(bogus_err.0, eve_server::quasar_gateway::STATUS_NOT_FOUND);
 
     expire_user_omega_license(db, &router.pending_notices, 1);
     let exp_notice = router
