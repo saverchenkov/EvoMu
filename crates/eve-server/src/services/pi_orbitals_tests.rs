@@ -728,7 +728,7 @@ async fn import_export_with_planet_covers_validations_capacity_tax_and_roundtrip
     .unwrap_err();
     assert_eq!(lp_cap.code, "LaunchpadCapacityExceeded");
 
-    // Roundtrip via live RPC registry (`inventory_fitting_rpc` -> `pi_orbitals`):
+    // Roundtrip via live RPC registry (`pi_orbitals::RPCS` -> `handle_import_export_with_planet`):
     // import 3 of comm_a (by type_id) & export 4 of comm_b (merges into exp_existing_co_id)
     let bal_before = ctx.db.with_snapshot(|s| s.characters[&char_id].balance.0);
     let res = ctx
@@ -1132,7 +1132,7 @@ async fn import_export_planet_multi_stack_tax_skill_corp_payout_and_capacity_err
     let corp_bal_before = ctx
         .db
         .with_snapshot(|s| s.corporations[&poco_owner_corp_id].division_balance(1).0);
-    crate::services::inventory_fitting_rpc::handle_containers_ships_and_fitting(
+    dispatch_rpc(
         &ctx,
         &mut sess,
         Some(&poco_bound),

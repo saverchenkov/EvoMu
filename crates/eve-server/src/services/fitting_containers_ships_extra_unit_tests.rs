@@ -957,13 +957,13 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
 
     // 2. ImportExportWithPlanet validation + ByItemId + ByTypeId multi-stack + Export merge + Tax
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(0)], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(0)], &kw, None)
+            .await.unwrap_err().code,
         "PinNotFound"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(launchpad_pin_id), PyRep::None, PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(launchpad_pin_id), PyRep::None, PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "InvalidTransferArguments"
     );
 
@@ -1041,21 +1041,21 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
 
     // Storage pin fails InvalidPinTypeForLaunch
     assert_eq!(
-        handle_containers_ships_and_fitting(
-            &ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet",
+        ctx.dispatch_rpc(
+            &mut sess, "invbroker", None, "ImportExportWithPlanet",
             &[PyRep::Integer(orbital_id), PyRep::Integer(storage_pin_id), PyRep::Dict(vec![(PyRep::Integer(imp_by_item_id), PyRep::Integer(1))]), PyRep::None],
-            &kw,
-        ).await.unwrap().unwrap_err().code,
+            &kw, None,
+        ).await.unwrap_err().code,
         "InvalidPinTypeForLaunch"
     );
 
     // Import 1 unit ByTypeId first to verify positive transfer, then 30_000-unit overflow -> LaunchpadCapacityExceeded
     assert_eq!(
-        handle_containers_ships_and_fitting(
-            &ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet",
+        ctx.dispatch_rpc(
+            &mut sess, "invbroker", None, "ImportExportWithPlanet",
             &[PyRep::Integer(orbital_id), PyRep::Integer(launchpad_pin_id), PyRep::Dict(vec![(PyRep::Integer(996_001), PyRep::Integer(1))]), PyRep::None],
-            &kw,
-        ).await.unwrap().unwrap(),
+            &kw, None,
+        ).await.unwrap(),
         PyRep::None
     );
     let huge_stack = 890_099_i64;
@@ -1063,11 +1063,11 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
         snap.items.insert(huge_stack, mk_item(huge_stack, 996_001, char_id, orbital_id, InventoryFlag::Hangar, 30_000, false));
     });
     assert_eq!(
-        handle_containers_ships_and_fitting(
-            &ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet",
+        ctx.dispatch_rpc(
+            &mut sess, "invbroker", None, "ImportExportWithPlanet",
             &[PyRep::Integer(orbital_id), PyRep::Integer(launchpad_pin_id), PyRep::Dict(vec![(PyRep::Integer(huge_stack), PyRep::Integer(30_000))]), PyRep::None],
-            &kw,
-        ).await.unwrap().unwrap_err().code,
+            &kw, None,
+        ).await.unwrap_err().code,
         "LaunchpadCapacityExceeded"
     );
     ctx.db.with_mut_snapshot(|snap| { snap.items.remove(&huge_stack); });
@@ -1081,16 +1081,16 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
             .map(|i| i.quantity)
             .sum()
     });
-    let pi_ok = handle_containers_ships_and_fitting(
-        &ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet",
+    let pi_ok = ctx.dispatch_rpc(
+        &mut sess, "invbroker", None, "ImportExportWithPlanet",
         &[
             PyRep::Integer(orbital_id),
             PyRep::Integer(launchpad_pin_id),
             PyRep::Dict(vec![(PyRep::Integer(imp_by_item_id), PyRep::Integer(5))]),
             PyRep::Dict(vec![(PyRep::Integer(996_001), PyRep::Integer(20))]),
         ],
-        &kw,
-    ).await.unwrap().unwrap();
+        &kw, None,
+    ).await.unwrap();
     assert_eq!(pi_ok, PyRep::None);
 
     ctx.db.with_snapshot(|snap| {
@@ -1107,11 +1107,11 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
     });
 
     // Multi-stack ByTypeId import consuming across remaining hangar stacks
-    handle_containers_ships_and_fitting(
-        &ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet",
+    ctx.dispatch_rpc(
+        &mut sess, "invbroker", None, "ImportExportWithPlanet",
         &[PyRep::Integer(orbital_id), PyRep::Integer(launchpad_pin_id), PyRep::Dict(vec![(PyRep::Integer(996_001), PyRep::Integer(16))]), PyRep::None],
-        &kw,
-    ).await.unwrap().unwrap();
+        &kw, None,
+    ).await.unwrap();
     ctx.db.with_snapshot(|snap| {
         let net = crate::services::industry_pi::load_pi_network(snap, char_id, planet_id, 4);
         let pin = net.pins.iter().find(|p| p.pin_id == launchpad_pin_id).unwrap();
@@ -1497,33 +1497,33 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
         snap.items.insert(pi_small_item, mk_item(pi_small_item, 997_005, char_id, ship_id, InventoryFlag::Cargo, 2, false));
     });
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::String("bad".into()), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::String("bad".into()), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "InvalidTransferArguments"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::keyval([("bad", PyRep::Integer(1))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::keyval([("bad", PyRep::Integer(1))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "InvalidCommodity"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::keyval([("997005", PyRep::Integer(0))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::keyval([("997005", PyRep::Integer(0))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "InvalidCommodityQuantity"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(999_999), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(999_999), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "ColonyNotFound"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(0), PyRep::Integer(999_999), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(0), PyRep::Integer(999_999), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "ColonyNotFound"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(1))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "ColonyNotInCurrentSystem"
     );
     ctx.db.with_mut_snapshot(|snap| {
@@ -1536,48 +1536,48 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
     sess.solar_system_id = Some(30_000_144);
     ctx.sync_session(&mut sess);
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(pi_remote_item), PyRep::Integer(1))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(pi_remote_item), PyRep::Integer(1))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "ColocationRequired"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(pi_small_item), PyRep::Integer(10))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(pi_small_item), PyRep::Integer(10))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "InsufficientCommodityQuantity"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(10))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(10))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "InsufficientCommodityQuantity"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(999_999), PyRep::Integer(1))])], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(999_999), PyRep::Integer(1))])], &kw, None)
+            .await.unwrap_err().code,
         "InvalidCommodity"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(50))])], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(50))])], &kw, None)
+            .await.unwrap_err().code,
         "InsufficientCommoditiesForRouting"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(1_000_000_999), PyRep::Integer(1))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(1_000_000_999), PyRep::Integer(1))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "ItemNotFound"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_006), PyRep::Integer(1))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(997_006), PyRep::Integer(1))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "InvalidCommodity"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(3645), PyRep::Integer(1))]), PyRep::None], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(pin_id), PyRep::Dict(vec![(PyRep::Integer(3645), PyRep::Integer(1))]), PyRep::None], &kw, None)
+            .await.unwrap_err().code,
         "ItemNotFound"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(i64::from(i32::MAX) + 1))])], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(i64::from(i32::MAX) + 1))])], &kw, None)
+            .await.unwrap_err().code,
         "InvalidCommodityQuantity"
     );
     ctx.db.with_mut_snapshot(|snap| {
@@ -1593,13 +1593,13 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
         }
     });
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(100_000))])], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(100_000))])], &kw, None)
+            .await.unwrap_err().code,
         "CustomsOfficeCapacityExceeded"
     );
     assert_eq!(
-        handle_containers_ships_and_fitting(&ctx, &mut sess, None, "invbroker", "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(5_000))])], &kw)
-            .await.unwrap().unwrap_err().code,
+        ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_id), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(5_000))])], &kw, None)
+            .await.unwrap_err().code,
         "InsufficientFunds"
     );
 

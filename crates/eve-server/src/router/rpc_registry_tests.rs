@@ -746,7 +746,7 @@ fn track_2b_registry_registers_all_modules_without_duplicates() {
         ("services/pi_colonies.rs", 8),
         ("services/pi_orbital_registry.rs", 4),
         ("services/pi_orbitals_gm.rs", 9),
-        ("services/pi_orbitals.rs", 16),
+        ("services/pi_orbitals.rs", 17),
         ("services/market_orders_escrow.rs", 5),
         ("services/fitting_dogma_ops.rs", 10),
         ("services/fitting_mgr_service.rs", 22),

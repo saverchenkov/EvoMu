@@ -530,16 +530,6 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
         ("invbroker", "FitFitting", vec![PyRep::Integer(100_000_001)]),
         ("invbroker", "GetAssetWorth", vec![]),
         ("invbroker", "GetPriceForItems", vec![PyRep::List(vec![PyRep::Integer(100_000_001)])]),
-        (
-            "invbroker",
-            "ImportExportWithPlanet",
-            vec![
-                PyRep::Integer(poco_id),
-                PyRep::Integer(spaceport_pin_id),
-                PyRep::Dict(Vec::new()),
-                PyRep::Dict(vec![(PyRep::Integer(2268), PyRep::Integer(2))]),
-            ],
-        ),
         ("invbroker", "ListIncludingContainers", vec![PyRep::Integer(60_003_760)]),
         ("invbroker", "ListStationItems", vec![PyRep::Integer(60_003_760)]),
         ("invbroker", "ListStations", vec![]),
@@ -559,6 +549,28 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
         .expect("handler matched");
         assert!(res.is_ok(), "{svc}.{method} failed: {:?}", res);
     }
+
+    let pi_res = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "invbroker",
+            None,
+            "ImportExportWithPlanet",
+            &[
+                PyRep::Integer(poco_id),
+                PyRep::Integer(spaceport_pin_id),
+                PyRep::Dict(Vec::new()),
+                PyRep::Dict(vec![(PyRep::Integer(2268), PyRep::Integer(2))]),
+            ],
+            &kw,
+            None,
+        )
+        .await;
+    assert!(
+        pi_res.is_ok(),
+        "invbroker.ImportExportWithPlanet failed: {:?}",
+        pi_res
+    );
 
     let bound_cont = BoundObjectEntry {
         object_id: 880_103,

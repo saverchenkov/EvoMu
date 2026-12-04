@@ -584,6 +584,7 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("planetMgr", "colonies", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
     rpc_entry("planetMgr", "id", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
     rpc_entry("planetMgr", "planetID", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
+    rpc_entry("invbroker", "ImportExportWithPlanet", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
 ];
 
 pub fn handle_pi_orbitals(
@@ -595,6 +596,15 @@ pub fn handle_pi_orbitals(
     kwargs: &HashMap<String, PyRep>,
     bound_entry: Option<&crate::router::BoundObjectEntry>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    if (service, method) == ("invbroker", "ImportExportWithPlanet") {
+        return Some(handle_import_export_with_planet(
+            ctx,
+            session,
+            bound_entry,
+            args,
+            kwargs,
+        ));
+    }
     handle_pi_orbitals_fault(ctx, session, service, method, args, kwargs, bound_entry)
         .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
 }
