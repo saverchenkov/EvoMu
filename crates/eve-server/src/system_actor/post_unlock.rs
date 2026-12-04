@@ -163,8 +163,25 @@ pub(crate) struct DeferredTargetLockHookOp {
     pub target_id: BallId,
 }
 
+/// Post-commit callback emitted strictly after the snapshot transaction commits (`#1681`).
+pub(crate) type PostUnlockCommitCallback =
+    Box<dyn FnOnce(&Arc<WorldRepository>, Option<&SdeRegistry>) + Send>;
+
+/// Runtime-owned inversion trait implemented by upper-layer post-unlock snapshot ops (`#1681`).
+pub(crate) trait PostUnlockSnapOp: Send + std::fmt::Debug + std::any::Any {
+    /// Applies this operation inside the post-unlock snapshot transaction and queues any
+    /// post-commit ballpark operations or callbacks to run after the snapshot lock is released.
+    fn apply_in_snap(
+        &self,
+        snap: &mut eve_db::WorldStateSnapshot,
+        sde_opt: Option<&SdeRegistry>,
+        post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
+        post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
+    );
+}
+
 /// Ordered persistence or post-commit hook intent executed strictly in issue order (`W5`, `#1170`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum PostUnlockIntent {
     BeltAsteroidInsertIfAbsent(AsteroidRecord),
     BeltAsteroidUpsert(AsteroidRecord),
@@ -200,13 +217,7 @@ pub(crate) enum PostUnlockIntent {
     },
     RackHeatPersist(crate::services::tactical_module_mechanics::RackHeatPersistDbOp),
     OverheatModuleDamage(crate::services::tactical_module_mechanics::OverheatModuleDamageDbOp),
-    MobileDeployable(crate::services::mobile_deployables::MobileDeployableDbOp),
-    MobileExt(crate::services::mobile_deployables_ext::MobileExtDbOp),
-    AbyssalPylons(crate::services::pve_abyssal_pylons::AbyssalPylonsDbOp),
-    AbyssalRoomNpcDestroyed(crate::services::pve_special_sites_abyssal::AbyssalRoomNpcDestroyedDbOp),
-    BosonicDoomsdayRuntime(crate::services::doomsday_aoe_tick::BosonicDoomsdayRuntimeDbOp),
-    ProvingArenaTick(crate::services::pvp_filament_arena::ProvingArenaTickDbOp),
-    FobBallDamage(crate::services::fw_gameplay::fw_gameplay_insurgency::FobBallDamageDbOp),
+    CustomSnapOp(Box<dyn PostUnlockSnapOp>),
     WeaponEffectsCheckpoint(Box<super::weapon_effects::WeaponEffectsCheckpointOp>),
     DeactivationHook(DeferredDeactivationHookOp),
     CooldownDeactivation(Box<DeferredCooldownDeactOp>),
@@ -214,6 +225,20 @@ pub(crate) enum PostUnlockIntent {
 }
 
 impl PostUnlockIntent {
+    /// Wraps a service-owned snapshot operation in the runtime-owned trait object variant.
+    pub(crate) fn custom_snap_op<T: PostUnlockSnapOp + 'static>(op: T) -> Self {
+        Self::CustomSnapOp(Box::new(op))
+    }
+
+    /// Downcasts a `CustomSnapOp` intent to its concrete service op type for unit assertions.
+    #[cfg(test)]
+    pub(crate) fn downcast_custom_ref<T: PostUnlockSnapOp + 'static>(&self) -> Option<&T> {
+        match self {
+            Self::CustomSnapOp(op) => (&**op as &dyn std::any::Any).downcast_ref::<T>(),
+            _ => None,
+        }
+    }
+
     fn writes_db(&self) -> bool {
         !matches!(
             self,
@@ -236,7 +261,7 @@ pub(in crate::system_actor) enum WorkerEwarSyncOp {
 }
 
 /// Ordered queue item collected inside the solar-system actor before post-unlock DB flush (`#1170`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct PostUnlockOps {
     pub intents: Vec<PostUnlockIntent>,
     pub item_qty_deltas: Vec<(ItemId, i32)>,
@@ -288,6 +313,10 @@ impl PostUnlockOps {
         })
     }
     pub(crate) fn push(&mut self, intent: PostUnlockIntent) { self.intents.push(intent); }
+    /// Enqueues a service-owned snapshot operation via [`PostUnlockIntent::CustomSnapOp`].
+    pub(crate) fn push_custom_snap_op<T: PostUnlockSnapOp + 'static>(&mut self, op: T) {
+        self.intents.push(PostUnlockIntent::custom_snap_op(op));
+    }
     pub(crate) fn push_item_positions<I>(&mut self, updates: I)
     where
         I: IntoIterator<Item = (BallId, [f64; 3], SolarSystemId, Option<u64>)>,
@@ -1043,7 +1072,7 @@ fn apply_intent_in_snap(
     deferred_cooldown_hooks: &mut Vec<Box<DeferredCooldownDeactOp>>,
     deferred_lock_hooks: &mut Vec<DeferredTargetLockHookOp>,
     post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
-    post_commit_arena: &mut Vec<crate::services::pvp_filament_arena::ProvingArenaPostCommit>,
+    post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
 ) {
     match intent {
         PostUnlockIntent::BeltAsteroidInsertIfAbsent(record) => {
@@ -1134,9 +1163,7 @@ fn apply_intent_in_snap(
             snap.clear_ship_active_module_states(ship_id);
         }
         PostUnlockIntent::ClearShipCloakActivated(ship_id) => {
-            crate::services::mobile_deployables::write_deployable_state_snap(snap, |st| {
-                st.cloak_activated_unix.remove(&ship_id);
-            });
+            snap.deployable_state.cloak_activated_unix.remove(&ship_id);
         }
         PostUnlockIntent::AbortSafeLogoff { char_id } => {
             snap.sp6_lifecycle.as_inner_mut().safe_logoffs.remove(&char_id);
@@ -1156,35 +1183,8 @@ fn apply_intent_in_snap(
         PostUnlockIntent::OverheatModuleDamage(op) => {
             crate::services::tactical_module_mechanics::apply_overheat_module_damage_in_snap(snap, &op);
         }
-        PostUnlockIntent::MobileDeployable(op) => {
-            if let Some(effect) = crate::services::mobile_deployables::apply_mobile_deployable_in_snap(snap, sde_opt, &op) {
-                post_commit_bp_ops.push(effect);
-            }
-        }
-        PostUnlockIntent::MobileExt(op) => {
-            crate::services::mobile_deployables_ext::apply_mobile_ext_in_snap(snap, sde_opt, &op);
-        }
-        PostUnlockIntent::AbyssalPylons(op) => {
-            post_commit_bp_ops.extend(
-                crate::services::pve_abyssal_pylons::apply_abyssal_pylons_in_snap(snap, sde_opt, &op),
-            );
-        }
-        PostUnlockIntent::AbyssalRoomNpcDestroyed(op) => {
-            crate::services::pve_special_sites_abyssal::apply_abyssal_room_npc_destroyed_in_snap(snap, &op);
-        }
-        PostUnlockIntent::BosonicDoomsdayRuntime(op) => {
-            crate::services::doomsday_aoe_tick::apply_bosonic_doomsday_runtime_in_snap(snap, &op);
-        }
-        PostUnlockIntent::ProvingArenaTick(op) => {
-            let (effects, pc_opt) =
-                crate::services::pvp_filament_arena::apply_proving_arena_tick_in_snap(snap, sde_opt, &op);
-            post_commit_bp_ops.extend(effects);
-            if let Some(pc) = pc_opt {
-                post_commit_arena.push(pc);
-            }
-        }
-        PostUnlockIntent::FobBallDamage(op) => {
-            crate::services::fw_gameplay::fw_gameplay_insurgency::apply_fob_ball_damage_in_snap(snap, &op);
+        PostUnlockIntent::CustomSnapOp(op) => {
+            op.apply_in_snap(snap, sde_opt, post_commit_bp_ops, post_commit_callbacks);
         }
         PostUnlockIntent::WeaponEffectsCheckpoint(op) => {
             sqlite_weapon_effects.push(op);
@@ -1453,7 +1453,7 @@ fn execute_post_unlock_ops_inner(
     let mut sqlite_checkpoints: CheckpointBatch = Vec::new();
     let mut sqlite_weapon_effects: WeaponEffectsCheckpointBatch = Vec::new();
     let mut post_commit_bp_ops: Vec<PostCommitBallparkOp> = Vec::new();
-    let mut post_commit_arena = Vec::new();
+    let mut post_commit_callbacks: Vec<PostUnlockCommitCallback> = Vec::new();
     let mut tx_committed = false;
     let mut any_weapon_effects_persisted = false;
 
@@ -1491,7 +1491,7 @@ fn execute_post_unlock_ops_inner(
             let mut tx_checkpoints = Vec::new();
             let mut tx_weapon_effects = Vec::new();
             let mut tx_bp_ops = Vec::new();
-            let mut tx_arena = Vec::new();
+            let mut tx_callbacks = Vec::new();
             let mut intents_cell = Some(ops.intents);
             match db.tx("system_actor_post_unlock", |wtx| {
                 if let Some(intents) = intents_cell.take() {
@@ -1507,7 +1507,7 @@ fn execute_post_unlock_ops_inner(
                             &mut tx_cooldown_hooks,
                             &mut tx_lock_hooks,
                             &mut tx_bp_ops,
-                            &mut tx_arena,
+                            &mut tx_callbacks,
                         );
                     }
                 }
@@ -1526,7 +1526,7 @@ fn execute_post_unlock_ops_inner(
                     deferred_cooldown_hooks = tx_cooldown_hooks;
                     deferred_lock_hooks = tx_lock_hooks;
                     post_commit_bp_ops = tx_bp_ops;
-                    post_commit_arena = tx_arena;
+                    post_commit_callbacks = tx_callbacks;
                 }
                 Err(err) => {
                     super::weapon_effects::mark_flush_coords_retry_needed(&pending_we_coords);
@@ -1586,8 +1586,8 @@ fn execute_post_unlock_ops_inner(
             rt_handle,
         );
         if let Some(db_arc) = db_arc_opt {
-            for pc in post_commit_arena {
-                crate::services::pvp_filament_arena::emit_proving_arena_post_commit(db_arc, sde_opt, None, None, pc);
+            for cb in post_commit_callbacks {
+                cb(db_arc, sde_opt);
             }
         }
         if !deferred_deact_hooks.is_empty() {

@@ -1558,21 +1558,21 @@ async fn track_1d_bf04_post_commit_no_drop_static_loot_and_noncombat_corpse() {
     let held = hold_db_writer(&ctx.db);
     let mut ops = PostUnlockOps::default();
     for i in 0..N_DEPOTS {
-        ops.push(PostUnlockIntent::MobileDeployable(MobileDeployableDbOp::DepotDestroyed {
+        ops.push_custom_snap_op(MobileDeployableDbOp::DepotDestroyed {
             solar_system_id: SYS_ID,
             ball_id: base_depot + i,
             owner_id: CHAR_ID,
             pos_arr: [1_000.0 + (i as f64) * 10.0, 0.0, 0.0],
             now_unix: now,
-        }));
+        });
     }
-    ops.push(PostUnlockIntent::AbyssalPylons(AbyssalPylonsDbOp::PodBoundaryDestroyed {
+    ops.push_custom_snap_op(AbyssalPylonsDbOp::PodBoundaryDestroyed {
         solar_system_id: SYS_ID,
         ball_id: pod_id,
         b_pos: [500.0, 0.0, 0.0],
         owner_hint: CHAR_ID,
         now_unix: now,
-    }));
+    });
     send_in_flight(&sys, &ctx, ops);
 
     release_writer(held);
@@ -2146,8 +2146,8 @@ async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_w
                     Some((&mut st.post_unlock_shadows.observatory_pings_done, next_seq)),
                     &mut ops,
                 );
-                let ping_steps: Vec<_> = ops.intents.iter().filter(|i| matches!(i, PostUnlockIntent::MobileExt(MobileExtDbOp::ObservatoryStep { .. }))).collect();
-                let sweeps = ops.intents.iter().filter(|i| matches!(i, PostUnlockIntent::MobileDeployable(MobileDeployableDbOp::SweepExpired { expired_ids }) if expired_ids.contains(&obs_pre_id))).count();
+                let ping_steps: Vec<_> = ops.intents.iter().filter(|i| matches!(i.downcast_custom_ref::<MobileExtDbOp>(), Some(MobileExtDbOp::ObservatoryStep { .. }))).collect();
+                let sweeps = ops.intents.iter().filter(|i| matches!(i.downcast_custom_ref::<MobileDeployableDbOp>(), Some(MobileDeployableDbOp::SweepExpired { expired_ids }) if expired_ids.contains(&obs_pre_id))).count();
                 assert_eq!(ping_steps.len(), usize::from(expect_ping), "unexpected ObservatoryStep count at ts={ts}");
                 assert_eq!(sweeps, usize::from(expect_sweep), "unexpected SweepExpired count at ts={ts}");
                 assert_eq!(st.post_unlock_shadows.observatory_pings_done.get(&obs_pre_id).copied(), Some((2, cur_seq_pre)), "obs_ping_shadow must survive SweepExpired queuing until commit");
@@ -2387,15 +2387,13 @@ async fn track_4d2_shutdown_with_queued_post_commit_ballpark_op_completes_prompt
 
     let held = hold_db_writer(&ctx.db);
     let mut ops = PostUnlockOps::default();
-    ops.push(PostUnlockIntent::AbyssalPylons(
-        AbyssalPylonsDbOp::PodBoundaryDestroyed {
-            solar_system_id: SYS_ID,
-            ball_id: pod_id,
-            b_pos: [500.0, 0.0, 0.0],
-            owner_hint: CHAR_ID,
-            now_unix: now,
-        },
-    ));
+    ops.push_custom_snap_op(AbyssalPylonsDbOp::PodBoundaryDestroyed {
+        solar_system_id: SYS_ID,
+        ball_id: pod_id,
+        b_pos: [500.0, 0.0, 0.0],
+        owner_hint: CHAR_ID,
+        now_unix: now,
+    });
     send_in_flight(&sys, &ctx, ops);
     wait_until("worker in flight", || sys.has_in_flight_post_unlock()).await;
 

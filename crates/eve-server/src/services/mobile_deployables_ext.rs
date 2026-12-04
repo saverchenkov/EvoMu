@@ -16,8 +16,8 @@ use crate::services::mobile_deployables::{
     MMJU_SPOOL_TIME_SECS, MTU_LIFETIME_SECS, TYPE_COVERT_MOBILE_CYNO_BEACON,
 };
 use crate::system_actor::post_unlock::{
-    execute_post_unlock_ops_for_standalone, DeferredDeactivationHookOp, PostUnlockIntent,
-    PostUnlockOps,
+    execute_post_unlock_ops_for_standalone, DeferredDeactivationHookOp, PostCommitBallparkOp,
+    PostUnlockCommitCallback, PostUnlockIntent, PostUnlockOps, PostUnlockSnapOp,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldStateSnapshot};
 use eve_destiny::MovementMode;
@@ -711,6 +711,18 @@ pub(crate) fn apply_mobile_ext_in_snap(
     }
 }
 
+impl PostUnlockSnapOp for MobileExtDbOp {
+    fn apply_in_snap(
+        &self,
+        snap: &mut WorldStateSnapshot,
+        sde_opt: Option<&SdeRegistry>,
+        _post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
+        _post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
+    ) {
+        apply_mobile_ext_in_snap(snap, sde_opt, self);
+    }
+}
+
 /// Runs BEFORE the expiry sweep in `step_mobile_deployables_in_actor` so final boundary pings/cycles execute cleanly.
 /// Standalone/test wrapper that executes collected post-unlock ops immediately (`assert_no_actor_locks_before_db_tx`).
 #[allow(clippy::too_many_arguments)]
@@ -924,12 +936,12 @@ fn step_mmju_spools_in_actor_collecting(
             jumped_positions.push((entry.ship_id, new_pos.to_array()));
         }
     }
-    post_unlock.push(PostUnlockIntent::MobileExt(MobileExtDbOp::MmjuComplete {
+    post_unlock.push_custom_snap_op(MobileExtDbOp::MmjuComplete {
         solar_system_id,
         now_unix,
         due_ship_ids,
         jumped_positions,
-    }));
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1150,13 +1162,13 @@ fn step_observatories_in_actor_collecting(
         }
     }
 
-    post_unlock.push(PostUnlockIntent::MobileExt(MobileExtDbOp::ObservatoryStep {
+    post_unlock.push_custom_snap_op(MobileExtDbOp::ObservatoryStep {
         now_unix,
         updated_obs,
         decloaked_ships,
         cleared_active_modules,
         notices,
-    }));
+    });
 }
 
 fn step_siphons_collecting(
@@ -1191,11 +1203,11 @@ fn step_siphons_collecting(
         })
     });
     if has_due_siphon {
-        post_unlock.push(PostUnlockIntent::MobileExt(MobileExtDbOp::StepSiphons {
+        post_unlock.push_custom_snap_op(MobileExtDbOp::StepSiphons {
             solar_system_id,
             only_unit_id,
             now_unix,
-        }));
+        });
     }
 }
 

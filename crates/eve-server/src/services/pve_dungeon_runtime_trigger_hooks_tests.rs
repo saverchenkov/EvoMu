@@ -4212,7 +4212,7 @@ async fn own_diff_p1_10_and_11_mtu_tractor_and_scoop_cannot_touch_dungeon_contai
         step_mobile_deployables_in_actor_collecting, write_deployable_state, MobileDeployableDbOp,
         CATEGORY_DEPLOYABLE, GROUP_MOBILE_TRACTOR, TYPE_MTU_STANDARD,
     };
-    use crate::system_actor::post_unlock::{PostUnlockIntent, PostUnlockOps};
+    use crate::system_actor::post_unlock::PostUnlockOps;
 
     let mut sde = build_hooks_test_sde();
     let tractor_type = mk_inv_type(650_001, 650, 7, "Small Tractor Beam I", 5.0, 0.0, None, &[(54, 20_000.0)]);
@@ -4296,8 +4296,8 @@ async fn own_diff_p1_10_and_11_mtu_tractor_and_scoop_cannot_touch_dungeon_contai
         assert_eq!(bp.balls[&cont_448].position, DVec3::new(r_pos[0] + 5_000.0, 0.0, 0.0));
         ops.intents
     }).await;
-    assert!(intents.iter().any(|i| matches!(i, PostUnlockIntent::MobileDeployable(MobileDeployableDbOp::LootMtuCargo { target_id, .. }) if *target_id == player_can)));
-    assert!(!intents.iter().any(|i| matches!(i, PostUnlockIntent::MobileDeployable(MobileDeployableDbOp::LootMtuCargo { target_id, .. } | MobileDeployableDbOp::UpdateMtuTargetPosition { target_id, .. }) if [cont_23, cont_340, cont_448, cont_16757].contains(target_id))));
+    assert!(intents.iter().any(|i| matches!(i.downcast_custom_ref::<MobileDeployableDbOp>(), Some(MobileDeployableDbOp::LootMtuCargo { target_id, .. }) if *target_id == player_can)));
+    assert!(!intents.iter().any(|i| matches!(i.downcast_custom_ref::<MobileDeployableDbOp>(), Some(MobileDeployableDbOp::LootMtuCargo { target_id, .. } | MobileDeployableDbOp::UpdateMtuTargetPosition { target_id, .. }) if [cont_23, cont_340, cont_448, cont_16757].contains(target_id))));
 
     // Defensive DB-op guard + Tractor Beam precheck + net cargo anti-recycle invariant:
     ctx.db.with_mut_snapshot(|s| {

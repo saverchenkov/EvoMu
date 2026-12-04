@@ -9,7 +9,8 @@ use crate::rng::splitmix64_next;
 use crate::router::ServerContext;
 use crate::services::tactical_modules::is_combatant_ship_or_entity_ball;
 use crate::system_actor::post_unlock::{
-    execute_post_unlock_ops_for_standalone, PostUnlockIntent, PostUnlockOps,
+    execute_post_unlock_ops_for_standalone, PostCommitBallparkOp, PostUnlockCommitCallback,
+    PostUnlockOps, PostUnlockSnapOp,
 };
 use eve_db::WorldStateSnapshot;
 use eve_destiny::{BallId, DVec3, DamageVector};
@@ -201,6 +202,18 @@ pub(crate) fn apply_bosonic_doomsday_runtime_in_snap(
         .retain(|sup| sup.sys_id != op.sys_id || op.now_unix < sup.suppressed_until_unix);
 }
 
+impl PostUnlockSnapOp for BosonicDoomsdayRuntimeDbOp {
+    fn apply_in_snap(
+        &self,
+        snap: &mut WorldStateSnapshot,
+        _sde_opt: Option<&eve_sde::SdeRegistry>,
+        _post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
+        _post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
+    ) {
+        apply_bosonic_doomsday_runtime_in_snap(snap, self);
+    }
+}
+
 /// Synchronously reconciles Titan superweapon self-immobility and GTFO 60s warp-drive
 /// suppression inside the `system_actor` ballpark tick, collecting runtime DB updates into `post_unlock` (`#1170`).
 #[allow(clippy::too_many_arguments)]
@@ -329,9 +342,7 @@ pub(crate) fn step_bosonic_doomsday_in_ballpark_collecting(
     }
 
     if needs_db_prune {
-        post_unlock.push(PostUnlockIntent::BosonicDoomsdayRuntime(
-            BosonicDoomsdayRuntimeDbOp { sys_id, now_unix },
-        ));
+        post_unlock.push_custom_snap_op(BosonicDoomsdayRuntimeDbOp { sys_id, now_unix });
     }
 }
 
