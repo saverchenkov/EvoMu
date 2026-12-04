@@ -180,6 +180,7 @@ pub mod type_ids {
     pub const ASSET_SAFETY_WRAP: TypeId = 60;
     pub const CAPSULE: TypeId = 670;
     pub const PLASTIC_WRAP: TypeId = 3468;
+    pub const SOVEREIGNTY_HUB: TypeId = 32_458;
     pub const CAPSULE_AURORAL: TypeId = 33328;
 
     /// Returns `true` when `type_id` is a standard or Auroral pod capsule.
@@ -1185,6 +1186,10 @@ mod tests {
         assert_eq!(
             sde.get_type(type_ids::PLASTIC_WRAP).unwrap().name,
             "Plastic Wrap"
+        );
+        assert_eq!(
+            sde.get_type(type_ids::SOVEREIGNTY_HUB).unwrap().name,
+            "Sovereignty Hub"
         );
         assert_eq!(
             sde.get_type(type_ids::CAPSULE_AURORAL).unwrap().name,

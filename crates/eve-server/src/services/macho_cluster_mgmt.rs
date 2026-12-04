@@ -1834,10 +1834,9 @@ fn handle_session_attribute_update(
     })?;
 
     if let Some((cid, corp_id, alliance_id, corp_role)) = remote_corp_sync {
-        crate::services::fleet_social::fleet_social_persistence::with_social_state(ctx, |s| {
-            s.forced_session_corp_sync
-                .insert(cid, (corp_id, alliance_id, corp_role));
-        });
+        let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+        s.forced_session_corp_sync
+            .insert(cid, (corp_id, alliance_id, corp_role));
     }
 
     if is_caller {

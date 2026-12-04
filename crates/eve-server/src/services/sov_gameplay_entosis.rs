@@ -67,33 +67,9 @@ mod sov_gameplay_entosis_capture;
 pub use sov_gameplay_entosis_capture::register_entosis_capture_target;
 use sov_gameplay_entosis_capture::tick_entosis_captures;
 
-/// Computes daily Sovereignty Hub vulnerability duration `18h / ADM` (`3h` at ADM 6.0 up to `18h` at ADM 1.0).
-pub fn compute_adm_vulnerability_seconds(adm: f64) -> u64 {
-    let clamped = adm.clamp(1.0, 6.0);
-    ((18.0 * 3_600.0) / clamped).round() as u64
-}
-
-/// Applies ADM-scaled vulnerability window `(start_sec, end_sec)` around `center_hour_utc` when
-/// `structureVulnerability.UpdateReinforceTimesFromClient` targets a Sovereignty Hub.
-pub fn apply_adm_scaled_vulnerability_window_in_snap(
-    snap: &mut WorldStateSnapshot,
-    hub_id: i64,
-    center_hour_utc: u32,
-) -> Option<(u64, u64)> {
-    let sys_id = snap.structures.get(&hub_id)?.solar_system_id;
-    let adm = adm_for_system(snap, sys_id);
-    let dur = compute_adm_vulnerability_seconds(adm);
-    let center_sec = u64::from(center_hour_utc % 24) * 3_600;
-    let half = dur / 2;
-    let start_sec = (center_sec + 86_400 - (half % 86_400)) % 86_400;
-    let end_sec = (start_sec + dur) % 86_400;
-    snap.sov_runtime
-        .adm_vulnerability_windows
-        .insert(hub_id, (start_sec, end_sec));
-    snap.structure_vulnerability_windows
-        .insert(hub_id, (start_sec, end_sec));
-    Some((start_sec, end_sec))
-}
+pub use crate::services::serverops_cluster::{
+    apply_adm_scaled_vulnerability_window_in_snap, compute_adm_vulnerability_seconds,
+};
 
 /// Checks whether a Sovereignty Hub is currently inside its configured vulnerability window,
 /// properly handling daily windows that wrap across midnight UTC (`start_sec > end_sec`).
