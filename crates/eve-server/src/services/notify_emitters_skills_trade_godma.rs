@@ -446,6 +446,49 @@ pub fn emit_nes_intro_state_changed(ctx: &ServerContext, char_id: i64, new_state
 pub use crate::services::crate_loot_service::handle_crate_service;
 
 
+/// R&D agent prerequisite skill type IDs shared by datacore resolution and agent access checks.
+pub const SKILL_SCIENCE: TypeId = 3402;
+pub const SKILL_RESEARCH_PROJECT_MANAGEMENT: TypeId = 12179;
+
+/// Resolves the group-333 Datacore `TypeId` matching a group-270 R&D science field skill via SDE
+/// dogma attribute `182` (`requiredSkill1`). Returns `None` for non-research skills and for science
+/// skills that have no corresponding Datacore in the V24 SDE (`feat:pve.datacore-purchase`).
+pub fn resolve_datacore_for_research_skill(
+    sde: &eve_sde::SdeRegistry,
+    research_type_id: TypeId,
+) -> Option<TypeId> {
+    if research_type_id == SKILL_SCIENCE || research_type_id == SKILL_RESEARCH_PROJECT_MANAGEMENT {
+        return None;
+    }
+    if !sde
+        .types
+        .get(&research_type_id)
+        .is_some_and(|t| t.group_id == eve_sde::classification::group_ids::SCIENCE)
+    {
+        return None;
+    }
+    sde.types
+        .values()
+        .filter(|t| {
+            t.group_id == eve_sde::classification::group_ids::DATACORES
+                && t.published
+                && t.default_attributes
+                    .get(&182)
+                    .is_some_and(|&req_sk| req_sk as u32 == research_type_id)
+        })
+        .min_by_key(|t| t.type_id)
+        .map(|t| t.type_id)
+}
+
+/// Returns the maximum whole number of datacores purchasable at `100` RP each from `total_rp`.
+pub fn max_affordable_datacores(total_rp: f64) -> i32 {
+    if total_rp <= 0.0 {
+        0
+    } else {
+        (total_rp / 100.0).floor() as i32
+    }
+}
+
 /// Extracted R&D agent datacore purchase handler (action `14`), emitting `OnDatacoreBought(charID, agentID, balance)`.
 // parity: notify:OnDatacoreBought
 pub fn handle_rnd_buy_datacores(
@@ -496,7 +539,7 @@ pub fn handle_rnd_buy_datacores(
                 format!("No active R&D research with agent {agent_id}"),
             ));
         };
-        let Some(dc_type_id) = super::pve_ess_reserve_banks::resolve_datacore_for_research_skill(
+        let Some(dc_type_id) = resolve_datacore_for_research_skill(
             &ctx.sde,
             entry.research_type_id,
         ) else {
@@ -507,7 +550,7 @@ pub fn handle_rnd_buy_datacores(
         };
         let elapsed_days = (now_unix.saturating_sub(entry.started_unix) as f64) / 86_400.0;
         let total_rp = entry.initial_points + entry.points_per_day * elapsed_days;
-        let max_offered = super::pve_ess_reserve_banks::max_affordable_datacores(total_rp);
+        let max_offered = max_affordable_datacores(total_rp);
         let rp_cost = 100.0 * (qty as f64);
         if qty > max_offered || total_rp + 1e-6 < rp_cost {
             return Err(err(
@@ -656,9 +699,6 @@ pub fn emit_sell_repackage_errors(
 
 pub use crate::services::fitting_module_online::{
     handle_dogma_set_module_online, handle_dogma_take_module_offline,
-};
-pub(crate) use crate::services::fitting_module_online::{
-    commit_dogma_take_module_offline, prepare_dogma_take_module_offline,
 };
 
 /// Emits `OnGodmaEffectInfo` for a module activation event.

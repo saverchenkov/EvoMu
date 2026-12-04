@@ -15,7 +15,9 @@ use eve_proto::{BridgeRpcError, DBRowDescriptor, ItemQty, PyRep};
 use eve_sde::TypeId;
 use std::collections::{HashMap, HashSet};
 
-pub use crate::world_seeder::{round_to_4_sig_figs, PLEX_TYPE_ID, SLEEPER_BLUE_LOOT_ORDERS};
+pub use crate::world_seeder::{
+    round_to_4_sig_fig_price, round_to_4_sig_figs, PLEX_TYPE_ID, SLEEPER_BLUE_LOOT_ORDERS,
+};
 pub(crate) use crate::world_seeder::{
     has_expired_orders, is_order_expired, is_permanent_npc_sleeper_buy_order, sweep_expired_orders,
     sweep_expired_orders_filtered,
@@ -83,14 +85,6 @@ pub fn is_valid_4_sig_fig_price(price_isk: f64) -> bool {
     let mut rem = cents;
     while rem > 0 && rem % 10 == 0 { rem /= 10; }
     rem <= 9_999
-}
-
-/// Alias for [`round_to_4_sig_figs`] clamping non-positive inputs to `0.01` ISK.
-pub fn round_to_4_sig_fig_price(price_isk: f64) -> f64 {
-    if !price_isk.is_finite() || price_isk <= 0.0 {
-        return 0.01;
-    }
-    round_to_4_sig_figs(price_isk)
 }
 
 /// Max jump distance allowed by remote market skills (`Procurement` `16594`, `Marketing` `16598`,

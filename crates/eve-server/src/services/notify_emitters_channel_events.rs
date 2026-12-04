@@ -238,9 +238,9 @@ pub fn dispatch_dungeon_trigger_notify_actions(
     char_id: i64,
     dungeon_id: i64,
     obj_ball_ids: &[i64],
-    actions: Vec<crate::services::pve_dungeon_runtime::DungeonTriggerAction>,
+    actions: Vec<eve_db::DungeonTriggerAction>,
 ) {
-    use crate::services::pve_dungeon_runtime::DungeonTriggerAction;
+    use eve_db::DungeonTriggerAction;
     for act in actions {
         match act {
             DungeonTriggerAction::CameraInterest { item_id, speed_bits, duration_bits } => {
