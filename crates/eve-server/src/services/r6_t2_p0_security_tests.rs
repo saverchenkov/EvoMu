@@ -560,7 +560,20 @@ async fn r6_t2_05_issue_374_inventory_flag_validation() {
 async fn r6_t2_06_issue_375_sov_hub_save_upgrade_configuration_roles_and_split() {
     let ctx = test_ctx();
     let (corp_id, char_id, aid, hub_id) = (98_000_001_i64, 90_000_002_i64, 99_600_001_i64, 79_600_001_i64);
-    let sys_id = ctx.sde.solar_systems.values().find(|s| s.security_status < 0.0).unwrap().solar_system_id;
+    // Select a deterministic standard k-space nullsec system (excluding Zarzakh, Pochven, wormholes, and abyssal).
+    let sys_id = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| {
+            s.security_status < 0.0
+                && s.solar_system_id < 31_000_000
+                && s.solar_system_id != 30_100_000
+                && s.region_id != 10_000_070
+        })
+        .map(|s| s.solar_system_id)
+        .min()
+        .unwrap();
     let kw = HashMap::new();
     let (div2_upg, sag1_stack) = (88_600_001_i64, 88_600_002_i64);
 

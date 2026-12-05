@@ -225,7 +225,7 @@ fn test_cosmic_site_timers_designated_ice_and_gas_resolution() {
     let ice_sys = sde
         .solar_systems
         .values()
-        .find(|sys| {
+        .filter(|sys| {
             is_designated_ice_system(sys.solar_system_id)
                 && sde
                     .regions
@@ -233,6 +233,7 @@ fn test_cosmic_site_timers_designated_ice_and_gas_resolution() {
                     .is_some_and(|r| ICE_BELT_SITES[0].region_names.contains(&r.name.as_str()))
         })
         .map(|s| s.solar_system_id)
+        .min()
         .unwrap_or(30_000_156);
     let ice_res = resolve_regional_ice_belt(&sde, ice_sys);
     assert!(ice_res.is_some());
@@ -604,8 +605,14 @@ async fn mining_sites_handle_unknown_none_and_save_upgrade_config_kill_mutants()
     let null_sys_id = sde
         .solar_systems
         .values()
-        .find(|s| s.security_status < -0.1 && s.region_id != 10_000_070 && s.solar_system_id < 31_000_000)
+        .filter(|s| {
+            s.security_status < -0.1
+                && s.region_id != 10_000_070
+                && s.solar_system_id < 31_000_000
+                && s.solar_system_id != 30_100_000
+        })
         .map(|s| s.solar_system_id)
+        .min()
         .expect("null-sec system");
     let char_id = 90_710_001_i64;
     let corp_id = 98_710_001_i64;
@@ -881,14 +888,18 @@ async fn wal_error_rollback_and_sov_prospecting_deposit_respawn_lifecycle() {
         let gas_sys_id = GAS_SITES
             .first()
             .and_then(|def| {
-                ctx.sde.solar_systems.values().find(|sys| {
-                    def.band.matches_system(sys)
-                        && ctx
-                            .sde
-                            .regions
-                            .get(&sys.region_id)
-                            .is_some_and(|r| def.region_names.contains(&r.name.as_str()))
-                })
+                ctx.sde
+                    .solar_systems
+                    .values()
+                    .filter(|sys| {
+                        def.band.matches_system(sys)
+                            && ctx
+                                .sde
+                                .regions
+                                .get(&sys.region_id)
+                                .is_some_and(|r| def.region_names.contains(&r.name.as_str()))
+                    })
+                    .min_by_key(|sys| sys.solar_system_id)
             })
             .map(|s| s.solar_system_id);
         if let Some(gsid) = gas_sys_id {
