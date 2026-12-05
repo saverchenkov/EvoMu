@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::{
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{
     auth_session, test_ctx, PyRepTestExt,
 };
-use crate::services::client_login::{
+use eve_server::services::client_login::{
     alert_registry_sizes, delivered_bean_count, handle, ALERT_REGISTRY_CAP,
 };
 use eve_machonet::{service_roles, SessionState};
@@ -443,7 +443,7 @@ async fn cohorts_lock_types_population_cap_portrait_station_and_skill_handlers()
     );
 
     // Seed an offered load slot and verify GetCharacterLoadSlot + MoveCharacterToNewSystem
-    crate::services::cluster_macho_misc_services::with_misc_state(&ctx, |st| {
+    eve_server::services::cluster_macho_misc_services::with_misc_state(&ctx, |st| {
         st.system_population_caps.insert(30_000_142, 0);
     });
     let slot_dict = login_ok(
@@ -472,10 +472,10 @@ async fn cohorts_lock_types_population_cap_portrait_station_and_skill_handlers()
         "SystemNotOffered"
     );
 
-    crate::services::cluster_macho_misc_services::with_misc_state(&ctx, |st| {
+    eve_server::services::cluster_macho_misc_services::with_misc_state(&ctx, |st| {
         st.offered_load_slots.insert(
             cid,
-            crate::services::cluster_macho_misc_services::OfferedLoadSlot {
+            eve_server::services::cluster_macho_misc_services::OfferedLoadSlot {
                 slot_key: "valid-slot-123".into(),
                 original_system_id: 30_000_142,
                 offered_system_ids: vec![30_000_144],

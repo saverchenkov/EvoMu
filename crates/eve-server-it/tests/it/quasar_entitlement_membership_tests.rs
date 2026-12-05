@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::quasar_gateway::{
+use eve_server::services::quasar_entitlement_membership::*;
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
     STATUS_OK, STATUS_PRECONDITION_FAILED,
 };
@@ -347,7 +347,3 @@ fn get_character_membership_honors_role_assignments_titles_stasis_and_isolates_c
     // Non-self caller's ROLE_DIRECTOR session mask never leaks onto plain target character
     assert_eq!(query_title(&caller_dir, c_plain, now), (corp_id as u64, "Member".into()));
 }
-
-#[cfg(test)]
-#[path = "quasar_entitlement_membership_extra_unit_tests.rs"]
-mod quasar_entitlement_membership_extra_unit_tests;

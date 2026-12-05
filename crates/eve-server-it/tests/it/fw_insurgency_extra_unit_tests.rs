@@ -2,10 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::mining_sites;
-use crate::services::sov_fw_insurgency::fw_insurgency::handle_hub_and_scan;
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{auth_session, test_ctx};
+use eve_server::services::mining_sites;
+use eve_server::services::sov_fw_insurgency::fw_insurgency::handle_hub_and_scan;
 use eve_db::{
     AllianceRecord, AsteroidRecord, CorporationRecord, CosmicAnomalyRecord, CosmicSignatureRecord,
     InventoryFlag, InventoryItemRecord, SystemDynamicState, UpwellStructureRecord,

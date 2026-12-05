@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{
+use eve_server::services::client_login::*;
+use crate::service_test_fixtures::{
     auth_session, test_ctx, PyRepTestExt,
 };
 use eve_db::{IskCents, MarketOrderRecord};
@@ -406,7 +406,7 @@ async fn login_config_cohorts_population_cap_portrait_and_skills() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_login_state_backed_hollow_arm_remediations() {
-    use crate::services::account_services;
+    use eve_server::services::account_services;
 
     let ctx = test_ctx();
     let mut sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
@@ -569,7 +569,3 @@ async fn client_login_state_backed_hollow_arm_remediations() {
         PyRep::Integer(4)
     );
 }
-
-#[cfg(test)]
-#[path = "client_login_extra_unit_tests.rs"]
-mod client_login_extra_unit_tests;

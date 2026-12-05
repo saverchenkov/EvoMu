@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::{BoundObjectEntry, ServerContext};
-use crate::services::account_services::account_services_tests::PyRepTestExt;
-use crate::services::industry_pi::pi_orbitals::*;
+use eve_server::router::{BoundObjectEntry, ServerContext};
+use crate::service_test_fixtures::PyRepTestExt;
+use eve_server::services::industry_pi::pi_orbitals::*;
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, PlanetaryColonyRecord, VirtualServerClock,
     WorldRepository,
@@ -37,17 +37,16 @@ fn char_sess(char_id: i64, sys_id: u32) -> SessionState {
 }
 
 fn make_bound(char_id: i64, planet_id: i64) -> BoundObjectEntry {
-    BoundObjectEntry {
-        bound_id: 1,
-        session_id: 1,
-        user_id: 1,
-        character_id: char_id,
-        service: "planetMgr".into(),
-        object_id: planet_id,
-        oid_str: "N=1:1".into(),
-        ref_id: 1,
-        is_simulated_stub: false,
-    }
+    BoundObjectEntry::new(
+        1,
+        1,
+        1,
+        char_id,
+        "planetMgr".into(),
+        planet_id,
+        "N=1:1".into(),
+        1,
+    )
 }
 
 fn call_pi(

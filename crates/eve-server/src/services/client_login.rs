@@ -1156,6 +1156,3 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("skillMgr2", "GetFreeSkillPoints", RpcDispatchHandler::Async(handle)),
     rpc_entry("operationsManager", "can_character_play_the_tutorial", RpcDispatchHandler::Async(handle)),
 ];
-
-#[cfg(test)] #[path = "client_login_tests.rs"] mod client_login_tests;
-

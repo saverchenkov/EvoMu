@@ -981,7 +981,3 @@ fn extractor_head_mutations_reject_non_ecu_and_settle_before_head_change() {
         "cycle 2 (~5 heads) must vastly exceed cycle 1 ({settled_one_head}) while total ({after_two_cycles}) must not retroactively multiply cycle 1"
     );
 }
-
-#[cfg(test)]
-#[path = "pi_colonies_extra_unit_tests.rs"]
-mod extra_unit_tests;

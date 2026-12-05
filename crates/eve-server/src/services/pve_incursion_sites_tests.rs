@@ -695,10 +695,6 @@ async fn incursion_update_lp_log_validates_args_and_avoids_spurious_writes() {
     assert_eq!(ctx.db.tx_commit_count(), commits_after);
 }
 
-#[cfg(test)]
-#[path = "pve_incursion_sites_extra_unit_tests.rs"]
-mod pve_incursion_sites_extra_unit_tests;
-
 #[tokio::test]
 async fn incursion_mothership_unlock_leaves_cold_hq_system_cold_without_preclaiming_balls() {
     use crate::system_actor::SystemLifecycleState;

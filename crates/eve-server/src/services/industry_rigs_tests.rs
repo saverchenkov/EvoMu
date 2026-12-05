@@ -1178,7 +1178,3 @@ fn industry_rigs_indexed_facility_office_and_shipyard_lookups_avoid_full_table_w
         assert_eq!(snap.full_table_walk_counts(), (0, 0));
     });
 }
-
-#[cfg(test)]
-#[path = "industry_rigs_extra_unit_tests.rs"]
-mod extra_unit_tests;

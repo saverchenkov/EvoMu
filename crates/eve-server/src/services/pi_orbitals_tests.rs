@@ -1177,7 +1177,3 @@ async fn import_export_planet_multi_stack_tax_skill_corp_payout_and_capacity_err
         "ColonyNotInCurrentSystem"
     );
 }
-
-#[cfg(test)]
-#[path = "pi_orbitals_extra_unit_tests.rs"]
-mod extra_unit_tests;

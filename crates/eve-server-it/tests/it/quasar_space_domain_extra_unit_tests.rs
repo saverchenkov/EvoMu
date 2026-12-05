@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::quasar_space_domain::{encode_space_location, register_handlers, SpaceDomainState};
-use crate::quasar_gateway::{
+use eve_server::services::quasar_space_domain::{encode_space_location, register_handlers, SpaceDomainState};
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
 };
 use eve_db::WorldRepository;
