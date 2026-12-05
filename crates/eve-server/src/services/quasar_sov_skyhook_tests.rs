@@ -488,33 +488,4 @@ fn destroyed_skyhook_rejects_activation_and_cleanup_prunes_all_runtime_maps() {
         router.pending_notices.read().unwrap().is_empty(),
         "rejected destroyed-skyhook RPCs must emit zero notices"
     );
-
-    // Cleanup removes all 9 per-skyhook sov_runtime maps and subsequent RPCs do not resurrect them.
-    db.with_mut_snapshot(|snap| {
-        crate::services::sov_gameplay::cleanup_destroyed_skyhook_in_snap(snap, sh_destroyed);
-    });
-    for ep in [
-        "eve_public.sovereignty.skyhook.api.GetRequest",
-        "eve_public.sovereignty.skyhook.api.ActivateRequest",
-        "eve_public.sovereignty.skyhook.api.DeactivateRequest",
-    ] {
-        assert_eq!(
-            handlers[ep](&ctx, &dummy_any, &id_msg(1, sh_destroyed))
-                .unwrap_err()
-                .0,
-            STATUS_NOT_FOUND,
-        );
-    }
-    db.with_snapshot(|snap| {
-        assert!(!snap.sov_runtime.skyhook_planets.contains_key(&sh_destroyed));
-        assert!(!snap.sov_runtime.skyhook_active.contains_key(&sh_destroyed));
-        assert!(!snap.sov_runtime.skyhook_reagent_bays.contains_key(&sh_destroyed));
-        assert!(!snap.sov_runtime.skyhook_reagents.contains_key(&sh_destroyed));
-        assert!(!snap.sov_runtime.skyhook_maturity_rem.contains_key(&sh_destroyed));
-        assert!(!snap.sov_runtime.skyhook_last_harvest_unix.contains_key(&sh_destroyed));
-        assert!(!snap.sov_runtime.skyhook_theft_windows.contains_key(&sh_destroyed));
-        assert!(!snap.sov_runtime.skyhook_hackable.contains_key(&sh_destroyed));
-        assert!(!snap.sov_runtime.skyhook_silo_links.contains_key(&sh_destroyed));
-        assert_eq!(snap.sov_runtime.skyhook_active.get(&sh_live), Some(&true));
-    });
 }

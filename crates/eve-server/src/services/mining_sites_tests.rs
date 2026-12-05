@@ -664,3 +664,121 @@ async fn mining_sites_handle_passthrough_locks_existing_sov_guard_and_hub_select
     .await;
     assert!(sec_err.expect("handled").is_err());
 }
+
+#[tokio::test]
+async fn sov_prospecting_respawn_and_system_mining_site_seeding() {
+    use eve_db::{CosmicAnomalyRecord, CosmicSignatureRecord};
+
+    let ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+    let sys_id = 30_000_144; // Low-sec system
+    let hub_id = 1_090_000_001;
+    let upgrade_id = 1_090_000_002;
+    let upgrade_type = SOV_PROSPECTING_DEPOSITS[0].upgrade_type_id;
+    let now = ctx.now_unix();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            hub_id,
+            UpwellStructureRecord {
+                structure_id: hub_id,
+                type_id: 32458,
+                owner_corp_id: 98_000_001,
+                solar_system_id: sys_id,
+                name: "Sov Hub".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 1_000_000.0,
+                armor_hp: 1_000_000.0,
+                hull_hp: 1_000_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+        snap.items.insert(
+            upgrade_id,
+            InventoryItemRecord {
+                item_id: upgrade_id,
+                type_id: upgrade_type,
+                owner_id: 98_000_001,
+                location_id: hub_id,
+                flag: InventoryFlag::SubSystemSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                dynamic_attributes: HashMap::new(),
+                source_mutaplasmid_id: None,
+                insured_payout_isk: 0.0,
+                is_blueprint_copy: false,
+                blueprint_runs_remaining: None,
+            },
+        );
+        snap.cosmic_anomalies
+            .entry(sys_id)
+            .or_default()
+            .push(CosmicAnomalyRecord {
+                anomaly_id: "DNG-SOV-OLD".into(),
+                solar_system_id: sys_id,
+                name: "Old Sov Ore".into(),
+                anomaly_type: "SovOre".into(),
+                position: [10_000.0, 0.0, 0.0],
+                signal_strength: 1.0,
+                ore_types: vec![1230],
+                remaining_volume: 0.0,
+                created_unix: now.saturating_sub(100_000),
+                lifetime_seconds: 100,
+                cleared: true,
+            });
+        snap.cosmic_signatures
+            .entry(sys_id)
+            .or_default()
+            .push(CosmicSignatureRecord {
+                signature_id: "DNG-SOV-OLD".into(),
+                solar_system_id: sys_id,
+                sig_group: "SovOre".into(),
+                type_name: "Old Sov Ore".into(),
+                position: [10_000.0, 0.0, 0.0],
+                signal_strength: 0.0,
+                wormhole_type_id: None,
+                destination_system_id: None,
+                created_unix: now.saturating_sub(100_000),
+                lifetime_seconds: 100,
+                max_mass_kg: 0.0,
+                remaining_mass_kg: 0.0,
+                max_jump_mass_kg: 0.0,
+                collapsed: true,
+            });
+    });
+
+    tick_sov_prospecting_deposit_respawn(&ctx, sys_id).await;
+    ctx.db.with_snapshot(|snap| {
+        let anoms = &snap.cosmic_anomalies[&sys_id];
+        assert!(anoms.iter().any(|a| a.anomaly_id != "DNG-SOV-OLD" && !a.cleared));
+        assert!(snap
+            .asteroids
+            .values()
+            .any(|a| a.solar_system_id == sys_id && a.belt_id == 0));
+    });
+
+    // Also test Wormhole C3 system mining site seeding & idempotency
+    let wh_sys = 31_000_005;
+    seed_system_mining_sites_from_sde(&ctx, wh_sys).await;
+    let first_ast_count = ctx.db.with_snapshot(|s| {
+        s.asteroids
+            .values()
+            .filter(|a| a.solar_system_id == wh_sys)
+            .count()
+    });
+    assert!(first_ast_count > 0);
+    seed_system_mining_sites_from_sde(&ctx, wh_sys).await;
+    let second_ast_count = ctx.db.with_snapshot(|s| {
+        s.asteroids
+            .values()
+            .filter(|a| a.solar_system_id == wh_sys)
+            .count()
+    });
+    assert_eq!(first_ast_count, second_ast_count);
+}

@@ -2391,6 +2391,494 @@ async fn activate_on_cold_solar_system_fails_closed_without_waking() {
     assert!(active_cycles_for_ship(&ctx, ship_id).is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turret_depletion_belt_and_ice_respawn_on_timer_and_downtime_while_non_belt_evicts() {
+    use crate::system_actor::{
+        AsteroidState, SessionArrivalWakeReason, SystemCommand, DEFAULT_DOWNTIME_UTC_SECS_OF_DAY,
+    };
+    use eve_db::ServerClock;
+    use eve_sde::{SolarSystem, StargateJump, StationInfo};
+
+    fn make_belt_inv_type(
+        type_id: u32,
+        group_id: u32,
+        category_id: u32,
+        radius: f64,
+        mass: f64,
+        volume: f64,
+    ) -> InvType {
+        InvType {
+            type_id,
+            group_id,
+            category_id,
+            name: format!("Type-{type_id}"),
+            mass,
+            volume,
+            capacity: 0.0,
+            portion_size: 1,
+            radius,
+            base_price: 100.0,
+            published: true,
+            market_group_id: None,
+            race_id: None,
+            faction_id: None,
+            variation_parent_type_id: None,
+            description_id: None,
+            icon_id: None,
+            graphic_id: None,
+            sound_id: None,
+            meta_group_id: None,
+            meta_level: None,
+            tech_level: Some(1),
+            default_effect_id: None,
+            description: String::new(),
+            effect_ids: Vec::new(),
+            default_attributes: HashMap::new(),
+        }
+    }
+
+    fn make_test_belt_sde() -> Arc<SdeRegistry> {
+        let mut sde = SdeRegistry::with_canonical_seed();
+        sde.types.insert(6, make_belt_inv_type(6, 6, 2, 50_000.0, 1.0e20, 1.0e12));
+        sde.types.insert(15, make_belt_inv_type(15, 9, 3, 1_500.0, 1.0e12, 1.0e9));
+        sde.types.insert(16, make_belt_inv_type(16, 10, 2, 12_000.0, 1.0e12, 1.0e9));
+        sde.types.insert(1529, make_belt_inv_type(1529, 15, 3, 25_000.0, 1.0e15, 1.0e12));
+        sde.types.insert(1230, make_belt_inv_type(1230, 462, 25, 250.0, 1.0e6, 0.1));
+        sde.types.insert(16264, make_belt_inv_type(16264, 465, 25, 450.0, 1.0e6, 1_000.0));
+
+        let station_info = StationInfo {
+            station_id: 60_999_001,
+            solar_system_id: 30_009_999,
+            constellation_id: 20_009_999,
+            region_id: 10_009_999,
+            station_type_id: 1529,
+            name: "TestSystem IV - Caldari Navy Assembly Plant".into(),
+            position: DVec3::new(3.0e9, 1.0e8, -2.0e9),
+            owner_corporation_id: 1_000_009,
+            owner_faction_id: Some(500_001),
+            operation_id: 1,
+            reprocessing_efficiency: 0.5,
+            reprocessing_stations_take: 0.05,
+            is_conquerable: false,
+            orbit_id: None,
+            has_clone_bay: true,
+        };
+        sde.stations.insert(60_999_001, station_info.clone());
+        sde.solar_systems.insert(
+            30_009_999,
+            SolarSystem {
+                solar_system_id: 30_009_999,
+                constellation_id: 20_009_999,
+                region_id: 10_009_999,
+                name: "TestSystem".into(),
+                security_status: 0.75,
+                radius: 1.0e12,
+                galactic_pos_ly: [0.0, 0.0, 0.0],
+                planet_ids: vec![40_999_001],
+                stations: vec![station_info],
+                wormhole_class_id: None,
+            },
+        );
+        sde.jumps.insert(
+            50_999_001,
+            StargateJump {
+                stargate_id: 50_999_001,
+                from_solar_system_id: 30_009_999,
+                to_solar_system_id: 30_000_142,
+                destination_stargate_id: 50_000_001,
+                position: DVec3::new(-2.0e9, 0.0, 1.0e9),
+            },
+        );
+        Arc::new(sde)
+    }
+
+    const ATTR_CAPACITOR_NEED: u16 = 6;
+    const ATTR_CAPACITY: u16 = 38;
+    const ATTR_MAX_RANGE: u16 = 54;
+    const ATTR_DURATION: u16 = 73;
+    const ATTR_MINING_AMOUNT: u16 = 77;
+    const ATTR_REQUIRED_SKILL_1: u16 = 182;
+    const ATTR_GENERAL_MINING_HOLD: u16 = 1556;
+
+    let mut sde = make_test_belt_sde();
+    {
+        let sde_mut = Arc::get_mut(&mut sde).expect("unique SDE Arc");
+        sde_mut.effects.insert(
+            101,
+            DogmaEffectType {
+                effect_id: 101,
+                name: "miningLaser".into(),
+                effect_category: 1,
+                is_offensive: false,
+                is_assistance: false,
+                ..Default::default()
+            },
+        );
+        sde_mut.types.insert(3386, make_belt_inv_type(3386, 255, 16, 0.0, 0.0, 0.01));
+        sde_mut.types.insert(16281, make_belt_inv_type(16281, 255, 16, 0.0, 0.0, 0.01));
+        sde_mut
+            .types
+            .get_mut(&1230)
+            .unwrap()
+            .default_attributes
+            .insert(ATTR_REQUIRED_SKILL_1, 3386.0);
+        sde_mut
+            .types
+            .get_mut(&16_264)
+            .unwrap()
+            .default_attributes
+            .insert(ATTR_REQUIRED_SKILL_1, 16281.0);
+
+        let mut miner = make_belt_inv_type(483, 54, 7, 1.0, 1.0, 5.0);
+        miner.default_effect_id = Some(101);
+        miner.effect_ids = vec![101, 12, 16];
+        miner.default_attributes = HashMap::from([
+            (ATTR_CAPACITOR_NEED, 10.0),
+            (ATTR_MAX_RANGE, 10_000.0),
+            (ATTR_DURATION, 10_000.0),
+            (ATTR_MINING_AMOUNT, 100.0),
+            (ATTR_REQUIRED_SKILL_1, 3386.0),
+        ]);
+        sde_mut.types.insert(483, miner);
+
+        let mut ice_harvester = make_belt_inv_type(16_278, 54, 7, 1.0, 1.0, 5.0);
+        ice_harvester.default_effect_id = Some(101);
+        ice_harvester.effect_ids = vec![101, 12, 16];
+        ice_harvester.default_attributes = HashMap::from([
+            (ATTR_CAPACITOR_NEED, 10.0),
+            (ATTR_MAX_RANGE, 10_000.0),
+            (ATTR_DURATION, 10_000.0),
+            (ATTR_MINING_AMOUNT, 2_000.0),
+            (ATTR_REQUIRED_SKILL_1, 16281.0),
+        ]);
+        sde_mut.types.insert(16_278, ice_harvester);
+
+        let mut venture = make_belt_inv_type(32_880, 1283, 6, 40.0, 1.0e6, 2_900.0);
+        venture.capacity = 500.0;
+        venture.default_attributes = HashMap::from([
+            (ATTR_CAPACITY, 500.0),
+            (ATTR_GENERAL_MINING_HOLD, 50_000.0),
+            (12, 3.0),
+            (13, 3.0),
+            (14, 3.0),
+            (482, 500.0),
+        ]);
+        sde_mut.types.insert(32_880, venture);
+    }
+
+    let sys_id = 30_009_999u32;
+    let char_id = 91_000_001i64;
+    let mod_ore_id = 910_101i64;
+    let mod_ice_id = 910_102i64;
+    let ast_ore_id = 910_001i64;
+    let ast_ice_id = 910_002i64;
+    let ast_dungeon_id = 910_003i64;
+
+    let repo = Arc::new(WorldRepository::new_empty());
+    repo.provision_gm_account("belt_miner", "pw", char_id, "belt_miner");
+    let (uid, ship_id) = repo.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        let sid = ch.active_ship_id;
+        let uid = ch.user_id;
+        if let Some(it) = snap.items.get_mut(&sid) {
+            it.type_id = 32_880;
+            it.location_id = i64::from(sys_id);
+            it.flag = InventoryFlag::None;
+        }
+        snap.items.insert(
+            mod_ore_id,
+            InventoryItemRecord {
+                item_id: mod_ore_id,
+                type_id: 483,
+                owner_id: char_id,
+                location_id: sid,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mod_ice_id,
+            InventoryItemRecord {
+                item_id: mod_ice_id,
+                type_id: 16_278,
+                owner_id: char_id,
+                location_id: sid,
+                flag: InventoryFlag::HiSlot1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(mod_ore_id, true);
+        snap.module_online_states.insert(mod_ice_id, true);
+        for skill_id in [3386u32, 16_281u32] {
+            snap.skills.entry(char_id).or_default().insert(
+                skill_id,
+                TrainedSkillRecord {
+                    type_id: skill_id,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+        (uid, sid)
+    });
+    let _ = repo.acquire_online_lock_with_computer_hash(
+        uid,
+        char_id as u64,
+        Some(char_id),
+        None,
+        true,
+        1_800_000_000,
+    );
+
+    let clock = Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000));
+    let ctx = ServerContext::with_sde_and_repository(sde, repo);
+    ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
+    ctx.systems.set_belt_respawn_interval_secs(3_600);
+    ctx.systems
+        .set_downtime_utc_secs_of_day(DEFAULT_DOWNTIME_UTC_SECS_OF_DAY);
+    ctx.invalidate_and_push_fit(ship_id);
+
+    let sys_h = ctx
+        .systems
+        .wake_for_session_arrival(sys_id, SessionArrivalWakeReason::LoginInSpace)
+        .expect("wake test solar system");
+    sys_h
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 32_880,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 200.0,
+                inertia: 1.0,
+                mass: 1.0e6,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                shield_hp: 500.0,
+                max_shield_hp: 500.0,
+                armor_hp: 500.0,
+                max_armor_hp: 500.0,
+                structure_hp: 500.0,
+                max_structure_hp: 500.0,
+                capacitor: 500.0,
+                max_capacitor: 500.0,
+                signature_radius: 40.0,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn mining ship ball");
+
+    let rock_specs = [
+        (ast_ore_id, 40_999_002i64, 1230u32, 500u64, 0.1_f64, 1_000.0_f64),
+        (ast_ice_id, 40_999_003i64, 16_264u32, 2u64, 1_000.0_f64, 1_050.0_f64),
+        (ast_dungeon_id, 0i64, 1230u32, 500u64, 0.1_f64, 1_100.0_f64),
+    ];
+    for (aid, belt_id, type_id, units, unit_vol, x) in rock_specs {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.asteroids.insert(
+                aid,
+                AsteroidRecord {
+                    asteroid_id: aid,
+                    solar_system_id: sys_id,
+                    belt_id,
+                    type_id,
+                    quantity: units as i64,
+                    initial_quantity: units as i64,
+                    position: (x, 0.0, 0.0),
+                    radius: 100.0,
+                },
+            );
+        });
+        sys_h
+            .spawn_asteroid(
+                AsteroidState {
+                    asteroid_id: aid,
+                    belt_id,
+                    type_id,
+                    initial_units: units,
+                    remaining_units: units,
+                    unit_volume: unit_vol,
+                    depleted: false,
+                    respawn_at_tick: None,
+                },
+                Ball {
+                    id: aid,
+                    type_id,
+                    position: DVec3::new(x, 0.0, 0.0),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 0.0,
+                    inertia: 1.0,
+                    mass: 1.0e8,
+                    radius: 100.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+            )
+            .await
+            .expect("spawn test asteroid");
+    }
+
+    for target_id in [ast_ore_id, ast_ice_id, ast_dungeon_id] {
+        sys_h
+            .add_target_lock(
+                ship_id,
+                TargetLock {
+                    target_id,
+                    lock_time_ms: 1_000.0,
+                    remaining_lock_ms: 0.0,
+                    locked: true,
+                    max_range_m: Some(20_000.0),
+                },
+            )
+            .await
+            .expect("lock test asteroid");
+    }
+
+    // Phase 1: Turret-deplete belt_id > 0 ore + ice and belt_id == 0 dungeon ore.
+    activate(&ctx, char_id, ship_id, sys_id, mod_ore_id, ast_ore_id)
+        .await
+        .expect("activate Miner I on belt ore");
+    activate(&ctx, char_id, ship_id, sys_id, mod_ice_id, ast_ice_id)
+        .await
+        .expect("activate Ice Harvester I on belt ice");
+    clock.advance_secs(11);
+    let outs = process_mining_cycles(&ctx).await;
+    assert_eq!(outs.len(), 2);
+    assert!(outs
+        .iter()
+        .all(|o| o.stop == Some(MiningStopReason::AsteroidDepleted) && o.asteroid_remaining == 0));
+
+    // Deplete belt_id == 0 dungeon ore rock via turret mining too.
+    activate(&ctx, char_id, ship_id, sys_id, mod_ore_id, ast_dungeon_id)
+        .await
+        .expect("activate Miner I on dungeon ore");
+    clock.advance_secs(11);
+    let outs_d = process_mining_cycles(&ctx).await;
+    assert_eq!(outs_d.len(), 1);
+    assert_eq!(outs_d[0].stop, Some(MiningStopReason::AsteroidDepleted));
+
+    // Balls were removed for all 3, belt_id > 0 rocks stay tracked for respawn, while belt_id == 0 evicted.
+    for aid in [ast_ore_id, ast_ice_id, ast_dungeon_id] {
+        assert!(
+            sys_h.get_ball_snapshot(aid).await.unwrap().is_none(),
+            "depleted ball {aid} must be removed from ballpark"
+        );
+    }
+    let ore_st = sys_h
+        .get_asteroid_state(ast_ore_id)
+        .await
+        .unwrap()
+        .expect("belt ore AsteroidState must stay tracked after turret try_remove_ball");
+    assert!(ore_st.depleted && ore_st.remaining_units == 0 && ore_st.respawn_at_tick.is_some());
+    let ice_st = sys_h
+        .get_asteroid_state(ast_ice_id)
+        .await
+        .unwrap()
+        .expect("belt ice AsteroidState must stay tracked after turret try_remove_ball");
+    assert!(ice_st.depleted && ice_st.remaining_units == 0 && ice_st.respawn_at_tick.is_some());
+    assert!(
+        sys_h.get_asteroid_state(ast_dungeon_id).await.unwrap().is_none(),
+        "belt_id == 0 dungeon rock must be evicted from actor_st.asteroids"
+    );
+
+    // Phase 2: Timed respawn (StepFullTick -> respawn_due_asteroids_collecting) restores both belt rocks.
+    clock.advance_secs(4_000);
+    let (step_tx, step_rx) = tokio::sync::oneshot::channel();
+    sys_h
+        .cmd_sender()
+        .send(SystemCommand::StepFullTick {
+            dt: 0.1,
+            wait_for_post_unlock: true,
+            reply: step_tx,
+        })
+        .await
+        .expect("send StepFullTick");
+    step_rx.await.expect("StepFullTick completed");
+    assert!(sys_h.wait_for_post_unlock_barrier().await);
+
+    let ore_timer = sys_h
+        .get_asteroid_state(ast_ore_id)
+        .await
+        .unwrap()
+        .expect("belt ore respawned on timer");
+    assert!(!ore_timer.depleted && ore_timer.remaining_units == 500 && ore_timer.respawn_at_tick.is_none());
+    assert!(sys_h.get_ball_snapshot(ast_ore_id).await.unwrap().is_some());
+    assert_eq!(ctx.db.get_asteroid(ast_ore_id).unwrap().quantity, 500);
+
+    let ice_timer = sys_h
+        .get_asteroid_state(ast_ice_id)
+        .await
+        .unwrap()
+        .expect("belt ice respawned on timer");
+    assert!(!ice_timer.depleted && ice_timer.remaining_units == 2 && ice_timer.respawn_at_tick.is_none());
+    assert!(sys_h.get_ball_snapshot(ast_ice_id).await.unwrap().is_some());
+    assert_eq!(ctx.db.get_asteroid(ast_ice_id).unwrap().quantity, 2);
+    assert!(sys_h.get_asteroid_state(ast_dungeon_id).await.unwrap().is_none());
+
+    // Phase 3: Deplete both again via turret mining and verify 11:00 UTC downtime respawn restores both.
+    for target_id in [ast_ore_id, ast_ice_id] {
+        sys_h
+            .add_target_lock(
+                ship_id,
+                TargetLock {
+                    target_id,
+                    lock_time_ms: 1_000.0,
+                    remaining_lock_ms: 0.0,
+                    locked: true,
+                    max_range_m: Some(20_000.0),
+                },
+            )
+            .await
+            .expect("re-lock respawned belt rock");
+    }
+    activate(&ctx, char_id, ship_id, sys_id, mod_ore_id, ast_ore_id)
+        .await
+        .expect("re-activate Miner I");
+    activate(&ctx, char_id, ship_id, sys_id, mod_ice_id, ast_ice_id)
+        .await
+        .expect("re-activate Ice Harvester I");
+    clock.advance_secs(11);
+    let outs2 = process_mining_cycles(&ctx).await;
+    assert_eq!(outs2.len(), 2);
+    assert!(outs2
+        .iter()
+        .all(|o| o.stop == Some(MiningStopReason::AsteroidDepleted) && o.asteroid_remaining == 0));
+
+    let dt_restored = sys_h.respawn_depleted_belts_on_downtime();
+    assert!(dt_restored >= 2);
+    assert!(sys_h.wait_for_post_unlock_barrier().await);
+
+    let ore_dt = sys_h
+        .get_asteroid_state(ast_ore_id)
+        .await
+        .unwrap()
+        .expect("belt ore restored at downtime");
+    assert!(!ore_dt.depleted && ore_dt.remaining_units == 500);
+    assert!(sys_h.get_ball_snapshot(ast_ore_id).await.unwrap().is_some());
+    assert_eq!(ctx.db.get_asteroid(ast_ore_id).unwrap().quantity, 500);
+
+    let ice_dt = sys_h
+        .get_asteroid_state(ast_ice_id)
+        .await
+        .unwrap()
+        .expect("belt ice restored at downtime");
+    assert!(!ice_dt.depleted && ice_dt.remaining_units == 2);
+    assert!(sys_h.get_ball_snapshot(ast_ice_id).await.unwrap().is_some());
+    assert_eq!(ctx.db.get_asteroid(ast_ice_id).unwrap().quantity, 2);
+    assert!(sys_h.get_asteroid_state(ast_dungeon_id).await.unwrap().is_none());
+}
+
 #[cfg(test)]
 #[path = "mining_cycle_extra_unit_tests.rs"]
 mod extra_unit_tests;
