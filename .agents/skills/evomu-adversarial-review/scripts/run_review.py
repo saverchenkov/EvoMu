@@ -576,10 +576,10 @@ SENTINEL_IT_CANARY_TESTS = (
     "security_auditor_flags::test_e05_lock_rank_ratchet_has_no_stale_or_line_keyed_entries",
     "security_auditor_flags::test_p0_eve_testkit_workspace_ratchets",
     "rpc_catalog_completeness_gate::assembled_rpc_registry_matches_rpc_service_catalog_completeness",
+    "journeys_and_catalog::test_all_18_e2e_journeys_and_catalog_coverage",
 )
 SENTINEL_LIB_CANARY_TESTS = (
     "router::dispatch::dispatch_unit_tests::dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered",
-    "router::tests::journeys_and_catalog::test_all_18_e2e_journeys_and_catalog_coverage",
     "router::notify_registry_tests::raw_notify_ratchet_holds_and_migrated_files_stay_clean",
     "system_actor::system_actor_tests::non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patterns",
     "services::pve_content_providers::pve_content_providers_tests::no_hidden_lazy_seed_calls_in_production_router_or_services",
