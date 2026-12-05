@@ -5756,6 +5756,7 @@ async fn gh1545_destroy_fitting_gm_fit_strip_and_saved_apply_sync_capacity() {
 
     let kw = HashMap::new();
     let mut sess = make_session(char_id, corp_id, Some(station_id), None, Some(ship_id));
+    sess.session_id = char_id as u64;
     let ship_bound = make_bound(ship_id, char_id);
     let _ = ctx.drain_notifications_for_char(char_id);
 
@@ -5783,15 +5784,16 @@ async fn gh1545_destroy_fitting_gm_fit_strip_and_saved_apply_sync_capacity() {
     );
 
     // 2. StripFitting emits CAPACITY 11634.375 -> 9125.0; repeated StripFitting emits nothing.
-    crate::services::character_skill_ops::handle(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut sess,
         "dogmaIM",
+        None,
         "StripFitting",
         &[PyRep::Integer(ship_id)],
         &kw,
+        None,
     )
-    .expect("matched")
+    .await
     .expect("StripFitting succeeds");
     let strip_notifs = ctx.drain_notifications_for_char(char_id);
     assert_has_ship_attr_delta(
@@ -5803,15 +5805,16 @@ async fn gh1545_destroy_fitting_gm_fit_strip_and_saved_apply_sync_capacity() {
         "StripFitting Expanded Cargohold II",
     );
 
-    crate::services::character_skill_ops::handle(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut sess,
         "dogmaIM",
+        None,
         "StripFitting",
         &[PyRep::Integer(ship_id)],
         &kw,
+        None,
     )
-    .expect("matched")
+    .await
     .expect("empty StripFitting succeeds");
     let empty_strip_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(
@@ -5820,10 +5823,20 @@ async fn gh1545_destroy_fitting_gm_fit_strip_and_saved_apply_sync_capacity() {
     );
 
     // 3. GM `/fit 1319` emits CAPACITY 9125.0 -> 11634.375.
-    crate::services::character_skills::character_gm_tools::handle_gm_slash_ext(&ctx, &mut sess, char_id, "/fit 1319")
-        .await
-        .expect("handled")
-        .expect("/fit 1319 succeeds");
+    let orig_role = sess.role;
+    sess.role |= eve_machonet::service_roles::ROLE_GMH;
+    ctx.dispatch_rpc(
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/fit 1319".into())],
+        &kw,
+        None,
+    )
+    .await
+    .expect("/fit 1319 succeeds");
+    sess.role = orig_role;
     let gm_notifs = ctx.drain_notifications_for_char(char_id);
     assert_has_ship_attr_delta(
         &gm_notifs,
@@ -5834,15 +5847,16 @@ async fn gh1545_destroy_fitting_gm_fit_strip_and_saved_apply_sync_capacity() {
         "GM /fit 1319",
     );
 
-    crate::services::character_skill_ops::handle(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut sess,
         "dogmaIM",
+        None,
         "StripFitting",
         &[PyRep::Integer(ship_id)],
         &kw,
+        None,
     )
-    .expect("matched")
+    .await
     .expect("reset StripFitting");
     let _ = ctx.drain_notifications_for_char(char_id);
 

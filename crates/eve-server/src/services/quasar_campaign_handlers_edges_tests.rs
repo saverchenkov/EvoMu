@@ -4,7 +4,7 @@
 //! participant stats, unredeemed rewards with namespace filters, and lifecycle notice evaluation.
 
 use super::*;
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
+use crate::router::context_test_helpers_tests::test_ctx_and_clock;
 use crate::services::quasar_campaign_state::{
     ObjectiveParameter, TickingContribution, TickingEvaluation, CAMPAIGN_STATE_EXPIRED,
     OBJECTIVE_STATE_COMPLETED, TRACK_STATE_STOPPED,

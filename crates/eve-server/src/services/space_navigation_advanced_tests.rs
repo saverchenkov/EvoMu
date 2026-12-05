@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::{
+use crate::router::context_test_helpers_tests::{
     clone_char_with, test_ctx_with_clock,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};

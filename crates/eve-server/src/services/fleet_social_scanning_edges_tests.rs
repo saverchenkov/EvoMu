@@ -1,7 +1,7 @@
 //! Edge-case unit tests for `fleet_social_scanning.rs`.
 
 use crate::probe_test_helpers;
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
+use crate::router::context_test_helpers_tests::test_ctx_and_clock;
 use crate::services::fleet_social::fleet_social_scanning::{
     dispatch_signal_tracker_notifications, emit_signal_tracker_anomaly_delta,
     emit_signal_tracker_signature_delta, emit_signal_tracker_site_removed_with_db,

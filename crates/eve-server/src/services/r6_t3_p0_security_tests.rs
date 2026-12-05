@@ -69,8 +69,8 @@ fn sess(uid: i64, cid: i64, corp: i64, roles: u64, st: i64, ship: i64) -> Sessio
     s
 }
 
-#[test]
-fn r6_t3_01_biomass_destroys_ephemeral_implants_boosters_clones_and_protects_contracts() {
+#[tokio::test]
+async fn r6_t3_01_biomass_destroys_ephemeral_implants_boosters_clones_and_protects_contracts() {
     let now = 1_700_000_000;
     let ctx = new_ctx(now);
     let (st, corp, ceo, ch) = (60003760, 98_500_001, 90_500_001, 90_500_002);
@@ -109,9 +109,9 @@ fn r6_t3_01_biomass_destroys_ephemeral_implants_boosters_clones_and_protects_con
 
     let mut s = sess(7001, ch, corp, 0, st, 77_000_002);
     let kw = HashMap::new();
-    super::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "PrepareCharacterForDelete", &[PyRep::Integer(ch)], &kw).unwrap().unwrap();
+    ctx.dispatch_rpc(&mut s, "charUnboundMgr", None, "PrepareCharacterForDelete", &[PyRep::Integer(ch)], &kw, None).await.unwrap();
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now + 36_001)));
-    super::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "DeleteCharacter", &[PyRep::Integer(ch)], &kw).unwrap().unwrap();
+    ctx.dispatch_rpc(&mut s, "charUnboundMgr", None, "DeleteCharacter", &[PyRep::Integer(ch)], &kw, None).await.unwrap();
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&77_000_003));
         assert!(!snap.items.contains_key(&77_000_004));
@@ -170,8 +170,8 @@ async fn r6_t3_02_non_division_corp_assets_and_corp_containers_protected_on_add_
     });
 }
 
-#[test]
-fn r6_t3_03_personnel_manager_escalation_title_delay_and_role_drop_stasis_enforced() {
+#[tokio::test]
+async fn r6_t3_03_personnel_manager_escalation_title_delay_and_role_drop_stasis_enforced() {
     let ctx = new_ctx(1_700_000_000);
     let (st, corp, ceo, pm, target) = (60003760, 98_500_020, 90_500_020, 90_500_021, 90_500_022);
     ctx.db.with_mut_snapshot(|snap| {
@@ -195,24 +195,24 @@ fn r6_t3_03_personnel_manager_escalation_title_delay_and_role_drop_stasis_enforc
     let mut pm_s = sess(pm, pm, corp, corp_roles::ROLE_PERSONNEL_MANAGER, st, 0);
     let kw = HashMap::new();
     for (prop, val) in [("grantableRoles", (1i64 << 13) | (1i64 << 32)), ("titleMask", 1)] {
-        assert_eq!(super::corp_registry_ops::handle(&ctx, &mut pm_s, "corpRegistry", "ExecuteActions", &[
+        assert_eq!(ctx.dispatch_rpc(&mut pm_s, "corpRegistry", None, "ExecuteActions", &[
             PyRep::List(vec![PyRep::Integer(pm)]),
             PyRep::List(vec![PyRep::Tuple(vec![PyRep::String("set".into()), PyRep::String(prop.into()), PyRep::Integer(val)])]),
-        ], &kw).unwrap().unwrap_err().code, "CrpAccessDenied");
+        ], &kw, None).await.unwrap_err().code, "CrpAccessDenied");
     }
 
     let mut ceo_s = sess(ceo, ceo, corp, u64::MAX, st, 0);
-    super::corp_registry_ops::handle(&ctx, &mut ceo_s, "corpRegistry", "ExecuteActions", &[PyRep::List(vec![PyRep::Tuple(vec![
+    ctx.dispatch_rpc(&mut ceo_s, "corpRegistry", None, "ExecuteActions", &[PyRep::List(vec![PyRep::Tuple(vec![
         PyRep::String("SetTitle".into()), PyRep::Integer(target), PyRep::Integer(1),
-    ])])], &kw).unwrap().unwrap();
+    ])])], &kw, None).await.unwrap();
     ctx.db.with_snapshot(|snap| {
         assert!(snap.corp_governance[&corp].pending_title_role_grants.contains_key(&target));
         assert!(!snap.corp_governance[&corp].role_drop_timestamps.contains_key(&target));
     });
 
-    super::corp_registry_ops::handle(&ctx, &mut ceo_s, "corpRegistry", "ExecuteActions", &[PyRep::List(vec![PyRep::Tuple(vec![
+    ctx.dispatch_rpc(&mut ceo_s, "corpRegistry", None, "ExecuteActions", &[PyRep::List(vec![PyRep::Tuple(vec![
         PyRep::String("SetTitle".into()), PyRep::Integer(target), PyRep::Integer(0),
-    ])])], &kw).unwrap().unwrap();
+    ])])], &kw, None).await.unwrap();
     ctx.db.with_snapshot(|snap| {
         assert!(snap.corp_governance[&corp].role_drop_timestamps.contains_key(&target));
     });
@@ -338,16 +338,16 @@ async fn r6_t3_05_war_surrender_cannot_be_reaccepted_to_drain_corp_wallet() {
 
     let mut w_s = sess(w_ceo, w_ceo, winner, u64::MAX, 60003760, 0);
     let kw = HashMap::new();
-    super::social_corp_fleet::handle(&ctx, &mut w_s, "warRegistry", "AcceptSurrender", &[PyRep::Integer(1)], &kw, None).await.unwrap().unwrap();
-    let err2 = super::social_corp_fleet::handle(&ctx, &mut w_s, "warRegistry", "AcceptSurrender", &[PyRep::Integer(2)], &kw, None).await.unwrap().unwrap_err();
+    ctx.dispatch_rpc(&mut w_s, "warRegistry", None, "AcceptSurrender", &[PyRep::Integer(1)], &kw, None).await.unwrap();
+    let err2 = ctx.dispatch_rpc(&mut w_s, "warRegistry", None, "AcceptSurrender", &[PyRep::Integer(2)], &kw, None).await.unwrap_err();
     assert_eq!(err2.code, "NegotiationNotFound");
-    let err_replay = super::social_corp_fleet::handle(&ctx, &mut w_s, "warRegistry", "AcceptSurrender", &[PyRep::Integer(1)], &kw, None).await.unwrap().unwrap_err();
+    let err_replay = ctx.dispatch_rpc(&mut w_s, "warRegistry", None, "AcceptSurrender", &[PyRep::Integer(1)], &kw, None).await.unwrap_err();
     assert_eq!(err_replay.code, "NegotiationNotFound");
 
     let mut l_s = sess(l_ceo, l_ceo, loser, u64::MAX, 60003760, 0);
-    assert_eq!(super::social_corp_fleet::handle(&ctx, &mut l_s, "warRegistry", "CreateSurrenderNegotiation", &[
+    assert_eq!(ctx.dispatch_rpc(&mut l_s, "warRegistry", None, "CreateSurrenderNegotiation", &[
         PyRep::Integer(war_id), PyRep::Real(1_000_000_000.0), PyRep::String("Retry".into()),
-    ], &kw, None).await.unwrap().unwrap_err().code, "WarAlreadyEnding");
+    ], &kw, None).await.unwrap_err().code, "WarAlreadyEnding");
 
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.corporations[&loser].wallet_divisions[0].balance, IskCents(4_000_000_000 * 100));

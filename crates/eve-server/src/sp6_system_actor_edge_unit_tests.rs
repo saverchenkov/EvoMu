@@ -12,7 +12,6 @@ use crate::quasar_gateway::{
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_missiles_aoe;
 use crate::services::contracts_service;
-use crate::services::fleet_social;
 use crate::services::inventory_fitting::fitting_ewar_capital::{
     commit_post_cycle_activation_effects, ewar_jamming_type, prepare_ewar_and_capital_module,
     validate_passive_targeter_activation,
@@ -1900,30 +1899,30 @@ async fn xmpp_chat_auth_acl_moderation_and_quasar_social_edges() {
     ];
     for ch in &valid_chans {
         assert!(
-            fleet_social::handle(
-                &ctx,
+            ctx.dispatch_rpc(
                 &mut owner_sess,
                 "XmppChatMgr",
+                None,
                 "AddCharacterToChannel",
                 &[PyRep::String(ch.clone())],
-                &kw
+                &kw,
+                None,
             )
             .await
-            .unwrap()
             .is_ok(),
             "owner should join {ch}"
         );
         assert!(
-            fleet_social::handle(
-                &ctx,
+            ctx.dispatch_rpc(
                 &mut other_sess,
                 "XmppChatMgr",
+                None,
                 "AddCharacterToChannel",
                 &[PyRep::String(ch.clone())],
-                &kw
+                &kw,
+                None,
             )
             .await
-            .unwrap()
             .is_err(),
             "other should be denied {ch}"
         );
@@ -1939,36 +1938,37 @@ async fn xmpp_chat_auth_acl_moderation_and_quasar_social_edges() {
         "factionid:bad",
     ] {
         assert!(
-            fleet_social::handle(
-                &ctx,
+            ctx.dispatch_rpc(
                 &mut owner_sess,
                 "XmppChatMgr",
+                None,
                 "AddCharacterToChannel",
                 &[PyRep::String(bad.into())],
-                &kw
+                &kw,
+                None,
             )
             .await
-            .unwrap()
             .is_err()
         );
     }
 
     // 2. Player-owned channel lifecycle: Create, GrantOwnership, SetMotd, GMMute/Unmute, Destroy
-    let created = fleet_social::handle(
-        &ctx,
-        &mut owner_sess,
-        "XmppChatMgr",
-        "CreatePlayerOwnedChannel",
-        &[
-            PyRep::String("Ops Room".into()),
-            PyRep::String("secret1".into()),
-            PyRep::String("Welcome".into()),
-        ],
-        &kw,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let created = ctx
+        .dispatch_rpc(
+            &mut owner_sess,
+            "XmppChatMgr",
+            None,
+            "CreatePlayerOwnedChannel",
+            &[
+                PyRep::String("Ops Room".into()),
+                PyRep::String("secret1".into()),
+                PyRep::String("Welcome".into()),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap();
     let chan_id = created
         .as_str()
         .unwrap()
@@ -1976,79 +1976,79 @@ async fn xmpp_chat_auth_acl_moderation_and_quasar_social_edges() {
 
     // Non-owner cannot SetMotd or GrantChannelOwnership
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut other_sess,
             "XmppChatMgr",
+            None,
             "SetMotd",
             &[
                 PyRep::String(chan_id.clone()),
                 PyRep::String("Hacked".into())
             ],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "NotChannelOperator"
     );
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut other_sess,
             "XmppChatMgr",
+            None,
             "GrantChannelOwnership",
             &[PyRep::String(chan_id.clone()), PyRep::Integer(other_id)],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "NotChannelOwner"
     );
     // System channel ownership transfer denied
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut owner_sess,
             "XmppChatMgr",
+            None,
             "GrantChannelOwnership",
             &[
                 PyRep::String(format!("solarsystemid2:{sys_id}")),
                 PyRep::Integer(other_id)
             ],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "NotChannelOwner"
     );
     // Owner sets MOTD & grants ownership & unmutes/mutes
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut owner_sess,
             "XmppChatMgr",
+            None,
             "SetMotd",
             &[
                 PyRep::String(chan_id.clone()),
                 PyRep::String("Fleet Up".into())
             ],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut owner_sess,
             "XmppChatMgr",
+            None,
             "GMMute",
             &[
                 PyRep::Integer(other_id),
@@ -2057,48 +2057,48 @@ async fn xmpp_chat_auth_acl_moderation_and_quasar_social_edges() {
                 PyRep::String("Spam".into())
             ],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut owner_sess,
             "XmppChatMgr",
+            None,
             "GMUnmute",
             &[PyRep::Integer(other_id), PyRep::String(chan_id.clone())],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut owner_sess,
             "XmppChatMgr",
+            None,
             "GrantChannelOwnership",
             &[PyRep::String(chan_id.clone()), PyRep::Integer(other_id)],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut other_sess,
             "XmppChatMgr",
+            None,
             "GetRookieChannel",
             &[],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok(),
         true
     );
@@ -4040,14 +4040,20 @@ async fn xmpp_chat_acl_invite_cspa_destroy_and_structure_edges() {
             c.solar_system_id = sys_id;
             c.corporation_id = corp_id;
             c.alliance_id = Some(ally_id);
+            c.fleet_id = Some(fleet_id);
+            c.station_id = None;
+            c.structure_id = Some(st_id);
             c.balance = IskCents::from_isk(100);
             snap.characters.insert(boss_id, c.clone());
             c.character_id = wc_id;
+            c.structure_id = None;
             c.balance = IskCents::from_isk(10_000_000);
             snap.characters.insert(wc_id, c.clone());
             c.character_id = outsider_id;
+            c.solar_system_id = 30_002_187;
             c.corporation_id = corp_id + 1;
             c.alliance_id = None;
+            c.fleet_id = None;
             snap.characters.insert(outsider_id, c);
         }
         snap.corporations.insert(
@@ -4061,7 +4067,7 @@ async fn xmpp_chat_acl_invite_cspa_destroy_and_structure_edges() {
                 name: "Chat Ally".into(),
                 short_name: "CHTA".into(),
                 executor_corp_id: corp_id,
-                ..Default::default()
+                member_corp_ids: [corp_id].into(),
             },
         );
         let mut md = HashMap::new();
@@ -4136,62 +4142,62 @@ async fn xmpp_chat_acl_invite_cspa_destroy_and_structure_edges() {
 
     // 1. Invite CSPA insufficient funds -> wc pays CSPA -> blocked check
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut boss_sess,
             "XmppChatMgr",
+            None,
             "Invite",
             &[PyRep::Integer(outsider_id)],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "InsufficientFundsForCSPA"
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut wc_sess,
             "XmppChatMgr",
+            None,
             "Invite",
             &[PyRep::Integer(outsider_id)],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
 
     // 2a. Session-only ROLE_DIRECTOR without DB role must fail closed on corpid chat moderation.
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut wc_sess,
             "XmppChatMgr",
+            None,
             "AddCharacterToChannel",
             &[PyRep::String(format!("corpid:{corp_id}"))],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut wc_sess,
             "XmppChatMgr",
+            None,
             "SetMotd",
             &[
                 PyRep::String(format!("corpid:{corp_id}")),
                 PyRep::String("Stale MOTD".into())
             ],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "NotChannelOperator"
@@ -4211,61 +4217,61 @@ async fn xmpp_chat_acl_invite_cspa_destroy_and_structure_edges() {
         format!("fleetid:{fleet_id}"),
     ] {
         assert!(
-            fleet_social::handle(
-                &ctx,
+            ctx.dispatch_rpc(
                 &mut wc_sess,
                 "XmppChatMgr",
+                None,
                 "AddCharacterToChannel",
                 &[PyRep::String(org_ch.clone())],
-                &kw
+                &kw,
+                None,
             )
             .await
-            .unwrap()
             .is_ok()
         );
         assert!(
-            fleet_social::handle(
-                &ctx,
+            ctx.dispatch_rpc(
                 &mut wc_sess,
                 "XmppChatMgr",
+                None,
                 "SetMotd",
                 &[
                     PyRep::String(org_ch.clone()),
                     PyRep::String("Fleet MOTD".into())
                 ],
-                &kw
+                &kw,
+                None,
             )
             .await
-            .unwrap()
             .is_ok()
         );
         assert!(
-            fleet_social::handle(
-                &ctx,
+            ctx.dispatch_rpc(
                 &mut wc_sess,
                 "XmppChatMgr",
+                None,
                 "SendMessage",
                 &[PyRep::String(org_ch.clone()), PyRep::String("Ping".into())],
-                &kw
+                &kw,
+                None,
             )
             .await
-            .unwrap()
             .is_ok()
         );
         assert_eq!(
-            fleet_social::handle(
-                &ctx,
+            ctx.dispatch_rpc(
                 &mut out_sess,
                 "XmppChatMgr",
+                None,
                 "SendMessage",
                 &[
                     PyRep::String(org_ch.clone()),
                     PyRep::String("Intruder".into())
                 ],
-                &kw
+                &kw,
+                None,
             )
             .await
-            .unwrap()
             .unwrap_err()
             .code,
             "ChannelAccessDenied"
@@ -4274,109 +4280,109 @@ async fn xmpp_chat_acl_invite_cspa_destroy_and_structure_edges() {
 
     // ResyncSystemChannelAccess & EnsureResourceWarsChannelExists mismatch
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut out_sess,
             "XmppChatMgr",
+            None,
             "EnsureResourceWarsChannelExists",
             &[PyRep::String(format!("resourcewars:{sys_id}"))],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "ChannelAccessDenied"
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut wc_sess,
             "XmppChatMgr",
+            None,
             "ResyncSystemChannelAccess",
             &[PyRep::String(format!("solarsystemid2:{sys_id}"))],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
 
     // Create custom channel & DestroyChannel error + success
     let custom_ch = "channel:edge_test_chan".to_string();
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut wc_sess,
             "XmppChatMgr",
+            None,
             "AddCharacterToChannel",
             &[PyRep::String(custom_ch.clone())],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut out_sess,
             "XmppChatMgr",
+            None,
             "GrantChannelOwnership",
             &[
                 PyRep::String(custom_ch.clone()),
                 PyRep::Integer(outsider_id)
             ],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "NotChannelOwner"
     );
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut wc_sess,
             "XmppChatMgr",
+            None,
             "GrantChannelOwnership",
             &[
                 PyRep::String(format!("corpid:{corp_id}")),
                 PyRep::Integer(outsider_id)
             ],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "NotChannelOwner"
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut wc_sess,
             "XmppChatMgr",
+            None,
             "GrantChannelOwnership",
             &[PyRep::String(custom_ch.clone()), PyRep::Integer(boss_id)],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut wc_sess,
             "LSC",
+            None,
             "LeaveChannel",
             &[PyRep::String(custom_ch)],
-            &kw
+            &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
 
@@ -4720,32 +4726,32 @@ async fn wave3_targeted_system_actor_ewar_missile_and_social_edges() {
 
     // 1. fleet_social_chat_auth_ops: CSPAChargedAction + CSPAChargedActionForMany + InsufficientFundsForCSPA + SetNote/GetNote
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut sess,
             "charMgr",
+            None,
             "CSPAChargedAction",
             &[PyRep::Integer(victim_id)],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut sess,
             "charMgr",
+            None,
             "CSPAChargedActionForMany",
             &[PyRep::List(vec![
                 PyRep::Integer(victim_id),
                 PyRep::Integer(char_id)
             ])],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
     ctx.db.with_mut_snapshot(|snap| {
@@ -4754,47 +4760,48 @@ async fn wave3_targeted_system_actor_ewar_missile_and_social_edges() {
         }
     });
     assert_eq!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut sess,
             "charMgr",
+            None,
             "CSPAChargedAction",
             &[PyRep::Integer(victim_id)],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .unwrap_err()
         .code,
         "InsufficientFundsForCSPA"
     );
     assert!(
-        fleet_social::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut sess,
             "charMgr",
+            None,
             "SetNote",
             &[
                 PyRep::Integer(victim_id),
                 PyRep::String("hostile pilot".into())
             ],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .is_ok()
     );
-    let note = fleet_social::handle(
-        &ctx,
-        &mut sess,
-        "charMgr",
-        "GetNote",
-        &[PyRep::Integer(victim_id)],
-        &kw,
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let note = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "charMgr",
+            None,
+            "GetNote",
+            &[PyRep::Integer(victim_id)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(note.as_str(), Some("hostile pilot"));
 
     // 2. fitting_ewar_capital: Remote Sensor Booster (290) guards + in-range, Web (65) OOR, Remote Rep OOR, commit post-cycle

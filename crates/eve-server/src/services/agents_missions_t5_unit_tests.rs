@@ -2615,15 +2615,18 @@ async fn cmd_warp_to_stuff_mission_dungeon_and_fleet_bookmark_materialize() {
             cs.max_capacitor = 250.0;
         });
     }
-    let _ = crate::services::fleet_social::fleet_social_fleet_ops::handle_fleet_warp(
-        &ctx,
-        &f_sess,
-        &[PyRep::Integer(bm_f_direct)],
-        &kw,
-    )
-    .await
-    .unwrap()
-    .expect("direct handle_fleet_warp(bm) succeeds");
+    let _ = ctx
+        .dispatch_rpc(
+            &mut f_sess,
+            "fleetMgr",
+            None,
+            "FleetWarp",
+            &[PyRep::Integer(bm_f_direct)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("direct fleetMgr.FleetWarp(bm) succeeds");
     assert!(solo_handle.get_ball_snapshot(ast_f_direct).await.unwrap().is_some());
 }
 
