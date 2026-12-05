@@ -368,6 +368,49 @@ def _extract_implant_types(implants_rep):
     return out
 
 
+def _clear_implant_slots(sm, slots=(), type_ids=()):
+    """Destroy any plugged-in implants occupying target slots or typeIDs via dogmaIM.DestroyImplant."""
+    slot_set = set(int(s) for s in (slots or ()))
+    type_set = set(int(t) for t in (type_ids or ()))
+    implants_rep = sm.RemoteSvc("skillMgr2").GetImplants()
+    entries = []
+    if isinstance(implants_rep, dict):
+        for k, v in implants_rep.items():
+            slot_k = int(k) if isinstance(k, _INT_TYPES) and not isinstance(k, bool) else None
+            entries.append((slot_k, v))
+    elif isinstance(implants_rep, (list, tuple, set)):
+        for v in implants_rep:
+            entries.append((None, v))
+    else:
+        try:
+            for v in (implants_rep or []):
+                entries.append((None, v))
+        except Exception:
+            pass
+    destroyed = []
+    for slot_k, row in entries:
+        if isinstance(row, _INT_TYPES) and not isinstance(row, bool):
+            tid = int(row)
+            iid = tid
+            slot = slot_k
+        else:
+            tid_raw = _get_field(row, "typeID", None)
+            iid_raw = _get_field(row, "itemID", None)
+            imp_slot_raw = _get_field(row, "implantness", None)
+            tid = int(tid_raw) if tid_raw is not None and not isinstance(tid_raw, bool) else 0
+            iid = int(iid_raw) if iid_raw is not None and not isinstance(iid_raw, bool) else tid
+            slot = (
+                int(imp_slot_raw)
+                if imp_slot_raw is not None and not isinstance(imp_slot_raw, bool)
+                else slot_k
+            )
+        if (slot is not None and slot in slot_set) or (tid and tid in type_set):
+            if iid > 0:
+                sm.RemoteSvc("dogmaIM").DestroyImplant(iid)
+                destroyed.append(iid)
+    return destroyed
+
+
 def _extract_clone_ids(clone_state):
     clones = _get_field(clone_state, "clones", None)
     out = []
@@ -1165,12 +1208,26 @@ def _journey_skills_training(ctx):
         )
         respec_ok = bool(in_range and (exact_match or changed_from_before))
 
-    _try_slash(sm, "/createitem 9899 1")
-    imp_id, _ = _find_hangar_item(sm, 60003760, 9899, reverse=False)
-    if imp_id:
-        sm.RemoteSvc("dogmaIM").InjectImplant(imp_id)
-    implants_after = _extract_implant_types(sm.RemoteSvc("skillMgr2").GetImplants())
-    implant_plugged = 9899 in implants_after
+    _clear_implant_slots(sm, slots=(1,), type_ids=(9899,))
+    imp_id = _extract_entity_id(_try_slash(sm, "/createitem 9899 1"), ("itemID",))
+    if not imp_id:
+        imp_id, _ = _find_hangar_item(sm, 60003760, 9899, reverse=False)
+    implant_plugged = False
+    implant_body_failed = False
+    try:
+        if imp_id:
+            sm.RemoteSvc("dogmaIM").InjectImplant(imp_id)
+        implants_after = _extract_implant_types(sm.RemoteSvc("skillMgr2").GetImplants())
+        implant_plugged = 9899 in implants_after
+    except Exception:
+        implant_body_failed = True
+        raise
+    finally:
+        try:
+            _clear_implant_slots(sm, slots=(1,), type_ids=(9899,))
+        except Exception:
+            if not implant_body_failed:
+                raise
 
     passed = bool(
         plan_res is not None
@@ -1290,14 +1347,16 @@ def _journey_contracts(ctx):
     ipc = ctx["ipc"]
     char_id = ctx["char_id"]
     char2_id = ctx["char2_id"]
-    it_ex = _extract_entity_id(_try_slash(sm, "/createitem 34 20"), ("itemID",))
-    it_auc = _extract_entity_id(_try_slash(sm, "/createitem 34 20"), ("itemID",))
-    it_cour = _extract_entity_id(_try_slash(sm, "/createitem 34 20"), ("itemID",))
+    # Server contractProxy.CreateContract escrows each referenced stack in full
+    # (parse_item_ids ignores per-tuple qty), so mint three distinct 5-unit stacks.
+    it_ex = _extract_entity_id(_try_slash(sm, "/createitem 34 5"), ("itemID",))
+    it_auc = _extract_entity_id(_try_slash(sm, "/createitem 34 5"), ("itemID",))
+    it_cour = _extract_entity_id(_try_slash(sm, "/createitem 34 5"), ("itemID",))
     if not (it_ex and it_auc and it_cour):
-        fallback_trit, _ = _find_hangar_item(sm, 60003760, 34, min_qty=5, reverse=True)
-        it_ex = it_ex or fallback_trit
-        it_auc = it_auc or fallback_trit
-        it_cour = it_cour or fallback_trit
+        raise RuntimeError(
+            "contracts: /createitem 34 5 failed to mint 3 stacks: ex=%r auc=%r cour=%r"
+            % (it_ex, it_auc, it_cour)
+        )
 
     c1_bal_before_raw = sm.RemoteSvc("account").GetCashBalance(0)
     c1_bal_before = float(c1_bal_before_raw) if _is_numeric(c1_bal_before_raw) else 0.0
@@ -1353,18 +1412,28 @@ def _journey_contracts(ctx):
     c1_exchange_payout = c1_bal_after_complete - c1_bal_after_create
     c1_courier_returned = c1_trit_after_complete - c1_trit_after_create
 
-    c2_conservation_ok = True
-    c2_trit_delta = None
-    c2_bal_delta = None
-    if _is_numeric(c2_res.get("c2_trit_before")) and _is_numeric(c2_res.get("c2_trit_after")):
-        c2_trit_delta = int(c2_res["c2_trit_after"]) - int(c2_res["c2_trit_before"])
-        if c2_trit_delta != 5:
-            c2_conservation_ok = False
-    if _is_numeric(c2_res.get("c2_bal_before")) and _is_numeric(c2_res.get("c2_bal_after")):
-        c2_bal_delta = float(c2_res["c2_bal_after"]) - float(c2_res["c2_bal_before"])
-        # C2 pays 25,000 (exchange) + 15,000 (auction bid escrow) - 15,000 (courier reward) = -25,000 net.
-        if abs(c2_bal_delta - (-25000.0)) > 1.0:
-            c2_conservation_ok = False
+    c2_trit_before = c2_res.get("c2_trit_before")
+    c2_trit_after = c2_res.get("c2_trit_after")
+    c2_bal_before = c2_res.get("c2_bal_before")
+    c2_bal_after = c2_res.get("c2_bal_after")
+    c2_trit_delta = (
+        int(c2_trit_after) - int(c2_trit_before)
+        if _is_numeric(c2_trit_before) and _is_numeric(c2_trit_after)
+        else None
+    )
+    c2_bal_delta = (
+        float(c2_bal_after) - float(c2_bal_before)
+        if _is_numeric(c2_bal_before) and _is_numeric(c2_bal_after)
+        else None
+    )
+    # C2 pays 25,000 (exchange) + 15,000 (auction bid escrow) - 15,000 (courier reward) = -25,000 net.
+    # Require all 4 numeric C2 telemetry fields so missing/None telemetry fails closed.
+    c2_conservation_ok = bool(
+        c2_trit_delta is not None
+        and c2_bal_delta is not None
+        and c2_trit_delta == 5
+        and abs(c2_bal_delta - (-25000.0)) <= 1.0
+    )
 
     escrow_conserved = bool(
         items_escrowed == 15
@@ -1384,6 +1453,7 @@ def _journey_contracts(ctx):
         "c1_courier_returned_qty": c1_courier_returned,
         "c2_trit_delta": c2_trit_delta,
         "c2_bal_delta_isk": c2_bal_delta,
+        "c2_conservation_ok": c2_conservation_ok,
         "escrow_conserved": escrow_conserved,
     }
 
@@ -2214,7 +2284,8 @@ def _journey_clones(ctx):
     destroyed_ok = False
     body_failed = False
     try:
-        # 1. Plug Implant A (9899 Ocular Filter - Basic, slot 1) into active body.
+        # 1. Clear conflicting slot 1/2 implants (e.g. from prior runs), then plug Implant A (9899, slot 1).
+        _clear_implant_slots(sm, slots=(1, 2), type_ids=(9899, 9941))
         imp_a_id = _extract_entity_id(_try_slash(sm, "/createitem 9899 1"), ("itemID",))
         if not imp_a_id:
             imp_a_id, _ = _find_hangar_item(sm, 60003760, 9899, reverse=True)
@@ -2245,7 +2316,8 @@ def _journey_clones(ctx):
         jc_implants_swap1 = _extract_clone_implants_map(state_after_swap1).get(jc_id, [])
         implant_a_persisted = (9899 not in active_after_swap1) and (9899 in jc_implants_swap1)
 
-        # 4. Plug Implant B (9941 Memory Augmentation - Basic, slot 2) into new body and swap back.
+        # 4. Clear slot 2 if occupied, plug Implant B (9941 Memory Augmentation - Basic, slot 2) into new body, swap back.
+        _clear_implant_slots(sm, slots=(2,), type_ids=(9941,))
         imp_b_id = _extract_entity_id(_try_slash(sm, "/createitem 9941 1"), ("itemID",))
         if not imp_b_id:
             imp_b_id, _ = _find_hangar_item(sm, 60003760, 9941, reverse=True)
@@ -2264,12 +2336,12 @@ def _journey_clones(ctx):
         )
 
         # 5. Cross-station clone jump (60003757 -> 60003760) to verify transition + cooldown enforcement.
-        _ensure_home_ship(sm, primary_ship_id, ipc=ipc)
+        # Travel in the capsule (already ejected at Step 3) so primary_ship_id stays parked in 60003760 hangar.
         _undock_ship(sm, ipc=ipc)
         b_jita_cl = _get_beyonce(sm, 30000142)
         _warp_full(sm, b_jita_cl, 60003757, ipc=ipc)
         _dock_station(sm, 60003757, ipc=ipc)
-        _enter_capsule()
+        _clear_session_timer(sm, ipc=ipc, raise_on_error=False)
         sm.RemoteSvc("jumpCloneSvc").CloneJump(jc_id)
         _wait_session_attr("stationid", 60003760, timeout_sec=3.0, raise_on_timeout=True)
         _sleep_ms(150)
@@ -2285,7 +2357,7 @@ def _journey_clones(ctx):
             sm.RemoteSvc("jumpCloneSvc").CloneJump(jc_id)
             cooldown_enforced = False
         except Exception as cd_exc:
-            cooldown_enforced = "Cooldown" in str(cd_exc) or "cooldown" in str(cd_exc) or bool(cd_exc)
+            cooldown_enforced = "cooldown" in str(cd_exc).lower()
 
         # 6. Destroy installed jump clone and verify removal from GetCloneState().
         sm.RemoteSvc("jumpCloneSvc").DestroyInstalledClone(jc_id)
@@ -2298,6 +2370,15 @@ def _journey_clones(ctx):
         raise
     finally:
         cleanup_errors = []
+        if body_failed and jc_id > 0:
+            try:
+                sm.RemoteSvc("jumpCloneSvc").DestroyInstalledClone(jc_id)
+            except Exception:
+                pass
+        try:
+            _clear_implant_slots(sm, slots=(1, 2), type_ids=(9899, 9941))
+        except Exception as exc:
+            cleanup_errors.append("clear_implants: %s" % exc)
         try:
             _ensure_docked_jita(sm, ipc)
         except Exception as exc:

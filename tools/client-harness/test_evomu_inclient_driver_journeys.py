@@ -946,8 +946,13 @@ class DriverNineClearBugsTests(_BaseDriverTest):
                 ],
             )
         )
+        def fake_destroy_implant(iid):
+            implants[:] = [r for r in implants if r.get("itemID") != iid and r.get("typeID") != iid]
+            return None
+
         dogma_svc = types.SimpleNamespace(
-            InjectImplant=lambda _id: (implants.append({"itemID": _id, "typeID": 9899}) or {"ok": True})
+            InjectImplant=lambda _id: (implants.append({"itemID": _id, "typeID": 9899, "implantness": 1}) or {"ok": True}),
+            DestroyImplant=fake_destroy_implant,
         )
         sm = _SimpleSM(
             {"skillMgr2": skill_svc, "invbroker": inv_svc, "dogmaIM": dogma_svc},
@@ -960,6 +965,7 @@ class DriverNineClearBugsTests(_BaseDriverTest):
             passed, _ = drv._journey_skills_training({"sm": sm, "ipc": ipc, "char_id": 90000001})
 
         self.assertTrue(passed)
+        self.assertEqual(implants, [])
         idx_reset_3302 = order_log.index("/giveskill 3302 0")
         idx_purchase = order_log.index(("PurchaseSkills", [3301, 3302]))
         idx_save = next(i for i, e in enumerate(order_log) if isinstance(e, tuple) and e[0] == "SaveSkillQueue")
@@ -1277,55 +1283,84 @@ class DriverNineClearBugsTests(_BaseDriverTest):
 
 class DriverTriagedContractFixesTests(_BaseDriverTest):
     def test_triage10_contracts_unpacks_v24_list_and_fails_on_empty_list(self):
-        """#10 contracts: V24 CreateContract returns [cid]; driver unpacks list and rejects empty list."""
+        """#10 contracts: V24 CreateContract returns [cid] and escrows whole stacks; driver mints 5-unit stacks."""
         sess = _FakeSession()
         c1_bal = [1000000.0]
-        c1_trit = [60]
+        c1_stacks = {}  # itemID -> qty (models real server whole-stack escrow)
+        escrowed_by_cid = {}
+        slash_cmds = []
+        next_iid = [10]
+
+        def fake_slash(_sm, cmd, **_kw):
+            slash_cmds.append(cmd)
+            parts = cmd.split()
+            if parts[0] == "/createitem" and int(parts[1]) == 34:
+                next_iid[0] += 1
+                c1_stacks[next_iid[0]] = int(parts[2])
+                return {"itemID": next_iid[0]}
+            return {"ok": True}
 
         def fake_c2_contracts(payload):
             if payload.get("cmd") == "c2_process_contracts":
+                ex_qty = escrowed_by_cid.get(payload["c_ex"], 0)
+                cour_qty = escrowed_by_cid.get(payload["c_cour"], 0)
                 c1_bal[0] += 25000.0
-                c1_trit[0] += 5
+                next_iid[0] += 1
+                c1_stacks[next_iid[0]] = cour_qty
                 return {
                     "ok": True,
                     "c2_bal_before": 500000.0,
                     "c2_bal_after": 475000.0,
                     "c2_trit_before": 0,
-                    "c2_trit_after": 5,
+                    "c2_trit_after": ex_qty,
                 }
             return {"ok": True}
 
         ipc = _FakeIPC(handler=fake_c2_contracts)
         created = iter([[701], [702], [703]])
 
-        def fake_create_contract(ctype, *_a):
-            c1_trit[0] -= 5
+        def fake_create_contract(ctype, *args):
+            # Real server parse_item_ids takes ONLY itemID and escrows the entire stack.
+            items_arg = args[-1]
+            cid_list = next(created)
+            total_escrowed = 0
+            for item_id, _ignored_qty in items_arg:
+                total_escrowed += c1_stacks.pop(int(item_id), 0)
+            escrowed_by_cid[cid_list[0]] = total_escrowed
             if ctype == 1:
                 c1_bal[0] -= 10000.0
             elif ctype == 2:
                 c1_bal[0] -= 110000.0
             elif ctype == 3:
                 c1_bal[0] -= 25000.0
-            return next(created)
+            return cid_list
 
         contract_svc = types.SimpleNamespace(
             CreateContract=fake_create_contract,
             GetItemsInStation=lambda *_a: [],
         )
         inv_svc = types.SimpleNamespace(
-            MachoBindObject=lambda *_a: (None, [{"itemID": 11, "typeID": 34, "quantity": c1_trit[0]}])
+            MachoBindObject=lambda *_a: (
+                None,
+                [{"itemID": iid, "typeID": 34, "quantity": qty} for iid, qty in c1_stacks.items()],
+            )
         )
         acct_svc = types.SimpleNamespace(GetCashBalance=lambda *_a: c1_bal[0])
         sm = _SimpleSM({"contractProxy": contract_svc, "invbroker": inv_svc, "account": acct_svc})
         self._install_env(sess, sm)
 
-        with mock.patch.object(drv, "_try_slash", side_effect=[{"itemID": 11}, {"itemID": 12}, {"itemID": 13}]):
+        with mock.patch.object(drv, "_try_slash", side_effect=fake_slash):
             passed, metrics = drv._journey_contracts({"sm": sm, "ipc": ipc, "char_id": 90000001, "char2_id": 90000002})
 
-        self.assertTrue(passed)
+        self.assertTrue(passed, msg="metrics=%r" % (metrics,))
+        self.assertEqual(slash_cmds, ["/createitem 34 5", "/createitem 34 5", "/createitem 34 5"])
         self.assertEqual(metrics["exchange_contract_id"], 701)
         self.assertEqual(metrics["auction_contract_id"], 702)
         self.assertEqual(metrics["courier_contract_id"], 703)
+        self.assertEqual(metrics["items_escrowed"], 15)
+        self.assertEqual(metrics["c1_courier_returned_qty"], 5)
+        self.assertEqual(metrics["c2_trit_delta"], 5)
+        self.assertTrue(metrics["c2_conservation_ok"])
         self.assertEqual(ipc.requests[0]["c_ex"], 701)
         self.assertEqual(ipc.requests[0]["c_auc"], 702)
         self.assertEqual(ipc.requests[0]["c_cour"], 703)
@@ -1333,7 +1368,7 @@ class DriverTriagedContractFixesTests(_BaseDriverTest):
         # Negative: empty list [] raises RuntimeError instead of sending 0 to Client 2.
         contract_empty = types.SimpleNamespace(CreateContract=lambda *_a: [])
         sm_bad = _SimpleSM({"contractProxy": contract_empty, "invbroker": inv_svc, "account": acct_svc})
-        with mock.patch.object(drv, "_try_slash", return_value={"itemID": 11}):
+        with mock.patch.object(drv, "_try_slash", side_effect=[{"itemID": 11}, {"itemID": 12}, {"itemID": 13}]):
             with self.assertRaises(RuntimeError) as ctx_err:
                 drv._journey_contracts({"sm": sm_bad, "ipc": _FakeIPC(), "char_id": 90000001, "char2_id": 90000002})
         self.assertIn("missing contractID", str(ctx_err.exception))

@@ -1037,34 +1037,34 @@ class IpcCoordinator(object):
             return {"ok": True}
         if cmd == "c2_process_contracts":
             def _c2_trit_qty():
-                try:
-                    _, inv_rows = self.sm2.RemoteSvc("invbroker").MachoBindObject(
-                        60003760, ("List", (), {})
+                _, inv_rows = self.sm2.RemoteSvc("invbroker").MachoBindObject(
+                    60003760, ("List", (), {})
+                )
+                if inv_rows is None:
+                    raise RuntimeError("c2 invbroker List returned None")
+                total = 0
+                for row in inv_rows:
+                    tid = (
+                        row.get("typeID", 0)
+                        if isinstance(row, dict)
+                        else getattr(row, "typeID", 0)
                     )
-                    total = 0
-                    for row in (inv_rows or []):
-                        tid = (
-                            row.get("typeID", 0)
+                    if int(tid or 0) == 34:
+                        qty = (
+                            row.get("quantity", 0)
                             if isinstance(row, dict)
-                            else getattr(row, "typeID", 0)
+                            else getattr(row, "quantity", 0)
                         )
-                        if int(tid or 0) == 34:
-                            qty = (
-                                row.get("quantity", 0)
-                                if isinstance(row, dict)
-                                else getattr(row, "quantity", 0)
-                            )
-                            total += max(0, int(qty or 0))
-                    return total
-                except Exception:
-                    return None
+                        total += max(0, int(qty or 0))
+                return total
 
             def _c2_bal():
-                try:
-                    val = self.sm2.RemoteSvc("account").GetCashBalance(0)
-                    return float(val) if val is not None and not isinstance(val, bool) else None
-                except Exception:
-                    return None
+                val = self.sm2.RemoteSvc("account").GetCashBalance(0)
+                if val is None or isinstance(val, bool):
+                    raise RuntimeError(
+                        "c2 account.GetCashBalance(0) returned non-numeric %r" % (val,)
+                    )
+                return float(val)
 
             c2_bal_before = _c2_bal()
             c2_trit_before = _c2_trit_qty()

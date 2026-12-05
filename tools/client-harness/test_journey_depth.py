@@ -928,49 +928,76 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
             run_pve(False, True, True)
 
     def test_clones_verifies_jump_implant_persistence_cooldown_and_destroy(self):
-        sess = _FakeSession(ship_id=100001, station_id=60003760)
         ipc = _FakeIPC()
+        slot_by_type = {9899: 1, 9941: 2}
 
-        def run_clones(persist_implants=True, enforce_cooldown=True, actually_destroy=True):
-            active_implants = []
-            clones = {}  # jc_id -> {"station_id": int, "implants": [type_ids]}
+        def run_clones(
+            persist_implants=True,
+            enforce_cooldown=True,
+            actually_destroy=True,
+            cooldown_exc_msg="CloneJumpCooldownActive",
+            pre_active_implants=None,
+        ):
+            sess = _FakeSession(ship_id=100001, station_id=60003760)
+            # Track per-station ship hangar locations so boarding a ship left in another station raises ShipNotBoardable.
+            ship_locations = {100001: 60003760, 100999: 60003760}
+            active_implants = dict(pre_active_implants or {})  # slot -> {"itemID", "typeID", "implantness"}
+            clones = {}  # jc_id -> {"station_id": int, "implants": dict(slot -> row)}
             time_last_jump = [None]
             next_id = [9100]
-
-            def fake_slash(_sm, cmd, **_kw):
-                if cmd.startswith("/createitem"):
-                    next_id[0] += 1
-                    tid = int(cmd.split()[1])
-                    return {"itemID": next_id[0], "typeID": tid}
-                return {"ok": True}
+            destroyed_implant_ids = []
 
             item_types = {}
 
             def fake_slash_track(_sm, cmd, **_kw):
-                rep = fake_slash(_sm, cmd, **_kw)
-                if "itemID" in rep and "typeID" in rep:
-                    item_types[rep["itemID"]] = rep["typeID"]
-                return rep
+                if cmd.startswith("/createitem"):
+                    next_id[0] += 1
+                    tid = int(cmd.split()[1])
+                    item_types[next_id[0]] = tid
+                    return {"itemID": next_id[0], "typeID": tid}
+                return {"ok": True}
+
+            def inject_implant(iid):
+                tid = item_types[iid]
+                slot = slot_by_type[tid]
+                if slot in active_implants:
+                    raise RuntimeError("ImplantSlotOccupied: slot %d already occupied" % slot)
+                active_implants[slot] = {"itemID": iid, "typeID": tid, "implantness": slot}
+                return True
+
+            def destroy_implant(iid):
+                for slot_k, row in list(active_implants.items()):
+                    row_iid = row["itemID"] if isinstance(row, dict) else getattr(row, "itemID", None)
+                    row_tid = row["typeID"] if isinstance(row, dict) else getattr(row, "typeID", None)
+                    if row_iid == iid or row_tid == iid:
+                        active_implants.pop(slot_k, None)
+                        destroyed_implant_ids.append(iid)
+                        return None
+                raise RuntimeError("ImplantNotFound: %r" % (iid,))
 
             def install_clone():
                 next_id[0] += 1
                 jcid = next_id[0]
-                clones[jcid] = {"station_id": sess.stationid, "implants": []}
+                clones[jcid] = {"station_id": sess.stationid, "implants": {}}
                 return {"jumpCloneID": jcid}
 
             def clone_jump(jcid):
+                if sess.shipid != 100999:
+                    raise RuntimeError("MustBeInCapsule")
                 jc = clones[jcid]
                 same_station = jc["station_id"] == sess.stationid
                 if not same_station and time_last_jump[0] is not None and enforce_cooldown:
-                    raise RuntimeError("CloneJumpCooldownActive")
+                    raise RuntimeError(cooldown_exc_msg)
                 old_station = sess.stationid
                 dest_station = jc["station_id"]
                 if persist_implants:
-                    old_active = list(active_implants)
-                    active_implants[:] = list(jc["implants"])
+                    old_active = dict(active_implants)
+                    active_implants.clear()
+                    active_implants.update(jc["implants"])
                     jc["implants"] = old_active
                 jc["station_id"] = old_station
                 sess.stationid = dest_station
+                ship_locations[100999] = dest_station
                 if not same_station:
                     time_last_jump[0] = 133000000000000000
                 return True
@@ -983,17 +1010,41 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
             def get_clone_state():
                 return {
                     "clones": [{"jumpCloneID": cid, "locationID": info["station_id"]} for cid, info in clones.items()],
-                    "implants": {cid: [{"typeID": t} for t in info["implants"]] for cid, info in clones.items()},
+                    "implants": {cid: list(info["implants"].values()) for cid, info in clones.items()},
                     "timeLastJump": time_last_jump[0],
                 }
+
+            def fake_ensure_home_ship(_sm, sid, **_kw):
+                if ship_locations.get(sid) != sess.stationid:
+                    raise RuntimeError(
+                        "ShipNotBoardable: ship %d is at %r, character is at %r"
+                        % (sid, ship_locations.get(sid), sess.stationid)
+                    )
+                sess.shipid = sid
+
+            def fake_undock(*_a, **_kw):
+                sess.stationid = None
+
+            def fake_dock(_sm, st_id, **_kw):
+                sess.stationid = st_id
+                ship_locations[sess.shipid] = st_id
+
+            def fake_leave_ship():
+                if sess.shipid == 100999:
+                    raise RuntimeError("CannotEjectFromCapsule")
+                ship_locations[sess.shipid] = sess.stationid
+                sess.shipid = 100999
+                ship_locations[100999] = sess.stationid
+                return True
 
             sm = _SimpleSM(
                 {
                     "dogmaIM": types.SimpleNamespace(
-                        InjectImplant=lambda iid: active_implants.append(item_types[iid]) or True
+                        InjectImplant=inject_implant,
+                        DestroyImplant=destroy_implant,
                     ),
                     "skillMgr2": types.SimpleNamespace(
-                        GetImplants=lambda: [{"typeID": t} for t in active_implants]
+                        GetImplants=lambda: dict(active_implants)
                     ),
                     "jumpCloneSvc": types.SimpleNamespace(
                         InstallCloneInStation=install_clone,
@@ -1001,35 +1052,56 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
                         CloneJump=clone_jump,
                         DestroyInstalledClone=destroy_clone,
                     ),
-                    "ship": types.SimpleNamespace(
-                        LeaveShip=lambda: setattr(sess, "shipid", 100999) or True
-                    ),
+                    "ship": types.SimpleNamespace(LeaveShip=fake_leave_ship),
                     "home_station": types.SimpleNamespace(set_home_station=lambda *_a: True),
                 }
             )
             self._install_env(sess, sm)
             with mock.patch.object(drv, "_try_slash", side_effect=fake_slash_track), \
-                 mock.patch.object(drv, "_ensure_home_ship", lambda _sm, sid, **_kw: setattr(sess, "shipid", sid)), \
-                 mock.patch.object(drv, "_undock_ship", lambda *_a, **_kw: setattr(sess, "stationid", None)), \
-                 mock.patch.object(drv, "_dock_station", lambda _sm, st_id, **_kw: setattr(sess, "stationid", st_id)), \
-                 mock.patch.object(drv, "_ensure_docked_jita", lambda *_a, **_kw: setattr(sess, "stationid", 60003760)), \
+                 mock.patch.object(drv, "_ensure_home_ship", side_effect=fake_ensure_home_ship), \
+                 mock.patch.object(drv, "_undock_ship", side_effect=fake_undock), \
+                 mock.patch.object(drv, "_dock_station", side_effect=fake_dock), \
+                 mock.patch.object(drv, "_ensure_docked_jita", lambda *_a, **_kw: fake_dock(None, 60003760)), \
                  mock.patch.object(drv, "_get_beyonce", lambda *_a, **_kw: types.SimpleNamespace()), \
                  mock.patch.object(drv, "_warp_full", lambda *_a, **_kw: None), \
                  mock.patch.object(drv, "_clear_session_timer", lambda *_a, **_kw: True), \
                  mock.patch.object(drv, "_wait_session_attr", lambda *_a, **_kw: True):
-                return drv._journey_clones({"sm": sm, "ipc": ipc, "primary_ship_id": 100001})
+                res = drv._journey_clones({"sm": sm, "ipc": ipc, "primary_ship_id": 100001})
+            return res, ship_locations, active_implants, destroyed_implant_ids, sess
 
-        p_ok, m_ok = run_clones(True, True, True)
+        (p_ok, m_ok), ship_locs, active_end, _destroyed, sess_end = run_clones(True, True, True)
         self.assertTrue(p_ok, msg="metrics=%r" % (m_ok,))
         self.assertTrue(m_ok["implant_a_persisted"])
         self.assertTrue(m_ok["implant_b_persisted"])
         self.assertTrue(m_ok["cross_station_jumped"])
         self.assertTrue(m_ok["cooldown_enforced"])
         self.assertTrue(m_ok["clone_destroyed"])
+        # F-02: primary_ship_id must stay parked at 60003760 (never stranded at 60003757) and be re-boarded.
+        self.assertEqual(ship_locs[100001], 60003760)
+        self.assertEqual(sess_end.stationid, 60003760)
+        self.assertEqual(sess_end.shipid, 100001)
+        # F-03: active implants cleaned up at journey end.
+        self.assertEqual(active_end, {})
 
-        self.assertFalse(run_clones(False, True, True)[0])
-        self.assertFalse(run_clones(True, False, True)[0])
-        self.assertFalse(run_clones(True, True, False)[0])
+        # F-03: pre-occupied slot 1 and slot 2 implants (even unrelated typeIDs in KeyVal rows) are cleared via DestroyImplant.
+        pre_occ = {
+            1: types.SimpleNamespace(itemID=77001, typeID=10208, implantness=1),
+            2: types.SimpleNamespace(itemID=77002, typeID=10212, implantness=2),
+        }
+        (p_occ, _m_occ), _, active_end_occ, destroyed_occ, _ = run_clones(pre_active_implants=pre_occ)
+        self.assertTrue(p_occ)
+        self.assertIn(77001, destroyed_occ)
+        self.assertIn(77002, destroyed_occ)
+        self.assertEqual(active_end_occ, {})
+
+        # F-04: unrelated exception during cooldown check fails closed (cooldown_enforced=False).
+        (p_noncd, m_noncd), _, _, _, _ = run_clones(cooldown_exc_msg="RuntimeError: network timeout")
+        self.assertFalse(p_noncd)
+        self.assertFalse(m_noncd["cooldown_enforced"])
+
+        self.assertFalse(run_clones(False, True, True)[0][0])
+        self.assertFalse(run_clones(True, False, True)[0][0])
+        self.assertFalse(run_clones(True, True, False)[0][0])
 
     def test_esi_external_exercises_public_openapi_401_pkce_oauth_and_authenticated_routes(self):
         sess = _FakeSession()
@@ -1510,7 +1582,10 @@ class Tier2TightenedAssertionsTests(_BaseDepthTest):
 
             def plug(_id, mode=bad_mode, imp=implants):
                 if mode != "no_implant":
-                    imp.append({"typeID": 9899})
+                    imp.append({"itemID": _id, "typeID": 9899, "implantness": 1})
+
+            def destroy_imp(iid, imp=implants):
+                imp[:] = [r for r in imp if r.get("itemID") != iid and r.get("typeID") != iid]
 
             bound_sk = types.SimpleNamespace(
                 SaveSkillQueue=lambda *_a: True,
@@ -1535,7 +1610,7 @@ class Tier2TightenedAssertionsTests(_BaseDepthTest):
                             [{"itemID": 41, "typeID": 40520, "quantity": 1}, {"itemID": 42, "typeID": 9899, "quantity": 1}],
                         )
                     ),
-                    "dogmaIM": types.SimpleNamespace(InjectImplant=plug),
+                    "dogmaIM": types.SimpleNamespace(InjectImplant=plug, DestroyImplant=destroy_imp),
                 },
                 local_map={"shipTree": object()},
             )
@@ -2138,6 +2213,327 @@ class PythonRuntimeSyntaxCompatibilityTests(unittest.TestCase):
             "test_run_journeys_isolation.py",
         ):
             self._assert_py39_safe(fname)
+
+
+class R1ContractRegressionTests(_BaseDepthTest):
+    def test_r1_f01_and_f05_contracts_whole_stack_escrow_and_fail_closed_c2_telemetry(self):
+        """F-01 + F-05: whole-stack escrow matches 5-unit stacks, 20-unit stacks fail, None C2 fails closed, C2 RPC errors propagate."""
+        sess = _FakeSession()
+        _DELETE_KEY = object()
+
+        def run_contracts_case(mint_override_qty=None, c2_payload_override=None):
+            c1_bal = [1000000.0]
+            c1_stacks = {}
+            escrowed_by_cid = {}
+            slash_cmds = []
+            next_iid = [500]
+            created = iter([[801], [802], [803]])
+
+            def fake_slash(_sm, cmd, **_kw):
+                slash_cmds.append(cmd)
+                parts = cmd.split()
+                if parts[0] == "/createitem" and int(parts[1]) == 34:
+                    next_iid[0] += 1
+                    qty = int(mint_override_qty) if mint_override_qty is not None else int(parts[2])
+                    c1_stacks[next_iid[0]] = qty
+                    return {"itemID": next_iid[0]}
+                return {"ok": True}
+
+            def fake_create(ctype, *args):
+                cid_list = next(created)
+                total = 0
+                for item_id, _ignored_qty in args[-1]:
+                    total += c1_stacks.pop(int(item_id), 0)
+                escrowed_by_cid[cid_list[0]] = total
+                if ctype == 1:
+                    c1_bal[0] -= 10000.0
+                elif ctype == 2:
+                    c1_bal[0] -= 110000.0
+                elif ctype == 3:
+                    c1_bal[0] -= 25000.0
+                return cid_list
+
+            def fake_ipc(payload):
+                if payload.get("cmd") != "c2_process_contracts":
+                    return {"ok": True}
+                c1_bal[0] += 25000.0
+                next_iid[0] += 1
+                c1_stacks[next_iid[0]] = escrowed_by_cid.get(payload["c_cour"], 0)
+                rep = {
+                    "ok": True,
+                    "c2_bal_before": 500000.0,
+                    "c2_bal_after": 475000.0,
+                    "c2_trit_before": 0,
+                    "c2_trit_after": escrowed_by_cid.get(payload["c_ex"], 0),
+                }
+                if c2_payload_override is not None:
+                    for k, v in c2_payload_override.items():
+                        if v is _DELETE_KEY:
+                            rep.pop(k, None)
+                        else:
+                            rep[k] = v
+                return rep
+
+            sm = _SimpleSM(
+                {
+                    "account": types.SimpleNamespace(GetCashBalance=lambda *_a: c1_bal[0]),
+                    "invbroker": types.SimpleNamespace(
+                        MachoBindObject=lambda *_a: (
+                            None,
+                            [{"itemID": iid, "typeID": 34, "quantity": q} for iid, q in c1_stacks.items()],
+                        )
+                    ),
+                    "contractProxy": types.SimpleNamespace(CreateContract=fake_create),
+                }
+            )
+            self._install_env(sess, sm)
+            with mock.patch.object(drv, "_try_slash", side_effect=fake_slash):
+                return drv._journey_contracts(
+                    {"sm": sm, "ipc": _FakeIPC(handler=fake_ipc), "char_id": 90000001, "char2_id": 90000002}
+                ), slash_cmds
+
+        # 1. Exact 5-unit stacks pass under strict whole-stack escrow.
+        (p_ok, m_ok), cmds = run_contracts_case()
+        self.assertTrue(p_ok, msg="metrics=%r" % (m_ok,))
+        self.assertEqual(cmds, ["/createitem 34 5", "/createitem 34 5", "/createitem 34 5"])
+        self.assertEqual(m_ok["items_escrowed"], 15)
+        self.assertEqual(m_ok["c1_courier_returned_qty"], 5)
+        self.assertEqual(m_ok["c2_trit_delta"], 5)
+        self.assertTrue(m_ok["c2_conservation_ok"])
+
+        # 2. 20-unit stacks would escrow 60 under whole-stack semantics and fail closed.
+        (p_20, m_20), _ = run_contracts_case(mint_override_qty=20)
+        self.assertFalse(p_20)
+        self.assertEqual(m_20["items_escrowed"], 60)
+        self.assertEqual(m_20["c1_courier_returned_qty"], 20)
+        self.assertEqual(m_20["c2_trit_delta"], 20)
+
+        # 3. F-05: Missing/None/non-numeric C2 telemetry fields MUST fail closed (c2_conservation_ok=False).
+        for missing_patch in (
+            {"c2_trit_before": None},
+            {"c2_trit_after": None},
+            {"c2_bal_before": None},
+            {"c2_bal_after": None},
+            {"c2_trit_before": _DELETE_KEY},
+            {"c2_bal_after": _DELETE_KEY},
+            {"c2_trit_after": True},
+            {"c2_bal_before": "not-a-number"},
+        ):
+            (p_none, m_none), _ = run_contracts_case(c2_payload_override=missing_patch)
+            self.assertFalse(p_none, msg="must fail closed for %r" % (missing_patch,))
+            self.assertFalse(m_none["c2_conservation_ok"])
+            self.assertFalse(m_none["escrow_conserved"])
+
+        # 4. F-05: IpcCoordinator._run_c2_cmd("c2_process_contracts") must propagate RPC failures (never swallow to None).
+        rj = _load_run_journeys()
+        coord = rj.IpcCoordinator.__new__(rj.IpcCoordinator)
+        coord.char2_id = 90000002
+        coord.sm2 = _SimpleSM(
+            {
+                "account": types.SimpleNamespace(
+                    GetCashBalance=lambda *_a: (_ for _ in ()).throw(RuntimeError("account RPC failed"))
+                ),
+                "invbroker": types.SimpleNamespace(MachoBindObject=lambda *_a: (None, [])),
+                "contractProxy": types.SimpleNamespace(
+                    AcceptContract=lambda *_a: True,
+                    PlaceBid=lambda *_a: True,
+                    CompleteContract=lambda *_a: True,
+                ),
+            }
+        )
+        with self.assertRaises(RuntimeError) as acct_err:
+            coord._run_c2_cmd("c2_process_contracts", {"c_ex": 1, "c_auc": 2, "c_cour": 3})
+        self.assertIn("account RPC failed", str(acct_err.exception))
+
+        coord.sm2 = _SimpleSM(
+            {
+                "account": types.SimpleNamespace(GetCashBalance=lambda *_a: 500000.0),
+                "invbroker": types.SimpleNamespace(
+                    MachoBindObject=lambda *_a: (_ for _ in ()).throw(RuntimeError("invbroker RPC failed"))
+                ),
+                "contractProxy": types.SimpleNamespace(
+                    AcceptContract=lambda *_a: True,
+                    PlaceBid=lambda *_a: True,
+                    CompleteContract=lambda *_a: True,
+                ),
+            }
+        )
+        with self.assertRaises(RuntimeError) as inv_err:
+            coord._run_c2_cmd("c2_process_contracts", {"c_ex": 1, "c_auc": 2, "c_cour": 3})
+        self.assertIn("invbroker RPC failed", str(inv_err.exception))
+
+        coord.sm2 = _SimpleSM(
+            {
+                "account": types.SimpleNamespace(GetCashBalance=lambda *_a: 500000.0),
+                "invbroker": types.SimpleNamespace(MachoBindObject=lambda *_a: (None, None)),
+                "contractProxy": types.SimpleNamespace(),
+            }
+        )
+        with self.assertRaises(RuntimeError) as inv_none_err:
+            coord._run_c2_cmd("c2_process_contracts", {"c_ex": 1, "c_auc": 2, "c_cour": 3})
+        self.assertIn("returned None", str(inv_none_err.exception))
+
+        coord.sm2 = _SimpleSM(
+            {
+                "account": types.SimpleNamespace(GetCashBalance=lambda *_a: None),
+                "invbroker": types.SimpleNamespace(MachoBindObject=lambda *_a: (None, [])),
+                "contractProxy": types.SimpleNamespace(),
+            }
+        )
+        with self.assertRaises(RuntimeError) as nonnum_err:
+            coord._run_c2_cmd("c2_process_contracts", {"c_ex": 1, "c_auc": 2, "c_cour": 3})
+        self.assertIn("non-numeric", str(nonnum_err.exception))
+
+    def test_r1_f03_sequential_skills_training_then_clones_with_strict_implant_slots(self):
+        """F-03: running skills_training -> clones back-to-back must not hit ImplantSlotOccupied."""
+        sess = _FakeSession(ship_id=100001, station_id=60003760)
+        ipc = _FakeIPC()
+        slot_by_type = {9899: 1, 9941: 2}
+        ship_locations = {100001: 60003760, 100999: 60003760}
+        brain = {3300: 5, 3301: 5, 3302: 5}
+        free_sp = [0]
+        attrs = {164: 19, 165: 20, 166: 20, 167: 20, 168: 20}
+        active_implants = {}
+        clones = {}
+        time_last_jump = [None]
+        hangar_items = []
+        item_types = {}
+        next_id = [8000]
+
+        def fake_slash(_sm, cmd, **_kw):
+            parts = cmd.split()
+            if parts[0] == "/giveskill":
+                tid, lvl = int(parts[1]), int(parts[2])
+                if lvl == 0:
+                    brain.pop(tid, None)
+                else:
+                    brain[tid] = lvl
+                return {"ok": True}
+            if parts[0] == "/createitem":
+                next_id[0] += 1
+                tid = int(parts[1])
+                qty = int(parts[2]) if len(parts) > 2 else 1
+                item_types[next_id[0]] = tid
+                hangar_items.append({"itemID": next_id[0], "typeID": tid, "quantity": qty})
+                return {"itemID": next_id[0], "typeID": tid}
+            return {"ok": True}
+
+        def inject_implant(iid):
+            tid = item_types[iid]
+            slot = slot_by_type[tid]
+            if slot in active_implants:
+                raise RuntimeError("ImplantSlotOccupied: slot %d" % slot)
+            active_implants[slot] = {"itemID": iid, "typeID": tid, "implantness": slot}
+            return True
+
+        def destroy_implant(iid):
+            for slot_k, row in list(active_implants.items()):
+                if row["itemID"] == iid or row["typeID"] == iid:
+                    active_implants.pop(slot_k, None)
+                    return None
+            raise RuntimeError("ImplantNotFound")
+
+        def install_clone():
+            next_id[0] += 1
+            clones[next_id[0]] = {"station_id": sess.stationid, "implants": {}}
+            return {"jumpCloneID": next_id[0]}
+
+        def clone_jump(jcid):
+            if sess.shipid != 100999:
+                raise RuntimeError("MustBeInCapsule")
+            jc = clones[jcid]
+            same_station = jc["station_id"] == sess.stationid
+            if not same_station and time_last_jump[0] is not None:
+                raise RuntimeError("CloneJumpCooldownActive")
+            old_station = sess.stationid
+            dest_station = jc["station_id"]
+            old_active = dict(active_implants)
+            active_implants.clear()
+            active_implants.update(jc["implants"])
+            jc["implants"] = old_active
+            jc["station_id"] = old_station
+            sess.stationid = dest_station
+            ship_locations[100999] = dest_station
+            if not same_station:
+                time_last_jump[0] = 133000000000000000
+            return True
+
+        def fake_leave_ship():
+            if sess.shipid == 100999:
+                raise RuntimeError("CannotEjectFromCapsule")
+            ship_locations[sess.shipid] = sess.stationid
+            sess.shipid = 100999
+            ship_locations[100999] = sess.stationid
+            return True
+
+        def fake_ensure_home_ship(_sm, sid, **_kw):
+            if ship_locations.get(sid) != sess.stationid:
+                raise RuntimeError("ShipNotBoardable")
+            sess.shipid = sid
+
+        def fake_dock(_sm, st_id, **_kw):
+            sess.stationid = st_id
+            ship_locations[sess.shipid] = st_id
+
+        bound_sk = types.SimpleNamespace(
+            SaveSkillQueue=lambda *_a: True,
+            GetSkillQueue=lambda: [(3301, 1), (3302, 1)],
+            GetSkills=lambda: {k: {"skillLevel": v} for k, v in brain.items()},
+        )
+        sm = _SimpleSM(
+            {
+                "skillMgr2": types.SimpleNamespace(
+                    PurchaseSkills=lambda tids: [brain.setdefault(int(t), 0) for t in tids] and list(tids),
+                    MachoBindObject=lambda *_a: (bound_sk, None),
+                    GetFreeSkillPoints=lambda: free_sp[0],
+                    InjectSkillpoints=lambda _id: free_sp.__setitem__(0, free_sp[0] + 50000) or True,
+                    GetSkillChangesForISIS=lambda: {"ok": True},
+                    GetAttributes=lambda: dict(attrs),
+                    RespecCharacter=lambda c, i, m, p, w: attrs.update({164: c, 165: i, 166: m, 167: p, 168: w}) or True,
+                    GetImplants=lambda: dict(active_implants),
+                ),
+                "invbroker": types.SimpleNamespace(
+                    MachoBindObject=lambda *_a: (None, list(hangar_items))
+                ),
+                "dogmaIM": types.SimpleNamespace(
+                    InjectImplant=inject_implant,
+                    DestroyImplant=destroy_implant,
+                ),
+                "jumpCloneSvc": types.SimpleNamespace(
+                    InstallCloneInStation=install_clone,
+                    GetCloneState=lambda: {
+                        "clones": [{"jumpCloneID": cid, "locationID": inf["station_id"]} for cid, inf in clones.items()],
+                        "implants": {cid: list(inf["implants"].values()) for cid, inf in clones.items()},
+                        "timeLastJump": time_last_jump[0],
+                    },
+                    CloneJump=clone_jump,
+                    DestroyInstalledClone=lambda cid: clones.pop(cid, None) is not None,
+                ),
+                "ship": types.SimpleNamespace(LeaveShip=fake_leave_ship),
+                "home_station": types.SimpleNamespace(set_home_station=lambda *_a: True),
+            },
+            local_map={"shipTree": object()},
+        )
+        self._install_env(sess, sm)
+        with mock.patch.object(drv, "_try_slash", side_effect=fake_slash), \
+             mock.patch.object(drv, "_advance_clock", lambda *_a: brain.__setitem__(3301, 1)), \
+             mock.patch.object(drv, "_ensure_home_ship", side_effect=fake_ensure_home_ship), \
+             mock.patch.object(drv, "_undock_ship", lambda *_a, **_kw: setattr(sess, "stationid", None)), \
+             mock.patch.object(drv, "_dock_station", side_effect=fake_dock), \
+             mock.patch.object(drv, "_ensure_docked_jita", lambda *_a, **_kw: fake_dock(None, 60003760)), \
+             mock.patch.object(drv, "_get_beyonce", lambda *_a, **_kw: types.SimpleNamespace()), \
+             mock.patch.object(drv, "_warp_full", lambda *_a, **_kw: None), \
+             mock.patch.object(drv, "_clear_session_timer", lambda *_a, **_kw: True), \
+             mock.patch.object(drv, "_wait_session_attr", lambda *_a, **_kw: True):
+            p_sk, m_sk = drv._journey_skills_training({"sm": sm, "ipc": ipc, "char_id": 90000001})
+            self.assertTrue(p_sk, msg="skills_training failed: %r" % (m_sk,))
+            self.assertEqual(active_implants, {})
+            p_cl, m_cl = drv._journey_clones({"sm": sm, "ipc": ipc, "primary_ship_id": 100001})
+            self.assertTrue(p_cl, msg="clones failed after skills_training: %r" % (m_cl,))
+            self.assertEqual(active_implants, {})
+            self.assertEqual(ship_locations[100001], 60003760)
+            self.assertEqual(sess.shipid, 100001)
+            self.assertEqual(sess.stationid, 60003760)
 
 
 if __name__ == "__main__":
