@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::{NotificationRecord, ServerContext};
+use eve_server::services::config_service::*;
+use eve_server::router::{NotificationRecord, ServerContext};
 use eve_db::{AllianceRecord, CorporationRecord, InventoryItemRecord};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -19,7 +19,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -597,7 +597,3 @@ fn get_multi_owners_ex_resolves_owner_range_fallbacks_and_omits_non_owners() {
         "cargo inventory item must never resolve as an owner or Character typeID 1373"
     );
 }
-
-#[cfg(test)]
-#[path = "config_service_extra_unit_tests.rs"]
-mod config_service_extra_unit_tests;

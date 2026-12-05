@@ -2,9 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::{BoundObjectEntry, ServerContext};
-use crate::services::account_services::account_services_tests::PyRepTestExt;
+use eve_server::services::tourney_service::*;
+use glam::DVec3;
+use eve_server::router::{BoundObjectEntry, ServerContext};
+use crate::service_test_fixtures::PyRepTestExt;
 use eve_db::{
     FleetRecord, InventoryFlag, InventoryItemRecord, PersistedSpaceObjectMeta, WorldRepository,
 };
@@ -25,7 +26,7 @@ fn make_ctx() -> ServerContext {
         shared_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
     )
-    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+    .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
 fn mk_sess(char_id: Option<i64>, sys_id: Option<u32>, is_gm: bool) -> SessionState {
@@ -404,17 +405,16 @@ async fn pregame_points_cleanup_radius_boundary_teleport_return_and_fleet_sync()
     // Register beyonce bound object & make blue_p1 a referee so session-update & bound-object branches run
     ctx.bound_objects.write().unwrap().insert(
         501,
-        BoundObjectEntry {
-            bound_id: 501,
-            session_id: 1,
-            user_id: blue_p1 as u64,
-            character_id: blue_p1,
-            service: "beyonce".into(),
-            object_id: i64::from(sys_home),
-            oid_str: "oid=(1, 501)".into(),
-            ref_id: 1,
-            is_simulated_stub: false,
-        },
+        BoundObjectEntry::new(
+            501,
+            1,
+            blue_p1 as u64,
+            blue_p1,
+            "beyonce".into(),
+            i64::from(sys_home),
+            "oid=(1, 501)".into(),
+            1,
+        ),
     );
     ctx.db.with_mut_snapshot(|snap| {
         let mut store = load_store(snap);

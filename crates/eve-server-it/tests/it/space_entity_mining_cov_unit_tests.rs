@@ -2,9 +2,9 @@
 //! (`reprocessingSvc.Reprocess` single/batch/corp/structure/remainder/errors,
 //! `reprocessingSvc.GetQuotes` summary/list/tuple, and `handle_mine`).
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::station_structure::structure_upwell_ops::{self, save_ext_state, StructureAccessProfile};
+use eve_server::services::space_entity_mining::*;
+use eve_server::router::ServerContext;
+use eve_server::services::station_structure::structure_upwell_ops::{self, save_ext_state, StructureAccessProfile};
 use eve_db::clock::VirtualServerClock;
 use eve_db::types::UpwellStructureRecord;
 use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents, WorldRepository};
@@ -161,15 +161,13 @@ async fn reprocessing_quotes_and_reprocess_npc_structure_and_error_paths() {
         save_ext_state(snap, &ext);
     });
 
-    let mut sess = SessionState {
-        user_id: Some(9601),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        station_id: Some(station_id),
-        solar_system_id: Some(30_000_142),
-        ship_id: Some(ship_id),
-        ..Default::default()
-    };
+    let mut sess = SessionState::default();
+    sess.user_id = Some(9601);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.station_id = Some(station_id);
+    sess.solar_system_id = Some(30_000_142);
+    sess.ship_id = Some(ship_id);
 
     // 1. GetQuotes empty V24 3-tuple and 2-arg tuple quote
     let summary = handle(&ctx, &mut sess, "reprocessingSvc", "GetQuotes", &[], None)
@@ -351,16 +349,14 @@ async fn reprocessing_quotes_and_reprocess_npc_structure_and_error_paths() {
     assert_eq!(err.code, "NotDocked");
 
     // 7. Structure with offline reprocessing service -> ReprocessingServiceOffline
-    let mut struct_sess = SessionState {
-        user_id: Some(9601),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        station_id: None,
-        structure_id: Some(structure_id),
-        solar_system_id: Some(30_000_142),
-        ship_id: Some(ship_id),
-        ..Default::default()
-    };
+    let mut struct_sess = SessionState::default();
+    struct_sess.user_id = Some(9601);
+    struct_sess.character_id = Some(char_id);
+    struct_sess.corporation_id = Some(corp_id);
+    struct_sess.station_id = None;
+    struct_sess.structure_id = Some(structure_id);
+    struct_sess.solar_system_id = Some(30_000_142);
+    struct_sess.ship_id = Some(ship_id);
     let err = handle(
         &ctx,
         &mut struct_sess,
@@ -392,7 +388,7 @@ async fn reprocessing_quotes_and_reprocess_npc_structure_and_error_paths() {
 
 #[tokio::test]
 async fn reprocess_stale_station_or_structure_output_hangar_and_guards_1563() {
-    use crate::router::{client_wire::ClientWireSession, TestContext};
+    use eve_server::router::{client_wire::ClientWireSession, TestContext};
     use eve_db::{
         CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents, UpwellStructureRecord,
         WorldRepository,

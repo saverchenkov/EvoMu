@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use eve_server::services::fw_services::*;
+use eve_proto::PyRep;
+use crate::service_test_fixtures::{auth_session, test_ctx};
 use std::collections::HashMap;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -369,7 +370,7 @@ async fn warzone_occupation_adjacency_state_uses_v24_two_char_codes() {
 
     // Collection methods (`iteritems`, `itervalues`) also expose 2-char string `adjacencyState`
     sess.solar_system_id = Some(front_sys);
-    let iter_vals = crate::services::sov_warzone_dynamic::handle(
+    let iter_vals = eve_server::services::sov_warzone_dynamic::handle(
         &ctx,
         &mut sess,
         "fwWarzoneSolarsystem",
@@ -392,7 +393,3 @@ async fn warzone_occupation_adjacency_state_uses_v24_two_char_codes() {
         assert!(matches!(code, "FL" | "SL" | "BL"));
     }
 }
-
-#[cfg(test)]
-#[path = "fw_services_cov_edges_tests.rs"]
-mod fw_services_cov_edges_tests;

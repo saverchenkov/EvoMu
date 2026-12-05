@@ -2,14 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::mobile_deployables::{
+use crate::service_test_fixtures::{auth_session, test_ctx};
+use eve_server::services::mobile_deployables::{
     write_deployable_state, MobileDeployableRecord, GROUP_MOBILE_CYNO_BEACON,
     GROUP_MOBILE_CYNO_INHIBITOR, GROUP_MOBILE_DEPOT, GROUP_MOBILE_MICRO_JUMP_UNIT,
     GROUP_MOBILE_OBSERVATORY, TYPE_COVERT_MOBILE_CYNO_BEACON, TYPE_MOBILE_CYNO_BEACON,
     TYPE_MOBILE_OBSERVATORY,
 };
-use crate::services::mobile_deployables_ext::{
+use eve_server::services::mobile_deployables_ext::{
     active_scan_inhibitor_positions, caller_fleet_id, default_deploy_delay_secs,
     is_pos_scan_inhibited, total_lifetime_secs, validate_ext_deployment_restrictions,
     GROUP_MOBILE_SCAN_INHIBITOR, GROUP_MOBILE_SIPHON, TYPE_HIGHSEC_AUTH_CYNO_BEACON,
@@ -18,11 +18,7 @@ use crate::services::mobile_deployables_ext::{
 use eve_db::{FleetRecord, InventoryFlag, InventoryItemRecord};
 use eve_destiny::DVec3;
 
-#[cfg(test)]
-#[path = "mobile_deployables_mmju_and_siphon_unit_tests.rs"]
-mod mobile_deployables_mmju_and_siphon_unit_tests;
-
-pub(super) fn mk_rec(
+pub(crate) fn mk_rec(
     item_id: i64,
     type_id: u32,
     group_id: u32,
@@ -482,9 +478,9 @@ fn coverage_sweep_deploy_delay_cyno_jammer_deadspace_scan_inhibitor_mmju_siphon(
         })
         .map(|(&id, _)| id)
         .unwrap_or(30_000_144);
-    crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+    eve_server::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
         reg.sites_by_system.entry(ls_sys).or_default().push(
-            crate::services::pve_exploration::PveSiteInstance {
+            eve_server::services::pve_exploration::PveSiteInstance {
                 site_id: "DEADSPACE-1".into(),
                 dungeon_id: 4242,
                 solar_system_id: ls_sys,
@@ -621,8 +617,8 @@ fn coverage_sweep_deploy_delay_cyno_jammer_deadspace_scan_inhibitor_mmju_siphon(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mmju_spool_blocker_flags_siphon_gate_and_flush_side_effects_mutants() {
-    use crate::services::mobile_deployables::read_deployable_state;
-    use crate::services::mobile_deployables_ext::{
+    use eve_server::services::mobile_deployables::read_deployable_state;
+    use eve_server::services::mobile_deployables_ext::{
         flush_deployable_side_effects, handle_mmju_activate, step_system_deployables_sync,
     };
     use eve_db::{MmjuSpoolEntry, PendingDecloakNotice};

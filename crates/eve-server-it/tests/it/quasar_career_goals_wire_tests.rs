@@ -1,4 +1,6 @@
-use super::*;
+use eve_server::services::quasar_career_goals_wire::*;
+use eve_proto::quasar::{DynamicQuasarMessage, DynamicValue, GoogleAny};
+use eve_server::services::quasar_career_goals::{CareerGoalDef, CareerMilestoneDef, CharacterCareerGoal};
 use eve_proto::quasar::{WireField, WireMessage, WireValue};
 
 #[test]

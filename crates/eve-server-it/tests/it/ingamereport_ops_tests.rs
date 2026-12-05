@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use eve_server::services::ingamereport_ops::*;
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use crate::service_test_fixtures::{auth_session, test_ctx};
 use std::collections::HashMap;
 
 #[test]

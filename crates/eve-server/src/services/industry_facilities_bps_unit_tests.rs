@@ -2160,7 +2160,3 @@ fn get_blueprint_data_by_owner_shares_max_limit_with_get_limits_and_preserves_co
         .and_then(|(_, v)| v.as_i64());
     assert_eq!(facility_count, Some(total as i64));
 }
-
-#[cfg(test)]
-#[path = "industry_facilities_bps_extra_unit_tests.rs"]
-mod extra_unit_tests;
