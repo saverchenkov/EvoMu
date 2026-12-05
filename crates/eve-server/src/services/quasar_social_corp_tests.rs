@@ -364,7 +364,3 @@ fn check_corp_admin_role_denies_session_role_mask_without_db_roles() {
     assert_eq!(check_corp_admin_role(&ctx, None).unwrap_err().0, STATUS_FORBIDDEN);
     assert_eq!(check_corp_admin_role(&ctx, Some(&db)).unwrap_err().0, STATUS_FORBIDDEN);
 }
-
-#[cfg(test)]
-#[path = "quasar_social_corp_extra_unit_tests.rs"]
-mod quasar_social_corp_extra_unit_tests;

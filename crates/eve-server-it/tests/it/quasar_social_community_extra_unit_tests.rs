@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::quasar_social_community::{
+use eve_server::services::quasar_social_community::{
     publish_medal_awarded_notice, publish_narrative_warp_vector_notice,
     publish_notification_notice, register,
 };
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
     STATUS_UNAUTHORIZED,
 };
@@ -602,7 +602,7 @@ fn tags_default_fallback_and_notice_publishers_encode_unread_and_read_states() {
 
 #[test]
 fn community_state_persistence_bounds_and_standing_command_arithmetic_mutants() {
-    use crate::services::quasar_social_community::QuasarCommunityState;
+    use eve_server::services::quasar_social_community::QuasarCommunityState;
 
     // 1. Direct QuasarCommunityState sync_to_db (L77, L99 `&&` -> `||` and `==` -> `!=`) & rehydrate_from_db (L52)
     let db = Arc::new(WorldRepository::with_demo_seed());

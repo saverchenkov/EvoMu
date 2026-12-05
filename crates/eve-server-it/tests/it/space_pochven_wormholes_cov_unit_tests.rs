@@ -2,8 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::context_test_helpers_tests::{
+use eve_db::CosmicSignatureRecord;
+use eve_server::router::ServerContext;
+use glam::DVec3;
+use eve_server::services::space_destiny::space_pochven_wormholes::*;
+use crate::service_test_fixtures::{
     clone_char_with, test_ctx_with_clock,
 };
 use eve_db::WorldRepository;
@@ -353,13 +356,13 @@ async fn guard_idempotency_non_pochven_side_and_missing_npc_faction_defaults() {
         ensure_pochven_side_guards(&synth_ctx, poch_sys, 930_000, DVec3::ZERO, true).await;
     assert_eq!(spawned.len(), 6);
     assert_eq!(
-        crate::combat::npc_ai::npc_test_helpers::get_npc_entity(&synth_ctx, 930_010)
+        eve_server::combat::npc_ai::npc_test_helpers::get_npc_entity(&synth_ctx, 930_010)
             .unwrap()
             .faction_id,
         500_026
     );
     assert_eq!(
-        crate::combat::npc_ai::npc_test_helpers::get_npc_entity(&synth_ctx, 930_011)
+        eve_server::combat::npc_ai::npc_test_helpers::get_npc_entity(&synth_ctx, 930_011)
             .unwrap()
             .faction_id,
         500_024

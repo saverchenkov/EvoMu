@@ -1,14 +1,13 @@
-use super::*;
-use crate::combat::npc_ai::npc_test_helpers::{
+use eve_sde::SolarSystemId;
+use glam::DVec3;
+use eve_server::services::wormhole_pve_escalations::*;
+use eve_server::combat::npc_ai::npc_test_helpers::{
     get_npc_entity, has_npc_entity, spawn_decloaked_transmission_relay_for_ctx,
     spawn_upgraded_avengers_for_ctx,
 };
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
-use crate::services::pve_exploration::{with_pve_exploration_reg, PveSiteInstance};
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
+use eve_server::services::pve_exploration::{with_pve_exploration_reg, PveSiteInstance};
 
-#[cfg(test)]
-#[path = "wormhole_pve_escalations_edges_tests.rs"]
-mod wormhole_pve_escalations_edges_tests;
 
 #[tokio::test]
 async fn test_wormhole_pve_escalations_avengers_relays_and_downtime() {
@@ -246,7 +245,7 @@ async fn r11_k12_escalation_slim_meta_sleeper_sde_stats_and_downtime_relay_clean
 
 #[tokio::test]
 async fn wormhole_escalations_cold_system_stays_cold_and_leaves_db_unmutated() {
-    use crate::system_actor::SystemLifecycleState;
+    use eve_server::system_actor::SystemLifecycleState;
 
     let (ctx, _session, char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();
     let wh_sys: SolarSystemId = 31_000_005;
@@ -323,7 +322,7 @@ async fn wormhole_escalations_cold_system_stays_cold_and_leaves_db_unmutated() {
 
     assert_eq!(ctx.systems.system_lifecycle_state(wh_sys), SystemLifecycleState::Cold);
     assert!(ctx.systems.get_handle(wh_sys).is_none());
-    crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+    eve_server::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
         let sites = &reg.sites_by_system[&wh_sys];
         assert!(!sites.iter().find(|s| s.site_id == "C5-RELIC-COLD").unwrap().relay_spawned);
         assert!(

@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::sov_services::{TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB};
+use eve_server::services::sov_fw_insurgency::*;
+use eve_server::router::ServerContext;
+use eve_server::services::sov_services::{TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB};
 use eve_db::UpwellStructureRecord;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -12,9 +12,6 @@ use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "sov_fw_insurgency_extra_unit_tests.rs"]
-mod sov_fw_insurgency_extra_unit_tests;
 
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
@@ -24,7 +21,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -374,7 +371,7 @@ async fn sov_fw_insurgency_join_faction_guards_and_sov_structures_branches() {
         .sde
         .solar_systems
         .values()
-        .find(|s| crate::services::sov_gameplay::is_claimable_nullsec_system(&ctx.sde, s.solar_system_id))
+        .find(|s| eve_server::services::sov_gameplay::is_claimable_nullsec_system(&ctx.sde, s.solar_system_id))
         .map(|s| s.solar_system_id)
         .unwrap_or(30_004_759);
     let char_id = 90_000_001_i64;
@@ -532,7 +529,7 @@ async fn sov_fw_insurgency_join_faction_guards_and_sov_structures_branches() {
     assert_eq!(items[0].dict_get("campaignEventType"), Some(&PyRep::Integer(i64::from(TYPE_SOVEREIGNTY_HUB))));
 
     // Deposit respawn: install prospecting upgrade in SubSystemSlot0 on hub + cleared SovOre -> executes full respawn!
-    let upg_tid = crate::services::mining_sites::SOV_PROSPECTING_DEPOSITS[0].upgrade_type_id;
+    let upg_tid = eve_server::services::mining_sites::SOV_PROSPECTING_DEPOSITS[0].upgrade_type_id;
     ctx.db.with_mut_snapshot(|snap| {
         let hub_id = snap.structures.values().find(|s| s.solar_system_id == null_sys).map(|s| s.structure_id).unwrap();
         snap.items.insert(888_444_001, eve_db::InventoryItemRecord {

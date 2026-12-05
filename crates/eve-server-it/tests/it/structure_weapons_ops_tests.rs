@@ -2,8 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::context_test_helpers_tests::{
+use eve_db::InventoryFlag;
+use eve_server::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state};
+use eve_server::services::structure_acl_defense_rules::{load_defense_settings, save_defense_settings};
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use glam::DVec3;
+use eve_server::services::structure_weapons_ops::*;
+use crate::service_test_fixtures::{
     clone_char_with, test_ctx_with_clock,
 };
 use eve_db::{CorporationRecord, InventoryItemRecord, UpwellStructureRecord};
@@ -301,7 +307,7 @@ async fn structure_defense_volley_target_locking_weapon_activation_and_auto_defe
         ext.standup_module_cycle_until_unix.clear();
         ext.access_profiles.insert(
             st_id,
-            crate::services::station_structure::structure_upwell_ops::StructureAccessProfile {
+            eve_server::services::station_structure::structure_upwell_ops::StructureAccessProfile {
                 profile_id: 901,
                 owner_corp_id: corp_id,
                 name: "No AutoDefense".into(),
@@ -441,7 +447,3 @@ async fn cold_system_structure_add_target_and_module_activate_reject_without_wak
     assert!(act_err.client_error.is_some());
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 }
-
-#[cfg(test)]
-#[path = "structure_weapons_ops_extra_unit_tests.rs"]
-mod extra_unit_tests;

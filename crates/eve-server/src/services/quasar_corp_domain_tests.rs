@@ -614,7 +614,3 @@ fn corp_domain_builders_decode_strictly_with_descriptors() {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "quasar_corp_domain_extra_unit_tests.rs"]
-mod quasar_corp_domain_extra_unit_tests;

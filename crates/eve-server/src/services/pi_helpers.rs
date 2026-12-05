@@ -1970,10 +1970,6 @@ pub fn user_transfer_commodities_logic(
 }
 
 #[cfg(test)]
-#[path = "pi_helpers_tests.rs"]
-mod pi_helpers_tests;
-
-#[cfg(test)]
 mod qty_tests {
     use super::*;
     use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};

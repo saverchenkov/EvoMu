@@ -2,12 +2,35 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::sov_services::{TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK};
+use eve_sde::SdeRegistry;
+use eve_server::router::ServerContext;
+use std::sync::{Arc, OnceLock};
+use eve_server::services::sov_gameplay::sov_gameplay_skyhook::*;
+use eve_server::services::sov_services::{TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK};
 use eve_db::{InventoryFlag, InventoryItemRecord, UpwellStructureRecord};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_machonet::SessionState;
 use glam::DVec3;
+
+static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+
+fn test_ctx() -> ServerContext {
+    let ctx = if let Some(sde) = SHARED_SDE.get() {
+        ServerContext::with_sde_and_repository(
+            Arc::clone(sde),
+            Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+    } else {
+        let ctx = ServerContext::new().with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
+        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
+        ctx
+    };
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
+        1_800_000_000,
+    )));
+    ctx
+}
 
 #[tokio::test]
 async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_velocity() {

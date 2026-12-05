@@ -1208,5 +1208,5 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 ];
 
 #[cfg(test)]
-#[path = "structure_profiles_rpc_tests.rs"]
-mod structure_profiles_rpc_tests;
+#[path = "structure_profiles_rpc_extra_unit_tests.rs"]
+mod structure_profiles_rpc_extra_unit_tests;

@@ -2,9 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::pve_metaliminal_storms::storm_weather_beacons;
-use crate::services::pve_special_sites_ops::{
+use eve_db::clock::VirtualServerClock;
+use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, WorldRepository};
+use eve_machonet::SessionState;
+use eve_sde::{SdeRegistry, SolarSystemId};
+use eve_server::router::ServerContext;
+use std::sync::{Arc, OnceLock};
+use eve_server::services::pve_special_sites::*;
+use eve_server::services::pve_metaliminal_storms::storm_weather_beacons;
+use eve_server::services::pve_special_sites_ops::{
     allocate_drifter_hive_bonus_loot_in_snap, apply_triglavian_standings_and_isk,
     build_triglavian_sites_from_sde, compute_homefront_combat_pilot_isk,
     compute_homefront_fleet_payouts, ensure_full_roaming_storm_set,
@@ -16,6 +22,84 @@ use crate::services::pve_special_sites_ops::{
 };
 use eve_db::TrainedSkillRecord;
 use std::collections::{HashMap, HashSet};
+
+fn shared_sde() -> Arc<SdeRegistry> {
+    static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+    Arc::clone(SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())))
+}
+
+fn find_highsec_system(sde: &SdeRegistry) -> SolarSystemId {
+    for &preferred in eve_server::services::pve_homefront_sites::HOMEFRONT_SYSTEMS {
+        if sde.solar_systems.contains_key(&preferred) {
+            return preferred;
+        }
+    }
+    let mut cands: Vec<SolarSystemId> = sde
+        .solar_systems
+        .values()
+        .filter(|s| s.security_status >= 0.5 && s.solar_system_id < 31_000_000 && s.region_id != 10_000_070)
+        .map(|s| s.solar_system_id)
+        .collect();
+    cands.sort_unstable();
+    cands.into_iter().next().unwrap_or(30_000_142)
+}
+
+fn find_ship_type_id(sde: &SdeRegistry) -> u32 {
+    sde.types
+        .values()
+        .filter(|t| t.category_id == 6 && t.group_id == 25 && t.capacity > 50.0)
+        .min_by_key(|t| t.type_id)
+        .map(|t| t.type_id)
+        .unwrap_or(587)
+}
+
+fn make_ctx_and_pilot(sys_id: SolarSystemId, with_ship: bool) -> (ServerContext, SessionState, i64, i64) {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::new_empty());
+    let char_id: i64 = 90_010_001;
+    let ship_id: i64 = if with_ship { 1_010_000_001 } else { 0 };
+    let ship_tid = find_ship_type_id(&sde);
+    db.provision_gm_account("spec_site_pilot", "pw", char_id, "SpecSitePilot");
+    db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            if with_ship {
+                ch.station_id = None;
+                ch.structure_id = None;
+            }
+            ch.active_ship_id = ship_id;
+            ch.balance = IskCents::from_isk(1_000_000);
+        }
+        if with_ship {
+            snap.items.insert(
+                ship_id,
+                InventoryItemRecord {
+                    item_id: ship_id,
+                    type_id: ship_tid,
+                    owner_id: char_id,
+                    location_id: sys_id as i64,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_000_000)));
+    let uid = ctx.db.with_snapshot(|s| s.characters[&char_id].user_id);
+    ctx.db
+        .acquire_online_lock(uid, 101, Some(char_id), false, ctx.now_unix())
+        .expect("register online session for special sites test");
+    let mut session = SessionState::new(101);
+    session.user_id = Some(uid);
+    session.character_id = Some(char_id);
+    session.solar_system_id = Some(sys_id);
+    session.ship_id = if with_ship { Some(ship_id) } else { None };
+    (ctx, session, char_id, ship_id)
+}
 
 #[test]
 fn homefront_archetypes_ship_restrictions_and_role_cap_payouts() {

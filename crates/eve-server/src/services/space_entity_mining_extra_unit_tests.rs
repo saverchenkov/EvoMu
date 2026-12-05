@@ -17,10 +17,6 @@ use eve_sde::{InvType, SdeRegistry, TypeMaterialEntry};
 use glam::DVec3;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "space_drone_mining_and_reprocessing_unit_tests.rs"]
-mod space_drone_mining_and_reprocessing_unit_tests;
-
 pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
 pub(super) fn test_ctx() -> ServerContext {

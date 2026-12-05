@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND};
-use crate::services::quasar_corp_domain::register;
+use eve_server::quasar_gateway::{PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND};
+use eve_server::services::quasar_corp_domain::register;
 use eve_db::{
     corp_roles, AllianceLifecycleMeta, AllianceRecord, CharacterLoginStats,
     CorpAllianceHistoryEntry, CorpContainerLogEntry, CorpGovState, CorpIssuedMedalEntry,

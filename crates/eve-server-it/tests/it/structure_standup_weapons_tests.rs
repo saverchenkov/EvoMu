@@ -2,9 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state};
+use eve_proto::PyRep;
+use eve_server::services::structure_standup_weapons::*;
+use eve_server::router::ServerContext;
+use eve_server::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state};
 use eve_db::{
     InventoryFlag, InventoryItemRecord, UpwellStructureRecord,
 };
@@ -13,9 +14,6 @@ use eve_sde::{InvType, SdeRegistry};
 use glam::DVec3;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "structure_standup_weapons_extra_unit_tests.rs"]
-mod structure_standup_weapons_extra_unit_tests;
 
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
@@ -25,7 +23,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));

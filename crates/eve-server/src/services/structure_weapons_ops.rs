@@ -1167,8 +1167,9 @@ pub async fn handle_structure_module_activate(
     }
 }
 
-#[cfg(test)] #[path = "structure_weapons_ops_tests.rs"]
-mod structure_weapons_ops_tests;
+#[cfg(test)]
+#[path = "structure_weapons_ops_extra_unit_tests.rs"]
+mod structure_weapons_ops_extra_unit_tests;
 
 #[cfg(test)]
 mod r3_weapon_charge_policy_tests {
