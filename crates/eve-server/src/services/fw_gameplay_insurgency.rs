@@ -17,41 +17,26 @@ use crate::services::insurgency_services::{
     PIRATE_STRONGHOLD_WRECK_TYPE,
 };
 #[cfg(test)]
-use crate::system_actor::post_unlock::execute_post_unlock_ops_for_standalone;
-use crate::system_actor::post_unlock::{
-    PostCommitBallparkOp, PostUnlockCommitCallback, PostUnlockOps, PostUnlockSnapOp,
+use crate::system_actor::post_unlock::{execute_post_unlock_ops_for_standalone, PostUnlockOps};
+pub use crate::system_actor::cycles_runtime_ops::{
+    fob_reinforcement_jitter_secs, FOB_ARMOR_REINFORCEMENT_BASE_SECS,
+    PIRATE_FOB_STRUCTURE_BASE_ID,
 };
-use crate::system_actor::PendingFobStateShadow;
-use eve_db::WorldStateSnapshot;
+#[cfg(test)]
+pub(crate) use crate::system_actor::cycles_runtime_ops::{
+    apply_fob_ball_damage_in_snap, handle_fob_ball_damage_in_actor_collecting, FobBallDamageDbOp,
+};
 use eve_proto::{BridgeRpcError, PyRep};
 use glam::DVec3;
-use std::collections::HashMap;
 
 #[path = "fw_gameplay_insurgency_lifecycle.rs"]
 mod fw_gameplay_insurgency_lifecycle;
 pub use fw_gameplay_insurgency_lifecycle::*;
 
-/// Pirate FOB base armor reinforcement duration (3 hours = `10,800 s`, `± 3,600 s` jitter).
-pub const FOB_ARMOR_REINFORCEMENT_BASE_SECS: u64 = 3 * 3_600;
 /// Post-insurgency surrender I-Hub vulnerability delay (`24h + 1 downtime` = `25 hours` = `90,000 s`).
 pub const SURRENDER_IHUB_VULNERABILITY_DELAY_SECS: u64 = 25 * 3_600;
 /// Maximum LP payout per pilot at the end of a Pirate Insurgency campaign (reached at `>= 45%` personal share).
 pub const INSURGENCY_MAX_PAYOUT_LP: i64 = 1_500_000;
-/// Deterministic structure ID base for campaign Pirate FOBs (`1_897_000_000 + campaign_id`).
-pub const PIRATE_FOB_STRUCTURE_BASE_ID: i64 = 1_897_000_000;
-
-fn splitmix64_fob(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-/// Deterministic `[-3600, +3600]` second jitter for Pirate FOB 3h (`± 1h`) armor reinforcement.
-pub fn fob_reinforcement_jitter_secs(campaign_id: i64, now_unix: u64) -> i64 {
-    let h = splitmix64_fob((campaign_id as u64) ^ (now_unix / 3_600));
-    ((h % 7_201) as i64) - 3_600
-}
 
 /// Records a pilot's personal Corruption or Suppression contribution points toward an Insurgency campaign.
 /// Invoked automatically from live complex pulses (`insurgency_services.rs`) and FOB combat.
@@ -484,112 +469,6 @@ pub async fn apply_pirate_fob_structure_damage(
     }
 }
 
-/// Handles ballpark/weapon damage against a unified Pirate FOB inside `SystemActor`, enforcing
-/// Stage-5 Suppression gating and `3h ± 1h` `ArmorReinforced` timers in sync with `UpwellStructureRecord`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum FobBallDamageDbOp {
-    ShieldPhase {
-        camp_id: i64,
-        ball_id: i64,
-        new_s: f64,
-        new_a: f64,
-        hull: f64,
-        now_unix: u64,
-        became_reinf: bool,
-        until: u64,
-    },
-    ArmorPhase {
-        ball_id: i64,
-        destroyed: bool,
-        new_h: f64,
-        now_unix: u64,
-    },
-}
-
-pub(crate) fn apply_fob_ball_damage_in_snap(
-    snap: &mut WorldStateSnapshot,
-    op: &FobBallDamageDbOp,
-) {
-    match op {
-        FobBallDamageDbOp::ShieldPhase {
-            camp_id,
-            ball_id,
-            new_s,
-            new_a,
-            hull,
-            now_unix,
-            became_reinf,
-            until,
-        } => {
-            let already_past_shield = snap
-                .insurgency_runtime
-                .fob_armor_reinforced_until
-                .contains_key(camp_id)
-                || snap.structures.get(ball_id).is_some_and(|st| {
-                    matches!(st.state.as_str(), "ArmorReinforced" | "HullVulnerable" | "Destroyed")
-                });
-            if already_past_shield {
-                return;
-            }
-            if *became_reinf {
-                snap.insurgency_runtime
-                    .fob_armor_reinforced_until
-                    .insert(*camp_id, *until);
-            }
-            if let Some(st) = snap.structures.get_mut(ball_id) {
-                st.shield_hp = *new_s;
-                st.armor_hp = if *became_reinf { 0.0 } else { *new_a };
-                st.hull_hp = *hull;
-                st.last_damage_unix = *now_unix;
-                if *became_reinf {
-                    st.state = "ArmorReinforced".into();
-                    st.reinforced_until_unix = *until;
-                } else if *new_s <= 1e-6 {
-                    st.state = "ArmorVulnerable".into();
-                }
-            }
-        }
-        FobBallDamageDbOp::ArmorPhase {
-            ball_id,
-            destroyed,
-            new_h,
-            now_unix,
-        } => {
-            let terminal_or_reinforced = snap.structures.get(ball_id).is_some_and(|st| {
-                st.state == "Destroyed"
-                    || (st.state == "ArmorReinforced" && *now_unix < st.reinforced_until_unix)
-            });
-            if terminal_or_reinforced {
-                return;
-            }
-            if let Some(st) = snap.structures.get_mut(ball_id) {
-                st.shield_hp = 0.0;
-                st.armor_hp = 0.0;
-                st.last_damage_unix = *now_unix;
-                if *destroyed {
-                    st.hull_hp = 0.0;
-                    st.state = "Destroyed".into();
-                } else {
-                    st.hull_hp = *new_h;
-                    st.state = "HullVulnerable".into();
-                }
-            }
-        }
-    }
-}
-
-impl PostUnlockSnapOp for FobBallDamageDbOp {
-    fn apply_in_snap(
-        &self,
-        snap: &mut WorldStateSnapshot,
-        _sde_opt: Option<&eve_sde::SdeRegistry>,
-        _post_commit_bp_ops: &mut Vec<PostCommitBallparkOp>,
-        _post_commit_callbacks: &mut Vec<PostUnlockCommitCallback>,
-    ) {
-        apply_fob_ball_damage_in_snap(snap, self);
-    }
-}
-
 /// Standalone/test wrapper that executes collected post-unlock ops immediately (`assert_no_actor_locks_before_db_tx`).
 #[cfg(test)]
 pub(crate) fn handle_fob_ball_damage_in_actor(
@@ -613,173 +492,6 @@ pub(crate) fn handle_fob_ball_damage_in_actor(
     );
     execute_post_unlock_ops_for_standalone(db_opt, None, None, ops, Some(ballpark), None);
     res
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn handle_fob_ball_damage_in_actor_collecting(
-    db_opt: Option<&eve_db::WorldRepository>,
-    solar_system_id: u32,
-    ball_id: i64,
-    damage: eve_destiny::DamageVector,
-    ballpark: &mut eve_destiny::Ballpark,
-    now_unix: u64,
-    mut fob_shadow: Option<(&mut HashMap<i64, PendingFobStateShadow>, u64)>,
-    post_unlock: &mut PostUnlockOps,
-) -> Option<(f64, bool, Option<eve_destiny::Ball>)> {
-    let db = db_opt?;
-    let camp_id = db.with_snapshot(|snap| {
-        crate::services::insurgency_services::match_fob_campaign_for_ball_in_snap(
-            snap,
-            solar_system_id,
-            ball_id,
-        )
-    })?;
-    let ball_snap = ballpark.balls.get(&ball_id).cloned();
-    let grid_id = ballpark.ball_grid_ids.get(&ball_id).copied();
-
-    enum ActorFobOutcome {
-        Invulnerable,
-        ShieldPhase { shield: f64, armor: f64, hull: f64 },
-        ArmorPhase { hull: f64, reinf_until: Option<u64> },
-    }
-
-    let shadow_entry = fob_shadow
-        .as_ref()
-        .and_then(|(sh, _)| sh.get(&ball_id).copied());
-
-    let prep = if let Some(sh) = shadow_entry.filter(|sh| {
-        sh.destroyed || sh.reinforced_until_unix.is_some_and(|u| now_unix < u)
-    }) {
-        let _ = sh;
-        ActorFobOutcome::Invulnerable
-    } else {
-        db.with_snapshot(|snap| {
-            if crate::services::insurgency_services::is_fob_invulnerable_in_snap(
-                snap,
-                camp_id,
-                ball_id,
-                now_unix,
-            ) {
-                return ActorFobOutcome::Invulnerable;
-            }
-            let db_reinf = snap
-                .insurgency_runtime
-                .fob_armor_reinforced_until
-                .get(&camp_id)
-                .copied();
-            let eff_reinf = shadow_entry
-                .and_then(|sh| sh.reinforced_until_unix)
-                .or(db_reinf);
-            let (s, a, h) = shadow_entry
-                .map(|sh| (sh.shield_hp, sh.armor_hp, sh.hull_hp))
-                .unwrap_or_else(|| {
-                    snap.structures
-                        .get(&ball_id)
-                        .map(|st| (st.shield_hp, st.armor_hp, st.hull_hp))
-                        .unwrap_or((2_500.0, 2_500.0, 3_500.0))
-                });
-            if eff_reinf.is_none() {
-                ActorFobOutcome::ShieldPhase { shield: s, armor: a, hull: h }
-            } else {
-                ActorFobOutcome::ArmorPhase { hull: h, reinf_until: eff_reinf }
-            }
-        })
-    };
-
-    match prep {
-        ActorFobOutcome::Invulnerable => Some((0.0, false, ball_snap)),
-        ActorFobOutcome::ShieldPhase { shield, armor, hull } => {
-            let (applied, new_s, new_a, s_ratio, a_ratio, h_ratio) = {
-                let cs = ballpark.combat_states.entry(ball_id).or_default();
-                cs.max_shield_hp = 2_500.0;
-                cs.max_armor_hp = 2_500.0;
-                cs.max_structure_hp = 3_500.0;
-                cs.shield_hp = shield.clamp(0.0, 2_500.0);
-                cs.armor_hp = armor.clamp(0.0, 2_500.0);
-                let orig_hull = hull.clamp(0.0, 3_500.0);
-                // Prevent excess weapon damage in phase 1 from bleeding through armor into hull.
-                cs.structure_hp = 1.0e18;
-                let (raw_applied, _) = cs.apply_damage(damage);
-                cs.structure_hp = orig_hull;
-                if cs.armor_hp <= 1e-6 {
-                    cs.armor_hp = 0.0;
-                }
-                let dealt = raw_applied.min(shield + armor);
-                let sr = (cs.shield_hp / cs.max_shield_hp).clamp(0.0, 1.0);
-                let ar = (cs.armor_hp / cs.max_armor_hp).clamp(0.0, 1.0);
-                let hr = (cs.structure_hp / cs.max_structure_hp).clamp(0.0, 1.0);
-                (dealt, cs.shield_hp, cs.armor_hp, sr, ar, hr)
-            };
-            let became_reinf = new_a <= 1e-6;
-            let until = if became_reinf {
-                let jitter = fob_reinforcement_jitter_secs(camp_id, now_unix);
-                let secs = ((FOB_ARMOR_REINFORCEMENT_BASE_SECS as i64) + jitter).max(7_200) as u64;
-                now_unix + secs
-            } else {
-                0
-            };
-            if let Some((sh, seq)) = fob_shadow.as_mut() {
-                sh.insert(
-                    ball_id,
-                    PendingFobStateShadow {
-                        shield_hp: new_s,
-                        armor_hp: if became_reinf { 0.0 } else { new_a },
-                        hull_hp: hull,
-                        reinforced_until_unix: became_reinf.then_some(until),
-                        destroyed: false,
-                        work_seq: *seq,
-                    },
-                );
-            }
-            post_unlock.push_custom_snap_op(FobBallDamageDbOp::ShieldPhase {
-                camp_id,
-                ball_id,
-                new_s,
-                new_a,
-                hull,
-                now_unix,
-                became_reinf,
-                until,
-            });
-            ballpark.emit_damage_and_destruction_events(ball_id, grid_id, s_ratio, a_ratio, h_ratio, false);
-            Some((applied, false, ball_snap))
-        }
-        ActorFobOutcome::ArmorPhase { hull, reinf_until } => {
-            let (applied, destroyed, new_h, s_ratio, a_ratio, h_ratio) = {
-                let cs = ballpark.combat_states.entry(ball_id).or_default();
-                cs.max_shield_hp = 2_500.0;
-                cs.max_armor_hp = 2_500.0;
-                cs.max_structure_hp = 3_500.0;
-                cs.shield_hp = 0.0;
-                cs.armor_hp = 0.0;
-                cs.structure_hp = hull.clamp(0.0, 3_500.0);
-                let (applied, destroyed) = cs.apply_damage(damage);
-                let hr = (cs.structure_hp / cs.max_structure_hp).clamp(0.0, 1.0);
-                (applied, destroyed, cs.structure_hp, 0.0, 0.0, hr)
-            };
-            if let Some((sh, seq)) = fob_shadow.as_mut() {
-                sh.insert(
-                    ball_id,
-                    PendingFobStateShadow {
-                        shield_hp: 0.0,
-                        armor_hp: 0.0,
-                        hull_hp: new_h,
-                        reinforced_until_unix: reinf_until,
-                        destroyed,
-                        work_seq: *seq,
-                    },
-                );
-            }
-            post_unlock.push_custom_snap_op(FobBallDamageDbOp::ArmorPhase {
-                ball_id,
-                destroyed,
-                new_h,
-                now_unix,
-            });
-            ballpark.emit_damage_and_destruction_events(ball_id, grid_id, s_ratio, a_ratio, h_ratio, destroyed);
-            Some((applied, destroyed, ball_snap))
-        }
-    }
 }
 
 fn select_insurgency_roamer_type(

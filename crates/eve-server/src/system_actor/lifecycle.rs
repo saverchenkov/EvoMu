@@ -493,7 +493,9 @@ impl SystemContentSeedContext<'_> {
     pub(crate) fn now_blueos_filetime_ticks(&self) -> i64 {
         self.db
             .map(|db| db.clock().now_blueos_filetime_ticks())
-            .unwrap_or_else(|| crate::sp6_lifecycle::unix_to_filetime(self.ballpark.sim_unix_secs))
+            .unwrap_or_else(|| {
+                crate::router::delta_projection::unix_to_filetime(self.ballpark.sim_unix_secs)
+            })
     }
 
     /// Stages a special-site ball claim during activation seeding without mutating shared
