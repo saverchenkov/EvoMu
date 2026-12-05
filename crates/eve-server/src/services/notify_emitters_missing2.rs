@@ -13,35 +13,17 @@
 #![forbid(unsafe_code)]
 
 use crate::router::notify_registry::{
-    OnOfferReceived, OnProgressionTaskWidgetUpdate, OnRecommendationsChanged, OnServerBrainUpdated,
+    OnOfferReceived, OnProgressionTaskWidgetUpdate, OnRecommendationsChanged,
     OnServerMapDataPush, OnStartConversation, OnUpdateLocalizationTextCache,
     OnUpdateServiceMapping,
 };
 use crate::router::{NotificationTarget, ServerContext};
 use eve_proto::PyRep;
 
+pub use crate::router::context_skills_boosters::{
+    emit_server_brain_updated, register_brain_effect_tuples_hook, BrainEffectTuplesHook,
+};
 pub use crate::services::notify_emitters_skills_trade_godma::emit_skill_bundle_injected;
-
-/// World-sim runtime hook port inverted from `pve` (`pve_content_providers`) into
-/// `foundation` (`notify_emitters_missing2`) via [`register_brain_effect_tuples_hook`] (`#1682`).
-#[derive(Clone, Copy)]
-pub struct BrainEffectTuplesHook {
-    pub build_character_brain_effect_tuples: fn(&ServerContext, i64) -> (PyRep, PyRep, PyRep),
-}
-
-/// Registers brain effect tuple hook onto `sde` during `ServerContext` initialization.
-pub fn register_brain_effect_tuples_hook(
-    sde: &eve_sde::SdeRegistry,
-    hooks: BrainEffectTuplesHook,
-) {
-    sde.set_runtime_hook(hooks);
-}
-
-fn try_brain_effect_tuples_hook(
-    sde: &eve_sde::SdeRegistry,
-) -> Option<std::sync::Arc<BrainEffectTuplesHook>> {
-    sde.get_runtime_hook::<BrainEffectTuplesHook>()
-}
 
 /// Emits `OnOfferReceived(offerID, offer)` (`2` args, `id_type = "charid"`).
 /// Matches `contextualOffers/client/contextualOffersSvc.pyj:ContextualOfferService.OnOfferReceived`.
@@ -147,35 +129,6 @@ pub fn emit_progression_task_widget_update(
 /// Matches `eve/client/script/ui/shared/infoPanels/infoPanelRecommendations.pyj:InfoPanelRecommendations.OnRecommendationsChanged`.
 pub fn emit_recommendations_changed(ctx: &ServerContext, char_id: i64) {
     ctx.emit_typed(NotificationTarget::Character(char_id), OnRecommendationsChanged);
-}
-
-/// Emits `OnServerBrainUpdated(brainData)` (`1` arg, `id_type = "charid"`).
-/// Matches `eve/client/script/dogma/clientDogmaLocation.pyj:DogmaLocation.OnServerBrainUpdated`.
-/// V24 client unpacks `brainVersion, grayMatter = brainData` (`eve/common/script/dogma/baseDogmaLocation.pyj:ProcessBrainData`).
-pub fn emit_server_brain_updated(ctx: &ServerContext, char_id: i64, brain_version: i64) {
-    let (char_effects, ship_effects, structure_effects) =
-        try_brain_effect_tuples_hook(&ctx.sde)
-            .map(|h| (h.build_character_brain_effect_tuples)(ctx, char_id))
-            .unwrap_or_else(|| {
-                (
-                    PyRep::List(Vec::new()),
-                    PyRep::List(Vec::new()),
-                    PyRep::List(Vec::new()),
-                )
-            });
-    let gray_matter = eve_proto::marshal::encode(&PyRep::Tuple(vec![
-        char_effects,
-        ship_effects,
-        structure_effects,
-    ]));
-    let brain_data = PyRep::Tuple(vec![
-        PyRep::Integer(brain_version),
-        PyRep::Bytes(gray_matter),
-    ]);
-    ctx.emit_typed(
-        NotificationTarget::Character(char_id),
-        OnServerBrainUpdated { brain_data },
-    );
 }
 
 /// Emits `OnServerMapDataPush(tricolors, data)` (`2` args, broadcast or targeted).

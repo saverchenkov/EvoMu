@@ -4,7 +4,8 @@
 
 use crate::router::rpc_registry::{CompiledRpcModule, RpcFamilyDescriptor};
 use crate::router::service_layer_bundle::{
-    ContextLifecycleHook, ContextTickHook, ServiceLayerBundle,
+    ContextGameplayEventHook, ContextLifecycleHook, ContextTickHook, ServiceGameplayEvent,
+    ServiceLayerBundle,
 };
 use crate::router::slash_registry::{
     SlashCommandEntry, SlashFamilyDescriptor, SlashHandler, ROLE_GM, ROLE_HIGH_GM, ROLE_QA_GM,
@@ -625,6 +626,22 @@ fn run_sync_wars(ctx: &ServerContext, _now_unix: i64) {
     crate::services::social_corp_fleet::social_wars::social_wars_helpers::sync_wars(ctx);
 }
 
+fn handle_social_gameplay_event(ctx: &ServerContext, event: ServiceGameplayEvent<'_>) {
+    if let ServiceGameplayEvent::SignatureScanned {
+        char_id,
+        solar_system_id,
+    } = event
+    {
+        crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+            ctx,
+            char_id,
+            &["ScanSignatures"],
+            1,
+            Some(solar_system_id as i64),
+        );
+    }
+}
+
 /// Ordered `ServerContext` startup hooks owned by the `social` service layer.
 ///
 /// Order is preserved strictly: hydrate persisted social state into `social_extras` before
@@ -674,8 +691,14 @@ pub const SOCIAL_PERIODIC_TICK_HOOKS: &[ContextTickHook] = &[
     },
 ];
 
-/// Pre-extraction [`ServiceLayerBundle`] carrying only `social` lifecycle, downtime, and periodic
-/// tick hooks (`#1682` Track 5a-2a).
+/// Ordered runtime gameplay-event hooks owned by the `social` service layer.
+pub const SOCIAL_GAMEPLAY_EVENT_HOOKS: &[ContextGameplayEventHook] = &[ContextGameplayEventHook {
+    name: "social.record_signature_scan_project_activity",
+    handler: handle_social_gameplay_event,
+}];
+
+/// Pre-extraction [`ServiceLayerBundle`] carrying only `social` lifecycle, downtime, periodic
+/// tick, and gameplay-event hooks (`#1682` Track 5a-2a, Track 5c).
 ///
 /// RPC/slash/teardown descriptors stay wired via defaults until Track 5b extracts
 /// `crates/eve-server-social/` so zero duplicate registrations occur.
@@ -684,6 +707,7 @@ pub const fn social_lifecycle_bundle() -> ServiceLayerBundle {
         .with_context_startup_hooks(SOCIAL_CONTEXT_STARTUP_HOOKS)
         .with_downtime_hooks(SOCIAL_DOWNTIME_HOOKS)
         .with_periodic_tick_hooks(SOCIAL_PERIODIC_TICK_HOOKS)
+        .with_gameplay_event_hooks(SOCIAL_GAMEPLAY_EVENT_HOOKS)
 }
 
 #[cfg(test)]
@@ -743,6 +767,14 @@ mod tests {
                 "social.promote_all_due_corp_grants",
                 "social.sync_wars",
             ]
+        );
+        assert_eq!(
+            bundle
+                .gameplay_event_hooks
+                .iter()
+                .map(|h| h.name)
+                .collect::<Vec<_>>(),
+            vec!["social.record_signature_scan_project_activity"]
         );
     }
 
@@ -830,10 +862,9 @@ mod tests {
         });
 
         let ctx_repo = ServerContext::with_repository(Arc::clone(&db));
-        assert_eq!(
-            ctx_repo.installed_service_layer_bundles(),
-            vec!["social_lifecycle"]
-        );
+        assert!(ctx_repo
+            .installed_service_layer_bundles()
+            .contains(&"social_lifecycle"));
         assert!(ctx_repo
             .social_extras
             .lock()
@@ -862,17 +893,49 @@ mod tests {
         });
 
         let ctx_default = ServerContext::new();
-        assert_eq!(
-            ctx_default.installed_service_layer_bundles(),
-            vec!["social_lifecycle"]
-        );
+        assert!(ctx_default
+            .installed_service_layer_bundles()
+            .contains(&"social_lifecycle"));
         let ctx_sde = ServerContext::with_sde_and_repository(
             Arc::new(SdeRegistry::with_canonical_seed()),
             Arc::new(WorldRepository::new_empty()),
         );
-        assert_eq!(
-            ctx_sde.installed_service_layer_bundles(),
-            vec!["social_lifecycle"]
-        );
+        assert!(ctx_sde
+            .installed_service_layer_bundles()
+            .contains(&"social_lifecycle"));
+
+        // Verify `mark_signature_scanned` dispatches through the social gameplay-event hook to
+        // advance `ScanSignatures` corporation projects without direct `router -> social` deps.
+        let now_s = ctx_repo.now_unix();
+        let (proj_id, _) = crate::services::social_corp_fleet::social_corp_projects::create_canonical_project(
+            &ctx_repo.db,
+            crate::services::social_corp_fleet::social_corp_projects::CanonicalProjectSpec {
+                corp_id: test_corp_id,
+                creator_id: test_cid,
+                name: "ScanSigsBundleTest".to_string(),
+                description: String::new(),
+                target_quantity: 5,
+                initial_quantity: 0,
+                escrow: eve_db::IskCents::ZERO,
+                isk_per_unit: eve_db::IskCents::ZERO,
+                wallet_division: 1,
+                matcher_type: "ScanSignatures".to_string(),
+                is_freelance: false,
+                auto_payout_on_contribution: false,
+                max_per_character: None,
+                expires_unix: None,
+                filter_id: Some(30_000_142),
+                batch_size: 1,
+                now_unix: now_s,
+                min_project_id: 950_000,
+            },
+        )
+        .expect("create ScanSignatures corp project");
+        assert!(ctx_repo.mark_signature_scanned(test_cid, 30_000_142, 777_888));
+        assert!(!ctx_repo.mark_signature_scanned(test_cid, 30_000_142, 777_888));
+        let cur_qty = ctx_repo
+            .db
+            .with_snapshot(|snap| snap.corp_projects.get(&proj_id).map(|p| p.current_quantity));
+        assert_eq!(cur_qty, Some(1));
     }
 }

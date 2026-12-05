@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use eve_db::{IskCents, JumpCloneRecord, TrainedSkillRecord};
+use eve_db::{InventoryFlag, IskCents, JumpCloneRecord, TrainedSkillRecord};
 
 #[tokio::test]
 async fn jump_clone_names_and_extract_skills_mutations() {

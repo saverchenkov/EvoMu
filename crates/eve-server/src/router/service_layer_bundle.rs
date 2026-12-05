@@ -105,6 +105,36 @@ impl fmt::Debug for ContextTickHook {
     }
 }
 
+/// Runtime gameplay event emitted by `router/` for consumption by installed [`ServiceLayerBundle`]s (`#1682`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceGameplayEvent<'a> {
+    /// Character scanned a cosmic signature in `solar_system_id` for the first time.
+    SignatureScanned { char_id: i64, solar_system_id: u32 },
+    /// Character cleared a PvE combat site of `site_category` in `solar_system_id`.
+    CombatSiteCompleted {
+        char_id: i64,
+        solar_system_id: u32,
+        site_category: &'a str,
+    },
+}
+
+/// Gameplay-event callback contributed by a [`ServiceLayerBundle`].
+#[derive(Clone, Copy)]
+pub struct ContextGameplayEventHook {
+    /// Globally unique non-empty identifier across all installed service-layer bundles.
+    pub name: &'static str,
+    /// Direct function pointer invoked as `handler(ctx, event)` outside registry locks.
+    pub handler: fn(&ServerContext, ServiceGameplayEvent<'_>),
+}
+
+impl fmt::Debug for ContextGameplayEventHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextGameplayEventHook")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Static composition-root descriptor bundle exported by a service-layer library crate (`#1682`).
 ///
 /// Carries only `'static` descriptor slices and plain function pointers so hot per-request RPC,
@@ -135,6 +165,8 @@ pub struct ServiceLayerBundle {
     pub downtime_hooks: &'static [ContextLifecycleHook],
     /// Ordered callbacks invoked during periodic server clock-advancement ticks.
     pub periodic_tick_hooks: &'static [ContextTickHook],
+    /// Ordered callbacks invoked when `router/` emits a [`ServiceGameplayEvent`].
+    pub gameplay_event_hooks: &'static [ContextGameplayEventHook],
 }
 
 impl ServiceLayerBundle {
@@ -153,6 +185,7 @@ impl ServiceLayerBundle {
             context_startup_hooks: &[],
             downtime_hooks: &[],
             periodic_tick_hooks: &[],
+            gameplay_event_hooks: &[],
         }
     }
 
@@ -254,6 +287,15 @@ impl ServiceLayerBundle {
         self.periodic_tick_hooks = periodic_tick_hooks;
         self
     }
+
+    /// Attaches ordered runtime gameplay-event callbacks.
+    pub const fn with_gameplay_event_hooks(
+        mut self,
+        gameplay_event_hooks: &'static [ContextGameplayEventHook],
+    ) -> Self {
+        self.gameplay_event_hooks = gameplay_event_hooks;
+        self
+    }
 }
 
 impl fmt::Debug for ServiceLayerBundle {
@@ -274,6 +316,7 @@ impl fmt::Debug for ServiceLayerBundle {
             .field("context_startup_hooks", &self.context_startup_hooks.len())
             .field("downtime_hooks", &self.downtime_hooks.len())
             .field("periodic_tick_hooks", &self.periodic_tick_hooks.len())
+            .field("gameplay_event_hooks", &self.gameplay_event_hooks.len())
             .finish()
     }
 }
@@ -296,6 +339,8 @@ struct ServiceLayerRegistryState {
     downtime_hook_names: HashSet<&'static str>,
     periodic_tick_hooks: Vec<ContextTickHook>,
     periodic_tick_hook_names: HashSet<&'static str>,
+    gameplay_event_hooks: Vec<ContextGameplayEventHook>,
+    gameplay_event_hook_names: HashSet<&'static str>,
 }
 
 pub(crate) struct StagedServiceLayerCommit {
@@ -335,6 +380,8 @@ impl ServiceLayerRuntimeState {
                 downtime_hook_names: HashSet::new(),
                 periodic_tick_hooks: Vec::new(),
                 periodic_tick_hook_names: HashSet::new(),
+                gameplay_event_hooks: Vec::new(),
+                gameplay_event_hook_names: HashSet::new(),
             }),
             seed_store_catalog,
         }
@@ -430,6 +477,25 @@ impl ServiceLayerRuntimeState {
         }
     }
 
+    /// Runs registered gameplay-event callbacks in bundle installation order outside registry locks.
+    pub(crate) fn invoke_gameplay_event_hooks(
+        &self,
+        ctx: &ServerContext,
+        event: ServiceGameplayEvent<'_>,
+    ) {
+        let handlers: Vec<fn(&ServerContext, ServiceGameplayEvent<'_>)> = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .gameplay_event_hooks
+                .iter()
+                .map(|hook| hook.handler)
+                .collect()
+        };
+        for handler in handlers {
+            handler(ctx, event);
+        }
+    }
+
     fn validate_named_hook_slice<'a, I>(
         kind: &str,
         bundle_name: &str,
@@ -500,6 +566,11 @@ impl ServiceLayerRuntimeState {
             bundle.name,
             bundle.periodic_tick_hooks.iter().map(|h| h.name),
         )?;
+        let gameplay_event_names = Self::validate_named_hook_slice(
+            "gameplay event hook",
+            bundle.name,
+            bundle.gameplay_event_hooks.iter().map(|h| h.name),
+        )?;
 
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if guard.installed_bundle_names.contains(bundle.name) {
@@ -552,6 +623,11 @@ impl ServiceLayerRuntimeState {
             "periodic tick hook",
             &guard.periodic_tick_hook_names,
             &periodic_tick_names,
+        )?;
+        Self::check_hook_names_unique(
+            "gameplay event hook",
+            &guard.gameplay_event_hook_names,
+            &gameplay_event_names,
         )?;
         for entry in bundle.teardown_registrations {
             if guard.claimed_teardown_slots.contains(&entry.id) {
@@ -637,6 +713,10 @@ impl ServiceLayerRuntimeState {
         for hook in bundle.periodic_tick_hooks {
             guard.periodic_tick_hook_names.insert(hook.name);
             guard.periodic_tick_hooks.push(*hook);
+        }
+        for hook in bundle.gameplay_event_hooks {
+            guard.gameplay_event_hook_names.insert(hook.name);
+            guard.gameplay_event_hooks.push(*hook);
         }
 
         Arc::clone(&guard.rpc_registry)
@@ -841,6 +921,51 @@ mod tests {
         append_ctx_log(ctx, "bundle_tick_log", &format!("tick_third@{now_unix}"));
     }
 
+    fn hook_gameplay_first(ctx: &ServerContext, event: ServiceGameplayEvent<'_>) {
+        let label = match event {
+            ServiceGameplayEvent::SignatureScanned {
+                char_id,
+                solar_system_id,
+            } => format!("gp_first:scan:{char_id}:{solar_system_id}"),
+            ServiceGameplayEvent::CombatSiteCompleted {
+                char_id,
+                solar_system_id,
+                site_category,
+            } => format!("gp_first:site:{char_id}:{solar_system_id}:{site_category}"),
+        };
+        append_ctx_log(ctx, "bundle_gameplay_log", &label);
+    }
+
+    fn hook_gameplay_second(ctx: &ServerContext, event: ServiceGameplayEvent<'_>) {
+        let label = match event {
+            ServiceGameplayEvent::SignatureScanned {
+                char_id,
+                solar_system_id,
+            } => format!("gp_second:scan:{char_id}:{solar_system_id}"),
+            ServiceGameplayEvent::CombatSiteCompleted {
+                char_id,
+                solar_system_id,
+                site_category,
+            } => format!("gp_second:site:{char_id}:{solar_system_id}:{site_category}"),
+        };
+        append_ctx_log(ctx, "bundle_gameplay_log", &label);
+    }
+
+    fn hook_gameplay_third(ctx: &ServerContext, event: ServiceGameplayEvent<'_>) {
+        let label = match event {
+            ServiceGameplayEvent::SignatureScanned {
+                char_id,
+                solar_system_id,
+            } => format!("gp_third:scan:{char_id}:{solar_system_id}"),
+            ServiceGameplayEvent::CombatSiteCompleted {
+                char_id,
+                solar_system_id,
+                site_category,
+            } => format!("gp_third:site:{char_id}:{solar_system_id}:{site_category}"),
+        };
+        append_ctx_log(ctx, "bundle_gameplay_log", &label);
+    }
+
     fn handle_bundle_quasar_msg(
         _ctx: &AuthoritativeContext,
         _payload: &GoogleAny,
@@ -1010,6 +1135,17 @@ mod tests {
         },
     ];
 
+    static TEST_BUNDLE_GAMEPLAY_EVENT_HOOKS: &[ContextGameplayEventHook] = &[
+        ContextGameplayEventHook {
+            name: "bundle_test_gameplay_first",
+            handler: hook_gameplay_first,
+        },
+        ContextGameplayEventHook {
+            name: "bundle_test_gameplay_second",
+            handler: hook_gameplay_second,
+        },
+    ];
+
     const TEST_BUNDLE: ServiceLayerBundle = ServiceLayerBundle::new("test_bundle")
         .with_rpc_descriptors(TEST_BUNDLE_RPC_DESC)
         .with_slash_descriptors(TEST_BUNDLE_SLASH_DESC)
@@ -1021,7 +1157,8 @@ mod tests {
         .with_quasar_event_hooks(TEST_BUNDLE_QUASAR_EVENT_HOOKS)
         .with_context_startup_hooks(TEST_BUNDLE_CONTEXT_STARTUP_HOOKS)
         .with_downtime_hooks(TEST_BUNDLE_DOWNTIME_HOOKS)
-        .with_periodic_tick_hooks(TEST_BUNDLE_PERIODIC_TICK_HOOKS);
+        .with_periodic_tick_hooks(TEST_BUNDLE_PERIODIC_TICK_HOOKS)
+        .with_gameplay_event_hooks(TEST_BUNDLE_GAMEPLAY_EVENT_HOOKS);
 
     #[tokio::test]
     async fn service_layer_bundle_installs_and_invokes_all_hook_surfaces() {
@@ -1056,6 +1193,25 @@ mod tests {
         assert_eq!(
             read_ctx_log(&ctx, "bundle_tick_log"),
             vec!["tick_first@1700000123", "tick_second@1700000123"]
+        );
+
+        ctx.emit_service_layer_gameplay_event(ServiceGameplayEvent::SignatureScanned {
+            char_id: 90_000_001,
+            solar_system_id: 30_000_142,
+        });
+        ctx.emit_service_layer_gameplay_event(ServiceGameplayEvent::CombatSiteCompleted {
+            char_id: 90_000_001,
+            solar_system_id: 30_000_142,
+            site_category: "CombatAnomaly",
+        });
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_gameplay_log"),
+            vec![
+                "gp_first:scan:90000001:30000142",
+                "gp_second:scan:90000001:30000142",
+                "gp_first:site:90000001:30000142:CombatAnomaly",
+                "gp_second:site:90000001:30000142:CombatAnomaly",
+            ]
         );
 
         // RPC dispatch routes directly through the extended compiled RPC registry.
@@ -1448,6 +1604,10 @@ mod tests {
             name: "bundle_test_tick_third",
             handler: hook_tick_third,
         }];
+        static SECOND_GAMEPLAY: &[ContextGameplayEventHook] = &[ContextGameplayEventHook {
+            name: "bundle_test_gameplay_third",
+            handler: hook_gameplay_third,
+        }];
 
         let mut ctx = bundle_test_ctx();
         let baseline_bundles = ctx.installed_service_layer_bundles();
@@ -1459,7 +1619,8 @@ mod tests {
             ServiceLayerBundle::new("lifecycle_primary")
                 .with_context_startup_hooks(TEST_BUNDLE_CONTEXT_STARTUP_HOOKS)
                 .with_downtime_hooks(TEST_BUNDLE_DOWNTIME_HOOKS)
-                .with_periodic_tick_hooks(TEST_BUNDLE_PERIODIC_TICK_HOOKS),
+                .with_periodic_tick_hooks(TEST_BUNDLE_PERIODIC_TICK_HOOKS)
+                .with_gameplay_event_hooks(TEST_BUNDLE_GAMEPLAY_EVENT_HOOKS),
         )
         .expect("primary lifecycle bundle installs");
         assert_eq!(
@@ -1473,7 +1634,8 @@ mod tests {
             ServiceLayerBundle::new("lifecycle_secondary")
                 .with_context_startup_hooks(SECOND_STARTUP)
                 .with_downtime_hooks(SECOND_DOWNTIME)
-                .with_periodic_tick_hooks(SECOND_TICK),
+                .with_periodic_tick_hooks(SECOND_TICK)
+                .with_gameplay_event_hooks(SECOND_GAMEPLAY),
         )
         .expect("secondary lifecycle bundle installs");
         assert_eq!(
@@ -1505,6 +1667,10 @@ mod tests {
             name: "",
             handler: hook_tick_first,
         }];
+        static EMPTY_GAMEPLAY: &[ContextGameplayEventHook] = &[ContextGameplayEventHook {
+            name: " ",
+            handler: hook_gameplay_first,
+        }];
         static INTRA_DUP_LIFECYCLE: &[ContextLifecycleHook] = &[
             ContextLifecycleHook {
                 name: "intra_dup_hook",
@@ -1525,6 +1691,16 @@ mod tests {
                 handler: hook_tick_second,
             },
         ];
+        static INTRA_DUP_GAMEPLAY: &[ContextGameplayEventHook] = &[
+            ContextGameplayEventHook {
+                name: "intra_dup_gameplay",
+                handler: hook_gameplay_first,
+            },
+            ContextGameplayEventHook {
+                name: "intra_dup_gameplay",
+                handler: hook_gameplay_second,
+            },
+        ];
 
         for (label, bad_bundle, expected_substr) in [
             (
@@ -1543,6 +1719,11 @@ mod tests {
                 "periodic tick hook in bundle 'bad_empty_tick' has empty name",
             ),
             (
+                "empty gameplay event name",
+                ServiceLayerBundle::new("bad_empty_gameplay").with_gameplay_event_hooks(EMPTY_GAMEPLAY),
+                "gameplay event hook in bundle 'bad_empty_gameplay' has empty name",
+            ),
+            (
                 "intra-bundle context startup dup",
                 ServiceLayerBundle::new("bad_intra_startup").with_context_startup_hooks(INTRA_DUP_LIFECYCLE),
                 "duplicate context startup hook registration 'intra_dup_hook'",
@@ -1556,6 +1737,11 @@ mod tests {
                 "intra-bundle periodic tick dup",
                 ServiceLayerBundle::new("bad_intra_tick").with_periodic_tick_hooks(INTRA_DUP_TICK),
                 "duplicate periodic tick hook registration 'intra_dup_tick'",
+            ),
+            (
+                "intra-bundle gameplay event dup",
+                ServiceLayerBundle::new("bad_intra_gameplay").with_gameplay_event_hooks(INTRA_DUP_GAMEPLAY),
+                "duplicate gameplay event hook registration 'intra_dup_gameplay'",
             ),
         ] {
             let err = ctx
@@ -1578,6 +1764,10 @@ mod tests {
             name: "bundle_test_tick_first",
             handler: hook_tick_third,
         }];
+        static DUP_GAMEPLAY: &[ContextGameplayEventHook] = &[ContextGameplayEventHook {
+            name: "bundle_test_gameplay_first",
+            handler: hook_gameplay_third,
+        }];
         static FRESH_STARTUP: &[ContextLifecycleHook] = &[ContextLifecycleHook {
             name: "rollback_fresh_startup",
             handler: hook_ctx_startup_third,
@@ -1589,6 +1779,10 @@ mod tests {
         static FRESH_TICK: &[ContextTickHook] = &[ContextTickHook {
             name: "rollback_fresh_tick",
             handler: hook_tick_third,
+        }];
+        static FRESH_GAMEPLAY: &[ContextGameplayEventHook] = &[ContextGameplayEventHook {
+            name: "rollback_fresh_gameplay",
+            handler: hook_gameplay_third,
         }];
         static FRESH_RPC_ENTRIES: &[RpcEntry] = &[rpc_entry(
             // rpc-lint: allow test-only synthetic bundle RPC fixture
@@ -1641,6 +1835,17 @@ mod tests {
                     .with_periodic_tick_hooks(DUP_TICK),
                 "duplicate periodic tick hook registration: bundle_test_tick_first",
             ),
+            (
+                "cross-bundle gameplay event dup",
+                ServiceLayerBundle::new("dup_cross_gameplay")
+                    .with_rpc_descriptors(FRESH_RPC_DESC)
+                    .with_gateway_startup_hooks(FRESH_GW_SEEDS)
+                    .with_context_startup_hooks(FRESH_STARTUP)
+                    .with_downtime_hooks(FRESH_DOWNTIME)
+                    .with_periodic_tick_hooks(FRESH_TICK)
+                    .with_gameplay_event_hooks(DUP_GAMEPLAY),
+                "duplicate gameplay event hook registration: bundle_test_gameplay_first",
+            ),
         ] {
             let err = ctx
                 .try_install_service_layer_bundle(bad_bundle)
@@ -1664,6 +1869,7 @@ mod tests {
             .with_context_startup_hooks(FRESH_STARTUP)
             .with_downtime_hooks(FRESH_DOWNTIME)
             .with_periodic_tick_hooks(FRESH_TICK)
+            .with_gameplay_event_hooks(FRESH_GAMEPLAY)
             .with_quasar_event_hooks(QUASAR_CONFLICT_EVENTS);
         let q_err = ctx
             .try_install_service_layer_bundle(quasar_conflict_bundle)
@@ -1706,12 +1912,26 @@ mod tests {
             ]
         );
 
+        ctx.emit_service_layer_gameplay_event(ServiceGameplayEvent::SignatureScanned {
+            char_id: 7,
+            solar_system_id: 30_000_142,
+        });
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_gameplay_log"),
+            vec![
+                "gp_first:scan:7:30000142",
+                "gp_second:scan:7:30000142",
+                "gp_third:scan:7:30000142",
+            ]
+        );
+
         // Rolled-back fresh names were never leaked into the installed name sets.
         ctx.try_install_service_layer_bundle(
             ServiceLayerBundle::new("fresh_after_rollback")
                 .with_context_startup_hooks(FRESH_STARTUP)
                 .with_downtime_hooks(FRESH_DOWNTIME)
-                .with_periodic_tick_hooks(FRESH_TICK),
+                .with_periodic_tick_hooks(FRESH_TICK)
+                .with_gameplay_event_hooks(FRESH_GAMEPLAY),
         )
         .expect("rolled-back hook names must remain available for clean installation");
     }

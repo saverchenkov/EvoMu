@@ -10,16 +10,16 @@ use std::collections::{HashMap, HashSet};
 use crate::router::cache_notifications::PendingMachoNotification;
 use crate::router::notify_registry::{
     build_pending_typed_notification, emit_typed_target_to_char_capped,
-    emit_typed_target_to_char_with_id_type, push_pending_char_notification_256,
-    DoSimClockRebase, OnAnalysisKreditsChange, OnComponentRemovedSystemEnvironment,
-    OnCosmicAnomalyAdded, OnDeathzoneStateUpdate, OnDungeonCameraInterest,
-    OnDungeonInstanceAdded, OnDungeonInstanceRemoved, OnDungeonTriggerAmbientSound3Str,
-    OnDungeonTriggerAudio, OnDungeonTriggerMessageStr, OnDungeonTriggerMusic,
-    OnEnterTournamentSystem, OnInfluenceUpdate, OnLeaveTournamentSystem, OnMatchMakingFailure,
-    OnOreMinedByOther, OnProbeWarpEnd, OnProgressionLeft, OnProvingGroundsMatchFound,
-    OnSignalTrackerFullState, OnSpaceWhiteOutStart, OnSystemActivityUpdated,
-    OnSystemEffectStarted, OnSystemWideEffectStart, OnSystemWideEffectStop, OnTaleData,
-    OnTaleRemove, OnTournamentMatchStateChange, OnUpdateSystemWideEffectsInfo, TypedNotification,
+    push_pending_char_notification_256, DoSimClockRebase, OnAnalysisKreditsChange,
+    OnComponentRemovedSystemEnvironment, OnCosmicAnomalyAdded, OnDeathzoneStateUpdate,
+    OnDungeonCameraInterest, OnDungeonInstanceAdded, OnDungeonInstanceRemoved,
+    OnDungeonTriggerAmbientSound3Str, OnDungeonTriggerAudio, OnDungeonTriggerMessageStr,
+    OnDungeonTriggerMusic, OnEnterTournamentSystem, OnInfluenceUpdate, OnLeaveTournamentSystem,
+    OnMatchMakingFailure, OnOreMinedByOther, OnProbeWarpEnd, OnProgressionLeft,
+    OnProvingGroundsMatchFound, OnSignalTrackerFullState, OnSpaceWhiteOutStart,
+    OnSystemActivityUpdated, OnSystemEffectStarted, OnSystemWideEffectStart,
+    OnSystemWideEffectStop, OnTaleData, OnTaleRemove, OnTournamentMatchStateChange,
+    OnUpdateSystemWideEffectsInfo, TypedNotification,
 };
 use crate::router::{NotificationTarget, ServerContext};
 use eve_db::lock_rank::AnyRwLock;
@@ -712,101 +712,13 @@ pub fn emit_tale_remove_for_constellation(
     }
 }
 
-/// Summary returned after completing a Sansha Incursion site and paying out fleet ISK/LP.
-#[derive(Debug, Clone)]
-pub struct IncursionCompletionResult {
-    pub site_id: String,
-    pub tier: String,
-    pub fleet_size: usize,
-    pub fleet_scale_factor: f64,
-    pub isk_per_pilot: i64,
-    pub concord_lp_per_pilot: i64,
-    pub influence: f64,
-    pub state: String,
-    pub mothership_spawned: bool,
-    pub incursion_ended: bool,
-}
-
-/// Sansha Incursion tale template identifier (`5158`, matching the client dungeon ID of the Sansha
-/// mothership encounter in `talecommon/const.pyj` `INCURSION_INFO_BY_DUNGEONID`) used in `taleMgr`
-/// results and tale notices.
-pub const INCURSION_TALE_TEMPLATE_ID: u64 = 5158;
+pub use crate::router::binding::binding_helpers::{
+    emit_incursion_completion_combat_notifications, IncursionCompletionResult,
+    INCURSION_TALE_TEMPLATE_ID,
+};
 
 /// Abyssal Deadspace pocket boundary radius (`75 km`) beyond which ships enter the deathzone.
 pub use crate::system_actor::space_hazard_actor_ops::ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
-
-pub fn emit_incursion_completion_combat_notifications(
-    db: &std::sync::Arc<eve_db::WorldRepository>,
-    sde: &eve_sde::SdeRegistry,
-    pending_notifications: Option<&dyn AnyRwLock<HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>>>,
-    notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, crate::router::cache_notifications::PendingMachoNotification)>>,
-    result: &IncursionCompletionResult,
-) {
-    let info = db.with_snapshot(|snap| {
-        snap.pve_special_sites
-            .incursions
-            .values()
-            .find(|inc| inc.sites.iter().any(|s| s.site_id == result.site_id))
-            .map(|inc| (inc.constellation_id, inc.tale_id))
-    });
-    let Some((cid, tale_id)) = info else { return; };
-    let now_ft = db.clock().now_blueos_filetime_ticks();
-    let payload = PyRep::keyval([
-        ("influence", PyRep::Real(result.influence)),
-        ("lastUpdated", PyRep::Integer(now_ft)),
-    ]);
-
-    let chars = db.with_snapshot(|snap| {
-        snap.characters
-            .values()
-            .filter_map(|c| {
-                let in_constellation = sde
-                    .solar_systems
-                    .get(&c.solar_system_id)
-                    .is_some_and(|sys| sys.constellation_id == cid);
-                let is_online = db
-                    .get_online_session(c.user_id)
-                    .is_some_and(|os| os.character_id == Some(c.character_id));
-                (in_constellation && is_online).then_some((c.character_id, Some(c.user_id)))
-            })
-            .collect::<Vec<_>>()
-    });
-
-    for (target_char_id, target_user_id) in chars {
-        emit_typed_target_to_char_with_id_type(
-            crate::router::cache_notifications::dispatch_scope_from_db(db),
-            db.next_notification_seq_id(),
-            pending_notifications,
-            notify_tx,
-            target_char_id,
-            target_user_id,
-            "solarsystemid",
-            now_ft,
-            OnInfluenceUpdate {
-                tale_id,
-                new_influence_data: payload.clone(),
-            },
-        );
-
-        if result.incursion_ended {
-            emit_typed_target_to_char_with_id_type(
-                crate::router::cache_notifications::dispatch_scope_from_db(db),
-                db.next_notification_seq_id(),
-                pending_notifications,
-                notify_tx,
-                target_char_id,
-                target_user_id,
-                "solarsystemid",
-                now_ft,
-                OnTaleRemove {
-                    tale_id,
-                    template_class_id: 1,
-                    template_id: INCURSION_TALE_TEMPLATE_ID as i64,
-                },
-            );
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 6. System Effects, ESS, Mining, Industry, SimClock, WhiteOut, Deathzone, Map
