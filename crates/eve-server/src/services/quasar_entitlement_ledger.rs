@@ -332,34 +332,7 @@ pub(crate) use crate::router::binding::binding_helpers::{
     TYPE_CORP_OFFICE,
 };
 
-/// Computes unit volume of an inventory item, respecting packaged hull/container volumes when `!item.singleton`.
-pub(crate) fn effective_item_unit_volume(sde: &SdeRegistry, item: &InventoryItemRecord) -> f64 {
-    let Some(t) = sde.types.get(&item.type_id) else {
-        return 0.0;
-    };
-    if item.singleton {
-        return t.volume;
-    }
-    if t.category_id == eve_sde::classification::cat_ids::SHIP {
-        // Packaged EVE ship volumes by group
-        return match t.group_id {
-            29 | 31 | 237 => 500.0, // Capsule, Shuttle, Corvette
-            25 | 324 | 830 | 831 | 834 | 893 | 1283 | 1527 => 2_500.0, // Frigates
-            463 | 543 => 3_750.0, // Mining Barges & Exhumers
-            420 | 541 | 1305 | 1534 => 5_000.0, // Destroyers
-            26 | 358 | 832 | 833 | 894 | 906 | 963 => 10_000.0, // Cruisers
-            419 | 540 | 1201 => 15_000.0, // Battlecruisers
-            28 | 380 | 1202 => 20_000.0, // Industrials / Haulers
-            27 | 898 | 900 => 50_000.0, // Battleships
-            _ if t.volume > 50_000.0 => (t.volume * 0.05).clamp(50_000.0, 1_000_000.0),
-            _ => t.volume.min(2_500.0),
-        };
-    }
-    if is_container_group(t.group_id, t.type_id) {
-        return (t.volume * 0.1).min(5_000.0);
-    }
-    t.volume
-}
+pub(crate) use crate::system_actor::deployables_actor_ops::effective_item_unit_volume;
 
 pub const MAX_STATION_HANGAR_CAPACITY_M3: f64 = 9_000_000_000_000_000.0;
 

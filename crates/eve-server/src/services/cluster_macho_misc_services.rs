@@ -44,8 +44,11 @@ pub use crate::router::service_runtime_state::{
     HORIZON_SIEGE_COOLDOWN_SECS, HORIZON_SIEGE_WARNING_SECS,
 };
 use crate::router::service_runtime_state::{
-    launcher_from_db, launcher_to_db, pad_from_db, pad_to_db, starter_launcher_from_db,
-    starter_launcher_to_db,
+    launcher_to_db, pad_to_db, starter_launcher_to_db,
+};
+#[cfg(test)]
+use crate::router::service_runtime_state::{
+    launcher_from_db, pad_from_db, starter_launcher_from_db,
 };
 #[cfg(test)]
 use crate::router::service_runtime_state::starter_type_and_faction_for_race;
@@ -133,156 +136,10 @@ pub(crate) fn get_character_settings_dict(ctx: &ServerContext, char_id: i64) -> 
     })
 }
 
-pub fn populate_shipcaster_balls(solar_system_id: u32, ballpark: &mut eve_destiny::Ballpark) {
-    populate_shipcaster_balls_with_sde(solar_system_id, ballpark, None, None);
-}
-
-pub fn populate_shipcaster_balls_from_db(
-    solar_system_id: u32,
-    ballpark: &mut eve_destiny::Ballpark,
-    db: Option<&Arc<WorldRepository>>,
-) {
-    populate_shipcaster_balls_with_sde(solar_system_id, ballpark, None, db);
-}
-
-pub fn populate_shipcaster_balls_with_sde(
-    solar_system_id: u32,
-    ballpark: &mut eve_destiny::Ballpark,
-    sde: Option<&SdeRegistry>,
-    db: Option<&Arc<WorldRepository>>,
-) {
-    let persisted = db.and_then(|repo| {
-        repo.with_snapshot(|snap| snap.cluster_and_runtime.cluster_misc_state.clone())
-    });
-    let launchers = persisted
-        .as_ref()
-        .filter(|p| p.persisted_shipcaster_state && !p.launchers.is_empty())
-        .map(|p| p.launchers.iter().cloned().map(launcher_from_db).collect())
-        .or_else(|| sde.map(sde_launchers))
-        .unwrap_or_default();
-    let starter_launchers = persisted
-        .as_ref()
-        .filter(|p| p.persisted_shipcaster_state && !p.starter_launchers.is_empty())
-        .map(|p| {
-            p.starter_launchers
-                .iter()
-                .cloned()
-                .map(starter_launcher_from_db)
-                .collect()
-        })
-        .or_else(|| sde.map(sde_starter_launchers))
-        .unwrap_or_default();
-    let now_unix = db.map(|d| d.clock().now_unix_secs()).unwrap_or(0);
-    let pads = persisted
-        .filter(|p| p.persisted_shipcaster_state)
-        .map(|p| p.landing_pads.into_iter().map(pad_from_db).collect())
-        .unwrap_or_else(|| default_pirate_fob_pads(now_unix));
-    for l in launchers {
-        if l.solar_system_id == solar_system_id {
-            let (group_id, category_id) = if l.type_id == 79_018 {
-                (4549, 65)
-            } else {
-                sde.and_then(|s| s.types.get(&l.type_id))
-                    .map(|t| (t.group_id, t.category_id))
-                    .unwrap_or((4549, 2))
-            };
-            ballpark.add_static_ball_with_meta(
-                eve_destiny::Ball {
-                    id: l.item_id,
-                    type_id: l.type_id,
-                    position: l.position,
-                    velocity: glam::DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 0.0,
-                    mass: 1.0e10,
-                    radius: 20_000.0,
-                    speed_fraction: 0.0,
-                    mode: eve_destiny::MovementMode::Rigid,
-                },
-                eve_destiny::SlimItemMeta {
-                    group_id,
-                    category_id,
-                    owner_id: l.faction_id as i64,
-                    char_id: None,
-                    corp_id: 0,
-                    alliance_id: -1,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    ..Default::default()
-                },
-            );
-        }
-    }
-    for sl in starter_launchers {
-        if sl.solar_system_id == solar_system_id {
-            let (group_id, category_id) = sde
-                .and_then(|s| s.types.get(&sl.type_id))
-                .map(|t| (t.group_id, t.category_id))
-                .unwrap_or((4549, 2));
-            ballpark.add_static_ball_with_meta(
-                eve_destiny::Ball {
-                    id: sl.item_id,
-                    type_id: sl.type_id,
-                    position: sl.position,
-                    velocity: glam::DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 0.0,
-                    mass: 1.0e10,
-                    radius: 20_000.0,
-                    speed_fraction: 0.0,
-                    mode: eve_destiny::MovementMode::Rigid,
-                },
-                eve_destiny::SlimItemMeta {
-                    group_id,
-                    category_id,
-                    owner_id: sl.faction_id as i64,
-                    char_id: None,
-                    corp_id: 0,
-                    alliance_id: -1,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    ..Default::default()
-                },
-            );
-        }
-    }
-    for p in pads {
-        if p.solar_system_id == solar_system_id {
-            let (group_id, category_id) = if p.type_id == 79_018 {
-                (4549, 65)
-            } else {
-                sde.and_then(|s| s.types.get(&p.type_id))
-                    .map(|t| (t.group_id, t.category_id))
-                    .unwrap_or((4547, 2))
-            };
-            ballpark.add_static_ball_with_meta(
-                eve_destiny::Ball {
-                    id: p.item_id,
-                    type_id: p.type_id,
-                    position: p.position,
-                    velocity: glam::DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 0.0,
-                    mass: 1.0e10,
-                    radius: 20_000.0,
-                    speed_fraction: 0.0,
-                    mode: eve_destiny::MovementMode::Rigid,
-                },
-                eve_destiny::SlimItemMeta {
-                    group_id,
-                    category_id,
-                    owner_id: p.faction_id as i64,
-                    char_id: None,
-                    corp_id: 0,
-                    alliance_id: -1,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    ..Default::default()
-                },
-            );
-        }
-    }
-}
+pub use crate::system_actor::{
+    populate_shipcaster_balls, populate_shipcaster_balls_from_db,
+    populate_shipcaster_balls_with_sde,
+};
 
 pub fn is_character_online(ctx: &ServerContext, target_char_id: i64) -> bool {
     let uid_opt = ctx

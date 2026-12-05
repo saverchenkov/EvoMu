@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const TYPE_NANITE_REPAIR_PASTE: TypeId = 28_668;
-const NON_COMBATANT_CONTAINER_GROUPS: [u32; 5] = [12, 186, 340, 448, 649];
+pub(in crate::system_actor) const NON_COMBATANT_CONTAINER_GROUPS: [u32; 5] = [12, 186, 340, 448, 649];
 const REMOTE_ASSISTANCE_GROUPS: [u32; 9] = [41, 67, 209, 290, 325, 585, 1697, 1698, 2018];
 
 #[inline]

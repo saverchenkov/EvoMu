@@ -29,63 +29,20 @@ fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     }
 }
 
-/// Spatial hazard cloud types in Abyssal pockets (SDE group 1971).
-pub const TACHYON_CLOUD_TYPE_ID: TypeId = 80_876; // Small Tachyon Cloud (SDE group 1971)
-pub const PROVING_TACHYON_CLOUD_TYPE_ID: TypeId = 64_896; // Large Proving Tachyon Cloud
-pub const BIOLUMINESCENT_CLOUD_SMALL_TYPE_ID: TypeId = 47_439; // Small Bioluminescence Cloud
-pub const BIOLUMINESCENT_CLOUD_TYPE_ID: TypeId = 47_440; // Medium Bioluminescence Cloud
-pub const BIOLUMINESCENT_CLOUD_LARGE_TYPE_ID: TypeId = 47_441; // Large Bioluminescence Cloud
-pub const FILAMENT_CLOUD_SMALL_TYPE_ID: TypeId = 47_620; // Small Filament Cloud
-pub const FILAMENT_CLOUD_TYPE_ID: TypeId = 47_472; // Medium Filament Cloud
-pub const FILAMENT_CLOUD_LARGE_TYPE_ID: TypeId = 47_473; // Large Filament Cloud
-pub const SPATIAL_CLOUD_RADIUS_M: f64 = 15_000.0;
+/// Spatial hazard cloud types in Abyssal pockets (SDE group 1971) and automated pylon types.
+pub use crate::system_actor::space_hazard_actor_ops::{
+    resolve_character_home_station_and_system, AUTOMATA_SUPPRESSOR_LARGE_TYPE_ID,
+    AUTOMATA_SUPPRESSOR_MEDIUM_TYPE_ID, AUTOMATA_SUPPRESSOR_SMALL_TYPE_ID,
+    BIOLUMINESCENT_CLOUD_LARGE_TYPE_ID, BIOLUMINESCENT_CLOUD_SMALL_TYPE_ID,
+    BIOLUMINESCENT_CLOUD_TYPE_ID, FILAMENT_CLOUD_LARGE_TYPE_ID, FILAMENT_CLOUD_SMALL_TYPE_ID,
+    FILAMENT_CLOUD_TYPE_ID, MULTIBODY_TRACKING_PYLON_MEDIUM_TYPE_ID,
+    MULTIBODY_TRACKING_PYLON_TYPE_ID, PROVING_TACHYON_CLOUD_TYPE_ID, SPATIAL_CLOUD_RADIUS_M,
+    TACHYON_CLOUD_TYPE_ID,
+};
 pub use crate::services::notify_emitters_tournaments_anomalies::ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
 
-/// Automated pylon types in Abyssal pockets (SDE group 1981).
-pub const MULTIBODY_TRACKING_PYLON_TYPE_ID: TypeId = 47_469; // Short-Range Multibody Tracking Pylon
-pub const MULTIBODY_TRACKING_PYLON_MEDIUM_TYPE_ID: TypeId = 47_470; // Medium-Range Multibody Tracking Pylon
-pub const AUTOMATA_SUPPRESSOR_SMALL_TYPE_ID: TypeId = 47_437; // Short-Range Deviant Automata Suppressor
-pub const AUTOMATA_SUPPRESSOR_MEDIUM_TYPE_ID: TypeId = 47_438; // Medium-Range Deviant Automata Suppressor
-pub const AUTOMATA_SUPPRESSOR_LARGE_TYPE_ID: TypeId = 48_254;
 pub const ABYSSAL_TRACE_TYPE_ID: TypeId = 47_458; // Abyssal Trace (SDE group 1991)
 pub const FILAMENT_PROXIMITY_RESTRICTION_RANGE_M: f64 = 1_000_000.0; // 1,000 km
-
-/// Resolves a character's home station and solar system dynamically from persisted character/corp records and SDE.
-pub fn resolve_character_home_station_and_system(
-    snap: &eve_db::WorldStateSnapshot,
-    sde: &eve_sde::SdeRegistry,
-    char_id: CharacterId,
-) -> (i64, SolarSystemId, u32, u32) {
-    let ch_opt = snap.characters.get(&char_id);
-    let cand_station = ch_opt
-        .map(|c| c.home_station_id)
-        .filter(|&sid| sid > 0 && sde.stations.contains_key(&sid))
-        .or_else(|| {
-            ch_opt
-                .and_then(|c| snap.corporations.get(&c.corporation_id))
-                .and_then(|corp| corp.hq_station_id)
-                .filter(|&sid| sid > 0 && sde.stations.contains_key(&sid))
-        })
-        .or_else(|| sde.stations.keys().copied().min())
-        .unwrap_or(0);
-    let home_sys_id = sde
-        .stations
-        .get(&cand_station)
-        .map(|st| st.solar_system_id)
-        .or_else(|| {
-            ch_opt
-                .map(|c| c.solar_system_id)
-                .filter(|&sys| !sde_is_abyssal_system(sde, sys) && sde.solar_systems.contains_key(&sys))
-        })
-        .or_else(|| sde.solar_systems.keys().copied().min())
-        .unwrap_or(0);
-    let (const_id, reg_id) = sde
-        .solar_systems
-        .get(&home_sys_id)
-        .map(|s| (s.constellation_id, s.region_id))
-        .unwrap_or((0, 0));
-    (cand_station, home_sys_id, const_id, reg_id)
-}
 
 /// Validates allowed Abyssal subcapital hull and returns `(ship_type_id, ship_group_id, max_ships)`.
 pub fn validate_abyssal_hull_and_capacity(
@@ -590,57 +547,10 @@ pub(crate) fn dark_weather_midpocket_turret_mult(
 
 pub use crate::router::binding::binding_helpers::apply_abyssal_weather_to_ship_attrs;
 
-pub(crate) fn is_spatial_hazard_cloud_type(tid: TypeId) -> bool {
-    matches!(
-        tid,
-        TACHYON_CLOUD_TYPE_ID
-            | PROVING_TACHYON_CLOUD_TYPE_ID
-            | BIOLUMINESCENT_CLOUD_SMALL_TYPE_ID
-            | BIOLUMINESCENT_CLOUD_TYPE_ID
-            | BIOLUMINESCENT_CLOUD_LARGE_TYPE_ID
-            | FILAMENT_CLOUD_SMALL_TYPE_ID
-            | FILAMENT_CLOUD_TYPE_ID
-            | FILAMENT_CLOUD_LARGE_TYPE_ID
-    )
-}
-
-/// Returns the V24 SDE radius (`attr 54`, fallback `5_000` / `15_000` / `40_000` m) for a spatial hazard cloud type.
-pub fn spatial_cloud_radius_m(
-    sde_opt: Option<&eve_sde::SdeRegistry>,
-    cloud_tid: TypeId,
-    fallback_radius: f64,
-) -> f64 {
-    if let Some(r) = sde_opt
-        .and_then(|s| s.types.get(&cloud_tid))
-        .and_then(|t| t.default_attributes.get(&54).copied())
-        .filter(|&r| r > 0.0)
-    {
-        return r;
-    }
-    match cloud_tid {
-        BIOLUMINESCENT_CLOUD_SMALL_TYPE_ID | FILAMENT_CLOUD_SMALL_TYPE_ID => 5_000.0,
-        TACHYON_CLOUD_TYPE_ID | BIOLUMINESCENT_CLOUD_TYPE_ID | FILAMENT_CLOUD_TYPE_ID => 15_000.0,
-        PROVING_TACHYON_CLOUD_TYPE_ID | BIOLUMINESCENT_CLOUD_LARGE_TYPE_ID | FILAMENT_CLOUD_LARGE_TYPE_ID => 40_000.0,
-        _ => fallback_radius.max(SPATIAL_CLOUD_RADIUS_M),
-    }
-}
-
-pub(crate) fn cloud_modifiers_for_type(cloud_tid: Option<TypeId>) -> (f64, f64, f64, f64, f64, Option<&'static str>) {
-    match cloud_tid {
-        Some(TACHYON_CLOUD_TYPE_ID | PROVING_TACHYON_CLOUD_TYPE_ID) => {
-            (4.0, 4.0, 0.5, 1.0, 1.0, Some("TachyonCloud"))
-        }
-        Some(
-            BIOLUMINESCENT_CLOUD_SMALL_TYPE_ID
-            | BIOLUMINESCENT_CLOUD_TYPE_ID
-            | BIOLUMINESCENT_CLOUD_LARGE_TYPE_ID,
-        ) => (1.0, 4.0, 1.0, 1.0, 1.0, Some("BioluminescentCloud")),
-        Some(FILAMENT_CLOUD_SMALL_TYPE_ID) => (1.0, 1.0, 1.0, 0.5, 1.0, Some("FilamentCloud")),
-        Some(FILAMENT_CLOUD_TYPE_ID) => (1.0, 1.0, 1.0, 0.6, 1.0, Some("FilamentCloud")),
-        Some(FILAMENT_CLOUD_LARGE_TYPE_ID) => (1.0, 1.0, 1.0, 0.7, 1.0, Some("FilamentCloud")),
-        _ => (1.0, 1.0, 1.0, 1.0, 1.0, None),
-    }
-}
+pub(crate) use crate::system_actor::space_hazard_actor_ops::{
+    cloud_modifiers_for_type, is_spatial_hazard_cloud_type,
+};
+pub use crate::system_actor::space_hazard_actor_ops::spatial_cloud_radius_m;
 
 /// Evaluates spatial hazard clouds for `ship_id` in `sys_id` and updates ball & `CombatState` modifiers.
 pub async fn evaluate_abyssal_spatial_clouds_for_ship(

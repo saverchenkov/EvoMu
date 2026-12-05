@@ -143,22 +143,10 @@ pub fn is_owned_destructible_dungeon_object(
 
 /// Returns `true` if `ball_id` belongs to any spawned or destroyed dungeon container/destructible
 /// object in `sys_id` (`P2-NOTE-01` PvP/CrimeWatch exemption for non-destructible cans too).
-pub fn is_owned_dungeon_object_in_snap(
-    snap: &WorldStateSnapshot,
-    sys_id: SolarSystemId,
-    ball_id: i64,
-) -> bool {
-    is_owned_dungeon_object_matching_in_snap(snap, Some(sys_id), ball_id, false)
-}
-
-/// System-agnostic sibling of [`is_owned_dungeon_object_in_snap`] for CrimeWatch paths without a
-/// `SolarSystemId` (`OWN-DIFF-P1-02`, `P2-NOTE-01`).
-pub fn is_owned_dungeon_object_any_sys_in_snap(
-    snap: &WorldStateSnapshot,
-    ball_id: i64,
-) -> bool {
-    is_owned_dungeon_object_matching_in_snap(snap, None, ball_id, false)
-}
+pub(crate) use crate::system_actor::deployables_actor_ops::is_dungeon_asteroid_obj;
+pub use crate::system_actor::deployables_actor_ops::{
+    is_owned_dungeon_object_any_sys_in_snap, is_owned_dungeon_object_in_snap,
+};
 
 /// Returns `true` if `ball_id` belongs to any live (`spawned && !destroyed`) dungeon object in any
 /// solar system, including indestructible non-container dungeon props (`P2-NEW-04`).
@@ -219,10 +207,6 @@ pub fn is_active_dungeon_object_in_snap(snap: &WorldStateSnapshot, ball_id: i64)
                     })
                 })
         })
-}
-
-pub(crate) fn is_dungeon_asteroid_obj(obj: &DungeonRuntimeObject) -> bool {
-    obj.is_asteroid || obj.ore_initial_quantity > 0
 }
 
 pub(crate) fn resolve_dungeon_asteroid_units(obj: &DungeonRuntimeObject) -> (u64, u64) {

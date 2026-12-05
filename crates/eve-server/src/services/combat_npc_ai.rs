@@ -2537,42 +2537,8 @@ async fn destroy_specialized_npc_with_hint_inner(
     (wreck_id, effective_bounty, dropped_types)
 }
 
-pub(crate) fn apply_zarzakh_gate_gun_ewar(
-    sde: &eve_sde::SdeRegistry,
-    npc_type_id: u32,
-    bp: &mut eve_destiny::Ballpark,
-    target_id: i64,
-    target_radius: f64,
-    dist: f64,
-) {
-    let gun_type = sde.types.get(&npc_type_id).or_else(|| sde.types.get(&79_183));
-    let attr = |aid: u16, def: f64| {
-        gun_type
-            .and_then(|t| t.default_attributes.get(&aid).copied())
-            .unwrap_or(def)
-    };
-    let tp_range = attr(2524, 250_000.0);
-    let tp_sig_pct = attr(554, 50.0);
-    let ecm_range = attr(2532, 75_000.0);
-    let ecm_dur_s = (attr(2822, 15_000.0) / 1_000.0).max(5.0);
-    if dist <= tp_range {
-        if let Some(t_cs) = bp.combat_states.get_mut(&target_id) {
-            if t_cs.base_signature_radius.is_none() {
-                t_cs.base_signature_radius = Some(if t_cs.signature_radius > 0.0 {
-                    t_cs.signature_radius
-                } else {
-                    target_radius.max(35.0)
-                });
-            }
-            t_cs.tp_sig_multiplier = Some(1.0 + tp_sig_pct / 100.0);
-        }
-        bp.recompute_ball_attributes(target_id);
-    }
-    if dist <= ecm_range && ecm_dur_s > 0.0 {
-        bp.apply_ecm_jam(target_id, ecm_dur_s);
-        bp.clear_target_locks(target_id);
-    }
-}
+#[allow(unused_imports)]
+pub(crate) use crate::system_actor::npc_actor_combat_ops::apply_zarzakh_gate_gun_ewar;
 
 /// Ensures Zarzakh gate guns and Deathless / Outer Zarzakh pirate patrol fleets are present
 /// at Zarzakh (`30_100_000`) gates/stations and at Zarzakh-linked gates and stations in adjacent k-space systems.

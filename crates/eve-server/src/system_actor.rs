@@ -46,7 +46,10 @@ pub use lifecycle::{
 };
 mod lifecycle_sm;
 pub(crate) mod actor_state_types;
+pub(crate) mod deployables_actor_ops;
+pub(crate) mod npc_actor_combat_ops;
 pub(crate) mod npc_tactical_state_types;
+pub(crate) mod space_hazard_actor_ops;
 pub(crate) mod tactical_ballpark_helpers;
 mod types;
 pub use types::*;

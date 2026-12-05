@@ -238,12 +238,164 @@ pub fn populate_system_celestials(
         }
     }
 
-    crate::services::cluster_macho_misc_services::populate_shipcaster_balls_with_sde(
+    crate::system_actor::belts::populate_shipcaster_balls_with_sde(
         solar_system_id,
         ballpark,
         Some(sde),
         None,
     );
+}
+
+/// Type ID of the Zarzakh Interstellar Shipcaster launcher.
+const TYPE_ZARZAKH_INTERSTELLAR_SHIPCASTER: u32 = 79_018;
+
+/// Populates in-space Interstellar Shipcaster launchers, starter shipcasters, and Faction
+/// Warfare landing pads for `solar_system_id` using default SDE-only state (`populate_shipcaster_balls_with_sde`).
+pub fn populate_shipcaster_balls(solar_system_id: u32, ballpark: &mut Ballpark) {
+    populate_shipcaster_balls_with_sde(solar_system_id, ballpark, None, None);
+}
+
+/// Populates in-space Interstellar Shipcaster launchers and landing pads from `db` snapshot state.
+pub fn populate_shipcaster_balls_from_db(
+    solar_system_id: u32,
+    ballpark: &mut Ballpark,
+    db: Option<&Arc<eve_db::WorldRepository>>,
+) {
+    populate_shipcaster_balls_with_sde(solar_system_id, ballpark, None, db);
+}
+
+fn add_shipcaster_static_ball(
+    ballpark: &mut Ballpark,
+    id: i64,
+    type_id: u32,
+    position: DVec3,
+    faction_id: i32,
+    group_id: u32,
+    category_id: u32,
+) {
+    ballpark.add_static_ball_with_meta(
+        Ball {
+            id,
+            type_id,
+            position,
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 0.0,
+            mass: 1.0e10,
+            radius: 20_000.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        },
+        SlimItemMeta {
+            group_id,
+            category_id,
+            owner_id: i64::from(faction_id),
+            char_id: None,
+            corp_id: 0,
+            alliance_id: -1,
+            security_status: 0.0,
+            is_cloaked: false,
+            ..Default::default()
+        },
+    );
+}
+
+/// Populates in-space Interstellar Shipcaster launchers, rookie starter launchers, and Faction
+/// Warfare landing pads into `ballpark` for `solar_system_id` from persisted `db` or `sde`.
+pub fn populate_shipcaster_balls_with_sde(
+    solar_system_id: u32,
+    ballpark: &mut Ballpark,
+    sde: Option<&SdeRegistry>,
+    db: Option<&Arc<eve_db::WorldRepository>>,
+) {
+    use crate::router::service_runtime_state::{
+        default_pirate_fob_pads, launcher_from_db, pad_from_db, sde_launchers,
+        sde_starter_launchers, starter_launcher_from_db,
+    };
+
+    let persisted = db.and_then(|repo| {
+        repo.with_snapshot(|snap| snap.cluster_and_runtime.cluster_misc_state.clone())
+    });
+    let launchers = persisted
+        .as_ref()
+        .filter(|p| p.persisted_shipcaster_state && !p.launchers.is_empty())
+        .map(|p| p.launchers.iter().cloned().map(launcher_from_db).collect())
+        .or_else(|| sde.map(sde_launchers))
+        .unwrap_or_default();
+    let starter_launchers = persisted
+        .as_ref()
+        .filter(|p| p.persisted_shipcaster_state && !p.starter_launchers.is_empty())
+        .map(|p| {
+            p.starter_launchers
+                .iter()
+                .cloned()
+                .map(starter_launcher_from_db)
+                .collect()
+        })
+        .or_else(|| sde.map(sde_starter_launchers))
+        .unwrap_or_default();
+    let now_unix = db.map(|d| d.clock().now_unix_secs()).unwrap_or(0);
+    let pads = persisted
+        .filter(|p| p.persisted_shipcaster_state)
+        .map(|p| p.landing_pads.into_iter().map(pad_from_db).collect())
+        .unwrap_or_else(|| default_pirate_fob_pads(now_unix));
+    for l in launchers {
+        if l.solar_system_id == solar_system_id {
+            let (group_id, category_id) = if l.type_id == TYPE_ZARZAKH_INTERSTELLAR_SHIPCASTER {
+                (4549, 65)
+            } else {
+                sde.and_then(|s| s.types.get(&l.type_id))
+                    .map(|t| (t.group_id, t.category_id))
+                    .unwrap_or((4549, 2))
+            };
+            add_shipcaster_static_ball(
+                ballpark,
+                l.item_id,
+                l.type_id,
+                l.position,
+                l.faction_id,
+                group_id,
+                category_id,
+            );
+        }
+    }
+    for sl in starter_launchers {
+        if sl.solar_system_id == solar_system_id {
+            let (group_id, category_id) = sde
+                .and_then(|s| s.types.get(&sl.type_id))
+                .map(|t| (t.group_id, t.category_id))
+                .unwrap_or((4549, 2));
+            add_shipcaster_static_ball(
+                ballpark,
+                sl.item_id,
+                sl.type_id,
+                sl.position,
+                sl.faction_id,
+                group_id,
+                category_id,
+            );
+        }
+    }
+    for p in pads {
+        if p.solar_system_id == solar_system_id {
+            let (group_id, category_id) = if p.type_id == TYPE_ZARZAKH_INTERSTELLAR_SHIPCASTER {
+                (4549, 65)
+            } else {
+                sde.and_then(|s| s.types.get(&p.type_id))
+                    .map(|t| (t.group_id, t.category_id))
+                    .unwrap_or((4547, 2))
+            };
+            add_shipcaster_static_ball(
+                ballpark,
+                p.item_id,
+                p.type_id,
+                p.position,
+                p.faction_id,
+                group_id,
+                category_id,
+            );
+        }
+    }
 }
 
 /// Computes the deterministic base asteroid entity ID for `solar_system_id` (`750_000_000..800_000_000`),

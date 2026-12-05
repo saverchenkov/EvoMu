@@ -6,43 +6,13 @@ use crate::services::inventory_fitting::fitting_containers_ships;
 use eve_proto::{BridgeRpcError, InternalFaultKind, RpcFault};
 use glam::DVec3;
 
-const SHIP_PASSWORD_HASH_PREFIX: &str = "sha256$shippw$";
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let len = a.len().max(b.len());
-    let mut diff = (a.len() != b.len()) as u8;
-    for i in 0..len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// Computes a domain-separated SHA-256 digest for ship / POS forcefield password storage (`CMB-69`).
-pub(crate) fn hash_ship_password(password: &str) -> String {
-    let mut material = Vec::with_capacity("evomu-ship-pw-v1:".len() + password.len());
-    material.extend_from_slice(b"evomu-ship-pw-v1:");
-    material.extend_from_slice(password.as_bytes());
-    format!(
-        "{SHIP_PASSWORD_HASH_PREFIX}{}",
-        eve_proto::quasar::sha256_hex(&material)
-    )
-}
-
-/// Constant-time comparison of two plaintext ship / POS forcefield passwords (`CMB-69`).
-///
-/// While `ship.SetShipPassword` persists raw client strings in Track 1 (write-side
-/// hashing cutover is deferred to Track 2 alongside all `ship_password_snap` readers),
-/// both sides are hashed unconditionally without prefix sniffing so client-supplied
-/// `sha256$shippw$...` digests cannot pass-the-hash and literal prefix tower passwords
-/// continue to verify end-to-end.
-pub(crate) fn ship_passwords_match(ship_pw: &str, tower_pw: &str) -> bool {
-    constant_time_eq(
-        hash_ship_password(ship_pw).as_bytes(),
-        hash_ship_password(tower_pw).as_bytes(),
-    )
-}
+#[allow(unused_imports)]
+pub(crate) use crate::system_actor::deployables_actor_ops::{
+    hash_ship_password, pos_tower_has_fuel, ship_passwords_match, SHIP_PASSWORD_HASH_PREFIX,
+};
+pub use crate::system_actor::deployables_actor_ops::{
+    can_enter_forcefield_in_snap_at, is_pos_forcefield_blocked_in_snap,
+};
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
@@ -52,81 +22,10 @@ fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     }
 }
 
-pub fn can_enter_forcefield_in_snap_at(
-    snap: &eve_db::WorldStateSnapshot,
-    char_id: i64,
-    ship_id: i64,
-    tower_id: i64,
-    now_unix: u64,
-) -> bool {
-    let owner_id = snap
-        .items
-        .get(&tower_id)
-        .map(|i| i.owner_id)
-        .or_else(|| snap.structures.get(&tower_id).map(|s| s.owner_corp_id));
-    let Some(owner_id) = owner_id else { return false; };
-    let char_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
-    let tower_corp_id = if snap.corporations.contains_key(&owner_id) {
-        owner_id
-    } else {
-        snap.characters
-            .get(&owner_id)
-            .map(|c| c.corporation_id)
-            .unwrap_or(owner_id)
-    };
-    if owner_id == char_id {
-        return true;
-    }
-    if tower_corp_id != 0 && tower_corp_id == char_corp {
-        let (is_ceo, eff_roles) =
-            snap.effective_corp_roles_at_db(tower_corp_id, char_id, None, now_unix);
-        let pos_admin_roles =
-            eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_STARBASE_CONFIG;
-        if is_ceo || (eff_roles & pos_admin_roles) != 0 {
-            return true;
-        }
-    }
-    let Some(settings) = snap.starbase_settings.get(&tower_id) else {
-        return false;
-    };
-    let tower_alliance_id = snap
-        .characters
-        .get(&owner_id)
-        .and_then(|c| c.alliance_id)
-        .or_else(|| snap.corporations.get(&tower_corp_id).and_then(|c| c.alliance_id))
-        .unwrap_or(0);
-    let char_alliance = snap.characters.get(&char_id).and_then(|c| c.alliance_id).unwrap_or(0);
-    if (settings.allow_corporation_members && tower_corp_id != 0 && tower_corp_id == char_corp)
-        || (settings.allow_alliance_members && tower_alliance_id != 0 && tower_alliance_id == char_alliance)
-    {
-        return true;
-    }
-    if let Some(ref pw) = settings.password {
-        if !pw.is_empty() {
-            let ship_pw = fitting_containers_ships::ship_password_snap(snap, ship_id);
-            return ship_pw
-                .as_deref()
-                .is_some_and(|stored| ship_passwords_match(stored, pw));
-        }
-    }
-    false
-}
-
 pub fn can_enter_forcefield(ctx: &ServerContext, char_id: i64, ship_id: i64, tower_id: i64) -> bool {
     let now = ctx.now_unix();
     ctx.db
         .with_snapshot(|snap| can_enter_forcefield_in_snap_at(snap, char_id, ship_id, tower_id, now))
-}
-
-fn pos_tower_has_fuel(snap: &eve_db::WorldStateSnapshot, tower_id: i64) -> bool {
-    let mut has_any_bay_entry = false;
-    for f in snap.items.items_in_location(tower_id) {
-        has_any_bay_entry = true;
-        if f.quantity > 0 {
-            return true;
-        }
-    }
-    !has_any_bay_entry
 }
 
 pub fn is_pos_forcefield_protected_in_snap(
@@ -265,72 +164,6 @@ pub async fn is_pos_forcefield_protected(
     false
 }
 
-pub fn is_pos_forcefield_blocked_in_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    sde: &eve_sde::SdeRegistry,
-    ballpark: &eve_destiny::Ballpark,
-    sys_id: u32,
-    char_id: i64,
-    ship_id: i64,
-    positions: &[DVec3],
-    now_unix: u64,
-) -> bool {
-    for item in snap.items.items_in_location(sys_id as i64) {
-        if item.singleton
-            && sde.types.get(&item.type_id).is_some_and(|t| t.group_id == 365)
-            && snap.starbase_settings.contains_key(&item.item_id)
-            && snap.module_online_states.get(&item.item_id) != Some(&false)
-            && !item.dynamic_attributes.get(&2).is_some_and(|&v| v <= 0.0)
-        {
-            if !pos_tower_has_fuel(snap, item.item_id) {
-                continue;
-            }
-            let rad = sde
-                .types
-                .get(&item.type_id)
-                .and_then(|t| t.default_attributes.get(&680).copied())
-                .unwrap_or(35_000.0);
-            let tpos = snap
-                .item_positions
-                .get(&item.item_id)
-                .copied()
-                .map(DVec3::from_array)
-                .or_else(|| ballpark.balls.get(&item.item_id).map(|b| b.position));
-            if let Some(tp) = tpos {
-                if positions.iter().any(|p| p.distance(tp) <= rad)
-                    && !can_enter_forcefield_in_snap_at(snap, char_id, ship_id, item.item_id, now_unix)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    for st in snap.structures.values() {
-        if st.solar_system_id == sys_id
-            && st.fuel_blocks > 0
-            && !matches!(
-                st.state.as_str(),
-                "Destroyed" | "Unanchored" | "Offline" | "Anchoring" | "AnchorVulnerable" | "NoCore"
-            )
-            && snap.module_online_states.get(&st.structure_id) != Some(&false)
-            && sde.types.get(&st.type_id).is_some_and(|t| t.group_id == 365)
-            && snap.starbase_settings.contains_key(&st.structure_id)
-        {
-            let rad = sde
-                .types
-                .get(&st.type_id)
-                .and_then(|t| t.default_attributes.get(&680).copied())
-                .unwrap_or(35_000.0);
-            let tp = DVec3::from_array(st.position);
-            if positions.iter().any(|p| p.distance(tp) <= rad)
-                && !can_enter_forcefield_in_snap_at(snap, char_id, ship_id, st.structure_id, now_unix)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 pub async fn check_pos_forcefield_coverage(
     ctx: &ServerContext,

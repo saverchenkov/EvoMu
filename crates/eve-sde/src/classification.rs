@@ -137,6 +137,7 @@ pub mod group_ids {
     pub const SUPERCARRIER: GroupId = 659;
     pub const BLACK_OPS: GroupId = 898;
     pub const MARAUDER: GroupId = 900;
+    pub const DRIFTER_REINFORCEMENTS: GroupId = 1956;
     pub const WARP_VECTOR_DATA: GroupId = 4599;
 }
 
@@ -1199,5 +1200,12 @@ mod tests {
         assert!(type_ids::is_capsule(type_ids::CAPSULE_AURORAL));
         assert!(!type_ids::is_capsule(type_ids::PLASTIC_WRAP));
         assert!(!type_ids::is_capsule(type_ids::ASSET_SAFETY_WRAP));
+        assert_eq!(
+            sde.groups
+                .get(&group_ids::DRIFTER_REINFORCEMENTS)
+                .unwrap()
+                .name,
+            "Drifter Reinforcements"
+        );
     }
 }
