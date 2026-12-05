@@ -1171,6 +1171,3 @@ pub const RPCS: &[RpcEntry] = &[
     rpc_entry("fwVictoryPointMgr", "GetLocalVictoryPointState", RpcDispatchHandler::Async(dispatch_rpc)),
     rpc_entry("fwVictoryPointMgr", "GetAllVictoryPointStates", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
-
-#[cfg(test)] #[path = "fw_services_tests.rs"] mod fw_services_tests;
-

@@ -1492,16 +1492,6 @@ fn ruleset_allowed_ship_types(
     allowed
 }
 
-#[cfg(test)] #[path = "tourney_service_tests.rs"]
-mod tourney_service_tests;
-
-#[path = "tourney_service_cov_unit_tests.rs"]
-#[cfg(test)]
-mod tourney_service_cov_unit_tests;
-
 #[cfg(test)]
 #[path = "tourney_service_edges2_tests.rs"]
 mod tourney_service_edges2_tests;
-
-
-

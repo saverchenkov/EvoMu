@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use crate::industry_facilities_bps_extra_unit_tests::*;
 use eve_db::{
     ContractRecord, CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents,
     TrainedSkillRecord, UpwellStructureRecord, corp_roles,

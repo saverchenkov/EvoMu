@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::space_mining_harvest::*;
+use eve_server::router::ServerContext;
 use eve_db::{AsteroidRecord, CosmicAnomalyRecord, InventoryFlag, InventoryItemRecord};
 use eve_sde::{InvType, RandomizedTypeMaterialEntry, SdeRegistry, TypeMaterialEntry};
 use glam::DVec3;
@@ -17,7 +17,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -226,7 +226,7 @@ async fn ice_belt_respawn_lifecycle_seeds_clears_waits_and_respawns_after_delay(
     });
 
     let ice_sys = 30_000_180;
-    if let Some(Ok(site)) = crate::services::mining_sites::resolve_regional_ice_belt(&ctx.sde, ice_sys) {
+    if let Some(Ok(site)) = eve_server::services::mining_sites::resolve_regional_ice_belt(&ctx.sde, ice_sys) {
         for a in &site.asteroids {
             ensure_type(&mut ctx.sde, a.type_id, 465, 1_000.0, 120.0);
         }
@@ -290,7 +290,7 @@ async fn ice_belt_respawn_lifecycle_seeds_clears_waits_and_respawns_after_delay(
             if a.anomaly_type == "IceBelt" {
                 a.created_unix = a
                     .created_unix
-                    .saturating_sub(crate::services::mining_sites::ICE_BELT_RESPAWN_DELAY_SECS + 10);
+                    .saturating_sub(eve_server::services::mining_sites::ICE_BELT_RESPAWN_DELAY_SECS + 10);
             }
         }
     });

@@ -2,10 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use eve_server::services::fw_services::*;
+use eve_proto::PyRep;
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{auth_session, test_ctx};
 use eve_db::{CorporationRecord, FwSystemOccupationRecord};
-use eve_machonet::SessionState;
 use std::collections::HashMap;
 
 fn kv_field<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
@@ -155,10 +156,7 @@ async fn fw_battlefield_filtering_kill_lp_guards_and_stat_event_edge_cases() {
     assert_eq!(kv_field(&list_a[0], "dungeonNameID").and_then(|v| v.as_i64()), Some(0));
     assert_eq!(kv_field(&list_a[0], "factionID").and_then(|v| v.as_i64()), Some(FACTION_CALDARI));
 
-    let mut sess_b = SessionState {
-        solar_system_id: Some(sys_b),
-        ..auth_session(1, 90_000_001, 1_000_009, sys_b)
-    };
+    let mut sess_b = auth_session(1, 90_000_001, 1_000_009, sys_b);
     let res_b = handle(
         &ctx,
         &mut sess_b,

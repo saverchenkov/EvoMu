@@ -1036,10 +1036,5 @@ pub fn register_handlers(
 }
 
 #[cfg(test)]
-#[path = "quasar_vendors_and_war_services_tests.rs"]
-mod quasar_vendors_and_war_services_tests;
-
-#[cfg(test)]
 #[path = "quasar_vendors_and_war_services_edges_tests.rs"]
 mod quasar_vendors_and_war_services_edges_tests;
-

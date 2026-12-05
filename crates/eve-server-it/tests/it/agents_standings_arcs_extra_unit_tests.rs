@@ -7,9 +7,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::{BoundObjectEntry, ServerContext};
-use crate::services::agents_missions::agents_standings_arcs::*;
-use crate::services::mission_fixture::{self, MissionFixture};
+use eve_server::router::{BoundObjectEntry, ServerContext};
+use eve_server::services::agents_missions::agents_standings_arcs::*;
+use eve_server::services::mission_fixture::{self, MissionFixture};
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, NpeProgressRecord, TrainedSkillRecord,
     WorldRepository,
@@ -171,14 +171,12 @@ fn rnd_research_and_locator_agent_levels_and_error_guards() {
     insert_agent(sde, loc_l2_aid, 1_000_009, 24, 2, 2, true, vec![]);
     insert_agent(sde, loc_l4_aid, 1_000_009, 24, 4, 2, true, vec![]);
 
-    let mut sess = SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(98_000_001),
-        solar_system_id: Some(30_000_142),
-        station_id: Some(60_003_760),
-        ..Default::default()
-    };
+    let mut sess = SessionState::default();
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(98_000_001);
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(60_003_760);
     let kw = HashMap::new();
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -272,15 +270,13 @@ async fn extended_rpcs_plausible_missions_career_standings_mission_tracker_and_n
     insert_agent(sde, career_aid, 1_000_009, 24, 1, 12, false, vec![]);
     insert_agent(sde, herald_aid, 1_000_009, 37, 1, 13, false, vec![]);
 
-    let mut sess = SessionState {
-        session_id: 901,
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(98_000_001),
-        solar_system_id: Some(30_000_142),
-        station_id: Some(60_003_760),
-        ..Default::default()
-    };
+    let mut sess = SessionState::default();
+    sess.session_id = 901;
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(98_000_001);
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(60_003_760);
     let kw = HashMap::new();
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -374,17 +370,16 @@ async fn extended_rpcs_plausible_missions_career_standings_mission_tracker_and_n
 
     ctx.bound_objects.write().unwrap().insert(
         1,
-        BoundObjectEntry {
-            bound_id: 1,
-            session_id: sess.session_id,
-            user_id: 1,
-            character_id: char_id,
-            service: "agentMgr".into(),
-            object_id: career_aid,
-            oid_str: format!("N=1:{career_aid}"),
-            ref_id: 1,
-            is_simulated_stub: false,
-        },
+        BoundObjectEntry::new(
+            1,
+            sess.session_id,
+            1,
+            char_id,
+            "agentMgr".into(),
+            career_aid,
+            format!("N=1:{career_aid}"),
+            1,
+        ),
     );
     for attr in ["agentID", "factionID", "solarsystemID", "stationID"] {
         assert!(handle_extended(&ctx, &mut sess, "agentMgr", attr, &[], &kw).await.unwrap().is_ok());

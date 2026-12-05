@@ -2,14 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use crate::mobile_deployables_ext_extra_unit_tests::mk_rec;
 
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::mobile_deployables::{
+use crate::service_test_fixtures::{auth_session, test_ctx};
+use eve_server::services::mobile_deployables::{
     write_deployable_state, GROUP_MOBILE_MICRO_JUMP_UNIT, GROUP_MOBILE_OBSERVATORY,
     TYPE_MOBILE_OBSERVATORY,
 };
-use crate::services::mobile_deployables_ext::{
+use eve_server::services::mobile_deployables_ext::{
     clear_ship_cloak_activated, flush_deployable_side_effects, handle_mmju_activate,
     record_ship_cloak_activated, step_ext_deployables_in_actor, step_system_deployables_sync,
     GROUP_MOBILE_SIPHON,
@@ -265,7 +265,7 @@ async fn coverage_sweep_mmju_errors_observatory_cycles_siphon_overflow_and_sync(
     write_deployable_state(&ctx, |st| {
         st.deployables.insert(
             mmju_id,
-            crate::services::mobile_deployables::MobileDeployableRecord {
+            eve_server::services::mobile_deployables::MobileDeployableRecord {
                 item_id: mmju_id,
                 type_id: 33475,
                 group_id: GROUP_MOBILE_MICRO_JUMP_UNIT,
@@ -285,7 +285,7 @@ async fn coverage_sweep_mmju_errors_observatory_cycles_siphon_overflow_and_sync(
         );
         st.deployables.insert(
             obs_id,
-            crate::services::mobile_deployables::MobileDeployableRecord {
+            eve_server::services::mobile_deployables::MobileDeployableRecord {
                 item_id: obs_id,
                 type_id: TYPE_MOBILE_OBSERVATORY,
                 group_id: GROUP_MOBILE_OBSERVATORY,
@@ -305,7 +305,7 @@ async fn coverage_sweep_mmju_errors_observatory_cycles_siphon_overflow_and_sync(
         );
         st.deployables.insert(
             siphon_id,
-            crate::services::mobile_deployables::MobileDeployableRecord {
+            eve_server::services::mobile_deployables::MobileDeployableRecord {
                 item_id: siphon_id,
                 type_id: 33477,
                 group_id: GROUP_MOBILE_SIPHON,
@@ -554,7 +554,7 @@ async fn coverage_sweep_mmju_errors_observatory_cycles_siphon_overflow_and_sync(
             },
         );
     });
-    let mut cycles = vec![crate::system_actor::ActiveModuleCycle {
+    let mut cycles = vec![eve_server::system_actor::ActiveModuleCycle {
         ship_id,
         module_id: 888_100_011,
         module_type_id: cloak_tid,
@@ -566,7 +566,7 @@ async fn coverage_sweep_mmju_errors_observatory_cycles_siphon_overflow_and_sync(
     }];
     let hook_called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hc = hook_called.clone();
-    let hook: crate::system_actor::ModuleDeactivationHook = std::sync::Arc::new(move |_sys_id, _cid, _cyc| {
+    let hook: eve_server::system_actor::ModuleDeactivationHook = std::sync::Arc::new(move |_sys_id, _cid, _cyc| {
         hc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
     record_ship_cloak_activated(&ctx, ship_id);
@@ -591,7 +591,7 @@ async fn coverage_sweep_mmju_errors_observatory_cycles_siphon_overflow_and_sync(
     write_deployable_state(&ctx, |st| {
         st.mmju_spools.insert(
             ship_id,
-            crate::services::mobile_deployables::MmjuSpoolEntry {
+            eve_server::services::mobile_deployables::MmjuSpoolEntry {
                 ship_id,
                 char_id,
                 unit_id: mmju_id,

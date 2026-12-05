@@ -405,11 +405,3 @@ pub fn extract_target_character(
     }
     None
 }
-
-#[cfg(test)] #[path = "quasar_career_goals_wire_tests.rs"]
-mod quasar_career_goals_wire_tests;
-
-#[cfg(test)]
-#[path = "quasar_career_goals_wire_edges_tests.rs"]
-mod quasar_career_goals_wire_edges_tests;
-

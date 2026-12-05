@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::industry_pi::industry_facilities_bps::*;
+use eve_server::router::ServerContext;
+use eve_server::services::industry_pi::industry_facilities_bps::*;
 use eve_db::{
     ContractRecord, CorporationRecord, FwSystemOccupationRecord, InventoryFlag,
     InventoryItemRecord, IskCents, UpwellStructureRecord, WorldRepository,
@@ -14,19 +14,15 @@ use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "industry_blueprints_and_taxes_unit_tests.rs"]
-mod industry_blueprints_and_taxes_unit_tests;
+pub(crate) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
-pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-
-pub(super) fn test_ctx() -> ServerContext {
+pub(crate) fn test_ctx() -> ServerContext {
     if let Some(sde) = SHARED_SDE.get() {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),
             Arc::new(WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -34,19 +30,18 @@ pub(super) fn test_ctx() -> ServerContext {
     }
 }
 
-pub(super) fn char_session(char_id: i64, st_id: Option<i64>) -> SessionState {
-    SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(1_000_009),
-        solar_system_id: Some(30_000_142),
-        station_id: st_id,
-        ship_id: Some(100_000_001),
-        ..Default::default()
-    }
+pub(crate) fn char_session(char_id: i64, st_id: Option<i64>) -> SessionState {
+    let mut sess = SessionState::default();
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(1_000_009);
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = st_id;
+    sess.ship_id = Some(100_000_001);
+    sess
 }
 
-pub(super) fn call_ind_bps(
+pub(crate) fn call_ind_bps(
     ctx: &ServerContext,
     session: &mut SessionState,
     service: &str,

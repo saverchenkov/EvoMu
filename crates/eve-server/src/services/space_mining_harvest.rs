@@ -1423,7 +1423,3 @@ pub async fn spawn_seeded_site_entities(
 }
 
 pub use eve_db::PhasedAsteroidFieldState;
-
-#[cfg(test)]
-#[path = "space_mining_harvest_tests.rs"]
-mod space_mining_harvest_tests;

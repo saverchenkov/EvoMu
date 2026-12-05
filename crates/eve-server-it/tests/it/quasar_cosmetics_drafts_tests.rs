@@ -2,8 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::quasar_gateway::{PublicGatewayRouter, STATUS_OK};
+use eve_server::services::quasar_cosmetics_drafts::*;
+use eve_proto::quasar::{DynamicQuasarMessage, DynamicValue, WireMessage};
+use eve_server::quasar_gateway::{STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND};
+use eve_server::services::quasar_cosmetics_services::QuasarCosmeticsStateData;
+use eve_server::quasar_gateway::{PublicGatewayRouter, STATUS_OK};
 use eve_db::WorldRepository;
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::pb;
@@ -370,7 +373,3 @@ fn character_cosmetic_titles_grant_equip_unequip_and_revoke() {
     );
     assert_eq!(db.with_snapshot(|s| s.characters[&cid].title.clone()), "");
 }
-
-#[cfg(test)]
-#[path = "quasar_cosmetics_drafts_extra_unit_tests.rs"]
-mod quasar_cosmetics_drafts_extra_unit_tests;

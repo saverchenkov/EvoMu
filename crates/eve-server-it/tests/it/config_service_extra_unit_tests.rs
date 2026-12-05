@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::{NotificationRecord, ServerContext};
-use crate::services::config_service::*;
+use eve_server::router::{NotificationRecord, ServerContext};
+use eve_server::services::config_service::*;
 use eve_db::{
     service_roles::ROLE_GML, AllianceRecord, CorporationRecord, InventoryItemRecord,
     UpwellStructureRecord, WorldRepository,
@@ -24,7 +24,7 @@ fn test_ctx() -> ServerContext {
         shared_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
     )
-    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+    .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
 fn auth_session(char_id: i64, corp_id: i64, sys_id: Option<u32>) -> SessionState {
