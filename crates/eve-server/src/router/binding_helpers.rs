@@ -8,7 +8,8 @@
 #![forbid(unsafe_code)]
 
 use crate::router::notify_registry::{
-    push_typed_session_notification, OnEwarEnd, OnRelinquishStructureControl, OnSessionChanged,
+    emit_typed_target_to_char_with_id_type, push_typed_session_notification, OnEwarEnd,
+    OnInfluenceUpdate, OnRelinquishStructureControl, OnSessionChanged, OnTaleRemove,
 };
 use crate::router::session_transition::{
     apply_character_transition_in_snap, build_session_state_keyval, SessionTransitionSpec,
@@ -1600,9 +1601,201 @@ pub fn flush_module_ewar_end(
     finish_flushed_module_ewar(ctx, char_id, solar_system_id, ship_id, module_id, merged)
 }
 
+/// Flushes all active EWAR projections and remote assistance originating from OR targeting `ship_id`,
+/// emitting `OnEwarEnd` to both attacker and victim.
+pub fn flush_ship_all_ewar_sync(
+    ctx: &ServerContext,
+    char_id: i64,
+    solar_system_id: Option<u32>,
+    ship_id: i64,
+) -> Vec<(i64, i64)> {
+    let mut pairs: Vec<(i64, i64)> = Vec::new();
+    let mut unresolved: Vec<i64> = Vec::new();
+    for (_, handle) in ctx.systems.active_system_handles() {
+        let view = handle.view();
+        for (&(src_sid, mod_id), targets) in &view.ewar.active_ewar_starts {
+            if (src_sid == ship_id || targets.iter().any(|&(tid, _)| tid == ship_id))
+                && !pairs.contains(&(src_sid, mod_id))
+            {
+                pairs.push((src_sid, mod_id));
+            }
+        }
+        for (&mod_id, &src_sid) in &view.ewar.projected_ewar_sources {
+            if src_sid == ship_id && !pairs.contains(&(src_sid, mod_id)) {
+                pairs.push((src_sid, mod_id));
+            }
+        }
+        if let Some(list) = view.ewar.projected_ewar.get(&ship_id) {
+            for eff in list {
+                let mod_id = eff.source_module_id;
+                if let Some(&src_sid) = view.ewar.projected_ewar_sources.get(&mod_id) {
+                    if src_sid > 0 && !pairs.contains(&(src_sid, mod_id)) {
+                        pairs.push((src_sid, mod_id));
+                    }
+                } else if !unresolved.contains(&mod_id) {
+                    unresolved.push(mod_id);
+                }
+            }
+        }
+        for (&tgt_sid, list) in &view.ewar.remote_assistance {
+            for entry in list {
+                if (entry.source_ship_id == ship_id || tgt_sid == ship_id)
+                    && entry.source_ship_id > 0
+                    && !pairs.contains(&(entry.source_ship_id, entry.module_id))
+                {
+                    pairs.push((entry.source_ship_id, entry.module_id));
+                }
+            }
+        }
+    }
+    if !unresolved.is_empty() {
+        ctx.db.with_snapshot(|s| {
+            for mod_id in unresolved {
+                if let Some(src_sid) = s
+                    .items
+                    .get(&mod_id)
+                    .map(|i| i.location_id)
+                    .filter(|&sid| sid > 0)
+                {
+                    if !pairs.contains(&(src_sid, mod_id)) {
+                        pairs.push((src_sid, mod_id));
+                    }
+                }
+            }
+        });
+    }
+    let space_hooks = try_space_dungeon_pve_hooks(&ctx.sde);
+    for &(src_sid, mod_id) in &pairs {
+        let src_char = if src_sid == ship_id && char_id > 0 {
+            char_id
+        } else {
+            ctx.db
+                .with_snapshot(|s| s.items.get(&src_sid).map(|i| i.owner_id))
+                .unwrap_or(0)
+        };
+        let _ = flush_module_ewar_end(ctx, src_char, solar_system_id, src_sid, mod_id);
+        if let Some(hooks) = space_hooks.as_ref() {
+            (hooks.remove_projected_remote_assistance)(ctx, src_sid, mod_id);
+        }
+    }
+    pairs
+}
+
 // ---------------------------------------------------------------------------
 // Incursion & Abyssal System Effect Helpers (`#1681` Track 3f)
 // ---------------------------------------------------------------------------
+
+/// Summary returned after completing a Sansha Incursion site and paying out fleet ISK/LP.
+#[derive(Debug, Clone)]
+pub struct IncursionCompletionResult {
+    pub site_id: String,
+    pub tier: String,
+    pub fleet_size: usize,
+    pub fleet_scale_factor: f64,
+    pub isk_per_pilot: i64,
+    pub concord_lp_per_pilot: i64,
+    pub influence: f64,
+    pub state: String,
+    pub mothership_spawned: bool,
+    pub incursion_ended: bool,
+}
+
+/// Sansha Incursion tale template identifier (`5158`, matching the client dungeon ID of the Sansha
+/// mothership encounter in `talecommon/const.pyj` `INCURSION_INFO_BY_DUNGEONID`) used in `taleMgr`
+/// results and tale notices.
+pub const INCURSION_TALE_TEMPLATE_ID: u64 = 5158;
+
+/// Emits `OnInfluenceUpdate` and `OnTaleRemove` notifications across online constellation pilots
+/// after an Incursion site completes.
+pub fn emit_incursion_completion_combat_notifications(
+    db: &Arc<eve_db::WorldRepository>,
+    sde: &SdeRegistry,
+    pending_notifications: Option<
+        &dyn eve_db::lock_rank::AnyRwLock<
+            HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>,
+        >,
+    >,
+    notify_tx: Option<
+        &tokio::sync::broadcast::Sender<(
+            i64,
+            crate::router::cache_notifications::PendingMachoNotification,
+        )>,
+    >,
+    result: &IncursionCompletionResult,
+) {
+    let info = db.with_snapshot(|snap| {
+        snap.pve_special_sites
+            .incursions
+            .values()
+            .find(|inc| inc.sites.iter().any(|s| s.site_id == result.site_id))
+            .map(|inc| (inc.constellation_id, inc.tale_id))
+    });
+    let Some((cid, tale_id)) = info else {
+        return;
+    };
+    let now_ft = db.clock().now_blueos_filetime_ticks();
+    let payload = PyRep::keyval([
+        ("influence", PyRep::Real(result.influence)),
+        ("lastUpdated", PyRep::Integer(now_ft)),
+    ]);
+
+    let online_chars: Vec<(i64, u64)> = db
+        .online_sessions_snapshot()
+        .into_iter()
+        .filter_map(|(uid, _)| {
+            db.get_online_session(uid)
+                .and_then(|os| os.character_id.map(|char_id| (char_id, uid)))
+        })
+        .collect();
+    let chars = db.with_snapshot(|snap| {
+        online_chars
+            .into_iter()
+            .filter_map(|(char_id, uid)| {
+                let c = snap.characters.get(&char_id)?;
+                let in_constellation = sde
+                    .solar_systems
+                    .get(&c.solar_system_id)
+                    .is_some_and(|sys| sys.constellation_id == cid);
+                (c.user_id == uid && in_constellation).then_some((c.character_id, Some(uid)))
+            })
+            .collect::<Vec<_>>()
+    });
+
+    for (target_char_id, target_user_id) in chars {
+        emit_typed_target_to_char_with_id_type(
+            crate::router::cache_notifications::dispatch_scope_from_db(db),
+            db.next_notification_seq_id(),
+            pending_notifications,
+            notify_tx,
+            target_char_id,
+            target_user_id,
+            "solarsystemid",
+            now_ft,
+            OnInfluenceUpdate {
+                tale_id,
+                new_influence_data: payload.clone(),
+            },
+        );
+
+        if result.incursion_ended {
+            emit_typed_target_to_char_with_id_type(
+                crate::router::cache_notifications::dispatch_scope_from_db(db),
+                db.next_notification_seq_id(),
+                pending_notifications,
+                notify_tx,
+                target_char_id,
+                target_user_id,
+                "solarsystemid",
+                now_ft,
+                OnTaleRemove {
+                    tale_id,
+                    template_class_id: 1,
+                    template_id: INCURSION_TALE_TEMPLATE_ID as i64,
+                },
+            );
+        }
+    }
+}
 
 pub const INCURSION_EFFECT_BEACON_VANGUARD: u32 = 3069;
 pub const INCURSION_EFFECT_BEACON_ASSAULT: u32 = 3493;

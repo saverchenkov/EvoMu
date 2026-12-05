@@ -18,6 +18,7 @@ mod context_charges;
 mod context_clock;
 mod context_ewar_cooldowns;
 mod context_runtime_persistence;
+pub mod context_skills_boosters;
 pub mod delta_commit_listener;
 mod delta_item_corp;
 mod delta_item_recipients;
@@ -70,8 +71,8 @@ pub use eve_proto::{
 pub use reply_registry::{into_client_reply, ToClient};
 pub use rpc_args::{check_str_bounds, check_str_rep_max, RpcArgs};
 pub use service_layer_bundle::{
-    ContextLifecycleHook, ContextTickHook, ServiceLayerBundle, ServiceTeardownHook,
-    ServiceTeardownTrigger,
+    ContextGameplayEventHook, ContextLifecycleHook, ContextTickHook, ServiceGameplayEvent,
+    ServiceLayerBundle, ServiceTeardownHook, ServiceTeardownTrigger,
 };
 pub use session_transition::*;
 pub use teardown_registry::*;

@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 use crate::router::rpc_registry::{CompiledRpcModule, RpcFamilyDescriptor};
+use crate::router::service_layer_bundle::{ContextTickHook, ServiceLayerBundle};
 use crate::router::slash_registry::{
     SlashCommandEntry, SlashFamilyDescriptor, SlashHandler, ROLE_GM, ROLE_STRUCTURE_GM,
 };
+use crate::router::ServerContext;
 
 /// Compiled RPC modules owned by the `foundation` family.
 pub const RPC_MODULES: &[CompiledRpcModule] = &[
@@ -382,3 +384,82 @@ pub const SLASH_DESCRIPTOR: SlashFamilyDescriptor = SlashFamilyDescriptor {
     family: "foundation",
     commands: SLASH_COMMANDS,
 };
+
+fn run_purge_expired_boosters_all(ctx: &ServerContext, now_unix: i64) {
+    crate::services::implant_plugging::purge_expired_boosters_all(
+        ctx,
+        u64::try_from(now_unix).unwrap_or(0),
+    );
+}
+
+/// Ordered periodic server-clock tick hooks owned by the `foundation` / `platform` service layer.
+pub const FOUNDATION_PERIODIC_TICK_HOOKS: &[ContextTickHook] = &[ContextTickHook {
+    name: "foundation.purge_expired_boosters_all",
+    handler: run_purge_expired_boosters_all,
+}];
+
+/// Pre-extraction [`ServiceLayerBundle`] carrying `foundation` periodic tick hooks (`#1682` Track 5c).
+pub const fn foundation_lifecycle_bundle() -> ServiceLayerBundle {
+    ServiceLayerBundle::new("foundation_lifecycle")
+        .with_periodic_tick_hooks(FOUNDATION_PERIODIC_TICK_HOOKS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
+
+    #[test]
+    fn foundation_lifecycle_bundle_purges_expired_boosters_on_tick() {
+        let bundle = foundation_lifecycle_bundle();
+        assert_eq!(bundle.name, "foundation_lifecycle");
+        assert_eq!(
+            bundle
+                .periodic_tick_hooks
+                .iter()
+                .map(|h| h.name)
+                .collect::<Vec<_>>(),
+            vec!["foundation.purge_expired_boosters_all"]
+        );
+
+        let db = Arc::new(WorldRepository::new_empty());
+        let now_unix = db.clock().now_unix_secs();
+        let booster_id = 992_001_i64;
+        db.with_mut_snapshot(|snap| {
+            eve_db::WorldRepository::populate_demo_snapshot(snap);
+            snap.items.insert(
+                booster_id,
+                InventoryItemRecord {
+                    item_id: booster_id,
+                    type_id: 28672,
+                    owner_id: 90_000_001,
+                    location_id: 90_000_001,
+                    flag: InventoryFlag::Booster,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    dynamic_attributes: HashMap::from([(
+                        crate::services::implant_plugging::DYN_ATTR_BOOSTER_EXPIRY_UNIX,
+                        (now_unix + 20) as f64,
+                    )]),
+                    source_mutaplasmid_id: None,
+                    insured_payout_isk: 0.0,
+                    is_blueprint_copy: false,
+                    blueprint_runs_remaining: None,
+                },
+            );
+        });
+
+        let ctx = ServerContext::with_repository(db);
+        assert!(ctx
+            .installed_service_layer_bundles()
+            .contains(&"foundation_lifecycle"));
+        ctx.advance_secs(30);
+        assert!(ctx
+            .db
+            .with_snapshot(|snap| !snap.items.contains_key(&booster_id)));
+    }
+}

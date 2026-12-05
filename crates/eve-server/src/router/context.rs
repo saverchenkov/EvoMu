@@ -612,6 +612,15 @@ impl ServerContext {
             .invoke_periodic_tick_hooks(self, now_unix);
     }
 
+    /// Emits a runtime [`ServiceGameplayEvent`](crate::router::service_layer_bundle::ServiceGameplayEvent)
+    /// to callbacks registered by installed [`ServiceLayerBundle`]s.
+    pub fn emit_service_layer_gameplay_event(
+        &self,
+        event: crate::router::service_layer_bundle::ServiceGameplayEvent<'_>,
+    ) {
+        self.service_layers.invoke_gameplay_event_hooks(self, event);
+    }
+
     #[inline]
     pub(crate) fn allocate_bound_id(&self) -> u64 {
         self.next_bound_id.fetch_add(1, Ordering::Relaxed)
@@ -994,7 +1003,7 @@ impl ServerContext {
                 let inc = crate::services::pve_incursion_sites::on_incursion_boss_destroyed_core(sys, db, sde, sys_id, npc_id, killer_opt).await;
                 if let Some(Ok(r)) = &inc {
                     crate::services::pve_incursion_sites::notify_incursion_site_completed(&ctx.quasar_gateway, db, sys_id, r);
-                    crate::services::notify_emitters_tournaments_anomalies::emit_incursion_completion_combat_notifications(
+                    super::binding::binding_helpers::emit_incursion_completion_combat_notifications(
                         db,
                         sde,
                         pw_any,
@@ -1027,12 +1036,12 @@ impl ServerContext {
                         if let Some(ref sid) = clr {
                             let (cat, did) = crate::services::pve_exploration::pve_site_category_and_dungeon_id(db, now_s, sys_id, sid);
                             ctx.quasar_gateway.progression.extra.on_system_tale_encounter_completed(sys_id, &cat, did, 1, now_s, &ctx.quasar_gateway);
-                            crate::services::quasar_career_goals::record_combat_site_completion_in_system(
-                                &ctx.quasar_gateway,
-                                sde,
-                                sys_id,
-                                kid,
-                                &cat,
+                            ctx.emit_service_layer_gameplay_event(
+                                crate::router::service_layer_bundle::ServiceGameplayEvent::CombatSiteCompleted {
+                                    char_id: kid,
+                                    solar_system_id: sys_id,
+                                    site_category: &cat,
+                                },
                             );
                         }
                     });
@@ -1074,7 +1083,7 @@ impl ServerContext {
                     crate::services::fw_gameplay::on_space_entity_destroyed(&ctx, sys_id, killer_opt, tid, 0).await;
                     crate::services::notify_emitters_seasons_tactical::on_deployable_deactivated(&ctx, None, tid);
                     crate::services::shipcaster_ops::on_landing_pad_ball_destroyed(&ctx, tid).await;
-                    let _ = crate::services::notify_emitters_space_dungeons::flush_ship_all_ewar_sync(&ctx, 0, Some(sys_id), tid);
+                    let _ = super::binding::binding_helpers::flush_ship_all_ewar_sync(&ctx, 0, Some(sys_id), tid);
                     let _ = crate::services::wormhole_pve_escalations::on_decloaked_relay_attacked_sync(&ctx, sys_id, tid);
                     match crate::combat::death_pipeline::on_ball_destroyed_sync(&ctx, sys_id, tid, killer_opt, glam::DVec3::ZERO) {
                         Ok(Some(death_res)) => {
@@ -1161,7 +1170,6 @@ impl ServerContext {
         crate::services::runtime_hooks::install_default_service_layer_bundles(&mut ctx);
         ctx.hydrate_server_runtime_from_db();
         crate::sp6_lifecycle::seed_persisted_abandoned_drones(&ctx);
-        crate::services::quasar_cosmetics_live::install_macho_notify_sink(&ctx);
         {
             let ctx_weak = ctx.downgrade();
             let ctx_weak_legacy = ctx_weak.clone();
@@ -1341,9 +1349,6 @@ impl ServerContext {
         ctx.systems.set_lazy_stargate_activation(true);
         if cfg.feature_flags.seed_demo {
             ctx.seed_demo_world_fixtures();
-            ctx.db.with_mut_snapshot(|snap| {
-                crate::services::quasar_payment_store::ensure_store_catalog_seeded(snap, &ctx.sde);
-            });
         }
         crate::router::startup_seeds::seed_special_site_globals_if_needed(&ctx);
         Ok(ctx)
@@ -1526,18 +1531,12 @@ impl ServerContext {
         if inserted {
             crate::quasar_gateway::isolate_side_effect("router.context.mark_signature_scanned", || {
                 self.quasar_gateway.progression.daily_goals.on_gameplay_event(char_id as u32, 3, 1, &self.quasar_gateway);
-                self.quasar_gateway.progression.career_goals.on_career_gameplay_event(
-                    char_id as u32,
-                    crate::services::quasar_career_goals::solar_system_career_event(
-                        &self.sde,
-                        "exploration",
+                self.emit_service_layer_gameplay_event(
+                    crate::router::service_layer_bundle::ServiceGameplayEvent::SignatureScanned {
+                        char_id,
                         solar_system_id,
-                    ),
-                    1,
-                    &self.quasar_gateway,
+                    },
                 );
-                self.quasar_gateway.progression.extra.on_campaign_gameplay_event(char_id as u32, crate::services::quasar_campaign_state::CampaignEvent { method: "ScanSignature", type_id: None, solar_system_id: Some(solar_system_id), faction_id: None }, 1, self.now_unix(), &self.quasar_gateway);
-                crate::services::social_corp_fleet::social_corp_projects::record_server_project_activity(self, char_id, &["ScanSignatures"], 1, Some(solar_system_id as i64));
             });
         }
         inserted
@@ -1600,7 +1599,7 @@ impl ServerContext {
         char_id: i64,
     ) -> HashMap<u32, u8> {
         let now_ft = self.now_blueos_filetime_ticks();
-        crate::services::jump_clone_names::character_skill_levels_in_snap(
+        super::context_skills_boosters::character_skill_levels_in_snap(
             &self.sde, snap, char_id, now_ft,
         )
     }
@@ -1634,9 +1633,7 @@ impl ServerContext {
     /// Advances the character's brain version and pushes `OnServerBrainUpdated` to the client.
     pub fn push_brain_update(&self, char_id: i64) {
         let version = self.bump_brain_version(char_id);
-        crate::services::notify_emitters_missing2::emit_server_brain_updated(
-            self, char_id, version,
-        );
+        super::context_skills_boosters::emit_server_brain_updated(self, char_id, version);
     }
 
     pub fn is_space_ballpark_bootstrapped(
@@ -1975,7 +1972,6 @@ impl ServerContext {
                 crate::services::fw_services::process_pending_fw_captures_on_downtime(self);
             }
         }
-        crate::services::implant_plugging::purge_expired_boosters_all(self, self.now_unix_secs());
         crate::services::inventory_fitting::fitting_scanners_superweapons::purge_expired_ship_dbuffs_all(
             self,
             self.now_unix_secs(),
@@ -1988,7 +1984,6 @@ impl ServerContext {
         self.decay_expired_jetcans_and_moon_extractions(now);
         self.process_arrived_moon_survey_probes(now);
         self.run_service_layer_periodic_tick_hooks(i64::try_from(now).unwrap_or(i64::MAX));
-        crate::services::contracts_service::sweep_expired_contracts_and_notify(self, now);
         crate::services::combat_crimewatch::combat_wrecks_killmails::sweep_expired_insurance_contracts(self, now);
         let _ = crate::services::station_structure::structure_lifecycle::sync_all_structures(self);
     }
@@ -2376,7 +2371,7 @@ impl ServerContext {
                     continue;
                 }
                 let Some(ch) = snap.characters.get(&char_id).cloned() else { continue };
-                let exp_opt = crate::services::account_services::subscription_expiry_for_user(snap, ch.user_id);
+                let exp_opt = super::binding::binding_helpers::subscription_expiry_for_user(snap, ch.user_id);
                 let omega_lapsed_at = exp_opt.filter(|&until| until <= now_unix && ch.clone_grade >= 2);
                 let is_alpha = omega_lapsed_at.is_none() && ch.clone_grade <= 1;
                 let current_char_sp = ch.skill_points + ch.free_skill_points;
@@ -2385,7 +2380,12 @@ impl ServerContext {
                     paused_chars.push(char_id);
                     continue;
                 }
-                let eff_attrs = crate::services::jump_clone_names::effective_character_attributes(&sde, snap, char_id);
+                let eff_attrs = super::context_skills_boosters::effective_character_attributes_at(
+                    &sde,
+                    snap,
+                    char_id,
+                    now_unix as f64,
+                );
                 let queue = snap.skill_queues.get(&char_id).cloned().unwrap_or_default();
                 let mut rem_secs = if let Some(exp_t) = omega_lapsed_at {
                     let prev_unix = now_unix.saturating_sub(effective_elapsed as u64);
@@ -2400,7 +2400,7 @@ impl ServerContext {
                 let skills_map = snap.skills.entry(char_id).or_default();
 
                 for mut q in queue {
-                    if !crate::services::jump_clone_names::is_trainable_injected_skill(
+                    if !super::context_skills_boosters::is_trainable_injected_skill(
                         &sde, skills_map, q.type_id,
                     ) {
                         continue;
@@ -2416,7 +2416,7 @@ impl ServerContext {
                         continue;
                     }
                     if is_alpha {
-                        let alpha_cap = crate::services::jump_clone_names::alpha_skill_cap_for_character(&sde, ch.race_id, q.type_id);
+                        let alpha_cap = super::binding::binding_helpers::alpha_skill_cap_for_character(&sde, ch.race_id, q.type_id);
                         if q.target_level > alpha_cap {
                             rem_secs = 0.0;
                             snap.paused_skill_queues.insert(char_id);
@@ -2428,8 +2428,8 @@ impl ServerContext {
                     let skill_type = sde.types.get(&q.type_id);
                     let p_attr_id = skill_type.and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::PRIMARY_ATTRIBUTE)).copied().map(|v| v as u32).unwrap_or(eve_sde::attr_ids::PERCEPTION as u32);
                     let s_attr_id = skill_type.and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::SECONDARY_ATTRIBUTE)).copied().map(|v| v as u32).unwrap_or(eve_sde::attr_ids::WILLPOWER as u32);
-                    let p_val = crate::services::jump_clone_names::lookup_effective_attr_from_tuple(eff_attrs, p_attr_id);
-                    let s_val = crate::services::jump_clone_names::lookup_effective_attr_from_tuple(eff_attrs, s_attr_id);
+                    let p_val = super::context_skills_boosters::lookup_effective_attr_from_tuple(eff_attrs, p_attr_id);
+                    let s_val = super::context_skills_boosters::lookup_effective_attr_from_tuple(eff_attrs, s_attr_id);
                     let clone_mult = if !is_alpha { 1.0 } else { 0.5 };
                     let sp_sec = crate::formulas::sp_per_minute_with_multiplier(
                         p_val,
@@ -2563,13 +2563,13 @@ impl ServerContext {
                     .map(|(cid, ids)| (cid, ids, None)),
             )
         {
-            crate::services::jump_clone_names::emit_server_skills_changed(
+            super::context_skills_boosters::emit_server_skills_changed(
                 self, cid, &skill_ids, event,
             );
             self.push_brain_update(cid);
             let _ = self.notify_new_skill_queue_saved(
                 cid,
-                crate::services::jump_clone_names::skill_queue_rowset(self, cid),
+                super::context_skills_boosters::skill_queue_rowset(self, cid),
             );
         }
         for (cid, ship_id, in_space) in invalidated_ships {
@@ -3072,7 +3072,7 @@ impl ServerContext {
             .cloned()
             .unwrap_or_default();
         let (active_boosters, active_booster_side_effects) =
-            crate::services::implant_plugging::active_combat_boosters_in_snap(
+            super::context_skills_boosters::active_combat_boosters_in_snap(
                 snap,
                 char_id,
                 self.now_unix(),
@@ -3269,15 +3269,21 @@ impl ServerContext {
     ) -> Result<ShipFittingEngine, BridgeRpcError> {
         self.verify_ship_fit_access(char_id, ship_id)?;
         let skill_levels = self.character_skill_levels(char_id);
-        let active_implants = self.db.with_snapshot(|s| {
-            s.active_implants.get(&char_id).cloned().unwrap_or_default()
-        });
-        let (active_boosters, active_booster_side_effects) =
-            crate::services::implant_plugging::active_combat_boosters_for_char(
-                &self.db,
-                char_id,
-                self.now_unix(),
-            );
+        let now_unix = self.now_unix();
+        let (active_implants, (active_boosters, active_booster_side_effects)) =
+            self.db.with_snapshot(|s| {
+                let implants = s
+                    .active_implants
+                    .get(&char_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let boosters = super::context_skills_boosters::active_combat_boosters_in_snap(
+                    s,
+                    char_id,
+                    now_unix,
+                );
+                (implants, boosters)
+            });
         let active_projected = self.systems.ship_ewar_projections(ship_id);
         let active_ship_dbuffs =
             crate::services::inventory_fitting::fitting_scanners_superweapons::active_ship_dbuff_gang_bursts(

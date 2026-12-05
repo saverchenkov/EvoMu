@@ -629,9 +629,19 @@ pub(crate) const DEFAULT_TEARDOWN_HOOKS: TeardownHookTable =
     };
 
 /// Installs default [`ServiceLayerBundle`]s onto `ctx` during `ServerContext` initialization
-/// (`#1682` Track 5a-2a), keeping `router/context.rs` free of direct `social` references.
+/// (`#1682` Track 5a-2a, Track 5c), keeping `router/context.rs` decoupled from `social`, `economy`,
+/// and `platform` lifecycle/startup/tick/gameplay-event handlers.
 pub(crate) fn install_default_service_layer_bundles(ctx: &mut ServerContext) {
     ctx.install_service_layer_bundle(
         crate::services::descriptors::social::social_lifecycle_bundle(),
+    );
+    ctx.install_service_layer_bundle(
+        crate::services::descriptors::economy::economy_lifecycle_bundle(),
+    );
+    ctx.install_service_layer_bundle(
+        crate::services::descriptors::foundation::foundation_lifecycle_bundle(),
+    );
+    ctx.install_service_layer_bundle(
+        crate::services::descriptors::quasar::quasar_lifecycle_bundle(),
     );
 }
