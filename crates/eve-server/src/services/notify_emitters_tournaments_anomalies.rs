@@ -733,7 +733,7 @@ pub struct IncursionCompletionResult {
 pub const INCURSION_TALE_TEMPLATE_ID: u64 = 5158;
 
 /// Abyssal Deadspace pocket boundary radius (`75 km`) beyond which ships enter the deathzone.
-pub const ABYSSAL_ROOM_BOUNDARY_RADIUS_M: f64 = 75_000.0;
+pub use crate::system_actor::space_hazard_actor_ops::ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
 
 pub fn emit_incursion_completion_combat_notifications(
     db: &std::sync::Arc<eve_db::WorldRepository>,

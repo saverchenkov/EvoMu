@@ -25,110 +25,25 @@ pub use eve_db::{
     PvpArenaMatchInstance, PvpEventSchedule, PvpFilamentStore, PvpQueueCharacterEntry,
 };
 
-pub const PROVING_ARENA_MIN_X_M: f64 = 50_000_000.0;
-pub const PROVING_ARENA_SLOT_STRIDE_M: f64 = 5_000_000.0;
+pub use crate::system_actor::space_hazard_actor_ops::{
+    build_character_statistics_dict_for_event, build_leaderboard_rows,
+    build_leaderboard_rows_dict_for_event, build_leaderboard_rows_for_event,
+    ensure_events_from_sde, get_pvp_filament_match_spec, load_pvp_store, lookup_sde_event_ids,
+    save_pvp_store, PvpFilamentMatchSpec, PROVING_ARENA_MIN_X_M, PROVING_ARENA_SLOT_STRIDE_M,
+};
+pub(crate) use crate::system_actor::space_hazard_actor_ops::{
+    get_stats_source, with_sde_pvp_events_slice,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use crate::system_actor::space_hazard_actor_ops::{
+    load_sde_pvp_events, load_sde_pvp_match_specs, parse_ymd_utc_seconds, PVP_EVENT_DATES_RES,
+    PVP_MATCH_TYPES_RES,
+};
 
 #[inline]
 fn unix_to_filetime(ts: i64) -> i64 {
     ts * 10_000_000 + 116_444_736_000_000_000
-}
-
-fn parse_ymd_utc_seconds(ymd: &str, end_of_day: bool) -> Option<i64> {
-    let mut parts = ymd.split('-');
-    let y: i64 = parts.next()?.parse().ok()?;
-    let m: i64 = parts.next()?.parse().ok()?;
-    let d: i64 = parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    let y_adj = if m <= 2 { y - 1 } else { y };
-    let era = (if y_adj >= 0 { y_adj } else { y_adj - 399 }) / 400;
-    let yoe = y_adj - era * 400;
-    let m_adj = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * m_adj + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + if end_of_day { 86_399 } else { 0 })
-}
-
-const PVP_EVENT_DATES_RES: &str = "res:/staticdata/pvpfilamenteventdates.fsdbinary";
-const PVP_MATCH_TYPES_RES: &str = "res:/staticdata/pvpfilamentmatchtypes.fsdbinary";
-
-struct CachedSdePvpEvents(Vec<PvpEventSchedule>);
-
-fn build_sde_pvp_events(sde: &eve_sde::SdeRegistry) -> Option<(Vec<PvpEventSchedule>, bool)> {
-    let dates = sde.load_cfsd_table(PVP_EVENT_DATES_RES).ok()?;
-    let match_types_res = sde.load_cfsd_nested(PVP_MATCH_TYPES_RES);
-    let match_types_loaded = match_types_res.is_ok();
-    let match_types = match_types_res.unwrap_or_default();
-    let mut out = Vec::new();
-    for (event_id, rec) in dates {
-        if rec.int("QA").unwrap_or(0) != 0 || rec.str("region").unwrap_or("ccp") != "ccp" {
-            continue;
-        }
-        let Some(start_str) = rec.str("startDate") else { continue };
-        let Some(end_str) = rec.str("endDate") else { continue };
-        let Some(start_unix) = parse_ymd_utc_seconds(start_str, false) else { continue };
-        let Some(end_unix) = parse_ymd_utc_seconds(end_str, true) else { continue };
-        let match_type_id = rec.int("matchTypeID").unwrap_or(0);
-        let filament_type_id = match_types
-            .get(&match_type_id.to_string())
-            .and_then(|v| v.get("filamentTypeID"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let type_ids = if filament_type_id > 0 {
-            vec![filament_type_id]
-        } else {
-            Vec::new()
-        };
-        let (event_name, description) = u32::try_from(filament_type_id)
-            .ok()
-            .and_then(|tid| sde.types.get(&tid))
-            .map(|t| (t.name.clone(), t.description.clone()))
-            .unwrap_or_else(|| (format!("Proving Grounds #{event_id}"), String::new()));
-        out.push(PvpEventSchedule {
-            event_id,
-            schedule_id: event_id,
-            event_name,
-            description,
-            match_type_id,
-            start_unix,
-            end_unix,
-            type_ids,
-        });
-    }
-    out.sort_by_key(|e| e.event_id);
-    Some((out, match_types_loaded))
-}
-
-fn with_sde_pvp_events_slice<R>(sde: &eve_sde::SdeRegistry, f: impl FnOnce(&[PvpEventSchedule]) -> R) -> R {
-    if !sde.resources.contains_key(PVP_EVENT_DATES_RES) {
-        return f(&[]);
-    }
-    let mut uncached: Option<Vec<PvpEventSchedule>> = None;
-    if let Some(cached) = sde.try_get_or_init_derived::<CachedSdePvpEvents>(|| {
-        let (out, match_types_loaded) = build_sde_pvp_events(sde)?;
-        if !out.is_empty() && match_types_loaded {
-            Some(CachedSdePvpEvents(out))
-        } else {
-            uncached = Some(out);
-            None
-        }
-    }) {
-        return f(&cached.0);
-    }
-    f(uncached.as_deref().unwrap_or(&[]))
-}
-
-fn load_sde_pvp_events(sde: &eve_sde::SdeRegistry) -> Vec<PvpEventSchedule> {
-    with_sde_pvp_events_slice(sde, |events| events.to_vec())
-}
-
-pub fn ensure_events_from_sde(sde: &eve_sde::SdeRegistry, store: &mut PvpFilamentStore) {
-    if !store.seeded_default_events && store.events.is_empty() {
-        store.seeded_default_events = true;
-        store.events = load_sde_pvp_events(sde);
-    }
 }
 
 /// Seeds default Proving Grounds event schedules into `snap.pvp_filament_state` once when
@@ -147,137 +62,6 @@ pub fn seed_pvp_filament_events_if_needed(ctx: &ServerContext) {
             save_pvp_store(snap, &store);
         }
     });
-}
-
-pub fn lookup_sde_event_ids(sde: &eve_sde::SdeRegistry, event_id: i64) -> Option<(i64, i64)> {
-    with_sde_pvp_events_slice(sde, |events| {
-        events
-            .iter()
-            .find(|e| e.event_id == event_id)
-            .map(|e| (e.match_type_id, e.schedule_id))
-    })
-}
-
-#[derive(Debug, Clone)]
-pub struct PvpFilamentMatchSpec {
-    pub fleet_size: usize,
-    pub number_of_fleets: usize,
-    pub ship_restrictions_list_id: Option<u32>,
-    pub max_meta_level: u32,
-    pub banned_modules_list_id: Option<u32>,
-    pub limited_modules_list_id: Option<u32>,
-    pub number_of_limited_modules: usize,
-    pub rewards: Vec<(u32, u32)>,
-}
-
-struct CachedSdePvpMatchSpecs(std::sync::Arc<HashMap<u32, PvpFilamentMatchSpec>>);
-
-fn load_sde_pvp_match_specs(
-    sde: &eve_sde::SdeRegistry,
-) -> Option<std::sync::Arc<HashMap<u32, PvpFilamentMatchSpec>>> {
-    if !sde.resources.contains_key(PVP_MATCH_TYPES_RES) {
-        return None;
-    }
-    sde.try_get_or_init_derived::<CachedSdePvpMatchSpecs>(|| {
-        let match_types = sde.load_cfsd_nested(PVP_MATCH_TYPES_RES).ok()?;
-        let mut map = HashMap::new();
-        for (_mt_id, val) in match_types {
-            let fid = val.get("filamentTypeID").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if fid == 0 {
-                continue;
-            }
-            let fleet_size = val.get("fleetSize").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
-            let number_of_fleets = val
-                .get("numberOfFleets")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(2)
-                .max(2) as usize;
-            let ship_restrictions_list_id = val
-                .get("shipRestrictions")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-                .filter(|&v| v > 0);
-            let raw_meta = val
-                .get("moduleAndImplantMetaLevelRestrictions")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as u32;
-            let max_meta_level = if raw_meta == 0 { 5 } else { raw_meta };
-            let banned_modules_list_id = val
-                .get("bannedModulesTypeListID")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-                .filter(|&v| v > 0);
-            let limited_modules_list_id = val
-                .get("limitedAmountOfModulesTypeListID")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-                .filter(|&v| v > 0);
-            let number_of_limited_modules = val
-                .get("numberOfLimitedModules")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let mut rewards = Vec::new();
-            if let Some(arr) = val.get("rewards").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    let tid = entry.get("typeID").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let amt = entry.get("amount").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    if tid > 0 && amt > 0 {
-                        rewards.push((tid, amt));
-                    }
-                }
-            }
-            map.insert(
-                fid,
-                PvpFilamentMatchSpec {
-                    fleet_size,
-                    number_of_fleets,
-                    ship_restrictions_list_id,
-                    max_meta_level,
-                    banned_modules_list_id,
-                    limited_modules_list_id,
-                    number_of_limited_modules,
-                    rewards,
-                },
-            );
-        }
-        (!map.is_empty()).then(|| CachedSdePvpMatchSpecs(std::sync::Arc::new(map)))
-    })
-    .map(|cached| std::sync::Arc::clone(&cached.0))
-}
-
-pub fn get_pvp_filament_match_spec(
-    sde: &eve_sde::SdeRegistry,
-    filament_type_id: u32,
-) -> PvpFilamentMatchSpec {
-    if let Some(specs) = load_sde_pvp_match_specs(sde) {
-        if let Some(spec) = specs.get(&filament_type_id) {
-            return spec.clone();
-        }
-    }
-    let name = sde
-        .types
-        .get(&filament_type_id)
-        .map(|t| t.name.as_str())
-        .unwrap_or("");
-    let (fleet_size, number_of_fleets) = if name.contains("3v3") {
-        (3, 2)
-    } else if name.contains("2v2") {
-        (2, 2)
-    } else if name.contains("FFA") || name.contains("1v1v1v1") {
-        (1, 4)
-    } else {
-        (1, 2)
-    };
-    PvpFilamentMatchSpec {
-        fleet_size,
-        number_of_fleets,
-        ship_restrictions_list_id: None,
-        max_meta_level: 5,
-        banned_modules_list_id: None,
-        limited_modules_list_id: None,
-        number_of_limited_modules: 0,
-        rewards: Vec::new(),
-    }
 }
 
 fn validate_pilot_ship_modules_and_implants(
@@ -480,124 +264,6 @@ where
             f_opt.expect("pvp event slice callback preserved for SDE fallback"),
         ),
     }
-}
-
-pub fn load_pvp_store(snap: &eve_db::WorldStateSnapshot) -> PvpFilamentStore {
-    snap.pvp_filament_state.as_inner().clone()
-}
-
-pub fn save_pvp_store(snap: &mut eve_db::WorldStateSnapshot, store: &PvpFilamentStore) {
-    snap.pvp_filament_state = store.clone().into();
-}
-
-fn get_stats_source(
-    store: &PvpFilamentStore,
-    event_id: i64,
-) -> &HashMap<i64, (i64, i64, i64, i64, f64)> {
-    if event_id > 0 {
-        if let Some(es) = store.event_stats.get(&event_id) {
-            if !es.is_empty() {
-                return es;
-            }
-        }
-    }
-    &store.stats
-}
-
-pub fn build_leaderboard_rows(store: &PvpFilamentStore) -> Vec<PyRep> {
-    build_leaderboard_rows_for_event(store, 0)
-}
-
-pub fn build_leaderboard_rows_for_event(store: &PvpFilamentStore, event_id: i64) -> Vec<PyRep> {
-    let stats_map = get_stats_source(store, event_id);
-    let mut rows: Vec<(i64, (i64, i64, i64, i64, f64))> = stats_map
-        .iter()
-        .filter_map(|(&cid, &st)| (st.0 > 0 || st.1 > 0 || st.2 > 0 || st.3 > 0).then_some((cid, st)))
-        .collect();
-    rows.sort_by(|(cid_a, a), (cid_b, b)| {
-        b.2.cmp(&a.2)
-            .then_with(|| b.0.cmp(&a.0))
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| b.4.total_cmp(&a.4))
-            .then_with(|| cid_a.cmp(cid_b))
-    });
-    rows.into_iter()
-        .take(100)
-        .enumerate()
-        .map(|(idx, (cid, (wins, losses, score, _k, _d)))| {
-            PyRep::keyval([
-                ("characterID", PyRep::Integer(cid)),
-                ("rank", PyRep::Integer((idx + 1) as i64)),
-                ("score", PyRep::Integer(score)),
-                ("wins", PyRep::Integer(wins)),
-                ("losses", PyRep::Integer(losses)),
-            ])
-        })
-        .collect()
-}
-
-pub fn build_leaderboard_rows_dict_for_event(store: &PvpFilamentStore, event_id: i64) -> Vec<PyRep> {
-    let stats_map = get_stats_source(store, event_id);
-    let mut rows: Vec<(i64, (i64, i64, i64, i64, f64))> = stats_map
-        .iter()
-        .filter_map(|(&cid, &st)| (st.0 > 0 || st.1 > 0 || st.2 > 0 || st.3 > 0).then_some((cid, st)))
-        .collect();
-    rows.sort_by(|(cid_a, a), (cid_b, b)| {
-        b.2.cmp(&a.2)
-            .then_with(|| b.0.cmp(&a.0))
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| b.4.total_cmp(&a.4))
-            .then_with(|| cid_a.cmp(cid_b))
-    });
-    rows.into_iter()
-        .take(100)
-        .enumerate()
-        .map(|(idx, (cid, (wins, losses, score, _k, _d)))| {
-            PyRep::Dict(vec![
-                (PyRep::String("character_id".into()), PyRep::Integer(cid)),
-                (PyRep::String("rank".into()), PyRep::Integer((idx + 1) as i64)),
-                (PyRep::String("score".into()), PyRep::Integer(score)),
-                (PyRep::String("wins".into()), PyRep::Integer(wins)),
-                (PyRep::String("losses".into()), PyRep::Integer(losses)),
-                (PyRep::String("draws".into()), PyRep::Integer(0)),
-            ])
-        })
-        .collect()
-}
-
-pub fn build_character_statistics_dict_for_event(
-    store: &PvpFilamentStore,
-    event_id: i64,
-    char_id: i64,
-) -> PyRep {
-    let stats_map = get_stats_source(store, event_id);
-    let (w, l, s, k, d) = stats_map.get(&char_id).copied().unwrap_or((0, 0, 0, 0, 0.0));
-    let mut rows: Vec<(i64, (i64, i64, i64, i64, f64))> = stats_map
-        .iter()
-        .filter_map(|(&cid, &st)| (st.0 > 0 || st.1 > 0 || st.2 > 0 || st.3 > 0).then_some((cid, st)))
-        .collect();
-    rows.sort_by(|(cid_a, a), (cid_b, b)| {
-        b.2.cmp(&a.2)
-            .then_with(|| b.0.cmp(&a.0))
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| b.4.total_cmp(&a.4))
-            .then_with(|| cid_a.cmp(cid_b))
-    });
-    let rank = rows
-        .iter()
-        .position(|(cid, _)| *cid == char_id)
-        .map(|idx| (idx + 1) as i64)
-        .unwrap_or(0);
-    PyRep::Dict(vec![
-        (PyRep::String("character_id".into()), PyRep::Integer(char_id)),
-        (PyRep::String("rank".into()), PyRep::Integer(rank)),
-        (PyRep::String("score".into()), PyRep::Integer(s)),
-        (PyRep::String("wins".into()), PyRep::Integer(w)),
-        (PyRep::String("losses".into()), PyRep::Integer(l)),
-        (PyRep::String("draws".into()), PyRep::Integer(0)),
-        (PyRep::String("kills".into()), PyRep::Integer(k)),
-        (PyRep::String("damageDealt".into()), PyRep::Real(d)),
-    ])
 }
 
 pub fn build_character_statistics(store: &PvpFilamentStore, char_id: i64) -> PyRep {

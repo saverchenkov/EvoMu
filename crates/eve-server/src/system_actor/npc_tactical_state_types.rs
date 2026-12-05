@@ -220,11 +220,43 @@ impl ExtendedNpcWeaponRuntime {
 /// Pre-collected hostility lookup metadata for EDENCOM Vorton chaining so `Ballpark` write locks
 /// never inspect `ctx.db` or `npc_runtime`.
 ///
-/// `collect` and `is_candidate_hostile` methods live in `crate::combat::npc_ai_weapons_loot`.
+/// `collect` lives in `crate::combat::npc_ai_weapons_loot`.
 pub struct EdencomHostilityMeta {
     pub(crate) ship_owners: HashMap<i64, (Option<i64>, HashMap<i64, f64>)>,
     pub(crate) drone_owners: HashMap<i64, (i64, Option<i64>, HashMap<i64, f64>)>,
     pub(crate) hostile_npc_ids: HashSet<i64>,
+}
+
+impl EdencomHostilityMeta {
+    /// Returns whether `cand_id` is hostile to `npc` or allied/owned relative to `target_id`.
+    pub(crate) fn is_candidate_hostile(
+        &self,
+        npc: &ExtendedNpcEntity,
+        cand_id: i64,
+        target_id: i64,
+    ) -> bool {
+        if let Some((cand_fleet_id, standings)) = self.ship_owners.get(&cand_id) {
+            let standing = standings.get(&(npc.faction_id as i64)).copied().unwrap_or(0.0);
+            if standing < 0.0 {
+                return true;
+            }
+            let target_fleet_id = self.ship_owners.get(&target_id).and_then(|(fid, _)| *fid);
+            if let (Some(cfid), Some(tfid)) = (cand_fleet_id, target_fleet_id) {
+                if *cfid == tfid && *cfid != 0 {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some((owner_active_ship, _, standings)) = self.drone_owners.get(&cand_id) {
+            if *owner_active_ship == target_id {
+                return true;
+            }
+            let standing = standings.get(&(npc.faction_id as i64)).copied().unwrap_or(0.0);
+            return standing < 0.0;
+        }
+        self.hostile_npc_ids.contains(&cand_id)
+    }
 }
 
 // --- Per-system NPC runtime partition (moved from services::npc_runtime_store) ---

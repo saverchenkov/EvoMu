@@ -512,7 +512,7 @@ fn apply_npc_ai_step_effects_in_actor(
     mode_updates: Vec<crate::system_actor::npc_tactical_state_types::ModeUpdate>,
     dmg_actions: Vec<crate::system_actor::npc_tactical_state_types::AiDamageAction>,
 ) -> Result<crate::system_actor::npc_tactical_state_types::NpcAiWorldEffectsOutput, String> {
-    let out = crate::combat::npc_ai::apply_npc_ai_world_effects_in_actor(
+    let out = super::npc_actor_combat_ops::apply_npc_ai_world_effects_in_actor(
         ctx.ballpark,
         mechanic_rng,
         target_sigs,
@@ -646,7 +646,7 @@ fn execute_extended_npc_attack_in_actor(
     }
 
     if npc.archetype == "ZarzakhGateGun" {
-        crate::services::combat_crimewatch::combat_npc_ai::apply_zarzakh_gate_gun_ewar(
+        super::npc_actor_combat_ops::apply_zarzakh_gate_gun_ewar(
             &sde,
             npc.type_id,
             ctx.ballpark,
@@ -655,7 +655,7 @@ fn execute_extended_npc_attack_in_actor(
             dist,
         );
     } else if npc.archetype == "CounterInsurgencySentry" || npc.type_id == 79_507 {
-        crate::services::security_mgr::apply_counter_insurgency_sentry_ewar(
+        super::npc_actor_combat_ops::apply_counter_insurgency_sentry_ewar(
             &sde,
             ctx.ballpark,
             target_id,
@@ -667,7 +667,7 @@ fn execute_extended_npc_attack_in_actor(
     let mut destroyed_in_tick = Vec::new();
     let mut homefront_damage_events = Vec::new();
     let weapon_fired =
-        crate::combat::npc_ai_weapons_loot::execute_extended_npc_attack_with_sde_and_rng(
+        super::npc_actor_combat_ops::execute_extended_npc_attack_with_sde_and_rng(
             &sde,
             &mechanic_rng,
             ctx.ballpark,
@@ -734,7 +734,7 @@ fn step_ext_deployables_in_ball_ops(
     now_unix: u64,
 ) -> Result<(), String> {
     let next_pu_seq = ctx.actor_st.next_post_unlock_seq.saturating_add(1);
-    crate::services::mobile_deployables_ext::step_ext_deployables_in_actor_collecting(
+    super::deployables_actor_ops::step_ext_deployables_in_actor_collecting(
         ctx.ballpark,
         Some(&mut ctx.actor_st.active_module_cycles),
         sde,

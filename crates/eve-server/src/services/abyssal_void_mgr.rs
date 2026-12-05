@@ -38,8 +38,7 @@ pub const RPC_VOID_SPACE_CLIENT_IS_READY: &str = "ClientIsReady";
 pub const RPC_VOID_SPACE_PLAYER_JUMP: &str = "VoidSpacePlayerJump";
 pub const RPC_VOID_SPACE_END_GATE_ACTIVATION: &str = "VoidSpaceEndGateActivation";
 
-pub const VOID_SPACE_SYSTEM_ID: SolarSystemId = 32_000_002;
-pub const ABYSSAL_SPACE_SYSTEM_ID: SolarSystemId = 32_000_001;
+pub use crate::system_actor::space_hazard_actor_ops::{ABYSSAL_SPACE_SYSTEM_ID, VOID_SPACE_SYSTEM_ID};
 pub const ABYSSAL_SYSTEM_RANGE: std::ops::RangeInclusive<u32> =
     eve_sde::classification::ABYSSAL_SYSTEM_ID_RANGE;
 /// V24 Void Space encounter lifetime (`voidspace/common/constants.pyj`: `ENCOUNTER_LIFE_TIME = 1800 * SEC`, 30 minutes).

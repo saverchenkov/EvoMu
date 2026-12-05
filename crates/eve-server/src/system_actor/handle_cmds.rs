@@ -850,12 +850,12 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         }
     }
     let next_pu_seq = next_post_unlock_seq.saturating_add(1);
-    let sup_dead = crate::services::pve_abyssal_pylons::step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting(
+    let sup_dead = super::space_hazard_actor_ops::step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting(
         bp, sde_opt.as_deref(), db_opt.as_ref(), env.solar_system_id,
         Some((&mut post_unlock_shadows.abyssal_boundary_ticks, next_pu_seq)),
         Some((&mut post_unlock_shadows.abyssal_active_clouds, next_pu_seq)), post_unlock_ops,
     );
-    let pg_dead = crate::services::pvp_filament_arena::step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting(
+    let pg_dead = super::space_hazard_actor_ops::step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting(
         bp, sde_opt.as_deref(), db_opt.as_ref(), env.solar_system_id,
         pending_notifications_opt.as_ref(), notify_tx_opt.as_ref(),
         Some((&mut post_unlock_shadows.arena_hazard_ticks, next_pu_seq)), post_unlock_ops,
@@ -875,7 +875,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
     }
     let fallback_rng = crate::rng::MechanicRng::default();
     let rng_ref = mechanic_rng_opt.as_deref().unwrap_or(&fallback_rng);
-    crate::services::mobile_deployables::step_mobile_deployables_in_actor_collecting(
+    super::deployables_actor_ops::step_mobile_deployables_in_actor_collecting(
         bp, active_module_cycles, rng_ref, sde_opt.as_deref(), db_opt.as_ref(),
         mechanic_rng_opt.as_deref(), env.solar_system_id, dt, step_now_unix,
         Some((&mut post_unlock_shadows.mmju_spool_fired_at, next_post_unlock_seq.saturating_add(1))),
@@ -917,7 +917,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         destroyed.push((bid, None));
         pending_destroyed.record_one(bid, None);
     }
-    for bid in crate::services::space_navigation_advanced::step_zarzakh_gravity_hazard_with_notifications(
+    for bid in super::space_hazard_actor_ops::step_zarzakh_gravity_hazard_with_notifications(
         bp, sde_opt.as_deref(), db_opt.as_ref(), env.solar_system_id,
         pending_notifications_opt.as_deref().map(|r| r as &dyn AnyRwLock<_>), notify_tx_opt.as_ref(),
     ) {
@@ -944,7 +944,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
             bp, tactical, target_ball_id,
         );
         if let Some(db) = db_opt.as_ref() {
-            crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
+            super::space_hazard_actor_ops::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
                 bp, db, env.solar_system_id, target_ball_id, post_unlock_ops,
             );
         }

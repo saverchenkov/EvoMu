@@ -413,10 +413,22 @@ fn resolve_system_hierarchy(
     fallback_const: u32,
     fallback_reg: u32,
 ) -> (u32, u32) {
-    sde.solar_systems
-        .get(&sys_id)
+    resolve_system_hierarchy_opt_sde(Some(sde), sys_id, fallback_const, fallback_reg)
+}
+
+fn resolve_system_hierarchy_opt_sde(
+    sde_opt: Option<&SdeRegistry>,
+    sys_id: u32,
+    fallback_const: u32,
+    fallback_reg: u32,
+) -> (u32, u32) {
+    sde_opt
+        .and_then(|sde| sde.solar_systems.get(&sys_id))
         .map(|s| (s.constellation_id, s.region_id))
         .unwrap_or_else(|| {
+            if sys_id == 0 && sde_opt.is_none() {
+                return (fallback_const, fallback_reg);
+            }
             let c = if fallback_const != 0 {
                 fallback_const
             } else {
@@ -431,9 +443,18 @@ fn resolve_system_hierarchy(
         })
 }
 
+#[cfg(test)]
 fn is_known_solar_system(snap: &WorldStateSnapshot, sde: &SdeRegistry, sys_id: u32) -> bool {
+    is_known_solar_system_opt_sde(snap, Some(sde), sys_id)
+}
+
+fn is_known_solar_system_opt_sde(
+    snap: &WorldStateSnapshot,
+    sde_opt: Option<&SdeRegistry>,
+    sys_id: u32,
+) -> bool {
     sys_id > 0
-        && (sde.solar_systems.contains_key(&sys_id)
+        && (sde_opt.is_some_and(|sde| sde.solar_systems.contains_key(&sys_id))
             || snap.system_states.contains_key(&sys_id)
             || sys_id >= 31_000_000)
 }
@@ -458,10 +479,28 @@ pub fn resolve_destination_location(
     location: TransitionLocation,
     validate_destination: bool,
 ) -> Result<ResolvedDestinationLocation, DbError> {
+    resolve_destination_location_opt_sde(
+        snap,
+        Some(sde),
+        char_id,
+        current_ch,
+        location,
+        validate_destination,
+    )
+}
+
+fn resolve_destination_location_opt_sde(
+    snap: &WorldStateSnapshot,
+    sde_opt: Option<&SdeRegistry>,
+    char_id: i64,
+    current_ch: &CharacterRecord,
+    location: TransitionLocation,
+    validate_destination: bool,
+) -> Result<ResolvedDestinationLocation, DbError> {
     match location {
         TransitionLocation::KeepCurrent | TransitionLocation::ClearAll => {
-            let (const_id, reg_id) = resolve_system_hierarchy(
-                sde,
+            let (const_id, reg_id) = resolve_system_hierarchy_opt_sde(
+                sde_opt,
                 current_ch.solar_system_id,
                 current_ch.constellation_id,
                 current_ch.region_id,
@@ -476,15 +515,16 @@ pub fn resolve_destination_location(
         }
         TransitionLocation::Space { solar_system_id } => {
             if solar_system_id == 0
-                || (validate_destination && !is_known_solar_system(snap, sde, solar_system_id))
+                || (validate_destination
+                    && !is_known_solar_system_opt_sde(snap, sde_opt, solar_system_id))
             {
                 return Err(DbError::InvalidDestinationLocation {
                     character_id: char_id,
                     location_id: solar_system_id as i64,
                 });
             }
-            let (const_id, reg_id) = resolve_system_hierarchy(
-                sde,
+            let (const_id, reg_id) = resolve_system_hierarchy_opt_sde(
+                sde_opt,
                 solar_system_id,
                 current_ch.constellation_id,
                 current_ch.region_id,
@@ -501,10 +541,8 @@ pub fn resolve_destination_location(
             solar_system_id,
             station_id,
         } => {
-            let resolved_sys = sde
-                .stations
-                .get(&station_id)
-                .map(|s| s.solar_system_id)
+            let resolved_sys = sde_opt
+                .and_then(|sde| sde.stations.get(&station_id).map(|s| s.solar_system_id))
                 .or(solar_system_id);
             let Some(sys_id) = resolved_sys else {
                 return Err(DbError::InvalidDestinationLocation {
@@ -512,16 +550,17 @@ pub fn resolve_destination_location(
                     location_id: station_id,
                 });
             };
-            let station_exists = sde.stations.contains_key(&station_id);
-            if validate_destination && (!station_exists || !is_known_solar_system(snap, sde, sys_id))
+            let station_exists = sde_opt.is_some_and(|sde| sde.stations.contains_key(&station_id));
+            if validate_destination
+                && (!station_exists || !is_known_solar_system_opt_sde(snap, sde_opt, sys_id))
             {
                 return Err(DbError::InvalidDestinationLocation {
                     character_id: char_id,
                     location_id: station_id,
                 });
             }
-            let (const_id, reg_id) = resolve_system_hierarchy(
-                sde,
+            let (const_id, reg_id) = resolve_system_hierarchy_opt_sde(
+                sde_opt,
                 sys_id,
                 current_ch.constellation_id,
                 current_ch.region_id,
@@ -557,14 +596,14 @@ pub fn resolve_destination_location(
                 .map(|s| s.solar_system_id)
                 .or(solar_system_id)
                 .unwrap_or(current_ch.solar_system_id);
-            if validate_destination && !is_known_solar_system(snap, sde, sys_id) {
+            if validate_destination && !is_known_solar_system_opt_sde(snap, sde_opt, sys_id) {
                 return Err(DbError::InvalidDestinationLocation {
                     character_id: char_id,
                     location_id: structure_id,
                 });
             }
-            let (const_id, reg_id) = resolve_system_hierarchy(
-                sde,
+            let (const_id, reg_id) = resolve_system_hierarchy_opt_sde(
+                sde_opt,
                 sys_id,
                 current_ch.constellation_id,
                 current_ch.region_id,
@@ -592,9 +631,31 @@ pub fn apply_character_transition_in_snap(
     move_ship_item: bool,
     validate_destination: bool,
 ) -> Result<CharacterRecord, DbError> {
-    apply_character_transition_in_snap_with_trades(
+    apply_character_transition_opt_sde_in_snap(
         snap,
-        sde,
+        Some(sde),
+        char_id,
+        location,
+        new_ship_id,
+        move_ship_item,
+        validate_destination,
+    )
+}
+
+/// Sibling of [`apply_character_transition_in_snap`] accepting an optional [`SdeRegistry`] for
+/// tick/standalone snapshot recovery paths where SDE metadata may be omitted (`runtime` actor layer).
+pub fn apply_character_transition_opt_sde_in_snap(
+    snap: &mut WorldStateSnapshot,
+    sde_opt: Option<&SdeRegistry>,
+    char_id: i64,
+    location: TransitionLocation,
+    new_ship_id: Option<i64>,
+    move_ship_item: bool,
+    validate_destination: bool,
+) -> Result<CharacterRecord, DbError> {
+    apply_character_transition_in_snap_with_trades_opt_sde(
+        snap,
+        sde_opt,
         char_id,
         location,
         new_ship_id,
@@ -661,6 +722,29 @@ fn apply_character_transition_in_snap_with_trades(
     validate_destination: bool,
     close_active_trades: bool,
 ) -> Result<(CharacterRecord, Vec<(i64, i64, i64)>), DbError> {
+    apply_character_transition_in_snap_with_trades_opt_sde(
+        snap,
+        Some(sde),
+        char_id,
+        location,
+        new_ship_id,
+        move_ship_item,
+        validate_destination,
+        close_active_trades,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_character_transition_in_snap_with_trades_opt_sde(
+    snap: &mut WorldStateSnapshot,
+    sde_opt: Option<&SdeRegistry>,
+    char_id: i64,
+    location: TransitionLocation,
+    new_ship_id: Option<i64>,
+    move_ship_item: bool,
+    validate_destination: bool,
+    close_active_trades: bool,
+) -> Result<(CharacterRecord, Vec<(i64, i64, i64)>), DbError> {
     let ch_pre = snap
         .characters
         .get(&char_id)
@@ -673,9 +757,9 @@ fn apply_character_transition_in_snap_with_trades(
         region_id: reg_id,
         station_id,
         structure_id,
-    } = resolve_destination_location(
+    } = resolve_destination_location_opt_sde(
         snap,
-        sde,
+        sde_opt,
         char_id,
         &ch_pre,
         location,
