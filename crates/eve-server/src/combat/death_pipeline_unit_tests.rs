@@ -700,16 +700,18 @@ async fn death_pipeline_sets_wreck_and_capsule_names_queues_set_state_and_emits_
     let mut victim_sess = eve_machonet::SessionState::new(9_770);
     victim_sess.character_id = Some(victim);
     victim_sess.user_id = Some(victim as u64);
-    let tx_res = crate::services::wallet_ledger::handle(
-        &ctx,
-        &mut victim_sess,
-        "account",
-        "GetTransactions",
-        &[],
-        &std::collections::HashMap::new(),
-    )
-    .expect("account.GetTransactions handled")
-    .expect("account.GetTransactions ok");
+    let tx_res = ctx
+        .dispatch_rpc(
+            &mut victim_sess,
+            "account",
+            None,
+            "GetTransactions",
+            &[],
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .await
+        .expect("account.GetTransactions ok");
     let tx_rows = tx_res.crowset_rows().expect("expected CRowset from account.GetTransactions");
     assert!(
         tx_rows.iter().any(|r| {

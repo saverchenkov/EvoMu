@@ -1951,16 +1951,18 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
     assert_ownership_violation("reprocessingSvc", "Reprocess", Some(char_id), &parent_cont_err, foreign_parent_cont_id, Some(foreign_cid), Some(station_id), Some(char_id), Some(station_id));
 
     // 4. market_contracts: contractProxy.FinishAuction ownership + state violations
-    let auc_owner_err = services::market_contracts::handle(
-        &ctx,
-        &mut sess,
-        "contractProxy",
-        "FinishAuction",
-        &[PyRep::Integer(open_auc_id)],
-        &kw,
-    )
-    .expect("handled")
-    .expect_err("non-owner FinishAuction must fail");
+    let auc_owner_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "contractProxy",
+            None,
+            "FinishAuction",
+            &[PyRep::Integer(open_auc_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-owner FinishAuction must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "contractProxy",
         "FinishAuction",
@@ -1980,16 +1982,18 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
         }
     );
 
-    let auc_state_err = services::market_contracts::handle(
-        &ctx,
-        &mut sess,
-        "contractProxy",
-        "FinishAuction",
-        &[PyRep::Integer(finished_auc_id)],
-        &kw,
-    )
-    .expect("handled")
-    .expect_err("finished FinishAuction must fail");
+    let auc_state_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "contractProxy",
+            None,
+            "FinishAuction",
+            &[PyRep::Integer(finished_auc_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("finished FinishAuction must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "contractProxy",
         "FinishAuction",
