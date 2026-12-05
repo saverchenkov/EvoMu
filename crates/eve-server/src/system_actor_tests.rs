@@ -677,9 +677,15 @@ async fn system_registry_builders_sync_queries_hooks_and_nanite_refunds() {
     let struct_ball = 88_801i64;
     let struct_tgt = 88_802i64;
     db.with_mut_snapshot(|snap| {
-        let mut ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
-        ext.active_pilot_by_structure.insert(struct_ball, 90_000_010);
-        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+        snap.item_custom_names.insert(
+            -7_700_001,
+            serde_json::json!({
+                "active_pilot_by_structure": {
+                    struct_ball.to_string(): 90_000_010_i64
+                }
+            })
+            .to_string(),
+        );
     });
     handle.spawn_ball_with_combat(make_actor_ball(struct_ball, 35832, DVec3::new(50_000.0, 0.0, 0.0)), CombatState::default()).await.unwrap();
     handle.spawn_ball_with_combat(make_actor_ball(struct_tgt, 587, DVec3::new(60_000.0, 0.0, 0.0)), CombatState::default()).await.unwrap();
@@ -2411,7 +2417,8 @@ async fn ball_ops_actor_commands_mutate_state_and_propagate_stopped_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle() {
     use crate::rng::MechanicRng;
-    use crate::services::mobile_deployables::{GROUP_MOBILE_OBSERVATORY, TYPE_MOBILE_OBSERVATORY};
+    use crate::system_actor::deployables_actor_ops::GROUP_MOBILE_OBSERVATORY;
+    const TYPE_MOBILE_OBSERVATORY: u32 = 58_904;
     use eve_db::{InventoryFlag, InventoryItemRecord, MobileDeployableRecord, WorldRepository};
 
     let db = Arc::new(WorldRepository::new_empty());
@@ -2788,9 +2795,7 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coherent() {
-    use crate::services::station_structure::structure_upwell_ops::{
-        load_ext_state, save_ext_state, StructureAccessProfile,
-    };
+    use crate::router::binding::binding_helpers::StructureAccessProfile;
     use std::sync::atomic::Ordering;
 
     let sde = Arc::new(SdeRegistry::with_canonical_seed());
@@ -2857,7 +2862,6 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
                 ..Default::default()
             },
         );
-        let mut ext = load_ext_state(snap);
         let mut prof = StructureAccessProfile {
             profile_id: 9_773,
             owner_corp_id: corp_id,
@@ -2866,19 +2870,36 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
             ..Default::default()
         };
         prof.service_settings.insert(13, 500);
-        ext.structure_profile_id.insert(struct_id, 9_773);
-        ext.profiles_by_id.insert(9_773, prof.clone());
-        ext.access_profiles.insert(struct_id, prof);
-        save_ext_state(snap, &ext);
+        snap.item_custom_names.insert(
+            -7_700_001,
+            serde_json::json!({
+                "structure_profile_id": {
+                    struct_id.to_string(): 9_773_i64
+                },
+                "profiles_by_id": {
+                    "9773": &prof
+                },
+                "access_profiles": {
+                    struct_id.to_string(): prof
+                }
+            })
+            .to_string(),
+        );
         corp_id
     });
 
-    let mut session = eve_machonet::SessionState::default();
+    ctx.db
+        .acquire_online_lock(1, 773_001, Some(char_id), false, ctx.now_unix())
+        .expect("online lock for panic recovery test");
+    let mut session = eve_machonet::SessionState::new(773_001);
     session.user_id = Some(1);
     session.character_id = Some(char_id);
     session.corporation_id = Some(corp_id);
     session.ship_id = Some(ship_id);
     session.solar_system_id = Some(sys_id);
+    session.role = eve_machonet::service_roles::ROLE_PLAYER;
+    let kw = std::collections::HashMap::new();
+    let ship_dmg_args = vec![eve_proto::PyRep::List(vec![eve_proto::PyRep::Integer(ship_id)])];
 
     let sys = ctx.systems.get_or_spawn(sys_id);
     sys.spawn_ball_with_meta(
@@ -2906,14 +2927,19 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
     .expect("spawn live ship");
 
     assert!(!sys.view().is_ball_tethered(ship_id));
-    assert_eq!(
-        crate::services::sov_services::repair_service::resolve_structure_repair_location(
-            &ctx,
-            &session,
-            char_id,
-        ),
-        None
-    );
+    let untethered_rep_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "repairSvc",
+            None,
+            "GetRepairQuotes",
+            &ship_dmg_args,
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("untethered ship in space must fail GetRepairQuotes with NotInStation");
+    assert_eq!(untethered_rep_err.code, "NotInStation");
     assert_eq!(sys.command_panics.load(Ordering::SeqCst), 0);
 
     // 1. Panic while both write guards are held after mutating live ship combat/tether/scramble state.
@@ -2953,8 +2979,9 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
     assert!((prev_tidi - 1.0).abs() < 1e-12);
     assert!((sys.view().tidi_factor - 0.5).abs() < 1e-12);
 
-    // Path 1 (`read_unified_ship_damage_state`): sees actor's post-panic damage while DB stays at full HP.
-    let dmg1 = ctx.db.with_snapshot(|snap| {
+    // Path 1 + Path 2 (`repairSvc.GetRepairQuotes`): sees actor's post-panic damage (255.0 = 50 + 125 + 80)
+    // and tethered structure location while DB stays at full HP.
+    ctx.db.with_snapshot(|snap| {
         assert_eq!(
             snap.sp6_lifecycle.ship_combat_hp.get(&ship_id).copied(),
             Some(eve_db::PersistedCombatHp {
@@ -2963,40 +2990,44 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
                 shield_hp: 500.0,
             })
         );
-        crate::sp6_lifecycle::read_unified_ship_damage_state(
-            &ctx,
-            snap,
-            ship_id,
-            587,
-            Some((500.0, 500.0, 500.0)),
-        )
     });
-    assert!((dmg1.hull_damage - 80.0).abs() < 1e-6);
-    assert!((dmg1.armor_damage - 125.0).abs() < 1e-6);
-    assert!((dmg1.shield_damage - 50.0).abs() < 1e-6);
+    let dmg1_rep = ctx
+        .dispatch_rpc(
+            &mut session,
+            "repairSvc",
+            None,
+            "GetRepairQuotes",
+            &ship_dmg_args,
+            &kw,
+            None,
+        )
+        .await
+        .expect("tethered post-panic ship must resolve structure repair location");
+    let extract_ship_damage = |rep: &eve_proto::PyRep| -> f64 {
+        let eve_proto::PyRep::Dict(entries) = rep else {
+            panic!("expected GetRepairQuotes Dict, got {rep:?}");
+        };
+        let entry = entries
+            .iter()
+            .find_map(|(k, v)| (k.as_i64() == Some(ship_id)).then_some(v))
+            .unwrap_or_else(|| panic!("missing ship_id {ship_id} in GetRepairQuotes: {entries:?}"));
+        let report_item = match entry {
+            eve_proto::PyRep::List(items) => items.first().expect("non-empty damage report list"),
+            other => other,
+        };
+        report_item
+            .dict_get("damage")
+            .and_then(eve_proto::PyRep::as_f64)
+            .unwrap_or_else(|| panic!("missing float 'damage' in report {report_item:?}"))
+    };
+    assert!((extract_ship_damage(&dmg1_rep) - 255.0).abs() < 1e-6);
 
-    // Path 2 (`resolve_structure_repair_location`): sees post-panic tethered state.
-    assert_eq!(
-        crate::services::sov_services::repair_service::resolve_structure_repair_location(
-            &ctx,
-            &session,
-            char_id,
-        ),
-        Some(struct_id)
-    );
-
-    // Path 3 (`build_disconnected_ship_entry_sync`): sees post-panic warp scramble, suppressing emergency warp.
-    let disc_entry = crate::sp6_lifecycle::disconnect_hold::build_disconnected_ship_entry_sync(
-        &ctx,
-        Some(&sys),
-        char_id,
-        ship_id,
-        587,
-        sys_id,
-        ship_pos,
-        3.0,
-        ctx.now_unix(),
-    );
+    // Path 3 (`run_disconnect_teardown_sync`): sees post-panic warp scramble, suppressing emergency warp.
+    crate::router::teardown_registry::run_disconnect_teardown_sync(&ctx, char_id, Some(&session));
+    let disc_entry = ctx
+        .db
+        .with_snapshot(|s| s.sp6_lifecycle.disconnected_ships.get(&char_id).cloned())
+        .expect("disconnect teardown must persist DisconnectedShipEntry");
     assert_eq!(disc_entry.emergency_warp_dest, None);
 
     // 2. Panic after spawning peer ball while both write guards are held -> Path 5 (`seed_materialized_from_ballpark`).
@@ -3018,8 +3049,13 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
 
     // 3. Panic inside `heal_combat_state` (which queues DB ShipCombatHp work and omits handler-level sync_ball_positions):
     //    queued DB work stays dropped while view + Path 1 + Path 4 (`reconnect_character_in_space_sync`) match actor.
+    //    Also clear item DAMAGE/ARMOR_DAMAGE mirrored by Path 3's disconnect teardown so DB damage stays at zero.
     ctx.db.with_mut_snapshot(|snap| {
         snap.sp6_lifecycle.ship_combat_hp.remove(&ship_id);
+        if let Some(ship_it) = snap.items.get_mut(&ship_id) {
+            ship_it.dynamic_attributes.remove(&eve_sde::attr_ids::DAMAGE);
+            ship_it.dynamic_attributes.remove(&eve_sde::attr_ids::ARMOR_DAMAGE);
+        }
     });
     sys.panic_after_command_guards_for_test
         .store(true, Ordering::SeqCst);
@@ -3036,26 +3072,50 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
     assert!((healed_view_cs.armor_hp - 500.0).abs() < 1e-6);
     assert!((healed_view_cs.shield_hp - 500.0).abs() < 1e-6);
 
-    let dmg2 = ctx.db.with_snapshot(|snap| {
+    ctx.db.with_snapshot(|snap| {
         assert!(
             !snap.sp6_lifecycle.ship_combat_hp.contains_key(&ship_id),
             "panicked command's queued DB ShipCombatHp update must stay dropped"
         );
-        crate::sp6_lifecycle::read_unified_ship_damage_state(
-            &ctx,
-            snap,
-            ship_id,
-            587,
-            Some((500.0, 500.0, 500.0)),
-        )
     });
-    assert!(dmg2.hull_damage.abs() < 1e-6);
-    assert!(dmg2.armor_damage.abs() < 1e-6);
-    assert!(dmg2.shield_damage.abs() < 1e-6);
+    let dmg2_rep = ctx
+        .dispatch_rpc(
+            &mut session,
+            "repairSvc",
+            None,
+            "GetRepairQuotes",
+            &ship_dmg_args,
+            &kw,
+            None,
+        )
+        .await
+        .expect("healed tethered ship GetRepairQuotes");
+    assert!(extract_ship_damage(&dmg2_rep).abs() < 1e-6);
 
-    // Path 4 (`reconnect_character_in_space_sync`): reconnects against the live actor ball position.
-    let reconnected = crate::sp6_lifecycle::reconnect_character_in_space_sync(&ctx, char_id);
-    assert_eq!(reconnected, Some((sys_id, ship_id, ship_pos)));
+    // Path 4 (`charUnboundMgr.SelectCharacterID`): reconnects against the live actor ball position.
+    ctx.db.release_online_lock(1, 773_001);
+    let mut rec_sess = eve_machonet::SessionState::new(773_002);
+    rec_sess.user_id = Some(1);
+    rec_sess.role = eve_machonet::service_roles::ROLE_PLAYER;
+    ctx.dispatch_rpc(
+        &mut rec_sess,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[eve_proto::PyRep::Integer(char_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SelectCharacterID reconnects character in space");
+    assert_eq!(rec_sess.solar_system_id, Some(sys_id));
+    assert_eq!(rec_sess.ship_id, Some(ship_id));
+    let (_, reconnected_ball) = sys
+        .get_ball_snapshot(ship_id)
+        .await
+        .unwrap()
+        .expect("ship ball remains at ship_pos after reconnect");
+    assert_eq!(reconnected_ball.position, ship_pos);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

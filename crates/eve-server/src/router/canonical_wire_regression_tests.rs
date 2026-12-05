@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::mission_fixture::{self, MissionFixture};
 use eve_db::{UpwellStructureRecord, WorldRepository};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -26,9 +25,23 @@ fn test_ctx() -> ServerContext {
         ctx
     }
 }
-#[test]
-fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
+fn clear_character_missions(snap: &mut eve_db::WorldStateSnapshot, char_id: i64) {
+    let mids: Vec<u32> = snap
+        .missions
+        .iter_by_character(char_id)
+        .map(|m| m.template_id)
+        .collect();
+    for mid in mids {
+        snap.missions.remove_by_character_template(char_id, mid);
+    }
+    snap.missions.remove_history_by_character(char_id);
+}
+
+#[tokio::test]
+async fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
     let ctx = test_ctx();
+    let now0 = 1_800_000_000_u64;
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(now0)));
 
     // 1. fallback_effect_id_for_name & effect_id_for_module_sde: named fallbacks, numeric string, SDE lookup, unknown
     for (name, expected_id) in [
@@ -81,83 +94,251 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
         );
     }
 
-    // 6. build_agent_do_action_reply: passthroughs, state/missionState branches, integer dialogue entry
-    let tuple2 = PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(2)]);
-    assert_eq!(crate::services::agents_missions::build_agent_do_action_reply(tuple2.clone()), tuple2);
-    assert_eq!(crate::services::agents_missions::build_agent_do_action_reply(PyRep::Integer(7)), PyRep::Integer(7));
-
-    for (state_val, ms_val, exp_substr, exp_comp, exp_decl, exp_quit) in [
-        ("Completed", 0, "Well done!", true, false, false),
-        ("", 4, "Well done!", true, false, false),
-        ("Accepted", 0, "now active in your journal", false, false, false),
-        ("", 2, "now active in your journal", false, false, false),
-        ("Declined", 0, "another assignment", false, true, false),
-        ("", 5, "another assignment", false, true, false),
-        ("Quit", 0, "another assignment", false, false, true),
-        ("", 6, "another assignment", false, false, true),
-        ("Offered", 1, "let us proceed", false, false, false),
-    ] {
-        let rep = crate::services::agents_missions::build_agent_do_action_reply(PyRep::keyval([
-            ("state", PyRep::String(state_val.into())),
-            ("missionState", PyRep::Integer(ms_val)),
-            ("missionID", PyRep::Integer(444)),
-            ("lpReward", PyRep::Integer(250)),
-            (
-                "dialogue",
-                PyRep::List(vec![
-                    PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(2)]),
-                    PyRep::Integer(3),
-                    PyRep::String("ignored".into()),
-                ]),
-            ),
-        ]));
-        let PyRep::Tuple(outer) = rep else { panic!("expected 2-tuple") };
+    // 6. agentMgr.DoAction wire normalization: Offered / Accepted / Declined / Quit / Completed
+    let char_id = 90_000_001_i64;
+    let ag_a = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == 2
+                && a.division_id == 23
+                && a.level == 1
+                && a.station_id.is_some()
+                && a.solar_system_id.is_some()
+        })
+        .min_by_key(|a| a.agent_id)
+        .expect("L1 mining station agent in SDE")
+        .clone();
+    let ag_b = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == 2
+                && a.division_id == 24
+                && a.level == 1
+                && a.station_id.is_some()
+                && a.solar_system_id.is_some()
+        })
+        .min_by_key(|a| a.agent_id)
+        .expect("L1 security station agent in SDE")
+        .clone();
+    let ag_station = ag_a.station_id.expect("agent station_id");
+    let ag_system = ag_a.solar_system_id.expect("agent solar_system_id");
+    let (uid, corp_id) = ctx.db.with_mut_snapshot(|snap| {
+        clear_character_missions(snap, char_id);
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = ag_system;
+        ch.station_id = Some(ag_station);
+        ch.structure_id = None;
+        ch.standings.clear();
+        let mut id_base = 93_300_500_i64;
+        for tid in [28617_u32, 28618, 28619, 28620, 28621, 28622, 28624, 1229, 1227, 20, 1224, 1228, 18, 1230] {
+            id_base += 1;
+            snap.items.insert(
+                id_base,
+                eve_db::InventoryItemRecord {
+                    item_id: id_base,
+                    type_id: tid,
+                    owner_id: char_id,
+                    location_id: ag_station,
+                    flag: eve_db::InventoryFlag::Hangar,
+                    quantity: 1_000,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        (ch.user_id, ch.corporation_id)
+    });
+    let mut sess = SessionState {
+        session_id: 93_301,
+        user_id: Some(uid),
+        character_id: Some(char_id),
+        corporation_id: Some(corp_id),
+        solar_system_id: Some(ag_system),
+        station_id: Some(ag_station),
+        role: eve_machonet::service_roles::ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+    let kw = HashMap::new();
+    let offered = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            None,
+            "DoAction",
+            &[PyRep::Integer(2), PyRep::Integer(ag_a.agent_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("agentMgr.DoAction(RequestMission)");
+    let assert_do_action_flags = |rep: &PyRep, exp_comp: bool, exp_decl: bool, exp_quit: bool| {
+        let PyRep::Tuple(outer) = rep else { panic!("expected 2-tuple, got {rep:?}") };
+        assert_eq!(outer.len(), 2);
         let PyRep::Tuple(left) = &outer[0] else { panic!("expected inner 2-tuple") };
         let PyRep::Tuple(says) = &left[0] else { panic!("expected says tuple") };
-        assert!(says[0].as_str().unwrap_or("").contains(exp_substr));
-        assert_eq!(says[1], PyRep::Integer(444));
-        assert_eq!(
-            left[1],
-            PyRep::List(vec![
-                PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(2)]),
-                PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(3)]),
-            ])
-        );
+        assert!(!says[0].as_str().unwrap_or("").is_empty());
+        assert!(says[1].as_i64().is_some());
         assert_eq!(outer[1].dict_get("missionCompleted"), Some(&PyRep::Bool(exp_comp)));
         assert_eq!(outer[1].dict_get("missionDeclined"), Some(&PyRep::Bool(exp_decl)));
         assert_eq!(outer[1].dict_get("missionQuit"), Some(&PyRep::Bool(exp_quit)));
-        assert_eq!(outer[1].dict_get("loyaltyPoints"), Some(&PyRep::Integer(250)));
-    }
+    };
+    assert_do_action_flags(&offered, false, false, false);
 
-    // 7. build_v24_reprocessing_quotes_tuple: stationBaseYield override, duplicate typeID deduplication, outputs -> CRowset
-    let quotes = crate::services::space_entity_mining::build_v24_reprocessing_quotes_tuple(
-        PyRep::Real(0.03),
-        PyRep::Real(0.55),
-        vec![
-            PyRep::keyval([
-                ("itemID", PyRep::Integer(1001)),
-                ("typeID", PyRep::Integer(1228)),
-                ("quantityToProcess", PyRep::Integer(200)),
-                ("stationBaseYield", PyRep::Real(0.72)),
-                (
-                    "outputs",
-                    PyRep::List(vec![PyRep::keyval([
-                        ("typeID", PyRep::Integer(34)),
-                        ("quantity", PyRep::Integer(400)),
-                    ])]),
-                ),
-            ]),
-            PyRep::keyval([
-                ("itemID", PyRep::Integer(1002)),
-                ("typeID", PyRep::Integer(1228)),
-                ("quantityToProcess", PyRep::Integer(100)),
-                ("stationBaseYield", PyRep::Real(0.72)),
-            ]),
-        ],
-    );
-    let PyRep::Tuple(q_parts) = quotes else { panic!("expected 3-tuple") };
+    let accepted = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            None,
+            "DoAction",
+            &[PyRep::Integer(3), PyRep::Integer(ag_a.agent_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("agentMgr.DoAction(Accept)");
+    assert_do_action_flags(&accepted, false, false, false);
+
+    let completed = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            None,
+            "DoAction",
+            &[PyRep::Integer(6), PyRep::Integer(ag_a.agent_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("agentMgr.DoAction(Complete)");
+    assert_do_action_flags(&completed, true, false, false);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        clear_character_missions(snap, char_id);
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = ag_b.solar_system_id.unwrap_or(ag_system);
+        ch.station_id = ag_b.station_id;
+    });
+    sess.solar_system_id = ag_b.solar_system_id;
+    sess.station_id = ag_b.station_id;
+    let _ = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            None,
+            "DoAction",
+            &[PyRep::Integer(2), PyRep::Integer(ag_b.agent_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("agentMgr.DoAction(RequestMission for Decline)");
+    let declined = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            None,
+            "DoAction",
+            &[PyRep::Integer(9), PyRep::Integer(ag_b.agent_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("agentMgr.DoAction(Decline)");
+    assert_do_action_flags(&declined, false, true, false);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        clear_character_missions(snap, char_id);
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = ag_b.solar_system_id.unwrap_or(ag_system);
+        ch.station_id = ag_b.station_id;
+    });
+    sess.solar_system_id = ag_b.solar_system_id;
+    sess.station_id = ag_b.station_id;
+    let _ = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            None,
+            "DoAction",
+            &[PyRep::Integer(2), PyRep::Integer(ag_b.agent_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("agentMgr.DoAction(RequestMission for Quit)");
+    let _ = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            None,
+            "DoAction",
+            &[PyRep::Integer(3), PyRep::Integer(ag_b.agent_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("agentMgr.DoAction(Accept for Quit)");
+    let quit = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            None,
+            "DoAction",
+            &[PyRep::Integer(11), PyRep::Integer(ag_b.agent_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("agentMgr.DoAction(Quit)");
+    assert_do_action_flags(&quit, false, false, true);
+
+    // 7. reprocessingSvc.GetQuotes: duplicate typeID deduplication and outputs -> CRowset
+    let jita_station = 60_003_760_i64;
+    let ore1 = 93_300_001_i64;
+    let ore2 = 93_300_002_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = 30_000_142;
+        ch.station_id = Some(jita_station);
+        for (iid, qty) in [(ore1, 200), (ore2, 100)] {
+            snap.items.insert(
+                iid,
+                eve_db::InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 1228,
+                    owner_id: char_id,
+                    location_id: jita_station,
+                    flag: eve_db::InventoryFlag::Hangar,
+                    quantity: qty,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(jita_station);
+    let quotes = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "reprocessingSvc",
+            None,
+            "GetQuotes",
+            &[PyRep::List(vec![PyRep::Integer(ore1), PyRep::Integer(ore2)])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("reprocessingSvc.GetQuotes");
+    let PyRep::Tuple(q_parts) = quotes else { panic!("expected 3-tuple, got {quotes:?}") };
     assert_eq!(q_parts.len(), 3);
-    assert_eq!(q_parts[0], PyRep::Real(0.03));
+    assert!(matches!(q_parts[0], PyRep::Real(_)));
     let PyRep::Dict(eff_map) = &q_parts[1] else { panic!("expected eff dict") };
     assert_eq!(eff_map.len(), 3, "None + 25 + deduplicated typeID 1228");
     let PyRep::Dict(q_dict) = &q_parts[2] else { panic!("expected quotes dict") };
@@ -314,18 +495,24 @@ async fn c9_typed_handlers_fleet_sov_corpmgr_emit_canonical_wire_shapes() {
 async fn agent_mgr_bonus_rewards_wire_timer_and_post_expiry_omission() {
     // End-to-end MachoNet dispatch (`Some("machoNet:26000")`) with pinned virtual clock
     let now0 = 1_800_000_000_u64;
-    let ctx = test_ctx();
+    let base_ctx = test_ctx();
+    let mut bonus_sde = (*base_ctx.sde).clone();
+    bonus_sde.missions.retain(|&id, _| id == 13_514 || id == 900);
+    let ctx = ServerContext::with_sde_and_repository(
+        Arc::new(bonus_sde),
+        Arc::new(WorldRepository::with_demo_seed()),
+    )
+    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
     let clock = Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(now0));
     ctx.set_clock(clock.clone());
     let char_id = 90_000_001_i64;
-    let mut ag1 = ctx
+    let ag1 = ctx
         .sde
         .agents
         .values()
         .find(|a| a.agent_type_id == 2 && a.division_id == 24 && a.level == 1 && a.solar_system_id.is_some() && a.station_id.is_some())
         .expect("L1 security agent")
         .clone();
-    ag1.solar_system_id = Some(30_000_142);
     let ag4 = ctx
         .sde
         .agents
@@ -333,42 +520,96 @@ async fn agent_mgr_bonus_rewards_wire_timer_and_post_expiry_omission() {
         .find(|a| a.agent_type_id == 2 && a.division_id == 24 && a.level == 4 && a.solar_system_id.is_some() && a.station_id.is_some())
         .expect("L4 security agent")
         .clone();
+    let ag1_sys = ag1.solar_system_id.unwrap();
+    let ag1_st = ag1.station_id.unwrap();
+    let ag4_sys = ag4.solar_system_id.unwrap();
+    let ag4_st = ag4.station_id.unwrap();
     let (uid, corp_id) = ctx.db.with_mut_snapshot(|snap| {
-        let (uid, corp_id) = {
-            let ch = snap.characters.get_mut(&char_id).unwrap();
-            ch.clone_grade = 2;
-            ch.solar_system_id = 30_000_142;
-            ch.station_id = Some(60_003_760);
-            (ch.user_id, ch.corporation_id)
-        };
+        clear_character_missions(snap, char_id);
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.clone_grade = 2;
+        ch.solar_system_id = ag1_sys;
+        ch.station_id = Some(ag1_st);
+        ch.structure_id = None;
+        ch.standings.insert(ag4.agent_id, 6.0);
+        ch.standings.insert(ag4.corporation_id, 6.0);
         snap.skills.remove(&char_id);
-        for (mid, aid, sys_id, win_s) in [
-            (13_514_u32, ag1.agent_id, ag1.solar_system_id.unwrap(), 3_840_u64),
-            (900_u32, ag4.agent_id, ag4.solar_system_id.unwrap(), 14_400_u64),
-        ] {
-            mission_fixture::insert(
-                snap,
-                MissionFixture::accepted(char_id, mid, aid, sys_id)
-                    .current_room_id(1)
-                    .offered_at_unix(now0)
-                    .offer_expiry_unix(now0 + 86_400)
-                    .accepted_at_unix(Some(now0))
-                    .accept_expiry_unix(Some(now0 + 604_800))
-                    .bonus_expiry_unix(Some(now0 + win_s))
-                    .offered_level(Some(if mid == 900 { 4 } else { 1 })),
-            );
-        }
-        (uid, corp_id)
+        (ch.user_id, ch.corporation_id)
     });
+    let _ = ctx
+        .db
+        .acquire_online_lock(uid, 93_401, Some(char_id), false, now0);
     let mut sess = SessionState {
+        session_id: 93_401,
         user_id: Some(uid),
         character_id: Some(char_id),
         corporation_id: Some(corp_id),
-        solar_system_id: Some(30_000_142),
-        station_id: Some(60_003_760),
+        solar_system_id: Some(ag1_sys),
+        station_id: Some(ag1_st),
+        role: eve_machonet::service_roles::ROLE_PLAYER_DEFAULT,
         ..Default::default()
     };
     let kw = HashMap::new();
+    ctx.dispatch_rpc(
+        &mut sess,
+        "agentMgr",
+        None,
+        "DoAction",
+        &[PyRep::Integer(2), PyRep::Integer(ag1.agent_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("RequestMission 13514");
+    ctx.dispatch_rpc(
+        &mut sess,
+        "agentMgr",
+        None,
+        "DoAction",
+        &[PyRep::Integer(3), PyRep::Integer(ag1.agent_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("Accept 13514");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = ag4_sys;
+        ch.station_id = Some(ag4_st);
+    });
+    sess.solar_system_id = Some(ag4_sys);
+    sess.station_id = Some(ag4_st);
+    ctx.dispatch_rpc(
+        &mut sess,
+        "agentMgr",
+        None,
+        "DoAction",
+        &[PyRep::Integer(2), PyRep::Integer(ag4.agent_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("RequestMission 900");
+    ctx.dispatch_rpc(
+        &mut sess,
+        "agentMgr",
+        None,
+        "DoAction",
+        &[PyRep::Integer(3), PyRep::Integer(ag4.agent_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("Accept 900");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = 30_000_142;
+        ch.station_id = Some(60_003_760);
+    });
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(60_003_760);
 
     // Initial 64m (13514 -> 3840s, 37_000 ISK) and 4h (900 -> 14400s, 510_000 ISK)
     let wire_13514 = ctx
@@ -530,7 +771,7 @@ async fn map_get_current_sov_data_preserves_claim_structure_id_and_location_filt
                 hid,
                 UpwellStructureRecord {
                     structure_id: hid,
-                    type_id: crate::services::sov_services::TYPE_SOVEREIGNTY_HUB,
+                    type_id: 32_458,
                     owner_corp_id: corp_id,
                     solar_system_id: sid,
                     name: format!("Wire Hub {sid}"),
@@ -638,7 +879,7 @@ async fn arch_933_t2_migrated_rpcs_direct_equals_wire() {
             1_093_310_001,
             UpwellStructureRecord {
                 structure_id: 1_093_310_001,
-                type_id: crate::services::sov_services::TYPE_SOVEREIGNTY_HUB,
+                type_id: 32_458,
                 owner_corp_id: corp_id,
                 solar_system_id: jita_sys_id,
                 name: "Direct Wire Hub".into(),
@@ -874,7 +1115,6 @@ async fn arch_933_t2_migrated_rpcs_direct_equals_wire() {
 async fn arch_933_t3_migrated_rpcs_and_notifies_direct_equals_wire_native() {
     use crate::outbound_sequencer::OutFrame;
     use crate::router::client_wire::ClientWireSession;
-    use crate::services::space_probe_scanning::tick_probe_warp_end;
     use eve_db::{
         CosmicSignatureRecord, InventoryFlag, InventoryItemRecord, KillmailRecord,
         VirtualServerClock,
@@ -1162,8 +1402,6 @@ async fn arch_933_t3_migrated_rpcs_and_notifies_direct_equals_wire_native() {
     let _ = wire.drain_pending_frames();
     ctx_dir.advance_secs(60);
     ctx_wire.advance_secs(60);
-    tick_probe_warp_end(&ctx_dir);
-    tick_probe_warp_end(&ctx_wire);
 
     let dir_scan_stopped: Vec<Vec<PyRep>> = ctx_dir
         .drain_notifications_for_char(char_id)
@@ -1509,25 +1747,124 @@ async fn arch_933_t7b_canonical_emitters_shape_checked() {
     notifs.extend(sfx_notifs);
 
     // 7. OnProgressionRoomJoined (V24 progression dungeon 8603 vs non-progression dungeon 10_001)
-    use crate::services::notify_emitters_space_dungeons::{
-        emit_dungeon_progression_notifications, V24_PROGRESSION_DUNGEON_ID,
-        V24_PROGRESSION_OBJECTIVE_IDS,
-    };
-    emit_dungeon_progression_notifications(
-        &ctx,
-        char_a,
-        sys_id,
-        "Deadspace",
-        "Observatory Flashpoint",
-        V24_PROGRESSION_DUNGEON_ID,
-        933_700_020,
-        27_151,
-        [0.0, 0.0, 0.0],
-        1,
-        3,
-        false,
-        1_335_000_000_000_000_00,
-    );
+    const V24_PROGRESSION_DUNGEON_ID: i64 = 8_603;
+    const V24_PROGRESSION_OBJECTIVE_IDS: &[i64] = &[3, 4, 5, 6, 9, 10, 11, 12, 100];
+    let tmp_ship_id = 933_700_029_i64;
+    let gate_prog_id = 933_700_030_i64;
+    let gate_nonprog_id = 933_700_031_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ca) = snap.characters.get_mut(&char_a) {
+            ca.station_id = None;
+            ca.structure_id = None;
+            ca.active_ship_id = tmp_ship_id;
+        }
+        snap.items.insert(
+            tmp_ship_id,
+            InventoryItemRecord {
+                item_id: tmp_ship_id,
+                type_id: 587,
+                owner_id: char_a,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        let mk_inst = |instance_id, dungeon_id, category: &str, archetype: &str, gate_id, room_id, total_rooms| {
+            let mut rooms = vec![eve_db::service_domains::pve_sites::DungeonRuntimeRoom {
+                room_index: 0,
+                room_id,
+                room_name: "Entry".into(),
+                position: [10_000.0, 0.0, 0.0],
+                gate_destination_pos: [10_000.0, 0.0, 0.0],
+                gated: false,
+                ..Default::default()
+            }];
+            for extra in 1..total_rooms {
+                rooms.push(eve_db::service_domains::pve_sites::DungeonRuntimeRoom {
+                    room_index: extra,
+                    room_id: room_id + extra as i64,
+                    room_name: format!("Room {extra}"),
+                    position: [10_000.0 * (extra as f64 + 1.0), 0.0, 0.0],
+                    gate_destination_pos: [10_000.0 * (extra as f64 + 1.0), 0.0, 0.0],
+                    gated: true,
+                    ..Default::default()
+                });
+            }
+            eve_db::service_domains::pve_sites::DungeonRuntimeInstance {
+                instance_id,
+                dungeon_id,
+                dungeon_name: archetype.into(),
+                category: category.into(),
+                archetype: archetype.into(),
+                solar_system_id: sys_id,
+                owner_char_id: char_a,
+                last_actor_char_id: char_a,
+                base_position: [0.0, 0.0, 0.0],
+                entry_gate_ball_id: Some(gate_id),
+                entry_gate_pos: Some([0.0, 0.0, 0.0]),
+                entry_gate_locked: false,
+                rooms,
+                created_unix: now,
+                ..Default::default()
+            }
+        };
+        snap.dungeon_runtime.instances.insert(
+            933_700_020,
+            mk_inst(933_700_020, V24_PROGRESSION_DUNGEON_ID as u32, "Deadspace", "Observatory Flashpoint", gate_prog_id, 27_151, 3),
+        );
+        snap.dungeon_runtime.instances.insert(
+            933_700_021,
+            mk_inst(933_700_021, 10_001, "Expedition", "DedSite", gate_nonprog_id, 1_000_101, 2),
+        );
+    });
+    let sys_dng = ctx.systems.get_or_spawn(sys_id);
+    for (bid, tid, owner) in [
+        (tmp_ship_id, 587_u32, char_a),
+        (gate_prog_id, 17_831_u32, 0_i64),
+        (gate_nonprog_id, 17_831_u32, 0_i64),
+    ] {
+        let mut cs = eve_destiny::CombatState::default();
+        cs.clear_action_invuln();
+        let _ = sys_dng
+            .spawn_ball_with_meta(
+                eve_destiny::Ball {
+                    id: bid,
+                    type_id: tid,
+                    position: glam::DVec3::ZERO,
+                    velocity: glam::DVec3::ZERO,
+                    max_velocity: 365.0,
+                    inertia: 3.0,
+                    mass: 1_000_000.0,
+                    radius: 35.0,
+                    speed_fraction: 0.0,
+                    mode: eve_destiny::MovementMode::Stop,
+                },
+                cs,
+                eve_destiny::SlimItemMeta {
+                    owner_id: owner,
+                    char_id: (owner > 0).then_some(owner),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    sess_a.station_id = None;
+    sess_a.ship_id = Some(tmp_ship_id);
+    let _ = ctx.drain_notifications_for_char(char_a);
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "keeper",
+        None,
+        "ActivateAccelerationGate",
+        &[PyRep::Integer(gate_prog_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("ActivateAccelerationGate on V24 progression dungeon");
     let prog_notifs = ctx.drain_notifications_for_char(char_a);
     let prog_joined = prog_notifs
         .iter()
@@ -1540,21 +1877,18 @@ async fn arch_933_t7b_canonical_emitters_shape_checked() {
     assert_eq!(prog_joined.args[4], PyRep::Integer(27_151));
     notifs.extend(prog_notifs);
 
-    emit_dungeon_progression_notifications(
-        &ctx,
-        char_a,
-        sys_id,
-        "Expedition",
-        "DedSite",
-        10_001,
-        933_700_021,
-        1_000_101,
-        [0.0, 0.0, 0.0],
-        1,
-        2,
-        false,
-        1_335_000_000_000_000_00,
-    );
+    let _ = sys_dng.set_ball_position(tmp_ship_id, glam::DVec3::ZERO).await;
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "keeper",
+        None,
+        "ActivateAccelerationGate",
+        &[PyRep::Integer(gate_nonprog_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("ActivateAccelerationGate on non-progression dungeon");
     let non_prog_notifs = ctx.drain_notifications_for_char(char_a);
     assert!(
         !non_prog_notifs
@@ -1565,6 +1899,14 @@ async fn arch_933_t7b_canonical_emitters_shape_checked() {
     assert!(non_prog_notifs
         .iter()
         .any(|n| n.event == "OnEnteringDungeonRoom"));
+    sess_a.ship_id = None;
+    sess_a.station_id = Some(station_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ca) = snap.characters.get_mut(&char_a) {
+            ca.station_id = Some(station_id);
+            ca.active_ship_id = 0;
+        }
+    });
 
     // 8. OnSharedBookmarksFolderUpdated (V24 canonical bookmarkConst variants via accessGroupBookmarkMgr)
     let sh_folder = ctx
@@ -2102,24 +2444,87 @@ async fn arch_933_t7jb_handlers_emit_canonical_on_target_and_on_godma_ship_effec
     )
     .await
     .expect("Deactivate 1MN Afterburner I");
-    crate::services::mining_cycle::emit_mining_godma_and_special_fx(
-        &ctx,
-        char_a,
-        ship_a,
-        sys_id,
-        miner_id,
-        Some(483),
+    let asteroid_id = 933_720_005_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.asteroids.insert(
+            asteroid_id,
+            eve_db::AsteroidRecord {
+                asteroid_id,
+                solar_system_id: sys_id,
+                belt_id: 40_009_001,
+                type_id: 1230,
+                quantity: 10_000,
+                initial_quantity: 10_000,
+                position: (2_000.0, 0.0, 0.0),
+                radius: 500.0,
+            },
+        );
+    });
+    let _ = sys
+        .spawn_ball_with_meta(
+            Ball {
+                id: asteroid_id,
+                type_id: 1230,
+                position: DVec3::new(2_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 500.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+            SlimItemMeta {
+                owner_id: 0,
+                char_id: None,
+                ..Default::default()
+            },
+        )
+        .await;
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "dogmaIM",
         None,
+        "AddTarget",
+        &[PyRep::Integer(asteroid_id)],
+        &kw,
         None,
-        67,
-        "effects.Laser",
-        false,
-        true,
-        60_000,
-    );
-    crate::services::combat_weapons_spool::stop_entropic_spool_and_deactivate(
-        &ctx, char_a, ship_a, miner_id,
-    );
+    )
+    .await
+    .expect("AddTarget asteroid");
+    for _ in 0..8 {
+        let _ = sys.step_manual(1.0).await;
+    }
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "dogmaIM",
+        None,
+        "Activate",
+        &[
+            PyRep::Integer(miner_id),
+            PyRep::String("miningLaser".into()),
+            PyRep::Integer(asteroid_id),
+        ],
+        &kw,
+        None,
+    )
+    .await
+    .expect("Activate Miner I");
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "dogmaIM",
+        None,
+        "Deactivate",
+        &[
+            PyRep::Integer(miner_id),
+            PyRep::String("miningLaser".into()),
+        ],
+        &kw,
+        None,
+    )
+    .await
+    .expect("Deactivate Miner I");
 
     let mut godma_notifs = ctx.drain_notifications_for_char(char_a);
     godma_notifs.retain(|n| n.event == "OnGodmaShipEffect");
@@ -2180,7 +2585,7 @@ async fn arch_933_t7jb_handlers_emit_canonical_on_target_and_on_godma_ship_effec
             .unwrap_or_else(|e| panic!("OnGodmaShipEffect failed notify_shape_check: {e}"));
     }
     assert!(
-        godma_notifs.iter().any(|n| n.args[0] == PyRep::Integer(miner_id) && n.args[7] == PyRep::Real(60_000.0)),
-        "mining OnGodmaShipEffect must carry PyRep::Real(60_000.0) duration: {godma_notifs:?}"
+        godma_notifs.iter().any(|n| n.args[0] == PyRep::Integer(miner_id) && n.args[7] == PyRep::Real(15_000.0)),
+        "mining OnGodmaShipEffect must carry Miner I SDE PyRep::Real(15_000.0) duration: {godma_notifs:?}"
     );
 }

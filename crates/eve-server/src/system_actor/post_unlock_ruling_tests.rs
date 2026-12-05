@@ -2,7 +2,7 @@
 
 use super::{NaniteRepairTickDbOp, PostUnlockIntent, PostUnlockMsg, PostUnlockOps, PostUnlockWorkItem};
 use crate::router::ServerContext;
-use crate::system_actor::{ActiveModuleCycle, ActiveNaniteRepair, SystemHandle, TryRepairCombatOutcome};
+use crate::system_actor::{cycles, ActiveModuleCycle, ActiveNaniteRepair, SystemHandle, TryRepairCombatOutcome};
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_sde::SdeRegistry;
@@ -13,7 +13,63 @@ use std::time::Duration;
 
 const SYS_ID: u32 = 30_000_142;
 const CHAR_ID: i64 = 90_000_001;
+const TYPE_MOBILE_OBSERVATORY: u32 = 58_904;
+const GROUP_MOBILE_MICRO_JUMP_UNIT: u32 = 1_276;
+const MMJU_SPOOL_SECS_U64: u64 = 12;
+const FACTION_GURISTAS: i64 = 500_010;
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+
+#[allow(clippy::too_many_arguments)]
+fn seed_mobile_deployable(
+    ctx: &ServerContext,
+    item_id: i64,
+    type_id: u32,
+    group_id: u32,
+    owner_id: i64,
+    solar_system_id: u32,
+    anchor_duration_secs: u64,
+    position: DVec3,
+) {
+    let now_unix = ctx.now_unix();
+    let lifetime_secs = match group_id {
+        crate::router::binding::binding_helpers::GROUP_MOBILE_DEPOT => 30 * 86_400,
+        GROUP_MOBILE_MICRO_JUMP_UNIT => anchor_duration_secs.saturating_add(2 * 86_400),
+        crate::system_actor::deployables_actor_ops::GROUP_MOBILE_OBSERVATORY => {
+            anchor_duration_secs.saturating_add(7_200)
+        }
+        _ => 2 * 86_400,
+    };
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.deployable_state.damaged_items.remove(&item_id);
+        snap.deployable_state.observatory_pings_done.remove(&item_id);
+        snap.deployable_state.siphon_last_cycle_unix.remove(&item_id);
+        let deployed_fleet_id = snap
+            .fleets
+            .values()
+            .find(|f| f.members.contains(&owner_id))
+            .map(|f| f.fleet_id);
+        snap.deployable_state.deployables.insert(
+            item_id,
+            eve_db::MobileDeployableRecord {
+                item_id,
+                type_id,
+                group_id,
+                owner_id,
+                solar_system_id,
+                anchor_start_unix: now_unix,
+                anchor_duration_secs,
+                anchor_completed: false,
+                is_unanchored: false,
+                expires_at_unix: now_unix.saturating_add(lifetime_secs),
+                last_interaction_unix: now_unix,
+                reinforced_until_unix: None,
+                last_ping_unix: None,
+                position: position.to_array(),
+                deployed_fleet_id,
+            },
+        );
+    });
+}
 
 fn test_ctx() -> ServerContext {
     if let Some(sde) = SHARED_SDE.get() { ServerContext::with_sde_and_repository(Arc::clone(sde), Arc::new(WorldRepository::with_demo_seed())).with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED) }
@@ -452,23 +508,31 @@ async fn bf_1170_set_combat_state_checks_expected_system() {
 /// `BF-1170-1A-REV-01`: `InitiateModuleRepairMany` waits behind in-flight `NaniteRepairTick`/`NaniteRepairCancel`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bf_1170_rev01_initiate_module_repair_many_waits_behind_in_flight_nanite() {
-    use crate::services::inventory_fitting::fitting_dogma_ops::handle_dogma_ops;
     use eve_proto::PyRep;
     let (ship_id, mod_id, paste_id) = (778_208_001_i64, 778_208_002_i64, 778_208_003_i64);
     let (ctx, sys) = boot_ship(ship_id, &[(mod_id, 2048, InventoryFlag::LoSlot0, 20.0)], Some((paste_id, 10)), None).await;
-    let call_repair = || { let (c, mut s) = (ctx.clone(), mk_sess(&ctx.db, ship_id)); tokio::spawn(async move { handle_dogma_ops(&c, &mut s, None, "dogmaIM", "InitiateModuleRepairMany", &[PyRep::List(vec![PyRep::Integer(mod_id)])], &HashMap::new()).await }) };
+    let uid = ctx.db.with_snapshot(|s| s.characters.get(&CHAR_ID).map(|c| c.user_id).unwrap_or(1));
+    let _ = ctx.db.acquire_online_lock(uid, 778_208, Some(CHAR_ID), false, ctx.now_unix());
+    let call_repair = || {
+        let (c, mut s) = (ctx.clone(), mk_sess(&ctx.db, ship_id));
+        s.session_id = 778_208;
+        s.role = eve_machonet::service_roles::ROLE_PLAYER;
+        tokio::spawn(async move {
+            c.dispatch_rpc(&mut s, "dogmaIM", None, "InitiateModuleRepairMany", &[PyRep::List(vec![PyRep::Integer(mod_id)])], &HashMap::new(), None).await
+        })
+    };
     let held1 = hold_db_writer(&ctx.db);
     send_intent(&sys, &ctx, tick_op(ship_id, mod_id, 0, 20.0, 2, 0.0, true), false);
     let rpc1 = call_repair(); tokio::time::sleep(Duration::from_millis(25)).await; assert!(!rpc1.is_finished());
     release_writer(held1);
-    assert_eq!(rpc1.await.unwrap().unwrap().unwrap_err().code, "NoDamagedModulesToRepair");
+    assert_eq!(rpc1.await.unwrap().unwrap_err().code, "NoDamagedModulesToRepair");
 
     ctx.db.with_mut_snapshot(|s| { s.items.get_mut(&mod_id).unwrap().dynamic_attributes.insert(eve_sde::attr_ids::DAMAGE, 30.0); s.items.get_mut(&paste_id).unwrap().quantity = 4; s.sp6_lifecycle.nanite_paste_shortfall.insert((ship_id, mod_id), 2); });
     let held2 = hold_db_writer(&ctx.db);
     send_intent(&sys, &ctx, cancel_op(ship_id, mod_id, 15.0, true, 5), false);
     let rpc2 = call_repair(); tokio::time::sleep(Duration::from_millis(25)).await; assert!(!rpc2.is_finished());
     release_writer(held2);
-    assert!(matches!(rpc2.await.unwrap().unwrap().unwrap(), PyRep::Tuple(ref p) if p.first() == Some(&PyRep::List(vec![PyRep::Integer(mod_id)]))) && paste_qty(&ctx.db, ship_id) == 6);
+    assert!(matches!(rpc2.await.unwrap().unwrap(), PyRep::Tuple(ref p) if p.first() == Some(&PyRep::List(vec![PyRep::Integer(mod_id)]))) && paste_qty(&ctx.db, ship_id) == 6);
 
     sys.cancel_ship_nanite_repairs_sync(ship_id, false);
     ctx.db.with_mut_snapshot(|s| { s.items.get_mut(&mod_id).unwrap().dynamic_attributes.insert(eve_sde::attr_ids::DAMAGE, 30.0); });
@@ -476,7 +540,7 @@ async fn bf_1170_rev01_initiate_module_repair_many_waits_behind_in_flight_nanite
     send_intent(&sys, &ctx, cancel_op(ship_id, mod_id, 15.0, false, 0), false);
     let rpc3 = call_repair(); tokio::time::sleep(Duration::from_millis(25)).await; assert!(!rpc3.is_finished());
     release_writer(held3);
-    assert!(matches!(rpc3.await.unwrap().unwrap().unwrap(), PyRep::Tuple(ref p) if p.first() == Some(&PyRep::List(vec![PyRep::Integer(mod_id)]))));
+    assert!(matches!(rpc3.await.unwrap().unwrap(), PyRep::Tuple(ref p) if p.first() == Some(&PyRep::List(vec![PyRep::Integer(mod_id)]))));
     assert_eq!(
         sys.test_with_actor_state_async(move |st| {
             st.active_nanite_repairs.iter().find(|r| r.module_id == mod_id).map(|r| r.initial_damage_hp)
@@ -875,12 +939,9 @@ async fn bf_1170_r10_01_dispatch_write_barrier_protects_deactivate_overload_stan
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
     use crate::router::binding::binding_helpers::GROUP_MOBILE_DEPOT;
-    use crate::services::mobile_deployables::{
-        handle_ball_damage_in_actor_collecting, register_mobile_deployable,
-        step_mobile_deployables_in_actor_collecting,
-    };
-    use crate::services::mobile_deployables_ext::{
-        step_ext_deployables_in_actor_collecting, GROUP_MOBILE_OBSERVATORY, TYPE_MOBILE_OBSERVATORY,
+    use crate::system_actor::deployables_actor_ops::{
+        step_ext_deployables_in_actor_collecting, step_mobile_deployables_in_actor_collecting,
+        GROUP_MOBILE_OBSERVATORY,
     };
     use crate::system_actor::tactical_ballpark_helpers::{
         apply_overheat_rack_and_damage_on_cycle_collecting, step_rack_heat_per_tick_collecting,
@@ -927,8 +988,8 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
         snap.items.insert(cloak_mod, make_item(cloak_mod, 11578, CHAR_ID, cloak_ship, InventoryFlag::HiSlot0, 1));
         snap.module_active_states.insert(cloak_mod);
     });
-    register_mobile_deployable(&ctx, depot_id, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(1_000.0, 0.0, 0.0));
-    register_mobile_deployable(&ctx, obs_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::new(2_000.0, 0.0, 0.0));
+    seed_mobile_deployable(&ctx, depot_id, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(1_000.0, 0.0, 0.0));
+    seed_mobile_deployable(&ctx, obs_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::new(2_000.0, 0.0, 0.0));
     sys.spawn_ball_with_combat(make_ball(depot_id, 33474, DVec3::new(1_000.0, 0.0, 0.0)), make_combat_state(0.0, 0.0, 100.0, 0.0)).await.unwrap();
     let mut cloak_cs = make_combat_state(100.0, 100.0, 100.0, 100.0);
     cloak_cs.is_cloaked = true;
@@ -963,8 +1024,26 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
                 apply_overheat_rack_and_damage_on_cycle_collecting(&cyc, &mut st.ship_rack_heat, &st.sde_opt, &st.db_opt, &rng, &mut burned_out, &mut burned_others, Some(&mut local_heat), Some(&st.post_unlock_shadows.rack_heat_pending), &mut ops);
                 if burned_out { break; }
             }
-            let dmg = handle_ball_damage_in_actor_collecting(&st.db_opt, &st.sde_opt, SYS_ID, depot_id, eve_destiny::DamageVector::new(10_000.0, 0.0, 0.0, 0.0), bp, now + 100, Some((&mut st.post_unlock_shadows.depot_reinforced_until, next_seq)), &mut ops);
-            assert!(dmg.is_some_and(|(_, destroyed, _)| destroyed));
+            let mut rah_dmg = HashMap::new();
+            let mut pending_actions = Vec::new();
+            let mut destroyed_balls = Vec::new();
+            cycles::apply_resolved_weapon_damage(
+                ship_id,
+                Some(CHAR_ID),
+                484,
+                depot_id,
+                eve_destiny::DamageVector::new(10_000.0, 0.0, 0.0, 0.0),
+                bp,
+                &mut rah_dmg,
+                &st.sde_opt,
+                &st.db_opt,
+                &mut pending_actions,
+                &mut destroyed_balls,
+                None,
+                Some((&mut st.post_unlock_shadows.depot_reinforced_until, next_seq)),
+                &mut ops,
+            );
+            assert!(destroyed_balls.iter().any(|&(id, _)| id == depot_id));
             step_mobile_deployables_in_actor_collecting(bp, &mut st.active_module_cycles, &rng_c, Some(&sde_c), st.db_opt.as_ref(), Some(&rng_c), SYS_ID, 1.0, now + 5_000, Some((&mut st.post_unlock_shadows.mmju_spool_fired_at, next_seq)), Some((&mut st.post_unlock_shadows.observatory_pings_done, next_seq)), &mut ops);
             step_ext_deployables_in_actor_collecting(bp, Some(&mut st.active_module_cycles), &sde_c, &db_c, Some(&rng_c), SYS_ID, now + 5_000, Some((&mut st.post_unlock_shadows.mmju_spool_fired_at, next_seq)), Some((&mut st.post_unlock_shadows.observatory_pings_done, next_seq)), &mut ops);
             (ops, burned_out)
@@ -1007,12 +1086,16 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
 /// and Insurgency FOB damage emit zero DB writes during actor execution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_zero_db_writes_under_actor_locks_abyssal_bosonic_arena_insurgency() {
+    // Unavoidable without editing production files (`services/doomsday_aoe_ops.rs:17` has a #[cfg(test)] re-export shim with only this test caller).
     use crate::services::doomsday_aoe_ops::step_bosonic_doomsday_in_ballpark_collecting;
-    use crate::services::fw_gameplay::fw_gameplay_insurgency::handle_fob_ball_damage_in_actor_collecting;
-    use crate::services::insurgency_services::{FACTION_GURISTAS, PIRATE_STRONGHOLD_GURISTAS_TYPE};
-    use crate::services::pve_abyssal_pylons::step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting;
-    use crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_in_ballpark_collecting;
-    use crate::services::pvp_filament_arena::step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting;
+    use crate::system_actor::cycles_tackle::cycles_runtime_ops::{
+        handle_fob_ball_damage_in_actor_collecting, PIRATE_STRONGHOLD_GURISTAS_TYPE,
+    };
+    use crate::system_actor::space_hazard_actor_ops::{
+        on_abyssal_room_npc_destroyed_in_ballpark_collecting,
+        step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting,
+        step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting,
+    };
     use eve_db::{
         AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind, PersistedInsurgencyCampaign,
         PersistedSuperweaponCycle, PersistedWarpSuppression, PvpArenaMatchInstance,
@@ -1176,15 +1259,14 @@ async fn track_1d_zero_db_writes_under_actor_locks_abyssal_bosonic_arena_insurge
 /// lock acquisitions, or external service stepping; DB catches up cleanly once writer is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_writer_held_1500ms_does_not_block_actor_ticks_for_external_services() {
-    use crate::services::mobile_deployables::{register_mobile_deployable, GROUP_MOBILE_OBSERVATORY};
-    use crate::services::mobile_deployables_ext::TYPE_MOBILE_OBSERVATORY;
+    use crate::system_actor::deployables_actor_ops::GROUP_MOBILE_OBSERVATORY;
 
     let (ship_id, mod_hi, obs_id) = (779_300_001_i64, 779_300_101, 779_300_201);
     let (ctx, sys) = boot_ship(ship_id, &[(mod_hi, 484, InventoryFlag::HiSlot0, 0.0)], None, Some(make_combat_state(100.0, 100.0, 100.0, 100.0))).await;
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(obs_id, make_item(obs_id, TYPE_MOBILE_OBSERVATORY, CHAR_ID, i64::from(SYS_ID), InventoryFlag::None, 1));
     });
-    register_mobile_deployable(&ctx, obs_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::ZERO);
+    seed_mobile_deployable(&ctx, obs_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::ZERO);
     sys.spawn_ball(make_ball(obs_id, TYPE_MOBILE_OBSERVATORY, DVec3::ZERO)).await.unwrap();
     sys.test_with_actor_state_mut_async(move |st| {
         st.active_module_cycles.push(ActiveModuleCycle {
@@ -1226,13 +1308,13 @@ async fn track_1d_writer_held_1500ms_does_not_block_actor_ticks_for_external_ser
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf01_bf02_multi_hit_held_writer_depot_reinforce_and_fob_state() {
     use crate::router::binding::binding_helpers::GROUP_MOBILE_DEPOT;
+    // Unavoidable without editing production files (`services/fw_gameplay_insurgency.rs:27` has #[cfg(test)] re-export shims with only this test caller).
     use crate::services::fw_gameplay::fw_gameplay_insurgency::{
         apply_fob_ball_damage_in_snap, FobBallDamageDbOp,
     };
-    use crate::services::insurgency_services::{FACTION_GURISTAS, PIRATE_STRONGHOLD_GURISTAS_TYPE};
-    use crate::services::mobile_deployables::{
-        apply_mobile_deployable_in_snap, handle_ball_damage_in_actor_collecting,
-        register_mobile_deployable, MobileDeployableDbOp,
+    use crate::system_actor::cycles_tackle::cycles_runtime_ops::PIRATE_STRONGHOLD_GURISTAS_TYPE;
+    use crate::system_actor::deployables_actor_ops::{
+        apply_mobile_deployable_in_snap, MobileDeployableDbOp,
     };
     use eve_db::{PersistedInsurgencyCampaign, UpwellStructureRecord};
     use eve_destiny::DamageVector;
@@ -1289,8 +1371,8 @@ async fn track_1d_bf01_bf02_multi_hit_held_writer_depot_reinforce_and_fob_state(
         });
     });
 
-    register_mobile_deployable(&ctx, depot1, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(1_000.0, 0.0, 0.0));
-    register_mobile_deployable(&ctx, depot2, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(2_000.0, 0.0, 0.0));
+    seed_mobile_deployable(&ctx, depot1, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(1_000.0, 0.0, 0.0));
+    seed_mobile_deployable(&ctx, depot2, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(2_000.0, 0.0, 0.0));
     ctx.db.with_mut_snapshot(|snap| {
         for did in [depot1, depot2] {
             let rec = snap.deployable_state.deployables.get_mut(&did).unwrap();
@@ -1332,10 +1414,45 @@ async fn track_1d_bf01_bf02_multi_hit_held_writer_depot_reinforce_and_fob_state(
     sys.test_with_ballpark_and_state_mut_async(move |bp, st| {
         let seq = st.next_post_unlock_seq.saturating_add(1);
         let mut same_ops = PostUnlockOps::default();
-        let r1 = handle_ball_damage_in_actor_collecting(&st.db_opt, &st.sde_opt, SYS_ID, depot2, DamageVector::new(2_000.0, 0.0, 0.0, 0.0), bp, now, Some((&mut st.post_unlock_shadows.depot_reinforced_until, seq)), &mut same_ops);
-        assert!(r1.is_some_and(|(a, d, _)| a > 700.0 && !d));
-        let r2 = handle_ball_damage_in_actor_collecting(&st.db_opt, &st.sde_opt, SYS_ID, depot2, DamageVector::new(50_000.0, 0.0, 0.0, 0.0), bp, now, Some((&mut st.post_unlock_shadows.depot_reinforced_until, seq)), &mut same_ops);
-        assert!(r2.is_some_and(|(a, d, _)| a == 0.0 && !d));
+        let mut rah_dmg = HashMap::new();
+        let mut pending_actions = Vec::new();
+        let mut destroyed_balls = Vec::new();
+        cycles::apply_resolved_weapon_damage(
+            779_300_001,
+            Some(CHAR_ID),
+            484,
+            depot2,
+            DamageVector::new(2_000.0, 0.0, 0.0, 0.0),
+            bp,
+            &mut rah_dmg,
+            &st.sde_opt,
+            &st.db_opt,
+            &mut pending_actions,
+            &mut destroyed_balls,
+            None,
+            Some((&mut st.post_unlock_shadows.depot_reinforced_until, seq)),
+            &mut same_ops,
+        );
+        let cs_mid = bp.combat_states.get(&depot2).expect("depot2 combat state after hit 1");
+        assert!(cs_mid.shield_hp < 1_000.0 && (cs_mid.shield_hp - 250.0).abs() < 1e-6 && destroyed_balls.is_empty());
+        cycles::apply_resolved_weapon_damage(
+            779_300_001,
+            Some(CHAR_ID),
+            484,
+            depot2,
+            DamageVector::new(50_000.0, 0.0, 0.0, 0.0),
+            bp,
+            &mut rah_dmg,
+            &st.sde_opt,
+            &st.db_opt,
+            &mut pending_actions,
+            &mut destroyed_balls,
+            None,
+            Some((&mut st.post_unlock_shadows.depot_reinforced_until, seq)),
+            &mut same_ops,
+        );
+        let cs_after = bp.combat_states.get(&depot2).expect("depot2 combat state after hit 2");
+        assert!((cs_after.shield_hp - 250.0).abs() < 1e-6 && cs_after.armor_hp == 1_000.0 && destroyed_balls.is_empty());
         assert_eq!(same_ops.intents.len(), 1, "same-tick follow-up hit must not queue DepotDestroyed");
     })
     .await;
@@ -1524,8 +1641,8 @@ async fn track_1d_bf03_cross_tick_overheat_burnout_and_external_rack_reset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf04_post_commit_no_drop_static_loot_and_noncombat_corpse() {
     use crate::router::binding::binding_helpers::GROUP_MOBILE_DEPOT;
-    use crate::services::mobile_deployables::{register_mobile_deployable, MobileDeployableDbOp};
-    use crate::services::pve_abyssal_pylons::AbyssalPylonsDbOp;
+    use crate::system_actor::deployables_actor_ops::MobileDeployableDbOp;
+    use crate::system_actor::space_hazard_actor_ops::AbyssalPylonsDbOp;
 
     const N_DEPOTS: i64 = 265;
     let ctx = test_ctx();
@@ -1546,7 +1663,7 @@ async fn track_1d_bf04_post_commit_no_drop_static_loot_and_noncombat_corpse() {
         }
     });
     for i in 0..N_DEPOTS {
-        register_mobile_deployable(&ctx, base_depot + i, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(1_000.0 + (i as f64) * 10.0, 0.0, 0.0));
+        seed_mobile_deployable(&ctx, base_depot + i, 33474, GROUP_MOBILE_DEPOT, CHAR_ID, SYS_ID, 0, DVec3::new(1_000.0 + (i as f64) * 10.0, 0.0, 0.0));
     }
     ctx.db.with_mut_snapshot(|snap| {
         for i in 0..N_DEPOTS {
@@ -1558,7 +1675,7 @@ async fn track_1d_bf04_post_commit_no_drop_static_loot_and_noncombat_corpse() {
 
     let max_id_before = ctx.db.with_snapshot(|s| s.next_entity_id);
     let sys = ctx.systems.get_or_spawn(SYS_ID);
-    // Production `handle_ball_damage_in_actor_collecting` removes destroyed depot/pod balls in-actor
+    // Production `apply_resolved_weapon_damage` removes destroyed depot/pod balls in-actor
     // before enqueueing `DepotDestroyed` / `PodBoundaryDestroyed` post-unlock ops.
     sys.test_with_ballpark_mut_async(move |bp| {
         for i in 0..N_DEPOTS {
@@ -1629,7 +1746,7 @@ async fn track_1d_bf04_post_commit_no_drop_static_loot_and_noncombat_corpse() {
 /// while `db.writer` is held must reset tick streaks and clear stale DB clouds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf05_tombstone_shadows_and_empty_cloud_despawn() {
-    use crate::services::pve_abyssal_hazards::TACHYON_CLOUD_TYPE_ID;
+    use crate::system_actor::space_hazard_actor_ops::TACHYON_CLOUD_TYPE_ID;
     use eve_db::{AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind, PvpArenaMatchInstance};
     use std::collections::HashSet;
 
@@ -1739,12 +1856,7 @@ async fn track_1d_bf05_tombstone_shadows_and_empty_cloud_despawn() {
 /// assigns nonzero `work_seq`, blocks double MMJU fire under held DB writer, and prunes `mmju_spool_fired_at`.
 #[tokio::test(flavor = "current_thread")]
 async fn track_1d_bf05_current_thread_mmju_prune() {
-    use crate::services::mobile_deployables::{
-        register_mobile_deployable, GROUP_MOBILE_MICRO_JUMP_UNIT,
-    };
-    use crate::services::mobile_deployables_ext::{
-        step_ext_deployables_in_actor_collecting, MMJU_SPOOL_SECS_U64,
-    };
+    use crate::system_actor::deployables_actor_ops::step_ext_deployables_in_actor_collecting;
     use eve_db::MmjuSpoolEntry;
 
     let (ship_id, mmju_id, char_id2, ship_id2, mmju_id2) = (779_500_101_i64, 779_500_102_i64, CHAR_ID + 1, 779_500_103_i64, 779_500_104_i64);
@@ -1762,8 +1874,8 @@ async fn track_1d_bf05_current_thread_mmju_prune() {
         snap.items.insert(mmju_id2, make_item(mmju_id2, 33591, char_id2, i64::from(SYS_ID), InventoryFlag::None, 1));
         snap.item_positions.insert(mmju_id2, [500.0, 0.0, 0.0]);
     });
-    register_mobile_deployable(&ctx, mmju_id, 33591, GROUP_MOBILE_MICRO_JUMP_UNIT, CHAR_ID, SYS_ID, 0, DVec3::new(500.0, 0.0, 0.0));
-    register_mobile_deployable(&ctx, mmju_id2, 33591, GROUP_MOBILE_MICRO_JUMP_UNIT, char_id2, SYS_ID, 0, DVec3::new(500.0, 0.0, 0.0));
+    seed_mobile_deployable(&ctx, mmju_id, 33591, GROUP_MOBILE_MICRO_JUMP_UNIT, CHAR_ID, SYS_ID, 0, DVec3::new(500.0, 0.0, 0.0));
+    seed_mobile_deployable(&ctx, mmju_id2, 33591, GROUP_MOBILE_MICRO_JUMP_UNIT, char_id2, SYS_ID, 0, DVec3::new(500.0, 0.0, 0.0));
     ctx.db.with_mut_snapshot(|snap| {
         let st = &mut snap.deployable_state;
         for mid in [mmju_id, mmju_id2] {
@@ -1958,7 +2070,7 @@ async fn track_1d_r2_bug01_legacy_rack_heat_cools_to_zero_without_resurrection()
 /// while high-bit 64-bit `location_id`s whose low 32 bits match `solar_system_id` do not suppress cleanup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_r2_bug03_concurrent_abyssal_systems_preserve_npc_active_clouds() {
-    use crate::services::pve_abyssal_hazards::TACHYON_CLOUD_TYPE_ID;
+    use crate::system_actor::space_hazard_actor_ops::TACHYON_CLOUD_TYPE_ID;
     use eve_db::{AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind};
 
     let ctx = test_ctx();
@@ -2027,11 +2139,10 @@ async fn track_1d_r2_bug03_concurrent_abyssal_systems_preserve_npc_active_clouds
 /// retains `obs_ping_shadow` across expiry until `SweepExpired` commits, and prunes cleanly afterward.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_writer() {
-    use crate::services::mobile_deployables::{
-        register_mobile_deployable, step_mobile_deployables_in_actor_collecting,
-        MobileDeployableDbOp, GROUP_MOBILE_OBSERVATORY, OBSERVATORY_PING_INTERVAL_SECS,
+    use crate::system_actor::deployables_actor_ops::{
+        step_mobile_deployables_in_actor_collecting, MobileDeployableDbOp, MobileExtDbOp,
+        GROUP_MOBILE_OBSERVATORY, OBSERVATORY_PING_INTERVAL_SECS,
     };
-    use crate::services::mobile_deployables_ext::{MobileExtDbOp, TYPE_MOBILE_OBSERVATORY};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let (ship_id, obs1_id, obs_pre_id) = (779_800_001_i64, 779_800_101, 779_800_102);
@@ -2058,7 +2169,7 @@ async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_w
             snap.module_active_states.insert(cloak_mods[i]);
         }
     });
-    register_mobile_deployable(&ctx, obs1_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::new(2_000.0, 0.0, 0.0));
+    seed_mobile_deployable(&ctx, obs1_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::new(2_000.0, 0.0, 0.0));
     ctx.db.with_mut_snapshot(|snap| {
         let st = &mut snap.deployable_state;
         let rec = st.deployables.get_mut(&obs1_id).unwrap();
@@ -2135,7 +2246,7 @@ async fn track_1d_f01_expiring_observatory_boundary_ping_fires_once_under_held_w
         snap.items.insert(obs_pre_id, make_item(obs_pre_id, TYPE_MOBILE_OBSERVATORY, CHAR_ID, i64::from(SYS_ID), InventoryFlag::None, 1));
         snap.item_positions.insert(obs_pre_id, [3_000.0, 0.0, 0.0]);
     });
-    register_mobile_deployable(&ctx, obs_pre_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::new(3_000.0, 0.0, 0.0));
+    seed_mobile_deployable(&ctx, obs_pre_id, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, CHAR_ID, SYS_ID, 0, DVec3::new(3_000.0, 0.0, 0.0));
     ctx.db.with_mut_snapshot(|snap| {
         let st = &mut snap.deployable_state;
         let rec = st.deployables.get_mut(&obs_pre_id).unwrap();
@@ -2384,7 +2495,7 @@ async fn track_4d2_worker_callbacks_succeed_with_full_mailbox_and_biased_priorit
 /// completes promptly by servicing `worker_cb_rx` alongside `post_unlock_worker_join` (no 5s timeout).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_4d2_shutdown_with_queued_post_commit_ballpark_op_completes_promptly() {
-    use crate::services::pve_abyssal_pylons::AbyssalPylonsDbOp;
+    use crate::system_actor::space_hazard_actor_ops::AbyssalPylonsDbOp;
     use crate::system_actor::SystemLifecycleState;
 
     let pod_id = 779_910_001_i64;
