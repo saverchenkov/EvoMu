@@ -1398,7 +1398,7 @@ pub fn safe_logoff_blocking_space_conditions(
                 .get(&mid)
                 .is_some_and(|i| i.location_id == ship_id)
         });
-        let active_cvb = crate::services::character_clone_jump_rules::is_ship_clone_vat_bay_active(
+        let active_cvb = crate::services::tactical_modules::is_ship_clone_vat_bay_active(
             ctx,
             snap,
             ship_id,
