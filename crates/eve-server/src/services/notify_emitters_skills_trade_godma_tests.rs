@@ -26,6 +26,40 @@ fn make_online_ctx() -> (ServerContext, i64) {
     (ctx, char_id)
 }
 
+async fn handle_dogma_set_module_online(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, eve_proto::BridgeRpcError> {
+    ctx.dispatch_rpc(
+        session,
+        "dogmaIM",
+        None,
+        "SetModuleOnline",
+        args,
+        &HashMap::new(),
+        None,
+    )
+    .await
+}
+
+async fn handle_dogma_take_module_offline(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, eve_proto::BridgeRpcError> {
+    ctx.dispatch_rpc(
+        session,
+        "dogmaIM",
+        None,
+        "TakeModuleOffline",
+        args,
+        &HashMap::new(),
+        None,
+    )
+    .await
+}
+
 #[test]
 fn skill_alpha_injector_subscription_and_trade_repackage_emitters() {
     let (ctx, char_id) = make_online_ctx();
@@ -858,7 +892,7 @@ async fn dogma_set_and_take_module_offline_cover_all_guards_structure_and_notifi
         });
     });
 
-    let mut sess = SessionState::default();
+    let mut sess = SessionState::new(501);
     sess.user_id = Some(1);
     sess.character_id = Some(char_id);
     sess.solar_system_id = Some(sys_id);
@@ -1131,6 +1165,7 @@ async fn set_module_online_and_take_module_offline_enforce_active_space_cloak_ze
     .unwrap();
 
     let mut space_sess = SessionState {
+        session_id: 501,
         user_id: Some(char_id as u64),
         character_id: Some(char_id),
         corporation_id: Some(1_000_009),
@@ -1547,6 +1582,7 @@ async fn take_module_offline_and_deactivate_online_stop_mining_and_entosis_exter
     .unwrap();
 
     let mut sess = SessionState {
+        session_id: 501,
         user_id: Some(char_id as u64),
         character_id: Some(char_id),
         corporation_id: Some(98_000_001),

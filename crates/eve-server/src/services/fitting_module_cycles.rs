@@ -230,7 +230,7 @@ async fn try_start_or_resolve_cycle<'a>(
             }
             let godma_args = [PyRep::Integer(ship_id), PyRep::Integer(raw_module_id)];
             return std::ops::ControlFlow::Break(Some(
-                crate::services::notify_emitters_skills_trade_godma::handle_dogma_set_module_online(
+                crate::services::fitting_module_online::handle_dogma_set_module_online(
                     ctx, session, &godma_args,
                 ).await,
             ));

@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use eve_server::services::fitting_module_online::{
+    handle_dogma_set_module_online, handle_dogma_take_module_offline,
+};
 use eve_server::services::notify_emitters_skills_trade_godma::*;
 use eve_server::router::ServerContext;
 use eve_server::services::agents_missions::RndResearchEntry;

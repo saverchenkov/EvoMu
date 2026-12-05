@@ -20,6 +20,27 @@ pub use crate::services::petitioner_ops::{
     default_petition_queue_id, PetitionEntry, CANONICAL_PETITION_CATEGORIES, CANONICAL_PETITION_QUEUES,
 };
 
+/// World-sim logoff/disconnect hook inverted from `world-sim` (`pve_content_providers`) into
+/// `platform` (`account_services`) via [`register_account_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct AccountWorldSimHooks {
+    pub handle_character_logoff_or_disconnect: fn(&ServerContext, i64),
+}
+
+/// Registers world-sim logoff/disconnect hooks onto `sde` during `ServerContext` initialization.
+pub fn register_account_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: AccountWorldSimHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_account_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<AccountWorldSimHooks>> {
+    sde.get_runtime_hook::<AccountWorldSimHooks>()
+}
+
 /// Private JSON side-store key in `item_custom_names`.
 pub const ACCOUNT_SERVICES_STORE_KEY: i64 = -10_000_004;
 
@@ -479,7 +500,9 @@ pub async fn save_location_and_leave_space(
         return (false, 0);
     };
     let removed = if in_space && ship_id > 0 {
-        let _ = crate::sp6_lifecycle::handle_character_logoff_or_disconnect(ctx, cid).await;
+        if let Some(hooks) = try_account_world_sim_hooks(&ctx.sde) {
+            (hooks.handle_character_logoff_or_disconnect)(ctx, cid);
+        }
         true
     } else {
         false

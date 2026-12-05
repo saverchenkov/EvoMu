@@ -647,7 +647,7 @@ async fn tactical_modules_expired_entosis_replacement_unregisters_prior_module()
         ship_id: Some(ship_id),
         ..Default::default()
     };
-    crate::services::notify_emitters_skills_trade_godma::handle_dogma_take_module_offline(
+    crate::services::fitting_module_online::handle_dogma_take_module_offline(
         &ctx,
         &mut sess,
         &[PyRep::Integer(ship_id), PyRep::Integer(ent_mod_2)],

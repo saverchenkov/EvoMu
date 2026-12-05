@@ -951,6 +951,10 @@ fn fast_checkout_metenox_hourly_materials(
     .map(|info| info.hourly_materials)
 }
 
+fn account_handle_character_logoff_or_disconnect(ctx: &ServerContext, char_id: i64) {
+    let _ = crate::sp6_lifecycle::handle_character_logoff_or_disconnect_sync(ctx, char_id);
+}
+
 fn seasons_tactical_break_gate_cloak<'a>(
     ctx: &'a ServerContext,
     handle: &'a SystemHandle,
@@ -1087,6 +1091,31 @@ pub(crate) fn register_default_pve_content_providers(
                 super::inventory_fitting::fitting_module_cycles::emit_godma_charge_sublocation_prime,
             emit_charge_sublocation_quantity_change:
                 super::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change,
+        },
+    );
+    crate::services::serverops_cluster::register_serverops_world_sim_hooks(
+        &sde,
+        crate::services::serverops_cluster::ServerOpsWorldSimHooks {
+            evacuate_abyssal_pockets_for_downtime:
+                super::pve_special_sites::evacuate_abyssal_pockets_for_downtime,
+            cleanup_npc_wrecks_and_reset_missions_on_downtime:
+                crate::sp6_lifecycle::cleanup_npc_wrecks_and_reset_missions_on_downtime,
+            process_wormhole_sites_on_downtime:
+                super::wormhole_pve_escalations::process_wormhole_sites_on_downtime,
+            process_pending_fw_captures_on_downtime:
+                super::fw_services::process_pending_fw_captures_on_downtime,
+        },
+    );
+    crate::services::account_services::register_account_world_sim_hooks(
+        &sde,
+        crate::services::account_services::AccountWorldSimHooks {
+            handle_character_logoff_or_disconnect: account_handle_character_logoff_or_disconnect,
+        },
+    );
+    crate::services::jump_clone_names::register_jump_clone_world_sim_hooks(
+        &sde,
+        crate::services::jump_clone_names::JumpCloneWorldSimHooks {
+            leave_space_in_snap: crate::sp6_lifecycle::leave_space_in_snap,
         },
     );
     let providers: [Arc<dyn SystemContentProvider>; 5] = [

@@ -1388,7 +1388,7 @@ async fn issue_1073_set_module_online_and_activate_online_do_not_emit_effect_inf
     let _ = ctx.drain_notifications_for_char(char_id);
 
     // 1. Direct dogmaIM.SetModuleOnline in space updates online effect without re-priming.
-    crate::services::notify_emitters_skills_trade_godma::handle_dogma_set_module_online(
+    crate::services::fitting_module_online::handle_dogma_set_module_online(
         &ctx,
         &mut sess,
         &[PyRep::Integer(ship_id), PyRep::Integer(miner_id)],

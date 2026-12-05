@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 use crate::router::{NotificationTarget, ServerContext};
-use super::wallet_services_ext::sweep_expired_raffles;
 use eve_db::clock::SimFileTime;
 use eve_db::{
     CharacterMilestoneState, IskCents, MarketHistoryDayRecord, PersistedCrimeWatchState,
@@ -16,6 +15,53 @@ use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{is_solar_system_id, is_void_system, type_ids};
 use eve_sde::{SolarSystemId, TypeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// World-sim daily-maintenance downtime hooks inverted from `world-sim`
+/// (`pve_content_providers`) into `platform` (`serverops_cluster`) via
+/// [`register_serverops_world_sim_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct ServerOpsWorldSimHooks {
+    pub evacuate_abyssal_pockets_for_downtime: fn(&ServerContext) -> i64,
+    pub cleanup_npc_wrecks_and_reset_missions_on_downtime: fn(&ServerContext) -> (usize, usize),
+    pub process_wormhole_sites_on_downtime: fn(&ServerContext) -> usize,
+    pub process_pending_fw_captures_on_downtime: fn(&ServerContext) -> usize,
+}
+
+/// Registers world-sim daily-maintenance downtime hooks onto `sde` during `ServerContext` initialization.
+pub fn register_serverops_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: ServerOpsWorldSimHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_serverops_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<ServerOpsWorldSimHooks>> {
+    sde.get_runtime_hook::<ServerOpsWorldSimHooks>()
+}
+
+/// Economy daily-maintenance hooks inverted from `economy`
+/// (`quasar_economy_planetary_industry`) into `platform` (`serverops_cluster`) via
+/// [`register_serverops_economy_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct ServerOpsEconomyHooks {
+    pub sweep_expired_raffles: fn(&ServerContext) -> usize,
+}
+
+/// Registers economy daily-maintenance hooks onto `sde` during `ServerContext` initialization.
+pub fn register_serverops_economy_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: ServerOpsEconomyHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_serverops_economy_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<ServerOpsEconomyHooks>> {
+    sde.get_runtime_hook::<ServerOpsEconomyHooks>()
+}
 
 fn save_json_note<T: serde::Serialize>(
     snap: &mut WorldStateSnapshot,
@@ -2332,19 +2378,25 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
     let is_1100_utc_window =
         seconds_in_day >= dt_sec && seconds_in_day < dt_sec.saturating_add(900);
 
-    let expired_raffles = sweep_expired_raffles(ctx) as i64;
+    let world_sim_hooks = try_serverops_world_sim_hooks(&ctx.sde);
+    let expired_raffles = try_serverops_economy_hooks(&ctx.sde)
+        .map_or(0, |h| (h.sweep_expired_raffles)(ctx)) as i64;
     let auto_paid_bills = process_due_automatic_bills(ctx) as i64;
     prune_offline_fleets_and_channels(ctx);
     let evacuated_abyssal = if is_1100_utc_window {
-        crate::services::pve_special_sites::evacuate_abyssal_pockets_for_downtime(ctx)
+        world_sim_hooks
+            .as_ref()
+            .map_or(0, |h| (h.evacuate_abyssal_pockets_for_downtime)(ctx))
     } else {
         0
     };
-    let (npc_wrecks_cleaned, mission_npcs_respawned) =
-        crate::sp6_lifecycle::cleanup_npc_wrecks_and_reset_missions_on_downtime(ctx);
+    let (npc_wrecks_cleaned, mission_npcs_respawned) = world_sim_hooks
+        .as_ref()
+        .map_or((0, 0), |h| (h.cleanup_npc_wrecks_and_reset_missions_on_downtime)(ctx));
     let daily_goals_reset = ctx.quasar_gateway.progression.daily_goals.reset_daily_goals_on_downtime(now) as i64;
-    let wormhole_sites_despawned =
-        super::wormhole_pve_escalations::process_wormhole_sites_on_downtime(ctx);
+    let wormhole_sites_despawned = world_sim_hooks
+        .as_ref()
+        .map_or(0, |h| (h.process_wormhole_sites_on_downtime)(ctx));
 
     // 1. Respawn fully depleted SDE ore belts and depleted ice belts in all active solar system actors
     let mut respawned_belt_asteroids = 0_i64;
@@ -2594,7 +2646,9 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
     for (sys_id, _dev_indices) in changed_sov_notifications {
         emit_dev_index_changed(ctx, sys_id);
     }
-    let fw_captured = crate::services::fw_services::process_pending_fw_captures_on_downtime(ctx) as i64;
+    let fw_captured = world_sim_hooks
+        .as_ref()
+        .map_or(0, |h| (h.process_pending_fw_captures_on_downtime)(ctx)) as i64;
 
     HashMap::from([
         ("is1100UtcWindow".into(), i64::from(is_1100_utc_window)),

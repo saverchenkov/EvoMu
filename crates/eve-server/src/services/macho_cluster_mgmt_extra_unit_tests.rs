@@ -191,8 +191,8 @@ fn load_service_set_config_start_stop_and_total_stats_branches() {
     assert_eq!(stats.dict_get("last_stopped_unix").and_then(|v| v.as_i64()), Some(1_850_000_000));
 }
 
-#[test]
-fn session_mgr_raffle_seeding_db2_callproc_and_debug_exec() {
+#[tokio::test]
+async fn session_mgr_raffle_seeding_db2_callproc_and_debug_exec() {
     let ctx = test_ctx();
     let kw = HashMap::new();
     let mut gm = gm_sess(90_000_001, Some(60_003_760), Some(30_000_142));
@@ -312,73 +312,170 @@ fn session_mgr_raffle_seeding_db2_callproc_and_debug_exec() {
         assert_eq!(entry.get("corp_role").and_then(|v| v.as_u64()), Some(1));
     });
 
-    // 2. raffleMgr.QA_SeedRaffles & character_Seeding error and success branches
+    // 2. raffleMgr.QA_SeedRaffles & character_Seeding error and success branches via compiled router dispatch
+    let before_raffle_calls = ctx
+        .cluster_state
+        .read()
+        .unwrap()
+        .calls_received
+        .get("raffleMgr")
+        .copied()
+        .unwrap_or(0);
     assert_eq!(
-        handle(&ctx, &mut player, "raffleMgr", "QA_SeedRaffles", &[], &kw)
-            .unwrap()
+        ctx.dispatch_rpc(&mut player, "raffleMgr", None, "QA_SeedRaffles", &[], &kw, None)
+            .await
+            .unwrap_err()
+            .code,
+        "InsufficientRole"
+    );
+    ctx.db.with_mut_snapshot(|s| {
+        if let Some(ch) = s.characters.get_mut(&90_000_001) {
+            ch.station_id = None;
+        }
+    });
+    assert_eq!(
+        ctx.dispatch_rpc(&mut gm_undocked, "raffleMgr", None, "QA_SeedRaffles", &[], &kw, None)
+            .await
+            .unwrap_err()
+            .message,
+        "CharacterNotDocked"
+    );
+    ctx.db.with_mut_snapshot(|s| {
+        if let Some(ch) = s.characters.get_mut(&90_000_001) {
+            ch.station_id = Some(60_003_760);
+        }
+    });
+    let seeded_qa = ctx
+        .dispatch_rpc(
+            &mut gm,
+            "raffleMgr",
+            None,
+            "QA_SeedRaffles",
+            &[PyRep::Integer(2), PyRep::Integer(587)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("QA_SeedRaffles");
+    assert!(matches!(seeded_qa, PyRep::List(ref l) if l.len() == 2));
+
+    let raffle_svc = ["raffle", "Mgr"].concat();
+    assert_eq!(
+        ctx.dispatch_rpc(&mut player, &raffle_svc, None, "character_Seeding", &[], &kw, None)
+            .await
             .unwrap_err()
             .message,
         "NotAuthorized"
     );
     assert_eq!(
-        handle(&ctx, &mut gm_undocked, "raffleMgr", "QA_SeedRaffles", &[], &kw)
-            .unwrap()
-            .unwrap_err()
-            .message,
-        "CharacterNotDocked"
-    );
-    let seeded_qa = handle(
-        &ctx,
-        &mut gm,
-        "raffleMgr",
-        "QA_SeedRaffles",
-        &[PyRep::Integer(2), PyRep::Integer(587)],
-        &kw,
-    )
-    .unwrap()
-    .expect("QA_SeedRaffles");
-    assert!(matches!(seeded_qa, PyRep::List(ref l) if l.len() == 2));
-
-    let raffle_svc = ["raffle", "Mgr"].concat();
-    let seed_char = |s: &mut SessionState, a: &[PyRep]| {
-        handle(&ctx, s, &raffle_svc, "character_Seeding", a, &kw).unwrap()
-    };
-    assert_eq!(seed_char(&mut player, &[]).unwrap_err().message, "NotAuthorized");
-    assert_eq!(
-        seed_char(&mut gm, &[PyRep::Integer(90_000_001), PyRep::Integer(0)]).unwrap_err().message,
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[PyRep::Integer(90_000_001), PyRep::Integer(0)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
         "InvalidArguments"
     );
     assert_eq!(
-        seed_char(&mut gm, &[PyRep::Integer(90_000_001), PyRep::Integer(1), PyRep::Integer(999_999_999)])
-            .unwrap_err()
-            .message,
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[PyRep::Integer(90_000_001), PyRep::Integer(1), PyRep::Integer(999_999_999)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
         "InvalidTypeID"
     );
     assert_eq!(
-        seed_char(&mut gm, &[PyRep::Integer(90_000_001), PyRep::Integer(1), PyRep::Integer(587), PyRep::Integer(7)])
-            .unwrap_err()
-            .message,
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[PyRep::Integer(90_000_001), PyRep::Integer(1), PyRep::Integer(587), PyRep::Integer(7)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
         "InvalidTicketCount"
     );
     assert_eq!(
-        seed_char(
+        ctx.dispatch_rpc(
             &mut gm,
-            &[PyRep::Integer(90_000_001), PyRep::Integer(1), PyRep::Integer(587), PyRep::Integer(16), PyRep::Real(-10.0)],
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[
+                PyRep::Integer(90_000_001),
+                PyRep::Integer(1),
+                PyRep::Integer(587),
+                PyRep::Integer(16),
+                PyRep::Real(-10.0),
+            ],
+            &kw,
+            None,
         )
+        .await
         .unwrap_err()
         .message,
         "InvalidTicketPrice"
     );
     assert_eq!(
-        seed_char(&mut gm, &[PyRep::Integer(999_888_777), PyRep::Integer(1)]).unwrap_err().message,
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[PyRep::Integer(999_888_777), PyRep::Integer(1)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
         "CharacterNotFound"
     );
-    let seeded_char = seed_char(
-        &mut gm,
-        &[PyRep::Integer(90_000_001), PyRep::Integer(2), PyRep::Integer(587), PyRep::Integer(16), PyRep::Real(5_000.0)],
-    )
-    .expect("character_Seeding");
+    let seeded_char = ctx
+        .dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[
+                PyRep::Integer(90_000_001),
+                PyRep::Integer(2),
+                PyRep::Integer(587),
+                PyRep::Integer(16),
+                PyRep::Real(5_000.0),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("character_Seeding");
     assert!(matches!(seeded_char, PyRep::List(ref l) if l.len() == 2));
+    let after_raffle_calls = ctx
+        .cluster_state
+        .read()
+        .unwrap()
+        .calls_received
+        .get("raffleMgr")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(after_raffle_calls, before_raffle_calls + 9);
 
     // 3. DB2.CallProc & debug.Exec
     ctx.db.with_mut_snapshot(|s| {
