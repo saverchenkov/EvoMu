@@ -2,8 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{
+use eve_server::services::char_selection::*;
+use eve_server::sp6_lifecycle::unix_to_filetime;
+use crate::service_test_fixtures::{
     auth_session, test_ctx, PyRepTestExt,
 };
 use eve_db::{MailRecord, SkillQueueEntry, WarRecord};
@@ -183,13 +184,13 @@ fn get_character_selection_data_resculpt_or_branches_and_non_default() {
     assert_eq!(paperdoll_for(&sess), Some(PyRep::Integer(0)));
 
     // Only account store resculpt_pending set -> 1 (kills ||->&&)
-    crate::services::account_services::with_store(&ctx, |_, store| {
+    eve_server::services::account_services::with_store(&ctx, |_, store| {
         store.resculpt_pending.insert(cid);
     });
     assert_eq!(paperdoll_for(&sess), Some(PyRep::Integer(1)));
 
     // Only cluster_and_runtime resculpt_pending set -> 1 (kills ||->&& from other side)
-    crate::services::account_services::with_store(&ctx, |_, store| {
+    eve_server::services::account_services::with_store(&ctx, |_, store| {
         store.resculpt_pending.remove(&cid);
     });
     ctx.db.with_mut_snapshot(|snap| {

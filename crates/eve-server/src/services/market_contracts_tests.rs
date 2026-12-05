@@ -11,10 +11,6 @@ use eve_machonet::SessionState;
 use eve_sde::SdeRegistry;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "market_orders_modify_and_auctions_tests.rs"]
-mod market_orders_modify_and_auctions_tests;
-
 pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
 pub(super) fn test_ctx() -> ServerContext {

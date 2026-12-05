@@ -3,9 +3,16 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::mobile_deployables::OBSERVATORY_DEPLOY_SECS;
+use eve_server::services::mobile_deployables_ext::*;
+use eve_server::router::ServerContext;
+use eve_server::services::mobile_deployables::{
+    read_deployable_state, write_deployable_state_snap,
+    GROUP_MOBILE_CYNO_BEACON, GROUP_MOBILE_DEPOT, GROUP_MOBILE_MICRO_JUMP_UNIT,
+    MMJU_JUMP_DISTANCE_M, MMJU_MAX_SHIP_MASS_KG, MobileDeployableRecord,
+    TYPE_COVERT_MOBILE_CYNO_BEACON,
+};
+use crate::service_test_fixtures::{auth_session, test_ctx};
+use eve_server::services::mobile_deployables::OBSERVATORY_DEPLOY_SECS;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{
     FleetRecord, InventoryFlag, InventoryItemRecord, ServerClock, UpwellStructureRecord,
@@ -26,7 +33,7 @@ fn make_ctx_with_clock_and_sde(
     let clock = Arc::new(VirtualServerClock::with_fixed_base(base_unix));
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
     let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db)
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     ctx.set_clock(clock.clone());
     (ctx, clock)
 }
@@ -206,7 +213,7 @@ async fn deployment_restrictions_all_space_classes_and_proximity_checks() {
             880_001,
             InventoryItemRecord {
                 item_id: 880_001,
-                type_id: crate::services::mobile_deployables::TYPE_MOBILE_CYNO_INHIBITOR,
+                type_id: eve_server::services::mobile_deployables::TYPE_MOBILE_CYNO_INHIBITOR,
                 owner_id: 90_000_001,
                 location_id: low_sys as i64,
                 flag: InventoryFlag::Cargo,
@@ -222,7 +229,7 @@ async fn deployment_restrictions_all_space_classes_and_proximity_checks() {
                 880_001,
                 MobileDeployableRecord {
                     item_id: 880_001,
-                    type_id: crate::services::mobile_deployables::TYPE_MOBILE_CYNO_INHIBITOR,
+                    type_id: eve_server::services::mobile_deployables::TYPE_MOBILE_CYNO_INHIBITOR,
                     group_id: GROUP_MOBILE_CYNO_INHIBITOR,
                     owner_id: 90_000_001,
                     solar_system_id: low_sys,
@@ -264,9 +271,9 @@ async fn deployment_restrictions_all_space_classes_and_proximity_checks() {
         &ctx, &sess, 3, TYPE_MOBILE_OBSERVATORY, GROUP_MOBILE_OBSERVATORY, low_sys, safe_pos
     ).is_ok());
 
-    crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+    eve_server::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
         reg.sites_by_system.entry(low_sys).or_default().push(
-            crate::services::pve_exploration::PveSiteInstance {
+            eve_server::services::pve_exploration::PveSiteInstance {
                 site_id: "DED-1".into(),
                 dungeon_id: 123,
                 solar_system_id: low_sys,
@@ -685,19 +692,18 @@ async fn observatory_pings_stabilization_and_decloak_with_side_effects() {
     }
     record_ship_cloak_activated(&ctx, ship_stab_id);
     handle
-        .test_with_actor_state_mut_async(move |st| {
-            st.active_module_cycles.push(crate::system_actor::ActiveModuleCycle {
-                ship_id: ship_cycle_id,
-                module_id: cloak_mod_cycle,
-                module_type_id: 11578,
-                owner_char_id: Some(90_000_001),
-                effect_name: "effects.Cloak".to_string(),
-                repeat: 1,
-                duration_s: 5.0,
-                ..Default::default()
-            });
+        .add_module_cycle(eve_server::system_actor::ActiveModuleCycle {
+            ship_id: ship_cycle_id,
+            module_id: cloak_mod_cycle,
+            module_type_id: 11578,
+            owner_char_id: Some(90_000_001),
+            effect_name: "effects.Cloak".to_string(),
+            repeat: 1,
+            duration_s: 5.0,
+            ..Default::default()
         })
-        .await;
+        .await
+        .unwrap();
 
     // Advance 600s (anchor complete + 1st ping) -> stabilized ship stays cloaked across pings;
     // advance further so multiple pings run (12 pings total) to guarantee 40% decloak triggers on non-stabilized ships.
@@ -900,7 +906,7 @@ async fn siphon_steals_raw_processed_and_polymer_with_waste_and_capacity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mmju_and_deployable_sync_do_not_spawn_cold_system() {
-    use crate::services::mobile_deployables::read_deployable_state;
+    use eve_server::services::mobile_deployables::read_deployable_state;
     use eve_db::{MmjuSpoolEntry, PendingDecloakNotice};
 
     let sys_id = 30_002_537_u32;

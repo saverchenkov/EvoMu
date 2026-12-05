@@ -2,8 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::fw_gameplay::fw_gameplay_insurgency::*;
+use eve_server::services::insurgency_services::{
+    FACTION_ANGEL_CARTEL, FACTION_GURISTAS, PIRATE_STRONGHOLD_ANGEL_TYPE,
+    PIRATE_STRONGHOLD_GURISTAS_TYPE,
+};
+use eve_server::router::ServerContext;
 use eve_db::durable_domain_types::PersistedInsurgencyCampaign;
 use eve_db::snapshot_ext::FwSystemOccupationRecord;
 use eve_db::{CharacterRecord, IskCents, UpwellStructureRecord};
@@ -19,7 +23,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));

@@ -1,10 +1,149 @@
 //! Semantic unit tests split from `industry_jobs_tests`.
 
-use super::*;
-use crate::services::industry_pi::{ATTR_BLUEPRINT_ME, ATTR_BLUEPRINT_TE};
+use eve_db::{InventoryItemRecord, WorldRepository};
+use eve_machonet::SessionState;
+use eve_sde::{BlueprintActivity, BlueprintInfo, BlueprintMaterial, BlueprintProduct, InvType, SdeRegistry};
+use eve_server::router::ServerContext;
+use eve_server::services::industry_pi::industry_jobs::*;
+use std::sync::Arc;
+use eve_server::services::industry_pi::{ATTR_BLUEPRINT_ME, ATTR_BLUEPRINT_TE};
 use eve_db::{InventoryFlag, IskCents, TrainedSkillRecord};
 use eve_proto::PyRep;
 use std::collections::HashMap;
+
+fn make_test_context() -> ServerContext {
+    let sde = Arc::new(SdeRegistry::with_canonical_seed());
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    ServerContext::with_sde_and_repository(sde, db)
+}
+
+fn char_session(char_id: i64, corp_id: i64) -> SessionState {
+    let mut sess = SessionState::default();
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(60_003_760);
+    sess
+}
+
+fn make_inv_type(type_id: u32, group_id: u32, name: &str, volume: f64, base_price: f64) -> InvType {
+    InvType {
+        type_id,
+        group_id,
+        category_id: 6,
+        name: name.into(),
+        mass: 1.0,
+        volume,
+        capacity: 0.0,
+        radius: 10.0,
+        base_price,
+        published: true,
+        portion_size: 1,
+        market_group_id: None,
+        race_id: None,
+        faction_id: None,
+        variation_parent_type_id: None,
+        description_id: None,
+        icon_id: None,
+        graphic_id: None,
+        sound_id: None,
+        meta_group_id: None,
+        meta_level: None,
+        tech_level: None,
+        default_effect_id: None,
+        description: String::new(),
+        effect_ids: Vec::new(),
+        default_attributes: HashMap::new(),
+    }
+}
+
+fn make_item(
+    item_id: i64,
+    type_id: u32,
+    owner_id: i64,
+    location_id: i64,
+    flag: InventoryFlag,
+    quantity: i32,
+    singleton: bool,
+) -> InventoryItemRecord {
+    InventoryItemRecord {
+        item_id,
+        type_id,
+        owner_id,
+        location_id,
+        flag,
+        quantity,
+        singleton,
+        ..Default::default()
+    }
+}
+
+fn setup_industry_sde(ctx: &mut ServerContext) {
+    let mut sde = (*ctx.sde).clone();
+    sde.types
+        .insert(34, make_inv_type(34, 18, "Tritanium", 0.01, 2.0));
+    sde.types
+        .insert(587, make_inv_type(587, 25, "Rifter", 27289.0, 250_000.0));
+    sde.types.insert(
+        688,
+        make_inv_type(688, 105, "Rifter Blueprint", 0.01, 1_000_000.0),
+    );
+    sde.blueprints.insert(
+        688,
+        BlueprintInfo {
+            blueprint_type_id: 688,
+            product_type_id: 587,
+            product_quantity: 1,
+            max_production_limit: 10,
+            manufacturing_time_sec: 600,
+            research_me_time_sec: 105,
+            research_te_time_sec: 105,
+            copy_time_sec: 100,
+            invention_time_sec: 200,
+            invention_base_probability: 1.0,
+            materials: vec![BlueprintMaterial {
+                type_id: 34,
+                quantity: 1000,
+            }],
+            activities: HashMap::from([
+                (
+                    "manufacturing".into(),
+                    BlueprintActivity {
+                        time: 600,
+                        materials: vec![BlueprintMaterial {
+                            type_id: 34,
+                            quantity: 1000,
+                        }],
+                        products: vec![BlueprintProduct {
+                            type_id: 587,
+                            quantity: 1,
+                            probability: None,
+                        }],
+                        skills: vec![],
+                    },
+                ),
+                (
+                    "invention".into(),
+                    BlueprintActivity {
+                        time: 200,
+                        materials: vec![BlueprintMaterial {
+                            type_id: 20424,
+                            quantity: 2,
+                        }],
+                        products: vec![BlueprintProduct {
+                            type_id: 11372,
+                            quantity: 1,
+                            probability: None,
+                        }],
+                        skills: vec![],
+                    },
+                ),
+            ]),
+        },
+    );
+    ctx.sde = Arc::new(sde);
+}
 
 #[test]
 fn install_cancel_and_complete_manufacturing_job_lifecycle() {

@@ -1827,9 +1827,6 @@ mod industry_jobs_tests;
 #[path = "industry_jobs_cov_unit_tests.rs"]
 #[cfg(test)]
 mod industry_jobs_cov_unit_tests;
-#[cfg(test)]
-#[path = "industry_jobs_edges2_tests.rs"]
-mod industry_jobs_edges2_tests;
 
 #[cfg(test)]
 mod qty_tests {

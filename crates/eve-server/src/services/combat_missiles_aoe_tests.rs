@@ -14,9 +14,6 @@ use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[cfg(test)]
-#[path = "combat_missiles_bomb_tests.rs"]
-mod combat_missiles_bomb_tests;
 
 pub(super) fn py_val<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
     match rep {

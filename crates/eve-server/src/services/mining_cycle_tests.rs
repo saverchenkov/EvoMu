@@ -2878,7 +2878,3 @@ async fn turret_depletion_belt_and_ice_respawn_on_timer_and_downtime_while_non_b
     assert_eq!(ctx.db.get_asteroid(ast_ice_id).unwrap().quantity, 2);
     assert!(sys_h.get_asteroid_state(ast_dungeon_id).await.unwrap().is_none());
 }
-
-#[cfg(test)]
-#[path = "mining_cycle_extra_unit_tests.rs"]
-mod extra_unit_tests;

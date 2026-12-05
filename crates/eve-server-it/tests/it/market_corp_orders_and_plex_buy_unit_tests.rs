@@ -3,18 +3,142 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use super::*;
-use crate::services::market_contracts::{JITA_STATION_ID, PLEX_TYPE_ID, THE_FORGE_REGION_ID};
-use crate::services::market_trading::{
-    handle_orders_escrow, save_market_order_meta, MarketOrderMeta,
-};
+use crate::service_test_fixtures::test_ctx;
+use eve_machonet::SessionState;
+use eve_server::router::ServerContext;
+use eve_server::services::market_contracts::{JITA_STATION_ID, PLEX_TYPE_ID, THE_FORGE_REGION_ID};
+use eve_server::services::market_trading::handle_orders_escrow;
 use eve_db::{
     corp_roles, InventoryFlag, InventoryItemRecord, IskCents, MarketOrderRecord,
     UpwellStructureRecord,
 };
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
+
+fn call_escrow(
+    ctx: &ServerContext,
+    sess: &mut SessionState,
+    method: &str,
+    args: &[PyRep],
+) -> Result<PyRep, BridgeRpcError> {
+    let kw = HashMap::new();
+    handle_orders_escrow(ctx, sess, "marketProxy", method, args, &kw).unwrap()
+}
+
+fn insert_item(
+    snap: &mut eve_db::WorldStateSnapshot,
+    type_id: u32,
+    owner_id: i64,
+    location_id: i64,
+    flag: InventoryFlag,
+    quantity: i32,
+    singleton: bool,
+) -> i64 {
+    snap.next_entity_id += 1;
+    let id = snap.next_entity_id;
+    snap.items.insert(
+        id,
+        InventoryItemRecord {
+            item_id: id,
+            type_id,
+            owner_id,
+            location_id,
+            flag,
+            quantity,
+            singleton,
+            version: 1,
+            ..Default::default()
+        },
+    );
+    id
+}
+
+fn jita_session(char_id: i64, corp_id: i64) -> SessionState {
+    let mut s = SessionState::new(9401);
+    s.user_id = Some(1);
+    s.character_id = Some(char_id);
+    s.corporation_id = Some(corp_id);
+    s.station_id = Some(JITA_STATION_ID);
+    s.solar_system_id = Some(30_000_142);
+    s.region_id = Some(THE_FORGE_REGION_ID);
+    s
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct MarketOrderMeta {
+    range: i64,
+    duration: i64,
+    issue_unix: u64,
+    #[serde(default)]
+    order_state: Option<u8>,
+    #[serde(default)]
+    account_key: Option<u16>,
+    #[serde(default)]
+    final_vol_remaining: Option<i32>,
+    #[serde(default)]
+    closed_unix: Option<u64>,
+}
+
+fn save_market_order_meta(
+    snap: &mut eve_db::WorldStateSnapshot,
+    order_id: i64,
+    meta: MarketOrderMeta,
+) {
+    let nid = -(4_000_000_000_000_i64.saturating_add(order_id.abs()));
+    if let Ok(js) = serde_json::to_string(&meta) {
+        snap.owner_notes.insert(
+            nid,
+            eve_db::OwnerNoteRecord {
+                note_id: nid,
+                character_id: -4,
+                item_id: order_id,
+                label: format!("mkt_order:{order_id}"),
+                note: js,
+                timestamp_unix: meta.issue_unix,
+            },
+        );
+    }
+    let esi_range = match meta.range {
+        r if r < 0 => "station".to_string(),
+        0 => "solarsystem".to_string(),
+        r if r >= 32767 => "region".to_string(),
+        r => r.to_string(),
+    };
+    let esi_state = match meta.order_state {
+        Some(2) | Some(4) => Some("expired".to_string()),
+        Some(3) => Some("cancelled".to_string()),
+        _ => None,
+    };
+    let is_corp = meta.account_key.is_some();
+    let wallet_div = meta
+        .account_key
+        .map(|k| ((k.saturating_sub(999)).clamp(1, 7)) as i64);
+    let issued_by = snap
+        .market_order_meta
+        .get(&order_id)
+        .and_then(|m| m.issued_by)
+        .or_else(|| {
+            snap.market_orders.get(&order_id).and_then(|o| {
+                if is_corp {
+                    snap.corporations.get(&o.owner_id).map(|c| c.ceo_id)
+                } else {
+                    Some(o.owner_id)
+                }
+            })
+        });
+    snap.market_order_meta.insert(
+        order_id,
+        eve_db::MarketOrderMeta {
+            issued_unix: meta.issue_unix,
+            duration_days: meta.duration,
+            range: esi_range,
+            issued_by,
+            wallet_division: wallet_div,
+            is_corporation: is_corp,
+            state: esi_state,
+        },
+    );
+}
 
 #[test]
 fn corporate_sell_and_cancel_orders_and_margin_trading_insolvency() {

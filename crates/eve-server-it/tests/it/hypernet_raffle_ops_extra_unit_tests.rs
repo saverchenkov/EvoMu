@@ -2,18 +2,45 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::{
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{
     auth_session, test_ctx, PyRepTestExt,
 };
-use crate::services::hypernet_raffle_ops::*;
-use crate::services::wallet_services_ext::save_json_note;
+use eve_server::services::hypernet_raffle_ops::*;
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, MarketHistoryDayRecord, MarketOrderRecord,
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::{BTreeMap, HashMap};
+
+fn raffle_note_id(raffle_id: i64) -> i64 {
+    -(7_400_000_000_000_i64.saturating_add(raffle_id.abs()))
+}
+
+fn save_json_note<T: serde::Serialize>(
+    snap: &mut eve_db::WorldStateSnapshot,
+    note_id: i64,
+    owner_tag: i64,
+    item_id: i64,
+    label: String,
+    val: &T,
+    now_unix: u64,
+) {
+    if let Ok(note) = serde_json::to_string(val) {
+        snap.owner_notes.insert(
+            note_id,
+            eve_db::OwnerNoteRecord {
+                note_id,
+                character_id: owner_tag,
+                item_id,
+                label,
+                note,
+                timestamp_unix: now_unix,
+            },
+        );
+    }
+}
 
 fn call_raffle(
     ctx: &ServerContext,

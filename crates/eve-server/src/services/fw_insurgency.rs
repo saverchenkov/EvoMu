@@ -1085,6 +1085,4 @@ pub const RPCS: &[RpcEntry] = &[
     rpc_entry("scanSvc", "ConeScan", RpcDispatchHandler::Async(dispatch_rpc)).with_scene(RpcSceneClass::InSpace),
 ];
 
-#[cfg(test)] #[path = "fw_insurgency_tests.rs"] mod fw_insurgency_tests;
-
 

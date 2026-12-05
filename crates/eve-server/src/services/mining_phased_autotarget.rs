@@ -749,10 +749,6 @@ pub async fn is_auto_target_hostile_ball(
     crimewatch_hostile
 }
 
-/// Evaluates a repeating Auto-Targeting System cycle tick inside `ballpark`.
+// Evaluates a repeating Auto-Targeting System cycle tick inside `ballpark`.
 // (Canonical implementation in `system_actor::cycles_runtime_ops`.)
-
-#[cfg(test)]
-#[path = "mining_phased_autotarget_tests.rs"]
-mod mining_phased_autotarget_tests;
 
