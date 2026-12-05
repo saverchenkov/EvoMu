@@ -214,6 +214,18 @@ fn format_pyrep_summary(rep: &PyRep) -> String {
 }
 
 impl ServerContext {
+    /// Returns `true` when daily downtime is currently active in persisted DB state
+    /// (`downtime_until_unix > now`).
+    pub fn is_downtime_active_in_db(&self) -> bool {
+        let now = self.now_unix();
+        self.db.with_snapshot(|snap| {
+            snap.cluster_and_runtime
+                .cluster_downtime_state
+                .downtime_until_unix
+                .is_some_and(|until| now < until)
+        })
+    }
+
     fn parse_macho_bind_piggyback(
         arg: Option<&PyRep>,
     ) -> Result<Option<(&str, Vec<PyRep>, HashMap<String, PyRep>)>, BridgeRpcError> {
@@ -1062,8 +1074,7 @@ impl ServerContext {
         if !is_exempt_auth_call
             && !is_exempt_petitioner_call
             && !session.has_gm_role()
-            && (self.is_shutting_down()
-                || crate::services::serverops_cluster::is_downtime_active_in_db(self))
+            && (self.is_shutting_down() || self.is_downtime_active_in_db())
         {
             self.release_session_bindings(session.session_id);
             self.clear_pending_structure_view_outside_set_state_for_session(session.session_id);

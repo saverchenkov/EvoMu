@@ -632,3 +632,6 @@ mod social_corp_projects_extra_unit_tests;
 mod social_corp_projects_tests;
 mod structure_anchoring_rules_tests;
 mod journeys_and_catalog;
+mod delta_commit_listener_monitors;
+mod combat_ops_npc_destruction;
+mod transitions_space_checkpoints;

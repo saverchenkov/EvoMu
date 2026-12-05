@@ -402,6 +402,14 @@ impl SystemHandle {
         }
     }
 
+    /// Arms a one-shot panic on the next command processed by this solar-system actor.
+    pub async fn arm_panic_next_command_for_testkit(&self) {
+        call_test_access_async(self, false, |_, st| {
+            st.panic_next_command_for_testkit = true;
+        })
+        .await;
+    }
+
     /// Atomically mutates both `Ballpark` and `SystemActorState` synchronously through the bounded
     /// actor bridge and publishes an updated [`super::SystemView`] before returning.
     #[cfg(test)]

@@ -2674,12 +2674,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
 
 /// Returns `true` when daily downtime is currently active in persisted DB state (`downtime_until_unix > now`).
 pub fn is_downtime_active_in_db(ctx: &ServerContext) -> bool {
-    let now = ctx.now_unix();
-    ctx.db.with_snapshot(|snap| {
-        load_downtime_state(snap)
-            .downtime_until_unix
-            .is_some_and(|until| now < until)
-    })
+    ctx.is_downtime_active_in_db()
 }
 
 /// Begins the scheduled `11:00–11:15 UTC` daily downtime window (`tick_background_cluster`):
