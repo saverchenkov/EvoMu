@@ -6,6 +6,7 @@ pub mod crimewatch;
 #[cfg(any(test, feature = "testkit"))]
 pub mod crimewatch_tail_test_helpers;
 pub mod death_pipeline;
+pub(crate) mod domain_hooks;
 pub mod drones_salvage_tractor;
 pub mod npc_ai;
 pub(crate) mod npc_ai_weapons_loot;

@@ -978,6 +978,7 @@ pub(crate) fn register_default_pve_content_providers(
     db: Arc<WorldRepository>,
     mechanic_rng: Arc<MechanicRng>,
 ) -> Result<(), SystemActivationError> {
+    crate::combat::domain_hooks::register_default_world_sim_domain_hooks(&sde);
     crate::services::operations_manager::register_operations_pve_hooks(
         &sde,
         crate::services::operations_manager::OperationsPveHooks {

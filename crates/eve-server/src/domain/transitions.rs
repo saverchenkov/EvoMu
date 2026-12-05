@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::domain::world_sim_hooks::world_sim_domain_hooks;
 use crate::domain::DomainError;
 use crate::router::session_transition::{
     record_session_change_timer, SessionTransitionSpec, TransitionKind,
@@ -514,7 +515,7 @@ fn finish_session_and_post_hooks(
             .with_emit_on_session_changed(false),
     );
     if req.record_solar_system_jump {
-        crate::services::map_service::record_solar_system_jump(ctx, req.char_id, req.dest_sys_id);
+        world_sim_domain_hooks(&ctx.sde).record_solar_system_jump(ctx, req.char_id, req.dest_sys_id);
     }
     if req.bind_beyonce {
         if let Some(sess) = session {
@@ -632,8 +633,9 @@ where
                 // Record space entry before `spawn_arrival_ship_ball` so `-ship_id` clears docked
                 // (`-1.0`) / stale-system markers and `record_spawned_ball_checkpoint_baseline`
                 // caches the matching `space_entry_epoch` (`T2E-R4-01`).
+                let hooks = world_sim_domain_hooks(&ctx.sde);
                 ctx.db.with_mut_snapshot(|snap| {
-                    crate::sp6_lifecycle::enter_space_in_snap(
+                    hooks.enter_space_in_snap(
                         snap,
                         effective_ship_id,
                         req.dest_sys_id,
@@ -808,9 +810,10 @@ where
                 .as_ref()
                 .and_then(|t| t.combat_state.clone())
                 .or_else(|| req.combat_state_preservation.fallback_combat_state().cloned());
+            let hooks = world_sim_domain_hooks(&ctx.sde);
             ctx.db.with_mut_snapshot(|snap| {
                 if should_leave_space {
-                    crate::sp6_lifecycle::leave_space_in_snap(
+                    hooks.leave_space_in_snap(
                         snap,
                         effective_ship_id,
                         cs_for_snap.as_ref(),
@@ -855,11 +858,12 @@ where
     };
 
     if effective_ship_id > 0 {
+        let hooks = world_sim_domain_hooks(&ctx.sde);
         if req.cleanup.abort_self_destruct && req.was_in_space {
-            crate::sp6_lifecycle::abort_self_destruct_for_ship(ctx, effective_ship_id);
+            hooks.abort_self_destruct_for_ship(ctx, effective_ship_id);
         }
         if req.cleanup.abandon_drones && req.was_in_space && req.old_sys_id > 0 {
-            crate::sp6_lifecycle::abandon_drones_and_fighters_without_wake_sync(
+            hooks.abandon_drones_and_fighters_without_wake_sync(
                 ctx,
                 req.char_id,
                 effective_ship_id,
@@ -869,7 +873,7 @@ where
         if db_rollback.deactivated {
             let active_mods = std::mem::take(&mut db_rollback.db.prev_active_mods);
             let deact_touched = !active_mods.is_empty() || db_rollback.db.cleared_overloads;
-            crate::services::space_navigation_advanced::finish_deactivate_ship_modules_effects(
+            hooks.finish_deactivate_ship_modules_effects(
                 ctx,
                 req.char_id,
                 (req.old_sys_id > 0).then_some(req.old_sys_id),

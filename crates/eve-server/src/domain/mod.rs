@@ -17,6 +17,7 @@ pub mod skills;
 pub mod structure_acl;
 pub mod transitions;
 pub mod wars;
+pub(crate) mod world_sim_hooks;
 
 #[cfg(test)]
 mod parity_tests;
