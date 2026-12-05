@@ -7,14 +7,7 @@
 #![forbid(unsafe_code)]
 
 use super::ServerContext;
-use crate::services::mining_sites::{
-    seed_system_mining_sites_from_sde, tick_sov_prospecting_deposit_respawn,
-    SOV_PROSPECTING_DEPOSITS,
-};
-use eve_db::{
-    AsteroidRecord, CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag, InventoryItemRecord,
-    UpwellStructureRecord, VirtualServerClock, WorldRepository,
-};
+use eve_db::{InventoryFlag, InventoryItemRecord, VirtualServerClock, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_machonet::service_roles::{
     ROLE_GML, ROLE_PLAYER, ROLE_QA, ROLE_ROLEADMIN, ROLE_SPAWN,
@@ -471,132 +464,8 @@ async fn macho_resolve_and_bind_object_argument_shapes_beyonce_and_piggybacked_s
     assert!(first_kv.dict_get("effectiveSkillLevel").is_some());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wal_error_rollback_and_sov_prospecting_deposit_respawn_lifecycle() {
-    let ctx = test_ctx();
-    let now = 1_800_000_000u64;
-    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now)));
-
-    // Sovereignty Hub prospecting deposit depletion -> cleared timer -> respawn tick
-    let sys_id = 30_004_759u32;
-    let hub_id = 1_000_000_888_001i64;
-    let upgrade_def = &SOV_PROSPECTING_DEPOSITS[0];
-    let upgrade_tid = upgrade_def.upgrade_type_id;
-    let respawn_secs = upgrade_def.respawn_seconds;
-
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.structures.insert(
-            hub_id,
-            UpwellStructureRecord {
-                structure_id: hub_id,
-                type_id: 32_458,
-                owner_corp_id: 98_000_001,
-                solar_system_id: sys_id,
-                name: "Sov Hub".into(),
-                position: [0.0, 0.0, 0.0],
-                state: "ShieldVulnerable".into(),
-                quantum_core_installed: true,
-                fuel_blocks: 1_000,
-                shield_hp: 10_000.0,
-                armor_hp: 10_000.0,
-                hull_hp: 10_000.0,
-                ..Default::default()
-            },
-        );
-        snap.items.insert(
-            888_101,
-            InventoryItemRecord {
-                item_id: 888_101,
-                type_id: upgrade_tid,
-                owner_id: 98_000_001,
-                location_id: hub_id,
-                flag: InventoryFlag::SubSystemSlot0,
-                quantity: 1,
-                singleton: true,
-                version: 1,
-                ..Default::default()
-            },
-        );
-        snap.cosmic_anomalies
-            .entry(sys_id)
-            .or_default()
-            .push(CosmicAnomalyRecord {
-                anomaly_id: "SOV-ORE-1".into(),
-                solar_system_id: sys_id,
-                name: "Depleted Sov Deposit".into(),
-                anomaly_type: "SovOre".into(),
-                position: [1_000.0, 0.0, 0.0],
-                signal_strength: 1.0,
-                ore_types: vec![],
-                remaining_volume: 100.0,
-                created_unix: now - 100,
-                lifetime_seconds: 0,
-                cleared: false,
-            });
-        snap.cosmic_signatures
-            .entry(sys_id)
-            .or_default()
-            .push(CosmicSignatureRecord {
-                signature_id: "SOV-ORE-1".into(),
-                solar_system_id: sys_id,
-                sig_group: "SovOre".into(),
-                type_name: "Depleted Sov Deposit".into(),
-                position: [1_000.0, 0.0, 0.0],
-                signal_strength: 1.0,
-                wormhole_type_id: None,
-                destination_system_id: None,
-                created_unix: now - 100,
-                lifetime_seconds: 0,
-                max_mass_kg: 0.0,
-                remaining_mass_kg: 0.0,
-                max_jump_mass_kg: 0.0,
-                collapsed: false,
-            });
-        // Depleted asteroid (quantity == 0)
-        snap.asteroids.insert(
-            888_201,
-            AsteroidRecord {
-                asteroid_id: 888_201,
-                solar_system_id: sys_id,
-                belt_id: 0,
-                type_id: 1230,
-                quantity: 0,
-                initial_quantity: 1_000,
-                position: (1_000.0, 0.0, 0.0),
-                radius: 100.0,
-            },
-        );
-    });
-
-    // Tick 1 at `now`: marks anomaly cleared, stamps respawn_secs, collapses signature
-    tick_sov_prospecting_deposit_respawn(&ctx, sys_id).await;
-    ctx.db.with_snapshot(|snap| {
-        let anom = &snap.cosmic_anomalies[&sys_id][0];
-        assert!(anom.cleared);
-        assert_eq!(anom.lifetime_seconds, respawn_secs);
-        assert_eq!(anom.created_unix, now);
-        let sig = &snap.cosmic_signatures[&sys_id][0];
-        assert!(sig.collapsed);
-        assert_eq!(sig.signal_strength, 0.0);
-    });
-
-    // Tick 2 at `now + respawn_secs`: respawns fresh SovOre anomaly, signature, and asteroid rocks
-    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(
-        now + respawn_secs + 1,
-    )));
-    tick_sov_prospecting_deposit_respawn(&ctx, sys_id).await;
-    ctx.db.with_snapshot(|snap| {
-        let anoms = &snap.cosmic_anomalies[&sys_id];
-        assert_eq!(anoms.len(), 1);
-        assert!(!anoms[0].cleared);
-        assert!(anoms[0].remaining_volume > 0.0);
-        let has_fresh_asteroids = snap
-            .asteroids
-            .values()
-            .any(|a| a.solar_system_id == sys_id && a.quantity > 0);
-        assert!(has_fresh_asteroids, "respawned SovOre site must seed fresh asteroids");
-    });
-}
+// `wal_error_rollback_and_sov_prospecting_deposit_respawn_lifecycle` lives in
+// `mining_sites_deep_extra_unit_tests::relocated_mining_sites_respawn_and_gas_tests`.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatch_switch_char_dock_undock_charges_and_gas_site_seeding() {
@@ -715,30 +584,7 @@ async fn dispatch_switch_char_dock_undock_charges_and_gas_site_seeding() {
         .await;
     assert!(wal_err.is_err());
 
-    // 4. seed_system_mining_sites_from_sde in a system whose region has GAS_SITES (e.g. Delve)
-    let gas_sys_id = crate::services::mining_sites::GAS_SITES
-        .first()
-        .and_then(|def| {
-            ctx.sde.solar_systems.values().find(|sys| {
-                def.band.matches_system(sys)
-                    && ctx
-                        .sde
-                        .regions
-                        .get(&sys.region_id)
-                        .is_some_and(|r| def.region_names.contains(&r.name.as_str()))
-            })
-        })
-        .map(|s| s.solar_system_id);
-    if let Some(gsid) = gas_sys_id {
-        seed_system_mining_sites_from_sde(&ctx, gsid).await;
-        ctx.db.with_snapshot(|snap| {
-            assert!(
-                snap.cosmic_signatures
-                    .get(&gsid)
-                    .is_some_and(|l| l.iter().any(|s| s.sig_group == "Gas"))
-            );
-        });
-    }
+    // 4. Gas site seeding coverage lives in `mining_sites_deep_extra_unit_tests::relocated_mining_sites_respawn_and_gas_tests`.
 
     // 5. context_charges: swap ammo when no matching cargo stack exists (moves old charge to Cargo),
     //    plus UnknownWeaponType / UnknownChargeType error paths.
@@ -1187,7 +1033,20 @@ async fn advance_clock_recharges_stationary_ship_capacitor_and_emits_cap_sync_wi
             ch.structure_id = None;
             ch.active_ship_id = ship_id;
         }
-        crate::sp6_lifecycle::enter_space_in_snap(snap, ship_id, sys_id);
+        let prev_meta = snap.sp6_lifecycle.ship_combat_hp.get(&(-ship_id)).copied();
+        let cap_encoded = prev_meta.map(|m| m.shield_hp).unwrap_or(0.0);
+        let next_epoch = prev_meta
+            .map(|m| m.hull_hp.max(0.0).round() as u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        snap.sp6_lifecycle.ship_combat_hp.insert(
+            -ship_id,
+            eve_db::PersistedCombatHp {
+                shield_hp: cap_encoded,
+                armor_hp: sys_id as f64,
+                hull_hp: next_epoch as f64,
+            },
+        );
     });
     let sys_h = ctx.systems.get_or_spawn(sys_id);
     let mut cs = CombatState::default();

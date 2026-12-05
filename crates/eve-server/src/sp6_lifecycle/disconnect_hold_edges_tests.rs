@@ -947,3 +947,318 @@ async fn disconnect_hold_rejects_missing_character_and_finalizes_atomically_on_c
         "removed ball entry must be pruned from ship_despawn_epochs"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_hold_preserves_cloak_immunity_until_despawn() {
+    use crate::router::session_transition::apply_session_from_character;
+    use eve_db::{
+        AccountRecord, CharacterRecord, InventoryFlag, InventoryItemRecord, IskCents,
+        NeuralAttributes, WorldRepository,
+    };
+    use eve_destiny::{Ball, DVec3, MovementMode};
+    use eve_machonet::SessionState;
+    use eve_sde::SdeRegistry;
+    use std::sync::Arc;
+
+    let ctx = ServerContext::with_sde_and_repository(
+        Arc::new(SdeRegistry::with_canonical_seed()),
+        Arc::new(WorldRepository::new_empty()),
+    );
+    let station_id = *ctx
+        .sde
+        .stations
+        .keys()
+        .find(|&&id| id == 60_003_760)
+        .unwrap_or_else(|| ctx.sde.stations.keys().next().expect("sde station"));
+    let jita_sys = ctx.sde.stations[&station_id].solar_system_id;
+    let sys_handle = ctx.systems.get_or_spawn(jita_sys);
+
+    let seed_pilot = |char_id: i64, user_id: u64, ship_id: i64| -> SessionState {
+        let (const_id, reg_id) = ctx
+            .sde
+            .solar_systems
+            .get(&jita_sys)
+            .map(|s| (s.constellation_id, s.region_id))
+            .unwrap_or((20_000_020, 10_000_002));
+        ctx.db.with_mut_snapshot(|snap| {
+            let username = format!("dc_cloak_{user_id}");
+            snap.accounts.insert(
+                username.clone(),
+                AccountRecord {
+                    user_id,
+                    username,
+                    password_token: "test".into(),
+                    role: eve_db::service_roles::ROLE_PLAYER,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+            snap.characters.insert(
+                char_id,
+                CharacterRecord {
+                    activity_status: None,
+                    character_id: char_id,
+                    user_id,
+                    name: format!("Pilot {char_id}"),
+                    corporation_id: 98_000_001,
+                    alliance_id: None,
+                    war_faction_id: None,
+                    solar_system_id: jita_sys,
+                    constellation_id: const_id,
+                    region_id: reg_id,
+                    station_id: None,
+                    structure_id: None,
+                    home_station_id: station_id,
+                    active_ship_id: ship_id,
+                    balance: IskCents::from_isk(1_000_000),
+                    plex_balance: 0,
+                    loyalty_points: Default::default(),
+                    standings: Default::default(),
+                    security_status: 0.0,
+                    clone_grade: 1,
+                    race_id: 1,
+                    bloodline_id: 1,
+                    ancestry_id: 1,
+                    school_id: 1,
+                    neural: NeuralAttributes {
+                        intelligence: 20,
+                        memory: 20,
+                        perception: 20,
+                        willpower: 20,
+                        charisma: 19,
+                        bonus_remaps: 0,
+                        last_remap_unix: None,
+                        remap_cooldown_until_unix: None,
+                    },
+                    skill_points: 0.0,
+                    free_skill_points: 0.0,
+                    last_clone_jump_unix: 0,
+                    jump_fatigue_minutes: 0.0,
+                    jump_cooldown_until_unix: 0,
+                    jump_fatigue_until_unix: 0,
+                    description: String::new(),
+                    title: String::new(),
+                    gender: 1,
+                    create_date_unix: 0,
+                    fleet_id: None,
+                    autopilot_waypoints: Vec::new(),
+                    version: 1,
+                    system_epoch: 1,
+                },
+            );
+            snap.items.insert(
+                ship_id,
+                InventoryItemRecord {
+                    item_id: ship_id,
+                    type_id: 587,
+                    owner_id: char_id,
+                    location_id: i64::from(jita_sys),
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        let mut sess = SessionState::new(user_id + 10_000);
+        sess.user_id = Some(user_id);
+        sess.character_id = Some(char_id);
+        let ch = ctx.db.get_character(char_id).unwrap();
+        apply_session_from_character(&mut sess, &ch, None, Some(&ctx.sde));
+        ctx.db
+            .acquire_online_lock(user_id, sess.session_id, Some(char_id), true, ctx.now_unix())
+            .unwrap();
+        sess
+    };
+
+    // 1. Ungraceful disconnect with held ship preserves cloak_activated_unix + warp_stopped_at;
+    //    expired hold despawn clears both cleanly.
+    let (char_held, ship_held) = (860_001_i64, 860_101_i64);
+    let mut sess_held = seed_pilot(char_held, 860_001, ship_held);
+    sys_handle
+        .spawn_ball(Ball {
+            id: ship_held,
+            type_id: 587,
+            position: DVec3::new(10_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await
+        .unwrap();
+    crate::services::mobile_deployables_ext::record_ship_cloak_activated(&ctx, ship_held);
+    sys_handle
+        .warp_stopped_at
+        .write()
+        .unwrap()
+        .insert(ship_held, tokio::time::Instant::now());
+
+    ctx.logoff_character_sync(char_held, Some(&mut sess_held));
+    assert!(
+        crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(
+            &ctx.db, char_held
+        )
+    );
+    assert!(
+        ctx.db
+            .with_snapshot(|snap| snap.deployable_state.cloak_activated_unix.contains_key(&ship_held)),
+        "held ship must keep cloak immunity during disconnect hold"
+    );
+    assert!(
+        sys_handle
+            .warp_stopped_at
+            .read()
+            .unwrap()
+            .contains_key(&ship_held),
+        "held ship must keep warp_stopped_at while remaining in space"
+    );
+
+    ctx.db.release_online_lock(860_001, sess_held.session_id);
+    ctx.advance_secs(70);
+    crate::sp6_lifecycle::tick_background_cluster_with_step(&ctx, 70).await;
+    assert!(sys_handle.get_ball_snapshot(ship_held).await.unwrap().is_none());
+    assert!(!ctx.db.with_snapshot(|snap| {
+        snap.deployable_state
+            .cloak_activated_unix
+            .contains_key(&ship_held)
+    }));
+    assert!(!sys_handle
+        .warp_stopped_at
+        .read()
+        .unwrap()
+        .contains_key(&ship_held));
+
+    // 2. Immediate despawn (held_ship.is_none()) clears cloak_activated_unix + warp_stopped_at immediately.
+    let (char_imm, ship_imm) = (860_002_i64, 860_102_i64);
+    let mut sess_imm = seed_pilot(char_imm, 860_002, ship_imm);
+    crate::services::mobile_deployables_ext::record_ship_cloak_activated(&ctx, ship_imm);
+    sys_handle
+        .warp_stopped_at
+        .write()
+        .unwrap()
+        .insert(ship_imm, tokio::time::Instant::now());
+    ctx.logoff_character_sync(char_imm, Some(&mut sess_imm));
+    assert!(
+        !crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(
+            &ctx.db, char_imm
+        )
+    );
+    assert!(!ctx.db.with_snapshot(|snap| {
+        snap.deployable_state
+            .cloak_activated_unix
+            .contains_key(&ship_imm)
+    }));
+    assert!(!sys_handle
+        .warp_stopped_at
+        .read()
+        .unwrap()
+        .contains_key(&ship_imm));
+}
+
+#[tokio::test]
+async fn t3b2_handle_cmd_return_bay_not_in_space_emits_typed_facts() {
+    use eve_db::WorldRepository;
+    use eve_machonet::{service_roles, SessionState};
+    use eve_proto::{ClientError, RejectionFacts, UserErrorKey};
+    use eve_sde::SdeRegistry;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let ctx = ServerContext::with_sde_and_repository(
+        Arc::new(SdeRegistry::with_canonical_seed()),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let uid = 93_501_u64;
+    let char_id = 93_501_001_i64;
+    let corp_id = 98_305_001_i64;
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let structure_id = 1_093_500_400_i64;
+    let ship_id = 1_935_000_100_i64;
+    let kw = HashMap::new();
+
+    let make_sess = |station: Option<i64>, structure: Option<i64>| {
+        let mut s = SessionState::new(100);
+        s.user_id = Some(uid);
+        s.character_id = Some(char_id);
+        s.corporation_id = Some(corp_id);
+        s.solar_system_id = Some(sys_id);
+        s.ship_id = Some(ship_id);
+        s.station_id = station;
+        s.structure_id = structure;
+        s.role = service_roles::ROLE_PLAYER_DEFAULT;
+        s
+    };
+
+    let assert_typed = |err: &eve_proto::BridgeRpcError, label: &str| {
+        assert_eq!(err.code, "ShipNotInSpace", "{label}");
+        let mapping = err.to_client_error_mapped("entity", "CmdReturnBay");
+        assert!(
+            !mapping.used_unmapped_custom_info_fallback,
+            "{label}: CmdReturnBay ShipNotInSpace must not fall back to unmapped CustomInfo"
+        );
+        let fr = crate::flight_recorder::FlightRecorder::new();
+        let (wire_err, used_fb) =
+            crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+                &fr,
+                Some(char_id),
+                "entity",
+                "CmdReturnBay",
+                err,
+            );
+        assert!(
+            !used_fb,
+            "{label}: CmdReturnBay telemetry must not record unmapped CustomInfo fallback"
+        );
+        assert_eq!(fr.unmapped_custom_info_fallback_total(), 0, "{label}");
+        assert_eq!(wire_err, mapping.client_error, "{label}");
+        match mapping.client_error {
+            ClientError::Rejected { key, .. } => {
+                assert_eq!(key, UserErrorKey::CantShipNotPresent, "{label}");
+            }
+            other => {
+                panic!("{label}: expected ClientError::Rejected(CantShipNotPresent), got {other:?}")
+            }
+        }
+        let facts = err
+            .rejection_facts()
+            .expect("migrated error must carry RejectionFacts");
+        assert_eq!(
+            facts,
+            &RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(sys_id),
+                action: "CmdReturnBay".into(),
+            },
+            "{label}"
+        );
+    };
+
+    // 1. Docked in station
+    let mut station_sess = make_sess(Some(station_id), None);
+    let station_err = crate::sp6_lifecycle::handle_cmd_return_bay(&ctx, &mut station_sess, &[], &kw)
+        .await
+        .expect_err("CmdReturnBay while docked in station must fail with ShipNotInSpace");
+    assert_typed(&station_err, "station");
+
+    // 2. Docked in structure
+    let mut struct_sess = make_sess(None, Some(structure_id));
+    let struct_err = crate::sp6_lifecycle::handle_cmd_return_bay(&ctx, &mut struct_sess, &[], &kw)
+        .await
+        .expect_err("CmdReturnBay while docked in structure must fail with ShipNotInSpace");
+    assert_typed(&struct_err, "structure");
+
+    // 3. In space without ship ball
+    let _ = ctx.systems.get_or_spawn(sys_id);
+    let mut space_sess = make_sess(None, None);
+    let no_ball_err = crate::sp6_lifecycle::handle_cmd_return_bay(&ctx, &mut space_sess, &[], &kw)
+        .await
+        .expect_err("CmdReturnBay without ship ball must fail with ShipNotInSpace");
+    assert_typed(&no_ball_err, "no_ball");
+}

@@ -2927,3 +2927,118 @@ fn differential_sde_sweep_unseeded_wh_ore_predictions_always_seeded() {
         }
     }
 }
+
+#[tokio::test]
+async fn t3b2_pve_dungeon_runtime_gate_without_ship_ball_emits_typed_facts() {
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let uid = 93_301_u64;
+    let char_id = 93_301_001_i64;
+    let corp_id = 98_303_001_i64;
+    let ore_sys_id = 30_000_142_u32;
+    let ship_id = 1_933_000_100_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = char_id;
+        ch.user_id = uid;
+        ch.corporation_id = corp_id;
+        ch.solar_system_id = ore_sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+    });
+    let mut player_sess = SessionState::new(100);
+    player_sess.user_id = Some(uid);
+    player_sess.character_id = Some(char_id);
+    player_sess.corporation_id = Some(corp_id);
+    player_sess.solar_system_id = Some(ore_sys_id);
+    player_sess.role = service_roles::ROLE_PLAYER_DEFAULT;
+    player_sess.ship_id = Some(ship_id);
+
+    let any_did = ctx
+        .sde
+        .dungeons
+        .keys()
+        .copied()
+        .min()
+        .expect("SDE has dungeon template");
+    let mut spawn_kw = HashMap::new();
+    spawn_kw.insert("solarSystemID".into(), PyRep::Integer(i64::from(ore_sys_id)));
+    spawn_kw.insert("dungeonID".into(), PyRep::Integer(i64::from(any_did)));
+    spawn_kw.insert("dungeonName".into(), PyRep::String("Closure Gate Test".into()));
+    spawn_kw.insert("hasEntryGate".into(), PyRep::Bool(true));
+    spawn_kw.insert(
+        "position".into(),
+        PyRep::List(vec![
+            PyRep::Real(1_000_000.0),
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+        ]),
+    );
+    let _ = ctx.systems.get_or_spawn(ore_sys_id);
+    let spawned = crate::services::pve_dungeon_runtime_rpc::spawn_dungeon_instance(
+        &ctx,
+        char_id,
+        Some(ore_sys_id),
+        &[],
+        &spawn_kw,
+    )
+    .await
+    .expect("spawn_dungeon_instance");
+    let entry_gate_id = spawned
+        .dict_get("entryGateBallID")
+        .and_then(|v| v.as_i64())
+        .expect("entryGateBallID");
+
+    let gate_space_err =
+        crate::services::pve_dungeon_runtime_rpc::try_activate_dungeon_runtime_gate(
+            &ctx,
+            &mut player_sess,
+            ore_sys_id,
+            &[PyRep::Integer(entry_gate_id)],
+        )
+        .await
+        .expect("handled")
+        .expect_err("runtime gate without ship ball must fail with ShipNotInSpace");
+    assert_eq!(gate_space_err.code, "ShipNotInSpace");
+    let mapping = gate_space_err.to_client_error_mapped("beyonce", "ActivateAccelerationGate");
+    assert!(
+        !mapping.used_unmapped_custom_info_fallback,
+        "dungeon gate ShipNotInSpace must not fall back to unmapped CustomInfo"
+    );
+    let fr = crate::flight_recorder::FlightRecorder::new();
+    let (wire_err, used_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+        &fr,
+        Some(char_id),
+        "beyonce",
+        "ActivateAccelerationGate",
+        &gate_space_err,
+    );
+    assert!(
+        !used_fb,
+        "dungeon gate telemetry must not record unmapped CustomInfo fallback"
+    );
+    assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+    assert_eq!(wire_err, mapping.client_error);
+    match mapping.client_error {
+        eve_proto::ClientError::Rejected { key, .. } => {
+            assert_eq!(key, eve_proto::UserErrorKey::CantShipNotPresent);
+        }
+        other => panic!("expected ClientError::Rejected(CantShipNotPresent), got {other:?}"),
+    }
+    let facts = gate_space_err
+        .rejection_facts()
+        .expect("migrated error must carry RejectionFacts");
+    assert_eq!(
+        facts,
+        &eve_proto::RejectionFacts::ShipNotInSpace {
+            ship_id,
+            char_id: Some(char_id),
+            solar_system_id: Some(ore_sys_id),
+            action: "dungeon_gate_activate".into(),
+        }
+    );
+}

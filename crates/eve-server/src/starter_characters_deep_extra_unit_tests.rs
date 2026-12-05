@@ -221,3 +221,114 @@ async fn provision_starter_characters_three_tier_plex_precedence_and_error_isola
         assert_eq!(snap.account_plex_vault.get(&uid_zero_plex).copied(), None);
     });
 }
+
+mod config_starter_plex_grant_tests {
+    use crate::config::{PlayerAccountConfig, ServerConfig, StarterCharacterConfig};
+    use crate::router::service_runtime_state::StarterCharOptions;
+    use crate::router::ServerContext;
+    use crate::starter_characters::{
+        grant_starter_plex_in_snapshot, provision_starter_characters,
+        should_grant_default_starter_plex,
+    };
+    use eve_db::{VirtualServerClock, WorldRepository};
+    use eve_sde::SdeRegistry;
+    use std::sync::{Arc, OnceLock};
+
+    fn fast_test_context(base_unix: u64) -> (Arc<ServerContext>, Arc<VirtualServerClock>) {
+        static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+        let sde = Arc::clone(SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())));
+        let clock = Arc::new(VirtualServerClock::with_fixed_base(base_unix));
+        let db = Arc::new(WorldRepository::with_demo_seed());
+        let ctx = ServerContext::with_sde_and_repository(sde, db);
+        ctx.set_clock(Arc::clone(&clock) as Arc<dyn eve_db::ServerClock>);
+        (Arc::new(ctx), clock)
+    }
+
+#[tokio::test]
+async fn starter_characters_plex_grants_feature_flag_fallback_and_error_paths() {
+    assert!(should_grant_default_starter_plex(
+        StarterCharOptions::default()
+    ));
+    assert!(!should_grant_default_starter_plex(StarterCharOptions {
+        grant_default_starter_plex: false,
+    }));
+    let (mut ctx, _) = fast_test_context(1_800_000_000);
+
+    // Direct grant_starter_plex_in_snapshot coverage: non-positive is no-op; missing char uses account_plex_vault fallback
+    ctx.db.with_mut_snapshot(|snap| {
+        let before = snap.account_plex_vault.get(&1).copied().unwrap_or(0);
+        grant_starter_plex_in_snapshot(snap, 1, 90_000_001, 0, 1_800_000_000);
+        grant_starter_plex_in_snapshot(snap, 1, 90_000_001, -50, 1_800_000_000);
+        assert_eq!(snap.account_plex_vault.get(&1).copied().unwrap_or(0), before);
+
+        // Character ID not in `snap.characters` -> `adjust_plex_vault` returns None -> fallback inserts into `account_plex_vault`
+        grant_starter_plex_in_snapshot(snap, 777, 999_888_777, 250, 1_800_000_000);
+        assert_eq!(snap.account_plex_vault.get(&777).copied(), Some(250));
+    });
+
+    // Enable starter_plex_balance via ctx.feature_flags so starter without explicit initial_balance_plex inherits it
+    let ctx_mut = Arc::get_mut(&mut ctx).expect("unique Arc");
+    ctx_mut.feature_flags.write().unwrap().starter_plex_balance = 125;
+
+    let uid_flag = ctx.db.provision_player_account("pilot_flag_plex", "pw_flag");
+    let uid_override = ctx.db.provision_player_account("pilot_ovr_plex", "pw_ovr");
+    let _uid_bad_school = ctx.db.provision_player_account("pilot_bad_school", "pw_bad");
+
+    let mut cfg = ServerConfig::default();
+    cfg.player_accounts = vec![
+        PlayerAccountConfig {
+            username: "pilot_flag_plex".into(),
+            password_token: "pw_flag".into(),
+            starter_character: Some(StarterCharacterConfig {
+                name: "FlagPlexPilot".into(),
+                bloodline_id: 3,
+                gender: 1,
+                ancestry_id: 19,
+                school_id: 14,
+                solar_system_id: Some(30_000_142),
+                station_id: Some(60_008_494),
+                initial_balance_isk: None,
+                initial_balance_plex: None,
+            }),
+        },
+        PlayerAccountConfig {
+            username: "pilot_ovr_plex".into(),
+            password_token: "pw_ovr".into(),
+            starter_character: Some(StarterCharacterConfig {
+                name: "OverridePlexPilot".into(),
+                bloodline_id: 3,
+                gender: 0,
+                ancestry_id: 19,
+                school_id: 14,
+                solar_system_id: Some(30_000_142),
+                station_id: Some(60_008_494),
+                initial_balance_isk: Some(500_000),
+                initial_balance_plex: Some(500),
+            }),
+        },
+        // Invalid bloodline/school triggers CreateCharacterWithDoll Err arm cleanly without panicking
+        PlayerAccountConfig {
+            username: "pilot_bad_school".into(),
+            password_token: "pw_bad".into(),
+            starter_character: Some(StarterCharacterConfig {
+                name: "BadSchoolPilot".into(),
+                bloodline_id: 999_999,
+                gender: 1,
+                ancestry_id: 999_999,
+                school_id: 999_999,
+                ..Default::default()
+            }),
+        },
+    ];
+
+    let created = provision_starter_characters(&ctx, &cfg).await;
+    assert_eq!(created.len(), 2);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.account_plex_vault.get(&uid_flag).copied(), Some(125));
+        assert_eq!(snap.account_plex_vault.get(&uid_override).copied(), Some(500));
+        assert_eq!(snap.characters[&created[0]].station_id, Some(60_008_494));
+    });
+}
+
+
+}

@@ -2218,3 +2218,35 @@ async fn track1_pve_exploration_cache_restrictions_ids_redaction_and_exact_incur
         assert_eq!(err.code, "DungeonNotFound", "fuzzy={fuzzy}");
     }
 }
+
+#[test]
+fn scoped_server_context_preserves_pve_exploration_weak_db_key() {
+    let ctx = ServerContext::with_sde_and_repository(
+        std::sync::Arc::new(eve_sde::SdeRegistry::with_canonical_seed()),
+        std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed()),
+    );
+    let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(90_000_001),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped = ctx.with_dispatch_scope(scope);
+
+    assert_eq!(db_pve_key(&scoped.db), db_pve_key(&ctx.db));
+    let weak_pve_db =
+        with_pve_exploration_reg_db(&scoped.db, scoped.now_unix(), |reg| reg.db_weak.clone());
+    drop(scoped);
+
+    let upgraded_pve_db = weak_pve_db.upgrade().expect(
+        "PveExplorationRegistry::db_weak taken from scoped WorldRepository must survive while root ctx lives",
+    );
+    assert!(upgraded_pve_db.dispatch_scope().is_none());
+    assert_eq!(upgraded_pve_db.identity_ptr(), ctx.db.identity_ptr());
+    drop(upgraded_pve_db);
+    drop(ctx);
+
+    assert!(
+        weak_pve_db.upgrade().is_none(),
+        "WeakWorldRepository must expire once root WorldRepository drops"
+    );
+}

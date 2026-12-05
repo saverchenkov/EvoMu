@@ -2,8 +2,7 @@
 
 use super::{NotificationTarget, ServerContext};
 use eve_db::{
-    CosmicAnomalyRecord, InventoryFlag, InventoryItemRecord, SkillQueueEntry, TrainedSkillRecord,
-    WorldRepository,
+    InventoryFlag, InventoryItemRecord, SkillQueueEntry, TrainedSkillRecord, WorldRepository,
 };
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
@@ -400,24 +399,7 @@ async fn test_sqlite_context_charges_skill_queue_and_dispatch_edges() {
         .await
         .is_err());
 
-    // Sov prospecting deposit respawn tick
-    let null_sys = 30_002_162_u32;
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.cosmic_anomalies.entry(null_sys).or_default().push(CosmicAnomalyRecord {
-            anomaly_id: "880001".to_string(),
-            solar_system_id: null_sys,
-            name: "Prospecting Array".to_string(),
-            anomaly_type: "SovOre".to_string(),
-            signal_strength: 1.0,
-            ore_types: vec![],
-            position: [1_000.0, 0.0, 0.0],
-            cleared: false,
-            created_unix: now.saturating_sub(10),
-            lifetime_seconds: 3_600,
-            remaining_volume: 0.0,
-        });
-    });
-    crate::services::mining_sites::tick_sov_prospecting_deposit_respawn(&ctx, null_sys).await;
+    // Sov prospecting deposit respawn tick coverage lives in `mining_sites_deep_extra_unit_tests`.
 }
 
 #[tokio::test]
