@@ -705,6 +705,68 @@ def _find_ship_cargo_item_id(sm, ship_id, type_id, fallback_id=0):
     return any_match or int(fallback_id or 0)
 
 
+def _list_ship_item_ids(sm, inv_ship, ship_id):
+    """Return set of positive itemIDs currently located on ship_id."""
+    rows = None
+    if inv_ship is not None:
+        list_fn = getattr(inv_ship, "List", None)
+        if callable(list_fn):
+            try:
+                cand = list_fn()
+                if cand is not None and not isinstance(cand, dict):
+                    rows = cand
+            except Exception:
+                rows = None
+    if rows is None:
+        _, rows = sm.RemoteSvc("invbroker").MachoBindObject(ship_id, ("List", (), {}))
+    out = set()
+    for it in (rows or []):
+        iid = int(_get_field(it, "itemID", 0) or 0)
+        if iid > 0:
+            out.add(iid)
+    return out
+
+
+def _unfit_ship_items_to_hangar(sm, inv_ship, inv_hangar, dogma_ship, ship_id, charge_ids=(), module_ids=()):
+    """Unload charges before unfitting modules, re-snapshotting ship inventory before every Move.
+
+    Avoids the HF-1483-01 re-injection trap where unfitting a parent turret auto-relocates
+    its loaded charge to station hangar (relocate_fitted_slot_charges_in_snap), after which a
+    blind inv_hangar.Add(charge_id, ship_id, flag=4) hits resolve_inv_target_location with
+    a1_opt != src_loc_opt and moves the charge back onto ship_id with flag=4.
+    """
+    ordered_modules = []
+    seen_mods = set()
+    for mid in (module_ids or ()):
+        if mid and int(mid) not in seen_mods:
+            seen_mods.add(int(mid))
+            ordered_modules.append(int(mid))
+    ordered_charges = []
+    seen_charges = set()
+    for cid in (charge_ids or ()):
+        if cid and int(cid) not in seen_charges and int(cid) not in seen_mods:
+            seen_charges.add(int(cid))
+            ordered_charges.append(int(cid))
+
+    for mod_id in ordered_modules:
+        try:
+            dogma_ship.TakeModuleOffline(ship_id, mod_id)
+        except Exception:
+            pass
+
+    for iid in ordered_charges + ordered_modules:
+        try:
+            cur_ship_ids = _list_ship_item_ids(sm, inv_ship, ship_id)
+        except Exception:
+            continue
+        if iid not in cur_ship_ids:
+            continue
+        try:
+            inv_hangar.Add(iid, ship_id, flag=4)
+        except Exception:
+            pass
+
+
 def _require_ipc_ok(ipc, payload, context="c2"):
     resp = ipc.request(payload)
     if not isinstance(resp, dict) or resp.get("ok") is not True:
@@ -936,19 +998,15 @@ def _journey_fit_ship(ctx):
         )
         saved_fits = sm.RemoteSvc("charFittingMgr").GetFittings(char_id)
     finally:
-        for mod_id in list(fitted_mod_ids):
-            try:
-                dogma_ship.TakeModuleOffline(ship_id, mod_id)
-            except Exception:
-                pass
-            try:
-                inv_hangar.Add(mod_id, ship_id, flag=4)
-            except Exception:
-                pass
-        try:
-            inv_hangar.Add(ammo_id, ship_id, flag=4)
-        except Exception:
-            pass
+        _unfit_ship_items_to_hangar(
+            sm,
+            inv_ship,
+            inv_hangar,
+            dogma_ship,
+            ship_id,
+            charge_ids=(ammo_id,),
+            module_ids=fitted_mod_ids,
+        )
         unfit_done = True
 
     _, attrs_unfitted = sm.RemoteSvc("dogmaIM").MachoBindObject(ship_id, ("GetShipAttributes", (), {}))
@@ -1727,7 +1785,8 @@ def _journey_pve_combat(ctx):
     inv_ship_dock, _ = sm.RemoteSvc("invbroker").MachoBindObject(ship_id, None)
     dogma_dock, _ = sm.RemoteSvc("dogmaIM").MachoBindObject(ship_id, None)
     fitted_turrets = []
-    temp_fitted_ids = []
+    temp_fitted_module_ids = []
+    temp_fitted_charge_ids = []
     for slot_flag in free_hi_flags[:2]:
         gun_id = _extract_entity_id(_try_slash(sm, "/createitem 484 1"), ("itemID",))
         if not gun_id:
@@ -1741,15 +1800,15 @@ def _journey_pve_combat(ctx):
             if ammo_id:
                 inv_ship_dock.Add(ammo_id, 60003760, flag=slot_flag)
             fitted_turrets.append((gun_id, slot_flag))
-            temp_fitted_ids.append(gun_id)
+            temp_fitted_module_ids.append(gun_id)
             if ammo_id:
-                temp_fitted_ids.append(ammo_id)
+                temp_fitted_charge_ids.append(ammo_id)
     if not fitted_turrets and existing_turrets:
         for gun_id, slot_flag in existing_turrets[:2]:
             ammo_id = _extract_entity_id(_try_slash(sm, "/createitem 178 200"), ("itemID",))
             if ammo_id:
                 inv_ship_dock.Add(ammo_id, 60003760, flag=slot_flag)
-                temp_fitted_ids.append(ammo_id)
+                temp_fitted_charge_ids.append(ammo_id)
             dogma_dock.SetModuleOnline(ship_id, gun_id)
             fitted_turrets.append((gun_id, slot_flag))
     if not fitted_turrets:
@@ -1830,11 +1889,26 @@ def _journey_pve_combat(ctx):
                 if wid_item > 0:
                     inv_ship_loot.Add(wid_item, wreck_id, flag=5)
                     looted_count += 1
-        # NPC bounties flush on the 20-minute (1200s) server bounty tick accumulator.
+        # NPC bounties flush asynchronously on the 1 Hz background cluster_tick once
+        # the 20-minute (1200s) window elapses. If bounty_tick_next_flush_unix was not
+        # yet initialized, the first 1 Hz tick schedules now_unix + 1200, so a second
+        # +1205s advance + 1 Hz poll window flushes it deterministically.
+        def _poll_bounty_balance(max_polls=18, interval_ms=200):
+            latest = bal_before
+            for _ in range(max_polls):
+                _sleep_ms(interval_ms)
+                raw = sm.RemoteSvc("account").GetCashBalance(0)
+                if _is_numeric(raw):
+                    latest = float(raw)
+                    if latest > bal_before:
+                        return latest
+            return latest
+
         _advance_clock(sm, ipc, 1205)
-        _sleep_ms(200)
-        bal_after_raw = sm.RemoteSvc("account").GetCashBalance(0)
-        bal_after = float(bal_after_raw) if _is_numeric(bal_after_raw) else bal_before
+        bal_after = _poll_bounty_balance(max_polls=18, interval_ms=200)
+        if bal_after <= bal_before:
+            _advance_clock(sm, ipc, 1205)
+            bal_after = _poll_bounty_balance(max_polls=18, interval_ms=200)
         bounty_delta = bal_after - bal_before
     except Exception:
         body_failed = True
@@ -1847,19 +1921,20 @@ def _journey_pve_combat(ctx):
             _dock_station(sm, 60003760, ipc=ipc)
         except Exception as exc:
             cleanup_errors.append("dock_station: %s" % exc)
-        if temp_fitted_ids:
+        if temp_fitted_charge_ids or temp_fitted_module_ids:
             try:
+                inv_ship_cln, _ = sm.RemoteSvc("invbroker").MachoBindObject(ship_id, None)
                 inv_h_cln, _ = sm.RemoteSvc("invbroker").MachoBindObject(60003760, None)
                 dogma_cln, _ = sm.RemoteSvc("dogmaIM").MachoBindObject(ship_id, None)
-                for tid_item in temp_fitted_ids:
-                    try:
-                        dogma_cln.TakeModuleOffline(ship_id, tid_item)
-                    except Exception:
-                        pass
-                    try:
-                        inv_h_cln.Add(tid_item, ship_id, flag=4)
-                    except Exception:
-                        pass
+                _unfit_ship_items_to_hangar(
+                    sm,
+                    inv_ship_cln,
+                    inv_h_cln,
+                    dogma_cln,
+                    ship_id,
+                    charge_ids=temp_fitted_charge_ids,
+                    module_ids=temp_fitted_module_ids,
+                )
             except Exception as exc:
                 cleanup_errors.append("unfit_turrets: %s" % exc)
         if not body_failed and cleanup_errors:
@@ -2196,15 +2271,20 @@ def _journey_ship_loss(ctx):
     bal_before_ins = 0.0
     bal_after_ins = 0.0
     bal_after_destruct = 0.0
+    bal_before_ok = False
+    bal_after_ins_ok = False
+    bal_after_dest_ok = False
     expected_payout = 0.0
     try:
         bal_before_raw = sm.RemoteSvc("account").GetCashBalance(0)
-        bal_before_ins = float(bal_before_raw) if _is_numeric(bal_before_raw) else 0.0
+        bal_before_ok = _is_numeric(bal_before_raw)
+        bal_before_ins = float(bal_before_raw) if bal_before_ok else 0.0
         ins_res = sm.RemoteSvc("insuranceSvc").InsureShip(curr_ship, 1.0)
         raw_payout = _get_field(ins_res, "payoutISK", 0.0)
         expected_payout = float(raw_payout) if _is_numeric(raw_payout) else 0.0
         bal_after_ins_raw = sm.RemoteSvc("account").GetCashBalance(0)
-        bal_after_ins = float(bal_after_ins_raw) if _is_numeric(bal_after_ins_raw) else bal_before_ins
+        bal_after_ins_ok = _is_numeric(bal_after_ins_raw)
+        bal_after_ins = float(bal_after_ins_raw) if bal_after_ins_ok else bal_before_ins
         sm.RemoteSvc("insuranceSvc").GetContracts()
         _undock_ship(sm, ipc=ipc)
         sm.RemoteSvc("ship").SelfDestruct()
@@ -2213,8 +2293,9 @@ def _journey_ship_loss(ctx):
         _wait_view_settled(sm)
         pod_ship = int(_live_session_attr("shipid", 0) or 0)
         bal_after_dest_raw = sm.RemoteSvc("account").GetCashBalance(0)
+        bal_after_dest_ok = _is_numeric(bal_after_dest_raw)
         bal_after_destruct = (
-            float(bal_after_dest_raw) if _is_numeric(bal_after_dest_raw) else bal_after_ins
+            float(bal_after_dest_raw) if bal_after_dest_ok else bal_after_ins
         )
         kms = sm.RemoteSvc("charMgr").GetRecentShipKillsAndLosses(10, 0)
         _dock_station(sm, 60003760, ipc=ipc)
@@ -2235,25 +2316,32 @@ def _journey_ship_loss(ctx):
                 reboarded_ship = new_ship
     premium_paid = bal_before_ins - bal_after_ins
     insurance_payout_delta = bal_after_destruct - bal_after_ins
-    payout_matches = bool(
-        premium_paid > 0.0
-        and insurance_payout_delta > 0.0
-        and (expected_payout <= 0.0 or abs(insurance_payout_delta - expected_payout) <= 1.0)
+    ship_lost = bool(pod_ship > 0 and pod_ship != curr_ship)
+    # Canonical EVE / eve-server anti-fraud rule (death_pipeline.rs + combat_wrecks_killmails.rs):
+    # SelfDestruct sets no_payout=true and pays 0.0 ISK despite an active insurance contract.
+    self_destruct_no_payout_ok = bool(
+        bal_before_ok
+        and bal_after_ins_ok
+        and bal_after_dest_ok
+        and premium_paid > 0.0
+        and expected_payout > 0.0
+        and abs(insurance_payout_delta) <= 0.01
     )
     passed = bool(
         ins_res is not None
-        and pod_ship != curr_ship
+        and ship_lost
         and len(kms or []) >= 1
-        and payout_matches
+        and self_destruct_no_payout_ok
     )
     return passed, {
         "lost_ship_id": curr_ship,
         "pod_ship_id": pod_ship,
+        "ship_lost": ship_lost,
         "killmails": len(kms or []),
         "premium_paid_isk": premium_paid,
         "expected_payout_isk": expected_payout,
         "insurance_payout_delta_isk": insurance_payout_delta,
-        "payout_matches": payout_matches,
+        "self_destruct_no_payout_ok": self_destruct_no_payout_ok,
         "restored_ship_id": reboarded_ship,
     }
 

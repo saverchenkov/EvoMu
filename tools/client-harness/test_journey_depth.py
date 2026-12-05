@@ -743,14 +743,24 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
         sess = _FakeSession()
 
         def run_fit(change_dogma=True, restore_on_unfit=True):
-            fitted = {}
+            items = {
+                9099: {"itemID": 9099, "typeID": 587, "quantity": 1, "singleton": 0, "locationID": 60003760, "flagID": 4},
+            }
             online = set()
-            hangar = [{"itemID": 9099, "typeID": 587, "quantity": 1, "singleton": 0}]
+            add_calls = []
             next_id = [8000]
+
+            def fitted_on_ship():
+                return {
+                    iid: rec["flagID"]
+                    for iid, rec in items.items()
+                    if rec["locationID"] == 100001 and 11 <= rec["flagID"] <= 34
+                }
 
             def current_attrs():
                 if not change_dogma:
                     return {49: 0.0, 15: 0.0, 263: 450.0}
+                fitted = fitted_on_ship()
                 active_mods = len(online) if restore_on_unfit else max(len(online), len(fitted))
                 cpu = 61.0 if (online or (not restore_on_unfit and fitted)) else 0.0
                 pg = 30.0 if (online or (not restore_on_unfit and fitted)) else 0.0
@@ -764,22 +774,56 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
                 if parts[0] == "/createitem":
                     next_id[0] += 1
                     iid = next_id[0]
-                    hangar.append({"itemID": iid, "typeID": int(parts[1]), "quantity": int(parts[2])})
+                    items[iid] = {
+                        "itemID": iid,
+                        "typeID": int(parts[1]),
+                        "quantity": int(parts[2]),
+                        "locationID": 60003760,
+                        "flagID": 4,
+                    }
                     return {"itemID": iid}
                 return {"ok": True}
 
             def inv_bind(loc_id, call=None):
-                def _add(iid, _src, flag=None):
-                    if int(loc_id) == 100001:
-                        fitted[iid] = flag
+                bid_val = int(loc_id)
+
+                def _list():
+                    return [dict(rec) for rec in items.values() if rec["locationID"] == bid_val]
+
+                def _add(iid, a1_src_loc=None, flag=4):
+                    iid_i = int(iid)
+                    rec = items[iid_i]
+                    old_loc = rec["locationID"]
+                    old_flag = rec["flagID"]
+                    add_calls.append((bid_val, iid_i, a1_src_loc, flag, old_loc, old_flag))
+                    # Mirror resolve_inv_target_location (inventory_bound.rs:2175-2206):
+                    # Ship bound (bound_is_item) moves onto ship; station bound checks
+                    # a1_opt == src_loc_opt && a1_opt != bid_val, else falls back to a1_opt!
+                    if bid_val == 100001:
+                        target_loc = 100001
+                    elif a1_src_loc is not None and int(a1_src_loc) == old_loc and int(a1_src_loc) != bid_val:
+                        target_loc = bid_val
+                    elif a1_src_loc is not None:
+                        target_loc = int(a1_src_loc)
                     else:
-                        if restore_on_unfit:
-                            fitted.pop(iid, None)
+                        target_loc = bid_val
+                    if target_loc == 60003760 and not restore_on_unfit:
+                        return True
+                    new_flag = int(flag) if flag is not None else 4
+                    rec["locationID"] = target_loc
+                    rec["flagID"] = new_flag
+                    # Mirror relocate_fitted_slot_charges_in_snap (inventory_fitting.rs:2047-2065):
+                    # Unfitting a module from a ship slot auto-relocates loaded charges to target_loc/new_flag.
+                    if rec["typeID"] != 178 and old_loc == 100001 and 11 <= old_flag <= 34 and (old_loc != target_loc or old_flag != new_flag):
+                        for other in items.values():
+                            if other["typeID"] == 178 and other["locationID"] == old_loc and other["flagID"] == old_flag:
+                                other["locationID"] = target_loc
+                                other["flagID"] = new_flag
                     return True
 
-                bound = types.SimpleNamespace(Add=_add)
+                bound = types.SimpleNamespace(Add=_add, List=_list)
                 if call and call[0] == "List":
-                    return bound, (list(hangar) if int(loc_id) == 60003760 else [])
+                    return bound, _list()
                 return bound, None
 
             def dogma_bind(_sid, call=None):
@@ -808,18 +852,29 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
             )
             self._install_env(sess, sm)
             with mock.patch.object(drv, "_try_slash", side_effect=fake_slash):
-                return drv._journey_fit_ship({"sm": sm, "char_id": 90000001, "primary_ship_id": 100001})
+                res = drv._journey_fit_ship({"sm": sm, "char_id": 90000001, "primary_ship_id": 100001})
+            return res, items, add_calls
 
-        p_ok, m_ok = run_fit(change_dogma=True, restore_on_unfit=True)
-        self.assertTrue(p_ok)
+        (p_ok, m_ok), items_ok, add_calls_ok = run_fit(change_dogma=True, restore_on_unfit=True)
+        self.assertTrue(p_ok, msg="metrics=%r" % (m_ok,))
         self.assertTrue(m_ok["dogma_increased"])
         self.assertTrue(m_ok["unfit_restored"])
+        # BF-02: ammo_id must end in station hangar (60003760, flag=4), NEVER re-injected onto ship_id (100001, flag=4).
+        ammo_rec = items_ok[m_ok["ammo_id"]]
+        self.assertEqual((ammo_rec["locationID"], ammo_rec["flagID"]), (60003760, 4))
+        for mk in ("hi_mod_id", "med_mod_id", "low_mod_id"):
+            mrec = items_ok[m_ok[mk]]
+            self.assertEqual((mrec["locationID"], mrec["flagID"]), (60003760, 4))
+        self.assertEqual([iid for iid, r in items_ok.items() if r["locationID"] == 100001], [])
+        # Charge unload occurred before hi_mod unfit.
+        hangar_adds = [c[1] for c in add_calls_ok if c[0] == 60003760]
+        self.assertLess(hangar_adds.index(m_ok["ammo_id"]), hangar_adds.index(m_ok["hi_mod_id"]))
 
-        p_noop, m_noop = run_fit(change_dogma=False, restore_on_unfit=True)
+        (p_noop, m_noop), _, _ = run_fit(change_dogma=False, restore_on_unfit=True)
         self.assertFalse(p_noop)
         self.assertFalse(m_noop["dogma_increased"])
 
-        p_stuck, m_stuck = run_fit(change_dogma=True, restore_on_unfit=False)
+        (p_stuck, m_stuck), _, _ = run_fit(change_dogma=True, restore_on_unfit=False)
         self.assertFalse(p_stuck)
         self.assertFalse(m_stuck["unfit_restored"])
 
@@ -827,7 +882,7 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
         sess = _FakeSession(ship_id=100001, station_id=60003760)
         ipc = _FakeIPC()
 
-        def run_pve(kill_on_fire=True, drop_wreck=True, pay_bounty=True):
+        def run_pve(kill_on_fire=True, drop_wreck=True, bounty_mode="delayed_1hz"):
             bp = _FakeBallpark(100001, ship_pos=(0.0, 0.0, 0.0))
             michelle = types.SimpleNamespace(_Michelle__bp=bp)
             slash_log = []
@@ -838,13 +893,31 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
             wreck_id = 777002
             rat_hp = [2]
             bounty_pending = [0.0]
+            bounty_next_flush_unix = [None]
+            sim_now = [1000]
+            advances_1205 = [0]
+            polls_since_advance = [0]
+            items = {
+                777099: {"itemID": 777099, "typeID": 15331, "quantity": 1, "locationID": wreck_id, "flagID": 0},
+            }
+            minted_mods = []
+            minted_charges = []
             next_id = [6000]
 
             def fake_slash(_sm, cmd, **_kw):
                 slash_log.append(cmd)
                 if cmd.startswith("/createitem"):
+                    parts = cmd.split()
                     next_id[0] += 1
-                    return {"itemID": next_id[0]}
+                    iid = next_id[0]
+                    tid = int(parts[1])
+                    qty = int(parts[2]) if len(parts) > 2 else 1
+                    items[iid] = {"itemID": iid, "typeID": tid, "quantity": qty, "locationID": 60003760, "flagID": 4}
+                    if tid == 484:
+                        minted_mods.append(iid)
+                    elif tid == 178:
+                        minted_charges.append(iid)
+                    return {"itemID": iid}
                 if cmd == "/spawnnpc 16997":
                     bp.add_entity(rat_id, (1500.0, 0.0, 0.0), category_id=11, group_id=615, type_id=16997)
                     return {"npcID": rat_id}
@@ -855,29 +928,74 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
                 return {"ok": True}
 
             def fake_advance(_sm, _ipc, secs):
+                sim_now[0] += int(secs)
                 if secs == 6 and activated and rat_id in bp.balls and kill_on_fire:
                     rat_hp[0] -= 1
                     if rat_hp[0] <= 0:
                         bp.remove_entity(rat_id)
                         if drop_wreck:
                             bp.add_entity(wreck_id, (1500.0, 0.0, 0.0), category_id=2, group_id=186, type_id=26573)
-                        if pay_bounty:
+                        if bounty_mode != "never":
                             bounty_pending[0] += 4875.0
-                if secs >= 1200 and bounty_pending[0] > 0.0:
-                    bal[0] += bounty_pending[0]
-                    bounty_pending[0] = 0.0
+                            if bounty_mode == "delayed_1hz":
+                                bounty_next_flush_unix[0] = sim_now[0] + 1200
+                            elif bounty_mode == "uninit_two_advances":
+                                # Mirrors cluster_tick.rs:2515-2532 when next_flush was not yet initialized.
+                                bounty_next_flush_unix[0] = None
+                if secs >= 1200:
+                    # Mirrors time_control.rs:13-75: handle_advance_clock does NOT flush bounties synchronously!
+                    advances_1205[0] += 1
+                    polls_since_advance[0] = 0
+
+            def fake_get_balance(*_a):
+                if advances_1205[0] > 0 and bounty_pending[0] > 0.0:
+                    polls_since_advance[0] += 1
+                    # Simulate 1 Hz background cluster_tick firing on the 3rd 200ms poll (~600ms).
+                    if polls_since_advance[0] >= 3:
+                        if bounty_next_flush_unix[0] is None:
+                            bounty_next_flush_unix[0] = sim_now[0] + 1200
+                        elif sim_now[0] >= bounty_next_flush_unix[0]:
+                            bal[0] += bounty_pending[0]
+                            bounty_pending[0] = 0.0
+                            bounty_next_flush_unix[0] = None
+                return bal[0]
 
             def inv_bind(loc_id, call=None):
-                def _add(iid, src_loc, flag=None):
-                    if int(src_loc) == wreck_id:
-                        looted.append(iid)
+                bid_val = int(loc_id)
+
+                def _list():
+                    return [dict(rec) for rec in items.values() if rec["locationID"] == bid_val]
+
+                def _add(iid, a1_src_loc=None, flag=4):
+                    iid_i = int(iid)
+                    rec = items[iid_i]
+                    old_loc = rec["locationID"]
+                    old_flag = rec["flagID"]
+                    if a1_src_loc is not None and int(a1_src_loc) == wreck_id:
+                        looted.append(iid_i)
+                    # Mirror resolve_inv_target_location (inventory_bound.rs:2175-2206)
+                    if bid_val == 100001:
+                        target_loc = 100001
+                    elif a1_src_loc is not None and int(a1_src_loc) == old_loc and int(a1_src_loc) != bid_val:
+                        target_loc = bid_val
+                    elif a1_src_loc is not None:
+                        target_loc = int(a1_src_loc)
+                    else:
+                        target_loc = bid_val
+                    new_flag = int(flag) if flag is not None else 4
+                    rec["locationID"] = target_loc
+                    rec["flagID"] = new_flag
+                    # Mirror relocate_fitted_slot_charges_in_snap (inventory_fitting.rs:2047-2065)
+                    if rec["typeID"] != 178 and old_loc == 100001 and 11 <= old_flag <= 34 and (old_loc != target_loc or old_flag != new_flag):
+                        for other in items.values():
+                            if other["typeID"] == 178 and other["locationID"] == old_loc and other["flagID"] == old_flag:
+                                other["locationID"] = target_loc
+                                other["flagID"] = new_flag
                     return True
 
-                bound = types.SimpleNamespace(Add=_add)
+                bound = types.SimpleNamespace(Add=_add, List=_list)
                 if call and call[0] == "List":
-                    if int(loc_id) == wreck_id:
-                        return bound, [{"itemID": 777099, "typeID": 15331, "quantity": 1}]
-                    return bound, []
+                    return bound, _list()
                 return bound, None
 
             sm = _SimpleSM(
@@ -895,7 +1013,7 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
                             None,
                         ),
                     ),
-                    "account": types.SimpleNamespace(GetCashBalance=lambda *_a: bal[0]),
+                    "account": types.SimpleNamespace(GetCashBalance=fake_get_balance),
                 },
                 local_map={"michelle": michelle},
             )
@@ -905,27 +1023,41 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
                  mock.patch.object(drv, "_dock_station", lambda *_a, **_kw: setattr(sess, "stationid", 60003760)), \
                  mock.patch.object(drv, "_get_beyonce", lambda *_a, **_kw: types.SimpleNamespace(CmdSetSpeedFraction=lambda *_: None, CmdFollowBall=lambda *_: None, CmdStop=lambda *_: None)), \
                  mock.patch.object(drv, "_advance_clock", side_effect=fake_advance):
-                return drv._journey_pve_combat({"sm": sm, "ipc": ipc, "primary_ship_id": 100001}), slash_log, activated
+                res = drv._journey_pve_combat({"sm": sm, "ipc": ipc, "primary_ship_id": 100001})
+            return res, slash_log, activated, items, minted_mods, minted_charges, advances_1205[0]
 
-        (p_ok, m_ok), slashes_ok, acts_ok = run_pve(True, True, True)
-        self.assertTrue(p_ok)
+        # 1. BF-03 (delayed 1 Hz cluster_tick flush after multiple 200ms polls) + BF-02 (clean turret/ammo teardown).
+        (p_ok, m_ok), slashes_ok, acts_ok, items_ok, mods_ok, charges_ok, adv_1hz = run_pve(True, True, "delayed_1hz")
+        self.assertTrue(p_ok, msg="metrics=%r" % (m_ok,))
         self.assertEqual(m_ok["bounty_delta_isk"], 4875.0)
         self.assertEqual(m_ok["looted_items"], 1)
+        self.assertEqual(adv_1hz, 1)
         self.assertTrue(any(e[1] == "projectileFired" for e in acts_ok))
         # Normal combat path MUST NOT call /despawn to skip killing the rat!
         self.assertFalse(any(c.startswith("/despawn") for c in slashes_ok))
+        # BF-02: every temporary turret and ammo stack must end in hangar (60003760, flag=4), never re-injected onto ship_id.
+        for iid in mods_ok + charges_ok:
+            self.assertEqual((items_ok[iid]["locationID"], items_ok[iid]["flagID"]), (60003760, 4))
+
+        # 2. BF-03 (uninitialized bounty_tick_next_flush_unix: first 1 Hz tick schedules +1200, second +1205s advance flushes).
+        (p_two, m_two), _, _, items_two, mods_two, charges_two, adv_two = run_pve(True, True, "uninit_two_advances")
+        self.assertTrue(p_two, msg="two-advance metrics=%r" % (m_two,))
+        self.assertEqual(m_two["bounty_delta_isk"], 4875.0)
+        self.assertEqual(adv_two, 2)
+        for iid in mods_two + charges_two:
+            self.assertEqual((items_two[iid]["locationID"], items_two[iid]["flagID"]), (60003760, 4))
 
         # Negative: missing bounty fails closed
-        (p_nobounty, _), _, _ = run_pve(True, True, False)
+        (p_nobounty, _), _, _, _, _, _, _ = run_pve(True, True, "never")
         self.assertFalse(p_nobounty)
 
         # Negative: missing wreck fails closed
-        (p_nowreck, _), _, _ = run_pve(True, False, True)
+        (p_nowreck, _), _, _, _, _, _, _ = run_pve(True, False, "delayed_1hz")
         self.assertFalse(p_nowreck)
 
         # Negative: rat survives -> raises RuntimeError
         with self.assertRaises(RuntimeError):
-            run_pve(False, True, True)
+            run_pve(False, True, "delayed_1hz")
 
     def test_clones_verifies_jump_implant_persistence_cooldown_and_destroy(self):
         ipc = _FakeIPC()
@@ -1505,27 +1637,42 @@ class Tier2TightenedAssertionsTests(_BaseDepthTest):
         self.assertFalse(run_ind(False, True)[0])
         self.assertFalse(run_ind(True, False)[0])
 
-    def test_ship_loss_asserts_insurance_premium_and_payout_delta(self):
+    def test_ship_loss_asserts_insurance_premium_and_self_destruct_no_payout(self):
+        """BF-01: real EVE / eve-server enforces no_payout=True (0.0 ISK) on SelfDestruct."""
         ipc = _FakeIPC()
+        _UNSET = object()
 
-        def run_loss(debit_premium=True, credit_payout=True, payout_amt=350000.0):
+        def run_loss(
+            debit_premium=True,
+            quote_payout=350000.0,
+            actual_destruct_payout=0.0,
+            post_destruct_bal_override=_UNSET,
+        ):
             sess = _FakeSession(ship_id=100001, station_id=60003760)
             bal = [1000000.0]
+            destructed = [False]
 
             def insure(_sid, _frac):
                 if debit_premium:
                     bal[0] -= 100000.0
-                return {"costISK": 100000.0, "payoutISK": 350000.0}
+                return {"costISK": 100000.0, "payoutISK": quote_payout}
 
             def self_destruct():
+                # Mirrors death_pipeline.rs:1104, 2900 + combat_wrecks_killmails.rs:245-253:
+                # is_self_destruct=true sets no_payout=true -> 0.0 ISK credited unless fault injected.
                 sess.shipid = 100999
-                if credit_payout:
-                    bal[0] += payout_amt
+                destructed[0] = True
+                bal[0] += float(actual_destruct_payout)
                 return True
+
+            def get_balance(*_a):
+                if destructed[0] and post_destruct_bal_override is not _UNSET:
+                    return post_destruct_bal_override
+                return bal[0]
 
             sm = _SimpleSM(
                 {
-                    "account": types.SimpleNamespace(GetCashBalance=lambda *_a: bal[0]),
+                    "account": types.SimpleNamespace(GetCashBalance=get_balance),
                     "insuranceSvc": types.SimpleNamespace(
                         InsureShip=insure,
                         GetContracts=lambda: [],
@@ -1550,14 +1697,28 @@ class Tier2TightenedAssertionsTests(_BaseDepthTest):
                     {"sm": sm, "ipc": ipc, "primary_ship_id": 100001, "baseline": {"ship_id": 100001}}
                 )
 
-        p_ok, m_ok = run_loss(True, True, 350000.0)
-        self.assertTrue(p_ok)
-        self.assertEqual(m_ok["insurance_payout_delta_isk"], 350000.0)
-        self.assertTrue(m_ok["payout_matches"])
+        # Positive: premium debited, positive contract quote, ship lost, and 0.0 ISK payout on SelfDestruct.
+        p_ok, m_ok = run_loss(debit_premium=True, quote_payout=350000.0, actual_destruct_payout=0.0)
+        self.assertTrue(p_ok, msg="metrics=%r" % (m_ok,))
+        self.assertTrue(m_ok["ship_lost"])
+        self.assertEqual(m_ok["premium_paid_isk"], 100000.0)
+        self.assertEqual(m_ok["expected_payout_isk"], 350000.0)
+        self.assertEqual(m_ok["insurance_payout_delta_isk"], 0.0)
+        self.assertTrue(m_ok["self_destruct_no_payout_ok"])
 
-        self.assertFalse(run_loss(True, False, 0.0)[0])
-        self.assertFalse(run_loss(True, True, 12345.0)[0])
-        self.assertFalse(run_loss(False, True, 350000.0)[0])
+        # Negative (BF-01): bogus positive payout on SelfDestruct MUST fail!
+        p_fraud, m_fraud = run_loss(debit_premium=True, quote_payout=350000.0, actual_destruct_payout=350000.0)
+        self.assertFalse(p_fraud)
+        self.assertFalse(m_fraud["self_destruct_no_payout_ok"])
+
+        p_partial, m_partial = run_loss(debit_premium=True, quote_payout=350000.0, actual_destruct_payout=12345.0)
+        self.assertFalse(p_partial)
+        self.assertFalse(m_partial["self_destruct_no_payout_ok"])
+
+        # Negative: premium not debited, zero quote, or non-numeric post-destruct balance fail closed.
+        self.assertFalse(run_loss(debit_premium=False, quote_payout=350000.0, actual_destruct_payout=0.0)[0])
+        self.assertFalse(run_loss(debit_premium=True, quote_payout=0.0, actual_destruct_payout=0.0)[0])
+        self.assertFalse(run_loss(debit_premium=True, quote_payout=350000.0, actual_destruct_payout=0.0, post_destruct_bal_override=None)[0])
 
     def test_skills_training_and_market_trade_and_contracts_negative_checks(self):
         # 1. skills_training fails if SP delta is 0, respec no-ops, or implant missing
@@ -2534,6 +2695,40 @@ class R1ContractRegressionTests(_BaseDepthTest):
             self.assertEqual(ship_locations[100001], 60003760)
             self.assertEqual(sess.shipid, 100001)
             self.assertEqual(sess.stationid, 60003760)
+
+    def test_r2_bf02_unfit_helper_skips_auto_relocated_charges_avoiding_reinjection(self):
+        """BF-02: if a charge is already in hangar (60003760), re-snapshotting inv_ship.List() skips Add and avoids HF-1483-01 re-injection."""
+        items = {
+            501: {"itemID": 501, "typeID": 484, "locationID": 100001, "flagID": 27},
+            502: {"itemID": 502, "typeID": 178, "locationID": 60003760, "flagID": 4},  # already auto-relocated!
+        }
+        hangar_adds = []
+
+        def inv_ship_list():
+            return [dict(r) for r in items.values() if r["locationID"] == 100001]
+
+        def inv_hangar_add(iid, a1_src_loc, flag=4):
+            hangar_adds.append((iid, a1_src_loc, flag))
+            rec = items[int(iid)]
+            old_loc = rec["locationID"]
+            # Real resolve_inv_target_location semantics: if old_loc != a1_src_loc, moves back onto a1_src_loc!
+            target_loc = 60003760 if int(a1_src_loc) == old_loc and int(a1_src_loc) != 60003760 else int(a1_src_loc)
+            rec["locationID"] = target_loc
+            rec["flagID"] = int(flag)
+            return True
+
+        inv_ship = types.SimpleNamespace(List=inv_ship_list)
+        inv_hangar = types.SimpleNamespace(Add=inv_hangar_add)
+        dogma_ship = types.SimpleNamespace(TakeModuleOffline=lambda *_a: True)
+        sm = _SimpleSM({"invbroker": types.SimpleNamespace(MachoBindObject=lambda *_a: (inv_ship, inv_ship_list()))})
+
+        drv._unfit_ship_items_to_hangar(
+            sm, inv_ship, inv_hangar, dogma_ship, 100001, charge_ids=(502,), module_ids=(501,)
+        )
+        # 502 was already in 60003760, so inv_hangar.Add must NEVER be called for 502; both items end in hangar (60003760, 4).
+        self.assertEqual([c[0] for c in hangar_adds], [501])
+        self.assertEqual((items[501]["locationID"], items[501]["flagID"]), (60003760, 4))
+        self.assertEqual((items[502]["locationID"], items[502]["flagID"]), (60003760, 4))
 
 
 if __name__ == "__main__":
