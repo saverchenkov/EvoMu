@@ -2014,3 +2014,449 @@ fn prod_rs_compact_scanner_strips_cfg_test_items_and_preserves_subsequent_produc
     assert!(compact.contains("pubfnprod_after_nested_comment()"));
     assert!(compact.contains("pubfnprod_after_string(){}"));
 }
+
+#[tokio::test]
+async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
+    use eve_destiny::WarpPhase;
+    use eve_dogma::{FittedModule, ModuleState};
+    use eve_proto::{ClientError, RejectionFacts, UserErrorKey};
+
+    let (mut ctx, _, _, _, _) = make_fighter_ctx_and_session();
+    let uid = 93_401_u64;
+    let char_id = 93_401_001_i64;
+    let other_char_id = 93_401_002_i64;
+    let corp_id = 98_304_001_i64;
+    let sys_id = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| s.solar_system_id < 31_000_000 && s.security_status <= 0.0)
+        .map(|s| s.solar_system_id)
+        .unwrap_or_else(|| {
+            let sde_mut = std::sync::Arc::make_mut(&mut ctx.sde);
+            let mut ns = sde_mut
+                .solar_systems
+                .get(&30_000_142)
+                .cloned()
+                .expect("base SDE system");
+            ns.solar_system_id = 30_934_999;
+            ns.security_status = -0.5;
+            sde_mut.solar_systems.insert(30_934_999, ns);
+            30_934_999
+        });
+    let ship_id = 1_934_000_100_i64;
+    let missing_mod_id = 1_934_000_201_i64;
+    let bad_type_mod_id = 1_934_000_202_i64;
+    let mining_mod_id = 1_934_000_203_i64;
+    let smartbomb_id = 1_934_000_204_i64;
+    let ast_id = 1_934_000_301_i64;
+    let kw = HashMap::new();
+
+    let smartbomb_tid = 993_402_u32;
+    {
+        let sde_mut = std::sync::Arc::make_mut(&mut ctx.sde);
+        let mut sb = sde_mut.types.get(&34).cloned().expect("base type 34");
+        sb.type_id = smartbomb_tid;
+        sb.group_id = 72;
+        sb.category_id = 7;
+        sb.name = format!("TestType_{smartbomb_tid}");
+        sb.default_attributes.insert(6, 150.0);
+        sb.default_attributes.insert(99, 3_000.0);
+        sde_mut.types.insert(smartbomb_tid, sb);
+        if !sde_mut.types.contains_key(&1230) {
+            let mut ast = sde_mut.types.get(&34).cloned().expect("base type 34");
+            ast.type_id = 1230;
+            ast.group_id = 462;
+            ast.category_id = 25;
+            sde_mut.types.insert(1230, ast);
+        }
+    }
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.values().next().cloned().expect("seed char");
+        for (cid, u, sid) in [(char_id, uid, ship_id), (other_char_id, uid + 1, ship_id + 1)] {
+            let mut ch = base_ch.clone();
+            ch.character_id = cid;
+            ch.user_id = u;
+            ch.corporation_id = corp_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = sid;
+            snap.characters.insert(cid, ch);
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            bad_type_mod_id,
+            InventoryItemRecord {
+                item_id: bad_type_mod_id,
+                type_id: 999_999_888,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mining_mod_id,
+            InventoryItemRecord {
+                item_id: mining_mod_id,
+                type_id: 483,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.asteroids.insert(
+            ast_id,
+            eve_db::AsteroidRecord {
+                asteroid_id: ast_id,
+                solar_system_id: sys_id,
+                belt_id: 0,
+                type_id: 1230,
+                quantity: 500,
+                initial_quantity: 500,
+                position: (1_000.0, 0.0, 0.0),
+                radius: 100.0,
+            },
+        );
+    });
+
+    // 1. space_warp_jump::evaluate_stargate_jump_perimeter ShipInWarp
+    let warp_ship = Ball {
+        id: ship_id,
+        type_id: 587,
+        position: DVec3::new(120_000.0, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Warp {
+            origin: DVec3::ZERO,
+            destination: DVec3::new(100_000.0, 0.0, 0.0),
+            warp_speed_au_s: 3.0,
+            total_distance: 100_000.0,
+            phase: WarpPhase::Cruising,
+            elapsed_warp_time: 1.0,
+        },
+    };
+    let gate_warp_err =
+        crate::services::space_destiny::space_warp_jump::evaluate_stargate_jump_perimeter(
+            &warp_ship,
+            DVec3::ZERO,
+            5_000.0,
+        )
+        .expect_err("stargate jump perimeter while mid-warp must fail with ShipInWarp");
+    assert_eq!(gate_warp_err.code, "ShipInWarp");
+    assert!(matches!(
+        gate_warp_err.client_error.as_deref(),
+        Some(ClientError::Rejected {
+            key: UserErrorKey::ShipInWarp,
+            facts: RejectionFacts::ShipInWarp {
+                ship_id: Some(id),
+                action,
+                warp_phase: Some(phase),
+            },
+            ..
+        }) if *id == ship_id && action == "stargate_jump" && phase == "Cruising"
+    ));
+
+    // 2. mining_cycle ModuleNotFound (missing item + unknown module type + deactivate non-owner)
+    let mine_missing = crate::services::mining_cycle::activate(
+        &ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        missing_mod_id,
+        ast_id,
+    )
+    .await
+    .expect_err("unfitted mining module must fail");
+    assert_eq!(mine_missing.code, "ModuleNotFound");
+    assert!(matches!(
+        mine_missing.client_error.as_deref(),
+        Some(ClientError::Rejected {
+            key: UserErrorKey::ItemNotFound,
+            facts: RejectionFacts::ModuleNotFound {
+                module_id,
+                owner_entity_id: Some(owner),
+                type_id: None,
+            },
+            ..
+        }) if *module_id == missing_mod_id && *owner == ship_id
+    ));
+
+    let mine_bad_type = crate::services::mining_cycle::activate(
+        &ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        bad_type_mod_id,
+        ast_id,
+    )
+    .await
+    .expect_err("unknown mining module type must fail");
+    assert_eq!(mine_bad_type.code, "ModuleNotFound");
+    assert!(matches!(
+        mine_bad_type.client_error.as_deref(),
+        Some(ClientError::Rejected {
+            key: UserErrorKey::ItemNotFound,
+            facts: RejectionFacts::ModuleNotFound {
+                module_id,
+                owner_entity_id: Some(owner),
+                type_id: Some(999_999_888),
+            },
+            ..
+        }) if *module_id == bad_type_mod_id && *owner == ship_id
+    ));
+
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    sys_h.insert_mining_cycle_for_test(crate::system_actor::actor_state_types::ActiveMiningCycle {
+        char_id,
+        ship_id,
+        module_id: mining_mod_id,
+        target_id: ast_id,
+        solar_system_id: sys_id,
+        kind: crate::system_actor::actor_state_types::MiningKind::Asteroid,
+        effect_name: "miningLaser".into(),
+        cycle_start_ms: 0,
+        duration_ms: 60_000,
+    });
+    let mine_deact = crate::services::mining_cycle::deactivate(
+        &ctx,
+        other_char_id,
+        Some(ship_id),
+        mining_mod_id,
+    )
+    .await
+    .expect("handled")
+    .expect_err("wrong owner deactivate must fail with ModuleNotFound");
+    assert_eq!(mine_deact.code, "ModuleNotFound");
+    assert!(matches!(
+        mine_deact.client_error.as_deref(),
+        Some(ClientError::Rejected {
+            key: UserErrorKey::ItemNotFound,
+            facts: RejectionFacts::ModuleNotFound {
+                module_id,
+                owner_entity_id: Some(owner),
+                type_id: None,
+            },
+            ..
+        }) if *module_id == mining_mod_id && *owner == ship_id
+    ));
+
+    // 3. ESS gate, docked probe launcher, and homefront gate ShipNotInSpace
+    let ess_gate_err =
+        crate::services::pve_ess_reserve_banks::try_activate_ess_acceleration_gate(
+            &ctx,
+            char_id,
+            sys_id,
+            ship_id,
+            crate::services::pve_ess_reserve_banks::ESS_GATE_ID_BASE + i64::from(sys_id),
+        )
+        .await
+        .expect("handled")
+        .expect_err("ESS gate without ship ball must fail with ShipNotInSpace");
+    assert_eq!(ess_gate_err.code, "ShipNotInSpace");
+    assert!(matches!(
+        ess_gate_err.client_error.as_deref(),
+        Some(ClientError::Rejected {
+            key: UserErrorKey::CantShipNotPresent,
+            facts: RejectionFacts::ShipNotInSpace { action, .. },
+            ..
+        }) if action == "ess_reserve_bank"
+    ));
+
+    let mut docked_sess = eve_machonet::SessionState::new(100);
+    docked_sess.user_id = Some(uid);
+    docked_sess.character_id = Some(char_id);
+    docked_sess.corporation_id = Some(corp_id);
+    docked_sess.solar_system_id = Some(sys_id);
+    docked_sess.ship_id = Some(ship_id);
+    docked_sess.station_id = Some(60_003_760);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_003_760);
+    });
+    let probe_err = crate::services::space_probe_scanning::activate_scan_probe_launcher(
+        &ctx,
+        &docked_sess,
+        &sys_h,
+        char_id,
+        ship_id,
+        sys_id,
+        missing_mod_id,
+        17_938,
+        InventoryFlag::HiSlot0 as u16,
+        "scanProbe",
+        None,
+        &kw,
+    )
+    .await
+    .expect_err("docked probe launch must fail with ShipNotInSpace");
+    assert_eq!(probe_err.code, "ShipNotInSpace");
+    assert!(matches!(
+        probe_err.client_error.as_deref(),
+        Some(ClientError::Rejected {
+            key: UserErrorKey::CantShipNotPresent,
+            facts: RejectionFacts::ShipNotInSpace { action, .. },
+            ..
+        }) if action == "activate_scan_probe_launcher"
+    ));
+
+    let hs_sys = crate::services::pve_homefront_sites::HOMEFRONT_SYSTEMS[0];
+    if ctx.sde.solar_systems.contains_key(&hs_sys) {
+        crate::services::pve_special_sites::ensure_special_sites_initialized(&ctx);
+        crate::services::pve_homefront_sites::ensure_homefront_outer_entries_sync(
+            &ctx,
+            Some(hs_sys),
+            None,
+        );
+        if let Some(hf_gate_id) = ctx.db.with_snapshot(|snap| {
+            snap.dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .find(|r| r.solar_system_id == hs_sys && !r.completed && !r.failed)
+                .map(|r| r.outer_gate_ball_id)
+        }) {
+            let mut hf_sess = eve_machonet::SessionState::new(101);
+            hf_sess.user_id = Some(uid);
+            hf_sess.character_id = Some(char_id);
+            hf_sess.corporation_id = Some(corp_id);
+            hf_sess.solar_system_id = Some(hs_sys);
+            hf_sess.ship_id = Some(ship_id);
+            let hf_err = crate::services::pve_homefront_sites::activate_homefront_gate_by_ball_id(
+                &ctx,
+                &mut hf_sess,
+                hs_sys,
+                hf_gate_id,
+            )
+            .await
+            .expect("handled")
+            .expect_err("homefront gate without ship ball must fail");
+            assert_eq!(hf_err.code, "ShipNotInSpace");
+            assert!(matches!(
+                hf_err.client_error.as_deref(),
+                Some(ClientError::Rejected {
+                    key: UserErrorKey::CantShipNotPresent,
+                    facts: RejectionFacts::ShipNotInSpace { action, .. },
+                    ..
+                }) if action == "homefront_site"
+            ));
+        }
+    }
+
+    // 4. combat_missiles_aoe NotEnoughCapacitor on smartbomb activation
+    let attacker_ball = Ball {
+        id: ship_id,
+        type_id: 587,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let _ = sys_h.try_spawn_ball_with_combat(
+        attacker_ball.clone(),
+        CombatState {
+            capacitor: 12.0,
+            max_capacitor: 500.0,
+            ..Default::default()
+        },
+    );
+    let smartbomb_type = ctx.sde.types.get(&smartbomb_tid).cloned().expect("smartbomb type");
+    let smartbomb_mod = FittedModule {
+        item_id: smartbomb_id,
+        type_id: smartbomb_tid,
+        flag_id: InventoryFlag::HiSlot2 as u16,
+        state: ModuleState::Online,
+        damage_hp: 0.0,
+        max_hp: 40.0,
+        charge_type_id: None,
+        charge_quantity: 0,
+        dynamic_attribute_overrides: HashMap::new(),
+    };
+    let sb_err = combat_missiles_aoe::activate_aoe_or_defender_module(
+        &ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        -0.5,
+        ctx.now_unix(),
+        smartbomb_id,
+        &smartbomb_mod,
+        &smartbomb_type,
+        &attacker_ball,
+        None,
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("smartbomb with low capacitor must fail with NotEnoughCapacitor");
+    assert_eq!(sb_err.code, "NotEnoughCapacitor");
+    assert!(matches!(
+        sb_err.client_error.as_deref(),
+        Some(ClientError::Rejected {
+            key: UserErrorKey::NotEnoughEnergy,
+            args,
+            facts: RejectionFacts::NotEnoughCapacitor {
+                entity_id: Some(id),
+                effect_name,
+                required_gj,
+                available_gj,
+            },
+        }) if *id == ship_id
+            && effect_name == "smartbomb"
+            && (*required_gj - 150.0).abs() < 1e-6
+            && (*available_gj - 12.0).abs() < 1e-6
+            && args.iter().any(|(k, v)| k == "effectname" && v == &PyRep::String("smartbomb".into()))
+    ));
+}
+
+#[test]
+fn tactical_test_helpers_scope_queries_and_entosis_cycles_roundtrip() {
+    use crate::services::tactical_modules::tactical_test_helpers::{
+        get_lance_caster_lock_until_for_scope, get_lance_victim_debuff_until_for_scope,
+        has_any_entosis_target_cycles, set_entosis_target_cycles, set_lance_caster_lock_until,
+        set_lance_victim_debuff_until, TacticalKeyScope,
+    };
+
+    let ctx = ServerContext::with_sde_and_repository(
+        std::sync::Arc::new(eve_sde::SdeRegistry::with_canonical_seed()),
+        std::sync::Arc::new(eve_db::WorldRepository::new_empty()),
+    );
+    set_lance_caster_lock_until(&ctx, 11, 500);
+    set_lance_victim_debuff_until(&ctx, 12, 600);
+    assert_eq!(
+        get_lance_caster_lock_until_for_scope(&ctx, TacticalKeyScope::Db, 11),
+        Some(500)
+    );
+    assert_eq!(
+        get_lance_victim_debuff_until_for_scope(&ctx, TacticalKeyScope::Db, 12),
+        Some(600)
+    );
+    assert!(!has_any_entosis_target_cycles(&ctx));
+    set_entosis_target_cycles(&ctx, 14, 15, 2);
+    assert!(has_any_entosis_target_cycles(&ctx));
+}

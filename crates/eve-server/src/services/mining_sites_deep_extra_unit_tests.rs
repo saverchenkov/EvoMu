@@ -727,3 +727,205 @@ async fn mining_sites_handle_unknown_none_and_save_upgrade_config_kill_mutants()
         .get(&null_sys_id)
         .is_some_and(|list| list.iter().any(|a| a.anomaly_type == "SovOre"))));
 }
+
+mod relocated_mining_sites_respawn_and_gas_tests {
+    use crate::router::ServerContext;
+    use crate::services::mining_sites::{
+        seed_system_mining_sites_from_sde, tick_sov_prospecting_deposit_respawn, GAS_SITES,
+        SOV_PROSPECTING_DEPOSITS,
+    };
+    use eve_db::{
+        AsteroidRecord, CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag,
+        InventoryItemRecord, UpwellStructureRecord, VirtualServerClock, WorldRepository,
+    };
+    use eve_sde::SdeRegistry;
+    use std::sync::{Arc, OnceLock};
+
+    fn test_ctx() -> ServerContext {
+        static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+        let sde = Arc::clone(SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())));
+        let db = Arc::new(WorldRepository::with_demo_seed());
+        ServerContext::with_sde_and_repository(sde, db)
+    }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wal_error_rollback_and_sov_prospecting_deposit_respawn_lifecycle() {
+    let ctx = test_ctx();
+    let now = 1_800_000_000u64;
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now)));
+
+    // Sovereignty Hub prospecting deposit depletion -> cleared timer -> respawn tick
+    let sys_id = 30_004_759u32;
+    let hub_id = 1_000_000_888_001i64;
+    let upgrade_def = &SOV_PROSPECTING_DEPOSITS[0];
+    let upgrade_tid = upgrade_def.upgrade_type_id;
+    let respawn_secs = upgrade_def.respawn_seconds;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            hub_id,
+            UpwellStructureRecord {
+                structure_id: hub_id,
+                type_id: 32_458,
+                owner_corp_id: 98_000_001,
+                solar_system_id: sys_id,
+                name: "Sov Hub".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 1_000,
+                shield_hp: 10_000.0,
+                armor_hp: 10_000.0,
+                hull_hp: 10_000.0,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            888_101,
+            InventoryItemRecord {
+                item_id: 888_101,
+                type_id: upgrade_tid,
+                owner_id: 98_000_001,
+                location_id: hub_id,
+                flag: InventoryFlag::SubSystemSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.cosmic_anomalies
+            .entry(sys_id)
+            .or_default()
+            .push(CosmicAnomalyRecord {
+                anomaly_id: "SOV-ORE-1".into(),
+                solar_system_id: sys_id,
+                name: "Depleted Sov Deposit".into(),
+                anomaly_type: "SovOre".into(),
+                position: [1_000.0, 0.0, 0.0],
+                signal_strength: 1.0,
+                ore_types: vec![],
+                remaining_volume: 100.0,
+                created_unix: now - 100,
+                lifetime_seconds: 0,
+                cleared: false,
+            });
+        snap.cosmic_signatures
+            .entry(sys_id)
+            .or_default()
+            .push(CosmicSignatureRecord {
+                signature_id: "SOV-ORE-1".into(),
+                solar_system_id: sys_id,
+                sig_group: "SovOre".into(),
+                type_name: "Depleted Sov Deposit".into(),
+                position: [1_000.0, 0.0, 0.0],
+                signal_strength: 1.0,
+                wormhole_type_id: None,
+                destination_system_id: None,
+                created_unix: now - 100,
+                lifetime_seconds: 0,
+                max_mass_kg: 0.0,
+                remaining_mass_kg: 0.0,
+                max_jump_mass_kg: 0.0,
+                collapsed: false,
+            });
+        // Depleted asteroid (quantity == 0)
+        snap.asteroids.insert(
+            888_201,
+            AsteroidRecord {
+                asteroid_id: 888_201,
+                solar_system_id: sys_id,
+                belt_id: 0,
+                type_id: 1230,
+                quantity: 0,
+                initial_quantity: 1_000,
+                position: (1_000.0, 0.0, 0.0),
+                radius: 100.0,
+            },
+        );
+    });
+
+    // Tick 1 at `now`: marks anomaly cleared, stamps respawn_secs, collapses signature
+    tick_sov_prospecting_deposit_respawn(&ctx, sys_id).await;
+    ctx.db.with_snapshot(|snap| {
+        let anom = &snap.cosmic_anomalies[&sys_id][0];
+        assert!(anom.cleared);
+        assert_eq!(anom.lifetime_seconds, respawn_secs);
+        assert_eq!(anom.created_unix, now);
+        let sig = &snap.cosmic_signatures[&sys_id][0];
+        assert!(sig.collapsed);
+        assert_eq!(sig.signal_strength, 0.0);
+    });
+
+    // Tick 2 at `now + respawn_secs`: respawns fresh SovOre anomaly, signature, and asteroid rocks
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(
+        now + respawn_secs + 1,
+    )));
+    tick_sov_prospecting_deposit_respawn(&ctx, sys_id).await;
+    ctx.db.with_snapshot(|snap| {
+        let anoms = &snap.cosmic_anomalies[&sys_id];
+        assert_eq!(anoms.len(), 1);
+        assert!(!anoms[0].cleared);
+        assert!(anoms[0].remaining_volume > 0.0);
+        let has_fresh_asteroids = snap
+            .asteroids
+            .values()
+            .any(|a| a.solar_system_id == sys_id && a.quantity > 0);
+        assert!(has_fresh_asteroids, "respawned SovOre site must seed fresh asteroids");
+    });
+}
+
+    #[tokio::test]
+    async fn seed_system_mining_sites_from_sde_seeds_gas_sites_in_matching_region() {
+        let ctx = test_ctx();
+        let gas_sys_id = GAS_SITES
+            .first()
+            .and_then(|def| {
+                ctx.sde.solar_systems.values().find(|sys| {
+                    def.band.matches_system(sys)
+                        && ctx
+                            .sde
+                            .regions
+                            .get(&sys.region_id)
+                            .is_some_and(|r| def.region_names.contains(&r.name.as_str()))
+                })
+            })
+            .map(|s| s.solar_system_id);
+        if let Some(gsid) = gas_sys_id {
+            seed_system_mining_sites_from_sde(&ctx, gsid).await;
+            ctx.db.with_snapshot(|snap| {
+                assert!(
+                    snap.cosmic_signatures
+                        .get(&gsid)
+                        .is_some_and(|l| l.iter().any(|s| s.sig_group == "Gas"))
+                );
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn sov_prospecting_deposit_respawn_tick_handles_depleted_sov_ore_anomaly() {
+        let ctx = test_ctx();
+        let now = ctx.now_unix();
+        let null_sys = 30_002_162_u32;
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.cosmic_anomalies
+                .entry(null_sys)
+                .or_default()
+                .push(CosmicAnomalyRecord {
+                    anomaly_id: "880001".to_string(),
+                    solar_system_id: null_sys,
+                    name: "Prospecting Array".to_string(),
+                    anomaly_type: "SovOre".to_string(),
+                    signal_strength: 1.0,
+                    ore_types: vec![],
+                    position: [1_000.0, 0.0, 0.0],
+                    cleared: false,
+                    created_unix: now.saturating_sub(10),
+                    lifetime_seconds: 3_600,
+                    remaining_volume: 0.0,
+                });
+        });
+        tick_sov_prospecting_deposit_respawn(&ctx, null_sys).await;
+    }
+}

@@ -998,11 +998,37 @@ async fn test_issue_1583_quasar_dispatch_scope_stages_macho_delta_and_ui_sinks()
         .db
         .with_snapshot(|s| s.items.get(&ship_id).map(|i| i.type_id))
         .expect("demo active ship");
-    crate::services::quasar_auth_user::with_identity_store(&ctx.db, |id| {
-        id.char_corp_logo_ships
-            .entry(char_id as u64)
-            .or_default()
-            .push(ship_tid as u64);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut val = snap
+            .owner_notes
+            .get(&-8_500_000_000_000_i64)
+            .and_then(|n| serde_json::from_str::<serde_json::Value>(&n.note).ok())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "plex_balances": {},
+                    "omega_subscriptions": {},
+                    "user_emails": {},
+                    "user_tags": {},
+                    "accepted_agreements": {},
+                    "redeemed_codes": [],
+                    "user_entitlements": {},
+                    "payment_tokens": {},
+                    "billing_schedules": {},
+                    "char_corp_logo_ships": {}
+                })
+            });
+        val["char_corp_logo_ships"][char_id.to_string()] = serde_json::json!([ship_tid as u64]);
+        snap.owner_notes.insert(
+            -8_500_000_000_000_i64,
+            eve_db::OwnerNoteRecord {
+                note_id: -8_500_000_000_000_i64,
+                character_id: -85,
+                item_id: 0,
+                label: "quasar_identity".into(),
+                note: val.to_string(),
+                timestamp_unix: ctx.now_unix(),
+            },
+        );
     });
     ctx.db
         .acquire_online_lock(ch.user_id, 98_202, Some(char_id), true, ctx.now_unix())

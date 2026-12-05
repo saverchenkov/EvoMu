@@ -1248,3 +1248,56 @@ async fn issue_1509_cmb74_pve135_scanner_slot_filtering_and_tether_dbuff_constan
     );
 }
 
+#[tokio::test]
+async fn t3a_activate_clone_vat_bay_missing_module_emits_typed_facts() {
+    let ctx = test_ctx_with_custom(|_| {});
+    let char_id = 91_301_001_i64;
+    let corp_id = 98_301_001_i64;
+    let sys_id = 30_000_142_u32;
+    let titan_ship_id = 1_913_000_101_i64;
+    let missing_mod_id = 999_888_777_i64;
+    ensure_char(&ctx, char_id, corp_id, sys_id, titan_ship_id, None);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            titan_ship_id,
+            InventoryItemRecord {
+                item_id: titan_ship_id,
+                type_id: 671, // Erebus Titan
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let vat_err = activate_clone_vat_bay(&ctx, &sys_handle, char_id, titan_ship_id, missing_mod_id)
+        .await
+        .expect_err("activate_clone_vat_bay with missing module must fail");
+    assert_eq!(vat_err.code, "ModuleNotFound");
+    let Some(eve_proto::ClientError::Rejected { key, facts, .. }) = vat_err.client_error.as_deref()
+    else {
+        panic!("expected ClientError::Rejected, got {:?}", vat_err.client_error);
+    };
+    assert_eq!(*key, eve_proto::UserErrorKey::ItemNotFound);
+    assert_eq!(
+        facts,
+        &eve_proto::RejectionFacts::ModuleNotFound {
+            module_id: missing_mod_id,
+            owner_entity_id: Some(titan_ship_id),
+            type_id: None,
+        }
+    );
+    let (wire, fallback) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+        &crate::flight_recorder::FlightRecorder::new(),
+        Some(char_id),
+        "dogmaIM",
+        "Activate",
+        &vat_err,
+    );
+    assert!(!fallback);
+    assert!(matches!(wire, eve_proto::ClientError::Rejected { .. }));
+}
+

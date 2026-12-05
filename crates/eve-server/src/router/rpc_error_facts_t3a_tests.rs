@@ -5,7 +5,6 @@
 
 use super::{map_call_req_error_with_telemetry, FlightRecorder};
 use crate::router::ServerContext;
-use crate::services;
 use eve_db::{
     CorporationRecord, FleetMemberRecord, FleetRecord, FleetRole, InventoryFlag,
     InventoryItemRecord, UpwellStructureRecord,
@@ -18,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 static SHARED_SDE: OnceLock<Arc<eve_sde::SdeRegistry>> = OnceLock::new();
 
-fn test_ctx() -> ServerContext {
+pub(super) fn test_ctx() -> ServerContext {
     if let Some(sde) = SHARED_SDE.get() {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),
@@ -32,7 +31,7 @@ fn test_ctx() -> ServerContext {
     }
 }
 
-fn auth_session(uid: u64, cid: i64, corp_id: i64, sys_id: u32) -> SessionState {
+pub(super) fn auth_session(uid: u64, cid: i64, corp_id: i64, sys_id: u32) -> SessionState {
     let mut s = SessionState::new(100);
     s.user_id = Some(uid);
     s.character_id = Some(cid);
@@ -905,12 +904,21 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
 
     let mut player_sess = session.clone();
     player_sess.role = service_roles::ROLE_PLAYER_DEFAULT;
-    let fsd_err = services::notify_emitters_operations_nodegraph::reload_operations_fsd_data(
+    let op_inv = crate::router::slash_registry::SlashInvocation {
+        raw: "/operation reload_fsd",
+        head_raw: "operation",
+        head_lower: "operation".into(),
+        rest: "reload_fsd",
+        had_whitespace_after_head: true,
+    };
+    let fsd_err = crate::router::slash_registry::dispatch_registered_for_test(
         &ctx,
-        &player_sess,
-        char_id,
+        &mut player_sess,
+        &op_inv,
     )
-    .expect_err("ROLE_PLAYER_DEFAULT reload_operations_fsd_data must fail");
+    .await
+    .expect("operation slash registered")
+    .expect_err("ROLE_PLAYER_DEFAULT /operation reload_fsd must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "operationsManager",
         "process_client_event",
@@ -1076,23 +1084,26 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
         );
     });
 
-    // 1. fleet_social_finder_tactical: LockFromBroadcast while docked
+    // 1. fleet_social_fleet_ops: fleetMgr.FleetWarp while docked
     let mut docked_fleet_sess = auth_session(uid, char_id, corp_id, sys_id);
     docked_fleet_sess.station_id = Some(60_003_760);
     docked_fleet_sess.ship_id = Some(ship_id);
     docked_fleet_sess.fleet_id = Some(fleet_id);
-    let lock_err = services::fleet_social::fleet_social_finder_tactical::handle_fleet_watchlist_ops(
-        &ctx,
-        &mut docked_fleet_sess,
-        "LockFromBroadcast",
-        &[PyRep::Integer(target_cid)],
-    )
-    .await
-    .expect("handled")
-    .expect_err("docked LockFromBroadcast must fail with ShipNotInSpace");
+    let lock_err = ctx
+        .dispatch_rpc(
+            &mut docked_fleet_sess,
+            "fleetMgr",
+            None,
+            "FleetWarp",
+            &[PyRep::Integer(target_cid)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("docked FleetWarp must fail with ShipNotInSpace");
     let (facts, _) = assert_rejected_wire_facts(
-        "fleet_social_finder_tactical",
-        "handle_fleet_watchlist_ops",
+        "fleetMgr",
+        "FleetWarp",
         Some(char_id),
         &lock_err,
         CODE_SHIP_NOT_IN_SPACE,
@@ -1104,7 +1115,7 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
             ship_id,
             char_id: Some(char_id),
             solar_system_id: Some(sys_id),
-            action: "lock_broadcast_target".into(),
+            action: "FleetWarp".into(),
         }
     );
 
@@ -1349,22 +1360,33 @@ async fn t3a_module_not_found_handlers_emit_typed_facts() {
         }
     );
 
-    // 2. character_clone_jump_rules: activate_clone_vat_bay unknown module
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let vat_err = services::character_clone_jump_rules::activate_clone_vat_bay(
-        &ctx,
-        &sys_handle,
-        char_id,
-        titan_ship_id,
-        missing_mod_id,
-    )
-    .await
-    .expect_err("activate_clone_vat_bay with missing module must fail");
+    // 2. dogmaIM.Activate unknown module on Titan (direct activate_clone_vat_bay check relocated to fitting_scanners_superweapons_tests)
+    let mut titan_sess = auth_session(uid, char_id, corp_id, sys_id);
+    titan_sess.ship_id = Some(titan_ship_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.active_ship_id = titan_ship_id;
+        }
+    });
+    ctx.sync_session(&mut titan_sess);
+    let act_err = ctx
+        .dispatch_rpc(
+            &mut titan_sess,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[PyRep::Integer(missing_mod_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("dogmaIM.Activate with missing module on Titan must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "dogmaIM",
         "Activate",
         Some(char_id),
-        &vat_err,
+        &act_err,
         CODE_MODULE_NOT_FOUND,
         UserErrorKey::ItemNotFound,
     );

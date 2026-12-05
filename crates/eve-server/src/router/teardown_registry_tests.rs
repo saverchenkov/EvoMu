@@ -22,7 +22,43 @@ use crate::router::binding::binding_helpers::TradeSessionState;
 use crate::router::cache_notifications::PendingMachoNotification;
 use crate::router::session_transition::apply_session_from_character;
 use crate::router::{ServerContext, SessionTransitionSpec, TransitionKind};
-use crate::services::notify_emitters_tournaments_anomalies::collect_active_system_wide_effects_in_system;
+
+fn register_self_destruct_countdown(
+    ctx: &ServerContext,
+    ship_id: i64,
+    char_id: i64,
+    solar_system_id: u32,
+    started_unix: u64,
+    detonate_at_unix: u64,
+) {
+    ctx.db.with_mut_snapshot(|snap| {
+        let st = snap.sp6_lifecycle.as_inner_mut();
+        st.self_destruct_generations
+            .entry(ship_id)
+            .and_modify(|g| *g = g.saturating_add(1))
+            .or_insert(1);
+        st.self_destructs.insert(
+            ship_id,
+            eve_db::SelfDestructPersistedEntry {
+                ship_id,
+                char_id,
+                solar_system_id,
+                started_unix,
+                detonate_at_unix,
+                sim_remaining_secs: None,
+            },
+        );
+    });
+}
+
+fn record_ship_cloak_activated(ctx: &ServerContext, ship_id: i64) {
+    let now_unix = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.deployable_state
+            .cloak_activated_unix
+            .insert(ship_id, now_unix);
+    });
+}
 
 fn shared_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
@@ -57,7 +93,7 @@ fn pick_wh_system_with_effect(ctx: &ServerContext) -> u32 {
         .solar_systems
         .keys()
         .copied()
-        .find(|&sid| !collect_active_system_wide_effects_in_system(ctx, Some(sid), true).is_empty())
+        .find(|&sid| !(ctx.teardown_hooks().collect_active_system_wide_effects_in_system)(ctx, Some(sid), true).is_empty())
         .expect("at least one SDE wormhole system with info-bubble effect")
 }
 
@@ -519,7 +555,8 @@ fn system_wide_effect_stop_emitted_on_every_exit() {
     let ctx = test_ctx();
     let (jita_sys, jita_st) = jita_station_and_sys(&ctx);
     let wh_sys = pick_wh_system_with_effect(&ctx);
-    let expected_effects = collect_active_system_wide_effects_in_system(&ctx, Some(wh_sys), true);
+    let expected_effects =
+        (ctx.teardown_hooks().collect_active_system_wide_effects_in_system)(&ctx, Some(wh_sys), true);
     assert!(!expected_effects.is_empty());
 
     let wh_struct_id = 1_000_000_820_001_i64;
@@ -639,8 +676,8 @@ async fn departing_space_hooks_cloak_concord_and_self_destruct_run_via_registry(
     // 1. Self-destruct, cloak, warp-stopped timestamp, and ALSC cleanup clear on Dock.
     let (char_a, ship_a) = (830_001_i64, 830_101_i64);
     let mut sess_a = seed_pilot(&ctx, char_a, 830_001, ship_a, 587, jita_sys, None);
-    crate::sp6_lifecycle::register_self_destruct_countdown(&ctx, ship_a, char_a, jita_sys, now, now + 120);
-    crate::services::mobile_deployables_ext::record_ship_cloak_activated(&ctx, ship_a);
+    register_self_destruct_countdown(&ctx, ship_a, char_a, jita_sys, now, now + 120);
+    record_ship_cloak_activated(&ctx, ship_a);
     let sys_handle = ctx.systems.get_or_spawn(jita_sys);
     sys_handle.warp_stopped_at.write().unwrap().insert(ship_a, tokio::time::Instant::now());
     ctx.db.with_mut_snapshot(|snap| {
@@ -673,7 +710,7 @@ async fn departing_space_hooks_cloak_concord_and_self_destruct_run_via_registry(
     let (char_b, ship_b, pod_b) = (830_002_i64, 830_102_i64, 830_103_i64);
     let mut sess_b = seed_pilot(&ctx, char_b, 830_002, ship_b, 587, jita_sys, Some(jita_st));
     seed_item(&ctx, pod_b, 670, char_b, jita_st, InventoryFlag::Hangar, 1, true);
-    crate::sp6_lifecycle::register_self_destruct_countdown(&ctx, ship_b, char_b, jita_sys, now, now + 120);
+    register_self_destruct_countdown(&ctx, ship_b, char_b, jita_sys, now, now + 120);
     ctx.execute_session_transition_sync(
         Some(&mut sess_b),
         SessionTransitionSpec::for_kind(char_b, TransitionKind::EjectToPod { capsule_id: pod_b }, "eject"),
@@ -815,7 +852,7 @@ async fn teardown_matrix_runtime_conformance_across_all_triggers() {
             warp_end_ft: None,
         },
     );
-    crate::sp6_lifecycle::register_self_destruct_countdown(&ctx, ship_tp, char_tp, jita_sys, now, now + 120);
+    register_self_destruct_countdown(&ctx, ship_tp, char_tp, jita_sys, now, now + 120);
     seed_safe_logoff(&ctx, char_tp, ship_tp, jita_sys, now, true);
     let _trade_bid = seed_locked_direct_trade(&ctx, &sess_tp, char_tp, 850_002, jita_st, jita_st, 850_901, 850_902);
     let tp_beyonce_bid = ctx.bind_object(&sess_tp, "beyonce", i64::from(jita_sys)).unwrap();
@@ -927,70 +964,8 @@ async fn teardown_matrix_runtime_conformance_across_all_triggers() {
     assert!(live.iter().any(|(cid, n)| *cid == char_dc && n.event == "OnMachoObjectDisconnect"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn disconnect_hold_preserves_cloak_immunity_until_despawn() {
-    let ctx = test_ctx();
-    let (jita_sys, _) = jita_station_and_sys(&ctx);
-    let sys_handle = ctx.systems.get_or_spawn(jita_sys);
-
-    // 1. Ungraceful disconnect with held ship preserves cloak_activated_unix + warp_stopped_at;
-    //    expired hold despawn clears both cleanly.
-    let (char_held, ship_held) = (860_001_i64, 860_101_i64);
-    let mut sess_held = seed_pilot(&ctx, char_held, 860_001, ship_held, 587, jita_sys, None);
-    sys_handle
-        .spawn_ball(Ball {
-            id: ship_held,
-            type_id: 587,
-            position: DVec3::new(10_000.0, 0.0, 0.0),
-            velocity: DVec3::ZERO,
-            max_velocity: 300.0,
-            inertia: 1.0,
-            mass: 1_000_000.0,
-            radius: 40.0,
-            speed_fraction: 0.0,
-            mode: MovementMode::Stop,
-        })
-        .await
-        .unwrap();
-    crate::services::mobile_deployables_ext::record_ship_cloak_activated(&ctx, ship_held);
-    sys_handle.warp_stopped_at.write().unwrap().insert(ship_held, tokio::time::Instant::now());
-
-    ctx.logoff_character_sync(char_held, Some(&mut sess_held));
-    assert!(crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_held));
-    assert!(
-        ctx.db.with_snapshot(|snap| snap.deployable_state.cloak_activated_unix.contains_key(&ship_held)),
-        "held ship must keep cloak immunity during disconnect hold"
-    );
-    assert!(
-        sys_handle.warp_stopped_at.read().unwrap().contains_key(&ship_held),
-        "held ship must keep warp_stopped_at while remaining in space"
-    );
-
-    ctx.db.release_online_lock(860_001, sess_held.session_id);
-    ctx.advance_secs(70);
-    crate::sp6_lifecycle::tick_background_cluster_with_step(&ctx, 70).await;
-    assert!(sys_handle.get_ball_snapshot(ship_held).await.unwrap().is_none());
-    assert!(!ctx.db.with_snapshot(|snap| {
-        snap.deployable_state
-            .cloak_activated_unix
-            .contains_key(&ship_held)
-    }));
-    assert!(!sys_handle.warp_stopped_at.read().unwrap().contains_key(&ship_held));
-
-    // 2. Immediate despawn (held_ship.is_none()) clears cloak_activated_unix + warp_stopped_at immediately.
-    let (char_imm, ship_imm) = (860_002_i64, 860_102_i64);
-    let mut sess_imm = seed_pilot(&ctx, char_imm, 860_002, ship_imm, 587, jita_sys, None);
-    crate::services::mobile_deployables_ext::record_ship_cloak_activated(&ctx, ship_imm);
-    sys_handle.warp_stopped_at.write().unwrap().insert(ship_imm, tokio::time::Instant::now());
-    ctx.logoff_character_sync(char_imm, Some(&mut sess_imm));
-    assert!(!crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_imm));
-    assert!(!ctx.db.with_snapshot(|snap| {
-        snap.deployable_state
-            .cloak_activated_unix
-            .contains_key(&ship_imm)
-    }));
-    assert!(!sys_handle.warp_stopped_at.read().unwrap().contains_key(&ship_imm));
-}
+// `disconnect_hold_preserves_cloak_immunity_until_despawn` lives in
+// `crate::sp6_lifecycle::disconnect_hold_edges_tests`.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_move_system_and_account_logout_routes_execute_teardown_hooks() {
@@ -1021,15 +996,33 @@ async fn login_move_system_and_account_logout_routes_execute_teardown_hooks() {
                 expires_unix: now + 600,
             },
         );
-    let mv_res = crate::services::client_login::handle(
-        &ctx,
-        &mut sess_mv,
-        "populationCap",
-        "MoveCharacterToNewSystem",
-        &[PyRep::Integer(char_mv), PyRep::Integer(i64::from(other_sys)), PyRep::String("slot-1190".into())],
-        &kw,
-    )
-    .await
+    let mv_res = match ctx
+        .rpc_registry
+        .lookup("populationCap", "MoveCharacterToNewSystem")
+        .expect("populationCap.MoveCharacterToNewSystem registered")
+        .handler
+    {
+        crate::router::rpc_registry::RpcDispatchHandler::Async(f) => f(
+            &ctx,
+            &mut sess_mv,
+            "populationCap",
+            "MoveCharacterToNewSystem",
+            &[PyRep::Integer(char_mv), PyRep::Integer(i64::from(other_sys)), PyRep::String("slot-1190".into())],
+            &kw,
+        )
+        .await,
+        crate::router::rpc_registry::RpcDispatchHandler::BoundAsync(f) => f(
+            &ctx,
+            &mut sess_mv,
+            None,
+            "populationCap",
+            "MoveCharacterToNewSystem",
+            &[PyRep::Integer(char_mv), PyRep::Integer(i64::from(other_sys)), PyRep::String("slot-1190".into())],
+            &kw,
+        )
+        .await,
+        other => panic!("unexpected handler for populationCap.MoveCharacterToNewSystem: {other:?}"),
+    }
     .unwrap()
     .expect("MoveCharacterToNewSystem succeeds");
     assert_eq!(mv_res, PyRep::None);
@@ -1058,10 +1051,25 @@ async fn login_move_system_and_account_logout_routes_execute_teardown_hooks() {
         ctx.drain_notifications_for_char(peer_id);
         let mut rx = ctx.notify_tx.subscribe();
 
-        crate::services::account_services::handle(&ctx, &mut sess, service, method, &[], &kw)
-            .await
-            .unwrap()
-            .unwrap_or_else(|e| panic!("{service}.{method} failed: {e:?}"));
+        match ctx
+            .rpc_registry
+            .lookup(service, method)
+            .unwrap_or_else(|| panic!("{service}.{method} registered"))
+            .handler
+        {
+            crate::router::rpc_registry::RpcDispatchHandler::Async(f) => {
+                f(&ctx, &mut sess, service, method, &[], &kw).await
+            }
+            crate::router::rpc_registry::RpcDispatchHandler::BoundAsync(f) => {
+                f(&ctx, &mut sess, None, service, method, &[], &kw).await
+            }
+            crate::router::rpc_registry::RpcDispatchHandler::Sync(f) => {
+                f(&ctx, &mut sess, service, method, &[], &kw)
+            }
+            other => panic!("unexpected handler for {service}.{method}: {other:?}"),
+        }
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{service}.{method} failed: {e:?}"));
 
         assert!(sess.character_id.is_none());
         assert!(!ctx.db.with_snapshot(|snap| snap.sp6_lifecycle.safe_logoffs.contains_key(&char_id)));
