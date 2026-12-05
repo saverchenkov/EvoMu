@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "cycles_runtime_ops.rs"]
+pub(crate) mod cycles_runtime_ops;
+
 use super::*;
 use eve_destiny::{BallId, Ballpark, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
@@ -1859,7 +1862,7 @@ pub(in crate::system_actor) fn apply_ball_damage_in_actor(
         .db_opt
         .as_ref()
         .map(|db| {
-            crate::services::insurgency_services::is_stronghold_invulnerable_in_db(
+            cycles_runtime_ops::is_stronghold_invulnerable_in_db(
                 db,
                 exec_ctx.solar_system_id,
                 ball_id,
@@ -1896,7 +1899,7 @@ pub(in crate::system_actor) fn apply_ball_damage_in_actor(
             exec_ctx.post_unlock_ops,
         )
         .or_else(|| {
-            crate::services::fw_gameplay::fw_gameplay_insurgency::handle_fob_ball_damage_in_actor_collecting(
+            cycles_runtime_ops::handle_fob_ball_damage_in_actor_collecting(
                 exec_ctx.actor_st.db_opt.as_deref(),
                 exec_ctx.solar_system_id,
                 ball_id,
@@ -2199,10 +2202,7 @@ pub(in crate::system_actor) fn emit_target_lock_completed_collecting(
                         .find(|c| c.active_ship_id == source_id)
                         .map(|c| c.character_id)
                         .or_else(|| {
-                            crate::services::station_structure::structure_upwell_ops::load_ext_state(s)
-                                .active_pilot_by_structure
-                                .get(&source_id)
-                                .copied()
+                            cycles_runtime_ops::active_pilot_for_structure_in_snap(s, source_id)
                         })
                 })
                 .flatten()
@@ -2574,7 +2574,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
             exec_ctx.post_unlock_ops,
         );
         let pre_bosonic_len = destroyed_balls.len();
-        crate::services::doomsday_aoe_ops::step_bosonic_doomsday_in_ballpark_collecting(
+        cycles_runtime_ops::step_bosonic_doomsday_in_ballpark_collecting(
             exec_ctx.ballpark,
             &mut exec_ctx.actor_st.base_scramble_strengths,
             exec_ctx.actor_st.sde_opt.as_ref(),

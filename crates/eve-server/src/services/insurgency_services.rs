@@ -20,13 +20,17 @@ use std::collections::{BTreeMap, HashMap};
 
 pub use crate::services::security_mgr::{FACTION_ANGEL_CARTEL, FACTION_GURISTAS};
 
-pub const PIRATE_STRONGHOLD_GURISTAS_TYPE: u32 = 79172;
-pub const PIRATE_STRONGHOLD_ANGEL_TYPE: u32 = 78260;
+pub use crate::system_actor::cycles_runtime_ops::{
+    get_campaign_phase_and_timer, is_stronghold_invulnerable_in_db, PHASE_ACTIVE,
+    PHASE_FORECASTING, PHASE_WINDDOWN, PIRATE_STRONGHOLD_ANGEL_TYPE,
+    PIRATE_STRONGHOLD_GURISTAS_TYPE,
+};
+pub(crate) use crate::system_actor::cycles_runtime_ops::{
+    match_fob_campaign_for_ball_in_snap, unified_fob_id,
+};
+#[cfg(test)]
+pub(crate) use crate::system_actor::cycles_runtime_ops::is_fob_invulnerable_in_snap;
 pub const PIRATE_STRONGHOLD_WRECK_TYPE: u32 = 79386;
-
-pub const PHASE_FORECASTING: &str = "Forecasting";
-pub const PHASE_ACTIVE: &str = "Active";
-pub const PHASE_WINDDOWN: &str = "WindDown";
 
 /// V24 Havoc Insurgency campaign state constants matching client comparisons in `OnInsurgencyStateChangedForFaction`.
 pub const CAMPAIGN_STATE_INITIAL: i64 = 1;
@@ -354,18 +358,7 @@ pub fn end_insurgency_campaign(ctx: &ServerContext, campaign_id: i64) {
     }
 }
 
-/// Computes the current campaign phase and end time from server clock.
-pub fn get_campaign_phase_and_timer(campaign: &InsurgencyCampaign, now: u64) -> (&'static str, u64) {
-    if now < campaign.forecasting_end_unix {
-        (PHASE_FORECASTING, campaign.forecasting_end_unix)
-    } else if now < campaign.active_end_unix {
-        (PHASE_ACTIVE, campaign.active_end_unix)
-    } else {
-        (PHASE_WINDDOWN, campaign.winddown_end_unix)
-    }
-}
-
-/// Insurgency stage (0..=5) for corruption / suppression points (canonical definition in `quasar_space_services`).
+/// Insurgency stage (0..=5) for corruption / suppression points (canonical definition in `system_actor::cycles_runtime_ops`).
 pub use crate::services::quasar_space_services::insurgency_stage;
 
 /// Returns the active Insurgency corruption stage (`0..=5`) for `sys_id`, or `0` outside active/winddown campaigns.
@@ -564,12 +557,6 @@ pub fn spawn_ice_heist(ctx: &ServerContext, sys_id: u32) -> i64 {
 /// Re-exported unified Pirate FOB ID base (`1_897_000_000 + campaign_id`).
 pub use crate::services::fw_gameplay::fw_gameplay_insurgency::PIRATE_FOB_STRUCTURE_BASE_ID;
 
-/// Returns the unified Pirate FOB entity ID (`PIRATE_FOB_STRUCTURE_BASE_ID + campaign_id`).
-#[inline]
-pub(crate) fn unified_fob_id(campaign_id: i64) -> i64 {
-    PIRATE_FOB_STRUCTURE_BASE_ID + campaign_id
-}
-
 /// Ensures the single unified Pirate FOB (`UpwellStructureRecord`, `PirateStronghold` site record,
 /// and world item/position) exists in `snap` for `campaign_id`.
 pub(crate) fn ensure_unified_pirate_fob_in_snap(
@@ -665,86 +652,6 @@ pub(crate) fn ensure_unified_pirate_fob_in_snap(
     Some((fob_sys, pirate_fac, fob_id, fob_type, pos, is_destroyed))
 }
 
-/// Finds the campaign ID owning `ball_id` in `solar_system_id` if it matches the campaign's unified FOB.
-pub(crate) fn match_fob_campaign_for_ball_in_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    solar_system_id: u32,
-    ball_id: i64,
-) -> Option<i64> {
-    if let Some(st) = snap.structures.get(&ball_id) {
-        if st.solar_system_id == solar_system_id
-            && matches!(st.type_id, PIRATE_STRONGHOLD_GURISTAS_TYPE | PIRATE_STRONGHOLD_ANGEL_TYPE)
-        {
-            if let Some(&cid) = snap
-                .insurgency_runtime
-                .campaigns
-                .iter()
-                .find(|(&id, c)| {
-                    c.fob_solar_system_id == solar_system_id && unified_fob_id(id) == ball_id
-                })
-                .map(|(id, _)| id)
-            {
-                return Some(cid);
-            }
-        }
-    }
-    for (&cid, camp) in &snap.insurgency_runtime.campaigns {
-        if camp.fob_solar_system_id == solar_system_id && ball_id == unified_fob_id(cid) {
-            return Some(cid);
-        }
-    }
-    None
-}
-
-/// Checks whether a unified Pirate FOB in `camp_id` is currently attackable (Stage-5 Suppression goal
-/// met before initial reinforcement, and not inside `ArmorReinforced` timer or non-`Active` phase).
-pub(crate) fn is_fob_invulnerable_in_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    camp_id: i64,
-    ball_id: i64,
-    now_unix: u64,
-) -> bool {
-    let Some(camp) = snap.insurgency_runtime.campaigns.get(&camp_id) else {
-        return false;
-    };
-    let (phase, _) = get_campaign_phase_and_timer(camp, now_unix);
-    if phase != PHASE_ACTIVE {
-        return true;
-    }
-    let emp_mod = snap
-        .insurgency_runtime
-        .empire_ambition_modifier
-        .get(&camp.pirate_faction_id)
-        .copied()
-        .unwrap_or(0)
-        .min(5);
-    let supp_goal = usize::from(5 + emp_mod);
-    let s5 = camp
-        .suppression_points
-        .values()
-        .filter(|&&pts| insurgency_stage(pts) >= 5)
-        .count();
-    let existing_reinf = snap
-        .insurgency_runtime
-        .fob_armor_reinforced_until
-        .get(&camp_id)
-        .copied();
-    if existing_reinf.is_none() && s5 < supp_goal {
-        return true;
-    }
-    if let Some(until) = existing_reinf {
-        if now_unix < until {
-            return true;
-        }
-    }
-    if let Some(st) = snap.structures.get(&ball_id) {
-        if st.state == "Destroyed" || (st.state == "ArmorReinforced" && now_unix < st.reinforced_until_unix) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Ensures the unified Pirate FOB is seeded in world/structure state for `campaign_id`.
 // parity: feat:pve.pirate-strongholds
 pub fn spawn_pirate_stronghold(ctx: &ServerContext, campaign_id: i64) -> Option<i64> {
@@ -766,23 +673,6 @@ pub struct StrongholdDestructionInfo {
     pub old_suppression: i64,
     pub new_suppression: i64,
     pub new_suppression_stage: u8,
-}
-
-/// Returns true if `ball_id` in `solar_system_id` is an insurgency FOB/stronghold that is currently
-/// invulnerable (non-`Active` campaign phase, Stage-5 suppression goal not yet met, or `ArmorReinforced`).
-// parity: feat:pve.pirate-strongholds
-pub fn is_stronghold_invulnerable_in_db(
-    db: &eve_db::WorldRepository,
-    solar_system_id: u32,
-    ball_id: i64,
-) -> bool {
-    let now = db.clock().now_unix_secs();
-    db.with_snapshot(|snap| {
-        if let Some(camp_id) = match_fob_campaign_for_ball_in_snap(snap, solar_system_id, ball_id) {
-            return is_fob_invulnerable_in_snap(snap, camp_id, ball_id, now);
-        }
-        false
-    })
 }
 
 /// Returns true if `target_id` is an insurgency stronghold in `sys_id` that is invulnerable.

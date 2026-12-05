@@ -689,58 +689,9 @@ pub fn ensure_command_burst_hull_allowed(
 
 pub use crate::system_actor::tactical_ballpark_helpers::is_offensive_aggressor_cycle;
 
-/// Returns `ship_id` plus all active ship IDs belonging to fleetmates of `ship_id`'s pilot.
-pub fn fleet_ship_ids_for_ship(
-    db_opt: Option<&std::sync::Arc<eve_db::WorldRepository>>,
-    ship_id: eve_destiny::BallId,
-) -> Vec<eve_destiny::BallId> {
-    db_opt
-        .map(|db| {
-            db.with_snapshot(|snap| {
-                let owner = snap.items.get(&ship_id).map(|i| i.owner_id).unwrap_or(0);
-                let mut ships = vec![ship_id];
-                if owner != 0 {
-                    for fl in snap.fleets.values() {
-                        if fl.members.contains(&owner) {
-                            for &mem_cid in &fl.members {
-                                if let Some(ch) = snap.characters.get(&mem_cid) {
-                                    if ch.active_ship_id > 0 && !ships.contains(&ch.active_ship_id) {
-                                        ships.push(ch.active_ship_id);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                ships
-            })
-        })
-        .unwrap_or_else(|| vec![ship_id])
-}
-
-/// Returns `true` if an `Entity` (`category_id == 11`) with `group_id` is a hostile NPC rat/drone,
-/// excluding CONCORD, Police, Gate/Station Sentry Guns, Customs Officials, static/non-combatant
-/// entities, and friendly Faction Warfare militia entities.
-pub fn is_hostile_npc_group(group_id: u32, char_faction_id: Option<i64>) -> bool {
-    if matches!(
-        group_id,
-        99 | 180 | 182 | 297 | 298 | 301 | 306 | 319 | 323 | 335 | 446 | 925 | 952 | 1207 | 1872 | 1927 | 1928 | 4073 | 4494 | 4572 | 4576 | 4771
-    ) {
-        return false;
-    }
-    let is_amarr_caldari_fw = matches!(group_id, 1167 | 1169 | 1175 | 1176 | 1180 | 1183 | 4431 | 4432 | 5063 | 5064);
-    if is_amarr_caldari_fw {
-        return matches!(char_faction_id, Some(500_002 | 500_004));
-    }
-    let is_gallente_minmatar_fw = matches!(
-        group_id,
-        1166 | 1168 | 1177 | 1178 | 1179 | 1181 | 1182 | 1184 | 1185 | 1186 | 4433 | 4434 | 5065 | 5066
-    );
-    if is_gallente_minmatar_fw {
-        return matches!(char_faction_id, Some(500_001 | 500_003));
-    }
-    true
-}
+pub use crate::system_actor::cycles_runtime_ops::{
+    fleet_ship_ids_for_ship, is_hostile_npc_group, run_auto_targeter_ballpark_tick,
+};
 
 /// Returns `true` if `ball` is a genuinely hostile/aggressing target for Auto-Targeting System:
 /// a hostile NPC entity (`category_id == 11`, excluding CONCORD, Empire sentry/customs guns, and
@@ -798,89 +749,8 @@ pub async fn is_auto_target_hostile_ball(
     crimewatch_hostile
 }
 
-/// Evaluates a repeating Auto-Targeting System cycle tick inside `ballpark`, locking only
-/// hostile NPCs (`category_id == 11`, excluding CONCORD/sentry/friendly militia) or non-fleet
-/// ships with active offensive cycles targeting `ship_id` while obeying normal lock-time rules
-/// using target Dogma `signatureRadius` (`CombatState::signature_radius` -> SDE `attr 552` -> `b.radius`).
-#[allow(clippy::too_many_arguments)]
-pub fn run_auto_targeter_ballpark_tick(
-    ballpark: &mut eve_destiny::Ballpark,
-    sde: Option<&SdeRegistry>,
-    char_faction_id: Option<i64>,
-    ship_id: eve_destiny::BallId,
-    max_range: f64,
-    max_locks: usize,
-    scan_resolution: f64,
-    aggressors: &[eve_destiny::BallId],
-    fleet_ships: &[eve_destiny::BallId],
-) {
-    let Some(ship_pos) = ballpark.balls.get(&ship_id).map(|b| b.position) else {
-        return;
-    };
-    let existing_locks = ballpark.get_target_locks(ship_id);
-    let mut lock_count = existing_locks.len();
-    let mut candidates: Vec<(eve_destiny::BallId, f64, f64)> = ballpark
-        .balls
-        .values()
-        .filter_map(|b| {
-            let dist = (b.position - ship_pos).length();
-            if b.id == ship_id
-                || fleet_ships.contains(&b.id)
-                || ballpark.is_static_ball(b.id)
-                || dist > max_range
-                || existing_locks.iter().any(|l| l.target_id == b.id)
-            {
-                return None;
-            }
-            let is_hostile = if aggressors.contains(&b.id) {
-                true
-            } else {
-                match ballpark.ball_slim_meta(b.id) {
-                    Some(m) if m.category_id == 11 => is_hostile_npc_group(m.group_id, char_faction_id),
-                    Some(m) if m.category_id == 6 => false,
-                    Some(_) => false,
-                    None => sde
-                        .and_then(|reg| reg.types.get(&b.type_id))
-                        .is_some_and(|t| t.category_id == 11 && is_hostile_npc_group(t.group_id, char_faction_id)),
-                }
-            };
-            if !is_hostile {
-                return None;
-            }
-            let sig = ballpark
-                .combat_states
-                .get(&b.id)
-                .map(|cs| cs.signature_radius)
-                .filter(|&s| s > 0.0)
-                .or_else(|| {
-                    sde.and_then(|reg| reg.types.get(&b.type_id))
-                        .and_then(|t| t.default_attributes.get(&552).copied())
-                        .filter(|&s| s > 0.0)
-                })
-                .unwrap_or(b.radius);
-            Some((b.id, dist, sig))
-        })
-        .collect();
-    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let eff_scan_res = scan_resolution.max(1.0);
-    for (cand_id, _dist, sig) in candidates {
-        if lock_count >= max_locks {
-            break;
-        }
-        let lock_time_ms = eve_destiny::combat::compute_lock_time_seconds(eff_scan_res, sig) * 1000.0;
-        ballpark.add_target_lock(
-            ship_id,
-            eve_destiny::TargetLock {
-                target_id: cand_id,
-                lock_time_ms,
-                remaining_lock_ms: lock_time_ms,
-                locked: false,
-                max_range_m: Some(max_range),
-            },
-        );
-        lock_count += 1;
-    }
-}
+/// Evaluates a repeating Auto-Targeting System cycle tick inside `ballpark`.
+// (Canonical implementation in `system_actor::cycles_runtime_ops`.)
 
 #[cfg(test)]
 #[path = "mining_phased_autotarget_tests.rs"]
