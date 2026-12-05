@@ -1566,7 +1566,6 @@ pub const RPCS: &[RpcEntry] = &[
 
 #[path = "repair_service.rs"]
 pub mod repair_service;
-pub use repair_service::*;
 
 #[cfg(test)] #[path = "sov_services_tests.rs"]
 mod sov_services_tests;

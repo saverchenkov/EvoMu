@@ -2093,7 +2093,7 @@ pub(crate) fn handle_break_plastic_wrap(
     match res {
         Ok(failed_courier) => {
             if let Some((cid, issuer_id)) = failed_courier {
-                crate::services::contracts_service::notify_contract(ctx, issuer_id, "OnContractFailed", cid);
+                crate::services::serverops_cluster::notify_contract(ctx, issuer_id, "OnContractFailed", cid);
             }
             Some(Ok(PyRep::None))
         }

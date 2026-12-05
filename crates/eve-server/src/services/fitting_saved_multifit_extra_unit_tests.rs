@@ -1287,3 +1287,89 @@ async fn insurance_corp_lookup_prefers_live_character_corporation_over_session()
         );
     }
 }
+
+#[tokio::test]
+async fn repair_service_economy_hooks_fail_closed_when_unregistered_and_dispatch_when_registered() {
+    use crate::services::inventory_fitting::fitting_saved_multifit::{
+        register_repair_service_economy_hooks, RepairServiceEconomyHooks,
+    };
+
+    let (ctx, mut sess, _char_id, _corp_id, _station_id) = make_ctx_and_session();
+    let ship_id = sess.ship_id.unwrap();
+    let kw = HashMap::new();
+
+    // Default ServerContext registers RepairServiceEconomyHooks during initialization.
+    let quotes = handle_ships_and_services(
+        &ctx,
+        &mut sess,
+        None,
+        "repairSvc",
+        "GetRepairQuotes",
+        &[PyRep::List(vec![PyRep::Integer(ship_id)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("default ServerContext must wire repairSvc.GetRepairQuotes hook");
+    assert!(matches!(quotes, PyRep::Dict(_)));
+
+    // Fresh SDE without economy hooks fails closed with typed InvariantViolation.
+    let mut unhooked_ctx = ctx.clone();
+    unhooked_ctx.sde = Arc::new(SdeRegistry::default());
+    for method in ["GetRepairQuotes", "RepairItemsInStation", "RepairItemsInStructure"] {
+        let err = handle_ships_and_services(
+            &unhooked_ctx,
+            &mut sess,
+            None,
+            "repairSvc",
+            method,
+            &[PyRep::List(vec![PyRep::Integer(ship_id)])],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .expect_err("unregistered repair hooks must fail closed");
+        assert_eq!(
+            err.code,
+            eve_proto::InternalFaultKind::InvariantViolation.as_code()
+        );
+        assert!(err.message.contains("not registered"));
+    }
+
+    // Registering custom hooks on the fresh SDE dispatches both quote and repair callbacks.
+    register_repair_service_economy_hooks(
+        &unhooked_ctx.sde,
+        RepairServiceEconomyHooks {
+            handle_repair_get_quotes: |_ctx, _sess, _args| Ok(PyRep::Integer(42)),
+            handle_repair_items_in_location: |_ctx, _sess, in_struct, _args| {
+                Box::pin(async move { Ok(PyRep::Bool(in_struct)) })
+            },
+        },
+    );
+    let custom_quote = handle_ships_and_services(
+        &unhooked_ctx,
+        &mut sess,
+        None,
+        "repairSvc",
+        "GetRepairQuotes",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(custom_quote, PyRep::Integer(42));
+    let custom_struct_rep = handle_ships_and_services(
+        &unhooked_ctx,
+        &mut sess,
+        None,
+        "repairSvc",
+        "RepairItemsInStructure",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(custom_struct_rep, PyRep::Bool(true));
+}

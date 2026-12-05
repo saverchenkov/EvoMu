@@ -5352,4 +5352,42 @@ async fn cluster_tick_avoids_sp6_cow_clone_when_lifecycle_entries_require_no_mut
     );
 }
 
+#[tokio::test]
+async fn cluster_tick_economy_hooks_noop_when_unregistered_and_invoke_registered_callback() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OBSERVED_NOW: AtomicU64 = AtomicU64::new(0);
+    fn record_colony_tick(_ctx: &ServerContext, now_unix: u64) {
+        OBSERVED_NOW.store(now_unix, Ordering::SeqCst);
+    }
+
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    assert!(
+        try_cluster_tick_economy_hooks(&ctx.sde).is_some(),
+        "default ServerContext must register ClusterTickEconomyHooks"
+    );
+
+    // Fresh SDE without economy hooks executes cluster tick safely without panicking.
+    let mut custom_ctx = ctx.clone();
+    custom_ctx.sde = Arc::new(eve_sde::SdeRegistry::default());
+    assert!(try_cluster_tick_economy_hooks(&custom_ctx.sde).is_none());
+    OBSERVED_NOW.store(0, Ordering::SeqCst);
+    tick_background_cluster_with_step(&custom_ctx, 1).await;
+    assert_eq!(OBSERVED_NOW.load(Ordering::SeqCst), 0);
+
+    // Registering ClusterTickEconomyHooks on the fresh SDE wires tick_background_cluster cleanly.
+    register_cluster_tick_economy_hooks(
+        &custom_ctx.sde,
+        ClusterTickEconomyHooks {
+            tick_all_colonies_background: record_colony_tick,
+        },
+    );
+    let expected_now = custom_ctx.now_unix();
+    tick_background_cluster_with_step(&custom_ctx, 1).await;
+    assert!(
+        OBSERVED_NOW.load(Ordering::SeqCst) >= expected_now,
+        "registered ClusterTickEconomyHooks callback must run during tick_background_cluster"
+    );
+}
+
 
