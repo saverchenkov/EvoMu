@@ -1,7 +1,6 @@
 //! Authenticated RPC and Quasar protobuf message dispatching.
 
 use crate::router::context::ServerContext;
-use crate::services;
 use crate::warn_limiter::{check_global_warn, WarnCategory};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -12,8 +11,32 @@ use tracing::{info, warn};
 pub(crate) mod dispatch_social_helpers;
 pub(crate) use dispatch_social_helpers::execute_pending_auto_kicks_on_downtime;
 pub use dispatch_social_helpers::{
-    has_active_disconnected_ship, register_dispatch_social_hooks, DispatchSocialHooks,
+    has_active_disconnected_ship, register_dispatch_milestone_hook,
+    register_dispatch_social_hooks, DispatchPauseMilestonePlaytimeFn, DispatchSocialHooks,
 };
+
+/// Returns `true` when `method` is a strictly read-only inspection RPC allowed on a bound
+/// simulated fitting inventory stub (`GH #1631`).
+pub(crate) fn is_read_only_simulated_stub_method(method: &str) -> bool {
+    matches!(
+        method,
+        "GetSelfInvItem"
+            | "List"
+            | "ListByFlags"
+            | "GetAvailableTurretSlots"
+            | "GetItemDescriptor"
+    )
+}
+
+/// Typed rejection returned when a mutating or un-allowlisted RPC targets a read-only
+/// simulated fitting inventory stub (`GH #1631`).
+pub(crate) fn simulated_stub_read_only_err(stub_id: i64, method: &str) -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "ReadOnlyInventory",
+        format!("Simulated inventory {stub_id} is read-only ({method} is not permitted)"),
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::AccessDenied),
+    )
+}
 
 /// Slow-work warning threshold (ms) for RPC handlers and `after_call` hooks (`#1087`).
 pub const SLOW_RPC_THRESHOLD_MS: u64 = 100;
@@ -1096,7 +1119,7 @@ impl ServerContext {
                                 crate::quasar_gateway::isolate_side_effect(
                                     "dispatch.disconnect.pause_milestone_playtime",
                                     || {
-                                        services::campaigns_and_milestones::playtime::pause_milestone_playtime(
+                                        dispatch_social_helpers::pause_milestone_playtime(
                                             &self.db,
                                             cid,
                                             self.now_unix(),
@@ -1162,12 +1185,9 @@ impl ServerContext {
         if let Some(entry) = bound_entry.as_ref() {
             if entry.service == "invbroker"
                 && entry.is_simulated_stub
-                && !crate::services::inventory_bound::is_read_only_simulated_stub_method(method)
+                && !is_read_only_simulated_stub_method(method)
             {
-                return Err(crate::services::inventory_bound::simulated_stub_read_only_err(
-                    entry.object_id,
-                    method,
-                ));
+                return Err(simulated_stub_read_only_err(entry.object_id, method));
             }
         }
 
@@ -1386,12 +1406,7 @@ impl ServerContext {
                         (session.character_id, session.solar_system_id)
                     {
                         if !self.is_space_ballpark_bootstrapped(session.session_id, cid, sys_id) {
-                            let _ = crate::services::space_destiny::handle_update_state_request(
-                                self,
-                                session,
-                                None,
-                            )
-                            .await;
+                            self.dispatch_implicit_beyonce_update_state(session, cid).await;
                         }
                     }
                 }
@@ -1502,6 +1517,43 @@ impl ServerContext {
         }
 
         self.unimplemented_rpc_error(session, effective_service, method, args, kwargs, caller_trace)
+    }
+
+    /// Invokes `beyonce.UpdateStateRequest` through `rpc_registry` when an unbootstrapped
+    /// session binds `beyonce` without a piggybacked `UpdateStateRequest`, clearing the explicit
+    /// cooldown guard so an immediate follow-up `UpdateStateRequest` RPC still succeeds.
+    async fn dispatch_implicit_beyonce_update_state(&self, session: &mut SessionState, char_id: i64) {
+        if let Some(entry) = self.rpc_registry.lookup("beyonce", "UpdateStateRequest") {
+            let empty_kwargs = HashMap::new();
+            let _ = match entry.handler {
+                crate::router::rpc_registry::RpcDispatchHandler::BoundAsync(f) => {
+                    f(
+                        self,
+                        session,
+                        None,
+                        "beyonce",
+                        "UpdateStateRequest",
+                        &[],
+                        &empty_kwargs,
+                    )
+                    .await
+                }
+                crate::router::rpc_registry::RpcDispatchHandler::Async(f) => {
+                    f(
+                        self,
+                        session,
+                        "beyonce",
+                        "UpdateStateRequest",
+                        &[],
+                        &empty_kwargs,
+                    )
+                    .await
+                }
+                _ => None,
+            };
+            self.systems
+                .clear_explicit_update_state_guard(session.session_id, char_id);
+        }
     }
 
     pub(crate) async fn wait_in_space_post_unlock_barrier(&self, session: &SessionState) {

@@ -419,6 +419,10 @@ pub fn install_macho_notify_sink(ctx: &crate::router::ServerContext) {
         .paired_legacy_macho_notify_sink
         .write()
         .unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    crate::router::dispatch::register_dispatch_milestone_hook(
+        &ctx.db,
+        super::campaigns_and_milestones::playtime::pause_milestone_playtime,
+    );
 }
 
 fn ship_logo_macho_notification_info(
