@@ -625,7 +625,7 @@ class TestLaunchLoginDeferCharSelectFix(unittest.TestCase):
 class TestUndockNavigateDestinyWaitFix(unittest.TestCase):
     def test_undock_navigate_movement_steps_have_wait_until_for_destiny_latency(self):
         loaded = playtester.load_scenario_file(usc.SCENARIOS_DIR / "undock_navigate.json")
-        self.assertEqual(len(loaded["steps"]), 18)
+        self.assertEqual(len(loaded["steps"]), 19)
         by_id = {st["id"]: st for st in loaded["steps"]}
 
         align = by_id["align_planet_1"]

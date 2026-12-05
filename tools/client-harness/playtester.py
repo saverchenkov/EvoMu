@@ -5398,7 +5398,7 @@ def _extract_optional_action_flags(raw_act: Optional[Dict[str, Any]]) -> Dict[st
     if not isinstance(raw_act, dict):
         return {}
     flags: Dict[str, Any] = {}
-    for key in ("strict_wait", "clear", "expect_in_warp_rejection", "allow_in_warp_error", "expand_only", "expand_children"):
+    for key in ("strict_wait", "clear", "expect_in_warp_rejection", "allow_in_warp_error", "expand_only", "expand_children", "allow_missing_ship_hold"):
         if raw_act.get(key):
             flags[key] = True
     return flags
@@ -5700,6 +5700,8 @@ _DIRECT_NON_WIDGET_ACTIONS = frozenset({
     "activate_module",
     "select_character",
     "select_overview",
+    "select_overview_tab",
+    "switch_overview_tab",
     "save_location",
     "warp_to_location",
     "warp_to_bookmark",
@@ -21865,6 +21867,8 @@ _SCENARIO_ALLOWED_ACTIONS = _DIRECT_NON_WIDGET_ACTIONS | frozenset({
     "space_command",
     "select_character",
     "select_overview",
+    "select_overview_tab",
+    "switch_overview_tab",
     "save_location",
     "warp_to_location",
     "warp_to_bookmark",
@@ -22659,7 +22663,20 @@ def evaluate_scenario_checks(
         else ctx.get("ui_state"),
     )
 
-    # 1. Existing scene-graph / window / modal / ball / session assertions
+    # 1a. Wait-until timeout always fails closed even if checks.no_error_reply is False
+    if res.get("wait_until_timed_out"):
+        return False, "wait_until_timeout", str(res.get("action_error") or "wait_until timed out")
+
+    # 1b. Surface underlying action execution failures (e.g. click_widget widget-not-found)
+    # ahead of downstream post-action assertions (e.g. expect_context_menu_item with context_menu=[]).
+    if chk.get("no_error_reply", True) and res.get("action_ok") is False:
+        act_err_msg = f"action_ok is False: {res.get('action_error') or 'unknown error'}"
+        base_ok_pre, base_msg_pre = _evaluate_step_assertions(chk, res, post)
+        if not base_ok_pre and base_msg_pre:
+            act_err_msg = f"{act_err_msg} (downstream check: {base_msg_pre})"
+        return False, "no_error_reply", act_err_msg
+
+    # 2. Existing scene-graph / window / modal / ball / session assertions
     base_ok, base_msg = _evaluate_step_assertions(chk, res, post)
     if not base_ok:
         failed_key = "step_assertion"
@@ -22676,14 +22693,8 @@ def evaluate_scenario_checks(
                 break
         return False, failed_key, base_msg
 
-    # 1b. Wait-until timeout always fails closed even if checks.no_error_reply is False
-    if res.get("wait_until_timed_out"):
-        return False, "wait_until_timeout", str(res.get("action_error") or "wait_until timed out")
-
-    # 2. No error reply (action_ok, quasar_errors, non-benign macho_exceptions/ERR calls)
+    # 3. Remaining error-reply checks (quasar_errors, non-benign macho_exceptions/ERR calls)
     if chk.get("no_error_reply", True):
-        if res.get("action_ok") is False:
-            return False, "no_error_reply", f"action_ok is False: {res.get('action_error') or 'unknown error'}"
         q_errs = list(fr.get("quasar_errors") or [])
         if q_errs:
             return False, "no_error_reply", f"quasar_errors observed: {q_errs[:3]}"
@@ -25372,7 +25383,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--ui-scenarios",
         action="store_true",
         default=False,
-        help="Run all 6 canonical scripted UI scenarios (358 steps) in isolated per-scenario SQLite worlds with ephemeral ports",
+        help="Run all 6 canonical scripted UI scenarios (359 steps) in isolated per-scenario SQLite worlds with ephemeral ports",
     )
     p.add_argument(
         "--ui-scenario",

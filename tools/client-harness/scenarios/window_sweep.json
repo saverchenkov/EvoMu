@@ -1089,14 +1089,15 @@
     },
     {
       "id": "open_mininghold",
-      "description": "Open Neocom/utility window 'mininghold' (OpenGeneralMiningHoldOfActiveShip) and click top-level tabs",
+      "description": "Open Neocom/utility window 'mininghold' (OpenGeneralMiningHoldOfActiveShip) and click top-level tabs if active ship has a General Mining Hold",
       "action": {
         "type": "open_window",
         "target": "mininghold",
         "click_top_tabs": true,
         "wait_ms": 250,
-        "expected_ui_and_state_change": "Window 'mininghold' opens without client exception or RPC error",
-        "require_window_open": true
+        "expected_ui_and_state_change": "Window 'mininghold' opens when active ship has a General Mining Hold, or executes cleanly as a no-op without client exception or RPC error",
+        "require_window_open": true,
+        "allow_missing_ship_hold": true
       },
       "checks": {
         "no_error_reply": true,
@@ -1119,14 +1120,15 @@
     },
     {
       "id": "open_mineralhold",
-      "description": "Open Neocom/utility window 'mineralhold' (OpenMineralHoldOfActiveShip) and click top-level tabs",
+      "description": "Open Neocom/utility window 'mineralhold' (OpenMineralHoldOfActiveShip) and click top-level tabs if active ship has a Mineral Hold",
       "action": {
         "type": "open_window",
         "target": "mineralhold",
         "click_top_tabs": true,
         "wait_ms": 250,
-        "expected_ui_and_state_change": "Window 'mineralhold' opens without client exception or RPC error",
-        "require_window_open": true
+        "expected_ui_and_state_change": "Window 'mineralhold' opens when active ship has a Mineral Hold, or executes cleanly as a no-op without client exception or RPC error",
+        "require_window_open": true,
+        "allow_missing_ship_hold": true
       },
       "checks": {
         "no_error_reply": true,
