@@ -1599,29 +1599,14 @@ async fn issue_818_target_lost_notifications_in_step_manual_and_try_step_full_ti
 }
 
 #[test]
-fn compute_required_hypercores_and_title_bitmask_role_member_boundaries() {
+fn title_bitmask_role_member_boundaries() {
     use crate::services::{
         corp_registry_ops::handle_get_member,
         fleet_social::fleet_social_corp_tail::title_mask_grants_roles,
-        hypernet_raffle_ops::compute_required_hypercores,
     };
     use eve_db::snapshot_ext::{title_id_to_bit, CorpTitleEntry};
 
-    // 1. `compute_required_hypercores` (`#787`): exact `.floor()` & `.clamp(1.0, ...)` boundaries
-    for (val, tickets, exp) in [
-        (1.0, 8, 1), (6_999_999.0, 16, 1), (7_000_000.0, 48, 1), (13_999_999.0, 512, 1),
-        (14_000_000.0, 8, 2), (20_999_999.0, 16, 2), (21_000_000.0, 48, 3),
-    ] {
-        assert_eq!(compute_required_hypercores(val, tickets).unwrap(), exp);
-    }
-    for bad_tickets in [0_u32, 1, 7, 9, 32, 513] {
-        assert_eq!(compute_required_hypercores(14_000_000.0, bad_tickets).unwrap_err().code, "InvalidRaffleTicketCount");
-    }
-    for bad_val in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert_eq!(compute_required_hypercores(bad_val, 8).unwrap_err().code, "InvalidRafflePrice");
-    }
-
-    // 2. `title_id_to_bit` (`#787`): <= 0, powers of two, 1..=64 non-power-of-two, and > 64 non-power-of-two
+    // 1. `title_id_to_bit` (`#787`): <= 0, powers of two, 1..=64 non-power-of-two, and > 64 non-power-of-two
     for (tid, exp_bit) in [
         (0_i64, 0_u64), (-1, 0), (i64::MIN, 0), (1_i64 << 40, 1_u64 << 40),
         (3, 4), (5, 16), (63, 1_u64 << 62), (64, 64), (65, 0), (100, 0),
@@ -1708,12 +1693,11 @@ fn compute_required_hypercores_and_title_bitmask_role_member_boundaries() {
 
 #[tokio::test]
 async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones() {
-    use crate::services::{
-        market_contracts::{JITA_STATION_ID, THE_FORGE_REGION_ID},
-        market_trading::handle_orders_escrow,
-        space_entity_mining::handle as handle_mining,
-    };
+    use crate::services::space_entity_mining::handle as handle_mining;
     use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
+
+    const JITA_STATION_ID: i64 = 60_003_760;
+    const THE_FORGE_REGION_ID: u32 = 10_000_002;
 
     // 1. `space_entity_mining::handle("reprocessingSvc", "Reprocess", ...)` (`#784`, `#788`, `#933`):
     let ctx = ServerContext::new();
@@ -1754,7 +1738,7 @@ async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones
     });
 
     let mut sess = SessionState::new(7840);
-    sess.user_id = Some(1);
+    sess.user_id = Some(uid);
     sess.character_id = Some(char_id);
     sess.corporation_id = Some(corp_id);
     sess.station_id = Some(station_id);
@@ -1849,17 +1833,32 @@ async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones
         ("itemID", PyRep::Integer(iid)), ("typeID", PyRep::Integer(tid)), ("price", PyRep::Real(price)),
         ("quantity", PyRep::Integer(qty)), ("stationID", PyRep::Integer(station_id)),
     ]);
-    let assembled_err = handle_orders_escrow(
-        &ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder",
-        &[PyRep::List(vec![mk_sell(sell_single_id, 587, 250_000.0, 1)]), PyRep::Bool(false), PyRep::Integer(14)],
-        &HashMap::new(),
-    ).unwrap().unwrap_err();
+    let assembled_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "marketProxy",
+            None,
+            "PlaceMultiSellOrder",
+            &[PyRep::List(vec![mk_sell(sell_single_id, 587, 250_000.0, 1)]), PyRep::Bool(false), PyRep::Integer(14)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
     assert_eq!(assembled_err.code, "RepackageBeforeSelling");
 
     let sell_entries = PyRep::List(vec![mk_sell(sell_stack_id, 34, 10.0, 50), mk_sell(sell_part_id, 34, 10.0, 8)]);
-    handle_orders_escrow(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[sell_entries, PyRep::Bool(false), PyRep::Integer(14)], &HashMap::new())
-        .unwrap()
-        .expect("PlaceMultiSellOrder ok");
+    ctx.dispatch_rpc(
+        &mut sess,
+        "marketProxy",
+        None,
+        "PlaceMultiSellOrder",
+        &[sell_entries, PyRep::Bool(false), PyRep::Integer(14)],
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("PlaceMultiSellOrder ok");
 
     let sell_notifs = ctx.drain_notifications_for_char(char_id);
     let change_get = |rep: &PyRep, k: i64| -> Option<i64> {

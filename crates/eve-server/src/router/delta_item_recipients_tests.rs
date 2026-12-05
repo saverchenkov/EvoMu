@@ -14,7 +14,8 @@ use eve_db::{
 use eve_proto::PyRep;
 use eve_testkit::shadow_client::ShadowClient;
 
-use crate::services::industry_pi::{ATTR_BLUEPRINT_ME, ATTR_BLUEPRINT_TE};
+const ATTR_BLUEPRINT_ME: u16 = 1112;
+const ATTR_BLUEPRINT_TE: u16 = 1113;
 use crate::services::notify_emitters_character_services::{
     save_industry_material_monitors, IndustryMaterialMonitorSub,
 };
