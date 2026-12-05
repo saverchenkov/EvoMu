@@ -1,8 +1,5 @@
 //! Unit tests for in-process end-to-end journeys and catalog service coverage.
 
-#[path = "dispatch_and_rpc.rs"]
-mod dispatch_and_rpc;
-
 use super::fixtures::*;
 use crate::router::ServerContext;
 use eve_machonet::SessionState;
