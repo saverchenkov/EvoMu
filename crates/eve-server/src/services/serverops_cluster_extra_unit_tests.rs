@@ -625,7 +625,21 @@ async fn downtime_shutdown_logs_off_headless_sessions_and_preserves_shutdown_not
     ctx.db
         .acquire_online_lock(player_uid, 9102, Some(char_id), true, 1_767_225_600)
         .unwrap();
-    let _ = crate::services::fleet_social::ensure_xmpp_auth_token(&ctx, char_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.kv_mut(eve_db::Ns::XmppAuthToken)
+            .set_with_unix(char_id, "", &"xmpp-token-seed".to_string(), 1_767_225_600)
+            .expect("seed XMPP auth token");
+        snap.service_state_blobs
+            .insert(format!("xmpp:token:{char_id}"), "xmpp-token-seed".into());
+    });
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.kv(eve_db::Ns::XmppAuthToken)
+            .get::<String>(char_id, "")
+            .is_some()
+            && snap
+                .service_state_blobs
+                .contains_key(&format!("xmpp:token:{char_id}"))
+    }));
     ctx.notify(
         NotificationTarget::Character(char_id),
         "OnRemoteMessage",
