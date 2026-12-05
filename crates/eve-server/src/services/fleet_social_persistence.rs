@@ -3,9 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::esi_runtime_state::{
-    EsiContactEntry, EsiContactNotification, EsiMailLabel, EsiRuntimeState,
-};
+#[cfg(test)]
+use crate::router::esi_runtime_state::EsiContactEntry;
+use crate::router::esi_runtime_state::EsiContactNotification;
 use crate::router::ServerContext;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::classification::{classify_owner, OwnerKind};
@@ -312,76 +312,15 @@ pub(crate) fn ensure_social_extras_mailing_lists_seeded(ctx: &ServerContext) {
 }
 
 pub(crate) fn sync_mailing_lists_to_db(ctx: &ServerContext) {
-    let lists: HashMap<i64, eve_db::MailingListRecord> = {
-        let s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
-        s.mailing_lists
-            .iter()
-            .map(|(&lid, ml)| {
-                (
-                    lid,
-                    eve_db::MailingListRecord {
-                        list_id: ml.list_id,
-                        name: ml.name.clone(),
-                        owner_id: ml.owner_id,
-                        default_access: ml.default_access,
-                        default_role: ml.default_role,
-                        cost: ml.cost,
-                        members: ml.members.clone(),
-                        entity_access: ml.entity_access.clone(),
-                        welcome_mail: ml.welcome_mail.clone(),
-                        mail_ids: ml.mail_ids.clone(),
-                    },
-                )
-            })
-            .collect()
-    };
-    let matches_db = ctx.db.with_snapshot(|snap| *snap.mailing_lists == lists);
-    if !matches_db {
-        ctx.db.with_mut_snapshot(|snap| {
-            snap.mailing_lists = lists.into();
-        });
-    }
+    ctx.sync_mailing_lists_to_db();
 }
 
 pub fn persist_social_state(ctx: &ServerContext) {
-    sync_calendar_events_to_db(ctx);
-    sync_mailing_lists_to_db(ctx);
+    ctx.persist_social_state_to_db();
 }
 
 pub(crate) fn sync_calendar_events_to_db(ctx: &ServerContext) {
-    let db_evs = ctx.db.with_snapshot(|snap| snap.calendar_events.clone());
-    let events: HashMap<i64, eve_db::CalendarEventRecord> = {
-        let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
-        for (&eid, ev) in &db_evs {
-            s.next_id = s.next_id.max(eid);
-            let entry = s.calendar_events.entry(eid).or_insert_with(|| CalendarEventState {
-                event_id: ev.event_id, owner_id: ev.owner_id, creator_id: ev.creator_id,
-                event_date_time: ev.event_date_time, duration: ev.duration, importance: ev.importance,
-                title: ev.title.clone(), description: ev.description.clone(), _scope: ev.scope.clone(),
-                responses: ev.responses.clone(), is_deleted: ev.is_deleted,
-            });
-            if ev.is_deleted {
-                entry.is_deleted = true;
-            }
-        }
-        s.calendar_events
-            .iter()
-            .map(|(&eid, ev)| {
-                (eid, eve_db::CalendarEventRecord {
-                    event_id: ev.event_id, owner_id: ev.owner_id, creator_id: ev.creator_id,
-                    event_date_time: ev.event_date_time, duration: ev.duration, importance: ev.importance,
-                    title: ev.title.clone(), description: ev.description.clone(), scope: ev._scope.clone(),
-                    responses: ev.responses.clone(), is_deleted: ev.is_deleted,
-                })
-            })
-            .collect()
-    };
-    let matches_db = ctx.db.with_snapshot(|snap| *snap.calendar_events == events);
-    if !matches_db {
-        ctx.db.with_mut_snapshot(|snap| {
-            snap.calendar_events = events.into();
-        });
-    }
+    ctx.sync_calendar_events_to_db();
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -444,213 +383,7 @@ pub fn update_calendar_response_from_esi(
 }
 
 pub fn hydrate_social_state_from_db(ctx: &ServerContext) {
-    let social_snap = ctx.db.with_snapshot(|snap| {
-        (
-            !snap.mailing_lists.is_empty(),
-            snap.character_cspa_charges.clone(),
-            snap.trashed_mails.clone(),
-            snap.char_notes.clone(),
-            snap.mailing_lists.clone(),
-            snap.calendar_events.clone(),
-            snap.char_contacts.clone(),
-            snap.chat_channel_acl.clone(),
-        )
-    });
-
-    if let Ok(mut se) = ctx.social_extras.lock() {
-        let (
-            seeded,
-            cspa_charges,
-            trashed_mails,
-            char_notes,
-            mailing_lists,
-            calendar_events,
-            char_contacts,
-            chat_channel_acl,
-        ) = social_snap;
-        se.cspa_charges.clear();
-        se.trashed_mails.clear();
-        se.char_notes.clear();
-        se.mailing_lists.clear();
-        se.calendar_events.clear();
-        se.contacts.clear();
-        se.blocked.clear();
-        se.blocked_in_channel.clear();
-        se.muted_in_channel.clear();
-        se.mailing_lists_seeded = seeded;
-        for (&cid, &charge) in &cspa_charges {
-            se.cspa_charges.insert(cid, charge);
-        }
-        for &pair in &trashed_mails {
-            se.trashed_mails.insert(pair);
-        }
-        for (k, v) in char_notes.into_inner() {
-            se.char_notes.insert(k, v);
-        }
-        for (ml_id, ml) in mailing_lists.into_inner() {
-            se.next_id = se.next_id.max(ml_id + 1);
-            se.mailing_lists.insert(
-                ml_id,
-                MailingListState {
-                    list_id: ml.list_id,
-                    name: ml.name,
-                    owner_id: ml.owner_id,
-                    default_access: ml.default_access,
-                    default_role: ml.default_role,
-                    cost: ml.cost,
-                    members: ml.members,
-                    entity_access: ml.entity_access,
-                    welcome_mail: ml.welcome_mail,
-                    mail_ids: ml.mail_ids,
-                },
-            );
-        }
-        for (ev_id, ev) in calendar_events.into_inner() {
-            se.next_id = se.next_id.max(ev_id + 1);
-            se.calendar_events.insert(
-                ev_id,
-                CalendarEventState {
-                    event_id: ev.event_id,
-                    owner_id: ev.owner_id,
-                    creator_id: ev.creator_id,
-                    event_date_time: ev.event_date_time,
-                    duration: ev.duration,
-                    importance: ev.importance,
-                    title: ev.title,
-                    description: ev.description,
-                    _scope: ev.scope,
-                    responses: ev.responses,
-                    is_deleted: ev.is_deleted,
-                },
-            );
-        }
-        for (char_id, list) in char_contacts.into_inner() {
-            let mut cmap = HashMap::new();
-            let mut bset = HashSet::new();
-            for c in list {
-                let mask = c.label_ids.iter().fold(0u64, |acc, &id| acc | (id as u64));
-                if c.is_blocked {
-                    bset.insert(c.contact_id);
-                } else {
-                    cmap.insert(c.contact_id, (c.standing, c.is_watched, mask));
-                }
-            }
-            se.contacts.insert(char_id, cmap);
-            se.blocked.insert(char_id, bset);
-        }
-        for (chan_id, acl) in chat_channel_acl.into_inner() {
-            if !acl.deny_list.is_empty() {
-                se.blocked_in_channel
-                    .insert(chan_id.clone(), acl.deny_list.into_iter().collect());
-            }
-            for (cid, (until, reason)) in acl.muted_until {
-                se.muted_in_channel
-                    .insert((chan_id.clone(), cid), (until, reason));
-            }
-        }
-    }
-
-    let (join_reqs, watchlist, voice_enabled, loot_logging) = ctx.db.with_snapshot(|snap| {
-        let to_esi = |list: &[eve_db::SocialContactRecord]| -> Vec<EsiContactEntry> {
-            list.iter()
-                .map(|c| EsiContactEntry {
-                    contact_id: c.contact_id,
-                    contact_type: c.contact_type.clone(),
-                    standing: c.standing,
-                    is_watched: c.is_watched,
-                    is_blocked: c.is_blocked,
-                    label_ids: c.label_ids.clone(),
-                })
-                .collect()
-        };
-        if let Ok(mut esi_cc) = ctx.esi_state.char_contacts.write() {
-            esi_cc.clear();
-            for (&id, list) in &snap.char_contacts {
-                esi_cc.insert(id, to_esi(list));
-            }
-        }
-        if let Ok(mut notif_map) = ctx.esi_state.contact_notifications.write() {
-            notif_map.clear();
-            for (&cid, list) in &snap.char_contact_notifications {
-                let mut converted = Vec::with_capacity(list.len());
-                for n in list {
-                    ctx.esi_state
-                        .next_custom_id
-                        .fetch_max(n.notification_id + 1, std::sync::atomic::Ordering::Relaxed);
-                    converted.push(EsiContactNotification {
-                        notification_id: n.notification_id,
-                        sender_character_id: n.sender_character_id,
-                        send_date_unix: n.send_date_unix,
-                        standing_level: n.standing_level,
-                        message: n.message.clone(),
-                    });
-                }
-                notif_map.insert(cid, converted);
-            }
-        }
-        if let Ok(mut names) = ctx.esi_state.custom_item_names.write() {
-            names.clear();
-            for (&item_id, name) in &snap.item_custom_names {
-                names.insert(item_id, name.clone());
-            }
-        }
-        if let Ok(mut del) = ctx.esi_state.deleted_mails.write() {
-            del.clear();
-        }
-        for &(char_id, mail_id) in &snap.deleted_mails {
-            ctx.esi_state.mark_mail_deleted(char_id, mail_id);
-        }
-        if let Ok(mut esi_ml) = ctx.esi_state.mail_labels.write() {
-            esi_ml.clear();
-            for (&char_id, labels) in &snap.mail_labels {
-                let entry = esi_ml
-                    .entry(char_id)
-                    .or_insert_with(EsiRuntimeState::default_mail_labels);
-                for l in labels {
-                    if let Some(ex) = entry.iter_mut().find(|x| x.label_id == l.label_id) {
-                        ex.name = l.name.clone();
-                        ex.color = l.color.clone();
-                    } else {
-                        entry.push(EsiMailLabel {
-                            label_id: l.label_id,
-                            name: l.name.clone(),
-                            color: l.color.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        for &(char_id, mail_id) in &snap.read_mails {
-            let mut meta = ctx.esi_state.get_mail_meta(char_id, mail_id, false);
-            meta.is_read = true;
-            if let Some(lbls) = snap.mail_assigned_labels.get(&(char_id, mail_id)) {
-                meta.labels = lbls.clone();
-            }
-            ctx.esi_state.set_mail_meta(char_id, mail_id, meta);
-        }
-        for (&(char_id, mail_id), lbls) in &snap.mail_assigned_labels {
-            let mut meta = ctx.esi_state.get_mail_meta(char_id, mail_id, false);
-            if snap.read_mails.contains(&(char_id, mail_id)) {
-                meta.is_read = true;
-            }
-            meta.labels = lbls.clone();
-            ctx.esi_state.set_mail_meta(char_id, mail_id, meta);
-        }
-        (
-            snap.fleet_and_social_ops.fleet_join_requests.clone(),
-            snap.fleet_and_social_ops.fleet_watchlist.clone(),
-            snap.fleet_and_social_ops.fleet_voice_enabled.clone(),
-            snap.fleet_and_social_ops.fleet_loot_logging.clone(),
-        )
-    });
-    {
-        let mut ex = ctx.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
-        ex.join_requests = join_reqs;
-        ex.watchlist = watchlist;
-        ex.watchlist_loaded = true;
-        ex.voice_enabled = voice_enabled;
-        ex.loot_logging = loot_logging;
-    }
+    ctx.hydrate_social_state_core_from_db();
 
     crate::router::dispatch::register_dispatch_social_hooks(
         &ctx.db,

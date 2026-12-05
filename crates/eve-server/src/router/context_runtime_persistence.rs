@@ -12,18 +12,18 @@ use super::context::{
     ActiveFighterSquadron, ActiveMoonSurveyProbe, ActiveScannerProbe, ModuleCooldownEntry,
     ServerContext,
 };
+use crate::router::esi_runtime_state::{
+    EsiContactEntry, EsiContactNotification, EsiMailLabel, EsiRuntimeState,
+};
+use crate::router::service_runtime_state::{
+    CalendarEventState, FleetAdvertState, MailingListState,
+};
+use crate::system_actor::actor_state_types::{ActiveInterdictionProbe, LauncherFireStamp};
 use crate::system_actor::npc_tactical_state_types::{
     ActiveWubbleDebuff, EncounterWaveDirector, ExtendedNpcEntity, PendingWubbleProbe,
     SystemNpcRuntime,
 };
-use crate::router::service_runtime_state::FleetAdvertState;
-use eve_db::FleetSetupRecord;
-use crate::services::fleet_social::fleet_social_persistence::{
-    hydrate_social_state_from_db, persist_social_state,
-};
-use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
-use crate::services::tactical_module_mechanics::{ActiveInterdictionProbe, LauncherFireStamp};
-use crate::services::tactical_modules::ProjectedRemoteAssistance;
+use crate::system_actor::ProjectedRemoteAssistance;
 use eve_db::sqlite_store::domain_rows::{from_checked_domain_json, to_checked_domain_json};
 use eve_db::sqlite_store::system_checkpoint::{
     current_unix_secs, ensure_system_checkpoint_schema, has_any_system_checkpoints,
@@ -34,7 +34,10 @@ use eve_db::sqlite_store::system_checkpoint::{
     KIND_SCAN_PROGRESS, KIND_SCAN_SIGNATURES, KIND_SOCIAL_EXTRAS, KIND_SYSTEM_SIM_TIME,
     KIND_TACTICAL_DURABLE,
 };
-use eve_db::{FleetRole, SessionChangeTimerRecord};
+use eve_db::{
+    CalendarEventRecord, FleetRole, FleetSetupRecord, MailingListRecord, PhasedAsteroidFieldState,
+    SessionChangeTimerRecord,
+};
 
 pub(crate) const SERVER_RUNTIME_STATE_BLOB_KEY: &str = "server_runtime_state";
 
@@ -863,7 +866,7 @@ impl ServerContext {
                     if n.character_id != -73 {
                         return true;
                     }
-                    serde_json::from_str::<crate::services::wallet_services_ext::TradeSessionState>(
+                    serde_json::from_str::<crate::router::binding::binding_helpers::TradeSessionState>(
                         &n.note,
                     )
                     .is_ok_and(|t| {
@@ -876,7 +879,7 @@ impl ServerContext {
             });
         }
         let (blob_opt, global_cfg, notifications, persisted_probes) = self.db.with_snapshot(|snap| {
-            let sp6_state = crate::sp6_lifecycle::load_sp6_state_from_snap(snap);
+            let sp6_state = &snap.sp6_lifecycle;
             let blob = snap
                 .cluster_and_runtime
                 .server_runtime_json
@@ -901,9 +904,10 @@ impl ServerContext {
             notifs.sort_by_key(|r| r.notification_id);
             let probes: HashMap<i64, ActiveScannerProbe> = sp6_state
                 .active_scanner_probes
-                .into_iter()
+                .iter()
                 .filter(|(_, p)| p.state >= 0)
-                .map(|(id, mut p)| {
+                .map(|(&id, p)| {
+                    let mut p = p.clone();
                     // Cluster restarts disconnect launched probes (`INACTIVE = 0`) and cancel
                     // in-flight warp timers so ReconnectToLostProbes can reclaim them.
                     if p.state > 0 {
@@ -1008,7 +1012,7 @@ impl ServerContext {
             return;
         }
         // Keep `sp6_lifecycle.active_scanner_probes` synchronized cleanly via shared sequence-guarded helper.
-        let _ = crate::services::space_probe_scanning::sync_scanner_probes_into_sp6_state(self);
+        let _ = self.sync_scanner_probes_into_sp6_state();
 
         let batch = collect_checkpoint_batch_from_ctx(self);
         let now_unix = current_unix_secs();
@@ -1023,20 +1027,412 @@ impl ServerContext {
         self.retire_legacy_runtime_monolith_in_db();
     }
 
+    /// Applies `live_map` (captured at `snap_seq`) into `Sp6PersistedState` when quiescent and
+    /// not superseded. Returns `(applied, db_changed)` under `self.db` write lock.
+    pub(crate) fn apply_scanner_probe_snapshot_to_sp6_state(
+        &self,
+        snap_seq: u64,
+        quiescent: bool,
+        live_map: HashMap<i64, ActiveScannerProbe>,
+    ) -> (bool, bool) {
+        let filtered: HashMap<i64, ActiveScannerProbe> = live_map
+            .into_iter()
+            .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
+            .collect();
+        self.db.with_mut_snapshot(|snap| {
+            let st = snap.sp6_lifecycle.as_inner_mut();
+            let prev = self
+                .systems
+                .last_persisted_scanner_probe_seq
+                .load(std::sync::atomic::Ordering::Acquire);
+            if !quiescent || snap_seq < prev {
+                return (false, false);
+            }
+            let changed = st.active_scanner_probes.len() != filtered.len()
+                || filtered
+                    .iter()
+                    .any(|(id, p)| st.active_scanner_probes.get(id) != Some(p));
+            if changed {
+                st.active_scanner_probes = filtered.into();
+            }
+            self.systems
+                .last_persisted_scanner_probe_seq
+                .store(snap_seq, std::sync::atomic::Ordering::Release);
+            (true, changed)
+        })
+    }
+
+    /// Persists non-expired tracked scanner probes (`state >= 0`, `probe_id > 0`) into `Sp6PersistedState`.
+    pub(crate) fn sync_scanner_probes_into_sp6_state(&self) -> bool {
+        let mut any_changed = false;
+        for _ in 0..8 {
+            let (snap_seq, quiescent, live_map) =
+                self.systems.snapshot_all_scanner_probes_with_seq();
+            if !quiescent {
+                continue;
+            }
+            let probes_differ = self.db.with_snapshot(|snap| {
+                let p = &snap.sp6_lifecycle.active_scanner_probes;
+                let live_count = live_map
+                    .values()
+                    .filter(|pr| pr.probe_id > 0 && pr.state >= 0)
+                    .count();
+                p.len() != live_count
+                    || live_map
+                        .iter()
+                        .filter(|(_, pr)| pr.probe_id > 0 && pr.state >= 0)
+                        .any(|(id, pr)| p.get(id) != Some(pr))
+            });
+            let prev_seq = self
+                .systems
+                .last_persisted_scanner_probe_seq
+                .load(std::sync::atomic::Ordering::Acquire);
+            if probes_differ || snap_seq > prev_seq {
+                let (applied, changed) =
+                    self.apply_scanner_probe_snapshot_to_sp6_state(snap_seq, quiescent, live_map);
+                any_changed |= changed;
+                if applied
+                    && self
+                        .systems
+                        .scanner_probe_mutation_seq
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == snap_seq
+                {
+                    return any_changed;
+                }
+            } else if self
+                .systems
+                .scanner_probe_mutation_seq
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == snap_seq
+            {
+                return any_changed;
+            }
+        }
+        any_changed
+    }
+
+    /// Synchronizes runtime mailing lists in `social_extras` into `WorldStateSnapshot::mailing_lists`.
+    pub(crate) fn sync_mailing_lists_to_db(&self) {
+        let lists: HashMap<i64, MailingListRecord> = {
+            let s = self.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+            s.mailing_lists
+                .iter()
+                .map(|(&lid, ml)| {
+                    (
+                        lid,
+                        MailingListRecord {
+                            list_id: ml.list_id,
+                            name: ml.name.clone(),
+                            owner_id: ml.owner_id,
+                            default_access: ml.default_access,
+                            default_role: ml.default_role,
+                            cost: ml.cost,
+                            members: ml.members.clone(),
+                            entity_access: ml.entity_access.clone(),
+                            welcome_mail: ml.welcome_mail.clone(),
+                            mail_ids: ml.mail_ids.clone(),
+                        },
+                    )
+                })
+                .collect()
+        };
+        let matches_db = self.db.with_snapshot(|snap| *snap.mailing_lists == lists);
+        if !matches_db {
+            self.db.with_mut_snapshot(|snap| {
+                snap.mailing_lists = lists.into();
+            });
+        }
+    }
+
+    /// Synchronizes runtime calendar events in `social_extras` into `WorldStateSnapshot::calendar_events`.
+    pub(crate) fn sync_calendar_events_to_db(&self) {
+        let db_evs = self.db.with_snapshot(|snap| snap.calendar_events.clone());
+        let events: HashMap<i64, CalendarEventRecord> = {
+            let mut s = self.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+            for (&eid, ev) in &db_evs {
+                s.next_id = s.next_id.max(eid);
+                let entry = s
+                    .calendar_events
+                    .entry(eid)
+                    .or_insert_with(|| CalendarEventState {
+                        event_id: ev.event_id,
+                        owner_id: ev.owner_id,
+                        creator_id: ev.creator_id,
+                        event_date_time: ev.event_date_time,
+                        duration: ev.duration,
+                        importance: ev.importance,
+                        title: ev.title.clone(),
+                        description: ev.description.clone(),
+                        _scope: ev.scope.clone(),
+                        responses: ev.responses.clone(),
+                        is_deleted: ev.is_deleted,
+                    });
+                if ev.is_deleted {
+                    entry.is_deleted = true;
+                }
+            }
+            s.calendar_events
+                .iter()
+                .map(|(&eid, ev)| {
+                    (
+                        eid,
+                        CalendarEventRecord {
+                            event_id: ev.event_id,
+                            owner_id: ev.owner_id,
+                            creator_id: ev.creator_id,
+                            event_date_time: ev.event_date_time,
+                            duration: ev.duration,
+                            importance: ev.importance,
+                            title: ev.title.clone(),
+                            description: ev.description.clone(),
+                            scope: ev._scope.clone(),
+                            responses: ev.responses.clone(),
+                            is_deleted: ev.is_deleted,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let matches_db = self.db.with_snapshot(|snap| *snap.calendar_events == events);
+        if !matches_db {
+            self.db.with_mut_snapshot(|snap| {
+                snap.calendar_events = events.into();
+            });
+        }
+    }
+
+    /// Persists social calendar events and mailing lists from `social_extras` into `WorldRepository`.
+    pub fn persist_social_state_to_db(&self) {
+        self.sync_calendar_events_to_db();
+        self.sync_mailing_lists_to_db();
+    }
+
+    /// Rehydrates `social_extras`, `esi_state`, and `fleet_extras` from `WorldRepository`.
+    pub fn hydrate_social_state_core_from_db(&self) {
+        let social_snap = self.db.with_snapshot(|snap| {
+            (
+                !snap.mailing_lists.is_empty(),
+                snap.character_cspa_charges.clone(),
+                snap.trashed_mails.clone(),
+                snap.char_notes.clone(),
+                snap.mailing_lists.clone(),
+                snap.calendar_events.clone(),
+                snap.char_contacts.clone(),
+                snap.chat_channel_acl.clone(),
+            )
+        });
+
+        if let Ok(mut se) = self.social_extras.lock() {
+            let (
+                seeded,
+                cspa_charges,
+                trashed_mails,
+                char_notes,
+                mailing_lists,
+                calendar_events,
+                char_contacts,
+                chat_channel_acl,
+            ) = social_snap;
+            se.cspa_charges.clear();
+            se.trashed_mails.clear();
+            se.char_notes.clear();
+            se.mailing_lists.clear();
+            se.calendar_events.clear();
+            se.contacts.clear();
+            se.blocked.clear();
+            se.blocked_in_channel.clear();
+            se.muted_in_channel.clear();
+            se.mailing_lists_seeded = seeded;
+            for (&cid, &charge) in &cspa_charges {
+                se.cspa_charges.insert(cid, charge);
+            }
+            for &pair in &trashed_mails {
+                se.trashed_mails.insert(pair);
+            }
+            for (k, v) in char_notes.into_inner() {
+                se.char_notes.insert(k, v);
+            }
+            for (ml_id, ml) in mailing_lists.into_inner() {
+                se.next_id = se.next_id.max(ml_id + 1);
+                se.mailing_lists.insert(
+                    ml_id,
+                    MailingListState {
+                        list_id: ml.list_id,
+                        name: ml.name,
+                        owner_id: ml.owner_id,
+                        default_access: ml.default_access,
+                        default_role: ml.default_role,
+                        cost: ml.cost,
+                        members: ml.members,
+                        entity_access: ml.entity_access,
+                        welcome_mail: ml.welcome_mail,
+                        mail_ids: ml.mail_ids,
+                    },
+                );
+            }
+            for (ev_id, ev) in calendar_events.into_inner() {
+                se.next_id = se.next_id.max(ev_id + 1);
+                se.calendar_events.insert(
+                    ev_id,
+                    CalendarEventState {
+                        event_id: ev.event_id,
+                        owner_id: ev.owner_id,
+                        creator_id: ev.creator_id,
+                        event_date_time: ev.event_date_time,
+                        duration: ev.duration,
+                        importance: ev.importance,
+                        title: ev.title,
+                        description: ev.description,
+                        _scope: ev.scope,
+                        responses: ev.responses,
+                        is_deleted: ev.is_deleted,
+                    },
+                );
+            }
+            for (char_id, list) in char_contacts.into_inner() {
+                let mut cmap = HashMap::new();
+                let mut bset = HashSet::new();
+                for c in list {
+                    let mask = c.label_ids.iter().fold(0u64, |acc, &id| acc | (id as u64));
+                    if c.is_blocked {
+                        bset.insert(c.contact_id);
+                    } else {
+                        cmap.insert(c.contact_id, (c.standing, c.is_watched, mask));
+                    }
+                }
+                se.contacts.insert(char_id, cmap);
+                se.blocked.insert(char_id, bset);
+            }
+            for (chan_id, acl) in chat_channel_acl.into_inner() {
+                if !acl.deny_list.is_empty() {
+                    se.blocked_in_channel
+                        .insert(chan_id.clone(), acl.deny_list.into_iter().collect());
+                }
+                for (cid, (until, reason)) in acl.muted_until {
+                    se.muted_in_channel
+                        .insert((chan_id.clone(), cid), (until, reason));
+                }
+            }
+        }
+
+        let (join_reqs, watchlist, voice_enabled, loot_logging) = self.db.with_snapshot(|snap| {
+            let to_esi = |list: &[eve_db::SocialContactRecord]| -> Vec<EsiContactEntry> {
+                list.iter()
+                    .map(|c| EsiContactEntry {
+                        contact_id: c.contact_id,
+                        contact_type: c.contact_type.clone(),
+                        standing: c.standing,
+                        is_watched: c.is_watched,
+                        is_blocked: c.is_blocked,
+                        label_ids: c.label_ids.clone(),
+                    })
+                    .collect()
+            };
+            if let Ok(mut esi_cc) = self.esi_state.char_contacts.write() {
+                esi_cc.clear();
+                for (&id, list) in &snap.char_contacts {
+                    esi_cc.insert(id, to_esi(list));
+                }
+            }
+            if let Ok(mut notif_map) = self.esi_state.contact_notifications.write() {
+                notif_map.clear();
+                for (&cid, list) in &snap.char_contact_notifications {
+                    let mut converted = Vec::with_capacity(list.len());
+                    for n in list {
+                        self.esi_state
+                            .next_custom_id
+                            .fetch_max(n.notification_id + 1, std::sync::atomic::Ordering::Relaxed);
+                        converted.push(EsiContactNotification {
+                            notification_id: n.notification_id,
+                            sender_character_id: n.sender_character_id,
+                            send_date_unix: n.send_date_unix,
+                            standing_level: n.standing_level,
+                            message: n.message.clone(),
+                        });
+                    }
+                    notif_map.insert(cid, converted);
+                }
+            }
+            if let Ok(mut names) = self.esi_state.custom_item_names.write() {
+                names.clear();
+                for (&item_id, name) in &snap.item_custom_names {
+                    names.insert(item_id, name.clone());
+                }
+            }
+            if let Ok(mut del) = self.esi_state.deleted_mails.write() {
+                del.clear();
+            }
+            for &(char_id, mail_id) in &snap.deleted_mails {
+                self.esi_state.mark_mail_deleted(char_id, mail_id);
+            }
+            if let Ok(mut esi_ml) = self.esi_state.mail_labels.write() {
+                esi_ml.clear();
+                for (&char_id, labels) in &snap.mail_labels {
+                    let entry = esi_ml
+                        .entry(char_id)
+                        .or_insert_with(EsiRuntimeState::default_mail_labels);
+                    for l in labels {
+                        if let Some(ex) = entry.iter_mut().find(|x| x.label_id == l.label_id) {
+                            ex.name = l.name.clone();
+                            ex.color = l.color.clone();
+                        } else {
+                            entry.push(EsiMailLabel {
+                                label_id: l.label_id,
+                                name: l.name.clone(),
+                                color: l.color.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            for &(char_id, mail_id) in &snap.read_mails {
+                let mut meta = self.esi_state.get_mail_meta(char_id, mail_id, false);
+                meta.is_read = true;
+                if let Some(lbls) = snap.mail_assigned_labels.get(&(char_id, mail_id)) {
+                    meta.labels = lbls.clone();
+                }
+                self.esi_state.set_mail_meta(char_id, mail_id, meta);
+            }
+            for (&(char_id, mail_id), lbls) in &snap.mail_assigned_labels {
+                let mut meta = self.esi_state.get_mail_meta(char_id, mail_id, false);
+                if snap.read_mails.contains(&(char_id, mail_id)) {
+                    meta.is_read = true;
+                }
+                meta.labels = lbls.clone();
+                self.esi_state.set_mail_meta(char_id, mail_id, meta);
+            }
+            (
+                snap.fleet_and_social_ops.fleet_join_requests.clone(),
+                snap.fleet_and_social_ops.fleet_watchlist.clone(),
+                snap.fleet_and_social_ops.fleet_voice_enabled.clone(),
+                snap.fleet_and_social_ops.fleet_loot_logging.clone(),
+            )
+        });
+        {
+            let mut ex = self.fleet_extras.lock().unwrap_or_else(|e| e.into_inner());
+            ex.join_requests = join_reqs;
+            ex.watchlist = watchlist;
+            ex.watchlist_loaded = true;
+            ex.voice_enabled = voice_enabled;
+            ex.loot_logging = loot_logging;
+        }
+    }
+
     /// Flushes all gameplay-affecting runtime state across `ServerContext`, `SystemNpcRuntime`,
     /// social extras, and `QuasarGateway` into SQLite (`#592`, `#1541`).
     pub fn sync_runtime_to_db(&self) {
         self.systems.flush_all_condition_checkpoints_to_db();
         self.systems.flush_all_fighter_checkpoints_to_db();
         self.persist_server_runtime_to_db();
-        let _ = persist_social_state(self);
+        self.persist_social_state_to_db();
         self.quasar_gateway.sync_all_to_db();
     }
 
     /// Rehydrates all gameplay-affecting runtime state across `ServerContext`, `SystemNpcRuntime`,
     /// social extras, and `QuasarGateway` from SQLite (`#592`, `#1541`).
     pub fn rehydrate_runtime_from_db(&self) {
-        hydrate_social_state_from_db(self);
+        self.hydrate_social_state_core_from_db();
         self.hydrate_server_runtime_from_db();
         self.quasar_gateway.rehydrate_all_from_db();
     }
