@@ -1829,6 +1829,424 @@ class TestP2PolishRegressions(unittest.TestCase):
         self.assertIs(m_bad["journeys"]["launch_login"]["passed"], False)
 
 
+class TestBFW7R2ProvenanceAndOfflineMerge(unittest.TestCase):
+    """Regression tests for BF-W7R2-01, BF-W7R2-02, and mixed-payload real_client_verified."""
+
+    def test_bf_w7r2_01_partial_merge_never_launders_missing_build_or_sha_past_interim_smoke(self):
+        scripts_dir = REPO_ROOT / ".agents" / "skills" / "evomu-adversarial-review" / "scripts"
+        parity_dir = scripts_dir / "parity"
+        if not (scripts_dir / "final_gate.py").is_file():
+            self.skipTest("final_gate.py not available in checkout")
+        for p in (str(scripts_dir), str(parity_dir)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        import final_gate as fg  # type: ignore  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            _old_sha, head_sha = TestBFW701ProvenanceAndFullZ6Integrity._init_two_commit_repo(repo_dir)
+            smoke_ids = list(usc.SMOKE_REQUIRED_JOURNEY_IDS)
+            self.assertEqual(len(smoke_ids), 7)
+
+            # (a) Missing/zero/unknown client_build on 7 smoke journeys, then partial UI (window_sweep)
+            #     AND partial RPC (gm_tools) merge with valid build & head_sha -> MUST fail interim_smoke!
+            for bad_build in (0, "unknown", None):
+                sc_path = Path(td) / f"sc_build_{bad_build}.json"
+                d1 = usc.update_scorecard_from_rpc_result(
+                    sc_path,
+                    {
+                        "client_version": "V24.02",
+                        "client_build": bad_build,
+                        "git_sha": head_sha,
+                        "journeys": {
+                            jid: {
+                                "passed": True,
+                                "real_client_verified": True,
+                                "log_errors": [],
+                            }
+                            for jid in smoke_ids
+                        },
+                    },
+                    git_sha=head_sha,
+                    real=True,
+                )
+                for jid in smoke_ids:
+                    ent = d1["journeys"][jid]
+                    self.assertIs(ent["passed"], False, f"bad_build={bad_build!r} must fail closed")
+                    self.assertEqual(ent["status"], "provenance_missing")
+                    self.assertIs(ent["ui_scenario"], False)
+                    self.assertIsNone(ent["client_build"])
+
+                # Partial UI merge of window_sweep writes valid top-level client_build & git_sha
+                d2 = usc.update_scorecard_from_ui_result(
+                    sc_path,
+                    {
+                        "client_version": "V24.02",
+                        "client_build": 3698585,
+                        "server_commit": head_sha,
+                        "log_errors": [],
+                        "journeys": {
+                            "window_sweep": {
+                                "passed": True,
+                                "ui_scenario": True,
+                                "log_errors": [],
+                                "steps": _make_steps(134),
+                                "ui_steps_total": 134,
+                                "failure": None,
+                            }
+                        },
+                    },
+                    git_sha=head_sha,
+                    real=True,
+                )
+                self.assertEqual(d2["client_build"], 3698585)
+                self.assertEqual(d2["git_sha"], head_sha)
+                ev_ui = fg.evaluate_supervisor_journeys(
+                    str(repo_dir),
+                    attestation_path=str(sc_path),
+                    start_ini_path="",
+                    required_stage="interim_smoke",
+                )
+                self.assertIs(
+                    ev_ui["passed"],
+                    False,
+                    f"Partial UI merge laundered bad_build={bad_build!r} past interim_smoke: {ev_ui}",
+                )
+
+                # Partial RPC merge of gm_tools also writes valid top-level client_build & git_sha
+                d3 = usc.update_scorecard_from_rpc_result(
+                    sc_path,
+                    {
+                        "client_version": "V24.02",
+                        "client_build": 3698585,
+                        "git_sha": head_sha,
+                        "journeys": {
+                            "gm_tools": {
+                                "passed": True,
+                                "real_client_verified": True,
+                                "log_errors": [],
+                            }
+                        },
+                    },
+                    git_sha=head_sha,
+                    real=True,
+                )
+                self.assertIs(d3["journeys"]["gm_tools"]["passed"], True)
+                ev_rpc = fg.evaluate_supervisor_journeys(
+                    str(repo_dir),
+                    attestation_path=str(sc_path),
+                    start_ini_path="",
+                    required_stage="interim_smoke",
+                )
+                self.assertIs(
+                    ev_rpc["passed"],
+                    False,
+                    f"Partial RPC merge laundered bad_build={bad_build!r} past interim_smoke: {ev_rpc}",
+                )
+
+            # (b) Missing / "unknown" git_sha on 7 smoke journeys, then partial merges -> MUST fail interim_smoke!
+            for bad_sha in (None, "unknown"):
+                sc_sha = Path(td) / f"sc_sha_{bad_sha}.json"
+                d_sha = usc.update_scorecard_from_rpc_result(
+                    sc_sha,
+                    {
+                        "client_version": "V24.02",
+                        "client_build": 3698585,
+                        "git_sha": bad_sha,
+                        "journeys": {
+                            jid: {
+                                "passed": True,
+                                "real_client_verified": True,
+                                "log_errors": [],
+                            }
+                            for jid in smoke_ids
+                        },
+                    },
+                    git_sha=bad_sha,
+                    real=True,
+                )
+                for jid in smoke_ids:
+                    ent = d_sha["journeys"][jid]
+                    self.assertIs(ent["passed"], False)
+                    self.assertEqual(ent["status"], "provenance_missing")
+                    self.assertIsNone(ent["git_sha"])
+
+                usc.update_scorecard_from_rpc_result(
+                    sc_sha,
+                    {
+                        "client_version": "V24.02",
+                        "client_build": 3698585,
+                        "git_sha": head_sha,
+                        "journeys": {
+                            "gm_tools": {
+                                "passed": True,
+                                "real_client_verified": True,
+                                "log_errors": [],
+                            }
+                        },
+                    },
+                    git_sha=head_sha,
+                    real=True,
+                )
+                ev_sha = fg.evaluate_supervisor_journeys(
+                    str(repo_dir),
+                    attestation_path=str(sc_sha),
+                    start_ini_path="",
+                    required_stage="interim_smoke",
+                )
+                self.assertIs(
+                    ev_sha["passed"],
+                    False,
+                    f"Partial merge laundered bad_sha={bad_sha!r} past interim_smoke: {ev_sha}",
+                )
+
+    def test_bf_w7r2_01_legacy_v1_migration_valid_vs_missing_provenance(self):
+        # Legacy v1 WITH valid top-level git_sha + client_build migrates cleanly as passed
+        v1_valid = {
+            "schema_version": 1,
+            "git_sha": "abc1234def",
+            "client_version": "V24.02",
+            "client_build": 3698585,
+            "real": True,
+            "log_errors": [],
+            "journeys": {
+                "launch_login": {"passed": True, "log_errors": [], "evidence": "ok"},
+            },
+        }
+        norm_ok = usc.normalize_scorecard_doc(v1_valid)
+        self.assertIs(norm_ok["journeys"]["launch_login"]["passed"], True)
+        self.assertEqual(norm_ok["journeys"]["launch_login"]["status"], "rpc_only_pass")
+
+        # Legacy v1 WITHOUT valid client_build OR git_sha fails closed
+        for bad_doc in (
+            {
+                "schema_version": 1,
+                "git_sha": "abc1234def",
+                "client_version": "V24.02",
+                "client_build": 0,
+                "real": True,
+                "log_errors": [],
+                "journeys": {"launch_login": {"passed": True, "log_errors": []}},
+            },
+            {
+                "schema_version": 1,
+                "git_sha": None,
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "real": True,
+                "log_errors": [],
+                "journeys": {"launch_login": {"passed": True, "log_errors": []}},
+            },
+        ):
+            norm_bad = usc.normalize_scorecard_doc(bad_doc)
+            self.assertIs(norm_bad["journeys"]["launch_login"]["passed"], False)
+            self.assertEqual(norm_bad["journeys"]["launch_login"]["status"], "provenance_missing")
+
+    def test_bf_w7r2_02_offline_merge_rejects_missing_git_sha_and_never_stamps_head(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sc_path = td_path / "supervisor_journeys.json"
+            rpc_json = td_path / "rpc_no_sha.json"
+            ui_json = td_path / "ui_no_sha.json"
+            rpc_payload = {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "journeys": {
+                    "launch_login": {
+                        "passed": True,
+                        "real_client_verified": True,
+                        "log_errors": [],
+                    }
+                },
+            }
+            ui_payload = {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "log_errors": [],
+                "journeys": {
+                    "launch_login": {
+                        "passed": True,
+                        "ui_scenario": True,
+                        "log_errors": [],
+                        "steps": _make_steps(3),
+                        "ui_steps_total": 3,
+                        "failure": None,
+                    }
+                },
+            }
+            rpc_json.write_text(json.dumps(rpc_payload), encoding="utf-8")
+            ui_json.write_text(json.dumps(ui_payload), encoding="utf-8")
+
+            # (a) CLI --merge-rpc without git_sha in payload or --git-sha exits non-zero & writes nothing
+            stderr_buf = io.StringIO()
+            with mock.patch("sys.stderr", stderr_buf):
+                rc_rpc = usc.main(["--scorecard", str(sc_path), "--merge-rpc", str(rpc_json)])
+            self.assertEqual(rc_rpc, 2)
+            self.assertFalse(sc_path.exists())
+            self.assertIn("--git-sha", stderr_buf.getvalue())
+
+            # (b) CLI --merge-ui without server_commit/git_sha in payload or --git-sha exits non-zero & writes nothing
+            stderr_buf2 = io.StringIO()
+            with mock.patch("sys.stderr", stderr_buf2):
+                rc_ui = usc.main(["--scorecard", str(sc_path), "--merge-ui", str(ui_json)])
+            self.assertEqual(rc_ui, 2)
+            self.assertFalse(sc_path.exists())
+            self.assertIn("--git-sha", stderr_buf2.getvalue())
+
+            # (c) Programmatic merges with no git_sha leave git_sha=None and fail closed (never stamp HEAD!)
+            empty = usc.make_empty_scorecard()
+            m_rpc = usc.merge_rpc_results_into_scorecard(empty, rpc_payload, real=True)
+            self.assertIsNone(m_rpc["git_sha"])
+            self.assertIsNone(m_rpc["rpc_commit"])
+            self.assertIsNone(m_rpc["journeys"]["launch_login"]["git_sha"])
+            self.assertIs(m_rpc["journeys"]["launch_login"]["passed"], False)
+            self.assertEqual(m_rpc["journeys"]["launch_login"]["status"], "provenance_missing")
+
+            m_ui = usc.merge_ui_results_into_scorecard(empty, ui_payload, real=True)
+            self.assertIsNone(m_ui["git_sha"])
+            self.assertIsNone(m_ui["ui_commit"])
+            self.assertIsNone(m_ui["journeys"]["launch_login"]["git_sha"])
+            self.assertIs(m_ui["journeys"]["launch_login"]["passed"], False)
+            self.assertIs(m_ui["journeys"]["launch_login"]["ui_scenario"], False)
+            self.assertEqual(m_ui["journeys"]["launch_login"]["status"], "provenance_missing")
+
+    def test_bf_w7r2_02_run_journeys_records_and_forwards_git_sha(self):
+        rj = _load_run_journeys_module()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            single_out = td_path / "single"
+            single_out.mkdir()
+            srv_log = single_out / "server.log"
+            cli_log = single_out / "real_client_1.log"
+            srv_log.write_text("", encoding="utf-8")
+            cli_log.write_text("", encoding="utf-8")
+
+            journey_list = [{"id": "launch_login", "title": "Launch & Login"}]
+            res_single, rc_single = rj.finalize_journey_run(
+                out_dir=str(single_out),
+                journey_list=journey_list,
+                server_log_path=str(srv_log),
+                client_logs=[str(cli_log)],
+                client_app_path="/nonexistent/EVE.app",
+                build_info={"build": 3698585, "version": "V24.02"},
+                concurrent_clients_tested=1,
+                should_launch_real_client=True,
+                real_outcomes={
+                    "launch_login": {
+                        "passed": True,
+                        "real_client_verified": True,
+                        "evidence": "ok",
+                    }
+                },
+                bridge_outcomes={},
+                git_sha="1111111aaaaaaa",
+            )
+            self.assertEqual(rc_single, 0)
+            self.assertEqual(res_single["git_sha"], "1111111aaaaaaa")
+            self.assertEqual(res_single["server_commit"], "1111111aaaaaaa")
+            disk_single = json.loads((single_out / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_single["git_sha"], "1111111aaaaaaa")
+            self.assertEqual(disk_single["server_commit"], "1111111aaaaaaa")
+
+            # merge_worker_results also persists git_sha & server_commit in result.json
+            par_out = td_path / "parallel"
+            worker_specs = rj.build_worker_plan(
+                out_dir=str(par_out),
+                journey_list=journey_list,
+                workers=1,
+                host="127.0.0.1",
+            )
+            w1_spec = worker_specs[0]
+            os.makedirs(w1_spec["out_dir"], exist_ok=True)
+            Path(w1_spec["server_log"]).write_text("", encoding="utf-8")
+            worker_runs = [
+                {
+                    "worker_id": w1_spec["worker_id"],
+                    "returncode": 0,
+                    "result": res_single,
+                    "error": "",
+                    "stdio_log": str(Path(w1_spec["out_dir"]) / "worker_stdio.log"),
+                }
+            ]
+            res_par, rc_par = rj.merge_worker_results(
+                out_dir=str(par_out),
+                journey_list=journey_list,
+                worker_specs=worker_specs,
+                worker_runs=worker_runs,
+                client_app_path="/nonexistent/EVE.app",
+                build_info={"build": 3698585, "version": "V24.02"},
+                requested_workers=2,
+                git_sha="2222222bbbbbbb",
+            )
+            self.assertEqual(rc_par, 0)
+            self.assertEqual(res_par["git_sha"], "2222222bbbbbbb")
+            self.assertEqual(res_par["server_commit"], "2222222bbbbbbb")
+            disk_par = json.loads((par_out / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk_par["git_sha"], "2222222bbbbbbb")
+            self.assertEqual(disk_par["server_commit"], "2222222bbbbbbb")
+
+            # record_rpc_scorecard forwards explicit / payload git_sha (never current HEAD)
+            sc_path = td_path / "supervisor_journeys.json"
+            updated = rj.record_rpc_scorecard(
+                scorecard_path=str(sc_path),
+                result_obj=res_par,
+                out_dir=str(par_out),
+                journey_list=journey_list,
+                real=True,
+                exit_code=rc_par,
+                git_sha="2222222bbbbbbb",
+            )
+            self.assertEqual(updated["git_sha"], "2222222bbbbbbb")
+            self.assertEqual(updated["rpc_commit"], "2222222bbbbbbb")
+            self.assertEqual(updated["journeys"]["launch_login"]["git_sha"], "2222222bbbbbbb")
+            self.assertIs(updated["journeys"]["launch_login"]["passed"], True)
+
+    def test_mixed_payload_real_client_verified_never_stamps_unverified_journey_real(self):
+        doc = usc.make_empty_scorecard()
+        merged = usc.merge_rpc_results_into_scorecard(
+            doc,
+            {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "git_sha": "aaa1111",
+                "journeys": {
+                    "launch_login": {
+                        "passed": True,
+                        "real_client_verified": True,
+                        "log_errors": [],
+                    },
+                    "station_ui": {
+                        # Omitted real_client_verified (None) in a mixed payload
+                        "passed": True,
+                        "log_errors": [],
+                    },
+                    "undock_navigate": {
+                        "passed": True,
+                        "real_client_verified": False,
+                        "log_errors": [],
+                    },
+                },
+            },
+            git_sha="aaa1111",
+            real=None,
+        )
+        ll = merged["journeys"]["launch_login"]
+        st = merged["journeys"]["station_ui"]
+        un = merged["journeys"]["undock_navigate"]
+        self.assertIs(ll["rpc_real"], True)
+        self.assertIs(ll["real"], True)
+        self.assertIs(ll["passed"], True)
+        self.assertIs(st["rpc_real"], False)
+        self.assertIs(st["real"], False)
+        self.assertIs(st["rpc_passed"], False)
+        self.assertIs(st["passed"], False)
+        self.assertTrue(any("real_client_verified=true" in e for e in st["rpc_log_errors"]))
+        self.assertIs(un["rpc_real"], False)
+        self.assertIs(un["real"], False)
+        self.assertIs(un["rpc_passed"], False)
+        self.assertIs(un["passed"], False)
+
+
 class TestPython39ASTCompliance(unittest.TestCase):
     def test_all_modified_and_added_host_scripts_are_python_39_ast_compatible(self):
         targets = (

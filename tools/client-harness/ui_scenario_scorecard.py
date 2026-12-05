@@ -28,7 +28,7 @@ Design guarantees:
        `status="ui_only_pass" | "ui_fail"`, `ui_scenario=bool(passed)`
      - Both RPC and UI ran: `passed=bool(rpc_passed and ui_passed and not log_errors)`
        — if EITHER layer fails (or has log errors), top-level `passed` is `False`!
-  4. Atomic JSON writes (`NamedTemporaryFile` in target directory + `os.fsync` +
+  4. Atomic JSON writes (`tempfile.mkstemp` in target directory + `os.fsync` +
      `os.replace`), and fail-closed loading on corrupt scorecard JSON.
 """
 
@@ -460,9 +460,16 @@ def _clean_optional_str(val: Any) -> Optional[str]:
     return s if s else None
 
 
+def _clean_optional_git_sha(val: Any) -> Optional[str]:
+    s = _clean_optional_str(val)
+    if s is None or s.lower() in ("unknown", "none", "null"):
+        return None
+    return s
+
+
 def _commits_match(a: Optional[str], b: Optional[str]) -> bool:
-    sa = _clean_optional_str(a)
-    sb = _clean_optional_str(b)
+    sa = _clean_optional_git_sha(a)
+    sb = _clean_optional_git_sha(b)
     if not sa or not sb:
         return False
     la = sa.lower()
@@ -531,7 +538,11 @@ def _normalize_entry(
     if not has_dual and ("passed" in entry):
         legacy_passed = entry.get("passed") is True
         legacy_is_ui = entry.get("ui_scenario") is True
-        legacy_sha = _clean_optional_str(entry.get("git_sha")) or _clean_optional_str(doc_defaults.get("git_sha"))
+        legacy_sha = (
+            _clean_optional_git_sha(entry.get("git_sha"))
+            if "git_sha" in entry
+            else _clean_optional_git_sha(doc_defaults.get("git_sha"))
+        )
         legacy_ts = entry.get("recorded_at") or doc_defaults.get("recorded_at")
         legacy_rdir = entry.get("result_dir") or doc_defaults.get("result_dir")
         legacy_ev = entry.get("evidence")
@@ -580,11 +591,11 @@ def _normalize_entry(
         entry["ui_passed"] = _coerce_optional_bool(entry.get("ui_passed"))
         entry["rpc_log_errors"] = _dedup_str_list(entry.get("rpc_log_errors") or ())
         entry["ui_log_errors"] = _dedup_str_list(entry.get("ui_log_errors") or ())
-        entry["rpc_commit"] = _clean_optional_str(entry.get("rpc_commit"))
+        entry["rpc_commit"] = _clean_optional_git_sha(entry.get("rpc_commit"))
         entry.setdefault("rpc_last_run_at", None)
         entry.setdefault("rpc_result_dir", None)
         entry.setdefault("rpc_evidence", None)
-        entry["ui_commit"] = _clean_optional_str(entry.get("ui_commit"))
+        entry["ui_commit"] = _clean_optional_git_sha(entry.get("ui_commit"))
         entry.setdefault("ui_last_run_at", None)
         entry.setdefault("ui_result_dir", None)
         entry.setdefault("ui_evidence", None)
@@ -690,6 +701,13 @@ def _normalize_entry(
         eff_real = False
         eff_result_dir = None
 
+    active_provenance_ok = (
+        bool(_clean_optional_git_sha(eff_sha))
+        and isinstance(eff_build, int)
+        and not isinstance(eff_build, bool)
+        and eff_build > 0
+    )
+
     ui_provenance_ok = _layer_matches_effective(
         entry["ui_commit"],
         entry["ui_client_build"],
@@ -763,6 +781,15 @@ def _normalize_entry(
             else:
                 # Fresh UI passed; prior RPC pass is stale/mismatched/non-real.
                 passed, status, ui_scenario_flag = True, "rpc_stale", ui_verified_fresh
+
+    # BF-W7R2-01: Fail closed whenever the active layer lacks a valid git_sha or positive
+    # integer client_build so a later partial merge updating top-level doc metadata can never
+    # launder missing-provenance entries past final_gate (`interim_smoke` or `full_z6`).
+    if not active_provenance_ok:
+        ui_scenario_flag = False
+        if passed:
+            passed = False
+            status = "provenance_missing"
 
     entry["passed"] = passed
     entry["status"] = status
@@ -1316,11 +1343,11 @@ def merge_rpc_results_into_scorecard(
     }
 
     now_iso = recorded_at or utc_now_iso()
+    # BF-W7R2-02: Never silently stamp current REPO_ROOT HEAD onto commit-less artifacts.
     run_sha = (
-        _clean_optional_str(git_sha)
-        or _clean_optional_str(rpc_result.get("git_sha"))
-        or _clean_optional_str(rpc_result.get("server_commit"))
-        or detect_git_head()
+        _clean_optional_git_sha(git_sha)
+        or _clean_optional_git_sha(rpc_result.get("git_sha"))
+        or _clean_optional_git_sha(rpc_result.get("server_commit"))
     )
     # Never inherit a stale prior client_build/client_version onto a new run that omitted them.
     run_ver = _clean_optional_str(rpc_result.get("client_version"))
@@ -1374,14 +1401,27 @@ def merge_rpc_results_into_scorecard(
             rpc_errs = ["RPC journey %r missing from result.json" % (jid,)]
             rpc_ok = False
             rpc_ev = rpc_errs[0]
+            entry_rpc_real = False
         else:
             raw_ent_log_errs = _dedup_str_list(raw_ent.get("log_errors") or ())
             rpc_errs = list(raw_ent_log_errs)
             claimed_pass = raw_ent.get("passed") is True
-            if real_flag and raw_ent.get("real_client_verified") is False:
-                claimed_pass = False
-                if not rpc_errs:
-                    rpc_errs.append("RPC journey %r lacked real_client_verified=true" % (jid,))
+            if real is None:
+                entry_rpc_real = raw_ent.get("real_client_verified") is True
+                if real_flag and not entry_rpc_real:
+                    claimed_pass = False
+                    if not rpc_errs:
+                        rpc_errs.append("RPC journey %r lacked real_client_verified=true" % (jid,))
+            elif real_flag:
+                if raw_ent.get("real_client_verified") is False:
+                    claimed_pass = False
+                    entry_rpc_real = False
+                    if not rpc_errs:
+                        rpc_errs.append("RPC journey %r lacked real_client_verified=true" % (jid,))
+                else:
+                    entry_rpc_real = True
+            else:
+                entry_rpc_real = False
             rpc_ok = claimed_pass and (len(rpc_errs) == 0)
             rpc_ev = str(raw_ent.get("evidence") or "")
             if raw_ent.get("worker_id") is not None:
@@ -1402,7 +1442,7 @@ def merge_rpc_results_into_scorecard(
         merged_ent["rpc_commit"] = run_sha
         merged_ent["rpc_result_dir"] = run_dir
         merged_ent["rpc_evidence"] = rpc_ev
-        merged_ent["rpc_real"] = bool(real_flag)
+        merged_ent["rpc_real"] = bool(entry_rpc_real)
         merged_ent["rpc_client_build"] = run_build
         merged_ent["rpc_client_version"] = run_ver
         merged_ent["last_updated_layer"] = "rpc"
@@ -1495,11 +1535,11 @@ def merge_ui_results_into_scorecard(
     }
 
     now_iso = recorded_at or utc_now_iso()
+    # BF-W7R2-02: Never silently stamp current REPO_ROOT HEAD onto commit-less artifacts.
     run_sha = (
-        _clean_optional_str(git_sha)
-        or _clean_optional_str(ui_result.get("server_commit"))
-        or _clean_optional_str(ui_result.get("git_sha"))
-        or detect_git_head()
+        _clean_optional_git_sha(git_sha)
+        or _clean_optional_git_sha(ui_result.get("server_commit"))
+        or _clean_optional_git_sha(ui_result.get("git_sha"))
     )
     # Never inherit a stale prior client_build/client_version onto a new run that omitted them.
     run_ver = _clean_optional_str(ui_result.get("client_version"))
@@ -1950,25 +1990,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stderr.write("ERROR: --scorecard is required with --merge-rpc / --merge-ui\n")
             return 2
         scorecard_path = Path(args.scorecard)
+        cli_git_sha = _clean_optional_git_sha(args.git_sha)
         try:
-            updated: Optional[Dict[str, Any]] = None
+            rpc_path: Optional[Path] = None
+            rpc_payload: Optional[Any] = None
+            ui_path: Optional[Path] = None
+            ui_payload: Optional[Any] = None
+
             if args.merge_rpc:
                 rpc_path = Path(args.merge_rpc)
                 rpc_payload = json.loads(rpc_path.read_text(encoding="utf-8"))
+                payload_rpc_sha = (
+                    _clean_optional_git_sha(rpc_payload.get("git_sha"))
+                    or _clean_optional_git_sha(rpc_payload.get("server_commit"))
+                    if isinstance(rpc_payload, Mapping)
+                    else None
+                )
+                if not (cli_git_sha or payload_rpc_sha):
+                    sys.stderr.write(
+                        "ERROR: --merge-rpc payload lacks git_sha/server_commit; pass --git-sha explicitly\n"
+                    )
+                    return 2
+
+            if args.merge_ui:
+                ui_path = Path(args.merge_ui)
+                ui_payload = json.loads(ui_path.read_text(encoding="utf-8"))
+                payload_ui_sha = (
+                    _clean_optional_git_sha(ui_payload.get("server_commit"))
+                    or _clean_optional_git_sha(ui_payload.get("git_sha"))
+                    if isinstance(ui_payload, Mapping)
+                    else None
+                )
+                if not (cli_git_sha or payload_ui_sha):
+                    sys.stderr.write(
+                        "ERROR: --merge-ui payload lacks server_commit/git_sha; pass --git-sha explicitly\n"
+                    )
+                    return 2
+
+            updated: Optional[Dict[str, Any]] = None
+            if rpc_path is not None and rpc_payload is not None:
                 updated = update_scorecard_from_rpc_result(
                     scorecard_path,
                     rpc_payload,
                     result_dir=args.result_dir or str(rpc_path.parent),
-                    git_sha=args.git_sha or None,
+                    git_sha=cli_git_sha,
                 )
-            if args.merge_ui:
-                ui_path = Path(args.merge_ui)
-                ui_payload = json.loads(ui_path.read_text(encoding="utf-8"))
+            if ui_path is not None and ui_payload is not None:
                 updated = update_scorecard_from_ui_result(
                     scorecard_path,
                     ui_payload,
                     result_dir=args.result_dir or str(ui_path.parent),
-                    git_sha=args.git_sha or None,
+                    git_sha=cli_git_sha,
                 )
         except Exception as exc:
             sys.stderr.write("ERROR: %s\n" % exc)

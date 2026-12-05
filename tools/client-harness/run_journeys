@@ -2186,6 +2186,11 @@ def _parse_only_ids(raw_only):
     return ids
 
 
+def detect_server_git_sha(repo_root=None):
+    """Return the server repository's current HEAD commit SHA (or None)."""
+    return ui_scenario_scorecard.detect_git_head(repo_root or REPO_ROOT)
+
+
 def finalize_journey_run(
     out_dir,
     journey_list,
@@ -2204,6 +2209,7 @@ def finalize_journey_run(
     driver_errors=None,
     boot_guard_telemetry=None,
     sim_time_injections=None,
+    git_sha=None,
 ):
     """Computes `result.json` with per-journey log attribution, real artifacts, and exit code."""
     journey_ids = [j["id"] for j in journey_list]
@@ -2418,7 +2424,14 @@ def finalize_journey_run(
             int(j_entry.get("sim_time_injection_count", 0) or 0) for j_entry in journeys_out.values()
         )
 
+    resolved_git_sha = (
+        git_sha.strip()
+        if isinstance(git_sha, str) and git_sha.strip()
+        else detect_server_git_sha(REPO_ROOT)
+    )
     result = {
+        "git_sha": resolved_git_sha,
+        "server_commit": resolved_git_sha,
         "journeys": journeys_out,
         "server_log": server_log_path,
         "client_logs": client_logs,
@@ -2813,6 +2826,7 @@ def merge_worker_results(
     build_info,
     requested_workers,
     bridge_harness_test=False,
+    git_sha=None,
 ):
     """Merges isolated parallel worker `result.json` payloads in deterministic `journey_list` order."""
     abs_out = os.path.abspath(out_dir)
@@ -3000,7 +3014,25 @@ def merge_worker_results(
                 )
             )
 
+    resolved_git_sha = (
+        git_sha.strip()
+        if isinstance(git_sha, str) and git_sha.strip()
+        else None
+    )
+    if not resolved_git_sha:
+        worker_shas = [
+            str(wres.get("git_sha") or wres.get("server_commit") or "").strip()
+            for wres in worker_results_list
+            if isinstance(wres, dict) and str(wres.get("git_sha") or wres.get("server_commit") or "").strip()
+        ]
+        if worker_shas:
+            resolved_git_sha = worker_shas[0]
+        else:
+            resolved_git_sha = detect_server_git_sha(REPO_ROOT)
+
     result = {
+        "git_sha": resolved_git_sha,
+        "server_commit": resolved_git_sha,
         "journeys": journeys_out,
         "server_log": combined_server_log,
         "server_logs": server_logs,
@@ -3080,7 +3112,15 @@ def merge_worker_results(
     return result, (0 if all_real_passed else 1)
 
 
-def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, script_path=None):
+def run_parallel_workers(
+    args,
+    out_dir,
+    journey_list,
+    worker_specs,
+    build_info,
+    script_path=None,
+    git_sha=None,
+):
     """Spawns isolated parallel worker subprocesses, waits for all shards, and merges results."""
     if not worker_specs:
         return merge_worker_results(
@@ -3092,6 +3132,7 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
             build_info=build_info,
             requested_workers=args.workers,
             bridge_harness_test=bool(args.bridge_harness_test),
+            git_sha=git_sha,
         )
 
     sys.stderr.write(
@@ -3188,6 +3229,7 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
         build_info=build_info,
         requested_workers=args.workers,
         bridge_harness_test=bool(args.bridge_harness_test),
+        git_sha=git_sha,
     )
 
 
@@ -3345,14 +3387,25 @@ def record_rpc_scorecard(
     real,
     exit_code,
     journeys_spec_path=None,
+    git_sha=None,
 ):
     """Atomically merges an RPC `run_journeys` result into `supervisor_journeys.json` without clobbering `ui_*`."""
     if not scorecard_path:
         return None
+    effective_git_sha = (
+        git_sha.strip()
+        if isinstance(git_sha, str) and git_sha.strip()
+        else None
+    )
+    if not effective_git_sha and isinstance(result_obj, dict):
+        raw_sha = result_obj.get("git_sha") or result_obj.get("server_commit")
+        if isinstance(raw_sha, str) and raw_sha.strip():
+            effective_git_sha = raw_sha.strip()
     updated = ui_scenario_scorecard.update_scorecard_from_rpc_result(
         scorecard_path=os.path.abspath(os.path.expanduser(str(scorecard_path))),
         rpc_result=result_obj,
         result_dir=os.path.abspath(out_dir),
+        git_sha=effective_git_sha,
         real=bool(real),
         expected_journey_ids=[j["id"] for j in (journey_list or ())],
         returncode=exit_code,
@@ -3465,6 +3518,7 @@ def main(argv=None):
     else:
         journey_list = list(raw_journey_list)
     build_info = detect_client_build_info(args.client_app)
+    run_git_sha = detect_server_git_sha(REPO_ROOT)
 
     client_exec_exists = os.path.exists(client_executable(args.client_app))
     should_launch_real_client = not args.skip_real_client and not args.bridge_harness_test and client_exec_exists and (args.launch_real_client or args.bridge_port == 0)
@@ -3484,6 +3538,7 @@ def main(argv=None):
             journey_list=journey_list,
             worker_specs=worker_specs,
             build_info=build_info,
+            git_sha=run_git_sha,
         )
         if args.scorecard:
             record_rpc_scorecard(
@@ -3494,6 +3549,7 @@ def main(argv=None):
                 real=should_launch_real_client,
                 exit_code=exit_code,
                 journeys_spec_path=args.journeys,
+                git_sha=run_git_sha,
             )
         return exit_code
 
@@ -3876,6 +3932,7 @@ def main(argv=None):
             if ipc is not None
             else bridge_stats.get("sim_time_injections")
         ),
+        git_sha=run_git_sha,
     )
     if args.scorecard:
         record_rpc_scorecard(
@@ -3886,6 +3943,7 @@ def main(argv=None):
             real=should_launch_real_client,
             exit_code=exit_code,
             journeys_spec_path=args.journeys,
+            git_sha=run_git_sha,
         )
     return exit_code
 
