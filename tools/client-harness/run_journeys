@@ -666,10 +666,12 @@ class IpcCoordinator(object):
         out_dir="",
         client_logs_dir="",
         worker_id="",
+        can_restart_server=True,
     ):
         self.host = host
         self.bridge_port = bridge_port
         self.worker_id = str(worker_id or "")
+        self.can_restart_server = bool(can_restart_server)
         self.log2 = ClientLogger(client_2_log_path, "client-2")
         self.server_log_path = server_log_path
         self.out_dir = out_dir or (os.path.dirname(server_log_path) if server_log_path else "")
@@ -700,6 +702,7 @@ class IpcCoordinator(object):
         self.boot_guard_telemetry = None
         self.driver_done = threading.Event()
         self.driver_error = None
+        self.pending_downtime_restart = None
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.bind(("127.0.0.1", 0))
         self._sock.listen(4)
@@ -710,6 +713,32 @@ class IpcCoordinator(object):
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
         self._thread.start()
 
+    def reset_connections(self):
+        """Closes cached C2 and GM bridge connections before/after a server restart."""
+        with self._lock:
+            if self.b2 is not None:
+                try:
+                    self.b2.close()
+                except Exception:
+                    pass
+                self.b2 = None
+                self.sm2 = None
+            if self.b_gm is not None:
+                try:
+                    self.b_gm.close()
+                except Exception:
+                    pass
+                self.b_gm = None
+                self.sm_gm = None
+
+    def reset_for_next_client_phase(self):
+        """Resets per-launch driver events before launching a post-restart client phase."""
+        with self._lock:
+            self._close_byte_span()
+            self.driver_done.clear()
+            self.driver_error = None
+            self.pending_downtime_restart = None
+
     def _tracked_log_files(self):
         cands = []
         for p in (
@@ -717,6 +746,7 @@ class IpcCoordinator(object):
             self.log2.path,
             self.client_tracebacks_log,
             os.path.join(self.out_dir, "real_client_1.log") if self.out_dir else "",
+            os.path.join(self.out_dir, "real_client_1_post_restart.log") if self.out_dir else "",
         ):
             if p and p not in cands:
                 cands.append(p)
@@ -1006,6 +1036,38 @@ class IpcCoordinator(object):
             self.sm2.RemoteSvc("marketProxy").PlaceBuyOrder(60003760, mkt_tid, mkt_price, mkt_qty, -1, 1, 90, False)
             return {"ok": True}
         if cmd == "c2_process_contracts":
+            def _c2_trit_qty():
+                try:
+                    _, inv_rows = self.sm2.RemoteSvc("invbroker").MachoBindObject(
+                        60003760, ("List", (), {})
+                    )
+                    total = 0
+                    for row in (inv_rows or []):
+                        tid = (
+                            row.get("typeID", 0)
+                            if isinstance(row, dict)
+                            else getattr(row, "typeID", 0)
+                        )
+                        if int(tid or 0) == 34:
+                            qty = (
+                                row.get("quantity", 0)
+                                if isinstance(row, dict)
+                                else getattr(row, "quantity", 0)
+                            )
+                            total += max(0, int(qty or 0))
+                    return total
+                except Exception:
+                    return None
+
+            def _c2_bal():
+                try:
+                    val = self.sm2.RemoteSvc("account").GetCashBalance(0)
+                    return float(val) if val is not None and not isinstance(val, bool) else None
+                except Exception:
+                    return None
+
+            c2_bal_before = _c2_bal()
+            c2_trit_before = _c2_trit_qty()
             cp = self.sm2.RemoteSvc("contractProxy")
             if int(req.get("c_ex", 0)):
                 cp.AcceptContract(int(req["c_ex"]), False)
@@ -1014,7 +1076,15 @@ class IpcCoordinator(object):
             if int(req.get("c_cour", 0)):
                 cp.AcceptContract(int(req["c_cour"]), False)
                 cp.CompleteContract(int(req["c_cour"]))
-            return {"ok": True}
+            c2_bal_after = _c2_bal()
+            c2_trit_after = _c2_trit_qty()
+            return {
+                "ok": True,
+                "c2_bal_before": c2_bal_before,
+                "c2_bal_after": c2_bal_after,
+                "c2_trit_before": c2_trit_before,
+                "c2_trit_after": c2_trit_after,
+            }
         if cmd == "c2_accept_fleet":
             if int(req.get("fleet_id", 0)):
                 self.sm2.RemoteSvc("fleetMgr").AcceptInvite(int(req["fleet_id"]), 0, 0)
@@ -1071,6 +1141,18 @@ class IpcCoordinator(object):
                 self.driver_error = req.get("error", "unknown")
                 self.driver_done.set()
                 return {"ok": True}
+            if cmd == "downtime_phase1_ready":
+                if not self.can_restart_server:
+                    return {
+                        "ok": False,
+                        "error": "Cannot restart unmanaged external eve-server (--bridge-port > 0)",
+                    }
+                self.pending_downtime_restart = {
+                    "checkpoint": dict(req.get("checkpoint") or {}),
+                    "remaining_journeys": list(req.get("remaining_journeys") or []),
+                    "phase1_rpcs": list(req.get("phase1_rpcs") or []),
+                }
+                return {"ok": True, "defer_phase2": True}
             if cmd == "advance_clock":
                 try:
                     return self._gm_advance_clock(
@@ -3108,6 +3190,152 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
     )
 
 
+def spawn_eve_server(
+    srv_bin,
+    cfg_path,
+    sde_path,
+    qdesc_path,
+    xmpp_port,
+    server_log_path,
+    host,
+    bridge_port,
+    macho_port=0,
+    truncate_log=False,
+    popen_fn=None,
+    wait_tcp_fn=None,
+):
+    """Starts `eve-server` using an existing harness TOML config and SQLite world path."""
+    if truncate_log:
+        with open(server_log_path, "w"):
+            pass
+    srv_env = dict(os.environ)
+    srv_env["EVOMU_CONFIG_PATH"] = cfg_path
+    srv_env["EVOMU_SDE_PATH"] = sde_path
+    srv_env["EVOMU_QUASAR_DESCRIPTORS_PATH"] = qdesc_path
+    srv_env["EVOMU_XMPP_PORT"] = str(xmpp_port)
+    srv_env["EVOMU_ADMIN_TOKEN"] = GM_ADMIN_SECRET
+    spawner = popen_fn if popen_fn is not None else subprocess.Popen
+    tcp_wait = wait_tcp_fn if wait_tcp_fn is not None else wait_for_tcp
+    with open(server_log_path, "a") as slog:
+        proc = spawner(
+            [srv_bin],
+            cwd=REPO_ROOT,
+            env=srv_env,
+            stdout=slog,
+            stderr=subprocess.STDOUT,
+        )
+    _SPAWNED.append(proc)
+    if not tcp_wait(host, bridge_port, timeout_sec=20.0):
+        raise RuntimeError("Timed out waiting for eve-server bridge port %d" % bridge_port)
+    if xmpp_port and not tcp_wait(host, xmpp_port, timeout_sec=10.0):
+        raise RuntimeError("Timed out waiting for eve-server XMPP port %d" % xmpp_port)
+    if macho_port and not tcp_wait(host, macho_port, timeout_sec=10.0):
+        raise RuntimeError("Timed out waiting for eve-server MachoNet port %d" % macho_port)
+    return proc
+
+
+def stop_eve_server(server_proc, timeout_sec=15.0):
+    """Cleanly stops `eve-server` via SIGTERM so SQLite checkpoints and flushes cleanly."""
+    if server_proc is None:
+        return None
+    rc = server_proc.poll()
+    if rc is None:
+        server_proc.terminate()
+        try:
+            rc = server_proc.wait(timeout=timeout_sec)
+        except Exception:
+            server_proc.kill()
+            rc = server_proc.wait(timeout=5.0)
+    if server_proc in _SPAWNED:
+        _SPAWNED.remove(server_proc)
+    return rc
+
+
+def restart_eve_server(
+    server_proc,
+    srv_bin,
+    cfg_path,
+    db_path,
+    sde_path,
+    qdesc_path,
+    xmpp_port,
+    server_log_path,
+    host,
+    bridge_port,
+    macho_port=0,
+    ipc=None,
+    run_downtime_slash=True,
+    popen_fn=None,
+    wait_tcp_fn=None,
+):
+    """Performs a genuine `eve-server` process stop + respawn against the exact same SQLite DB."""
+    if server_proc is None:
+        raise RuntimeError("Cannot restart eve-server: no harness-managed server process")
+    old_pid = getattr(server_proc, "pid", None)
+    if not db_path or not os.path.exists(db_path):
+        raise RuntimeError("Cannot restart eve-server: SQLite DB missing at %r" % (db_path,))
+    downtime_slash_ok = False
+    if run_downtime_slash and ipc is not None:
+        try:
+            dt_res = ipc._gm_slash_cmd("/downtime")
+            downtime_slash_ok = bool(isinstance(dt_res, dict) and dt_res.get("ok"))
+        except Exception as exc:
+            _append_log_line(
+                server_log_path,
+                "[harness] [downtime_persistence] GM /downtime note before SIGTERM: %r\n" % (exc,),
+            )
+    if ipc is not None and hasattr(ipc, "reset_connections"):
+        ipc.reset_connections()
+    _append_log_line(
+        server_log_path,
+        "[harness] [downtime_persistence] stopping eve-server pid=%r for real process restart (db=%s)\n"
+        % (old_pid, db_path),
+    )
+    stop_rc = stop_eve_server(server_proc, timeout_sec=15.0)
+    if stop_rc != 0:
+        raise RuntimeError(
+            "eve-server did not exit cleanly on SIGTERM during downtime_persistence (old_pid=%r rc=%r)"
+            % (old_pid, stop_rc)
+        )
+    if not os.path.exists(db_path):
+        raise RuntimeError(
+            "SQLite DB disappeared across eve-server shutdown: %r" % (db_path,)
+        )
+    new_proc = spawn_eve_server(
+        srv_bin=srv_bin,
+        cfg_path=cfg_path,
+        sde_path=sde_path,
+        qdesc_path=qdesc_path,
+        xmpp_port=xmpp_port,
+        server_log_path=server_log_path,
+        host=host,
+        bridge_port=bridge_port,
+        macho_port=macho_port,
+        truncate_log=False,
+        popen_fn=popen_fn,
+        wait_tcp_fn=wait_tcp_fn,
+    )
+    new_pid = getattr(new_proc, "pid", None)
+    if new_pid is None or new_pid == old_pid:
+        raise RuntimeError(
+            "eve-server restart did not produce a distinct process PID (old=%r new=%r)"
+            % (old_pid, new_pid)
+        )
+    _append_log_line(
+        server_log_path,
+        "[harness] [downtime_persistence] restarted eve-server old_pid=%r new_pid=%r stop_rc=%r db=%s\n"
+        % (old_pid, new_pid, stop_rc, db_path),
+    )
+    return new_proc, {
+        "restarted": True,
+        "old_server_pid": int(old_pid) if old_pid is not None else 0,
+        "new_server_pid": int(new_pid),
+        "stop_returncode": int(stop_rc),
+        "db_path": db_path,
+        "downtime_slash_ok": bool(downtime_slash_ok),
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", required=True, help="Output directory for result.json and logs")
@@ -3223,6 +3451,7 @@ def main(argv=None):
     client_1_log = os.path.join(out_dir, "client_1.log")
     client_2_log = os.path.join(out_dir, "client_2.log")
     real_client_log = os.path.join(out_dir, "real_client_1.log")
+    real_client_post_restart_log = os.path.join(out_dir, "real_client_1_post_restart.log")
     client_logs_dir = os.path.join(out_dir, "client_logs")
     client_exec_exists = os.path.exists(client_executable(args.client_app))
     should_launch_real_client = not args.skip_real_client and not args.bridge_harness_test and client_exec_exists and (args.launch_real_client or args.bridge_port == 0)
@@ -3235,6 +3464,11 @@ def main(argv=None):
     quasar_grpc_port = 26005
     xmpp_port = args.xmpp_port if args.xmpp_port > 0 else 5222
     bridge_port = args.bridge_port
+    srv_bin = None
+    cfg_path = ""
+    db_path = ""
+    sde_path = ""
+    qdesc_path = ""
     real_outcomes = {}
     bridge_outcomes = {}
     bridge_stats = {"authenticated_clients": 0, "connect_failed": False}
@@ -3304,27 +3538,18 @@ def main(argv=None):
             srv_bin = find_server_binary(args.server_bin)
             if srv_bin is None:
                 raise RuntimeError("Could not locate compiled eve-server binary")
-            with open(server_log_path, "w"):
-                pass
-            srv_env = dict(os.environ)
-            srv_env["EVOMU_CONFIG_PATH"] = cfg_path
-            srv_env["EVOMU_SDE_PATH"] = sde_path
-            srv_env["EVOMU_QUASAR_DESCRIPTORS_PATH"] = qdesc_path
-            srv_env["EVOMU_XMPP_PORT"] = str(xmpp_port)
-            srv_env["EVOMU_ADMIN_TOKEN"] = GM_ADMIN_SECRET
-            with open(server_log_path, "a") as slog:
-                server_proc = subprocess.Popen(
-                    [srv_bin],
-                    cwd=REPO_ROOT,
-                    env=srv_env,
-                    stdout=slog,
-                    stderr=subprocess.STDOUT,
-                )
-            _SPAWNED.append(server_proc)
-            if not wait_for_tcp(args.host, bridge_port, timeout_sec=20.0):
-                raise RuntimeError("Timed out waiting for eve-server bridge port %d" % bridge_port)
-            if not wait_for_tcp(args.host, xmpp_port, timeout_sec=10.0):
-                raise RuntimeError("Timed out waiting for eve-server XMPP port %d" % xmpp_port)
+            server_proc = spawn_eve_server(
+                srv_bin=srv_bin,
+                cfg_path=cfg_path,
+                sde_path=sde_path,
+                qdesc_path=qdesc_path,
+                xmpp_port=xmpp_port,
+                server_log_path=server_log_path,
+                host=args.host,
+                bridge_port=bridge_port,
+                macho_port=macho_port,
+                truncate_log=True,
+            )
         else:
             if not os.path.exists(server_log_path):
                 with open(server_log_path, "w") as sf:
@@ -3342,105 +3567,154 @@ def main(argv=None):
                 out_dir=out_dir,
                 client_logs_dir=client_logs_dir,
                 worker_id=args.worker_id,
+                can_restart_server=(server_proc is not None),
             )
             user_pw = args.client_login.split(":", 1)
             pw = user_pw[1] if len(user_pw) > 1 else "demo-secret"
-            sso_token = ""
-            if esi_port and wait_for_tcp(args.host, esi_port, timeout_sec=5.0):
-                try:
-                    sso_token = _mint_sso_jwt(args.host, esi_port, user_pw[0], pw)
-                except Exception:
-                    sso_token = ""
-            inclient_cfg = {
-                "out_dir": out_dir,
-                "ipc_port": ipc.port,
-                "macho_port": macho_port,
-                "esi_port": esi_port,
-                "quasar_grpc_port": quasar_grpc_port,
-                "xmpp_port": xmpp_port,
-                "user": user_pw[0],
-                "password": pw,
-                "char_id": int(args.auto_select_character or 90000001),
-                "only_journeys": [j["id"] for j in journey_list],
-                "silent": bool(args.silent),
-                "parallel_worker": bool(is_parallel_worker),
-            }
-            if args.worker_id:
-                inclient_cfg["worker_id"] = str(args.worker_id)
-            if args.settings_profile:
-                inclient_cfg["settings_profile"] = str(args.settings_profile)
             inclient_cfg_path = os.path.join(out_dir, "inclient_cfg.json")
-            with open(inclient_cfg_path, "w") as icf:
-                json.dump(inclient_cfg, icf, indent=2, default=str)
+            next_only_journeys = [j["id"] for j in journey_list]
+            next_downtime_checkpoint = None
+            next_downtime_phase1_rpcs = []
 
-            client_proc = launch_real_client(
-                args.client_app,
-                args.host,
-                macho_port,
-                args.client_login,
-                real_client_log,
-                auto_select_char=args.auto_select_character,
-                inclient_cfg_path=inclient_cfg_path,
-                quasar_grpc_port=quasar_grpc_port,
-                client_logs_dir=client_logs_dir,
-                sso_token=sso_token,
-                silent=bool(args.silent),
-                stage_root=(args.stage_root or None),
-                settings_profile=args.settings_profile,
-                parallel_worker=is_parallel_worker,
-            )
-            ipc.client_pid = getattr(client_proc, "pid", None)
-            wait_budget = max(args.client_wait, len(journey_list) * 60.0)
-            deadline = time.time() + wait_budget
-            while time.time() < deadline:
-                if ipc.driver_done.is_set() and client_proc.poll() is not None:
-                    break
-                if client_proc.poll() is not None:
-                    break
-                time.sleep(0.25)
-            if client_proc.poll() is None:
-                if not ipc.driver_done.wait(timeout=2.0):
-                    msg = "Real client timed out after %.1fs before driver completion" % wait_budget
-                    driver_errors.append(msg)
-                    sys.stderr.write("[run_journeys] %s\n" % msg)
-                kill_real_client(client_proc, args.client_app)
-            else:
-                if client_proc in _SPAWNED:
-                    _SPAWNED.remove(client_proc)
-                if not ipc.driver_done.is_set():
-                    msg = "Real client exited prematurely (code=%r) before driver completion" % (
-                        client_proc.returncode,
-                    )
-                    driver_errors.append(msg)
-                    sys.stderr.write("[run_journeys] %s\n" % msg)
-            client_proc = None
-            if ipc.driver_error:
-                msg = "real client driver error: %s" % ipc.driver_error
-                driver_errors.append(msg)
-                sys.stderr.write("[run_journeys] %s\n" % msg)
+            for client_phase in range(2):
+                sso_token = ""
+                if esi_port and wait_for_tcp(args.host, esi_port, timeout_sec=5.0):
+                    try:
+                        sso_token = _mint_sso_jwt(args.host, esi_port, user_pw[0], pw)
+                    except Exception:
+                        sso_token = ""
+                inclient_cfg = {
+                    "out_dir": out_dir,
+                    "ipc_port": ipc.port,
+                    "macho_port": macho_port,
+                    "esi_port": esi_port,
+                    "quasar_grpc_port": quasar_grpc_port,
+                    "xmpp_port": xmpp_port,
+                    "user": user_pw[0],
+                    "password": pw,
+                    "char_id": int(args.auto_select_character or 90000001),
+                    "only_journeys": list(next_only_journeys),
+                    "silent": bool(args.silent),
+                    "parallel_worker": bool(is_parallel_worker),
+                }
+                if args.worker_id:
+                    inclient_cfg["worker_id"] = str(args.worker_id)
+                if args.settings_profile:
+                    inclient_cfg["settings_profile"] = str(args.settings_profile)
+                if next_downtime_checkpoint is not None:
+                    inclient_cfg["downtime_verify_checkpoint"] = next_downtime_checkpoint
+                    inclient_cfg["downtime_phase1_rpcs"] = list(next_downtime_phase1_rpcs)
+                with open(inclient_cfg_path, "w") as icf:
+                    json.dump(inclient_cfg, icf, indent=2, default=str)
 
-            outcomes_file = os.path.join(out_dir, "real_client_outcomes.json")
-            if os.path.exists(outcomes_file):
-                try:
-                    with open(outcomes_file, "r") as rf:
-                        real_outcomes.update(json.load(rf))
-                except Exception as exc:
-                    msg = "Failed to load real_client_outcomes.json: %s" % exc
+                phase_client_log = real_client_log if client_phase == 0 else real_client_post_restart_log
+                client_proc = launch_real_client(
+                    args.client_app,
+                    args.host,
+                    macho_port,
+                    args.client_login,
+                    phase_client_log,
+                    auto_select_char=args.auto_select_character,
+                    inclient_cfg_path=inclient_cfg_path,
+                    quasar_grpc_port=quasar_grpc_port,
+                    client_logs_dir=client_logs_dir,
+                    sso_token=sso_token,
+                    silent=bool(args.silent),
+                    stage_root=(args.stage_root or None),
+                    settings_profile=args.settings_profile,
+                    parallel_worker=is_parallel_worker,
+                )
+                ipc.client_pid = getattr(client_proc, "pid", None)
+                wait_budget = max(args.client_wait, len(next_only_journeys) * 60.0)
+                deadline = time.time() + wait_budget
+                while time.time() < deadline:
+                    if ipc.driver_done.is_set() and client_proc.poll() is not None:
+                        break
+                    if client_proc.poll() is not None:
+                        break
+                    time.sleep(0.25)
+                if client_proc.poll() is None:
+                    if not ipc.driver_done.wait(timeout=2.0):
+                        msg = "Real client timed out after %.1fs before driver completion" % wait_budget
+                        driver_errors.append(msg)
+                        sys.stderr.write("[run_journeys] %s\n" % msg)
+                    kill_real_client(client_proc, args.client_app)
+                else:
+                    if client_proc in _SPAWNED:
+                        _SPAWNED.remove(client_proc)
+                    if not ipc.driver_done.is_set():
+                        msg = "Real client exited prematurely (code=%r) before driver completion" % (
+                            client_proc.returncode,
+                        )
+                        driver_errors.append(msg)
+                        sys.stderr.write("[run_journeys] %s\n" % msg)
+                client_proc = None
+                if ipc.driver_error:
+                    msg = "real client driver error: %s" % ipc.driver_error
                     driver_errors.append(msg)
                     sys.stderr.write("[run_journeys] %s\n" % msg)
-            boot_telemetry_file = os.path.join(out_dir, "real_client_boot_telemetry.json")
-            if os.path.exists(boot_telemetry_file):
-                try:
-                    with open(boot_telemetry_file, "r") as bf:
-                        loaded_boot = json.load(bf)
-                    if isinstance(loaded_boot, dict):
-                        boot_guard_telemetry = loaded_boot
-                except Exception as exc:
-                    msg = "Failed to load real_client_boot_telemetry.json: %s" % exc
-                    driver_errors.append(msg)
-                    sys.stderr.write("[run_journeys] %s\n" % msg)
-            if boot_guard_telemetry is None and isinstance(ipc.boot_guard_telemetry, dict):
-                boot_guard_telemetry = ipc.boot_guard_telemetry
+
+                outcomes_file = os.path.join(out_dir, "real_client_outcomes.json")
+                if os.path.exists(outcomes_file):
+                    try:
+                        with open(outcomes_file, "r") as rf:
+                            real_outcomes.update(json.load(rf))
+                    except Exception as exc:
+                        msg = "Failed to load real_client_outcomes.json: %s" % exc
+                        driver_errors.append(msg)
+                        sys.stderr.write("[run_journeys] %s\n" % msg)
+                if client_phase == 0:
+                    boot_telemetry_file = os.path.join(out_dir, "real_client_boot_telemetry.json")
+                    if os.path.exists(boot_telemetry_file):
+                        try:
+                            with open(boot_telemetry_file, "r") as bf:
+                                loaded_boot = json.load(bf)
+                            if isinstance(loaded_boot, dict):
+                                boot_guard_telemetry = loaded_boot
+                        except Exception as exc:
+                            msg = "Failed to load real_client_boot_telemetry.json: %s" % exc
+                            driver_errors.append(msg)
+                            sys.stderr.write("[run_journeys] %s\n" % msg)
+                    if boot_guard_telemetry is None and isinstance(ipc.boot_guard_telemetry, dict):
+                        boot_guard_telemetry = ipc.boot_guard_telemetry
+
+                restart_req = ipc.pending_downtime_restart
+                if client_phase == 0 and isinstance(restart_req, dict):
+                    try:
+                        server_proc, restart_meta = restart_eve_server(
+                            server_proc=server_proc,
+                            srv_bin=srv_bin,
+                            cfg_path=cfg_path,
+                            db_path=db_path,
+                            sde_path=sde_path,
+                            qdesc_path=qdesc_path,
+                            xmpp_port=xmpp_port,
+                            server_log_path=server_log_path,
+                            host=args.host,
+                            bridge_port=bridge_port,
+                            macho_port=macho_port,
+                            ipc=ipc,
+                            run_downtime_slash=True,
+                        )
+                    except Exception as exc:
+                        msg = "downtime_persistence real server restart failed: %s" % exc
+                        driver_errors.append(msg)
+                        sys.stderr.write("[run_journeys] %s\n" % msg)
+                        break
+                    merged_cp = dict(restart_req.get("checkpoint") or {})
+                    merged_cp.update(restart_meta)
+                    next_downtime_checkpoint = merged_cp
+                    next_downtime_phase1_rpcs = list(restart_req.get("phase1_rpcs") or [])
+                    rem_j = [
+                        jid
+                        for jid in (restart_req.get("remaining_journeys") or [])
+                        if jid != "downtime_persistence"
+                    ]
+                    next_only_journeys = ["downtime_persistence"] + rem_j
+                    ipc.reset_for_next_client_phase()
+                    continue
+                break
+
             c1_authed = bool(ipc.c1_authenticated or real_outcomes)
             c2_authed = bool(ipc.c2_authenticated)
             concurrent_clients_tested = (1 if c1_authed else 0) + (1 if c2_authed else 0)
@@ -3479,17 +3753,17 @@ def main(argv=None):
             ipc.close()
         kill_real_client(client_proc, args.client_app) if client_proc is not None else None
         if server_proc is not None:
-            server_proc.terminate()
-            try:
-                server_proc.wait(timeout=5)
-            except Exception:
-                server_proc.kill()
-            if server_proc in _SPAWNED:
-                _SPAWNED.remove(server_proc)
+            stop_eve_server(server_proc, timeout_sec=5.0)
 
     client_logs = []
     client_tracebacks_log = os.path.join(out_dir, "client_tracebacks.log")
-    for p in (client_1_log, client_2_log, real_client_log, client_tracebacks_log):
+    for p in (
+        client_1_log,
+        client_2_log,
+        real_client_log,
+        real_client_post_restart_log,
+        client_tracebacks_log,
+    ):
         if os.path.exists(p):
             client_logs.append(p)
     if os.path.isdir(client_logs_dir):

@@ -1433,12 +1433,64 @@ def _undock_ship(sm, allow_time_control=True, ipc=None):
     _ensure_warp_signal_tracker(sm)
 
 
+def _dock_surface_dist_m(bp, ship_id, target_id):
+    if bp is None or not ship_id or not target_id:
+        return None
+    get_dist = getattr(bp, "GetSurfaceDist", None)
+    if callable(get_dist):
+        try:
+            d = get_dist(ship_id, target_id)
+            if d is not None and not isinstance(d, bool):
+                df = float(d)
+                if df >= 0.0 and df == df and df != float("inf"):
+                    return df
+        except Exception:
+            pass
+    get_ball = getattr(bp, "GetBall", None)
+    sb = None
+    tb = None
+    if callable(get_ball):
+        try:
+            sb = get_ball(ship_id)
+            tb = get_ball(target_id)
+        except Exception:
+            sb, tb = None, None
+    if sb is None or tb is None:
+        balls_map = getattr(bp, "balls", None)
+        if isinstance(balls_map, dict):
+            if sb is None:
+                sb = balls_map.get(ship_id)
+            if tb is None:
+                tb = balls_map.get(target_id)
+    if sb is not None and tb is not None:
+        sx = getattr(sb, "x", None)
+        sy = getattr(sb, "y", None)
+        sz = getattr(sb, "z", None)
+        tx = getattr(tb, "x", None)
+        ty = getattr(tb, "y", None)
+        tz = getattr(tb, "z", None)
+        if None not in (sx, sy, sz, tx, ty, tz):
+            dx = float(sx) - float(tx)
+            dy = float(sy) - float(ty)
+            dz = float(sz) - float(tz)
+            center = (dx * dx + dy * dy + dz * dz) ** 0.5
+            sr = float(getattr(sb, "radius", 0.0) or 0.0)
+            tr = float(getattr(tb, "radius", 0.0) or 0.0)
+            return max(0.0, center - sr - tr)
+    return None
+
+
+def _is_docking_perimeter_error(exc):
+    msg = str(exc)
+    return ("DockingApproach" in msg) or ("OutsideDockingPerimeter" in msg)
+
+
 def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
     sess = getattr(__builtin__, "session", None)
     sid = int(getattr(sess, "shipid", 0) or 0) if sess is not None else 0
     michelle = sm.services.get("michelle") if hasattr(sm, "services") else None
-    bp = michelle.GetBallpark() if (sid and michelle is not None) else None
-    ball = bp.GetBall(sid) if (bp is not None and sid) else None
+    bp = michelle.GetBallpark() if (sid and michelle is not None and hasattr(michelle, "GetBallpark")) else None
+    ball = bp.GetBall(sid) if (bp is not None and sid and hasattr(bp, "GetBall")) else None
     if ball is not None and int(getattr(ball, "mode", 0) or 0) == 3:
         warp_adv_ok = bool(
             _advance_clock(sm, ipc, 120, allow_time_control=allow_time_control, raise_on_error=False)
@@ -1450,6 +1502,58 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
             ipc=ipc,
         )
     _wait_view_settled(sm)
+
+    def _current_sys_id():
+        s_now = getattr(__builtin__, "session", None)
+        return int(
+            (getattr(s_now, "solarsystemid", None) or getattr(s_now, "solarsystemid2", None) or 30000142)
+            if s_now is not None
+            else 30000142
+        )
+
+    def _approach_within_dock_perimeter(max_steps=8):
+        cur_sys = _current_sys_id()
+        b_dock = _get_beyonce(sm, cur_sys)
+        bp_now = (
+            michelle.GetBallpark()
+            if (michelle is not None and hasattr(michelle, "GetBallpark"))
+            else bp
+        )
+        dist_now = _dock_surface_dist_m(bp_now, sid, station_id)
+        if dist_now is not None and dist_now >= 150000.0:
+            _warp_full(sm, b_dock, station_id, allow_time_control=allow_time_control, ipc=ipc)
+            bp_now = (
+                michelle.GetBallpark()
+                if (michelle is not None and hasattr(michelle, "GetBallpark"))
+                else bp_now
+            )
+            dist_now = _dock_surface_dist_m(bp_now, sid, station_id)
+            if dist_now is not None and dist_now <= 2400.0:
+                return
+        if b_dock is not None:
+            if hasattr(b_dock, "CmdSetSpeedFraction"):
+                b_dock.CmdSetSpeedFraction(1.0)
+            if hasattr(b_dock, "CmdFollowBall"):
+                b_dock.CmdFollowBall(station_id, 0.0)
+        for _step in range(max_steps):
+            if allow_time_control:
+                _advance_clock(sm, ipc, 12, allow_time_control=True, raise_on_error=False)
+                _sleep_sim_ms(150)
+            else:
+                _sleep_sim_ms(600)
+            bp_now = (
+                michelle.GetBallpark()
+                if (michelle is not None and hasattr(michelle, "GetBallpark"))
+                else bp_now
+            )
+            dist_now = _dock_surface_dist_m(bp_now, sid, station_id)
+            if dist_now is not None and dist_now <= 2200.0:
+                break
+
+    surf_d = _dock_surface_dist_m(bp, sid, station_id)
+    if surf_d is not None and surf_d > 2400.0:
+        _approach_within_dock_perimeter(max_steps=8)
+
     clear_ok = bool(
         _clear_session_timer(
             sm,
@@ -1460,7 +1564,56 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
     )
     if not clear_ok:
         _wait_session_timer_clear(max_wait_sec=12.0)
-    sm.RemoteSvc("stationSvc").Dock(station_id)
+
+    try:
+        sm.RemoteSvc("stationSvc").Dock(station_id)
+    except Exception as dock_exc:
+        if not _is_docking_perimeter_error(dock_exc):
+            raise
+        # Undock drift past 2,500m triggers DockingApproach / OutsideDockingPerimeter:
+        # approach (or warp if >=150 km) back inside docking perimeter and retry Dock.
+        pending_exc = dock_exc
+        cur_sys = _current_sys_id()
+        b_retry = _get_beyonce(sm, cur_sys)
+        bp_retry = (
+            michelle.GetBallpark()
+            if (michelle is not None and hasattr(michelle, "GetBallpark"))
+            else bp
+        )
+        dist_retry = _dock_surface_dist_m(bp_retry, sid, station_id)
+        if dist_retry is not None and dist_retry >= 150000.0:
+            _warp_full(sm, b_retry, station_id, allow_time_control=allow_time_control, ipc=ipc)
+        if b_retry is not None:
+            if hasattr(b_retry, "CmdSetSpeedFraction"):
+                b_retry.CmdSetSpeedFraction(1.0)
+            if hasattr(b_retry, "CmdFollowBall"):
+                b_retry.CmdFollowBall(station_id, 0.0)
+        for _attempt in range(10):
+            if allow_time_control:
+                _advance_clock(sm, ipc, 12, allow_time_control=True, raise_on_error=False)
+                _sleep_sim_ms(150)
+                clear_ok = bool(
+                    _clear_session_timer(
+                        sm,
+                        ipc=ipc,
+                        allow_time_control=True,
+                        raise_on_error=False,
+                    )
+                )
+            else:
+                _sleep_sim_ms(600)
+                _wait_session_timer_clear(max_wait_sec=4.0)
+            try:
+                sm.RemoteSvc("stationSvc").Dock(station_id)
+                pending_exc = None
+                break
+            except Exception as retry_exc:
+                if not _is_docking_perimeter_error(retry_exc):
+                    raise
+                pending_exc = retry_exc
+        if pending_exc is not None:
+            raise pending_exc
+
     docked_ok = False
     deadline = time.time() + (10.0 if (allow_time_control and clear_ok) else 16.0)
     while time.time() < deadline:
