@@ -1505,6 +1505,21 @@ def _is_docking_perimeter_error(exc):
     return ("DockingApproach" in msg) or ("OutsideDockingPerimeter" in msg)
 
 
+def _dock_approach_step_secs(dist_m, attempt_idx=0):
+    """Adaptive sim-time advance per docking-perimeter approach step (covers slow freighters)."""
+    if dist_m is not None:
+        if dist_m > 20000.0:
+            return 90
+        if dist_m > 6000.0:
+            return 45
+        return 12
+    if attempt_idx >= 5:
+        return 90
+    if attempt_idx >= 2:
+        return 45
+    return 12
+
+
 def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
     sess = getattr(__builtin__, "session", None)
     sid = int(getattr(sess, "shipid", 0) or 0) if sess is not None else 0
@@ -1531,7 +1546,7 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
             else 30000142
         )
 
-    def _approach_within_dock_perimeter(max_steps=8):
+    def _approach_within_dock_perimeter(max_steps=16):
         cur_sys = _current_sys_id()
         b_dock = _get_beyonce(sm, cur_sys)
         bp_now = (
@@ -1555,9 +1570,10 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
                 b_dock.CmdSetSpeedFraction(1.0)
             if hasattr(b_dock, "CmdFollowBall"):
                 b_dock.CmdFollowBall(station_id, 0.0)
-        for _step in range(max_steps):
+        for step_idx in range(max_steps):
+            step_secs = _dock_approach_step_secs(dist_now, attempt_idx=step_idx)
             if allow_time_control:
-                _advance_clock(sm, ipc, 12, allow_time_control=True, raise_on_error=False)
+                _advance_clock(sm, ipc, step_secs, allow_time_control=True, raise_on_error=False)
                 _sleep_sim_ms(150)
             else:
                 _sleep_sim_ms(600)
@@ -1572,7 +1588,7 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
 
     surf_d = _dock_surface_dist_m(bp, sid, station_id)
     if surf_d is not None and surf_d > 2400.0:
-        _approach_within_dock_perimeter(max_steps=8)
+        _approach_within_dock_perimeter(max_steps=16)
 
     clear_ok = bool(
         _clear_session_timer(
@@ -1608,9 +1624,29 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
                 b_retry.CmdSetSpeedFraction(1.0)
             if hasattr(b_retry, "CmdFollowBall"):
                 b_retry.CmdFollowBall(station_id, 0.0)
-        for _attempt in range(10):
+        for attempt_idx in range(16):
+            bp_retry = (
+                michelle.GetBallpark()
+                if (michelle is not None and hasattr(michelle, "GetBallpark"))
+                else bp_retry
+            )
+            dist_retry = _dock_surface_dist_m(bp_retry, sid, station_id)
+            if dist_retry is not None and dist_retry >= 150000.0:
+                _warp_full(sm, b_retry, station_id, allow_time_control=allow_time_control, ipc=ipc)
+                if b_retry is not None:
+                    if hasattr(b_retry, "CmdSetSpeedFraction"):
+                        b_retry.CmdSetSpeedFraction(1.0)
+                    if hasattr(b_retry, "CmdFollowBall"):
+                        b_retry.CmdFollowBall(station_id, 0.0)
+                bp_retry = (
+                    michelle.GetBallpark()
+                    if (michelle is not None and hasattr(michelle, "GetBallpark"))
+                    else bp_retry
+                )
+                dist_retry = _dock_surface_dist_m(bp_retry, sid, station_id)
+            step_secs = _dock_approach_step_secs(dist_retry, attempt_idx=attempt_idx)
             if allow_time_control:
-                _advance_clock(sm, ipc, 12, allow_time_control=True, raise_on_error=False)
+                _advance_clock(sm, ipc, step_secs, allow_time_control=True, raise_on_error=False)
                 _sleep_sim_ms(150)
                 clear_ok = bool(
                     _clear_session_timer(
