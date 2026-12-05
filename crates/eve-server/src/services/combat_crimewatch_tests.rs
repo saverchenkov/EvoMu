@@ -2021,6 +2021,47 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
     use eve_dogma::{FittedModule, ModuleState};
     use eve_proto::{ClientError, RejectionFacts, UserErrorKey};
 
+    fn assert_rejected_wire_facts<'a>(
+        service: &str,
+        method: &str,
+        char_id: Option<i64>,
+        err: &'a eve_proto::BridgeRpcError,
+        expected_code: &str,
+        expected_key: UserErrorKey,
+    ) -> (&'a RejectionFacts, Vec<(String, PyRep)>) {
+        assert_eq!(err.code, expected_code, "{service}.{method} code mismatch");
+        let mapping = err.to_client_error_mapped(service, method);
+        assert!(
+            !mapping.used_unmapped_custom_info_fallback,
+            "{service}.{method} ({}) must not fall back to unmapped CustomInfo",
+            err.code
+        );
+        let fr = crate::flight_recorder::FlightRecorder::new();
+        let (wire_err, used_fb) =
+            crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+                &fr, char_id, service, method, err,
+            );
+        assert!(
+            !used_fb,
+            "{service}.{method} ({}) telemetry must not record unmapped CustomInfo fallback",
+            err.code
+        );
+        assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+        assert_eq!(wire_err, mapping.client_error);
+        match mapping.client_error {
+            ClientError::Rejected { key, args, .. } => {
+                assert_eq!(key, expected_key, "{service}.{method} UserErrorKey mismatch");
+                let facts = err
+                    .rejection_facts()
+                    .expect("migrated error must carry RejectionFacts");
+                (facts, args)
+            }
+            other => panic!(
+                "{service}.{method} expected ClientError::Rejected({expected_key:?}), got {other:?}"
+            ),
+        }
+    }
+
     let (mut ctx, _, _, _, _) = make_fighter_ctx_and_session();
     let uid = 93_401_u64;
     let char_id = 93_401_001_i64;
@@ -2166,19 +2207,22 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
             5_000.0,
         )
         .expect_err("stargate jump perimeter while mid-warp must fail with ShipInWarp");
-    assert_eq!(gate_warp_err.code, "ShipInWarp");
-    assert!(matches!(
-        gate_warp_err.client_error.as_deref(),
-        Some(ClientError::Rejected {
-            key: UserErrorKey::ShipInWarp,
-            facts: RejectionFacts::ShipInWarp {
-                ship_id: Some(id),
-                action,
-                warp_phase: Some(phase),
-            },
-            ..
-        }) if *id == ship_id && action == "stargate_jump" && phase == "Cruising"
-    ));
+    let (facts, _) = assert_rejected_wire_facts(
+        "beyonce",
+        "CmdStargateJump",
+        Some(char_id),
+        &gate_warp_err,
+        "ShipInWarp",
+        UserErrorKey::ShipInWarp,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::ShipInWarp {
+            ship_id: Some(ship_id),
+            action: "stargate_jump".into(),
+            warp_phase: Some("Cruising".into()),
+        }
+    );
 
     // 2. mining_cycle ModuleNotFound (missing item + unknown module type + deactivate non-owner)
     let mine_missing = crate::services::mining_cycle::activate(
@@ -2191,19 +2235,22 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
     )
     .await
     .expect_err("unfitted mining module must fail");
-    assert_eq!(mine_missing.code, "ModuleNotFound");
-    assert!(matches!(
-        mine_missing.client_error.as_deref(),
-        Some(ClientError::Rejected {
-            key: UserErrorKey::ItemNotFound,
-            facts: RejectionFacts::ModuleNotFound {
-                module_id,
-                owner_entity_id: Some(owner),
-                type_id: None,
-            },
-            ..
-        }) if *module_id == missing_mod_id && *owner == ship_id
-    ));
+    let (facts, _) = assert_rejected_wire_facts(
+        "dogmaIM",
+        "Activate",
+        Some(char_id),
+        &mine_missing,
+        "ModuleNotFound",
+        UserErrorKey::ItemNotFound,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::ModuleNotFound {
+            module_id: missing_mod_id,
+            owner_entity_id: Some(ship_id),
+            type_id: None,
+        }
+    );
 
     let mine_bad_type = crate::services::mining_cycle::activate(
         &ctx,
@@ -2215,19 +2262,22 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
     )
     .await
     .expect_err("unknown mining module type must fail");
-    assert_eq!(mine_bad_type.code, "ModuleNotFound");
-    assert!(matches!(
-        mine_bad_type.client_error.as_deref(),
-        Some(ClientError::Rejected {
-            key: UserErrorKey::ItemNotFound,
-            facts: RejectionFacts::ModuleNotFound {
-                module_id,
-                owner_entity_id: Some(owner),
-                type_id: Some(999_999_888),
-            },
-            ..
-        }) if *module_id == bad_type_mod_id && *owner == ship_id
-    ));
+    let (facts, _) = assert_rejected_wire_facts(
+        "dogmaIM",
+        "Activate",
+        Some(char_id),
+        &mine_bad_type,
+        "ModuleNotFound",
+        UserErrorKey::ItemNotFound,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::ModuleNotFound {
+            module_id: bad_type_mod_id,
+            owner_entity_id: Some(ship_id),
+            type_id: Some(999_999_888),
+        }
+    );
 
     let sys_h = ctx.systems.get_or_spawn(sys_id);
     sys_h.insert_mining_cycle_for_test(crate::system_actor::actor_state_types::ActiveMiningCycle {
@@ -2250,19 +2300,22 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
     .await
     .expect("handled")
     .expect_err("wrong owner deactivate must fail with ModuleNotFound");
-    assert_eq!(mine_deact.code, "ModuleNotFound");
-    assert!(matches!(
-        mine_deact.client_error.as_deref(),
-        Some(ClientError::Rejected {
-            key: UserErrorKey::ItemNotFound,
-            facts: RejectionFacts::ModuleNotFound {
-                module_id,
-                owner_entity_id: Some(owner),
-                type_id: None,
-            },
-            ..
-        }) if *module_id == mining_mod_id && *owner == ship_id
-    ));
+    let (facts, _) = assert_rejected_wire_facts(
+        "dogmaIM",
+        "Deactivate",
+        Some(other_char_id),
+        &mine_deact,
+        "ModuleNotFound",
+        UserErrorKey::ItemNotFound,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::ModuleNotFound {
+            module_id: mining_mod_id,
+            owner_entity_id: Some(ship_id),
+            type_id: None,
+        }
+    );
 
     // 3. ESS gate, docked probe launcher, and homefront gate ShipNotInSpace
     let ess_gate_err =
@@ -2276,15 +2329,23 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
         .await
         .expect("handled")
         .expect_err("ESS gate without ship ball must fail with ShipNotInSpace");
-    assert_eq!(ess_gate_err.code, "ShipNotInSpace");
-    assert!(matches!(
-        ess_gate_err.client_error.as_deref(),
-        Some(ClientError::Rejected {
-            key: UserErrorKey::CantShipNotPresent,
-            facts: RejectionFacts::ShipNotInSpace { action, .. },
-            ..
-        }) if action == "ess_reserve_bank"
-    ));
+    let (facts, _) = assert_rejected_wire_facts(
+        "beyonce",
+        "ActivateAccelerationGate",
+        Some(char_id),
+        &ess_gate_err,
+        "ShipNotInSpace",
+        UserErrorKey::CantShipNotPresent,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::ShipNotInSpace {
+            ship_id,
+            char_id: Some(char_id),
+            solar_system_id: Some(sys_id),
+            action: "ess_reserve_bank".into(),
+        }
+    );
 
     let mut docked_sess = eve_machonet::SessionState::new(100);
     docked_sess.user_id = Some(uid);
@@ -2312,15 +2373,23 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
     )
     .await
     .expect_err("docked probe launch must fail with ShipNotInSpace");
-    assert_eq!(probe_err.code, "ShipNotInSpace");
-    assert!(matches!(
-        probe_err.client_error.as_deref(),
-        Some(ClientError::Rejected {
-            key: UserErrorKey::CantShipNotPresent,
-            facts: RejectionFacts::ShipNotInSpace { action, .. },
-            ..
-        }) if action == "activate_scan_probe_launcher"
-    ));
+    let (facts, _) = assert_rejected_wire_facts(
+        "dogmaIM",
+        "Activate",
+        Some(char_id),
+        &probe_err,
+        "ShipNotInSpace",
+        UserErrorKey::CantShipNotPresent,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::ShipNotInSpace {
+            ship_id,
+            char_id: Some(char_id),
+            solar_system_id: Some(sys_id),
+            action: "activate_scan_probe_launcher".into(),
+        }
+    );
 
     let hs_sys = crate::services::pve_homefront_sites::HOMEFRONT_SYSTEMS[0];
     if ctx.sde.solar_systems.contains_key(&hs_sys) {
@@ -2352,15 +2421,23 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
             .await
             .expect("handled")
             .expect_err("homefront gate without ship ball must fail");
-            assert_eq!(hf_err.code, "ShipNotInSpace");
-            assert!(matches!(
-                hf_err.client_error.as_deref(),
-                Some(ClientError::Rejected {
-                    key: UserErrorKey::CantShipNotPresent,
-                    facts: RejectionFacts::ShipNotInSpace { action, .. },
-                    ..
-                }) if action == "homefront_site"
-            ));
+            let (facts, _) = assert_rejected_wire_facts(
+                "beyonce",
+                "ActivateAccelerationGate",
+                Some(char_id),
+                &hf_err,
+                "ShipNotInSpace",
+                UserErrorKey::CantShipNotPresent,
+            );
+            assert_eq!(
+                facts,
+                &RejectionFacts::ShipNotInSpace {
+                    ship_id,
+                    char_id: Some(char_id),
+                    solar_system_id: Some(hs_sys),
+                    action: "homefront_site".into(),
+                }
+            );
         }
     }
 
@@ -2414,24 +2491,29 @@ async fn t3b2_world_sim_direct_handlers_emit_typed_error_facts() {
     .await
     .expect("handled")
     .expect_err("smartbomb with low capacitor must fail with NotEnoughCapacitor");
-    assert_eq!(sb_err.code, "NotEnoughCapacitor");
+    let (facts, args) = assert_rejected_wire_facts(
+        "dogmaIM",
+        "Activate",
+        Some(char_id),
+        &sb_err,
+        "NotEnoughCapacitor",
+        UserErrorKey::NotEnoughEnergy,
+    );
     assert!(matches!(
-        sb_err.client_error.as_deref(),
-        Some(ClientError::Rejected {
-            key: UserErrorKey::NotEnoughEnergy,
-            args,
-            facts: RejectionFacts::NotEnoughCapacitor {
-                entity_id: Some(id),
-                effect_name,
-                required_gj,
-                available_gj,
-            },
-        }) if *id == ship_id
+        facts,
+        RejectionFacts::NotEnoughCapacitor {
+            entity_id: Some(id),
+            effect_name,
+            required_gj,
+            available_gj,
+        } if *id == ship_id
             && effect_name == "smartbomb"
             && (*required_gj - 150.0).abs() < 1e-6
             && (*available_gj - 12.0).abs() < 1e-6
-            && args.iter().any(|(k, v)| k == "effectname" && v == &PyRep::String("smartbomb".into()))
     ));
+    assert!(args
+        .iter()
+        .any(|(k, v)| k == "effectname" && v == &PyRep::String("smartbomb".into())));
 }
 
 #[test]

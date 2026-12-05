@@ -1085,6 +1085,9 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
     });
 
     // 1. fleet_social_fleet_ops: fleetMgr.FleetWarp while docked
+    //    (direct `handle_fleet_watchlist_ops(..., "LockFromBroadcast", ...)` typed
+    //    `ShipNotInSpace { action: "lock_broadcast_target" }` coverage lives in
+    //    `fleet_social_finder_tactical_edges_tests::t3a_docked_lock_from_broadcast_emits_typed_ship_not_in_space_facts`)
     let mut docked_fleet_sess = auth_session(uid, char_id, corp_id, sys_id);
     docked_fleet_sess.station_id = Some(60_003_760);
     docked_fleet_sess.ship_id = Some(ship_id);

@@ -1197,25 +1197,46 @@ async fn t3b2_handle_cmd_return_bay_not_in_space_emits_typed_facts() {
 
     let assert_typed = |err: &eve_proto::BridgeRpcError, label: &str| {
         assert_eq!(err.code, "ShipNotInSpace", "{label}");
+        let mapping = err.to_client_error_mapped("entity", "CmdReturnBay");
         assert!(
-            matches!(
-                err.client_error.as_deref(),
-                Some(ClientError::Rejected {
-                    key: UserErrorKey::CantShipNotPresent,
-                    facts: RejectionFacts::ShipNotInSpace {
-                        ship_id: sid,
-                        char_id: cid,
-                        solar_system_id: ssys,
-                        action,
-                    },
-                    ..
-                }) if *sid == ship_id
-                    && *cid == Some(char_id)
-                    && *ssys == Some(sys_id)
-                    && action == "CmdReturnBay"
-            ),
-            "{label}: unexpected client_error {:?}",
-            err.client_error
+            !mapping.used_unmapped_custom_info_fallback,
+            "{label}: CmdReturnBay ShipNotInSpace must not fall back to unmapped CustomInfo"
+        );
+        let fr = crate::flight_recorder::FlightRecorder::new();
+        let (wire_err, used_fb) =
+            crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+                &fr,
+                Some(char_id),
+                "entity",
+                "CmdReturnBay",
+                err,
+            );
+        assert!(
+            !used_fb,
+            "{label}: CmdReturnBay telemetry must not record unmapped CustomInfo fallback"
+        );
+        assert_eq!(fr.unmapped_custom_info_fallback_total(), 0, "{label}");
+        assert_eq!(wire_err, mapping.client_error, "{label}");
+        match mapping.client_error {
+            ClientError::Rejected { key, .. } => {
+                assert_eq!(key, UserErrorKey::CantShipNotPresent, "{label}");
+            }
+            other => {
+                panic!("{label}: expected ClientError::Rejected(CantShipNotPresent), got {other:?}")
+            }
+        }
+        let facts = err
+            .rejection_facts()
+            .expect("migrated error must carry RejectionFacts");
+        assert_eq!(
+            facts,
+            &RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(sys_id),
+                action: "CmdReturnBay".into(),
+            },
+            "{label}"
         );
     };
 

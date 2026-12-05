@@ -3004,12 +3004,34 @@ async fn t3b2_pve_dungeon_runtime_gate_without_ship_ball_emits_typed_facts() {
         .expect("handled")
         .expect_err("runtime gate without ship ball must fail with ShipNotInSpace");
     assert_eq!(gate_space_err.code, "ShipNotInSpace");
-    let Some(eve_proto::ClientError::Rejected { key, facts, .. }) =
-        gate_space_err.client_error.as_deref()
-    else {
-        panic!("expected ClientError::Rejected, got {:?}", gate_space_err.client_error);
-    };
-    assert_eq!(*key, eve_proto::UserErrorKey::CantShipNotPresent);
+    let mapping = gate_space_err.to_client_error_mapped("beyonce", "ActivateAccelerationGate");
+    assert!(
+        !mapping.used_unmapped_custom_info_fallback,
+        "dungeon gate ShipNotInSpace must not fall back to unmapped CustomInfo"
+    );
+    let fr = crate::flight_recorder::FlightRecorder::new();
+    let (wire_err, used_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+        &fr,
+        Some(char_id),
+        "beyonce",
+        "ActivateAccelerationGate",
+        &gate_space_err,
+    );
+    assert!(
+        !used_fb,
+        "dungeon gate telemetry must not record unmapped CustomInfo fallback"
+    );
+    assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+    assert_eq!(wire_err, mapping.client_error);
+    match mapping.client_error {
+        eve_proto::ClientError::Rejected { key, .. } => {
+            assert_eq!(key, eve_proto::UserErrorKey::CantShipNotPresent);
+        }
+        other => panic!("expected ClientError::Rejected(CantShipNotPresent), got {other:?}"),
+    }
+    let facts = gate_space_err
+        .rejection_facts()
+        .expect("migrated error must carry RejectionFacts");
     assert_eq!(
         facts,
         &eve_proto::RejectionFacts::ShipNotInSpace {

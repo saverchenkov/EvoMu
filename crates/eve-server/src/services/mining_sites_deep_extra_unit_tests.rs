@@ -927,5 +927,27 @@ async fn wal_error_rollback_and_sov_prospecting_deposit_respawn_lifecycle() {
                 });
         });
         tick_sov_prospecting_deposit_respawn(&ctx, null_sys).await;
+        ctx.db.with_snapshot(|snap| {
+            let anom = snap
+                .cosmic_anomalies
+                .get(&null_sys)
+                .and_then(|list| list.iter().find(|a| a.anomaly_id == "880001"))
+                .expect("seeded SovOre anomaly should remain tracked after clear tick");
+            assert!(
+                anom.cleared,
+                "depleted SovOre anomaly with zero remaining asteroids must be marked cleared"
+            );
+            assert_eq!(anom.remaining_volume, 0.0);
+            assert_eq!(
+                anom.lifetime_seconds, 36_000,
+                "default SovOre respawn lifetime without an installed upgrade must be 36_000s"
+            );
+            assert!(
+                anom.created_unix >= now,
+                "cleared SovOre anomaly timestamp must advance to respawn anchor (got {} < {})",
+                anom.created_unix,
+                now
+            );
+        });
     }
 }

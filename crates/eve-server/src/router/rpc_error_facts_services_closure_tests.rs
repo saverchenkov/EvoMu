@@ -813,14 +813,14 @@ async fn space_warp_jump_handlers_emit_typed_facts_for_target_cap_warp_and_space
         CODE_SHIP_IN_WARP,
         UserErrorKey::ShipInWarp,
     );
-    assert!(matches!(
+    assert_eq!(
         facts,
-        RejectionFacts::ShipInWarp {
-            ship_id: Some(id),
-            warp_phase: Some(phase),
-            ..
-        } if *id == ship_id && phase == "Cruising"
-    ));
+        &RejectionFacts::ShipInWarp {
+            ship_id: Some(ship_id),
+            action: "ValidateShipMovement".into(),
+            warp_phase: Some("Cruising".into()),
+        }
+    );
 }
 
 #[tokio::test]
