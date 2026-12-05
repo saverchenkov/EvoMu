@@ -482,7 +482,7 @@ impl ServerContext {
                 if let Some(cid) = effective_cid {
                     let char_owned_elsewhere = self.is_character_online(cid, uid);
                     let needs_logoff = (released
-                        || !crate::sp6_lifecycle::has_active_disconnected_ship(&self.db, cid))
+                        || !crate::router::dispatch::has_active_disconnected_ship(&self.db, cid))
                         && !char_owned_elsewhere;
                     if needs_logoff {
                         let pass_session = if released { session.take() } else { None };
@@ -498,7 +498,7 @@ impl ServerContext {
                 .with_snapshot(|snap| snap.characters.get(&cid).map(|c| c.user_id))
                 .unwrap_or(uid);
             let char_owned_elsewhere = self.is_character_online(cid, effective_uid);
-            if !crate::sp6_lifecycle::has_active_disconnected_ship(&self.db, cid)
+            if !crate::router::dispatch::has_active_disconnected_ship(&self.db, cid)
                 && !char_owned_elsewhere
             {
                 self.logoff_character_sync(cid, None);
@@ -1768,7 +1768,7 @@ impl ServerContext {
                 ),
                 ..eve_destiny::CombatState::default()
             };
-            crate::sp6_lifecycle::apply_persisted_hp_to_combat_state(self, ship_id, &mut cs);
+            self::binding_helpers::apply_persisted_hp_to_combat_state(self, ship_id, &mut cs);
             return cs;
         }
         let mut cs = self.build_type_combat_state(type_id);
@@ -1821,7 +1821,7 @@ impl ServerContext {
         cs.rng_state = eve_destiny::CombatState::seed_rng_from_u64(
             (ship_id as u64) ^ (char_id as u64).rotate_left(17) ^ (u64::from(type_id) << 32),
         );
-        crate::sp6_lifecycle::apply_persisted_hp_to_combat_state(self, ship_id, &mut cs);
+        self::binding_helpers::apply_persisted_hp_to_combat_state(self, ship_id, &mut cs);
         cs
     }
 

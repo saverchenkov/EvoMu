@@ -91,14 +91,7 @@ pub(crate) fn cleanup_destroyed_skyhook_in_snap(snap: &mut WorldStateSnapshot, s
 }
 
 /// Returns `true` while `ship_id` has an active 10-minute Skyhook Reagent Silo link (`SkyhookLinkActive`).
-pub fn is_ship_skyhook_linked(ctx: &ServerContext, ship_id: i64, now_unix: u64) -> bool {
-    ctx.db.with_snapshot(|snap| {
-        snap.sov_runtime
-            .skyhook_silo_links
-            .values()
-            .any(|&(_, sid, completes_at, _)| sid == ship_id && now_unix < completes_at)
-    })
-}
+pub use crate::router::binding::binding_helpers::is_ship_skyhook_linked;
 
 /// Checks whether a ship hull (`ship_type_id`) is eligible to link with an Orbital Skyhook Reagent Silo
 /// (Cruisers and larger combat hulls, Industrials, Transport Ships, and Upwell Haulers; rejects capsules,

@@ -552,7 +552,7 @@ pub(crate) fn collect_landed_warps_for_post_unlock_with_in_flight(
                 let epoch_opt = ball_space_entry_epochs.get(&bid).copied();
                 if should_write
                     && snap.items.contains_key(&bid)
-                    && !crate::sp6_lifecycle::is_ship_stale_for_in_space_write_in_snap(
+                    && !post_unlock::ship_condition_checkpoints::is_ship_stale_for_in_space_write_in_snap(
                         snap,
                         bid,
                         Some(solar_system_id),
@@ -608,7 +608,7 @@ pub(crate) fn record_spawned_ball_checkpoint_baseline(
         .db_opt
         .as_ref()
         .filter(|db| !db.is_write_locked_by_current_thread())
-        .map(|db| crate::sp6_lifecycle::current_ship_space_entry_epoch(db, ball_id))
+        .map(|db| post_unlock::ship_condition_checkpoints::current_ship_space_entry_epoch(db, ball_id))
         .unwrap_or(0);
     state.ball_space_entry_epochs.insert(ball_id, epoch);
     if let Some(b) = ballpark.balls.get(&ball_id) {
@@ -1133,7 +1133,7 @@ fn collect_condition_checkpoint_entries_inner(
                     .db_opt
                     .as_ref()
                     .filter(|db| !db.is_write_locked_by_current_thread())
-                    .map(|db| crate::sp6_lifecycle::current_ship_space_entry_epoch(db, bid))
+                    .map(|db| post_unlock::ship_condition_checkpoints::current_ship_space_entry_epoch(db, bid))
                     .unwrap_or(0);
                 state.ball_space_entry_epochs.insert(bid, ep);
                 ep

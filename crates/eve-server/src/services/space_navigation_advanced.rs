@@ -11,33 +11,7 @@ use crate::router::ServerContext;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
 
-#[derive(Clone, Copy)]
-struct NavDogmaAttrIds {
-    disallow_docking: Option<u16>,
-    disallow_tethering: Option<u16>,
-    siege_warp_status: Option<u16>,
-    disallow_drive_jump: Option<u16>,
-    cloaking_targeting_delay: Option<u16>,
-    covert_ops_stealth_bomber_delay: Option<u16>,
-    max_velocity_modifier: Option<u16>,
-}
-
-fn nav_attr_ids(sde: &eve_sde::SdeRegistry) -> NavDogmaAttrIds {
-    NavDogmaAttrIds {
-        disallow_docking: find_attr_id_by_name(sde, "disallowDocking"),
-        disallow_tethering: find_attr_id_by_name(sde, "disallowTethering"),
-        siege_warp_status: find_attr_id_by_name(sde, "siegeModeWarpStatus"),
-        disallow_drive_jump: find_attr_id_by_name(sde, "disallowDriveJumping"),
-        cloaking_targeting_delay: find_attr_id_by_name(sde, "cloakingTargetingDelay")
-            .or_else(|| find_attr_id_by_name(sde, "decloakTargetingDelay")),
-        covert_ops_stealth_bomber_delay: find_attr_id_by_name(
-            sde,
-            "covertOpsStealthBomberTargettingDelay",
-        ),
-        max_velocity_modifier: find_attr_id_by_name(sde, "maxVelocityModifier")
-            .or_else(|| find_attr_id_by_name(sde, "maxVelocityCloaked")),
-    }
-}
+use crate::router::binding::binding_helpers::{find_immobilizing_module_for_action, nav_attr_ids};
 
 /// Cached lookup for cloak velocity multiplier attribute ID.
 pub fn max_velocity_cloak_attr_id(sde: &eve_sde::SdeRegistry) -> Option<u16> {
@@ -61,43 +35,7 @@ pub fn check_immobilizing_module_active(
     ship_id: i64,
     action: &str,
 ) -> Result<(), BridgeRpcError> {
-    let ids = nav_attr_ids(&ctx.sde);
-
-    let immobilizing_mod_type_id = ctx.db.with_snapshot(|snap| {
-        snap.items.values().find_map(|it| {
-            let is_match = it.location_id == ship_id
-                && matches!(it.flag as u16, 11..=34 | 125..=132)
-                && snap.module_active_states.contains(&it.item_id)
-                && ctx
-                    .sde
-                    .types
-                    .get(&it.type_id)
-                    .map(|t| {
-                        let has_attr = |aid_opt: Option<u16>| {
-                            aid_opt
-                                .and_then(|aid| t.default_attributes.get(&aid).copied())
-                                .unwrap_or(0.0)
-                                != 0.0
-                        };
-                        let is_siege_immobilized = has_attr(ids.siege_warp_status);
-                        match action {
-                            "dock" => is_siege_immobilized || has_attr(ids.disallow_docking),
-                            "tether" => is_siege_immobilized || has_attr(ids.disallow_tethering),
-                            "warp" => is_siege_immobilized,
-                            "jump" => {
-                                is_siege_immobilized
-                                    || has_attr(ids.disallow_docking)
-                                    || has_attr(ids.disallow_drive_jump)
-                            }
-                            _ => is_siege_immobilized,
-                        }
-                    })
-                    .unwrap_or(false);
-            is_match.then_some(it.type_id as i64)
-        })
-    });
-
-    if let Some(mod_type_id) = immobilizing_mod_type_id {
+    if let Some(mod_type_id) = find_immobilizing_module_for_action(ctx, ship_id, action) {
         let (code, client_err) = match action {
             "dock" => (
                 eve_proto::UserErrorKey::CantDockWhileModuleActive.as_str(),

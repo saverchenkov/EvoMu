@@ -53,14 +53,8 @@ const ERR_CANT_MOVE_IMMOBILIZED: &str = "CantMoveWhileModuleActive";
 const ERR_DESTINY_COMMAND_FAILED: &str = "DestinyCommandFailed";
 
 /// Maps destiny's internal [`eve_destiny::WarpPhase`] to proto [`eve_proto::WarpPhaseKind`] (`#1454`).
-pub(crate) const fn warp_phase_kind(phase: eve_destiny::WarpPhase) -> eve_proto::WarpPhaseKind {
-    match phase {
-        eve_destiny::WarpPhase::Aligning => eve_proto::WarpPhaseKind::Aligning,
-        eve_destiny::WarpPhase::Accelerating => eve_proto::WarpPhaseKind::Accelerating,
-        eve_destiny::WarpPhase::Cruising => eve_proto::WarpPhaseKind::Cruising,
-        eve_destiny::WarpPhase::Decelerating => eve_proto::WarpPhaseKind::Decelerating,
-    }
-}
+#[cfg(test)]
+pub(crate) use crate::router::binding::binding_helpers::warp_phase_kind;
 
 fn nav_err(code: &'static str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
@@ -756,7 +750,9 @@ pub(crate) async fn validate_pre_warp_common(
 /// `autopilot.py:559-562` (`AP_ApproachDestID` -> `CmdSetSpeedFraction` + `CmdFollowBall`)
 /// does not raise `ShipAlreadyInWarp` when client `_destiny.so` exits `DSTBALL_WARP`
 /// slightly ahead of the server's 1 Hz `WarpPhase::Decelerating` dropout (`#1439`).
-pub(crate) const WARP_EXIT_APPROACH_HORIZON_SECS: f64 = 4.0;
+pub(crate) use crate::router::binding::binding_helpers::{
+    warp_phase_context_for_ball, warp_phase_of_mode,
+};
 
 /// Server-side execution decision produced by evaluating [`eve_proto::WARP_COMMAND_PHASE_TABLE`] (`#1454`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -767,46 +763,6 @@ pub(crate) enum WarpCommandCheck {
     NoopSuccess,
     /// Deferred onto `SystemActor` to run atomically on the tick warp finishes (`#1207`).
     DeferredUntilWarpEnd,
-}
-
-/// Extracts [`WarpPhaseKind`] from a [`MovementMode`], returning `None` for non-warp modes.
-pub(crate) const fn warp_phase_of_mode(mode: &MovementMode) -> Option<WarpPhaseKind> {
-    match mode {
-        MovementMode::Warp { phase, .. } => Some(warp_phase_kind(*phase)),
-        _ => None,
-    }
-}
-
-/// Builds a full [`WarpPhaseToleranceContext`] from a live [`eve_destiny::Ball`] snapshot (`#1454`).
-pub(crate) fn warp_phase_context_for_ball(
-    ball: &eve_destiny::Ball,
-    within_align_entry_1_tick: bool,
-    target_at_warp_destination: bool,
-    ship_within_target_perimeter: bool,
-    speed_fraction_nonzero: bool,
-) -> WarpPhaseToleranceContext {
-    let phase = warp_phase_of_mode(&ball.mode);
-    let (within_warp_exit_1_tick, within_warp_exit_decel_lead) =
-        if phase == Some(WarpPhaseKind::Decelerating) {
-            (
-                eve_destiny::physics::is_warp_finishing_within_1s(ball),
-                eve_destiny::physics::is_warp_finishing_within(
-                    ball,
-                    WARP_EXIT_APPROACH_HORIZON_SECS,
-                ),
-            )
-        } else {
-            (false, false)
-        };
-    WarpPhaseToleranceContext {
-        phase,
-        within_align_entry_1_tick,
-        within_warp_exit_1_tick,
-        within_warp_exit_decel_lead,
-        target_at_warp_destination,
-        ship_within_target_perimeter,
-        speed_fraction_nonzero,
-    }
 }
 
 /// Maps a raw `SystemActor` / `Ballpark` warp error string through [`eve_proto::WARP_COMMAND_PHASE_TABLE`].

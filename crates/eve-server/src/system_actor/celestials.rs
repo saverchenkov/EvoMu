@@ -1518,7 +1518,7 @@ impl SystemHandle {
         if let Some(ref entries) = output.condition_checkpoint {
             if !entries.is_empty() && !worker_alive {
                 if let Some(ref db) = self.fighter_ctx.db_opt {
-                    let _ = crate::sp6_lifecycle::apply_condition_checkpoint_for_system_in_db(
+                    let _ = super::post_unlock::ship_condition_checkpoints::apply_condition_checkpoint_for_system_in_db(
                         db,
                         self.solar_system_id,
                         entries,
