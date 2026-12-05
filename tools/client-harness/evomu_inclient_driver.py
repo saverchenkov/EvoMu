@@ -3337,7 +3337,11 @@ def _skill_queue_contains(queue_rep, target_skill_id):
             if not isinstance(row[0], bool) and isinstance(row[0], _INT_TYPES) and int(row[0]) == target:
                 return True
         else:
-            tid = _get_field(row, "skillTypeID", _get_field(row, "typeID", None))
+            tid = _get_field(
+                row,
+                "trainingTypeID",
+                _get_field(row, "skillTypeID", _get_field(row, "typeID", None)),
+            )
             if tid is not None and not isinstance(tid, bool) and int(tid) == target:
                 return True
     return False

@@ -1241,7 +1241,7 @@ def _wait_warp_fx_settled(sm, timeout_sec=4.0, min_finished=0, allow_time_contro
     _sleep_ms(150)
 
 
-def _warp_full(sm, b_obj, tid, stuff_type="item", distance=0.0, ipc=None):
+def _warp_full(sm, b_obj, tid, stuff_type="item", distance=0.0, ipc=None, allow_time_control=True):
     _ensure_warp_signal_tracker(sm)
     for _ in range(4):
         _try_slash(sm, "/heal", ipc=ipc)
@@ -1252,15 +1252,35 @@ def _warp_full(sm, b_obj, tid, stuff_type="item", distance=0.0, ipc=None):
             if "WarpDistanceTooShort" in msg or "WarpTooShort" in msg:
                 break
             if "ShipInWarp" in msg or "ShipAlreadyInWarp" in msg:
-                adv_ok = bool(_advance_clock(sm, ipc, 120, raise_on_error=False))
+                adv_ok = bool(
+                    allow_time_control
+                    and _advance_clock(
+                        sm, ipc, 120, allow_time_control=True, raise_on_error=False
+                    )
+                )
                 _sleep_sim_ms(400)
-                _wait_warp_fx_settled(sm, timeout_sec=(4.0 if adv_ok else 35.0), allow_time_control=bool(adv_ok), ipc=ipc)
+                _wait_warp_fx_settled(
+                    sm,
+                    timeout_sec=(4.0 if adv_ok else 35.0),
+                    allow_time_control=bool(adv_ok),
+                    ipc=ipc,
+                )
                 continue
             raise
         _sleep_ms(30)
-        adv_ok = bool(_advance_clock(sm, ipc, 240, raise_on_error=False))
+        adv_ok = bool(
+            allow_time_control
+            and _advance_clock(
+                sm, ipc, 240, allow_time_control=True, raise_on_error=False
+            )
+        )
         _sleep_sim_ms(400)
-        _wait_warp_fx_settled(sm, timeout_sec=(4.0 if adv_ok else 35.0), allow_time_control=bool(adv_ok), ipc=ipc)
+        _wait_warp_fx_settled(
+            sm,
+            timeout_sec=(4.0 if adv_ok else 35.0),
+            allow_time_control=bool(adv_ok),
+            ipc=ipc,
+        )
         break
     _wait_view_settled(sm)
 

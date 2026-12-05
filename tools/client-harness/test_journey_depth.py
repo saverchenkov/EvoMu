@@ -454,7 +454,17 @@ class MiningAndDowntimeDepthTests(_BaseDepthTest):
             return True
 
         bound_skill = types.SimpleNamespace(
-            SaveSkillQueue=lambda q: world["queue"].__setitem__(slice(None), list(q)) or True,
+            SaveSkillQueue=lambda q: world["queue"].__setitem__(
+                slice(None),
+                [
+                    types.SimpleNamespace(
+                        trainingTypeID=int(entry[0]),
+                        trainingToLevel=int(entry[1]),
+                        queuePosition=idx,
+                    )
+                    for idx, entry in enumerate(q)
+                ],
+            ) or True,
             GetSkillQueue=lambda: list(world["queue"]),
         )
         sm = _SimpleSM(
@@ -2044,8 +2054,9 @@ class LiveBenchmarkFiveFixesTests(_BaseDepthTest):
         bp4.add_entity(60003760, (0.0, 0.0, 0.0), radius=1000.0)
         warped_to = []
 
-        def fake_warp4(_sm, _b, dest_id, **_kw):
-            warped_to.append(dest_id)
+        # BF-R3-01: match _warp_full's exact signature (no **_kw) so unexpected kwargs fail loudly.
+        def fake_warp4(_sm, _b, dest_id, stuff_type="item", distance=0.0, ipc=None, allow_time_control=True):
+            warped_to.append((dest_id, stuff_type, distance, allow_time_control))
             bp4.move_ship((1500.0, 0.0, 0.0))
 
         def far_dock(st_id):
@@ -2064,8 +2075,65 @@ class LiveBenchmarkFiveFixesTests(_BaseDepthTest):
              mock.patch.object(hlp, "_wait_view_settled", lambda *_a, **_kw: None), \
              mock.patch.object(hlp, "_ensure_view", lambda *_a, **_kw: None):
             hlp._dock_station(sm4, 60003760, ipc=_FakeIPC())
-        self.assertEqual(warped_to, [60003760])
+        self.assertEqual(warped_to, [(60003760, "item", 0.0, True)])
         self.assertEqual(sess4.stationid, 60003760)
+
+        # BF-R3-01: Retry-branch warp (>=150 km after DockingApproach) calling REAL hlp._warp_full
+        # with both allow_time_control=True and allow_time_control=False.
+        for allow_tc in (True, False):
+            sess5 = _FakeSession(ship_id=100001, station_id=None, sys_id=30000142)
+            bp5 = _FakeBallpark(100001, ship_pos=(500000.0, 0.0, 0.0))
+            bp5.add_entity(60003760, (0.0, 0.0, 0.0), radius=1000.0)
+            bp_reads = [0]
+            warp_cmds = []
+            adv_calls = []
+            settled_flags = []
+
+            def get_bp5():
+                bp_reads[0] += 1
+                # First read returns None so pre-dock approach is skipped and Dock() hits the L1585 retry warp branch.
+                return None if bp_reads[0] == 1 else bp5
+
+            class _RetryWarpBeyonce(object):
+                def CmdWarpToStuff(self, stuff_type, tid, dist):
+                    warp_cmds.append((stuff_type, tid, dist))
+                    bp5.move_ship((1500.0, 0.0, 0.0))
+
+                def CmdSetSpeedFraction(self, _frac):
+                    return None
+
+                def CmdFollowBall(self, _tid, _d):
+                    return None
+
+            def retry_warp_dock(st_id):
+                if bp5.GetSurfaceDist(100001, st_id) > 2500.0:
+                    raise RuntimeError("UserError('DockingApproach', {})")
+                sess5.stationid = st_id
+                return True
+
+            sm5 = _SimpleSM(
+                {"stationSvc": types.SimpleNamespace(Dock=retry_warp_dock)},
+                local_map={"michelle": types.SimpleNamespace(GetBallpark=get_bp5)},
+            )
+            self._install_env(sess5, sm5)
+            with mock.patch.object(hlp, "_get_beyonce", lambda *_a, **_kw: _RetryWarpBeyonce()), \
+                 mock.patch.object(hlp, "_try_slash", lambda *_a, **_kw: {"ok": True}), \
+                 mock.patch.object(hlp, "_ensure_warp_signal_tracker", lambda *_a, **_kw: None), \
+                 mock.patch.object(hlp, "_advance_clock", lambda _sm, _ipc, secs, **kw: adv_calls.append((secs, kw.get("allow_time_control"))) or True), \
+                 mock.patch.object(hlp, "_wait_warp_fx_settled", lambda _sm, **kw: settled_flags.append(kw.get("allow_time_control"))), \
+                 mock.patch.object(hlp, "_clear_session_timer", lambda *_a, **_kw: True), \
+                 mock.patch.object(hlp, "_wait_session_timer_clear", lambda *_a, **_kw: None), \
+                 mock.patch.object(hlp, "_wait_view_settled", lambda *_a, **_kw: None), \
+                 mock.patch.object(hlp, "_ensure_view", lambda *_a, **_kw: None), \
+                 mock.patch.object(hlp, "_sleep_sim_ms", lambda *_a, **_kw: None):
+                hlp._dock_station(sm5, 60003760, allow_time_control=allow_tc, ipc=_FakeIPC())
+            self.assertEqual(warp_cmds, [("item", 60003760, 0.0)])
+            self.assertEqual(settled_flags, [allow_tc])
+            self.assertEqual(sess5.stationid, 60003760)
+            if allow_tc:
+                self.assertTrue(any(s == 240 for s, _ in adv_calls))
+            else:
+                self.assertEqual(adv_calls, [])
 
     def test_exploration_discovers_live_dat_container_dynamically_and_never_uses_1870014200(self):
         sess = _FakeSession(ship_id=100001, station_id=60003760)
@@ -2729,6 +2797,27 @@ class R1ContractRegressionTests(_BaseDepthTest):
         self.assertEqual([c[0] for c in hangar_adds], [501])
         self.assertEqual((items[501]["locationID"], items[501]["flagID"]), (60003760, 4))
         self.assertEqual((items[502]["locationID"], items[502]["flagID"]), (60003760, 4))
+
+    def test_r3_bf02_skill_queue_contains_matches_training_type_id_and_rejects_unrelated_keys(self):
+        """BF-R3-02: real server skill_queue_rowset emits KeyVal(trainingTypeID=...) (jump_clone_names.rs:1292)."""
+        # Real server KeyVal-style row and dict with trainingTypeID
+        kv_row = types.SimpleNamespace(trainingTypeID=3301, trainingToLevel=1, queuePosition=0)
+        self.assertTrue(drv._skill_queue_contains([kv_row], 3301))
+        self.assertTrue(drv._skill_queue_contains([{"trainingTypeID": 3301, "trainingToLevel": 1}], 3301))
+        self.assertFalse(drv._skill_queue_contains([kv_row], 3302))
+
+        # Backwards-compatible fallback shapes
+        self.assertTrue(drv._skill_queue_contains([{"skillTypeID": 3301}], 3301))
+        self.assertTrue(drv._skill_queue_contains([{"typeID": 3301}], 3301))
+        self.assertTrue(drv._skill_queue_contains([(3301, 1)], 3301))
+
+        # Unrelated keys, booleans, and empty/None queues must be rejected
+        self.assertFalse(drv._skill_queue_contains([{"itemID": 3301}], 3301))
+        self.assertFalse(drv._skill_queue_contains([{"skillID": 3301}], 3301))
+        self.assertFalse(drv._skill_queue_contains([types.SimpleNamespace(otherID=3301)], 3301))
+        self.assertFalse(drv._skill_queue_contains([{"trainingTypeID": True}], 1))
+        self.assertFalse(drv._skill_queue_contains([], 3301))
+        self.assertFalse(drv._skill_queue_contains(None, 3301))
 
 
 if __name__ == "__main__":
