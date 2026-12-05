@@ -1311,4 +1311,96 @@ async fn reconnect_in_space_preserves_disconnect_and_logoff_state_on_wake_failur
     });
 }
 
+#[test]
+fn safe_logoff_blocks_on_active_clone_vat_bay_and_clears_when_expired_or_non_capital() {
+    let make_hull = |type_id: u32, group_id: u32, name: &str| InvType {
+        type_id,
+        group_id,
+        category_id: 6,
+        name: name.into(),
+        mass: 1_000_000.0,
+        volume: 100_000.0,
+        capacity: 0.0,
+        radius: 100.0,
+        base_price: 0.0,
+        published: true,
+        portion_size: 1,
+        market_group_id: None,
+        race_id: None,
+        faction_id: None,
+        variation_parent_type_id: None,
+        description_id: None,
+        icon_id: None,
+        graphic_id: None,
+        sound_id: None,
+        meta_group_id: None,
+        meta_level: None,
+        tech_level: None,
+        default_effect_id: None,
+        description: String::new(),
+        effect_ids: Vec::new(),
+        default_attributes: HashMap::new(),
+    };
+    let mut sde = SdeRegistry::default();
+    sde.types.insert(28_352, make_hull(28_352, 883, "Rorqual"));
+    sde.types.insert(606, make_hull(606, 25, "Velator"));
+    let ctx = ServerContext::with_sde_and_repository(
+        Arc::new(sde),
+        Arc::new(WorldRepository::with_demo_seed()),
+    )
+    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
 
+    let char_id = 90_000_001_i64;
+    let ship_id = 890_992_i64;
+    let mod_id = 890_993_i64;
+    let sys_id = 30_000_142_u32;
+    let now = ctx.now_unix();
+
+    // Active Clone Vat Bay on Rorqual (without inserting `mod_id` into `snap.items`, so
+    // `has_persisted_active_mods` is false and the `active_cvb` check is isolated).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            make_item(ship_id, 28_352, char_id, i64::from(sys_id), InventoryFlag::None, 1),
+        );
+        snap.module_online_states.insert(mod_id, true);
+        snap.module_active_states.insert(mod_id);
+        snap.cluster_and_runtime
+            .clone_vat_bay_state
+            .active_by_ship
+            .insert(ship_id, (mod_id, now + 300));
+    });
+    assert_eq!(
+        safe_logoff_blocking_space_conditions(&ctx, char_id, ship_id, sys_id),
+        vec!["SAFE_LOGOFF_ACTIVE_MODULES"]
+    );
+
+    // Offline Clone Vat Bay must not block safe logoff.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(mod_id, false);
+    });
+    assert!(safe_logoff_blocking_space_conditions(&ctx, char_id, ship_id, sys_id).is_empty());
+
+    // Expired Clone Vat Bay cycle must not block safe logoff.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(mod_id, true);
+        snap.cluster_and_runtime
+            .clone_vat_bay_state
+            .active_by_ship
+            .insert(ship_id, (mod_id, now));
+    });
+    assert!(safe_logoff_blocking_space_conditions(&ctx, char_id, ship_id, sys_id).is_empty());
+
+    // Non-Titan / non-Rorqual hull must not trigger Clone Vat Bay safe-logoff block.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            make_item(ship_id, 606, char_id, i64::from(sys_id), InventoryFlag::None, 1),
+        );
+        snap.cluster_and_runtime
+            .clone_vat_bay_state
+            .active_by_ship
+            .insert(ship_id, (mod_id, now + 300));
+    });
+    assert!(safe_logoff_blocking_space_conditions(&ctx, char_id, ship_id, sys_id).is_empty());
+}
