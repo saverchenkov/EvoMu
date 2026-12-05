@@ -1887,11 +1887,4 @@ pub fn break_courier_plastic_wrap(
     Ok((cid, issuer_id, item_ids))
 }
 
-#[cfg(test)]
-#[path = "fitting_saved_multifit_tests.rs"]
-mod fitting_saved_multifit_tests;
-
-#[path = "fitting_saved_multifit_cov_unit_tests.rs"]
-#[cfg(test)]
-mod fitting_saved_multifit_cov_unit_tests;
 

@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::PyRepTestExt;
-use crate::services::inventory_fitting::fitting_mgr_service::handle_fitting_mgr;
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{auth_session, PyRepTestExt};
+use eve_server::services::inventory_fitting::handle as handle_fitting_mgr;
 use eve_db::{
     CorporationRecord, InventoryFlag, InventoryItemRecord, SavedFittingRecord, VirtualServerClock,
     WorldRepository,
@@ -71,16 +71,12 @@ async fn save_fitting_item_validation_positional_signatures_and_active_ship_extr
     let cid = 90_000_001_i64;
     let corp_id = 98_000_001_i64;
     let ship_id = 100_000_001_i64;
-    let mut sess = SessionState {
-        user_id: Some(1),
-        character_id: Some(cid),
-        corporation_id: Some(corp_id),
-        ship_id: Some(ship_id),
-        ..Default::default()
-    };
+    let mut sess = auth_session(1, cid, corp_id, 0);
+    sess.solar_system_id = None;
+    sess.ship_id = Some(ship_id);
 
     // Unhandled service/method returns None
-    assert!(call_fit(&ctx, &mut sess, "dogmaIM", "GetAllInfo", &[])
+    assert!(call_fit(&ctx, &mut sess, "account", "GetCashBalance", &[])
         .await
         .is_none());
 
@@ -412,13 +408,9 @@ async fn alliance_fittings_community_content_role_update_delete_and_max_cap() {
         );
     });
 
-    let mut sess = SessionState {
-        user_id: Some(cid as u64),
-        character_id: Some(cid),
-        corporation_id: Some(corp_id),
-        alliance_id: Some(alliance_id),
-        ..Default::default()
-    };
+    let mut sess = auth_session(cid as u64, cid, corp_id, 0);
+    sess.solar_system_id = None;
+    sess.alliance_id = Some(alliance_id);
 
     let fit_obj = PyRep::keyval([
         ("name", PyRep::String("Alliance Doctrine".into())),

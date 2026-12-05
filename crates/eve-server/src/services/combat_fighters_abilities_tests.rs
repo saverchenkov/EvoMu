@@ -10,16 +10,6 @@ use glam::DVec3;
 use std::sync::Arc;
 
 #[cfg(test)]
-#[path = "combat_fighters_antifighter_ewar_tests.rs"]
-mod combat_fighters_antifighter_ewar_tests;
-
-#[cfg(test)]
-#[path = "combat_fighters_bomb_tests.rs"]
-mod combat_fighters_bomb_tests;
-#[cfg(test)]
-#[path = "combat_fighters_ewar_tests.rs"]
-mod combat_fighters_ewar_tests;
-#[cfg(test)]
 #[path = "combat_fighters_abilities_edges_tests.rs"]
 mod combat_fighters_abilities_edges_tests;
 

@@ -1,6 +1,8 @@
 //! Unit tests for `fitting_saved_multifit` (`insuranceSvc.GetInsurancePrice`, `insuranceSvc.InsureShip`, `insuranceSvc.GetContractForShip`, `dynamicItemService.GetDynamicItemInfo`, `repackagingSvc.RepackageItems`, `ship.AssembleShip`, `repairSvc.RepairAll`, `invbroker.SetLabel`).
 
-use super::*;
+use eve_sde::attr_ids;
+use eve_server::router::ServerContext;
+use eve_server::services::inventory_fitting::handle as handle_ships_and_services;
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, WorldRepository};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -8,9 +10,6 @@ use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "fitting_saved_multifit_extra_unit_tests.rs"]
-mod extra_unit_tests;
 
 fn shared_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();

@@ -2,49 +2,43 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::agents_missions::*;
-use crate::services::mission_fixture::{self, MissionFixture};
+use eve_server::router::ServerContext;
+use eve_server::services::agents_missions::*;
+use eve_server::services::mission_fixture::{self, MissionFixture};
 use eve_db::WorldRepository;
+use crate::service_test_fixtures::auth_session;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::{AgentInfo, SdeRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "agents_missions_actions_and_completion_unit_tests.rs"]
-mod agents_missions_actions_and_completion_unit_tests;
 
-pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
-pub(super) fn test_ctx() -> ServerContext {
+fn test_ctx() -> ServerContext {
     if let Some(sde) = SHARED_SDE.get() {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),
             Arc::new(WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
-        let ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        let ctx = ServerContext::new().with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
     }
 }
 
-pub(super) fn char_session(char_id: i64, sys_id: Option<u32>, station_id: Option<i64>) -> SessionState {
-    SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(1_000_009),
-        solar_system_id: sys_id,
-        station_id,
-        ship_id: Some(100_000_001),
-        ..Default::default()
-    }
+fn char_session(char_id: i64, sys_id: Option<u32>, station_id: Option<i64>) -> SessionState {
+    let mut s = auth_session(1, char_id, 1_000_009, sys_id.unwrap_or(0));
+    s.solar_system_id = sys_id;
+    s.station_id = station_id;
+    s.ship_id = Some(100_000_001);
+    s
 }
 
-pub(super) async fn call_agent_mgr(
+async fn call_agent_mgr(
     ctx: &ServerContext,
     session: &mut SessionState,
     method: &str,
@@ -56,14 +50,14 @@ pub(super) async fn call_agent_mgr(
         .expect("agentMgr method must be dispatched")
 }
 
-pub(super) fn rowset_rows(rep: &PyRep) -> &[Vec<PyRep>] {
+fn rowset_rows(rep: &PyRep) -> &[Vec<PyRep>] {
     match rep {
         PyRep::Rowset { rows, .. } | PyRep::TupleSet { rows, .. } => rows.as_slice(),
         _ => panic!("expected rowset, got {rep:?}"),
     }
 }
 
-pub(super) fn find_standard_agent(ctx: &ServerContext, level: u8) -> AgentInfo {
+fn find_standard_agent(ctx: &ServerContext, level: u8) -> AgentInfo {
     ctx.sde
         .agents
         .values()
@@ -84,27 +78,7 @@ pub(super) fn find_standard_agent(ctx: &ServerContext, level: u8) -> AgentInfo {
         .expect("SDE must contain standard security agent")
 }
 
-pub(super) fn make_timed_mission(
-    mid: u32,
-    char_id: i64,
-    agent_id: i64,
-    sys_id: u32,
-    state: &str,
-    bm_id: Option<i64>,
-    offer_exp: u64,
-    accept_exp: Option<u64>,
-) -> MissionFixture {
-    MissionFixture::new(char_id, mid, agent_id, sys_id, state)
-        .current_room_id(1)
-        .bookmark_id(bm_id)
-        .offered_at_unix(100)
-        .offer_expiry_unix(offer_exp)
-        .accepted_at_unix(accept_exp.map(|_| 100))
-        .accept_expiry_unix(accept_exp)
-        .offered_level(Some(1))
-}
-
-pub(super) fn make_plain_mission(
+fn make_plain_mission(
     mid: u32,
     char_id: i64,
     agent_id: i64,
@@ -394,7 +368,7 @@ async fn mining_epic_arc_storyline_rnd_colocation_and_remote_branches() {
         // Deposit required ore if any, or check MissionIncomplete (`L1114`) then complete with ore in hangar
         let (ore_tid, req_qty) = ctx.db.with_snapshot(|snap| {
             let meta = mission_fixture::get(snap, char_id, mid).filter(|m| m.has_metadata);
-            let md = crate::services::agents_missions::agents_missions_helpers::resolve_mining_mission_details(&ctx, &ctx.sde.missions[&mid]);
+            let md = eve_server::services::agents_missions::agents_missions_helpers::resolve_mining_mission_details(&ctx, &ctx.sde.missions[&mid]);
             (
                 meta.as_ref().and_then(|mt| mt.required_delivery_type_id).unwrap_or(md.ore_type_id),
                 meta.as_ref().map(|mt| mt.required_delivery_qty).filter(|&q| q > 0).unwrap_or(md.required_units),
@@ -421,10 +395,10 @@ async fn mining_epic_arc_storyline_rnd_colocation_and_remote_branches() {
                 flag: eve_db::InventoryFlag::Hangar, quantity: req_qty.max(10_000) + 50, ..Default::default()
             });
             snap.mission_tally.insert(char_id, 15);
-            crate::services::agents_missions::agents_standings_arcs::save_rnd_research_entries(
+            eve_server::services::agents_missions::agents_standings_arcs::save_rnd_research_entries(
                 snap,
                 char_id,
-                &[crate::services::agents_missions::agents_standings_arcs::RndResearchEntry {
+                &[eve_server::services::agents_missions::agents_standings_arcs::RndResearchEntry {
                     agent_id: min_ag.agent_id,
                     research_type_id: 11433,
                     points_per_day: 50.0,
@@ -456,7 +430,7 @@ async fn mining_epic_arc_storyline_rnd_colocation_and_remote_branches() {
             if let Some(emid) = emid {
                 let _ = call_agent_mgr(&ctx, &mut es, "DoAction", &[PyRep::Integer(3), PyRep::Integer(ep_ag.agent_id), PyRep::Integer(emid as i64)], &kw).await;
                 let _ = call_agent_mgr(&ctx, &mut es, "DoAction", &[PyRep::Integer(6), PyRep::Integer(ep_ag.agent_id), PyRep::Integer(emid as i64)], &kw).await;
-                assert!(ctx.db.with_snapshot(|s| mission_fixture::get(s, char_id, emid).is_none() || !crate::services::agents_missions::agents_standings_arcs::load_epic_arc_states(s, char_id).is_empty()));
+                assert!(ctx.db.with_snapshot(|s| mission_fixture::get(s, char_id, emid).is_none() || !eve_server::services::agents_missions::agents_standings_arcs::load_epic_arc_states(s, char_id).is_empty()));
             }
         }
     }
@@ -591,8 +565,8 @@ async fn agents_missions_in_space_rnd_epic_arc_trade_heraldry_and_respawn_branch
             let ch = snap.characters.get_mut(&char_id).unwrap();
             ch.solar_system_id = r_sys;
             ch.station_id = Some(r_st);
-            crate::services::agents_missions::agents_standings_arcs::save_rnd_research_entries(
-                snap, char_id, &[crate::services::agents_missions::agents_standings_arcs::RndResearchEntry {
+            eve_server::services::agents_missions::agents_standings_arcs::save_rnd_research_entries(
+                snap, char_id, &[eve_server::services::agents_missions::agents_standings_arcs::RndResearchEntry {
                     agent_id: rnd_ag.agent_id, research_type_id: 11433, points_per_day: 25.0,
                     initial_points: 5.0, started_unix: ctx.now_unix().saturating_sub(86_400),
                 }],
@@ -633,11 +607,11 @@ async fn agents_missions_in_space_rnd_epic_arc_trade_heraldry_and_respawn_branch
                 ch.solar_system_id = e_sys;
                 ch.station_id = ea_ag.station_id;
                 if idx == 2 {
-                    let mut arcs = crate::services::agents_missions::agents_standings_arcs::load_epic_arc_states(snap, char_id);
+                    let mut arcs = eve_server::services::agents_missions::agents_standings_arcs::load_epic_arc_states(snap, char_id);
                     for a in &mut arcs {
                         a.completed_at_unix = Some(1);
                     }
-                    crate::services::agents_missions::agents_standings_arcs::save_epic_arc_states(snap, char_id, &arcs);
+                    eve_server::services::agents_missions::agents_standings_arcs::save_epic_arc_states(snap, char_id, &arcs);
                 }
                 mission_fixture::insert(
                     snap,
@@ -674,7 +648,7 @@ async fn agents_missions_in_space_rnd_epic_arc_trade_heraldry_and_respawn_branch
         assert!(call_agent_mgr(&ctx, &mut s_j, "GetMissionJournalInfo", &[PyRep::Integer(any_ag.agent_id), PyRep::Integer(m_tmpl.mission_id as i64)], &kw).await.is_ok());
     }
     if let Some(t_tmpl) = trade_tmpl {
-        let td = crate::services::agents_missions::agents_missions_helpers::resolve_trade_mission_details(&ctx, &t_tmpl);
+        let td = eve_server::services::agents_missions::agents_missions_helpers::resolve_trade_mission_details(&ctx, &t_tmpl);
         ctx.db.with_mut_snapshot(|snap| {
             let ch = snap.characters.get_mut(&char_id).unwrap();
             ch.solar_system_id = any_sys;
@@ -837,7 +811,7 @@ async fn agents_missions_targeted_region_closer_space_rnd_mining_coloc_and_respa
             || (!c.contains("kill") && !c.contains("encounter") && !c.contains("trade") && !m.is_courier && !c.contains("courier") && t.contains("ore"))
     }).min_by_key(|m| m.mission_id).cloned() {
         let non23_ag = ctx.sde.agents.values().filter(|a| a.division_id != 23 && a.station_id.is_some() && a.solar_system_id.is_some() && a.agent_type_id == 2).min_by_key(|a| a.agent_id).unwrap().clone();
-        let md = crate::services::agents_missions::agents_missions_helpers::resolve_mining_mission_details(&ctx, &m_tmpl);
+        let md = eve_server::services::agents_missions::agents_missions_helpers::resolve_mining_mission_details(&ctx, &m_tmpl);
         let n_sys = non23_ag.solar_system_id.unwrap();
         let n_st = non23_ag.station_id.unwrap();
         ctx.db.with_mut_snapshot(|snap| {
@@ -877,8 +851,8 @@ async fn agents_missions_targeted_region_closer_space_rnd_mining_coloc_and_respa
             ch.solar_system_id = r_sys;
             ch.station_id = Some(r_st);
             snap.mission_tally.insert(char_id, 15);
-            crate::services::agents_missions::agents_standings_arcs::save_rnd_research_entries(
-                snap, char_id, &[crate::services::agents_missions::agents_standings_arcs::RndResearchEntry {
+            eve_server::services::agents_missions::agents_standings_arcs::save_rnd_research_entries(
+                snap, char_id, &[eve_server::services::agents_missions::agents_standings_arcs::RndResearchEntry {
                     agent_id: rnd_ag.agent_id, research_type_id: 11433, points_per_day: 25.0,
                     initial_points: 5.0, started_unix: ctx.now_unix().saturating_sub(86_400),
                 }],
@@ -971,10 +945,10 @@ async fn agents_missions_push_over_90_regions() {
         assert_eq!(call_agent_mgr(&ctx, &mut s, "DoAction", &[PyRep::Integer(2), PyRep::Integer(fw_ag.agent_id)], &kw).await.unwrap_err().code, "NotEnlistedInMilitia");
     }
     if let Some(ea_ag) = ctx.sde.agents.values().filter(|a| a.agent_type_id == 10 && a.solar_system_id.is_some()).min_by_key(|a| a.agent_id).cloned() {
-        let (arc_id, _) = crate::services::agents_missions::agents_standings_arcs::resolve_epic_arc_id_for_agent(&ctx, ea_ag.agent_id);
+        let (arc_id, _) = eve_server::services::agents_missions::agents_standings_arcs::resolve_epic_arc_id_for_agent(&ctx, ea_ag.agent_id);
         ctx.db.with_mut_snapshot(|snap| {
-            crate::services::agents_missions::agents_standings_arcs::save_epic_arc_states(
-                snap, char_id, &[crate::services::agents_missions::agents_standings_arcs::EpicArcStateEntry {
+            eve_server::services::agents_missions::agents_standings_arcs::save_epic_arc_states(
+                snap, char_id, &[eve_server::services::agents_missions::agents_standings_arcs::EpicArcStateEntry {
                     epic_arc_id: arc_id, agent_id: ea_ag.agent_id, faction_id: 500_001, chapter: 3,
                     completed_missions: vec![], chosen_branch: None,
                     completed_at_unix: Some(1), cooldown_until_unix: Some(ctx.now_unix() + 10_000),
@@ -1020,7 +994,7 @@ async fn agents_missions_push_over_90_regions() {
         let mut s = char_session(char_id, dc_ag.solar_system_id, dc_ag.station_id);
         let _ = call_agent_mgr(&ctx, &mut s, "DoAction", &[PyRep::Integer(2), PyRep::Integer(dc_ag.agent_id)], &kw).await;
     }
-    if let Some(para_ag) = ctx.sde.agents.values().filter(|a| a.corporation_id == crate::services::quasar_fleet_navigation_services::PARAGON_CORP_ID && a.solar_system_id.is_some()).min_by_key(|a| a.agent_id).cloned() {
+    if let Some(para_ag) = ctx.sde.agents.values().filter(|a| a.corporation_id == eve_server::services::quasar_fleet_navigation_services::PARAGON_CORP_ID && a.solar_system_id.is_some()).min_by_key(|a| a.agent_id).cloned() {
         let p_sys = para_ag.solar_system_id.unwrap();
         let pmid = sorted_mids[4];
         ctx.db.with_mut_snapshot(|snap| {
@@ -1074,7 +1048,7 @@ async fn agents_missions_push_over_90_regions() {
                 ch.solar_system_id = e_sys;
                 ch.station_id = ea_ag.station_id;
                 if idx == 0 {
-                    crate::services::agents_missions::agents_standings_arcs::save_epic_arc_states(snap, char_id, &[]);
+                    eve_server::services::agents_missions::agents_standings_arcs::save_epic_arc_states(snap, char_id, &[]);
                 }
                 mission_fixture::insert(
                     snap,

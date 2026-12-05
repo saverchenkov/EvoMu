@@ -18,9 +18,6 @@ use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "fitting_containers_trash_and_kills_unit_tests.rs"]
-mod fitting_containers_trash_and_kills_unit_tests;
 
 pub(super) fn shared_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();

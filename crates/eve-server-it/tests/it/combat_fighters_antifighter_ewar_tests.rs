@@ -1,10 +1,15 @@
 //! Semantic unit tests split from `combat_fighters_abilities_tests`.
 
-use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
+use crate::combat_fighters_abilities_edges_b4_tests::{
+    handle_activate_fighter_ability_slots, handle_deactivate_fighter_ability_slots,
+    make_ability_test_ctx, py_key, spawn_fighter_and_ship, squad_record,
+};
+use eve_proto::PyRep;
+use eve_server::services::combat_crimewatch::SafetyLevel;
+use crate::service_test_fixtures::{
     make_fighter_ctx_and_session, make_fighter_item,
 };
-use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
+use eve_server::services::fighter_test_helpers;
 use eve_db::InventoryFlag;
 use eve_destiny::{Ball, CombatState, MovementMode, TargetLock};
 use glam::DVec3;
@@ -270,7 +275,7 @@ async fn fighter_abilities_damage_antifighter_ewar_and_deactivation() {
     }
 
     // Green safety in highsec blocks illegal aggression
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Green);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Green);
     let err = handle_activate_fighter_ability_slots(
         &ctx,
         &mut session,
@@ -282,7 +287,7 @@ async fn fighter_abilities_damage_antifighter_ewar_and_deactivation() {
     assert_eq!(err.code, "CantDoInCurrentSafetyLevel");
 
     // Set Red safety and fire Anti-Fighter Missile Volley (slot 2 -> ability 16) at ship vs at fighter
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
     let before_ship_shield = sys.get_combat_state(enemy_ship_id).await.unwrap().unwrap().shield_hp;
     let res = handle_activate_fighter_ability_slots(
         &ctx,

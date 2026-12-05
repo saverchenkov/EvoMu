@@ -2,9 +2,76 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_item;
-use crate::services::npc_runtime_test_helpers::{
+use crate::service_test_fixtures::{make_fighter_ctx_and_session, make_fighter_type};
+use eve_destiny::{Ball, CombatState, MovementMode};
+use eve_machonet::SessionState;
+use eve_server::router::ServerContext;
+use eve_server::services::combat_crimewatch::*;
+use std::sync::Arc;
+
+fn py_val<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
+    match rep {
+        PyRep::Dict(entries) => entries
+            .iter()
+            .find(|(k, _)| matches!(k, PyRep::String(s) if s == key))
+            .map(|(_, v)| v),
+        PyRep::KeyVal(entries) => entries.get(key),
+        _ => None,
+    }
+}
+
+async fn spawn_ball_with_hp(
+    ctx: &ServerContext,
+    sys_id: u32,
+    id: i64,
+    type_id: u32,
+    pos: DVec3,
+    shield: f64,
+    armor: f64,
+    hull: f64,
+    cap: f64,
+) {
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id, type_id, position: pos, velocity: DVec3::ZERO, max_velocity: 250.0,
+                inertia: 1.0, mass: 1_000_000.0, radius: 40.0, speed_fraction: 0.0, mode: MovementMode::Stop,
+            },
+            CombatState {
+                shield_hp: shield, max_shield_hp: shield.max(100.0),
+                armor_hp: armor, max_armor_hp: armor.max(100.0),
+                structure_hp: hull, max_structure_hp: hull.max(100.0),
+                capacitor: cap, max_capacitor: cap.max(100.0),
+                signature_radius: 120.0, base_signature_radius: Some(120.0),
+                ..CombatState::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+fn setup_aoe_extra_ctx() -> (ServerContext, SessionState, i64, i64, u32) {
+    let (mut ctx, session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let mut sde = (*ctx.sde).clone();
+    sde.types.insert(587, make_fighter_type(587, 25, 6, 10_000.0, vec![(263, 500.0), (265, 500.0), (9, 500.0)]));
+    sde.types.insert(670, make_fighter_type(670, 29, 6, 500.0, vec![(9, 400.0)]));
+    sde.types.insert(26_470, make_fighter_type(26_470, 186, 2, 100.0, vec![]));
+    sde.types.insert(950_001, make_fighter_type(950_001, 550, 11, 5_000.0, vec![(481, 10_000.0)]));
+    sde.types.insert(35_832, make_fighter_type(35_832, 1657, 65, 100_000.0, vec![]));
+    sde.types.insert(2_410, make_fighter_type(2_410, 509, 7, 5.0, vec![(51, 3_000.0)]));
+    sde.types.insert(209, make_fighter_type(209, 384, 8, 0.015, vec![(37, 2_000.0), (281, 6_000.0), (9, 75.0), (653, 170.0), (654, 40.0), (1353, 0.604)]));
+    sde.types.insert(12_219, make_fighter_type(12_219, 72, 7, 5.0, vec![(99, 5_000.0), (114, 62.5), (116, 62.5), (117, 62.5), (118, 62.5), (6, 30.0)]));
+    sde.types.insert(27_912, make_fighter_type(27_912, 862, 7, 10.0, vec![(281, 3_000.0), (37, 2_000.0)]));
+    sde.types.insert(27_916, make_fighter_type(27_916, 90, 8, 75.0, vec![(281, 3_000.0), (37, 2_000.0), (99, 15_000.0), (654, 400.0), (118, 6_400.0)]));
+    sde.types.insert(1_599, make_fighter_type(1_599, 512, 7, 5.0, vec![]));
+    sde.types.insert(267, make_fighter_type(267, 88, 8, 0.015, vec![]));
+    sde.types.insert(2_488, make_fighter_type(2_488, 100, 18, 5.0, vec![]));
+    ctx.sde = Arc::new(sde);
+    (ctx, session, char_id, ship_id, sys_id)
+}
+use crate::service_test_fixtures::make_fighter_item;
+use eve_server::services::npc_runtime_test_helpers::{
     seed_assist_log, seed_self_destruct,
 };
 use eve_db::InventoryFlag;
@@ -219,7 +286,7 @@ async fn smartbomb_partial_missile_drone_pod_and_defender_auto_target_branches()
         }
     });
 
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
     sys_handle
         .upsert_in_flight_missile(InFlightMissileState {
             missile_ball_id: tough_mid,
@@ -251,7 +318,7 @@ async fn smartbomb_partial_missile_drone_pod_and_defender_auto_target_branches()
         })
         .await
         .unwrap();
-    crate::services::drone_test_helpers::seed_active_drone(
+    eve_server::services::drone_test_helpers::seed_active_drone(
         &ctx,
         DroneSpaceState {
             ball_id: drone_id,

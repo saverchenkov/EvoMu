@@ -1139,6 +1139,4 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("bountyProxy", "ClearBounty", RpcDispatchHandler::SyncNoKwargs(handle_bounty_proxy)),
 ];
 
-#[cfg(test)]
-#[path = "crimewatch_bounty_tests.rs"] mod crimewatch_bounty_tests;
 

@@ -1,14 +1,37 @@
 //! Comprehensive unit tests covering edge cases for `services::fitting_insurance_repair`.
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::station_structure::structure_upwell_ops::{
+use eve_proto::BridgeRpcError;
+use eve_sde::attr_ids;
+
+async fn handle_insure_ship(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    eve_server::services::inventory_fitting::handle(ctx, session, None, "insuranceSvc", "InsureShip", args, kwargs)
+        .await
+        .expect("insuranceSvc.InsureShip handled")
+}
+
+async fn handle_repair_all(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, BridgeRpcError> {
+    eve_server::services::inventory_fitting::handle(ctx, session, None, "repairSvc", "RepairAll", args, &HashMap::new())
+        .await
+        .expect("repairSvc.RepairAll handled")
+}
+use eve_server::router::ServerContext;
+use eve_server::services::station_structure::structure_upwell_ops::{
     save_ext_state, AccessGroupRecord, StructureAccessProfile, StructureExtendedState,
 };
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, UpwellStructureRecord, WorldRepository,
 };
 use eve_destiny::{Ball, MovementMode};
+use crate::service_test_fixtures::auth_session;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_sde::SdeRegistry;
@@ -24,9 +47,9 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
-        let ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        let ctx = ServerContext::new().with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
     }
@@ -37,25 +60,22 @@ fn find_station_with_service(sde: &SdeRegistry, svc_id: i64, want: bool) -> i64 
         .keys()
         .copied()
         .find(|&sid| {
-            crate::services::station_structure::npc_station_offers_service(sde, sid, svc_id)
+            eve_server::services::station_structure::npc_station_offers_service(sde, sid, svc_id)
                 == want
         })
         .unwrap_or(60_003_760)
 }
 
 fn make_session(char_id: i64, corp_id: i64, ship_id: Option<i64>, station_id: Option<i64>) -> SessionState {
-    SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        ship_id,
-        station_id,
-        ..Default::default()
-    }
+    let mut s = auth_session(1, char_id, corp_id, 0);
+    s.solar_system_id = None;
+    s.ship_id = ship_id;
+    s.station_id = station_id;
+    s
 }
 
-#[test]
-fn insure_ship_validation_error_paths_and_success_flows() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn insure_ship_validation_error_paths_and_success_flows() {
     let ctx = test_ctx();
     let char_id = 90_000_001;
     let corp_id = 98_000_001;
@@ -66,12 +86,12 @@ fn insure_ship_validation_error_paths_and_success_flows() {
 
     // 1. Unauthenticated -> error
     let mut bad_sess = SessionState::default();
-    assert!(handle_insure_ship(&ctx, &mut bad_sess, &[], &kwargs).is_err());
+    assert!(handle_insure_ship(&ctx, &mut bad_sess, &[], &kwargs).await.is_err());
 
     // 2. No active ship & no arg0 -> NoActiveShip
     let mut sess = make_session(char_id, corp_id, None, Some(station_ok));
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[], &kwargs).await
             .unwrap_err()
             .code,
         "NoActiveShip"
@@ -80,7 +100,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
     // 3. Missing arg1 -> InsureShipInvalidCost
     sess.ship_id = Some(ship_id);
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(ship_id)], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(ship_id)], &kwargs).await
             .unwrap_err()
             .code,
         "InsureShipInvalidCost"
@@ -94,7 +114,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
             &mut sess,
             &[PyRep::Integer(ship_id), PyRep::Real(1.0)],
             &kwargs
-        )
+        ).await
         .unwrap_err()
         .code,
         "StationServiceUnavailable"
@@ -109,7 +129,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
             &mut sess,
             &[PyRep::Integer(ship_id), PyRep::Real(1.0)],
             &kwargs
-        )
+        ).await
         .unwrap_err()
         .code,
         "NotDocked"
@@ -123,20 +143,20 @@ fn insure_ship_validation_error_paths_and_success_flows() {
             &mut sess,
             &[PyRep::Integer(ship_id), PyRep::Real(1.0)],
             &kwargs
-        )
+        ).await
         .unwrap_err()
         .code,
         "StationServiceUnavailable"
     );
     sess.station_id = Some(station_no_ins);
-    if !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_no_ins, 21) {
+    if !eve_server::services::station_structure::npc_station_offers_service(&ctx.sde, station_no_ins, 21) {
         assert_eq!(
             handle_insure_ship(
                 &ctx,
                 &mut sess,
                 &[PyRep::Integer(ship_id), PyRep::Real(1.0)],
                 &kwargs
-            )
+            ).await
             .unwrap_err()
             .code,
             "StationServiceUnavailable"
@@ -152,7 +172,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
             &mut sess,
             &[PyRep::Integer(999_777_666), PyRep::Real(1.0)],
             &kwargs
-        )
+        ).await
         .unwrap_err()
         .code,
         "ShipNotFound"
@@ -249,31 +269,31 @@ fn insure_ship_validation_error_paths_and_success_flows() {
     });
 
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(non_ship_id), PyRep::Real(1.0)], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(non_ship_id), PyRep::Real(1.0)], &kwargs).await
             .unwrap_err()
             .code,
         "InsureShipFailed"
     );
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(unpackaged_ship), PyRep::Real(1.0)], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(unpackaged_ship), PyRep::Real(1.0)], &kwargs).await
             .unwrap_err()
             .code,
         "InsureShipNotAssembled"
     );
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(impounded_ship), PyRep::Real(1.0)], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(impounded_ship), PyRep::Real(1.0)], &kwargs).await
             .unwrap_err()
             .code,
         "ShipNotInsureable"
     );
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(away_ship), PyRep::Real(1.0)], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(away_ship), PyRep::Real(1.0)], &kwargs).await
             .unwrap_err()
             .code,
         "ShipNotAtStation"
     );
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(other_owner_ship), PyRep::Real(1.0)], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(other_owner_ship), PyRep::Real(1.0)], &kwargs).await
             .unwrap_err()
             .code,
         "OwnershipViolation"
@@ -281,13 +301,13 @@ fn insure_ship_validation_error_paths_and_success_flows() {
 
     // 9. Cost <= 0.0 and invalid >1.0 cost -> InsureShipInvalidCost
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Real(0.0)], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Real(0.0)], &kwargs).await
             .unwrap_err()
             .code,
         "InsureShipInvalidCost"
     );
     assert_eq!(
-        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Real(123_456_789.0)], &kwargs)
+        handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Real(123_456_789.0)], &kwargs).await
             .unwrap_err()
             .code,
         "InsureShipInvalidCost"
@@ -299,7 +319,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
         &mut sess,
         &[PyRep::Integer(ship_id), PyRep::Real(1.0)],
         &kwargs,
-    )
+    ).await
     .unwrap();
     let cost_isk = ok.dict_get("costISK").and_then(|v| v.as_f64()).unwrap();
     assert_eq!(ok.dict_get("levelName").and_then(|v| v.as_str()), Some("Platinum"));
@@ -311,7 +331,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
             &mut sess,
             &[PyRep::Integer(ship_id), PyRep::Real(0.8)],
             &kwargs
-        )
+        ).await
         .unwrap_err()
         .code,
         "InsureShipFailedSingleContract"
@@ -325,7 +345,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
         &mut sess,
         &[PyRep::Integer(ship_id), PyRep::Real(cost_isk)],
         &kw_void,
-    )
+    ).await
     .unwrap();
     assert_eq!(ok2.dict_get("shipID").and_then(|v| v.as_i64()), Some(ship_id));
 
@@ -353,7 +373,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
             &mut sess,
             &[PyRep::Integer(broke_ship), PyRep::Real(1.0)],
             &kwargs
-        )
+        ).await
         .unwrap_err()
         .code,
         "InsufficientFunds"
@@ -415,7 +435,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
         &mut sess,
         &[PyRep::Integer(corp_ship_id), PyRep::Real(0.5), PyRep::Bool(true), PyRep::Bool(false)],
         &kwargs,
-    )
+    ).await
     .unwrap();
     assert_eq!(corp_ok1.dict_get("levelName").and_then(|v| v.as_str()), Some("Basic"));
 
@@ -426,7 +446,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
         &mut sess,
         &[PyRep::Integer(corp_ship_id), PyRep::Real(0.7), PyRep::Bool(true), PyRep::Bool(true)],
         &kwargs,
-    )
+    ).await
     .unwrap();
     assert_eq!(corp_ok2.dict_get("levelName").and_then(|v| v.as_str()), Some("Bronze"));
 
@@ -444,7 +464,7 @@ fn insure_ship_validation_error_paths_and_success_flows() {
             &mut sess,
             &[PyRep::Integer(corp_ship_id), PyRep::Real(0.9), PyRep::Bool(true), PyRep::Bool(true)],
             &kwargs
-        )
+        ).await
         .unwrap_err()
         .code,
         "InsufficientFunds"
@@ -463,13 +483,13 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
 
     // 1. NotDocked -> NotDocked
     let mut sess = make_session(char_id, corp_id, Some(ship_id), None);
-    assert_eq!(handle_repair_all(&ctx, &mut sess, &[]).unwrap_err().code, "NotDocked");
+    assert_eq!(handle_repair_all(&ctx, &mut sess, &[]).await.unwrap_err().code, "NotDocked");
 
     // 2. Station without repair service -> StationServiceUnavailable
-    if !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_no_rep, 13) {
+    if !eve_server::services::station_structure::npc_station_offers_service(&ctx.sde, station_no_rep, 13) {
         sess.station_id = Some(station_no_rep);
         assert_eq!(
-            handle_repair_all(&ctx, &mut sess, &[]).unwrap_err().code,
+            handle_repair_all(&ctx, &mut sess, &[]).await.unwrap_err().code,
             "StationServiceUnavailable"
         );
     }
@@ -477,7 +497,7 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
     // 3. NoActiveShip -> NoActiveShip
     sess.station_id = Some(station_ok);
     sess.ship_id = None;
-    assert_eq!(handle_repair_all(&ctx, &mut sess, &[]).unwrap_err().code, "NoActiveShip");
+    assert_eq!(handle_repair_all(&ctx, &mut sess, &[]).await.unwrap_err().code, "NoActiveShip");
     sess.ship_id = Some(ship_id);
 
     // 4. Explicit item errors: ItemNotFound, ItemOwnershipViolation, ItemNotAtStation
@@ -543,19 +563,19 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
     });
 
     assert_eq!(
-        handle_repair_all(&ctx, &mut sess, &[PyRep::Integer(999_888_777)])
+        handle_repair_all(&ctx, &mut sess, &[PyRep::Integer(999_888_777)]).await
             .unwrap_err()
             .code,
         "ItemNotFound"
     );
     assert_eq!(
-        handle_repair_all(&ctx, &mut sess, &[PyRep::List(vec![PyRep::Integer(foreign_item)])])
+        handle_repair_all(&ctx, &mut sess, &[PyRep::List(vec![PyRep::Integer(foreign_item)])]).await
             .unwrap_err()
             .code,
         "ItemOwnershipViolation"
     );
     assert_eq!(
-        handle_repair_all(&ctx, &mut sess, &[PyRep::Tuple(vec![PyRep::Integer(away_item)])])
+        handle_repair_all(&ctx, &mut sess, &[PyRep::Tuple(vec![PyRep::Integer(away_item)])]).await
             .unwrap_err()
             .code,
         "ItemNotAtStation"
@@ -590,18 +610,18 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
     );
 
     // Repair at NPC station with integer arg (mod_id)
-    let rep = handle_repair_all(&ctx, &mut sess, &[PyRep::Integer(mod_id)]).unwrap();
+    let rep = handle_repair_all(&ctx, &mut sess, &[PyRep::Integer(mod_id)]).await.unwrap();
     assert_eq!(rep.dict_get("repaired").and_then(|v| v.as_bool()), Some(true));
     assert!(rep.dict_get("repairedModuleHP").and_then(|v| v.as_f64()).unwrap() > 0.0);
     assert!(rep.dict_get("repairCostISK").and_then(|v| v.as_f64()).unwrap() > 0.0);
 
     // Repair everything at NPC station (repairs remaining ship armor+hull damage from live_cs)
-    let rep_all = handle_repair_all(&ctx, &mut sess, &[]).unwrap();
+    let rep_all = handle_repair_all(&ctx, &mut sess, &[]).await.unwrap();
     assert_eq!(rep_all.dict_get("repairCostISK").and_then(|v| v.as_f64()), Some(35_000.0));
 
     // Undock/remove ball so live_cs no longer reports pre-dock ballpark deficit; undamaged -> 0.0
     let _ = sys.remove_ball(ship_id).await;
-    let rep_clean = handle_repair_all(&ctx, &mut sess, &[]).unwrap();
+    let rep_clean = handle_repair_all(&ctx, &mut sess, &[]).await.unwrap();
     assert_eq!(rep_clean.dict_get("repairCostISK").and_then(|v| v.as_f64()), Some(0.0));
 
     // 6. Upwell structure repair: StructureNotFound, NotOperational, QuantumCoreRequired, Abandoned, ACL denied, Success with tax!
@@ -611,7 +631,7 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
 
     // StructureNotFound
     assert_eq!(
-        handle_repair_all(&ctx, &mut sess, &[]).unwrap_err().code,
+        handle_repair_all(&ctx, &mut sess, &[]).await.unwrap_err().code,
         "StructureNotFound"
     );
 
@@ -633,7 +653,7 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
         );
     });
     assert_eq!(
-        handle_repair_all(&ctx, &mut sess, &[]).unwrap_err().code,
+        handle_repair_all(&ctx, &mut sess, &[]).await.unwrap_err().code,
         "StructureNotOperational"
     );
 
@@ -642,7 +662,7 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
         snap.structures.get_mut(&upwell_id).unwrap().state = "Online".into();
     });
     assert_eq!(
-        handle_repair_all(&ctx, &mut sess, &[]).unwrap_err().code,
+        handle_repair_all(&ctx, &mut sess, &[]).await.unwrap_err().code,
         "QuantumCoreRequired"
     );
 
@@ -667,7 +687,7 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
         save_ext_state(snap, &ext);
     });
     assert_eq!(
-        handle_repair_all(&ctx, &mut sess, &[]).unwrap_err().code,
+        handle_repair_all(&ctx, &mut sess, &[]).await.unwrap_err().code,
         "StructureRepairAccessDenied"
     );
 
@@ -690,7 +710,7 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
     let uid = ctx.db.with_snapshot(|s| s.characters.get(&char_id).map_or(1, |c| c.user_id));
     let _ = ctx.db.acquire_online_lock(uid, 1, Some(char_id), false, ctx.now_unix());
     let _ = ctx.drain_notifications_for_char(char_id);
-    let upwell_rep = handle_repair_all(&ctx, &mut sess, &[]).unwrap();
+    let upwell_rep = handle_repair_all(&ctx, &mut sess, &[]).await.unwrap();
     assert_eq!(upwell_rep.dict_get("repaired").and_then(|v| v.as_bool()), Some(true));
     assert!(upwell_rep.dict_get("repairCostISK").and_then(|v| v.as_f64()).unwrap() > 0.0);
     let rep_notes = ctx.drain_notifications_for_char(char_id);
@@ -704,7 +724,7 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
     assert!((acct_note.args[2].as_f64().unwrap() - expected_bal).abs() < 1e-6);
 
     // Zero-cost RepairAll does not emit OnAccountChange
-    let zero_rep = handle_repair_all(&ctx, &mut sess, &[]).unwrap();
+    let zero_rep = handle_repair_all(&ctx, &mut sess, &[]).await.unwrap();
     assert_eq!(zero_rep.dict_get("repaired").and_then(|v| v.as_bool()), Some(true));
     assert!(ctx.drain_notifications_for_char(char_id).iter().all(|n| n.event != "OnAccountChange"));
 
@@ -718,13 +738,13 @@ async fn repair_all_npc_station_and_upwell_structure_paths() {
             .insert(attr_ids::ARMOR_DAMAGE, 50.0);
     });
     assert_eq!(
-        handle_repair_all(&ctx, &mut sess, &[]).unwrap_err().code,
+        handle_repair_all(&ctx, &mut sess, &[]).await.unwrap_err().code,
         "InsufficientFunds"
     );
 }
 
-#[test]
-fn insure_ship_ignores_one_unit_and_cross_region_mineral_outliers() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn insure_ship_ignores_one_unit_and_cross_region_mineral_outliers() {
     let ctx = test_ctx();
     let station_ok = find_station_with_service(&ctx.sde, 21, true);
     let char_id = 90_000_001;
@@ -784,12 +804,12 @@ fn insure_ship_ignores_one_unit_and_cross_region_mineral_outliers() {
 
     let mut sess = make_session(char_id, 98_000_001, Some(ship_id), Some(station_ok));
     let kw = HashMap::new();
-    let res = handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Real(1.0)], &kw)
+    let res = handle_insure_ship(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Real(1.0)], &kw).await
         .expect("Platinum insurance on Rifter succeeds at baseline price");
 
     let cost_isk = res.dict_get("costISK").and_then(|v| v.as_f64()).unwrap();
     let payout_isk = res.dict_get("payoutISK").and_then(|v| v.as_f64()).unwrap();
-    let base_ref = crate::formulas::compute_ship_insurance_reference_value(&ctx.sde, 587);
+    let base_ref = eve_server::formulas::compute_ship_insurance_reference_value(&ctx.sde, 587);
     assert!((cost_isk - base_ref * 0.30).abs() < 1e-6);
     assert!((payout_isk - base_ref).abs() < 1e-6);
     assert!(payout_isk - cost_isk < base_ref);
@@ -800,7 +820,7 @@ fn insure_ship_ignores_one_unit_and_cross_region_mineral_outliers() {
         &mut sess,
         &[PyRep::Integer(free_corvette_id), PyRep::Real(1.0)],
         &kw,
-    )
+    ).await
     .unwrap_err();
     assert_eq!(err.code, "InsureShipInvalidCost");
 }

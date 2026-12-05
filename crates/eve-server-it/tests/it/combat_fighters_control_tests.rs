@@ -1,7 +1,9 @@
-use super::combat_fighters_tests::{make_fighter_ctx_and_session, make_fighter_item};
-use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
-use super::*;
-use crate::router::context::ActiveFighterSquadron;
+use crate::service_test_fixtures::{make_fighter_ctx_and_session, make_fighter_item};
+use eve_server::services::fighter_test_helpers;
+use eve_db::InventoryFlag;
+use eve_proto::PyRep;
+use eve_server::services::combat_crimewatch::combat_fighters::*;
+use eve_server::router::context::ActiveFighterSquadron;
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
 use std::collections::HashMap;

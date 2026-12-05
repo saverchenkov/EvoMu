@@ -2,7 +2,108 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use crate::router::ServerContext;
+use crate::services::agents_missions::*;
+use crate::services::mission_fixture::MissionFixture;
+use eve_db::WorldRepository;
+use eve_machonet::SessionState;
+use eve_proto::BridgeRpcError;
+use eve_sde::{AgentInfo, SdeRegistry};
+use std::sync::{Arc, OnceLock};
+
+static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+
+fn test_ctx() -> ServerContext {
+    if let Some(sde) = SHARED_SDE.get() {
+        ServerContext::with_sde_and_repository(
+            Arc::clone(sde),
+            Arc::new(WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+    } else {
+        let ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
+        ctx
+    }
+}
+
+fn char_session(char_id: i64, sys_id: Option<u32>, station_id: Option<i64>) -> SessionState {
+    SessionState {
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(1_000_009),
+        solar_system_id: sys_id,
+        station_id,
+        ship_id: Some(100_000_001),
+        ..Default::default()
+    }
+}
+
+async fn call_agent_mgr(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    handle(ctx, session, "agentMgr", method, args, kwargs)
+        .await
+        .expect("agentMgr method must be dispatched")
+}
+
+fn find_standard_agent(ctx: &ServerContext, level: u8) -> AgentInfo {
+    ctx.sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.level == level
+                && a.agent_type_id == 2
+                && a.division_id == 24
+                && a.solar_system_id.is_some_and(|sid| {
+                    ctx.sde
+                        .solar_systems
+                        .get(&sid)
+                        .is_some_and(|s| s.security_status >= 0.5)
+                })
+                && a.station_id.is_some()
+        })
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .expect("SDE must contain standard security agent")
+}
+
+fn make_timed_mission(
+    mid: u32,
+    char_id: i64,
+    agent_id: i64,
+    sys_id: u32,
+    state: &str,
+    bm_id: Option<i64>,
+    offer_exp: u64,
+    accept_exp: Option<u64>,
+) -> MissionFixture {
+    MissionFixture::new(char_id, mid, agent_id, sys_id, state)
+        .current_room_id(1)
+        .bookmark_id(bm_id)
+        .offered_at_unix(100)
+        .offer_expiry_unix(offer_exp)
+        .accepted_at_unix(accept_exp.map(|_| 100))
+        .accept_expiry_unix(accept_exp)
+        .offered_level(Some(1))
+}
+
+fn make_plain_mission(
+    mid: u32,
+    char_id: i64,
+    agent_id: i64,
+    sys_id: u32,
+    state: &str,
+    bm_id: Option<i64>,
+) -> MissionFixture {
+    MissionFixture::new(char_id, mid, agent_id, sys_id, state)
+        .current_room_id(1)
+        .bookmark_id(bm_id)
+}
 use crate::services::agents_missions::agents_standings_arcs::{
     RndResearchEntry, save_rnd_research_entries,
 };
