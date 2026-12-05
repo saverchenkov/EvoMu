@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::tactical_modules_probes::*;
+use eve_server::router::ServerContext;
 use eve_db::{InventoryFlag, InventoryItemRecord, VirtualServerClock, WorldRepository};
 use eve_destiny::{Ball, Ballpark, CombatState, MovementMode};
 use eve_sde::{InvType, SdeRegistry};
@@ -169,7 +169,7 @@ fn wubble_probe_registration_detonation_debuff_application_and_expiry() {
         mode: MovementMode::Stop,
     });
 
-    let mut tactical = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
+    let mut tactical = eve_server::services::tactical_modules::TacticalSystemRuntime::default();
     register_launched_wubble_probe(&ctx.sde, &mut tactical, probe_id, 56748, sys_id, DVec3::ZERO, 10_000.0);
     let sde_opt = Some(Arc::clone(&ctx.sde));
 
@@ -284,7 +284,7 @@ fn step_wubble_probes_skips_zero_type_ball_resolved_as_non_combatant_via_db() {
         mode: MovementMode::Stop,
     });
 
-    let mut tactical = crate::system_actor::npc_tactical_state_types::TacticalSystemRuntime::default();
+    let mut tactical = eve_server::services::tactical_modules::TacticalSystemRuntime::default();
     register_launched_wubble_probe(
         &ctx.sde,
         &mut tactical,

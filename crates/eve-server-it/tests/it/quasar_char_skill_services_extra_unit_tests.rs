@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
     STATUS_NOT_IMPLEMENTED, STATUS_UNAUTHORIZED,
 };
-use crate::services::quasar_char_skill_services::*;
+use eve_server::services::quasar_char_skill_services::*;
 use eve_db::{
     InventoryFlag, InventoryItemRecord, SystemDynamicState, UpwellStructureRecord, WorldRepository,
 };

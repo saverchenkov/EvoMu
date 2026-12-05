@@ -1,7 +1,7 @@
 //! Extra unit and mutation-killing tests for `services::quasar_daily_goals` (`feat:pve.daily-goals`).
 
-use super::super::*;
-use crate::quasar_gateway::{
+use eve_server::services::quasar_daily_goals::*;
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_PRECONDITION_FAILED,
 };
 use eve_db::{IskCents, WorldRepository};
@@ -37,7 +37,7 @@ fn dispatch(
         .descriptors
         .decode_dynamic_or_wire(norm, &req.value)
         .unwrap_or_else(|_| {
-            crate::services::quasar_char_skill_services::decode_wire_dynamic(norm, &req.value)
+            eve_server::services::quasar_char_skill_services::decode_wire_dynamic(norm, &req.value)
         });
     handler(ctx, req, &dyn_msg)
 }
@@ -517,7 +517,7 @@ fn on_gameplay_event_bonus_progression_and_admin_progress_variants() {
         .must_to_any();
     let prog_uncomp = dispatch(&router, &user, &req_any).expect("GetProgressRequest uncompleted");
     let dyn_uncomp =
-        crate::services::quasar_char_skill_services::decode_wire_dynamic("test.Msg", &prog_uncomp.value);
+        eve_server::services::quasar_char_skill_services::decode_wire_dynamic("test.Msg", &prog_uncomp.value);
     assert_eq!(dyn_uncomp.get(1), Some(&DynamicValue::Uint64(1)));
     assert_eq!(dyn_uncomp.get(3), Some(&DynamicValue::Uint64(1)));
     assert!(dyn_uncomp.get(4).is_none());

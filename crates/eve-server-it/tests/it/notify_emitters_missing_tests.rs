@@ -1,7 +1,7 @@
 //! Unit tests for `notify_emitters_missing`.
 
-use super::*;
-use crate::router::{NotificationTarget, ServerContext};
+use eve_server::services::notify_emitters_missing::*;
+use eve_server::router::{NotificationTarget, ServerContext};
 use eve_db::clock::VirtualServerClock;
 use eve_db::WorldRepository;
 use eve_proto::PyRep;
@@ -34,7 +34,7 @@ fn emit_effect_plex_bean_clear_flagged_and_market_notifications() {
     emit_bean_prime(
         &ctx,
         NotificationTarget::Character(char_id),
-        vec![crate::router::notify_registry::BeanPrimeItem {
+        vec![eve_server::router::notify_registry::BeanPrimeItem {
             error_id: 99,
             error_key_hash: 12345,
             log_mode: "B".into(),

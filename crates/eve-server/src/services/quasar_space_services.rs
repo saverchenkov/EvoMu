@@ -1220,9 +1220,6 @@ pub fn encode_universe_maptags_flatbuffer(sde: &SdeRegistry) -> Vec<u8> {
 }
 
 #[cfg(test)]
-#[cfg(test)]
-#[path = "quasar_space_services_tests.rs"]
-mod quasar_space_services_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1332,4 +1329,3 @@ mod tests {
         assert_eq!(rver.get(3), Some(&DynamicValue::Uint32(v_patch)));
     }
 }
-

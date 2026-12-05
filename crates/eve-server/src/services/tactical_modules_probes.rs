@@ -122,8 +122,3 @@ pub fn register_launched_wubble_probe(
     );
     tactical.pending_wubble_probes.push(probe);
 }
-
-#[cfg(test)]
-#[path = "tactical_modules_probes_tests.rs"]
-mod tactical_modules_probes_tests;
-

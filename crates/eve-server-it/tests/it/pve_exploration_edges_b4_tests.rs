@@ -1,7 +1,7 @@
 //! Edge-case behavioral tests for `pve_exploration`.
 
-use super::*;
-use crate::router::{NotificationTarget, ServerContext};
+use eve_server::services::pve_exploration::*;
+use eve_server::router::{NotificationTarget, ServerContext};
 use eve_db::clock::VirtualServerClock;
 use eve_db::{FleetRecord, InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode};
@@ -35,7 +35,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn edge_ctx() -> ServerContext {
     let db = Arc::new(WorldRepository::with_demo_seed());
     let ctx = ServerContext::with_sde_and_repository(shared_sde(), db)
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_750_000_000)));
     ctx
 }
@@ -110,13 +110,11 @@ async fn exploration_unauth_guards_dungeon_restrictions_info_and_gate_routing() 
     let char_id = 90_000_001;
     let sys_id = 30_000_142;
     let ship_id = ctx.db.with_snapshot(|s| s.characters[&char_id].active_ship_id);
-    let mut sess = SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        solar_system_id: Some(sys_id),
-        ship_id: Some(ship_id),
-        ..Default::default()
-    };
+    let mut sess = SessionState::default();
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = Some(ship_id);
 
     // GetMyEscalatingPathDetails rejects non-empty args
     assert_eq!(
@@ -290,13 +288,11 @@ async fn advance_site_wave_or_complete_guards_sleeper_stabilized_and_completion(
     let sys_id = 30_000_142;
 
     // Docked caller fails with ShipDocked
-    let mut docked = SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        solar_system_id: Some(sys_id),
-        station_id: Some(60_003_760),
-        ..Default::default()
-    };
+    let mut docked = SessionState::default();
+    docked.user_id = Some(1);
+    docked.character_id = Some(char_id);
+    docked.solar_system_id = Some(sys_id);
+    docked.station_id = Some(60_003_760);
     assert_eq!(
         advance_site_wave_or_complete(&ctx, &mut docked, sys_id, "ANY")
             .await
@@ -306,13 +302,11 @@ async fn advance_site_wave_or_complete_guards_sleeper_stabilized_and_completion(
     );
 
     // Wrong solar system fails with NotInSiteSystem
-    let mut wrong_sys = SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        solar_system_id: Some(30_000_144),
-        station_id: None,
-        ..Default::default()
-    };
+    let mut wrong_sys = SessionState::default();
+    wrong_sys.user_id = Some(1);
+    wrong_sys.character_id = Some(char_id);
+    wrong_sys.solar_system_id = Some(30_000_144);
+    wrong_sys.station_id = None;
     assert_eq!(
         advance_site_wave_or_complete(&ctx, &mut wrong_sys, sys_id, "ANY")
             .await
@@ -321,13 +315,11 @@ async fn advance_site_wave_or_complete_guards_sleeper_stabilized_and_completion(
         "NotInSiteSystem"
     );
 
-    let mut sess = SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        solar_system_id: Some(sys_id),
-        station_id: None,
-        ..Default::default()
-    };
+    let mut sess = SessionState::default();
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(sys_id);
+    sess.station_id = None;
 
     // Missing site -> SiteNotFound
     assert_eq!(

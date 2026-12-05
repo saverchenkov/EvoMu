@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::test_ctx;
+use eve_server::services::wormhole_pve_seeding::*;
+use eve_server::router::ServerContext;
+use eve_server::services::wormhole_lifecycle_ops::system_wormhole_profile_sde;
+use crate::service_test_fixtures::test_ctx;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{ServerClock, WorldRepository};
 use eve_sde::InvType;
@@ -64,7 +66,7 @@ async fn sleeper_sentry_helpers_cooldowns_loot_drop_and_special_wh_seeding() {
     let (_, tower_ball) = sys_handle.get_ball_snapshot(tower_id).await.unwrap().expect("tower ball");
     assert_eq!(tower_ball.position, center + DVec3::new(3_000.0, 0.0, 2_500.0));
     assert_eq!(tower_ball.type_id, 30_461);
-    assert!(crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, tower_id));
+    assert!(eve_server::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, tower_id));
 
     // 3. can_sentry_fire_and_record: first fires, immediate both-small fails, advance either triggers true
     assert!(can_sentry_fire_and_record(&ctx, tower_id, 10.0, 100.0));
@@ -249,7 +251,7 @@ async fn spawn_sleeper_sentry_tower_and_drop_site_loot_into_space_core_work() {
     let _ = ctx.systems.get_or_spawn(sys_id);
     let sentry_bid = spawn_sleeper_sentry_tower(&ctx, sys_id, 3, DVec3::new(1_000.0, 0.0, 0.0)).await;
     assert!(sentry_bid > 0);
-    assert!(crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, sentry_bid));
+    assert!(eve_server::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, sentry_bid));
 
     let loot_id = drop_site_loot_into_space_core(
         &ctx.db,
@@ -296,7 +298,7 @@ async fn spawn_sleeper_sentry_tower_on_cold_system_returns_zero_without_waking_o
     assert!(ctx.systems.get_handle(cold_sys).is_none());
     let next_id_before = ctx.db.with_snapshot(|snap| snap.next_entity_id);
     let npc_count_before =
-        crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, cold_sys).len();
+        eve_server::services::combat_crimewatch::extended_npcs_in_system(&ctx, cold_sys).len();
 
     let sentry_bid =
         spawn_sleeper_sentry_tower(&ctx, cold_sys, 3, DVec3::new(1_000.0, 0.0, 0.0)).await;
@@ -308,7 +310,7 @@ async fn spawn_sleeper_sentry_tower_on_cold_system_returns_zero_without_waking_o
         next_id_before
     );
     assert_eq!(
-        crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, cold_sys).len(),
+        eve_server::services::combat_crimewatch::extended_npcs_in_system(&ctx, cold_sys).len(),
         npc_count_before
     );
 }
