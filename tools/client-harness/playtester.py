@@ -77,7 +77,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -104,6 +104,10 @@ if str(TOOLS_DIR) not in sys.path:
 import guard_registry  # noqa: E402
 import gm_slash_utils  # noqa: E402
 import sync_bugs_to_github  # noqa: E402
+import ui_scenario_scorecard  # noqa: E402
+
+UI_SCENARIO_CATALOG = ui_scenario_scorecard.UI_SCENARIO_CATALOG
+JOURNEY_UI_SCENARIO_MAP = ui_scenario_scorecard.JOURNEY_UI_SCENARIO_MAP
 
 
 class _GuardHitTracker:
@@ -18970,7 +18974,11 @@ class PlaytesterRunner:
         )
         self.pending_persona_cleanup: bool = False
         self.pending_startup_hygiene: bool = not bool(
-            getattr(args, "scenarios", None) or getattr(args, "scenario", None)
+            getattr(args, "scenarios", None)
+            or getattr(args, "scenario", None)
+            or getattr(args, "ui_scenarios", False)
+            or getattr(args, "ui_scenario_filters", None)
+            or getattr(args, "only_ui_scenarios", None)
         )
         if args.persona:
             rotated = self.memory.maybe_rotate_persona(force_id=args.persona)
@@ -19664,7 +19672,8 @@ class PlaytesterRunner:
     def write_server_config(self) -> Path:
         self.world_dir.mkdir(parents=True, exist_ok=True)
         self.current_run_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path = self.runtime_dir / "evomu_playtester_server.toml"
+        cfg_dir = self.current_run_dir if getattr(self, "isolated_world", False) else self.runtime_dir
+        cfg_path = cfg_dir / "evomu_playtester_server.toml"
         sde_path, _ = self._resolve_sde_and_quasar_paths()
         is_gm_persona = self._active_persona_id() == GM_TESTER_PERSONA["id"]
         lines = [
@@ -23593,6 +23602,40 @@ def _unwrap_state_payload(payload: Any) -> Dict[str, Any]:
     return payload
 
 
+def _allocate_ephemeral_ports(
+    count: int,
+    host: str = "127.0.0.1",
+    exclude: Optional[Iterable[int]] = None,
+) -> List[int]:
+    """Allocate `count` distinct free localhost TCP ports via simultaneous bind(0)."""
+    excluded = {int(p) for p in (exclude or ()) if int(p or 0) > 0}
+    sockets: List[socket.socket] = []
+    ports: List[int] = []
+    try:
+        attempts = 0
+        while len(ports) < count:
+            attempts += 1
+            if attempts > max(64, count * 16):
+                raise RuntimeError(
+                    f"Unable to allocate {count} unique ephemeral ports on {host}"
+                )
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.bind((host, 0))
+            port = int(sock.getsockname()[1])
+            if port in excluded or port in ports:
+                sock.close()
+                continue
+            sockets.append(sock)
+            ports.append(port)
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return ports
+
+
 class ScenarioRunner(PlaytesterRunner):
     """Deterministic zero-LLM scripted UI runner executing scenario files end-to-end."""
 
@@ -23601,20 +23644,92 @@ class ScenarioRunner(PlaytesterRunner):
         args: argparse.Namespace,
         scenario_paths: Optional[List[Path]] = None,
         out_dir: Optional[Path] = None,
+        scorecard_path: Optional[Path] = None,
+        isolated_world: Optional[bool] = None,
+        ephemeral_ports: Optional[bool] = None,
     ):
         super().__init__(args)
         self.pending_startup_hygiene = False
         self.agy_pool = None
-        raw_paths = scenario_paths if scenario_paths is not None else [Path(p) for p in (getattr(args, "scenarios", None) or [])]
-        self.scenario_paths = [Path(p) for p in raw_paths]
+        ui_filters = list(getattr(args, "ui_scenario_filters", None) or [])
+        only_filters = list(getattr(args, "only_ui_scenarios", None) or [])
+        self.ui_suite_mode = bool(
+            getattr(args, "ui_scenarios", False) or ui_filters or only_filters
+        )
+        self.expected_catalog_keys: List[str] = []
+
+        if scenario_paths is not None:
+            self.scenario_paths = [Path(p) for p in scenario_paths]
+            for sp in self.scenario_paths:
+                ckey = ui_scenario_scorecard.resolve_catalog_key(sp.name)
+                if ckey and ckey not in self.expected_catalog_keys:
+                    self.expected_catalog_keys.append(ckey)
+        else:
+            combined_paths: List[Path] = [
+                Path(p) for p in (getattr(args, "scenarios", None) or [])
+            ]
+            seen_resolved: Set[str] = {str(p.resolve()) for p in combined_paths}
+            for sp in combined_paths:
+                ckey = ui_scenario_scorecard.resolve_catalog_key(sp.name)
+                if ckey and ckey not in self.expected_catalog_keys:
+                    self.expected_catalog_keys.append(ckey)
+            if self.ui_suite_mode:
+                combined_filters = ui_filters + only_filters
+                resolved_specs = ui_scenario_scorecard.resolve_ui_scenario_specs(
+                    only=(combined_filters or None),
+                    scenarios_dir=SCENARIOS_DIR,
+                )
+                for spec, spath in resolved_specs:
+                    if spec.key not in self.expected_catalog_keys:
+                        self.expected_catalog_keys.append(spec.key)
+                    rkey = str(spath.resolve())
+                    if rkey not in seen_resolved:
+                        seen_resolved.add(rkey)
+                        combined_paths.append(spath)
+            self.scenario_paths = combined_paths
+
         self.out_dir = Path(out_dir) if out_dir is not None else (
             Path(args.out_dir) if getattr(args, "out_dir", None) else (self.runtime_dir / f"scenario_{self.run_id}")
         )
+        raw_sc = scorecard_path if scorecard_path is not None else getattr(args, "scorecard_path", None)
+        self.scorecard_path: Optional[Path] = Path(raw_sc) if raw_sc else None
+        self.isolated_world: bool = (
+            bool(isolated_world)
+            if isolated_world is not None
+            else bool(getattr(args, "isolated_world", False) or self.ui_suite_mode)
+        )
+        self.use_ephemeral_ports: bool = (
+            bool(ephemeral_ports)
+            if ephemeral_ports is not None
+            else bool(getattr(args, "ephemeral_ports", False) or self.ui_suite_mode)
+        )
+        self._explicit_ports: Set[str] = set(getattr(args, "_explicit_ports", ()) or ())
+        if self.use_ephemeral_ports or any(int(v or 0) <= 0 for v in self.ports.values()):
+            self._refresh_scenario_ports()
+
         self._active_starting_state: Dict[str, Any] = {}
         self._active_declared_setup_steps: List[Dict[str, Any]] = []
         self._active_expected_characters: List[str] = []
         self._last_boot_result: Dict[str, Any] = {}
         self._client_launch_server_log_offset: int = 0
+
+    def _refresh_scenario_ports(self) -> None:
+        """Allocate unique free localhost ports for non-explicit or zero port slots."""
+        keys_to_alloc: List[str] = []
+        keep_ports: List[int] = []
+        for pkey in ("macho", "http", "gateway", "bridge", "xmpp", "rpc"):
+            cur = int(self.ports.get(pkey, 0) or 0)
+            if cur <= 0 or (self.use_ephemeral_ports and pkey not in self._explicit_ports):
+                keys_to_alloc.append(pkey)
+            else:
+                keep_ports.append(cur)
+        if not keys_to_alloc:
+            return
+        fresh = _allocate_ephemeral_ports(len(keys_to_alloc), host="127.0.0.1", exclude=keep_ports)
+        for pkey, port_val in zip(keys_to_alloc, fresh):
+            self.ports[pkey] = port_val
+        if isinstance(getattr(self, "rpc", None), InClientRpcBridge):
+            self.rpc = InClientRpcBridge(port=self.ports["rpc"])
 
     def _scenario_auth_params(self) -> Tuple[str, str, int, bool]:
         st = self._active_starting_state
@@ -23668,7 +23783,8 @@ class ScenarioRunner(PlaytesterRunner):
     def write_server_config(self) -> Path:
         self.world_dir.mkdir(parents=True, exist_ok=True)
         self.current_run_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path = self.runtime_dir / "evomu_playtester_server.toml"
+        cfg_dir = self.current_run_dir if getattr(self, "isolated_world", False) else self.runtime_dir
+        cfg_path = cfg_dir / "evomu_playtester_server.toml"
         sde_path, _ = self._resolve_sde_and_quasar_paths()
         user, password, char_id, _ = self._scenario_auth_params()
         st = self._active_starting_state
@@ -24234,6 +24350,23 @@ class ScenarioRunner(PlaytesterRunner):
         scen_dir = self.out_dir / sid
         scen_dir.mkdir(parents=True, exist_ok=True)
         self.current_run_dir = scen_dir
+        prev_world_dir = getattr(self, "world_dir", None)
+        prev_world_db_path = getattr(self, "world_db_path", None)
+        if getattr(self, "isolated_world", False):
+            self.world_dir = scen_dir / "world"
+            self.world_dir.mkdir(parents=True, exist_ok=True)
+            self.world_db_path = self.world_dir / "harness_world.sqlite"
+            for suffix in ("", "-wal", "-shm"):
+                stale_db = Path(str(self.world_db_path) + suffix)
+                if stale_db.exists():
+                    try:
+                        stale_db.unlink()
+                    except OSError:
+                        pass
+            if getattr(self, "use_ephemeral_ports", False) and isinstance(
+                getattr(self, "rpc", None), InClientRpcBridge
+            ):
+                self._refresh_scenario_ports()
         self._active_starting_state = dict(scenario.get("starting_state") or {})
         self._active_declared_setup_steps = list(scenario.get("declared_setup_steps") or [])
         self._active_expected_characters = []
@@ -24575,6 +24708,9 @@ class ScenarioRunner(PlaytesterRunner):
             self._close_gm_bridge()
             self.stop_client()
             self.stop_server()
+            if getattr(self, "isolated_world", False):
+                self.world_dir = prev_world_dir
+                self.world_db_path = prev_world_db_path
 
         client_logs, tb_log_path = _gather_client_logs()
         destiny_cls = self._run_destiny_parity_check(client_logs)
@@ -24623,9 +24759,24 @@ class ScenarioRunner(PlaytesterRunner):
         if failure_info is not None:
             (scen_dir / "failure.json").write_text(json.dumps(failure_info, indent=2), encoding="utf-8")
 
+        ui_steps_total = len(scenario.get("steps") or [])
+        ui_steps_passed = sum(
+            1 for sr in step_records if isinstance(sr, dict) and sr.get("passed") is True
+        )
+        ui_failure_screenshots: List[str] = []
+        if not passed and isinstance(failure_info, dict) and failure_info.get("screenshot"):
+            ui_failure_screenshots.append(str(failure_info["screenshot"]))
+        raw_src = scenario.get("_source_path")
+        scenario_file_name = Path(str(raw_src)).name if raw_src else None
+
         journey_entry = {
             "passed": passed,
             "ui_scenario": True,
+            "scenario_id": sid,
+            "scenario_file": scenario_file_name,
+            "ui_steps_passed": ui_steps_passed,
+            "ui_steps_total": ui_steps_total,
+            "ui_failure_screenshots": ui_failure_screenshots,
             "client_build": client_build,
             "log_errors": list(log_errors),
             "title": scenario["title"],
@@ -24678,13 +24829,27 @@ class ScenarioRunner(PlaytesterRunner):
         return journey_entry, meta
 
     def run_scenarios(self) -> int:
-        """Load, statically validate, and run all `--scenario` files, writing `<out>/result.json`."""
+        """Load, statically validate, and run all `--scenario` / `--ui-scenarios` files, writing `<out>/result.json`."""
         if not self.scenario_paths:
-            log_err("No --scenario files supplied")
+            log_err("No --scenario or --ui-scenarios files supplied")
             return 2
-        loaded = [load_scenario_file(p) for p in self.scenario_paths]
         self.out_dir.mkdir(parents=True, exist_ok=True)
         server_commit = get_git_head(self.worktree_dir)
+
+        fail_closed_load = bool(
+            getattr(self, "ui_suite_mode", False)
+            or getattr(self, "scorecard_path", None) is not None
+        )
+        loaded: List[Dict[str, Any]] = []
+        load_failures: List[Tuple[Path, Exception]] = []
+        if fail_closed_load:
+            for sp in self.scenario_paths:
+                try:
+                    loaded.append(load_scenario_file(sp))
+                except (ScenarioValidationError, OSError) as exc:
+                    load_failures.append((sp, exc))
+        else:
+            loaded = [load_scenario_file(p) for p in self.scenario_paths]
 
         journeys: Dict[str, Any] = {}
         all_client_logs: List[str] = []
@@ -24694,8 +24859,124 @@ class ScenarioRunner(PlaytesterRunner):
         client_version = ""
         client_build = 0
 
+        for bad_path, exc in load_failures:
+            ckey = ui_scenario_scorecard.resolve_catalog_key(bad_path.name)
+            spec = ui_scenario_scorecard.UI_SCENARIO_BY_KEY.get(ckey or "")
+            sid = spec.scenario_id if spec is not None else bad_path.stem
+            exp_steps = spec.expected_steps if spec is not None else 0
+            err_msg = f"Scenario load/validation failed ({bad_path.name}): {exc}"
+            all_log_errors.append(err_msg)
+            journeys[sid] = {
+                "passed": False,
+                "ui_scenario": True,
+                "scenario_id": sid,
+                "scenario_file": bad_path.name,
+                "ui_steps_passed": 0,
+                "ui_steps_total": exp_steps,
+                "ui_failure_screenshots": [],
+                "client_build": _coerce_int_client_build(_detect_system_eve_build(cache_root=DEFAULT_CACHE_ROOT)),
+                "git_sha": server_commit,
+                "log_errors": [err_msg],
+                "title": spec.title if spec is not None else sid,
+                "evidence": f"FAILED at load_scenario (scenario_validation): {exc}",
+                "declared_setup_steps": [],
+                "step_timings_ms": {},
+                "step_rpcs": {},
+                "total_elapsed_sec": 0.0,
+                "steps": [],
+                "failure": {
+                    "step_index": 0,
+                    "step_id": "load_scenario",
+                    "failed_check": "scenario_validation",
+                    "reason": str(exc),
+                    "client_state": {},
+                    "last_rpcs": [],
+                    "screenshot": None,
+                },
+                "client_guards_off": False,
+                "guard_hits": [],
+                "guard_hits_count": 0,
+                "guard_hits_by_guard": {},
+                "client_only_guard_hits": 0,
+                "client_only_guard_hits_by_guard": {},
+                "user_error_exemptions": [],
+                "user_error_exemptions_count": 0,
+                "user_error_exemptions_by_key": {},
+                "user_error_exemptions_by_mechanism": {},
+                "precondition_verified_user_error_exemptions": 0,
+                "unverified_user_error_exemptions": 0,
+                "sim_time_injected_sec": 0.0,
+                "sim_time_injection_count": 0,
+                "sim_time_injections": [],
+            }
+            log_err(err_msg)
+
         for scen in loaded:
-            entry, meta = self.run_single_scenario(scen)
+            if fail_closed_load:
+                try:
+                    entry, meta = self.run_single_scenario(scen)
+                except (ParallelSafetyError, KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception as exc:
+                    sid = scen["id"]
+                    err_msg = f"Scenario execution error ({sid}): {exc}"
+                    raw_src = scen.get("_source_path")
+                    scen_fname = Path(str(raw_src)).name if raw_src else None
+                    entry = {
+                        "passed": False,
+                        "ui_scenario": True,
+                        "scenario_id": sid,
+                        "scenario_file": scen_fname,
+                        "ui_steps_passed": 0,
+                        "ui_steps_total": len(scen.get("steps") or []),
+                        "ui_failure_screenshots": [],
+                        "client_build": _coerce_int_client_build(
+                            _detect_system_eve_build(cache_root=DEFAULT_CACHE_ROOT)
+                        ),
+                        "log_errors": [err_msg],
+                        "title": scen.get("title") or sid,
+                        "evidence": f"FAILED at execute_scenario (runner_exception): {exc}",
+                        "declared_setup_steps": scen.get("declared_setup_steps") or [],
+                        "step_timings_ms": {},
+                        "step_rpcs": {},
+                        "total_elapsed_sec": 0.0,
+                        "steps": [],
+                        "failure": {
+                            "step_index": 0,
+                            "step_id": "execute_scenario",
+                            "failed_check": "runner_exception",
+                            "reason": str(exc),
+                            "client_state": {},
+                            "last_rpcs": [],
+                            "screenshot": None,
+                        },
+                        "client_guards_off": False,
+                        "guard_hits": [],
+                        "guard_hits_count": 0,
+                        "guard_hits_by_guard": {},
+                        "client_only_guard_hits": 0,
+                        "client_only_guard_hits_by_guard": {},
+                        "user_error_exemptions": [],
+                        "user_error_exemptions_count": 0,
+                        "user_error_exemptions_by_key": {},
+                        "user_error_exemptions_by_mechanism": {},
+                        "precondition_verified_user_error_exemptions": 0,
+                        "unverified_user_error_exemptions": 0,
+                        "sim_time_injected_sec": 0.0,
+                        "sim_time_injection_count": 0,
+                        "sim_time_injections": [],
+                    }
+                    meta = {
+                        "client_version": "",
+                        "client_build": 0,
+                        "server_log": "",
+                        "client_logs": [],
+                        "log_errors": [err_msg],
+                        "destiny_log_classification": None,
+                    }
+                    log_err(err_msg)
+            else:
+                entry, meta = self.run_single_scenario(scen)
             entry["git_sha"] = server_commit
             journeys[scen["id"]] = entry
             all_client_logs.extend(meta["client_logs"])
@@ -24730,7 +25011,30 @@ class ScenarioRunner(PlaytesterRunner):
                 all_exemptions.extend(entry_item["user_error_exemptions"])
         ex_rollup = summarize_user_error_exemptions(all_exemptions)
 
-        result_payload = {
+        ui_passed_count = sum(1 for j in journeys.values() if j.get("passed") is True)
+        ui_steps_passed_total = sum(int(j.get("ui_steps_passed", 0) or 0) for j in journeys.values())
+        ui_steps_total_sum = sum(
+            int(j.get("ui_steps_total", len(j.get("steps") or [])) or 0)
+            for j in journeys.values()
+        )
+        ui_failure_shots_by_scen = {
+            sid: list(j.get("ui_failure_screenshots") or [])
+            for sid, j in journeys.items()
+            if j.get("ui_failure_screenshots")
+        }
+        ui_scenario_summary = {
+            "ui_passed": ui_passed_count,
+            "ui_total": len(journeys),
+            "ui_steps_passed": ui_steps_passed_total,
+            "ui_steps_total": ui_steps_total_sum,
+            "ui_failure_screenshots": ui_failure_shots_by_scen,
+            "formatted": (
+                f"ui_passed: {ui_passed_count}/{len(journeys)} "
+                f"({ui_steps_passed_total}/{ui_steps_total_sum} steps)"
+            ),
+        }
+
+        result_payload: Dict[str, Any] = {
             "journeys": journeys,
             "client_version": client_version,
             "client_build": client_build,
@@ -24753,14 +25057,39 @@ class ScenarioRunner(PlaytesterRunner):
             "unverified_user_error_exemptions": ex_rollup["unverified_user_error_exemptions"],
             "total_sim_time_injected_sec": sim_rollup["total_sim_time_injected_sec"],
             "total_sim_time_injection_count": sim_rollup["total_sim_time_injection_count"],
+            "ui_scenario_summary": ui_scenario_summary,
         }
+        all_passed = bool(journeys) and all(j.get("passed") for j in journeys.values()) and not all_log_errors
+        exit_code = 0 if all_passed else 1
+
+        if getattr(self, "scorecard_path", None) is not None:
+            updated_sc = ui_scenario_scorecard.update_scorecard_from_ui_result(
+                scorecard_path=self.scorecard_path,
+                ui_result=result_payload,
+                result_dir=str(self.out_dir),
+                git_sha=server_commit,
+                expected_catalog_keys=(self.expected_catalog_keys or None),
+                returncode=exit_code,
+                real=True,
+            )
+            result_payload["scorecard_path"] = str(self.scorecard_path)
+            result_payload["coverage_summary"] = updated_sc["coverage_summary"]
+            log_info(
+                f"Updated scorecard {self.scorecard_path}: "
+                f"{ui_scenario_scorecard.format_coverage_summary_line(updated_sc)}"
+            )
+
         result_path = self.out_dir / "result.json"
-        result_path.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
-        all_passed = all(j.get("passed") for j in journeys.values()) and not all_log_errors
+        result_path.write_text(json.dumps(result_payload, indent=2, default=str), encoding="utf-8")
         if all_passed:
-            log_info(f"All {len(journeys)} scenario(s) PASSED! Wrote {result_path}")
+            log_info(
+                f"All {len(journeys)} scenario(s) PASSED! "
+                f"({ui_scenario_summary['formatted']}) Wrote {result_path}"
+            )
             return 0
-        log_err(f"Scenario run FAILED! Wrote {result_path}")
+        log_err(
+            f"Scenario run FAILED! ({ui_scenario_summary['formatted']}) Wrote {result_path}"
+        )
         return 1
 
 
@@ -24823,6 +25152,11 @@ def run_self_test(args: argparse.Namespace) -> int:
     if SCENARIOS_DIR.exists():
         for sp in sorted(SCENARIOS_DIR.glob("*.json")):
             load_scenario_file(sp)
+        cat_res = ui_scenario_scorecard.validate_catalog_files(
+            scenarios_dir=SCENARIOS_DIR,
+            loader=load_scenario_file,
+        )
+        assert cat_res["ok"], f"UI scenario catalog validation failed: {cat_res['errors']}"
 
     jwt_tok = mint_sso_jwt()
     assert len(jwt_tok.split(".")) == 3, "JWT minting failed"
@@ -25025,11 +25359,54 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Run zero-LLM scripted UI scenario JSON file (repeatable)",
     )
     p.add_argument(
+        "--ui-scenarios",
+        action="store_true",
+        default=False,
+        help="Run all 6 canonical scripted UI scenarios (358 steps) in isolated per-scenario SQLite worlds with ephemeral ports",
+    )
+    p.add_argument(
+        "--ui-scenario",
+        action="append",
+        default=[],
+        dest="ui_scenario_filters",
+        metavar="KEY_OR_FILE",
+        help="Run a specific canonical UI scenario by journey key, scenario ID, or filename (repeatable/comma-separated; implies --ui-scenarios)",
+    )
+    p.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        dest="only_ui_scenarios",
+        metavar="KEYS",
+        help="Comma-separated canonical UI scenario filter(s) (e.g. launch_login,station_ui,pve_combat,window_sweep)",
+    )
+    p.add_argument(
+        "--scorecard",
+        "--record-journeys",
+        "--update-scorecard",
+        default=None,
+        dest="scorecard_path",
+        metavar="PATH",
+        help="Atomically merge UI scenario outcomes into supervisor_journeys.json without clobbering RPC fields",
+    )
+    p.add_argument(
+        "--ephemeral-ports",
+        action="store_true",
+        default=False,
+        help="Allocate 6 unique free localhost ports for ScenarioRunner (enabled automatically for --ui-scenarios)",
+    )
+    p.add_argument(
+        "--isolated-world",
+        action="store_true",
+        default=False,
+        help="Isolate each scenario's SQLite world DB and server TOML under <out>/<scenario_id>/ (enabled automatically for --ui-scenarios)",
+    )
+    p.add_argument(
         "--out",
         default=None,
         dest="out_dir",
         metavar="DIR",
-        help="Output directory for --scenario runs (writes DIR/result.json and failure artifacts)",
+        help="Output directory for --scenario / --ui-scenarios runs (writes DIR/result.json and failure artifacts)",
     )
     p.add_argument(
         "--ping-reload",
@@ -25041,7 +25418,22 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Run offline validation of schema, personas, hook, and model fallback chain",
     )
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = p.parse_args(argv)
+    explicit_ports: Set[str] = set()
+    port_flag_map = {
+        "--macho-port": "macho",
+        "--bridge-port": "bridge",
+        "--http-port": "http",
+        "--gateway-port": "gateway",
+        "--xmpp-port": "xmpp",
+        "--rpc-port": "rpc",
+    }
+    for tok in raw_argv:
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in port_flag_map:
+            explicit_ports.add(port_flag_map[flag_name])
+    args._explicit_ports = explicit_ports
     if args.staged_app is None:
         args.staged_app = str(resolve_default_staged_app())
     return args
@@ -25053,8 +25445,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         return send_ping_reload()
     if args.self_test:
         return run_self_test(args)
-    if getattr(args, "scenarios", None):
-        return ScenarioRunner(args).run_scenarios()
+    if (
+        getattr(args, "scenarios", None)
+        or getattr(args, "ui_scenarios", False)
+        or getattr(args, "ui_scenario_filters", None)
+        or getattr(args, "only_ui_scenarios", None)
+    ):
+        try:
+            runner = ScenarioRunner(args)
+        except ValueError as exc:
+            log_err(str(exc))
+            return 2
+        return runner.run_scenarios()
     runner = PlaytesterRunner(args)
     return runner.run()
 
