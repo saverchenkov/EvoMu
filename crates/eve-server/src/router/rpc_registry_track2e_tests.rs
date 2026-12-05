@@ -377,8 +377,10 @@ async fn track_2e_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
 
 #[tokio::test]
 async fn track_2e_fw_battlefield_instances_preserves_require_character_and_lazy_spawn() {
-    use crate::services::fw_services::{spawn_battlefield_site, FACTION_CALDARI, FACTION_GALLENTE};
     use eve_db::snapshot_ext::FwSystemOccupationRecord;
+
+    const FACTION_CALDARI: i64 = 500_001;
+    const FACTION_GALLENTE: i64 = 500_004;
 
     let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
     let (fw_sys, enemy_sys) = ctx
@@ -413,8 +415,18 @@ async fn track_2e_fw_battlefield_instances_preserves_require_character_and_lazy_
                 victory_points_threshold: 75_000,
             },
         );
+        let bf_id = (snap.fw_runtime.battlefield_instances.len() as i64) + 700_001;
+        snap.fw_runtime
+            .battlefield_instances
+            .push(eve_db::durable_domain_types::PersistedBattlefieldRecord {
+            instance_id: bf_id,
+            solar_system_id: enemy_sys,
+            faction_id: FACTION_GALLENTE,
+            name: "Enemy Battlefield".to_string(),
+            capture_progress: 0.0,
+            completed: false,
+        });
     });
-    spawn_battlefield_site(&ctx, enemy_sys, FACTION_GALLENTE, "Enemy Battlefield");
 
     let kw = HashMap::new();
     // Auth-only session (`character_id = None`) must fail require_character in pve_dungeon_cache

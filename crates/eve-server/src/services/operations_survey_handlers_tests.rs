@@ -1,9 +1,45 @@
 use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
+
+fn make_platform_ctx_and_session(
+) -> (ServerContext, SessionState, i64, i64, u32) {
+    let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
+    let sde = std::sync::Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let (char_id, ship_id, sys_id) = (90_000_001_i64, 200_000_001_i64, 30_000_142_u32);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: eve_db::InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+    });
+    let mut session = SessionState::default();
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(1_000_009);
+    session.ship_id = Some(ship_id);
+    session.solar_system_id = Some(sys_id);
+    (ctx, session, char_id, ship_id, sys_id)
+}
 
 #[test]
 fn test_operations_survey_handlers_dmy_slash_checks_and_claim() {
-    let (ctx, mut session, char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();
+    let (ctx, mut session, char_id, _ship_id, _sys_id) = make_platform_ctx_and_session();
     session.station_id = Some(60_003_760);
 
     // Test parse_dmy_to_unix
@@ -57,7 +93,7 @@ fn test_operations_survey_handlers_dmy_slash_checks_and_claim() {
 
 #[test]
 fn test_operations_survey_handlers_edge_errors_eligibility_and_redeem_delivery() {
-    let (ctx, mut session, char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();
+    let (ctx, mut session, char_id, _ship_id, _sys_id) = make_platform_ctx_and_session();
 
     // 1. parse_dmy_to_unix validation & leap year boundary checks
     assert_eq!(parse_dmy_to_unix("01/01/1970"), Some(0));

@@ -383,20 +383,40 @@ async fn persist_ball_positions_and_landed_warps_reject_stale_epoch_and_wrong_sy
                 ..Default::default()
             },
         );
-        let e1 = crate::sp6_lifecycle::leave_space_in_snap(
-            snap,
-            ship_id,
-            Some(&init_cs),
-            Some(sys_id),
-            Some(initial_pos),
-        );
-        let e2 = crate::sp6_lifecycle::leave_space_in_snap(
-            snap,
-            ship_id,
-            Some(&init_cs),
-            Some(sys_id),
-            Some(initial_pos),
-        );
+        let record_space_entry = |snap: &mut eve_db::WorldStateSnapshot,
+                                  sid: i64,
+                                  cs: &eve_destiny::CombatState,
+                                  sys: u32,
+                                  pos: [f64; 3]|
+         -> u64 {
+            let prev_epoch = snap
+                .sp6_lifecycle
+                .ship_combat_hp
+                .get(&(-sid))
+                .map(|m| m.hull_hp.max(0.0).round() as u64)
+                .unwrap_or(0);
+            let next_epoch = prev_epoch.saturating_add(1);
+            snap.sp6_lifecycle.ship_combat_hp.insert(
+                sid,
+                eve_db::PersistedCombatHp {
+                    shield_hp: cs.shield_hp.max(0.0),
+                    armor_hp: cs.armor_hp.max(0.0),
+                    hull_hp: cs.structure_hp.max(0.0),
+                },
+            );
+            snap.sp6_lifecycle.ship_combat_hp.insert(
+                -sid,
+                eve_db::PersistedCombatHp {
+                    shield_hp: 0.0,
+                    armor_hp: f64::from(sys),
+                    hull_hp: next_epoch as f64,
+                },
+            );
+            snap.item_positions.insert(sid, pos);
+            next_epoch
+        };
+        let e1 = record_space_entry(snap, ship_id, &init_cs, sys_id, initial_pos);
+        let e2 = record_space_entry(snap, ship_id, &init_cs, sys_id, initial_pos);
         (e1, e2)
     });
     assert!(epoch_2 > epoch_1);
@@ -495,13 +515,32 @@ async fn persist_ball_positions_and_landed_warps_reject_stale_epoch_and_wrong_sy
         .await
         .unwrap();
     let epoch_3 = db.with_mut_snapshot(|snap| {
-        crate::sp6_lifecycle::leave_space_in_snap(
-            snap,
+        let prev_epoch = snap
+            .sp6_lifecycle
+            .ship_combat_hp
+            .get(&(-ship_id))
+            .map(|m| m.hull_hp.max(0.0).round() as u64)
+            .unwrap_or(0);
+        let next_epoch = prev_epoch.saturating_add(1);
+        snap.sp6_lifecycle.ship_combat_hp.insert(
             ship_id,
-            Some(&init_cs),
-            Some(sys_id),
-            Some([11_111.0, 22_222.0, 33_333.0]),
-        )
+            eve_db::PersistedCombatHp {
+                shield_hp: init_cs.shield_hp.max(0.0),
+                armor_hp: init_cs.armor_hp.max(0.0),
+                hull_hp: init_cs.structure_hp.max(0.0),
+            },
+        );
+        snap.sp6_lifecycle.ship_combat_hp.insert(
+            -ship_id,
+            eve_db::PersistedCombatHp {
+                shield_hp: 0.0,
+                armor_hp: f64::from(sys_id),
+                hull_hp: next_epoch as f64,
+            },
+        );
+        snap.item_positions
+            .insert(ship_id, [11_111.0, 22_222.0, 33_333.0]);
+        next_epoch
     });
     assert!(epoch_3 > epoch_2);
     assert!(

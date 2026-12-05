@@ -471,9 +471,12 @@ fn scheduled_downtime_enabled_parses_env_overrides_and_propagates_to_context() {
     assert!(default_cfg.scheduled_downtime_enabled);
     let default_ctx =
         crate::router::ServerContext::from_config(&default_cfg).expect("default context");
-    assert!(crate::services::serverops_cluster::is_scheduled_downtime_enabled(
-        &default_ctx
-    ));
+    assert!(default_ctx
+        .systems
+        .cluster_nodes
+        .read()
+        .map(|cn| cn.scheduled_downtime_enabled)
+        .unwrap_or(true));
 
     let disabled_cfg = ServerConfig::from_toml_str(
         "world_db_path = \"ephemeral\"\nscheduled_downtime_enabled = false\n[storage]\nbackend = \"memory\"\n",
@@ -486,9 +489,12 @@ fn scheduled_downtime_enabled_parses_env_overrides_and_propagates_to_context() {
 
     let disabled_ctx =
         crate::router::ServerContext::from_config(&disabled_cfg).expect("disabled context");
-    assert!(!crate::services::serverops_cluster::is_scheduled_downtime_enabled(
-        &disabled_ctx
-    ));
+    assert!(!disabled_ctx
+        .systems
+        .cluster_nodes
+        .read()
+        .map(|cn| cn.scheduled_downtime_enabled)
+        .unwrap_or(true));
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "evomu_scheduled_dt_test_{}",

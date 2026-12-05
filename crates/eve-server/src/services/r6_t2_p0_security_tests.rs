@@ -8,7 +8,6 @@ use crate::services::mining_advanced::mining_compression::inspect_metenox_drill;
 use crate::services::quasar_sov_hub::{
     caller_can_take_corp_hangar_item, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB,
 };
-use crate::services::sov_services::handle_contract_delete_multiple;
 use eve_db::corp_roles::{
     ROLE_CONTRACT_MANAGER, ROLE_DIRECTOR, ROLE_HANGAR_CAN_TAKE, ROLE_STATION_MANAGER,
 };
@@ -213,8 +212,8 @@ fn r6_t2_01_issue_370_quasar_sov_cross_corp_takeover_blocked() {
 }
 
 /// `#371` (`R6-T2-02`): Prevents corporate contract item embezzlement, roleless deletion, expired re-deletion, and unchecked item teleportation.
-#[test]
-fn r6_t2_02_issue_371_contract_delete_multiple_security() {
+#[tokio::test]
+async fn r6_t2_02_issue_371_contract_delete_multiple_security() {
     let ctx = test_ctx();
     let (issuer_id, line_id, victim_id) = (90_000_001_i64, 90_000_002_i64, 90_000_003_i64);
     let corp_id = 98_000_001_i64;
@@ -251,8 +250,21 @@ fn r6_t2_02_issue_371_contract_delete_multiple_security() {
     });
 
     // 1. Line member without Contract Manager role cannot delete corp contract even if listed as issuer
-    let line_sess = sess(line_id, corp_id, 30_000_142, Some(station_id), 0);
-    let r1 = handle_contract_delete_multiple(&ctx, &line_sess, &[PyRep::List(vec![PyRep::Integer(cid_corp)])]).unwrap();
+    let kw = HashMap::new();
+    let mut line_sess = sess(line_id, corp_id, 30_000_142, Some(station_id), 0);
+    line_sess.session_id = 501;
+    let r1 = ctx
+        .dispatch_rpc(
+            &mut line_sess,
+            "contractProxy",
+            None,
+            "DeleteMultipleContracts",
+            &[PyRep::List(vec![PyRep::Integer(cid_corp)])],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap();
     if let PyRep::Tuple(parts) = r1 {
         assert_eq!(parts[0].row_count(), Some(0));
         assert_eq!(parts[1].row_count(), Some(1));
@@ -260,10 +272,24 @@ fn r6_t2_02_issue_371_contract_delete_multiple_security() {
 
     // 2. Contract Manager deleting corp contract settles missing-orig-flag item to corp_id + CorpDeliveries (NOT personal hangar!)
     //    and rejects Expired contracts & unlocked foreign item_ids
-    let mgr_sess = sess(issuer_id, corp_id, 30_000_142, Some(station_id), ROLE_CONTRACT_MANAGER);
-    let r2 = handle_contract_delete_multiple(&ctx, &mgr_sess, &[PyRep::List(vec![
-        PyRep::Integer(cid_corp), PyRep::Integer(cid_personal), PyRep::Integer(cid_expired),
-    ])]).unwrap();
+    let mut mgr_sess = sess(issuer_id, corp_id, 30_000_142, Some(station_id), ROLE_CONTRACT_MANAGER);
+    mgr_sess.session_id = 501;
+    let r2 = ctx
+        .dispatch_rpc(
+            &mut mgr_sess,
+            "contractProxy",
+            None,
+            "DeleteMultipleContracts",
+            &[PyRep::List(vec![
+                PyRep::Integer(cid_corp),
+                PyRep::Integer(cid_personal),
+                PyRep::Integer(cid_expired),
+            ])],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap();
     if let PyRep::Tuple(parts) = r2 {
         assert_eq!(parts[0].row_count(), Some(2));
         assert_eq!(parts[1].row_count(), Some(1));
@@ -354,7 +380,7 @@ async fn r6_t2_04_issue_373_destroy_skyhooks_guards_and_cleanup() {
     ctx.db.with_mut_snapshot(|snap| {
         seed_corp(snap, corp_id, char_id, None);
         seed_char(snap, char_id, corp_id, None, sys_id);
-        snap.structures.insert(skyhook_id, UpwellStructureRecord { structure_id: skyhook_id, type_id: TYPE_ORBITAL_SKYHOOK, owner_corp_id: corp_id, solar_system_id: sys_id, state: "ShieldVulnerable".into(), shield_hp: crate::services::sov_gameplay::SKYHOOK_BASE_SHIELD_HP, armor_hp: crate::services::sov_gameplay::SKYHOOK_BASE_ARMOR_HP, hull_hp: crate::services::sov_gameplay::SKYHOOK_BASE_HULL_HP, ..Default::default() });
+        snap.structures.insert(skyhook_id, UpwellStructureRecord { structure_id: skyhook_id, type_id: TYPE_ORBITAL_SKYHOOK, owner_corp_id: corp_id, solar_system_id: sys_id, state: "ShieldVulnerable".into(), shield_hp: 10_000.0, armor_hp: 10_000.0, hull_hp: 10_000.0, ..Default::default() });
         snap.sov_runtime.skyhook_silo_links.insert(skyhook_id, (90_000_002, 98_000_002, 100, 1.0));
         snap.sov_runtime.skyhook_planets.insert(skyhook_id, 40_009_080);
         snap.sov_runtime.skyhook_reagents.insert(skyhook_id, (81143, 500));
@@ -362,7 +388,10 @@ async fn r6_t2_04_issue_373_destroy_skyhooks_guards_and_cleanup() {
     });
 
     let skyhook_list = [PyRep::List(vec![PyRep::Integer(skyhook_id)])];
-    let err_heist = crate::services::sov_services::handle(&ctx, &mut s, "sovMgr", "DestroySkyhooks", &skyhook_list, &kw).await.unwrap().unwrap_err();
+    let err_heist = ctx
+        .dispatch_rpc(&mut s, "sovMgr", None, "DestroySkyhooks", &skyhook_list, &kw, None)
+        .await
+        .unwrap_err();
     let expected_heist_msg =
         format!("Cannot destroy Skyhook {skyhook_id} while a reagent siphon link is active");
     assert_eq!(
@@ -389,7 +418,10 @@ async fn r6_t2_04_issue_373_destroy_skyhooks_guards_and_cleanup() {
         snap.sov_runtime.skyhook_silo_links.remove(&skyhook_id);
         snap.structures.get_mut(&skyhook_id).unwrap().state = "Reinforced".into();
     });
-    let err_rf = crate::services::sov_services::handle(&ctx, &mut s, "sovMgr", "DestroySkyhooks", &skyhook_list, &kw).await.unwrap().unwrap_err();
+    let err_rf = ctx
+        .dispatch_rpc(&mut s, "sovMgr", None, "DestroySkyhooks", &skyhook_list, &kw, None)
+        .await
+        .unwrap_err();
     assert_eq!(
         err_rf.code,
         eve_proto::UserErrorKey::SovStructureReinforcedCantPerformOperation.as_str()
@@ -419,7 +451,10 @@ async fn r6_t2_04_issue_373_destroy_skyhooks_guards_and_cleanup() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&skyhook_id).unwrap().state = "ShieldVulnerable".into();
     });
-    let ok = crate::services::sov_services::handle(&ctx, &mut s, "sovMgr", "DestroySkyhooks", &skyhook_list, &kw).await.unwrap().unwrap();
+    let ok = ctx
+        .dispatch_rpc(&mut s, "sovMgr", None, "DestroySkyhooks", &skyhook_list, &kw, None)
+        .await
+        .unwrap();
     assert_eq!(ok, PyRep::Integer(1));
     assert!(actor.get_ball_snapshot(skyhook_id).await.unwrap().is_none());
     assert!(actor.get_ball_snapshot(den_id).await.unwrap().is_none());
@@ -466,12 +501,45 @@ async fn r6_t2_05_issue_374_inventory_flag_validation() {
         assert!(crate::services::quasar_sov_hub::item_at_hub(snap, &caller, &upg, station_id, 30_000_142));
     });
 
+    let kw = HashMap::new();
     let mut ms = sess(member_id, corp_id, 30_000_142, Some(station_id), 0);
-    let r_locked = crate::services::space_entity_mining::handle(&ctx, &mut ms, "reprocessingSvc", "Reprocess", &[PyRep::List(vec![PyRep::Integer(locked_ore)])], None).await.unwrap().unwrap_err();
+    let r_locked = ctx
+        .dispatch_rpc(
+            &mut ms,
+            "reprocessingSvc",
+            None,
+            "Reprocess",
+            &[PyRep::List(vec![PyRep::Integer(locked_ore)])],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err();
     assert_eq!(r_locked.code, "OwnershipOrLocationViolation");
-    let r_div2 = crate::services::space_entity_mining::handle(&ctx, &mut ms, "reprocessingSvc", "Reprocess", &[PyRep::List(vec![PyRep::Integer(div2_ore)])], None).await.unwrap().unwrap_err();
+    let r_div2 = ctx
+        .dispatch_rpc(
+            &mut ms,
+            "reprocessingSvc",
+            None,
+            "Reprocess",
+            &[PyRep::List(vec![PyRep::Integer(div2_ore)])],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err();
     assert_eq!(r_div2.code, "OwnershipOrLocationViolation");
-    let r_sag1 = crate::services::space_entity_mining::handle(&ctx, &mut ms, "reprocessingSvc", "Reprocess", &[PyRep::List(vec![PyRep::Integer(sag1_ore)])], None).await.unwrap();
+    let r_sag1 = ctx
+        .dispatch_rpc(
+            &mut ms,
+            "reprocessingSvc",
+            None,
+            "Reprocess",
+            &[PyRep::List(vec![PyRep::Integer(sag1_ore)])],
+            &kw,
+            None,
+        )
+        .await;
     assert!(r_sag1.is_ok());
 }
 
@@ -499,7 +567,18 @@ async fn r6_t2_06_issue_375_sov_hub_save_upgrade_configuration_roles_and_split()
     });
 
     let mut s = sess(char_id, corp_id, sys_id, None, ROLE_STATION_MANAGER);
-    let err = crate::services::mining_sites::handle(&ctx, &mut s, "sovHubSvc", "SaveUpgradeConfiguration", &[PyRep::Integer(87702)], &kw).await.unwrap().unwrap_err();
+    let err = ctx
+        .dispatch_rpc(
+            &mut s,
+            "sovHubSvc",
+            None,
+            "SaveUpgradeConfiguration",
+            &[PyRep::Integer(87702)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err();
     assert_eq!(err.code, "UpgradeItemNotFound");
     let err_fw = crate::services::sov_fw_insurgency::fw_insurgency::handle_hub_and_scan(&ctx, &mut s, "sovHubSvc", "SaveUpgradeConfiguration", &[PyRep::Integer(87702)], &kw).await.unwrap().unwrap_err();
     assert_eq!(err_fw.code, "UpgradeItemNotFound");
@@ -507,7 +586,17 @@ async fn r6_t2_06_issue_375_sov_hub_save_upgrade_configuration_roles_and_split()
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(sag1_stack, InventoryItemRecord { item_id: sag1_stack, type_id: 87702, owner_id: corp_id, location_id: hub_id, flag: InventoryFlag::CorpSAG1, quantity: 5, version: 1, ..Default::default() });
     });
-    let res = crate::services::mining_sites::handle(&ctx, &mut s, "sovHubSvc", "SaveUpgradeConfiguration", &[PyRep::Integer(87702)], &kw).await.unwrap();
+    let res = ctx
+        .dispatch_rpc(
+            &mut s,
+            "sovHubSvc",
+            None,
+            "SaveUpgradeConfiguration",
+            &[PyRep::Integer(87702)],
+            &kw,
+            None,
+        )
+        .await;
     assert!(res.is_ok(), "unexpected err: {res:?}");
 
     ctx.db.with_snapshot(|snap| {
@@ -549,10 +638,16 @@ async fn r6_t2_07_issue_376_cmd_unanchor_structures_and_corp_roles() {
     });
 
     let mut line_sess = sess(char_id, corp_id, sys_id, None, 0);
-    let err_st = crate::services::space_entity_ops::handle(&ctx, &mut line_sess, None, "entity", "CmdUnanchor", &[PyRep::Integer(struct_id)], &kw).await.unwrap().unwrap_err();
+    let err_st = ctx
+        .dispatch_rpc(&mut line_sess, "entity", None, "CmdUnanchor", &[PyRep::Integer(struct_id)], &kw, None)
+        .await
+        .unwrap_err();
     assert_eq!(err_st.code, "CannotUnanchorStructure");
 
-    let err_role = crate::services::space_entity_ops::handle(&ctx, &mut line_sess, None, "entity", "CmdUnanchor", &[PyRep::Integer(mtu_id)], &kw).await.unwrap().unwrap_err();
+    let err_role = ctx
+        .dispatch_rpc(&mut line_sess, "entity", None, "CmdUnanchor", &[PyRep::Integer(mtu_id)], &kw, None)
+        .await
+        .unwrap_err();
     assert_eq!(err_role.code, "CorpRoleDenied");
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -561,5 +656,8 @@ async fn r6_t2_07_issue_376_cmd_unanchor_structures_and_corp_roles() {
         }
     });
     let mut dir_sess = sess(char_id, corp_id, sys_id, None, ROLE_DIRECTOR);
-    assert!(crate::services::space_entity_ops::handle(&ctx, &mut dir_sess, None, "entity", "CmdUnanchor", &[PyRep::Integer(mtu_id)], &kw).await.unwrap().is_ok());
+    assert!(ctx
+        .dispatch_rpc(&mut dir_sess, "entity", None, "CmdUnanchor", &[PyRep::Integer(mtu_id)], &kw, None)
+        .await
+        .is_ok());
 }

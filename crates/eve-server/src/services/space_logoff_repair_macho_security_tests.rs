@@ -6,7 +6,6 @@ use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_sde_registry, make_fighter_type,
 };
-use crate::services::sov_services::repair_service;
 use eve_db::{
     service_roles, InventoryFlag, IskCents, PersistedCombatHp, SafeLogoffEntry,
     UpwellStructureRecord,
@@ -294,18 +293,36 @@ async fn r7_tb_04_repair_in_space_blocked_and_station_repair_charges_isk_and_cle
     sess.station_id = None;
     sess.structure_id = None;
 
+    let repair_kw = std::collections::HashMap::new();
     // 1. Repair RPCs in untethered open space must fail
     assert_eq!(
-        repair_service::handle_repair_get_quotes(&ctx, &sess, &[PyRep::Integer(ship_id)])
-            .unwrap_err()
-            .code,
+        ctx.dispatch_rpc(
+            &mut sess,
+            "repairSvc",
+            None,
+            "GetRepairQuotes",
+            &[PyRep::Integer(ship_id)],
+            &repair_kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
         "NotInStation"
     );
     assert_eq!(
-        repair_service::handle_repair_items_in_location(&ctx, &sess, false, &[PyRep::Integer(ship_id)])
-            .await
-            .unwrap_err()
-            .code,
+        ctx.dispatch_rpc(
+            &mut sess,
+            "repairSvc",
+            None,
+            "RepairItemsInStation",
+            &[PyRep::Integer(ship_id)],
+            &repair_kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
         "NotInStation"
     );
 
@@ -321,21 +338,35 @@ async fn r7_tb_04_repair_in_space_blocked_and_station_repair_charges_isk_and_cle
         }
     });
 
-    let quotes = repair_service::handle_repair_get_quotes(&ctx, &sess, &[PyRep::Integer(ship_id)])
+    let quotes = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "repairSvc",
+            None,
+            "GetRepairQuotes",
+            &[PyRep::Integer(ship_id)],
+            &repair_kw,
+            None,
+        )
+        .await
         .unwrap();
     let PyRep::Dict(q_map) = quotes else { panic!("expected Dict") };
     let PyRep::List(rows) = &q_map[0].1 else { panic!("expected List") };
     assert!(rows[0].dict_get("damage").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
     assert!(rows[0].dict_get("totalRepairCost").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
 
-    let rep = repair_service::handle_repair_items_in_location(
-        &ctx,
-        &sess,
-        false,
-        &[PyRep::Integer(ship_id)],
-    )
-    .await
-    .unwrap();
+    let rep = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "repairSvc",
+            None,
+            "RepairItemsInStation",
+            &[PyRep::Integer(ship_id)],
+            &repair_kw,
+            None,
+        )
+        .await
+        .unwrap();
     let paid = rep.dict_get("totalCostISK").and_then(|v| v.as_f64()).unwrap_or(0.0);
     assert!(paid > 0.0, "Station repair of combat-damaged ship must charge positive ISK");
     let bal_after = ctx.db.with_snapshot(|s| s.characters[&char_id].balance);

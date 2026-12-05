@@ -48,9 +48,9 @@ fn seed_workforce_skyhook(
             solar_system_id: sys_id,
             name: format!("Workforce Skyhook {skyhook_id}"),
             state: "ShieldVulnerable".into(),
-            shield_hp: crate::services::sov_gameplay::SKYHOOK_BASE_SHIELD_HP,
-            armor_hp: crate::services::sov_gameplay::SKYHOOK_BASE_ARMOR_HP,
-            hull_hp: crate::services::sov_gameplay::SKYHOOK_BASE_HULL_HP,
+            shield_hp: 10_000.0,
+            armor_hp: 10_000.0,
+            hull_hp: 10_000.0,
             ..Default::default()
         },
     );

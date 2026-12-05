@@ -492,20 +492,62 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
                 last_extracted_unix: 1_775_400_000,
             },
         );
-        let net = crate::services::industry_pi::PiColonyNetworkState {
-            pins: vec![crate::services::industry_pi::PiPinState {
-                pin_id: spaceport_pin_id,
-                type_id: 2256,
-                latitude: 0.1,
-                longitude: 0.1,
-                contents: HashMap::from([(2268u32, 10)]),
-                ..Default::default()
-            }],
-            cpu_max: 5_000.0,
-            pg_max: 9_000.0,
-            ..Default::default()
+        let pi_note_id = {
+            let mixed = ((char_id.unsigned_abs() & 0xFFFF_FFFF) << 24)
+                ^ (planet_id.unsigned_abs() & 0xFFFF_FFFF);
+            -((mixed as i64).max(1) + 3_000_000_000_000)
         };
-        crate::services::industry_pi::save_pi_network(s, char_id, planet_id, &net);
+        let net_json = serde_json::json!({
+            "pins": [{
+                "pin_id": spaceport_pin_id,
+                "type_id": 2256u32,
+                "latitude": 0.1_f64,
+                "longitude": 0.1_f64,
+                "schematic_id": null,
+                "cpu_usage": 0.0_f64,
+                "pg_usage": 0.0_f64,
+                "contents": { "2268": 10u64 }
+            }],
+            "links": [],
+            "routes": [],
+            "cpu_used": 0.0_f64,
+            "cpu_max": 5_000.0_f64,
+            "pg_used": 0.0_f64,
+            "pg_max": 9_000.0_f64
+        })
+        .to_string();
+        s.owner_notes.insert(
+            pi_note_id,
+            eve_db::OwnerNoteRecord {
+                note_id: pi_note_id,
+                character_id: -1,
+                item_id: planet_id,
+                label: format!("pi_net:{char_id}:{planet_id}"),
+                note: net_json,
+                timestamp_unix: 0,
+            },
+        );
+        s.planetary_colony_layouts.insert(
+            (char_id, planet_id),
+            eve_db::PlanetaryColonyLayoutRecord {
+                pins: vec![eve_db::PlanetaryPinRecord {
+                    pin_id: spaceport_pin_id,
+                    type_id: 2256,
+                    latitude: 0.1,
+                    longitude: 0.1,
+                    schematic_id: None,
+                    install_time_unix: None,
+                    expiry_time_unix: None,
+                    last_cycle_start_unix: None,
+                    contents: vec![eve_db::PlanetaryPinContentRecord {
+                        type_id: 2268,
+                        amount: 10,
+                    }],
+                }],
+                links: Vec::new(),
+                routes: Vec::new(),
+            },
+        );
         s.structures.insert(
             poco_id,
             eve_db::UpwellStructureRecord {

@@ -1,13 +1,49 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
 use eve_db::clock::VirtualServerClock;
 use std::sync::Arc;
 
+fn make_platform_ctx_and_session(
+) -> (ServerContext, SessionState, i64, i64, u32) {
+    let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let (char_id, ship_id, sys_id) = (90_000_001_i64, 200_000_001_i64, 30_000_142_u32);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: eve_db::InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+    });
+    let mut session = SessionState::default();
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(1_000_009);
+    session.ship_id = Some(ship_id);
+    session.solar_system_id = Some(sys_id);
+    (ctx, session, char_id, ship_id, sys_id)
+}
+
 #[test]
 fn survey_dmy_catalog_eligibility_and_slash_parsing_edges() {
-    let (ctx, _sess, char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();
+    let (ctx, _sess, char_id, _ship_id, _sys_id) = make_platform_ctx_and_session();
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(clock);
 
@@ -136,7 +172,7 @@ fn survey_dmy_catalog_eligibility_and_slash_parsing_edges() {
 
 #[test]
 fn survey_completion_checks_and_claim_space_and_error_paths() {
-    let (ctx, mut session, char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();
+    let (ctx, mut session, char_id, _ship_id, _sys_id) = make_platform_ctx_and_session();
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000));
     ctx.set_clock(clock.clone());
     session.station_id = None;

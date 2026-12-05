@@ -306,9 +306,9 @@ async fn overview_presets_shared_settings_guests_achievements_offers_and_nes_int
         }
     });
     assert!(handle(&ctx, &mut sess, "station", "GetGuests", &[], &kw).await.is_none());
-    let guests = crate::services::station_structure::handle(&ctx, &mut sess, "station", "GetGuests", &[], &kw)
+    let guests = ctx
+        .dispatch_rpc(&mut sess, "station", None, "GetGuests", &[], &kw, None)
         .await
-        .unwrap()
         .unwrap();
     assert!(!guests.as_list().unwrap().is_empty());
 

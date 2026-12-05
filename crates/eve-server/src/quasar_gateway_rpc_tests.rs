@@ -716,11 +716,31 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
         snap.items.insert(ship_id, ship);
         (corp, tid)
     });
-    crate::services::quasar_auth_user::with_identity_store(&alt_db, |id| {
-        id.char_corp_logo_ships
-            .entry(cid as u64)
-            .or_default()
-            .push(ship_tid as u64);
+    alt_db.with_mut_snapshot(|snap| {
+        let json = serde_json::json!({
+            "plex_balances": {},
+            "omega_subscriptions": {},
+            "user_emails": {},
+            "user_tags": {},
+            "accepted_agreements": {},
+            "redeemed_codes": [],
+            "user_entitlements": {},
+            "payment_tokens": {},
+            "billing_schedules": {},
+            "char_corp_logo_ships": { (cid as u64).to_string(): [ship_tid as u64] },
+        })
+        .to_string();
+        snap.owner_notes.insert(
+            -8_500_000_000_000,
+            eve_db::OwnerNoteRecord {
+                note_id: -8_500_000_000_000,
+                character_id: -85,
+                item_id: 0,
+                label: "S:QUASAR_IDENTITY_STORE".to_string(),
+                note: json,
+                timestamp_unix: 0,
+            },
+        );
     });
 
     // Install DB sinks and a custom `register_db_handler` on `router` before cloning with `with_db`.
@@ -975,12 +995,16 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
         "alt_router.sync_all_to_db must not touch root_db"
     );
 
-    let mut root_cos = crate::services::quasar_cosmetics_services::QuasarCosmeticsStateData::default();
-    root_cos.equipped_titles.insert(cid as u32, 0x1122_3344_u64);
-    let root_cos_json = serde_json::to_string(&root_cos).unwrap();
-    let mut alt_cos = crate::services::quasar_cosmetics_services::QuasarCosmeticsStateData::default();
-    alt_cos.equipped_titles.insert(cid as u32, 0x7788_99AA_u64);
-    let alt_cos_json = serde_json::to_string(&alt_cos).unwrap();
+    let root_cos_json = serde_json::json!({
+        "ship_logos": {},
+        "equipped_titles": { (cid as u32).to_string(): 0x1122_3344_u64 },
+    })
+    .to_string();
+    let alt_cos_json = serde_json::json!({
+        "ship_logos": {},
+        "equipped_titles": { (cid as u32).to_string(): 0x7788_99AA_u64 },
+    })
+    .to_string();
     root_db.with_mut_snapshot(|s| {
         s.quasar_state_blobs.insert("quasar_cosmetics".into(), root_cos_json.clone());
     });
@@ -1077,14 +1101,14 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
 fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_purges_across_dbs() {
     use crate::services::quasar_cosmetics_live::{
         enabled_cosmetics_dict_from_snapshot, prune_revoked_logo_entitlement_with_db,
-        strip_ship_cosmetics_for_ships, CosmeticsLiveData,
+        strip_ship_cosmetics_for_ships,
     };
     const LIVE_BLOB_KEY: &str = "quasar_cosmetics_live";
-    use crate::services::quasar_cosmetics_market::BLOB_KEY as MARKET_BLOB_KEY;
-    use crate::services::quasar_cosmetics_market_types::CosmeticsMarketData;
+    const MARKET_BLOB_KEY: &str = "quasar_cosmetics_market";
+    const SKINR_BLOB_KEY: &str = "quasar_cosmetics_skinr";
+    use eve_db::service_domains::quasar_and_social::CosmeticsMarketData;
     use crate::services::quasar_cosmetics_skinr::{
-        settle_completed_skinr_jobs_for_db, SkinrCosmeticsData, SkinrCosmeticsState,
-        SkinrStaticCatalog, SKINR_BLOB_KEY,
+        settle_completed_skinr_jobs_for_db, SkinrStaticCatalog,
     };
     use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord};
 
@@ -1135,15 +1159,32 @@ fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_pu
         }
         (corp, 587i32)
     });
-    crate::services::quasar_auth_user::with_identity_store(&alt_db, |id| {
-        id.char_corp_logo_ships
-            .entry(cid_alt as u64)
-            .or_default()
-            .push(ship_tid as u64);
-        id.char_alliance_logo_ships
-            .entry(cid_alt as u64)
-            .or_default()
-            .push(ship_tid as u64);
+    alt_db.with_mut_snapshot(|snap| {
+        let json = serde_json::json!({
+            "plex_balances": {},
+            "omega_subscriptions": {},
+            "user_emails": {},
+            "user_tags": {},
+            "accepted_agreements": {},
+            "redeemed_codes": [],
+            "user_entitlements": {},
+            "payment_tokens": {},
+            "billing_schedules": {},
+            "char_corp_logo_ships": { (cid_alt as u64).to_string(): [ship_tid as u64] },
+            "char_alliance_logo_ships": { (cid_alt as u64).to_string(): [ship_tid as u64] },
+        })
+        .to_string();
+        snap.owner_notes.insert(
+            -8_500_000_000_000,
+            eve_db::OwnerNoteRecord {
+                note_id: -8_500_000_000_000,
+                character_id: -85,
+                item_id: 0,
+                label: "S:QUASAR_IDENTITY_STORE".to_string(),
+                note: json,
+                timestamp_unix: 0,
+            },
+        );
     });
 
     let uid_root = 77_802_u64;
@@ -1225,8 +1266,12 @@ fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_pu
     assert!(root_db.with_snapshot(|s| {
         s.quasar_state_blobs
             .get(LIVE_BLOB_KEY)
-            .and_then(|j| serde_json::from_str::<CosmeticsLiveData>(j).ok())
-            .is_none_or(|d| !d.ship_logos.contains_key(&(ship_alt as u64)))
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .is_none_or(|d| {
+                d.get("ship_logos")
+                    .and_then(|v| v.as_object())
+                    .is_none_or(|m| !m.contains_key(&(ship_alt as u64).to_string()))
+            })
     }));
 
     // 2. F-T16A-01 + F-T16A-02: `strip_ship_cosmetics_for_ships(&alt_db, ...)` clears both ship logos and 3rd-party SKINs
@@ -1309,8 +1354,12 @@ fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_pu
     assert!(alt_db.with_snapshot(|s| {
         s.quasar_state_blobs
             .get(SKINR_BLOB_KEY)
-            .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
-            .is_none_or(|d| !d.applied_thirdparty_skins.contains_key(&(ship_alt as u64)))
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .is_none_or(|d| {
+                d.get("applied_thirdparty_skins")
+                    .and_then(|v| v.as_object())
+                    .is_none_or(|m| !m.contains_key(&(ship_alt as u64).to_string()))
+            })
     }));
     let ship_get_req = eve_proto::pb::message("eve_public.cosmetic.ship.api.GetRequest")
         .set("ship.sequential", ship_alt as u64)
@@ -1431,10 +1480,11 @@ fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_pu
     assert!(alt_db.with_snapshot(|s| {
         s.quasar_state_blobs
             .get(SKINR_BLOB_KEY)
-            .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
             .is_some_and(|d| {
-                d.skin_licenses
-                    .contains_key(&SkinrCosmeticsState::skin_lic_key(cid_alt as u32, "skin_t16a_red_alt"))
+                d.get("skin_licenses")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m| m.contains_key(&format!("{}:skin_t16a_red_alt", cid_alt as u32)))
             })
     }));
 
@@ -1592,16 +1642,26 @@ fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_pu
     assert!(alt_db.with_snapshot(|s| {
         s.quasar_state_blobs
             .get(SKINR_BLOB_KEY)
-            .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
             .is_some_and(|d| {
-                !d.sequencing_jobs.is_empty()
-                    && d.sequencing_jobs.values().all(|j| j.completed_unix.is_some())
+                d.get("sequencing_jobs")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|jobs| {
+                        !jobs.is_empty()
+                            && jobs.values().all(|j| {
+                                j.get("completed_unix").is_some_and(|v| !v.is_null())
+                            })
+                    })
             })
     }));
     assert!(root_db.with_snapshot(|s| {
         s.quasar_state_blobs
             .get(SKINR_BLOB_KEY)
-            .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
-            .is_none_or(|d| d.sequencing_jobs.is_empty())
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .is_none_or(|d| {
+                d.get("sequencing_jobs")
+                    .and_then(|v| v.as_object())
+                    .is_none_or(|jobs| jobs.is_empty())
+            })
     }));
 }

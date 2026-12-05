@@ -875,11 +875,31 @@ async fn containers_ops_clear_charges_fit_fitting_alsc_retrieve_password_and_ite
 
 #[tokio::test]
 async fn pi_import_export_and_bay_move_boundary_mutants() {
-    use crate::services::industry_pi::pi_helpers::{
-        save_pi_network, PiColonyNetworkState, PiPinState,
-    };
     use crate::services::station_structure_handlers::{
         save_orbital_settings, OrbitalCustomsSettings,
+    };
+
+    let pi_note_id = |cid: i64, pid: i64| -> i64 {
+        let mixed = ((cid.unsigned_abs() & 0xFFFF_FFFF) << 24)
+            ^ (pid.unsigned_abs() & 0xFFFF_FFFF);
+        -((mixed as i64).max(1) + 3_000_000_000_000)
+    };
+    let read_pin_qty = |snap: &eve_db::WorldStateSnapshot,
+                        cid: i64,
+                        pid: i64,
+                        pin_id: i64,
+                        tid: u32|
+     -> Option<u64> {
+        let note = snap.owner_notes.get(&pi_note_id(cid, pid))?;
+        let val: serde_json::Value = serde_json::from_str(&note.note).ok()?;
+        let pin = val
+            .get("pins")?
+            .as_array()?
+            .iter()
+            .find(|p| p.get("pin_id").and_then(|v| v.as_i64()) == Some(pin_id))?;
+        pin.get("contents")?
+            .get(tid.to_string())?
+            .as_u64()
     };
 
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
@@ -988,19 +1008,83 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
             extracted_commodities: HashMap::new(),
             last_extracted_unix: 0,
         });
-        let mut net = PiColonyNetworkState::default();
-        net.pins.push(PiPinState {
-            pin_id: launchpad_pin_id,
-            type_id: 2256,
-            contents: HashMap::from([(996_001, 50_u64)]),
-            ..Default::default()
-        });
-        net.pins.push(PiPinState {
-            pin_id: storage_pin_id,
-            type_id: 2257,
-            ..Default::default()
-        });
-        save_pi_network(snap, char_id, planet_id, &net);
+        let nid = pi_note_id(char_id, planet_id);
+        let net_json = serde_json::json!({
+            "pins": [
+                {
+                    "pin_id": launchpad_pin_id,
+                    "type_id": 2256u32,
+                    "latitude": 0.0_f64,
+                    "longitude": 0.0_f64,
+                    "schematic_id": null,
+                    "cpu_usage": 0.0_f64,
+                    "pg_usage": 0.0_f64,
+                    "contents": { "996001": 50u64 }
+                },
+                {
+                    "pin_id": storage_pin_id,
+                    "type_id": 2257u32,
+                    "latitude": 0.0_f64,
+                    "longitude": 0.0_f64,
+                    "schematic_id": null,
+                    "cpu_usage": 0.0_f64,
+                    "pg_usage": 0.0_f64,
+                    "contents": {}
+                }
+            ],
+            "links": [],
+            "routes": [],
+            "cpu_used": 0.0_f64,
+            "cpu_max": 0.0_f64,
+            "pg_used": 0.0_f64,
+            "pg_max": 0.0_f64
+        })
+        .to_string();
+        snap.owner_notes.insert(
+            nid,
+            eve_db::OwnerNoteRecord {
+                note_id: nid,
+                character_id: -1,
+                item_id: planet_id,
+                label: format!("pi_net:{char_id}:{planet_id}"),
+                note: net_json,
+                timestamp_unix: 0,
+            },
+        );
+        snap.planetary_colony_layouts.insert(
+            (char_id, planet_id),
+            eve_db::PlanetaryColonyLayoutRecord {
+                pins: vec![
+                    eve_db::PlanetaryPinRecord {
+                        pin_id: launchpad_pin_id,
+                        type_id: 2256,
+                        latitude: 0.0,
+                        longitude: 0.0,
+                        schematic_id: None,
+                        install_time_unix: None,
+                        expiry_time_unix: None,
+                        last_cycle_start_unix: None,
+                        contents: vec![eve_db::PlanetaryPinContentRecord {
+                            type_id: 996_001,
+                            amount: 50,
+                        }],
+                    },
+                    eve_db::PlanetaryPinRecord {
+                        pin_id: storage_pin_id,
+                        type_id: 2257,
+                        latitude: 0.0,
+                        longitude: 0.0,
+                        schematic_id: None,
+                        install_time_unix: None,
+                        expiry_time_unix: None,
+                        last_cycle_start_unix: None,
+                        contents: Vec::new(),
+                    },
+                ],
+                links: Vec::new(),
+                routes: Vec::new(),
+            },
+        );
         save_orbital_settings(snap, planet_id, &OrbitalCustomsSettings {
             planet_id,
             orbital_type_id: 2233,
@@ -1099,9 +1183,7 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
             .map(|i| i.quantity)
             .sum();
         assert_eq!(total_after, total_before - 5 + 20);
-        let net = crate::services::industry_pi::load_pi_network(snap, char_id, planet_id, 4);
-        let pin = net.pins.iter().find(|p| p.pin_id == launchpad_pin_id).unwrap();
-        assert_eq!(pin.contents.get(&996_001).copied(), Some(36)); // 50 + 1 + 5 - 20 = 36
+        assert_eq!(read_pin_qty(snap, char_id, planet_id, launchpad_pin_id, 996_001), Some(36)); // 50 + 1 + 5 - 20 = 36
         assert!(snap.wallet_journal.len() > journal_before);
         assert!(snap.corporations[&corp_id].division_balance(1).0 >= corp_bal_before);
     });
@@ -1113,18 +1195,12 @@ async fn pi_import_export_and_bay_move_boundary_mutants() {
         &kw, None,
     ).await.unwrap();
     ctx.db.with_snapshot(|snap| {
-        let net = crate::services::industry_pi::load_pi_network(snap, char_id, planet_id, 4);
-        let pin = net.pins.iter().find(|p| p.pin_id == launchpad_pin_id).unwrap();
-        assert_eq!(pin.contents.get(&996_001).copied(), Some(52));
+        assert_eq!(read_pin_qty(snap, char_id, planet_id, launchpad_pin_id, 996_001), Some(52));
     });
 }
 
 #[tokio::test]
 async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
-    use crate::services::industry_pi::pi_helpers::{
-        save_pi_network, PiColonyNetworkState, PiPinState,
-    };
-
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
     let mut sde = eve_testkit::TestSde::with_canonical_seed();
     let base_tpl = sde.types.get(&587).unwrap().clone();
@@ -1478,13 +1554,60 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
             extracted_commodities: HashMap::new(),
             last_extracted_unix: 0,
         });
-        let mut net = PiColonyNetworkState::default();
-        net.pins.push(PiPinState {
-            pin_id, type_id: 2256, latitude: 0.0, longitude: 0.0,
-            contents: HashMap::from([(997_005, 5)]),
-            ..Default::default()
-        });
-        save_pi_network(snap, char_id, planet_id, &net);
+        let mixed = ((char_id.unsigned_abs() & 0xFFFF_FFFF) << 24)
+            ^ (planet_id.unsigned_abs() & 0xFFFF_FFFF);
+        let nid = -((mixed as i64).max(1) + 3_000_000_000_000);
+        let net_json = serde_json::json!({
+            "pins": [{
+                "pin_id": pin_id,
+                "type_id": 2256u32,
+                "latitude": 0.0_f64,
+                "longitude": 0.0_f64,
+                "schematic_id": null,
+                "cpu_usage": 0.0_f64,
+                "pg_usage": 0.0_f64,
+                "contents": { "997005": 5u64 }
+            }],
+            "links": [],
+            "routes": [],
+            "cpu_used": 0.0_f64,
+            "cpu_max": 0.0_f64,
+            "pg_used": 0.0_f64,
+            "pg_max": 0.0_f64
+        })
+        .to_string();
+        snap.owner_notes.insert(
+            nid,
+            eve_db::OwnerNoteRecord {
+                note_id: nid,
+                character_id: -1,
+                item_id: planet_id,
+                label: format!("pi_net:{char_id}:{planet_id}"),
+                note: net_json,
+                timestamp_unix: 0,
+            },
+        );
+        snap.planetary_colony_layouts.insert(
+            (char_id, planet_id),
+            eve_db::PlanetaryColonyLayoutRecord {
+                pins: vec![eve_db::PlanetaryPinRecord {
+                    pin_id,
+                    type_id: 2256,
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    schematic_id: None,
+                    install_time_unix: None,
+                    expiry_time_unix: None,
+                    last_cycle_start_unix: None,
+                    contents: vec![eve_db::PlanetaryPinContentRecord {
+                        type_id: 997_005,
+                        amount: 5,
+                    }],
+                }],
+                links: Vec::new(),
+                routes: Vec::new(),
+            },
+        );
         snap.structures.insert(other_sys_orb, eve_db::UpwellStructureRecord {
             structure_id: other_sys_orb,
             type_id: 2233,
@@ -1581,13 +1704,60 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
         "InvalidCommodityQuantity"
     );
     ctx.db.with_mut_snapshot(|snap| {
-        let mut net = PiColonyNetworkState::default();
-        net.pins.push(PiPinState {
-            pin_id, type_id: 2256, latitude: 0.0, longitude: 0.0,
-            contents: HashMap::from([(997_005, 120_000)]),
-            ..Default::default()
-        });
-        save_pi_network(snap, char_id, planet_id, &net);
+        let mixed = ((char_id.unsigned_abs() & 0xFFFF_FFFF) << 24)
+            ^ (planet_id.unsigned_abs() & 0xFFFF_FFFF);
+        let nid = -((mixed as i64).max(1) + 3_000_000_000_000);
+        let net_json = serde_json::json!({
+            "pins": [{
+                "pin_id": pin_id,
+                "type_id": 2256u32,
+                "latitude": 0.0_f64,
+                "longitude": 0.0_f64,
+                "schematic_id": null,
+                "cpu_usage": 0.0_f64,
+                "pg_usage": 0.0_f64,
+                "contents": { "997005": 120_000u64 }
+            }],
+            "links": [],
+            "routes": [],
+            "cpu_used": 0.0_f64,
+            "cpu_max": 0.0_f64,
+            "pg_used": 0.0_f64,
+            "pg_max": 0.0_f64
+        })
+        .to_string();
+        snap.owner_notes.insert(
+            nid,
+            eve_db::OwnerNoteRecord {
+                note_id: nid,
+                character_id: -1,
+                item_id: planet_id,
+                label: format!("pi_net:{char_id}:{planet_id}"),
+                note: net_json,
+                timestamp_unix: 0,
+            },
+        );
+        snap.planetary_colony_layouts.insert(
+            (char_id, planet_id),
+            eve_db::PlanetaryColonyLayoutRecord {
+                pins: vec![eve_db::PlanetaryPinRecord {
+                    pin_id,
+                    type_id: 2256,
+                    latitude: 0.0,
+                    longitude: 0.0,
+                    schematic_id: None,
+                    install_time_unix: None,
+                    expiry_time_unix: None,
+                    last_cycle_start_unix: None,
+                    contents: vec![eve_db::PlanetaryPinContentRecord {
+                        type_id: 997_005,
+                        amount: 120_000,
+                    }],
+                }],
+                links: Vec::new(),
+                routes: Vec::new(),
+            },
+        );
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.balance = eve_db::IskCents(0);
         }

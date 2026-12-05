@@ -3,15 +3,57 @@
 #![forbid(unsafe_code)]
 
 use crate::services::account_services::account_services_tests::PyRepTestExt;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
 use crate::services::operations_manager::*;
 use crate::services::operations_manager_helpers::load_operation_definitions;
 use eve_proto::PyRep;
 use std::collections::HashMap;
 
+fn make_platform_ctx_and_session(
+) -> (
+    crate::router::ServerContext,
+    eve_machonet::SessionState,
+    i64,
+    i64,
+    u32,
+) {
+    let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
+    let sde = std::sync::Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let ctx = crate::router::ServerContext::with_sde_and_repository(sde, db);
+    let (char_id, ship_id, sys_id) = (90_000_001_i64, 200_000_001_i64, 30_000_142_u32);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: eve_db::InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+    });
+    let mut session = eve_machonet::SessionState::default();
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(1_000_009);
+    session.ship_id = Some(ship_id);
+    session.solar_system_id = Some(sys_id);
+    (ctx, session, char_id, ship_id, sys_id)
+}
+
 #[test]
 fn operations_manager_helpers_npe_skip_spawnpoint_and_dungeon_lookup() {
-    let (ctx, _session, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let (ctx, _session, char_id, _ship_id, sys_id) = make_platform_ctx_and_session();
 
     // push_operation_event eviction above MAX_OPERATION_EVENTS (128)
     let mut rec = CharacterOperationsRecord::default();
@@ -84,7 +126,7 @@ fn operations_manager_helpers_npe_skip_spawnpoint_and_dungeon_lookup() {
 
 #[tokio::test]
 async fn operations_manager_non_gm_role_checks_prereqs_replays_and_progress() {
-    let (ctx, mut session, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let (ctx, mut session, char_id, _ship_id, sys_id) = make_platform_ctx_and_session();
     let kw = HashMap::new();
     session.role = 0; // Non-GM caller
 
@@ -379,7 +421,7 @@ async fn operations_manager_non_gm_role_checks_prereqs_replays_and_progress() {
 
 #[test]
 fn unauth_validation_switch_complete_via_skip_site_and_client_events() {
-    let (ctx, mut sess, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let (ctx, mut sess, char_id, _ship_id, sys_id) = make_platform_ctx_and_session();
     let kw = HashMap::new();
     let mut anon = eve_machonet::SessionState::default();
 
@@ -571,7 +613,7 @@ fn unauth_validation_switch_complete_via_skip_site_and_client_events() {
 
 #[test]
 fn operations_manager_skip_complete_category_states_and_event_variants() {
-    let (ctx, mut sess, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let (ctx, mut sess, char_id, _ship_id, sys_id) = make_platform_ctx_and_session();
     let op_defs = load_operation_definitions(&ctx.sde);
     let kw = HashMap::new();
 

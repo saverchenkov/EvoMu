@@ -4,10 +4,8 @@
 #![forbid(unsafe_code)]
 
 use super::{map_call_req_error_with_telemetry, FlightRecorder};
-use crate::router::rpc_registry::{RpcDispatchHandler, RpcEntry};
 use crate::router::ServerContext;
 use crate::services;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
 use eve_db::{
     CorporationRecord, FleetMemberRecord, FleetRecord, FleetRole, InventoryFlag,
     InventoryItemRecord, UpwellStructureRecord,
@@ -16,6 +14,32 @@ use eve_machonet::{service_roles, SessionState};
 use eve_proto::{BridgeRpcError, ClientError, PyRep, RejectionFacts, UserErrorKey};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+static SHARED_SDE: OnceLock<Arc<eve_sde::SdeRegistry>> = OnceLock::new();
+
+fn test_ctx() -> ServerContext {
+    if let Some(sde) = SHARED_SDE.get() {
+        ServerContext::with_sde_and_repository(
+            Arc::clone(sde),
+            Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+    } else {
+        let ctx = ServerContext::new();
+        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
+        ctx
+    }
+}
+
+fn auth_session(uid: u64, cid: i64, corp_id: i64, sys_id: u32) -> SessionState {
+    let mut s = SessionState::new(100);
+    s.user_id = Some(uid);
+    s.character_id = Some(cid);
+    s.corporation_id = Some(corp_id);
+    s.solar_system_id = Some(sys_id);
+    s
+}
 
 const CODE_INSUFFICIENT_ROLE: &str = "InsufficientRole";
 const CODE_SHIP_NOT_IN_SPACE: &str = "ShipNotInSpace";
@@ -509,32 +533,6 @@ fn assert_rejected_wire_facts<'a>(
     }
 }
 
-async fn invoke_rpc_entry(
-    entries: &[RpcEntry],
-    ctx: &ServerContext,
-    session: &mut SessionState,
-    service: &str,
-    method: &str,
-    args: &[PyRep],
-    kwargs: &HashMap<String, PyRep>,
-) -> Result<PyRep, BridgeRpcError> {
-    let entry = entries
-        .iter()
-        .find(|e| e.service == service && e.method == method)
-        .unwrap_or_else(|| panic!("missing RpcEntry for {service}.{method}"));
-    match entry.handler {
-        RpcDispatchHandler::Sync(f) => f(ctx, session, service, method, args, kwargs)
-            .expect("handler must return Some"),
-        RpcDispatchHandler::Async(f) => f(ctx, session, service, method, args, kwargs)
-            .await
-            .expect("handler must return Some"),
-        RpcDispatchHandler::BoundAsync(f) => f(ctx, session, None, service, method, args, kwargs)
-            .await
-            .expect("handler must return Some"),
-        other => panic!("unexpected handler kind for {service}.{method}: {other:?}"),
-    }
-}
-
 #[test]
 fn t3a_migrated_files_have_zero_raw_amended_error_sites() {
     let services_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services");
@@ -609,17 +607,18 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
     session.role = service_roles::ROLE_PLAYER_DEFAULT;
     ctx.sync_session(&mut session);
 
-    let time_err = invoke_rpc_entry(
-        services::time_control::RPCS,
-        &ctx,
-        &mut session,
-        "timeControl",
-        "AdvanceClock",
-        &[PyRep::Integer(5)],
-        &kw,
-    )
-    .await
-    .expect_err("non-GM timeControl.AdvanceClock must fail");
+    let time_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "timeControl",
+            None,
+            "AdvanceClock",
+            &[PyRep::Integer(5)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM timeControl.AdvanceClock must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "timeControl",
         "AdvanceClock",
@@ -637,17 +636,18 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
         }
     );
 
-    let clear_err = invoke_rpc_entry(
-        services::time_control::RPCS,
-        &ctx,
-        &mut session,
-        "timeControl",
-        "ClearSessionTimer",
-        &[],
-        &kw,
-    )
-    .await
-    .expect_err("non-GM timeControl.ClearSessionTimer must fail");
+    let clear_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "timeControl",
+            None,
+            "ClearSessionTimer",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM timeControl.ClearSessionTimer must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "timeControl",
         "ClearSessionTimer",
@@ -665,16 +665,18 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
         } if *required_role_mask == service_roles::ROLE_GM_MASK && *actual_role_mask == session.role
     ));
 
-    let cfg_err = services::config_service::handle(
-        &ctx,
-        &mut session,
-        "objectCaching",
-        "InvalidateCachedObjects",
-        &[],
-        &kw,
-    )
-    .expect("handled")
-    .expect_err("non-GM objectCaching.InvalidateCachedObjects must fail");
+    let cfg_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "objectCaching",
+            None,
+            "InvalidateCachedObjects",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM objectCaching.InvalidateCachedObjects must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "objectCaching",
         "InvalidateCachedObjects",
@@ -694,16 +696,18 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
 
     let mut qa_session = session.clone();
     qa_session.role = service_roles::ROLE_QA;
-    let qa_err = services::character_lifecycle::handle(
-        &ctx,
-        &mut qa_session,
-        "charUnboundMgr",
-        "GetQAStarterSystemIDs",
-        &[],
-        &kw,
-    )
-    .expect("handled")
-    .expect_err("QA role must not pass privileged charUnboundMgr GM gate");
+    let qa_err = ctx
+        .dispatch_rpc(
+            &mut qa_session,
+            "charUnboundMgr",
+            None,
+            "GetQAStarterSystemIDs",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("QA role must not pass privileged charUnboundMgr GM gate");
     let (facts, _) = assert_rejected_wire_facts(
         "charUnboundMgr",
         "GetQAStarterSystemIDs",
@@ -725,16 +729,18 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
         }
     );
 
-    let macho_err = services::macho_cluster_mgmt::handle(
-        &ctx,
-        &mut session,
-        "machoNet",
-        "GetMetrics",
-        &[],
-        &kw,
-    )
-    .expect("handled")
-    .expect_err("non-GM machoNet.GetMetrics must fail");
+    let macho_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "machoNet",
+            None,
+            "GetMetrics",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM machoNet.GetMetrics must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "machoNet",
         "GetMetrics",
@@ -752,16 +758,18 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
         } if *required_role_mask == service_roles::ROLE_GM_MASK && *actual_role_mask == session.role
     ));
 
-    let sess_mgr_err = services::macho_cluster_mgmt::handle(
-        &ctx,
-        &mut session,
-        "sessionMgr",
-        "EndAllGameSessions",
-        &[],
-        &kw,
-    )
-    .expect("handled")
-    .expect_err("non-GM sessionMgr.EndAllGameSessions must fail");
+    let sess_mgr_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "sessionMgr",
+            None,
+            "EndAllGameSessions",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM sessionMgr.EndAllGameSessions must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "sessionMgr",
         "EndAllGameSessions",
@@ -779,17 +787,18 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
         }
     );
 
-    let war_err = invoke_rpc_entry(
-        services::social_corp_fleet::social_wars::RPCS,
-        &ctx,
-        &mut session,
-        "warRegistry",
-        "GMJoinDefender",
-        &[],
-        &kw,
-    )
-    .await
-    .expect_err("non-GM warRegistry.GMJoinDefender must fail");
+    let war_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "warRegistry",
+            None,
+            "GMJoinDefender",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM warRegistry.GMJoinDefender must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "warRegistry",
         "GMJoinDefender",

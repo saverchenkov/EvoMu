@@ -1,10 +1,16 @@
 //! End-to-end journey RPC helpers for missions, fleets, living world, and crimewatch (`E2E-09` through `E2E-17`).
 
 use crate::router::ServerContext;
-use crate::services::agents_missions::agent_action_info;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use std::collections::HashMap;
+
+fn agent_action_info(rep: &PyRep) -> &PyRep {
+    match rep {
+        PyRep::Tuple(items) if items.len() == 2 => &items[1],
+        other => other,
+    }
+}
 
 pub(super) async fn run_e2e_09_to_12(ctx: &ServerContext, session: &mut SessionState) {
     let empty = HashMap::new();
