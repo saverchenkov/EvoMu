@@ -644,4 +644,7 @@ pub(crate) fn install_default_service_layer_bundles(ctx: &mut ServerContext) {
     ctx.install_service_layer_bundle(
         crate::services::descriptors::quasar::quasar_lifecycle_bundle(),
     );
+    ctx.install_service_layer_bundle(
+        crate::services::descriptors::space::world_sim_lifecycle_bundle(),
+    );
 }
