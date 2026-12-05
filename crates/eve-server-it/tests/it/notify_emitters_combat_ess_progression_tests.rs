@@ -1,7 +1,8 @@
 //! Unit tests for `notify_emitters_combat_ess_progression`.
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::notify_emitters_combat_ess_progression::*;
+use eve_server::router::cache_notifications::PendingMachoNotification;
+use eve_server::router::ServerContext;
 use eve_db::clock::VirtualServerClock;
 use eve_db::WorldRepository;
 use eve_proto::PyRep;

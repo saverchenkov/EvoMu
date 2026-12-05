@@ -1553,7 +1553,3 @@ pub fn allocate_drifter_hive_bonus_loot_in_snap(
         .map(|(tid, qty)| (snap.alloc_entity_id(), tid, qty))
         .collect()
 }
-
-#[cfg(test)]
-#[path = "pve_special_sites_ops_edges_tests.rs"]
-mod pve_special_sites_ops_edges_tests;

@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::fw_gameplay::*;
+use eve_proto::PyRep;
+use eve_server::services::fw_services::{STATUS_FRONTLINE, STATUS_REARGUARD};
+use eve_server::router::ServerContext;
 use eve_db::snapshot_ext::FwSystemOccupationRecord;
 use eve_db::{CharacterRecord, InventoryItemRecord, IskCents, UpwellStructureRecord};
 use eve_destiny::{Ball, MovementMode};
@@ -19,7 +21,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));

@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::pve_incursion_sites::{IncursionLPLogEntry, IncursionTaleRecord};
-use crate::services::pve_special_sites::PveSpecialSitesRegistry;
+use eve_server::services::pve_incursion_sites_ops::*;
+use eve_server::services::pve_incursion_sites::{IncursionLPLogEntry, IncursionTaleRecord};
+use eve_server::services::pve_special_sites::PveSpecialSitesRegistry;
 use eve_proto::PyRep;
 use eve_sde::{InvType, SdeRegistry};
 

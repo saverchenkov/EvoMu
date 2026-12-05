@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::pvp_filament_mgr::*;
+use eve_server::router::ServerContext;
+use eve_server::services::pvp_filament_mgr::*;
 use eve_db::{FleetRecord, InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
@@ -142,7 +142,7 @@ fn make_pvp_ctx() -> ServerContext {
 
     let db = Arc::new(WorldRepository::with_demo_seed());
     ServerContext::with_sde_and_repository(Arc::new(sde), db)
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
 #[test]
@@ -580,7 +580,7 @@ async fn proving_grounds_fleet_queue_errors_type_list_limits_and_ship_heuristics
             (t.group_id == 4050 || t.group_id == 4743) && !t.name.starts_with("Expired")
         })
     };
-    let pick_spec_fid = |pred: fn(&crate::services::pvp_filament_mgr::PvpFilamentMatchSpec) -> bool| -> Option<u32> {
+    let pick_spec_fid = |pred: fn(&eve_server::services::pvp_filament_mgr::PvpFilamentMatchSpec) -> bool| -> Option<u32> {
         sde_snapshot
             .types
             .keys()
@@ -786,13 +786,9 @@ async fn proving_grounds_fleet_queue_errors_type_list_limits_and_ship_heuristics
         save_pvp_store(snap, &store);
     });
 
-    let mut sess_a = SessionState {
-        user_id: Some(1),
-        character_id: Some(pilot_a),
-        solar_system_id: Some(sys_id),
-        ship_id: Some(ship_a),
-        ..Default::default()
-    };
+    let mut sess_a = crate::service_test_fixtures::auth_session(1, pilot_a, 0, sys_id);
+    sess_a.corporation_id = None;
+    sess_a.ship_id = Some(ship_a);
     let kw = HashMap::new();
 
     // Missing item / type mismatch / inactive event
@@ -1109,13 +1105,9 @@ async fn mutants_cov_pvp_store_and_join_queue_char_item_guards() {
         );
     });
 
-    let mut sess = SessionState {
-        user_id: Some(1),
-        character_id: Some(pilot_id),
-        solar_system_id: Some(sys_id),
-        ship_id: Some(ship_id),
-        ..Default::default()
-    };
+    let mut sess = crate::service_test_fixtures::auth_session(1, pilot_id, 0, sys_id);
+    sess.corporation_id = None;
+    sess.ship_id = Some(ship_id);
     let kw = HashMap::new();
 
     // 2. Non-pvpFilamentMgr returns None
@@ -1216,13 +1208,13 @@ async fn mutants_cov_pvp_store_and_join_queue_char_item_guards() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn join_pvp_queue_preserves_state_and_filament_on_arena_wake_failure() {
     struct FailArenaWakeProvider;
-    impl crate::system_actor::SystemContentProvider for FailArenaWakeProvider {
+    impl eve_server::system_actor::SystemContentProvider for FailArenaWakeProvider {
         fn name(&self) -> &'static str {
             "test_fail_join_pvp_queue_arena_wake"
         }
         fn seed(
             &self,
-            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+            sctx: &mut eve_server::system_actor::SystemContentSeedContext<'_>,
         ) -> Result<(), String> {
             if sctx.solar_system_id == 32_000_001 {
                 return Err("injected arena wake failure".into());
@@ -1301,7 +1293,7 @@ async fn join_pvp_queue_preserves_state_and_filament_on_arena_wake_failure() {
         .systems
         .wake_for_session_arrival_async(
             30_000_142,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .await
         .expect("wake origin system");

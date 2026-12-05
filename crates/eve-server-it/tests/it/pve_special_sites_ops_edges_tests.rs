@@ -1,7 +1,10 @@
 //! Comprehensive unit tests covering edge cases for `services::pve_special_sites_ops`.
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::pve_special_sites_ops::*;
+use eve_sde::{SolarSystemId, TypeId};
+use eve_server::services::pve_metaliminal_storms::storm_weather_beacons;
+use eve_server::services::pve_special_sites::{AbyssalWeatherKind, PveSpecialSitesRegistry};
+use eve_server::router::ServerContext;
 use eve_db::{TrainedSkillRecord, WorldRepository};
 use eve_sde::{DungeonTemplate, SdeRegistry};
 use std::collections::HashMap;
@@ -15,9 +18,9 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
-        let ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        let ctx = ServerContext::new().with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
     }
