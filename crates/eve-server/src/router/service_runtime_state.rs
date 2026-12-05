@@ -10,10 +10,10 @@ use eve_db::lock_rank::{RankedMutex, RankedRwLock, RANK_LEAF};
 use eve_db::{
     FleetRole, FleetSetupRecord, IskCents, OfferedLoadSlot, PendingZarzakhTollQuote,
     PersistedLandingPadRecord, PersistedLauncherRecord, PersistedStarterLauncherRecord,
-    WorldRepository, ZarzakhHorizonSiegeState,
+    SavedFittingRecord, WorldRepository, ZarzakhHorizonSiegeState,
 };
 use eve_proto::PyRep;
-use eve_sde::SdeRegistry;
+use eve_sde::{SdeRegistry, TypeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1079,4 +1079,150 @@ pub type PreTakeBallHook = Box<
 pub(crate) struct StargateJumpTestHooks {
     pub(crate) pre_take_ball: std::sync::Mutex<HashMap<i64, PreTakeBallHook>>,
     pub(crate) post_dest_spawn: std::sync::Mutex<HashMap<i64, PreTakeBallHook>>,
+}
+
+// ============================================================================
+// 10. Space Destiny UpdateState Rate-Limit & View-Outside Helpers (`space_destiny`)
+// ============================================================================
+
+/// Atomically takes any pending structure View Outside `SetState` target for `(session_id, char_id)`.
+pub(crate) fn take_pending_structure_set_state(
+    ctx: &crate::router::ServerContext,
+    session_id: u64,
+    char_id: i64,
+) -> Option<i64> {
+    ctx.take_pending_structure_view_outside_set_state(session_id, char_id)
+}
+
+/// Clears any per-session `beyonce.UpdateStateRequest` cooldown for `(session_id, char_id)` so a
+/// lag-resync or re-attachment immediately delivers a fresh `SetState` snapshot (`#1169`).
+pub(crate) fn reset_update_state_rate_limit(
+    ctx: &crate::router::ServerContext,
+    session_id: u64,
+    char_id: i64,
+) {
+    ctx.systems.clear_explicit_update_state_guard(session_id, char_id);
+    ctx.clear_pending_structure_view_outside_set_state(session_id, char_id);
+}
+
+// ============================================================================
+// 11. Ship Fitting DNA Serialization Helpers (`inventory_fitting` / `fitting_saved_apply`)
+// ============================================================================
+
+/// Encodes a ship fitting into an EVE DNA fitting string (`INV-3`):
+/// `<ship_type_id>:<type_id_1>;<qty_1>:<type_id_2>;<qty_2>:...::`
+pub fn fitting_to_dna(ship_type_id: TypeId, items: &[(TypeId, i32)]) -> String {
+    let mut counts: HashMap<TypeId, i32> = HashMap::new();
+    let mut order: Vec<TypeId> = Vec::new();
+    for &(type_id, qty) in items {
+        if qty <= 0 {
+            continue;
+        }
+        if !counts.contains_key(&type_id) {
+            order.push(type_id);
+        }
+        *counts.entry(type_id).or_insert(0) += qty;
+    }
+    let mut out = format!("{ship_type_id}:");
+    for type_id in order {
+        let qty = counts[&type_id];
+        out.push_str(&format!("{type_id};{qty}:"));
+    }
+    out.push(':');
+    out
+}
+
+/// Encodes a `SavedFittingRecord` into an EVE DNA fitting string (`INV-3`).
+pub fn saved_fitting_to_dna(fitting: &SavedFittingRecord) -> String {
+    let items: Vec<(TypeId, i32)> = fitting.items.iter().map(|&(t, _, q)| (t, q)).collect();
+    fitting_to_dna(fitting.ship_type_id, &items)
+}
+
+/// Decodes an EVE DNA fitting string into `(ship_type_id, Vec<(TypeId, i32)>)` (`INV-3`).
+/// Supports standard format `<ship_type_id>:<type_id_1>;<qty_1>:<type_id_2>;<qty_2>:...::`
+pub fn dna_to_fitting(dna: &str) -> Result<(TypeId, Vec<(TypeId, i32)>), String> {
+    let trimmed = dna.trim();
+    if trimmed.is_empty() {
+        return Err("Empty DNA string".into());
+    }
+    let mut parts = trimmed.split(':');
+    let ship_str = parts.next().ok_or("Missing ship type ID")?;
+    let ship_type_id = ship_str
+        .parse::<TypeId>()
+        .map_err(|e| format!("Invalid ship type ID '{ship_str}': {e}"))?;
+
+    let mut items = Vec::new();
+    for part in parts {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (type_str, qty_str) = match token.split_once(';') {
+            Some((t, q)) => (t.trim(), q.trim()),
+            None => (token, "1"),
+        };
+        let type_id = type_str
+            .parse::<TypeId>()
+            .map_err(|e| format!("Invalid item type ID '{type_str}': {e}"))?;
+        let qty = qty_str
+            .parse::<i32>()
+            .map_err(|e| format!("Invalid quantity '{qty_str}': {e}"))?;
+        if qty > 0 {
+            items.push((type_id, qty));
+        }
+    }
+    Ok((ship_type_id, items))
+}
+
+// ============================================================================
+// 12. Test-Only Mining Site Seeding Hook (`dispatch_test_helpers`, `#1681`)
+// ============================================================================
+
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) type SeedMiningSitesHook = for<'a> fn(
+    &'a crate::router::ServerContext,
+    u32,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
+#[cfg(any(test, feature = "testkit"))]
+#[derive(Default)]
+struct SeedMiningSitesTestHookSlot {
+    hook: std::sync::OnceLock<SeedMiningSitesHook>,
+}
+
+#[cfg(any(test, feature = "testkit"))]
+const SEED_MINING_SITES_TEST_HOOK_SLOT_KEY: &str = "router_seed_mining_sites_test_hook";
+
+/// Registers the test-only `seed_system_mining_sites_from_sde` implementation for `db` (idempotent).
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) fn register_seed_mining_sites_test_hook(
+    db: &WorldRepository,
+    hook: SeedMiningSitesHook,
+) {
+    let slot = db.get_or_init_transient_runtime_slot(
+        SEED_MINING_SITES_TEST_HOOK_SLOT_KEY,
+        SeedMiningSitesTestHookSlot::default,
+    );
+    let _ = slot.hook.set(hook);
+}
+
+/// Invokes the registered test-only `seed_system_mining_sites_from_sde` hook for `ctx`.
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) async fn invoke_seed_mining_sites_test_hook(
+    ctx: &crate::router::ServerContext,
+    sys_id: u32,
+) {
+    let slot = ctx
+        .db
+        .get_transient_runtime_slot::<SeedMiningSitesTestHookSlot>(
+            SEED_MINING_SITES_TEST_HOOK_SLOT_KEY,
+        )
+        .flatten()
+        .expect("seed_system_mining_sites_from_sde test hook slot not initialized on WorldRepository");
+    let hook = slot
+        .hook
+        .get()
+        .copied()
+        .expect("seed_system_mining_sites_from_sde test hook not registered");
+    hook(ctx, sys_id).await;
 }

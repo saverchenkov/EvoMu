@@ -979,6 +979,11 @@ pub(crate) fn register_default_pve_content_providers(
     mechanic_rng: Arc<MechanicRng>,
 ) -> Result<(), SystemActivationError> {
     crate::combat::domain_hooks::register_default_world_sim_domain_hooks(&sde);
+    #[cfg(any(test, feature = "testkit"))]
+    crate::router::service_runtime_state::register_seed_mining_sites_test_hook(
+        &db,
+        |ctx, sys_id| Box::pin(super::mining_sites::seed_system_mining_sites_from_sde(ctx, sys_id)),
+    );
     crate::services::operations_manager::register_operations_pve_hooks(
         &sde,
         crate::services::operations_manager::OperationsPveHooks {

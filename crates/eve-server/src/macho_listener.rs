@@ -1255,7 +1255,7 @@ fn detach_structure_view_outside_wire_state(
     ctx.clear_pending_structure_view_outside_set_state_for_session(session_id);
     if let Some(cid) = char_id {
         ctx.clear_space_ballpark_bootstrapped_for_session(session_id, cid);
-        crate::services::space_destiny::reset_update_state_rate_limit(ctx, session_id, cid);
+        crate::router::service_runtime_state::reset_update_state_rate_limit(ctx, session_id, cid);
     }
     let is_gunner = crate::outbound_scene_scope::is_active_structure_gunner(session);
     sync_wire_scene_with_events(ctx, wire_state, session, is_gunner, false);
@@ -1577,7 +1577,7 @@ async fn execute_call_req_wire_inner(
         let stream_live = !wire.wire_state.needs_initial_set_state();
         if !stream_live {
             if let Some(cid) = session.character_id {
-                crate::services::space_destiny::reset_update_state_rate_limit(
+                crate::router::service_runtime_state::reset_update_state_rate_limit(
                     ctx,
                     session.session_id,
                     cid,
@@ -1618,7 +1618,7 @@ async fn execute_call_req_wire_inner(
         }
     }
     let pending_structure_set_state = session.character_id.and_then(|cid| {
-        crate::services::space_destiny::take_pending_structure_set_state(
+        crate::router::service_runtime_state::take_pending_structure_set_state(
             ctx,
             session.session_id,
             cid,
