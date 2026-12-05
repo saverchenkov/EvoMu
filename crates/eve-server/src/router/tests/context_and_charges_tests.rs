@@ -123,7 +123,7 @@ fn context_clock_scan_progress_cooldowns_and_skill_queue_progression() {
         .filter(|t| {
             t.category_id == 16
                 && t.published
-                && crate::services::character_skills::alpha_skill_cap_for_character(
+                && crate::router::binding::binding_helpers::alpha_skill_cap_for_character(
                     &ctx.sde, 1, t.type_id,
                 ) < 5
         })

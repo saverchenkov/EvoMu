@@ -863,7 +863,7 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
     use crate::services::cluster_macho_misc_services::{
         LandingPadRecord, LauncherRecord, StarterLauncherRecord,
     };
-    use crate::services::fleet_social::fleet_social_fleets::FleetAdvertState;
+    use crate::router::service_runtime_state::FleetAdvertState;
     use crate::services::mining_cycle::{ActiveMiningCycle, MiningKind};
     use crate::services::space_destiny::SessionChangeTimerState;
     use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
