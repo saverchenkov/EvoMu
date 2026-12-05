@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::{context::BoundObjectEntry, ServerContext};
+use crate::router::ServerContext;
 use eve_db::*;
 use eve_destiny::{Ball, CombatState, DVec3, MovementMode, SlimItemMeta};
 use eve_dogma::{DogmaItemState, FittedModule, ModuleState, ShipFittingEngine};
@@ -152,17 +152,14 @@ async fn r6_t3_02_non_division_corp_assets_and_corp_containers_protected_on_add_
     });
 
     let mut s = sess(7010, thief, corp, 1u64 << 13, st, 0);
-    let bound = BoundObjectEntry {
-        bound_id: 1, session_id: 1, user_id: 7010, character_id: thief,
-        service: "invbroker".into(), object_id: st, oid_str: format!("N=1:{st}"), ref_id: 1,
-        is_simulated_stub: false,
-    };
+    s.session_id = 1;
+    let bound_id = ctx.bind_object(&s, "invbroker", st).expect("bind invbroker");
     let kw = HashMap::new();
     let hflag = PyRep::Integer(InventoryFlag::Hangar as i64);
 
-    assert_eq!(super::inventory_stacking::handle_multi_add(&ctx, &mut s, Some(&bound), &[PyRep::List(vec![PyRep::Integer(77_100_002)]), PyRep::Integer(77_100_001)], &kw).await.unwrap_err().code, "CorpRoleDenied");
-    assert_eq!(super::inventory_fitting::handle(&ctx, &mut s, Some(&bound), "invbroker", "Add", &[PyRep::Integer(77_100_003), PyRep::Integer(st), hflag.clone()], &kw).await.unwrap().unwrap_err().code, "CorpRoleDenied");
-    super::inventory_fitting::handle(&ctx, &mut s, Some(&bound), "invbroker", "Add", &[PyRep::Integer(77_100_004), PyRep::Integer(st), hflag], &kw).await.unwrap().unwrap();
+    assert_eq!(ctx.dispatch_rpc(&mut s, "invbroker", Some(bound_id), "MultiAdd", &[PyRep::List(vec![PyRep::Integer(77_100_002)]), PyRep::Integer(77_100_001)], &kw, None).await.unwrap_err().code, "CorpRoleDenied");
+    assert_eq!(ctx.dispatch_rpc(&mut s, "invbroker", Some(bound_id), "Add", &[PyRep::Integer(77_100_003), PyRep::Integer(st), hflag.clone()], &kw, None).await.unwrap_err().code, "CorpRoleDenied");
+    ctx.dispatch_rpc(&mut s, "invbroker", Some(bound_id), "Add", &[PyRep::Integer(77_100_004), PyRep::Integer(st), hflag], &kw, None).await.unwrap();
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.items[&77_100_002].owner_id, corp);
         assert_eq!(snap.items[&77_100_003].owner_id, corp);
@@ -290,7 +287,7 @@ async fn r6_t3_04_phenomena_generator_transient_dbuff_no_permanent_mutation_or_1
         ).await.expect("phenomena commit");
     }
     ctx.db.with_snapshot(|snap| { assert!(snap.items[&victim].dynamic_attributes.is_empty()); });
-    assert!(super::inventory_fitting::fitting_scanners_superweapons::get_aggregated_ship_dbuffs(&ctx, victim, ctx.now_unix_secs()).contains_key(&9901));
+    assert!(crate::router::binding::binding_helpers::get_aggregated_ship_dbuffs(&ctx, victim, ctx.now_unix_secs()).contains_key(&9901));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

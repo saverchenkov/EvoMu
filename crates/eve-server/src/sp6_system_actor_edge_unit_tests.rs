@@ -11,12 +11,10 @@ use crate::quasar_gateway::{
 };
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_missiles_aoe;
-use crate::services::contracts_service;
 use crate::services::inventory_fitting::fitting_ewar_capital::{
     commit_post_cycle_activation_effects, ewar_jamming_type, prepare_ewar_and_capital_module,
     validate_passive_targeter_activation,
 };
-use crate::services::market_contracts;
 use crate::services::mining_cycle;
 use crate::services::quasar_social_chat;
 use crate::services::serverops_cluster;
@@ -2212,8 +2210,8 @@ async fn xmpp_chat_auth_acl_moderation_and_quasar_social_edges() {
     );
 }
 
-#[test]
-fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
+#[tokio::test]
+async fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
     let ctx = test_ctx();
     let issuer_id = 90_000_201i64;
     let bidder_id = 90_000_202i64;
@@ -2295,16 +2293,19 @@ fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
     search_kw.insert("minPrice".into(), PyRep::Real(1_000_000.0));
     search_kw.insert("maxPrice".into(), PyRep::Real(10_000_000.0));
     search_kw.insert("stationID".into(), PyRep::Integer(station_id));
-    let found = contracts_service::handle(
-        &ctx,
-        &mut bid_sess,
-        "contractProxy",
-        "SearchContracts",
-        &[PyRep::String("Auction".into())],
-        &search_kw,
-    )
-    .unwrap()
-    .unwrap();
+    let empty_kw = HashMap::new();
+    let found = ctx
+        .dispatch_rpc(
+            &mut bid_sess,
+            "contractProxy",
+            None,
+            "SearchContracts",
+            &[PyRep::String("Auction".into())],
+            &search_kw,
+            None,
+        )
+        .await
+        .unwrap();
     let Some(PyRep::List(rows)) = found.dict_get("contracts") else {
         panic!("expected SearchContracts KeyVal with contracts list");
     };
@@ -2315,81 +2316,103 @@ fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
     let mut corp_kw = HashMap::new();
     corp_kw.insert("forCorp".into(), PyRep::Bool(true));
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "contractProxy",
+            None,
             "GetMyCurrentContractList",
             &[],
-            &corp_kw
+            &corp_kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "contractProxy",
+            None,
             "GetMyCurrentContractList",
             &[PyRep::Integer(99_999_999)],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_err()
     );
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "contractProxy",
+            None,
             "GetMyExpiredContractList",
             &[],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
 
     // GetMyBids (personal + corp role check)
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut bid_sess,
             "contractProxy",
+            None,
             "GetMyBids",
             &[PyRep::Bool(false)],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert_eq!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut bid_sess,
             "contractProxy",
+            None,
             "GetMyBids",
             &[PyRep::Integer(corp_id)],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap_err()
         .code,
         "CorpRoleDenied"
     );
 
-    // GM_ExpireContract requires GM role
+    // GM_ExpireContract requires GM role (both central RpcCallerClass::Gm gate and DB account check)
     assert_eq!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "contractProxy",
+            None,
             "GM_ExpireContract",
             &[PyRep::Integer(55_001)],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
+        .unwrap_err()
+        .code,
+        "InsufficientRole"
+    );
+    iss_sess.role = service_roles::ROLE_GM_MASK;
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut iss_sess,
+            "contractProxy",
+            None,
+            "GM_ExpireContract",
+            &[PyRep::Integer(55_001)],
+            &empty_kw,
+            None,
+        )
+        .await
         .unwrap_err()
         .code,
         "GMRoleRequired"
@@ -2408,15 +2431,16 @@ fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
         );
     });
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "contractProxy",
+            None,
             "GM_ExpireContract",
             &[PyRep::Integer(55_001)],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
 
@@ -2424,39 +2448,42 @@ fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
     let mut mkt_sess = iss_sess.clone();
     mkt_sess.region_id = Some(region_id);
     assert!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut mkt_sess,
             "marketProxy",
+            None,
             "StartupCheck",
             &[],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut mkt_sess,
             "marketProxy",
+            None,
             "GetSystemAsks",
             &[PyRep::Integer(30_000_142)],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut mkt_sess,
             "marketProxy",
+            None,
             "GetHistoryForManyTypeIDs",
             &[PyRep::List(vec![PyRep::Integer(34)])],
-            &HashMap::new()
+            &empty_kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
 
@@ -2483,21 +2510,27 @@ fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
         );
         let _ = snap.adjust_plex_vault(issuer_id, 50);
     });
-    let res_plex = market_contracts::handle(
-        &ctx,
-        &mut mkt_sess,
-        "marketProxy",
-        "PlaceMultiSellOrder",
-        &[PyRep::List(vec![PyRep::Tuple(vec![
-            PyRep::Integer(44_992),
-            PyRep::Integer(station_id),
-            PyRep::Integer(5),
-            PyRep::Real(1_000_000.0),
-            PyRep::Integer(1),
-        ])])],
-        &HashMap::new(),
+    let res_plex = ctx
+        .dispatch_rpc(
+            &mut mkt_sess,
+            "marketProxy",
+            None,
+            "PlaceMultiSellOrder",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(44_992),
+                PyRep::Integer(station_id),
+                PyRep::Integer(5),
+                PyRep::Real(1_000_000.0),
+                PyRep::Integer(1),
+            ])])],
+            &empty_kw,
+            None,
+        )
+        .await;
+    assert_ne!(
+        res_plex.as_ref().err().map(|e| e.code.as_str()),
+        Some("UnimplementedRPC")
     );
-    assert!(res_plex.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3570,8 +3603,8 @@ async fn fitting_ewar_capital_and_system_actor_cycle_extra_edge_paths() {
     assert!(!sys.has_active_overloaded_cycle_sync(ship_id));
 }
 
-#[test]
-fn contracts_and_market_order_lifecycle_mutations_edges() {
+#[tokio::test]
+async fn contracts_and_market_order_lifecycle_mutations_edges() {
     let ctx = test_ctx();
     let issuer_id = 90_000_801i64;
     let other_id = 90_000_802i64;
@@ -3860,114 +3893,123 @@ fn contracts_and_market_order_lifecycle_mutations_edges() {
 
     // Contract info, courier container queries, RejectContract, BreakPlasticWrap, FailContract, DeleteContract
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut oth_sess,
             "contractProxy",
+            None,
             "GetContract",
             &[PyRep::Integer(66_002)],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut oth_sess,
             "contractProxy",
+            None,
             "RejectContract",
             &[PyRep::Integer(66_002)],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut oth_sess,
             "contractProxy",
+            None,
             "GetCourierContractFromItemID",
             &[PyRep::Integer(wrap_id)],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut oth_sess,
             "contractProxy",
+            None,
             "GetItemsInContainer",
             &[PyRep::Integer(0), PyRep::Integer(wrap_id)],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut oth_sess,
             "contractProxy",
+            None,
             "GetNumItemsInContainers",
             &[
                 PyRep::Integer(0),
                 PyRep::List(vec![PyRep::Integer(wrap_id)])
             ],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "contractProxy",
+            None,
             "GetMyContractEscrow",
             &[],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut oth_sess,
             "contractProxy",
+            None,
             "BreakPlasticWrap",
             &[PyRep::Integer(wrap_id)],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut oth_sess,
             "contractProxy",
+            None,
             "FailContract",
             &[PyRep::Integer(66_004)],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert!(
-        contracts_service::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "contractProxy",
+            None,
             "DeleteContract",
             &[PyRep::Integer(66_001)],
-            &kw
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
     assert_eq!(
@@ -3978,38 +4020,42 @@ fn contracts_and_market_order_lifecycle_mutations_edges() {
 
     // Market: ModifyCharOrder & ModifyPlexCharOrder (triggers sweep_expired_orders on corp orders too!)
     assert!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "marketProxy",
+            None,
             "ModifyCharOrder",
             &[PyRep::Integer(mkt_order_id), PyRep::Real(6.0)],
             &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
-    let plex_res = market_contracts::handle(
-        &ctx,
-        &mut iss_sess,
-        "marketProxy",
-        "ModifyPlexCharOrder",
-        &[PyRep::Integer(corp_mkt_order_id), PyRep::Real(3_100_000.0)],
-        &kw,
-    )
-    .unwrap();
+    let plex_res = ctx
+        .dispatch_rpc(
+            &mut iss_sess,
+            "marketProxy",
+            None,
+            "ModifyPlexCharOrder",
+            &[PyRep::Integer(corp_mkt_order_id), PyRep::Real(3_100_000.0)],
+            &kw,
+            None,
+        )
+        .await;
     assert!(plex_res.is_ok(), "ModifyPlexCharOrder err: {:?}", plex_res);
     // Non-PLEX rejected by ModifyPlexCharOrder
     assert_eq!(
-        market_contracts::handle(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut iss_sess,
             "marketProxy",
+            None,
             "ModifyPlexCharOrder",
             &[PyRep::Integer(mkt_order_id), PyRep::Real(7.0)],
             &kw,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap_err()
         .code,
         "InvalidPlexOrder"

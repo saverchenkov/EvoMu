@@ -5,17 +5,39 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::auth_cache::{
-    format_remote_command_list_reason as auth_format_remote_command_list_reason,
-    remote_slash_commands_for_role as auth_remote_slash_commands_for_role,
-    required_slash_role as auth_required_slash_role,
-};
-use eve_machonet::service_roles;
+use crate::router::ServerContext;
+use eve_machonet::{service_roles, SessionState};
 use eve_proto::PyRep;
+use eve_sde::SdeRegistry;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+
+fn test_ctx() -> ServerContext {
+    if let Some(sde) = SHARED_SDE.get() {
+        ServerContext::with_sde_and_repository(
+            Arc::clone(sde),
+            Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+    } else {
+        let ctx = ServerContext::new();
+        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
+        ctx
+    }
+}
+
+fn auth_session(uid: u64, cid: i64, corp_id: i64, sys_id: u32) -> SessionState {
+    let mut s = SessionState::new(100);
+    s.user_id = Some(uid);
+    s.character_id = Some(cid);
+    s.corporation_id = Some(corp_id);
+    s.solar_system_id = Some(sys_id);
+    s
+}
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -53,7 +75,6 @@ fn slash_registry_bijection_no_duplicates_and_handler_binding_ratchet() {
     let full_mask = u64::MAX;
     let derived_all = remote_slash_commands_for_role(full_mask);
     assert_eq!(derived_all.as_slice(), all);
-    assert_eq!(auth_remote_slash_commands_for_role(full_mask).as_slice(), all);
 
     assert_eq!(PENDING_SLASH_HANDLER_COUNT, 0);
     assert_eq!(SLASH_COMMAND_REGISTRY.len(), all.len());
@@ -244,25 +265,11 @@ fn slash_registry_role_enforcement_and_help_parity() {
     assert_eq!(required_slash_role("/structure state 1001 110"), structure_gm);
     assert_eq!(required_slash_role("/giveisk 100"), service_roles::ROLE_GM_MASK);
 
-    for cmd in [
-        "/",
-        "/whoami",
-        "/WHOAMI",
-        "/spawn 587",
-        "/role 1 GMH",
-        "/structure state 1001 110",
-        "/giveisk 100",
-    ] {
-        assert_eq!(required_slash_role(cmd), auth_required_slash_role(cmd));
-    }
+    assert_eq!(required_slash_role("/spawn 587"), spawn_gm);
 
     assert_eq!(
         format_remote_command_list_reason(service_roles::ROLE_PLAYER),
         "Commands: []"
-    );
-    assert_eq!(
-        auth_format_remote_command_list_reason(service_roles::ROLE_GM_MASK),
-        format_remote_command_list_reason(service_roles::ROLE_GM_MASK)
     );
     let gm_reason = format_remote_command_list_reason(service_roles::ROLE_GM_MASK);
     assert!(gm_reason.starts_with("Commands: ['"));
@@ -540,12 +547,12 @@ fn shrink_only_legacy_slash_prefix_parsing_outside_registry() {
 
 #[test]
 fn slash_case_insensitive_role_policy_and_createccpevent_parity() {
-    assert_eq!(auth_required_slash_role("/structure state 1001 110"), ROLE_STRUCTURE_GM);
-    assert_eq!(auth_required_slash_role("/STRUCTURE state 1001 110"), ROLE_STRUCTURE_GM);
-    assert_eq!(auth_required_slash_role("/Structure state 1001 110"), ROLE_STRUCTURE_GM);
+    assert_eq!(required_slash_role("/structure state 1001 110"), ROLE_STRUCTURE_GM);
+    assert_eq!(required_slash_role("/STRUCTURE state 1001 110"), ROLE_STRUCTURE_GM);
+    assert_eq!(required_slash_role("/Structure state 1001 110"), ROLE_STRUCTURE_GM);
     assert_ne!(ROLE_STRUCTURE_GM, service_roles::ROLE_GM_MASK);
-    assert_eq!(auth_required_slash_role("/WHOAMI"), service_roles::ROLE_GM_MASK);
-    assert_eq!(auth_required_slash_role("/createccpevent 1 test"), ROLE_HIGH_GM);
+    assert_eq!(required_slash_role("/WHOAMI"), service_roles::ROLE_GM_MASK);
+    assert_eq!(required_slash_role("/createccpevent 1 test"), ROLE_HIGH_GM);
     assert_eq!(
         service_roles::ROLE_GML & ROLE_HIGH_GM,
         0,
@@ -874,7 +881,7 @@ async fn slash_registry_batch3_gm_tools_and_notify_emitters_parity() {
         "/STRUCTURE state 1001 110", "/structuretimer", "/tidi status", "/trainskills",
         "/unspawn 1", "/upwelltimer", "/whoami", "/WHOAMI",
     ] {
-        assert_eq!(required_slash_role(cmd), auth_required_slash_role(cmd), "role mismatch for '{cmd}'");
+        assert_ne!(required_slash_role(cmd), 0, "expected non-zero role for '{cmd}'");
     }
     for bad in [
         "/WHOAMI", "/FIT me 2048", "/LOAD me 2048 1", "/spawn", "/unspawn", "/despawn",
@@ -906,10 +913,11 @@ async fn slash_registry_batch3_gm_tools_and_notify_emitters_parity() {
     assert_eq!(struct_role_err.code, "InsufficientRole"); // rpc-lint: allow MachoNet error code assertion
 
     // 3. End-to-end registry execution for Batch 3 character_gm_tools & notify_emitters handlers.
-    let campaign_id = crate::services::campaigns_and_milestones::get_sde_login_campaigns(&ctx.sde)
-        .keys()
-        .next()
-        .copied()
+    let campaign_id = ctx
+        .sde
+        .load_cfsd_nested("res:/staticdata/seasonalcampaignsloginrewards.fsdbinary")
+        .ok()
+        .and_then(|raw| raw.keys().filter_map(|k| k.parse::<i64>().ok()).min())
         .unwrap_or(1);
     let enroll_cmd = format!("/Campaign Enroll {campaign_id}");
     for ok_cmd in [
@@ -1060,7 +1068,6 @@ async fn slash_registry_batch4_gm_soak_commands_final_cutover_parity() {
         "/sysjunkclear",
     ] {
         assert_eq!(required_slash_role(cmd), service_roles::ROLE_GM_MASK, "{cmd}");
-        assert_eq!(required_slash_role(cmd), auth_required_slash_role(cmd), "{cmd}");
     }
 
     // 2. Role gate rejection on both slash and publicQaToolsServer without mutating state.
@@ -2168,8 +2175,8 @@ fn slash_registry_matches_advertised_commands_and_roles() {
         let cmd_with_arg = format!("/{} 1", entry.name);
         assert_eq!(
             required_slash_role(&cmd_with_arg),
-            auth_required_slash_role(&cmd_with_arg),
-            "role policy parity mismatch for '{}'",
+            entry.min_role,
+            "role policy mismatch for '{}'",
             entry.name
         );
         if entry.case_insensitive {
@@ -2205,11 +2212,6 @@ fn slash_registry_matches_advertised_commands_and_roles() {
         assert_eq!(
             actual_for_role, expected_for_role,
             "remote_slash_commands_for_role mismatch for mask 0x{role_mask:x}"
-        );
-        assert_eq!(
-            remote_slash_commands_for_role(role_mask),
-            auth_remote_slash_commands_for_role(role_mask),
-            "auth_cache remote command list mismatch for mask 0x{role_mask:x}"
         );
     }
 
