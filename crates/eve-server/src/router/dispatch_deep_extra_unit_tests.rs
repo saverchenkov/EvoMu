@@ -244,8 +244,8 @@ async fn feature_flags_time_control_and_gm_qa_role_bitmask_enforcement_matrix() 
     assert_eq!((adv_explicit, ctx.now_unix()), (PyRep::Bool(true), before + 17));
 
     // 3) timeControl.FastForwardSessionTimer / harness.ClearSessionTimer
-    crate::services::space_destiny::record_session_change_timer(&ctx, char_id, ctx.now_unix(), sys_id, 1, "jump");
-    assert!(crate::services::space_destiny::check_session_change_timer_active(&ctx, char_id, ctx.now_unix(), None).is_some());
+    crate::router::session_transition::record_session_change_timer(&ctx, char_id, ctx.now_unix(), sys_id, 1, "jump");
+    assert!(crate::router::session_transition::check_session_change_timer_active(&ctx, char_id, ctx.now_unix(), None).is_some());
     assert_eq!(
         ctx.dispatch_rpc(&mut player_sess, "timeControl", None, "FastForwardSessionTimer", &[], &kw, None)
             .await
@@ -258,7 +258,7 @@ async fn feature_flags_time_control_and_gm_qa_role_bitmask_enforcement_matrix() 
         .await
         .expect("ClearSessionTimer");
     assert_eq!(ff_ok, PyRep::Bool(true));
-    assert!(crate::services::space_destiny::check_session_change_timer_active(&ctx, char_id, ctx.now_unix(), None).is_none());
+    assert!(crate::router::session_transition::check_session_change_timer_active(&ctx, char_id, ctx.now_unix(), None).is_none());
 
     // 4) GM vs QA role gates across slash, sessionMgr, contractProxy, timeControl, keeper, dungeon, publicQaToolsServer
     for (svc, method) in [

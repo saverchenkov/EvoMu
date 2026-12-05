@@ -425,21 +425,13 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
-    use eve_db::{OwnerNoteRecord, WorldRepository};
+    use eve_db::{ActiveEntosisLinkRecord, OwnerNoteRecord, WorldRepository};
     use eve_proto::PyRep;
 
     use crate::probe_test_helpers;
     use crate::router::cache_notifications::NotificationRecord;
     use crate::router::context::ActiveScannerProbe;
     use crate::router::context_runtime_persistence::SERVER_RUNTIME_STATE_BLOB_KEY;
-    use crate::services::tactical_modules::tactical_test_helpers::{
-        get_lance_caster_lock_until_for_scope,
-        get_lance_victim_debuff_until_for_scope, get_tsb_self_penalty_until,
-        has_active_entosis_link, has_any_entosis_target_cycles, insert_active_entosis_link,
-        set_entosis_target_cycles, set_lance_caster_lock_until_for_scope,
-        set_lance_victim_debuff_until_for_scope, set_tsb_self_penalty_until, TacticalKeyScope,
-    };
-    use crate::services::tactical_modules::ActiveEntosisLinkState;
 
     let ctx1 = test_ctx();
     let sde = Arc::clone(&ctx1.sde);
@@ -466,26 +458,28 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
     });
 
     // 2. Populate durable lance/TSB + persisted system sim times and crash-lost entosis
-    set_lance_caster_lock_until_for_scope(&ctx1, TacticalKeyScope::Instance, ship_a, 1_001);
-    set_lance_victim_debuff_until_for_scope(&ctx1, TacticalKeyScope::Instance, ship_a, 2_001);
-    set_tsb_self_penalty_until(&ctx1, ship_a, 3_001);
-    insert_active_entosis_link(
-        &ctx1,
-        ship_a,
-        ActiveEntosisLinkState {
-            ship_id: ship_a,
-            char_id: 90_000_001,
-            side_id: 99_000_001,
-            module_id: 800_101,
-            target_id: 99,
-            cycle_index: 1,
-            cycle_duration_s: 300.0,
-            started_unix: 1_700_000_000,
-            expires_unix: 1_700_000_300,
-            is_capital: false,
-        },
-    );
-    set_entosis_target_cycles(&ctx1, 99, ship_a, 4);
+    ctx1.db.with_mut_snapshot(|snap| {
+        let cc = snap.combat_crimewatch_state.as_inner_mut();
+        cc.lance_caster_lock_until.insert(ship_a, 1_001);
+        cc.lance_victim_debuff_until.insert(ship_a, 2_001);
+        cc.tsb_self_penalty_until.insert(ship_a, 3_001);
+        snap.sov_runtime.entosis_active_links.insert(
+            ship_a,
+            ActiveEntosisLinkRecord {
+                ship_id: ship_a,
+                char_id: 90_000_001,
+                side_id: 99_000_001,
+                module_id: 800_101,
+                target_id: 99,
+                cycle_index: 1,
+                cycle_duration_s: 300.0,
+                started_unix: 1_700_000_000,
+                expires_unix: 1_700_000_300,
+                is_capital: false,
+            },
+        );
+        snap.sov_runtime.entosis_target_cycles.insert((99, ship_a), 4);
+    });
     ctx1.systems.set_persisted_system_sim_time_s(30_000_142, 12.5);
     ctx1.systems.set_persisted_system_sim_time_s(30_000_144, 25.0);
 
@@ -546,25 +540,26 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
     let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db2));
     assert_ne!(ctx1.instance_id, ctx2.instance_id);
     assert_ne!(ctx1.db.identity_ptr(), ctx2.db.identity_ptr());
-    assert!(!has_active_entosis_link(&ctx2, ship_a));
-    assert!(!has_any_entosis_target_cycles(&ctx2));
-    insert_active_entosis_link(
-        &ctx2,
-        ship_b,
-        ActiveEntosisLinkState {
-            ship_id: ship_b,
-            char_id: 90_000_002,
-            side_id: 99_000_002,
-            module_id: 800_102,
-            target_id: 98,
-            cycle_index: 2,
-            cycle_duration_s: 300.0,
-            started_unix: 1_700_000_000,
-            expires_unix: 1_700_000_300,
-            is_capital: false,
-        },
-    );
-    set_entosis_target_cycles(&ctx2, 98, ship_b, 5);
+    assert!(!ctx2.db.with_snapshot(|snap| snap.sov_runtime.entosis_active_links.contains_key(&ship_a)));
+    assert!(!ctx2.db.with_snapshot(|snap| !snap.sov_runtime.entosis_target_cycles.is_empty()));
+    ctx2.db.with_mut_snapshot(|snap| {
+        snap.sov_runtime.entosis_active_links.insert(
+            ship_b,
+            ActiveEntosisLinkRecord {
+                ship_id: ship_b,
+                char_id: 90_000_002,
+                side_id: 99_000_002,
+                module_id: 800_102,
+                target_id: 98,
+                cycle_index: 2,
+                cycle_duration_s: 300.0,
+                started_unix: 1_700_000_000,
+                expires_unix: 1_700_000_300,
+                is_capital: false,
+            },
+        );
+        snap.sov_runtime.entosis_target_cycles.insert((98, ship_b), 5);
+    });
 
     // Export durable tactical checkpoints from ctx1's SQLite into db2's SQLite `system_checkpoint`
     // and also inject a legacy `SERVER_RUNTIME_STATE_BLOB_KEY` payload containing crash-lost EWAR
@@ -768,36 +763,45 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
 
     // Verify DB-owned tactical durable migration/isolation (`lcl`/`lvd`/`tsb` migrated, crash-lost entosis dropped)
     assert_eq!(
-        get_lance_caster_lock_until_for_scope(&ctx1, TacticalKeyScope::Instance, ship_a),
+        ctx1.db.with_snapshot(|s| s.combat_crimewatch_state.lance_caster_lock_until.get(&ship_a).copied()),
         Some(1_001)
     );
     assert_eq!(
-        get_lance_caster_lock_until_for_scope(&ctx2, TacticalKeyScope::Instance, ship_a),
+        ctx2.db.with_snapshot(|s| s.combat_crimewatch_state.lance_caster_lock_until.get(&ship_a).copied()),
         None
     );
     assert_eq!(
-        get_lance_caster_lock_until_for_scope(&ctx2, TacticalKeyScope::Db, ship_b),
+        ctx2.db.with_snapshot(|s| s.combat_crimewatch_state.lance_caster_lock_until.get(&ship_b).copied()),
         Some(1_002)
     );
     assert_eq!(
-        get_lance_victim_debuff_until_for_scope(&ctx1, TacticalKeyScope::Instance, ship_a),
+        ctx1.db.with_snapshot(|s| s.combat_crimewatch_state.lance_victim_debuff_until.get(&ship_a).copied()),
         Some(2_001)
     );
     assert_eq!(
-        get_lance_victim_debuff_until_for_scope(&ctx2, TacticalKeyScope::Instance, ship_a),
+        ctx2.db.with_snapshot(|s| s.combat_crimewatch_state.lance_victim_debuff_until.get(&ship_a).copied()),
         None
     );
     assert_eq!(
-        get_lance_victim_debuff_until_for_scope(&ctx2, TacticalKeyScope::Db, ship_b),
+        ctx2.db.with_snapshot(|s| s.combat_crimewatch_state.lance_victim_debuff_until.get(&ship_b).copied()),
         Some(2_002)
     );
-    assert_eq!(get_tsb_self_penalty_until(&ctx1, ship_a), Some(3_001));
-    assert_eq!(get_tsb_self_penalty_until(&ctx2, ship_a), None);
-    assert_eq!(get_tsb_self_penalty_until(&ctx2, ship_b), Some(3_002));
-    assert!(!has_active_entosis_link(&ctx2, ship_b));
-    assert!(!has_any_entosis_target_cycles(&ctx2));
-    assert!(has_active_entosis_link(&ctx1, ship_a));
-    assert!(has_any_entosis_target_cycles(&ctx1));
+    assert_eq!(
+        ctx1.db.with_snapshot(|s| s.combat_crimewatch_state.tsb_self_penalty_until.get(&ship_a).copied()),
+        Some(3_001)
+    );
+    assert_eq!(
+        ctx2.db.with_snapshot(|s| s.combat_crimewatch_state.tsb_self_penalty_until.get(&ship_a).copied()),
+        None
+    );
+    assert_eq!(
+        ctx2.db.with_snapshot(|s| s.combat_crimewatch_state.tsb_self_penalty_until.get(&ship_b).copied()),
+        Some(3_002)
+    );
+    assert!(!ctx2.db.with_snapshot(|s| s.sov_runtime.entosis_active_links.contains_key(&ship_b)));
+    assert!(!ctx2.db.with_snapshot(|s| !s.sov_runtime.entosis_target_cycles.is_empty()));
+    assert!(ctx1.db.with_snapshot(|s| s.sov_runtime.entosis_active_links.contains_key(&ship_a)));
+    assert!(ctx1.db.with_snapshot(|s| !s.sov_runtime.entosis_target_cycles.is_empty()));
     assert_eq!(ctx2.systems.persisted_system_sim_time_s(30_000_142), 12.5);
     assert_eq!(ctx2.systems.persisted_system_sim_time_s(30_000_144), 25.0);
 

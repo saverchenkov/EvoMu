@@ -3,7 +3,7 @@
 use super::*;
 use crate::router::ServerContext;
 use crate::combat::npc_ai::npc_test_helpers::{get_npc_entity, has_npc_entity, seed_npc_entity};
-use crate::services::combat_crimewatch::ExtendedNpcEntity;
+use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, DamageVector, MovementMode, WarpPhase};
 use eve_sde::{InvType, SdeRegistry};

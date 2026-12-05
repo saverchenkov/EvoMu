@@ -1827,7 +1827,7 @@ fn bf2_ship_combat_hp_batch_preserves_command_order_coalesces_duplicates_and_che
         snap.items.get_mut(&ship_id).unwrap().location_id = i64::from(sys_b);
         snap.characters.get_mut(&char_id).unwrap().solar_system_id = sys_b;
         snap.sp6_lifecycle.ship_combat_hp.insert(
-            ship_id, crate::sp6_lifecycle::PersistedCombatHp { shield_hp: 10.0, armor_hp: 20.0, hull_hp: 30.0 },
+            ship_id, eve_db::PersistedCombatHp { shield_hp: 10.0, armor_hp: 20.0, hull_hp: 30.0 },
         );
     });
     let mut stale_heal = PostUnlockOps::default();
@@ -2476,7 +2476,7 @@ async fn arch_1342_4c_r2_p1_01_actor_flush_thread_ewar_end_clears_view_before_fi
     let ctx_hook = Arc::clone(&ctx);
     let cbr = Arc::clone(&cleared_before_return);
     ctx.systems.set_module_deactivation_hook(Arc::new(move |_sid, cid, cyc| {
-        let aff = crate::services::notify_emitters_space_dungeons::flush_module_ewar_end(
+        let aff = crate::router::binding::binding_helpers::flush_module_ewar_end(
             &ctx_hook,
             cid,
             Some(sys_id),
@@ -2485,7 +2485,7 @@ async fn arch_1342_4c_r2_p1_01_actor_flush_thread_ewar_end_clears_view_before_fi
         );
         let ewar_empty = ctx_hook.systems.ship_ewar_projections(ship2).is_empty();
         // Second immediate flush must emit zero duplicate `OnEwarEnd`.
-        let aff2 = crate::services::notify_emitters_space_dungeons::flush_module_ewar_end(
+        let aff2 = crate::router::binding::binding_helpers::flush_module_ewar_end(
             &ctx_hook,
             cid,
             Some(sys_id),

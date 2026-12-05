@@ -615,7 +615,7 @@ async fn actor_fob_damage_phases_and_idle_roamer_patrol_branches() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_insurgency_system_npcs_cleanup_and_idle_roamers_do_not_wake_cold_system() {
     use crate::combat::npc_ai::npc_test_helpers::seed_npc_entity;
-    use crate::services::combat_crimewatch::ExtendedNpcEntity;
+    use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
     use eve_destiny::DamageVector;
 
     let (ctx, _clock) = test_ctx_with_clock(30_000);

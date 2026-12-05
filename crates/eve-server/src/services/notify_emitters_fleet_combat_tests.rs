@@ -467,7 +467,7 @@ async fn set_password_covers_in_space_guards_station_override_corp_logs_and_clea
             fitting_containers_ships::container_password_snap(snap, corp_alsc_id, 2).as_deref(),
             Some("cfg_secret")
         );
-        assert!(!fitting_containers_ships::is_container_unlocked_snap(snap, corp_alsc_id, char_id));
+        assert!(!crate::router::binding::binding_helpers::is_container_unlocked_snap(snap, corp_alsc_id, char_id));
         let cfg = fitting_containers_ships::container_config_snap(snap, corp_alsc_id);
         assert!(cfg.lock_by_default);
         assert!(!cfg.password_per_action);
@@ -786,7 +786,7 @@ async fn handle_set_password_covers_binding_inspace_corp_logs_and_clear_paths() 
     assert!(alsc_notes.iter().any(|n| n.event == "OnInvalidateCacheForLocations"));
     // Slot 2 does not populate ContainerUnlockedChar
     assert!(!ctx.db.with_snapshot(|snap| {
-        crate::services::inventory_fitting::fitting_containers_ships::is_container_unlocked_snap(
+        crate::router::binding::binding_helpers::is_container_unlocked_snap(
             snap,
             hangar_cont_id,
             char_id,

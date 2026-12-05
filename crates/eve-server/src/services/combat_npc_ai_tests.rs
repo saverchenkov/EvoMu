@@ -8,7 +8,7 @@ use crate::combat::npc_ai::npc_test_helpers::{
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_type,
 };
-use crate::services::combat_crimewatch::DroneSpaceState;
+use crate::system_actor::DroneSpaceState;
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -1147,7 +1147,7 @@ async fn empire_sentry_faction_resolution_on_grid_aggression_and_stage5_corrupti
         &ctx,
         low_sys_id,
         ship_id,
-        crate::services::combat_crimewatch::SentryAggressionState {
+        crate::system_actor::npc_tactical_state_types::SentryAggressionState {
             solar_system_id: low_sys_id,
             offender_char_id: char_id,
             offender_ship_id: ship_id,
@@ -1335,7 +1335,7 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
         &ctx,
         low_sys_id,
         ship_id,
-        crate::services::combat_crimewatch::SentryAggressionState {
+        crate::system_actor::npc_tactical_state_types::SentryAggressionState {
             solar_system_id: low_sys_id,
             offender_char_id: char_id,
             offender_ship_id: ship_id,

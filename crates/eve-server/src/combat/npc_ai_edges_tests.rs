@@ -3,7 +3,8 @@
 use super::*;
 use crate::router::ServerContext;
 use crate::combat::npc_ai::npc_test_helpers::{has_npc_entity, seed_npc_entity};
-use crate::services::combat_crimewatch::{DroneSpaceState, ExtendedNpcEntity};
+use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
+use crate::system_actor::DroneSpaceState;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use eve_sde::{ConstellationInfo, NpcSpawnGroupInfo, RegionInfo, SdeRegistry};

@@ -1038,16 +1038,16 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
                 self_destruct_at_unix: None,
             },
         );
-        let mut ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        let mut ext = crate::domain::structure_acl::load_ext_state(snap);
         ext.unanchoring_until_unix.insert(sid_unanchor, now + 604_800);
         ext.lifecycle.insert(
             sid_reinf,
-            crate::services::station_structure::structure_upwell_ops::StructureLifecycleState {
+            crate::domain::structure_acl::StructureLifecycleState {
                 repair_until_unix: Some(now + 900),
                 ..Default::default()
             },
         );
-        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+        crate::domain::structure_acl::save_ext_state(snap, &ext);
     });
 
     // Target a single structure_id via /upwelltimer <id>

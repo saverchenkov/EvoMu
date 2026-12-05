@@ -420,10 +420,11 @@ async fn controller_release_session_sync_capsule_reuse_and_auto_defense_weapon_b
 
     let mut ceo_sess = make_session(ceo_id, corp_id, sys_id, Some(sid), Some(sid), 1);
     // Test forced corp / ship session sync
-    crate::services::fleet_social::fleet_social_persistence::with_social_state(&ctx, |s| {
+    {
+        let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
         s.forced_session_corp_sync.insert(ceo_id, (corp_id, Some(99_620), 1));
         s.forced_session_ship_sync.insert(ceo_id, (sid, None));
-    });
+    }
     sync_character_session(&ctx, &mut ceo_sess);
     assert_eq!(ceo_sess.alliance_id, Some(99_620));
 
@@ -1043,7 +1044,7 @@ fn sync_character_session_probe_is_non_destructive_and_tracks_db_alliance() {
         if let Ok(json) = serde_json::to_string(&fw) { snap.item_custom_names.insert(crate::services::fw_enlistment::FW_ENLISTMENT_STORE_KEY, json); }
     });
     crate::services::fleet_social::fleet_social_persistence::queue_forced_corp_sync(&ctx, char_id, corp_id, Some(ally_a), 0);
-    crate::services::fleet_social::fleet_social_persistence::with_social_state(&ctx, |s| { s.forced_session_ship_sync.insert(char_id, (old_ship, Some(new_ship))); });
+    ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner()).forced_session_ship_sync.insert(char_id, (old_ship, Some(new_ship)));
     let mut real_sess = make_session(char_id, corp_id, 30_000_142, Some(old_ship), None, eve_db::corp_roles::ROLE_DIRECTOR);
     // Throwaway macho probe runs first and must NOT drain pending forced sync state.
     let mut probe = real_sess.clone();
@@ -1076,7 +1077,7 @@ fn bf01_bf02_forced_fw_and_ship_sync_converge_across_direct_enlistment_leave_shi
         (cid, corp, uid)
     });
     crate::services::fw_enlistment::queue_forced_war_faction_sync(&ctx, char_id, None);
-    crate::services::fleet_social::fleet_social_persistence::with_social_state(&ctx, |s| { s.forced_session_ship_sync.insert(char_id, (sid, Some(restored_ship))); });
+    ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner()).forced_session_ship_sync.insert(char_id, (sid, Some(restored_ship)));
     let mut sess = make_session(char_id, corp_id, 30_000_142, None, Some(60_003_760), 0);
     sync_character_session(&ctx, &mut sess);
     assert_eq!((sess.war_faction_id, sess.ship_id), (None, Some(restored_ship)));
@@ -1100,13 +1101,13 @@ fn bf01_bf02_forced_fw_and_ship_sync_converge_across_direct_enlistment_leave_shi
     sess.ship_id = None;
     sync_character_session(&ctx, &mut sess);
     assert_eq!(sess.ship_id, None);
-    crate::services::fleet_social::fleet_social_persistence::with_social_state(&ctx, |s| { s.forced_session_ship_sync.insert(char_id, (sid, Some(restored_ship))); });
+    ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner()).forced_session_ship_sync.insert(char_id, (sid, Some(restored_ship)));
     let mut relogin = SessionState { session_id: sess.session_id + 1, user_id: Some(uid), ..Default::default() };
     let _ = ctx.db.acquire_online_lock(uid, relogin.session_id, None, true, ctx.now_unix());
     let kw = HashMap::new();
     crate::services::character_skills::character_gm_tools::handle_char_unbound(&ctx, &mut relogin, "charUnboundMgr", "SelectCharacterID", &[eve_proto::PyRep::Integer(char_id)], &kw).unwrap().expect("SelectCharacterID succeeds");
     assert_eq!(relogin.ship_id, None);
-    crate::services::fleet_social::fleet_social_persistence::with_social_state(&ctx, |s| { assert!(!s.forced_session_ship_sync.contains_key(&char_id)); });
+    assert!(!ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner()).forced_session_ship_sync.contains_key(&char_id));
 }
 
 #[test]

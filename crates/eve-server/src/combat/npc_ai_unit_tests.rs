@@ -1021,7 +1021,7 @@ async fn npc_ai_chase_idle_ewar_logi_threat_and_ball_destruction_branches() {
     // Move player_ship to 1km with 1 HP and huge NPC DPS -> step_ai_sync destroys player_ship with assist log!
     crate::services::drone_test_helpers::seed_active_drone(
         &ctx,
-        crate::services::combat_crimewatch::DroneSpaceState {
+        crate::system_actor::DroneSpaceState {
             ball_id: drone_id,
             drone_item_id: drone_id,
             type_id: 2454,
@@ -1052,7 +1052,7 @@ async fn npc_ai_chase_idle_ewar_logi_threat_and_ball_destruction_branches() {
     crate::services::npc_runtime_test_helpers::push_assist_log(
         &ctx,
         player_ship,
-        crate::services::combat_crimewatch::AssistLogEntry {
+        eve_db::durable_domain_types::PersistedAssistLogEntry {
             attacker_char_id: 90_000_003,
             corporation_id: 1_000_035,
             alliance_id: None,
@@ -1065,7 +1065,7 @@ async fn npc_ai_chase_idle_ewar_logi_threat_and_ball_destruction_branches() {
     );
     crate::combat::npc_ai::npc_test_helpers::seed_npc_entity(
         &ctx,
-        crate::services::combat_crimewatch::ExtendedNpcEntity {
+        crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity {
             ball_id: ext_npc_id,
             type_id: 597,
             faction_id: 500_010,
