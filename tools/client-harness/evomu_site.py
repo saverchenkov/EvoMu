@@ -3633,6 +3633,7 @@ def _install_darwin_background_cocoa_guard(
         nswin_cls = objc_get_class(b"NSWindow")
         nsobj_cls = objc_get_class(b"NSObject")
         nsthread_cls = objc_get_class(b"NSThread")
+        nsrunapp_cls = objc_get_class(b"NSRunningApplication")
         if not nsapp_cls or not nswin_cls or not nsobj_cls or not nsthread_cls:
             return False
 
@@ -3660,10 +3661,13 @@ def _install_darwin_background_cocoa_guard(
             _set_imp(nswin_cls, b"makeKeyAndOrderFront:", order_out_imp)
             _set_imp(nswin_cls, b"orderFront:", order_out_imp)
         if noop_imp:
-            for win_sel in (b"orderFrontRegardless", b"makeKeyWindow", b"makeMainWindow"):
+            for win_sel in (b"orderFrontRegardless", b"makeKeyWindow", b"makeMainWindow", b"deminiaturize:"):
                 _set_imp(nswin_cls, win_sel, noop_imp)
-            for app_sel in (b"activateIgnoringOtherApps:", b"activate"):
+            for app_sel in (b"activateIgnoringOtherApps:", b"activate", b"unhide:", b"unhideWithoutActivation", b"arrangeInFront:"):
                 _set_imp(nsapp_cls, app_sel, noop_imp)
+            if nsrunapp_cls:
+                for run_sel in (b"activateWithOptions:", b"unhide"):
+                    _set_imp(nsrunapp_cls, run_sel, noop_imp)
 
         new_state = {
             "nsapp_cls": nsapp_cls,

@@ -559,13 +559,14 @@ class DriverNineClearBugsTests(_BaseDriverTest):
             MachoBindObject=lambda *_a: (dogma_bound, None),
         )
         inv_bound = types.SimpleNamespace(Add=lambda *_a, **_kw: {"ok": True})
+        hangar_items_m1 = [
+            {"itemID": venture_id, "typeID": 32880, "quantity": 1, "singleton": 0},
+            {"itemID": miner_id, "typeID": 483, "quantity": 1},
+            {"itemID": 200599, "typeID": 1228, "quantity": 200},
+        ]
         inv_svc = types.SimpleNamespace(
             MachoBindObject=lambda loc_id, call=None: (
-                (inv_bound, [
-                    {"itemID": venture_id, "typeID": 32880, "quantity": 1, "singleton": 0},
-                    {"itemID": miner_id, "typeID": 483, "quantity": 1},
-                    {"itemID": 200599, "typeID": 1228, "quantity": 200},
-                ]) if call else (inv_bound, None)
+                (inv_bound, list(hangar_items_m1)) if call else (inv_bound, None)
             )
         )
 
@@ -590,7 +591,9 @@ class DriverNineClearBugsTests(_BaseDriverTest):
             MachoBindObject=lambda *_a: (
                 types.SimpleNamespace(
                     GetQuotes=lambda *_x: {"ok": True},
-                    Reprocess=lambda *_x: {"ok": True},
+                    Reprocess=lambda *_x: (
+                        hangar_items_m1.append({"itemID": 200699, "typeID": 34, "quantity": 415}) or {"ok": True}
+                    ),
                 ),
                 None,
             )
@@ -680,15 +683,16 @@ class DriverNineClearBugsTests(_BaseDriverTest):
             self.assertLessEqual(dist, 10000.0)
 
         inv_bound = types.SimpleNamespace(Add=lambda *_a, **_kw: {"ok": True})
+        hangar_items_m2 = [
+            {"itemID": venture_id, "typeID": 32880, "quantity": 1, "singleton": 0},
+            {"itemID": miner_id, "typeID": 483, "quantity": 1},
+            {"itemID": 200699, "typeID": 1228, "quantity": 200},
+        ]
         sm = _SimpleSM(
             remote_map={
                 "invbroker": types.SimpleNamespace(
                     MachoBindObject=lambda loc_id, call=None: (
-                        (inv_bound, [
-                            {"itemID": venture_id, "typeID": 32880, "quantity": 1, "singleton": 0},
-                            {"itemID": miner_id, "typeID": 483, "quantity": 1},
-                            {"itemID": 200699, "typeID": 1228, "quantity": 200},
-                        ]) if call else (inv_bound, None)
+                        (inv_bound, list(hangar_items_m2)) if call else (inv_bound, None)
                     )
                 ),
                 "dogmaIM": types.SimpleNamespace(
@@ -710,7 +714,12 @@ class DriverNineClearBugsTests(_BaseDriverTest):
                 ),
                 "reprocessingSvc": types.SimpleNamespace(
                     MachoBindObject=lambda *_a: (
-                        types.SimpleNamespace(GetQuotes=lambda *_x: {"ok": True}, Reprocess=lambda *_x: {"ok": True}),
+                        types.SimpleNamespace(
+                            GetQuotes=lambda *_x: {"ok": True},
+                            Reprocess=lambda *_x: (
+                                hangar_items_m2.append({"itemID": 200798, "typeID": 34, "quantity": 415}) or {"ok": True}
+                            ),
+                        ),
                         None,
                     )
                 ),
@@ -763,15 +772,16 @@ class DriverNineClearBugsTests(_BaseDriverTest):
         docked = []
 
         inv_bound = types.SimpleNamespace(Add=lambda *_a, **_kw: {"ok": True})
+        hangar_items_m3 = [
+            {"itemID": venture_id, "typeID": 32880, "quantity": 1, "singleton": 0},
+            {"itemID": miner_id, "typeID": 483, "quantity": 1},
+            {"itemID": 200799, "typeID": 1228, "quantity": 200},
+        ]
         sm = _SimpleSM(
             remote_map={
                 "invbroker": types.SimpleNamespace(
                     MachoBindObject=lambda loc_id, call=None: (
-                        (inv_bound, [
-                            {"itemID": venture_id, "typeID": 32880, "quantity": 1, "singleton": 0},
-                            {"itemID": miner_id, "typeID": 483, "quantity": 1},
-                            {"itemID": 200799, "typeID": 1228, "quantity": 200},
-                        ]) if call else (inv_bound, None)
+                        (inv_bound, list(hangar_items_m3)) if call else (inv_bound, None)
                     )
                 ),
                 "dogmaIM": types.SimpleNamespace(
@@ -788,7 +798,12 @@ class DriverNineClearBugsTests(_BaseDriverTest):
                 "beyonce": types.SimpleNamespace(CmdStargateJump=lambda gid: jumped.append(gid)),
                 "reprocessingSvc": types.SimpleNamespace(
                     MachoBindObject=lambda *_a: (
-                        types.SimpleNamespace(GetQuotes=lambda *_x: {"ok": True}, Reprocess=lambda *_x: {"ok": True}),
+                        types.SimpleNamespace(
+                            GetQuotes=lambda *_x: {"ok": True},
+                            Reprocess=lambda *_x: (
+                                hangar_items_m3.append({"itemID": 200898, "typeID": 34, "quantity": 415}) or {"ok": True}
+                            ),
+                        ),
                         None,
                     )
                 ),
@@ -891,6 +906,22 @@ class DriverNineClearBugsTests(_BaseDriverTest):
                     raise RuntimeError("SkillNotInjected: skill %d not in brain" % int(tid))
             return {"ok": True}
 
+        free_sp = [0]
+        attrs = {164: 19, 165: 20, 166: 20, 167: 20, 168: 20}
+        implants = []
+
+        def fake_inject_sp(_id):
+            free_sp[0] += 50000
+            return {"ok": True}
+
+        def fake_respec(cha, intel, mem, per, wil):
+            attrs.update({164: cha, 165: intel, 166: mem, 167: per, 168: wil})
+            return {"ok": True}
+
+        def fake_advance_skill(_sm, _ipc, _secs):
+            if 3301 in brain:
+                brain[3301] = 1
+
         bound_skill = types.SimpleNamespace(
             SaveSkillQueue=fake_save_queue,
             GetSkillQueue=lambda: [(3301, 1), (3302, 1)],
@@ -899,9 +930,12 @@ class DriverNineClearBugsTests(_BaseDriverTest):
         skill_svc = types.SimpleNamespace(
             PurchaseSkills=fake_purchase,
             MachoBindObject=lambda *_a: (bound_skill, None),
-            InjectSkillpoints=lambda _id: {"ok": True},
+            GetFreeSkillPoints=lambda: free_sp[0],
+            InjectSkillpoints=fake_inject_sp,
             GetSkillChangesForISIS=lambda: {"ok": True},
-            RespecCharacter=lambda *_a: {"ok": True},
+            GetAttributes=lambda: dict(attrs),
+            RespecCharacter=fake_respec,
+            GetImplants=lambda: list(implants),
         )
         inv_svc = types.SimpleNamespace(
             MachoBindObject=lambda *_a: (
@@ -912,7 +946,14 @@ class DriverNineClearBugsTests(_BaseDriverTest):
                 ],
             )
         )
-        dogma_svc = types.SimpleNamespace(InjectImplant=lambda _id: {"ok": True})
+        def fake_destroy_implant(iid):
+            implants[:] = [r for r in implants if r.get("itemID") != iid and r.get("typeID") != iid]
+            return None
+
+        dogma_svc = types.SimpleNamespace(
+            InjectImplant=lambda _id: (implants.append({"itemID": _id, "typeID": 9899, "implantness": 1}) or {"ok": True}),
+            DestroyImplant=fake_destroy_implant,
+        )
         sm = _SimpleSM(
             {"skillMgr2": skill_svc, "invbroker": inv_svc, "dogmaIM": dogma_svc},
             local_map={"shipTree": object()},
@@ -920,10 +961,11 @@ class DriverNineClearBugsTests(_BaseDriverTest):
         self._install_env(sess, sm)
 
         with mock.patch.object(drv, "_try_slash", side_effect=fake_slash), \
-             mock.patch.object(drv, "_advance_clock", lambda *_a, **_kw: None):
+             mock.patch.object(drv, "_advance_clock", side_effect=fake_advance_skill):
             passed, _ = drv._journey_skills_training({"sm": sm, "ipc": ipc, "char_id": 90000001})
 
         self.assertTrue(passed)
+        self.assertEqual(implants, [])
         idx_reset_3302 = order_log.index("/giveskill 3302 0")
         idx_purchase = order_log.index(("PurchaseSkills", [3301, 3302]))
         idx_save = next(i for i, e in enumerate(order_log) if isinstance(e, tuple) and e[0] == "SaveSkillQueue")
@@ -938,19 +980,42 @@ class DriverNineClearBugsTests(_BaseDriverTest):
 
         def run_market(new_hist_rows, old_hist_rows):
             called.clear()
+            bal = [1000000.0]
+            active_orders = [{"orderID": 8801, "typeID": 19658, "bid": False}]
+
+            def fake_place_sell(*_a):
+                bal[0] -= 100.0
+                return [{"orderID": 8801}]
+
+            def fake_cancel(oid, *_a):
+                active_orders[:] = [o for o in active_orders if int(o["orderID"]) != int(oid)]
+                return True
+
+            def fake_ipc_mkt(payload):
+                if payload.get("cmd") == "c2_buy_tritanium":
+                    bal[0] += 254.375
+                return {"ok": True}
+
+            ipc_mkt = _FakeIPC(handler=fake_ipc_mkt)
             mkt = types.SimpleNamespace(
-                PlaceMultiSellOrder=lambda *_a: [{"orderID": 8801}],
-                GetCharOrders=lambda: [{"orderID": 8801, "typeID": 19658, "bid": False}],
+                PlaceMultiSellOrder=fake_place_sell,
+                GetCharOrders=lambda: list(active_orders),
                 ModifyCharOrder=lambda *_a: {"ok": True},
+                CancelCharOrder=fake_cancel,
                 CharGetTransactions=lambda: [{"typeID": 19658, "quantity": 5}],
                 GetOldPriceHistory=lambda tid: (called.append(("GetOldPriceHistory", tid)) or old_hist_rows),
                 GetNewPriceHistory=lambda tid: (called.append(("GetNewPriceHistory", tid)) or new_hist_rows),
             )
-            sm = _SimpleSM({"marketProxy": mkt})
+            sm = _SimpleSM(
+                {
+                    "marketProxy": mkt,
+                    "account": types.SimpleNamespace(GetCashBalance=lambda *_a: bal[0]),
+                }
+            )
             self._install_env(sess, sm)
             with mock.patch.object(drv, "_try_slash", return_value=[700001, {"itemID": 700001}]), \
                  mock.patch.object(drv, "_advance_clock", lambda *_a, **_kw: None):
-                return drv._journey_market_trade({"sm": sm, "ipc": ipc})
+                return drv._journey_market_trade({"sm": sm, "ipc": ipc_mkt})
 
         # Positive: GetOldPriceHistory returns [] (same-day UTC), GetNewPriceHistory returns today's trade row.
         passed, metrics = run_market(new_hist_rows=[{"price": 55.0, "volume": 5}], old_hist_rows=[])
@@ -996,16 +1061,22 @@ class DriverNineClearBugsTests(_BaseDriverTest):
             SetModuleOnline=lambda *_a: {"ok": True},
             Activate=lambda *_a: {"probeIDs": [901, 902]},
         )
-        sm = _SimpleSM({
-            "invbroker": inv_svc,
-            "dogmaIM": types.SimpleNamespace(MachoBindObject=lambda *_a: (dogma_bound, None)),
-            "scanSvc": types.SimpleNamespace(ConeScan=lambda *_a: [{"id": 1}]),
-            "scanMgr": types.SimpleNamespace(RequestScans=lambda *_a: [{"id": "DAT-30000142"}]),
-            "hackingMgr": types.SimpleNamespace(
-                StartNewGameInstance=lambda *_a: {"ok": True},
-                ClickedOnTile=lambda *_a: {"ok": True},
-            ),
-        })
+        bp_exp = _FakeBallpark(100001, ship_pos=(0.0, 0.0, 0.0))
+        bp_exp.add_entity(88001234, (1500.0, 0.0, 0.0), category_id=2, group_id=538, type_id=21740)
+        hacked_targets = []
+        sm = _SimpleSM(
+            {
+                "invbroker": inv_svc,
+                "dogmaIM": types.SimpleNamespace(MachoBindObject=lambda *_a: (dogma_bound, None)),
+                "scanSvc": types.SimpleNamespace(ConeScan=lambda *_a: [{"id": 1}]),
+                "scanMgr": types.SimpleNamespace(RequestScans=lambda *_a: [{"id": "DAT-30000142"}]),
+                "hackingMgr": types.SimpleNamespace(
+                    StartNewGameInstance=lambda cid: (hacked_targets.append(cid) or {"ok": True}),
+                    ClickedOnTile=lambda *_a: {"ok": True},
+                ),
+            },
+            local_map={"michelle": types.SimpleNamespace(_Michelle__bp=bp_exp)},
+        )
         self._install_env(sess, sm)
 
         def fake_slash(_sm, cmd, **_kw):
@@ -1027,6 +1098,7 @@ class DriverNineClearBugsTests(_BaseDriverTest):
 
         self.assertTrue(passed)
         self.assertEqual(metrics["probes_launched"], 2)
+        self.assertEqual(hacked_targets, [88001234])
         self.assertEqual(add_calls, [(5001, 60003760, 19), (5002, 60003760, 28), (5003, 60003760, 28)])
         self.assertEqual(loaded_probes, {28: 5003})
 
@@ -1211,32 +1283,92 @@ class DriverNineClearBugsTests(_BaseDriverTest):
 
 class DriverTriagedContractFixesTests(_BaseDriverTest):
     def test_triage10_contracts_unpacks_v24_list_and_fails_on_empty_list(self):
-        """#10 contracts: V24 CreateContract returns [cid]; driver unpacks list and rejects empty list."""
+        """#10 contracts: V24 CreateContract returns [cid] and escrows whole stacks; driver mints 5-unit stacks."""
         sess = _FakeSession()
-        ipc = _FakeIPC()
+        c1_bal = [1000000.0]
+        c1_stacks = {}  # itemID -> qty (models real server whole-stack escrow)
+        escrowed_by_cid = {}
+        slash_cmds = []
+        next_iid = [10]
+
+        def fake_slash(_sm, cmd, **_kw):
+            slash_cmds.append(cmd)
+            parts = cmd.split()
+            if parts[0] == "/createitem" and int(parts[1]) == 34:
+                next_iid[0] += 1
+                c1_stacks[next_iid[0]] = int(parts[2])
+                return {"itemID": next_iid[0]}
+            return {"ok": True}
+
+        def fake_c2_contracts(payload):
+            if payload.get("cmd") == "c2_process_contracts":
+                ex_qty = escrowed_by_cid.get(payload["c_ex"], 0)
+                cour_qty = escrowed_by_cid.get(payload["c_cour"], 0)
+                c1_bal[0] += 25000.0
+                next_iid[0] += 1
+                c1_stacks[next_iid[0]] = cour_qty
+                return {
+                    "ok": True,
+                    "c2_bal_before": 500000.0,
+                    "c2_bal_after": 475000.0,
+                    "c2_trit_before": 0,
+                    "c2_trit_after": ex_qty,
+                }
+            return {"ok": True}
+
+        ipc = _FakeIPC(handler=fake_c2_contracts)
         created = iter([[701], [702], [703]])
+
+        def fake_create_contract(ctype, *args):
+            # Real server parse_item_ids takes ONLY itemID and escrows the entire stack.
+            items_arg = args[-1]
+            cid_list = next(created)
+            total_escrowed = 0
+            for item_id, _ignored_qty in items_arg:
+                total_escrowed += c1_stacks.pop(int(item_id), 0)
+            escrowed_by_cid[cid_list[0]] = total_escrowed
+            if ctype == 1:
+                c1_bal[0] -= 10000.0
+            elif ctype == 2:
+                c1_bal[0] -= 110000.0
+            elif ctype == 3:
+                c1_bal[0] -= 25000.0
+            return cid_list
+
         contract_svc = types.SimpleNamespace(
-            CreateContract=lambda *_a: next(created),
+            CreateContract=fake_create_contract,
             GetItemsInStation=lambda *_a: [],
         )
-        sm = _SimpleSM({"contractProxy": contract_svc})
+        inv_svc = types.SimpleNamespace(
+            MachoBindObject=lambda *_a: (
+                None,
+                [{"itemID": iid, "typeID": 34, "quantity": qty} for iid, qty in c1_stacks.items()],
+            )
+        )
+        acct_svc = types.SimpleNamespace(GetCashBalance=lambda *_a: c1_bal[0])
+        sm = _SimpleSM({"contractProxy": contract_svc, "invbroker": inv_svc, "account": acct_svc})
         self._install_env(sess, sm)
 
-        with mock.patch.object(drv, "_try_slash", side_effect=[{"itemID": 11}, {"itemID": 12}, {"itemID": 13}]):
+        with mock.patch.object(drv, "_try_slash", side_effect=fake_slash):
             passed, metrics = drv._journey_contracts({"sm": sm, "ipc": ipc, "char_id": 90000001, "char2_id": 90000002})
 
-        self.assertTrue(passed)
+        self.assertTrue(passed, msg="metrics=%r" % (metrics,))
+        self.assertEqual(slash_cmds, ["/createitem 34 5", "/createitem 34 5", "/createitem 34 5"])
         self.assertEqual(metrics["exchange_contract_id"], 701)
         self.assertEqual(metrics["auction_contract_id"], 702)
         self.assertEqual(metrics["courier_contract_id"], 703)
+        self.assertEqual(metrics["items_escrowed"], 15)
+        self.assertEqual(metrics["c1_courier_returned_qty"], 5)
+        self.assertEqual(metrics["c2_trit_delta"], 5)
+        self.assertTrue(metrics["c2_conservation_ok"])
         self.assertEqual(ipc.requests[0]["c_ex"], 701)
         self.assertEqual(ipc.requests[0]["c_auc"], 702)
         self.assertEqual(ipc.requests[0]["c_cour"], 703)
 
         # Negative: empty list [] raises RuntimeError instead of sending 0 to Client 2.
         contract_empty = types.SimpleNamespace(CreateContract=lambda *_a: [])
-        sm_bad = _SimpleSM({"contractProxy": contract_empty})
-        with mock.patch.object(drv, "_try_slash", return_value={"itemID": 11}):
+        sm_bad = _SimpleSM({"contractProxy": contract_empty, "invbroker": inv_svc, "account": acct_svc})
+        with mock.patch.object(drv, "_try_slash", side_effect=[{"itemID": 11}, {"itemID": 12}, {"itemID": 13}]):
             with self.assertRaises(RuntimeError) as ctx_err:
                 drv._journey_contracts({"sm": sm_bad, "ipc": _FakeIPC(), "char_id": 90000001, "char2_id": 90000002})
         self.assertIn("missing contractID", str(ctx_err.exception))

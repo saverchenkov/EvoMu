@@ -141,6 +141,7 @@ class _FakeWorldState:
         self.locked_targets = set()
         self.cleared_targets = []
         self.fw_resignations = []
+        self.balance = 1000000000.0
 
     def _is_charge(self, it):
         return (
@@ -158,6 +159,10 @@ class _FakeWorldState:
         if full in self.fail_methods:
             raise self.fail_methods[full]
         if svc_name == "dogmaIM" and method_name == "Activate":
+            if len(args) >= 2 and args[1] == "mining":
+                ore_iid = self._alloc()
+                self.fitted_items.append(_FakeItem(ore_iid, 1228, 200, flag_id=134, singleton=0, location_id=int(obj_id)))
+                return {"ok": True}
             return {"probeIDs": [70001, 70002]}
         if svc_name == "dogmaIM" and method_name == "DestroyFitting":
             item_id = int(args[0]) if args else 0
@@ -172,7 +177,7 @@ class _FakeWorldState:
             item_id = int(args[0]) if args else 0
             target_loc_arg = int(args[1]) if len(args) > 1 and args[1] is not None else None
             flag = kwargs.get("flag")
-            if int(obj_id) in (60003760, 60015169) and flag == 4 and item_id:
+            if int(obj_id) in (60003760, 60015169) and (flag == 4 or flag is None) and item_id:
                 if item_id in self.sticky_fitted_items:
                     return True
                 found_idx = next(
@@ -236,6 +241,7 @@ class _FakeWorldState:
         if svc_name == "reprocessingSvc" and method_name == "GetQuotes":
             return {"quotes": []}
         if svc_name == "reprocessingSvc" and method_name == "Reprocess":
+            self.hangar.append(_FakeItem(self._alloc(), 34, 415, flag_id=4, singleton=0, location_id=60003760))
             return {"yield": 100}
         if svc_name == "agentMgr" and method_name == "DoAction":
             return {"ok": True}
@@ -296,6 +302,10 @@ class _FakeWorldState:
             cmd = str(args[0])
             self.slash_cmds.append(cmd)
             parts = cmd.split()
+            if parts[0] == "/giveisk":
+                amt = float(parts[1]) if len(parts) > 1 else 0.0
+                self.balance += amt
+                return {"ok": True, "balance": self.balance}
             if parts[0] == "/createitem":
                 tid = int(parts[1])
                 qty = int(parts[2]) if len(parts) > 2 else 1
@@ -511,12 +521,15 @@ class _FakeWorldState:
             self.sess.warfactionid = int(args[0])
             return True
 
-        if svc_name == "fwCharacterEnlistmentMgr" and method_name == "RemoveMyDirectEnlistment":
-            if not self.sess.stationid:
-                raise RuntimeError("Direct FW resignation requires being docked")
-            self.fw_resignations.append(self.sess.warfactionid)
-            self.sess.warfactionid = None
-            return True
+        if svc_name == "fwCharacterEnlistmentMgr":
+            if method_name == "GetMyEnlistment":
+                return (self.sess.warfactionid, self.sess.warfactionid, None)
+            if method_name == "RemoveMyDirectEnlistment":
+                if not self.sess.stationid:
+                    raise RuntimeError("Direct FW resignation requires being docked")
+                self.fw_resignations.append(self.sess.warfactionid)
+                self.sess.warfactionid = None
+                return True
 
         if svc_name == "dogmaIM":
             if method_name == "AddTarget":
@@ -572,8 +585,29 @@ class _FakeWorldState:
         if svc_name == "accessGroupBookmarkMgr" and method_name == "BookmarkStaticLocation":
             return [90001]
 
-        if svc_name == "agentMgr" and method_name == "GetAgents":
-            return [{"agentID": 3020034, "level": 1, "solarSystemID": 30000142, "stationID": 60003760}]
+        if svc_name == "account" and method_name == "GetCashBalance":
+            return self.balance
+
+        if svc_name == "facilityManager" and method_name == "GetFacilities":
+            return [{"facilityID": 60003760}]
+
+        if svc_name == "skillMgr2" and method_name == "GetSkills":
+            return {3300: {"skillLevel": 5}}
+
+        if svc_name == "mailMgr" and method_name == "GetLabels":
+            return {1: "Inbox"}
+
+        if svc_name == "notificationMgr" and method_name == "GetUnprocessed":
+            return []
+
+        if svc_name == "calendarMgr" and method_name == "GetEventList":
+            return []
+
+        if svc_name == "agentMgr":
+            if method_name == "GetAgents":
+                return [{"agentID": 3020034, "level": 1, "solarSystemID": 30000142, "stationID": 60003760}]
+            if method_name == "GetMyJournalDetails":
+                return ([], [])
 
         if svc_name == "scanSvc" and method_name == "ConeScan":
             return [{"id": 1}]
@@ -607,7 +641,7 @@ class _FakeViewState:
 class _FakeBallpark:
     def __init__(self, sess):
         self._sess = sess
-        self.balls = {999999: True}
+        self.balls = {999999: True, 999998: True}
         self.validState = True
 
     @property
@@ -615,7 +649,9 @@ class _FakeBallpark:
         return self._sess.solarsystemid2
 
     def GetInvItem(self, bid):
-        return types.SimpleNamespace(categoryID=25, groupID=9)
+        if int(bid) == 999998:
+            return types.SimpleNamespace(categoryID=2, groupID=538, typeID=21740)
+        return types.SimpleNamespace(categoryID=25, groupID=9, typeID=1228)
 
     def GetBall(self, bid):
         return types.SimpleNamespace(mode=0)
