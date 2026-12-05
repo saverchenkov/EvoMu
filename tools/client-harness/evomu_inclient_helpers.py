@@ -711,6 +711,44 @@ def _detect_cluster_shutdown_modal_message():
     return ""
 
 
+def _is_charsel_layer_ready(sm, cs_layer):
+    """Return True when character selection UI has finished loading its slots/data."""
+    if cs_layer is None:
+        return True
+    ready_attr = getattr(cs_layer, "ready", None)
+    if ready_attr is not None:
+        return bool(ready_attr)
+    cs_data = getattr(cs_layer, "characterSelectionData", None)
+    if cs_data is not None:
+        return True
+    if sm is not None:
+        svcs = getattr(sm, "services", None)
+        cc_svc = svcs.get("cc") if isinstance(svcs, dict) else None
+        if cc_svc is not None and getattr(cc_svc, "characterSelectionData", None) is not None:
+            return True
+    if getattr(cs_layer, "slots", None):
+        return True
+    if getattr(cs_layer, "slotsByCharID", None):
+        return True
+    if getattr(cs_layer, "chars", None):
+        return True
+    slot_list = list(getattr(cs_layer, "characterSlotList", None) or [])
+    slots_by_idx = getattr(cs_layer, "slotsByIdx", None)
+    if isinstance(slots_by_idx, dict):
+        for sl in slots_by_idx.values():
+            if sl is not None and sl not in slot_list:
+                slot_list.append(sl)
+    for sl in slot_list:
+        if (
+            getattr(sl, "charID", None)
+            or getattr(sl, "characterID", None)
+            or getattr(sl, "characterDetails", None) is not None
+            or getattr(sl, "charDetails", None) is not None
+        ):
+            return True
+    return False
+
+
 def _wait_for_session(sm, user, password, target_char_id, timeout_sec=120.0, defer_char_select=False):
     deadline = time.time() + timeout_sec
     tried_manual_login, tried_manual_select = False, False
@@ -728,14 +766,20 @@ def _wait_for_session(sm, user, password, target_char_id, timeout_sec=120.0, def
                 vs = None
             cur = vs.GetCurrentViewInfo() if (vs is not None and hasattr(vs, "GetCurrentViewInfo")) else None
             cname = getattr(cur, "name", None) if cur is not None else None
-            if cname == "charsel" and not getattr(vs, "isOpeningView", None):
-                uc = _get_uicore()
-                cs_layer = getattr(getattr(uc, "layer", None), "charsel", None) if uc is not None else None
-                cs_data = getattr(cs_layer, "characterSelectionData", None) if cs_layer is not None else None
-                cs_slots = getattr(cs_layer, "slots", None) if cs_layer is not None else None
-                if cs_layer is None or cs_data is not None or cs_slots:
-                    _sleep_ms(200)
-                    return 0
+            is_opening = bool(getattr(vs, "isOpeningView", None)) if vs is not None else False
+            uc = _get_uicore()
+            cs_layer = getattr(getattr(uc, "layer", None), "charsel", None) if uc is not None else None
+            charsel_view_active = bool(
+                (cname == "charsel" and not is_opening)
+                or (
+                    vs is None
+                    and cs_layer is not None
+                    and bool(getattr(cs_layer, "isopen", False))
+                )
+            )
+            if charsel_view_active and _is_charsel_layer_ready(sm, cs_layer):
+                _sleep_ms(200)
+                return 0
         sess_busy = bool(
             sess is not None
             and (getattr(sess, "mutating", 0) or getattr(sess, "changing", None) is not None)

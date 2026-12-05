@@ -2065,6 +2065,85 @@ def _resolve_secondary_view_surface(vs, sec_vi, uicore=None, sec_name_hint=""):
     return sec_view_obj, sec_layer
 
 
+def _collect_charsel_slots(cs_layer):
+    """Collect deduplicated character slot widgets across V24 and legacy charsel layouts."""
+    if cs_layer is None:
+        return []
+    out = []
+    seen = set()
+
+    def _add(sl):
+        if sl is None or id(sl) in seen:
+            return
+        if "emptyslot" in sl.__class__.__name__.lower():
+            return
+        seen.add(id(sl))
+        out.append(sl)
+
+    for sl in list(getattr(cs_layer, "slots", None) or []):
+        _add(sl)
+    slots_by_cid = getattr(cs_layer, "slotsByCharID", None)
+    if isinstance(slots_by_cid, dict):
+        for _, sl in sorted(slots_by_cid.items(), key=lambda kv: str(kv[0])):
+            _add(sl)
+    for sl in list(getattr(cs_layer, "characterSlotList", None) or []):
+        _add(sl)
+    slots_by_idx = getattr(cs_layer, "slotsByIdx", None)
+    if isinstance(slots_by_idx, dict):
+        for _, sl in sorted(slots_by_idx.items(), key=lambda kv: str(kv[0])):
+            _add(sl)
+    return out
+
+
+def _lookup_eveowner_name(cid_i):
+    if not cid_i:
+        return ""
+    try:
+        cinfo = getattr(__builtin__, "cfg", None)
+        eveowners = getattr(cinfo, "eveowners", None)
+        if eveowners is not None and hasattr(eveowners, "GetIfExists"):
+            owner = eveowners.GetIfExists(cid_i)
+            return _safe_str(getattr(owner, "name", "") or "", 64).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_charsel_detail_name(det):
+    if det is None:
+        return ""
+    for candidate in (det, getattr(det, "charDetails", None)):
+        if candidate is None:
+            continue
+        raw = (
+            getattr(candidate, "characterName", None)
+            or (candidate.get("characterName") if isinstance(candidate, dict) else None)
+            or getattr(candidate, "name", None)
+            or (candidate.get("name") if isinstance(candidate, dict) else None)
+            or ""
+        )
+        cleaned = _strip_tags(_safe_str(raw, 64)).strip()
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def _extract_charsel_slot_cid(sl):
+    if sl is None:
+        return 0
+    cd = getattr(sl, "characterDetails", None) or getattr(sl, "charDetails", None)
+    inner_cd = getattr(cd, "charDetails", None) if cd is not None else None
+    cid_val = getattr(sl, "charID", None) or getattr(sl, "characterID", None)
+    if cid_val is None and cd is not None:
+        cid_val = getattr(cd, "charID", None) or getattr(cd, "characterID", None)
+    if cid_val is None and inner_cd is not None:
+        cid_val = getattr(inner_cd, "characterID", None) or getattr(inner_cd, "charID", None)
+    try:
+        return int(cid_val) if cid_val else 0
+    except Exception:
+        return 0
+
+
 def _inspect_charsel_state(sm):
     """Read visible character-selection UI slots/characters without issuing remote RPCs."""
     out = {"active": False, "characters": [], "names": [], "slot_count": 0}
@@ -2085,9 +2164,34 @@ def _inspect_charsel_state(sm):
     seen_cids = set()
     seen_names = set()
     chars = []
-    slots = list(getattr(cs, "slots", None) or [])
+    slots = _collect_charsel_slots(cs)
     out["slot_count"] = len(slots)
+
+    def _record_char(cid_i, cname):
+        clean_name = _strip_tags(_safe_str(cname, 64)).strip() if cname else ""
+        if not clean_name and cid_i:
+            clean_name = _lookup_eveowner_name(cid_i)
+        if cid_i and cid_i not in seen_cids:
+            seen_cids.add(cid_i)
+            chars.append({"character_id": cid_i, "name": clean_name})
+            if clean_name and clean_name not in seen_names:
+                seen_names.add(clean_name)
+        elif cid_i and clean_name:
+            for existing in chars:
+                if existing.get("character_id") == cid_i and not existing.get("name"):
+                    existing["name"] = clean_name
+                    break
+            if clean_name not in seen_names:
+                seen_names.add(clean_name)
+        elif clean_name and clean_name not in seen_names:
+            seen_names.add(clean_name)
+
     cs_data = getattr(cs, "characterSelectionData", None)
+    if cs_data is None and sm is not None:
+        svcs_cs = getattr(sm, "services", None)
+        cc_svc = svcs_cs.get("cc") if isinstance(svcs_cs, dict) else None
+        if cc_svc is not None:
+            cs_data = getattr(cc_svc, "characterSelectionData", None)
     details_map = getattr(cs_data, "details", None) if cs_data is not None else None
     if isinstance(details_map, dict):
         for cid, det in details_map.items():
@@ -2095,76 +2199,36 @@ def _inspect_charsel_state(sm):
                 cid_i = int(cid)
             except Exception:
                 continue
-            cname = _safe_str(
-                getattr(det, "characterName", None)
-                or (det.get("characterName") if isinstance(det, dict) else None)
-                or getattr(det, "name", None)
-                or "",
-                64,
-            ).strip()
-            if not cname:
-                try:
-                    cinfo = getattr(__builtin__, "cfg", None)
-                    eveowners = getattr(cinfo, "eveowners", None)
-                    if eveowners is not None and hasattr(eveowners, "GetIfExists"):
-                        owner = eveowners.GetIfExists(cid_i)
-                        cname = _safe_str(getattr(owner, "name", "") or "", 64).strip()
-                except Exception:
-                    pass
-            if cid_i and cid_i not in seen_cids:
-                seen_cids.add(cid_i)
-                chars.append({"character_id": cid_i, "name": cname})
-                if cname and cname not in seen_names:
-                    seen_names.add(cname)
-    for sl in slots:
-        cd = getattr(sl, "charDetails", None)
-        cid_val = getattr(sl, "charID", None) or getattr(sl, "characterID", None)
-        if cid_val is None and cd is not None:
-            cid_val = getattr(cd, "charID", None) or getattr(cd, "characterID", None)
-        lbl = _extract_widget_label(sl)
+            _record_char(cid_i, _extract_charsel_detail_name(det))
+
+    for ch_row in list(getattr(cs, "chars", None) or []):
+        cid_r = getattr(ch_row, "characterID", None) or getattr(ch_row, "charID", None)
+        if cid_r is None and isinstance(ch_row, dict):
+            cid_r = ch_row.get("characterID") or ch_row.get("charID")
         try:
-            cid_i = int(cid_val) if cid_val else 0
+            cid_i = int(cid_r) if cid_r else 0
         except Exception:
             cid_i = 0
-        cname = lbl.split("|")[0].strip() if lbl else ""
+        if cid_i:
+            _record_char(cid_i, _extract_charsel_detail_name(ch_row))
+
+    for sl in slots:
+        cd = getattr(sl, "characterDetails", None) or getattr(sl, "charDetails", None)
+        cid_i = _extract_charsel_slot_cid(sl)
+        name_lbl = getattr(sl, "characterNameLabel", None)
+        cname = _strip_tags(_safe_str(getattr(name_lbl, "text", None) or "", 64)).strip() if name_lbl is not None else ""
         if not cname:
-            cname = _safe_str(
-                getattr(sl, "characterName", None)
-                or (getattr(cd, "characterName", None) if cd is not None else None)
-                or (getattr(cd, "name", None) if cd is not None else None)
-                or "",
-                64,
-            ).strip()
+            cname = _safe_str(getattr(sl, "characterName", None) or "", 64).strip()
+        if not cname and cd is not None:
+            cname = _extract_charsel_detail_name(cd)
         if not cname and cid_i:
-            try:
-                cinfo_s = getattr(__builtin__, "cfg", None)
-                eveowners_s = getattr(cinfo_s, "eveowners", None)
-                if eveowners_s is not None and hasattr(eveowners_s, "GetIfExists"):
-                    owner_s = eveowners_s.GetIfExists(cid_i)
-                    cname = _safe_str(getattr(owner_s, "name", "") or "", 64).strip()
-            except Exception:
-                pass
-        if cid_i and cid_i not in seen_cids:
-            seen_cids.add(cid_i)
-            chars.append({"character_id": cid_i, "name": cname})
-            if cname and cname not in seen_names:
-                seen_names.add(cname)
-        elif cname and cname not in seen_names:
-            seen_names.add(cname)
-    # Also scan visible text labels under charsel layer for rendered character names
-    if is_open:
-        q = [cs]
-        vset = set()
-        while q and len(vset) < 120:
-            n = q.pop(0)
-            if n is None or id(n) in vset or not _is_visible(n):
-                continue
-            vset.add(id(n))
-            t = _strip_tags(_safe_str(getattr(n, "text", "") or "", 64)).strip()
-            if t and t in seen_names:
-                pass
-            for ch in list(getattr(n, "children", []) or [])[:16]:
-                q.append(ch)
+            cname = _lookup_eveowner_name(cid_i)
+        if not cname and (cid_i or cd is not None):
+            lbl = _extract_widget_label(sl)
+            cname = lbl.split("|")[0].strip() if lbl else ""
+        if cid_i or cname:
+            _record_char(cid_i, cname)
+
     out["characters"] = chars
     out["names"] = [c["name"] for c in chars if c.get("name")] or sorted(seen_names)
     return out
@@ -9135,7 +9199,7 @@ _WINDOW_TARGET_ALIASES = {
     "plexstore": ("aurumstore", "newedenstore", "virtualgoodsstore", "virtual_goods_store", "nes"),
     "aurumstore": ("aurumstore", "newedenstore", "virtualgoodsstore", "virtual_goods_store", "nes"),
     "store": ("aurumstore", "newedenstore", "virtualgoodsstore", "virtual_goods_store", "nes", "store"),
-    "plexvault": ("plexvault",),
+    "plexvault": ("plexvault", "inventory", "inventoryprimary", "inventorywnd"),
     "fitting": ("fitting", "fittingwindow"),
     "fittingmgmt": ("fittingmgmt", "fittingmanagement"),
     "contracts": ("contracts", "contractswindow"),
@@ -9461,6 +9525,318 @@ def _click_top_tabs_in_window(target="", max_tabs=6, require_match=False):
     }
 
 
+def _find_plex_vault_surface(uicore, opened_vis_ids=None):
+    """Locate visible PLEX Vault UI, either standalone or embedded inside InventoryPrimary."""
+    reg = getattr(uicore, "registry", None) if uicore is not None else None
+    if reg is None or not hasattr(reg, "GetWindows"):
+        return None, None
+    try:
+        wins = list(reg.GetWindows() or [])
+    except Exception:
+        wins = []
+    for rw in reversed(wins):
+        if rw is None or getattr(rw, "destroyed", False) or not _is_visible(rw):
+            continue
+        if _is_preserved_chrome_window(rw, keep_chat=True):
+            continue
+        wid_s = _safe_str(getattr(rw, "windowID", None) or getattr(rw, "name", ""), 64)
+        wcap_s = _strip_tags(_safe_str(getattr(rw, "caption", None) or "", 64))
+        wcls_s = rw.__class__.__name__
+        if any("plexvault" in _normalize_window_tok(x) for x in (wid_s, wcap_s, wcls_s)):
+            return "standalone", rw
+        if not _target_matches_window("inventory", wid_s, wcap_s, wcls_s):
+            continue
+        curr_inv_id = getattr(rw, "currInvID", None)
+        if curr_inv_id is not None:
+            if "plex" in _safe_str(curr_inv_id, 96).lower():
+                return "inventory_embedded", rw
+            continue
+        inv_cont = getattr(rw, "invCont", None)
+        if inv_cont is not None and not getattr(inv_cont, "destroyed", False):
+            ic_cls = inv_cont.__class__.__name__.lower()
+            ic_name = _safe_str(getattr(inv_cont, "name", ""), 64).lower()
+            ic_ctrl = getattr(inv_cont, "invController", None)
+            ic_ctrl_cls = ic_ctrl.__class__.__name__.lower() if ic_ctrl is not None else ""
+            ic_ctrl_id = ""
+            if ic_ctrl is not None and callable(getattr(ic_ctrl, "GetInvID", None)):
+                try:
+                    ic_ctrl_id = _safe_str(ic_ctrl.GetInvID(), 96).lower()
+                except Exception:
+                    ic_ctrl_id = ""
+            if any("plex" in tok for tok in (ic_cls, ic_name, ic_ctrl_cls, ic_ctrl_id)):
+                return "inventory_embedded", rw
+            # Restrict BFS strictly to the active invCont subtree (never the full Inventory
+            # window/sidebar) and only match PLEX Vault container/action tokens (not PlexItem).
+            seen = set()
+            q = [(inv_cont, 0)]
+            while q and len(seen) < 60:
+                nd, depth = q.pop(0)
+                if nd is None or id(nd) in seen or getattr(nd, "destroyed", False):
+                    continue
+                seen.add(id(nd))
+                if nd is not inv_cont and not _is_visible(nd):
+                    continue
+                nd_cls = nd.__class__.__name__.lower()
+                nd_name = _safe_str(getattr(nd, "name", ""), 64).lower()
+                if any(tok in nd_cls or tok in nd_name for tok in ("plexvault", "plexaction")):
+                    return "inventory_embedded", rw
+                if depth < 6:
+                    for ch in list(getattr(nd, "children", []) or [])[:20]:
+                        if id(ch) not in seen:
+                            q.append((ch, depth + 1))
+            continue
+    return None, None
+
+
+def _is_list_group_open(sr_node):
+    if sr_node is None:
+        return False
+    if isinstance(sr_node, dict):
+        return bool(sr_node.get("open", False))
+    val = getattr(sr_node, "open", None)
+    if val is not None:
+        return bool(val)
+    get_fn = getattr(sr_node, "get", None)
+    if callable(get_fn):
+        try:
+            return bool(get_fn("open", False))
+        except Exception:
+            pass
+    return False
+
+
+def _resolve_list_group_widget(node):
+    """Walk up to 4 ancestors from node to locate an enclosing ListGroup widget and its sr.node."""
+    cur = node
+    for _ in range(4):
+        if cur is None:
+            break
+        sr = getattr(cur, "sr", None)
+        sr_node = getattr(sr, "node", None) if sr is not None else None
+        cls_l = cur.__class__.__name__.lower()
+        has_sub_fn = bool(
+            sr_node is not None
+            and (
+                callable(sr_node.get("GetSubContent") if isinstance(sr_node, dict) else getattr(sr_node, "GetSubContent", None))
+                or (isinstance(sr_node, dict) and "open" in sr_node)
+                or hasattr(sr_node, "open")
+            )
+        )
+        if sr_node is not None and (
+            "listgroup" in cls_l
+            or "foldergroup" in cls_l
+            or callable(getattr(cur, "Toggle", None))
+            or has_sub_fn
+        ):
+            return cur, sr_node
+        cur = getattr(cur, "parent", None)
+    return None, None
+
+
+def _get_scroll_node_field(node_obj, key, default=None):
+    if node_obj is None:
+        return default
+    if isinstance(node_obj, dict):
+        return node_obj.get(key, default)
+    val = getattr(node_obj, key, None)
+    if val is not None:
+        return val
+    get_fn = getattr(node_obj, "get", None)
+    if callable(get_fn):
+        try:
+            return get_fn(key, default)
+        except Exception:
+            pass
+    return default
+
+
+def _list_group_click_rejection(click_res):
+    err = _click_rejection_error(click_res)
+    if err:
+        return err
+    s = str(click_res or "")
+    if s == "noop" or s.startswith(("disabled_widget(", "disabled_selected_item_button(")):
+        return "ListGroup expansion rejected (%s)" % (s,)
+    return ""
+
+
+def _list_group_child_key(c_node):
+    c_id = _get_scroll_node_field(c_node, "id", None)
+    if c_id is not None:
+        try:
+            hash(c_id)
+            return ("id", c_id)
+        except Exception:
+            return ("id_repr", repr(c_id))
+    return ("obj", id(c_node))
+
+
+def _expand_list_group_widget(lg_widget, sr_node, expand_children=False):
+    """Idempotently expand a ListGroup (and optionally collapsed child ListGroups in the same scroll)."""
+    blocked_reason = _preclick_block_reason(lg_widget)
+    if blocked_reason:
+        return {"ok": False, "error": _click_rejection_error(blocked_reason) or blocked_reason, "clicked_widget": blocked_reason}
+    expanded_groups = []
+    failed_children = []
+    already_expanded = _is_list_group_open(sr_node)
+    click_res = "already_expanded"
+    if not already_expanded:
+        if getattr(lg_widget, "enabled", None) is False:
+            dis_res = _disabled_widget_result(lg_widget)
+            return {"ok": False, "error": _list_group_click_rejection(dis_res), "clicked_widget": dis_res}
+        click_res = _invoke_widget_click(lg_widget)
+        click_err = _click_rejection_error(click_res)
+        if click_err:
+            return {"ok": False, "error": click_err, "clicked_widget": click_res}
+        click_str = str(click_res or "")
+        if click_str.startswith(("disabled_widget(", "disabled_selected_item_button(")):
+            return {"ok": False, "error": _list_group_click_rejection(click_res), "clicked_widget": click_res}
+        if not _is_list_group_open(sr_node) and callable(getattr(lg_widget, "Toggle", None)):
+            lg_widget.Toggle()
+            click_res = "Toggle(%s)" % (_safe_str(getattr(lg_widget, "name", "") or lg_widget.__class__.__name__, 48),)
+        elif click_str == "noop":
+            return {"ok": False, "error": _list_group_click_rejection(click_res), "clicked_widget": click_res}
+        H._sleep_ms(200)
+        lbl = _extract_widget_label(lg_widget) or _safe_str(_get_scroll_node_field(sr_node, "label", ""), 64)
+        if not _is_list_group_open(sr_node):
+            return {
+                "ok": False,
+                "error": "ListGroup %r remained collapsed after expansion attempt (%s)" % (lbl or "group", click_res),
+                "clicked_widget": click_res,
+                "already_expanded": False,
+                "expanded_groups": expanded_groups,
+            }
+        expanded_groups.append(lbl or "group")
+
+    if expand_children:
+        scroll = _get_scroll_node_field(sr_node, "scroll", None)
+        if scroll is not None and callable(getattr(scroll, "GetNodes", None)):
+            parent_sub = int(_get_scroll_node_field(sr_node, "sublevel", 0) or 0)
+            parent_id = _get_scroll_node_field(sr_node, "id", None)
+            uic = _get_uicore()
+            reg = getattr(uic, "registry", None) if uic is not None else None
+            attempted_child_keys = set()
+            open_children_seen = 0
+            for _ in range(8):
+                try:
+                    nodes = list(scroll.GetNodes() or [])
+                except Exception:
+                    break
+                parent_idx = -1
+                for i_n, n_obj in enumerate(nodes):
+                    if n_obj is sr_node:
+                        parent_idx = i_n
+                        break
+                if parent_idx < 0 and parent_id is not None:
+                    for i_n, n_obj in enumerate(nodes):
+                        if _get_scroll_node_field(n_obj, "id", None) == parent_id:
+                            parent_idx = i_n
+                            break
+                if parent_idx < 0:
+                    break
+                expanded_any = False
+                for c_idx in range(parent_idx + 1, len(nodes)):
+                    c_node = nodes[c_idx]
+                    c_sub = int(_get_scroll_node_field(c_node, "sublevel", 0) or 0)
+                    if c_sub <= parent_sub:
+                        break
+                    if c_sub > parent_sub + 2:
+                        continue
+                    c_panel = _get_scroll_node_field(c_node, "panel", None)
+                    c_has_sub = callable(_get_scroll_node_field(c_node, "GetSubContent", None))
+                    c_panel_is_group = bool(
+                        c_panel is not None
+                        and not getattr(c_panel, "destroyed", False)
+                        and (
+                            callable(getattr(c_panel, "Toggle", None))
+                            or "listgroup" in c_panel.__class__.__name__.lower()
+                            or "foldergroup" in c_panel.__class__.__name__.lower()
+                        )
+                    )
+                    if not (c_has_sub or c_panel_is_group):
+                        continue
+                    if _is_list_group_open(c_node):
+                        open_children_seen += 1
+                        continue
+                    c_key = _list_group_child_key(c_node)
+                    if c_key in attempted_child_keys:
+                        continue
+                    attempted_child_keys.add(c_key)
+                    c_lbl = _strip_tags(_safe_str(_get_scroll_node_field(c_node, "label", ""), 64)).strip() or ("subgroup_%d" % c_idx)
+                    if (c_panel is None or getattr(c_panel, "destroyed", False)) and callable(getattr(scroll, "ShowNodeIdx", None)):
+                        try:
+                            scroll.ShowNodeIdx(c_idx)
+                            H._sleep_ms(100)
+                        except Exception:
+                            pass
+                        c_panel = _get_scroll_node_field(c_node, "panel", None)
+                        if _is_list_group_open(c_node):
+                            open_children_seen += 1
+                            continue
+                    if c_panel is not None and not getattr(c_panel, "destroyed", False):
+                        if getattr(c_panel, "enabled", None) is False:
+                            failed_children.append(c_lbl)
+                            continue
+                        c_click = _invoke_widget_click(c_panel)
+                        c_err = _click_rejection_error(c_click)
+                        if c_err:
+                            return {
+                                "ok": False,
+                                "error": c_err,
+                                "clicked_widget": c_click,
+                                "expanded_groups": expanded_groups,
+                                "failed_children": failed_children,
+                            }
+                        c_click_str = str(c_click or "")
+                        if c_click_str.startswith(("disabled_widget(", "disabled_selected_item_button(")):
+                            failed_children.append(c_lbl)
+                            continue
+                        if not _is_list_group_open(c_node) and callable(getattr(c_panel, "Toggle", None)):
+                            c_panel.Toggle()
+                    elif callable(getattr(scroll, "PrepareSubContent", None)):
+                        if isinstance(c_node, dict):
+                            c_node["open"] = True
+                        else:
+                            setattr(c_node, "open", True)
+                        c_id = _get_scroll_node_field(c_node, "id", None)
+                        if c_id is not None and reg is not None and callable(getattr(reg, "SetListGroupOpenState", None)):
+                            try:
+                                reg.SetListGroupOpenState(c_id, True)
+                            except Exception:
+                                pass
+                        scroll.PrepareSubContent(c_node)
+                    else:
+                        failed_children.append(c_lbl)
+                        continue
+                    H._sleep_ms(200)
+                    if _is_list_group_open(c_node):
+                        expanded_groups.append(c_lbl)
+                        open_children_seen += 1
+                        expanded_any = True
+                        break
+                    failed_children.append(c_lbl)
+                if not expanded_any:
+                    break
+            if failed_children and open_children_seen == 0:
+                return {
+                    "ok": False,
+                    "error": "failed to expand child ListGroup(s): %s" % (", ".join(failed_children),),
+                    "clicked_widget": click_res,
+                    "already_expanded": already_expanded,
+                    "expanded_groups": expanded_groups,
+                    "failed_children": failed_children,
+                }
+    out_res = {
+        "ok": True,
+        "clicked_widget": click_res,
+        "already_expanded": already_expanded,
+        "expanded_groups": expanded_groups,
+    }
+    if failed_children:
+        out_res["failed_children"] = failed_children
+    return out_res
+
+
 def _open_client_window(sm, target, require_open=False):
     uicore = _get_uicore()
     layers = getattr(uicore, "layer", None) if uicore is not None else None
@@ -9712,6 +10088,27 @@ def _open_client_window(sm, target, require_open=False):
                 "opened_via": "%s (%s)" % (via_msg, ds_kind),
                 "opened_window_count": len(opened_vis_ids) if opened_vis_ids else 1,
             }
+
+        if mname == "OpenPlexVault" and reg is not None and hasattr(reg, "GetWindows"):
+            pv_kind, _ = _find_plex_vault_surface(uicore)
+            if pv_kind is None:
+                for _ in range(5):
+                    H._sleep_ms(150)
+                    pv_kind, _ = _find_plex_vault_surface(uicore)
+                    if pv_kind is not None:
+                        break
+            if pv_kind is not None:
+                via_msg = "uicore.cmd.%s (retried after toggle-close)" % mname if retried else "uicore.cmd.%s" % mname
+                return {
+                    "ok": True,
+                    "opened_via": "%s (%s)" % (via_msg, pv_kind),
+                    "opened_window_count": len(opened_vis_ids) if opened_vis_ids else 1,
+                }
+            if require_open:
+                return {
+                    "ok": False,
+                    "error": "open_window %r produced no visible PLEX Vault or Inventory PLEX Vault surface (cmd=%s)" % (raw_target, mname),
+                }
 
         if require_open and not _verify_matching_surface_open(pre_sec_view=pre_sec_view, opened_vis_ids=opened_vis_ids):
             return {
@@ -10835,15 +11232,41 @@ def _execute_action(sm, action):
             elif atype == "click_widget":
                 hx = int(action["x"]) if action.get("x") is not None else None
                 hy = int(action["y"]) if action.get("y") is not None else None
+                expand_only = bool(action.get("expand_only"))
+                expand_children = bool(action.get("expand_children"))
                 node = _find_widget(target, layers, hint_x=hx, hint_y=hy)
-                if node is None and target and "/" in target:
-                    H._sleep_ms(200)
-                    node = _find_widget(target, layers, hint_x=hx, hint_y=hy)
+                if node is None and target and (expand_only or "/" in target):
+                    retry_attempts = 10 if expand_only else 1
+                    for _ in range(retry_attempts):
+                        H._sleep_ms(200)
+                        node = _find_widget(target, layers, hint_x=hx, hint_y=hy)
+                        if node is not None:
+                            break
                 if node is None and not (target and "/" in target) and hx is not None and hy is not None and (hx > 0 or hy > 0):
                     node = _find_widget_at_xy(hx, hy, layers)
                 if node is None:
                     result["ok"] = False
                     result["error"] = "widget %r not found in visible uicore layers" % (target,)
+                elif expand_only:
+                    lg_widget, lg_sr_node = _resolve_list_group_widget(node)
+                    if lg_widget is None:
+                        result["ok"] = False
+                        result["error"] = "widget %r (%s) is not an expandable ListGroup" % (
+                            target,
+                            node.__class__.__name__,
+                        )
+                    else:
+                        _clicked_node_ref[0] = lg_widget
+                        result["matched_widget"] = "%s(%s)" % (
+                            lg_widget.__class__.__name__,
+                            _safe_str(getattr(lg_widget, "name", ""), 48),
+                        )
+                        exp_res = _expand_list_group_widget(
+                            lg_widget,
+                            lg_sr_node,
+                            expand_children=expand_children,
+                        )
+                        result.update(exp_res)
                 else:
                     _clicked_node_ref[0] = node
                     result["matched_widget"] = "%s(%s)" % (node.__class__.__name__, _safe_str(getattr(node, "name", ""), 48))
@@ -11541,21 +11964,22 @@ def _execute_action(sm, action):
                             "peak_speed_mps": _WARP_TELEMETRY["last_warp_peak_speed_mps"],
                         }
                         result["warp_telemetry"] = result["warp_realtime_telemetry"]
-                    elif sub == "align_to":
-                        beyonce.CmdAlignTo(int(item_id))
-                    elif sub in ("approach", "orbit", "keep_at_range", "stop"):
-                        if sub == "approach":
+                    elif sub in ("align_to", "approach", "orbit", "keep_at_range", "stop"):
+                        if sub == "align_to":
+                            beyonce.CmdAlignTo(int(item_id))
+                            want_modes = (0, 1)
+                        elif sub == "approach":
                             beyonce.CmdFollowBall(int(item_id), 50.0)
-                            want_mode = 1
+                            want_modes = (1,)
                         elif sub == "orbit":
                             beyonce.CmdOrbit(int(item_id), float(dist or 5000.0))
-                            want_mode = 4
+                            want_modes = (4,)
                         elif sub == "keep_at_range":
                             beyonce.CmdFollowBall(int(item_id), float(dist or 10000.0))
-                            want_mode = 1
+                            want_modes = (1,)
                         else:
                             beyonce.CmdStop()
-                            want_mode = 2
+                            want_modes = (2,)
                         try:
                             sess_m = getattr(__builtin__, "session", None)
                             sid_m = int(getattr(sess_m, "shipid", 0) or 0) if sess_m is not None else 0
@@ -11564,7 +11988,8 @@ def _execute_action(sm, action):
                             while sid_m and mich_m is not None and time.time() < deadline_m:
                                 bp_m = mich_m.GetBallpark()
                                 ball_m = bp_m.GetBall(sid_m) if bp_m is not None else None
-                                if ball_m is not None and int(getattr(ball_m, "mode", -1) or -1) == want_mode:
+                                raw_mode = getattr(ball_m, "mode", None) if ball_m is not None else None
+                                if raw_mode is not None and int(raw_mode) in want_modes:
                                     break
                                 H._sleep_sim_ms(100)
                         except Exception:
@@ -12002,35 +12427,67 @@ def _execute_action(sm, action):
                         result["ok"] = False
                         result["error"] = "character %r not found on charsel screen (%r)" % (raw_target, cs_info.get("names"))
                     else:
-                        slots = list(getattr(cs_layer, "slots", None) or [])
+                        slots_by_cid = getattr(cs_layer, "slotsByCharID", None)
                         target_slot = None
-                        for sl in slots:
-                            scid = getattr(sl, "charID", None) or getattr(sl, "characterID", None)
-                            if scid is None:
-                                cd = getattr(sl, "charDetails", None)
-                                scid = getattr(cd, "charID", None) or getattr(cd, "characterID", None) if cd is not None else None
-                            if scid is not None and int(scid) == int(matched_cid):
-                                target_slot = sl
-                                break
-                        if target_slot is not None and hasattr(target_slot, "OnClick"):
-                            target_slot.OnClick()
-                            H._sleep_ms(150)
+                        if isinstance(slots_by_cid, dict):
+                            target_slot = slots_by_cid.get(int(matched_cid))
+                            if target_slot is None:
+                                target_slot = slots_by_cid.get(str(matched_cid))
+                        if target_slot is None:
+                            for sl in _collect_charsel_slots(cs_layer):
+                                scid = _extract_charsel_slot_cid(sl)
+                                if scid and int(scid) == int(matched_cid):
+                                    target_slot = sl
+                                    break
+                        if getattr(cs_layer, "ready", None) is False:
+                            ready_dl = time.time() + 3.0
+                            while getattr(cs_layer, "ready", None) is False and time.time() < ready_dl:
+                                H._sleep_ms(100)
+                        was_ready = bool(getattr(cs_layer, "ready", False))
+
+                        def _charsel_entry_started():
+                            s_chk = getattr(__builtin__, "session", None)
+                            if s_chk is not None and (
+                                getattr(s_chk, "charid", None) == matched_cid
+                                or getattr(s_chk, "mutating", 0)
+                                or getattr(s_chk, "changing", None) is not None
+                            ):
+                                return True
+                            if was_ready and getattr(cs_layer, "ready", None) is False:
+                                return True
+                            return False
+
                         entered = False
-                        if target_slot is not None and hasattr(target_slot, "OnDblClick"):
-                            try:
-                                target_slot.OnDblClick()
-                                entered = True
-                            except Exception:
-                                entered = False
+                        if target_slot is not None:
+                            enter_slot_fn = getattr(cs_layer, "EnterGameWithCharacter", None)
+                            if callable(enter_slot_fn):
+                                try:
+                                    enter_slot_fn(target_slot)
+                                    entered = True
+                                except Exception:
+                                    entered = False
+                            if not entered and hasattr(target_slot, "OnClick"):
+                                target_slot.OnClick()
+                                H._sleep_ms(150)
+                                if _charsel_entry_started():
+                                    entered = True
+                            if not entered and hasattr(target_slot, "OnDblClick"):
+                                try:
+                                    target_slot.OnDblClick()
+                                    entered = True
+                                except Exception:
+                                    entered = False
                         if not entered:
-                            for confirm_attr in ("_CharacterSelection__Confirm", "Confirm", "SelectCharacterID"):
+                            for confirm_attr, c_args in (
+                                ("ConfirmWithCharID", (int(matched_cid),)),
+                                ("_CharacterSelection__Confirm", (int(matched_cid), None)),
+                                ("SelectCharacterID", (int(matched_cid),)),
+                                ("Confirm", ()),
+                            ):
                                 cfn = getattr(cs_layer, confirm_attr, None)
                                 if callable(cfn):
                                     try:
-                                        if confirm_attr == "SelectCharacterID":
-                                            cfn(matched_cid)
-                                        else:
-                                            cfn()
+                                        cfn(*c_args)
                                         entered = True
                                         break
                                     except TypeError:
@@ -12562,18 +13019,19 @@ def _execute_action(sm, action):
     # Destiny Orbit/Follow/Approach transitions can lag ~0.5-1.5s behind the Macho ACK;
     # poll ego mode/speed briefly so post_state does not report a false-positive mode=2 stall.
     if result.get("ok", True) and (
-        (atype == "space_command" and target in ("orbit", "approach", "keep_at_range"))
+        (atype == "space_command" and target in ("orbit", "approach", "keep_at_range", "align_to"))
         or (
             atype in ("click_widget", "click_xy")
-            and any(k in target.lower() for k in ("selecteditemorbit", "selecteditemapproach", "selecteditemkeepatrange"))
+            and any(k in target.lower() for k in ("selecteditemorbit", "selecteditemapproach", "selecteditemkeepatrange", "selecteditemalign"))
         )
     ):
+        min_speed_req = 0.1 if target == "align_to" else 0.5
         for _ in range(10):
             try:
                 _smp = _sample_ego_warp_state(sm)
             except Exception:
                 _smp = None
-            if not _smp or _smp.get("mode") != 2 or float(_smp.get("speed_mps") or 0.0) >= 0.5:
+            if not _smp or (_smp.get("mode") != 2 and float(_smp.get("speed_mps") or 0.0) >= min_speed_req):
                 break
             H._sleep_ms(100)
 
