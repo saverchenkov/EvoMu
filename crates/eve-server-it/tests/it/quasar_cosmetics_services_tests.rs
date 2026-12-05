@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::quasar_gateway::{PublicGatewayRouter, STATUS_FORBIDDEN, STATUS_OK};
+use eve_server::services::quasar_cosmetics_services::*;
+use eve_db::WorldRepository;
+use eve_server::quasar_gateway::STATUS_BAD_REQUEST;
+use eve_server::quasar_gateway::{PublicGatewayRouter, STATUS_FORBIDDEN, STATUS_OK};
 use eve_db::corp_roles;
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::pb;
@@ -404,7 +406,7 @@ fn market_admin_and_custom_endpoint_persistence_palette_defaults_and_telemetry_c
             now,
         )
         .status_code,
-        crate::quasar_gateway::STATUS_BAD_REQUEST
+        eve_server::quasar_gateway::STATUS_BAD_REQUEST
     );
 
     // Read-only / listing market endpoints return STATUS_OK on empty payloads
@@ -431,7 +433,7 @@ fn market_admin_and_custom_endpoint_persistence_palette_defaults_and_telemetry_c
             now,
         )
         .status_code,
-        crate::quasar_gateway::STATUS_BAD_REQUEST
+        eve_server::quasar_gateway::STATUS_BAD_REQUEST
     );
 
     // Telemetry: bad protobuf bytes for known eve_public.app.* event doesn't panic or write
@@ -654,7 +656,7 @@ fn mutant_kill_rehydrate_sync_and_positive_id_filter_boundaries() {
         m.fields.insert(1, DynamicValue::Int64(bad));
         assert_eq!(
             ship_get(&ok_dir_ctx, &dummy_any, &m).unwrap_err().0,
-            crate::quasar_gateway::STATUS_BAD_REQUEST
+            eve_server::quasar_gateway::STATUS_BAD_REQUEST
         );
     }
     let mut good_ship = DynamicQuasarMessage::new("ShipGet");
@@ -668,14 +670,14 @@ fn mutant_kill_rehydrate_sync_and_positive_id_filter_boundaries() {
         m.fields.insert(1, DynamicValue::Int64(bad));
         assert_eq!(
             pal_get(&zero_corp_dir_ctx, &dummy_any, &m).unwrap_err().0,
-            crate::quasar_gateway::STATUS_BAD_REQUEST
+            eve_server::quasar_gateway::STATUS_BAD_REQUEST
         );
     }
     assert_eq!(
         pal_get(&zero_corp_dir_ctx, &dummy_any, &empty_msg)
             .unwrap_err()
             .0,
-        crate::quasar_gateway::STATUS_BAD_REQUEST
+        eve_server::quasar_gateway::STATUS_BAD_REQUEST
     );
     let mut explicit_corp = DynamicQuasarMessage::new("PalGet");
     explicit_corp
@@ -694,7 +696,7 @@ fn mutant_kill_rehydrate_sync_and_positive_id_filter_boundaries() {
             h(&zero_corp_dir_ctx, &dummy_any, &empty_msg)
                 .unwrap_err()
                 .0,
-            crate::quasar_gateway::STATUS_UNAUTHORIZED
+            eve_server::quasar_gateway::STATUS_UNAUTHORIZED
         );
         assert!(h(&ok_dir_ctx, &dummy_any, &empty_msg).is_ok());
     }
@@ -705,7 +707,7 @@ fn mutant_kill_rehydrate_sync_and_positive_id_filter_boundaries() {
         market_tax(&zero_char_ctx, &dummy_any, &empty_msg)
             .unwrap_err()
             .0,
-        crate::quasar_gateway::STATUS_UNAUTHORIZED
+        eve_server::quasar_gateway::STATUS_UNAUTHORIZED
     );
     assert!(market_tax(&ok_dir_ctx, &dummy_any, &empty_msg).is_ok());
 }

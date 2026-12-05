@@ -1,8 +1,12 @@
 //! Unit and integration tests for `pve_hacking_board`.
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::pve_exploration::PveSiteInstance;
+use eve_server::services::pve_hacking_board::*;
+use eve_server::services::pve_exploration::{
+    with_pve_exploration_reg, HackingGameSession, HackingNodeKind, HackingTileState,
+    HackingUtilityKind,
+};
+use eve_server::router::ServerContext;
+use eve_server::services::pve_exploration::PveSiteInstance;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord, WorldRepository};
 use eve_destiny::{Ball, MovementMode};
@@ -634,7 +638,3 @@ async fn indexed_hacking_analyzer_and_failure_explosion_avoid_full_table_walks()
         assert!(snap.items.contains_key(&unrelated_id));
     });
 }
-
-#[cfg(test)]
-#[path = "pve_hacking_board_extra_unit_tests.rs"]
-mod pve_hacking_board_extra_unit_tests;

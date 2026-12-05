@@ -2,13 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::insurgency_complex_ops::{
+use eve_server::services::insurgency_complex_ops_ext::*;
+use eve_server::router::ServerContext;
+use eve_server::services::insurgency_complex_ops::{
     OutpostRaidSize, TYPE_ANGEL_LAUNDERING_FACILITY, TYPE_FEDERATION_CI_OUTPOST_HUB,
     TYPE_GURISTAS_LAUNDERING_FACILITY, TYPE_IMPERIAL_CI_OUTPOST_HUB, TYPE_REPUBLIC_CI_OUTPOST_HUB,
     TYPE_STATE_CI_OUTPOST_HUB,
 };
-use crate::services::insurgency_services::{FACTION_ANGEL_CARTEL, FACTION_GURISTAS};
+use eve_server::services::insurgency_services::{FACTION_ANGEL_CARTEL, FACTION_GURISTAS};
 use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_dogma::ShipFittingEngine;
@@ -63,7 +64,7 @@ fn test_ctx_with_sde(sde: SdeRegistry) -> ServerContext {
         Arc::new(sde),
         Arc::new(WorldRepository::with_demo_seed()),
     )
-    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+    .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
 #[test]

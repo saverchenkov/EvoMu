@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::wallet_serverops::*;
+use eve_server::router::ServerContext;
+use eve_server::services::wallet_serverops::*;
 use eve_db::{
     corp_roles, CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents,
     UpwellStructureRecord, WorldRepository,
@@ -24,7 +24,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -33,14 +33,9 @@ fn test_ctx() -> ServerContext {
 }
 
 fn make_session(char_id: i64, corp_id: i64) -> SessionState {
-    SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        solar_system_id: Some(30_000_142),
-        station_id: Some(60_003_760),
-        ..Default::default()
-    }
+    let mut s = crate::service_test_fixtures::auth_session(1, char_id, corp_id, 30_000_142);
+    s.station_id = Some(60_003_760);
+    s
 }
 
 fn call_ws(

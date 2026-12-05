@@ -1,8 +1,8 @@
 //! Unit tests for `pve_sleeper_caches`.
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::pve_exploration::{with_pve_exploration_reg, PveSiteInstance};
+use eve_server::services::pve_sleeper_caches::*;
+use eve_server::router::ServerContext;
+use eve_server::services::pve_exploration::{with_pve_exploration_reg, PveSiteInstance};
 use eve_db::clock::VirtualServerClock;
 use eve_db::WorldRepository;
 use eve_destiny::{Ball, CombatState, MovementMode};

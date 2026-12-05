@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::lp_store::*;
+use eve_server::router::ServerContext;
 use eve_db::corp_roles::{ROLE_ACCOUNT_CAN_TAKE, ROLE_DELIVERIES_HANGAR_TAKE};
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, LoyaltyStoreOfferItemRecord,
@@ -21,7 +21,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));

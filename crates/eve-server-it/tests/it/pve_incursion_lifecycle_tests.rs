@@ -1,13 +1,15 @@
 //! Unit tests for Sansha Incursion lifecycle, role assignment, system DBuffs,
 //! wave reinforcements, withdrawal/respawn cadence, and world event tales (`pve_incursion_lifecycle`).
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::pve_incursion_sites::{
+use eve_server::services::pve_incursion_lifecycle::*;
+use eve_sde::SolarSystemId;
+use eve_server::services::notify_emitters_tournaments_anomalies::INCURSION_TALE_TEMPLATE_ID;
+use eve_server::router::ServerContext;
+use eve_server::services::pve_incursion_sites::{
     seed_incursion_for_constellation, IncursionCompletionResult,
 };
-use crate::services::pve_metaliminal_storms::RoamingStormRecord;
-use crate::services::pve_special_sites::{with_pve_special_reg, AbyssalWeatherKind};
+use eve_server::services::pve_metaliminal_storms::RoamingStormRecord;
+use eve_server::services::pve_special_sites::{with_pve_special_reg, AbyssalWeatherKind};
 use eve_db::clock::VirtualServerClock;
 use eve_db::WorldRepository;
 use eve_sde::SdeRegistry;
@@ -333,7 +335,7 @@ async fn test_wave_reinforcements_regen_withdrawal_and_respawn_cadence() {
     ctx.systems
         .wake_for_session_arrival(
             vg_sys,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake Vanguard incursion system");
     advance_incursion_wave_on_escort_kill(&ctx.systems, &ctx.db, &ctx.sde, vg_sys, &vg_site_id)
@@ -359,7 +361,7 @@ async fn test_wave_reinforcements_regen_withdrawal_and_respawn_cadence() {
     ctx.systems
         .wake_for_session_arrival(
             vg_sys,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake Vanguard incursion system");
     advance_incursion_wave_on_escort_kill(&ctx.systems, &ctx.db, &ctx.sde, vg_sys, &vg_site_id)
@@ -400,7 +402,7 @@ async fn test_wave_reinforcements_regen_withdrawal_and_respawn_cadence() {
     ctx.systems
         .wake_for_session_arrival(
             vg_sys,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake Vanguard incursion system");
     advance_incursion_wave_on_escort_kill(&ctx.systems, &ctx.db, &ctx.sde, vg_sys, &vg_site_id)

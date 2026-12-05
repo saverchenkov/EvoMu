@@ -1,5 +1,6 @@
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::wallet_serverops::*;
+use eve_machonet::SessionState;
+use eve_server::router::ServerContext;
 use eve_db::{
     CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents, SystemDynamicState,
     UpwellStructureRecord, WorldRepository,
@@ -9,9 +10,6 @@ use eve_sde::{InvType, SdeRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[cfg(test)]
-#[path = "wallet_serverops_extra_unit_tests.rs"]
-mod wallet_serverops_extra_unit_tests;
 
 fn make_test_context() -> ServerContext {
     let sde = Arc::new(SdeRegistry::with_canonical_seed());
@@ -20,14 +18,9 @@ fn make_test_context() -> ServerContext {
 }
 
 fn char_session(char_id: i64, corp_id: i64) -> SessionState {
-    SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        solar_system_id: Some(30_000_142),
-        station_id: Some(60_003_760),
-        ..Default::default()
-    }
+    let mut s = crate::service_test_fixtures::auth_session(1, char_id, corp_id, 30_000_142);
+    s.station_id = Some(60_003_760);
+    s
 }
 
 #[test]

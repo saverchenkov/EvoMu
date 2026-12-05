@@ -101,8 +101,3 @@ pub fn mint_mission_item_reward_in_snap(
         station_id,
     })
 }
-
-#[cfg(test)]
-#[path = "agents_mission_rewards_tests.rs"]
-mod agents_mission_rewards_tests;
-
