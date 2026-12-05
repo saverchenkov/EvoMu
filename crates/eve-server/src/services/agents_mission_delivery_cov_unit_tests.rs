@@ -1105,3 +1105,92 @@ fn heraldry_require_packaged_rejects_assembled_and_boarded_ships() {
     assert!(snap.items.contains_key(&assembled_ship));
     assert!(snap.items.contains_key(&active_ship));
 }
+
+#[test]
+fn r6_t3_06_mission_delivery_rejects_contract_locked_and_borrowed_courier_items() {
+    use eve_db::ContractRecord;
+
+    let mut snap = WorldStateSnapshot::default();
+    let (ch, st, mid) = (90_500_050, 60003760, 404);
+    for (id, qty) in [(77_500_001, 1000), (77_500_002, 1000)] {
+        snap.items.insert(
+            id,
+            InventoryItemRecord {
+                item_id: id,
+                type_id: 34,
+                owner_id: ch,
+                location_id: st,
+                flag: InventoryFlag::Hangar,
+                quantity: qty,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    }
+    snap.contracts.insert(
+        99_001,
+        ContractRecord {
+            contract_id: 99_001,
+            issuer_id: ch,
+            contract_type: "ItemExchange".into(),
+            status: "Outstanding".into(),
+            item_ids: vec![77_500_001],
+            ..Default::default()
+        },
+    );
+    snap.item_custom_names
+        .insert(77_500_002, format!("courier_cargo:{ch}:999"));
+
+    let err = verify_and_consume_mission_delivery_items(
+        &mut snap,
+        ch,
+        mid,
+        34,
+        500,
+        false,
+        false,
+        Some(st),
+        Some(st),
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "MissionIncomplete");
+    assert_eq!(snap.items[&77_500_001].quantity, 1000);
+    assert_eq!(snap.items[&77_500_002].quantity, 1000);
+
+    snap.items.insert(
+        77_500_003,
+        InventoryItemRecord {
+            item_id: 77_500_003,
+            type_id: 34,
+            owner_id: ch,
+            location_id: st,
+            flag: InventoryFlag::Hangar,
+            quantity: 500,
+            singleton: false,
+            ..Default::default()
+        },
+    );
+    verify_and_consume_mission_delivery_items(
+        &mut snap,
+        ch,
+        mid,
+        34,
+        500,
+        false,
+        false,
+        Some(st),
+        Some(st),
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(!snap.items.contains_key(&77_500_003));
+    assert_eq!(snap.items[&77_500_001].quantity, 1000);
+    assert_eq!(snap.items[&77_500_002].quantity, 1000);
+}

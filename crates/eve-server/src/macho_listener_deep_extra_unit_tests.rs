@@ -1908,20 +1908,29 @@ async fn ship_destruction_and_rapid_pod_death_respawn_suppress_self_terminal_exp
     assert!(saw_ship_damage_update, "victim must still receive OnDamageStateChange for fatal hit");
 
     // 2. Eject into capsule (queues 2-tick deferred RemoveBall(old_ship_id) per #1018).
-    let ship_death = crate::combat::death_pipeline::execute_death_pipeline(
-        &ctx,
-        sys_id,
-        char_id,
-        old_ship_id,
-        0,
-        ship_pos,
-        1,
+    let mut gm_sess = eve_machonet::SessionState::new(999_039);
+    gm_sess.user_id = Some(999_039);
+    gm_sess.character_id = Some(90_000_002);
+    gm_sess.solar_system_id = Some(sys_id);
+    gm_sess.role = eve_machonet::service_roles::ROLE_GM_MASK;
+    let empty_kw = std::collections::HashMap::new();
+    ctx.dispatch_rpc(
+        &mut gm_sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String(format!("/kill {old_ship_id}"))],
+        &empty_kw,
+        Some("machoNet:26000"),
     )
     .await
-    .expect("ship death pipeline");
-    let pod_id = ship_death
-        .ejected_capsule_id
-        .expect("ship destruction must eject into capsule");
+    .expect("ship death pipeline via /kill");
+    let pod_id = ctx
+        .db
+        .get_character(char_id)
+        .expect("character after ship death")
+        .active_ship_id;
+    assert_ne!(pod_id, old_ship_id, "ship destruction must eject into capsule");
     let mut saw_pod_sess = false;
     for _ in 0..32 {
         let timeout_ms = if saw_pod_sess { 25 } else { 150 };
@@ -1940,7 +1949,10 @@ async fn ship_destruction_and_rapid_pod_death_respawn_suppress_self_terminal_exp
     assert!(saw_pod_sess, "pod ejection must emit SessionChangeNotification");
 
     // 3. Rapid pod death within the 2-tick deferral window -> DeathRespawn to home station.
+    // Because step 1 already removed `old_ship_id` from ballpark before `/kill`, place `pod_id`
+    // back at `ship_pos` so it shares the exact grid with `peer_ship_id`.
     jita.test_with_ballpark_mut_async(move |bp| {
+        let _ = bp.set_ball_position(pod_id, ship_pos);
         let grid_id = bp.ball_grid_ids.get(&pod_id).copied();
         bp.observer_events.entry(peer_ship_id).or_default();
         bp.emit_damage_and_destruction_events(pod_id, grid_id, 0.0, 0.0, 0.0, true);
@@ -1955,17 +1967,17 @@ async fn ship_destruction_and_rapid_pod_death_respawn_suppress_self_terminal_exp
         pyrep_contains_ascii(peer_pod_pyrep, "TerminalPlayDestructionEffect"),
         "peer observer on grid must still receive pod TerminalPlayDestructionEffect (#1039)"
     );
-    crate::combat::death_pipeline::execute_death_pipeline(
-        &ctx,
-        sys_id,
-        char_id,
-        pod_id,
-        0,
-        ship_pos,
-        2,
+    ctx.dispatch_rpc(
+        &mut gm_sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String(format!("/kill {pod_id}"))],
+        &empty_kw,
+        Some("machoNet:26000"),
     )
     .await
-    .expect("pod death pipeline");
+    .expect("pod death pipeline via /kill");
 
     let mut saw_respawn_sess: Option<usize> = None;
     let mut saw_respawn_notif: Option<usize> = None;

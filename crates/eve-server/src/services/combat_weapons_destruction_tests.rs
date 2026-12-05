@@ -743,3 +743,188 @@ async fn handle_ship_or_npc_destruction_bounds_bounty_credited_balls_on_kill() {
         );
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destruction_spool_excludes_npcs_corvettes_and_variant_pods_and_credits_player_ships() {
+    use crate::router::context_test_helpers_tests::test_ctx_and_clock;
+
+    let (ctx, _) = test_ctx_and_clock(1_800_000_000);
+    let sys_id = 30_000_142_u32;
+    let atk_cid = 92_400_001_i64;
+    let victim_cid = 92_400_002_i64;
+    let atk_ship_id = 92_500_001_i64;
+    let victim_frigate_id = 92_500_002_i64;
+    let victim_variant_pod_id = 92_500_003_i64;
+    let npc_id = 1_895_400_001_i64;
+
+    let corvette_tid = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| t.group_id == 237 && t.published)
+        .expect("SDE corvette type")
+        .type_id;
+    let variant_pod_tid = 33_328_u32;
+    assert_eq!(ctx.sde.types.get(&variant_pod_tid).map(|t| t.group_id), Some(29));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut base = snap.characters.values().next().cloned().expect("seed char");
+        base.station_id = None;
+        base.structure_id = None;
+        base.solar_system_id = sys_id;
+        base.clone_grade = 1;
+        for (cid, sid) in [(atk_cid, atk_ship_id), (victim_cid, victim_frigate_id)] {
+            let mut ch = base.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.name = format!("DestrPilot{cid}");
+            ch.active_ship_id = sid;
+            snap.characters.insert(cid, ch);
+        }
+        for (item_id, tid, owner_id) in [
+            (atk_ship_id, 587_u32, atk_cid),
+            (victim_frigate_id, 587_u32, victim_cid),
+            (victim_variant_pod_id, variant_pod_tid, victim_cid),
+        ] {
+            snap.items.insert(
+                item_id,
+                eve_db::InventoryItemRecord {
+                    item_id,
+                    type_id: tid,
+                    owner_id,
+                    location_id: sys_id as i64,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let prog_of = |cid: i64, lbl: &str| -> u64 {
+        ctx.quasar_gateway
+            .progression
+            .career_goals
+            .get_or_init_goals(cid as u32)
+            .into_iter()
+            .find(|g| g.def.goal_label == lbl)
+            .unwrap_or_else(|| panic!("missing goal {lbl}"))
+            .progress
+    };
+
+    // 1. Direct helper excludes pods (670 and variant 33328) and corvettes (group 237).
+    crate::services::notify_emitters_fleet_combat::emit_ship_death_with_type(&ctx, victim_cid, Some(670));
+    crate::services::notify_emitters_fleet_combat::emit_ship_death_with_type(
+        &ctx,
+        victim_cid,
+        Some(variant_pod_tid),
+    );
+    crate::services::notify_emitters_fleet_combat::emit_ship_death_with_type(
+        &ctx,
+        victim_cid,
+        Some(corvette_tid),
+    );
+    assert_eq!(prog_of(victim_cid, "SofLoseShip1"), 0);
+
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    let make_ball = |id: i64, type_id: u32, x: f64| eve_destiny::Ball {
+        id,
+        type_id,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_067_000.0,
+        radius: 100.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+    let npc_ball = make_ball(npc_id, 500_001, 500.0);
+    let pod_ball = make_ball(victim_variant_pod_id, variant_pod_tid, 1_000.0);
+    let frig_ball = make_ball(victim_frigate_id, 587, 1_500.0);
+    sys_h
+        .spawn_ball_with_meta(
+            make_ball(atk_ship_id, 587, 0.0),
+            ctx.build_ship_combat_state(atk_cid, atk_ship_id, 587),
+            ctx.build_ship_slim_meta(atk_cid, 587),
+        )
+        .await
+        .unwrap();
+    sys_h.spawn_ball(npc_ball.clone()).await.unwrap();
+    sys_h
+        .spawn_ball_with_meta(
+            pod_ball.clone(),
+            ctx.build_ship_combat_state(victim_cid, victim_variant_pod_id, variant_pod_tid),
+            ctx.build_ship_slim_meta(victim_cid, variant_pod_tid),
+        )
+        .await
+        .unwrap();
+    sys_h
+        .spawn_ball_with_meta(
+            frig_ball.clone(),
+            ctx.build_ship_combat_state(victim_cid, victim_frigate_id, 587),
+            ctx.build_ship_slim_meta(victim_cid, 587),
+        )
+        .await
+        .unwrap();
+
+    let now_unix = ctx.now_unix_secs();
+    // 2. NPC destruction does not credit player ship loss ("destruction").
+    handle_ship_or_npc_destruction(
+        &ctx,
+        &sys_h,
+        atk_cid,
+        atk_ship_id,
+        587,
+        2873,
+        npc_id,
+        &npc_ball,
+        None,
+        sys_id,
+        500.0,
+        now_unix,
+    )
+    .await;
+    assert_eq!(prog_of(atk_cid, "SofLoseShip1"), 0);
+    assert_eq!(prog_of(victim_cid, "SofLoseShip1"), 0);
+
+    // 3. Variant Genolution pod (33328) destruction spawns corpse/killmail but does NOT credit SofLoseShip1.
+    let pod_res = handle_ship_or_npc_destruction(
+        &ctx,
+        &sys_h,
+        atk_cid,
+        atk_ship_id,
+        587,
+        2873,
+        victim_variant_pod_id,
+        &pod_ball,
+        Some((victim_cid, victim_variant_pod_id)),
+        sys_id,
+        400.0,
+        now_unix,
+    )
+    .await;
+    assert!(pod_res.kill_id > 0 && pod_res.corpse_id > 0 && pod_res.wreck_id == 0);
+    assert_eq!(prog_of(victim_cid, "SofLoseShip1"), 0);
+
+    // 4. Non-corvette, non-pod player frigate destruction credits SofLoseShip1 on victim.
+    let ship_res = handle_ship_or_npc_destruction(
+        &ctx,
+        &sys_h,
+        atk_cid,
+        atk_ship_id,
+        587,
+        2873,
+        victim_frigate_id,
+        &frig_ball,
+        Some((victim_cid, victim_frigate_id)),
+        sys_id,
+        1_200.0,
+        now_unix,
+    )
+    .await;
+    assert!(ship_res.kill_id > 0 && ship_res.wreck_id > 0);
+    assert_eq!(prog_of(victim_cid, "SofLoseShip1"), 1);
+}
