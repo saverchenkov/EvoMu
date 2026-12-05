@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::quasar_gateway::{PublicGatewayRouter, STATUS_OK};
+use eve_server::services::quasar_debug_race_ship_services::*;
+use eve_proto::quasar::WireMessage;
+use eve_server::quasar_gateway::NoticeScope;
+use eve_server::quasar_gateway::{PublicGatewayRouter, STATUS_OK};
 use eve_db::WorldRepository;
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::quasar::{
@@ -68,7 +70,7 @@ fn debug_admin_races_notices_and_wire_encoders() {
 
     // 2. eve.quasar.admin.IsAuthorizedRequest checks user or admin role
     let auth0 = dispatch(&router, &unauth, "eve.quasar.admin.IsAuthorizedRequest", Vec::new(), now);
-    assert_eq!(auth0.status_code, crate::quasar_gateway::STATUS_UNAUTHORIZED);
+    assert_eq!(auth0.status_code, eve_server::quasar_gateway::STATUS_UNAUTHORIZED);
     let auth1 = dispatch(&router, &gm, "eve.quasar.admin.IsAuthorizedRequest", Vec::new(), now);
     assert_eq!(auth1.payload.as_ref().unwrap().value, vec![0x08, 0x01]);
 
@@ -143,7 +145,7 @@ fn debug_race_auth_notice_failures_and_wire_codec_edges() {
     // 2. eve.quasar.admin.IsAuthorizedRequest: gateway enforces admin role (403 for non-admin),
     // while the handler itself checks admin role or effective_user_id.
     let auth_player = dispatch(&router, &player, "eve.quasar.admin.IsAuthorizedRequest", Vec::new(), now);
-    assert_eq!(auth_player.status_code, crate::quasar_gateway::STATUS_FORBIDDEN);
+    assert_eq!(auth_player.status_code, eve_server::quasar_gateway::STATUS_FORBIDDEN);
     {
         let handlers = router.handlers.read().unwrap();
         let actx = eve_proto::quasar::AuthoritativeContext::for_session(

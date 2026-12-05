@@ -16,10 +16,6 @@ use eve_sde::SdeRegistry;
 use glam::DVec3;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "sov_gameplay_extra_unit_tests.rs"]
-mod sov_gameplay_extra_unit_tests;
-
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
 fn test_ctx() -> ServerContext {

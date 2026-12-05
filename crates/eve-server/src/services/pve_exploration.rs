@@ -968,7 +968,6 @@ pub use crate::services::wormhole_pve_escalations::{
     drop_site_loot_into_space, drop_site_loot_into_space_core,
 };
 
-
 /// Typed player-facing RPC error codes shared across PvE exploration, expedition, dungeon-cache,
 /// hacking, and incursion services (`PVE-084`, `PVE-085`, `#1538`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2426,6 +2425,3 @@ mod pve_exploration_tests;
 #[cfg(test)]
 #[path = "pve_exploration_edges_tests.rs"]
 mod pve_exploration_edges_tests;
-#[cfg(test)]
-#[path = "pve_exploration_edges_b4_tests.rs"]
-mod pve_exploration_edges_b4_tests;

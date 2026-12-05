@@ -9,10 +9,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::quasar_sov_mercden::TYPE_MERCENARY_DEN_MANAGEMENT;
-use crate::services::sov_gameplay::*;
-use crate::services::sov_services::TYPE_ORBITAL_SKYHOOK;
+use eve_server::router::ServerContext;
+use eve_server::services::quasar_sov_mercden::TYPE_MERCENARY_DEN_MANAGEMENT;
+use eve_server::services::sov_gameplay::*;
+use eve_server::services::sov_services::TYPE_ORBITAL_SKYHOOK;
 use eve_db::{
     InventoryFlag, InventoryItemRecord, PersistedMercenaryDen, TrainedSkillRecord,
     UpwellStructureRecord,
@@ -33,7 +33,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -797,7 +797,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             hub_id,
             UpwellStructureRecord {
                 structure_id: hub_id,
-                type_id: crate::services::sov_services::TYPE_SOVEREIGNTY_HUB,
+                type_id: eve_server::services::sov_services::TYPE_SOVEREIGNTY_HUB,
                 owner_corp_id: corp_id,
                 solar_system_id: null_sys,
                 name: "Sov Hub".into(),
@@ -913,7 +913,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             hub_item_id,
             InventoryItemRecord {
                 item_id: hub_item_id,
-                type_id: crate::services::sov_services::TYPE_SOVEREIGNTY_HUB,
+                type_id: eve_server::services::sov_services::TYPE_SOVEREIGNTY_HUB,
                 owner_id: char_id + 123,
                 location_id: ship_id,
                 flag: InventoryFlag::Hangar,

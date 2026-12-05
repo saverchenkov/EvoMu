@@ -252,10 +252,3 @@ pub fn fsd_crate_loot_tables(
     .0
     .clone()
 }
-
-#[cfg(test)] #[path = "season_fsd_tests.rs"] mod season_fsd_tests;
-
-#[cfg(test)]
-#[path = "season_fsd_edges_tests.rs"]
-mod season_fsd_edges_tests;
-

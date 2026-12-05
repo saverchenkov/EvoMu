@@ -3,7 +3,10 @@
 //! `build_sde_sleeper_sentry_npc`, and `configure_drifter_response_boss_entity`
 //! (both zeroed fallback defaults and preserving pre-populated attributes).
 
-use super::*;
+use eve_server::services::wormhole_pve_escalations_ops::*;
+use eve_destiny::DamageVector;
+use eve_sde::TypeId;
+use eve_server::services::combat_crimewatch::ExtendedNpcEntity;
 use eve_sde::{attr_ids, InvType, SdeRegistry};
 use glam::DVec3;
 use std::collections::HashMap;

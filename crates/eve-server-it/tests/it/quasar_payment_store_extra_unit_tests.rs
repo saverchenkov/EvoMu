@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use crate::quasar_gateway::{
+use eve_server::services::quasar_payment_store::*;
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_OK,
     STATUS_UNAUTHORIZED,
 };

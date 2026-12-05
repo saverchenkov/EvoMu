@@ -1,5 +1,7 @@
-use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use eve_server::services::petitioner_ops::*;
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use crate::service_test_fixtures::{auth_session, test_ctx};
 use std::collections::HashMap;
 
 fn gm_session(user_id: u64, char_id: i64) -> SessionState {

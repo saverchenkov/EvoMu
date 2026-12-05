@@ -363,7 +363,3 @@ fn char_skill_builders_decode_strictly_with_descriptors() {
     }
     assert_eq!(seen, 10);
 }
-
-#[cfg(test)]
-#[path = "quasar_char_skill_services_extra_unit_tests.rs"]
-mod quasar_char_skill_services_extra_unit_tests;
