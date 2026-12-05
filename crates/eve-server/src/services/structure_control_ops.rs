@@ -38,10 +38,13 @@ fn arg_i64(args: &[PyRep], idx: usize) -> Option<i64> {
     args.get(idx).and_then(|a| a.as_i64())
 }
 
-fn clear_forced_ship_sync(ctx: &ServerContext, char_id: i64) {
-    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
-    s.forced_session_ship_sync.remove(&char_id);
-}
+use crate::router::binding::binding_helpers::{
+    clear_forced_ship_sync, find_valid_pilot_fallback_ship_by_prev, precheck_saved_in_space_ball,
+};
+pub use crate::router::binding::binding_helpers::release_all_structure_control_for_character;
+pub(crate) use crate::router::binding::binding_helpers::{
+    ensure_in_space_capsule_ball_spawned, sync_released_ship_on_session,
+};
 
 fn take_forced_ship_sync(ctx: &ServerContext, char_id: i64) -> Option<(i64, Option<i64>)> {
     let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
@@ -368,51 +371,6 @@ async fn engage_structure_control(
     Ok(sys_id)
 }
 
-fn precheck_saved_in_space_ball(ctx: &ServerContext, explicit_structure_id: Option<i64>, char_id: i64) -> Option<bool> {
-    let query = ctx.db.with_snapshot(|snap| {
-        let ext = load_ext_state(snap);
-        let sid = explicit_structure_id.or_else(|| {
-            ext.active_pilot_by_structure.iter().find_map(|(&s, &p)| (p == char_id).then_some(s))
-        })?;
-        if snap.characters.get(&char_id).is_none_or(|c| c.structure_id == Some(sid) || c.station_id.is_some()) {
-            return None;
-        }
-        let sys_id = snap.structures.get(&sid).map(|s| s.solar_system_id).unwrap_or(0);
-        let saved_prev = ext.previous_ship_by_structure.get(&sid).copied().unwrap_or(0);
-        (sys_id > 0 && saved_prev > 0).then_some((sys_id, saved_prev))
-    });
-    query.and_then(|(sys_id, saved_prev)| {
-        ctx.systems
-            .get_handle(sys_id)
-            .map(|h| h.get_ball_position_sync(saved_prev).is_some())
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn is_valid_pilot_fallback_ship(
-    ctx: Option<&ServerContext>,
-    snap: &WorldStateSnapshot,
-    structure_id: i64,
-    sys_id: u32,
-    char_id: i64,
-    is_docked: bool,
-    in_space_ball_alive: Option<bool>,
-    item: &eve_db::InventoryItemRecord,
-) -> bool {
-    item.owner_id == char_id
-        && item.singleton
-        && item.item_id != structure_id
-        && !snap.structures.contains_key(&item.item_id)
-        && !snap.is_item_locked_in_contract_or_job(item.item_id)
-        && !matches!(item.flag, eve_db::InventoryFlag::Locked | eve_db::InventoryFlag::Deliveries)
-        && ctx.map_or(true, |c| c.sde.types.get(&item.type_id).is_some_and(|t| t.category_id == 6))
-        && if is_docked {
-            item.location_id == structure_id && item.flag == eve_db::InventoryFlag::Hangar
-        } else {
-            sys_id > 0 && item.location_id == i64::from(sys_id) && in_space_ball_alive.unwrap_or(true)
-        }
-}
-
 fn find_valid_pilot_fallback_ship(
     ctx: Option<&ServerContext>,
     snap: &WorldStateSnapshot,
@@ -421,153 +379,15 @@ fn find_valid_pilot_fallback_ship(
     char_id: i64,
     in_space_ball_alive: Option<bool>,
 ) -> Option<i64> {
-    let sys_id = snap.structures.get(&structure_id).map(|s| s.solar_system_id).unwrap_or(0);
-    let is_docked = snap.characters.get(&char_id).is_none_or(|c| c.structure_id == Some(structure_id) || c.station_id.is_some());
     let saved_prev = ext.previous_ship_by_structure.get(&structure_id).copied().unwrap_or(0);
-    if saved_prev > 0
-        && snap.items.get(&saved_prev).is_some_and(|it| {
-            is_valid_pilot_fallback_ship(ctx, snap, structure_id, sys_id, char_id, is_docked, in_space_ball_alive, it)
-        })
-    {
-        return Some(saved_prev);
-    }
-    if !is_docked {
-        return None;
-    }
-    snap.items
-        .values()
-        .filter(|it| is_valid_pilot_fallback_ship(ctx, snap, structure_id, sys_id, char_id, true, None, it))
-        .min_by_key(|it| (it.type_id == 670, it.item_id))
-        .map(|it| it.item_id)
-}
-
-fn provision_pilot_capsule_in_snap(snap: &mut WorldStateSnapshot, structure_id: i64, char_id: i64) -> i64 {
-    let (sys_id, st_pos) = snap
-        .structures
-        .get(&structure_id)
-        .map(|s| (s.solar_system_id, DVec3::from_array(s.position)))
-        .unwrap_or((0, DVec3::ZERO));
-    let is_docked = snap.characters.get(&char_id).is_none_or(|c| c.structure_id == Some(structure_id) || c.station_id.is_some());
-    if is_docked {
-        if let Some(cid) = snap
-            .items
-            .values()
-            .filter(|i| {
-                i.owner_id == char_id
-                    && i.type_id == 670
-                    && i.singleton
-                    && i.location_id == structure_id
-                    && i.flag == eve_db::InventoryFlag::Hangar
-                    && !snap.is_item_locked_in_contract_or_job(i.item_id)
-            })
-            .min_by_key(|i| i.item_id)
-            .map(|i| i.item_id)
-        {
-            return cid;
-        }
-    }
-    snap.next_entity_id += 1;
-    let cid = snap.next_entity_id;
-    let (location_id, flag) = if is_docked {
-        (structure_id, eve_db::InventoryFlag::Hangar)
-    } else {
-        let pod_pos = st_pos + DVec3::new(150.0, 0.0, 0.0);
-        snap.item_positions.insert(cid, pod_pos.to_array());
-        (i64::from(sys_id), eve_db::InventoryFlag::None)
-    };
-    snap.items.insert(
-        cid,
-        eve_db::InventoryItemRecord {
-            item_id: cid, type_id: 670, owner_id: char_id, location_id, flag,
-            quantity: 1, singleton: true, version: 1, ..Default::default()
-        },
-    );
-    cid
-}
-
-fn ensure_in_space_capsule_ball_spawned(ctx: &ServerContext, sys_id: u32, char_id: i64, ship_id: i64) {
-    if sys_id == 0 || ship_id <= 0 {
-        return;
-    }
-    let pod_info = ctx.db.with_snapshot(|snap| {
-        let ch = snap.characters.get(&char_id)?;
-        let it = snap.items.get(&ship_id)?;
-        if ch.station_id.is_some() || ch.structure_id.is_some() || it.type_id != 670 || it.location_id != i64::from(sys_id) {
-            return None;
-        }
-        let pos = snap.item_positions.get(&ship_id).copied().map(DVec3::from_array).unwrap_or(DVec3::ZERO);
-        let all_id = ch
-            .alliance_id
-            .or_else(|| snap.corporations.get(&ch.corporation_id).and_then(|co| co.alliance_id))
-            .unwrap_or(-1);
-        Some((pos, ch.corporation_id, all_id, ch.security_status))
-    });
-    let Some((pos, corp_id, alliance_id, sec_status)) = pod_info else {
-        return;
-    };
-    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
-        return;
-    };
-    let combat_state = ctx.build_ship_combat_state(char_id, ship_id, 670);
-    if sys_handle.get_ball_position_sync(ship_id).is_none() {
-        let cap_sde = ctx.sde.types.get(&670);
-        sys_handle.try_spawn_ball_with_meta(
-            eve_destiny::Ball {
-                id: ship_id, type_id: 670, position: pos, velocity: DVec3::ZERO,
-                max_velocity: cap_sde.and_then(|t| t.default_attributes.get(&37).copied()).unwrap_or(335.0),
-                inertia: cap_sde.and_then(|t| t.default_attributes.get(&70).copied()).unwrap_or(0.25),
-                mass: cap_sde.map(|t| t.mass.max(1_000.0)).unwrap_or(16_000.0),
-                radius: cap_sde.map(|t| t.radius.max(15.0)).unwrap_or(15.0),
-                speed_fraction: 0.0, mode: eve_destiny::MovementMode::Stop,
-            },
-            combat_state,
-            eve_destiny::SlimItemMeta {
-                group_id: cap_sde.map(|t| t.group_id).unwrap_or(29), category_id: 6, owner_id: char_id,
-                char_id: Some(char_id), corp_id, alliance_id, security_status: sec_status, is_cloaked: false,
-                name: cap_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
-                ..Default::default()
-            },
-        );
-    }
-}
-
-fn sync_released_ship_on_session(
-    ctx: &ServerContext,
-    session: &mut SessionState,
-    char_id: i64,
-    structure_id: i64,
-    restored_ship: i64,
-) {
-    let old_ship = session.ship_id;
-    clear_forced_ship_sync(ctx, char_id);
-    let relinquished = if restored_ship > 0 {
-        let _ = ctx.execute_session_transition_sync(
-            Some(session),
-            crate::router::SessionTransitionSpec::for_kind(
-                char_id,
-                crate::router::TransitionKind::BoardShip { ship_id: restored_ship },
-                "structure_control_release",
-            )
-            .with_apply_db(false)
-            .with_emit_on_session_changed(false),
-        );
-        emit_ship_session_change(ctx, session, char_id, old_ship, Some(restored_ship));
-        true
-    } else if session.ship_id == Some(structure_id) {
-        session.ship_id = None;
-        emit_ship_session_change(ctx, session, char_id, old_ship, None);
-        true
-    } else {
-        false
-    };
-    if relinquished {
-        let relinquish_notif = OnRelinquishStructureControl {
-            char_id: None,
-            item_id: None,
-        };
-        crate::router::notify_registry::push_typed_session_notification(session, relinquish_notif.clone());
-        ctx.emit_typed(NotificationTarget::Character(char_id), relinquish_notif);
-    }
+    find_valid_pilot_fallback_ship_by_prev(
+        ctx,
+        snap,
+        saved_prev,
+        structure_id,
+        char_id,
+        in_space_ball_alive,
+    )
 }
 
 /// Temporarily restores `ch.active_ship_id` to the pilot's docked ship before `undock_character`
@@ -625,82 +445,18 @@ pub(crate) fn disengage_structure_control_in_snap(
     char_id: i64,
     in_space_ball_alive: Option<bool>,
 ) -> (u32, i64) {
-    let sys_id = snap.structures.get(&structure_id).map(|s| s.solar_system_id).unwrap_or(0);
-    let mut ext = load_ext_state(snap);
-    let existing_active = snap.characters.get(&char_id).map(|c| c.active_ship_id).filter(|&sid| {
-        sid > 0
-            && sid != structure_id
-            && !snap.structures.contains_key(&sid)
-            && snap.items.get(&sid).is_some_and(|i| {
-                i.owner_id == char_id
-                    && i.singleton
-                    && !snap.is_item_locked_in_contract_or_job(sid)
-                    && !matches!(i.flag, eve_db::InventoryFlag::Locked | eve_db::InventoryFlag::Deliveries)
-            })
-    });
-    let fallback_ship = existing_active
-        .or_else(|| find_valid_pilot_fallback_ship(ctx, snap, &ext, structure_id, char_id, in_space_ball_alive))
-        .unwrap_or_else(|| provision_pilot_capsule_in_snap(snap, structure_id, char_id));
-    ext.active_pilot_by_structure.remove(&structure_id);
-    ext.previous_ship_by_structure.remove(&structure_id);
-    save_ext_state(snap, &ext);
-    let restored = if existing_active.is_none() {
-        if let Some(ctx_ref) = ctx {
-            let _ = crate::router::apply_character_transition_in_snap(
-                snap,
-                &ctx_ref.sde,
-                char_id,
-                crate::router::TransitionLocation::KeepCurrent,
-                Some(fallback_ship),
-                false,
-                false,
-            );
-        } else if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.active_ship_id = fallback_ship;
-        }
-        snap.characters.get(&char_id).map(|c| c.active_ship_id).unwrap_or(fallback_ship)
-    } else {
-        snap.characters.get(&char_id).map(|c| c.active_ship_id).unwrap_or(fallback_ship)
-    };
-    (sys_id, restored)
-}
-
-/// Releases all structure control held by `char_id` (used on logout, disconnect, character switch,
-/// or character login reconciliation) and restores `ch.active_ship_id` to the pilot's previous ship.
-pub fn release_all_structure_control_for_character(
-    ctx: &ServerContext,
-    mut session: Option<&mut SessionState>,
-    char_id: i64,
-) -> Vec<(i64, u32, i64)> {
-    let controlled_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
-        load_ext_state(snap).active_pilot_by_structure.iter().filter_map(|(&sid, &pid)| (pid == char_id).then_some(sid)).collect()
-    });
-    let ball_checks: std::collections::HashMap<i64, Option<bool>> = controlled_ids
-        .into_iter()
-        .map(|sid| (sid, precheck_saved_in_space_ball(ctx, Some(sid), char_id)))
-        .collect();
-    let released: Vec<(i64, u32, i64)> = ctx.db.with_mut_snapshot(|snap| {
-        let controlled: Vec<i64> = load_ext_state(snap)
-            .active_pilot_by_structure
-            .iter()
-            .filter_map(|(&sid, &pid)| (pid == char_id).then_some(sid))
-            .collect();
-        controlled
-            .into_iter()
-            .map(|sid| {
-                let (sys_id, restored) =
-                    disengage_structure_control_in_snap(Some(ctx), snap, sid, char_id, ball_checks.get(&sid).copied().flatten());
-                (sid, sys_id, restored)
-            })
-            .collect()
-    });
-    for &(structure_id, sys_id, restored_ship) in &released {
-        ensure_in_space_capsule_ball_spawned(ctx, sys_id, char_id, restored_ship);
-        if let Some(sess) = session.as_deref_mut() {
-            sync_released_ship_on_session(ctx, sess, char_id, structure_id, restored_ship);
-        }
-    }
-    released
+    crate::router::binding::binding_helpers::disengage_structure_control_in_snap_inner(
+        ctx,
+        snap,
+        structure_id,
+        char_id,
+        in_space_ball_alive,
+        |s, cid, ship| {
+            if let Some(ch) = s.characters.get_mut(&cid) {
+                ch.active_ship_id = ship;
+            }
+        },
+    )
 }
 
 /// Scans `ext.active_pilot_by_structure` in `snap` and releases any pilot whose corporation

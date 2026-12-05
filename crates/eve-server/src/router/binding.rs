@@ -609,7 +609,7 @@ impl ServerContext {
         char_id: i64,
         mut session_opt: Option<&mut SessionState>,
     ) {
-        crate::services::structure_control_ops::release_all_structure_control_for_character(
+        self::binding_helpers::release_all_structure_control_for_character(
             self,
             session_opt.as_deref_mut(),
             char_id,
@@ -1793,7 +1793,11 @@ impl ServerContext {
                 (a::KINETIC_DAMAGE_RESONANCE, cs.structure_resonance[2]),
                 (a::EXPLOSIVE_DAMAGE_RESONANCE, cs.structure_resonance[3]),
             ].into_iter().collect();
-            crate::services::inventory_fitting::fitting_scanners_superweapons::apply_active_dbuffs_and_system_effects_to_ship_attrs(self, ship_id, &mut eff_attrs);
+            self::binding_helpers::apply_active_dbuffs_and_system_effects_to_ship_attrs(
+                self,
+                ship_id,
+                &mut eff_attrs,
+            );
             (cs.max_shield_hp, cs.shield_hp) = (eff_attrs[&a::SHIELD_CAPACITY], eff_attrs[&a::SHIELD_CAPACITY]);
             (cs.max_armor_hp, cs.armor_hp) = (eff_attrs[&a::ARMOR_HP], eff_attrs[&a::ARMOR_HP]);
             (cs.max_structure_hp, cs.structure_hp) = (eff_attrs[&a::HP_STRUCT], eff_attrs[&a::HP_STRUCT]);
@@ -2145,7 +2149,7 @@ impl ServerContext {
                     cycle.module_id,
                 );
             }
-            crate::services::tactical_modules::remove_projected_remote_assistance(
+            self::binding_helpers::remove_projected_remote_assistance(
                 &step_ctx,
                 cycle.ship_id,
                 cycle.module_id,
@@ -2155,15 +2159,14 @@ impl ServerContext {
                 .get(&cycle.module_type_id)
                 .is_some_and(|t| t.group_id == 1815)
             {
-                let cleared =
-                    crate::services::inventory_fitting::clear_ship_dbuffs_by_source_module(
-                        &step_ctx,
-                        cycle.module_id,
-                    );
+                let cleared = self::binding_helpers::clear_ship_dbuffs_by_source_module(
+                    &step_ctx,
+                    cycle.module_id,
+                );
                 if !cleared.is_empty() {
                     let sync_now = step_ctx.now_unix_secs();
                     if eve_db::lock_rank::held_lock_ranks().is_empty() {
-                        crate::services::inventory_fitting::sync_ship_dbuffs_and_destiny_sync(
+                        self::binding_helpers::sync_ship_dbuffs_and_destiny_sync(
                             &step_ctx, &cleared, sync_now,
                         );
                     } else {
@@ -2177,7 +2180,7 @@ impl ServerContext {
                             let ctx_w_dbuff = ctx_w.clone();
                             handle.enqueue_post_unlock_action(Box::new(move || {
                                 if let Some(c) = ctx_w_dbuff.upgrade() {
-                                    crate::services::inventory_fitting::sync_ship_dbuffs_and_destiny_sync(
+                                    self::binding_helpers::sync_ship_dbuffs_and_destiny_sync(
                                         &c,
                                         &cleared,
                                         sync_now,
@@ -2398,10 +2401,7 @@ impl ServerContext {
                         if target.station_id.is_some() || locker.solar_system_id != target.solar_system_id {
                             return None;
                         }
-                        let locker_ship = crate::services::station_structure::structure_upwell_ops::load_ext_state(s)
-                            .active_pilot_by_structure
-                            .iter()
-                            .find_map(|(&sid, &pid)| (pid == char_id).then_some(sid))
+                        let locker_ship = self::binding_helpers::controlled_structure_for_pilot_in_snap(s, char_id)
                             .or_else(|| (locker.active_ship_id > 0).then_some(locker.active_ship_id))
                             .unwrap_or(char_id);
                         Some((target_char, Some(target.user_id), locker_ship))

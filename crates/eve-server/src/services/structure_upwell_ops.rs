@@ -1039,23 +1039,7 @@ pub(crate) fn require_structure_control_role_at(
     Ok(())
 }
 
-pub(crate) fn emit_ship_session_change(ctx: &ServerContext, session: &mut SessionState, char_id: i64, old_ship: Option<i64>, new_ship: Option<i64>) {
-    let old_py = old_ship.filter(|&s| s > 0).map(PyRep::Integer).unwrap_or(PyRep::None);
-    let new_ship_norm = new_ship.filter(|&s| s > 0);
-    let new_py = new_ship_norm.map(PyRep::Integer).unwrap_or(PyRep::None);
-    if session.ship_id != new_ship_norm {
-        session.ship_id = new_ship_norm;
-    }
-    let sess_rep = crate::router::session_transition::build_session_state_keyval(session, char_id);
-    let change_rep = PyRep::Dict(vec![(PyRep::String("shipid".into()), PyRep::Tuple(vec![old_py, new_py]))]);
-    let notif = crate::router::notify_registry::OnSessionChanged {
-        is_remote: false,
-        session: sess_rep,
-        change: change_rep,
-    };
-    crate::router::notify_registry::push_typed_session_notification(session, notif.clone());
-    ctx.emit_typed(crate::router::NotificationTarget::Character(char_id), notif);
-}
+pub(crate) use crate::router::binding::binding_helpers::emit_ship_session_change;
 
 fn handle_set_structure_description(ctx: &ServerContext, session: &mut SessionState, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;

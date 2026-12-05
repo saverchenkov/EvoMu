@@ -8,9 +8,8 @@
 use crate::router::ServerContext;
 use crate::services::pve_incursion_sites::{
     derive_incursion_site_position, make_incursion_site, make_site_npc_ball,
-    seed_incursion_for_constellation, ConstellationId,
-    IncursionNpcSpawn, IncursionSiteEntry, IncursionSystemEffects, IncursionTaleRecord,
-    INCURSION_TALE_TEMPLATE_ID,
+    seed_incursion_for_constellation, ConstellationId, IncursionNpcSpawn, IncursionSiteEntry,
+    IncursionTaleRecord, INCURSION_TALE_TEMPLATE_ID,
 };
 use crate::services::pve_special_sites::{
     next_spec_seq, read_pve_special_reg, spec_now_sec, with_pve_special_reg,
@@ -23,9 +22,10 @@ use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub const INCURSION_EFFECT_BEACON_VANGUARD: u32 = 3069;
-pub const INCURSION_EFFECT_BEACON_ASSAULT: u32 = 3493;
-pub const INCURSION_EFFECT_BEACON_HQ: u32 = 3494;
+pub use crate::router::binding::binding_helpers::{
+    INCURSION_EFFECT_BEACON_ASSAULT, INCURSION_EFFECT_BEACON_HQ,
+    INCURSION_EFFECT_BEACON_VANGUARD,
+};
 
 // DERIVED: 24-hour withdrawal duration after the Kundalini Manifest mothership is defeated (EVE Wiki Incursions).
 pub const INCURSION_WITHDRAWAL_DURATION_SEC: u64 = 86_400;
@@ -260,79 +260,10 @@ pub async fn advance_incursion_wave_on_escort_kill(
     }
 }
 
-/// Lock-free computation of active Sansha Incursion system effects directly from `snap`.
-pub(crate) fn compute_incursion_system_effects_in_snap(
-    sde: &eve_sde::SdeRegistry,
-    snap: &eve_db::WorldStateSnapshot,
-    solar_system_id: SolarSystemId,
-) -> Option<IncursionSystemEffects> {
-    let const_id = sde
-        .solar_systems
-        .get(&solar_system_id)
-        .map(|s| s.constellation_id)?;
-    let inc = snap.pve_special_sites.incursions.get(&const_id)?;
-    if inc.influence <= 0.0
-        || inc.mothership_defeated
-        || inc.state == "Ended"
-        || inc.state == "Withdrawing"
-    {
-        return None;
-    }
-    let (effect_type_id, base_mag) = if solar_system_id == inc.hq_solar_system_id {
-        (INCURSION_EFFECT_BEACON_HQ, 0.50)
-    } else if inc.assault_solar_system_ids.contains(&solar_system_id) {
-        (INCURSION_EFFECT_BEACON_ASSAULT, 0.25)
-    } else if inc.vanguard_solar_system_ids.contains(&solar_system_id)
-        || solar_system_id == inc.staging_solar_system_id
-    {
-        (INCURSION_EFFECT_BEACON_VANGUARD, 0.10)
-    } else {
-        return None;
-    };
-    let inf = inc.influence.clamp(0.0, 1.0);
-    let mag = base_mag * inf;
-    Some(IncursionSystemEffects {
-        constellation_id: const_id,
-        effect_type_id,
-        influence: inf,
-        // Drop Sansha cyno suppression while the Mothership encounter is mobilized (influence <= 0.10)
-        // so fleets can cyno in capitals even if slight influence regeneration occurs before engagement.
-        cyno_jammed: inf > 0.0 && ((!inc.mothership_spawned && inc.state != "Mobilizing") || inf > 0.10),
-        shield_penalty: mag,
-        armor_penalty: mag,
-        capacitor_penalty: mag,
-        damage_penalty: mag,
-        resistance_penalty: mag,
-        bounty_penalty: mag,
-        lp_penalty: mag,
-    })
-}
-
-/// Computes active Sansha Incursion system effects for `solar_system_id`, scaled by influence.
-/// Returns `None` if no incursion is active or once the incursion enters `Withdrawing` / `Ended`.
-pub fn compute_incursion_system_effects(
-    ctx: &ServerContext,
-    solar_system_id: SolarSystemId,
-) -> Option<IncursionSystemEffects> {
-    ctx.db.with_snapshot(|snap| {
-        compute_incursion_system_effects_in_snap(&ctx.sde, snap, solar_system_id)
-    })
-}
-
-/// Returns the active Sansha system-wide dbuffs `(dbuff_id, value)` for `solar_system_id`,
-/// scaled by influence. Returns an empty vector when the incursion withdraws or ends.
-pub fn get_incursion_system_wide_dbuffs(
-    ctx: &ServerContext,
-    solar_system_id: SolarSystemId,
-) -> Vec<(u32, f64)> {
-    let Some(eff) = compute_incursion_system_effects(ctx, solar_system_id) else {
-        return Vec::new();
-    };
-    let pct = eff.resistance_penalty * 100.0;
-    // dbuff 10 = Shield Resistance PostPercent (`[271, 272, 273, 274]`)
-    // dbuff 13 = Armor Resistance PostPercent (`[267, 268, 269, 270]`)
-    vec![(10, pct), (13, pct)]
-}
+pub use crate::router::binding::binding_helpers::{
+    compute_incursion_system_effects, get_incursion_system_wide_dbuffs,
+};
+pub(crate) use crate::router::binding::binding_helpers::compute_incursion_system_effects_in_snap;
 
 /// Synchronizes SDE Sansha Incursion System Effect beacons (`3069`, `3493`, `3494`) in `snap.items`
 /// for all active incursion systems and removes them from withdrawing/ended systems.

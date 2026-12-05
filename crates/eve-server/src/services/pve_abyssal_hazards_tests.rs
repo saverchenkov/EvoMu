@@ -13,6 +13,7 @@ use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_sde::{SdeRegistry, SolarSystemId, TypeId};
 use glam::DVec3;
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 fn shared_sde() -> Arc<SdeRegistry> {

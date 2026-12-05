@@ -7,20 +7,33 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::notify_registry::OnEwarEnd;
+use crate::router::notify_registry::{
+    push_typed_session_notification, OnEwarEnd, OnRelinquishStructureControl, OnSessionChanged,
+};
+use crate::router::session_transition::{
+    apply_character_transition_in_snap, build_session_state_keyval, SessionTransitionSpec,
+    TransitionKind, TransitionLocation,
+};
 use crate::router::{NotificationTarget, ServerContext};
-use crate::system_actor::ModuleEwarFlushSnapshot;
+use crate::system_actor::{ModuleEwarFlushSnapshot, ProjectedRemoteAssistance, SystemHandle};
+use eve_db::clock::WallFileTime;
 use eve_db::snapshot_ext::{
     entity_matches_war_owner, is_ally_neg_active_at, resolve_entity_alliance_id,
 };
 use eve_db::{
-    CrabBeaconPhase, InventoryFlag, InventoryItemRecord, Ns, ShipAccessConfigRecord,
-    WorldStateSnapshot,
+    AbyssalWeatherKind, CrabBeaconPhase, InventoryFlag, InventoryItemRecord, Ns,
+    ShipAccessConfigRecord, WorldStateSnapshot,
 };
+use eve_destiny::{Ball, DestinyEvent, MovementMode, SlimItemMeta};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, ClientError, UserErrorKey};
-use eve_sde::classification::{cat_ids, is_solar_system_id_range, is_structure_id};
-use eve_sde::{SdeRegistry, TypeId};
+use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorKey};
+use eve_sde::classification::{
+    cat_ids, classify_slot_flag, is_abyssal_system, is_solar_system_id_range, is_structure_id,
+    type_ids, SlotKind,
+};
+use eve_sde::{AttributeId, SdeRegistry, SolarSystemId, TypeId};
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -1585,4 +1598,1359 @@ pub fn flush_module_ewar_end(
         }
     }
     finish_flushed_module_ewar(ctx, char_id, solar_system_id, ship_id, module_id, merged)
+}
+
+// ---------------------------------------------------------------------------
+// Incursion & Abyssal System Effect Helpers (`#1681` Track 3f)
+// ---------------------------------------------------------------------------
+
+pub const INCURSION_EFFECT_BEACON_VANGUARD: u32 = 3069;
+pub const INCURSION_EFFECT_BEACON_ASSAULT: u32 = 3493;
+pub const INCURSION_EFFECT_BEACON_HQ: u32 = 3494;
+
+const GROUP_EFFECT_BEACON: u32 = 920;
+const GROUP_METALIMINAL_STORM: u32 = 1975;
+const GROUP_RIG_CARGO: u32 = 782;
+const GROUP_ENTOSIS_LINK: u32 = 1313;
+const GROUP_CAPSULE: u32 = 29;
+
+/// Evaluated Sansha Incursion system-wide penalties and cyno-jam status for a solar system.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncursionSystemEffects {
+    pub constellation_id: u32,
+    pub effect_type_id: u32,
+    pub influence: f64,
+    pub cyno_jammed: bool,
+    pub shield_penalty: f64,
+    pub armor_penalty: f64,
+    pub capacitor_penalty: f64,
+    pub damage_penalty: f64,
+    pub resistance_penalty: f64,
+    pub bounty_penalty: f64,
+    pub lp_penalty: f64,
+}
+
+/// Lock-free computation of active Sansha Incursion system effects directly from `snap`.
+pub(crate) fn compute_incursion_system_effects_in_snap(
+    sde: &SdeRegistry,
+    snap: &WorldStateSnapshot,
+    solar_system_id: SolarSystemId,
+) -> Option<IncursionSystemEffects> {
+    let const_id = sde
+        .solar_systems
+        .get(&solar_system_id)
+        .map(|s| s.constellation_id)?;
+    let inc = snap.pve_special_sites.incursions.get(&const_id)?;
+    if inc.influence <= 0.0
+        || inc.mothership_defeated
+        || inc.state == "Ended"
+        || inc.state == "Withdrawing"
+    {
+        return None;
+    }
+    let (effect_type_id, base_mag) = if solar_system_id == inc.hq_solar_system_id {
+        (INCURSION_EFFECT_BEACON_HQ, 0.50)
+    } else if inc.assault_solar_system_ids.contains(&solar_system_id) {
+        (INCURSION_EFFECT_BEACON_ASSAULT, 0.25)
+    } else if inc.vanguard_solar_system_ids.contains(&solar_system_id)
+        || solar_system_id == inc.staging_solar_system_id
+    {
+        (INCURSION_EFFECT_BEACON_VANGUARD, 0.10)
+    } else {
+        return None;
+    };
+    let inf = inc.influence.clamp(0.0, 1.0);
+    let mag = base_mag * inf;
+    Some(IncursionSystemEffects {
+        constellation_id: const_id,
+        effect_type_id,
+        influence: inf,
+        // Drop Sansha cyno suppression while the Mothership encounter is mobilized (influence <= 0.10)
+        // so fleets can cyno in capitals even if slight influence regeneration occurs before engagement.
+        cyno_jammed: inf > 0.0 && ((!inc.mothership_spawned && inc.state != "Mobilizing") || inf > 0.10),
+        shield_penalty: mag,
+        armor_penalty: mag,
+        capacitor_penalty: mag,
+        damage_penalty: mag,
+        resistance_penalty: mag,
+        bounty_penalty: mag,
+        lp_penalty: mag,
+    })
+}
+
+/// Computes active Sansha Incursion system effects for `solar_system_id`, scaled by influence.
+/// Returns `None` if no incursion is active or once the incursion enters `Withdrawing` / `Ended`.
+pub fn compute_incursion_system_effects(
+    ctx: &ServerContext,
+    solar_system_id: SolarSystemId,
+) -> Option<IncursionSystemEffects> {
+    ctx.db.with_snapshot(|snap| {
+        compute_incursion_system_effects_in_snap(&ctx.sde, snap, solar_system_id)
+    })
+}
+
+/// Returns the active Sansha system-wide dbuffs `(dbuff_id, value)` for `solar_system_id`,
+/// scaled by influence. Returns an empty vector when the incursion withdraws or ends.
+pub fn get_incursion_system_wide_dbuffs(
+    ctx: &ServerContext,
+    solar_system_id: SolarSystemId,
+) -> Vec<(u32, f64)> {
+    let Some(eff) = compute_incursion_system_effects(ctx, solar_system_id) else {
+        return Vec::new();
+    };
+    let pct = eff.resistance_penalty * 100.0;
+    // dbuff 10 = Shield Resistance PostPercent (`[271, 272, 273, 274]`)
+    // dbuff 13 = Armor Resistance PostPercent (`[267, 268, 269, 270]`)
+    vec![(10, pct), (13, pct)]
+}
+
+/// Declaratively applies Abyssal weather modifiers to an evaluated ship attribute map without mutating persisted
+/// item snapshots.
+pub fn apply_abyssal_weather_to_ship_attrs(
+    weather: AbyssalWeatherKind,
+    penalty_pct: f64,
+    bonus_pct: f64,
+    attrs: &mut HashMap<AttributeId, f64>,
+) {
+    let pen = penalty_pct / 100.0;
+    let bon = bonus_pct / 100.0;
+    let range_mult = (1.0 - pen).max(0.1);
+    let mut modify_attr = |aid: AttributeId, mult: f64, is_res_pen: bool| {
+        if let Some(val) = attrs.get_mut(&aid) {
+            *val = if is_res_pen {
+                (*val * (1.0 + pen)).clamp(0.0, 1.0)
+            } else {
+                *val * mult
+            };
+        }
+    };
+    match weather {
+        AbyssalWeatherKind::Electrical => {
+            modify_attr(271, 1.0, true);
+            modify_attr(267, 1.0, true);
+            modify_attr(113, 1.0, true);
+            modify_attr(55, (1.0 - bon).max(0.1), false);
+        }
+        AbyssalWeatherKind::Dark => {
+            modify_attr(37, 1.0 + bon, false);
+            modify_attr(54, range_mult, false);
+            modify_attr(158, range_mult, false);
+        }
+        AbyssalWeatherKind::Exotic => {
+            modify_attr(273, 1.0, true);
+            modify_attr(269, 1.0, true);
+            modify_attr(109, 1.0, true);
+            modify_attr(564, 1.0 + bon, false);
+        }
+        AbyssalWeatherKind::Firestorm => {
+            modify_attr(265, 1.0 + bon, false);
+            modify_attr(274, 1.0, true);
+            modify_attr(270, 1.0, true);
+            modify_attr(110, 1.0, true);
+        }
+        AbyssalWeatherKind::Gamma => {
+            modify_attr(263, 1.0 + bon, false);
+            modify_attr(272, 1.0, true);
+            modify_attr(268, 1.0, true);
+            modify_attr(111, 1.0, true);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tactical Module Remote Assistance & Ship Attribute Helpers (`#1681` Track 3f)
+// ---------------------------------------------------------------------------
+
+/// Removes any projected Remote Sensor Booster / Remote Tracking Computer entry from `(source_ship_id, source_module_id)`.
+pub fn remove_projected_remote_assistance(
+    ctx: &ServerContext,
+    source_ship_id: i64,
+    source_module_id: i64,
+) {
+    let mut affected = Vec::new();
+    for (_, handle) in ctx.systems.active_system_handles() {
+        let may_match = handle
+            .view()
+            .ewar
+            .remote_assistance
+            .values()
+            .any(|list| {
+                list.iter()
+                    .any(|e| e.source_ship_id == source_ship_id && e.module_id == source_module_id)
+            });
+        if may_match {
+            if let Ok(ships) =
+                handle.remove_remote_assistance_by_module_sync(source_ship_id, source_module_id)
+            {
+                for tid in ships {
+                    if !affected.contains(&tid) {
+                        affected.push(tid);
+                    }
+                }
+            }
+        }
+    }
+    for tid in affected {
+        ctx.invalidate_and_push_fit(tid);
+    }
+}
+
+/// Applies V24 Bastion, Siege, Triage, CEHE, TSB, Entosis, Cargohold Rig, Wubble, and Remote Assistance Impedance attributes.
+pub fn apply_tactical_module_ship_attributes(
+    ctx: &ServerContext,
+    ship_id: i64,
+    attrs: &mut HashMap<u16, f64>,
+) {
+    let now_unix = ctx.now_unix_secs();
+    let (owner_id, ship_type_id, active_mod_tids, online_mod_tids, tsb_penalty_active) =
+        ctx.db.with_snapshot(|snap| {
+            let Some(ship) = snap.items.get(&ship_id) else {
+                return (0, 0, Vec::new(), Vec::new(), false);
+            };
+            let mut act = Vec::new();
+            let mut onl = Vec::new();
+            for item in snap.items.items_in_location(ship_id) {
+                if matches!(
+                    classify_slot_flag(item.flag as u16),
+                    SlotKind::Low | SlotKind::Med | SlotKind::High | SlotKind::Rig
+                ) {
+                    if snap
+                        .module_online_states
+                        .get(&item.item_id)
+                        .copied()
+                        .unwrap_or(true)
+                    {
+                        onl.push(item.type_id);
+                        if snap.is_module_active_state(item.item_id) {
+                            act.push(item.type_id);
+                        }
+                    }
+                }
+            }
+            let tsb_active = snap
+                .combat_crimewatch_state
+                .tsb_self_penalty_until
+                .get(&ship_id)
+                .is_some_and(|&u| now_unix < u);
+            (ship.owner_id, ship.type_id, act, onl, tsb_active)
+        });
+    if ship_type_id == 0 {
+        return;
+    }
+
+    if owner_id > 0 {
+        if let Ok(fit) = ctx.get_or_rebuild_ship_fitting(owner_id, ship_id) {
+            let eval_ctx = fit.evaluated_context(&ctx.sde);
+            let dcd = eval_ctx.character.get_attribute(458, &ctx.sde);
+            if dcd > 0.0 {
+                attrs.insert(458, dcd);
+            }
+        }
+    }
+
+    let cargo_rig_count = online_mod_tids
+        .iter()
+        .filter(|&&tid| {
+            ctx.sde
+                .types
+                .get(&tid)
+                .is_some_and(|t| t.group_id == GROUP_RIG_CARGO)
+        })
+        .count();
+    if cargo_rig_count > 0 {
+        if let Some(vel) = attrs.get_mut(&37) {
+            *vel *= 0.90_f64.powi(cargo_rig_count as i32);
+        }
+    }
+
+    if online_mod_tids.iter().any(|&tid| {
+        ctx.sde
+            .types
+            .get(&tid)
+            .is_some_and(|t| t.group_id == GROUP_ENTOSIS_LINK)
+    }) {
+        if let Some(vel) = attrs.get_mut(&37) {
+            if *vel > 4_000.0 {
+                *vel = 4_000.0;
+            }
+        }
+    }
+
+    for &mod_tid in active_mod_tids.iter() {
+        if let Some(m_type) = ctx.sde.types.get(&mod_tid) {
+            if m_type.effect_ids.contains(&6484) || matches!(mod_tid, 40714..=40718) {
+                if let Some(&em) = m_type.default_attributes.get(&974) {
+                    attrs.insert(113, em);
+                }
+                if let Some(&exp) = m_type.default_attributes.get(&975) {
+                    attrs.insert(111, exp);
+                }
+                if let Some(&kin) = m_type.default_attributes.get(&976) {
+                    attrs.insert(109, kin);
+                }
+                if let Some(&therm) = m_type.default_attributes.get(&977) {
+                    attrs.insert(110, therm);
+                }
+            }
+        }
+    }
+
+    if tsb_penalty_active {
+        if let Some(sr) = attrs.get_mut(&564) {
+            *sr *= 0.75;
+        }
+        for s_aid in 208..=211 {
+            if let Some(v) = attrs.get_mut(&s_aid) {
+                *v *= 0.75;
+            }
+        }
+    }
+
+    let has_bastion = active_mod_tids.contains(&33400);
+    let has_siege_t1 = active_mod_tids.contains(&20280);
+    let has_siege_t2 = active_mod_tids.contains(&4292);
+    let has_triage_t1 = active_mod_tids.contains(&27951);
+    let has_triage_t2 = active_mod_tids.contains(&4294);
+
+    if has_bastion {
+        attrs.insert(2135, 0.05);
+        attrs.insert(2045, 0.0);
+        attrs.insert(2112, 1.0);
+        attrs.insert(2113, 1.0);
+        attrs.insert(2115, 1.0);
+    } else if has_siege_t1 || has_siege_t2 {
+        let ew_res = if has_siege_t2 { 0.30 } else { 0.40 };
+        attrs.insert(2135, 0.20);
+        attrs.insert(2045, 0.0);
+        attrs.insert(2112, ew_res);
+        attrs.insert(2113, ew_res);
+        attrs.insert(2114, 1.0);
+        attrs.insert(1795, 0.0);
+        if let Some(ship_t) = ctx.sde.types.get(&ship_type_id) {
+            attrs.insert(4, ship_t.mass * 10.0);
+        }
+    } else if has_triage_t1 || has_triage_t2 {
+        let ew_res = if has_triage_t2 { 0.30 } else { 0.40 };
+        attrs.insert(2135, 0.20);
+        attrs.insert(2045, 0.0);
+        attrs.insert(2112, ew_res);
+        attrs.insert(2113, ew_res);
+        attrs.insert(1795, 0.0);
+        attrs.insert(1271, 0.0);
+        let bonus_targets = if has_triage_t2 { 5.0 } else { 4.0 };
+        let base_targets = ctx
+            .sde
+            .types
+            .get(&ship_type_id)
+            .and_then(|t| t.default_attributes.get(&192).copied())
+            .unwrap_or(7.0);
+        let cur_targets = attrs.get(&192).copied().unwrap_or(base_targets);
+        if cur_targets < base_targets + bonus_targets {
+            attrs.insert(192, base_targets + bonus_targets);
+        }
+        if let Some(ship_t) = ctx.sde.types.get(&ship_type_id) {
+            attrs.insert(4, ship_t.mass * 10.0);
+        }
+    }
+
+    let assist_mult = attrs.get(&2135).copied().unwrap_or(1.0);
+    let proj_list = ctx.systems.ship_remote_assistance(ship_id);
+    if !proj_list.is_empty() {
+        let rs_extractors: [(u16, fn(&ProjectedRemoteAssistance) -> f64); 2] = [
+            (76u16, |p: &ProjectedRemoteAssistance| p.max_target_range_bonus_pct),
+            (564u16, |p: &ProjectedRemoteAssistance| p.scan_resolution_bonus_pct),
+        ];
+        for (aid, extract) in rs_extractors {
+            let mut bonuses: Vec<f64> = proj_list
+                .iter()
+                .map(|p| extract(p) * assist_mult)
+                .filter(|&v| v.abs() > 1e-6)
+                .collect();
+            bonuses.sort_by(|a, b| b.abs().partial_cmp(&a.abs()).unwrap_or(std::cmp::Ordering::Equal));
+            for (i, bonus) in bonuses.into_iter().enumerate() {
+                if let Some(v) = attrs.get_mut(&aid) {
+                    *v *= 1.0 + (bonus * eve_dogma::stacking_penalty_factor(i)) / 100.0;
+                }
+            }
+        }
+        let mut sensor_bonuses: Vec<f64> = proj_list
+            .iter()
+            .map(|p| p.sensor_strength_bonus_pct * assist_mult)
+            .filter(|&v| v.abs() > 1e-6)
+            .collect();
+        sensor_bonuses
+            .sort_by(|a, b| b.abs().partial_cmp(&a.abs()).unwrap_or(std::cmp::Ordering::Equal));
+        for (i, bonus) in sensor_bonuses.into_iter().enumerate() {
+            let pen = eve_dogma::stacking_penalty_factor(i);
+            for s_aid in 208..=211 {
+                if let Some(v) = attrs.get_mut(&s_aid) {
+                    *v *= 1.0 + (bonus * pen) / 100.0;
+                }
+            }
+        }
+    }
+
+    if let Some(debuff) = ctx.systems.active_wubble_debuff_for_ship(ship_id) {
+        if debuff.remaining_s > 0.0 {
+            if let Some(v) = attrs.get_mut(&37) {
+                *v *= debuff.velocity_multiplier;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ship Dbuff & System-Wide Effect Helpers (`#1681` Track 3f)
+// ---------------------------------------------------------------------------
+
+/// Canonical V24 `dbuffCollectionID` representing Upwell structure tether invulnerability (`CMB-74`).
+pub(crate) const DBUFF_TETHER_INVULNERABILITY_ID: i64 = 60;
+/// Sliding TTL (`1 hour`) reported for persistent system-wide / tether dbuff entries (`CMB-74`).
+pub(crate) const SYSTEM_EFFECT_DBUFF_TTL_SECS: u64 = 3_600;
+
+/// Computes aggregated active `dbuff` values for `ship_id` at `now_unix`, pruning expired entries.
+pub(crate) fn get_aggregated_ship_dbuffs(
+    ctx: &ServerContext,
+    ship_id: i64,
+    now_unix: u64,
+) -> HashMap<u32, (f64, u64)> {
+    let mut by_id: HashMap<u32, (Vec<f64>, u64)> = HashMap::new();
+    ctx.scanners_superweapons.with_ship_dbuffs_mut(|dbuffs| {
+        if let Some(entries) = dbuffs.get_mut(&ship_id) {
+            entries.retain(|e| e.expires_at_unix > now_unix);
+            for e in entries.iter() {
+                let slot = by_id.entry(e.dbuff_id).or_insert_with(|| (Vec::new(), 0));
+                slot.0.push(e.value);
+                slot.1 = slot.1.max(e.expires_at_unix);
+            }
+        }
+    });
+    // Include system-wide weather/storm (`group_id == 1975` / `920`) `warfareBuff*` dbuffs in the ship's solar system
+    let sys_id_opt: Option<u32> = ctx.db.with_snapshot(|snap| {
+        let ship = snap.items.get(&ship_id)?;
+        u32::try_from(ship.location_id)
+            .ok()
+            .filter(|s| ctx.sde.solar_systems.contains_key(s))
+            .or_else(|| snap.characters.get(&ship.owner_id).map(|c| c.solar_system_id))
+    });
+    if let Some(sys_id) = sys_id_opt {
+        for (dbuff_id, val) in get_incursion_system_wide_dbuffs(ctx, sys_id) {
+            if val.abs() > 1e-9 {
+                let exp = now_unix + SYSTEM_EFFECT_DBUFF_TTL_SECS;
+                let slot = by_id.entry(dbuff_id).or_insert_with(|| (Vec::new(), exp));
+                slot.0.push(val);
+                slot.1 = slot.1.max(exp);
+            }
+        }
+    }
+    let space_sys_and_tids: Option<(u32, Vec<u32>)> = ctx.db.with_snapshot(|snap| {
+        let ship = snap.items.get(&ship_id)?;
+        let sys_id = u32::try_from(ship.location_id)
+            .ok()
+            .filter(|s| ctx.sde.solar_systems.contains_key(s))?;
+        let tids: Vec<u32> = snap
+            .items
+            .items_in_location(i64::from(sys_id))
+            .filter(|i| {
+                ctx.sde.types.get(&i.type_id).is_some_and(|t| {
+                    matches!(t.group_id, GROUP_EFFECT_BEACON | GROUP_METALIMINAL_STORM)
+                })
+            })
+            .map(|i| i.type_id)
+            .collect();
+        Some((sys_id, tids))
+    });
+    let sys_tids: Vec<u32> = match space_sys_and_tids {
+        Some((sys_id, mut tids)) => {
+            let (eff_opt, eff_list) = ctx.systems.get_system_wide_effects(sys_id);
+            if let Some(eff_tid) = eff_opt {
+                if !tids.contains(&eff_tid) {
+                    tids.push(eff_tid);
+                }
+            }
+            for eff_tid in eff_list {
+                if !tids.contains(&eff_tid) {
+                    tids.push(eff_tid);
+                }
+            }
+            tids
+        }
+        None => Vec::new(),
+    };
+    for tid in sys_tids {
+        if let Some(t) = ctx.sde.types.get(&tid) {
+            for (id_attr, val_attr) in [(2468u16, 2469u16), (2470, 2471), (2472, 2473), (2536, 2537)] {
+                let dbuff_id = t.default_attributes.get(&id_attr).copied().unwrap_or(0.0) as u32;
+                let val = t.default_attributes.get(&val_attr).copied().unwrap_or(0.0);
+                if dbuff_id > 0 && val.abs() > 1e-9 {
+                    let exp = now_unix + SYSTEM_EFFECT_DBUFF_TTL_SECS;
+                    let slot = by_id.entry(dbuff_id).or_insert_with(|| (Vec::new(), exp));
+                    slot.0.push(val);
+                    slot.1 = slot.1.max(exp);
+                }
+            }
+        }
+    }
+    let mut out = HashMap::with_capacity(by_id.len());
+    for (dbuff_id, (vals, max_exp)) in by_id {
+        let mode = ctx
+            .sde
+            .dbuff_collections
+            .get(&dbuff_id)
+            .map(|c| c.aggregate_mode.as_str())
+            .unwrap_or("Maximum");
+        let agg = eve_dogma::aggregate_dbuff_values(mode, &vals);
+        out.insert(dbuff_id, (agg, max_exp));
+    }
+    out
+}
+
+/// Removes all `ship_dbuffs` entries originating from `source_module_id` (plus expired entries)
+/// in `ctx`, returning the sorted affected ship IDs.
+pub(crate) fn clear_ship_dbuffs_by_source_module(
+    ctx: &ServerContext,
+    source_module_id: i64,
+) -> Vec<i64> {
+    ctx.scanners_superweapons
+        .retain_ship_dbuffs(ctx.now_unix_secs(), |e| e.source_module_id != source_module_id)
+}
+
+/// Collects the effective `(dbuffCollectionID, value, expiryFiletime)` list for `DestinyEvent::OnDbuffUpdated`,
+/// preserving ship tether invulnerability (`60`) if currently tethered in `sys_opt`.
+pub(crate) fn collect_ship_destiny_dbuffs(
+    ctx: &ServerContext,
+    sys_opt: Option<&SystemHandle>,
+    ship_id: i64,
+    now_unix: u64,
+) -> Vec<(i64, f64, i64)> {
+    let agg = get_aggregated_ship_dbuffs(ctx, ship_id, now_unix);
+    let mut dbuffs: Vec<(i64, f64, i64)> = agg
+        .into_iter()
+        .map(|(id, (val, exp_unix))| {
+            (
+                i64::from(id),
+                val,
+                WallFileTime::from_unix_secs_saturating(exp_unix).as_ticks(),
+            )
+        })
+        .collect();
+    if let Some(sys) = sys_opt {
+        let tethered = sys.view().is_ball_tethered(ship_id);
+        if tethered
+            && !dbuffs
+                .iter()
+                .any(|&(id, _, _)| id == DBUFF_TETHER_INVULNERABILITY_ID)
+        {
+            dbuffs.push((
+                DBUFF_TETHER_INVULNERABILITY_ID,
+                1.0,
+                WallFileTime::from_unix_secs_saturating(now_unix + SYSTEM_EFFECT_DBUFF_TTL_SECS)
+                    .as_ticks(),
+            ));
+        }
+    }
+    dbuffs.sort_unstable_by_key(|&(id, _, _)| id);
+    dbuffs
+}
+
+fn resolve_ship_system_handle_sync(ctx: &ServerContext, ship_id: i64) -> Option<SystemHandle> {
+    ctx.systems
+        .find_ball_system_sync(ship_id)
+        .or_else(|| {
+            ctx.db.with_snapshot(|snap| {
+                snap.items
+                    .get(&ship_id)
+                    .and_then(|i| u32::try_from(i.location_id).ok())
+                    .filter(|s| {
+                        ctx.sde.solar_systems.contains_key(s)
+                            || is_abyssal_system(&ctx.sde, *s)
+                    })
+            })
+        })
+        .and_then(|sys_id| ctx.systems.get_handle(sys_id))
+}
+
+/// Pushes refreshed fittings and non-blocking `DestinyEvent::OnDbuffUpdated` state to affected ships.
+pub(crate) fn sync_ship_dbuffs_and_destiny_sync(
+    ctx: &ServerContext,
+    ship_ids: &[i64],
+    now_unix: u64,
+) {
+    for &ship_id in ship_ids {
+        ctx.invalidate_and_push_fit(ship_id);
+        if let Some(sys) = resolve_ship_system_handle_sync(ctx, ship_id) {
+            let dbuffs = collect_ship_destiny_dbuffs(ctx, Some(&sys), ship_id, now_unix);
+            let _ = sys.enqueue_destiny_event(
+                ship_id,
+                DestinyEvent::OnDbuffUpdated {
+                    ball_id: ship_id,
+                    dbuffs,
+                },
+            );
+        }
+    }
+}
+
+pub fn apply_active_dbuffs_and_system_effects_to_ship_attrs(
+    ctx: &ServerContext,
+    ship_id: i64,
+    attrs: &mut HashMap<u16, f64>,
+) {
+    apply_active_dbuffs_and_system_effects_to_ship_attrs_excluding(ctx, ship_id, &[], attrs);
+}
+
+/// Applies active `dbuff` modifiers (skipping `excluded_dbuff_ids` already evaluated in `ShipFittingEngine::gang_bursts`)
+/// and system-wide wormhole/storm modifiers to a ship's attribute map.
+pub(crate) fn apply_active_dbuffs_and_system_effects_to_ship_attrs_excluding(
+    ctx: &ServerContext,
+    ship_id: i64,
+    excluded_dbuff_ids: &[u32],
+    attrs: &mut HashMap<u16, f64>,
+) {
+    let now_unix = ctx.now_unix_secs();
+    let agg_dbuffs = get_aggregated_ship_dbuffs(ctx, ship_id, now_unix);
+    for (dbuff_id, (val, _)) in agg_dbuffs {
+        if excluded_dbuff_ids.contains(&dbuff_id) {
+            continue;
+        }
+        if let Some(coll) = ctx.sde.dbuff_collections.get(&dbuff_id) {
+            let mut target_aids = coll.item_modifiers.clone();
+            for &aid in &coll.location_modifiers {
+                if !target_aids.contains(&aid) {
+                    target_aids.push(aid);
+                }
+            }
+            for &aid in &target_aids {
+                let base = attrs.get(&aid).copied().unwrap_or(1.0);
+                let modified = match coll.operation.as_str() {
+                    "PostMul" => base * val,
+                    "ModAdd" => base + val,
+                    "PostAssignment" => val,
+                    _ => base * (1.0 + val / 100.0), // PostPercent
+                };
+                attrs.insert(aid, modified);
+            }
+        }
+    }
+
+    let sys_id_opt = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .get(&ship_id)
+            .and_then(|i| {
+                u32::try_from(i.location_id)
+                    .ok()
+                    .filter(|s| {
+                        ctx.sde.solar_systems.contains_key(s)
+                            || is_abyssal_system(&ctx.sde, *s)
+                    })
+            })
+            .or_else(|| {
+                let owner_id = snap.items.get(&ship_id).map(|i| i.owner_id)?;
+                snap.characters.get(&owner_id).map(|c| c.solar_system_id)
+            })
+            .or_else(|| {
+                snap.characters
+                    .character_by_active_ship(ship_id)
+                    .map(|c| c.solar_system_id)
+            })
+    });
+    if let Some(sys_id) = sys_id_opt {
+        let in_abyssal_sys = is_abyssal_system(&ctx.sde, sys_id);
+        let pocket_weather = ctx.db.with_snapshot(|snap| {
+            let st = &snap.abyssal_state;
+            st.pockets
+                .values()
+                .find(|p| {
+                    !p.completed
+                        && !p.collapsed_destroyed
+                        && (p.ship_id == ship_id || p.fleet_ship_ids.contains(&ship_id))
+                })
+                .or_else(|| {
+                    in_abyssal_sys.then(|| {
+                        st.pockets.values().find(|p| {
+                            !p.completed
+                                && !p.collapsed_destroyed
+                                && p.abyssal_solar_system_id == sys_id
+                        })
+                    })?
+                })
+                .map(|p| (p.weather, p.weather_penalty_pct, p.weather_bonus_pct))
+        });
+        if let Some((w, pen, bon)) = pocket_weather {
+            apply_abyssal_weather_to_ship_attrs(w, pen, bon, attrs);
+        }
+        if let Some(inc_eff) = compute_incursion_system_effects(ctx, sys_id) {
+            if let Some(v) = attrs.get_mut(&263) {
+                *v *= (1.0 - inc_eff.shield_penalty).max(0.01);
+            }
+            if let Some(v) = attrs.get_mut(&265) {
+                *v *= (1.0 - inc_eff.armor_penalty).max(0.01);
+            }
+            if let Some(v) = attrs.get_mut(&482) {
+                *v *= (1.0 - inc_eff.capacitor_penalty).max(0.01);
+            }
+            let cur_dmg = attrs.get(&64).copied().unwrap_or(1.0);
+            attrs.insert(64, cur_dmg * (1.0 - inc_eff.damage_penalty).max(0.01));
+        }
+        let mut snap_eff_items: Vec<(i64, TypeId)> = ctx.db.with_snapshot(|snap| {
+            snap.items
+                .items_in_location(sys_id as i64)
+                .filter(|i| {
+                    matches!(i.type_id, 47378..=47392)
+                        || ctx
+                            .sde
+                            .types
+                            .get(&i.type_id)
+                            .is_some_and(|t| t.group_id == GROUP_EFFECT_BEACON)
+                })
+                .map(|i| (i.item_id, i.type_id))
+                .collect()
+        });
+        snap_eff_items.sort_unstable_by_key(|&(iid, _)| iid);
+        let eff_tids: Vec<TypeId> = if !snap_eff_items.is_empty() {
+            snap_eff_items.into_iter().map(|(_, tid)| tid).collect()
+        } else {
+            let (eff_opt, eff_list) = ctx.systems.get_system_wide_effects(sys_id);
+            let filtered_list: Vec<TypeId> = eff_list
+                .into_iter()
+                .filter(|&t| !(47378..=47392).contains(&t))
+                .collect();
+            if !filtered_list.is_empty() {
+                filtered_list
+            } else if let Some(eff_tid) = eff_opt.filter(|&t| !(47378..=47392).contains(&t)) {
+                vec![eff_tid]
+            } else {
+                eve_dogma::resolve_system_wormhole_phenomenon(&ctx.sde, sys_id, None)
+                    .map(|(_, _, _, eff_tid)| vec![eff_tid])
+                    .unwrap_or_default()
+            }
+        };
+        if !eff_tids.is_empty() {
+            let (target_cat_id, is_npc_or_sleeper, ship_type_id_opt) =
+                ctx.db.with_snapshot(|snap| {
+                    snap.items
+                        .get(&ship_id)
+                        .map(|item| {
+                            let cat = ctx
+                                .sde
+                                .types
+                                .get(&item.type_id)
+                                .map(|t| t.category_id)
+                                .unwrap_or(cat_ids::SHIP);
+                            (
+                                cat,
+                                cat == cat_ids::ENTITY
+                                    || (item.owner_id > 0 && item.owner_id < 10_000),
+                                Some(item.type_id),
+                            )
+                        })
+                        .unwrap_or((cat_ids::SHIP, false, None))
+                });
+            if target_cat_id == cat_ids::SHIP && !is_npc_or_sleeper {
+                if let Some(ship_type) = ship_type_id_opt.and_then(|tid| ctx.sde.types.get(&tid)) {
+                    for (&aid, &val) in &ship_type.default_attributes {
+                        attrs.entry(aid).or_insert(val);
+                    }
+                }
+            }
+            for eff_tid in eff_tids {
+                eve_dogma::apply_wormhole_phenomenon_to_attributes(
+                    &ctx.sde,
+                    eff_tid,
+                    target_cat_id,
+                    is_npc_or_sleeper,
+                    attrs,
+                );
+            }
+        }
+    }
+    apply_tactical_module_ship_attributes(ctx, ship_id, attrs);
+}
+
+// ---------------------------------------------------------------------------
+// Upwell Extended-State Control View & Structure Control Release (`#1681` Track 3f)
+// ---------------------------------------------------------------------------
+
+const STRUCT_EXT_STATE_KEY: i64 = -7_700_001;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StructureControlExtView {
+    active_pilot_by_structure: HashMap<i64, i64>,
+    previous_ship_by_structure: HashMap<i64, i64>,
+}
+
+fn load_structure_control_ext_view(snap: &WorldStateSnapshot) -> StructureControlExtView {
+    snap.item_custom_names
+        .get(&STRUCT_EXT_STATE_KEY)
+        .and_then(|raw| serde_json::from_str::<StructureControlExtView>(raw).ok())
+        .unwrap_or_default()
+}
+
+/// Returns the structure ID currently controlled by `char_id` in `snap`, if any.
+pub(crate) fn controlled_structure_for_pilot_in_snap(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+) -> Option<i64> {
+    load_structure_control_ext_view(snap)
+        .active_pilot_by_structure
+        .iter()
+        .find_map(|(&sid, &pid)| (pid == char_id).then_some(sid))
+}
+
+fn controlled_structures_for_pilot_in_snap(snap: &WorldStateSnapshot, char_id: i64) -> Vec<i64> {
+    load_structure_control_ext_view(snap)
+        .active_pilot_by_structure
+        .iter()
+        .filter_map(|(&sid, &pid)| (pid == char_id).then_some(sid))
+        .collect()
+}
+
+fn previous_ship_for_structure_in_snap(snap: &WorldStateSnapshot, structure_id: i64) -> i64 {
+    load_structure_control_ext_view(snap)
+        .previous_ship_by_structure
+        .get(&structure_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn remove_structure_control_from_ext_state(snap: &mut WorldStateSnapshot, structure_id: i64) {
+    let Some(raw) = snap.item_custom_names.get(&STRUCT_EXT_STATE_KEY).cloned() else {
+        return;
+    };
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return;
+    };
+    let sid_key = structure_id.to_string();
+    let mut changed = false;
+    for field in ["active_pilot_by_structure", "previous_ship_by_structure"] {
+        if let Some(map) = obj.get_mut(field).and_then(|v| v.as_object_mut()) {
+            if map.remove(&sid_key).is_some() {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Ok(json) = serde_json::to_string(&root) {
+            snap.item_custom_names.insert(STRUCT_EXT_STATE_KEY, json);
+        }
+    }
+}
+
+pub(crate) fn clear_forced_ship_sync(ctx: &ServerContext, char_id: i64) {
+    let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+    s.forced_session_ship_sync.remove(&char_id);
+}
+
+pub(crate) fn emit_ship_session_change(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    char_id: i64,
+    old_ship: Option<i64>,
+    new_ship: Option<i64>,
+) {
+    let old_py = old_ship
+        .filter(|&s| s > 0)
+        .map(PyRep::Integer)
+        .unwrap_or(PyRep::None);
+    let new_ship_norm = new_ship.filter(|&s| s > 0);
+    let new_py = new_ship_norm.map(PyRep::Integer).unwrap_or(PyRep::None);
+    if session.ship_id != new_ship_norm {
+        session.ship_id = new_ship_norm;
+    }
+    let sess_rep = build_session_state_keyval(session, char_id);
+    let change_rep = PyRep::Dict(vec![(
+        PyRep::String("shipid".into()),
+        PyRep::Tuple(vec![old_py, new_py]),
+    )]);
+    let notif = OnSessionChanged {
+        is_remote: false,
+        session: sess_rep,
+        change: change_rep,
+    };
+    push_typed_session_notification(session, notif.clone());
+    ctx.emit_typed(NotificationTarget::Character(char_id), notif);
+}
+
+pub(crate) fn precheck_saved_in_space_ball(
+    ctx: &ServerContext,
+    explicit_structure_id: Option<i64>,
+    char_id: i64,
+) -> Option<bool> {
+    let query = ctx.db.with_snapshot(|snap| {
+        let ext = load_structure_control_ext_view(snap);
+        let sid = explicit_structure_id.or_else(|| {
+            ext.active_pilot_by_structure
+                .iter()
+                .find_map(|(&s, &p)| (p == char_id).then_some(s))
+        })?;
+        if snap
+            .characters
+            .get(&char_id)
+            .is_none_or(|c| c.structure_id == Some(sid) || c.station_id.is_some())
+        {
+            return None;
+        }
+        let sys_id = snap
+            .structures
+            .get(&sid)
+            .map(|s| s.solar_system_id)
+            .unwrap_or(0);
+        let saved_prev = ext.previous_ship_by_structure.get(&sid).copied().unwrap_or(0);
+        (sys_id > 0 && saved_prev > 0).then_some((sys_id, saved_prev))
+    });
+    query.and_then(|(sys_id, saved_prev)| {
+        ctx.systems
+            .get_handle(sys_id)
+            .map(|h| h.get_ball_position_sync(saved_prev).is_some())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_valid_pilot_fallback_ship(
+    ctx: Option<&ServerContext>,
+    snap: &WorldStateSnapshot,
+    structure_id: i64,
+    sys_id: u32,
+    char_id: i64,
+    is_docked: bool,
+    in_space_ball_alive: Option<bool>,
+    item: &InventoryItemRecord,
+) -> bool {
+    item.owner_id == char_id
+        && item.singleton
+        && item.item_id != structure_id
+        && !snap.structures.contains_key(&item.item_id)
+        && !snap.is_item_locked_in_contract_or_job(item.item_id)
+        && !matches!(item.flag, InventoryFlag::Locked | InventoryFlag::Deliveries)
+        && ctx.map_or(true, |c| {
+            c.sde
+                .types
+                .get(&item.type_id)
+                .is_some_and(|t| t.category_id == cat_ids::SHIP)
+        })
+        && if is_docked {
+            item.location_id == structure_id && item.flag == InventoryFlag::Hangar
+        } else {
+            sys_id > 0 && item.location_id == i64::from(sys_id) && in_space_ball_alive.unwrap_or(true)
+        }
+}
+
+pub(crate) fn find_valid_pilot_fallback_ship_by_prev(
+    ctx: Option<&ServerContext>,
+    snap: &WorldStateSnapshot,
+    saved_prev: i64,
+    structure_id: i64,
+    char_id: i64,
+    in_space_ball_alive: Option<bool>,
+) -> Option<i64> {
+    let sys_id = snap
+        .structures
+        .get(&structure_id)
+        .map(|s| s.solar_system_id)
+        .unwrap_or(0);
+    let is_docked = snap
+        .characters
+        .get(&char_id)
+        .is_none_or(|c| c.structure_id == Some(structure_id) || c.station_id.is_some());
+    if saved_prev > 0
+        && snap.items.get(&saved_prev).is_some_and(|it| {
+            is_valid_pilot_fallback_ship(
+                ctx,
+                snap,
+                structure_id,
+                sys_id,
+                char_id,
+                is_docked,
+                in_space_ball_alive,
+                it,
+            )
+        })
+    {
+        return Some(saved_prev);
+    }
+    if !is_docked {
+        return None;
+    }
+    snap.items
+        .items_in_location(structure_id)
+        .filter(|it| {
+            is_valid_pilot_fallback_ship(
+                ctx,
+                snap,
+                structure_id,
+                sys_id,
+                char_id,
+                true,
+                None,
+                it,
+            )
+        })
+        .min_by_key(|it| (it.type_id == type_ids::CAPSULE, it.item_id))
+        .map(|it| it.item_id)
+}
+
+fn provision_pilot_capsule_in_snap(
+    snap: &mut WorldStateSnapshot,
+    structure_id: i64,
+    char_id: i64,
+) -> i64 {
+    let (sys_id, st_pos) = snap
+        .structures
+        .get(&structure_id)
+        .map(|s| (s.solar_system_id, DVec3::from_array(s.position)))
+        .unwrap_or((0, DVec3::ZERO));
+    let is_docked = snap
+        .characters
+        .get(&char_id)
+        .is_none_or(|c| c.structure_id == Some(structure_id) || c.station_id.is_some());
+    if is_docked {
+        if let Some(cid) = snap
+            .items
+            .items_in_location(structure_id)
+            .filter(|i| {
+                i.owner_id == char_id
+                    && i.type_id == type_ids::CAPSULE
+                    && i.singleton
+                    && i.flag == InventoryFlag::Hangar
+                    && !snap.is_item_locked_in_contract_or_job(i.item_id)
+            })
+            .min_by_key(|i| i.item_id)
+            .map(|i| i.item_id)
+        {
+            return cid;
+        }
+    }
+    snap.next_entity_id += 1;
+    let cid = snap.next_entity_id;
+    let (location_id, flag) = if is_docked {
+        (structure_id, InventoryFlag::Hangar)
+    } else {
+        let pod_pos = st_pos + DVec3::new(150.0, 0.0, 0.0);
+        snap.item_positions.insert(cid, pod_pos.to_array());
+        (i64::from(sys_id), InventoryFlag::None)
+    };
+    snap.insert_item_record(InventoryItemRecord {
+        item_id: cid,
+        type_id: type_ids::CAPSULE,
+        owner_id: char_id,
+        location_id,
+        flag,
+        quantity: 1,
+        singleton: true,
+        version: 1,
+        ..Default::default()
+    });
+    cid
+}
+
+pub(crate) fn ensure_in_space_capsule_ball_spawned(
+    ctx: &ServerContext,
+    sys_id: u32,
+    char_id: i64,
+    ship_id: i64,
+) {
+    if sys_id == 0 || ship_id <= 0 {
+        return;
+    }
+    let pod_info = ctx.db.with_snapshot(|snap| {
+        let ch = snap.characters.get(&char_id)?;
+        let it = snap.items.get(&ship_id)?;
+        if ch.station_id.is_some()
+            || ch.structure_id.is_some()
+            || it.type_id != type_ids::CAPSULE
+            || it.location_id != i64::from(sys_id)
+        {
+            return None;
+        }
+        let pos = snap
+            .item_positions
+            .get(&ship_id)
+            .copied()
+            .map(DVec3::from_array)
+            .unwrap_or(DVec3::ZERO);
+        let all_id = ch
+            .alliance_id
+            .or_else(|| snap.corporations.get(&ch.corporation_id).and_then(|co| co.alliance_id))
+            .unwrap_or(-1);
+        Some((pos, ch.corporation_id, all_id, ch.security_status))
+    });
+    let Some((pos, corp_id, alliance_id, sec_status)) = pod_info else {
+        return;
+    };
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return;
+    };
+    let combat_state = ctx.build_ship_combat_state(char_id, ship_id, type_ids::CAPSULE);
+    if sys_handle.get_ball_position_sync(ship_id).is_none() {
+        let cap_sde = ctx.sde.types.get(&type_ids::CAPSULE);
+        sys_handle.try_spawn_ball_with_meta(
+            Ball {
+                id: ship_id,
+                type_id: type_ids::CAPSULE,
+                position: pos,
+                velocity: DVec3::ZERO,
+                max_velocity: cap_sde
+                    .and_then(|t| t.default_attributes.get(&37).copied())
+                    .unwrap_or(335.0),
+                inertia: cap_sde
+                    .and_then(|t| t.default_attributes.get(&70).copied())
+                    .unwrap_or(0.25),
+                mass: cap_sde.map(|t| t.mass.max(1_000.0)).unwrap_or(16_000.0),
+                radius: cap_sde.map(|t| t.radius.max(15.0)).unwrap_or(15.0),
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            combat_state,
+            SlimItemMeta {
+                group_id: cap_sde.map(|t| t.group_id).unwrap_or(GROUP_CAPSULE),
+                category_id: cat_ids::SHIP,
+                owner_id: char_id,
+                char_id: Some(char_id),
+                corp_id,
+                alliance_id,
+                security_status: sec_status,
+                is_cloaked: false,
+                name: cap_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+pub(crate) fn sync_released_ship_on_session(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    char_id: i64,
+    structure_id: i64,
+    restored_ship: i64,
+) {
+    let old_ship = session.ship_id;
+    clear_forced_ship_sync(ctx, char_id);
+    let relinquished = if restored_ship > 0 {
+        let _ = ctx.execute_session_transition_sync(
+            Some(session),
+            SessionTransitionSpec::for_kind(
+                char_id,
+                TransitionKind::BoardShip {
+                    ship_id: restored_ship,
+                },
+                "structure_control_release",
+            )
+            .with_apply_db(false)
+            .with_emit_on_session_changed(false),
+        );
+        emit_ship_session_change(ctx, session, char_id, old_ship, Some(restored_ship));
+        true
+    } else if session.ship_id == Some(structure_id) {
+        session.ship_id = None;
+        emit_ship_session_change(ctx, session, char_id, old_ship, None);
+        true
+    } else {
+        false
+    };
+    if relinquished {
+        let relinquish_notif = OnRelinquishStructureControl {
+            char_id: None,
+            item_id: None,
+        };
+        push_typed_session_notification(session, relinquish_notif.clone());
+        ctx.emit_typed(NotificationTarget::Character(char_id), relinquish_notif);
+    }
+}
+
+pub(crate) fn disengage_structure_control_in_snap_inner(
+    ctx: Option<&ServerContext>,
+    snap: &mut WorldStateSnapshot,
+    structure_id: i64,
+    char_id: i64,
+    in_space_ball_alive: Option<bool>,
+    on_no_ctx_restore: impl FnOnce(&mut WorldStateSnapshot, i64, i64),
+) -> (u32, i64) {
+    let sys_id = snap
+        .structures
+        .get(&structure_id)
+        .map(|s| s.solar_system_id)
+        .unwrap_or(0);
+    let saved_prev = previous_ship_for_structure_in_snap(snap, structure_id);
+    let existing_active = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.active_ship_id)
+        .filter(|&sid| {
+            sid > 0
+                && sid != structure_id
+                && !snap.structures.contains_key(&sid)
+                && snap.items.get(&sid).is_some_and(|i| {
+                    i.owner_id == char_id
+                        && i.singleton
+                        && !snap.is_item_locked_in_contract_or_job(sid)
+                        && !matches!(i.flag, InventoryFlag::Locked | InventoryFlag::Deliveries)
+                })
+        });
+    let fallback_ship = existing_active
+        .or_else(|| {
+            find_valid_pilot_fallback_ship_by_prev(
+                ctx,
+                snap,
+                saved_prev,
+                structure_id,
+                char_id,
+                in_space_ball_alive,
+            )
+        })
+        .unwrap_or_else(|| provision_pilot_capsule_in_snap(snap, structure_id, char_id));
+    remove_structure_control_from_ext_state(snap, structure_id);
+    let restored = if existing_active.is_none() {
+        if let Some(ctx_ref) = ctx {
+            let _ = apply_character_transition_in_snap(
+                snap,
+                &ctx_ref.sde,
+                char_id,
+                TransitionLocation::KeepCurrent,
+                Some(fallback_ship),
+                false,
+                false,
+            );
+        } else {
+            on_no_ctx_restore(snap, char_id, fallback_ship);
+        }
+        snap.characters
+            .get(&char_id)
+            .map(|c| c.active_ship_id)
+            .unwrap_or(fallback_ship)
+    } else {
+        snap.characters
+            .get(&char_id)
+            .map(|c| c.active_ship_id)
+            .unwrap_or(fallback_ship)
+    };
+    (sys_id, restored)
+}
+
+/// Releases all structure control held by `char_id` (used on logout, disconnect, character switch,
+/// or character login reconciliation) and restores `ch.active_ship_id` to the pilot's previous ship.
+pub fn release_all_structure_control_for_character(
+    ctx: &ServerContext,
+    mut session: Option<&mut SessionState>,
+    char_id: i64,
+) -> Vec<(i64, u32, i64)> {
+    let controlled_ids = ctx
+        .db
+        .with_snapshot(|snap| controlled_structures_for_pilot_in_snap(snap, char_id));
+    let ball_checks: HashMap<i64, Option<bool>> = controlled_ids
+        .into_iter()
+        .map(|sid| (sid, precheck_saved_in_space_ball(ctx, Some(sid), char_id)))
+        .collect();
+    let released: Vec<(i64, u32, i64)> = ctx.db.with_mut_snapshot(|snap| {
+        let controlled = controlled_structures_for_pilot_in_snap(snap, char_id);
+        controlled
+            .into_iter()
+            .map(|sid| {
+                let (sys_id, restored) = disengage_structure_control_in_snap_inner(
+                    Some(ctx),
+                    snap,
+                    sid,
+                    char_id,
+                    ball_checks.get(&sid).copied().flatten(),
+                    |_, _, _| {},
+                );
+                (sid, sys_id, restored)
+            })
+            .collect()
+    });
+    for &(structure_id, sys_id, restored_ship) in &released {
+        ensure_in_space_capsule_ball_spawned(ctx, sys_id, char_id, restored_ship);
+        if let Some(sess) = session.as_deref_mut() {
+            sync_released_ship_on_session(ctx, sess, char_id, structure_id, restored_ship);
+        }
+    }
+    released
+}
+
+#[cfg(test)]
+mod structure_control_ext_state_tests {
+    use super::*;
+
+    #[test]
+    fn controlled_structure_for_pilot_reads_ext_state_safely() {
+        let mut snap = WorldStateSnapshot::default();
+        assert_eq!(controlled_structure_for_pilot_in_snap(&snap, 90_000_001), None);
+
+        snap.item_custom_names
+            .insert(STRUCT_EXT_STATE_KEY, "{not-valid-json".to_owned());
+        assert_eq!(controlled_structure_for_pilot_in_snap(&snap, 90_000_001), None);
+
+        snap.item_custom_names.insert(
+            STRUCT_EXT_STATE_KEY,
+            serde_json::json!({
+                "active_pilot_by_structure": {
+                    "1000000000001": 90_000_001,
+                    "1000000000002": 90_000_002
+                },
+                "descriptions": {
+                    "1000000000001": "Fortizar Alpha"
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            controlled_structure_for_pilot_in_snap(&snap, 90_000_001),
+            Some(1_000_000_000_001)
+        );
+        assert_eq!(
+            controlled_structure_for_pilot_in_snap(&snap, 90_000_002),
+            Some(1_000_000_000_002)
+        );
+        assert_eq!(controlled_structure_for_pilot_in_snap(&snap, 90_000_099), None);
+    }
+
+    #[test]
+    fn remove_structure_control_preserves_other_ext_state_fields() {
+        let mut snap = WorldStateSnapshot::default();
+        let sentinel = "  {  }  ";
+        snap.item_custom_names
+            .insert(STRUCT_EXT_STATE_KEY, sentinel.to_owned());
+        remove_structure_control_from_ext_state(&mut snap, 1_000_000_000_001);
+        assert_eq!(
+            snap.item_custom_names.get(&STRUCT_EXT_STATE_KEY).map(String::as_str),
+            Some(sentinel)
+        );
+
+        snap.item_custom_names.insert(
+            STRUCT_EXT_STATE_KEY,
+            serde_json::json!({
+                "active_pilot_by_structure": {
+                    "1000000000001": 90_000_001,
+                    "1000000000002": 90_000_002
+                },
+                "previous_ship_by_structure": {
+                    "1000000000001": 700_001,
+                    "1000000000002": 700_002
+                },
+                "descriptions": {
+                    "1000000000001": "Keep me intact"
+                },
+                "war_hq_structures": [1_000_000_000_001_i64]
+            })
+            .to_string(),
+        );
+
+        remove_structure_control_from_ext_state(&mut snap, 1_000_000_000_001);
+
+        assert_eq!(controlled_structure_for_pilot_in_snap(&snap, 90_000_001), None);
+        assert_eq!(
+            controlled_structure_for_pilot_in_snap(&snap, 90_000_002),
+            Some(1_000_000_000_002)
+        );
+        assert_eq!(previous_ship_for_structure_in_snap(&snap, 1_000_000_000_001), 0);
+        assert_eq!(previous_ship_for_structure_in_snap(&snap, 1_000_000_000_002), 700_002);
+        let val: serde_json::Value =
+            serde_json::from_str(&snap.item_custom_names[&STRUCT_EXT_STATE_KEY]).unwrap();
+        assert_eq!(val["descriptions"]["1000000000001"], "Keep me intact");
+        assert_eq!(val["war_hq_structures"][0], 1_000_000_000_001_i64);
+    }
 }
