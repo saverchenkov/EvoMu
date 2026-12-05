@@ -3010,10 +3010,37 @@ fn t() {
         live_rep, _, _ = ratchet_checks.scan_workspace_process_globals(
             REPO_ROOT, excluded_crates=set(live_doc["excluded_crates"])
         )
-        self.assertEqual(
-            live_rep["scanned_crates"],
-            ["eve-db", "eve-destiny", "eve-dogma", "eve-machonet", "eve-proto", "eve-sde", "eve-server"],
+        import re as _re
+        import review_lib as _rl
+        cargo_toml = open(os.path.join(REPO_ROOT, "Cargo.toml"), encoding="utf-8").read()
+        members_match = _re.search(r"members\s*=\s*\[([^\]]*)\]", cargo_toml, _re.S)
+        self.assertIsNotNone(members_match, "workspace Cargo.toml must declare members")
+        excluded_crates = set(live_doc["excluded_crates"]) | {_rl.EXTRACTED_SERVER_IT_PACKAGE}
+        expected_crates = sorted(
+            name
+            for name in _re.findall(r'"crates/([^"/]+)"', members_match.group(1))
+            if name not in excluded_crates
+            and os.path.isdir(os.path.join(REPO_ROOT, "crates", name, "src"))
         )
+        self.assertEqual(live_rep["scanned_crates"], expected_crates)
+        core_and_phase1_floor = {
+            "eve-db",
+            "eve-destiny",
+            "eve-dogma",
+            "eve-machonet",
+            "eve-proto",
+            "eve-sde",
+            "eve-server",
+            "eve-esi",
+            "eve-quasar-grpc",
+            "eve-server-bin",
+        }
+        self.assertTrue(
+            core_and_phase1_floor.issubset(set(live_rep["scanned_crates"])),
+            f"missing core/Phase-1 crates: {sorted(core_and_phase1_floor - set(live_rep['scanned_crates']))}",
+        )
+        self.assertNotIn("eve-testkit", live_rep["scanned_crates"])
+        self.assertNotIn("eve-server-it", live_rep["scanned_crates"])
         self.assertFalse(
             any("r6_t1_p1_security_tests_combat" in f[1] for f in live_rep["findings"]),
             "#[cfg(test)] external module files must be skipped",
