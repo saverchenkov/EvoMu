@@ -638,6 +638,11 @@ async fn bf_e1_03_actor_failure_and_invalid_system_return_bridge_rpc_error() {
         .await
         .unwrap();
     ctx.invalidate_ship_fitting(ship_id);
+    // Barrier: drain the non-blocking ApplyFitProjection queued above before arming fault injection.
+    let _ = live_handle
+        .get_ball_snapshot(ship_id)
+        .await
+        .expect("actor barrier after invalidate_ship_fitting");
     let balls_before = live_handle.view().balls.len();
     let next_id_before = ctx.db.with_snapshot(|s| s.next_entity_id);
     let panics_before = live_handle.command_panics.load(Ordering::SeqCst);
@@ -659,9 +664,11 @@ async fn bf_e1_03_actor_failure_and_invalid_system_return_bridge_rpc_error() {
             None,
         )
         .await;
+    let upsert_fail_err = upsert_fail_res
+        .expect_err("missile launch must fail when upsert_in_flight_missile fails");
     assert!(
-        upsert_fail_res.is_err(),
-        "missile launch must fail when upsert_in_flight_missile fails"
+        upsert_fail_err.message.contains("UpsertInFlightMissile"),
+        "injected actor panic must hit UpsertInFlightMissile after spawn_ball_with_combat, got: {upsert_fail_err:?}"
     );
     assert_eq!(
         live_handle.command_panics.load(Ordering::SeqCst),
