@@ -1884,7 +1884,7 @@ pub(in crate::system_actor) fn apply_ball_damage_in_actor(
             .cloned()
             .map(|b| (0.0, false, b))
     } else if let Some((applied, destroyed, ball_opt)) =
-        crate::services::mobile_deployables::handle_ball_damage_in_actor_collecting(
+        super::handle_deployable_ball_damage_via_hook(
             &exec_ctx.actor_st.db_opt,
             &exec_ctx.actor_st.sde_opt,
             exec_ctx.solar_system_id,
@@ -2498,7 +2498,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
     let cycle_actions = exec_ctx.actor_st.pending_cycle_actions.clone();
     for &(target_ball_id, _) in &destroyed_balls {
         if let Some(db) = exec_ctx.actor_st.db_opt.as_ref() {
-            crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
+            super::space_hazard_actor_ops::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
                 exec_ctx.ballpark,
                 db,
                 exec_ctx.solar_system_id,
@@ -2509,7 +2509,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
     }
     let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
     for _ in 0..completed_sim_steps {
-        for bid in crate::services::pve_abyssal_pylons::step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting(
+        for bid in super::space_hazard_actor_ops::step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting(
             exec_ctx.ballpark,
             exec_ctx.actor_st.sde_opt.as_deref(),
             exec_ctx.actor_st.db_opt.as_ref(),
@@ -2521,7 +2521,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
             destroyed_balls.push((bid, None));
             exec_ctx.pending_destroyed_actor.record_one(bid, None);
         }
-        for bid in crate::services::pvp_filament_arena::step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting(
+        for bid in super::space_hazard_actor_ops::step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting(
             exec_ctx.ballpark,
             exec_ctx.actor_st.sde_opt.as_deref(),
             exec_ctx.actor_st.db_opt.as_ref(),
@@ -2534,7 +2534,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
             destroyed_balls.push((bid, None));
             exec_ctx.pending_destroyed_actor.record_one(bid, None);
         }
-        for bid in crate::services::space_navigation_advanced::step_zarzakh_gravity_hazard_with_notifications(
+        for bid in super::space_hazard_actor_ops::step_zarzakh_gravity_hazard_with_notifications(
             exec_ctx.ballpark,
             exec_ctx.actor_st.sde_opt.as_deref(),
             exec_ctx.actor_st.db_opt.as_ref(),
@@ -2559,7 +2559,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
             .unwrap_or(0);
         let _ = &deact_guard;
         let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
-        crate::services::mobile_deployables::step_mobile_deployables_in_actor_collecting(
+        super::deployables_actor_ops::step_mobile_deployables_in_actor_collecting(
             exec_ctx.ballpark,
             &mut exec_ctx.actor_st.active_module_cycles,
             exec_ctx.mechanic_rng,

@@ -1393,6 +1393,68 @@ pub type SystemStepHook =
     Arc<dyn Fn(SolarSystemId, f64, Vec<(BallId, Option<CharacterId>)>) -> SystemStepFuture + Send + Sync>;
 pub(crate) type PostUnlockHookAction = Box<dyn FnOnce() + Send>;
 
+/// World-sim callback handling deployable-specific damage inside `system_actor` (`#1681`, `#1682`).
+pub(crate) type HandleBallDamageInActorCollectingFn = fn(
+    &Option<Arc<eve_db::WorldRepository>>,
+    &Option<Arc<SdeRegistry>>,
+    SolarSystemId,
+    BallId,
+    DamageVector,
+    &mut eve_destiny::Ballpark,
+    u64,
+    Option<(&mut HashMap<BallId, (u64, u64)>, u64)>,
+    &mut super::post_unlock::PostUnlockOps,
+) -> Option<(f64, bool, Option<Ball>)>;
+
+/// World-sim runtime hooks injected into `system_actor` via `SdeRegistry` during
+/// `ServerContext` initialization (`#1681`, `#1682`).
+#[derive(Clone, Copy)]
+pub(crate) struct SystemActorHooks {
+    /// Deployable damage handler invoked before generic ballpark damage application.
+    pub(crate) handle_ball_damage_in_actor_collecting: HandleBallDamageInActorCollectingFn,
+}
+
+/// Registers world-sim `system_actor` hooks onto `sde` during `ServerContext` initialization.
+pub(crate) fn register_system_actor_hooks(sde: &SdeRegistry, hooks: SystemActorHooks) {
+    sde.set_runtime_hook(hooks);
+}
+
+/// Returns the registered [`SystemActorHooks`] for `sde`, if installed.
+pub(crate) fn try_system_actor_hooks(sde: &SdeRegistry) -> Option<Arc<SystemActorHooks>> {
+    sde.get_runtime_hook::<SystemActorHooks>()
+}
+
+/// Invokes the injected deployable ball-damage hook when both `db_opt` and `sde_opt` are present
+/// and [`SystemActorHooks`] has been installed on the [`SdeRegistry`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_deployable_ball_damage_via_hook(
+    db_opt: &Option<Arc<eve_db::WorldRepository>>,
+    sde_opt: &Option<Arc<SdeRegistry>>,
+    solar_system_id: SolarSystemId,
+    ball_id: BallId,
+    damage: DamageVector,
+    ballpark: &mut eve_destiny::Ballpark,
+    now_unix: u64,
+    depot_reinf_shadow: Option<(&mut HashMap<BallId, (u64, u64)>, u64)>,
+    post_unlock: &mut super::post_unlock::PostUnlockOps,
+) -> Option<(f64, bool, Option<Ball>)> {
+    if db_opt.is_none() {
+        return None;
+    }
+    let hooks = sde_opt.as_deref().and_then(try_system_actor_hooks)?;
+    (hooks.handle_ball_damage_in_actor_collecting)(
+        db_opt,
+        sde_opt,
+        solar_system_id,
+        ball_id,
+        damage,
+        ballpark,
+        now_unix,
+        depot_reinf_shadow,
+        post_unlock,
+    )
+}
+
 /// DERIVED: Default active-entity + module-cycle load units per worker node before load-induced Time Dilation engages.
 pub const DEFAULT_NODE_LOAD_TIDI_THRESHOLD: usize = 80;
 

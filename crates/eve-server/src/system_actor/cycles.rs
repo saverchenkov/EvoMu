@@ -365,7 +365,7 @@ pub(crate) fn apply_resolved_weapon_damage(
     }
     let now_unix = db_opt.as_ref().map_or(0, |db| db.clock().now_unix_secs());
     let sys_id = ballpark.solar_system_id;
-    let dmg_res = crate::services::mobile_deployables::handle_ball_damage_in_actor_collecting(
+    let dmg_res = super::handle_deployable_ball_damage_via_hook(
         db_opt,
         sde_opt,
         sys_id,
