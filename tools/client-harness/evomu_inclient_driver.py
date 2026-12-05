@@ -1840,10 +1840,36 @@ def _journey_pve_combat(ctx):
         sm.RemoteSvc("dogmaIM").AddTarget(rat_id)
         _advance_clock(sm, ipc, 6)
         _sleep_ms(150)
-        bp_pve = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
-        balls_pre = getattr(bp_pve, "balls", {}) if bp_pve is not None else {}
-        if balls_pre and rat_id in balls_pre:
-            rat_seen_in_ballpark = True
+
+        def _get_pve_bp():
+            michelle = sm.GetService("michelle")
+            if michelle is None:
+                return None
+            bp_obj = getattr(michelle, "_Michelle__bp", None)
+            if bp_obj is not None:
+                return bp_obj
+            if hasattr(michelle, "GetBallpark"):
+                try:
+                    return michelle.GetBallpark()
+                except Exception:
+                    return None
+            return None
+
+        # Wait for rat_id to materialize in michelle's ballpark BEFORE firing turrets so
+        # a fast 1-volley kill cannot race ahead of delayed AddBalls2 delivery.
+        bp_pve = None
+        for _mat_poll in range(20):
+            bp_pve = _get_pve_bp()
+            balls_pre = getattr(bp_pve, "balls", None) if bp_pve is not None else None
+            if bp_pve is not None and balls_pre is not None and rat_id in balls_pre:
+                rat_seen_in_ballpark = True
+                break
+            _sleep_ms(100)
+        if not rat_seen_in_ballpark:
+            raise RuntimeError(
+                "PvE NPC rat %d never appeared in client ballpark before firing turrets"
+                % (rat_id,)
+            )
         rat_dist = _ball_surface_distance_m(bp_pve, ship_id, rat_id)
         if rat_dist is not None and rat_dist > 4000.0:
             b_pve = _get_beyonce(sm, 30000142)
@@ -1858,52 +1884,36 @@ def _journey_pve_combat(ctx):
             combat_rounds = rnd + 1
             _advance_clock(sm, ipc, 6)
             _sleep_ms(80)
-            bp_pve = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
-            balls_now = getattr(bp_pve, "balls", {}) if bp_pve is not None else {}
-            if balls_now and rat_id in balls_now:
-                if not rat_seen_in_ballpark:
-                    rat_seen_in_ballpark = True
-                    late_dist = _ball_surface_distance_m(bp_pve, ship_id, rat_id)
-                    if late_dist is not None and late_dist > 4000.0:
-                        b_pve = _get_beyonce(sm, 30000142)
-                        b_pve.CmdSetSpeedFraction(1.0)
-                        b_pve.CmdFollowBall(rat_id, 2000.0)
-                        _advance_clock(sm, ipc, 12)
+            bp_pve = _get_pve_bp()
+            if bp_pve is None:
+                # Transient None ballpark must never be misread as rat destruction.
+                continue
+            balls_now = getattr(bp_pve, "balls", None)
+            if balls_now is None:
+                continue
+            if rat_id in balls_now:
                 for gun_id, _slot_flag in fitted_turrets:
                     try:
                         dogma_space.Activate(gun_id, "projectileFired", rat_id)
                     except Exception:
                         pass
-            elif rat_seen_in_ballpark:
+            elif rat_seen_in_ballpark and bp_pve is not None:
                 rat_destroyed = True
                 wreck_id = _find_wreck_in_ballpark(bp_pve, ship_id, rat_id)
                 if wreck_id > 0:
                     break
-            else:
-                # Require observing rat_id in michelle.__bp.balls at least once before
-                # treating absence from balls as destruction (avoids unsynced-ballpark false positives).
-                for gun_id, _slot_flag in fitted_turrets:
-                    try:
-                        dogma_space.Activate(gun_id, "projectileFired", rat_id)
-                    except Exception:
-                        pass
         for gun_id, _slot_flag in fitted_turrets:
             try:
                 dogma_space.Deactivate(gun_id)
             except Exception:
                 pass
-        if not rat_seen_in_ballpark:
-            raise RuntimeError(
-                "PvE NPC rat %d never appeared in client ballpark across %d turret rounds"
-                % (rat_id, combat_rounds)
-            )
         if not rat_destroyed:
             raise RuntimeError("PvE NPC rat %d survived %d turret rounds" % (rat_id, combat_rounds))
         if wreck_id <= 0:
-            bp_pve = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
+            bp_pve = _get_pve_bp()
             wreck_id = _find_wreck_in_ballpark(bp_pve, ship_id, rat_id)
         if wreck_id > 0:
-            bp_pve = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
+            bp_pve = _get_pve_bp()
             wreck_dist = _ball_surface_distance_m(bp_pve, ship_id, wreck_id)
             if wreck_dist is not None and wreck_dist > 2500.0:
                 b_pve = _get_beyonce(sm, 30000142)
@@ -2795,7 +2805,16 @@ def _dock_structure(sm, struct_id, allow_time_control=True, ipc=None, solar_syst
                 if surf_d is not None and surf_d <= 2200.0:
                     break
 
-    _clear_session_timer(sm, ipc=ipc, raise_on_error=False)
+    clear_ok = bool(
+        _clear_session_timer(
+            sm,
+            ipc=ipc,
+            allow_time_control=allow_time_control,
+            raise_on_error=False,
+        )
+    )
+    if not clear_ok:
+        _wait_session_timer_clear(max_wait_sec=12.0)
     try:
         sm.RemoteSvc("structureDocking").Dock(struct_id)
     except Exception as dock_exc:
@@ -2830,7 +2849,16 @@ def _dock_structure(sm, struct_id, allow_time_control=True, ipc=None, solar_syst
             if allow_time_control:
                 _advance_clock(sm, ipc, step_secs)
                 _sleep_sim_ms(150)
-                _clear_session_timer(sm, ipc=ipc, raise_on_error=False)
+                clear_ok = bool(
+                    _clear_session_timer(
+                        sm,
+                        ipc=ipc,
+                        allow_time_control=True,
+                        raise_on_error=False,
+                    )
+                )
+                if not clear_ok:
+                    _wait_session_timer_clear(max_wait_sec=4.0)
             else:
                 _sleep_sim_ms(600)
                 _wait_session_timer_clear(max_wait_sec=4.0)

@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Unit tests for Harness Live Polish Track W7.5 (4 live --workers 3 findings).
+"""Unit tests for live multi-worker harness focus, PvE combat, docking, and ESI polish.
 
 Covers:
 1. macOS Cocoa background guard (`evomu_site.py`): `[NSApp hide:nil]` guarded by
-   `respondsToSelector:` and `NSApplication.setActivationPolicy:` swizzle forcing
-   Accessory (1) over Regular (0) while `order_out` hidden mode is active.
-2. `pve_combat` rat-seen guard (`evomu_inclient_driver.py`): requires observing
-   `rat_id` in `michelle._Michelle__bp.balls` before absence marks `rat_destroyed=True`.
+   `respondsToSelector:` and unified `ctypes.CFUNCTYPE` `NSApplication.setActivationPolicy:`
+   swizzle forcing Accessory (1) over Regular (0) with idempotent `atexit` restoration.
+2. `pve_combat` rat-seen guard (`evomu_inclient_driver.py`): waits for `rat_id` to
+   materialize in `michelle`'s ballpark before firing turrets, ignores transient `None`
+   ballparks mid-fight, and fails cleanly with `/despawn` when never observed.
 3. `planetary` & `structures` docking perimeter recovery (`evomu_inclient_helpers.py`
    and `evomu_inclient_driver.py`): halts undock drift in `planetary`, approaches/warps
-   into docking perimeter and retries on `DockingApproach` / `OutsideDockingPerimeter`
-   for both NPC stations and freshly anchored Upwell structures.
+   into docking perimeter, retries on `DockingApproach` / `OutsideDockingPerimeter`,
+   and honors `allow_time_control` session-timer clear fallbacks.
 4. `esi_external` `?order_type=all` (`evomu_inclient_driver.py`): sends required
    `order_type=all` query parameter to `/latest/markets/10000002/orders`.
 """
 
+import atexit
 import base64
 import builtins
 import ctypes
@@ -147,7 +149,7 @@ class _FakeIPC(object):
         return {"ok": True}
 
 
-class _BaseW75Test(unittest.TestCase):
+class _BaseLivePolishTest(unittest.TestCase):
     def setUp(self):
         self._orig_session = getattr(builtins, "session", None)
         self._orig_sm = getattr(builtins, "sm", None)
@@ -181,9 +183,11 @@ class _BaseW75Test(unittest.TestCase):
         builtins.sm = sm
 
 
-class W75CocoaBackgroundFocusTests(unittest.TestCase):
-    @staticmethod
-    def _make_runtime(responds_to_hide=True, include_set_policy_method=True, orig_policy_imp=None):
+class CocoaBackgroundFocusTests(unittest.TestCase):
+    _POLICY_IMP_TYPE = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)
+
+    @classmethod
+    def _make_runtime(cls, responds_to_hide=True, include_set_policy_method=True, orig_policy_cb=None):
         classes = {
             b"NSApplication": 1001,
             b"NSWindow": 1002,
@@ -209,8 +213,16 @@ class W75CocoaBackgroundFocusTests(unittest.TestCase):
             (1005, b"unhide"): [2014, 8013],
             (1003, b"self"): [2015, 9009],
         }
+        retained_orig_cb = None
+        orig_policy_ptr = 0
         if include_set_policy_method:
-            methods[(1001, b"setActivationPolicy:")] = [2016, orig_policy_imp if orig_policy_imp is not None else 8016]
+            retained_orig_cb = orig_policy_cb if orig_policy_cb is not None else cls._POLICY_IMP_TYPE(
+                lambda _self, _cmd, _policy: True
+            )
+            orig_policy_ptr = ctypes.cast(retained_orig_cb, ctypes.c_void_p).value
+            methods[(1001, b"setActivationPolicy:")] = [2016, orig_policy_ptr]
+
+        set_imp_calls = []
 
         def _sel(name):
             return sel_names.setdefault(name, 3000 + len(sel_names))
@@ -227,6 +239,7 @@ class W75CocoaBackgroundFocusTests(unittest.TestCase):
             return 0
 
         def _set_imp(m_p, new_imp):
+            set_imp_calls.append((m_p, new_imp))
             for info in methods.values():
                 if info[0] == m_p:
                     old = info[1]
@@ -277,15 +290,19 @@ class W75CocoaBackgroundFocusTests(unittest.TestCase):
             "methods": methods,
             "msg_calls": msg_calls,
             "sel_names": sel_names,
+            "set_imp_calls": set_imp_calls,
+            "orig_policy_cb": retained_orig_cb,
+            "orig_policy_ptr": orig_policy_ptr,
         }
 
     def test_apply_darwin_background_cocoa_state_calls_hide_when_responds_and_skips_when_unsupported(self):
         # Positive: respondsToSelector:@selector(hide:) == True -> invokes [NSApp hide:nil]
-        site_yes = _load_isolated_evomu_site("evomu_site_w75_hide_yes")
+        site_yes = _load_isolated_evomu_site("evomu_site_focus_hide_yes")
         rt_yes = self._make_runtime(responds_to_hide=True)
+        registered_exit = []
         with mock.patch.object(site_yes.sys, "platform", "darwin"), mock.patch.dict(
             os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
-        ):
+        ), mock.patch.object(atexit, "register", side_effect=registered_exit.append):
             self.assertTrue(
                 site_yes._install_darwin_background_cocoa_guard(
                     libobjc=rt_yes["libobjc"],
@@ -307,11 +324,11 @@ class W75CocoaBackgroundFocusTests(unittest.TestCase):
         )
 
         # Negative: respondsToSelector:@selector(hide:) == False -> skips hide: cleanly
-        site_no = _load_isolated_evomu_site("evomu_site_w75_hide_no")
+        site_no = _load_isolated_evomu_site("evomu_site_focus_hide_no")
         rt_no = self._make_runtime(responds_to_hide=False)
         with mock.patch.object(site_no.sys, "platform", "darwin"), mock.patch.dict(
             os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
-        ):
+        ), mock.patch.object(atexit, "register", side_effect=registered_exit.append):
             self.assertTrue(
                 site_no._install_darwin_background_cocoa_guard(
                     libobjc=rt_no["libobjc"],
@@ -327,18 +344,25 @@ class W75CocoaBackgroundFocusTests(unittest.TestCase):
         self.assertIn((4001, b"deactivate", (), None), calls_no)
         self.assertIn((5001, b"orderOut:", (None,), None), calls_no)
 
-    def test_set_activation_policy_swizzle_forces_accessory_when_order_out_active(self):
+    def test_set_activation_policy_cfunctype_swizzle_forces_accessory_and_restores_on_atexit(self):
         forwarded_policies = []
+        orig_ret = [True]
 
-        def _orig_policy_imp(self_ptr, cmd_sel, policy):
-            forwarded_policies.append((self_ptr, cmd_sel, policy))
-            return True
+        def _orig_policy_py(self_ptr, cmd_sel, policy):
+            forwarded_policies.append((int(self_ptr), int(cmd_sel), int(policy)))
+            return bool(orig_ret[0])
 
-        site_sw = _load_isolated_evomu_site("evomu_site_w75_policy_swizzle")
-        rt = self._make_runtime(responds_to_hide=True, include_set_policy_method=True, orig_policy_imp=_orig_policy_imp)
+        orig_cb = self._POLICY_IMP_TYPE(_orig_policy_py)
+        site_sw = _load_isolated_evomu_site("evomu_site_focus_policy_swizzle")
+        rt = self._make_runtime(
+            responds_to_hide=True,
+            include_set_policy_method=True,
+            orig_policy_cb=orig_cb,
+        )
+        registered_exit = []
         with mock.patch.object(site_sw.sys, "platform", "darwin"), mock.patch.dict(
             os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
-        ):
+        ), mock.patch.object(atexit, "register", side_effect=registered_exit.append):
             self.assertTrue(
                 site_sw._install_darwin_background_cocoa_guard(
                     libobjc=rt["libobjc"],
@@ -347,35 +371,62 @@ class W75CocoaBackgroundFocusTests(unittest.TestCase):
                     libsystem=rt["libsystem"],
                 )
             )
-            swizzled_imp = rt["methods"][(1001, b"setActivationPolicy:")][1]
-            self.assertTrue(callable(swizzled_imp))
-            self.assertIsNot(swizzled_imp, _orig_policy_imp)
-            self.assertIn(swizzled_imp, site_sw._BG_COCOA_RETAINED_REFS)
+            swizzled_ptr = rt["methods"][(1001, b"setActivationPolicy:")][1]
+            self.assertIsInstance(swizzled_ptr, int)
+            self.assertNotEqual(swizzled_ptr, 0)
+            self.assertNotEqual(swizzled_ptr, rt["orig_policy_ptr"])
+            # Real CFUNCTYPE trampoline is retained in _BG_COCOA_RETAINED_REFS against GC.
+            retained_ptrs = [
+                ctypes.cast(ref, ctypes.c_void_p).value
+                for ref in site_sw._BG_COCOA_RETAINED_REFS
+                if isinstance(ref, ctypes._CFuncPtr)
+            ]
+            self.assertIn(swizzled_ptr, retained_ptrs)
 
-            # Attempting Regular (0) or invalid (-1) is coerced to Accessory (1)
-            self.assertTrue(swizzled_imp(4001, 999, 0))
-            self.assertTrue(swizzled_imp(4001, 999, -1))
-            # Accessory (1) and Prohibited (2) pass through intact
-            self.assertTrue(swizzled_imp(4001, 999, 1))
-            self.assertTrue(swizzled_imp(4001, 999, 2))
+            # Execute the REAL ctypes.CFUNCTYPE C-ABI trampoline directly!
+            swizzled_fn = self._POLICY_IMP_TYPE(swizzled_ptr)
+            res_reg = swizzled_fn(4001, 999, 0)
+            res_neg = swizzled_fn(4001, 999, -1)
+            res_acc = swizzled_fn(4001, 999, 1)
+            res_proh = swizzled_fn(4001, 999, 2)
+            for res in (res_reg, res_neg, res_acc, res_proh):
+                self.assertIs(res, True)
+
+            # Underlying IMP returning NO (False) propagates strictly as bool False.
+            orig_ret[0] = False
+            res_false = swizzled_fn(4001, 999, 0)
+            self.assertIs(res_false, False)
+            orig_ret[0] = True
 
         self.assertEqual(
             forwarded_policies,
-            [(4001, 999, 1), (4001, 999, 1), (4001, 999, 1), (4001, 999, 2)],
+            [(4001, 999, 1), (4001, 999, 1), (4001, 999, 1), (4001, 999, 2), (4001, 999, 1)],
         )
 
-        # When EVOMU_BACKGROUND_MODE is unset, Regular (0) is allowed through unchanged
+        # When EVOMU_BACKGROUND_MODE is unset, Regular (0) passes through unchanged.
         forwarded_policies.clear()
         with mock.patch.object(site_sw.sys, "platform", "darwin"), mock.patch.dict(os.environ, {}, clear=True):
-            self.assertTrue(swizzled_imp(4001, 999, 0))
+            self.assertIs(swizzled_fn(4001, 999, 0), True)
         self.assertEqual(forwarded_policies, [(4001, 999, 0)])
 
-        # Missing setActivationPolicy: method on NSApplication must not fail guard installation
-        site_missing = _load_isolated_evomu_site("evomu_site_w75_policy_missing")
+        # Verify atexit restoration callback restores orig_policy_ptr once and is idempotent.
+        self.assertEqual(len(registered_exit), 1)
+        restore_cb = registered_exit[0]
+        set_imp_count_before = len(rt["set_imp_calls"])
+        self.assertTrue(restore_cb())
+        self.assertEqual(rt["methods"][(1001, b"setActivationPolicy:")][1], rt["orig_policy_ptr"])
+        self.assertEqual(len(rt["set_imp_calls"]), set_imp_count_before + 1)
+        # Second invocation must be a safe idempotent no-op.
+        self.assertFalse(restore_cb())
+        self.assertEqual(len(rt["set_imp_calls"]), set_imp_count_before + 1)
+
+        # Missing setActivationPolicy: method on NSApplication must not fail guard installation.
+        site_missing = _load_isolated_evomu_site("evomu_site_focus_policy_missing")
         rt_missing = self._make_runtime(include_set_policy_method=False)
+        missing_exit = []
         with mock.patch.object(site_missing.sys, "platform", "darwin"), mock.patch.dict(
             os.environ, {"EVOMU_BACKGROUND_MODE": "order_out"}
-        ):
+        ), mock.patch.object(atexit, "register", side_effect=missing_exit.append):
             self.assertTrue(
                 site_missing._install_darwin_background_cocoa_guard(
                     libobjc=rt_missing["libobjc"],
@@ -384,25 +435,47 @@ class W75CocoaBackgroundFocusTests(unittest.TestCase):
                     libsystem=rt_missing["libsystem"],
                 )
             )
+        self.assertEqual(missing_exit, [])
 
 
-class W75PveCombatRatSeenGuardTests(_BaseW75Test):
+class PveCombatRatSeenGuardTests(_BaseLivePolishTest):
     def _run_pve_scenario(self, mode, slash_out=None):
-        """mode in ('delayed_then_killed', 'never_seen', 'seen_at_spawn_one_volley')"""
+        """mode in ('delayed_addballs2_one_volley', 'transient_none_bp_midfight', 'never_seen')"""
         sess = _FakeSession(ship_id=100001, station_id=60003760, sys_id=30000142)
         ipc = _FakeIPC()
         bp = _FakeBallpark(100001, ship_pos=(0.0, 0.0, 0.0))
-        michelle = types.SimpleNamespace(_Michelle__bp=bp)
         rat_id = 778001
         wreck_id = 778002
         slash_log = slash_out if slash_out is not None else []
         bal = [1000000.0]
+        mat_reads = [0]
         combat_ticks = [0]
+        activated_events = []
+        rat_materialized = [False]
         next_id = [6100]
         items = {
             778099: {"itemID": 778099, "typeID": 15331, "quantity": 1, "locationID": wreck_id, "flagID": 0},
         }
         bounty_ready = [False]
+
+        class _DynamicMichelle(object):
+            @property
+            def _Michelle__bp(self):
+                if mode == "delayed_addballs2_one_volley":
+                    mat_reads[0] += 1
+                    # Delayed AddBalls2: rat_id absent on polls #1 & #2, materializes on poll #3.
+                    if mat_reads[0] == 3 and not rat_materialized[0]:
+                        rat_materialized[0] = True
+                        bp.add_entity(rat_id, (1500.0, 0.0, 0.0), category_id=11, group_id=615, type_id=16997)
+                    return bp
+                if mode == "transient_none_bp_midfight":
+                    # On combat round 1 (combat_ticks == 2), return transient None ballpark!
+                    if combat_ticks[0] == 2:
+                        return None
+                    return bp
+                return bp
+
+        michelle = _DynamicMichelle()
 
         def fake_slash(_sm, cmd, **_kw):
             slash_log.append(cmd)
@@ -419,7 +492,8 @@ class W75PveCombatRatSeenGuardTests(_BaseW75Test):
                 }
                 return {"itemID": iid}
             if cmd == "/spawnnpc 16997":
-                if mode == "seen_at_spawn_one_volley":
+                if mode == "transient_none_bp_midfight":
+                    rat_materialized[0] = True
                     bp.add_entity(rat_id, (1500.0, 0.0, 0.0), category_id=11, group_id=615, type_id=16997)
                 elif mode == "never_seen":
                     # Even if an unrelated wreck ball exists, rat_id itself never materializes.
@@ -427,21 +501,23 @@ class W75PveCombatRatSeenGuardTests(_BaseW75Test):
                 return {"npcID": rat_id}
             return {"ok": True}
 
+        def fake_activate(gun_id, eff, tgt):
+            activated_events.append((gun_id, eff, tgt, rat_materialized[0], rat_id in bp.balls))
+            return True
+
         def fake_advance(_sm, _ipc, secs):
             if secs == 6:
                 combat_ticks[0] += 1
-                if mode == "delayed_then_killed":
-                    # Tick 1 = post-AddTarget pre-loop; Tick 2 = combat poll 1 (still absent!);
-                    # Tick 3 = combat poll 2 (rat materializes!); Tick 4 = combat poll 3 (rat destroyed + wreck).
-                    if combat_ticks[0] == 3:
-                        bp.add_entity(rat_id, (1500.0, 0.0, 0.0), category_id=11, group_id=615, type_id=16997)
-                    elif combat_ticks[0] == 4:
+                if mode == "delayed_addballs2_one_volley":
+                    # Tick 1 = post-AddTarget; Tick 2 = combat round 1 -> 1-volley kill!
+                    if combat_ticks[0] == 2:
                         bp.remove_entity(rat_id)
                         bp.add_entity(wreck_id, (1500.0, 0.0, 0.0), category_id=2, group_id=186, type_id=26573)
                         bounty_ready[0] = True
-                elif mode == "seen_at_spawn_one_volley":
-                    # Tick 1 = post-AddTarget pre-loop (rat already present); Tick 2 = poll 1 kills rat in 1 volley.
-                    if combat_ticks[0] == 2:
+                elif mode == "transient_none_bp_midfight":
+                    # Tick 1 = post-AddTarget; Tick 2 = round 1 (bp=None!); Tick 3 = round 2 (rat alive);
+                    # Tick 4 = round 3 (rat killed + wreck).
+                    if combat_ticks[0] == 4:
                         bp.remove_entity(rat_id)
                         bp.add_entity(wreck_id, (1500.0, 0.0, 0.0), category_id=2, group_id=186, type_id=26573)
                         bounty_ready[0] = True
@@ -475,7 +551,7 @@ class W75PveCombatRatSeenGuardTests(_BaseW75Test):
                         types.SimpleNamespace(
                             SetModuleOnline=lambda *_x: True,
                             TakeModuleOffline=lambda *_x: True,
-                            Activate=lambda *_x: True,
+                            Activate=fake_activate,
                             Deactivate=lambda *_x: True,
                         ),
                         None,
@@ -500,25 +576,29 @@ class W75PveCombatRatSeenGuardTests(_BaseW75Test):
             ),
         ), mock.patch.object(drv, "_advance_clock", side_effect=fake_advance):
             res = drv._journey_pve_combat({"sm": sm, "ipc": ipc, "primary_ship_id": 100001})
-        return res, slash_log
+        return res, slash_log, activated_events
 
-    def test_pve_combat_requires_rat_seen_before_destroyed_and_fails_cleanly_if_never_seen(self):
-        # Positive 1: rat absent on poll 1 does NOT set rat_destroyed=True; seen on poll 2, destroyed on poll 3.
-        (passed, metrics), slashes = self._run_pve_scenario("delayed_then_killed")
+    def test_pve_combat_waits_for_rat_materialization_handles_transient_none_bp_and_despawns_if_never_seen(self):
+        # (a) Delayed AddBalls2 (rat appears on poll #3) followed by 1-volley kill -> PASSES cleanly;
+        # turrets MUST NOT be activated before rat_id materializes in balls!
+        (passed, metrics), slashes, acts = self._run_pve_scenario("delayed_addballs2_one_volley")
         self.assertTrue(passed, msg="metrics=%r" % (metrics,))
         self.assertTrue(metrics["rat_seen_in_ballpark"])
         self.assertTrue(metrics["rat_destroyed"])
-        self.assertEqual(metrics["combat_rounds"], 3)
+        self.assertEqual(metrics["combat_rounds"], 1)
+        self.assertGreaterEqual(len(acts), 1)
+        self.assertTrue(all(ev[3] and ev[4] for ev in acts), msg="Turret fired before rat seen: %r" % (acts,))
         self.assertFalse(any(c.startswith("/despawn") for c in slashes))
 
-        # Positive 2: rat seen right after spawn and destroyed on poll 1 still succeeds in 1 round.
-        (p_fast, m_fast), _ = self._run_pve_scenario("seen_at_spawn_one_volley")
-        self.assertTrue(p_fast, msg="metrics=%r" % (m_fast,))
-        self.assertTrue(m_fast["rat_seen_in_ballpark"])
-        self.assertTrue(m_fast["rat_destroyed"])
-        self.assertEqual(m_fast["combat_rounds"], 1)
+        # (b) Transient bp_pve = None on round 1 must NOT falsely mark rat_destroyed=True.
+        (p_none, m_none), slashes_none, _ = self._run_pve_scenario("transient_none_bp_midfight")
+        self.assertTrue(p_none, msg="metrics=%r" % (m_none,))
+        self.assertTrue(m_none["rat_seen_in_ballpark"])
+        self.assertTrue(m_none["rat_destroyed"])
+        self.assertEqual(m_none["combat_rounds"], 3)
+        self.assertFalse(any(c.startswith("/despawn") for c in slashes_none))
 
-        # Negative: rat never appears in client ballpark -> fails cleanly and despawns server NPC.
+        # (c) Rat never materializes -> fails cleanly BEFORE firing turrets and despawns server NPC.
         never_slashes = []
         with self.assertRaises(RuntimeError) as ctx_err:
             self._run_pve_scenario("never_seen", slash_out=never_slashes)
@@ -526,7 +606,7 @@ class W75PveCombatRatSeenGuardTests(_BaseW75Test):
         self.assertIn("/despawn 778001", never_slashes)
 
 
-class W75DockingPerimeterRecoveryTests(_BaseW75Test):
+class DockingPerimeterRecoveryTests(_BaseLivePolishTest):
     def test_planetary_halts_undock_drift_and_recovers_from_slow_hauler_docking_approach(self):
         sess = _FakeSession(ship_id=100001, station_id=60003760, sys_id=30000142)
         ipc = _FakeIPC()
@@ -537,6 +617,7 @@ class W75DockingPerimeterRecoveryTests(_BaseW75Test):
         michelle = types.SimpleNamespace(GetBallpark=lambda: bp)
         events = []
         dock_calls = [0]
+        dock_approach_errors = [0]
 
         class _FakeBeyonce(object):
             def CmdStop(self):
@@ -561,8 +642,11 @@ class W75DockingPerimeterRecoveryTests(_BaseW75Test):
         def fake_station_dock(st_id):
             dock_calls[0] += 1
             dist = bp.GetSurfaceDist(hauler_id, st_id)
-            if dist > 2500.0:
-                raise RuntimeError("UserError('DockingApproach', {'dist': %.1f})" % dist)
+            # Trigger an explicit DockingApproach on the first Dock attempt (e.g. server perimeter mismatch)
+            # so retry-loop recovery inside _dock_station is genuinely exercised during planetary!
+            if dock_calls[0] == 1 or dist > 2500.0:
+                dock_approach_errors[0] += 1
+                raise RuntimeError("UserError('DockingApproach', {'dist': %.1f})" % max(dist, 4200.0))
             sess.stationid = st_id
             sess.solarsystemid = None
             return True
@@ -617,7 +701,8 @@ class W75DockingPerimeterRecoveryTests(_BaseW75Test):
         self.assertIn(("CmdFollowBall", 60003760, 0.0), events)
         # Adaptive step sizing used 90s steps when >20 km away so Charon cleared 25 km without exhausting retries.
         self.assertIn(("AdvanceClock", 90), events)
-        self.assertGreaterEqual(dock_calls[0], 1)
+        self.assertEqual(dock_approach_errors[0], 1)
+        self.assertGreaterEqual(dock_calls[0], 2)
 
     def test_structures_recovers_from_docking_approach_after_anchor_and_warps_if_far(self):
         # Case A: Full _journey_structures where anchored Astrahus spawns 35 km surface distance away
@@ -786,7 +871,30 @@ class W75DockingPerimeterRecoveryTests(_BaseW75Test):
         self.assertEqual(warps, [struct_id])
         self.assertEqual(sess_w.structureid, struct_id)
 
-        # Case D (negative): Non-perimeter error propagates immediately without retry.
+        # Case D: allow_time_control=False forwards flag to _clear_session_timer and falls back to _wait_session_timer_clear.
+        sess_tc = _FakeSession(ship_id=100001, station_id=None, sys_id=30000144)
+        clear_kwargs = []
+        wait_timer_calls = []
+        sm_tc = _FakeSM(
+            {"structureDocking": types.SimpleNamespace(Dock=lambda sid: setattr(sess_tc, "structureid", sid))}
+        )
+        self._install_env(sess_tc, sm_tc)
+        with mock.patch.object(
+            drv,
+            "_clear_session_timer",
+            lambda *_a, **kw: clear_kwargs.append(kw) or False,
+        ), mock.patch.object(
+            drv,
+            "_wait_session_timer_clear",
+            lambda **kw: wait_timer_calls.append(kw),
+        ), mock.patch.object(drv, "_wait_session_attr", lambda *_a, **_kw: True):
+            drv._dock_structure(sm_tc, struct_id, allow_time_control=False, ipc=ipc, solar_system_id=30000144)
+        self.assertEqual(len(clear_kwargs), 1)
+        self.assertIs(clear_kwargs[0].get("allow_time_control"), False)
+        self.assertEqual(len(wait_timer_calls), 1)
+        self.assertEqual(sess_tc.structureid, struct_id)
+
+        # Case E (negative): Non-perimeter error propagates immediately without retry.
         sess_err = _FakeSession(ship_id=100001, station_id=None, sys_id=30000144)
         err_calls = [0]
 
@@ -803,12 +911,12 @@ class W75DockingPerimeterRecoveryTests(_BaseW75Test):
         self.assertEqual(err_calls[0], 1)
 
 
-class W75EsiExternalOrderTypeTests(_BaseW75Test):
+class EsiExternalOrderTypeTests(_BaseLivePolishTest):
     def test_esi_external_requests_order_type_all_and_fails_if_endpoint_returns_400(self):
         sess = _FakeSession(corp_id=1000167)
         self._install_env(sess, _FakeSM())
         seen_get_paths = []
-        valid_token = "w75_test_jwt_token"
+        valid_token = "live_polish_test_jwt_token"
         pkce_codes = {}
         state = {"force_orders_400": False}
 
@@ -829,7 +937,7 @@ class W75EsiExternalOrderTypeTests(_BaseW75Test):
                 raw = self.rfile.read(ln).decode("utf-8")
                 form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
                 if self.path == "/v2/oauth/authorize":
-                    code = "code_w75"
+                    code = "code_live_polish"
                     pkce_codes[code] = form.get("code_challenge", "")
                     self.send_response(302)
                     self.send_header("Location", "eveauth-evomu://callback?code=%s" % code)

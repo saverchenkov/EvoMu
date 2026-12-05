@@ -2442,7 +2442,7 @@ class PythonRuntimeSyntaxCompatibilityTests(unittest.TestCase):
             "test_journey_depth.py",
             "test_evomu_inclient_driver_journeys.py",
             "test_run_journeys_isolation.py",
-            "test_w75_live_polish.py",
+            "test_focus_and_live_polish.py",
         ):
             self._assert_py39_safe(fname)
 

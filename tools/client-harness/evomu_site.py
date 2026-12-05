@@ -3691,47 +3691,60 @@ def _install_darwin_background_cocoa_guard(
                     _set_imp(nsrunapp_cls, run_sel, noop_imp)
 
         policy_swizzle_refs = []
+        policy_restore_fn = None
         try:
             policy_method = class_get_inst_m(nsapp_cls, sel_reg(b"setActivationPolicy:"))
             orig_policy_imp = method_get_imp(policy_method) if policy_method else None
             if policy_method and orig_policy_imp:
-                if msg_factory is None:
-                    policy_imp_type = ctypes.CFUNCTYPE(
-                        ctypes.c_bool,
-                        ctypes.c_void_p,
-                        ctypes.c_void_p,
-                        ctypes.c_long,
-                    )
-                    orig_policy_fn = policy_imp_type(orig_policy_imp)
+                policy_imp_type = ctypes.CFUNCTYPE(
+                    ctypes.c_bool,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_long,
+                )
+                orig_policy_fn = policy_imp_type(orig_policy_imp)
 
-                    def _guarded_set_activation_policy(self_ptr, cmd_sel, policy):
-                        eff_policy = _coerce_darwin_background_activation_policy(policy)
+                def _guarded_set_activation_policy(self_ptr, cmd_sel, policy):
+                    eff_policy = _coerce_darwin_background_activation_policy(policy)
+                    try:
+                        return bool(orig_policy_fn(self_ptr, cmd_sel, eff_policy))
+                    except Exception:
+                        return False
+
+                policy_cb = policy_imp_type(_guarded_set_activation_policy)
+                policy_cb_ptr = ctypes.cast(policy_cb, ctypes.c_void_p).value
+                if policy_cb_ptr:
+                    restored = [False]
+
+                    def _restore_activation_policy_imp():
+                        with _GUARD_LOCK:
+                            if restored[0]:
+                                return False
+                            restored[0] = True
                         try:
-                            return bool(orig_policy_fn(self_ptr, cmd_sel, eff_policy))
+                            method_set_imp(policy_method, orig_policy_imp)
+                            return True
                         except Exception:
                             return False
 
-                    policy_cb = policy_imp_type(_guarded_set_activation_policy)
-                    policy_cb_ptr = ctypes.cast(policy_cb, ctypes.c_void_p).value
-                    if policy_cb_ptr:
-                        refs = [policy_imp_type, orig_policy_fn, _guarded_set_activation_policy, policy_cb]
-                        with _GUARD_LOCK:
-                            _BG_COCOA_RETAINED_REFS.extend(refs)
-                        policy_swizzle_refs.extend(refs)
-                        method_set_imp(policy_method, policy_cb_ptr)
-                else:
-                    orig_policy_fn = orig_policy_imp if callable(orig_policy_imp) else None
-
-                    def _guarded_set_activation_policy(self_ptr, cmd_sel, policy):
-                        eff_policy = _coerce_darwin_background_activation_policy(policy)
-                        if orig_policy_fn is not None:
-                            return bool(orig_policy_fn(self_ptr, cmd_sel, eff_policy))
-                        return eff_policy
-
+                    refs = [
+                        policy_imp_type,
+                        orig_policy_fn,
+                        _guarded_set_activation_policy,
+                        policy_cb,
+                        _restore_activation_policy_imp,
+                    ]
                     with _GUARD_LOCK:
-                        _BG_COCOA_RETAINED_REFS.append(_guarded_set_activation_policy)
-                    policy_swizzle_refs.append(_guarded_set_activation_policy)
-                    method_set_imp(policy_method, _guarded_set_activation_policy)
+                        _BG_COCOA_RETAINED_REFS.extend(refs)
+                    policy_swizzle_refs.extend(refs)
+                    method_set_imp(policy_method, policy_cb_ptr)
+                    policy_restore_fn = _restore_activation_policy_imp
+                    try:
+                        import atexit
+
+                        atexit.register(_restore_activation_policy_imp)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -3760,6 +3773,7 @@ def _install_darwin_background_cocoa_guard(
             "pool_push": pool_push,
             "pool_pop": pool_pop,
             "policy_swizzle_refs": policy_swizzle_refs,
+            "policy_restore_fn": policy_restore_fn,
         }
         success = True
         return True
