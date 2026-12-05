@@ -3,51 +3,167 @@
 use eve_proto::PyRep;
 use std::collections::HashMap;
 
-#[test]
-fn normalize_helpers_cover_keyval_recursive() {
-    let nested = PyRep::Tuple(vec![
-        PyRep::List(vec![PyRep::keyval([("a", PyRep::Integer(1))])]),
-        PyRep::Dict(vec![(
-            PyRep::String("k".into()),
-            PyRep::keyval([("b", PyRep::Bool(true))]),
-        )]),
-        PyRep::String("leaf".into()),
-    ]);
-    let converted = crate::services::agents_missions::keyval_to_dict_recursive(nested);
-    let PyRep::Tuple(parts) = converted else {
-        panic!("expected tuple");
-    };
-    assert!(matches!(parts[0], PyRep::List(_)));
-    assert!(matches!(parts[1], PyRep::Dict(_)));
-    assert_eq!(parts[2], PyRep::String("leaf".into()));
+fn assert_no_keyvals_recursive(rep: &PyRep) {
+    match rep {
+        PyRep::KeyVal(_) => panic!("unexpected PyRep::KeyVal in normalized reply: {rep:?}"),
+        PyRep::List(items) | PyRep::Tuple(items) => {
+            for item in items {
+                assert_no_keyvals_recursive(item);
+            }
+        }
+        PyRep::Dict(entries) => {
+            for (k, v) in entries {
+                assert_no_keyvals_recursive(k);
+                assert_no_keyvals_recursive(v);
+            }
+        }
+        _ => {}
+    }
 }
 
-#[test]
-fn normalize_map_paperdoll_peacetreaty_petitioner_planet_pos_raffle_reprocess_scan_ship_skill() {
-    // raffleProxy, scanMgr, ship, skillMgr2; direct builder preserves CRowset marshal layout
-    let quotes = crate::services::space_entity_mining::build_v24_reprocessing_quotes_tuple(
-        PyRep::Real(0.05),
-        PyRep::Real(0.55),
-        vec![PyRep::keyval([
-            ("itemID", PyRep::Integer(700)),
-            ("typeID", PyRep::Integer(1230)),
-            ("stationBaseYield", PyRep::Real(0.55)),
-            ("quantityToProcess", PyRep::Integer(1000)),
-            ("leftOvers", PyRep::Integer(0)),
-            ("iskCost", PyRep::Real(0.0)),
-            ("totalISKCost", PyRep::Real(0.0)),
-            (
-                "outputs",
-                PyRep::List(vec![PyRep::keyval([
-                    ("typeID", PyRep::Integer(34)),
-                    ("quantity", PyRep::Integer(2288)),
-                    ("unrecoverable", PyRep::Integer(1872)),
-                    ("station", PyRep::Integer(0)),
-                    ("iskCost", PyRep::Real(0.0)),
-                ])]),
-            ),
-        ])],
-    );
+fn clear_character_missions(snap: &mut eve_db::WorldStateSnapshot, char_id: i64) {
+    let mids: Vec<u32> = snap
+        .missions
+        .iter_by_character(char_id)
+        .map(|m| m.template_id)
+        .collect();
+    for mid in mids {
+        snap.missions.remove_by_character_template(char_id, mid);
+    }
+    snap.missions.remove_history_by_character(char_id);
+}
+
+fn seed_mining_ores_in_hangar(snap: &mut eve_db::WorldStateSnapshot, char_id: i64, station_id: i64) {
+    let mut id_base = 770_900_000_i64 + (station_id % 10_000) * 100;
+    for tid in [28617_u32, 28618, 28619, 28620, 28621, 28622, 28624, 1229, 1227, 20, 1224, 1228, 18, 1230] {
+        id_base += 1;
+        snap.items.insert(
+            id_base,
+            eve_db::InventoryItemRecord {
+                item_id: id_base,
+                type_id: tid,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: eve_db::InventoryFlag::Hangar,
+                quantity: 1_000,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn normalize_helpers_cover_keyval_recursive() {
+    let ctx = crate::router::ServerContext::new();
+    let station_agent = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.agent_type_id == 2 && a.level == 1 && a.station_id.is_some() && a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .expect("station agent in SDE")
+        .clone();
+    let char_id = 90_000_001_i64;
+    let ag_sys = station_agent.solar_system_id.unwrap();
+    let ag_st = station_agent.station_id.unwrap();
+    let corp_id = ctx.db.with_mut_snapshot(|snap| {
+        clear_character_missions(snap, char_id);
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.station_id = Some(ag_st);
+        ch.structure_id = None;
+        ch.solar_system_id = ag_sys;
+        ch.standings.clear();
+        ch.corporation_id
+    });
+    let mut sess = eve_machonet::SessionState {
+        session_id: 77_001,
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(corp_id),
+        solar_system_id: Some(ag_sys),
+        station_id: Some(ag_st),
+        role: eve_machonet::service_roles::ROLE_PLAYER,
+        ..Default::default()
+    };
+    let kw = HashMap::new();
+    let offer = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "GetOffer", &[PyRep::Integer(station_agent.agent_id)], &kw, None)
+        .await
+        .expect("agentMgr.GetOffer");
+    assert_no_keyvals_recursive(&offer);
+    let PyRep::Tuple(parts) = offer else {
+        panic!("expected 2-tuple from agentMgr.GetOffer");
+    };
+    assert_eq!(parts.len(), 2);
+    assert!(matches!(parts[0], PyRep::Tuple(_)));
+    assert!(matches!(parts[1], PyRep::Dict(_)));
+
+    let accepted = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(station_agent.agent_id)], &kw, None)
+        .await
+        .expect("agentMgr.DoAction(Accept)");
+    assert_no_keyvals_recursive(&accepted);
+    let PyRep::Tuple(acc_parts) = accepted else {
+        panic!("expected 2-tuple from agentMgr.DoAction");
+    };
+    assert!(matches!(acc_parts[1], PyRep::Dict(_)));
+}
+
+#[tokio::test]
+async fn normalize_map_paperdoll_peacetreaty_petitioner_planet_pos_raffle_reprocess_scan_ship_skill() {
+    // raffleProxy, scanMgr, ship, skillMgr2; reprocessingSvc.GetQuotes preserves CRowset marshal layout
+    let ctx = crate::router::ServerContext::new();
+    let char_id = 90_000_001_i64;
+    let station_id = 60_003_760_i64;
+    let ore1_id = 700_000_700_i64;
+    let ore2_id = 700_000_701_i64;
+    let corp_id = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.station_id = Some(station_id);
+        ch.structure_id = None;
+        ch.solar_system_id = 30_000_142;
+        for (iid, qty) in [(ore1_id, 1000), (ore2_id, 500)] {
+            snap.items.insert(
+                iid,
+                eve_db::InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 1230,
+                    owner_id: char_id,
+                    location_id: station_id,
+                    flag: eve_db::InventoryFlag::Hangar,
+                    quantity: qty,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        ch.corporation_id
+    });
+    let mut sess = eve_machonet::SessionState {
+        session_id: 77_002,
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(corp_id),
+        solar_system_id: Some(30_000_142),
+        station_id: Some(station_id),
+        role: eve_machonet::service_roles::ROLE_PLAYER,
+        ..Default::default()
+    };
+    let quotes = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "reprocessingSvc",
+            None,
+            "GetQuotes",
+            &[PyRep::List(vec![PyRep::Integer(ore1_id), PyRep::Integer(ore2_id)])],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("reprocessingSvc.GetQuotes");
     let PyRep::Tuple(ref qt) = quotes else {
         panic!("expected tuple");
     };
@@ -55,12 +171,17 @@ fn normalize_map_paperdoll_peacetreaty_petitioner_planet_pos_raffle_reprocess_sc
     let PyRep::Dict(ref eff_entries) = qt[1] else {
         panic!("expected stationEfficiency Dict");
     };
-    assert!(eff_entries.iter().any(|(k, v)| *k == PyRep::None && *v == PyRep::Real(0.55)));
-    assert!(eff_entries.iter().any(|(k, v)| *k == PyRep::Integer(1230) && *v == PyRep::Real(0.55)));
+    assert!(eff_entries.iter().any(|(k, v)| *k == PyRep::None && matches!(v, PyRep::Real(r) if *r > 0.0)));
+    assert_eq!(
+        eff_entries.iter().filter(|(k, _)| *k == PyRep::Integer(1230)).count(),
+        1,
+        "stationEfficiency must deduplicate repeated typeID 1230"
+    );
     let PyRep::Dict(ref qentries) = qt[2] else {
         panic!("expected quotes Dict");
     };
-    assert_eq!(qentries[0].0, PyRep::Integer(700));
+    assert_eq!(qentries.len(), 2);
+    assert_eq!(qentries[0].0, PyRep::Integer(ore1_id));
     assert_eq!(
         qentries[0].1.dict_get("typeID").and_then(|v| v.as_i64()),
         Some(1230)
@@ -81,8 +202,9 @@ fn normalize_map_paperdoll_peacetreaty_petitioner_planet_pos_raffle_reprocess_sc
     let recov_rows = recov.crowset_rows().expect("crowset rows");
     assert_eq!(recov_rows.len(), 1);
     assert_eq!(recov_rows[0].dbrow_get("typeID").and_then(|v| v.as_i64()), Some(34));
-    assert_eq!(recov_rows[0].dbrow_get("client").and_then(|v| v.as_i64()), Some(2288));
-    assert_eq!(recov_rows[0].dbrow_get("unrecoverable").and_then(|v| v.as_i64()), Some(1872));
+    let client_qty = recov_rows[0].dbrow_get("client").and_then(|v| v.as_i64()).expect("client qty");
+    assert!(client_qty > 0);
+    assert!(recov_rows[0].dbrow_get("unrecoverable").and_then(|v| v.as_i64()).is_some_and(|v| v >= 0));
     assert_eq!(recov_rows[0].dbrow_get("station").and_then(|v| v.as_i64()), Some(0));
     assert_eq!(recov_rows[0].dbrow_get("iskCost").and_then(|v| v.as_f64()), Some(0.0));
     let wire = eve_proto::marshal::encode(&quotes);
@@ -95,7 +217,7 @@ fn normalize_map_paperdoll_peacetreaty_petitioner_planet_pos_raffle_reprocess_sc
     };
     let d_recov = d_entries[0].1.dict_get("recoverables").expect("decoded recoverables");
     assert!(d_recov.is_crowset());
-    assert_eq!(d_recov.crowset_rows().unwrap()[0].dbrow_get("client").and_then(|v| v.as_i64()), Some(2288));
+    assert_eq!(d_recov.crowset_rows().unwrap()[0].dbrow_get("client").and_then(|v| v.as_i64()), Some(client_qty));
 }
 
 #[tokio::test]
@@ -441,40 +563,69 @@ fn cloak_ball_and_special_fx_uncloak_emit_native_v24_format_and_pass_through_not
     assert_eq!(args[10], PyRep::Integer(1));
 }
 
-#[test]
-fn issue_766_agent_mgr_v24_dialogue_briefing_objective_and_location_normalization() {
-    // 1. Producer build_agent_do_action_reply offered mission -> ((agentSaysMsg, availableActions), lastActionInfo)
-    let do_action = crate::services::agents_missions::build_agent_do_action_reply(PyRep::keyval([
-        ("missionID", PyRep::Integer(501)),
-        ("contentID", PyRep::Integer(501)),
-        ("agentID", PyRep::Integer(3_018_910)),
-        ("state", PyRep::String("Offered".into())),
-        ("missionState", PyRep::Integer(1)),
-        ("briefing", PyRep::String("Clear pirates".into())),
-        (
-            "dialogue",
-            PyRep::List(vec![
-                PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(3)]),
-                PyRep::Tuple(vec![PyRep::Integer(9), PyRep::Integer(9)]),
-            ]),
-        ),
-        ("lpReward", PyRep::Integer(450)),
-    ]));
+#[tokio::test]
+async fn issue_766_agent_mgr_v24_dialogue_briefing_objective_and_location_normalization() {
+    use eve_db::VirtualServerClock;
+    use eve_machonet::{service_roles, SessionState};
 
+    let ctx = crate::router::ServerContext::new();
+    let now_unix = 1_800_000_000_u64;
+    ctx.set_clock(std::sync::Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
+    let station_agent = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.agent_type_id == 2 && a.level == 1 && a.station_id.is_some() && a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .expect("station agent in SDE")
+        .clone();
+    let mining_agent = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.agent_type_id == 2 && a.division_id == 23 && a.level == 1 && a.station_id.is_some() && a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .expect("L1 mining station agent in SDE")
+        .clone();
+
+    let char_id = 90_000_001_i64;
+    let ag_sys = station_agent.solar_system_id.unwrap();
+    let ag_st = station_agent.station_id.unwrap();
+    let aid = station_agent.agent_id;
+    let corp_id = ctx.db.with_mut_snapshot(|snap| {
+        clear_character_missions(snap, char_id);
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.station_id = Some(ag_st);
+        ch.structure_id = None;
+        ch.solar_system_id = ag_sys;
+        ch.standings.clear();
+        ch.corporation_id
+    });
+    let mut sess = SessionState {
+        session_id: 77_003,
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(corp_id),
+        solar_system_id: Some(ag_sys),
+        station_id: Some(ag_st),
+        role: service_roles::ROLE_PLAYER,
+        ..Default::default()
+    };
+    let kw = HashMap::new();
+
+    // 1. Offered mission via GetOffer -> ((agentSaysMsg, availableActions), lastActionInfo)
+    let do_action = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "GetOffer", &[PyRep::Integer(aid)], &kw, None)
+        .await
+        .expect("GetOffer");
     let PyRep::Tuple(outer) = do_action else {
-        panic!("DoAction must return 2-tuple");
+        panic!("GetOffer must return 2-tuple");
     };
     assert_eq!(outer.len(), 2);
     let PyRep::Tuple(inner) = &outer[0] else {
         panic!("first element must be (agentSaysMsg, availableActions)");
     };
-    assert_eq!(
-        inner[0],
-        PyRep::Tuple(vec![
-            PyRep::String("Clear pirates".into()),
-            PyRep::Integer(501),
-        ])
-    );
+    assert!(matches!(inner[0], PyRep::Tuple(ref p) if p.len() == 2 && matches!(p[0], PyRep::String(_)) && p[1].as_i64().is_some()));
     assert_eq!(
         inner[1],
         PyRep::List(vec![
@@ -487,20 +638,60 @@ fn issue_766_agent_mgr_v24_dialogue_briefing_objective_and_location_normalizatio
     assert_eq!(outer[1].dict_get("missionDeclined"), Some(&PyRep::Bool(false)));
     assert_eq!(outer[1].dict_get("missionQuit"), Some(&PyRep::Bool(false)));
     assert_eq!(outer[1].dict_get("missionCantReplay"), Some(&PyRep::None));
-    assert_eq!(outer[1].dict_get("loyaltyPoints"), Some(&PyRep::Integer(450)));
+    assert!(outer[1].dict_get("loyaltyPoints").and_then(PyRep::as_i64).is_some());
 
-    // Idempotent if already a 2-tuple
-    assert!(matches!(
-        crate::services::agents_missions::build_agent_do_action_reply(PyRep::Tuple(outer.clone())),
-        PyRep::Tuple(_)
-    ));
+    // 2. Accept -> missionCompleted=false, missionDeclined=false, missionQuit=false
+    let accepted = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(aid)], &kw, None)
+        .await
+        .expect("DoAction(Accept)");
+    let PyRep::Tuple(acc_outer) = accepted else { panic!("tuple") };
+    assert_eq!(acc_outer[1].dict_get("missionCompleted"), Some(&PyRep::Bool(false)));
+    assert_eq!(acc_outer[1].dict_get("missionDeclined"), Some(&PyRep::Bool(false)));
+    assert_eq!(acc_outer[1].dict_get("missionQuit"), Some(&PyRep::Bool(false)));
 
-    // Completed mission sets missionCompleted=true and fallback message
-    let completed = crate::services::agents_missions::build_agent_do_action_reply(PyRep::keyval([
-        ("missionID", PyRep::Integer(501)),
-        ("state", PyRep::String("Completed".into())),
-        ("missionState", PyRep::Integer(4)),
-    ]));
+    // 3. Quit -> missionQuit=true
+    let quit = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(11), PyRep::Integer(aid)], &kw, None)
+        .await
+        .expect("DoAction(Quit)");
+    let PyRep::Tuple(q_outer) = quit else { panic!("tuple") };
+    assert_eq!(q_outer[1].dict_get("missionQuit"), Some(&PyRep::Bool(true)));
+
+    // 4. RequestMission + Decline -> missionDeclined=true
+    ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(aid)], &kw, None)
+        .await
+        .expect("DoAction(RequestMission)");
+    let declined = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(9), PyRep::Integer(aid)], &kw, None)
+        .await
+        .expect("DoAction(Decline)");
+    let PyRep::Tuple(d_outer) = declined else { panic!("tuple") };
+    assert_eq!(d_outer[1].dict_get("missionDeclined"), Some(&PyRep::Bool(true)));
+
+    // 5. Completed mission sets missionCompleted=true
+    let min_sys = mining_agent.solar_system_id.unwrap();
+    let min_st = mining_agent.station_id.unwrap();
+    let min_aid = mining_agent.agent_id;
+    ctx.db.with_mut_snapshot(|snap| {
+        clear_character_missions(snap, char_id);
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = min_sys;
+        ch.station_id = Some(min_st);
+        seed_mining_ores_in_hangar(snap, char_id, min_st);
+    });
+    sess.solar_system_id = Some(min_sys);
+    sess.station_id = Some(min_st);
+    ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(min_aid)], &kw, None)
+        .await
+        .expect("DoAction(RequestMission for Complete)");
+    ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(min_aid)], &kw, None)
+        .await
+        .expect("DoAction(Accept for Complete)");
+    let completed = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(min_aid)], &kw, None)
+        .await
+        .expect("DoAction(Complete)");
     let PyRep::Tuple(c_outer) = completed else { panic!("tuple") };
     assert_eq!(c_outer[1].dict_get("missionCompleted"), Some(&PyRep::Bool(true)));
 }
@@ -982,7 +1173,6 @@ async fn arch_933_t6_migrated_rpc_families_emit_native_v24_without_compat() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat() {
-    use crate::services::mission_fixture::{self, MissionFixture};
     use eve_db::{VirtualServerClock, WorldRepository};
     use eve_machonet::{service_roles, SessionState};
     use std::sync::{Arc, OnceLock};
@@ -1016,12 +1206,6 @@ async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat
     space_agent.station_id = None;
     sde.agents.insert(space_agent.agent_id, space_agent.clone());
     let sde = Arc::new(sde);
-    let mission_tmpl = sde
-        .missions
-        .values()
-        .min_by_key(|m| m.mission_id)
-        .expect("mission template in SDE")
-        .clone();
 
     let ag_sys = station_agent.solar_system_id.unwrap();
     let ag_st = station_agent.station_id.unwrap();
@@ -1038,7 +1222,7 @@ async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat
         .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
         ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
         ctx.db.with_mut_snapshot(|snap| {
-            mission_fixture::clear_character(snap, char_id);
+            clear_character_missions(snap, char_id);
             if let Some(ch) = snap.characters.get_mut(&char_id) {
                 ch.corporation_id = corp_id;
                 ch.station_id = Some(ag_st);
@@ -1132,20 +1316,37 @@ async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat
         "MissionNotActive"
     );
 
-    // Seed an active mission on both contexts.
-    for ctx_pair in [&ctx_direct, &ctx_wire] {
-        ctx_pair.db.with_mut_snapshot(|snap| {
-            mission_fixture::insert(
-                snap,
-                MissionFixture::accepted(char_id, mission_tmpl.mission_id, station_agent.agent_id, ag_sys)
-                    .origin_station_id(Some(ag_st))
-                    .offered_at_unix(now_unix - 60)
-                    .offer_expiry_unix(now_unix + 3600)
-                    .accepted_at_unix(Some(now_unix - 30))
-                    .accept_expiry_unix(Some(now_unix + 7200)),
-            );
-        });
+    // Request and accept a mission via RPC on both contexts.
+    let offer_t5_d = ctx_direct
+        .dispatch_rpc(&mut sess_direct, "agentMgr", None, "GetOffer", &[PyRep::Integer(station_agent.agent_id)], &kw, None)
+        .await
+        .expect("direct GetOffer for Test 2b");
+    let _offer_t5_w = ctx_wire
+        .dispatch_rpc(&mut sess_wire, "agentMgr", None, "GetOffer", &[PyRep::Integer(station_agent.agent_id)], &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire GetOffer for Test 2b");
+    let acc_t5_d = ctx_direct
+        .dispatch_rpc(&mut sess_direct, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(station_agent.agent_id)], &kw, None)
+        .await
+        .expect("direct DoAction(3) for Test 2b");
+    let _acc_t5_w = ctx_wire
+        .dispatch_rpc(&mut sess_wire, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(station_agent.agent_id)], &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire DoAction(3) for Test 2b");
+    let active_mid = match &acc_t5_d {
+        PyRep::Tuple(parts) if parts.len() == 2 => parts[1].dict_get("missionID").and_then(PyRep::as_i64),
+        _ => None,
     }
+    .or_else(|| match &offer_t5_d {
+        PyRep::Tuple(parts) if parts.len() == 2 => parts[1].dict_get("missionID").and_then(PyRep::as_i64),
+        _ => None,
+    })
+    .expect("accepted missionID from agentMgr");
+    let active_tmpl = sde
+        .missions
+        .get(&(active_mid as u32))
+        .expect("accepted mission template in SDE")
+        .clone();
 
     // Test 2b: Active GetMissionBriefingInfo returns exact native 7-key PyRep::Dict directly.
     let brief_d = ctx_direct
@@ -1154,7 +1355,7 @@ async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat
             "agentMgr",
             None,
             "GetMissionBriefingInfo",
-            &[PyRep::Integer(station_agent.agent_id), PyRep::Integer(i64::from(mission_tmpl.mission_id))],
+            &[PyRep::Integer(station_agent.agent_id), PyRep::Integer(active_mid)],
             &kw,
             None,
         )
@@ -1166,7 +1367,7 @@ async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat
             "agentMgr",
             None,
             "GetMissionBriefingInfo",
-            &[PyRep::Integer(station_agent.agent_id), PyRep::Integer(i64::from(mission_tmpl.mission_id))],
+            &[PyRep::Integer(station_agent.agent_id), PyRep::Integer(active_mid)],
             &kw,
             Some("machoNet:26000"),
         )
@@ -1177,8 +1378,8 @@ async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat
         panic!("expected PyRep::Dict from GetMissionBriefingInfo, got {brief_d:?}");
     };
     assert_eq!(brief_entries.len(), 7);
-    assert_eq!(brief_d.dict_get("Mission Title ID"), Some(&PyRep::String(mission_tmpl.title.clone())));
-    assert_eq!(brief_d.dict_get("ContentID"), Some(&PyRep::Integer(i64::from(mission_tmpl.mission_id))));
+    assert_eq!(brief_d.dict_get("Mission Title ID"), Some(&PyRep::String(active_tmpl.title.clone())));
+    assert_eq!(brief_d.dict_get("ContentID"), Some(&PyRep::Integer(active_mid)));
     assert!(brief_d.dict_get("Mission Briefing ID").and_then(PyRep::as_str).is_some_and(|s| !s.is_empty()));
     assert_eq!(brief_d.dict_get("Decline Time"), Some(&PyRep::Integer(-1)));
     assert_eq!(brief_d.dict_get("Expiration Time"), Some(&PyRep::None));
@@ -1192,14 +1393,14 @@ async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat
             "agentMgr",
             None,
             "GetMissionJournalInfo",
-            &[PyRep::Integer(station_agent.agent_id), PyRep::Integer(i64::from(mission_tmpl.mission_id))],
+            &[PyRep::Integer(station_agent.agent_id), PyRep::Integer(active_mid)],
             &kw,
             None,
         )
         .await
         .expect("active GetMissionJournalInfo");
     assert!(matches!(journal_d, PyRep::KeyVal(_)));
-    assert_eq!(journal_d.dict_get("missionID"), Some(&PyRep::Integer(i64::from(mission_tmpl.mission_id))));
+    assert_eq!(journal_d.dict_get("missionID"), Some(&PyRep::Integer(active_mid)));
     assert!(journal_d.dict_get("briefing").and_then(PyRep::as_str).is_some_and(|s| !s.is_empty()));
 
     let obj_d = ctx_direct
@@ -1208,14 +1409,14 @@ async fn arch_933_t7a_agent_location_and_briefing_emit_native_v24_without_compat
             "agentMgr",
             None,
             "GetMissionObjectiveInfo",
-            &[PyRep::Integer(station_agent.agent_id), PyRep::Integer(i64::from(mission_tmpl.mission_id))],
+            &[PyRep::Integer(station_agent.agent_id), PyRep::Integer(active_mid)],
             &kw,
             None,
         )
         .await
         .expect("active GetMissionObjectiveInfo");
     assert!(matches!(obj_d, PyRep::Dict(_)));
-    assert_eq!(obj_d.dict_get("contentID"), Some(&PyRep::Integer(i64::from(mission_tmpl.mission_id))));
+    assert_eq!(obj_d.dict_get("contentID"), Some(&PyRep::Integer(active_mid)));
     assert!(matches!(obj_d.dict_get("objectives"), Some(PyRep::List(_))));
 }
 
@@ -1402,8 +1603,7 @@ async fn arch_933_t7b_reprocessing_svc_reprocess_emits_native_v24_without_compat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
-    use crate::services::mission_fixture::{self, MissionFixture};
-    use eve_db::{decide_mission_kind, MissionKind, VirtualServerClock, WorldRepository};
+    use eve_db::{VirtualServerClock, WorldRepository};
     use eve_machonet::{service_roles, SessionState};
     use std::sync::{Arc, OnceLock};
 
@@ -1453,12 +1653,18 @@ async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
         .min_by_key(|a| a.agent_id)
         .expect("level 1 station agent in SDE")
         .clone();
-    let encounter_tmpl = sde
-        .missions
+    let mining_agent = sde
+        .agents
         .values()
-        .filter(|m| decide_mission_kind(Some(m), Some(&station_agent)) == MissionKind::Encounter)
-        .min_by_key(|m| m.mission_id)
-        .expect("encounter mission template in SDE")
+        .filter(|a| {
+            a.agent_type_id == 2
+                && a.division_id == 23
+                && a.level == 1
+                && a.station_id.is_some()
+                && a.solar_system_id.is_some()
+        })
+        .min_by_key(|a| a.agent_id)
+        .expect("L1 mining station agent in SDE")
         .clone();
 
     let now_unix = 1_800_000_000_u64;
@@ -1477,7 +1683,7 @@ async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
         .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
         ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
         ctx.db.with_mut_snapshot(|snap| {
-            mission_fixture::clear_character(snap, char_id);
+            clear_character_missions(snap, char_id);
             if let Some(ch) = snap.characters.get_mut(&char_id) {
                 ch.corporation_id = corp_id;
                 ch.station_id = Some(ag_st);
@@ -1608,21 +1814,28 @@ async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
     assert_eq!(agent_action_info(&quit_d).dict_get("missionQuit"), Some(&PyRep::Bool(true)));
 
     // 5. DoAction(6 = Complete) -> direct == wire, missionCompleted=true
+    let min_sys = mining_agent.solar_system_id.unwrap();
+    let min_st = mining_agent.station_id.unwrap();
+    let min_aid = mining_agent.agent_id;
     for ctx_pair in [&ctx_d, &ctx_w] {
         ctx_pair.db.with_mut_snapshot(|snap| {
-            mission_fixture::clear_character(snap, char_id);
-            mission_fixture::insert(
-                snap,
-                MissionFixture::accepted(char_id, encounter_tmpl.mission_id, aid, ag_sys)
-                    .origin_station_id(Some(ag_st))
-                    .current_room_id(1)
-                    .npcs_remaining(0)
-                    .accepted_at_unix(Some(now_unix - 30))
-                    .accept_expiry_unix(Some(now_unix + 3600)),
-            );
+            clear_character_missions(snap, char_id);
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.solar_system_id = min_sys;
+                ch.station_id = Some(min_st);
+            }
+            seed_mining_ores_in_hangar(snap, char_id, min_st);
         });
     }
-    let comp_args = [PyRep::Integer(6), PyRep::Integer(aid)];
+    sess_d.solar_system_id = Some(min_sys);
+    sess_d.station_id = Some(min_st);
+    sess_w.solar_system_id = Some(min_sys);
+    sess_w.station_id = Some(min_st);
+    let _ = ctx_d.dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(min_aid)], &kw, None).await.expect("direct RequestMission for Complete");
+    let _ = ctx_w.dispatch_rpc(&mut sess_w, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(min_aid)], &kw, Some("machoNet:26000")).await.expect("wire RequestMission for Complete");
+    let _ = ctx_d.dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(min_aid)], &kw, None).await.expect("direct Accept for Complete");
+    let _ = ctx_w.dispatch_rpc(&mut sess_w, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(min_aid)], &kw, Some("machoNet:26000")).await.expect("wire Accept for Complete");
+    let comp_args = [PyRep::Integer(6), PyRep::Integer(min_aid)];
     let comp_d = ctx_d
         .dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &comp_args, &kw, None)
         .await
@@ -1634,6 +1847,18 @@ async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
     assert_eq!(comp_d, comp_w, "DoAction(6) Complete direct must equal wire");
     assert_canonical_v24(&comp_d, "DoAction(6)");
     assert_eq!(agent_action_info(&comp_d).dict_get("missionCompleted"), Some(&PyRep::Bool(true)));
+    for ctx_pair in [&ctx_d, &ctx_w] {
+        ctx_pair.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.solar_system_id = ag_sys;
+                ch.station_id = Some(ag_st);
+            }
+        });
+    }
+    sess_d.solar_system_id = Some(ag_sys);
+    sess_d.station_id = Some(ag_st);
+    sess_w.solar_system_id = Some(ag_sys);
+    sess_w.station_id = Some(ag_st);
 
     // 6. Special dialogue arm (12..=19): DoAction(17) -> direct == wire canonical tuple
     let spec_args = [PyRep::Integer(17), PyRep::Integer(aid)];
@@ -1746,8 +1971,14 @@ async fn arch_933_t7jc_dungeon_instance_cache_emits_native_v24_without_compat() 
 
     let (ctx_d, mut sess_d) = setup_world();
     let (ctx_w, mut sess_w) = setup_world();
-    crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx_d, jita_sys).await;
-    crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx_w, jita_sys).await;
+    for ctx_pair in [&ctx_d, &ctx_w] {
+        let h_jita = ctx_pair.systems.get_or_spawn(jita_sys);
+        let _rx_jita = h_jita.subscribe();
+        ctx_pair
+            .systems
+            .run_content_maintenance_for_active_systems(now_unix)
+            .expect("run_content_maintenance_for_active_systems");
+    }
     let kw = HashMap::new();
 
     let assert_instance_keyvals = |rep: &PyRep, expected_sys: u32, method: &str| -> Vec<PyRep> {

@@ -2,9 +2,6 @@
 
 use super::*;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::combat_missiles_aoe::{
-    step_combat_system, step_missiles_and_breachers, step_system_weapon_effects_from_actor,
-};
 use eve_db::sqlite_store::system_checkpoint::{load_system_checkpoints, KIND_WEAPON_EFFECTS};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
@@ -207,9 +204,7 @@ async fn cold_system_stays_cold_on_read_and_step() {
         .collect_and_clear_entropic_spools_for_ship_sync(920_001, Some(888_001))
         .is_empty());
     let _ = ctx.systems.remove_entropic_spool_sync(920_001, 730_001);
-    assert!(step_combat_system(&ctx, cold_sys, 1.0).await.is_empty());
-    assert!(step_missiles_and_breachers(&ctx, cold_sys, 1.0).await.is_empty());
-    step_system_weapon_effects_from_actor(&ctx, cold_sys, 1.0).await;
+    ctx.advance_sim_ms(1_000).await;
 
     assert!(ctx.systems.get_handle(cold_sys).is_none());
     let rows = db
@@ -356,7 +351,7 @@ async fn idle_fast_skip_and_pre_hydration_tombstone_prevent_resurrection() {
     let coord2 = h2_idle.view().weapon_effects_coord.clone().unwrap();
     let seq_before_idle = coord2.seq.load(Ordering::Acquire);
     assert!(!h2_idle.view().has_active_weapon_effects);
-    step_system_weapon_effects_from_actor(&ctx2, sys_id, 1.0).await;
+    let _ = h2_idle.step_manual(1.0).await.unwrap();
     assert_eq!(coord2.seq.load(Ordering::Acquire), seq_before_idle);
     let _ = h2_idle
         .spawn_ball_with_combat(make_ship_ball(ship_id), CombatState::default())
@@ -445,27 +440,121 @@ async fn bf_e1_03_actor_failure_and_invalid_system_return_bridge_rpc_error() {
     let (tmp, _guard) = temp_sqlite_db("bf_e1_03_rpc_err");
     let db = Arc::new(eve_db::WorldRepository::open_sqlite(&tmp).expect("open_sqlite bf_e1_03"));
     let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
-    let mod_type = sde.types.values().next().unwrap().clone();
-    let dmg = DamageVector::new(0.0, 100.0, 0.0, 0.0);
+    let char_id = 100_001_i64;
+    let ship_id = 962_001_i64;
+    let target_id = 362_001_i64;
+    let launcher_mod_id = 762_002_i64;
+    let charge_item_id = 762_003_i64;
+    let seed_combat_rig = |repo: &eve_db::WorldRepository, sys_id: u32, sess_id: u64| {
+        repo.provision_gm_account("bf_e1_03_pilot", "pw", char_id, "BfE103Pilot");
+        repo.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.solar_system_id = sys_id;
+                ch.station_id = None;
+                ch.structure_id = None;
+                ch.active_ship_id = ship_id;
+            }
+            let sk = snap.skills.entry(char_id).or_default();
+            let mut skill_queue: std::collections::VecDeque<u32> =
+                [85_087_u32, 85_084, 85_088].into_iter().collect();
+            let mut visited = std::collections::HashSet::new();
+            while let Some(tid) = skill_queue.pop_front() {
+                if !visited.insert(tid) {
+                    continue;
+                }
+                if let Some(ty) = sde.types.get(&tid) {
+                    for sa in [
+                        eve_sde::attr_ids::REQUIRED_SKILL_1,
+                        eve_sde::attr_ids::REQUIRED_SKILL_2,
+                        eve_sde::attr_ids::REQUIRED_SKILL_3,
+                        1285_u16,
+                        1289,
+                        1290,
+                    ] {
+                        if let Some(&sid_f) = ty.default_attributes.get(&sa) {
+                            let sid = sid_f as u32;
+                            if sid > 0 {
+                                sk.insert(
+                                    sid,
+                                    eve_db::TrainedSkillRecord {
+                                        type_id: sid,
+                                        level: 5,
+                                        skill_points: 256_000.0,
+                                    },
+                                );
+                                skill_queue.push_back(sid);
+                            }
+                        }
+                    }
+                }
+            }
+            for (iid, tid, loc, flag, qty) in [
+                (ship_id, 85_087_u32, i64::from(sys_id), eve_db::InventoryFlag::None, 1),
+                (launcher_mod_id, 85_084_u32, ship_id, eve_db::InventoryFlag::HiSlot1, 1),
+                (charge_item_id, 85_088_u32, ship_id, eve_db::InventoryFlag::HiSlot1, 10),
+            ] {
+                snap.items.insert(
+                    iid,
+                    eve_db::InventoryItemRecord {
+                        item_id: iid,
+                        type_id: tid,
+                        owner_id: char_id,
+                        location_id: loc,
+                        flag,
+                        quantity: qty,
+                        singleton: qty == 1 && tid != 85_088,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            snap.module_online_states.insert(launcher_mod_id, true);
+        });
+        let uid = repo.with_snapshot(|s| s.characters[&char_id].user_id);
+        let _ = repo.release_online_lock(uid, 0);
+        repo.acquire_online_lock(uid, sess_id, Some(char_id), false, repo.clock().now_unix_secs())
+            .expect("acquire online lock for combat rig session");
+        let mut sess = eve_machonet::SessionState::new(sess_id);
+        sess.user_id = Some(uid);
+        sess.character_id = Some(char_id);
+        sess.solar_system_id = Some(sys_id);
+        sess.ship_id = Some(ship_id);
+        sess.role = eve_machonet::service_roles::ROLE_PLAYER;
+        sess
+    };
 
     let ctx_fail = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db)));
     ctx_fail
         .systems
         .register_content_provider(Arc::new(FailingWakeProvider))
         .unwrap();
-    let ctx_fail_c = Arc::clone(&ctx_fail);
-    let mod_type_c = mod_type.clone();
-    let wake_fail_res = tokio::task::spawn_blocking(move || {
-        crate::services::combat_weapons_spool::handle_entropic_activation(
-            &ctx_fail_c, 100_001, 962_001, 30_000_144, 762_001, 362_001, &mod_type_c, None, dmg, 10.0, 3.0,
+    let mut sess_fail = seed_combat_rig(&db, 30_000_144, 96_201);
+    assert!(
+        ctx_fail.systems.try_wake_for_weapon_effects_seed(30_000_144).is_err(),
+        "failed system wake must return Err without panicking"
+    );
+    let wake_dogma_err = ctx_fail
+        .dispatch_rpc(
+            &mut sess_fail,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[
+                eve_proto::PyRep::Integer(launcher_mod_id),
+                eve_proto::PyRep::String("useMissiles".into()),
+                eve_proto::PyRep::Integer(target_id),
+            ],
+            &HashMap::new(),
+            None,
         )
-    })
-    .await
-    .unwrap();
-    assert!(wake_fail_res.is_err(), "failed system wake must return Err(BridgeRpcError) without panicking");
+        .await;
+    assert!(wake_dogma_err.is_err(), "dogmaIM.Activate on unwoken system must return Err(BridgeRpcError)");
 
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db)));
+    let (tmp_live, _guard_live) = temp_sqlite_db("bf_e1_03_live_rpc_err");
+    let db_live = Arc::new(eve_db::WorldRepository::open_sqlite(&tmp_live).expect("open_sqlite bf_e1_03 live"));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db_live)));
     let sys_id = 30_000_142u32;
+    let mut sess_dead = seed_combat_rig(&db_live, sys_id, 96_202);
     let dead_handle = ctx.systems.get_or_spawn(sys_id);
     let (shut_tx, shut_rx) = tokio::sync::oneshot::channel();
     dead_handle
@@ -475,70 +564,113 @@ async fn bf_e1_03_actor_failure_and_invalid_system_return_bridge_rpc_error() {
         .unwrap();
     let _ = shut_rx.await;
 
-    let dead_handle_c = dead_handle.clone();
-    let mod_type_id = mod_type.type_id;
-    let dead_spool_res = tokio::task::spawn_blocking(move || {
-        crate::services::combat_weapons_spool::apply_entropic_activation_to_handle(
-            &dead_handle_c, 100_001, 962_001, sys_id, 762_001, 362_001, mod_type_id, None, dmg, 10.0,
-            3.0, 0.07, 2.125, false,
-        )
-    })
-    .await
-    .unwrap();
+    let dead_spool_res = dead_handle
+        .upsert_entropic_spool_activation_sync(make_spool(sys_id, ship_id, 762_001, target_id), false);
     assert!(
         dead_spool_res.is_err(),
         "entropic activation must propagate Err instead of synthetic Ok((0, 1.0)) on dead actor"
     );
-
-    let mut fit = eve_dogma::ShipFittingEngine::from_sde(962_001, 587, &sde);
-    let fitted = eve_dogma::FittedModule {
-        item_id: 762_002,
-        type_id: mod_type.type_id,
-        flag_id: 27,
-        state: eve_dogma::ModuleState::Active,
-        damage_hp: 0.0,
-        max_hp: 40.0,
-        charge_type_id: Some(mod_type.type_id),
-        charge_quantity: 10,
-        dynamic_attribute_overrides: HashMap::new(),
-    };
-    fit.modules.insert(fitted.item_id, fitted.clone());
-    let attacker = make_ship_ball(962_001);
-
-    let wake_missile_fail = crate::services::combat_crimewatch::combat_missiles_aoe::activate_missile_or_breacher_launcher(
-        &ctx_fail, 100_001, 962_001, 30_000_144, 1_700_000_000, 762_002, &fitted, &fit,
-        mod_type.type_id, &mod_type, &attacker, 362_001, dmg, false, false, true,
-    )
-    .await;
+    let dead_missile_spawn = dead_handle
+        .spawn_ball_with_combat(make_ship_ball(862_001), CombatState::default())
+        .await;
     assert!(
-        wake_missile_fail.is_err(),
-        "activate_missile_or_breacher_launcher must return Err(BridgeRpcError) on wake failure"
+        dead_missile_spawn.is_err(),
+        "missile spawn on dead actor must return Err cleanly without panicking"
     );
-
-    let dead_missile_res = crate::services::combat_crimewatch::combat_missiles_aoe::activate_missile_or_breacher_launcher_on_handle(
-        &ctx, &dead_handle, 100_001, 962_001, sys_id, 1_700_000_000, 762_002, &fitted, &fit,
-        mod_type.type_id, &mod_type, &attacker, 362_001, dmg, false, false, true,
-    )
-    .await;
+    let dead_missile_upsert = dead_handle
+        .upsert_in_flight_missile(make_missile(sys_id, 862_001, ship_id, target_id))
+        .await;
     assert!(
-        dead_missile_res.is_err(),
-        "missile launch must return Err(BridgeRpcError) cleanly on dead actor without panicking"
+        dead_missile_upsert.is_err(),
+        "missile launch must return Err cleanly on dead actor without panicking"
     );
+    let dead_rpc_res = ctx
+        .dispatch_rpc(
+            &mut sess_dead,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[
+                eve_proto::PyRep::Integer(launcher_mod_id),
+                eve_proto::PyRep::String("useMissiles".into()),
+                eve_proto::PyRep::Integer(target_id),
+            ],
+            &HashMap::new(),
+            None,
+        )
+        .await;
+    assert!(dead_rpc_res.is_err(), "dogmaIM.Activate on dead actor must return Err(BridgeRpcError)");
 
     let live_sys = 30_000_144u32;
+    let mut sess_live = seed_combat_rig(&db_live, live_sys, 96_203);
     let live_handle = ctx.systems.get_or_spawn(live_sys);
+    let mut ship_ball = make_ship_ball(ship_id);
+    ship_ball.type_id = 85_087;
+    ship_ball.position = DVec3::ZERO;
+    live_handle
+        .spawn_ball_with_combat(
+            ship_ball,
+            CombatState {
+                capacitor: 1_000.0,
+                max_capacitor: 1_000.0,
+                ..CombatState::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut target_ball = make_ship_ball(target_id);
+    target_ball.position = DVec3::new(1_000.0, 0.0, 0.0);
+    live_handle
+        .spawn_ball_with_combat(target_ball, CombatState::default())
+        .await
+        .unwrap();
+    live_handle
+        .add_target_lock(
+            ship_id,
+            eve_destiny::TargetLock {
+                target_id,
+                lock_time_ms: 0.0,
+                remaining_lock_ms: 0.0,
+                locked: true,
+                max_range_m: Some(100_000.0),
+            },
+        )
+        .await
+        .unwrap();
+    ctx.invalidate_ship_fitting(ship_id);
     let balls_before = live_handle.view().balls.len();
+    let next_id_before = ctx.db.with_snapshot(|s| s.next_entity_id);
+    let panics_before = live_handle.command_panics.load(Ordering::SeqCst);
     live_handle
         .panic_on_command_countdown_for_test
-        .store(3, Ordering::SeqCst);
-    let upsert_fail_res = crate::services::combat_crimewatch::combat_missiles_aoe::activate_missile_or_breacher_launcher(
-        &ctx, 100_001, 962_001, live_sys, 1_700_000_000, 762_002, &fitted, &fit,
-        mod_type.type_id, &mod_type, &attacker, 362_001, dmg, false, false, true,
-    )
-    .await;
+        .store(15, Ordering::SeqCst);
+    let upsert_fail_res = ctx
+        .dispatch_rpc(
+            &mut sess_live,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[
+                eve_proto::PyRep::Integer(launcher_mod_id),
+                eve_proto::PyRep::String("useMissiles".into()),
+                eve_proto::PyRep::Integer(target_id),
+            ],
+            &HashMap::new(),
+            None,
+        )
+        .await;
     assert!(
         upsert_fail_res.is_err(),
         "missile launch must fail when upsert_in_flight_missile fails"
+    );
+    assert_eq!(
+        live_handle.command_panics.load(Ordering::SeqCst),
+        panics_before + 1,
+        "panic must hit actor command countdown"
+    );
+    assert!(
+        ctx.db.with_snapshot(|s| s.next_entity_id) > next_id_before,
+        "countdown must reach upsert_in_flight_missile after spawning missile ball"
     );
     assert_eq!(
         live_handle.view().balls.len(),
@@ -746,7 +878,7 @@ async fn e1_p1_01_orphaned_breacher_dot_cleans_up_and_allows_hibernation() {
     assert!(!h2.is_hibernated());
 
     // Target ball is absent after restart -> step cleans up the orphan DoT.
-    step_system_weapon_effects_from_actor(&ctx2, sys_id, 1.0).await;
+    let _ = h2.step_manual(1.0).await.unwrap();
     assert!(h2.active_breacher_dot(tgt_id).is_none());
     h2.flush_weapon_effects_checkpoint().await.unwrap();
     let _ = h2.step_manual(1.0).await.unwrap();
@@ -755,7 +887,7 @@ async fn e1_p1_01_orphaned_breacher_dot_cleans_up_and_allows_hibernation() {
 
     let coord = h2.view().weapon_effects_coord.clone().unwrap();
     let seq_idle = coord.seq.load(Ordering::Acquire);
-    step_system_weapon_effects_from_actor(&ctx2, sys_id, 1.0).await;
+    let _ = h2.step_manual(1.0).await.unwrap();
     assert_eq!(coord.seq.load(Ordering::Acquire), seq_idle);
     let rows = db2
         .with_sqlite_conn(|c| load_system_checkpoints::<WeaponEffectCheckpointEntry>(c, sys_id, KIND_WEAPON_EFFECTS))
@@ -1094,7 +1226,7 @@ async fn e1_r1_03_zero_dt_actor_step_does_not_impact_point_blank_missile_or_dirt
 
     let coord = h.view().weapon_effects_coord.clone().unwrap();
     let seq_before = coord.seq.load(Ordering::Acquire);
-    step_system_weapon_effects_from_actor(&ctx, sys_id, 0.0).await;
+    let _ = h.step_manual(0.0).await.unwrap();
 
     let after_m = h.in_flight_missile(mid).expect("missile must still exist after dt=0.0");
     assert!(!after_m.impacted && !after_m.destroyed, "dt=0.0 must not impact point-blank missile");
