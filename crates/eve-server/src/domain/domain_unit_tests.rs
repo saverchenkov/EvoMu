@@ -3256,7 +3256,7 @@ mod fleets_tests {
         update_fleet_settings, validate_wing_and_squad,
     };
     use crate::router::service_runtime_state::FleetAdvertState;
-    use crate::services::space_destiny::{clear_session_change_timer, record_session_change_timer};
+    use crate::router::session_transition::{clear_session_change_timer, record_session_change_timer};
 
     fn seed_basic_fleet(
         ctx: &ServerContext,

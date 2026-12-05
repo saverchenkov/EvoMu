@@ -638,18 +638,14 @@ fn empty_quasar_descriptor_registry_isolates_pb_builders_notices_and_hooks() {
         1_700_000_000,
         &router,
     );
-    crate::services::quasar_achievements::emit_achievement_notices(
+    queue_pb_notice(
         &router.queued_notices,
-        &router.descriptors,
-        90_000_001,
-        1,
-        1,
-        1,
-        1,
-        true,
-        true,
-        &[1],
-        &[1],
+        NoticeScope::Character(90_000_001),
+        "quasar_achievements.emit_achievement_notices.progressed",
+        eve_proto::pb::message_with_registry(
+            Arc::clone(&router.descriptors),
+            "eve_public.achievement.api.ProgressedNotice",
+        ),
         1_700_000_000,
     );
     router

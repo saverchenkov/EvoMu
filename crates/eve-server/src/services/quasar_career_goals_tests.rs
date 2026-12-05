@@ -1581,18 +1581,18 @@ async fn ewar_cycle_completion_and_deactivate_toggle_anti_exploit() {
     };
 
     // 1. Activating webifier must NOT credit EWAR seconds upfront at t = 0.
-    let act_rep = crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
-        &ctx,
-        &mut atk_sess,
-        None,
-        "dogmaIM",
-        "Activate",
-        &[eve_proto::PyRep::Integer(web_mod_id), eve_proto::PyRep::Integer(def_ship_id)],
-        &kw,
-    )
-    .await
-    .unwrap()
-    .expect("activate webifier");
+    let act_rep = ctx
+        .dispatch_rpc(
+            &mut atk_sess,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[eve_proto::PyRep::Integer(web_mod_id), eve_proto::PyRep::Integer(def_ship_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("activate webifier");
     let dur_s = act_rep
         .dict_get("duration")
         .and_then(eve_proto::PyRep::as_f64)
@@ -1602,45 +1602,42 @@ async fn ewar_cycle_completion_and_deactivate_toggle_anti_exploit() {
 
     // 2. Immediate Deactivate at t = 0 stops the cycle cleanly with 0 EWAR progress,
     //    and rapid Activate -> Deactivate toggle spam must still grant 0 EWAR seconds.
-    crate::services::inventory_fitting::fitting_mining_lasers::handle_mining_and_deactivate(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut atk_sess,
-        None,
         "dogmaIM",
+        None,
         "Deactivate",
         &[eve_proto::PyRep::Integer(web_mod_id)],
         &kw,
+        None,
     )
     .await
-    .unwrap()
     .expect("deactivate webifier");
     assert_eq!(prog_of("SofWebify"), 0, "immediate deactivate must not credit SofWebify");
     assert!(ctx.db.with_snapshot(|s| !s.module_active_states.contains(&web_mod_id)));
 
     for _ in 0..3 {
-        crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut atk_sess,
-            None,
             "dogmaIM",
+            None,
             "Activate",
             &[eve_proto::PyRep::Integer(web_mod_id), eve_proto::PyRep::Integer(def_ship_id)],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .expect("re-activate webifier");
-        crate::services::inventory_fitting::fitting_mining_lasers::handle_mining_and_deactivate(
-            &ctx,
+        ctx.dispatch_rpc(
             &mut atk_sess,
-            None,
             "dogmaIM",
+            None,
             "Deactivate",
             &[eve_proto::PyRep::Integer(web_mod_id)],
             &kw,
+            None,
         )
         .await
-        .unwrap()
         .expect("immediate deactivate webifier");
     }
     sys_h.step_manual(1.0).await.expect("step after toggle spam");
@@ -1652,17 +1649,16 @@ async fn ewar_cycle_completion_and_deactivate_toggle_anti_exploit() {
     assert_eq!(prog_of("SofWebify"), 0, "rapid Activate/Deactivate toggling must grant 0 SofWebify");
 
     // 3. Re-activating and stepping across a full cycle credits EWAR seconds ONCE.
-    crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut atk_sess,
-        None,
         "dogmaIM",
+        None,
         "Activate",
         &[eve_proto::PyRep::Integer(web_mod_id), eve_proto::PyRep::Integer(def_ship_id)],
         &kw,
+        None,
     )
     .await
-    .unwrap()
     .expect("activate webifier for full cycle");
     clock.advance_secs_and_read_offset((dur_s.ceil() as u64) + 1);
     sys_h.step_manual(dur_s + 0.2).await.expect("step full ewar cycle");
@@ -1683,17 +1679,16 @@ async fn ewar_cycle_completion_and_deactivate_toggle_anti_exploit() {
     .await;
     assert_eq!(prog_of("SofWebify"), expected);
 
-    crate::services::inventory_fitting::fitting_mining_lasers::handle_mining_and_deactivate(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut atk_sess,
-        None,
         "dogmaIM",
+        None,
         "Deactivate",
         &[eve_proto::PyRep::Integer(web_mod_id)],
         &kw,
+        None,
     )
     .await
-    .unwrap()
     .expect("deactivate after full cycle");
     assert!(ctx.db.with_snapshot(|s| !s.module_active_states.contains(&web_mod_id)));
 }

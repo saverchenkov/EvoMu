@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::router::ServerContext;
-use crate::services::agents_missions::RndResearchEntry;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, OwnerNoteRecord, WorldRepository};
 use eve_machonet::{service_roles, SessionState};
@@ -299,7 +298,7 @@ fn damaged_sell_items_rnd_datacores_browser_lockdown_and_localization_qa() {
         "InvalidDatacoreQuantity"
     );
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::agents_missions::save_rnd_research_entries(
+        save_rnd_research_entries(
             snap,
             char_id,
             &[RndResearchEntry {
@@ -397,7 +396,7 @@ fn rnd_datacores_all_error_and_default_qty_and_damaged_sell_and_qa_eviction_bran
 
     // InvalidResearchSkill
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::agents_missions::save_rnd_research_entries(
+        save_rnd_research_entries(
             snap,
             char_id,
             &[RndResearchEntry {
@@ -418,7 +417,7 @@ fn rnd_datacores_all_error_and_default_qty_and_damaged_sell_and_qa_eviction_bran
 
     // InsufficientResearchPoints
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::agents_missions::save_rnd_research_entries(
+        save_rnd_research_entries(
             snap,
             char_id,
             &[RndResearchEntry {
@@ -439,7 +438,7 @@ fn rnd_datacores_all_error_and_default_qty_and_damaged_sell_and_qa_eviction_bran
 
     // InsufficientFunds & default qty=1 happy path checking exact journal/wallet/notif
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::agents_missions::save_rnd_research_entries(
+        save_rnd_research_entries(
             snap,
             char_id,
             &[RndResearchEntry {
@@ -1306,9 +1305,6 @@ async fn set_module_online_and_take_module_offline_enforce_active_space_cloak_ze
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn take_module_offline_and_deactivate_online_stop_mining_and_entosis_external_active_modules() {
-    use crate::services::inventory_fitting::fitting_mining_lasers::handle_mining_and_deactivate;
-    use crate::services::tactical_modules::handle_entosis_link_activation;
-    use crate::services::tactical_modules::tactical_test_helpers::has_active_entosis_link;
     use crate::system_actor::AsteroidState;
     use eve_db::{AsteroidRecord, TrainedSkillRecord};
     use eve_destiny::{Ball, MovementMode, SlimItemMeta, TargetLock};
@@ -1580,6 +1576,32 @@ async fn take_module_offline_and_deactivate_online_stop_mining_and_entosis_exter
     )
     .await
     .unwrap();
+    sys.spawn_ball(Ball {
+        id: node_id,
+        type_id: 2977,
+        position: DVec3::new(2_000.0, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 50_000.0,
+        radius: 100.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    })
+    .await
+    .unwrap();
+    sys.add_target_lock(
+        ship_id,
+        TargetLock {
+            target_id: node_id,
+            lock_time_ms: 100.0,
+            remaining_lock_ms: 0.0,
+            locked: true,
+            max_range_m: None,
+        },
+    )
+    .await
+    .unwrap();
 
     let mut sess = SessionState {
         session_id: 501,
@@ -1590,19 +1612,29 @@ async fn take_module_offline_and_deactivate_online_stop_mining_and_entosis_exter
         ship_id: Some(ship_id),
         ..Default::default()
     };
-    let ent_type = ctx.sde.types.get(&999_194).unwrap().clone();
+    let empty_kw = HashMap::new();
     let assert_ship_clean = |mod_id: i64| {
         assert!(!sys.is_module_active_sync(ship_id, mod_id));
         assert!(!sys.active_module_ships.read().unwrap().contains(&ship_id));
         assert!(!sys.view().has_active_module(ship_id));
-        assert!(!has_active_entosis_link(&ctx, ship_id));
+        assert!(!ctx
+            .db
+            .with_snapshot(|snap| snap.sov_runtime.entosis_active_links.contains_key(&ship_id)));
         assert!(ctx.systems.get_mining_cycle(mod_id).is_none());
     };
 
     // A. Entosis Link -> TakeModuleOffline
-    handle_entosis_link_activation(&ctx, &sys, char_id, ship_id, ent_off_id, &ent_type, Some(node_id))
-        .await
-        .expect("activate entosis 1");
+    ctx.dispatch_rpc(
+        &mut sess,
+        "dogmaIM",
+        None,
+        "Activate",
+        &[PyRep::Integer(ent_off_id), PyRep::Integer(node_id)],
+        &empty_kw,
+        None,
+    )
+    .await
+    .expect("activate entosis 1");
     assert!(sys.is_module_active_sync(ship_id, ent_off_id));
     assert!(sys.active_module_ships.read().unwrap().contains(&ship_id));
     assert!(sys.view().has_active_module(ship_id));
@@ -1612,28 +1644,43 @@ async fn take_module_offline_and_deactivate_online_stop_mining_and_entosis_exter
     assert_ship_clean(ent_off_id);
 
     // B. Entosis Link -> Deactivate(..., "online")
-    handle_entosis_link_activation(&ctx, &sys, char_id, ship_id, ent_deact_id, &ent_type, Some(node_id))
-        .await
-        .expect("activate entosis 2");
-    assert!(sys.is_module_active_sync(ship_id, ent_deact_id));
-    handle_mining_and_deactivate(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut sess,
-        None,
         "dogmaIM",
-        "Deactivate",
-        &[PyRep::Integer(ent_deact_id), PyRep::String("online".into())],
-        &HashMap::new(),
+        None,
+        "Activate",
+        &[PyRep::Integer(ent_deact_id), PyRep::Integer(node_id)],
+        &empty_kw,
+        None,
     )
     .await
-    .expect("handled Deactivate online")
+    .expect("activate entosis 2");
+    assert!(sys.is_module_active_sync(ship_id, ent_deact_id));
+    ctx.dispatch_rpc(
+        &mut sess,
+        "dogmaIM",
+        None,
+        "Deactivate",
+        &[PyRep::Integer(ent_deact_id), PyRep::String("online".into())],
+        &empty_kw,
+        None,
+    )
+    .await
     .expect("Deactivate online entosis succeeds");
     assert_ship_clean(ent_deact_id);
 
     // C. Mining module -> TakeModuleOffline
-    crate::services::mining_cycle::activate(&ctx, char_id, ship_id, sys_id, mine_off_id, ast_id)
-        .await
-        .expect("activate miner 1");
+    ctx.dispatch_rpc(
+        &mut sess,
+        "dogmaIM",
+        None,
+        "Activate",
+        &[PyRep::Integer(mine_off_id), PyRep::Integer(ast_id)],
+        &empty_kw,
+        None,
+    )
+    .await
+    .expect("activate miner 1");
     assert!(sys.is_module_active_sync(ship_id, mine_off_id));
     assert!(sys.active_module_ships.read().unwrap().contains(&ship_id));
     assert!(sys.view().has_active_module(ship_id));
@@ -1643,21 +1690,28 @@ async fn take_module_offline_and_deactivate_online_stop_mining_and_entosis_exter
     assert_ship_clean(mine_off_id);
 
     // D. Mining module -> Deactivate(..., "online")
-    crate::services::mining_cycle::activate(&ctx, char_id, ship_id, sys_id, mine_deact_id, ast_id)
-        .await
-        .expect("activate miner 2");
-    assert!(sys.is_module_active_sync(ship_id, mine_deact_id));
-    handle_mining_and_deactivate(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut sess,
-        None,
         "dogmaIM",
-        "Deactivate",
-        &[PyRep::Integer(mine_deact_id), PyRep::String("online".into())],
-        &HashMap::new(),
+        None,
+        "Activate",
+        &[PyRep::Integer(mine_deact_id), PyRep::Integer(ast_id)],
+        &empty_kw,
+        None,
     )
     .await
-    .expect("handled Deactivate online")
+    .expect("activate miner 2");
+    assert!(sys.is_module_active_sync(ship_id, mine_deact_id));
+    ctx.dispatch_rpc(
+        &mut sess,
+        "dogmaIM",
+        None,
+        "Deactivate",
+        &[PyRep::Integer(mine_deact_id), PyRep::String("online".into())],
+        &empty_kw,
+        None,
+    )
+    .await
     .expect("Deactivate online miner succeeds");
     assert_ship_clean(mine_deact_id);
 }

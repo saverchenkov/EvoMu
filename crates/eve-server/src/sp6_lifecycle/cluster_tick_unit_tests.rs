@@ -1268,8 +1268,7 @@ fn social_extras_leaf_lock_and_no_nested_world_snapshots_825_838_891_909() {
         .entry(wh_chan.clone())
         .or_default()
         .insert(90_000_002);
-    let candidates =
-        crate::services::fleet_social::fleet_social_chat::get_delayed_local_speakers(&ctx, &wh_chan);
+    let candidates = ctx.get_delayed_local_speakers(&wh_chan);
     assert_eq!(candidates, vec![90_000_002]);
 
     let social_guard = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
@@ -1277,7 +1276,7 @@ fn social_extras_leaf_lock_and_no_nested_world_snapshots_825_838_891_909() {
         snap.fleet_and_social_ops
             .wh_local_witnesses
             .insert(format!("{wh_chan}:90000002"), std::collections::HashSet::from([char_id]));
-        crate::services::fleet_social::fleet_social_chat::collect_wh_local_witness_speakers_to_drop_in_snap(
+        ServerContext::collect_wh_local_witness_speakers_to_drop_in_snap(
             snap,
             &wh_chan,
             char_id,
@@ -1287,13 +1286,8 @@ fn social_extras_leaf_lock_and_no_nested_world_snapshots_825_838_891_909() {
     });
     drop(social_guard);
     assert_eq!(dropped, vec![90_000_002]);
-    crate::services::fleet_social::fleet_social_chat::remove_delayed_local_speakers(
-        &ctx, &wh_chan, &dropped,
-    );
-    assert!(
-        crate::services::fleet_social::fleet_social_chat::get_delayed_local_speakers(&ctx, &wh_chan)
-            .is_empty()
-    );
+    ctx.remove_delayed_local_speakers(&wh_chan, &dropped);
+    assert!(ctx.get_delayed_local_speakers(&wh_chan).is_empty());
 
     // 2. `#838` (server half): `prune_offline_fleets_and_channels` and `resolve_notification_recipients`
     // complete cleanly and prune offline fleet/channel members.
@@ -4802,6 +4796,7 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
 
     // 1. Ship traded away via direct trade (`trademgr`): countdown row clears immediately.
     let mut sess_a = eve_machonet::SessionState {
+        session_id: 501,
         user_id: Some(1),
         character_id: Some(char_a),
         station_id: Some(station_id),
@@ -4809,6 +4804,7 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
         ..Default::default()
     };
     let mut sess_b = eve_machonet::SessionState {
+        session_id: 502,
         user_id: Some(2),
         character_id: Some(char_b),
         station_id: Some(station_id),
@@ -4821,35 +4817,40 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
     ctx.db
         .acquire_online_lock(2, 502, Some(char_b), false, base_now)
         .unwrap();
-    let init = crate::services::wallet_services_ext::handle(
-        &ctx,
-        &mut sess_a,
-        "trademgr",
-        "InitiateTrade",
-        &[eve_proto::PyRep::Integer(char_b)],
-        &HashMap::new(),
-    )
-    .unwrap()
-    .unwrap();
+    let empty_kw = HashMap::new();
+    let init = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "trademgr",
+            None,
+            "InitiateTrade",
+            &[eve_proto::PyRep::Integer(char_b)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .unwrap();
     let bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init)
         .expect("InitiateTrade bound id");
-    let trade_id = crate::services::wallet_services_ext::handle_trademgr_rpc(
-        &ctx,
+    let trade_id = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "trademgr",
+            None,
+            "List",
+            &[eve_proto::PyRep::Integer(bid as i64)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .unwrap()
+        .dict_get("tradeContainerID")
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    ctx.dispatch_rpc(
         &mut sess_a,
-        None,
-        "List",
-        &[eve_proto::PyRep::Integer(bid as i64)],
-        &HashMap::new(),
-    )
-    .unwrap()
-    .unwrap()
-    .dict_get("tradeContainerID")
-    .unwrap()
-    .as_i64()
-    .unwrap();
-    crate::services::wallet_services_ext::handle_trademgr_rpc(
-        &ctx,
-        &mut sess_a,
+        "trademgr",
         None,
         "AddItem",
         &[
@@ -4857,30 +4858,34 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
             eve_proto::PyRep::Integer(ship_traded),
             eve_proto::PyRep::Integer(1),
         ],
-        &HashMap::new(),
+        &empty_kw,
+        None,
     )
-    .unwrap()
+    .await
     .unwrap();
-    crate::services::wallet_services_ext::handle_trademgr_rpc(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut sess_a,
+        "trademgr",
         None,
         "MakeOffer",
         &[eve_proto::PyRep::Integer(trade_id), eve_proto::PyRep::Bool(true)],
-        &HashMap::new(),
-    )
-    .unwrap()
-    .unwrap();
-    let trade_res = crate::services::wallet_services_ext::handle_trademgr_rpc(
-        &ctx,
-        &mut sess_b,
+        &empty_kw,
         None,
-        "MakeOffer",
-        &[eve_proto::PyRep::Integer(trade_id), eve_proto::PyRep::Bool(true)],
-        &HashMap::new(),
     )
-    .unwrap()
+    .await
     .unwrap();
+    let trade_res = ctx
+        .dispatch_rpc(
+            &mut sess_b,
+            "trademgr",
+            None,
+            "MakeOffer",
+            &[eve_proto::PyRep::Integer(trade_id), eve_proto::PyRep::Bool(true)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(
         trade_res
             .dict_get("completed")

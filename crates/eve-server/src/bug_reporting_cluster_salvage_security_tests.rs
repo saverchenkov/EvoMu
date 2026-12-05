@@ -18,8 +18,7 @@ use crate::combat::drones_salvage_tractor::execute_wreck_salvage_auto_repeat;
 use crate::living_world::{LivingWorldConvoy, LivingWorldDirector, NpcArchetype};
 use crate::router::context::ServerContext;
 use crate::services::serverops_cluster::{
-    complete_cluster_downtime_restart, is_downtime_active_in_db, run_daily_downtime_and_jobs,
-    start_daily_downtime_window,
+    complete_cluster_downtime_restart, start_daily_downtime_window,
 };
 use crate::system_actor::SystemRegistry;
 
@@ -423,9 +422,19 @@ async fn downtime_window_disconnects_sessions_and_blocks_non_gm_rpcs_442() {
         ctx.now_unix(),
     );
 
+    let is_dt_active = |ctx: &ServerContext| -> bool {
+        let now = ctx.now_unix();
+        ctx.db.with_snapshot(|snap| {
+            snap.cluster_and_runtime
+                .cluster_downtime_state
+                .downtime_until_unix
+                .is_some_and(|until| now < until)
+        })
+    };
+
     let report = start_daily_downtime_window(&ctx);
     assert!(report["disconnectedSessions"] >= 1);
-    assert!(is_downtime_active_in_db(&ctx));
+    assert!(is_dt_active(&ctx));
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.sessions.contains_key(&player_uid));
     });
@@ -435,7 +444,7 @@ async fn downtime_window_disconnects_sessions_and_blocks_non_gm_rpcs_442() {
     if let Ok(mut cs) = ctx.cluster_state.write() {
         cs.shutdown_in_progress = false;
     }
-    assert!(is_downtime_active_in_db(&ctx));
+    assert!(is_dt_active(&ctx));
 
     let mut player_sess = SessionState::new(player_sid);
     player_sess.user_id = Some(player_uid);
@@ -461,8 +470,30 @@ async fn downtime_window_disconnects_sessions_and_blocks_non_gm_rpcs_442() {
 
     // Completing cluster restart / daily downtime job re-enables gameplay.
     let _ = complete_cluster_downtime_restart(&ctx);
-    assert!(!is_downtime_active_in_db(&ctx));
-    let full_rep = run_daily_downtime_and_jobs(&ctx);
-    assert!(full_rep["clusterRestartEpoch"] >= 1);
-    assert!(!is_downtime_active_in_db(&ctx));
+    assert!(!is_dt_active(&ctx));
+    let mut gm_sess = SessionState::new(player_sid + 1);
+    gm_sess.user_id = Some(player_uid);
+    gm_sess.character_id = Some(player_cid);
+    gm_sess.solar_system_id = Some(30_000_142);
+    gm_sess.role = service_roles::ROLE_GM_MASK;
+    let full_rep = ctx
+        .dispatch_rpc(
+            &mut gm_sess,
+            "slash",
+            None,
+            "SlashCmd",
+            &[PyRep::String("/downtime".into())],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("/downtime");
+    assert!(
+        full_rep
+            .dict_get("clusterRestartEpoch")
+            .and_then(PyRep::as_i64)
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(!is_dt_active(&ctx));
 }

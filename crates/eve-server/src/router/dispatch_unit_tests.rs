@@ -500,7 +500,8 @@ async fn dispatch_rpc_downtime_exemptions_public_gateway_and_role_gate_matrix() 
 
 #[tokio::test]
 async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
-    use crate::services::mining_sites::SOV_PROSPECTING_DEPOSITS;
+    const SOV_TRITANIUM_PROSPECTING_ARRAY_3_TYPE_ID: u32 = 87_702;
+    const SOV_PROSPECTING_RESPAWN_SECS: u64 = 36_000;
     use eve_db::{
         CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag, InventoryItemRecord,
         UpwellStructureRecord,
@@ -755,7 +756,6 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
 
     // 4. `tick_sov_prospecting_deposit_respawn` clears & respawns an elapsed SovOre anomaly when upgrade installed
     let null_sys = 30_000_144_u32;
-    let dep = &SOV_PROSPECTING_DEPOSITS[0];
     let now = ctx.now_unix();
     let hub_id = 1_055_099_001_i64;
     ctx.db.with_mut_snapshot(|snap| {
@@ -778,7 +778,7 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
             1_055_099_002,
             InventoryItemRecord {
                 item_id: 1_055_099_002,
-                type_id: dep.upgrade_type_id,
+                type_id: SOV_TRITANIUM_PROSPECTING_ARRAY_3_TYPE_ID,
                 owner_id: 98_000_001,
                 location_id: hub_id,
                 flag: InventoryFlag::SubSystemSlot0,
@@ -801,7 +801,7 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
             signal_strength: 1.0,
             ore_types: vec![1230],
             remaining_volume: 100.0,
-            created_unix: now.saturating_sub(dep.respawn_seconds + 100),
+            created_unix: now.saturating_sub(SOV_PROSPECTING_RESPAWN_SECS + 100),
             lifetime_seconds: 0,
             cleared: false,
         });
@@ -814,7 +814,7 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
             position: [0.0, 0.0, 0.0],
             wormhole_type_id: None,
             destination_system_id: None,
-            created_unix: now.saturating_sub(dep.respawn_seconds + 100),
+            created_unix: now.saturating_sub(SOV_PROSPECTING_RESPAWN_SECS + 100),
             lifetime_seconds: 0,
             max_mass_kg: 0.0,
             remaining_mass_kg: 0.0,
@@ -834,7 +834,7 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
             .find(|a| a.anomaly_id == "DNG-OLD-SOV")
             .unwrap();
         assert!(old_anom.cleared);
-        assert_eq!(old_anom.lifetime_seconds, dep.respawn_seconds);
+        assert_eq!(old_anom.lifetime_seconds, SOV_PROSPECTING_RESPAWN_SECS);
         let old_sig = snap.cosmic_signatures[&null_sys]
             .iter()
             .find(|s| s.signature_id == "DNG-OLD-SOV")
@@ -842,7 +842,7 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
         assert!(old_sig.collapsed);
         assert_eq!(old_sig.signal_strength, 0.0);
         // Advance past respawn timer so second tick replaces it and spawns asteroids
-        old_anom.created_unix = now.saturating_sub(dep.respawn_seconds + 100);
+        old_anom.created_unix = now.saturating_sub(SOV_PROSPECTING_RESPAWN_SECS + 100);
     });
 
     tick_sov_prospecting_deposit_respawn(&ctx, null_sys).await;
@@ -1008,7 +1008,22 @@ async fn maybe_emit_login_sim_clock_rebase_stays_client_anchored_across_advancet
 
     // 2. Dilated/anchored system after `/advancetime` emits DoSimClockRebase anchored to client
     //    wallclock (within seconds of now_machonet_wallclock_filetime_ticks), never +12.95 days.
-    crate::services::serverops_cluster::set_system_tidi_factor(&ctx, sys_id, 0.50);
+    let mut gm_sess = SessionState::new(9_101);
+    gm_sess.user_id = Some(user_id);
+    gm_sess.character_id = Some(char_id);
+    gm_sess.solar_system_id = Some(sys_id);
+    gm_sess.role = service_roles::ROLE_GM_MASK;
+    ctx.dispatch_rpc(
+        &mut gm_sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/tidi 0.50".into())],
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("/tidi 0.50");
     let _ = ctx.drain_notifications_for_char(char_id);
     ctx.advance_secs(10); // 10s real/rebased wall advance => sim clock ~5s behind wallclock
     let _ = ctx.drain_notifications_for_char(char_id);
@@ -1790,9 +1805,10 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
     ] {
         sess.role = ok_role;
         let now_u = ctx.now_unix();
-        let ft_ally_exp = crate::domain::wars::unix_to_filetime(now_u + 86_400);
-        let ft_declare = crate::domain::wars::unix_to_filetime(now_u.saturating_sub(1_000));
-        let ft_finish = crate::domain::wars::unix_to_filetime(now_u + 14_400);
+        let unix_to_ft = |u: u64| (u as i64 + 11_644_473_600) * 10_000_000;
+        let ft_ally_exp = unix_to_ft(now_u + 86_400);
+        let ft_declare = unix_to_ft(now_u.saturating_sub(1_000));
+        let ft_finish = unix_to_ft(now_u + 14_400);
         for (method, gm_args) in [
             ("GMJoinDefender", vec![PyRep::Integer(gm_war_id), PyRep::Integer(gm_ally_corp)]),
             (

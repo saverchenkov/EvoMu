@@ -1702,7 +1702,10 @@ async fn death_respawn_from_space_to_station_detaches_without_stale_destiny_1010
     let _ = ctx
         .db
         .respawn_character_at_home_station(char_id, old_ship_id, &ctx.sde);
-    crate::services::notify_emitters_combat_ess_progression::emit_player_pod_respawn(&ctx, char_id);
+    ctx.emit_typed(
+        crate::router::NotificationTarget::Character(char_id),
+        crate::router::notify_registry::OnPlayerPodRespawn {},
+    );
     let _ = jita.step_manual(1.0).await.unwrap();
 
     let mut saw_sess_pos: Option<usize> = None;

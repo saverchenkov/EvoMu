@@ -284,7 +284,7 @@ fn seed_dual_anchor_and_full_catalog_create_tier1_and_tier2_orders_idempotently(
         assert_eq!(jita_bid.escrow, IskCents::from_f64_isk(expected_bid * 500.0));
         for order in snap.market_orders.values() {
             assert!(
-                crate::services::market_contracts::is_valid_4_sig_fig_price(order.price.to_wire_f64()),
+                is_valid_4_sig_fig_price(order.price.to_wire_f64()),
                 "seeded order {} (type {}) price {} must conform to 4-sig-fig tick rule",
                 order.order_id,
                 order.type_id,
@@ -374,7 +374,7 @@ fn seed_dual_anchor_and_full_catalog_create_tier1_and_tier2_orders_idempotently(
         );
         for order in snap.market_orders.values() {
             assert!(
-                crate::services::market_contracts::is_valid_4_sig_fig_price(order.price.to_wire_f64()),
+                is_valid_4_sig_fig_price(order.price.to_wire_f64()),
                 "seeded order {} (type {}) price {} must conform to 4-sig-fig tick rule",
                 order.order_id,
                 order.type_id,
@@ -382,14 +382,28 @@ fn seed_dual_anchor_and_full_catalog_create_tier1_and_tier2_orders_idempotently(
             );
         }
         assert_eq!(round_to_4_sig_figs(12_560.58), 12_560.0);
-        assert!(crate::services::market_contracts::is_valid_4_sig_fig_price(
-            round_to_4_sig_figs(12_560.58)
-        ));
+        assert!(is_valid_4_sig_fig_price(round_to_4_sig_figs(12_560.58)));
         assert!(snap.market_orders.values().all(|o| {
             !((o.station_id == 60_003_760 || o.station_id == 60_008_494)
                 && (30_744..=30_747).contains(&o.type_id))
         }));
     });
+}
+
+fn is_valid_4_sig_fig_price(price_isk: f64) -> bool {
+    if !price_isk.is_finite() || price_isk <= 0.0 {
+        return false;
+    }
+    let scaled = price_isk * 100.0;
+    let cents = scaled.round() as i64;
+    if cents <= 0 || (scaled - (cents as f64)).abs() > 1e-4 {
+        return false;
+    }
+    let mut rem = cents;
+    while rem > 0 && rem % 10 == 0 {
+        rem /= 10;
+    }
+    rem <= 9_999
 }
 
 #[test]

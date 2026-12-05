@@ -986,7 +986,7 @@ async fn public_qa_tools_migrated_methods_bypass_gm_qa_precheck_and_hit_rpc_regi
     gm_sess.role = eve_machonet::service_roles::ROLE_ADMIN | eve_machonet::service_roles::ROLE_QA;
 
     // Migrated `publicQaToolsServer` methods must be registered in `RpcRegistry` and
-    // must NOT be intercepted by `handle_gm_qa_rpcs` before `self.rpc_registry.lookup`.
+    // must route directly through `RpcRegistry` without any shadowing precheck.
     assert!(ctx.rpc_registry.lookup("publicQaToolsServer", "MoveMeTo").is_some());
     assert!(ctx
         .rpc_registry
@@ -996,16 +996,8 @@ async fn public_qa_tools_migrated_methods_bypass_gm_qa_precheck_and_hit_rpc_regi
     assert!(ctx.rpc_registry.lookup("slash", "SlashCmd").is_some());
     for method in ["MoveMeTo", "CanGiveItemForMultifit"] {
         assert!(
-            crate::services::character_skills::character_contacts_gm::handle_gm_qa_rpcs(
-                &ctx,
-                &mut gm_sess,
-                "publicQaToolsServer",
-                method,
-                &[],
-            )
-            .await
-            .is_none(),
-            "handle_gm_qa_rpcs must not shadow publicQaToolsServer.{method}"
+            ctx.rpc_registry.lookup("publicQaToolsServer", method).is_some(),
+            "publicQaToolsServer.{method} must be registered in RpcRegistry"
         );
     }
 
@@ -1536,7 +1528,7 @@ async fn track_2c_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
 
 #[tokio::test]
 async fn track_2c_structure_rpcs_run_lazy_lifecycle_sync_prehook() {
-    use crate::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state};
+    const STRUCT_EXT_STATE_KEY: i64 = -7_700_001;
 
     let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
     let now = ctx.now_unix();
@@ -1609,10 +1601,14 @@ async fn track_2c_structure_rpcs_run_lazy_lifecycle_sync_prehook() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures
             .insert(s_unanchor_id, make_structure(s_unanchor_id, "ShieldVulnerable", 0));
-        let mut ext = load_ext_state(snap);
-        ext.unanchoring_until_unix
-            .insert(s_unanchor_id, now.saturating_sub(10));
-        save_ext_state(snap, &ext);
+        let ext_json = serde_json::json!({
+            "unanchoring_until_unix": {
+                s_unanchor_id.to_string(): now.saturating_sub(10)
+            }
+        })
+        .to_string();
+        snap.item_custom_names
+            .insert(STRUCT_EXT_STATE_KEY, ext_json);
     });
     let cancel_err = ctx
         .dispatch_rpc(
@@ -2105,8 +2101,18 @@ async fn track_2d_account_services_does_not_shadow_character_lifecycle_rpcs_and_
     auth_sess.user_id = Some(98_511);
     auth_sess.character_id = Some(90_000_001);
 
-    assert_eq!(crate::services::character_lifecycle::RPCS.len(), 16);
-    for entry in crate::services::character_lifecycle::RPCS {
+    let char_lifecycle_rpcs = COMPILED_RPC_MODULES
+        .iter()
+        .find(|m| m.file == "services/character_lifecycle.rs")
+        .expect("services/character_lifecycle.rs module registered")
+        .rpcs;
+    let account_services_rpcs = COMPILED_RPC_MODULES
+        .iter()
+        .find(|m| m.file == "services/account_services.rs")
+        .expect("services/account_services.rs module registered")
+        .rpcs;
+    assert_eq!(char_lifecycle_rpcs.len(), 16);
+    for entry in char_lifecycle_rpcs {
         assert!(
             ctx.rpc_registry.lookup(entry.service, entry.method).is_some(),
             "expected {}.{} in compiled RpcRegistry",
@@ -2114,32 +2120,10 @@ async fn track_2d_account_services_does_not_shadow_character_lifecycle_rpcs_and_
             entry.method
         );
         assert!(
-            crate::services::account_services::handle(
-                &ctx,
-                &mut unauth_sess,
-                entry.service,
-                entry.method,
-                &[],
-                &kw,
-            )
-            .await
-            .is_none(),
-            "account_services::handle must not shadow {}.{} when unauthenticated",
-            entry.service,
-            entry.method
-        );
-        assert!(
-            crate::services::account_services::handle(
-                &ctx,
-                &mut auth_sess,
-                entry.service,
-                entry.method,
-                &[],
-                &kw,
-            )
-            .await
-            .is_none(),
-            "account_services::handle must not shadow {}.{} when authenticated",
+            !account_services_rpcs
+                .iter()
+                .any(|acc| acc.service == entry.service && acc.method == entry.method),
+            "account_services must not shadow {}.{}",
             entry.service,
             entry.method
         );
@@ -2193,45 +2177,48 @@ async fn track_2d_account_services_does_not_shadow_character_lifecycle_rpcs_and_
     .await
     .expect("PrepareCharacterForDelete succeeds");
 
-    let slot_err = crate::services::account_services::handle(
-        &ctx,
-        &mut auth_sess,
-        "charUnboundMgr",
-        "CreateCharacterWithDoll",
-        &[PyRep::String("ValidPilot".into())],
-        &kw,
-    )
-    .await
-    .expect("slot-limit guard must intercept CreateCharacterWithDoll")
-    .expect_err("CreateCharacterWithDoll at MAX_CHARACTERS_PER_ACCOUNT must error");
+    let slot_err = ctx
+        .dispatch_rpc(
+            &mut auth_sess,
+            "charUnboundMgr",
+            None,
+            "CreateCharacterWithDoll",
+            &[PyRep::String("ValidPilot".into())],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("CreateCharacterWithDoll at MAX_CHARACTERS_PER_ACCOUNT must error");
     assert_eq!(slot_err.code, "MaxCharacterSlotsReached");
 
-    let locked_err = crate::services::account_services::handle(
-        &ctx,
-        &mut auth_sess,
-        "charUnboundMgr",
-        "SelectCharacterID",
-        &[PyRep::Integer(locked_cid)],
-        &kw,
-    )
-    .await
-    .expect("lock guard must intercept SelectCharacterID")
-    .expect_err("locked character must error");
+    let locked_err = ctx
+        .dispatch_rpc(
+            &mut auth_sess,
+            "charUnboundMgr",
+            None,
+            "SelectCharacterID",
+            &[PyRep::Integer(locked_cid)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("locked character must error");
     assert_eq!(locked_err.code, "CharacterLocked");
 
     let mut kw_select = HashMap::new();
     kw_select.insert("charID".into(), PyRep::Integer(deleting_cid));
-    let deleting_err = crate::services::account_services::handle(
-        &ctx,
-        &mut auth_sess,
-        "charUnboundMgr",
-        "SelectCharacterID",
-        &[],
-        &kw_select,
-    )
-    .await
-    .expect("pending-deletion guard must intercept SelectCharacterID")
-    .expect_err("pending-deletion character must error");
+    let deleting_err = ctx
+        .dispatch_rpc(
+            &mut auth_sess,
+            "charUnboundMgr",
+            None,
+            "SelectCharacterID",
+            &[],
+            &kw_select,
+            None,
+        )
+        .await
+        .expect_err("pending-deletion character must error");
     assert_eq!(deleting_err.code, "CharacterLocked");
 }
 
