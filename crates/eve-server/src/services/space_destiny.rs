@@ -25,6 +25,7 @@ fn is_ess_eligible_nullsec(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
 
 const UPDATE_STATE_COOLDOWN_TICKS: u64 = 5;
 
+#[cfg(test)]
 pub(crate) use crate::router::service_runtime_state::reset_update_state_rate_limit;
 #[cfg(test)]
 pub(crate) use crate::router::service_runtime_state::take_pending_structure_set_state;

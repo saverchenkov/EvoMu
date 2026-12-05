@@ -106,27 +106,14 @@ fn save_ship_clone_offers(snap: &mut eve_db::WorldStateSnapshot, offers: &HashMa
 }
 
 /// Collects active `ship_dbuffs` for `ship_id` at `now_unix` (pruning expired entries) as [`eve_dogma::GangBurstEffect`]s.
+#[cfg(test)]
 pub(crate) fn active_ship_dbuff_gang_bursts(
     ctx: &ServerContext,
     ship_id: i64,
     now_unix: u64,
 ) -> Vec<eve_dogma::GangBurstEffect> {
-    ctx.scanners_superweapons.with_ship_dbuffs_mut(|dbuffs| {
-        let Some(entries) = dbuffs.get_mut(&ship_id) else {
-            return Vec::new();
-        };
-        entries.retain(|e| e.expires_at_unix > now_unix);
-        entries
-            .iter()
-            .map(|e| eve_dogma::GangBurstEffect {
-                source_item_id: e.source_module_id,
-                source_type_id: None,
-                dbuff_id: Some(e.dbuff_id),
-                value: e.value,
-                modifiers: Vec::new(),
-            })
-            .collect()
-    })
+    ctx.scanners_superweapons
+        .active_ship_dbuff_gang_bursts(ship_id, now_unix)
 }
 
 /// Pushes refreshed fittings and `DestinyEvent::OnDbuffUpdated` state onto `sys` for `ship_ids`.

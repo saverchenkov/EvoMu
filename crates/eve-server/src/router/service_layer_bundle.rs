@@ -13,6 +13,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
+use eve_machonet::SessionState;
 
 use crate::quasar_gateway::{QuasarEventHookRegistration, QuasarServiceRegistration};
 use crate::router::context::ServerContext;
@@ -135,6 +136,71 @@ impl fmt::Debug for ContextGameplayEventHook {
     }
 }
 
+/// Timing context passed to pre-skill clock-advancement callbacks (`#1682`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockAdvanceContext {
+    /// Server Unix timestamp prior to this clock-advancement step.
+    pub prev_unix: u64,
+    /// Server Unix timestamp after this clock-advancement step.
+    pub now_unix: u64,
+    /// Elapsed virtual seconds in this step.
+    pub elapsed_secs: u64,
+    /// `true` for synthetic jumps (`advance_secs`, `step_clock_tick`, `tick_wall_second`),
+    /// `false` for continuous background cluster ticks (`tick_background_cluster`).
+    pub is_synthetic_jump: bool,
+}
+
+/// Pre-skill clock-advancement callback contributed by a [`ServiceLayerBundle`].
+#[derive(Clone, Copy)]
+pub struct ContextClockAdvanceHook {
+    /// Globally unique non-empty identifier across all installed service-layer bundles.
+    pub name: &'static str,
+    /// Direct function pointer invoked as `handler(ctx, clock)` outside registry locks.
+    pub handler: fn(&ServerContext, ClockAdvanceContext),
+}
+
+impl fmt::Debug for ContextClockAdvanceHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextClockAdvanceHook")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Per-session synchronization callback contributed by a [`ServiceLayerBundle`].
+#[derive(Clone, Copy)]
+pub struct ContextSessionSyncHook {
+    /// Globally unique non-empty identifier across all installed service-layer bundles.
+    pub name: &'static str,
+    /// Direct function pointer invoked as `handler(ctx, session)` outside registry locks.
+    pub handler: fn(&ServerContext, &mut SessionState),
+}
+
+impl fmt::Debug for ContextSessionSyncHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextSessionSyncHook")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// External ship gang-burst / pocket-dbuff callback contributed by a [`ServiceLayerBundle`].
+#[derive(Clone, Copy)]
+pub struct ContextShipGangBurstHook {
+    /// Globally unique non-empty identifier across all installed service-layer bundles.
+    pub name: &'static str,
+    /// Direct function pointer invoked as `handler(ctx, char_id, ship_id, ship_type_id)` outside registry locks.
+    pub handler: fn(&ServerContext, i64, i64, u32) -> Vec<eve_dogma::GangBurstEffect>,
+}
+
+impl fmt::Debug for ContextShipGangBurstHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextShipGangBurstHook")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Static composition-root descriptor bundle exported by a service-layer library crate (`#1682`).
 ///
 /// Carries only `'static` descriptor slices and plain function pointers so hot per-request RPC,
@@ -167,6 +233,12 @@ pub struct ServiceLayerBundle {
     pub periodic_tick_hooks: &'static [ContextTickHook],
     /// Ordered callbacks invoked when `router/` emits a [`ServiceGameplayEvent`].
     pub gameplay_event_hooks: &'static [ContextGameplayEventHook],
+    /// Ordered pre-skill callbacks invoked during clock advancement with elapsed/jump context.
+    pub clock_advance_hooks: &'static [ContextClockAdvanceHook],
+    /// Ordered callbacks invoked from [`ServerContext::sync_session`].
+    pub session_sync_hooks: &'static [ContextSessionSyncHook],
+    /// Ordered callbacks contributing extra ship gang bursts / pocket dbuffs during fit builds.
+    pub ship_gang_burst_hooks: &'static [ContextShipGangBurstHook],
 }
 
 impl ServiceLayerBundle {
@@ -186,6 +258,9 @@ impl ServiceLayerBundle {
             downtime_hooks: &[],
             periodic_tick_hooks: &[],
             gameplay_event_hooks: &[],
+            clock_advance_hooks: &[],
+            session_sync_hooks: &[],
+            ship_gang_burst_hooks: &[],
         }
     }
 
@@ -296,6 +371,33 @@ impl ServiceLayerBundle {
         self.gameplay_event_hooks = gameplay_event_hooks;
         self
     }
+
+    /// Attaches ordered pre-skill clock-advancement callbacks.
+    pub const fn with_clock_advance_hooks(
+        mut self,
+        clock_advance_hooks: &'static [ContextClockAdvanceHook],
+    ) -> Self {
+        self.clock_advance_hooks = clock_advance_hooks;
+        self
+    }
+
+    /// Attaches ordered per-session synchronization callbacks.
+    pub const fn with_session_sync_hooks(
+        mut self,
+        session_sync_hooks: &'static [ContextSessionSyncHook],
+    ) -> Self {
+        self.session_sync_hooks = session_sync_hooks;
+        self
+    }
+
+    /// Attaches ordered external ship gang-burst / pocket-dbuff callbacks.
+    pub const fn with_ship_gang_burst_hooks(
+        mut self,
+        ship_gang_burst_hooks: &'static [ContextShipGangBurstHook],
+    ) -> Self {
+        self.ship_gang_burst_hooks = ship_gang_burst_hooks;
+        self
+    }
 }
 
 impl fmt::Debug for ServiceLayerBundle {
@@ -317,6 +419,9 @@ impl fmt::Debug for ServiceLayerBundle {
             .field("downtime_hooks", &self.downtime_hooks.len())
             .field("periodic_tick_hooks", &self.periodic_tick_hooks.len())
             .field("gameplay_event_hooks", &self.gameplay_event_hooks.len())
+            .field("clock_advance_hooks", &self.clock_advance_hooks.len())
+            .field("session_sync_hooks", &self.session_sync_hooks.len())
+            .field("ship_gang_burst_hooks", &self.ship_gang_burst_hooks.len())
             .finish()
     }
 }
@@ -341,6 +446,12 @@ struct ServiceLayerRegistryState {
     periodic_tick_hook_names: HashSet<&'static str>,
     gameplay_event_hooks: Vec<ContextGameplayEventHook>,
     gameplay_event_hook_names: HashSet<&'static str>,
+    clock_advance_hooks: Vec<ContextClockAdvanceHook>,
+    clock_advance_hook_names: HashSet<&'static str>,
+    session_sync_hooks: Vec<ContextSessionSyncHook>,
+    session_sync_hook_names: HashSet<&'static str>,
+    ship_gang_burst_hooks: Vec<ContextShipGangBurstHook>,
+    ship_gang_burst_hook_names: HashSet<&'static str>,
 }
 
 pub(crate) struct StagedServiceLayerCommit {
@@ -382,6 +493,12 @@ impl ServiceLayerRuntimeState {
                 periodic_tick_hook_names: HashSet::new(),
                 gameplay_event_hooks: Vec::new(),
                 gameplay_event_hook_names: HashSet::new(),
+                clock_advance_hooks: Vec::new(),
+                clock_advance_hook_names: HashSet::new(),
+                session_sync_hooks: Vec::new(),
+                session_sync_hook_names: HashSet::new(),
+                ship_gang_burst_hooks: Vec::new(),
+                ship_gang_burst_hook_names: HashSet::new(),
             }),
             seed_store_catalog,
         }
@@ -496,6 +613,67 @@ impl ServiceLayerRuntimeState {
         }
     }
 
+    /// Runs registered clock-advance callbacks in bundle installation order outside registry locks.
+    pub(crate) fn invoke_clock_advance_hooks(
+        &self,
+        ctx: &ServerContext,
+        clock: ClockAdvanceContext,
+    ) {
+        let handlers: Vec<fn(&ServerContext, ClockAdvanceContext)> = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .clock_advance_hooks
+                .iter()
+                .map(|hook| hook.handler)
+                .collect()
+        };
+        for handler in handlers {
+            handler(ctx, clock);
+        }
+    }
+
+    /// Runs registered per-session synchronization callbacks in bundle installation order outside registry locks.
+    pub(crate) fn invoke_session_sync_hooks(
+        &self,
+        ctx: &ServerContext,
+        session: &mut SessionState,
+    ) {
+        let handlers: Vec<fn(&ServerContext, &mut SessionState)> = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .session_sync_hooks
+                .iter()
+                .map(|hook| hook.handler)
+                .collect()
+        };
+        for handler in handlers {
+            handler(ctx, session);
+        }
+    }
+
+    /// Collects external ship gang-burst contributions in bundle installation order outside registry locks.
+    pub(crate) fn invoke_ship_gang_burst_hooks(
+        &self,
+        ctx: &ServerContext,
+        char_id: i64,
+        ship_id: i64,
+        ship_type_id: u32,
+    ) -> Vec<eve_dogma::GangBurstEffect> {
+        let handlers: Vec<fn(&ServerContext, i64, i64, u32) -> Vec<eve_dogma::GangBurstEffect>> = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .ship_gang_burst_hooks
+                .iter()
+                .map(|hook| hook.handler)
+                .collect()
+        };
+        let mut out = Vec::new();
+        for handler in handlers {
+            out.extend(handler(ctx, char_id, ship_id, ship_type_id));
+        }
+        out
+    }
+
     fn validate_named_hook_slice<'a, I>(
         kind: &str,
         bundle_name: &str,
@@ -571,6 +749,21 @@ impl ServiceLayerRuntimeState {
             bundle.name,
             bundle.gameplay_event_hooks.iter().map(|h| h.name),
         )?;
+        let clock_advance_names = Self::validate_named_hook_slice(
+            "clock advance hook",
+            bundle.name,
+            bundle.clock_advance_hooks.iter().map(|h| h.name),
+        )?;
+        let session_sync_names = Self::validate_named_hook_slice(
+            "session sync hook",
+            bundle.name,
+            bundle.session_sync_hooks.iter().map(|h| h.name),
+        )?;
+        let ship_gang_burst_names = Self::validate_named_hook_slice(
+            "ship gang burst hook",
+            bundle.name,
+            bundle.ship_gang_burst_hooks.iter().map(|h| h.name),
+        )?;
 
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if guard.installed_bundle_names.contains(bundle.name) {
@@ -628,6 +821,21 @@ impl ServiceLayerRuntimeState {
             "gameplay event hook",
             &guard.gameplay_event_hook_names,
             &gameplay_event_names,
+        )?;
+        Self::check_hook_names_unique(
+            "clock advance hook",
+            &guard.clock_advance_hook_names,
+            &clock_advance_names,
+        )?;
+        Self::check_hook_names_unique(
+            "session sync hook",
+            &guard.session_sync_hook_names,
+            &session_sync_names,
+        )?;
+        Self::check_hook_names_unique(
+            "ship gang burst hook",
+            &guard.ship_gang_burst_hook_names,
+            &ship_gang_burst_names,
         )?;
         for entry in bundle.teardown_registrations {
             if guard.claimed_teardown_slots.contains(&entry.id) {
@@ -718,6 +926,18 @@ impl ServiceLayerRuntimeState {
             guard.gameplay_event_hook_names.insert(hook.name);
             guard.gameplay_event_hooks.push(*hook);
         }
+        for hook in bundle.clock_advance_hooks {
+            guard.clock_advance_hook_names.insert(hook.name);
+            guard.clock_advance_hooks.push(*hook);
+        }
+        for hook in bundle.session_sync_hooks {
+            guard.session_sync_hook_names.insert(hook.name);
+            guard.session_sync_hooks.push(*hook);
+        }
+        for hook in bundle.ship_gang_burst_hooks {
+            guard.ship_gang_burst_hook_names.insert(hook.name);
+            guard.ship_gang_burst_hooks.push(*hook);
+        }
 
         Arc::clone(&guard.rpc_registry)
     }
@@ -729,7 +949,7 @@ mod tests {
     use std::collections::HashMap;
 
     use eve_db::WorldRepository;
-    use eve_machonet::{service_roles, SessionState};
+    use eve_machonet::service_roles;
     use eve_proto::quasar::{
         AuthoritativeContext, DynamicQuasarMessage, EvePublicEvent, GoogleAny,
         QuasarDescriptorRegistry,
@@ -966,6 +1186,99 @@ mod tests {
         append_ctx_log(ctx, "bundle_gameplay_log", &label);
     }
 
+    fn hook_clock_advance_first(ctx: &ServerContext, clock: ClockAdvanceContext) {
+        append_ctx_log(
+            ctx,
+            "bundle_clock_advance_log",
+            &format!(
+                "ca_first:{}:{}:{}:{}",
+                clock.prev_unix, clock.now_unix, clock.elapsed_secs, clock.is_synthetic_jump
+            ),
+        );
+    }
+
+    fn hook_clock_advance_second(ctx: &ServerContext, clock: ClockAdvanceContext) {
+        append_ctx_log(
+            ctx,
+            "bundle_clock_advance_log",
+            &format!(
+                "ca_second:{}:{}:{}:{}",
+                clock.prev_unix, clock.now_unix, clock.elapsed_secs, clock.is_synthetic_jump
+            ),
+        );
+    }
+
+    fn hook_clock_advance_third(ctx: &ServerContext, clock: ClockAdvanceContext) {
+        append_ctx_log(
+            ctx,
+            "bundle_clock_advance_log",
+            &format!(
+                "ca_third:{}:{}:{}:{}",
+                clock.prev_unix, clock.now_unix, clock.elapsed_secs, clock.is_synthetic_jump
+            ),
+        );
+    }
+
+    fn hook_session_sync_first(ctx: &ServerContext, session: &mut SessionState) {
+        append_ctx_log(ctx, "bundle_session_sync_log", "ss_first");
+        session.solar_system_id = Some(30_000_142);
+    }
+
+    fn hook_session_sync_second(ctx: &ServerContext, session: &mut SessionState) {
+        append_ctx_log(ctx, "bundle_session_sync_log", "ss_second");
+        session.ship_id = Some(100_000_999);
+    }
+
+    fn hook_session_sync_third(ctx: &ServerContext, session: &mut SessionState) {
+        append_ctx_log(ctx, "bundle_session_sync_log", "ss_third");
+        session.station_id = Some(60_003_760);
+    }
+
+    fn hook_gang_burst_first(
+        _ctx: &ServerContext,
+        char_id: i64,
+        ship_id: i64,
+        ship_type_id: u32,
+    ) -> Vec<eve_dogma::GangBurstEffect> {
+        vec![eve_dogma::GangBurstEffect {
+            source_item_id: char_id + ship_id,
+            source_type_id: Some(ship_type_id),
+            dbuff_id: Some(901),
+            value: 10.0,
+            modifiers: Vec::new(),
+        }]
+    }
+
+    fn hook_gang_burst_second(
+        _ctx: &ServerContext,
+        _char_id: i64,
+        _ship_id: i64,
+        _ship_type_id: u32,
+    ) -> Vec<eve_dogma::GangBurstEffect> {
+        vec![eve_dogma::GangBurstEffect {
+            source_item_id: 902,
+            source_type_id: None,
+            dbuff_id: Some(902),
+            value: 20.0,
+            modifiers: Vec::new(),
+        }]
+    }
+
+    fn hook_gang_burst_third(
+        _ctx: &ServerContext,
+        _char_id: i64,
+        _ship_id: i64,
+        _ship_type_id: u32,
+    ) -> Vec<eve_dogma::GangBurstEffect> {
+        vec![eve_dogma::GangBurstEffect {
+            source_item_id: 903,
+            source_type_id: None,
+            dbuff_id: Some(903),
+            value: 30.0,
+            modifiers: Vec::new(),
+        }]
+    }
+
     fn handle_bundle_quasar_msg(
         _ctx: &AuthoritativeContext,
         _payload: &GoogleAny,
@@ -1146,6 +1459,39 @@ mod tests {
         },
     ];
 
+    static TEST_BUNDLE_CLOCK_ADVANCE_HOOKS: &[ContextClockAdvanceHook] = &[
+        ContextClockAdvanceHook {
+            name: "bundle_test_clock_advance_first",
+            handler: hook_clock_advance_first,
+        },
+        ContextClockAdvanceHook {
+            name: "bundle_test_clock_advance_second",
+            handler: hook_clock_advance_second,
+        },
+    ];
+
+    static TEST_BUNDLE_SESSION_SYNC_HOOKS: &[ContextSessionSyncHook] = &[
+        ContextSessionSyncHook {
+            name: "bundle_test_session_sync_first",
+            handler: hook_session_sync_first,
+        },
+        ContextSessionSyncHook {
+            name: "bundle_test_session_sync_second",
+            handler: hook_session_sync_second,
+        },
+    ];
+
+    static TEST_BUNDLE_SHIP_GANG_BURST_HOOKS: &[ContextShipGangBurstHook] = &[
+        ContextShipGangBurstHook {
+            name: "bundle_test_gang_burst_first",
+            handler: hook_gang_burst_first,
+        },
+        ContextShipGangBurstHook {
+            name: "bundle_test_gang_burst_second",
+            handler: hook_gang_burst_second,
+        },
+    ];
+
     const TEST_BUNDLE: ServiceLayerBundle = ServiceLayerBundle::new("test_bundle")
         .with_rpc_descriptors(TEST_BUNDLE_RPC_DESC)
         .with_slash_descriptors(TEST_BUNDLE_SLASH_DESC)
@@ -1158,7 +1504,10 @@ mod tests {
         .with_context_startup_hooks(TEST_BUNDLE_CONTEXT_STARTUP_HOOKS)
         .with_downtime_hooks(TEST_BUNDLE_DOWNTIME_HOOKS)
         .with_periodic_tick_hooks(TEST_BUNDLE_PERIODIC_TICK_HOOKS)
-        .with_gameplay_event_hooks(TEST_BUNDLE_GAMEPLAY_EVENT_HOOKS);
+        .with_gameplay_event_hooks(TEST_BUNDLE_GAMEPLAY_EVENT_HOOKS)
+        .with_clock_advance_hooks(TEST_BUNDLE_CLOCK_ADVANCE_HOOKS)
+        .with_session_sync_hooks(TEST_BUNDLE_SESSION_SYNC_HOOKS)
+        .with_ship_gang_burst_hooks(TEST_BUNDLE_SHIP_GANG_BURST_HOOKS);
 
     #[tokio::test]
     async fn service_layer_bundle_installs_and_invokes_all_hook_surfaces() {
@@ -1212,6 +1561,38 @@ mod tests {
                 "gp_first:site:90000001:30000142:CombatAnomaly",
                 "gp_second:site:90000001:30000142:CombatAnomaly",
             ]
+        );
+
+        ctx.run_service_layer_clock_advance_hooks(ClockAdvanceContext {
+            prev_unix: 100,
+            now_unix: 160,
+            elapsed_secs: 60,
+            is_synthetic_jump: true,
+        });
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_clock_advance_log"),
+            vec!["ca_first:100:160:60:true", "ca_second:100:160:60:true"]
+        );
+
+        let mut test_sess = SessionState::default();
+        ctx.service_layers
+            .invoke_session_sync_hooks(&ctx, &mut test_sess);
+        assert_eq!(test_sess.solar_system_id, Some(30_000_142));
+        assert_eq!(test_sess.ship_id, Some(100_000_999));
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_session_sync_log"),
+            vec!["ss_first", "ss_second"]
+        );
+
+        let extra_bursts = ctx
+            .service_layers
+            .invoke_ship_gang_burst_hooks(&ctx, 10, 20, 587);
+        assert_eq!(
+            extra_bursts
+                .iter()
+                .map(|b| (b.source_item_id, b.dbuff_id))
+                .collect::<Vec<_>>(),
+            vec![(30, Some(901)), (902, Some(902))]
         );
 
         // RPC dispatch routes directly through the extended compiled RPC registry.
@@ -1608,19 +1989,34 @@ mod tests {
             name: "bundle_test_gameplay_third",
             handler: hook_gameplay_third,
         }];
+        static SECOND_CLOCK_ADVANCE: &[ContextClockAdvanceHook] = &[ContextClockAdvanceHook {
+            name: "bundle_test_clock_advance_third",
+            handler: hook_clock_advance_third,
+        }];
+        static SECOND_SESSION_SYNC: &[ContextSessionSyncHook] = &[ContextSessionSyncHook {
+            name: "bundle_test_session_sync_third",
+            handler: hook_session_sync_third,
+        }];
+        static SECOND_GANG_BURST: &[ContextShipGangBurstHook] = &[ContextShipGangBurstHook {
+            name: "bundle_test_gang_burst_third",
+            handler: hook_gang_burst_third,
+        }];
 
         let mut ctx = bundle_test_ctx();
         let baseline_bundles = ctx.installed_service_layer_bundles();
         let initial_rpc_count = ctx.rpc_registry.all_entries().len();
         let initial_slash_count = ctx.slash_registry().all_entries().len();
 
-        // Install first bundle carrying all three lifecycle/tick surfaces.
+        // Install first bundle carrying all lifecycle/tick/sync/burst surfaces.
         ctx.try_install_service_layer_bundle(
             ServiceLayerBundle::new("lifecycle_primary")
                 .with_context_startup_hooks(TEST_BUNDLE_CONTEXT_STARTUP_HOOKS)
                 .with_downtime_hooks(TEST_BUNDLE_DOWNTIME_HOOKS)
                 .with_periodic_tick_hooks(TEST_BUNDLE_PERIODIC_TICK_HOOKS)
-                .with_gameplay_event_hooks(TEST_BUNDLE_GAMEPLAY_EVENT_HOOKS),
+                .with_gameplay_event_hooks(TEST_BUNDLE_GAMEPLAY_EVENT_HOOKS)
+                .with_clock_advance_hooks(TEST_BUNDLE_CLOCK_ADVANCE_HOOKS)
+                .with_session_sync_hooks(TEST_BUNDLE_SESSION_SYNC_HOOKS)
+                .with_ship_gang_burst_hooks(TEST_BUNDLE_SHIP_GANG_BURST_HOOKS),
         )
         .expect("primary lifecycle bundle installs");
         assert_eq!(
@@ -1635,7 +2031,10 @@ mod tests {
                 .with_context_startup_hooks(SECOND_STARTUP)
                 .with_downtime_hooks(SECOND_DOWNTIME)
                 .with_periodic_tick_hooks(SECOND_TICK)
-                .with_gameplay_event_hooks(SECOND_GAMEPLAY),
+                .with_gameplay_event_hooks(SECOND_GAMEPLAY)
+                .with_clock_advance_hooks(SECOND_CLOCK_ADVANCE)
+                .with_session_sync_hooks(SECOND_SESSION_SYNC)
+                .with_ship_gang_burst_hooks(SECOND_GANG_BURST),
         )
         .expect("secondary lifecycle bundle installs");
         assert_eq!(
@@ -1671,6 +2070,18 @@ mod tests {
             name: " ",
             handler: hook_gameplay_first,
         }];
+        static EMPTY_CLOCK_ADVANCE: &[ContextClockAdvanceHook] = &[ContextClockAdvanceHook {
+            name: "",
+            handler: hook_clock_advance_first,
+        }];
+        static EMPTY_SESSION_SYNC: &[ContextSessionSyncHook] = &[ContextSessionSyncHook {
+            name: "  ",
+            handler: hook_session_sync_first,
+        }];
+        static EMPTY_GANG_BURST: &[ContextShipGangBurstHook] = &[ContextShipGangBurstHook {
+            name: "",
+            handler: hook_gang_burst_first,
+        }];
         static INTRA_DUP_LIFECYCLE: &[ContextLifecycleHook] = &[
             ContextLifecycleHook {
                 name: "intra_dup_hook",
@@ -1699,6 +2110,36 @@ mod tests {
             ContextGameplayEventHook {
                 name: "intra_dup_gameplay",
                 handler: hook_gameplay_second,
+            },
+        ];
+        static INTRA_DUP_CLOCK_ADVANCE: &[ContextClockAdvanceHook] = &[
+            ContextClockAdvanceHook {
+                name: "intra_dup_ca",
+                handler: hook_clock_advance_first,
+            },
+            ContextClockAdvanceHook {
+                name: "intra_dup_ca",
+                handler: hook_clock_advance_second,
+            },
+        ];
+        static INTRA_DUP_SESSION_SYNC: &[ContextSessionSyncHook] = &[
+            ContextSessionSyncHook {
+                name: "intra_dup_ss",
+                handler: hook_session_sync_first,
+            },
+            ContextSessionSyncHook {
+                name: "intra_dup_ss",
+                handler: hook_session_sync_second,
+            },
+        ];
+        static INTRA_DUP_GANG_BURST: &[ContextShipGangBurstHook] = &[
+            ContextShipGangBurstHook {
+                name: "intra_dup_gb",
+                handler: hook_gang_burst_first,
+            },
+            ContextShipGangBurstHook {
+                name: "intra_dup_gb",
+                handler: hook_gang_burst_second,
             },
         ];
 
@@ -1743,6 +2184,36 @@ mod tests {
                 ServiceLayerBundle::new("bad_intra_gameplay").with_gameplay_event_hooks(INTRA_DUP_GAMEPLAY),
                 "duplicate gameplay event hook registration 'intra_dup_gameplay'",
             ),
+            (
+                "empty clock advance name",
+                ServiceLayerBundle::new("bad_empty_ca").with_clock_advance_hooks(EMPTY_CLOCK_ADVANCE),
+                "clock advance hook in bundle 'bad_empty_ca' has empty name",
+            ),
+            (
+                "empty session sync name",
+                ServiceLayerBundle::new("bad_empty_ss").with_session_sync_hooks(EMPTY_SESSION_SYNC),
+                "session sync hook in bundle 'bad_empty_ss' has empty name",
+            ),
+            (
+                "empty ship gang burst name",
+                ServiceLayerBundle::new("bad_empty_gb").with_ship_gang_burst_hooks(EMPTY_GANG_BURST),
+                "ship gang burst hook in bundle 'bad_empty_gb' has empty name",
+            ),
+            (
+                "intra-bundle clock advance dup",
+                ServiceLayerBundle::new("bad_intra_ca").with_clock_advance_hooks(INTRA_DUP_CLOCK_ADVANCE),
+                "duplicate clock advance hook registration 'intra_dup_ca'",
+            ),
+            (
+                "intra-bundle session sync dup",
+                ServiceLayerBundle::new("bad_intra_ss").with_session_sync_hooks(INTRA_DUP_SESSION_SYNC),
+                "duplicate session sync hook registration 'intra_dup_ss'",
+            ),
+            (
+                "intra-bundle ship gang burst dup",
+                ServiceLayerBundle::new("bad_intra_gb").with_ship_gang_burst_hooks(INTRA_DUP_GANG_BURST),
+                "duplicate ship gang burst hook registration 'intra_dup_gb'",
+            ),
         ] {
             let err = ctx
                 .try_install_service_layer_bundle(bad_bundle)
@@ -1768,6 +2239,18 @@ mod tests {
             name: "bundle_test_gameplay_first",
             handler: hook_gameplay_third,
         }];
+        static DUP_CLOCK_ADVANCE: &[ContextClockAdvanceHook] = &[ContextClockAdvanceHook {
+            name: "bundle_test_clock_advance_first",
+            handler: hook_clock_advance_third,
+        }];
+        static DUP_SESSION_SYNC: &[ContextSessionSyncHook] = &[ContextSessionSyncHook {
+            name: "bundle_test_session_sync_first",
+            handler: hook_session_sync_third,
+        }];
+        static DUP_GANG_BURST: &[ContextShipGangBurstHook] = &[ContextShipGangBurstHook {
+            name: "bundle_test_gang_burst_first",
+            handler: hook_gang_burst_third,
+        }];
         static FRESH_STARTUP: &[ContextLifecycleHook] = &[ContextLifecycleHook {
             name: "rollback_fresh_startup",
             handler: hook_ctx_startup_third,
@@ -1783,6 +2266,18 @@ mod tests {
         static FRESH_GAMEPLAY: &[ContextGameplayEventHook] = &[ContextGameplayEventHook {
             name: "rollback_fresh_gameplay",
             handler: hook_gameplay_third,
+        }];
+        static FRESH_CLOCK_ADVANCE: &[ContextClockAdvanceHook] = &[ContextClockAdvanceHook {
+            name: "rollback_fresh_clock_advance",
+            handler: hook_clock_advance_third,
+        }];
+        static FRESH_SESSION_SYNC: &[ContextSessionSyncHook] = &[ContextSessionSyncHook {
+            name: "rollback_fresh_session_sync",
+            handler: hook_session_sync_third,
+        }];
+        static FRESH_GANG_BURST: &[ContextShipGangBurstHook] = &[ContextShipGangBurstHook {
+            name: "rollback_fresh_gang_burst",
+            handler: hook_gang_burst_third,
         }];
         static FRESH_RPC_ENTRIES: &[RpcEntry] = &[rpc_entry(
             // rpc-lint: allow test-only synthetic bundle RPC fixture
@@ -1846,6 +2341,45 @@ mod tests {
                     .with_gameplay_event_hooks(DUP_GAMEPLAY),
                 "duplicate gameplay event hook registration: bundle_test_gameplay_first",
             ),
+            (
+                "cross-bundle clock advance dup",
+                ServiceLayerBundle::new("dup_cross_ca")
+                    .with_rpc_descriptors(FRESH_RPC_DESC)
+                    .with_gateway_startup_hooks(FRESH_GW_SEEDS)
+                    .with_context_startup_hooks(FRESH_STARTUP)
+                    .with_downtime_hooks(FRESH_DOWNTIME)
+                    .with_periodic_tick_hooks(FRESH_TICK)
+                    .with_gameplay_event_hooks(FRESH_GAMEPLAY)
+                    .with_clock_advance_hooks(DUP_CLOCK_ADVANCE),
+                "duplicate clock advance hook registration: bundle_test_clock_advance_first",
+            ),
+            (
+                "cross-bundle session sync dup",
+                ServiceLayerBundle::new("dup_cross_ss")
+                    .with_rpc_descriptors(FRESH_RPC_DESC)
+                    .with_gateway_startup_hooks(FRESH_GW_SEEDS)
+                    .with_context_startup_hooks(FRESH_STARTUP)
+                    .with_downtime_hooks(FRESH_DOWNTIME)
+                    .with_periodic_tick_hooks(FRESH_TICK)
+                    .with_gameplay_event_hooks(FRESH_GAMEPLAY)
+                    .with_clock_advance_hooks(FRESH_CLOCK_ADVANCE)
+                    .with_session_sync_hooks(DUP_SESSION_SYNC),
+                "duplicate session sync hook registration: bundle_test_session_sync_first",
+            ),
+            (
+                "cross-bundle ship gang burst dup",
+                ServiceLayerBundle::new("dup_cross_gb")
+                    .with_rpc_descriptors(FRESH_RPC_DESC)
+                    .with_gateway_startup_hooks(FRESH_GW_SEEDS)
+                    .with_context_startup_hooks(FRESH_STARTUP)
+                    .with_downtime_hooks(FRESH_DOWNTIME)
+                    .with_periodic_tick_hooks(FRESH_TICK)
+                    .with_gameplay_event_hooks(FRESH_GAMEPLAY)
+                    .with_clock_advance_hooks(FRESH_CLOCK_ADVANCE)
+                    .with_session_sync_hooks(FRESH_SESSION_SYNC)
+                    .with_ship_gang_burst_hooks(DUP_GANG_BURST),
+                "duplicate ship gang burst hook registration: bundle_test_gang_burst_first",
+            ),
         ] {
             let err = ctx
                 .try_install_service_layer_bundle(bad_bundle)
@@ -1870,6 +2404,9 @@ mod tests {
             .with_downtime_hooks(FRESH_DOWNTIME)
             .with_periodic_tick_hooks(FRESH_TICK)
             .with_gameplay_event_hooks(FRESH_GAMEPLAY)
+            .with_clock_advance_hooks(FRESH_CLOCK_ADVANCE)
+            .with_session_sync_hooks(FRESH_SESSION_SYNC)
+            .with_ship_gang_burst_hooks(FRESH_GANG_BURST)
             .with_quasar_event_hooks(QUASAR_CONFLICT_EVENTS);
         let q_err = ctx
             .try_install_service_layer_bundle(quasar_conflict_bundle)
@@ -1925,13 +2462,45 @@ mod tests {
             ]
         );
 
+        ctx.run_service_layer_clock_advance_hooks(ClockAdvanceContext {
+            prev_unix: 10,
+            now_unix: 20,
+            elapsed_secs: 10,
+            is_synthetic_jump: false,
+        });
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_clock_advance_log"),
+            vec![
+                "ca_first:10:20:10:false",
+                "ca_second:10:20:10:false",
+                "ca_third:10:20:10:false",
+            ]
+        );
+
+        let mut sess = SessionState::default();
+        ctx.service_layers.invoke_session_sync_hooks(&ctx, &mut sess);
+        assert_eq!(sess.station_id, Some(60_003_760));
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_session_sync_log"),
+            vec!["ss_first", "ss_second", "ss_third"]
+        );
+
+        let all_bursts = ctx.service_layers.invoke_ship_gang_burst_hooks(&ctx, 1, 2, 587);
+        assert_eq!(
+            all_bursts.iter().map(|b| b.dbuff_id).collect::<Vec<_>>(),
+            vec![Some(901), Some(902), Some(903)]
+        );
+
         // Rolled-back fresh names were never leaked into the installed name sets.
         ctx.try_install_service_layer_bundle(
             ServiceLayerBundle::new("fresh_after_rollback")
                 .with_context_startup_hooks(FRESH_STARTUP)
                 .with_downtime_hooks(FRESH_DOWNTIME)
                 .with_periodic_tick_hooks(FRESH_TICK)
-                .with_gameplay_event_hooks(FRESH_GAMEPLAY),
+                .with_gameplay_event_hooks(FRESH_GAMEPLAY)
+                .with_clock_advance_hooks(FRESH_CLOCK_ADVANCE)
+                .with_session_sync_hooks(FRESH_SESSION_SYNC)
+                .with_ship_gang_burst_hooks(FRESH_GANG_BURST),
         )
         .expect("rolled-back hook names must remain available for clean installation");
     }
