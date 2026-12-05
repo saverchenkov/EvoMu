@@ -1316,9 +1316,7 @@ fn notify_item_mutation_creation_emits_ix_location_zero_for_ship_cargo_and_stati
 
 #[test]
 fn notify_item_mutation_refreshes_on_multiple_item_change_and_active_industry_monitors_gh1071() {
-    use crate::services::notify_emitters_character_services::{
-        save_industry_material_monitors, IndustryMaterialMonitorSub,
-    };
+    const INDUSTRY_MATERIAL_MONITORS_NOTE_ID: i64 = -8_950_000_000_001_i64;
 
     let ctx = test_ctx();
     let char_id = 90_000_001_i64;
@@ -1362,17 +1360,26 @@ fn notify_item_mutation_refreshes_on_multiple_item_change_and_active_industry_mo
                 && it.flag == InventoryFlag::Hangar)
         });
         snap.items.insert(pyerite_item.item_id, pyerite_item.clone());
-        let mut monitors = std::collections::BTreeMap::new();
-        monitors.insert(
-            monitor_id,
-            IndustryMaterialMonitorSub {
-                char_id,
-                owner_id: char_id,
-                location_id: station_id,
-                flag_id: InventoryFlag::Hangar as i64,
+        let monitors_json = serde_json::json!({
+            monitor_id.to_string(): {
+                "char_id": char_id,
+                "owner_id": char_id,
+                "location_id": station_id,
+                "flag_id": InventoryFlag::Hangar as i64,
+            }
+        })
+        .to_string();
+        snap.owner_notes.insert(
+            INDUSTRY_MATERIAL_MONITORS_NOTE_ID,
+            eve_db::OwnerNoteRecord {
+                note_id: INDUSTRY_MATERIAL_MONITORS_NOTE_ID,
+                character_id: 0,
+                item_id: 0,
+                label: "industry_material_monitors".into(),
+                note: monitors_json,
+                timestamp_unix: 0,
             },
         );
-        save_industry_material_monitors(snap, &monitors);
     });
     let _ = ctx.drain_notifications_for_char(char_id);
 

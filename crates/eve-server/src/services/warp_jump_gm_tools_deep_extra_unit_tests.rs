@@ -3,10 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use super::character_skills::character_gm_tools::{
-    bloodline_name_pools, handle_char_unbound, handle_gm_qa_rpcs, handle_gm_slash_ext,
-    is_valid_character_name_syntax,
-};
 use super::space_warp_jump::{
     deactivate_ship_modules_on_leave_space, handle as handle_warp_jump, SOLAR_SYSTEM_ZARZAKH,
 };
@@ -385,61 +381,191 @@ async fn space_stargate_jump_pochven_zarzakh_dock_and_undock() {
 
 #[tokio::test]
 async fn character_name_syntax_bloodlines_and_char_unbound_mgr() {
-    assert!(!is_valid_character_name_syntax("Al"));
-    assert!(!is_valid_character_name_syntax(&"A".repeat(38)));
-    assert!(!is_valid_character_name_syntax(" CCP Test"));
-    assert!(!is_valid_character_name_syntax("John  Doe"));
-    assert!(!is_valid_character_name_syntax("CCP Helper"));
-    assert!(is_valid_character_name_syntax("Selene O'Neill-Stark"));
-
-    for bl in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 99] {
-        let (first, last) = bloodline_name_pools(bl);
-        assert!(!first.is_empty() && !last.is_empty());
-    }
-
     let ctx = make_ctx();
     let kw = HashMap::new();
     let mut sess = SessionState { user_id: Some(1), ..Default::default() };
 
-    let list_rep = handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "GetCharactersToSelect", &[], &kw).unwrap().unwrap();
+    let long_name = "A".repeat(38);
+    for (name, expected) in [
+        ("Al", false),
+        (long_name.as_str(), false),
+        (" CCP Test", false),
+        ("John  Doe", false),
+        ("CCP Helper", false),
+        ("Selene O'Neill-Stark", true),
+    ] {
+        assert_eq!(
+            ctx.dispatch_rpc(
+                &mut sess,
+                "charUnboundMgr",
+                None,
+                "ValidateNameEx",
+                &[PyRep::String(name.into())],
+                &kw,
+                None,
+            )
+            .await
+            .expect("ValidateNameEx"),
+            PyRep::Bool(expected),
+            "name syntax check failed for {name:?}"
+        );
+    }
+
+    let bloodline_ids: Vec<u32> = ctx.sde.bloodlines.keys().copied().collect();
+    assert!(!bloodline_ids.is_empty());
+    for bl in bloodline_ids {
+        let rand_name = ctx
+            .dispatch_rpc(
+                &mut sess,
+                "charUnboundMgr",
+                None,
+                "GetValidRandomName",
+                &[PyRep::Integer(i64::from(bl))],
+                &kw,
+                None,
+            )
+            .await
+            .expect("GetValidRandomName");
+        assert!(
+            rand_name.as_str().is_some_and(|s| !s.is_empty()),
+            "expected non-empty random name for bloodline {bl}: {rand_name:?}"
+        );
+    }
+
+    let list_rep = ctx
+        .dispatch_rpc(&mut sess, "charUnboundMgr", None, "GetCharactersToSelect", &[], &kw, None)
+        .await
+        .unwrap();
     assert!(!matches!(list_rep, PyRep::None));
-    assert_eq!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "ValidateNameEx", &[PyRep::String("Valid Pilot 99".into())], &kw).unwrap().unwrap(), PyRep::Bool(true));
-    assert_eq!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "ValidateNameEx", &[PyRep::String("x".into())], &kw).unwrap().unwrap(), PyRep::Bool(false));
-    assert!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "GetValidRandomName", &[PyRep::Integer(1)], &kw).unwrap().is_ok());
-    assert_eq!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "GetValidRandomName", &[PyRep::Integer(999_999)], &kw).unwrap().unwrap_err().code, "InvalidBloodline");
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "charUnboundMgr", None, "ValidateNameEx", &[PyRep::String("Valid Pilot 99".into())], &kw, None)
+            .await
+            .unwrap(),
+        PyRep::Bool(true)
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "charUnboundMgr", None, "ValidateNameEx", &[PyRep::String("x".into())], &kw, None)
+            .await
+            .unwrap(),
+        PyRep::Bool(false)
+    );
+    assert!(
+        ctx.dispatch_rpc(&mut sess, "charUnboundMgr", None, "GetValidRandomName", &[PyRep::Integer(1)], &kw, None)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "charUnboundMgr", None, "GetValidRandomName", &[PyRep::Integer(999_999)], &kw, None)
+            .await
+            .unwrap_err()
+            .code,
+        "InvalidBloodline"
+    );
 
     let doll = PyRep::Dict(vec![(PyRep::String("pose".into()), PyRep::Integer(1))]);
-    assert_eq!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "CreateCharacterWithDoll", &[], &kw).unwrap().unwrap_err().code, "InvalidCharacterName");
-    assert_eq!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "CreateCharacterWithDoll", &[PyRep::String("Valid Pilot Name".into())], &kw).unwrap().unwrap_err().code, "InvalidArgument");
-    assert_eq!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "CreateCharacterWithDoll", &[
-        PyRep::String("New Pilot Z".into()), PyRep::Integer(1), PyRep::Integer(1), PyRep::Integer(5), PyRep::Integer(1),
-        PyRep::Dict(vec![]), PyRep::Dict(vec![]), PyRep::Integer(11),
-    ], &kw).unwrap().unwrap_err().code, "InvalidDollInfo");
-    assert_eq!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "CreateCharacterWithDoll", &[
-        PyRep::String("New Pilot Z".into()), PyRep::Integer(1), PyRep::Integer(1), PyRep::Integer(5), PyRep::Integer(1),
-        doll.clone(), doll.clone(), PyRep::Integer(11),
-    ], &kw).unwrap().unwrap_err().code, "InvalidGender");
-    assert_eq!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "CreateCharacterWithDoll", &[
-        PyRep::String("New Pilot Z".into()), PyRep::Integer(1), PyRep::Integer(999_999), PyRep::Integer(1), PyRep::Integer(1),
-        doll.clone(), doll.clone(), PyRep::Integer(11),
-    ], &kw).unwrap().unwrap_err().code, "CharacterCreationFailed");
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "charUnboundMgr", None, "CreateCharacterWithDoll", &[], &kw, None)
+            .await
+            .unwrap_err()
+            .code,
+        "InvalidCharacterName"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "charUnboundMgr", None, "CreateCharacterWithDoll", &[PyRep::String("Valid Pilot Name".into())], &kw, None)
+            .await
+            .unwrap_err()
+            .code,
+        "InvalidArgument"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "charUnboundMgr",
+            None,
+            "CreateCharacterWithDoll",
+            &[
+                PyRep::String("New Pilot Z".into()), PyRep::Integer(1), PyRep::Integer(1), PyRep::Integer(5), PyRep::Integer(1),
+                PyRep::Dict(vec![]), PyRep::Dict(vec![]), PyRep::Integer(11),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "InvalidDollInfo"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "charUnboundMgr",
+            None,
+            "CreateCharacterWithDoll",
+            &[
+                PyRep::String("New Pilot Z".into()), PyRep::Integer(1), PyRep::Integer(1), PyRep::Integer(5), PyRep::Integer(1),
+                doll.clone(), doll.clone(), PyRep::Integer(11),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "InvalidGender"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "charUnboundMgr",
+            None,
+            "CreateCharacterWithDoll",
+            &[
+                PyRep::String("New Pilot Z".into()), PyRep::Integer(1), PyRep::Integer(999_999), PyRep::Integer(1), PyRep::Integer(1),
+                doll.clone(), doll.clone(), PyRep::Integer(11),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "CharacterCreationFailed"
+    );
 
     let anc = ctx.sde.ancestries.values().next().expect("seed ancestry");
     let bl_race = ctx.sde.bloodlines[&anc.bloodline_id].race_id;
     let school_id = ctx.sde.schools.values().find(|s| s.race_id == bl_race).expect("seed school").school_id;
-    let new_cid = handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "CreateCharacterWithDoll", &[
-        PyRep::String("New Pilot Z".into()), PyRep::Integer(1), PyRep::Integer(anc.bloodline_id as i64), PyRep::Integer(1), PyRep::Integer(anc.ancestry_id as i64),
-        doll.clone(), doll, PyRep::Integer(school_id as i64), PyRep::None, PyRep::Integer(30_000_142),
-    ], &kw).unwrap().unwrap().as_i64().unwrap();
+    let new_cid = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "charUnboundMgr",
+            None,
+            "CreateCharacterWithDoll",
+            &[
+                PyRep::String("New Pilot Z".into()), PyRep::Integer(1), PyRep::Integer(anc.bloodline_id as i64), PyRep::Integer(1), PyRep::Integer(anc.ancestry_id as i64),
+                doll.clone(), doll, PyRep::Integer(school_id as i64), PyRep::None, PyRep::Integer(30_000_142),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap()
+        .as_i64()
+        .unwrap();
     assert!(new_cid > 0);
 
-    assert!(handle_char_unbound(&ctx, &mut sess, "charUnboundMgr", "SelectCharacterID", &[PyRep::Integer(new_cid)], &kw).unwrap().is_ok());
+    assert!(
+        ctx.dispatch_rpc(&mut sess, "charUnboundMgr", None, "SelectCharacterID", &[PyRep::Integer(new_cid)], &kw, None)
+            .await
+            .is_ok()
+    );
     assert_eq!(sess.character_id, Some(new_cid));
 }
 
 #[tokio::test]
 async fn character_gm_slash_commands_and_qa_tools_deep() {
     let ctx = make_ctx();
+    let kw = HashMap::new();
     let sys_id = 30_000_142u32;
     let c1 = 90_000_001i64;
     let ship_id = 1_800_001i64;
@@ -456,37 +582,46 @@ async fn character_gm_slash_commands_and_qa_tools_deep() {
         ..Default::default()
     };
 
-    assert_eq!(handle_gm_qa_rpcs(&ctx, &mut sess, "publicQaToolsServer", "SlashCmd", &[PyRep::String("/heal".into())]).await.unwrap().unwrap_err().code, "InsufficientRole");
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "publicQaToolsServer", None, "SlashCmd", &[PyRep::String("/heal".into())], &kw, None)
+            .await
+            .unwrap_err()
+            .code,
+        "InsufficientRole"
+    );
     assert_eq!(crate::services::jump_clone_names::handle_public_qa_tools(&ctx, &mut sess, "CanGiveItemForMultifit", &[]).await.unwrap().unwrap(), PyRep::Bool(false));
 
     sess.role |= service_roles::ROLE_GML | service_roles::ROLE_ADMIN | service_roles::ROLE_QA | service_roles::ROLE_PROGRAMMER;
     assert_eq!(crate::services::jump_clone_names::handle_public_qa_tools(&ctx, &mut sess, "CanGiveItemForMultifit", &[]).await.unwrap().unwrap(), PyRep::Bool(true));
 
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/heal").await.unwrap().is_ok());
-    let spawn_rep = handle_gm_slash_ext(&ctx, &mut sess, c1, "/spawn 996001 1").await.unwrap().unwrap();
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/heal".into())], &kw, None).await.is_ok());
+    let spawn_rep = ctx
+        .dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/spawn 996001 1".into())], &kw, None)
+        .await
+        .unwrap();
     let spawned_id = spawn_rep.dict_get("spawnedID").or_else(|| spawn_rep.dict_get("itemID")).and_then(|v| v.as_i64()).unwrap_or(0);
     if spawned_id > 0 {
-        let _ = handle_gm_slash_ext(&ctx, &mut sess, c1, &format!("/kill {spawned_id}")).await;
+        let _ = ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String(format!("/kill {spawned_id}"))], &kw, None).await;
     }
 
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/setattr me 37 555.0").await.unwrap().is_ok());
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/getattr me 37").await.unwrap().is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/setattr me 37 555.0".into())], &kw, None).await.is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/getattr me 37".into())], &kw, None).await.is_ok());
     for tid in [996_007u32, 996_008, 996_009, 996_011] {
-        let fit_res = handle_gm_slash_ext(&ctx, &mut sess, c1, &format!("/fit me {tid}"))
-            .await
-            .expect("slash handled");
+        let fit_res = ctx
+            .dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String(format!("/fit me {tid}"))], &kw, None)
+            .await;
         assert!(fit_res.is_ok(), "expected /fit me {tid} to succeed: {fit_res:?}");
     }
-    let sub_err = handle_gm_slash_ext(&ctx, &mut sess, c1, "/fit me 996010")
+    let sub_err = ctx
+        .dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/fit me 996010".into())], &kw, None)
         .await
-        .expect("slash handled")
         .expect_err("subsystem must not fit onto non-T3C frigate");
     assert_eq!(sub_err.code, "FittingValidationFailed");
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/location").await.unwrap().is_ok());
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/online").await.unwrap().is_ok());
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/tidi 0.5").await.unwrap().is_ok());
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/reinforce").await.unwrap().is_ok());
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/autotidi 250").await.unwrap().is_ok());
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/energy 100").await.unwrap().is_ok());
-    assert!(handle_gm_slash_ext(&ctx, &mut sess, c1, "/secstatus 2.5").await.unwrap().is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/location".into())], &kw, None).await.is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/online".into())], &kw, None).await.is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/tidi 0.5".into())], &kw, None).await.is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/reinforce".into())], &kw, None).await.is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/autotidi 250".into())], &kw, None).await.is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/energy 100".into())], &kw, None).await.is_ok());
+    assert!(ctx.dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/secstatus 2.5".into())], &kw, None).await.is_ok());
 }

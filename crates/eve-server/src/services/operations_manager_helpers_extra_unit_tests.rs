@@ -3,10 +3,52 @@
 #![forbid(unsafe_code)]
 
 use crate::router::NotificationTarget;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
 use crate::services::operations_manager::{
     load_store_pub, save_store_pub, CharacterOperationsRecord,
 };
+
+fn make_platform_ctx_and_session(
+) -> (
+    crate::router::ServerContext,
+    eve_machonet::SessionState,
+    i64,
+    i64,
+    u32,
+) {
+    let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let ctx = crate::router::ServerContext::with_sde_and_repository(sde, db);
+    let (char_id, ship_id, sys_id) = (90_000_001_i64, 200_000_001_i64, 30_000_142_u32);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+    });
+    let mut session = eve_machonet::SessionState::default();
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(1_000_009);
+    session.ship_id = Some(ship_id);
+    session.solar_system_id = Some(sys_id);
+    (ctx, session, char_id, ship_id, sys_id)
+}
 use crate::services::operations_manager_helpers::{
     advance_and_notify_server_operation_tasks, emit_operation_reward_notifications_with_sink,
     get_operation_defs, grant_category_completion_rewards, grant_operation_activation_rewards,
@@ -21,7 +63,7 @@ use std::sync::{Arc, Mutex};
 
 #[test]
 fn operation_definitions_dungeon_resolution_and_prerequisite_trees() {
-    let (ctx, _sess, _cid, _sid, _sys) = make_fighter_ctx_and_session();
+    let (ctx, _sess, _cid, _sid, _sys) = make_platform_ctx_and_session();
     let any_dungeon_id = *ctx
         .sde
         .dungeons
@@ -99,7 +141,7 @@ fn operation_definitions_dungeon_resolution_and_prerequisite_trees() {
 
 #[test]
 fn activation_task_operation_and_category_reward_payout_and_notifications() {
-    let (ctx, mut sess, char_id, _sid, _sys) = make_fighter_ctx_and_session();
+    let (ctx, mut sess, char_id, _sid, _sys) = make_platform_ctx_and_session();
     let mut defs = OperationDefinitions::default();
     let op_id = 701_i64;
     let t_req = 7001_i64;
@@ -271,7 +313,7 @@ fn activation_task_operation_and_category_reward_payout_and_notifications() {
 
 #[test]
 fn client_and_server_task_events_invbroker_fitting_charges_and_space_wreck_looting() {
-    let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_platform_ctx_and_session();
     session.role = 0; // non-GM session
     let defs = get_operation_defs(&ctx.sde);
 

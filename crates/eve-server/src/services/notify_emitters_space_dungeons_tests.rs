@@ -350,8 +350,8 @@ async fn godma_ewar_drones_cloak_pvp_deathzone_and_dungeon_trigger_emitters() {
     assert_eq!(line[9], PyRep::Integer(0));
 }
 
-#[test]
-fn on_godma_prime_item_skipped_for_fitted_online_and_ship_prime_preserves_dogma_bonuses() {
+#[tokio::test]
+async fn on_godma_prime_item_skipped_for_fitted_online_and_ship_prime_preserves_dogma_bonuses() {
     let (ctx, char_id) = make_online_ctx();
     let ship_id = 920_100_i64;
     let mod_id = 920_101_i64;
@@ -451,15 +451,33 @@ fn on_godma_prime_item_skipped_for_fitted_online_and_ship_prime_preserves_dogma_
         "fitted online module in ctx.db.items must not emit OnGodmaPrimeItem or OnGodmaEffectInfo (#1073): {drained:?}"
     );
 
-    let (_, _, _, module_entries) =
-        crate::services::inventory_fitting::fitting_module_cycles::evaluate_ship_dogma_attributes(
-            &ctx, char_id, ship_id,
+    let mut sess = eve_machonet::SessionState::new(501);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.ship_id = Some(ship_id);
+    sess.solar_system_id = Some(30_000_142);
+    let all_info = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "dogmaIM",
+            None,
+            "GetAllInfo",
+            &[PyRep::Bool(false), PyRep::Bool(true)],
+            &std::collections::HashMap::new(),
+            None,
         )
-        .expect("evaluate_ship_dogma_attributes");
+        .await
+        .expect("dogmaIM.GetAllInfo");
+    let PyRep::Dict(module_entries) = all_info
+        .dict_get("moduleAttributes")
+        .expect("moduleAttributes in GetAllInfo")
+    else {
+        panic!("expected moduleAttributes Dict");
+    };
     let (_, attrs_rep) = module_entries
         .iter()
         .find(|(k, _)| k.as_i64() == Some(mod_id))
-        .expect("module entry in evaluate_ship_dogma_attributes");
+        .expect("module entry in GetAllInfo.moduleAttributes");
     let PyRep::Dict(entries) = attrs_rep else {
         panic!("expected attributes Dict");
     };

@@ -181,7 +181,7 @@ fn ess_bank_links_escalation_fleet_filter_and_dungeon_exit_distance_boundary() {
 
     // 4. Exiting dungeon distance boundary (`POCKET_RADIUS_M = 200_000m`, #1515):
     // spawn site at [175_000, 25_000, -40_000]
-    let pocket_radius = crate::services::pve_dungeon_runtime::POCKET_RADIUS_M;
+    let pocket_radius = 200_000.0_f64;
     let _ = spawn_and_emit_cosmic_anomaly(&ctx, sys_id, 4444);
     let _ = ctx.drain_notifications_for_char(char1);
 

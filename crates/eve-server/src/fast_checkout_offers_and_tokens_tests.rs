@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use super::fast_checkout_plex_tests::*;
-use crate::services::fast_checkout_and_activity::is_fast_checkout_enabled_for_user;
 use crate::services::quasar_payment_store_types::{PaymentReceiptRecord, PaymentTokenRecord};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -19,18 +18,46 @@ async fn fast_checkout_default_paid_vs_free_one_click_behavior() {
         .create_character(uid_paid, "Paid Pilot", 1, 1, 11, 17, &shared_sde())
         .expect("create char")
         .character_id;
-    assert!(!is_fast_checkout_enabled_for_user(&ctx_paid, uid_paid));
+    let mut sess_paid = SessionState::new(0);
+    sess_paid.user_id = Some(uid_paid);
+    sess_paid.character_id = Some(cid_paid);
+    let empty_kw = HashMap::new();
+    assert_eq!(
+        ctx_paid
+            .dispatch_rpc(
+                &mut sess_paid,
+                "FastCheckoutService",
+                None,
+                "IsFastCheckoutEnabledForUser",
+                &[],
+                &empty_kw,
+                None,
+            )
+            .await
+            .expect("IsFastCheckoutEnabledForUser default paid"),
+        PyRep::Bool(false)
+    );
 
     ctx_paid
         .global_config_values
         .write()
         .expect("lock")
         .insert("fastCheckoutEnabled".into(), PyRep::Bool(true));
-    assert!(is_fast_checkout_enabled_for_user(&ctx_paid, uid_paid));
-
-    let mut sess_paid = SessionState::new(0);
-    sess_paid.user_id = Some(uid_paid);
-    sess_paid.character_id = Some(cid_paid);
+    assert_eq!(
+        ctx_paid
+            .dispatch_rpc(
+                &mut sess_paid,
+                "FastCheckoutService",
+                None,
+                "IsFastCheckoutEnabledForUser",
+                &[],
+                &empty_kw,
+                None,
+            )
+            .await
+            .expect("IsFastCheckoutEnabledForUser enabled override"),
+        PyRep::Bool(true)
+    );
 
     let paid_offers_before = ctx_paid
         .dispatch_rpc(
@@ -199,7 +226,25 @@ async fn fast_checkout_default_paid_vs_free_one_click_behavior() {
     ctx_free.db.with_mut_snapshot(|snap| {
         snap.adjust_plex_vault(cid_free, 50_000);
     });
-    assert!(is_fast_checkout_enabled_for_user(&ctx_free, uid_free));
+    let mut sess_free = SessionState::new(0);
+    sess_free.user_id = Some(uid_free);
+    sess_free.character_id = Some(cid_free);
+    sess_free.address = "127.0.0.1:26000".into();
+    assert_eq!(
+        ctx_free
+            .dispatch_rpc(
+                &mut sess_free,
+                "FastCheckoutService",
+                None,
+                "IsFastCheckoutEnabledForUser",
+                &[],
+                &empty_kw,
+                None,
+            )
+            .await
+            .expect("IsFastCheckoutEnabledForUser default free"),
+        PyRep::Bool(true)
+    );
 
     // Explicit globalConfig fastCheckoutEnabled=false overrides default
     ctx_free
@@ -207,17 +252,26 @@ async fn fast_checkout_default_paid_vs_free_one_click_behavior() {
         .write()
         .expect("lock")
         .insert("fastCheckoutEnabled".into(), PyRep::Bool(false));
-    assert!(!is_fast_checkout_enabled_for_user(&ctx_free, uid_free));
+    assert_eq!(
+        ctx_free
+            .dispatch_rpc(
+                &mut sess_free,
+                "FastCheckoutService",
+                None,
+                "IsFastCheckoutEnabledForUser",
+                &[],
+                &empty_kw,
+                None,
+            )
+            .await
+            .expect("IsFastCheckoutEnabledForUser disabled override"),
+        PyRep::Bool(false)
+    );
     ctx_free
         .global_config_values
         .write()
         .expect("lock")
         .remove("fastCheckoutEnabled");
-
-    let mut sess_free = SessionState::new(0);
-    sess_free.user_id = Some(uid_free);
-    sess_free.character_id = Some(cid_free);
-    sess_free.address = "127.0.0.1:26000".into();
 
     // Even after NES catalog is seeded, all 4 default PLEX packs are present with price == 0.0
     let _ = ctx_free

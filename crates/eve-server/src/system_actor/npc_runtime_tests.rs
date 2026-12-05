@@ -5,21 +5,135 @@
 
 use super::super::*;
 use crate::system_actor::npc_tactical_state_types::{
-    EncounterWaveDirector, ExtendedNpcWeaponRuntime, NpcCombatProfile, SystemNpcRuntime,
+    EncounterWaveDirector, ExtendedNpcEntity, ExtendedNpcWeaponRuntime, NpcCombatProfile,
+    SystemNpcRuntime,
 };
-use crate::combat::npc_ai::npc_test_helpers::enable_behavior_debugging;
-use crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
-use crate::services::combat_crimewatch::{
-    commit_extended_npc_ai_step, insert_extended_npc, mutate_extended_npc, remove_extended_npc,
-    retain_extended_npcs_in_system,
-};
 use eve_db::clock::VirtualServerClock;
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, WorldRepository};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode, SlimItemMeta};
 use eve_sde::{InvType, SdeRegistry};
 use glam::DVec3;
+
+fn make_test_npc_entity(
+    ball_id: i64,
+    type_id: u32,
+    solar_system_id: u32,
+    archetype: &str,
+) -> ExtendedNpcEntity {
+    ExtendedNpcEntity {
+        ball_id,
+        type_id,
+        faction_id: 500_027,
+        archetype: archetype.to_string(),
+        solar_system_id,
+        spawn_group_id: 1,
+        target_id: None,
+        aggression_threat: HashMap::new(),
+        threat_table: HashMap::new(),
+        bounty_isk: 0.0,
+        optimal_range: 15_000.0,
+        orbit_range: 10_000.0,
+        damage_vector: DamageVector::default(),
+        entropic_cycles: 0,
+        drifter_overshield_hp: 0.0,
+        drifter_doomsday_fired: false,
+        web_speed_factor: 0.0,
+        web_range: 0.0,
+        scram_strength: 0.0,
+        scram_range: 0.0,
+        neut_amount: 0.0,
+        ecm_jammed: false,
+        remote_shield_rep: 0.0,
+        remote_armor_rep: 0.0,
+        remote_rep_range: 0.0,
+        tag_drop_type_id: None,
+        spawn_position: DVec3::ZERO,
+        sleeper_wh_class: 0,
+        custom_cargo_loot: None,
+    }
+}
+
+fn insert_extended_npc(ctx: &ServerContext, solar_system_id: u32, mut entity: ExtendedNpcEntity) {
+    entity.solar_system_id = solar_system_id;
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            part.insert_npc_entity(solar_system_id, entity);
+        });
+}
+
+fn mutate_extended_npc<R: Send + 'static>(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    ball_id: i64,
+    f: impl FnOnce(&mut ExtendedNpcEntity) -> R + Send + 'static,
+) -> Option<R> {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            part.npc_entities.get_mut(&ball_id).map(f)
+        })
+}
+
+fn remove_extended_npc(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    ball_id: i64,
+) -> Option<ExtendedNpcEntity> {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            part.remove_npc_entity(ball_id)
+        })
+}
+
+fn retain_extended_npcs_in_system(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    keep: impl FnMut(&i64, &mut ExtendedNpcEntity) -> bool + Send + 'static,
+) -> Vec<i64> {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            part.retain_npc_entities(keep)
+        })
+}
+
+fn commit_extended_npc_ai_step(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    removed_ids: &[i64],
+    updated: impl IntoIterator<Item = (i64, ExtendedNpcEntity)>,
+) {
+    let removed = removed_ids.to_vec();
+    let updated_batch: Vec<(i64, ExtendedNpcEntity)> = updated.into_iter().collect();
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            let _ = part.remove_npc_entities(removed);
+            for (nid, mut npc) in updated_batch {
+                npc.solar_system_id = solar_system_id;
+                if part.npc_entities.contains_key(&nid) {
+                    part.npc_entities.insert(nid, npc);
+                }
+            }
+        });
+}
+
+fn store_extended_npc_weapon_runtime(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    ball_id: i64,
+    runtime: ExtendedNpcWeaponRuntime,
+) {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            part.extended_npc_weapon_runtime.insert(ball_id, runtime);
+        });
+}
+
+fn enable_behavior_debugging(ctx: &ServerContext, solar_system_id: u32, npc_ball_id: i64) {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            part.behavior_debugging_active.insert(npc_ball_id);
+        });
+}
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -762,7 +876,11 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
                 ..Default::default()
             },
         );
-        let mut cfg = crate::services::season_fsd::load_season_config(snap);
+        let mut cfg = snap
+            .seasons_and_campaigns
+            .season_configuration
+            .clone()
+            .unwrap_or_default();
         cfg.season_id = 99;
         cfg.season_name = "Winter Nexus".into();
         let day_ticks = 86_400_i64 * 10_000_000;

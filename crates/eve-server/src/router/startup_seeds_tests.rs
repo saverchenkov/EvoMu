@@ -5,10 +5,12 @@
 
 use super::*;
 use crate::quasar_gateway::STATUS_OK;
-use crate::services::cosmetics_ui_ops::{ROOKIE_HELP_CHANNEL_ID, ROOKIE_OVERVIEW_PRESET_NAME};
-use crate::services::quasar_cosmetics_market::BLOB_KEY;
-use crate::services::quasar_cosmetics_market_types::{ComponentListingRecord, CosmeticsMarketData};
+use eve_db::service_domains::quasar_and_social::{ComponentListingRecord, CosmeticsMarketData};
 use eve_db::{MailingListRecord, StoreCatalog, StoreCategory, StoreOffer, StoreProduct};
+
+const ROOKIE_HELP_CHANNEL_ID: &str = "rookie_help";
+const ROOKIE_OVERVIEW_PRESET_NAME: &str = "EvoMu Rookie Overview";
+const BLOB_KEY: &str = "quasar_cosmetics_market";
 use eve_machonet::service_roles::ROLE_GM_DEFAULT;
 use eve_machonet::SessionState;
 use eve_proto::quasar::EvePublicRequest;
@@ -357,10 +359,7 @@ async fn read_rpcs_and_misc_reads_do_not_lazily_seed_or_mutate_snapshot() {
         )
         .await
         .is_ok());
-    let launchers_count =
-        crate::services::cluster_macho_misc_services::with_misc_state(&ctx, |st| {
-            st.launchers.len()
-        });
+    let launchers_count = ctx.cluster_misc_state.lock().unwrap().launchers.len();
     assert!(launchers_count > 0);
 
     assert_eq!(ctx.db.tx_commit_count(), commits_before);
@@ -385,12 +384,21 @@ async fn read_rpcs_and_misc_reads_do_not_lazily_seed_or_mutate_snapshot() {
         .db
         .with_snapshot(|snap| !snap.quasar_state_blobs.contains_key(BLOB_KEY)));
 
-    // Clearing runtime shipcaster state after startup proves `with_misc_state` does NOT lazily
-    // re-run `ensure_sde_initialized`.
+    // Clearing runtime shipcaster state after startup and calling a read RPC that accesses
+    // `with_misc_state` proves it does NOT lazily re-run `ensure_sde_initialized`.
     *ctx.cluster_misc_state.lock().unwrap() = Default::default();
-    let sde_init_after_clear =
-        crate::services::cluster_macho_misc_services::with_misc_state(&ctx, |st| {
-            st.sde_initialized
-        });
+    assert!(ctx
+        .dispatch_rpc(
+            &mut sess,
+            "shipCasterLandingPadMgr",
+            None,
+            "GetAllLandingPads",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .is_ok());
+    let sde_init_after_clear = ctx.cluster_misc_state.lock().unwrap().sde_initialized;
     assert!(!sde_init_after_clear);
 }

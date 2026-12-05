@@ -5,9 +5,6 @@ use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_missiles_aoe::{
     step_combat_system, step_missiles_and_breachers, step_system_weapon_effects_from_actor,
 };
-use crate::services::combat_crimewatch::combat_weapons_spool::{
-    clear_entropic_spool, clear_entropic_spools_on_target_unlock, get_entropic_spool_multiplier,
-};
 use eve_db::sqlite_store::system_checkpoint::{load_system_checkpoints, KIND_WEAPON_EFFECTS};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
@@ -204,9 +201,12 @@ async fn cold_system_stays_cold_on_read_and_step() {
     let ctx = ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
     let cold_sys = 30_000_142u32;
 
-    assert!((get_entropic_spool_multiplier(&ctx, 920_001, 730_001) - 1.0).abs() < 1e-9);
-    clear_entropic_spools_on_target_unlock(&ctx, 920_001, 100_001, Some(888_001));
-    clear_entropic_spool(&ctx, 920_001, 730_001);
+    assert!(ctx.systems.active_entropic_spool(920_001, 730_001).is_none());
+    assert!(ctx
+        .systems
+        .collect_and_clear_entropic_spools_for_ship_sync(920_001, Some(888_001))
+        .is_empty());
+    let _ = ctx.systems.remove_entropic_spool_sync(920_001, 730_001);
     assert!(step_combat_system(&ctx, cold_sys, 1.0).await.is_empty());
     assert!(step_missiles_and_breachers(&ctx, cold_sys, 1.0).await.is_empty());
     step_system_weapon_effects_from_actor(&ctx, cold_sys, 1.0).await;
@@ -368,7 +368,10 @@ async fn idle_fast_skip_and_pre_hydration_tombstone_prevent_resurrection() {
     h2_idle
         .upsert_entropic_spool_activation_sync(make_spool(sys_id, ship_id, mod_b, 999_999), false)
         .unwrap();
-    clear_entropic_spools_on_target_unlock(&ctx2, ship_id, 100_001, Some(tgt_a));
+    let cleared = ctx2
+        .systems
+        .collect_and_clear_entropic_spools_for_ship_sync(ship_id, Some(tgt_a));
+    assert_eq!(cleared, vec![mod_a]);
     assert!(h2_idle.entropic_spool(ship_id, mod_a).is_none());
     assert!(h2_idle.entropic_spool(ship_id, mod_b).is_some());
     assert!(h2_idle.remove_ball(ship_id).await.is_some());

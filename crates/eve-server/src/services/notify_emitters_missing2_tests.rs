@@ -195,8 +195,8 @@ fn emit_server_map_data_push_formats_tricolors_and_override_colors() {
     );
 }
 
-#[test]
-fn emit_server_brain_updated_encodes_brain_effect_objectex2_and_monotonic_versions() {
+#[tokio::test]
+async fn emit_server_brain_updated_encodes_brain_effect_objectex2_and_monotonic_versions() {
     use eve_sde::{DogmaEffectType, EffectModifierSpec, InvType};
     use std::collections::HashMap;
 
@@ -346,13 +346,32 @@ fn emit_server_brain_updated_encodes_brain_effect_objectex2_and_monotonic_versio
         );
     }
 
-    let char_brain =
-        crate::services::inventory_fitting::fitting_module_cycles::build_character_brain_tuple(
-            &ctx,
-            char_id,
-            ctx.current_brain_version(char_id),
-        );
-    let PyRep::Tuple(cb_parts) = char_brain else {
+    let mut sess = eve_machonet::SessionState::new(501);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.ship_id = ctx
+        .db
+        .with_snapshot(|s| s.characters.get(&char_id).map(|c| c.active_ship_id));
+    sess.solar_system_id = Some(30_000_142);
+    let all_info = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "dogmaIM",
+            None,
+            "GetAllInfo",
+            &[PyRep::Bool(true), PyRep::Bool(false)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("dogmaIM.GetAllInfo");
+    let PyRep::Tuple(char_info_parts) = all_info
+        .dict_get("charInfo")
+        .expect("charInfo in GetAllInfo")
+    else {
+        panic!("charInfo must be 2-tuple");
+    };
+    let PyRep::Tuple(cb_parts) = &char_info_parts[1] else {
         panic!("char_brain must be 4-tuple");
     };
     assert_eq!(cb_parts[0], PyRep::Integer(2));

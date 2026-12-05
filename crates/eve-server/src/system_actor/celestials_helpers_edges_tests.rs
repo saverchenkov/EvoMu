@@ -737,7 +737,20 @@ fn fast_forward_clock_passively_recharges_stationary_ship_past_300s_cap_without_
                 blueprint_runs_remaining: None,
             },
         );
-        crate::sp6_lifecycle::enter_space_in_snap(snap, ship_id, sys_id);
+        let prev_meta = snap.sp6_lifecycle.ship_combat_hp.get(&(-ship_id)).copied();
+        let cap_encoded = prev_meta.map(|m| m.shield_hp).unwrap_or(0.0);
+        let next_epoch = prev_meta
+            .map(|m| m.hull_hp.max(0.0).round() as u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        snap.sp6_lifecycle.ship_combat_hp.insert(
+            -ship_id,
+            eve_db::PersistedCombatHp {
+                shield_hp: cap_encoded,
+                armor_hp: f64::from(sys_id),
+                hull_hp: next_epoch as f64,
+            },
+        );
     });
     let pos_map = Arc::new(BallPositionSyncCache::new_standalone());
     let scram_cache = Arc::new(eve_db::lock_rank::RankedRwLock::new(HashSet::new()));

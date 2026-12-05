@@ -788,10 +788,8 @@ async fn arch_933_t6_migrated_rpc_families_emit_native_v24_without_compat() {
     let jb_b = 1_000_000_001_002_i64;
 
     let setup_world = || -> (crate::router::ServerContext, SessionState) {
-        use crate::services::station_structure::{
-            structure_ansiblex_navigation::ANSIBLEX_TYPE_ID,
-            structure_upwell_ops::{load_ext_state, save_ext_state},
-        };
+        const ANSIBLEX_TYPE_ID: u32 = 35_841;
+        const STRUCT_EXT_STATE_KEY: i64 = -7_700_001;
         let ctx = crate::router::ServerContext::with_sde_and_repository(
             shared_sde(),
             Arc::new(WorldRepository::with_demo_seed()),
@@ -850,10 +848,14 @@ async fn arch_933_t6_migrated_rpc_families_emit_native_v24_without_compat() {
                     },
                 );
             }
-            let mut ext = load_ext_state(snap);
-            ext.jump_bridge_links.insert(jb_a, jb_b);
-            ext.jump_bridge_links.insert(jb_b, jb_a);
-            save_ext_state(snap, &ext);
+            let ext_json = serde_json::json!({
+                "jump_bridge_links": {
+                    jb_a.to_string(): jb_b,
+                    jb_b.to_string(): jb_a,
+                }
+            })
+            .to_string();
+            snap.item_custom_names.insert(STRUCT_EXT_STATE_KEY, ext_json);
         });
         ctx.db
             .acquire_online_lock(1, 87_611, Some(char_id), true, now_unix)
@@ -939,7 +941,8 @@ async fn arch_933_t6_migrated_rpc_families_emit_native_v24_without_compat() {
                 && matches!(&parts[2], PyRep::Dict(d) if d.is_empty())
     ));
 
-    let expected_state = crate::services::station_structure::structure_lifecycle::structure_state_wire_code("ShieldVulnerable");
+    // V24 `structures.const.STATES` wire ID for `ShieldVulnerable` is 110.
+    let expected_state = 110_i64;
     for method in [
         "GetStructures",
         "GetCorporationStructures",
@@ -1399,11 +1402,32 @@ async fn arch_933_t7b_reprocessing_svc_reprocess_emits_native_v24_without_compat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
-    use crate::services::agents_missions::{agent_action_dialogue, agent_action_info};
     use crate::services::mission_fixture::{self, MissionFixture};
     use eve_db::{decide_mission_kind, MissionKind, VirtualServerClock, WorldRepository};
     use eve_machonet::{service_roles, SessionState};
     use std::sync::{Arc, OnceLock};
+
+    fn agent_action_info(rep: &PyRep) -> &PyRep {
+        match rep {
+            PyRep::Tuple(items) if items.len() == 2 => &items[1],
+            other => other,
+        }
+    }
+    fn agent_action_dialogue(rep: &PyRep) -> Option<(&PyRep, &PyRep)> {
+        let PyRep::Tuple(outer) = rep else {
+            return None;
+        };
+        if outer.len() != 2 {
+            return None;
+        }
+        let PyRep::Tuple(inner) = &outer[0] else {
+            return None;
+        };
+        if inner.len() != 2 {
+            return None;
+        }
+        Some((&inner[0], &inner[1]))
+    }
 
     static SDE: OnceLock<Arc<eve_sde::SdeRegistry>> = OnceLock::new();
     let shared_sde = || -> Arc<eve_sde::SdeRegistry> {
