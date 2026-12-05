@@ -70,7 +70,8 @@ pub use eve_proto::{
 pub use reply_registry::{into_client_reply, ToClient};
 pub use rpc_args::{check_str_bounds, check_str_rep_max, RpcArgs};
 pub use service_layer_bundle::{
-    ServiceLayerBundle, ServiceTeardownHook, ServiceTeardownTrigger,
+    ContextLifecycleHook, ContextTickHook, ServiceLayerBundle, ServiceTeardownHook,
+    ServiceTeardownTrigger,
 };
 pub use session_transition::*;
 pub use teardown_registry::*;

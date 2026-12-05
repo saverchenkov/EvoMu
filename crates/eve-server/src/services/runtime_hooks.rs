@@ -627,3 +627,11 @@ pub(crate) const DEFAULT_TEARDOWN_HOOKS: TeardownHookTable =
         Ok(table) => table,
         Err(err) => panic!("{}", err.as_static_str()),
     };
+
+/// Installs default [`ServiceLayerBundle`]s onto `ctx` during `ServerContext` initialization
+/// (`#1682` Track 5a-2a), keeping `router/context.rs` free of direct `social` references.
+pub(crate) fn install_default_service_layer_bundles(ctx: &mut ServerContext) {
+    ctx.install_service_layer_bundle(
+        crate::services::descriptors::social::social_lifecycle_bundle(),
+    );
+}

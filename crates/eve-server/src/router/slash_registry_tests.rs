@@ -437,10 +437,13 @@ fn slash_invocation_parser_and_central_dispatcher_routing() {
 
 #[test]
 fn shrink_only_legacy_slash_prefix_parsing_outside_registry() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
-    files.sort();
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root from CARGO_MANIFEST_DIR");
+    let roots = eve_testkit::workspace_layout::server_source_roots(workspace_root)
+        .unwrap_or_else(|e| panic!("discover server source roots: {e}"));
+    assert!(!roots.is_empty(), "expected server-family crate source roots");
 
     // Canonical registry + HTTP URL route handlers (never slash commands).
     let exempt_rel_paths: HashSet<&str> = [
@@ -454,45 +457,68 @@ fn shrink_only_legacy_slash_prefix_parsing_outside_registry() {
 
     // All GM slash command parsing now routes through `slash_registry`; 0 legacy
     // leading-slash prefix chains or `strip_slash_command*` helpers remain.
-    let shrink_only_max_by_file: BTreeMap<&str, usize> = BTreeMap::new();
+    let shrink_only_max_by_file: BTreeMap<String, usize> = BTreeMap::new();
 
     let mut observed: BTreeMap<String, usize> = BTreeMap::new();
     let mut unexpected_violations = Vec::new();
-    for path in files {
-        let Ok(rel) = path.strip_prefix(&src_root) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.ends_with("tests.rs")
-            || rel_str.ends_with("_test.rs")
-            || exempt_rel_paths.contains(rel_str.as_str())
-        {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let prod = production_prefix(&raw);
-        let mut file_hits = 0usize;
-        for (idx, line) in prod.lines().enumerate() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("//") {
+    let mut scanned_files = 0usize;
+    for root in &roots {
+        let mut files = Vec::new();
+        collect_rs_files(&root.src_dir, &mut files);
+        files.sort();
+
+        for path in files {
+            let Ok(rel) = path.strip_prefix(&root.src_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let fname = rel_str.rsplit('/').next().unwrap_or(rel_str.as_str());
+            if rel_str.starts_with("tests/")
+                || rel_str.contains("/tests/")
+                || fname == "tests.rs"
+                || fname.ends_with("_tests.rs")
+                || fname.ends_with("_test.rs")
+                || exempt_rel_paths.contains(rel_str.as_str())
+            {
                 continue;
             }
-            if line.contains("strip_prefix(\"/")
-                || line.contains("starts_with(\"/")
-                || line.contains("strip_slash_command")
-            {
-                file_hits += 1;
-                if !shrink_only_max_by_file.contains_key(rel_str.as_str()) {
-                    unexpected_violations.push(format!("{rel_str}:{}: {trimmed}", idx + 1));
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            scanned_files += 1;
+            let display_rel = root.ratchet_key_for_src_rel(&rel_str);
+            let prod = production_prefix(&raw);
+            let mut file_hits = 0usize;
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if line.contains("strip_prefix(\"/")
+                    || line.contains("starts_with(\"/")
+                    || line.contains("strip_slash_command")
+                {
+                    file_hits += 1;
+                    if eve_testkit::workspace_layout::lookup_baseline_count(
+                        &shrink_only_max_by_file,
+                        &display_rel,
+                        Some("crates/eve-server/src/"),
+                    )
+                    .is_none()
+                    {
+                        unexpected_violations.push(format!("{display_rel}:{}: {trimmed}", idx + 1));
+                    }
                 }
             }
-        }
-        if file_hits > 0 {
-            observed.insert(rel_str, file_hits);
+            if file_hits > 0 {
+                observed.insert(display_rel, file_hits);
+            }
         }
     }
+    assert!(
+        scanned_files > 0,
+        "expected production files across server-family crates"
+    );
 
     assert!(
         unexpected_violations.is_empty(),
@@ -504,7 +530,7 @@ fn shrink_only_legacy_slash_prefix_parsing_outside_registry() {
         "expected 0 legacy slash prefix parse sites remaining, got {observed:?}"
     );
     for (rel, max_hits) in &shrink_only_max_by_file {
-        let actual = observed.get(*rel).copied().unwrap_or(0);
+        let actual = observed.get(rel).copied().unwrap_or(0);
         assert!(
             actual <= *max_hits,
             "shrink-only slash prefix parse regression in {rel}: actual={actual} > max={max_hits}"

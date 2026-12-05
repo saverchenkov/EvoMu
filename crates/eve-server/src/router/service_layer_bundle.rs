@@ -71,6 +71,40 @@ impl fmt::Debug for ServiceTeardownHook {
     }
 }
 
+/// Lifecycle callback contributed by a [`ServiceLayerBundle`] (context startup or downtime).
+#[derive(Clone, Copy)]
+pub struct ContextLifecycleHook {
+    /// Globally unique non-empty identifier across all installed service-layer bundles.
+    pub name: &'static str,
+    /// Direct function pointer invoked as `handler(ctx)` outside registry locks.
+    pub handler: fn(&ServerContext),
+}
+
+impl fmt::Debug for ContextLifecycleHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextLifecycleHook")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Periodic clock-tick callback contributed by a [`ServiceLayerBundle`].
+#[derive(Clone, Copy)]
+pub struct ContextTickHook {
+    /// Globally unique non-empty identifier across all installed service-layer bundles.
+    pub name: &'static str,
+    /// Direct function pointer invoked as `handler(ctx, now_unix)` outside registry locks.
+    pub handler: fn(&ServerContext, i64),
+}
+
+impl fmt::Debug for ContextTickHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextTickHook")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Static composition-root descriptor bundle exported by a service-layer library crate (`#1682`).
 ///
 /// Carries only `'static` descriptor slices and plain function pointers so hot per-request RPC,
@@ -95,6 +129,12 @@ pub struct ServiceLayerBundle {
     pub quasar_service_registrars: &'static [QuasarServiceRegistration],
     /// Quasar client-event consumer hooks appended on `PublicGatewayRouter`.
     pub quasar_event_hooks: &'static [QuasarEventHookRegistration],
+    /// Ordered callbacks invoked once when this bundle is installed onto a [`ServerContext`].
+    pub context_startup_hooks: &'static [ContextLifecycleHook],
+    /// Ordered callbacks invoked during scheduled/synthetic daily downtime ticks.
+    pub downtime_hooks: &'static [ContextLifecycleHook],
+    /// Ordered callbacks invoked during periodic server clock-advancement ticks.
+    pub periodic_tick_hooks: &'static [ContextTickHook],
 }
 
 impl ServiceLayerBundle {
@@ -110,6 +150,9 @@ impl ServiceLayerBundle {
             teardown_hooks: &[],
             quasar_service_registrars: &[],
             quasar_event_hooks: &[],
+            context_startup_hooks: &[],
+            downtime_hooks: &[],
+            periodic_tick_hooks: &[],
         }
     }
 
@@ -184,6 +227,33 @@ impl ServiceLayerBundle {
         self.quasar_event_hooks = quasar_event_hooks;
         self
     }
+
+    /// Attaches ordered `ServerContext` lifecycle startup callbacks.
+    pub const fn with_context_startup_hooks(
+        mut self,
+        context_startup_hooks: &'static [ContextLifecycleHook],
+    ) -> Self {
+        self.context_startup_hooks = context_startup_hooks;
+        self
+    }
+
+    /// Attaches ordered scheduled/synthetic daily downtime callbacks.
+    pub const fn with_downtime_hooks(
+        mut self,
+        downtime_hooks: &'static [ContextLifecycleHook],
+    ) -> Self {
+        self.downtime_hooks = downtime_hooks;
+        self
+    }
+
+    /// Attaches ordered periodic server clock-advancement callbacks.
+    pub const fn with_periodic_tick_hooks(
+        mut self,
+        periodic_tick_hooks: &'static [ContextTickHook],
+    ) -> Self {
+        self.periodic_tick_hooks = periodic_tick_hooks;
+        self
+    }
 }
 
 impl fmt::Debug for ServiceLayerBundle {
@@ -201,6 +271,9 @@ impl fmt::Debug for ServiceLayerBundle {
                 &self.quasar_service_registrars.len(),
             )
             .field("quasar_event_hooks", &self.quasar_event_hooks.len())
+            .field("context_startup_hooks", &self.context_startup_hooks.len())
+            .field("downtime_hooks", &self.downtime_hooks.len())
+            .field("periodic_tick_hooks", &self.periodic_tick_hooks.len())
             .finish()
     }
 }
@@ -218,6 +291,11 @@ struct ServiceLayerRegistryState {
     extra_teardown_hook_names: HashSet<&'static str>,
     extra_startup_hook_names: HashSet<&'static str>,
     extra_gateway_startup_hook_names: HashSet<&'static str>,
+    context_startup_hook_names: HashSet<&'static str>,
+    downtime_hooks: Vec<ContextLifecycleHook>,
+    downtime_hook_names: HashSet<&'static str>,
+    periodic_tick_hooks: Vec<ContextTickHook>,
+    periodic_tick_hook_names: HashSet<&'static str>,
 }
 
 pub(crate) struct StagedServiceLayerCommit {
@@ -252,6 +330,11 @@ impl ServiceLayerRuntimeState {
                 extra_teardown_hook_names: HashSet::new(),
                 extra_startup_hook_names: HashSet::new(),
                 extra_gateway_startup_hook_names: HashSet::new(),
+                context_startup_hook_names: HashSet::new(),
+                downtime_hooks: Vec::new(),
+                downtime_hook_names: HashSet::new(),
+                periodic_tick_hooks: Vec::new(),
+                periodic_tick_hook_names: HashSet::new(),
             }),
             seed_store_catalog,
         }
@@ -321,6 +404,71 @@ impl ServiceLayerRuntimeState {
         }
     }
 
+    /// Runs registered downtime callbacks in bundle installation order outside registry locks.
+    pub(crate) fn invoke_downtime_hooks(&self, ctx: &ServerContext) {
+        let handlers: Vec<fn(&ServerContext)> = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard.downtime_hooks.iter().map(|hook| hook.handler).collect()
+        };
+        for handler in handlers {
+            handler(ctx);
+        }
+    }
+
+    /// Runs registered periodic tick callbacks in bundle installation order outside registry locks.
+    pub(crate) fn invoke_periodic_tick_hooks(&self, ctx: &ServerContext, now_unix: i64) {
+        let handlers: Vec<fn(&ServerContext, i64)> = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .periodic_tick_hooks
+                .iter()
+                .map(|hook| hook.handler)
+                .collect()
+        };
+        for handler in handlers {
+            handler(ctx, now_unix);
+        }
+    }
+
+    fn validate_named_hook_slice<'a, I>(
+        kind: &str,
+        bundle_name: &str,
+        names: I,
+    ) -> Result<Vec<&'static str>, String>
+    where
+        I: IntoIterator<Item = &'static str>,
+    {
+        let mut seen = HashSet::new();
+        let mut collected = Vec::new();
+        for name in names {
+            if name.trim().is_empty() {
+                return Err(format!(
+                    "{kind} in bundle '{bundle_name}' has empty name"
+                ));
+            }
+            if !seen.insert(name) {
+                return Err(format!(
+                    "duplicate {kind} registration '{name}' within bundle '{bundle_name}'"
+                ));
+            }
+            collected.push(name);
+        }
+        Ok(collected)
+    }
+
+    fn check_hook_names_unique(
+        kind: &str,
+        existing: &HashSet<&'static str>,
+        candidate_names: &[&'static str],
+    ) -> Result<(), String> {
+        for &name in candidate_names {
+            if existing.contains(name) {
+                return Err(format!("duplicate {kind} registration: {name}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Validates every bundle slot and stages extended registries without mutating `self.state`.
     pub(crate) fn try_stage_bundle(
         &self,
@@ -332,21 +480,26 @@ impl ServiceLayerRuntimeState {
         StartupGlobalSeedRegistry::try_from_entries(bundle.startup_hooks)?;
         GatewayStartupSeedRegistry::try_from_entries(bundle.gateway_startup_hooks)?;
 
-        let mut seen_extra_teardown_names = HashSet::with_capacity(bundle.teardown_hooks.len());
-        for hook in bundle.teardown_hooks {
-            if hook.name.trim().is_empty() {
-                return Err(format!(
-                    "service teardown hook in bundle '{}' has empty name",
-                    bundle.name
-                ));
-            }
-            if !seen_extra_teardown_names.insert(hook.name) {
-                return Err(format!(
-                    "duplicate service teardown hook registration '{}' within bundle '{}'",
-                    hook.name, bundle.name
-                ));
-            }
-        }
+        let teardown_names = Self::validate_named_hook_slice(
+            "service teardown hook",
+            bundle.name,
+            bundle.teardown_hooks.iter().map(|h| h.name),
+        )?;
+        let context_startup_names = Self::validate_named_hook_slice(
+            "context startup hook",
+            bundle.name,
+            bundle.context_startup_hooks.iter().map(|h| h.name),
+        )?;
+        let downtime_names = Self::validate_named_hook_slice(
+            "downtime hook",
+            bundle.name,
+            bundle.downtime_hooks.iter().map(|h| h.name),
+        )?;
+        let periodic_tick_names = Self::validate_named_hook_slice(
+            "periodic tick hook",
+            bundle.name,
+            bundle.periodic_tick_hooks.iter().map(|h| h.name),
+        )?;
 
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         if guard.installed_bundle_names.contains(bundle.name) {
@@ -380,14 +533,26 @@ impl ServiceLayerRuntimeState {
                 ));
             }
         }
-        for hook in bundle.teardown_hooks {
-            if guard.extra_teardown_hook_names.contains(hook.name) {
-                return Err(format!(
-                    "duplicate service teardown hook registration: {}",
-                    hook.name
-                ));
-            }
-        }
+        Self::check_hook_names_unique(
+            "service teardown hook",
+            &guard.extra_teardown_hook_names,
+            &teardown_names,
+        )?;
+        Self::check_hook_names_unique(
+            "context startup hook",
+            &guard.context_startup_hook_names,
+            &context_startup_names,
+        )?;
+        Self::check_hook_names_unique(
+            "downtime hook",
+            &guard.downtime_hook_names,
+            &downtime_names,
+        )?;
+        Self::check_hook_names_unique(
+            "periodic tick hook",
+            &guard.periodic_tick_hook_names,
+            &periodic_tick_names,
+        )?;
         for entry in bundle.teardown_registrations {
             if guard.claimed_teardown_slots.contains(&entry.id) {
                 return Err(format!(
@@ -462,6 +627,17 @@ impl ServiceLayerRuntimeState {
         for entry in bundle.gateway_startup_hooks {
             guard.extra_gateway_startup_hook_names.insert(entry.name);
         }
+        for hook in bundle.context_startup_hooks {
+            guard.context_startup_hook_names.insert(hook.name);
+        }
+        for hook in bundle.downtime_hooks {
+            guard.downtime_hook_names.insert(hook.name);
+            guard.downtime_hooks.push(*hook);
+        }
+        for hook in bundle.periodic_tick_hooks {
+            guard.periodic_tick_hook_names.insert(hook.name);
+            guard.periodic_tick_hooks.push(*hook);
+        }
 
         Arc::clone(&guard.rpc_registry)
     }
@@ -526,6 +702,31 @@ mod tests {
         match guard.get(key) {
             Some(PyRep::Integer(val)) => Some(*val),
             _ => None,
+        }
+    }
+
+    fn append_ctx_log(ctx: &ServerContext, key: &str, entry: &str) {
+        let mut guard = ctx
+            .global_config_values
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = match guard.get(key) {
+            Some(PyRep::String(prev)) if !prev.is_empty() => format!("{prev};{entry}"),
+            _ => entry.to_string(),
+        };
+        guard.insert(key.to_string(), PyRep::String(next));
+    }
+
+    fn read_ctx_log(ctx: &ServerContext, key: &str) -> Vec<String> {
+        let guard = ctx
+            .global_config_values
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get(key) {
+            Some(PyRep::String(val)) if !val.is_empty() => {
+                val.split(';').map(str::to_string).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -602,6 +803,42 @@ mod tests {
 
     fn hook_slot_watchlist(ctx: &ServerContext, char_id: i64, _online: bool) {
         record_ctx_marker(ctx, "bundle_teardown_slot", char_id);
+    }
+
+    fn hook_ctx_startup_first(ctx: &ServerContext) {
+        append_ctx_log(ctx, "bundle_context_startup_log", "startup_first");
+    }
+
+    fn hook_ctx_startup_second(ctx: &ServerContext) {
+        append_ctx_log(ctx, "bundle_context_startup_log", "startup_second");
+    }
+
+    fn hook_ctx_startup_third(ctx: &ServerContext) {
+        append_ctx_log(ctx, "bundle_context_startup_log", "startup_third");
+    }
+
+    fn hook_downtime_first(ctx: &ServerContext) {
+        append_ctx_log(ctx, "bundle_downtime_log", "downtime_first");
+    }
+
+    fn hook_downtime_second(ctx: &ServerContext) {
+        append_ctx_log(ctx, "bundle_downtime_log", "downtime_second");
+    }
+
+    fn hook_downtime_third(ctx: &ServerContext) {
+        append_ctx_log(ctx, "bundle_downtime_log", "downtime_third");
+    }
+
+    fn hook_tick_first(ctx: &ServerContext, now_unix: i64) {
+        append_ctx_log(ctx, "bundle_tick_log", &format!("tick_first@{now_unix}"));
+    }
+
+    fn hook_tick_second(ctx: &ServerContext, now_unix: i64) {
+        append_ctx_log(ctx, "bundle_tick_log", &format!("tick_second@{now_unix}"));
+    }
+
+    fn hook_tick_third(ctx: &ServerContext, now_unix: i64) {
+        append_ctx_log(ctx, "bundle_tick_log", &format!("tick_third@{now_unix}"));
     }
 
     fn handle_bundle_quasar_msg(
@@ -740,6 +977,39 @@ mod tests {
         },
     ];
 
+    static TEST_BUNDLE_CONTEXT_STARTUP_HOOKS: &[ContextLifecycleHook] = &[
+        ContextLifecycleHook {
+            name: "bundle_test_context_startup_first",
+            handler: hook_ctx_startup_first,
+        },
+        ContextLifecycleHook {
+            name: "bundle_test_context_startup_second",
+            handler: hook_ctx_startup_second,
+        },
+    ];
+
+    static TEST_BUNDLE_DOWNTIME_HOOKS: &[ContextLifecycleHook] = &[
+        ContextLifecycleHook {
+            name: "bundle_test_downtime_first",
+            handler: hook_downtime_first,
+        },
+        ContextLifecycleHook {
+            name: "bundle_test_downtime_second",
+            handler: hook_downtime_second,
+        },
+    ];
+
+    static TEST_BUNDLE_PERIODIC_TICK_HOOKS: &[ContextTickHook] = &[
+        ContextTickHook {
+            name: "bundle_test_tick_first",
+            handler: hook_tick_first,
+        },
+        ContextTickHook {
+            name: "bundle_test_tick_second",
+            handler: hook_tick_second,
+        },
+    ];
+
     const TEST_BUNDLE: ServiceLayerBundle = ServiceLayerBundle::new("test_bundle")
         .with_rpc_descriptors(TEST_BUNDLE_RPC_DESC)
         .with_slash_descriptors(TEST_BUNDLE_SLASH_DESC)
@@ -748,23 +1018,45 @@ mod tests {
         .with_teardown_registrations(TEST_BUNDLE_TEARDOWN_SLOTS)
         .with_teardown_hooks(TEST_BUNDLE_TEARDOWN_HOOKS)
         .with_quasar_service_registrars(TEST_BUNDLE_QUASAR_REGISTRARS)
-        .with_quasar_event_hooks(TEST_BUNDLE_QUASAR_EVENT_HOOKS);
+        .with_quasar_event_hooks(TEST_BUNDLE_QUASAR_EVENT_HOOKS)
+        .with_context_startup_hooks(TEST_BUNDLE_CONTEXT_STARTUP_HOOKS)
+        .with_downtime_hooks(TEST_BUNDLE_DOWNTIME_HOOKS)
+        .with_periodic_tick_hooks(TEST_BUNDLE_PERIODIC_TICK_HOOKS);
 
     #[tokio::test]
     async fn service_layer_bundle_installs_and_invokes_all_hook_surfaces() {
-        let baseline_quasar_registrars = bundle_test_ctx()
+        let base_ctx = bundle_test_ctx();
+        let baseline_bundles = base_ctx.installed_service_layer_bundles();
+        let baseline_quasar_registrars = base_ctx
             .quasar_gateway
             .registered_service_registrars()
             .to_vec();
 
-        let ctx = bundle_test_ctx().with_layer_bundles([TEST_BUNDLE]);
-        assert_eq!(ctx.installed_service_layer_bundles(), vec!["test_bundle"]);
+        let ctx = base_ctx.with_layer_bundles([TEST_BUNDLE]);
+        let mut expected_bundles = baseline_bundles.clone();
+        expected_bundles.push("test_bundle");
+        assert_eq!(ctx.installed_service_layer_bundles(), expected_bundles);
 
-        // Startup hooks executed immediately upon bundle installation against isolated state.
+        // Startup hooks + context startup hooks executed immediately in exact slice order.
         assert_eq!(read_ctx_marker(&ctx, "bundle_ctx_seeded"), Some(1));
         assert_eq!(read_db_marker(&ctx.db, "bundle_repo_seeded"), Some(1));
         assert_eq!(read_db_marker(&ctx.db, "bundle_seeded"), Some(42));
         assert_eq!(read_db_marker(&ctx.db, "bundle_gateway_seeded"), Some(1));
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_context_startup_log"),
+            vec!["startup_first", "startup_second"]
+        );
+
+        ctx.run_service_layer_downtime_hooks();
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_downtime_log"),
+            vec!["downtime_first", "downtime_second"]
+        );
+        ctx.run_service_layer_periodic_tick_hooks(1_700_000_123);
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_tick_log"),
+            vec!["tick_first@1700000123", "tick_second@1700000123"]
+        );
 
         // RPC dispatch routes directly through the extended compiled RPC registry.
         let mut session = SessionState::default();
@@ -916,6 +1208,7 @@ mod tests {
     #[test]
     fn duplicate_and_conflicting_bundles_are_rejected_atomically() {
         let mut ctx = bundle_test_ctx();
+        let baseline_bundles = ctx.installed_service_layer_bundles();
         let initial_rpc_count = ctx.rpc_registry.all_entries().len();
         let initial_slash_count = ctx.slash_registry().all_entries().len();
 
@@ -939,7 +1232,7 @@ mod tests {
             .try_install_service_layer_bundle(dup_rpc_bundle)
             .expect_err("duplicate RPC against defaults must fail");
         assert!(err.contains("duplicate compiled RPC registration: lookupSvc.LookupCharacters"));
-        assert!(ctx.installed_service_layer_bundles().is_empty());
+        assert_eq!(ctx.installed_service_layer_bundles(), baseline_bundles);
         assert_eq!(ctx.rpc_registry.all_entries().len(), initial_rpc_count);
         assert_eq!(ctx.slash_registry().all_entries().len(), initial_slash_count);
 
@@ -1001,7 +1294,9 @@ mod tests {
             .expect_err("second bundle claiming same teardown slot must fail");
         assert!(slot_err.contains("duplicate teardown hook registration"));
 
-        assert_eq!(ctx.installed_service_layer_bundles(), vec!["test_bundle"]);
+        let mut expected_bundles = baseline_bundles;
+        expected_bundles.push("test_bundle");
+        assert_eq!(ctx.installed_service_layer_bundles(), expected_bundles);
     }
 
     #[test]
@@ -1034,12 +1329,13 @@ mod tests {
     #[test]
     fn bundle_install_rejects_shared_context_clones_and_dispatch_scope() {
         let mut ctx = bundle_test_ctx();
+        let baseline_bundles = ctx.installed_service_layer_bundles();
         let cloned = ctx.clone();
         let err = ctx
             .try_install_service_layer_bundle(ServiceLayerBundle::new("clone_guard_bundle"))
             .expect_err("bundle install must fail while another ServerContext clone exists");
         assert!(err.contains("share this runtime state"));
-        assert!(ctx.installed_service_layer_bundles().is_empty());
+        assert_eq!(ctx.installed_service_layer_bundles(), baseline_bundles);
         drop(cloned);
 
         let scope = Arc::new(crate::router::cache_notifications::DispatchScope::new(
@@ -1057,6 +1353,7 @@ mod tests {
     #[test]
     fn quasar_reservation_conflict_leaves_zero_bundle_gateway_or_db_mutations() {
         let mut ctx = bundle_test_ctx();
+        let baseline_bundles = ctx.installed_service_layer_bundles();
         let initial_rpc_count = ctx.rpc_registry.all_entries().len();
         let initial_slash_count = ctx.slash_registry().all_entries().len();
 
@@ -1113,7 +1410,7 @@ mod tests {
             .try_install_service_layer_bundle(rollback_bundle)
             .expect_err("conflicting Quasar event hook must fail atomically before commits or DB seeds");
         assert!(err.contains("duplicate Quasar event hook: conflict_quasar_event"));
-        assert!(ctx.installed_service_layer_bundles().is_empty());
+        assert_eq!(ctx.installed_service_layer_bundles(), baseline_bundles);
         assert_eq!(ctx.rpc_registry.all_entries().len(), initial_rpc_count);
         assert_eq!(ctx.slash_registry().all_entries().len(), initial_slash_count);
         assert!(read_db_marker(&ctx.db, "bundle_gateway_seeded").is_none());
@@ -1135,5 +1432,287 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn lifecycle_and_tick_hooks_preserve_order_and_reject_duplicates_atomically() {
+        static SECOND_STARTUP: &[ContextLifecycleHook] = &[ContextLifecycleHook {
+            name: "bundle_test_context_startup_third",
+            handler: hook_ctx_startup_third,
+        }];
+        static SECOND_DOWNTIME: &[ContextLifecycleHook] = &[ContextLifecycleHook {
+            name: "bundle_test_downtime_third",
+            handler: hook_downtime_third,
+        }];
+        static SECOND_TICK: &[ContextTickHook] = &[ContextTickHook {
+            name: "bundle_test_tick_third",
+            handler: hook_tick_third,
+        }];
+
+        let mut ctx = bundle_test_ctx();
+        let baseline_bundles = ctx.installed_service_layer_bundles();
+        let initial_rpc_count = ctx.rpc_registry.all_entries().len();
+        let initial_slash_count = ctx.slash_registry().all_entries().len();
+
+        // Install first bundle carrying all three lifecycle/tick surfaces.
+        ctx.try_install_service_layer_bundle(
+            ServiceLayerBundle::new("lifecycle_primary")
+                .with_context_startup_hooks(TEST_BUNDLE_CONTEXT_STARTUP_HOOKS)
+                .with_downtime_hooks(TEST_BUNDLE_DOWNTIME_HOOKS)
+                .with_periodic_tick_hooks(TEST_BUNDLE_PERIODIC_TICK_HOOKS),
+        )
+        .expect("primary lifecycle bundle installs");
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_context_startup_log"),
+            vec!["startup_first", "startup_second"]
+        );
+
+        // Install second bundle: prior context_startup_hooks must NOT re-fire, while downtime and
+        // periodic tick hooks append in deterministic cross-bundle installation order.
+        ctx.try_install_service_layer_bundle(
+            ServiceLayerBundle::new("lifecycle_secondary")
+                .with_context_startup_hooks(SECOND_STARTUP)
+                .with_downtime_hooks(SECOND_DOWNTIME)
+                .with_periodic_tick_hooks(SECOND_TICK),
+        )
+        .expect("secondary lifecycle bundle installs");
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_context_startup_log"),
+            vec!["startup_first", "startup_second", "startup_third"]
+        );
+
+        ctx.run_service_layer_downtime_hooks();
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_downtime_log"),
+            vec!["downtime_first", "downtime_second", "downtime_third"]
+        );
+        ctx.run_service_layer_periodic_tick_hooks(42_424);
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_tick_log"),
+            vec![
+                "tick_first@42424",
+                "tick_second@42424",
+                "tick_third@42424",
+            ]
+        );
+
+        // Empty-name & intra-bundle duplicates are rejected before any mutation across all 3 surfaces.
+        static EMPTY_LIFECYCLE: &[ContextLifecycleHook] = &[ContextLifecycleHook {
+            name: "  ",
+            handler: hook_ctx_startup_first,
+        }];
+        static EMPTY_TICK: &[ContextTickHook] = &[ContextTickHook {
+            name: "",
+            handler: hook_tick_first,
+        }];
+        static INTRA_DUP_LIFECYCLE: &[ContextLifecycleHook] = &[
+            ContextLifecycleHook {
+                name: "intra_dup_hook",
+                handler: hook_downtime_first,
+            },
+            ContextLifecycleHook {
+                name: "intra_dup_hook",
+                handler: hook_downtime_second,
+            },
+        ];
+        static INTRA_DUP_TICK: &[ContextTickHook] = &[
+            ContextTickHook {
+                name: "intra_dup_tick",
+                handler: hook_tick_first,
+            },
+            ContextTickHook {
+                name: "intra_dup_tick",
+                handler: hook_tick_second,
+            },
+        ];
+
+        for (label, bad_bundle, expected_substr) in [
+            (
+                "empty context startup name",
+                ServiceLayerBundle::new("bad_empty_startup").with_context_startup_hooks(EMPTY_LIFECYCLE),
+                "context startup hook in bundle 'bad_empty_startup' has empty name",
+            ),
+            (
+                "empty downtime name",
+                ServiceLayerBundle::new("bad_empty_dt").with_downtime_hooks(EMPTY_LIFECYCLE),
+                "downtime hook in bundle 'bad_empty_dt' has empty name",
+            ),
+            (
+                "empty periodic tick name",
+                ServiceLayerBundle::new("bad_empty_tick").with_periodic_tick_hooks(EMPTY_TICK),
+                "periodic tick hook in bundle 'bad_empty_tick' has empty name",
+            ),
+            (
+                "intra-bundle context startup dup",
+                ServiceLayerBundle::new("bad_intra_startup").with_context_startup_hooks(INTRA_DUP_LIFECYCLE),
+                "duplicate context startup hook registration 'intra_dup_hook'",
+            ),
+            (
+                "intra-bundle downtime dup",
+                ServiceLayerBundle::new("bad_intra_dt").with_downtime_hooks(INTRA_DUP_LIFECYCLE),
+                "duplicate downtime hook registration 'intra_dup_hook'",
+            ),
+            (
+                "intra-bundle periodic tick dup",
+                ServiceLayerBundle::new("bad_intra_tick").with_periodic_tick_hooks(INTRA_DUP_TICK),
+                "duplicate periodic tick hook registration 'intra_dup_tick'",
+            ),
+        ] {
+            let err = ctx
+                .try_install_service_layer_bundle(bad_bundle)
+                .expect_err(&format!("{label}: expected Err"));
+            assert!(err.contains(expected_substr), "{label}: got '{err}'");
+        }
+
+        // Cross-bundle duplicates on each surface reject atomically with zero partial registration
+        // and zero side effects on RPC, slash, Quasar, or DB startup state.
+        static DUP_STARTUP: &[ContextLifecycleHook] = &[ContextLifecycleHook {
+            name: "bundle_test_context_startup_first",
+            handler: hook_ctx_startup_third,
+        }];
+        static DUP_DOWNTIME: &[ContextLifecycleHook] = &[ContextLifecycleHook {
+            name: "bundle_test_downtime_second",
+            handler: hook_downtime_third,
+        }];
+        static DUP_TICK: &[ContextTickHook] = &[ContextTickHook {
+            name: "bundle_test_tick_first",
+            handler: hook_tick_third,
+        }];
+        static FRESH_STARTUP: &[ContextLifecycleHook] = &[ContextLifecycleHook {
+            name: "rollback_fresh_startup",
+            handler: hook_ctx_startup_third,
+        }];
+        static FRESH_DOWNTIME: &[ContextLifecycleHook] = &[ContextLifecycleHook {
+            name: "rollback_fresh_downtime",
+            handler: hook_downtime_third,
+        }];
+        static FRESH_TICK: &[ContextTickHook] = &[ContextTickHook {
+            name: "rollback_fresh_tick",
+            handler: hook_tick_third,
+        }];
+        static FRESH_RPC_ENTRIES: &[RpcEntry] = &[rpc_entry(
+            // rpc-lint: allow test-only synthetic bundle RPC fixture
+            "bundleConflictSvc",
+            "LifecycleRollbackProbe",
+            RpcDispatchHandler::Sync(bundle_rpc_echo),
+        )];
+        static FRESH_MODS: &[CompiledRpcModule] = &[CompiledRpcModule {
+            file: "services/lifecycle_rollback_test.rs",
+            rpcs: FRESH_RPC_ENTRIES,
+        }];
+        static FRESH_RPC_DESC: &[RpcFamilyDescriptor] = &[RpcFamilyDescriptor {
+            family: "lifecycle_rollback_rpc_family",
+            modules: FRESH_MODS,
+        }];
+        static FRESH_GW_SEEDS: &[GatewayStartupSeedEntry] = &[GatewayStartupSeedEntry {
+            name: "lifecycle_rollback_gateway_seed",
+            requires_store_seed_flag: true,
+            action: GatewayStartupSeedAction::RepoSde(hook_gateway_seed),
+        }];
+
+        for (label, bad_bundle, expected_substr) in [
+            (
+                "cross-bundle context startup dup",
+                ServiceLayerBundle::new("dup_cross_startup")
+                    .with_rpc_descriptors(FRESH_RPC_DESC)
+                    .with_gateway_startup_hooks(FRESH_GW_SEEDS)
+                    .with_context_startup_hooks(DUP_STARTUP)
+                    .with_downtime_hooks(FRESH_DOWNTIME)
+                    .with_periodic_tick_hooks(FRESH_TICK),
+                "duplicate context startup hook registration: bundle_test_context_startup_first",
+            ),
+            (
+                "cross-bundle downtime dup",
+                ServiceLayerBundle::new("dup_cross_dt")
+                    .with_rpc_descriptors(FRESH_RPC_DESC)
+                    .with_gateway_startup_hooks(FRESH_GW_SEEDS)
+                    .with_context_startup_hooks(FRESH_STARTUP)
+                    .with_downtime_hooks(DUP_DOWNTIME)
+                    .with_periodic_tick_hooks(FRESH_TICK),
+                "duplicate downtime hook registration: bundle_test_downtime_second",
+            ),
+            (
+                "cross-bundle periodic tick dup",
+                ServiceLayerBundle::new("dup_cross_tick")
+                    .with_rpc_descriptors(FRESH_RPC_DESC)
+                    .with_gateway_startup_hooks(FRESH_GW_SEEDS)
+                    .with_context_startup_hooks(FRESH_STARTUP)
+                    .with_downtime_hooks(FRESH_DOWNTIME)
+                    .with_periodic_tick_hooks(DUP_TICK),
+                "duplicate periodic tick hook registration: bundle_test_tick_first",
+            ),
+        ] {
+            let err = ctx
+                .try_install_service_layer_bundle(bad_bundle)
+                .expect_err(&format!("{label}: expected Err"));
+            assert!(err.contains(expected_substr), "{label}: got '{err}'");
+        }
+
+        // Also test rollback when lifecycle hooks are valid, but Quasar reservation conflicts.
+        static QUASAR_CONFLICT_EVENTS: &[QuasarEventHookRegistration] = &[
+            QuasarEventHookRegistration {
+                name: "conflict_lifecycle_quasar_event",
+                handler: on_bundle_quasar_event,
+            },
+        ];
+        ctx.quasar_gateway
+            .try_install_event_hooks(QUASAR_CONFLICT_EVENTS)
+            .expect("pre-install conflicting Quasar event hook");
+        let quasar_conflict_bundle = ServiceLayerBundle::new("lifecycle_quasar_rollback")
+            .with_rpc_descriptors(FRESH_RPC_DESC)
+            .with_gateway_startup_hooks(FRESH_GW_SEEDS)
+            .with_context_startup_hooks(FRESH_STARTUP)
+            .with_downtime_hooks(FRESH_DOWNTIME)
+            .with_periodic_tick_hooks(FRESH_TICK)
+            .with_quasar_event_hooks(QUASAR_CONFLICT_EVENTS);
+        let q_err = ctx
+            .try_install_service_layer_bundle(quasar_conflict_bundle)
+            .expect_err("Quasar event conflict must roll back all lifecycle/tick slices");
+        assert!(q_err.contains("duplicate Quasar event hook: conflict_lifecycle_quasar_event"));
+
+        let mut expected = baseline_bundles;
+        expected.extend(["lifecycle_primary", "lifecycle_secondary"]);
+        assert_eq!(ctx.installed_service_layer_bundles(), expected);
+        assert_eq!(ctx.rpc_registry.all_entries().len(), initial_rpc_count);
+        assert_eq!(ctx.slash_registry().all_entries().len(), initial_slash_count);
+        assert!(read_db_marker(&ctx.db, "bundle_gateway_seeded").is_none());
+        // Fresh hooks from rolled-back bundles did NOT execute and can still be installed later.
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_context_startup_log"),
+            vec!["startup_first", "startup_second", "startup_third"]
+        );
+        ctx.run_service_layer_downtime_hooks();
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_downtime_log"),
+            vec![
+                "downtime_first",
+                "downtime_second",
+                "downtime_third",
+                "downtime_first",
+                "downtime_second",
+                "downtime_third",
+            ]
+        );
+        ctx.run_service_layer_periodic_tick_hooks(99);
+        assert_eq!(
+            read_ctx_log(&ctx, "bundle_tick_log"),
+            vec![
+                "tick_first@42424",
+                "tick_second@42424",
+                "tick_third@42424",
+                "tick_first@99",
+                "tick_second@99",
+                "tick_third@99",
+            ]
+        );
+
+        // Rolled-back fresh names were never leaked into the installed name sets.
+        ctx.try_install_service_layer_bundle(
+            ServiceLayerBundle::new("fresh_after_rollback")
+                .with_context_startup_hooks(FRESH_STARTUP)
+                .with_downtime_hooks(FRESH_DOWNTIME)
+                .with_periodic_tick_hooks(FRESH_TICK),
+        )
+        .expect("rolled-back hook names must remain available for clean installation");
     }
 }

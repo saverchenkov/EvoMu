@@ -511,6 +511,9 @@ impl ServerContext {
         }
         self.quasar_gateway
             .run_service_registrars(bundle.quasar_service_registrars);
+        for hook in bundle.context_startup_hooks {
+            (hook.handler)(self);
+        }
         if !bundle.startup_hooks.is_empty() {
             crate::router::startup_seeds::run_startup_global_seeds_with(
                 bundle.startup_hooks,
@@ -596,6 +599,17 @@ impl ServerContext {
     ) {
         self.service_layers
             .invoke_teardown_hooks(self, trigger, char_id);
+    }
+
+    /// Executes scheduled/synthetic daily downtime callbacks registered by installed [`ServiceLayerBundle`]s.
+    pub fn run_service_layer_downtime_hooks(&self) {
+        self.service_layers.invoke_downtime_hooks(self);
+    }
+
+    /// Executes periodic server clock-advancement callbacks registered by installed [`ServiceLayerBundle`]s.
+    pub fn run_service_layer_periodic_tick_hooks(&self, now_unix: i64) {
+        self.service_layers
+            .invoke_periodic_tick_hooks(self, now_unix);
     }
 
     #[inline]
@@ -876,7 +890,7 @@ impl ServerContext {
                 seed_store_catalog,
             ),
         );
-        let ctx = Self {
+        let mut ctx = Self {
             instance_id,
             sde,
             db,
@@ -1144,8 +1158,7 @@ impl ServerContext {
                 }
             }
         });
-        crate::services::fleet_social::hydrate_social_state_from_db(&ctx);
-        crate::services::fleet_social::fleet_social_notify::prune_offline_fleets_and_channels(&ctx);
+        crate::services::runtime_hooks::install_default_service_layer_bundles(&mut ctx);
         ctx.hydrate_server_runtime_from_db();
         crate::sp6_lifecycle::seed_persisted_abandoned_drones(&ctx);
         crate::services::quasar_cosmetics_live::install_macho_notify_sink(&ctx);
@@ -1587,37 +1600,9 @@ impl ServerContext {
         char_id: i64,
     ) -> HashMap<u32, u8> {
         let now_ft = self.now_blueos_filetime_ticks();
-        let ch = snap.characters.get(&char_id);
-        let is_alpha = ch.map(|c| c.clone_grade <= 1).unwrap_or(false);
-        let race_id = ch.map(|c| c.race_id).unwrap_or(1);
-        let mut levels: HashMap<u32, u8> = snap
-            .skills
-            .get(&char_id)
-            .map(|m| {
-                m.iter()
-                    .map(|(&tid, rec)| {
-                        let lvl = if is_alpha {
-                            let cap = crate::services::jump_clone_names::alpha_skill_cap_for_character(
-                                &self.sde, race_id, tid,
-                            );
-                            rec.level.min(cap)
-                        } else {
-                            rec.level
-                        };
-                        (tid, lvl)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let es_skills = crate::services::character_expert_systems::get_active_expert_system_skills(
-            snap, char_id, now_ft,
-        );
-        for (skill_id, level) in es_skills {
-            let entry = levels.entry(skill_id).or_insert(0);
-            *entry = (*entry).max(level);
-        }
-        levels
+        crate::services::jump_clone_names::character_skill_levels_in_snap(
+            &self.sde, snap, char_id, now_ft,
+        )
     }
 
     pub fn character_skill_levels(&self, char_id: i64) -> HashMap<u32, u8> {
@@ -1986,7 +1971,7 @@ impl ServerContext {
                 || (prev_unix.saturating_sub(dt_sec) / 86_400)
                     < (now_after.saturating_sub(dt_sec) / 86_400)
             {
-                crate::services::fleet_social::execute_pending_auto_kicks_on_downtime(self);
+                self.run_service_layer_downtime_hooks();
                 crate::services::fw_services::process_pending_fw_captures_on_downtime(self);
             }
         }
@@ -1995,22 +1980,14 @@ impl ServerContext {
             self,
             self.now_unix_secs(),
         );
-        crate::services::character_expert_systems::sweep_expired_expert_systems_all(
-            self,
-            self.now_blueos_filetime_ticks(),
-        );
         self.advance_skill_queues_for_clock(prev_unix, secs as f64, is_synthetic_jump);
-        crate::services::fleet_social::fleet_social_notify::tick_fleet_lifecycle(self);
         crate::services::space_mining_harvest::tick_all_ice_belt_respawns_sync(self);
         let now = self.now_unix_secs();
         let _ = self.systems.run_content_maintenance_for_active_systems(now);
         crate::sp6_lifecycle::sweep_expired_cosmic_anomalies_and_signatures(self, now);
-        crate::services::fleet_social::sweep_expired_bookmarks_and_notify(self, now);
         self.decay_expired_jetcans_and_moon_extractions(now);
         self.process_arrived_moon_survey_probes(now);
-        crate::services::social_corp_fleet::sync_all_alliance_timers(self);
-        crate::services::fleet_social::fleet_social_corps::promote_all_due_corp_grants(self);
-        crate::services::social_corp_fleet::social_wars::social_wars_helpers::sync_wars(self);
+        self.run_service_layer_periodic_tick_hooks(i64::try_from(now).unwrap_or(i64::MAX));
         crate::services::contracts_service::sweep_expired_contracts_and_notify(self, now);
         crate::services::combat_crimewatch::combat_wrecks_killmails::sweep_expired_insurance_contracts(self, now);
         let _ = crate::services::station_structure::structure_lifecycle::sync_all_structures(self);

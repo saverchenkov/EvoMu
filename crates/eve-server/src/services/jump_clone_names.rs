@@ -1841,6 +1841,42 @@ pub fn get_active_expert_system_skills(
     skills
 }
 
+/// Computes a character's effective skill levels from trained skills (respecting Alpha skill caps)
+/// merged with active, non-expired Expert System skill grants (`#1682`).
+pub fn character_skill_levels_in_snap(
+    sde: &eve_sde::SdeRegistry,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    now_ft: i64,
+) -> HashMap<u32, u8> {
+    let ch = snap.characters.get(&char_id);
+    let is_alpha = ch.map(|c| c.clone_grade <= 1).unwrap_or(false);
+    let race_id = ch.map(|c| c.race_id).unwrap_or(1);
+    let mut levels: HashMap<u32, u8> = snap
+        .skills
+        .get(&char_id)
+        .map(|m| {
+            m.iter()
+                .map(|(&tid, rec)| {
+                    let lvl = if is_alpha {
+                        let cap = alpha_skill_cap_for_character(sde, race_id, tid);
+                        rec.level.min(cap)
+                    } else {
+                        rec.level
+                    };
+                    (tid, lvl)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (skill_id, level) in get_active_expert_system_skills(snap, char_id, now_ft) {
+        let entry = levels.entry(skill_id).or_insert(0);
+        *entry = (*entry).max(level);
+    }
+    levels
+}
+
 #[cfg(test)] #[path = "jump_clone_names_tests.rs"] mod jump_clone_names_tests;
 
 #[path = "jump_clone_names_cov_unit_tests.rs"]

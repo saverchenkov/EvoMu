@@ -1187,7 +1187,9 @@ fn strip_rust_comments_and_tests(src: &str) -> String {
 }
 
 fn collect_non_test_rs_files(dir: &std::path::Path, acc: &mut Vec<std::path::PathBuf>) {
-    let entries = std::fs::read_dir(dir).expect("read src dir");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
@@ -1196,7 +1198,11 @@ fn collect_non_test_rs_files(dir: &std::path::Path, acc: &mut Vec<std::path::Pat
             }
             collect_non_test_rs_files(&p, acc);
         } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+            if name.ends_with(".rs")
+                && !name.ends_with("_tests.rs")
+                && !name.ends_with("_test.rs")
+                && name != "tests.rs"
+            {
                 acc.push(p);
             }
         }
@@ -1205,11 +1211,13 @@ fn collect_non_test_rs_files(dir: &std::path::Path, acc: &mut Vec<std::path::Pat
 
 #[test]
 fn no_hidden_lazy_seed_calls_in_production_router_or_services() {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src_root = manifest.join("src");
-    let mut files = Vec::new();
-    collect_non_test_rs_files(&src_root.join("router"), &mut files);
-    collect_non_test_rs_files(&src_root.join("services"), &mut files);
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root from CARGO_MANIFEST_DIR");
+    let roots = eve_testkit::workspace_layout::server_source_roots(workspace_root)
+        .unwrap_or_else(|e| panic!("discover server source roots: {e}"));
+    assert!(!roots.is_empty(), "expected server-family crate source roots");
 
     // Deferred to Track 2c (`ensure_zarzakh_patrols_and_gate_guns` and remaining content families).
     const LEGACY_HELPERS: &[&str] = &[
@@ -1229,43 +1237,70 @@ fn no_hidden_lazy_seed_calls_in_production_router_or_services() {
         "seed_system_ice_belt_from_sde",
     ];
 
-    for path in &files {
-        let rel = path.strip_prefix(&src_root).unwrap().to_string_lossy().replace('\\', "/");
-        if matches!(rel.as_str(), "router/startup_seeds.rs" | "router/context.rs") {
-            continue;
+    let mut scanned_files = 0usize;
+    for root in &roots {
+        let mut files = Vec::new();
+        if root.is_primary_server() {
+            collect_non_test_rs_files(&root.src_dir.join("router"), &mut files);
+            collect_non_test_rs_files(&root.src_dir.join("services"), &mut files);
+        } else {
+            collect_non_test_rs_files(&root.src_dir, &mut files);
         }
-        let raw = std::fs::read_to_string(path).expect("read source file");
-        let code = strip_rust_comments_and_tests(&raw);
-        for (line_idx, line) in code.lines().enumerate() {
-            let trimmed = line.trim();
-            let is_fn_def = trimmed.starts_with("fn ")
-                || trimmed.starts_with("pub fn ")
-                || trimmed.starts_with("pub(crate) fn ")
-                || trimmed.starts_with("async fn ")
-                || trimmed.starts_with("pub async fn ")
-                || trimmed.starts_with("pub(crate) async fn ");
-            if is_fn_def {
+        files.sort();
+
+        for path in &files {
+            let rel = path
+                .strip_prefix(&root.src_dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if matches!(rel.as_str(), "router/startup_seeds.rs" | "router/context.rs") {
                 continue;
             }
-            for &helper in LEGACY_HELPERS {
-                let needle = format!("{helper}(");
-                if trimmed.contains(&needle) {
+            scanned_files += 1;
+            let display_rel = root.ratchet_key_for_src_rel(&rel);
+            let raw = std::fs::read_to_string(path).expect("read source file");
+            let code = strip_rust_comments_and_tests(&raw);
+            for (line_idx, line) in code.lines().enumerate() {
+                let trimmed = line.trim();
+                let is_fn_def = trimmed.starts_with("fn ")
+                    || trimmed.starts_with("pub fn ")
+                    || trimmed.starts_with("pub(crate) fn ")
+                    || trimmed.starts_with("async fn ")
+                    || trimmed.starts_with("pub async fn ")
+                    || trimmed.starts_with("pub(crate) async fn ");
+                if is_fn_def {
+                    continue;
+                }
+                for &helper in LEGACY_HELPERS {
+                    let needle = format!("{helper}(");
+                    if trimmed.contains(&needle) {
+                        panic!(
+                            "forbidden production lazy-seed call `{helper}` in {display_rel}:{}",
+                            line_idx + 1
+                        );
+                    }
+                }
+                if !matches!(
+                    rel.as_str(),
+                    "services/mining_sites.rs"
+                        | "services/pve_content_providers.rs"
+                        | "mining_sites.rs"
+                        | "pve_content_providers.rs"
+                ) && trimmed.contains("seed_system_mining_sites_from_sde(")
+                {
                     panic!(
-                        "forbidden production lazy-seed call `{helper}` in {rel}:{}",
+                        "forbidden `seed_system_mining_sites_from_sde(` call in {display_rel}:{}",
                         line_idx + 1
                     );
                 }
             }
-            if !matches!(rel.as_str(), "services/mining_sites.rs" | "services/pve_content_providers.rs")
-                && trimmed.contains("seed_system_mining_sites_from_sde(")
-            {
-                panic!(
-                    "forbidden `seed_system_mining_sites_from_sde(` call in {rel}:{}",
-                    line_idx + 1
-                );
-            }
         }
     }
+    assert!(
+        scanned_files > 0,
+        "expected production files across server-family crates"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
