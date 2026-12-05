@@ -5398,7 +5398,7 @@ def _extract_optional_action_flags(raw_act: Optional[Dict[str, Any]]) -> Dict[st
     if not isinstance(raw_act, dict):
         return {}
     flags: Dict[str, Any] = {}
-    for key in ("strict_wait", "clear", "expect_in_warp_rejection", "allow_in_warp_error"):
+    for key in ("strict_wait", "clear", "expect_in_warp_rejection", "allow_in_warp_error", "expand_only", "expand_children"):
         if raw_act.get(key):
             flags[key] = True
     return flags
@@ -5938,6 +5938,7 @@ _WINDOW_ASSERTION_ALIASES = {
     "store": ("store", "newedenstore", "aurumstore", "virtualgoodsstore"),
     "nes": ("newedenstore", "aurumstore", "virtualgoodsstore", "store"),
     "newedenstore": ("newedenstore", "aurumstore", "virtualgoodsstore", "store"),
+    "plexvault": ("plexvault", "inventory", "inventoryprimary", "inventorywnd"),
 }
 
 

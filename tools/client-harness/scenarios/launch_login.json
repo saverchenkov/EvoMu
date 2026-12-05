@@ -25,6 +25,13 @@
         "wait_ms": 1000,
         "expected_ui_and_state_change": "Character selection screen lists all characters of the demo account"
       },
+      "wait_until": {
+        "timeout_ms": 15000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "charsel_listed_all_characters": true
+        }
+      },
       "checks": {
         "charsel_listed_all_characters": true,
         "rpc_sent": [
