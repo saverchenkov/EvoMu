@@ -9530,7 +9530,6 @@ def _find_plex_vault_surface(uicore, opened_vis_ids=None):
     reg = getattr(uicore, "registry", None) if uicore is not None else None
     if reg is None or not hasattr(reg, "GetWindows"):
         return None, None
-    opened_set = set(opened_vis_ids or ())
     try:
         wins = list(reg.GetWindows() or [])
     except Exception:
@@ -9548,10 +9547,11 @@ def _find_plex_vault_surface(uicore, opened_vis_ids=None):
         if not _target_matches_window("inventory", wid_s, wcap_s, wcls_s):
             continue
         curr_inv_id = getattr(rw, "currInvID", None)
-        if curr_inv_id is not None and "plex" in _safe_str(curr_inv_id, 96).lower():
-            return "inventory_embedded", rw
+        if curr_inv_id is not None:
+            if "plex" in _safe_str(curr_inv_id, 96).lower():
+                return "inventory_embedded", rw
+            continue
         inv_cont = getattr(rw, "invCont", None)
-        inv_cont_is_plex = False
         if inv_cont is not None and not getattr(inv_cont, "destroyed", False):
             ic_cls = inv_cont.__class__.__name__.lower()
             ic_name = _safe_str(getattr(inv_cont, "name", ""), 64).lower()
@@ -9564,32 +9564,27 @@ def _find_plex_vault_surface(uicore, opened_vis_ids=None):
                 except Exception:
                     ic_ctrl_id = ""
             if any("plex" in tok for tok in (ic_cls, ic_name, ic_ctrl_cls, ic_ctrl_id)):
-                inv_cont_is_plex = True
-        if inv_cont_is_plex:
-            return "inventory_embedded", rw
-        # Scan bounded visible subtree for PlexVault / PlexVaultActions / PlexItem container
-        seen = set()
-        q = [(rw, 0)]
-        while q and len(seen) < 60:
-            nd, depth = q.pop(0)
-            if nd is None or id(nd) in seen or getattr(nd, "destroyed", False):
-                continue
-            seen.add(id(nd))
-            if nd is not rw and not _is_visible(nd):
-                continue
-            nd_cls = nd.__class__.__name__.lower()
-            nd_name = _safe_str(getattr(nd, "name", ""), 64).lower()
-            if any(tok in nd_cls or tok in nd_name for tok in ("plexvault", "plexitem", "plexaction")):
                 return "inventory_embedded", rw
-            if depth < 6:
-                for ch in list(getattr(nd, "children", []) or [])[:20]:
-                    if id(ch) not in seen:
-                        q.append((ch, depth + 1))
-        # Fail closed if Inventory explicitly points to a non-PLEX container
-        if curr_inv_id is not None or (inv_cont is not None and not getattr(inv_cont, "destroyed", False)):
+            # Restrict BFS strictly to the active invCont subtree (never the full Inventory
+            # window/sidebar) and only match PLEX Vault container/action tokens (not PlexItem).
+            seen = set()
+            q = [(inv_cont, 0)]
+            while q and len(seen) < 60:
+                nd, depth = q.pop(0)
+                if nd is None or id(nd) in seen or getattr(nd, "destroyed", False):
+                    continue
+                seen.add(id(nd))
+                if nd is not inv_cont and not _is_visible(nd):
+                    continue
+                nd_cls = nd.__class__.__name__.lower()
+                nd_name = _safe_str(getattr(nd, "name", ""), 64).lower()
+                if any(tok in nd_cls or tok in nd_name for tok in ("plexvault", "plexaction")):
+                    return "inventory_embedded", rw
+                if depth < 6:
+                    for ch in list(getattr(nd, "children", []) or [])[:20]:
+                        if id(ch) not in seen:
+                            q.append((ch, depth + 1))
             continue
-        if id(rw) in opened_set:
-            return "inventory_embedded", rw
     return None, None
 
 
@@ -9655,24 +9650,62 @@ def _get_scroll_node_field(node_obj, key, default=None):
     return default
 
 
+def _list_group_click_rejection(click_res):
+    err = _click_rejection_error(click_res)
+    if err:
+        return err
+    s = str(click_res or "")
+    if s == "noop" or s.startswith(("disabled_widget(", "disabled_selected_item_button(")):
+        return "ListGroup expansion rejected (%s)" % (s,)
+    return ""
+
+
+def _list_group_child_key(c_node):
+    c_id = _get_scroll_node_field(c_node, "id", None)
+    if c_id is not None:
+        try:
+            hash(c_id)
+            return ("id", c_id)
+        except Exception:
+            return ("id_repr", repr(c_id))
+    return ("obj", id(c_node))
+
+
 def _expand_list_group_widget(lg_widget, sr_node, expand_children=False):
     """Idempotently expand a ListGroup (and optionally collapsed child ListGroups in the same scroll)."""
     blocked_reason = _preclick_block_reason(lg_widget)
     if blocked_reason:
         return {"ok": False, "error": _click_rejection_error(blocked_reason) or blocked_reason, "clicked_widget": blocked_reason}
     expanded_groups = []
+    failed_children = []
     already_expanded = _is_list_group_open(sr_node)
     click_res = "already_expanded"
     if not already_expanded:
+        if getattr(lg_widget, "enabled", None) is False:
+            dis_res = _disabled_widget_result(lg_widget)
+            return {"ok": False, "error": _list_group_click_rejection(dis_res), "clicked_widget": dis_res}
         click_res = _invoke_widget_click(lg_widget)
         click_err = _click_rejection_error(click_res)
         if click_err:
             return {"ok": False, "error": click_err, "clicked_widget": click_res}
+        click_str = str(click_res or "")
+        if click_str.startswith(("disabled_widget(", "disabled_selected_item_button(")):
+            return {"ok": False, "error": _list_group_click_rejection(click_res), "clicked_widget": click_res}
         if not _is_list_group_open(sr_node) and callable(getattr(lg_widget, "Toggle", None)):
             lg_widget.Toggle()
             click_res = "Toggle(%s)" % (_safe_str(getattr(lg_widget, "name", "") or lg_widget.__class__.__name__, 48),)
+        elif click_str == "noop":
+            return {"ok": False, "error": _list_group_click_rejection(click_res), "clicked_widget": click_res}
         H._sleep_ms(200)
         lbl = _extract_widget_label(lg_widget) or _safe_str(_get_scroll_node_field(sr_node, "label", ""), 64)
+        if not _is_list_group_open(sr_node):
+            return {
+                "ok": False,
+                "error": "ListGroup %r remained collapsed after expansion attempt (%s)" % (lbl or "group", click_res),
+                "clicked_widget": click_res,
+                "already_expanded": False,
+                "expanded_groups": expanded_groups,
+            }
         expanded_groups.append(lbl or "group")
 
     if expand_children:
@@ -9682,6 +9715,8 @@ def _expand_list_group_widget(lg_widget, sr_node, expand_children=False):
             parent_id = _get_scroll_node_field(sr_node, "id", None)
             uic = _get_uicore()
             reg = getattr(uic, "registry", None) if uic is not None else None
+            attempted_child_keys = set()
+            open_children_seen = 0
             for _ in range(8):
                 try:
                     nodes = list(scroll.GetNodes() or [])
@@ -9721,7 +9756,13 @@ def _expand_list_group_widget(lg_widget, sr_node, expand_children=False):
                     if not (c_has_sub or c_panel_is_group):
                         continue
                     if _is_list_group_open(c_node):
+                        open_children_seen += 1
                         continue
+                    c_key = _list_group_child_key(c_node)
+                    if c_key in attempted_child_keys:
+                        continue
+                    attempted_child_keys.add(c_key)
+                    c_lbl = _strip_tags(_safe_str(_get_scroll_node_field(c_node, "label", ""), 64)).strip() or ("subgroup_%d" % c_idx)
                     if (c_panel is None or getattr(c_panel, "destroyed", False)) and callable(getattr(scroll, "ShowNodeIdx", None)):
                         try:
                             scroll.ShowNodeIdx(c_idx)
@@ -9730,8 +9771,12 @@ def _expand_list_group_widget(lg_widget, sr_node, expand_children=False):
                             pass
                         c_panel = _get_scroll_node_field(c_node, "panel", None)
                         if _is_list_group_open(c_node):
+                            open_children_seen += 1
                             continue
                     if c_panel is not None and not getattr(c_panel, "destroyed", False):
+                        if getattr(c_panel, "enabled", None) is False:
+                            failed_children.append(c_lbl)
+                            continue
                         c_click = _invoke_widget_click(c_panel)
                         c_err = _click_rejection_error(c_click)
                         if c_err:
@@ -9740,7 +9785,12 @@ def _expand_list_group_widget(lg_widget, sr_node, expand_children=False):
                                 "error": c_err,
                                 "clicked_widget": c_click,
                                 "expanded_groups": expanded_groups,
+                                "failed_children": failed_children,
                             }
+                        c_click_str = str(c_click or "")
+                        if c_click_str.startswith(("disabled_widget(", "disabled_selected_item_button(")):
+                            failed_children.append(c_lbl)
+                            continue
                         if not _is_list_group_open(c_node) and callable(getattr(c_panel, "Toggle", None)):
                             c_panel.Toggle()
                     elif callable(getattr(scroll, "PrepareSubContent", None)):
@@ -9756,20 +9806,35 @@ def _expand_list_group_widget(lg_widget, sr_node, expand_children=False):
                                 pass
                         scroll.PrepareSubContent(c_node)
                     else:
+                        failed_children.append(c_lbl)
                         continue
                     H._sleep_ms(200)
-                    c_lbl = _strip_tags(_safe_str(_get_scroll_node_field(c_node, "label", ""), 64)).strip()
-                    expanded_groups.append(c_lbl or ("subgroup_%d" % c_idx))
-                    expanded_any = True
-                    break
+                    if _is_list_group_open(c_node):
+                        expanded_groups.append(c_lbl)
+                        open_children_seen += 1
+                        expanded_any = True
+                        break
+                    failed_children.append(c_lbl)
                 if not expanded_any:
                     break
-    return {
+            if failed_children and open_children_seen == 0:
+                return {
+                    "ok": False,
+                    "error": "failed to expand child ListGroup(s): %s" % (", ".join(failed_children),),
+                    "clicked_widget": click_res,
+                    "already_expanded": already_expanded,
+                    "expanded_groups": expanded_groups,
+                    "failed_children": failed_children,
+                }
+    out_res = {
         "ok": True,
         "clicked_widget": click_res,
         "already_expanded": already_expanded,
         "expanded_groups": expanded_groups,
     }
+    if failed_children:
+        out_res["failed_children"] = failed_children
+    return out_res
 
 
 def _open_client_window(sm, target, require_open=False):
@@ -10025,7 +10090,13 @@ def _open_client_window(sm, target, require_open=False):
             }
 
         if mname == "OpenPlexVault" and reg is not None and hasattr(reg, "GetWindows"):
-            pv_kind, _ = _find_plex_vault_surface(uicore, opened_vis_ids=opened_vis_ids)
+            pv_kind, _ = _find_plex_vault_surface(uicore)
+            if pv_kind is None:
+                for _ in range(5):
+                    H._sleep_ms(150)
+                    pv_kind, _ = _find_plex_vault_surface(uicore)
+                    if pv_kind is not None:
+                        break
             if pv_kind is not None:
                 via_msg = "uicore.cmd.%s (retried after toggle-close)" % mname if retried else "uicore.cmd.%s" % mname
                 return {
@@ -11917,7 +11988,8 @@ def _execute_action(sm, action):
                             while sid_m and mich_m is not None and time.time() < deadline_m:
                                 bp_m = mich_m.GetBallpark()
                                 ball_m = bp_m.GetBall(sid_m) if bp_m is not None else None
-                                if ball_m is not None and int(getattr(ball_m, "mode", -1) or -1) in want_modes:
+                                raw_mode = getattr(ball_m, "mode", None) if ball_m is not None else None
+                                if raw_mode is not None and int(raw_mode) in want_modes:
                                     break
                                 H._sleep_sim_ms(100)
                         except Exception:

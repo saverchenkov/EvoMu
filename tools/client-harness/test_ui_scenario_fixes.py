@@ -553,6 +553,74 @@ class TestLaunchLoginDeferCharSelectFix(unittest.TestCase):
         self.assertIn("wait_until", step1)
         self.assertTrue(step1["wait_until"]["checks"].get("charsel_listed_all_characters"))
 
+    def test_charsel_listed_all_characters_deduplicates_primary_name(self):
+        # Case A: _provision_extra_characters already includes primary ("Demo Pilot") alongside extra ("Aura Two")
+        post_two = {"charsel_state": {"active": True, "names": ["Demo Pilot", "Aura Two"], "slot_count": 2}, "session": {}}
+        ok_incl, chk_incl, msg_incl = playtester.evaluate_scenario_checks(
+            {"charsel_listed_all_characters": True},
+            {},
+            post_two,
+            {"action_ok": True, "flight_recorder": {}},
+            context={"primary_character_name": "Demo Pilot", "expected_characters": ["Demo Pilot", "Aura Two"]},
+        )
+        self.assertTrue(ok_incl, f"{chk_incl}: {msg_incl}")
+
+        # Case B: case-insensitive deduplication when expected_characters has lowercase primary
+        ok_ci, chk_ci, msg_ci = playtester.evaluate_scenario_checks(
+            {"charsel_listed_all_characters": True},
+            {},
+            post_two,
+            {"action_ok": True, "flight_recorder": {}},
+            context={"primary_character_name": "Demo Pilot", "expected_characters": ["demo pilot", "Aura Two"]},
+        )
+        self.assertTrue(ok_ci, f"{chk_ci}: {msg_ci}")
+
+        # Case C: expected_characters has only extra -> still requires primary + extra (2)
+        ok_extra_only, chk_extra, msg_extra = playtester.evaluate_scenario_checks(
+            {"charsel_listed_all_characters": True},
+            {},
+            post_two,
+            {"action_ok": True, "flight_recorder": {}},
+            context={"primary_character_name": "Demo Pilot", "expected_characters": ["Aura Two"]},
+        )
+        self.assertTrue(ok_extra_only, f"{chk_extra}: {msg_extra}")
+
+        # Case D: missing extra character must still fail
+        post_missing_extra = {"charsel_state": {"active": True, "names": ["Demo Pilot"], "slot_count": 1}, "session": {}}
+        ok_miss_e, chk_miss_e, _ = playtester.evaluate_scenario_checks(
+            {"charsel_listed_all_characters": True},
+            {},
+            post_missing_extra,
+            {"action_ok": True, "flight_recorder": {}},
+            context={"primary_character_name": "Demo Pilot", "expected_characters": ["Demo Pilot", "Aura Two"]},
+        )
+        self.assertFalse(ok_miss_e)
+        self.assertEqual(chk_miss_e, "charsel_listed_all_characters")
+
+        # Case E: missing primary character must still fail
+        post_missing_primary = {"charsel_state": {"active": True, "names": ["Aura Two"], "slot_count": 1}, "session": {}}
+        ok_miss_p, chk_miss_p, _ = playtester.evaluate_scenario_checks(
+            {"charsel_listed_all_characters": True},
+            {},
+            post_missing_primary,
+            {"action_ok": True, "flight_recorder": {}},
+            context={"primary_character_name": "Demo Pilot", "expected_characters": ["Aura Two"]},
+        )
+        self.assertFalse(ok_miss_p)
+        self.assertEqual(chk_miss_p, "charsel_listed_all_characters")
+
+        # Case F: duplicate listed entries cannot spoof distinct count when primary_name is empty
+        post_dup = {"charsel_state": {"active": True, "names": ["Aura Two", "Aura Two"], "slot_count": 2}, "session": {}}
+        ok_dup, chk_dup, _ = playtester.evaluate_scenario_checks(
+            {"charsel_listed_all_characters": True},
+            {},
+            post_dup,
+            {"action_ok": True, "flight_recorder": {}},
+            context={"primary_character_name": "", "expected_characters": ["Aura Two"]},
+        )
+        self.assertFalse(ok_dup)
+        self.assertEqual(chk_dup, "charsel_listed_all_characters")
+
 
 class TestUndockNavigateDestinyWaitFix(unittest.TestCase):
     def test_undock_navigate_movement_steps_have_wait_until_for_destiny_latency(self):
@@ -651,6 +719,51 @@ class TestUndockNavigateDestinyWaitFix(unittest.TestCase):
         self.assertEqual(align_calls, [40009077])
         self.assertEqual(ball.mode, 1)
         self.assertEqual(ticks["n"], 3)
+
+    def test_hook_align_to_exits_early_on_mode_0_dst_ball_goto(self):
+        _, hook = _load_helpers_and_hook()
+        sess = types.SimpleNamespace(
+            userid=1, charid=90000001, shipid=100000001, solarsystemid=30000142, stationid=None, structureid=None, mutating=0, changing=None
+        )
+        align_calls = []
+        ball = types.SimpleNamespace(mode=2, vx=0.0, vy=0.0, vz=0.0)
+        ticks = {"n": 0}
+
+        def _sleep_sim(_ms):
+            ticks["n"] += 1
+            if ticks["n"] == 2:
+                # Real CmdAlignTo transitions ego ball to DST_BALL_GOTO (mode 0, falsy int)
+                ball.mode = 0
+                ball.vx = 30.0
+
+        bp = types.SimpleNamespace(GetBall=lambda _sid: ball, slimItems={})
+        mich = types.SimpleNamespace(GetBallpark=lambda: bp)
+        beyonce = types.SimpleNamespace(CmdAlignTo=lambda tid: align_calls.append(tid))
+        svcs = {"michelle": mich}
+        fake_sm = types.SimpleNamespace(services=svcs, GetService=lambda n: svcs.get(n))
+        fake_uc = types.SimpleNamespace(cmd=None, registry=None, desktop=None, layer=None)
+        snap = {"open_windows": [], "modals": [], "ui": {}, "space": {"ego": {"mode": 0, "speed_mps": 30.0}}, "skills_state": {}, "wallet_state": {}}
+
+        with mock.patch.dict(sys.modules, {"uthread": None}), \
+             mock.patch.dict(builtins.__dict__, {"session": sess, "sm": fake_sm}), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_get_uicore", return_value=fake_uc), \
+             mock.patch.object(hook, "_get_state_snapshot", return_value=snap), \
+             mock.patch.object(hook, "_settle_after_action", return_value=0), \
+             mock.patch.object(hook, "_wait_active_warp_before_command"), \
+             mock.patch.object(hook.H, "_get_beyonce", return_value=beyonce, create=True), \
+             mock.patch.object(hook.H, "_sleep_sim_ms", side_effect=_sleep_sim, create=True), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res = hook._execute_action(
+                fake_sm,
+                {"type": "align_to", "target": "40009077", "item_id": 40009077, "wait_ms": 0, "reuse_pre_state": False},
+            )
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(align_calls, [40009077])
+        self.assertEqual(ball.mode, 0)
+        # Must exit immediately on tick 2 (mode == 0), NOT spin until the 2.2s deadline!
+        self.assertEqual(ticks["n"], 2)
 
 
 class TestAgentMissionsLocationsListGroupFix(unittest.TestCase):
@@ -850,6 +963,184 @@ class TestAgentMissionsLocationsListGroupFix(unittest.TestCase):
         self.assertFalse(res.get("ok"))
         self.assertIn("not an expandable ListGroup", str(res.get("error", "")))
 
+    def test_expand_only_fails_closed_on_stuck_or_disabled_target_group(self):
+        _, hook = _load_helpers_and_hook()
+        fake_sm = types.SimpleNamespace(services={})
+        snap = {"open_windows": [{"window_id": "locations"}], "modals": [], "ui": {}, "space": {}, "skills_state": {}, "wallet_state": {}}
+
+        # Case A: Disabled target ListGroup -> fails closed without calling Toggle
+        uicore_dis, _, _, agent_dis, _, _ = self._build_locations_scroll_fixture(outer_open=False, inner_open=False)
+        agent_dis.enabled = False
+        with mock.patch.dict(sys.modules, {"uthread": None}), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_get_uicore", return_value=uicore_dis), \
+             mock.patch.object(hook, "_get_state_snapshot", return_value=snap), \
+             mock.patch.object(hook, "_settle_after_action", return_value=0), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_dis = hook._execute_action(
+                fake_sm,
+                {"type": "click_widget", "target": "Agent Missions", "expand_only": True, "wait_ms": 0, "reuse_pre_state": False},
+            )
+        self.assertFalse(res_dis.get("ok"), res_dis)
+        self.assertIn("disabled_widget", str(res_dis.get("error", "")))
+        self.assertEqual(agent_dis.toggle_calls, 0)
+
+        # Case B: Stuck target ListGroup (OnClick/Toggle never flips sr.node.open to True) -> fails closed
+        uicore_stuck, _, _, agent_stuck, _, _ = self._build_locations_scroll_fixture(outer_open=False, inner_open=False)
+        stuck_clicks = {"n": 0}
+
+        def _stuck_noop(*_a):
+            stuck_clicks["n"] += 1
+
+        agent_stuck.OnClick = _stuck_noop
+        agent_stuck.Toggle = _stuck_noop
+        with mock.patch.dict(sys.modules, {"uthread": None}), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_get_uicore", return_value=uicore_stuck), \
+             mock.patch.object(hook, "_get_state_snapshot", return_value=snap), \
+             mock.patch.object(hook, "_settle_after_action", return_value=0), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_stuck = hook._execute_action(
+                fake_sm,
+                {"type": "click_widget", "target": "Agent Missions", "expand_only": True, "wait_ms": 0, "reuse_pre_state": False},
+            )
+        self.assertFalse(res_stuck.get("ok"), res_stuck)
+        self.assertIn("remained collapsed", str(res_stuck.get("error", "")))
+        self.assertEqual(res_stuck.get("expanded_groups"), [])
+        self.assertGreaterEqual(stuck_clicks["n"], 1)
+
+        # Case C: Non-clickable ListGroup returning "noop" with no Toggle -> fails closed
+        noop_node = _FakeListGroupNode(("g", "noop"), "Agent Missions", _FakeScroll(), sublevel=0, open_state=False)
+        noop_lg = type("ListGroup", (), {
+            "name": "ListGroup_Noop",
+            "sr": types.SimpleNamespace(node=noop_node, label=types.SimpleNamespace(text="Agent Missions", display=True)),
+            "display": True,
+            "destroyed": False,
+            "children": [],
+        })()
+        noop_lg.sr.label.parent = noop_lg
+        with mock.patch.object(hook, "_get_uicore", return_value=types.SimpleNamespace(registry=None, layer=None, uilib=None)), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_noop = hook._expand_list_group_widget(noop_lg, noop_node, expand_children=False)
+        self.assertFalse(res_noop.get("ok"), res_noop)
+        self.assertIn("noop", str(res_noop.get("error", "")))
+
+    def test_expand_children_tracks_stuck_child_once_and_expands_sibling(self):
+        _, hook = _load_helpers_and_hook()
+        scroll = _FakeScroll()
+        coord_entry = PlaceEntry("Encounter Coordinate<t>Coordinate", scroll, sublevel=2)
+
+        stuck_node = _FakeListGroupNode(
+            ("mission_stuck", "Stuck Mission"),
+            "Stuck Mission",
+            scroll,
+            sublevel=1,
+            open_state=False,
+            get_sub_content=lambda _n: [],
+        )
+        stuck_lg = ListGroup(stuck_node)
+        stuck_attempts = {"click": 0, "toggle": 0}
+
+        def _stuck_click(*_a):
+            stuck_attempts["click"] += 1
+
+        def _stuck_toggle(*_a):
+            stuck_attempts["toggle"] += 1
+
+        stuck_lg.OnClick = _stuck_click
+        stuck_lg.Toggle = _stuck_toggle
+
+        good_node = _FakeListGroupNode(
+            ("mission_good", "Expandable Mission"),
+            "Expandable Mission",
+            scroll,
+            sublevel=1,
+            open_state=False,
+            get_sub_content=lambda _n: [coord_entry.sr.node],
+        )
+        good_lg = ListGroup(good_node)
+
+        agent_node = _FakeListGroupNode(
+            ("missiongroups", "agentmissions"),
+            "Agent Missions",
+            scroll,
+            sublevel=0,
+            open_state=False,
+            get_sub_content=lambda _n: [stuck_node, good_node],
+        )
+        agent_lg = ListGroup(agent_node)
+        scroll._nodes = [agent_node]
+        scroll.sync_panels()
+
+        loc_wnd = types.SimpleNamespace(
+            windowID="locations", name="locations", caption="Locations", display=True, destroyed=False, children=[scroll.content]
+        )
+        uicore = types.SimpleNamespace(
+            cmd=None,
+            uilib=None,
+            desktop=types.SimpleNamespace(width=1280, height=800),
+            registry=types.SimpleNamespace(GetWindows=lambda: [loc_wnd], GetModalWindow=lambda: None),
+            layer=types.SimpleNamespace(main=types.SimpleNamespace(name="l_main", display=True, destroyed=False, children=[loc_wnd])),
+        )
+        fake_sm = types.SimpleNamespace(services={})
+        snap = {"open_windows": [{"window_id": "locations"}], "modals": [], "ui": {}, "space": {}, "skills_state": {}, "wallet_state": {}}
+
+        with mock.patch.dict(sys.modules, {"uthread": None}), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_get_uicore", return_value=uicore), \
+             mock.patch.object(hook, "_get_state_snapshot", return_value=snap), \
+             mock.patch.object(hook, "_settle_after_action", return_value=0), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res = hook._execute_action(
+                fake_sm,
+                {"type": "click_widget", "target": "Agent Missions", "expand_only": True, "expand_children": True, "wait_ms": 0, "reuse_pre_state": False},
+            )
+            self.assertTrue(res.get("ok"), res)
+            # Stuck child attempted only once (never re-clicked 8x), never falsely in expanded_groups,
+            # recorded in failed_children, and sibling child IS expanded!
+            self.assertEqual(stuck_attempts["click"], 1)
+            self.assertNotIn("Stuck Mission", res.get("expanded_groups", []))
+            self.assertEqual(res.get("failed_children"), ["Stuck Mission"])
+            self.assertEqual(res.get("expanded_groups"), ["Agent Missions", "Expandable Mission"])
+            self.assertTrue(good_node.open)
+            self.assertIs(hook._find_widget("Encounter Coordinate", uicore.layer), coord_entry)
+
+        # When ALL children are stuck (zero children open), expand_only fails closed!
+        scroll2 = _FakeScroll()
+        only_stuck_node = _FakeListGroupNode(
+            ("mission_only_stuck", "Only Stuck Mission"),
+            "Only Stuck Mission",
+            scroll2,
+            sublevel=1,
+            open_state=False,
+            get_sub_content=lambda _n: [],
+        )
+        only_stuck_lg = ListGroup(only_stuck_node)
+        only_stuck_clicks = {"n": 0}
+        only_stuck_lg.OnClick = lambda *_a: only_stuck_clicks.__setitem__("n", only_stuck_clicks["n"] + 1)
+        only_stuck_lg.Toggle = lambda *_a: None
+        agent2_node = _FakeListGroupNode(
+            ("missiongroups", "agentmissions"),
+            "Agent Missions",
+            scroll2,
+            sublevel=0,
+            open_state=False,
+            get_sub_content=lambda _n: [only_stuck_node],
+        )
+        agent2_lg = ListGroup(agent2_node)
+        scroll2._nodes = [agent2_node]
+        scroll2.sync_panels()
+        with mock.patch.object(hook, "_get_uicore", return_value=types.SimpleNamespace(registry=None, layer=None, uilib=None)), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_all_stuck = hook._expand_list_group_widget(agent2_lg, agent2_node, expand_children=True)
+        self.assertFalse(res_all_stuck.get("ok"), res_all_stuck)
+        self.assertEqual(only_stuck_clicks["n"], 1)
+        self.assertEqual(res_all_stuck.get("failed_children"), ["Only Stuck Mission"])
+        self.assertEqual(res_all_stuck.get("expanded_groups"), ["Agent Missions"])
+
     def test_agent_missions_scenario_validates_and_expands_locations(self):
         loaded = playtester.load_scenario_file(usc.SCENARIOS_DIR / "agent_missions_lp_store.json")
         self.assertEqual(len(loaded["steps"]), 61)
@@ -989,6 +1280,87 @@ class TestWindowSweepPlexVaultFix(unittest.TestCase):
              mock.patch.object(hook.H, "_sleep_ms", create=True):
             res_d = hook._open_client_window(fake_sm, "plexvault", require_open=True)
         self.assertFalse(res_d.get("ok"), res_d)
+
+    def test_find_plex_vault_surface_fails_closed_on_sidebar_tokens_and_bare_inventory(self):
+        _, hook = _load_helpers_and_hook()
+        fake_sm = types.SimpleNamespace(services={})
+
+        # Case A: Inventory open on StationItems with sidebar TreeViewEntry "PlexVault" and cargo "PlexItem"
+        sidebar_plex = types.SimpleNamespace(name="PlexVault", display=True, destroyed=False, children=[])
+        cargo_plex_item = types.SimpleNamespace(name="PlexItem", display=True, destroyed=False, children=[])
+        st_items = StationItems()
+        st_items.children = [cargo_plex_item]
+        inv_sidebar = InventoryPrimary(
+            window_id="InventoryStation",
+            curr_inv_id=("StationItems", 60003760),
+            inv_cont=st_items,
+        )
+        inv_sidebar.children = [sidebar_plex, st_items]
+        uc_sidebar = types.SimpleNamespace(
+            cmd=types.SimpleNamespace(OpenPlexVault=lambda: None),
+            registry=types.SimpleNamespace(GetWindows=lambda: [inv_sidebar]),
+            layer=None,
+        )
+        self.assertEqual(hook._find_plex_vault_surface(uc_sidebar), (None, None))
+        with mock.patch.object(hook, "_get_uicore", return_value=uc_sidebar), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_sb = hook._open_client_window(fake_sm, "plexvault", require_open=True)
+        self.assertFalse(res_sb.get("ok"), res_sb)
+
+        # Case B: currInvID=None, invCont=StationItems containing PlexItem, plus window sidebar PlexVault -> fail closed
+        inv_no_id = InventoryPrimary(window_id="InventoryStation", curr_inv_id=None, inv_cont=st_items)
+        inv_no_id.children = [sidebar_plex, st_items]
+        uc_no_id = types.SimpleNamespace(
+            registry=types.SimpleNamespace(GetWindows=lambda: [inv_no_id]),
+            layer=None,
+        )
+        self.assertEqual(hook._find_plex_vault_surface(uc_no_id), (None, None))
+
+        # Case C: Bare newly opened Inventory (currInvID=None, invCont=None, no PLEX descendants) even in opened_set -> fail closed!
+        bare_wins = []
+
+        def _open_bare_inventory():
+            bare_wins.append(InventoryPrimary(window_id="InventoryStation", curr_inv_id=None, inv_cont=None))
+
+        uc_bare = types.SimpleNamespace(
+            cmd=types.SimpleNamespace(OpenPlexVault=_open_bare_inventory),
+            registry=types.SimpleNamespace(GetWindows=lambda: list(bare_wins)),
+            layer=None,
+        )
+        with mock.patch.object(hook, "_get_uicore", return_value=uc_bare), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_bare = hook._open_client_window(fake_sm, "plexvault", require_open=True)
+        self.assertFalse(res_bare.get("ok"), res_bare)
+        self.assertEqual(
+            hook._find_plex_vault_surface(uc_bare, opened_vis_ids=[id(bare_wins[0])]),
+            (None, None),
+        )
+
+        # Case D: Async materialization where bare Inventory populates PlexVault on subsequent poll -> succeeds!
+        async_wins = []
+        poll_sleep_cnt = {"n": 0}
+
+        def _open_async_inv():
+            async_wins.append(InventoryPrimary(window_id="InventoryStation", curr_inv_id=None, inv_cont=None))
+
+        def _fake_sleep(ms):
+            if ms == 150:
+                poll_sleep_cnt["n"] += 1
+                if poll_sleep_cnt["n"] == 2 and async_wins:
+                    async_wins[0].currInvID = ("PlexVault", None)
+                    async_wins[0].invCont = PlexVault()
+
+        uc_async = types.SimpleNamespace(
+            cmd=types.SimpleNamespace(OpenPlexVault=_open_async_inv),
+            registry=types.SimpleNamespace(GetWindows=lambda: list(async_wins)),
+            layer=None,
+        )
+        with mock.patch.object(hook, "_get_uicore", return_value=uc_async), \
+             mock.patch.object(hook.H, "_sleep_ms", side_effect=_fake_sleep, create=True):
+            res_async = hook._open_client_window(fake_sm, "plexvault", require_open=True)
+        self.assertTrue(res_async.get("ok"), res_async)
+        self.assertIn("inventory_embedded", res_async.get("opened_via", ""))
+        self.assertEqual(poll_sleep_cnt["n"], 2)
 
     def test_host_window_assertion_aliases_and_window_sweep_json(self):
         self.assertTrue(playtester._window_hay_matches_target("plexvault", "InventoryStation Inventory InventoryPrimary"))

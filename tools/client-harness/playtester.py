@@ -22828,11 +22828,15 @@ def evaluate_scenario_checks(
                         "charsel_listed_all_characters",
                         f"charsel missing primary character {primary_name!r} (listed={listed_names!r})",
                     )
-                if len(listed_names) < len(expected_names) + 1:
+                expected_low = {n.lower() for n in expected_names if n}
+                if primary_name:
+                    expected_low.add(primary_name.lower())
+                expected_total = len(expected_low) if primary_name else max(len(expected_low), 2)
+                if len(listed_low) < expected_total:
                     return (
                         False,
                         "charsel_listed_all_characters",
-                        f"expected primary + {len(expected_names)} extra character(s), saw {listed_names!r}",
+                        f"expected {expected_total} distinct character(s) (primary + extras), saw {listed_names!r}",
                     )
         elif len(listed_names) < 2:
             return (
