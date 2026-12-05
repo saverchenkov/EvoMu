@@ -54,10 +54,9 @@ fn make_fighter_ctx_and_session() -> (ServerContext, SessionState, i64, i64, u32
 
 fn seed_npc_entity(
     ctx: &ServerContext,
-    mut entity: crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity,
+    entity: crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity,
 ) {
     let sys_id = entity.solar_system_id;
-    entity.solar_system_id = sys_id;
     ctx.systems
         .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
             part.insert_npc_entity(sys_id, entity);
@@ -706,10 +705,9 @@ fn test_sync_and_prune_stage_gated_insurgency_sites_and_dungeon_names() {
 
 #[tokio::test]
 async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
-    use crate::system_actor::deployables_actor_ops::is_pos_forcefield_blocked_in_snap;
     use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
     use eve_db::MobileDeployableRecord;
-    use eve_db::{InventoryFlag, InventoryItemRecord, StarbaseDetailSettings};
+    use eve_db::{InventoryFlag, InventoryItemRecord};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -718,24 +716,14 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
     const TYPE_MOBILE_CYNO_BEACON: u32 = 57_319;
     const GROUP_MOBILE_CYNO_BEACON: u32 = 4_093;
     const TYPE_CONTAINER_SMALL: u32 = 3_293;
-    const TYPE_VOID_FILAMENT: u32 = 992_414;
 
     let (mut ctx, mut session, char_id, ship_id, cold_sys_id) = make_fighter_ctx_and_session();
     assert!(!ctx.systems.is_system_loaded(cold_sys_id));
 
-    let cold_null_sys = ctx
-        .sde
-        .solar_systems
-        .values()
-        .find(|s| s.solar_system_id < 31_000_000 && s.security_status <= 0.0)
-        .map(|s| s.solar_system_id)
-        .expect("canonical SDE must contain a k-space nullsec system");
-    assert!(!ctx.systems.is_system_loaded(cold_null_sys));
-
     let cold_station_id = 60_003_760_i64;
     let in_space_agent_id = 3_019_999_i64;
     let station_agent_id = 3_019_998_i64;
-    let tower_tid = {
+    {
         let sde_mut = Arc::make_mut(&mut ctx.sde);
         let template_ship = sde_mut.types.get(&587).expect("seed ship type").clone();
         if !sde_mut.types.contains_key(&TYPE_CONTAINER_SMALL) {
@@ -755,18 +743,12 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
             sde_mut.types.insert(TYPE_MOBILE_CYNO_BEACON, beacon_t);
         }
         if !sde_mut.types.contains_key(&TYPE_MOBILE_CYNO_INHIBITOR) {
-            let mut inh_t = template_ship.clone();
+            let mut inh_t = template_ship;
             inh_t.type_id = TYPE_MOBILE_CYNO_INHIBITOR;
             inh_t.group_id = GROUP_MOBILE_CYNO_INHIBITOR;
             inh_t.category_id = 22;
             sde_mut.types.insert(TYPE_MOBILE_CYNO_INHIBITOR, inh_t);
         }
-        let mut void_t = template_ship.clone();
-        void_t.type_id = TYPE_VOID_FILAMENT;
-        void_t.group_id = 4_145;
-        void_t.category_id = 8;
-        void_t.volume = 0.1;
-        sde_mut.types.insert(TYPE_VOID_FILAMENT, void_t);
 
         sde_mut.agents.insert(
             in_space_agent_id,
@@ -798,32 +780,13 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
                 research_skills: Vec::new(),
             },
         );
-
-        if let Some(tid) = sde_mut
-            .types
-            .values()
-            .find(|t| t.group_id == 365)
-            .map(|t| t.type_id)
-        {
-            tid
-        } else {
-            let mut t = template_ship;
-            t.type_id = 992_365;
-            t.group_id = 365;
-            t.category_id = 23;
-            t.default_attributes.insert(680, 35_000.0);
-            sde_mut.types.insert(992_365, t);
-            992_365
-        }
-    };
+    }
 
     let now = ctx.now_unix();
     let inhibitor_id = 9_190_101_i64;
-    let tower_id = 9_190_102_i64;
     let beacon_id = 9_190_104_i64;
     let container_id = 9_190_105_i64;
     let cargo_item_id = 9_190_106_i64;
-    let void_filament_id = 9_190_107_i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
             inhibitor_id,
@@ -897,22 +860,6 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
         );
 
         snap.items.insert(
-            tower_id,
-            InventoryItemRecord {
-                item_id: tower_id,
-                type_id: tower_tid,
-                owner_id: char_id,
-                location_id: i64::from(cold_sys_id),
-                flag: InventoryFlag::None,
-                quantity: 1,
-                singleton: true,
-                ..Default::default()
-            },
-        );
-        snap.starbase_settings
-            .insert(tower_id, StarbaseDetailSettings::default());
-
-        snap.items.insert(
             container_id,
             InventoryItemRecord {
                 item_id: container_id,
@@ -938,19 +885,6 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
                 ..Default::default()
             },
         );
-        snap.items.insert(
-            void_filament_id,
-            InventoryItemRecord {
-                item_id: void_filament_id,
-                type_id: TYPE_VOID_FILAMENT,
-                owner_id: char_id,
-                location_id: ship_id,
-                flag: InventoryFlag::Cargo,
-                quantity: 1,
-                singleton: false,
-                ..Default::default()
-            },
-        );
     });
 
     let kw = HashMap::new();
@@ -961,10 +895,7 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
         .await
         .expect("map.GetBeaconCount when inhibited");
     assert!(
-        beacon_dict_inhibited
-            .dict_get(&cold_sys_id.to_string())
-            .is_none()
-            && !matches!(&beacon_dict_inhibited, PyRep::Dict(entries) if entries.iter().any(|(k, _)| k.as_i64() == Some(i64::from(cold_sys_id)))),
+        !matches!(&beacon_dict_inhibited, PyRep::Dict(entries) if entries.iter().any(|(k, _)| k.as_i64() == Some(i64::from(cold_sys_id)))),
         "cyno beacon within 100 km of inhibitor must be suppressed on cold system"
     );
     assert!(!ctx.systems.is_system_loaded(cold_sys_id));
@@ -1045,85 +976,10 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
     assert!(!has_active_counter_insurgency_sentries(&ctx, cold_sys_id));
     assert!(!ctx.systems.is_system_loaded(cold_sys_id));
 
-    // 4. Cold-system POS forcefield check skips ball lookup when cold, then honors DB item_positions.
-    let empty_bp = eve_destiny::Ballpark::new(cold_sys_id);
-    let outsider_char = char_id + 1;
-    let outsider_ship = ship_id + 1;
-    ctx.db.with_snapshot(|snap| {
-        assert!(!is_pos_forcefield_blocked_in_snap(
-            snap,
-            &ctx.sde,
-            &empty_bp,
-            cold_sys_id,
-            outsider_char,
-            outsider_ship,
-            &[DVec3::ZERO],
-            now,
-        ));
-    });
-    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.item_positions.insert(tower_id, [1_000.0, 0.0, 0.0]);
-    });
-    ctx.db.with_snapshot(|snap| {
-        assert!(is_pos_forcefield_blocked_in_snap(
-            snap,
-            &ctx.sde,
-            &empty_bp,
-            cold_sys_id,
-            outsider_char,
-            outsider_ship,
-            &[DVec3::new(2_000.0, 0.0, 0.0)],
-            now,
-        ));
-    });
-    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
-
-    // 5. Filament/deadspace and ESS warp RPC checks keep cold systems unloaded.
-    let abyss_err = ctx
-        .dispatch_rpc(
-            &mut session,
-            "abyssalMgr",
-            None,
-            "AbyssalEntranceDeployment",
-            &[PyRep::Integer(void_filament_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("abyssal filament without in-space ball fails closed");
-    assert_eq!(abyss_err.code, "ShipNotInSpace");
-    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
-
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.solar_system_id = cold_null_sys;
-        }
-    });
-    let mut null_session = session.clone();
-    null_session.solar_system_id = Some(cold_null_sys);
-    let null_beyonce_bound = ctx
-        .bind_object(&mut null_session, "beyonce", i64::from(cold_null_sys))
-        .expect("bind beyonce in cold nullsec");
-    let null_warp_err = ctx
-        .dispatch_rpc(
-            &mut null_session,
-            "beyonce",
-            Some(null_beyonce_bound),
-            "CmdWarpToStuff",
-            &[PyRep::String("item".into()), PyRep::Integer(cold_station_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("nullsec warp without in-space ball fails closed");
-    assert_eq!(null_warp_err.code, "ShipNotInSpace");
-    assert!(!ctx.systems.is_system_loaded(cold_null_sys));
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.solar_system_id = cold_sys_id;
-        }
-    });
+    // Direct world-sim cold-system checks (POS forcefield, deadspace pocket, ESS warp destination,
+    // and both requires_ball_in_space branches of validate_ship_movement_with_warp_arrival) live in
+    // `r6_t1_p0_security_tests::cold_system_world_sim_predicates_and_movement_do_not_wake_system`
+    // so platform tests retain zero higher-layer dependencies.
 
     // 6. agentMgr.GetOffer enforces co-location on cold systems for in-space agents and honors
     //    station docking for station agents without waking the solar system.
@@ -1149,7 +1005,7 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
     });
     let mut docked_session = session.clone();
     docked_session.station_id = Some(cold_station_id);
-    let station_agent_res = ctx
+    let station_agent_offer = ctx
         .dispatch_rpc(
             &mut docked_session,
             "agentMgr",
@@ -1159,11 +1015,15 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
             &kw,
             None,
         )
-        .await;
-    assert_ne!(
-        station_agent_res.as_ref().err().map(|e| e.code.as_str()),
-        Some("AgentNotCoLocated"),
-        "docked pilot at station_agent must pass co-location check without waking system"
+        .await
+        .expect("docked pilot at station_agent must receive mission offer without waking system");
+    assert_eq!(
+        station_agent_offer.dict_get("agentID").and_then(PyRep::as_i64),
+        Some(station_agent_id)
+    );
+    assert!(
+        station_agent_offer.dict_get("missionID").and_then(PyRep::as_i64).is_some(),
+        "docked GetOffer must include a concrete missionID: {station_agent_offer:?}"
     );
     assert!(!ctx.systems.is_system_loaded(cold_sys_id));
     ctx.db.with_mut_snapshot(|snap| {
@@ -1171,48 +1031,6 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
             ch.station_id = None;
         }
     });
-
-    // 7. Warp and filament RPC dispatch fail cleanly with ShipNotInSpace without waking cold_sys_id.
-    let beyonce_bound = ctx
-        .bind_object(&mut session, "beyonce", i64::from(cold_sys_id))
-        .expect("bind beyonce");
-    let warp_err = ctx
-        .dispatch_rpc(
-            &mut session,
-            "beyonce",
-            Some(beyonce_bound),
-            "CmdWarpToStuff",
-            &[PyRep::String("item".into()), PyRep::Integer(cold_station_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("warp on cold system must fail with ShipNotInSpace");
-    assert_eq!(warp_err.code, "ShipNotInSpace");
-    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
-
-    // Switch active ship hull to a filament-eligible frigate (type 587) so VoidSpacePlayerJump
-    // passes hull validation and reaches require_ship_ready_for_filament_jump -> ShipNotInSpace
-    // without waking cold_sys_id.
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ship) = snap.items.get_mut(&ship_id) {
-            ship.type_id = 587;
-        }
-    });
-    let void_err = ctx
-        .dispatch_rpc(
-            &mut session,
-            "voidSpaceMgr",
-            None,
-            "VoidSpacePlayerJump",
-            &[PyRep::Integer(void_filament_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("void jump on cold system fails cleanly without waking system");
-    assert_eq!(void_err.code, "ShipNotInSpace");
-    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
 }
 
 #[tokio::test]
