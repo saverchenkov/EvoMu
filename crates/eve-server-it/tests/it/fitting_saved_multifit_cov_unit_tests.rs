@@ -1,8 +1,11 @@
 //! Focused unit tests for uncovered branches in `fitting_saved_multifit`
 //! (`insuranceSvc`, `dynamicItemService`, `repackagingSvc`, `ship`, `repairSvc`, `invbroker`).
 
-use super::*;
+use eve_sde::attr_ids;
+use eve_server::router::ServerContext;
+use eve_server::services::inventory_fitting::handle as handle_ships_and_services;
 use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents, WorldRepository};
+use crate::service_test_fixtures::auth_session;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_sde::SdeRegistry;
@@ -19,7 +22,7 @@ fn setup_insurance_fixture() -> (ServerContext, i64, i64, i64, i64, i64, i64) {
         full_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
     )
-    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+    .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
 
     let char_id = 96_610_001i64;
     let other_char_id = 96_610_002i64;
@@ -90,15 +93,10 @@ fn setup_insurance_fixture() -> (ServerContext, i64, i64, i64, i64, i64, i64) {
 }
 
 fn make_session(char_id: i64, corp_id: i64, station_id: Option<i64>, ship_id: Option<i64>) -> SessionState {
-    SessionState {
-        user_id: Some(9001),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        station_id,
-        solar_system_id: Some(30_000_142),
-        ship_id,
-        ..Default::default()
-    }
+    let mut s = auth_session(9001, char_id, corp_id, 30_000_142);
+    s.station_id = station_id;
+    s.ship_id = ship_id;
+    s
 }
 
 #[tokio::test]
@@ -259,7 +257,7 @@ async fn insurance_svc_personal_corp_void_old_and_error_branches() {
     .expect("ref price")
     .as_f64()
     .unwrap();
-    let plat_cost = crate::formulas::compute_insurance_levels(ref_val)[5].1;
+    let plat_cost = eve_server::formulas::compute_insurance_levels(ref_val)[5].1;
     let kw_void = HashMap::from([("voidOld".to_string(), PyRep::Bool(true))]);
     handle_ships_and_services(
         &ctx,

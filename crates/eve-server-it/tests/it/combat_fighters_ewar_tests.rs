@@ -1,7 +1,10 @@
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_type;
-use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
-use super::combat_fighters_abilities_tests::{make_ability_test_ctx, py_key, spawn_fighter_and_ship};
-use super::*;
+use crate::service_test_fixtures::make_fighter_type;
+use eve_server::services::fighter_test_helpers;
+use crate::combat_fighters_abilities_edges_b4_tests::{
+    handle_activate_fighter_ability_slots, make_ability_test_ctx, py_key, spawn_fighter_and_ship,
+};
+use eve_proto::PyRep;
+use eve_server::router::ServerContext;
 use eve_destiny::{Ball, CombatState, MovementMode, TargetLock};
 use eve_sde::FighterAbilitySlot;
 use glam::DVec3;

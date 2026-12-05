@@ -1470,6 +1470,3 @@ async fn ordinary_npc_corp_player_fitting_window_startup_sequence_succeeds_witho
     );
 }
 
-#[cfg(test)]
-#[path = "fitting_mgr_service_extra_unit_tests.rs"]
-mod fitting_mgr_service_extra_unit_tests;

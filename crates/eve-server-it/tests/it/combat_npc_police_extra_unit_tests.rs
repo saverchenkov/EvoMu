@@ -2,17 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::{
+use eve_server::services::combat_crimewatch::combat_npc_police::{
     check_and_spawn_faction_police, configure_navy_combat_properties,
     is_concord_suppressed_in_system, is_faction_police_suppressed, is_outlaw_ship_docking_refused,
     is_sentry_disabled_by_corruption, scan_and_enforce_highsec_contraband,
     step_empire_navy_patrols,
 };
-use crate::combat::npc_ai::npc_test_helpers::get_npc_entity;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
+use eve_server::combat::npc_ai::npc_test_helpers::get_npc_entity;
+use crate::service_test_fixtures::{
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
-use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
+use crate::combat_npc_ai_edges_b4_tests::make_test_npc_entity;
 use eve_db::{InventoryFlag, IskCents, PersistedInsurgencyCampaign, SystemDynamicState};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use glam::DVec3;
@@ -97,7 +97,7 @@ fn docking_refusal_and_sentry_corruption_cover_lowsec_standing_and_stage_boundar
 
     // 3. Sentry corruption disabling only applies in low-sec (0.0 < sec < 0.45) at corruption stage >= 5
     let now = ctx.now_unix();
-    let seed_corruption = |ctx: &crate::router::ServerContext, sys: u32, stage: u8, pts: i64| {
+    let seed_corruption = |ctx: &eve_server::router::ServerContext, sys: u32, stage: u8, pts: i64| {
         ctx.db.with_mut_snapshot(|snap| {
             snap.system_states.insert(
                 sys,
@@ -268,7 +268,7 @@ async fn mutant_killers_sec_threshold_contraband_table_blockade_runner_navy_only
     // 2. Faction police sec-status threshold boundary (e.g. sys_sec = 0.9 -> threshold = -2.5; 1.0 -> -2.0)
     let sys_sec = ctx.sde.solar_systems[&sys_id].security_status;
     let expected_thresh =
-        crate::services::combat_crimewatch::crimewatch_timers::faction_police_sec_threshold(sys_sec)
+        eve_server::services::combat_crimewatch::crimewatch_timers::faction_police_sec_threshold(sys_sec)
             .unwrap_or(-5.0);
     ctx.db.with_mut_snapshot(|snap| {
         let ch = snap.characters.get_mut(&char_id).unwrap();

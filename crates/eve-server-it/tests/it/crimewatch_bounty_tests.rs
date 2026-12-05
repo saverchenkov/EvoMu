@@ -1,8 +1,7 @@
 //! Unit and mutation-killing tests for `crimewatch_bounty`.
 
-use super::*;
-use super::super::create_kill_right;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
+use eve_server::services::combat_crimewatch::*;
+use crate::service_test_fixtures::{
     make_fighter_ctx_and_session, make_fighter_item,
 };
 use eve_db::{AllianceRecord, CorporationRecord, InventoryFlag, IskCents};
@@ -242,7 +241,7 @@ fn apply_tags_for_sec_status_enforces_lowsec_concord_office_bands_and_fees() {
                 .unwrap_or(1.0);
             0.0 < sec
                 && sec < 0.45
-                && crate::services::station_structure::npc_station_offers_service(
+                && eve_server::services::station_structure::npc_station_offers_service(
                     &ctx.sde,
                     st.station_id,
                     27,
@@ -343,7 +342,7 @@ fn apply_tags_for_sec_status_supports_v24_two_float_signature_and_validates_boun
                 .unwrap_or(1.0);
             0.0 < sec
                 && sec < 0.45
-                && crate::services::station_structure::npc_station_offers_service(
+                && eve_server::services::station_structure::npc_station_offers_service(
                     &ctx.sde,
                     st.station_id,
                     27,

@@ -1,6 +1,6 @@
 //! Comprehensive unit and mutation-killing tests for `combat_npc_encounters`.
 //!
-//! Mounted inside `combat_npc_encounters` (`use super::*;`) so both module instantiations
+//! Mounted inside `combat_npc_encounters` (`use eve_server::services::combat_crimewatch::combat_npc_encounters::*;`) so both module instantiations
 //! (`services::combat_npc_encounters` and `services::combat_crimewatch::combat_npc_encounters`)
 //! execute multi-wave spawning/advancement, space-death bounty/suppression/sec-status/Drifter hooks,
 //! 20m bounty tick K-space nullsec DBS/ESS/tax splits, Officer/Commander/Mordu drops, convoy/spawn
@@ -8,18 +8,19 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::combat::crimewatch_tail_test_helpers::sec_status_txs;
-use crate::combat::npc_ai::npc_test_helpers::{
+use eve_server::services::combat_crimewatch::combat_npc_encounters::*;
+use glam::DVec3;
+use eve_server::combat::crimewatch_tail_test_helpers::sec_status_txs;
+use eve_server::combat::npc_ai::npc_test_helpers::{
     handle_npc_destroyed_in_space_for_ctx, seed_npc_entity, update_npc_entity,
     with_npc_spawn_manager, with_or_insert_npc_spawn_manager,
 };
-use crate::combat::npc_ai::{NpcAiState, NpcCombatEntity};
-use crate::living_world::{LivingWorldConvoy, NpcArchetype};
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
+use eve_server::combat::npc_ai::{NpcAiState, NpcCombatEntity};
+use eve_server::living_world::{LivingWorldConvoy, NpcArchetype};
+use crate::service_test_fixtures::{
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
-use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
+use crate::combat_npc_ai_edges_b4_tests::make_test_npc_entity;
 use eve_db::durable_domain_types::PersistedInsurgencyCampaign;
 use eve_db::{CorporationRecord, InventoryFlag, IskCents, SystemDynamicState, VirtualServerClock};
 use eve_destiny::DamageVector;

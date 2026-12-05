@@ -1,6 +1,11 @@
-use super::combat_fighters_abilities_tests::{make_ability_test_ctx, py_key, spawn_fighter_and_ship};
-use crate::services::combat_crimewatch::combat_fighters::fighter_test_helpers;
-use super::*;
+use crate::combat_fighters_abilities_edges_b4_tests::{
+    handle_activate_fighter_ability_slots, handle_activate_fighter_ability_slots_on_point,
+    make_ability_test_ctx, py_key, spawn_fighter_and_ship,
+};
+use eve_server::services::fighter_test_helpers;
+use eve_proto::PyRep;
+use eve_server::services::combat_crimewatch::SafetyLevel;
+use std::sync::Arc;
 use eve_destiny::{Ball, CombatState, MovementMode};
 use glam::DVec3;
 
@@ -47,7 +52,7 @@ async fn fighter_point_bomb_validations_and_security_rules() {
     let low_sys = 30_000_200u32;
     session.solar_system_id = Some(low_sys);
     spawn_fighter_and_ship(&ctx, low_sys, ship_id, bomber_id, 23_063, char_id).await;
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Green);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Green);
     let err = handle_activate_fighter_ability_slots_on_point(
         &ctx,
         &mut session,
@@ -63,7 +68,7 @@ async fn fighter_point_bomb_validations_and_security_rules() {
     assert_eq!(err.code, "CantDoInCurrentSafetyLevel");
 
     // 4. Out-of-range detonation point (> 100 km) -> TargetOutOfRange
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
     let err = handle_activate_fighter_ability_slots_on_point(
         &ctx,
         &mut session,
@@ -182,7 +187,7 @@ async fn fighter_point_bomb_detonation_aoe_pod_safety_charges_and_kill() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&victim_char_id).unwrap().active_ship_id = pod_id;
     });
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Yellow);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Yellow);
 
     // Launch point-targeted bomb at (4000, 0, 0) via 5-arg CmdActivateAbilitySlots dispatch!
     let res = handle_activate_fighter_ability_slots(
@@ -272,7 +277,7 @@ async fn fighter_ability_r9_carrier_fighter_target_pos_and_ewar_guards() {
         let reg = Arc::make_mut(&mut ctx.sde);
         reg.types.insert(
             33_475,
-            crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_type(
+            crate::service_test_fixtures::make_fighter_type(
                 33_475,
                 365,
                 23,
@@ -282,7 +287,7 @@ async fn fighter_ability_r9_carrier_fighter_target_pos_and_ewar_guards() {
         );
         reg.types.insert(
             35_832,
-            crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_type(
+            crate::service_test_fixtures::make_fighter_type(
                 35_832,
                 1657,
                 65,
@@ -609,7 +614,7 @@ async fn fighter_point_bomb_ability_activated_tracks_anchored_sim_filetime_under
         }
     });
     spawn_fighter_and_ship(&ctx, low_sys, ship_id, bomber_id, 23_063, char_id).await;
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
 
     // Freeze virtual wall clock and anchor system sim clock -300s behind it at TiDi = 0.25.
     ctx.set_clock(std::sync::Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(

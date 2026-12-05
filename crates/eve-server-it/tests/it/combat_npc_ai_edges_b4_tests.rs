@@ -1,11 +1,52 @@
 //! Edge-case unit tests for `combat_npc_ai.rs`.
 
-use super::*;
-use super::combat_npc_ai_tests::make_test_npc_entity;
-use crate::combat::npc_ai::npc_test_helpers::{
+use eve_server::router::ServerContext;
+use eve_server::services::combat_crimewatch::combat_npc_ai::*;
+use eve_server::services::combat_crimewatch::ExtendedNpcEntity;
+use std::collections::HashMap;
+
+pub(crate) fn make_test_npc_entity(
+    ball_id: i64,
+    type_id: u32,
+    solar_system_id: u32,
+    archetype: &str,
+) -> ExtendedNpcEntity {
+    ExtendedNpcEntity {
+        ball_id,
+        type_id,
+        faction_id: 500_027,
+        archetype: archetype.to_string(),
+        solar_system_id,
+        spawn_group_id: 1,
+        target_id: None,
+        aggression_threat: HashMap::new(),
+        threat_table: HashMap::new(),
+        bounty_isk: 0.0,
+        optimal_range: 15_000.0,
+        orbit_range: 10_000.0,
+        damage_vector: DamageVector::default(),
+        entropic_cycles: 0,
+        drifter_overshield_hp: 0.0,
+        drifter_doomsday_fired: false,
+        web_speed_factor: 0.0,
+        web_range: 0.0,
+        scram_strength: 0.0,
+        scram_range: 0.0,
+        neut_amount: 0.0,
+        ecm_jammed: false,
+        remote_shield_rep: 0.0,
+        remote_armor_rep: 0.0,
+        remote_rep_range: 0.0,
+        tag_drop_type_id: None,
+        spawn_position: DVec3::ZERO,
+        sleeper_wh_class: 0,
+        custom_cargo_loot: None,
+    }
+}
+use eve_server::combat::npc_ai::npc_test_helpers::{
     enable_behavior_debugging, get_npc_entity, has_npc_entity, seed_npc_entity,
 };
-use crate::router::context_test_helpers_tests::test_ctx_and_clock;
+use crate::service_test_fixtures::test_ctx_and_clock;
 use eve_db::types::{InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode, WarpPhase};
 use eve_sde::InvType;
@@ -148,9 +189,9 @@ fn is_candidate_hostile_to_edencom_all_branches() {
     let mut edencom_npc = make_test_npc_entity(edencom_id, 606, sys_id, "EDENCOM");
     edencom_npc.aggression_threat.insert(ship_threat_id, 50.0);
 
-    crate::services::drone_test_helpers::seed_active_drone(
+    eve_server::services::drone_test_helpers::seed_active_drone(
         &ctx,
-        crate::services::combat_crimewatch::DroneSpaceState {
+        eve_server::services::combat_crimewatch::DroneSpaceState {
             ball_id: space_drone_id,
             drone_item_id: space_drone_id,
             type_id: 2454, // Hobgoblin I
@@ -433,7 +474,7 @@ async fn step_ai_all_archetypes_target_pruning_disapproval_and_ewar_effects() {
     }
 
     // Pilot has disapproval flag so ZarzakhGateGun triggers ECM jam + attacks
-    crate::combat::crimewatch_tail_test_helpers::set_disapproval_flag(
+    eve_server::combat::crimewatch_tail_test_helpers::set_disapproval_flag(
         &ctx,
         char_id,
         1_700_000_600,
@@ -544,7 +585,7 @@ async fn step_ai_all_archetypes_target_pruning_disapproval_and_ewar_effects() {
     assert!(c1.shield_hp < c1.max_shield_hp);
     assert!(get_npc_entity(&ctx, 72_000_012).unwrap().drifter_doomsday_fired);
     assert!(get_npc_entity(&ctx, 72_000_013).unwrap().entropic_cycles >= 3);
-    assert!(crate::services::combat_crimewatch::npc_timer_until(&ctx, char_id).is_some());
+    assert!(eve_server::services::combat_crimewatch::npc_timer_until(&ctx, char_id).is_some());
 
     // Prune warped/out-of-range target when ships move far away
     let _ = sys_handle
@@ -574,7 +615,7 @@ async fn record_threat_relay_mining_and_destroy_hint_all_loot_bounty_variants() 
     ctx.systems
         .wake_for_session_arrival(
             30_000_144,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake Perimeter");
     let _ = ctx

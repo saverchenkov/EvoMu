@@ -2,12 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::{BoundObjectEntry, ServerContext};
-use crate::services::inventory_fitting::fitting_saved_multifit::handle_ships_and_services;
+use eve_server::router::{BoundObjectEntry, ServerContext};
+use eve_server::services::inventory_fitting::handle as handle_ships_and_services;
 use eve_db::{
     corp_roles, ContractRecord, CorpWalletDivisionRecord, CorporationRecord, InventoryFlag,
     InventoryItemRecord, IskCents, WorldRepository,
 };
+use crate::service_test_fixtures::auth_session;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_sde::{MutaplasmidInfo, SdeRegistry};
@@ -144,7 +145,7 @@ async fn insurance_corp_roles_exact_isk_cost_uninsure_get_contracts_and_prices()
             .expect("expected Rifter typeID 587 entry in GetInsurancePrices dict"),
         other => panic!("expected Dict from GetInsurancePrices, got {other:?}"),
     };
-    let levels = crate::formulas::compute_insurance_levels(ref_val);
+    let levels = eve_server::formulas::compute_insurance_levels(ref_val);
     let plat_cost = levels
         .iter()
         .find(|(name, _, _)| *name == "Platinum")
@@ -489,17 +490,16 @@ async fn repackage_bpo_reset_assemble_stack_repair_all_and_corp_set_label() {
         .code,
         "InvalidLabel"
     );
-    let bound = BoundObjectEntry {
-        bound_id: 1,
-        oid_str: "OID-1".into(),
-        service: "invbroker".into(),
-        object_id: corp_cont_id,
-        session_id: sess.session_id,
-        user_id: 1,
-        character_id: char_id,
-        ref_id: corp_cont_id,
-        is_simulated_stub: false,
-    };
+    let bound = BoundObjectEntry::new(
+        1,
+        sess.session_id,
+        1,
+        char_id,
+        "invbroker".into(),
+        corp_cont_id,
+        "OID-1".into(),
+        corp_cont_id,
+    );
     assert_eq!(
         handle_ships_and_services(&ctx, &mut sess, Some(&bound), "invbroker", "SetLabel", &[PyRep::String("Corp Box".into())], &kw)
             .await
@@ -699,22 +699,16 @@ async fn insurance_prices_dynamic_item_validation_repackage_damage_and_asset_saf
     let other_char = 90_000_002_i64;
     let ship_id = 96_900_001_i64;
     let kw = HashMap::new();
-    let mut sess = SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        solar_system_id: Some(30_000_142),
-        station_id: Some(station_id),
-        ship_id: Some(ship_id),
-        ..Default::default()
-    };
+    let mut sess = auth_session(1, char_id, corp_id, 30_000_142);
+    sess.station_id = Some(station_id);
+    sess.ship_id = Some(ship_id);
 
     // 1. GetInsurancePrices: StationServiceUnavailable at station without insurance service 21, plus active_ship fallback & SDE fallback
     if let Some(&no_ins_st) = ctx
         .sde
         .stations
         .keys()
-        .find(|&&sid| !crate::services::station_structure::npc_station_offers_service(&ctx.sde, sid, 21))
+        .find(|&&sid| !eve_server::services::station_structure::npc_station_offers_service(&ctx.sde, sid, 21))
     {
         sess.station_id = Some(no_ins_st);
         assert_eq!(
@@ -768,8 +762,8 @@ async fn insurance_prices_dynamic_item_validation_repackage_damage_and_asset_saf
         snap.items.insert(wrap_item, make_item(wrap_item, 587, char_id, station_id, InventoryFlag::Hangar, 1, false));
         snap.items.insert(corp_ship, make_item(corp_ship, 587, corp_id, station_id, InventoryFlag::CorpSAG2, 1, false));
         // Put wrap_item inside an unpaid Asset Safety wrap
-        let mut ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
-        ext.asset_safety_wraps.insert(888_777, crate::services::station_structure::structure_upwell_ops::AssetSafetyWrapRecord {
+        let mut ext = eve_server::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        ext.asset_safety_wraps.insert(888_777, eve_server::services::station_structure::structure_upwell_ops::AssetSafetyWrapRecord {
             wrap_id: 888_777,
             owner_id: char_id,
             is_corp: false,
@@ -785,7 +779,7 @@ async fn insurance_prices_dynamic_item_validation_repackage_damage_and_asset_saf
             auto_delivered: false,
             retrieval_fee_paid: false,
         });
-        let _ = crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+        let _ = eve_server::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
     });
     assert_eq!(
         handle_ships_and_services(&ctx, &mut sess, None, "dynamicItemSvc", "CreateDynamicItem", &[], &kw)
@@ -1085,17 +1079,16 @@ async fn ships_services_get_contracts_variants_assemble_version_and_set_label_ro
     });
 
     // 4. invbroker.SetLabel: 1-arg bound_entry form (args.len() < 2) + corp role authorization edge matrix
-    let bound = BoundObjectEntry {
-        bound_id: 91,
-        session_id: sess.session_id,
-        user_id: 1,
-        character_id: char_id,
-        service: "invbroker".into(),
-        object_id: bound_ship,
-        oid_str: format!("invbroker:{bound_ship}"),
-        ref_id: 1,
-        is_simulated_stub: false,
-    };
+    let bound = BoundObjectEntry::new(
+        91,
+        sess.session_id,
+        1,
+        char_id,
+        "invbroker".into(),
+        bound_ship,
+        format!("invbroker:{bound_ship}"),
+        1,
+    );
     let lbl_bound = handle_ships_and_services(
         &ctx,
         &mut sess,
@@ -1290,7 +1283,7 @@ async fn insurance_corp_lookup_prefers_live_character_corporation_over_session()
 
 #[tokio::test]
 async fn repair_service_economy_hooks_fail_closed_when_unregistered_and_dispatch_when_registered() {
-    use crate::services::inventory_fitting::fitting_saved_multifit::{
+    use eve_server::services::inventory_fitting::fitting_saved_multifit::{
         register_repair_service_economy_hooks, RepairServiceEconomyHooks,
     };
 
