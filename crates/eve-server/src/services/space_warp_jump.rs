@@ -574,11 +574,28 @@ async fn handle_cmd_warp_to_stuff(
         } else {
             wf_args.extend_from_slice(args);
         }
-        if let Some(res) =
-            crate::services::fleet_social::fleet_social_fleet_ops::handle_fleet_warp(ctx, session, &wf_args, kwargs).await
-        {
-            return res;
-        }
+        // Route fleet-warp keyword dispatches through `fleetMgr.FleetWarp` via `dispatch_rpc`
+        // (`#1682`, matching `agents_missions`) so `world-sim` carries no upward `-> social` edge.
+        // Clone `session` only when already inside an outer `dispatch_rpc` scope so nested
+        // dispatch neither duplicates `session.notifications` nor drops standalone test notices.
+        let mut cloned_session;
+        let fleet_session = if ctx.dispatch_scope().is_some() {
+            cloned_session = session.clone();
+            &mut cloned_session
+        } else {
+            session
+        };
+        return ctx
+            .dispatch_rpc(
+                fleet_session,
+                "fleetMgr",
+                None,
+                "FleetWarp",
+                &wf_args,
+                kwargs,
+                None,
+            )
+            .await;
     }
     if let Some(mjd_handle) = ctx.systems.get_handle(sys_id) {
         crate::services::nav_warp_interdiction::validate_pre_warp_common(

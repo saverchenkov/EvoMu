@@ -261,7 +261,9 @@ async fn test_crab_link_errors_ceq_and_interference_limits() {
     let err = handle_crab_component_call(&ctx, &sess2, lowsec, 91_000_012, dread2_id, 880_004, "linkWithShip", "InitiateLink", &[]).await.unwrap_err();
     assert_eq!(err.code, "CrabBeaconAlreadyActive");
     // ECO-84: Failed InitiateLink transaction must NOT consume energy or emit OnCharacterEnergyChanged
-    let p2_energy = crate::services::character_energy::get_character_energy(&ctx, 91_000_012);
+    let p2_energy = ctx
+        .db
+        .with_snapshot(|snap| read_character_energy_in_snap(snap, 91_000_012, ctx.now_unix()));
     assert_eq!(p2_energy.current_energy, 100);
     assert!(
         !ctx.drain_notifications_for_char(91_000_012)
@@ -297,7 +299,9 @@ async fn test_crab_link_errors_ceq_and_interference_limits() {
     let err = handle_crab_component_call(&ctx, &s_extra, lowsec, 91_000_030, sid_extra, 880_299, "linkWithShip", "InitiateLink", &[]).await.unwrap_err();
     assert_eq!(err.code, "ExcessInterference");
     // ECO-84: ExcessInterference failure leaves DB CEQ untouched & suppresses notification
-    let extra_energy = crate::services::character_energy::get_character_energy(&ctx, 91_000_030);
+    let extra_energy = ctx
+        .db
+        .with_snapshot(|snap| read_character_energy_in_snap(snap, 91_000_030, ctx.now_unix()));
     assert_eq!(extra_energy.current_energy, 100);
     assert!(
         !ctx.drain_notifications_for_char(91_000_030)
