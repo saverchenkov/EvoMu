@@ -488,7 +488,7 @@ fn has_staged_notification_for_char_and_id(
         })
 }
 
-pub(crate) fn flush_staged_dispatch_notifications(
+pub fn flush_staged_dispatch_notifications(
     scope: Option<&DispatchScope>,
     pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
     notify_tx: &tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>,

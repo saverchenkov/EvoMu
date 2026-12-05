@@ -1195,6 +1195,9 @@ pub(crate) struct SystemActorState {
     pub(crate) gm_deadwarps: HashMap<i64, crate::system_actor::actor_state_types::GmDeadwarpState>,
     /// Monotonic non-zero counter for `/deadwarp` entries in this actor (`G3s-2b`, `#1541`).
     pub(crate) next_gm_deadwarp_id: u64,
+    /// One-shot panic trigger armed via `SystemHandle::arm_panic_next_command_for_testkit`.
+    #[cfg(any(test, feature = "testkit"))]
+    pub(in crate::system_actor) panic_next_command_for_testkit: bool,
 }
 
 impl SystemActorState {

@@ -243,3 +243,26 @@ impl WorldSimDomainHooks for DefaultWorldSimDomainHooks {
 pub(crate) fn register_default_world_sim_domain_hooks(sde: &SdeRegistry) {
     register_world_sim_domain_hooks(sde, Arc::new(DefaultWorldSimDomainHooks));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_sim_domain_hooks_register_on_server_context_and_are_idempotent() {
+        let bare_sde = eve_sde::SdeRegistry::with_canonical_seed();
+        assert!(
+            crate::domain::world_sim_hooks::try_world_sim_domain_hooks(&bare_sde).is_none(),
+            "fresh SdeRegistry must start without WorldSimDomainHooks"
+        );
+
+        let ctx = ServerContext::new();
+        let registered = crate::domain::world_sim_hooks::try_world_sim_domain_hooks(&ctx.sde)
+            .expect("ServerContext::new() must register WorldSimDomainHooks");
+
+        // Re-invoking registration must succeed idempotently while keeping the first instance.
+        register_default_world_sim_domain_hooks(&ctx.sde);
+        let after = crate::domain::world_sim_hooks::world_sim_domain_hooks(&ctx.sde);
+        assert!(std::sync::Arc::ptr_eq(&registered, &after));
+    }
+}

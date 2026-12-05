@@ -411,7 +411,7 @@ pub(crate) fn restore_blueprint_flag(
     }
 }
 
-pub(crate) fn handle_industry_job_queries(
+pub fn handle_industry_job_queries(
     ctx: &ServerContext,
     session: &mut SessionState,
     service: &str,
