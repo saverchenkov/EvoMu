@@ -301,3 +301,110 @@ async fn npc_mining_op_market_order_creation_and_in_transit_warp_branches() {
     });
     assert_eq!(updated_vol, 1_200);
 }
+
+#[tokio::test]
+async fn npc_mining_op_merges_station_ore_stacks_and_despawns_idle_hauler_440() {
+    use eve_db::{AsteroidRecord, SolarSystemId};
+
+    let sde = Arc::new(SdeRegistry::with_canonical_seed());
+    let db = Arc::new(WorldRepository::new_empty());
+    let systems = Arc::new(SystemRegistry::with_sde_and_db(sde.clone(), db.clone()));
+    let director = LivingWorldDirector::new();
+
+    let sys_id: SolarSystemId = 30_000_144;
+    let station_id: i64 = 60_003_766;
+    let op_id: i64 = 800_700_001;
+    let hauler_ball_id = op_id + 1_000_000;
+    let ore_type_id: u32 = 1_230; // Veldspar
+
+    let ast_pos = DVec3::new(100_000.0, 0.0, 0.0);
+    db.with_mut_snapshot(|snap| {
+        snap.asteroids.insert(
+            70_700_001,
+            AsteroidRecord {
+                asteroid_id: 70_700_001,
+                solar_system_id: sys_id,
+                belt_id: 40_009_001,
+                type_id: ore_type_id,
+                position: (ast_pos.x, ast_pos.y, ast_pos.z),
+                radius: 500.0,
+                quantity: 100,
+                initial_quantity: 100_000,
+            },
+        );
+    });
+
+    director.register_convoy(LivingWorldConvoy {
+        convoy_id: op_id,
+        archetype: NpcArchetype::MiningOp,
+        ship_type_id: 32_880,
+        origin_system_id: sys_id,
+        current_system_id: sys_id,
+        destination_system_id: sys_id,
+        destination_station_id: station_id,
+        cargo_type_id: ore_type_id,
+        cargo_quantity: 0,
+        lod_level: 1,
+        destroyed: false,
+    });
+
+    // Tick 1: spawns miner & companion hauler.
+    systems
+        .wake_for_session_arrival(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake Perimeter");
+    let r1 = director
+        .step_npc_mining_op(op_id, &systems, &db, &sde)
+        .await
+        .expect("step 1");
+    assert_eq!(r1.ore_type_id, ore_type_id);
+
+    // Execute two separate hauls into station_id and verify station hangar ore merges into ONE stack.
+    let handle = systems.get_or_spawn(sys_id);
+    for qty in [600, 350] {
+        db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                9_000_000 + qty as i64,
+                InventoryItemRecord {
+                    item_id: 9_000_000 + qty as i64,
+                    type_id: ore_type_id,
+                    owner_id: 1_000_035,
+                    location_id: hauler_ball_id,
+                    flag: InventoryFlag::Cargo,
+                    quantity: qty,
+                    ..Default::default()
+                },
+            );
+        });
+        db.clock().advance_secs(20);
+        let step = director
+            .step_npc_mining_op(op_id, &systems, &db, &sde)
+            .await
+            .expect("haul delivery");
+        assert!(step.hauled_to_station);
+    }
+
+    let station_stacks: Vec<i32> = db.with_snapshot(|snap| {
+        snap.items
+            .values()
+            .filter(|it| {
+                it.owner_id == 1
+                    && it.location_id == station_id
+                    && it.type_id == ore_type_id
+                    && it.flag == InventoryFlag::Hangar
+                    && !it.singleton
+            })
+            .map(|it| it.quantity)
+            .collect()
+    });
+    assert_eq!(station_stacks, vec![950]);
+
+    // When the mining convoy finishes (no remaining asteroids / destroyed), the hauler ball
+    // is cleanly removed from space rather than leaking permanently.
+    director.mark_convoy_destroyed(op_id);
+    db.clock().advance_secs(30);
+    let _ = director.step_npc_mining_op(op_id, &systems, &db, &sde).await;
+    assert!(handle.get_ball_snapshot(hauler_ball_id).await.unwrap().is_none());
+}

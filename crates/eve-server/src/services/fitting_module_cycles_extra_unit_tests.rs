@@ -938,3 +938,243 @@ async fn slot_charge_scan_ignores_sibling_modules_and_incompatible_charges_gh122
         "second ZPME in HiSlot0 on Devoter must activate cleanly: {act_hic_zpme2:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ewar_cycle_completion_and_deactivate_toggle_anti_exploit() {
+    use crate::router::context_test_helpers_tests::test_ctx_and_clock;
+
+    let (ctx, clock) = test_ctx_and_clock(1_800_000_000);
+    let sys_id = 30_000_142_u32;
+    let atk_cid = 92_100_001_i64;
+    let def_cid = 92_100_002_i64;
+    let atk_ship_id = 92_200_001_i64;
+    let def_ship_id = 92_200_002_i64;
+    let web_mod_id = 92_300_001_i64;
+
+    let web_tid = ctx
+        .sde
+        .types
+        .values()
+        .filter(|t| {
+            t.group_id == 65
+                && t.published
+                && t.default_attributes.get(&73).copied().unwrap_or(0.0) > 0.0
+        })
+        .min_by_key(|t| t.type_id)
+        .expect("SDE published Stasis Webifier")
+        .type_id;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut base = snap.characters.values().next().cloned().expect("seed char");
+        base.station_id = None;
+        base.structure_id = None;
+        base.solar_system_id = sys_id;
+        base.security_status = 5.0;
+        base.clone_grade = 1;
+        base.fleet_id = None;
+        for (cid, sid) in [(atk_cid, atk_ship_id), (def_cid, def_ship_id)] {
+            let mut ch = base.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.name = format!("EwarPilot{cid}");
+            ch.active_ship_id = sid;
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: sys_id as i64,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.items.insert(
+            web_mod_id,
+            InventoryItemRecord {
+                item_id: web_mod_id,
+                type_id: web_tid,
+                owner_id: atk_cid,
+                location_id: atk_ship_id,
+                flag: InventoryFlag::MedSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(web_mod_id, true);
+    });
+    let _ = ctx
+        .db
+        .acquire_online_lock(atk_cid as u64, 1, Some(atk_cid), false, ctx.now_unix_secs());
+    ctx.crimewatch
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_create(def_cid)
+        .suspect_flag_until_unix = ctx.now_unix_secs() + 600;
+
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    for (cid, sid, x) in [(atk_cid, atk_ship_id, 0.0), (def_cid, def_ship_id, 1_000.0)] {
+        sys_h
+            .spawn_ball_with_meta(
+                Ball {
+                    id: sid,
+                    type_id: 587,
+                    position: DVec3::new(x, 0.0, 0.0),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 300.0,
+                    inertia: 1.0,
+                    mass: 1_067_000.0,
+                    radius: 400.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                ctx.build_ship_combat_state(cid, sid, 587),
+                ctx.build_ship_slim_meta(cid, 587),
+            )
+            .await
+            .expect("spawn ewar ball");
+    }
+    sys_h
+        .add_target_lock(
+            atk_ship_id,
+            eve_destiny::TargetLock {
+                target_id: def_ship_id,
+                lock_time_ms: 100.0,
+                remaining_lock_ms: 0.0,
+                locked: true,
+                max_range_m: None,
+            },
+        )
+        .await
+        .expect("lock def ship");
+
+    let mut atk_sess = SessionState::new(1);
+    atk_sess.user_id = Some(atk_cid as u64);
+    atk_sess.character_id = Some(atk_cid);
+    atk_sess.corporation_id = Some(98_000_001);
+    atk_sess.solar_system_id = Some(sys_id);
+    atk_sess.ship_id = Some(atk_ship_id);
+    let kw = std::collections::HashMap::new();
+
+    let prog_of = |lbl: &str| -> u64 {
+        ctx.quasar_gateway
+            .progression
+            .career_goals
+            .get_or_init_goals(atk_cid as u32)
+            .into_iter()
+            .find(|g| g.def.goal_label == lbl)
+            .unwrap_or_else(|| panic!("missing goal {lbl}"))
+            .progress
+    };
+
+    // 1. Activating webifier must NOT credit EWAR seconds upfront at t = 0.
+    let act_rep = ctx
+        .dispatch_rpc(
+            &mut atk_sess,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[PyRep::Integer(web_mod_id), PyRep::Integer(def_ship_id)],
+            &kw,
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("activate webifier");
+    let dur_s = act_rep
+        .dict_get("duration")
+        .and_then(PyRep::as_f64)
+        .expect("webifier duration");
+    assert!(dur_s > 0.0);
+    assert_eq!(prog_of("SofWebify"), 0, "t=0 activate must not credit SofWebify");
+
+    // 2. Immediate Deactivate at t = 0 stops the cycle cleanly with 0 EWAR progress,
+    //    and rapid Activate -> Deactivate toggle spam must still grant 0 EWAR seconds.
+    ctx.dispatch_rpc(
+        &mut atk_sess,
+        "dogmaIM",
+        None,
+        "Deactivate",
+        &[PyRep::Integer(web_mod_id)],
+        &kw,
+        Some("machoNet:26000"),
+    )
+    .await
+    .expect("deactivate webifier");
+    assert_eq!(prog_of("SofWebify"), 0, "immediate deactivate must not credit SofWebify");
+    assert!(ctx.db.with_snapshot(|s| !s.module_active_states.contains(&web_mod_id)));
+
+    for _ in 0..3 {
+        ctx.dispatch_rpc(
+            &mut atk_sess,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[PyRep::Integer(web_mod_id), PyRep::Integer(def_ship_id)],
+            &kw,
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("re-activate webifier");
+        ctx.dispatch_rpc(
+            &mut atk_sess,
+            "dogmaIM",
+            None,
+            "Deactivate",
+            &[PyRep::Integer(web_mod_id)],
+            &kw,
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("immediate deactivate webifier");
+    }
+    sys_h.step_manual(1.0).await.expect("step after toggle spam");
+    execute_pending_cycle_actions(&ctx, sys_id).await;
+    assert_eq!(
+        prog_of("SofWebify"),
+        0,
+        "rapid Activate/Deactivate toggling must grant 0 SofWebify"
+    );
+
+    // 3. Re-activating and stepping across a full cycle credits EWAR seconds ONCE.
+    ctx.dispatch_rpc(
+        &mut atk_sess,
+        "dogmaIM",
+        None,
+        "Activate",
+        &[PyRep::Integer(web_mod_id), PyRep::Integer(def_ship_id)],
+        &kw,
+        Some("machoNet:26000"),
+    )
+    .await
+    .expect("activate webifier for full cycle");
+    clock.advance_secs_and_read_offset((dur_s.ceil() as u64) + 1);
+    sys_h.step_manual(dur_s + 0.2).await.expect("step full ewar cycle");
+    execute_pending_cycle_actions(&ctx, sys_id).await;
+    let expected = dur_s.round() as u64;
+    assert_eq!(prog_of("SofWebify"), expected);
+
+    // 4. Subsequent short steps must not double-count, and Deactivate cleans up active state.
+    sys_h.step_manual(1.0).await.expect("extra step");
+    execute_pending_cycle_actions(&ctx, sys_id).await;
+    assert_eq!(prog_of("SofWebify"), expected);
+
+    ctx.dispatch_rpc(
+        &mut atk_sess,
+        "dogmaIM",
+        None,
+        "Deactivate",
+        &[PyRep::Integer(web_mod_id)],
+        &kw,
+        Some("machoNet:26000"),
+    )
+    .await
+    .expect("deactivate after full cycle");
+    assert!(ctx.db.with_snapshot(|s| !s.module_active_states.contains(&web_mod_id)));
+}

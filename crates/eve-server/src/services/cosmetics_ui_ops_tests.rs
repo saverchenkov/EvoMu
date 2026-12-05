@@ -1108,3 +1108,25 @@ async fn rookie_help_boot_seed_provides_valid_overview_preset_link_and_get_store
     let yaml_str = by_tuple.as_str().expect("preset YAML string");
     assert!(yaml_str.contains("Rookie_Combat") && yaml_str.contains("tabSetup"));
 }
+
+#[tokio::test]
+async fn cosmetics_events_living_world_admin_helpers_require_gm_role() {
+    let ctx = test_ctx();
+    let sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
+
+    let non_gm_mat = crate::services::cosmetics_events::materialize_system_lod2(
+        &ctx,
+        &sess,
+        &[PyRep::Integer(30_000_142)],
+    )
+    .await;
+    assert_eq!(non_gm_mat.unwrap_err().code, "InsufficientRole");
+
+    let non_gm_int = crate::services::cosmetics_events::interdict_convoy(
+        &ctx,
+        &sess,
+        &[PyRep::Integer(800_000_001)],
+    )
+    .await;
+    assert_eq!(non_gm_int.unwrap_err().code, "InsufficientRole");
+}
