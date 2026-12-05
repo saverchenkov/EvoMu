@@ -631,3 +631,4 @@ mod quasar_campaign_state_tests;
 mod social_corp_projects_extra_unit_tests;
 mod social_corp_projects_tests;
 mod structure_anchoring_rules_tests;
+mod journeys_and_catalog;
