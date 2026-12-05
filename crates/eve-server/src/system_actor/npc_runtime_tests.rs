@@ -849,7 +849,8 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
 
     let db = Arc::new(WorldRepository::new_empty());
     db.provision_gm_account("t6_r5_pilot", "pw", char_id, "T6R5Pilot");
-    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db))
+        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     let now_ft = ctx.now_blueos_filetime_ticks();
 
@@ -897,6 +898,9 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
         .expect("wake SYS_A");
 
     // R5(a): step_manual lethal turret shot routes destroyed_balls through death_pipeline::on_ball_destroyed_sync on Live actor.
+    // Suspend ServerContext's npc_death_hook for R5(a) (restored immediately before R5(b)) so
+    // handle_npc_destroyed_in_space_with_ctx does not pre-remove ent_a into destroyed_npc_cache
+    // before system_step_hook invokes death_pipeline::on_ball_destroyed_sync's ExtendedNpcEntity cleanup branch.
     let npc_a = 960_001_i64;
     handle
         .spawn_ball_with_meta(
@@ -941,7 +945,17 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
         })
         .await
         .expect("queue lethal turret cycle");
-    let _ = handle.step_manual(1.0).await.expect("step lethal cycle");
+    let saved_npc_death_hook = handle
+        .npc_death_hook
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let step_a_res = handle.step_manual(1.0).await;
+    *handle
+        .npc_death_hook
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = saved_npc_death_hook;
+    let _ = step_a_res.expect("step lethal cycle");
     assert!(!handle.view().npc_runtime.npc_entities.contains_key(&npc_a));
     assert!(!handle
         .view()
@@ -996,6 +1010,9 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
     // creating killmail, crediting DB bounty + clearing destroyed_npc_cache on Live actor.
     let npc_c = 960_003_i64;
     let spool_mod_id = 760_003_i64;
+    let spool_charge_id = 760_004_i64;
+    const LIGHT_ENTROPIC_DISINTEGRATOR_I: u32 = 47_272;
+    const BARYON_EXOTIC_PLASMA_S: u32 = 47_924;
     let npc_c_ball = make_test_ball(npc_c, 500_001, DVec3::new(3_000.0, 0.0, 0.0));
     handle
         .spawn_ball_with_meta(
@@ -1017,6 +1034,34 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
         });
     assert!(handle.view().npc_runtime.destroyed_npc_cache.contains_key(&npc_c));
     ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            spool_mod_id,
+            InventoryItemRecord {
+                item_id: spool_mod_id,
+                type_id: LIGHT_ENTROPIC_DISINTEGRATOR_I,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            spool_charge_id,
+            InventoryItemRecord {
+                item_id: spool_charge_id,
+                type_id: BARYON_EXOTIC_PLASMA_S,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 5,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
         snap.module_active_states.insert(spool_mod_id);
     });
     handle
@@ -1040,8 +1085,8 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
                 attacker_char_id: char_id,
                 attacker_ship_id: ship_id,
                 module_id: spool_mod_id,
-                module_type_id: 47_240,
-                charge_item_id: None,
+                module_type_id: LIGHT_ENTROPIC_DISINTEGRATOR_I,
+                charge_item_id: Some(spool_charge_id),
                 base_damage: DamageVector::new(0.0, 5_000.0, 0.0, 5_000.0),
                 cap_need: 0.0,
                 duration_s: 1.0,
