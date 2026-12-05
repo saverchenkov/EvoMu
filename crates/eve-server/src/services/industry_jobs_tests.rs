@@ -2741,7 +2741,3 @@ async fn complete_job_and_complete_many_jobs_emit_canonical_created_item_delta_a
         assert_single_bp_updated(&list, corp_id, who);
     }
 }
-
-#[cfg(test)]
-#[path = "industry_jobs_extra_unit_tests.rs"]
-mod extra_unit_tests;

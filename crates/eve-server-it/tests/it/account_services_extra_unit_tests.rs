@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::{
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{
     auth_session, test_ctx, PyRepTestExt,
 };
-use crate::services::account_services::*;
+use eve_server::services::account_services::*;
 use eve_db::{AccountRecord, InventoryFlag, InventoryItemRecord};
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
@@ -195,8 +195,8 @@ async fn claim_redeem_tokens_input_variants_ownership_ship_singleton_and_injecto
     let kw = HashMap::new();
 
     // 1. Slash command argument validation errors
-    let crate::router::slash_registry::SlashDispatchOutcome::Handled(res) =
-        crate::router::slash_registry::dispatch_slash_command(
+    let eve_server::router::slash_registry::SlashDispatchOutcome::Handled(res) =
+        eve_server::router::slash_registry::dispatch_slash_command(
             &ctx,
             &sess,
             "slash",
@@ -208,8 +208,8 @@ async fn claim_redeem_tokens_input_variants_ownership_ship_singleton_and_injecto
     let err = res.unwrap_err();
     assert_eq!(err.code, "InvalidSlashArgument"); // rpc-lint: allow MachoNet error code assertion
 
-    let crate::router::slash_registry::SlashDispatchOutcome::Handled(res) =
-        crate::router::slash_registry::dispatch_slash_command(
+    let eve_server::router::slash_registry::SlashDispatchOutcome::Handled(res) =
+        eve_server::router::slash_registry::dispatch_slash_command(
             &ctx,
             &sess,
             "slash",
@@ -348,7 +348,7 @@ async fn claim_redeem_tokens_input_variants_ownership_ship_singleton_and_injecto
         .sde
         .types
         .values()
-        .find(|t| crate::services::implant_plugging::is_non_diminishing_injector(&ctx.sde, t.type_id))
+        .find(|t| eve_server::services::implant_plugging::is_non_diminishing_injector(&ctx.sde, t.type_id))
         .map(|t| t.type_id)
         .unwrap_or(34);
     let inj_tok_id = ctx.db.with_mut_snapshot(|snap| {

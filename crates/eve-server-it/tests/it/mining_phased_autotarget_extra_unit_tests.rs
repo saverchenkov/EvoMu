@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::mining_phased_autotarget::{
+use eve_server::router::ServerContext;
+use eve_server::services::mining_phased_autotarget::{
     advance_phased_asteroid_field, connect_ics_to_phase_anchor, is_auto_target_hostile_ball,
     is_hostile_npc_group, is_offensive_aggressor_cycle, maybe_spawn_phased_asteroid_field,
     run_auto_targeter_ballpark_tick, spawn_phased_asteroid_field, tick_phased_asteroid_fields,
@@ -297,7 +297,7 @@ async fn offensive_cycles_fw_militia_hostility_crimewatch_and_autotarget_limits(
     let ctx = make_ctx();
 
     // 1. is_offensive_aggressor_cycle: remote armor, hull, cap -> false; sde = None -> true
-    let base = crate::system_actor::ActiveModuleCycle {
+    let base = eve_server::system_actor::ActiveModuleCycle {
         ship_id: 1,
         module_id: 2,
         module_type_id: 200,
@@ -414,7 +414,7 @@ async fn offensive_cycles_fw_militia_hostility_crimewatch_and_autotarget_limits(
     );
     // Limited engagement makes player ship hostile
     let now_unix = ctx.now_unix();
-    crate::services::combat_crimewatch::add_limited_engagement(&ctx, self_cid, enemy_cid, now_unix);
+    eve_server::services::combat_crimewatch::add_limited_engagement(&ctx, self_cid, enemy_cid, now_unix);
     assert!(
         is_auto_target_hostile_ball(&ctx, &sys, self_cid, 100, &enemy_ball, &[], &[]).await
     );

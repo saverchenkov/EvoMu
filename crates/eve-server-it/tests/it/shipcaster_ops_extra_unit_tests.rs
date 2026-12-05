@@ -1,9 +1,9 @@
 //! Extra branch-coverage and mutation-killing unit tests for `shipcaster_ops`.
 
-use crate::services::shipcaster_ops::*;
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::cluster_macho_misc_services::{
+use eve_server::services::shipcaster_ops::*;
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{auth_session, test_ctx};
+use eve_server::services::cluster_macho_misc_services::{
     LandingPadRecord, LauncherRecord, StarterLauncherRecord, with_misc_state,
 };
 use eve_db::{FwSystemOccupationRecord, InventoryFlag, InventoryItemRecord};
@@ -809,7 +809,7 @@ async fn coverage_sweep_contribute_deposit_link_starter_and_full_interstellar_ju
     let pad_wrong_sys: i64 = 990_700_023;
     let zz_sys: u32 = 30_100_000;
     with_misc_state(&ctx, |st| {
-        st.zarzakh_horizon_siege.phase = crate::services::cluster_macho_misc_services::HorizonSiegePhase::Active;
+        st.zarzakh_horizon_siege.phase = eve_server::services::cluster_macho_misc_services::HorizonSiegePhase::Active;
         st.launchers.push(LauncherRecord {
             item_id: launcher_id,
             type_id: 77583,
@@ -888,7 +888,7 @@ async fn coverage_sweep_contribute_deposit_link_starter_and_full_interstellar_ju
         "HorizonSiegeActive"
     );
     with_misc_state(&ctx, |st| {
-        st.zarzakh_horizon_siege.phase = crate::services::cluster_macho_misc_services::HorizonSiegePhase::Normal;
+        st.zarzakh_horizon_siege.phase = eve_server::services::cluster_macho_misc_services::HorizonSiegePhase::Normal;
     });
 
     // InvalidDestinationSystem (pad_wrong_sys is in 30_000_145, requested dest_sys 30_000_144 -> L1038)
@@ -969,7 +969,7 @@ async fn coverage_sweep_contribute_deposit_link_starter_and_full_interstellar_ju
     );
     sys_origin.set_ball_position(launcher_id, DVec3::new(500.0, 0.0, 0.0)).await;
     let kw = HashMap::new();
-    let jump_ok = crate::services::shipcaster_ops::handle(
+    let jump_ok = eve_server::services::shipcaster_ops::handle(
         &ctx,
         &mut sess,
         "shipcasterTravelMgr",

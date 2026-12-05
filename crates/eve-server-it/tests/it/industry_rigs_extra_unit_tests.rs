@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::industry_pi::industry_rigs::{
+use eve_server::services::industry_pi::industry_rigs::{
     StructureIndustryBonuses, StructureRigBonuses, clear_sde_adjusted_prices,
     collect_live_market_adjusted_prices_with_sde, compute_activity_ptv_multiplier,
     compute_market_adjusted_price_from_snap_with_sde,
@@ -12,8 +12,8 @@ use crate::services::industry_pi::industry_rigs::{
     resolve_structure_rig_bonuses_full, set_sde_adjusted_price, structure_sde_industry_bonuses,
     validate_capital_construction_restrictions,
 };
-use crate::router::ServerContext;
-use crate::services::industry_pi::IndustryJobCostMeta;
+use eve_server::router::ServerContext;
+use eve_server::services::industry_pi::IndustryJobCostMeta;
 use eve_db::{
     IndustryJobRecord, InventoryFlag, InventoryItemRecord, MarketHistoryDayRecord,
     SystemDynamicState, UpwellStructureRecord, WorldRepository,

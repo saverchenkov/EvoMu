@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::industry_pi::industry_jobs::handle_industry_jobs;
-use crate::services::industry_pi::ATTR_BLUEPRINT_TE;
+use eve_server::router::ServerContext;
+use eve_server::services::industry_pi::industry_jobs::handle_industry_jobs;
+use eve_server::services::industry_pi::ATTR_BLUEPRINT_TE;
 use eve_db::types::UpwellStructureRecord;
 use eve_db::{
     corp_roles, CorpWalletDivisionRecord, CorporationRecord, InventoryFlag, InventoryItemRecord,

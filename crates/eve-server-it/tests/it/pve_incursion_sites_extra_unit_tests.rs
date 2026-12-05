@@ -2,13 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::pve_incursion_lifecycle::{
+use eve_server::router::ServerContext;
+use eve_server::services::pve_incursion_lifecycle::{
     eligible_incursion_constellations, INCURSION_EFFECT_BEACON_ASSAULT,
     INCURSION_EFFECT_BEACON_HQ, INCURSION_EFFECT_BEACON_VANGUARD,
 };
-use crate::services::pve_incursion_sites::*;
-use crate::services::pve_special_sites::with_pve_special_reg;
+use eve_server::services::pve_incursion_sites::*;
+use eve_server::services::pve_special_sites::with_pve_special_reg;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{CharacterRecord, InventoryFlag, InventoryItemRecord, IskCents, NeuralAttributes, WorldRepository};
 use eve_destiny::{Ball, MovementMode};

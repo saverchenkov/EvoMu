@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::{BoundObjectEntry, ServerContext};
-use crate::services::industry_pi::pi_colonies::*;
+use eve_server::router::{BoundObjectEntry, ServerContext};
+use eve_server::services::industry_pi::pi_colonies::*;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, PlanetaryColonyRecord, ServerClock,
@@ -80,17 +80,16 @@ fn query_methods_bound_moniker_error_paths_and_simulation_advancement() {
         "InvalidArgument"
     );
 
-    let bound = BoundObjectEntry {
-        bound_id: 1,
-        session_id: 801,
-        user_id: 1,
-        character_id: char_id,
-        service: "planetMgr".into(),
-        object_id: planet_id,
-        oid_str: "oid:pi".into(),
-        ref_id: 1,
-        is_simulated_stub: false,
-    };
+    let bound = BoundObjectEntry::new(
+        1,
+        801,
+        1,
+        char_id,
+        "planetMgr".into(),
+        planet_id,
+        "oid:pi".into(),
+        1,
+    );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetColony", &[], &kw, Some(&bound))
             .unwrap()
@@ -404,17 +403,16 @@ fn unauth_network_args_and_remaining_command_error_branches() {
     }
 
     let mut sess = make_session(char_id, Some(sys_id), None);
-    let bound = BoundObjectEntry {
-        bound_id: 1,
-        session_id: 1,
-        user_id: 1,
-        character_id: char_id,
-        service: "planetMgr".into(),
-        object_id: planet_id,
-        oid_str: "N=1:1".into(),
-        ref_id: 1,
-        is_simulated_stub: false,
-    };
+    let bound = BoundObjectEntry::new(
+        1,
+        1,
+        1,
+        char_id,
+        "planetMgr".into(),
+        planet_id,
+        "N=1:1".into(),
+        1,
+    );
 
     // Arg permutations for UserUpdateNetwork (`L350-372`)
     assert_eq!(

@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::insurgency_services::*;
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{auth_session, test_ctx};
+use eve_server::services::insurgency_services::*;
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;

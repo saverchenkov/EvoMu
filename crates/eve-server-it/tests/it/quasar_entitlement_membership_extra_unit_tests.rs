@@ -2,12 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_CONFLICT, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
     STATUS_PRECONDITION_FAILED, STATUS_UNAUTHORIZED,
 };
-use crate::services::quasar_auth_user::{read_identity_store, with_identity_store};
-use crate::services::quasar_entitlement_membership::{encode_logo_identifier, register_handlers};
+use eve_server::services::quasar_auth_user::{read_identity_store, with_identity_store};
+use eve_server::services::quasar_entitlement_membership::{encode_logo_identifier, register_handlers};
 use eve_db::{corp_roles, IskCents, MarketOrderRecord, WorldRepository};
 use eve_proto::quasar::{
     AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, QuasarDescriptorRegistry,

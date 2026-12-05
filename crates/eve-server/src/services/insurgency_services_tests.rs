@@ -184,7 +184,3 @@ async fn insurgency_services_stages_campaigns_and_rpc_mutations() {
     end_insurgency_campaign(&ctx, camp_id);
     assert_eq!(insurgency_system_corruption_stage(&ctx, fob_sys), 0);
 }
-
-#[cfg(test)]
-#[path = "insurgency_services_extra_unit_tests.rs"]
-mod insurgency_services_extra_unit_tests;

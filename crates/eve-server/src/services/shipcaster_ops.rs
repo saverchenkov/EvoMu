@@ -1379,10 +1379,6 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 #[cfg(test)] #[path = "shipcaster_ops_tests.rs"] mod shipcaster_ops_tests;
 
 #[cfg(test)]
-#[path = "shipcaster_ops_edges_tests.rs"]
-mod shipcaster_ops_edges_tests;
-
-#[cfg(test)]
 mod r5_shipcaster_policy_tests {
     use super::*;
     use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
