@@ -1442,3 +1442,191 @@ async fn sp6_lifecycle_hp_persistence_unification_filament_gates_logoff_and_reco
         MovementMode::Warp { .. }
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_545_cluster_tick_settles_matured_skinr_job_and_publishes_notices() {
+    use crate::quasar_gateway::{PublicGatewayRouter, STATUS_OK};
+    use crate::services::quasar_cosmetics_skinr::{
+        build_component_id, build_layout_slot, SkinLayoutSlot, SkinrStaticCatalog,
+    };
+    use eve_db::TrainedSkillRecord;
+    use eve_machonet::{service_roles, SessionState};
+    use eve_proto::pb;
+    use eve_proto::quasar::{EvePublicRequest, EvePublicResponse, GoogleAny, TYPE_GOOGLEAPIS_PREFIX};
+
+    fn make_sess(uid: Option<u64>, cid: Option<i64>, role: u64) -> SessionState {
+        let mut s = SessionState::new(uid.unwrap_or(1) * 100 + cid.unwrap_or(0) as u64);
+        s.user_id = uid;
+        s.character_id = cid;
+        s.corporation_id = Some(98_000_001);
+        s.role = role;
+        s
+    }
+
+    fn call(
+        router: &PublicGatewayRouter,
+        s: &SessionState,
+        ty: &str,
+        value: Vec<u8>,
+        now: u64,
+    ) -> EvePublicResponse {
+        router.handle_public_request(
+            s,
+            &EvePublicRequest {
+                correlation_uuid: vec![13; 16],
+                payload: Some(GoogleAny {
+                    type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}{ty}"),
+                    value,
+                }),
+                ..Default::default()
+            },
+            None,
+            false,
+            now,
+        )
+    }
+
+    let ctx = test_ctx();
+    let cid = 90_000_001_i64;
+    let uid = 1_u64;
+    let now = ctx.now_unix();
+    let mut gm = make_sess(Some(uid), Some(cid), service_roles::ROLE_GM_DEFAULT);
+    let mut player = make_sess(Some(uid), Some(cid), 0);
+    gm.solar_system_id = Some(30_000_142);
+    player.solar_system_id = Some(30_000_142);
+
+    ctx.db.with_mut_snapshot(|s| {
+        if let Some(ch) = s.characters.get_mut(&cid) {
+            ch.balance = eve_db::IskCents(1_000_000_000_00);
+        }
+        s.adjust_unified_plex(cid, 50_000);
+        for sk in [82_478u32, 82_479, 82_480, 82_481, 82_482, 82_483] {
+            s.skills.entry(cid).or_default().insert(
+                sk,
+                TrainedSkillRecord {
+                    type_id: sk,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+    });
+
+    let (coat_id, coat_binder_tid, coat_binder_cnt) = SkinrStaticCatalog::load(&ctx.sde)
+        .components
+        .iter()
+        .find(|(_, c)| {
+            !c.is_pattern()
+                && !c.disallowed_slots.contains(&1)
+                && c.binder_type_id > 0
+                && c.binder_count > 0
+        })
+        .map(|(&id, c)| (id, c.binder_type_id, c.binder_count))
+        .expect("coating component with sequence binder");
+    ctx.db.with_mut_snapshot(|s| {
+        let station_id = s
+            .characters
+            .get(&cid)
+            .and_then(|c| c.station_id)
+            .unwrap_or(60_003_760);
+        s.next_entity_id += 1;
+        let iid = s.next_entity_id;
+        s.items.insert(
+            iid,
+            InventoryItemRecord {
+                item_id: iid,
+                type_id: coat_binder_tid,
+                owner_id: cid,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: coat_binder_cnt as i32,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let inf_grant = pb::message(
+        "eve_public.cosmetic.ship.skin.thirdparty.component.license.infinite.api.admin.GrantRequest",
+    )
+    .set("component", build_component_id(coat_id, false))
+    .must_encode();
+    assert_eq!(
+        call(
+            &ctx.quasar_gateway,
+            &gm,
+            "eve_public.cosmetic.ship.skin.thirdparty.component.license.infinite.api.admin.GrantRequest",
+            inf_grant,
+            now
+        )
+        .status_code,
+        STATUS_OK
+    );
+
+    let mut rx = ctx.quasar_gateway.subscribe_session(&player, Vec::new(), now);
+
+    let slot = SkinLayoutSlot {
+        slot_id: 1,
+        component_id: coat_id,
+        is_pattern: false,
+        primary_coating_id: None,
+        secondary_coating_id: None,
+    };
+    let init_req = pb::message(
+        "eve_public.cosmetic.ship.skin.thirdparty.sequencing.job.api.InitiateRequest",
+    )
+    .set("name", "AutoSettle Rifter")
+    .set("line_name", "Tick Line")
+    .set_with("layout", |l| {
+        l.add("slots", build_layout_slot("eve_public", &slot))
+            .set("ship_type.sequential", 587u64)
+            .set("pattern_blend_mode", 1i32)
+    })
+    .set("licenses", 1u32)
+    .must_encode();
+
+    let init_rsp = call(
+        &ctx.quasar_gateway,
+        &player,
+        "eve_public.cosmetic.ship.skin.thirdparty.sequencing.job.api.InitiateRequest",
+        init_req,
+        now,
+    );
+    assert_eq!(init_rsp.status_code, STATUS_OK);
+    // Drain any notices generated during InitiateRequest before advancing clock
+    while rx.try_recv().is_ok() {}
+
+    // Advance past any job duration without calling GetAllActive/CompleteEarly/etc.
+    ctx.advance_secs(7 * 86_400);
+    tick_background_cluster(&ctx).await;
+
+    let mut notice_urls = Vec::new();
+    while let Ok(n) = rx.try_recv() {
+        if let Some(p) = n.payload {
+            notice_urls.push(p.type_url);
+        }
+    }
+    assert!(
+        notice_urls
+            .iter()
+            .any(|u| u.ends_with("sequencing.job.api.CompletedNotice")),
+        "expected CompletedNotice emitted by background cluster tick, got {notice_urls:?}"
+    );
+    assert!(
+        notice_urls
+            .iter()
+            .any(|u| u.ends_with("thirdparty.license.api.AddedNotice")),
+        "expected AddedNotice emitted by background cluster tick, got {notice_urls:?}"
+    );
+
+    // Calling GetAllActive afterward must see 0 active jobs (already settled)
+    let act_rsp = call(
+        &ctx.quasar_gateway,
+        &player,
+        "eve_public.cosmetic.ship.skin.thirdparty.sequencing.job.api.GetAllActiveRequest",
+        Vec::new(),
+        ctx.now_unix(),
+    );
+    assert_eq!(act_rsp.status_code, STATUS_OK);
+    assert!(act_rsp.payload.unwrap().value.is_empty());
+}

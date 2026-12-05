@@ -1341,3 +1341,134 @@ async fn persisted_space_objects_and_reconnect_preserve_slim_item_names() {
         Some(&PyRep::String("Custom Falcon".into()))
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_disabled_scheduled_downtime_skips_countdown_warnings_in_cluster_tick() {
+    use crate::services::serverops_cluster::{
+        has_downtime_countdown_armed_for_day, set_scheduled_downtime_enabled,
+    };
+    use eve_db::VirtualServerClock;
+
+    let ctx = test_ctx();
+    let base_day_unix = 1_767_225_600_u64;
+    let dt_unix = base_day_unix + ctx.systems.downtime_utc_secs_of_day();
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(dt_unix - 300)));
+
+    let char_id = 90_000_001_i64;
+    ctx.db
+        .acquire_online_lock(1, 9_104, Some(char_id), false, dt_unix - 300)
+        .expect("online lock");
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    set_scheduled_downtime_enabled(&ctx, false);
+    crate::sp6_lifecycle::tick_background_cluster(&ctx).await;
+
+    assert!(!has_downtime_countdown_armed_for_day(&ctx, dt_unix));
+    assert!(!ctx.is_shutting_down());
+    assert!(
+        !ctx.drain_notifications_for_char(char_id)
+            .iter()
+            .any(|n| n.event == "OnClusterShutdownInitiated"),
+        "disabled scheduled_downtime_enabled must skip countdown warnings in cluster tick"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_intra_downtime_server_restart_day2_cluster_tick_window() {
+    use crate::services::serverops_cluster::{
+        is_downtime_active_in_db, maybe_complete_scheduled_downtime_restart,
+        start_daily_downtime_window, DOWNTIME_DURATION_MINUTES,
+    };
+    use eve_db::{ServerClock, VirtualServerClock, WorldRepository};
+
+    let dir = std::env::temp_dir().join(format!(
+        "evomu_intra_downtime_restart_tick_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let db_path = dir.join("world.sqlite");
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+
+    let start_unix = 1_767_225_600_u64 + 11 * 3_600 + 60; // 2026-01-01 11:01:00 UTC
+    let expected_until = start_unix + (DOWNTIME_DURATION_MINUTES as u64) * 60;
+
+    // Seed completed Day-1 downtime window (`cluster_restart_epoch == 1`).
+    {
+        let db1 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite day1"));
+        let ctx1 = ServerContext::with_sde_and_repository(Arc::clone(&sde), db1);
+        ctx1.set_clock(Arc::new(VirtualServerClock::with_fixed_base(start_unix)));
+        let _ = start_daily_downtime_window(&ctx1);
+        assert_eq!(
+            maybe_complete_scheduled_downtime_restart(&ctx1, expected_until),
+            Some(1)
+        );
+    }
+
+    // Drive a full Day-2 downtime window via `tick_background_cluster` across an intra-downtime process restart.
+    let day2_start = start_unix + 86_400; // 2026-01-02 11:01:00 UTC
+    let day2_until = day2_start + (DOWNTIME_DURATION_MINUTES as u64) * 60;
+    {
+        let db3 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite check"));
+        let ctx3 = ServerContext::with_sde_and_repository(Arc::clone(&sde), db3);
+        let clock3 = Arc::new(VirtualServerClock::with_fixed_base(expected_until + 3_600));
+        ctx3.set_clock(clock3.clone());
+
+        assert!(!is_downtime_active_in_db(&ctx3));
+        ctx3.db.with_snapshot(|snap| {
+            let st = &snap.cluster_and_runtime.cluster_downtime_state;
+            assert_eq!(st.downtime_until_unix, None);
+            assert_eq!(st.cluster_restart_epoch, 1);
+            assert_eq!(st.last_maintenance_unix, expected_until);
+        });
+
+        // Establish Day-1 `last_downtime_day_idx`, then advance to Day-2 11:01 UTC so the tick
+        // itself triggers `start_daily_downtime_window`.
+        crate::sp6_lifecycle::tick_background_cluster(&ctx3).await;
+        clock3.advance_secs(day2_start - (expected_until + 3_600));
+        assert_eq!(clock3.now_unix_secs(), day2_start);
+        crate::sp6_lifecycle::tick_background_cluster(&ctx3).await;
+        assert!(ctx3.is_shutting_down());
+        assert!(is_downtime_active_in_db(&ctx3));
+        ctx3.db.with_snapshot(|snap| {
+            assert_eq!(
+                snap.cluster_and_runtime
+                    .cluster_downtime_state
+                    .downtime_until_unix,
+                Some(day2_until)
+            );
+        });
+    }
+
+    {
+        let db4 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite tick"));
+        let ctx4 = ServerContext::with_sde_and_repository(Arc::clone(&sde), db4);
+        let clock4 = Arc::new(VirtualServerClock::with_fixed_base(day2_start + 240));
+        ctx4.set_clock(clock4.clone());
+
+        assert!(!ctx4.is_shutting_down());
+        assert!(is_downtime_active_in_db(&ctx4));
+        crate::sp6_lifecycle::tick_background_cluster(&ctx4).await;
+        ctx4.db.with_snapshot(|snap| {
+            let st = &snap.cluster_and_runtime.cluster_downtime_state;
+            assert_eq!(st.downtime_until_unix, Some(day2_until));
+            assert_eq!(st.cluster_restart_epoch, 1);
+        });
+
+        clock4.advance_secs(day2_until - (day2_start + 240));
+        crate::sp6_lifecycle::tick_background_cluster(&ctx4).await;
+        assert!(!is_downtime_active_in_db(&ctx4));
+        assert!(!ctx4.is_shutting_down());
+        ctx4.db.with_snapshot(|snap| {
+            let st = &snap.cluster_and_runtime.cluster_downtime_state;
+            assert_eq!(st.downtime_until_unix, None);
+            assert_eq!(st.cluster_restart_epoch, 2);
+            assert_eq!(st.last_maintenance_unix, day2_until);
+        });
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
