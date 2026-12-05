@@ -551,7 +551,9 @@ class TestAtomicNonClobberingMergeAndScreenshots(unittest.TestCase):
             self.assertEqual(pve["status"], "ui_fail")
             self.assertIs(pve["ui_scenario"], False)
             self.assertEqual(d2["coverage_summary"]["combined_journeys_passed"], 24)
-            self.assertEqual(d2["coverage_summary"]["dual_verified_journeys"], 4)
+            # UI ran at bbbbbbb2222222 while RPC ran at aaaaaaa1111111 -> rpc_stale, not same-commit dual_verified
+            self.assertEqual(d2["journeys"]["launch_login"]["status"], "rpc_stale")
+            self.assertEqual(d2["coverage_summary"]["dual_verified_journeys"], 0)
 
             # Standalone window_sweep is tracked in scenarios & ui_scenarios, not in the 29 journeys
             self.assertNotIn("window_sweep", d2["journeys"])
@@ -629,7 +631,8 @@ class TestAtomicNonClobberingMergeAndScreenshots(unittest.TestCase):
             self.assertIs(pve4["rpc_passed"], True)
             self.assertIs(pve4["ui_passed"], True)
             self.assertIs(pve4["passed"], True)
-            self.assertEqual(pve4["status"], "passed")
+            # RPC was on ccccccc3333333 while UI was on ddddddd4444444 -> rpc_stale with ui_scenario=True!
+            self.assertEqual(pve4["status"], "rpc_stale")
             self.assertIs(pve4["ui_scenario"], True)
             self.assertEqual(pve4["ui_steps_passed"], 108)
             self.assertEqual(pve4["ui_steps_total"], 108)
@@ -637,11 +640,35 @@ class TestAtomicNonClobberingMergeAndScreenshots(unittest.TestCase):
             self.assertEqual(d4["coverage_summary"]["ui_passed"], 6)
             self.assertEqual(d4["coverage_summary"]["ui_steps_passed"], 358)
             self.assertEqual(d4["coverage_summary"]["ui_steps_total"], 358)
-            self.assertEqual(d4["coverage_summary"]["dual_verified_journeys"], 5)
             self.assertEqual(
                 d4["coverage_summary"]["formatted"],
                 "rpc_passed: 26/29, ui_passed: 6/6 (358/358 steps)",
             )
+
+            # Step 5: Same-commit RPC pass on ddddddd4444444 aligns both layers -> status="passed" & dual_verified=1!
+            d5 = usc.update_scorecard_from_rpc_result(
+                sc_path,
+                {
+                    "client_version": "V24.02",
+                    "client_build": 3698585,
+                    "journeys": {
+                        "pve_combat": {
+                            "passed": True,
+                            "real_client_verified": True,
+                            "log_errors": [],
+                            "evidence": "rpc_run_3 pve_combat",
+                        }
+                    },
+                },
+                result_dir=f"{td}/rpc_3",
+                git_sha="ddddddd4444444",
+                recorded_at="2026-12-05T05:00:00Z",
+                real=True,
+            )
+            pve5 = d5["journeys"]["pve_combat"]
+            self.assertEqual(pve5["status"], "passed")
+            self.assertIs(pve5["ui_scenario"], True)
+            self.assertEqual(d5["coverage_summary"]["dual_verified_journeys"], 1)
 
 
 class TestFailClosedBehavior(unittest.TestCase):
@@ -1053,7 +1080,9 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
             self.assertIs(ll["rpc_passed"], True)
             self.assertIs(ll["ui_passed"], True)
             self.assertIs(ll["passed"], True)
-            self.assertEqual(ll["status"], "passed")
+            # RPC was on 1111111aaaaaaa and UI on 2222222bbbbbbb -> fresh UI with rpc_stale
+            self.assertEqual(ll["status"], "rpc_stale")
+            self.assertIs(ll["ui_scenario"], True)
             self.assertEqual(ll["ui_steps_passed"], 3)
             self.assertEqual(ll["ui_steps_total"], 3)
             self.assertEqual(ll["ui_failure_screenshots"], [])
@@ -1078,13 +1107,14 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
         rj = _load_run_journeys_module()
         with tempfile.TemporaryDirectory() as td:
             sc_path = Path(td) / "supervisor_journeys.json"
-            # Pre-seed UI pass for station_ui
+            # Pre-seed UI pass for station_ui on the current HEAD commit so same-commit RPC aligns
+            cur_sha = usc.detect_git_head(REPO_ROOT) or "ui_sha_1111"
             usc.update_scorecard_from_ui_result(
                 sc_path,
                 {
                     "client_version": "V24.02",
                     "client_build": 3698585,
-                    "server_commit": "ui_sha_1111",
+                    "server_commit": cur_sha,
                     "log_errors": [],
                     "journeys": {
                         "station_ui": {
@@ -1099,7 +1129,7 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
                     },
                 },
                 result_dir=td,
-                git_sha="ui_sha_1111",
+                git_sha=cur_sha,
                 real=True,
             )
 
@@ -1111,6 +1141,7 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
                     result_obj={
                         "client_version": "V24.02",
                         "client_build": 3698585,
+                        "git_sha": cur_sha,
                         "journeys": {
                             "station_ui": {
                                 "passed": True,
@@ -1128,6 +1159,7 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
             self.assertIs(updated["journeys"]["station_ui"]["rpc_passed"], True)
             self.assertIs(updated["journeys"]["station_ui"]["ui_passed"], True)
             self.assertEqual(updated["journeys"]["station_ui"]["status"], "passed")
+            self.assertIs(updated["journeys"]["station_ui"]["ui_scenario"], True)
             self.assertIn("rpc_passed: 1/29, ui_passed: 1/6 (34/358 steps)", err_buf.getvalue())
 
             # Parallel worker subprocess command must NEVER receive --scorecard (coordinator owns atomic writes)
@@ -1217,6 +1249,584 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
             self.assertEqual(sum_obj["ui_passed"], 1)
             self.assertEqual(sum_obj["ui_steps_passed"], 3)
             self.assertEqual(sum_obj["ui_steps_total"], 358)
+
+
+class TestBFW701ProvenanceAndFullZ6Integrity(unittest.TestCase):
+    """Direct regression tests for BF-W7-01 against `final_gate.evaluate_supervisor_journeys`."""
+
+    @staticmethod
+    def _init_two_commit_repo(repo_dir: Path) -> tuple:
+        (repo_dir / "crates" / "eve-server" / "src").mkdir(parents=True, exist_ok=True)
+        lib_rs = repo_dir / "crates" / "eve-server" / "src" / "lib.rs"
+        lib_rs.write_text("pub fn version() -> u32 { 1 }\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "v1"], cwd=str(repo_dir), check=True)
+        old_sha = usc.detect_git_head(repo_dir)
+        lib_rs.write_text("pub fn version() -> u32 { 2 }\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "v2"], cwd=str(repo_dir), check=True)
+        head_sha = usc.detect_git_head(repo_dir)
+        assert old_sha and head_sha and old_sha != head_sha
+        return old_sha, head_sha
+
+    @staticmethod
+    def _all_29_ui_result(sha: str, build: object = 3698585, version: str = "V24.02") -> dict:
+        journeys = {}
+        for jid in usc.CANONICAL_JOURNEY_IDS:
+            spec = usc.UI_SCENARIO_BY_KEY.get(jid)
+            n_steps = spec.expected_steps if spec is not None else 2
+            journeys[jid] = {
+                "passed": True,
+                "ui_scenario": True,
+                "log_errors": [],
+                "steps": _make_steps(n_steps),
+                "ui_steps_total": n_steps,
+                "failure": None,
+                "evidence": f"ui ok {jid}",
+            }
+        return {
+            "client_version": version,
+            "client_build": build,
+            "server_commit": sha,
+            "log_errors": [],
+            "journeys": journeys,
+        }
+
+    @staticmethod
+    def _all_29_rpc_result(sha: str, build: object = 3698585, version: str = "V24.02") -> dict:
+        return {
+            "client_version": version,
+            "client_build": build,
+            "git_sha": sha,
+            "client_guards_off": True,
+            "journeys": {
+                jid: {
+                    "passed": True,
+                    "real_client_verified": True,
+                    "log_errors": [],
+                    "evidence": f"rpc ok {jid}",
+                }
+                for jid in usc.CANONICAL_JOURNEY_IDS
+            },
+        }
+
+    def test_rpc_merge_never_launders_stale_old_build_or_non_real_ui_into_full_z6(self):
+        scripts_dir = REPO_ROOT / ".agents" / "skills" / "evomu-adversarial-review" / "scripts"
+        parity_dir = scripts_dir / "parity"
+        if not (scripts_dir / "final_gate.py").is_file():
+            self.skipTest("final_gate.py not available in checkout")
+        for p in (str(scripts_dir), str(parity_dir)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        import final_gate  # type: ignore  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            old_sha, head_sha = self._init_two_commit_repo(repo_dir)
+
+            # (a) Stale-SHA UI (old_sha) + fresh RPC (head_sha): passes interim_smoke, FAILS full_z6!
+            sc_a = Path(td) / "sc_stale_sha.json"
+            usc.update_scorecard_from_ui_result(
+                sc_a, self._all_29_ui_result(old_sha, 3698585), git_sha=old_sha, real=True
+            )
+            doc_a = usc.update_scorecard_from_rpc_result(
+                sc_a, self._all_29_rpc_result(head_sha, 3698585), git_sha=head_sha, real=True
+            )
+            ll_a = doc_a["journeys"]["launch_login"]
+            self.assertIs(ll_a["ui_passed"], True)
+            self.assertEqual(ll_a["ui_commit"], old_sha)
+            self.assertEqual(ll_a["rpc_commit"], head_sha)
+            self.assertEqual(ll_a["status"], "ui_stale")
+            self.assertIs(ll_a["passed"], True)
+            self.assertIs(ll_a["ui_scenario"], False)
+
+            fg_a_smoke = final_gate.evaluate_supervisor_journeys(
+                str(repo_dir), attestation_path=str(sc_a), start_ini_path="", required_stage="interim_smoke"
+            )
+            self.assertTrue(fg_a_smoke["passed"], fg_a_smoke)
+            fg_a_z6 = final_gate.evaluate_supervisor_journeys(
+                str(repo_dir), attestation_path=str(sc_a), start_ini_path="", required_stage="full_z6"
+            )
+            self.assertFalse(fg_a_z6["passed"])
+            self.assertEqual(fg_a_z6["reason"], "non_ui_scenarios")
+
+            # (b) Old-build UI (3619879) + fresh RPC (3698585): passes interim_smoke, FAILS full_z6!
+            sc_b = Path(td) / "sc_old_build.json"
+            usc.update_scorecard_from_ui_result(
+                sc_b, self._all_29_ui_result(head_sha, 3619879), git_sha=head_sha, real=True
+            )
+            doc_b = usc.update_scorecard_from_rpc_result(
+                sc_b, self._all_29_rpc_result(head_sha, 3698585), git_sha=head_sha, real=True
+            )
+            ll_b = doc_b["journeys"]["launch_login"]
+            self.assertEqual(ll_b["ui_client_build"], 3619879)
+            self.assertEqual(ll_b["rpc_client_build"], 3698585)
+            self.assertEqual(ll_b["status"], "ui_stale")
+            self.assertIs(ll_b["ui_scenario"], False)
+            fg_b_z6 = final_gate.evaluate_supervisor_journeys(
+                str(repo_dir), attestation_path=str(sc_b), start_ini_path="", required_stage="full_z6"
+            )
+            self.assertFalse(fg_b_z6["passed"])
+            self.assertEqual(fg_b_z6["reason"], "non_ui_scenarios")
+
+            # (c) Synthetic non-real UI (ui_real=False) + fresh real RPC (rpc_real=True): FAILS full_z6!
+            sc_c = Path(td) / "sc_non_real_ui.json"
+            usc.update_scorecard_from_ui_result(
+                sc_c, self._all_29_ui_result(head_sha, 3698585), git_sha=head_sha, real=False
+            )
+            doc_c = usc.update_scorecard_from_rpc_result(
+                sc_c, self._all_29_rpc_result(head_sha, 3698585), git_sha=head_sha, real=True
+            )
+            ll_c = doc_c["journeys"]["launch_login"]
+            self.assertIs(ll_c["ui_real"], False)
+            self.assertIs(ll_c["rpc_real"], True)
+            self.assertIs(ll_c["ui_scenario"], False)
+            fg_c_z6 = final_gate.evaluate_supervisor_journeys(
+                str(repo_dir), attestation_path=str(sc_c), start_ini_path="", required_stage="full_z6"
+            )
+            self.assertFalse(fg_c_z6["passed"])
+            self.assertEqual(fg_c_z6["reason"], "non_ui_scenarios")
+
+            # (d) Matching head_sha + matching 3698585 + ui_real=True + rpc_real=True: PASSES full_z6!
+            sc_d = Path(td) / "sc_fresh_both.json"
+            usc.update_scorecard_from_rpc_result(
+                sc_d, self._all_29_rpc_result(head_sha, 3698585), git_sha=head_sha, real=True
+            )
+            doc_d = usc.update_scorecard_from_ui_result(
+                sc_d, self._all_29_ui_result(head_sha, 3698585), git_sha=head_sha, real=True
+            )
+            self.assertEqual(doc_d["journeys"]["launch_login"]["status"], "passed")
+            self.assertIs(doc_d["journeys"]["launch_login"]["ui_scenario"], True)
+            self.assertEqual(doc_d["coverage_summary"]["dual_verified_journeys"], 29)
+            fg_d_z6 = final_gate.evaluate_supervisor_journeys(
+                str(repo_dir), attestation_path=str(sc_d), start_ini_path="", required_stage="full_z6"
+            )
+            self.assertTrue(fg_d_z6["passed"], fg_d_z6)
+            self.assertEqual(fg_d_z6["passed_count"], 29)
+
+            # (e) Symmetric: fresh real UI (head_sha, 3698585) over stale non-real RPC -> PASSES full_z6!
+            sc_e = Path(td) / "sc_fresh_ui_stale_rpc.json"
+            usc.update_scorecard_from_rpc_result(
+                sc_e, self._all_29_rpc_result(old_sha, 3619879), git_sha=old_sha, real=False
+            )
+            doc_e = usc.update_scorecard_from_ui_result(
+                sc_e, self._all_29_ui_result(head_sha, 3698585), git_sha=head_sha, real=True
+            )
+            ll_e = doc_e["journeys"]["launch_login"]
+            self.assertEqual(ll_e["rpc_commit"], old_sha)
+            self.assertEqual(ll_e["rpc_client_build"], 3619879)
+            self.assertIs(ll_e["rpc_real"], False)
+            self.assertEqual(ll_e["ui_commit"], head_sha)
+            self.assertEqual(ll_e["ui_client_build"], 3698585)
+            self.assertIs(ll_e["ui_real"], True)
+            self.assertEqual(ll_e["status"], "rpc_stale")
+            self.assertIs(ll_e["ui_scenario"], True)
+            fg_e_z6 = final_gate.evaluate_supervisor_journeys(
+                str(repo_dir), attestation_path=str(sc_e), start_ini_path="", required_stage="full_z6"
+            )
+            self.assertTrue(fg_e_z6["passed"], fg_e_z6)
+
+            # (f) New run with missing/0/"unknown" client_build NEVER inherits stale prior 3698585!
+            for bad_build in (0, "unknown", None):
+                sc_f = Path(td) / f"sc_nobuild_{bad_build}.json"
+                usc.update_scorecard_from_ui_result(
+                    sc_f, self._all_29_ui_result(head_sha, 3698585), git_sha=head_sha, real=True
+                )
+                doc_f_rpc = usc.update_scorecard_from_rpc_result(
+                    sc_f, self._all_29_rpc_result(head_sha, bad_build), git_sha=head_sha, real=True
+                )
+                self.assertIsNone(doc_f_rpc["client_build"])
+                self.assertIsNone(doc_f_rpc["journeys"]["launch_login"]["client_build"])
+                self.assertIsNone(doc_f_rpc["journeys"]["launch_login"]["rpc_client_build"])
+                self.assertIs(doc_f_rpc["journeys"]["launch_login"]["ui_scenario"], False)
+                fg_f = final_gate.evaluate_supervisor_journeys(
+                    str(repo_dir), attestation_path=str(sc_f), start_ini_path="", required_stage="interim_smoke"
+                )
+                self.assertFalse(fg_f["passed"])
+                self.assertEqual(fg_f["reason"], "stale_client_build")
+
+                doc_f_ui = usc.update_scorecard_from_ui_result(
+                    sc_f, self._all_29_ui_result(head_sha, bad_build), git_sha=head_sha, real=True
+                )
+                self.assertIsNone(doc_f_ui["client_build"])
+                self.assertIsNone(doc_f_ui["journeys"]["launch_login"]["ui_client_build"])
+                self.assertIs(doc_f_ui["journeys"]["launch_login"]["ui_scenario"], False)
+
+
+class TestBFW702RunLevelErrorPreservation(unittest.TestCase):
+    """Regression tests for BF-W7-02 (unattributed RPC log_errors & partial re-run preservation)."""
+
+    def test_unattributed_top_level_rpc_log_errors_and_rc2_fail_closed(self):
+        doc = usc.make_empty_scorecard()
+
+        # (a) Top-level log_errors present while unattributed_log_errors omitted and returncode=None
+        m1 = usc.merge_rpc_results_into_scorecard(
+            doc,
+            {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "log_errors": ["PANIC: unattributed server crash", "market err"],
+                "journeys": {
+                    "launch_login": {
+                        "passed": True,
+                        "real_client_verified": True,
+                        "log_errors": [],
+                    },
+                    "market_trade": {
+                        "passed": False,
+                        "real_client_verified": False,
+                        "log_errors": ["market err"],
+                    },
+                },
+            },
+            git_sha="aaa1111",
+            real=True,
+        )
+        self.assertEqual(m1["rpc_run_log_errors"], ["PANIC: unattributed server crash"])
+        self.assertIn("PANIC: unattributed server crash", m1["log_errors"])
+
+        # (b) returncode == 2 with empty log_errors -> fail-closed synthetic error recorded
+        m2 = usc.merge_rpc_results_into_scorecard(
+            doc,
+            {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "log_errors": [],
+                "journeys": {
+                    "launch_login": {
+                        "passed": False,
+                        "real_client_verified": False,
+                        "log_errors": [],
+                    }
+                },
+            },
+            git_sha="aaa1111",
+            real=True,
+            returncode=2,
+        )
+        self.assertTrue(any("code 2" in e for e in m2["rpc_run_log_errors"]))
+        self.assertTrue(any("code 2" in e for e in m2["log_errors"]))
+
+    def test_partial_only_merges_preserve_prior_run_level_errors_until_full_clean_sweep(self):
+        with tempfile.TemporaryDirectory() as td:
+            sc_path = Path(td) / "supervisor_journeys.json"
+
+            # 1. Dirty RPC sweep records unattributed global error
+            d1 = usc.update_scorecard_from_rpc_result(
+                sc_path,
+                {
+                    "client_version": "V24.02",
+                    "client_build": 3698585,
+                    "log_errors": ["Prior dirty RPC panic"],
+                    "journeys": {
+                        jid: {"passed": True, "real_client_verified": True, "log_errors": []}
+                        for jid in usc.CANONICAL_JOURNEY_IDS
+                    },
+                },
+                git_sha="aaa1111",
+                real=True,
+            )
+            self.assertEqual(d1["rpc_run_log_errors"], ["Prior dirty RPC panic"])
+
+            # 2. Partial `--only launch_login` clean RPC re-run MUST preserve prior global error!
+            d2 = usc.update_scorecard_from_rpc_result(
+                sc_path,
+                {
+                    "client_version": "V24.02",
+                    "client_build": 3698585,
+                    "log_errors": [],
+                    "journeys": {
+                        "launch_login": {"passed": True, "real_client_verified": True, "log_errors": []}
+                    },
+                },
+                git_sha="bbb2222",
+                real=True,
+            )
+            self.assertIn("Prior dirty RPC panic", d2["rpc_run_log_errors"])
+            self.assertIn("Prior dirty RPC panic", d2["log_errors"])
+
+            # 3. Full 29-journey clean RPC sweep clears prior rpc_run_log_errors!
+            d3 = usc.update_scorecard_from_rpc_result(
+                sc_path,
+                {
+                    "client_version": "V24.02",
+                    "client_build": 3698585,
+                    "log_errors": [],
+                    "journeys": {
+                        jid: {"passed": True, "real_client_verified": True, "log_errors": []}
+                        for jid in usc.CANONICAL_JOURNEY_IDS
+                    },
+                },
+                git_sha="ccc3333",
+                real=True,
+            )
+            self.assertEqual(d3["rpc_run_log_errors"], [])
+            self.assertEqual(d3["log_errors"], [])
+
+            # 4. Same invariant for UI run-level errors: partial UI re-run preserves, full 6-scenario UI sweep clears!
+            d4 = usc.update_scorecard_from_ui_result(
+                sc_path,
+                {
+                    "client_version": "V24.02",
+                    "client_build": 3698585,
+                    "server_commit": "ccc3333",
+                    "log_errors": ["Prior dirty UI crash"],
+                    "journeys": {
+                        "launch_login": {
+                            "passed": True,
+                            "ui_scenario": True,
+                            "log_errors": [],
+                            "steps": _make_steps(3),
+                            "ui_steps_total": 3,
+                            "failure": None,
+                        }
+                    },
+                },
+                git_sha="ccc3333",
+                real=True,
+            )
+            self.assertEqual(d4["ui_run_log_errors"], ["Prior dirty UI crash"])
+
+            d5 = usc.update_scorecard_from_ui_result(
+                sc_path,
+                {
+                    "client_version": "V24.02",
+                    "client_build": 3698585,
+                    "server_commit": "ccc3333",
+                    "log_errors": [],
+                    "journeys": {
+                        "station_ui": {
+                            "passed": True,
+                            "ui_scenario": True,
+                            "log_errors": [],
+                            "steps": _make_steps(34),
+                            "ui_steps_total": 34,
+                            "failure": None,
+                        }
+                    },
+                },
+                git_sha="ccc3333",
+                real=True,
+            )
+            self.assertIn("Prior dirty UI crash", d5["ui_run_log_errors"])
+            self.assertIn("Prior dirty UI crash", d5["log_errors"])
+
+            full_ui_journeys = {
+                spec.scenario_id: {
+                    "passed": True,
+                    "ui_scenario": True,
+                    "log_errors": [],
+                    "steps": _make_steps(spec.expected_steps),
+                    "ui_steps_total": spec.expected_steps,
+                    "failure": None,
+                }
+                for spec in usc.UI_SCENARIO_CATALOG
+            }
+            d6 = usc.update_scorecard_from_ui_result(
+                sc_path,
+                {
+                    "client_version": "V24.02",
+                    "client_build": 3698585,
+                    "server_commit": "ccc3333",
+                    "log_errors": [],
+                    "journeys": full_ui_journeys,
+                },
+                git_sha="ccc3333",
+                expected_catalog_keys=[s.key for s in usc.UI_SCENARIO_CATALOG],
+                real=True,
+            )
+            self.assertEqual(d6["ui_run_log_errors"], [])
+            self.assertEqual(d6["log_errors"], [])
+
+
+class TestP2PolishRegressions(unittest.TestCase):
+    """Regression tests for all 5 R1 P2 polish items."""
+
+    def test_p2_1_result_json_persisted_before_corrupt_scorecard_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "out"
+            sc_path = root / "supervisor_journeys.json"
+            sc_path.write_text("{corrupt scorecard", encoding="utf-8")
+            missing_scen = root / "station_ui.json"
+
+            args = playtester.parse_args([
+                "--worktree", str(root),
+                "--no-github-sync",
+                "--out", str(out_dir),
+                "--scorecard", str(sc_path),
+            ])
+            args.staged_app = str(root / "staged_app")
+            runner = playtester.ScenarioRunner(
+                args,
+                scenario_paths=[missing_scen],
+                out_dir=out_dir,
+                scorecard_path=sc_path,
+            )
+            with mock.patch.object(playtester, "get_git_head", return_value="abc1234"):
+                with self.assertRaises(usc.ScorecardError):
+                    runner.run_scenarios()
+            # Run artifact `<out>/result.json` was ALREADY safely written before scorecard failure!
+            result_path = out_dir / "result.json"
+            self.assertTrue(result_path.is_file())
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertIn("station_ui", payload["journeys"])
+
+    def test_p2_2_isolated_world_paths_restored_on_early_setup_exception(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "out"
+            args = playtester.parse_args([
+                "--worktree", str(root),
+                "--no-github-sync",
+                "--ui-scenarios",
+                "--only", "launch_login",
+                "--out", str(out_dir),
+            ])
+            args.staged_app = str(root / "staged_app")
+            runner = playtester.ScenarioRunner(args)
+            orig_world_dir = runner.world_dir
+            orig_world_db = runner.world_db_path
+            scen = playtester.load_scenario_file(usc.SCENARIOS_DIR / "launch_login.json")
+
+            with mock.patch.object(runner, "_refresh_scenario_ports", side_effect=RuntimeError("port boom")):
+                with self.assertRaises(RuntimeError):
+                    runner.run_single_scenario(scen)
+            self.assertEqual(runner.world_dir, orig_world_dir)
+            self.assertEqual(runner.world_db_path, orig_world_db)
+
+    def test_p2_3_merge_rpc_real_inference_requires_real_client_verified_true(self):
+        doc = usc.make_empty_scorecard()
+        # Bridge-only / unverified payload with passed=True & concurrent_clients_tested=2 MUST infer real=False
+        m_unverified = usc.merge_rpc_results_into_scorecard(
+            doc,
+            {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "client_app_present": True,
+                "concurrent_clients_tested": 2,
+                "journeys": {
+                    "launch_login": {
+                        "passed": True,
+                        "real_client_verified": False,
+                        "log_errors": [],
+                    },
+                    "station_ui": {
+                        "passed": True,
+                        "log_errors": [],
+                    },
+                },
+            },
+            git_sha="aaa1111",
+            real=None,
+        )
+        self.assertIs(m_unverified["real"], False)
+        self.assertIs(m_unverified["journeys"]["launch_login"]["rpc_real"], False)
+        self.assertIs(m_unverified["journeys"]["station_ui"]["rpc_real"], False)
+
+        # Explicit real_client_verified=True infers real=True
+        m_verified = usc.merge_rpc_results_into_scorecard(
+            doc,
+            {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "journeys": {
+                    "launch_login": {
+                        "passed": True,
+                        "real_client_verified": True,
+                        "log_errors": [],
+                    }
+                },
+            },
+            git_sha="aaa1111",
+            real=None,
+        )
+        self.assertIs(m_verified["real"], True)
+        self.assertIs(m_verified["journeys"]["launch_login"]["rpc_real"], True)
+
+    def test_p2_4_empty_only_or_ui_scenario_filter_is_rejected(self):
+        for empty_sel in ([""], [" , "], ["   "]):
+            with self.assertRaises(ValueError):
+                usc.resolve_ui_scenario_specs(only=empty_sel)
+
+        with tempfile.TemporaryDirectory() as td:
+            args = playtester.parse_args([
+                "--worktree", td,
+                "--no-github-sync",
+                "--ui-scenarios",
+                "--only", "",
+            ])
+            args.staged_app = str(Path(td) / "staged_app")
+            with self.assertRaises(ValueError):
+                playtester.ScenarioRunner(args)
+            rc = playtester.main([
+                "--worktree", td,
+                "--no-github-sync",
+                "--ui-scenarios",
+                "--only", " , ",
+            ])
+            self.assertEqual(rc, 2)
+
+    def test_p2_5_extra_failing_or_malformed_step_beyond_expected_count_fails_closed(self):
+        doc = usc.make_empty_scorecard()
+
+        # 3 passing steps + 1 failing 4th step on 3-step launch_login -> MUST fail closed!
+        steps_with_4th_fail = _make_steps(3) + [{"step_index": 4, "step_id": "extra_step", "passed": False}]
+        m_fail = usc.merge_ui_results_into_scorecard(
+            doc,
+            {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "server_commit": "aaa1111",
+                "log_errors": [],
+                "journeys": {
+                    "launch_login": {
+                        "passed": True,
+                        "ui_scenario": True,
+                        "log_errors": [],
+                        "steps": steps_with_4th_fail,
+                        "ui_steps_total": 3,
+                        "failure": None,
+                    }
+                },
+            },
+            git_sha="aaa1111",
+            real=True,
+        )
+        ll_f = m_fail["journeys"]["launch_login"]
+        self.assertIs(ll_f["ui_passed"], False)
+        self.assertIs(ll_f["passed"], False)
+        self.assertEqual(ll_f["ui_steps_total"], 4)
+        self.assertEqual(ll_f["ui_steps_passed"], 3)
+
+        # Malformed non-dict step appended alongside 3 passing steps -> MUST fail closed!
+        steps_with_bad_elt = _make_steps(3) + ["not-a-dict"]
+        m_bad = usc.merge_ui_results_into_scorecard(
+            doc,
+            {
+                "client_version": "V24.02",
+                "client_build": 3698585,
+                "server_commit": "aaa1111",
+                "log_errors": [],
+                "journeys": {
+                    "launch_login": {
+                        "passed": True,
+                        "ui_scenario": True,
+                        "log_errors": [],
+                        "steps": steps_with_bad_elt,
+                        "ui_steps_total": 3,
+                        "failure": None,
+                    }
+                },
+            },
+            git_sha="aaa1111",
+            real=True,
+        )
+        self.assertIs(m_bad["journeys"]["launch_login"]["ui_passed"], False)
+        self.assertIs(m_bad["journeys"]["launch_login"]["passed"], False)
 
 
 class TestPython39ASTCompliance(unittest.TestCase):

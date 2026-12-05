@@ -23676,7 +23676,7 @@ class ScenarioRunner(PlaytesterRunner):
             if self.ui_suite_mode:
                 combined_filters = ui_filters + only_filters
                 resolved_specs = ui_scenario_scorecard.resolve_ui_scenario_specs(
-                    only=(combined_filters or None),
+                    only=(combined_filters if (ui_filters or only_filters) else None),
                     scenarios_dir=SCENARIOS_DIR,
                 )
                 for spec, spath in resolved_specs:
@@ -24352,21 +24352,6 @@ class ScenarioRunner(PlaytesterRunner):
         self.current_run_dir = scen_dir
         prev_world_dir = getattr(self, "world_dir", None)
         prev_world_db_path = getattr(self, "world_db_path", None)
-        if getattr(self, "isolated_world", False):
-            self.world_dir = scen_dir / "world"
-            self.world_dir.mkdir(parents=True, exist_ok=True)
-            self.world_db_path = self.world_dir / "harness_world.sqlite"
-            for suffix in ("", "-wal", "-shm"):
-                stale_db = Path(str(self.world_db_path) + suffix)
-                if stale_db.exists():
-                    try:
-                        stale_db.unlink()
-                    except OSError:
-                        pass
-            if getattr(self, "use_ephemeral_ports", False) and isinstance(
-                getattr(self, "rpc", None), InClientRpcBridge
-            ):
-                self._refresh_scenario_ports()
         self._active_starting_state = dict(scenario.get("starting_state") or {})
         self._active_declared_setup_steps = list(scenario.get("declared_setup_steps") or [])
         self._active_expected_characters = []
@@ -24411,6 +24396,21 @@ class ScenarioRunner(PlaytesterRunner):
             return logs, primary_tb
 
         try:
+            if getattr(self, "isolated_world", False):
+                self.world_dir = scen_dir / "world"
+                self.world_dir.mkdir(parents=True, exist_ok=True)
+                self.world_db_path = self.world_dir / "harness_world.sqlite"
+                for suffix in ("", "-wal", "-shm"):
+                    stale_db = Path(str(self.world_db_path) + suffix)
+                    if stale_db.exists():
+                        try:
+                            stale_db.unlink()
+                        except OSError:
+                            pass
+                if getattr(self, "use_ephemeral_ports", False) and isinstance(
+                    getattr(self, "rpc", None), InClientRpcBridge
+                ):
+                    self._refresh_scenario_ports()
             if not self.start_server(reset_db=True):
                 failure_info = {
                     "step_index": 0,
@@ -25062,6 +25062,11 @@ class ScenarioRunner(PlaytesterRunner):
         all_passed = bool(journeys) and all(j.get("passed") for j in journeys.values()) and not all_log_errors
         exit_code = 0 if all_passed else 1
 
+        # P2-1: Persist `<out>/result.json` BEFORE updating scorecard so a corrupt scorecard
+        # never discards run artifacts, then refresh `result.json` with scorecard summary.
+        result_path = self.out_dir / "result.json"
+        result_path.write_text(json.dumps(result_payload, indent=2, default=str), encoding="utf-8")
+
         if getattr(self, "scorecard_path", None) is not None:
             updated_sc = ui_scenario_scorecard.update_scorecard_from_ui_result(
                 scorecard_path=self.scorecard_path,
@@ -25074,13 +25079,12 @@ class ScenarioRunner(PlaytesterRunner):
             )
             result_payload["scorecard_path"] = str(self.scorecard_path)
             result_payload["coverage_summary"] = updated_sc["coverage_summary"]
+            result_path.write_text(json.dumps(result_payload, indent=2, default=str), encoding="utf-8")
             log_info(
                 f"Updated scorecard {self.scorecard_path}: "
                 f"{ui_scenario_scorecard.format_coverage_summary_line(updated_sc)}"
             )
 
-        result_path = self.out_dir / "result.json"
-        result_path.write_text(json.dumps(result_payload, indent=2, default=str), encoding="utf-8")
         if all_passed:
             log_info(
                 f"All {len(journeys)} scenario(s) PASSED! "

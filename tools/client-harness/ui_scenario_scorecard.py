@@ -309,11 +309,18 @@ def resolve_ui_scenario_specs(
 ) -> List[Tuple[UIScenarioSpec, Path]]:
     """Resolve canonical UI scenarios (all 6 by default, or filtered subset).
 
-    Raises `ValueError` if any selector in `only` does not match a known catalog entry.
+    Raises `ValueError` if an explicit empty filter is passed or if any selector
+    in `only` does not match a known catalog entry.
     """
+    if only is None or len(only) == 0:
+        return [(spec, spec.resolve_path(scenarios_dir)) for spec in UI_SCENARIO_CATALOG]
+
     tokens = parse_selector_tokens(only)
     if not tokens:
-        return [(spec, spec.resolve_path(scenarios_dir)) for spec in UI_SCENARIO_CATALOG]
+        valid = ", ".join(spec.key for spec in UI_SCENARIO_CATALOG)
+        raise ValueError(
+            "Empty UI scenario selector supplied (valid keys: %s)" % valid
+        )
 
     selected_keys: List[str] = []
     unknown: List[str] = []
@@ -446,22 +453,85 @@ def _compose_combined_evidence(entry: Mapping[str, Any]) -> str:
     return str(entry.get("evidence") or "")
 
 
+def _clean_optional_str(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    return s if s else None
+
+
+def _commits_match(a: Optional[str], b: Optional[str]) -> bool:
+    sa = _clean_optional_str(a)
+    sb = _clean_optional_str(b)
+    if not sa or not sb:
+        return False
+    la = sa.lower()
+    lb = sb.lower()
+    if la == lb:
+        return True
+    if min(len(la), len(lb)) >= 7 and (la.startswith(lb) or lb.startswith(la)):
+        return True
+    return False
+
+
+def _layer_matches_effective(
+    layer_commit: Optional[str],
+    layer_build: Optional[int],
+    layer_real: Optional[bool],
+    eff_sha: Optional[str],
+    eff_build: Optional[int],
+    eff_real: bool,
+) -> bool:
+    """Return True iff a layer's provenance matches the entry's effective gate metadata."""
+    if layer_real is not True or not eff_real:
+        return False
+    if layer_build is None or eff_build is None or layer_build != eff_build:
+        return False
+    return _commits_match(layer_commit, eff_sha)
+
+
 def _normalize_entry(
     key: str,
     raw_entry: Optional[Mapping[str, Any]],
     doc_defaults: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """Normalize a legacy or dual-layer entry into the canonical scorecard entry schema."""
+    """Normalize a legacy or dual-layer entry into the canonical scorecard entry schema.
+
+    Provenance invariant (BF-W7-01):
+      - Each layer (`rpc_*`, `ui_*`) retains its own commit, client build, client version,
+        and `real` flag without clobbering the other layer.
+      - Top-level `ui_scenario=True` is emitted ONLY when the UI layer passed cleanly with
+        `ui_real=True`, a valid positive `ui_client_build`, a non-empty `ui_commit`, AND
+        matching effective `git_sha`/`client_build`/`real=True`. Re-running RPC at a newer
+        commit/build over an older or non-real UI pass keeps `ui_scenario=False`
+        (`status="ui_stale"`) so `full_z6` can never launder stale or synthetic UI passes.
+    """
     entry: Dict[str, Any] = dict(raw_entry or {})
     spec = UI_SCENARIO_BY_KEY.get(key)
 
     has_dual = ("rpc_passed" in entry) or ("ui_passed" in entry)
     legacy_log_errors = _dedup_str_list(entry.get("log_errors") or ())
 
+    legacy_real_val = (
+        bool(entry["real"])
+        if "real" in entry
+        else bool(doc_defaults.get("real", False))
+    )
+    legacy_build_val = (
+        _coerce_optional_int_build(entry.get("client_build"))
+        if "client_build" in entry
+        else _coerce_optional_int_build(doc_defaults.get("client_build"))
+    )
+    legacy_ver_val = (
+        _clean_optional_str(entry.get("client_version"))
+        if "client_version" in entry
+        else _clean_optional_str(doc_defaults.get("client_version"))
+    )
+
     if not has_dual and ("passed" in entry):
         legacy_passed = entry.get("passed") is True
         legacy_is_ui = entry.get("ui_scenario") is True
-        legacy_sha = entry.get("git_sha") or doc_defaults.get("git_sha")
+        legacy_sha = _clean_optional_str(entry.get("git_sha")) or _clean_optional_str(doc_defaults.get("git_sha"))
         legacy_ts = entry.get("recorded_at") or doc_defaults.get("recorded_at")
         legacy_rdir = entry.get("result_dir") or doc_defaults.get("result_dir")
         legacy_ev = entry.get("evidence")
@@ -474,10 +544,17 @@ def _normalize_entry(
             entry.setdefault("ui_last_run_at", legacy_ts)
             entry.setdefault("ui_result_dir", legacy_rdir)
             entry.setdefault("ui_evidence", legacy_ev)
+            entry["ui_real"] = legacy_real_val
+            entry["ui_client_build"] = legacy_build_val
+            entry["ui_client_version"] = legacy_ver_val
             entry.setdefault("rpc_commit", None)
             entry.setdefault("rpc_last_run_at", None)
             entry.setdefault("rpc_result_dir", None)
             entry.setdefault("rpc_evidence", None)
+            entry["rpc_real"] = None
+            entry["rpc_client_build"] = None
+            entry["rpc_client_version"] = None
+            entry.setdefault("last_updated_layer", "ui")
         else:
             entry["rpc_passed"] = bool(legacy_passed and not legacy_log_errors)
             entry["ui_passed"] = None
@@ -487,23 +564,66 @@ def _normalize_entry(
             entry.setdefault("rpc_last_run_at", legacy_ts)
             entry.setdefault("rpc_result_dir", legacy_rdir)
             entry.setdefault("rpc_evidence", legacy_ev)
+            entry["rpc_real"] = legacy_real_val
+            entry["rpc_client_build"] = legacy_build_val
+            entry["rpc_client_version"] = legacy_ver_val
             entry.setdefault("ui_commit", None)
             entry.setdefault("ui_last_run_at", None)
             entry.setdefault("ui_result_dir", None)
             entry.setdefault("ui_evidence", None)
+            entry["ui_real"] = None
+            entry["ui_client_build"] = None
+            entry["ui_client_version"] = None
+            entry.setdefault("last_updated_layer", "rpc")
     else:
         entry["rpc_passed"] = _coerce_optional_bool(entry.get("rpc_passed"))
         entry["ui_passed"] = _coerce_optional_bool(entry.get("ui_passed"))
         entry["rpc_log_errors"] = _dedup_str_list(entry.get("rpc_log_errors") or ())
         entry["ui_log_errors"] = _dedup_str_list(entry.get("ui_log_errors") or ())
-        entry.setdefault("rpc_commit", None)
+        entry["rpc_commit"] = _clean_optional_str(entry.get("rpc_commit"))
         entry.setdefault("rpc_last_run_at", None)
         entry.setdefault("rpc_result_dir", None)
         entry.setdefault("rpc_evidence", None)
-        entry.setdefault("ui_commit", None)
+        entry["ui_commit"] = _clean_optional_str(entry.get("ui_commit"))
         entry.setdefault("ui_last_run_at", None)
         entry.setdefault("ui_result_dir", None)
         entry.setdefault("ui_evidence", None)
+
+        if entry["rpc_passed"] is not None:
+            if "rpc_real" not in entry:
+                entry["rpc_real"] = legacy_real_val
+            else:
+                entry["rpc_real"] = bool(entry["rpc_real"])
+            if "rpc_client_build" not in entry:
+                entry["rpc_client_build"] = legacy_build_val
+            else:
+                entry["rpc_client_build"] = _coerce_optional_int_build(entry.get("rpc_client_build"))
+            if "rpc_client_version" not in entry:
+                entry["rpc_client_version"] = legacy_ver_val
+            else:
+                entry["rpc_client_version"] = _clean_optional_str(entry.get("rpc_client_version"))
+        else:
+            entry["rpc_real"] = _coerce_optional_bool(entry.get("rpc_real"))
+            entry["rpc_client_build"] = _coerce_optional_int_build(entry.get("rpc_client_build"))
+            entry["rpc_client_version"] = _clean_optional_str(entry.get("rpc_client_version"))
+
+        if entry["ui_passed"] is not None:
+            if "ui_real" not in entry:
+                entry["ui_real"] = legacy_real_val
+            else:
+                entry["ui_real"] = bool(entry["ui_real"])
+            if "ui_client_build" not in entry:
+                entry["ui_client_build"] = legacy_build_val
+            else:
+                entry["ui_client_build"] = _coerce_optional_int_build(entry.get("ui_client_build"))
+            if "ui_client_version" not in entry:
+                entry["ui_client_version"] = legacy_ver_val
+            else:
+                entry["ui_client_version"] = _clean_optional_str(entry.get("ui_client_version"))
+        else:
+            entry["ui_real"] = _coerce_optional_bool(entry.get("ui_real"))
+            entry["ui_client_build"] = _coerce_optional_int_build(entry.get("ui_client_build"))
+            entry["ui_client_version"] = _clean_optional_str(entry.get("ui_client_version"))
 
     if spec is not None:
         entry["ui_scenario_file"] = entry.get("ui_scenario_file") or spec.filename
@@ -528,38 +648,131 @@ def _normalize_entry(
     combined_errs = _dedup_str_list(
         list(entry["rpc_log_errors"]) + list(entry["ui_log_errors"])
     )
-    passed, status, ui_scenario_flag = compute_combined_status(
-        entry["rpc_passed"],
-        entry["ui_passed"],
-        rpc_log_errors=entry["rpc_log_errors"],
-        ui_log_errors=entry["ui_log_errors"],
+
+    rpc_ran = entry["rpc_passed"] is not None
+    ui_ran = entry["ui_passed"] is not None
+    rpc_ok_raw = (entry["rpc_passed"] is True) and (not entry["rpc_log_errors"])
+    ui_ok_raw = (entry["ui_passed"] is True) and (not entry["ui_log_errors"])
+
+    raw_active = entry.get("last_updated_layer")
+    if raw_active in ("rpc", "ui") and (
+        (raw_active == "rpc" and rpc_ran) or (raw_active == "ui" and ui_ran)
+    ):
+        active_layer: Optional[str] = str(raw_active)
+    elif rpc_ran and ui_ran:
+        rpc_ts = str(entry.get("rpc_last_run_at") or "")
+        ui_ts = str(entry.get("ui_last_run_at") or "")
+        active_layer = "ui" if ui_ts >= rpc_ts else "rpc"
+    elif ui_ran:
+        active_layer = "ui"
+    elif rpc_ran:
+        active_layer = "rpc"
+    else:
+        active_layer = None
+    entry["last_updated_layer"] = active_layer
+
+    if active_layer == "ui":
+        eff_sha = entry["ui_commit"]
+        eff_build = entry["ui_client_build"]
+        eff_ver = entry["ui_client_version"]
+        eff_real = bool(entry["ui_real"])
+        eff_result_dir = entry["ui_result_dir"]
+    elif active_layer == "rpc":
+        eff_sha = entry["rpc_commit"]
+        eff_build = entry["rpc_client_build"]
+        eff_ver = entry["rpc_client_version"]
+        eff_real = bool(entry["rpc_real"])
+        eff_result_dir = entry["rpc_result_dir"]
+    else:
+        eff_sha = None
+        eff_build = None
+        eff_ver = None
+        eff_real = False
+        eff_result_dir = None
+
+    ui_provenance_ok = _layer_matches_effective(
+        entry["ui_commit"],
+        entry["ui_client_build"],
+        entry["ui_real"],
+        eff_sha,
+        eff_build,
+        eff_real,
     )
+    rpc_provenance_ok = _layer_matches_effective(
+        entry["rpc_commit"],
+        entry["rpc_client_build"],
+        entry["rpc_real"],
+        eff_sha,
+        eff_build,
+        eff_real,
+    )
+
+    if not rpc_ran and not ui_ran:
+        passed, status, ui_scenario_flag = compute_combined_status(
+            None,
+            None,
+            rpc_log_errors=entry["rpc_log_errors"],
+            ui_log_errors=entry["ui_log_errors"],
+        )
+    elif rpc_ran and not ui_ran:
+        passed, status, ui_scenario_flag = compute_combined_status(
+            entry["rpc_passed"],
+            None,
+            rpc_log_errors=entry["rpc_log_errors"],
+            ui_log_errors=entry["ui_log_errors"],
+        )
+    elif ui_ran and not rpc_ran:
+        passed, status, raw_ui_flag = compute_combined_status(
+            None,
+            entry["ui_passed"],
+            rpc_log_errors=entry["rpc_log_errors"],
+            ui_log_errors=entry["ui_log_errors"],
+        )
+        ui_scenario_flag = bool(raw_ui_flag and ui_provenance_ok)
+    else:
+        # Both RPC and UI have recorded runs. Never launder stale/mismatched/non-real UI!
+        if ui_provenance_ok and rpc_provenance_ok:
+            passed, status, ui_scenario_flag = compute_combined_status(
+                entry["rpc_passed"],
+                entry["ui_passed"],
+                rpc_log_errors=entry["rpc_log_errors"],
+                ui_log_errors=entry["ui_log_errors"],
+            )
+        elif active_layer == "rpc":
+            # Fresh RPC over stale / old-build / non-real UI.
+            if not rpc_ok_raw and not ui_ok_raw:
+                passed, status, ui_scenario_flag = False, "failed", False
+            elif not ui_ok_raw:
+                # Fail-closed: unresolved UI failure is never hidden by a newer RPC pass.
+                passed, status, ui_scenario_flag = False, "ui_fail", False
+            elif not rpc_ok_raw:
+                passed, status, ui_scenario_flag = False, "rpc_fail", False
+            else:
+                # Fresh RPC passed; prior UI pass is stale/mismatched/non-real -> interim_smoke OK, full_z6 blocked!
+                passed, status, ui_scenario_flag = True, "ui_stale", False
+        else:
+            # active_layer == "ui": Fresh UI over stale / old-build / non-real RPC.
+            ui_verified_fresh = bool(ui_ok_raw and ui_provenance_ok)
+            if not ui_ok_raw and not rpc_ok_raw:
+                passed, status, ui_scenario_flag = False, "failed", False
+            elif not ui_ok_raw:
+                passed, status, ui_scenario_flag = False, "ui_fail", False
+            elif not rpc_ok_raw:
+                # Fail-closed: unresolved RPC failure is never hidden by a newer UI pass.
+                passed, status, ui_scenario_flag = False, "rpc_fail", ui_verified_fresh
+            else:
+                # Fresh UI passed; prior RPC pass is stale/mismatched/non-real.
+                passed, status, ui_scenario_flag = True, "rpc_stale", ui_verified_fresh
+
     entry["passed"] = passed
     entry["status"] = status
     entry["ui_scenario"] = ui_scenario_flag
     entry["log_errors"] = combined_errs
-
-    if "real" not in entry:
-        entry["real"] = bool(doc_defaults.get("real", False))
-    else:
-        entry["real"] = bool(entry["real"])
-
-    cbuild = _coerce_optional_int_build(entry.get("client_build"))
-    if cbuild is None:
-        cbuild = _coerce_optional_int_build(doc_defaults.get("client_build"))
-    entry["client_build"] = cbuild
-
-    cver = entry.get("client_version") or doc_defaults.get("client_version")
-    entry["client_version"] = str(cver).strip() if isinstance(cver, str) and cver.strip() else None
-
-    if not entry.get("git_sha"):
-        entry["git_sha"] = entry.get("ui_commit") or entry.get("rpc_commit") or doc_defaults.get("git_sha")
-    if not entry.get("result_dir"):
-        entry["result_dir"] = (
-            entry.get("ui_result_dir")
-            or entry.get("rpc_result_dir")
-            or doc_defaults.get("result_dir")
-        )
+    entry["real"] = eff_real
+    entry["client_build"] = eff_build
+    entry["client_version"] = eff_ver
+    entry["git_sha"] = eff_sha
+    entry["result_dir"] = eff_result_dir
     entry["evidence"] = _compose_combined_evidence(entry)
     entry.setdefault("client_guards_off", bool(doc_defaults.get("client_guards_off", False)))
     entry["guard_hits_count"] = _coerce_nonneg_int(entry.get("guard_hits_count"), default=0)
@@ -771,7 +984,13 @@ def summarize_scorecard(
             rpc_not_run += 1
         if ent.get("passed") is True:
             combined_passed += 1
-        if rp is True and up is True and ent.get("passed") is True:
+        if (
+            rp is True
+            and up is True
+            and ent.get("passed") is True
+            and ent.get("status") == "passed"
+            and ent.get("ui_scenario") is True
+        ):
             dual_verified += 1
 
     smoke_passed = 0
@@ -1089,20 +1308,23 @@ def merge_rpc_results_into_scorecard(
     updated = normalize_scorecard_doc(doc, client_journeys_path=client_journeys_path)
     smoke_ids = tuple(updated.get("smoke_required") or default_smoke_ids)
 
+    prior_rpc_keys = {
+        k
+        for section in ("journeys", "scenarios")
+        for k, ent in (updated.get(section) or {}).items()
+        if isinstance(ent, Mapping) and ent.get("rpc_passed") is not None
+    }
+
     now_iso = recorded_at or utc_now_iso()
     run_sha = (
-        str(git_sha).strip()
-        if isinstance(git_sha, str) and git_sha.strip()
-        else (
-            str(rpc_result.get("git_sha") or rpc_result.get("server_commit") or "").strip()
-            or detect_git_head()
-            or updated.get("git_sha")
-        )
+        _clean_optional_str(git_sha)
+        or _clean_optional_str(rpc_result.get("git_sha"))
+        or _clean_optional_str(rpc_result.get("server_commit"))
+        or detect_git_head()
     )
-    run_ver = str(rpc_result.get("client_version") or "").strip() or updated.get("client_version")
+    # Never inherit a stale prior client_build/client_version onto a new run that omitted them.
+    run_ver = _clean_optional_str(rpc_result.get("client_version"))
     run_build = _coerce_optional_int_build(rpc_result.get("client_build"))
-    if run_build is None:
-        run_build = updated.get("client_build")
     run_dir = str(result_dir) if result_dir else updated.get("rpc_result_dir")
 
     raw_journeys = rpc_result.get("journeys")
@@ -1110,35 +1332,13 @@ def merge_rpc_results_into_scorecard(
         raw_journeys = {}
 
     if real is None:
-        if raw_journeys:
-            real_flag = any(
-                isinstance(v, Mapping) and (v.get("real_client_verified") is True or v.get("passed") is True)
-                for v in raw_journeys.values()
-            )
-            if not real_flag:
-                real_flag = bool(rpc_result.get("client_app_present", False)) and int(
-                    rpc_result.get("concurrent_clients_tested", 0) or 0
-                ) > 0
-        else:
-            real_flag = bool(updated.get("real", False))
-    else:
-        real_flag = bool(real)
-
-    global_rpc_errs = _dedup_str_list(
-        list(rpc_result.get("unattributed_log_errors") or ())
-        + list(rpc_result.get("stale_errors") or ())
-        + list(rpc_result.get("driver_errors") or ())
-    )
-    if returncode is not None and int(returncode) != 0 and not global_rpc_errs:
-        any_failed = any(
-            not (isinstance(v, Mapping) and v.get("passed") is True)
+        # P2-3: Inferring `real=True` strictly requires explicit `real_client_verified is True`.
+        real_flag = bool(raw_journeys) and any(
+            isinstance(v, Mapping) and v.get("real_client_verified") is True
             for v in raw_journeys.values()
         )
-        if not raw_journeys or not any_failed:
-            global_rpc_errs.append(
-                "run_journeys exited with non-zero code %d" % int(returncode)
-            )
-    updated["rpc_run_log_errors"] = global_rpc_errs
+    else:
+        real_flag = bool(real)
 
     target_ids: List[str] = list(raw_journeys.keys())
     for exp_id in (expected_journey_ids or ()):
@@ -1156,6 +1356,10 @@ def merge_rpc_results_into_scorecard(
         "client_guards_off": bool(rpc_result.get("client_guards_off", False)),
     }
 
+    entry_errs_collected = set()
+    raw_entry_log_errs_collected = set()
+    any_rpc_failed = False
+
     for jid in target_ids:
         raw_ent = raw_journeys.get(jid)
         existing = (
@@ -1166,11 +1370,13 @@ def merge_rpc_results_into_scorecard(
         merged_ent = _normalize_entry(jid, existing, doc_defaults)
 
         if not isinstance(raw_ent, Mapping):
+            raw_ent_log_errs: List[str] = []
             rpc_errs = ["RPC journey %r missing from result.json" % (jid,)]
             rpc_ok = False
             rpc_ev = rpc_errs[0]
         else:
-            rpc_errs = _dedup_str_list(raw_ent.get("log_errors") or ())
+            raw_ent_log_errs = _dedup_str_list(raw_ent.get("log_errors") or ())
+            rpc_errs = list(raw_ent_log_errs)
             claimed_pass = raw_ent.get("passed") is True
             if real_flag and raw_ent.get("real_client_verified") is False:
                 claimed_pass = False
@@ -1185,20 +1391,21 @@ def merge_rpc_results_into_scorecard(
             if "guard_hits_count" in raw_ent:
                 merged_ent["guard_hits_count"] = _coerce_nonneg_int(raw_ent.get("guard_hits_count"), 0)
 
+        if not rpc_ok:
+            any_rpc_failed = True
+        raw_entry_log_errs_collected.update(raw_ent_log_errs)
+        entry_errs_collected.update(rpc_errs)
+
         merged_ent["rpc_passed"] = rpc_ok
         merged_ent["rpc_log_errors"] = rpc_errs
         merged_ent["rpc_last_run_at"] = now_iso
         merged_ent["rpc_commit"] = run_sha
         merged_ent["rpc_result_dir"] = run_dir
         merged_ent["rpc_evidence"] = rpc_ev
-        merged_ent["real"] = real_flag
-        merged_ent["git_sha"] = run_sha
-        if run_ver:
-            merged_ent["client_version"] = run_ver
-        if run_build is not None:
-            merged_ent["client_build"] = run_build
-        if run_dir:
-            merged_ent["result_dir"] = run_dir
+        merged_ent["rpc_real"] = bool(real_flag)
+        merged_ent["rpc_client_build"] = run_build
+        merged_ent["rpc_client_version"] = run_ver
+        merged_ent["last_updated_layer"] = "rpc"
 
         merged_ent = _normalize_entry(jid, merged_ent, doc_defaults)
         _sync_entry_into_sections(
@@ -1209,11 +1416,46 @@ def merge_rpc_results_into_scorecard(
             is_ui_entry=(merged_ent.get("ui_passed") is not None),
         )
 
+    # BF-W7-02(a): Fold unattributed top-level RPC `log_errors` and fail closed on rc=2 / rc!=0.
+    top_level_unattributed = [
+        e
+        for e in _dedup_str_list(rpc_result.get("log_errors") or ())
+        if e not in entry_errs_collected
+    ]
+    global_rpc_errs = _dedup_str_list(
+        list(rpc_result.get("unattributed_log_errors") or ())
+        + list(rpc_result.get("stale_errors") or ())
+        + list(rpc_result.get("driver_errors") or ())
+        + top_level_unattributed
+    )
+    if returncode is not None and int(returncode) == 2:
+        if not global_rpc_errs and not raw_entry_log_errs_collected:
+            global_rpc_errs.append(
+                "run_journeys exited with code 2 (log errors) without captured log_errors"
+            )
+    elif returncode is not None and int(returncode) != 0 and not global_rpc_errs:
+        if not raw_journeys or not any_rpc_failed:
+            global_rpc_errs.append(
+                "run_journeys exited with non-zero code %d" % int(returncode)
+            )
+
+    # BF-W7-02(b): Only replace/clear prior run-level RPC errors on a full-layer sweep.
+    covered_rpc_keys = set(target_ids)
+    is_full_rpc_sweep = (
+        bool(all_ids)
+        and set(all_ids).issubset(covered_rpc_keys)
+        and prior_rpc_keys.issubset(covered_rpc_keys)
+    )
+    if is_full_rpc_sweep:
+        updated["rpc_run_log_errors"] = global_rpc_errs
+    else:
+        updated["rpc_run_log_errors"] = _dedup_str_list(
+            list(updated.get("rpc_run_log_errors") or ()) + global_rpc_errs
+        )
+
     updated["git_sha"] = run_sha
-    if run_ver:
-        updated["client_version"] = run_ver
-    if run_build is not None:
-        updated["client_build"] = run_build
+    updated["client_version"] = run_ver
+    updated["client_build"] = run_build
     updated["real"] = bool(real_flag)
     updated["recorded_at"] = now_iso
     if run_dir:
@@ -1246,20 +1488,22 @@ def merge_ui_results_into_scorecard(
     updated = normalize_scorecard_doc(doc, client_journeys_path=client_journeys_path)
     smoke_ids = tuple(updated.get("smoke_required") or default_smoke_ids)
 
+    prior_ui_keys = {
+        k
+        for k, ent in (updated.get("ui_scenarios") or {}).items()
+        if isinstance(ent, Mapping) and ent.get("ui_passed") is not None
+    }
+
     now_iso = recorded_at or utc_now_iso()
     run_sha = (
-        str(git_sha).strip()
-        if isinstance(git_sha, str) and git_sha.strip()
-        else (
-            str(ui_result.get("server_commit") or ui_result.get("git_sha") or "").strip()
-            or detect_git_head()
-            or updated.get("git_sha")
-        )
+        _clean_optional_str(git_sha)
+        or _clean_optional_str(ui_result.get("server_commit"))
+        or _clean_optional_str(ui_result.get("git_sha"))
+        or detect_git_head()
     )
-    run_ver = str(ui_result.get("client_version") or "").strip() or updated.get("client_version")
+    # Never inherit a stale prior client_build/client_version onto a new run that omitted them.
+    run_ver = _clean_optional_str(ui_result.get("client_version"))
     run_build = _coerce_optional_int_build(ui_result.get("client_build"))
-    if run_build is None:
-        run_build = updated.get("client_build")
     run_dir = str(result_dir) if result_dir else updated.get("ui_result_dir")
 
     raw_journeys = ui_result.get("journeys")
@@ -1299,6 +1543,7 @@ def merge_ui_results_into_scorecard(
     }
 
     entry_errs_collected = set()
+    raw_entry_log_errs_collected = set()
     any_ui_failed = False
 
     for key in target_keys:
@@ -1311,7 +1556,11 @@ def merge_ui_results_into_scorecard(
         merged_ent = _normalize_entry(key, existing, doc_defaults)
         pair = mapped_results.get(key)
 
+        entry_build = run_build
+        entry_ver = run_ver
+
         if pair is None:
+            raw_ent_log_errs: List[str] = []
             ui_errs = ["Expected UI scenario %r missing from ScenarioRunner result.json" % (key,)]
             ui_ok = False
             steps_passed = 0
@@ -1322,18 +1571,24 @@ def merge_ui_results_into_scorecard(
             scen_id = spec.scenario_id if spec is not None else merged_ent.get("ui_scenario_id")
         else:
             raw_key, raw_ent = pair
-            ui_errs = _dedup_str_list(raw_ent.get("log_errors") or ())
+            ent_explicit_build = _coerce_optional_int_build(raw_ent.get("client_build"))
+            if ent_explicit_build is not None:
+                entry_build = ent_explicit_build
+            ent_explicit_ver = _clean_optional_str(raw_ent.get("client_version"))
+            if ent_explicit_ver is not None:
+                entry_ver = ent_explicit_ver
+
+            raw_ent_log_errs = _dedup_str_list(raw_ent.get("log_errors") or ())
+            ui_errs = list(raw_ent_log_errs)
             raw_steps = raw_ent.get("steps")
             steps_valid_list = isinstance(raw_steps, list)
             step_dicts = [s for s in raw_steps if isinstance(s, Mapping)] if steps_valid_list else []
+            raw_step_count = len(raw_steps) if steps_valid_list else 0
 
+            # P2-5: Require every step in raw_steps to be a valid passing dict and cover max total.
             explicit_total = _coerce_nonneg_int(raw_ent.get("ui_steps_total"), default=0)
-            if spec is not None:
-                steps_total = max(explicit_total, spec.expected_steps)
-            elif explicit_total > 0:
-                steps_total = explicit_total
-            else:
-                steps_total = len(step_dicts)
+            spec_total = spec.expected_steps if spec is not None else 0
+            steps_total = max(explicit_total, spec_total, raw_step_count)
 
             if steps_valid_list:
                 steps_passed = sum(1 for s in step_dicts if s.get("passed") is True)
@@ -1341,6 +1596,13 @@ def merge_ui_results_into_scorecard(
                 steps_passed = 0
             if steps_total > 0 and steps_passed > steps_total:
                 steps_passed = steps_total
+
+            all_steps_passed = (
+                steps_valid_list
+                and (raw_step_count > 0)
+                and (len(step_dicts) == raw_step_count)
+                and all(s.get("passed") is True for s in step_dicts)
+            )
 
             claimed_pass = raw_ent.get("passed") is True
             has_failure_obj = raw_ent.get("failure") is not None
@@ -1356,9 +1618,17 @@ def merge_ui_results_into_scorecard(
                     integrity_errors.append(
                         "UI scenario %r claimed passed=true despite non-null failure payload" % (key,)
                     )
-                if not steps_valid_list or len(step_dicts) == 0:
+                if not steps_valid_list or raw_step_count == 0:
                     integrity_errors.append(
                         "UI scenario %r missing executed step records" % (key,)
+                    )
+                elif len(step_dicts) != raw_step_count:
+                    integrity_errors.append(
+                        "UI scenario %r contains non-object step records" % (key,)
+                    )
+                elif not all_steps_passed:
+                    integrity_errors.append(
+                        "UI scenario %r has failing step record(s) despite passed=true" % (key,)
                     )
                 elif steps_total > 0 and steps_passed < steps_total:
                     integrity_errors.append(
@@ -1371,8 +1641,7 @@ def merge_ui_results_into_scorecard(
                 and is_ui_flag
                 and (not has_failure_obj)
                 and (len(ui_errs) == 0)
-                and steps_valid_list
-                and (len(step_dicts) > 0)
+                and all_steps_passed
                 and (steps_total > 0)
                 and (steps_passed >= steps_total)
             )
@@ -1395,6 +1664,7 @@ def merge_ui_results_into_scorecard(
 
         if not ui_ok:
             any_ui_failed = True
+        raw_entry_log_errs_collected.update(raw_ent_log_errs)
         entry_errs_collected.update(ui_errs)
 
         merged_ent["ui_passed"] = ui_ok
@@ -1408,14 +1678,10 @@ def merge_ui_results_into_scorecard(
         merged_ent["ui_commit"] = run_sha
         merged_ent["ui_result_dir"] = run_dir
         merged_ent["ui_evidence"] = ui_ev
-        merged_ent["real"] = bool(real)
-        merged_ent["git_sha"] = run_sha
-        if run_ver:
-            merged_ent["client_version"] = run_ver
-        if run_build is not None:
-            merged_ent["client_build"] = run_build
-        if run_dir:
-            merged_ent["result_dir"] = run_dir
+        merged_ent["ui_real"] = bool(real)
+        merged_ent["ui_client_build"] = entry_build
+        merged_ent["ui_client_version"] = entry_ver
+        merged_ent["last_updated_layer"] = "ui"
 
         merged_ent = _normalize_entry(key, merged_ent, doc_defaults)
         _sync_entry_into_sections(
@@ -1431,15 +1697,31 @@ def merge_ui_results_into_scorecard(
         for e in _dedup_str_list(ui_result.get("log_errors") or ())
         if e not in entry_errs_collected
     ]
-    if returncode is not None and int(returncode) != 0 and not any_ui_failed and not top_ui_errors:
+    if returncode is not None and int(returncode) == 2:
+        if not top_ui_errors and not raw_entry_log_errs_collected:
+            top_ui_errors.append(
+                "ScenarioRunner exited with code 2 (log errors) without captured log_errors"
+            )
+    elif returncode is not None and int(returncode) != 0 and not any_ui_failed and not top_ui_errors:
         top_ui_errors.append("ScenarioRunner exited with non-zero code %d" % int(returncode))
-    updated["ui_run_log_errors"] = top_ui_errors
+
+    # BF-W7-02(b): Only replace/clear prior run-level UI errors on a full-layer UI sweep.
+    all_catalog_keys = {spec.key for spec in UI_SCENARIO_CATALOG}
+    covered_ui_keys = set(target_keys)
+    is_full_ui_sweep = (
+        all_catalog_keys.issubset(covered_ui_keys)
+        and prior_ui_keys.issubset(covered_ui_keys)
+    )
+    if is_full_ui_sweep:
+        updated["ui_run_log_errors"] = top_ui_errors
+    else:
+        updated["ui_run_log_errors"] = _dedup_str_list(
+            list(updated.get("ui_run_log_errors") or ()) + top_ui_errors
+        )
 
     updated["git_sha"] = run_sha
-    if run_ver:
-        updated["client_version"] = run_ver
-    if run_build is not None:
-        updated["client_build"] = run_build
+    updated["client_version"] = run_ver
+    updated["client_build"] = run_build
     updated["real"] = bool(real)
     updated["recorded_at"] = now_iso
     if run_dir:
