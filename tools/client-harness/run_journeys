@@ -45,6 +45,7 @@ if BRIDGE_DIR not in sys.path:
 import evomu_bridge  # noqa: E402
 import gm_slash_utils  # noqa: E402
 import guard_registry  # noqa: E402
+import ui_scenario_scorecard  # noqa: E402
 
 DEFAULT_CLIENT_APP = os.path.expanduser(
     "~/Library/Application Support/EVE Online/SharedCache/tq/EVE.app"
@@ -2185,6 +2186,11 @@ def _parse_only_ids(raw_only):
     return ids
 
 
+def detect_server_git_sha(repo_root=None):
+    """Return the server repository's current HEAD commit SHA (or None)."""
+    return ui_scenario_scorecard.detect_git_head(repo_root or REPO_ROOT)
+
+
 def finalize_journey_run(
     out_dir,
     journey_list,
@@ -2203,6 +2209,7 @@ def finalize_journey_run(
     driver_errors=None,
     boot_guard_telemetry=None,
     sim_time_injections=None,
+    git_sha=None,
 ):
     """Computes `result.json` with per-journey log attribution, real artifacts, and exit code."""
     journey_ids = [j["id"] for j in journey_list]
@@ -2417,7 +2424,14 @@ def finalize_journey_run(
             int(j_entry.get("sim_time_injection_count", 0) or 0) for j_entry in journeys_out.values()
         )
 
+    resolved_git_sha = (
+        git_sha.strip()
+        if isinstance(git_sha, str) and git_sha.strip()
+        else detect_server_git_sha(REPO_ROOT)
+    )
     result = {
+        "git_sha": resolved_git_sha,
+        "server_commit": resolved_git_sha,
         "journeys": journeys_out,
         "server_log": server_log_path,
         "client_logs": client_logs,
@@ -2812,6 +2826,7 @@ def merge_worker_results(
     build_info,
     requested_workers,
     bridge_harness_test=False,
+    git_sha=None,
 ):
     """Merges isolated parallel worker `result.json` payloads in deterministic `journey_list` order."""
     abs_out = os.path.abspath(out_dir)
@@ -2999,7 +3014,25 @@ def merge_worker_results(
                 )
             )
 
+    resolved_git_sha = (
+        git_sha.strip()
+        if isinstance(git_sha, str) and git_sha.strip()
+        else None
+    )
+    if not resolved_git_sha:
+        worker_shas = [
+            str(wres.get("git_sha") or wres.get("server_commit") or "").strip()
+            for wres in worker_results_list
+            if isinstance(wres, dict) and str(wres.get("git_sha") or wres.get("server_commit") or "").strip()
+        ]
+        if worker_shas:
+            resolved_git_sha = worker_shas[0]
+        else:
+            resolved_git_sha = detect_server_git_sha(REPO_ROOT)
+
     result = {
+        "git_sha": resolved_git_sha,
+        "server_commit": resolved_git_sha,
         "journeys": journeys_out,
         "server_log": combined_server_log,
         "server_logs": server_logs,
@@ -3079,7 +3112,15 @@ def merge_worker_results(
     return result, (0 if all_real_passed else 1)
 
 
-def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, script_path=None):
+def run_parallel_workers(
+    args,
+    out_dir,
+    journey_list,
+    worker_specs,
+    build_info,
+    script_path=None,
+    git_sha=None,
+):
     """Spawns isolated parallel worker subprocesses, waits for all shards, and merges results."""
     if not worker_specs:
         return merge_worker_results(
@@ -3091,6 +3132,7 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
             build_info=build_info,
             requested_workers=args.workers,
             bridge_harness_test=bool(args.bridge_harness_test),
+            git_sha=git_sha,
         )
 
     sys.stderr.write(
@@ -3187,6 +3229,7 @@ def run_parallel_workers(args, out_dir, journey_list, worker_specs, build_info, 
         build_info=build_info,
         requested_workers=args.workers,
         bridge_harness_test=bool(args.bridge_harness_test),
+        git_sha=git_sha,
     )
 
 
@@ -3336,6 +3379,45 @@ def restart_eve_server(
     }
 
 
+def record_rpc_scorecard(
+    scorecard_path,
+    result_obj,
+    out_dir,
+    journey_list,
+    real,
+    exit_code,
+    journeys_spec_path=None,
+    git_sha=None,
+):
+    """Atomically merges an RPC `run_journeys` result into `supervisor_journeys.json` without clobbering `ui_*`."""
+    if not scorecard_path:
+        return None
+    effective_git_sha = (
+        git_sha.strip()
+        if isinstance(git_sha, str) and git_sha.strip()
+        else None
+    )
+    if not effective_git_sha and isinstance(result_obj, dict):
+        raw_sha = result_obj.get("git_sha") or result_obj.get("server_commit")
+        if isinstance(raw_sha, str) and raw_sha.strip():
+            effective_git_sha = raw_sha.strip()
+    updated = ui_scenario_scorecard.update_scorecard_from_rpc_result(
+        scorecard_path=os.path.abspath(os.path.expanduser(str(scorecard_path))),
+        rpc_result=result_obj,
+        result_dir=os.path.abspath(out_dir),
+        git_sha=effective_git_sha,
+        real=bool(real),
+        expected_journey_ids=[j["id"] for j in (journey_list or ())],
+        returncode=exit_code,
+        client_journeys_path=journeys_spec_path,
+    )
+    summary_line = ui_scenario_scorecard.format_coverage_summary_line(updated)
+    sys.stderr.write(
+        "[run_journeys] updated scorecard %s (%s)\n" % (scorecard_path, summary_line)
+    )
+    return updated
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", required=True, help="Output directory for result.json and logs")
@@ -3392,6 +3474,14 @@ def main(argv=None):
         default="",
         help="Internal comma-separated 5-port tuple (macho,bridge,esi,quasar,xmpp) pre-allocated for a worker shard",
     )
+    ap.add_argument(
+        "--scorecard",
+        "--record-journeys",
+        "--update-scorecard",
+        default="",
+        dest="scorecard",
+        help="Atomically merge RPC journey outcomes into supervisor_journeys.json without clobbering UI scenario results",
+    )
     args = ap.parse_args(argv)
     if args.workers < 1:
         ap.error("--workers must be >= 1")
@@ -3428,6 +3518,10 @@ def main(argv=None):
     else:
         journey_list = list(raw_journey_list)
     build_info = detect_client_build_info(args.client_app)
+    run_git_sha = detect_server_git_sha(REPO_ROOT)
+
+    client_exec_exists = os.path.exists(client_executable(args.client_app))
+    should_launch_real_client = not args.skip_real_client and not args.bridge_harness_test and client_exec_exists and (args.launch_real_client or args.bridge_port == 0)
 
     if args.workers > 1:
         worker_specs = build_worker_plan(
@@ -3438,13 +3532,25 @@ def main(argv=None):
             stage_root=(args.stage_root or None),
             settings_profile_prefix=(args.settings_profile or "evomu_w"),
         )
-        _, exit_code = run_parallel_workers(
+        merged_res, exit_code = run_parallel_workers(
             args=args,
             out_dir=out_dir,
             journey_list=journey_list,
             worker_specs=worker_specs,
             build_info=build_info,
+            git_sha=run_git_sha,
         )
+        if args.scorecard:
+            record_rpc_scorecard(
+                scorecard_path=args.scorecard,
+                result_obj=merged_res,
+                out_dir=out_dir,
+                journey_list=journey_list,
+                real=should_launch_real_client,
+                exit_code=exit_code,
+                journeys_spec_path=args.journeys,
+                git_sha=run_git_sha,
+            )
         return exit_code
 
     server_log_path = os.path.abspath(args.server_log) if args.server_log else os.path.join(out_dir, "server.log")
@@ -3453,8 +3559,6 @@ def main(argv=None):
     real_client_log = os.path.join(out_dir, "real_client_1.log")
     real_client_post_restart_log = os.path.join(out_dir, "real_client_1_post_restart.log")
     client_logs_dir = os.path.join(out_dir, "client_logs")
-    client_exec_exists = os.path.exists(client_executable(args.client_app))
-    should_launch_real_client = not args.skip_real_client and not args.bridge_harness_test and client_exec_exists and (args.launch_real_client or args.bridge_port == 0)
 
     server_proc = None
     client_proc = None
@@ -3806,7 +3910,7 @@ def main(argv=None):
             stale_errors.append("[classify_client_log] FAIL: exception %r" % (exc,))
             sys.stderr.write("[run_journeys] classify_client_log failed: %r\n" % (exc,))
 
-    _, exit_code = finalize_journey_run(
+    final_res, exit_code = finalize_journey_run(
         out_dir=out_dir,
         journey_list=journey_list,
         server_log_path=server_log_path,
@@ -3828,7 +3932,19 @@ def main(argv=None):
             if ipc is not None
             else bridge_stats.get("sim_time_injections")
         ),
+        git_sha=run_git_sha,
     )
+    if args.scorecard:
+        record_rpc_scorecard(
+            scorecard_path=args.scorecard,
+            result_obj=final_res,
+            out_dir=out_dir,
+            journey_list=journey_list,
+            real=should_launch_real_client,
+            exit_code=exit_code,
+            journeys_spec_path=args.journeys,
+            git_sha=run_git_sha,
+        )
     return exit_code
 
 
