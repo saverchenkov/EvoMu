@@ -28,6 +28,11 @@ use super::delta_projection::{
     OnlineCharacterLookup,
 };
 
+pub use super::delta_item_corp::{
+    collect_available_monitor_materials, load_industry_material_monitors,
+    save_industry_material_monitors, IndustryMaterialMonitorSub,
+    INDUSTRY_MATERIAL_MONITORS_NOTE_ID,
+};
 pub(crate) use super::delta_item_corp::{
     SwitchedCommitBatch, SwitchedProjectedBlueprintSpec, SwitchedProjectedItemSpec,
 };

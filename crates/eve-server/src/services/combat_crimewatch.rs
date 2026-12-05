@@ -617,11 +617,7 @@ pub fn all_extended_npcs(ctx: &ServerContext) -> Vec<ExtendedNpcEntity> {
 
 /// Cluster-wide list of all tracked [`ExtendedNpcEntity`] ball IDs.
 pub fn extended_npc_ball_ids(ctx: &ServerContext) -> Vec<i64> {
-    let mut out = Vec::new();
-    ctx.systems.visit_all_npc_runtime_partitions(|_, part| {
-        out.extend(part.npc_entities.keys().copied());
-    });
-    out
+    ctx.extended_npc_ball_ids()
 }
 
 /// Total number of tracked [`ExtendedNpcEntity`] records across all solar systems.

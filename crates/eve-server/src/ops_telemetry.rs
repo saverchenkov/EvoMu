@@ -182,6 +182,17 @@ impl StartupPresenceSummary {
     }
 }
 
+impl ServerContext {
+    /// Cluster-wide list of all tracked extended NPC ball IDs across active/cold system partitions.
+    pub(crate) fn extended_npc_ball_ids(&self) -> Vec<i64> {
+        let mut out = Vec::new();
+        self.systems.visit_all_npc_runtime_partitions(|_, part| {
+            out.extend(part.npc_entities.keys().copied());
+        });
+        out
+    }
+}
+
 /// Computes the startup presence summary from `ServerContext`.
 pub fn compute_startup_presence_summary(
     ctx: &ServerContext,
@@ -200,7 +211,7 @@ pub fn compute_startup_presence_summary(
     });
 
     let mut live_npc_ids: HashSet<i64> = ctx.systems.all_npc_spawn_entity_ids();
-    live_npc_ids.extend(crate::services::combat_crimewatch::extended_npc_ball_ids(ctx));
+    live_npc_ids.extend(ctx.extended_npc_ball_ids());
     let npc_live = live_npc_ids.len();
     let (lw_live, lw_abstract) = ctx
         .living_world
@@ -432,7 +443,7 @@ mod tests {
     #[test]
     fn startup_presence_summary_includes_starbases_and_dedups_npc_entities() {
         use crate::combat::npc_ai::{NpcAiState, NpcCombatEntity};
-        use crate::services::combat_crimewatch::{insert_extended_npcs, ExtendedNpcEntity};
+        use crate::system_actor::npc_tactical_state_types::ExtendedNpcEntity;
         use eve_destiny::DamageVector;
         use glam::DVec3;
         use std::collections::HashMap;
@@ -506,11 +517,13 @@ mod tests {
                 mgr.entities.insert(belt_only_id, mk_belt_npc(belt_only_id));
             },
         );
-        insert_extended_npcs(
-            &ctx,
-            sys_id,
-            [mk_ext_npc(shared_id), mk_ext_npc(special_only_id)],
-        );
+        let ext_batch = [mk_ext_npc(shared_id), mk_ext_npc(special_only_id)];
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+                for entity in ext_batch {
+                    part.insert_npc_entity(sys_id, entity);
+                }
+            });
 
         let after = compute_startup_presence_summary(&ctx, 7);
         assert_eq!(after.anchors_beacons, baseline.anchors_beacons + 1);

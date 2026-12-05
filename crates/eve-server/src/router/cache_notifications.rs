@@ -13,6 +13,158 @@ use eve_proto::marshal::{
 use eve_proto::PyRep;
 use std::collections::{HashMap, HashSet};
 
+const INCURSION_TALE_TEMPLATE_ID: i64 = 5158;
+
+/// Platform local-chat transition hook ports inverted from `quasar_social_chat` into
+/// `runtime` (`cache_notifications`) via [`register_local_chat_transition_hooks`] (`#1682`).
+#[derive(Clone, Copy)]
+pub struct LocalChatTransitionHooks {
+    pub on_character_enter_local_chat: fn(
+        &crate::quasar_gateway::PublicGatewayRouter,
+        &eve_db::WorldRepository,
+        u32,
+        u32,
+        u64,
+    ) -> Result<usize, eve_proto::BridgeRpcError>,
+    pub on_character_leave_local_chat: fn(
+        &crate::quasar_gateway::PublicGatewayRouter,
+        &eve_db::WorldRepository,
+        u32,
+        u32,
+        u64,
+    ) -> Result<usize, eve_proto::BridgeRpcError>,
+}
+
+/// Registers Quasar local-chat transition hooks onto `sde` during `PublicGatewayRouter` initialization.
+pub fn register_local_chat_transition_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: LocalChatTransitionHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+fn try_local_chat_transition_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<LocalChatTransitionHooks>> {
+    sde.get_runtime_hook::<LocalChatTransitionHooks>()
+}
+
+/// Serializes an active [`eve_db::IncursionTaleRecord`] into the V24 `OnTaleData` dictionary payload.
+pub(crate) fn build_incursion_tale_py(inc: &eve_db::IncursionTaleRecord) -> PyRep {
+    let mut scene_types_map: Vec<(PyRep, PyRep)> = Vec::new();
+    let mut system_states: Vec<(PyRep, PyRep)> = Vec::new();
+    scene_types_map.push((
+        PyRep::Integer(i64::from(inc.staging_solar_system_id)),
+        PyRep::String("incursionStaging".into()),
+    ));
+    system_states.push((
+        PyRep::Integer(i64::from(inc.staging_solar_system_id)),
+        PyRep::String(inc.state.clone()),
+    ));
+    for &v_sys in &inc.vanguard_solar_system_ids {
+        scene_types_map.push((
+            PyRep::Integer(i64::from(v_sys)),
+            PyRep::String("incursionLightInfestation".into()),
+        ));
+        system_states.push((
+            PyRep::Integer(i64::from(v_sys)),
+            PyRep::String(inc.state.clone()),
+        ));
+    }
+    for &a_sys in &inc.assault_solar_system_ids {
+        scene_types_map.push((
+            PyRep::Integer(i64::from(a_sys)),
+            PyRep::String("incursionMediumInfestation".into()),
+        ));
+        system_states.push((
+            PyRep::Integer(i64::from(a_sys)),
+            PyRep::String(inc.state.clone()),
+        ));
+    }
+    scene_types_map.push((
+        PyRep::Integer(i64::from(inc.hq_solar_system_id)),
+        PyRep::String("incursionHeavyInfestation".into()),
+    ));
+    system_states.push((
+        PyRep::Integer(i64::from(inc.hq_solar_system_id)),
+        PyRep::String(inc.state.clone()),
+    ));
+
+    let sites_py: Vec<PyRep> = inc
+        .sites
+        .iter()
+        .map(|s| {
+            let available = !s.locked_until_low_influence || inc.mothership_spawned;
+            PyRep::keyval([
+                ("siteID", PyRep::String(s.site_id.clone())),
+                ("dungeonID", PyRep::Integer(i64::from(s.dungeon_id))),
+                ("dungeonName", PyRep::String(s.dungeon_name.clone())),
+                ("solarSystemID", PyRep::Integer(i64::from(s.solar_system_id))),
+                ("tier", PyRep::String(s.tier.clone())),
+                ("minPilots", PyRep::Integer(s.min_pilots as i64)),
+                (
+                    "maxOptimalPilots",
+                    PyRep::Integer(s.max_optimal_pilots as i64),
+                ),
+                ("baseIsk", PyRep::Integer(s.base_isk)),
+                ("baseConcordLP", PyRep::Integer(s.base_concord_lp)),
+                ("bossNpcBallID", PyRep::Integer(s.boss_npc_ball_id)),
+                ("available", PyRep::Bool(available)),
+            ])
+        })
+        .collect();
+
+    PyRep::Dict(
+        [
+            ("taleID", PyRep::Integer(inc.tale_id)),
+            ("templateID", PyRep::Integer(INCURSION_TALE_TEMPLATE_ID)),
+            ("templateClassID", PyRep::String("worldEvents".into())),
+            (
+                "managerSolarSystemID",
+                PyRep::Integer(i64::from(inc.staging_solar_system_id)),
+            ),
+            (
+                "solar_system_id",
+                PyRep::Integer(i64::from(inc.staging_solar_system_id)),
+            ),
+            (
+                "locationID",
+                PyRep::Integer(i64::from(inc.staging_solar_system_id)),
+            ),
+            (
+                "constellationID",
+                PyRep::Integer(i64::from(inc.constellation_id)),
+            ),
+            (
+                "constellationName",
+                PyRep::String(inc.constellation_name.clone()),
+            ),
+            ("influence", PyRep::Real(inc.influence)),
+            ("state", PyRep::String(inc.state.clone())),
+            ("systemState", PyRep::String(inc.state.clone())),
+            ("systemStates", PyRep::Dict(system_states)),
+            ("aggressorFactionID", PyRep::Integer(500_019)),
+            ("templateNameID", PyRep::Integer(564035)),
+            ("templateDescriptionID", PyRep::Integer(564036)),
+            (
+                "endTime",
+                PyRep::Integer(inc.lockout_until_filetime.unwrap_or(0)),
+            ),
+            (
+                "hasFinalEncounter",
+                PyRep::Bool(inc.mothership_spawned && !inc.mothership_defeated),
+            ),
+            ("mothershipSpawned", PyRep::Bool(inc.mothership_spawned)),
+            ("mothershipDefeated", PyRep::Bool(inc.mothership_defeated)),
+            ("sceneTypesByLocationID", PyRep::Dict(scene_types_map)),
+            ("sites", PyRep::List(sites_py)),
+        ]
+        .into_iter()
+        .map(|(k, v)| (PyRep::String(k.into()), v))
+        .collect(),
+    )
+}
+
 /// Standard IEEE 802.3 CRC-32 (`0xEDB8_8320`) matching `CRC32::Generate` in `CachedObjectMgr.cpp:238`.
 pub fn crc32_ieee(bytes: &[u8]) -> i32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -1785,16 +1937,26 @@ impl ServerContext {
         }
 
         let now = self.now_unix();
-        if let Some(old) = old_sys {
-            if old != new_sys {
-                let _ = crate::services::quasar_social_chat::on_character_leave_local_chat(
-                    &self.quasar_gateway, &self.db, char_id as u32, old, now,
-                );
+        if let Some(hooks) = try_local_chat_transition_hooks(&self.sde) {
+            if let Some(old) = old_sys {
+                if old != new_sys {
+                    let _ = (hooks.on_character_leave_local_chat)(
+                        &self.quasar_gateway,
+                        &self.db,
+                        char_id as u32,
+                        old,
+                        now,
+                    );
+                }
             }
+            let _ = (hooks.on_character_enter_local_chat)(
+                &self.quasar_gateway,
+                &self.db,
+                char_id as u32,
+                new_sys,
+                now,
+            );
         }
-        let _ = crate::services::quasar_social_chat::on_character_enter_local_chat(
-            &self.quasar_gateway, &self.db, char_id as u32, new_sys, now,
-        );
         if let Ok(mut subs) = self.quasar_gateway.subscribers.write() {
             for sub in subs.values_mut() {
                 if sub.character_id == Some(char_id as u32) {
@@ -1812,8 +1974,36 @@ impl ServerContext {
             );
         }
         if old_sys != Some(new_sys) {
-            crate::services::pve_incursion_lifecycle::emit_active_incursion_tale_data_for_system(
-                self, new_sys,
+            self.emit_active_incursion_tale_data_for_system(new_sys);
+        }
+    }
+
+    /// Emits `OnTaleData` for `sys_id` when an active (non-`Ended`) Sansha incursion covers that system.
+    pub(crate) fn emit_active_incursion_tale_data_for_system(
+        &self,
+        sys_id: eve_sde::SolarSystemId,
+    ) {
+        let found = self.db.with_snapshot(|snap| {
+            snap.pve_special_sites
+                .incursions
+                .values()
+                .find(|inc| {
+                    inc.state != "Ended"
+                        && (inc.staging_solar_system_id == sys_id
+                            || inc.hq_solar_system_id == sys_id
+                            || inc.vanguard_solar_system_ids.contains(&sys_id)
+                            || inc.assault_solar_system_ids.contains(&sys_id))
+                })
+                .map(|inc| (inc.tale_id, build_incursion_tale_py(inc)))
+        });
+        if let Some((tale_id, payload)) = found {
+            let data = PyRep::Dict(vec![(PyRep::Integer(tale_id), payload)]);
+            self.emit_typed(
+                NotificationTarget::SolarSystem(sys_id),
+                crate::router::notify_registry::OnTaleData {
+                    solar_system_id: i64::from(sys_id),
+                    data,
+                },
             );
         }
     }

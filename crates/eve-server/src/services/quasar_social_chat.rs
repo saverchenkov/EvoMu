@@ -285,6 +285,13 @@ pub fn get_solar_system_members(
 }
 
 pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
+    crate::router::cache_notifications::register_local_chat_transition_hooks(
+        &router.sde,
+        crate::router::cache_notifications::LocalChatTransitionHooks {
+            on_character_enter_local_chat,
+            on_character_leave_local_chat,
+        },
+    );
     let state = Arc::clone(&router.chat_moderation);
 
     // 1. eve_public.chat.local.api.GetMembershipListRequest -> GetMembershipListResponse
