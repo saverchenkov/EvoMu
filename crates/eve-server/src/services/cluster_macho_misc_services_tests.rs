@@ -401,7 +401,22 @@ async fn mutant_killers_load_slot_online_sort_db_blob_horizon_fallback_and_full_
             },
         );
     });
-    let _ = crate::services::character_energy::set_character_energy(&ctx, cid, 42);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .insert(
+                cid,
+                eve_db::CharacterEnergyState {
+                    current_energy: 42,
+                    max_energy: 100,
+                    last_update_time: 0,
+                    recharge_rate: 100.0 / 1_320.0,
+                    energy_rem: 0.0,
+                },
+            );
+    });
     persist_misc_state(&ctx);
 
     let mut bp_pad = eve_destiny::Ballpark::new(pad_sys);
@@ -416,8 +431,14 @@ async fn mutant_killers_load_slot_online_sort_db_blob_horizon_fallback_and_full_
     let rehydrated = ClusterMiscRuntimeState::from_db(&ctx.db);
     assert!(rehydrated.used_starter_shipcaster_chars.contains(&cid));
     assert_eq!(
-        crate::services::character_energy::read_character_energy(&ctx, cid).current_energy,
-        42
+        ctx.db.with_snapshot(|snap| {
+            snap.cluster_and_runtime
+                .cluster_misc_state
+                .as_ref()
+                .and_then(|misc| misc.char_energy.get(&cid))
+                .map(|e| e.current_energy)
+        }),
+        Some(42)
     );
     assert_eq!(rehydrated.target_charges.get(&104_888_001), Some(&2));
     assert_eq!(

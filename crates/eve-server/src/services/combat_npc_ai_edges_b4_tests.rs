@@ -5,7 +5,7 @@ use super::combat_npc_ai_tests::make_test_npc_entity;
 use crate::combat::npc_ai::npc_test_helpers::{
     enable_behavior_debugging, get_npc_entity, has_npc_entity, seed_npc_entity,
 };
-use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::test_ctx_and_clock;
+use crate::router::context_test_helpers_tests::test_ctx_and_clock;
 use eve_db::types::{InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode, WarpPhase};
 use eve_sde::InvType;

@@ -464,9 +464,8 @@ async fn r7_458_unprivileged_client_cannot_self_complete_air_npe_checkpoints() {
 
 /// `#458`: Rejects out-of-order `node_id` jumps and enforces strict key count,
 /// value byte length, and serialized JSON blob size bounds in `node_graph.process_client_graph_message`.
-#[test]
-fn r7_458_node_graph_client_message_bounds_blackboard_and_rejects_arbitrary_node_jump() {
-    use crate::services::character_expert_systems;
+#[tokio::test]
+async fn r7_458_node_graph_client_message_bounds_blackboard_and_rejects_arbitrary_node_jump() {
     use eve_db::NpeProgressRecord;
     use std::collections::HashSet;
 
@@ -491,21 +490,23 @@ fn r7_458_node_graph_client_message_bounds_blackboard_and_rejects_arbitrary_node
     });
 
     // Out-of-order node_id jump (10 -> 25) must fail and keep current_node_id == 10
-    let jump_err = character_expert_systems::handle(
-        &ctx,
-        &mut sess,
-        "node_graph",
-        "process_client_graph_message",
-        &[
-            PyRep::Integer(graph_id),
-            PyRep::Integer(25),
-            PyRep::String("client_step".into()),
-            PyRep::Integer(1),
-        ],
-        &kw,
-    )
-    .unwrap()
-    .unwrap_err();
+    let jump_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "node_graph",
+            None,
+            "process_client_graph_message",
+            &[
+                PyRep::Integer(graph_id),
+                PyRep::Integer(25),
+                PyRep::String("client_step".into()),
+                PyRep::Integer(1),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err();
     assert_eq!(jump_err.code, "InvalidArgument");
     assert_eq!(
         ctx.db.with_snapshot(|s| s.npe_progress[&cid].current_node_id),
@@ -514,10 +515,10 @@ fn r7_458_node_graph_client_message_bounds_blackboard_and_rejects_arbitrary_node
 
     // Sequential step (node_id == 10) advances 10 -> 11 and truncates oversized values to <= 1024 bytes
     let huge_val = "A".repeat(4096);
-    character_expert_systems::handle(
-        &ctx,
+    ctx.dispatch_rpc(
         &mut sess,
         "node_graph",
+        None,
         "process_client_graph_message",
         &[
             PyRep::Integer(graph_id),
@@ -526,8 +527,9 @@ fn r7_458_node_graph_client_message_bounds_blackboard_and_rejects_arbitrary_node
             PyRep::String(huge_val),
         ],
         &kw,
+        None,
     )
-    .unwrap()
+    .await
     .unwrap();
     assert_eq!(
         ctx.db.with_snapshot(|s| s.npe_progress[&cid].current_node_id),
@@ -537,20 +539,22 @@ fn r7_458_node_graph_client_message_bounds_blackboard_and_rejects_arbitrary_node
     // Flooding > 64 keys is bounded (returns InvalidArgument once key/blob cap is hit)
     let mut rejected = false;
     for i in 0..80 {
-        let res = character_expert_systems::handle(
-            &ctx,
-            &mut sess,
-            "node_graph",
-            "process_client_graph_message",
-            &[
-                PyRep::Integer(graph_id),
-                PyRep::Integer(10),
-                PyRep::String(format!("flood_key_{i}")),
-                PyRep::String("payload".into()),
-            ],
-            &kw,
-        )
-        .unwrap();
+        let res = ctx
+            .dispatch_rpc(
+                &mut sess,
+                "node_graph",
+                None,
+                "process_client_graph_message",
+                &[
+                    PyRep::Integer(graph_id),
+                    PyRep::Integer(10),
+                    PyRep::String(format!("flood_key_{i}")),
+                    PyRep::String("payload".into()),
+                ],
+                &kw,
+                None,
+            )
+            .await;
         if res.is_err() {
             rejected = true;
             break;

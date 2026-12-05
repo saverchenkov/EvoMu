@@ -2180,10 +2180,18 @@ async fn track_2d_account_services_does_not_shadow_character_lifecycle_rpcs_and_
         snap.cluster_and_runtime
             .character_locks
             .insert(locked_cid, "gm_lock".into());
-        let mut lc = crate::services::character_lifecycle::load_store(snap);
-        lc.delete_prepared_unix.insert(deleting_cid, 1_700_000_000);
-        crate::services::character_lifecycle::save_store(snap, &lc);
     });
+    ctx.dispatch_rpc(
+        &mut auth_sess,
+        "charUnboundMgr",
+        None,
+        "PrepareCharacterForDelete",
+        &[PyRep::Integer(deleting_cid)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("PrepareCharacterForDelete succeeds");
 
     let slot_err = crate::services::account_services::handle(
         &ctx,

@@ -99,6 +99,8 @@ mod binding_hooks_and_skills_extra_unit_tests;
 #[cfg(test)]
 mod cache_notifications_deep_extra_unit_tests;
 #[cfg(test)]
+pub(crate) mod context_test_helpers_tests;
+#[cfg(test)]
 mod delta_item_recipients_tests;
 #[cfg(test)]
 mod delta_item_switch_e2e_tests;

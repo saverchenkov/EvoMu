@@ -4915,21 +4915,24 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
 
     // 3. Character deleted while countdown runs (`DeleteCharacter`): clears immediately.
     let mut gm_sess = eve_machonet::SessionState {
+        session_id: 501,
         user_id: Some(1),
         character_id: Some(char_a),
         role: eve_machonet::service_roles::ROLE_GML,
         ..Default::default()
     };
-    let del_res = crate::services::character_lifecycle::handle(
-        &ctx,
-        &mut gm_sess,
-        "charUnboundMgr",
-        "DeleteCharacter",
-        &[eve_proto::PyRep::Integer(char_del)],
-        &HashMap::new(),
-    )
-    .unwrap()
-    .unwrap();
+    let del_res = ctx
+        .dispatch_rpc(
+            &mut gm_sess,
+            "charUnboundMgr",
+            None,
+            "DeleteCharacter",
+            &[eve_proto::PyRep::Integer(char_del)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(
         del_res.dict_get("deleted"),
         Some(&eve_proto::PyRep::Bool(true))

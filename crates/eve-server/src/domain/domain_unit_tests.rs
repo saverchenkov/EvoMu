@@ -922,7 +922,7 @@ mod mail_tests {
         calculate_cspa_fee, charge_cspa_action, send_mail,
     };
     use crate::router::esi_runtime_state::EsiContactEntry;
-    use crate::services::fleet_social::fleet_social_persistence::MailingListState;
+    use crate::router::service_runtime_state::MailingListState;
     use eve_db::corp_roles;
     use eve_db::durable_domain_types::CorpGovState;
 
@@ -3255,7 +3255,7 @@ mod fleets_tests {
         rename_fleet_wing, role_name_str, role_to_i64, squad_parent_wing_id,
         update_fleet_settings, validate_wing_and_squad,
     };
-    use crate::services::fleet_social::fleet_social_fleets::FleetAdvertState;
+    use crate::router::service_runtime_state::FleetAdvertState;
     use crate::services::space_destiny::{clear_session_change_timer, record_session_change_timer};
 
     fn seed_basic_fleet(
