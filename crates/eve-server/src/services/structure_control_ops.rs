@@ -1409,9 +1409,7 @@ pub async fn step_structure_auto_defense(ctx: &ServerContext, sys_id: u32, dt: f
 }
 
 /// Returns `true` when `ship_id` refers to an anchored Upwell structure rather than a ship.
-pub fn is_structure_vessel(ctx: &ServerContext, ship_id: i64) -> bool {
-    ctx.db.with_snapshot(|snap| snap.structures.contains_key(&ship_id))
-}
+pub use crate::router::binding::binding_helpers::is_structure_vessel;
 
 /// Rejects ship navigation, warp, jump, filament, or docking commands while the session is
 /// controlling an anchored Upwell structure (`ship_id` is in `snap.structures`).

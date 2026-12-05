@@ -794,11 +794,13 @@ pub(super) async fn prepare_dock_warp_settle_bounded(
     method: &str,
     call_args: &[PyRep],
     ask_timeout: std::time::Duration,
-) -> std::result::Result<Option<crate::services::space_warp_jump::DockWarpSettlePlan>, BridgeRpcError>
-{
+) -> std::result::Result<
+    Option<crate::router::binding::binding_helpers::DockWarpSettlePlan>,
+    BridgeRpcError,
+> {
     match tokio::time::timeout(
         ask_timeout,
-        crate::services::space_warp_jump::prepare_dock_warp_settle(
+        crate::router::binding::binding_helpers::prepare_dock_warp_settle(
             ctx, session, service, method, call_args,
         ),
     )
@@ -824,7 +826,7 @@ pub(super) async fn run_pending_dock_settle_destiny_sync<W: AsyncWriteExt + Unpi
     client_id: u64,
     session_id: u64,
     session: &SessionState,
-    plan: &crate::services::space_warp_jump::DockWarpSettlePlan,
+    plan: &crate::router::binding::binding_helpers::DockWarpSettlePlan,
     ask_timeout: std::time::Duration,
 ) -> std::result::Result<(), ()> {
     let mut drain_ok = false;

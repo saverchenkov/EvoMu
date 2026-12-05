@@ -18,6 +18,8 @@ use std::{
 };
 
 use super::commands::SystemCommand;
+#[path = "ship_condition_checkpoints.rs"]
+pub(crate) mod ship_condition_checkpoints;
 use super::types::{
     ActiveModuleCycle, CharacterId, ConditionCheckpointEntry, ItemId, ModuleDeactivationHook,
     PendingCycleAction, PostUnlockActorShadows, PostUnlockHookAction, SystemActorState,
@@ -1016,10 +1018,10 @@ fn should_open_db_tx(
             })
             || check_positions.iter().any(|&(bid, pos, sys_id, ep)| {
             snap.items.contains_key(&bid)
-                && !crate::sp6_lifecycle::is_ship_stale_for_in_space_write_in_snap(snap, bid, Some(sys_id), ep)
+                && !ship_condition_checkpoints::is_ship_stale_for_in_space_write_in_snap(snap, bid, Some(sys_id), ep)
                 && snap.item_positions.get(&bid).is_none_or(|&prev| (glam::DVec3::from_array(prev) - glam::DVec3::from_array(pos)).length_squared() > 1e-6)
         }) || check_combat_hps.iter().any(|u| {
-            crate::sp6_lifecycle::has_ship_combat_hp_change_in_snap(
+            ship_condition_checkpoints::has_ship_combat_hp_change_in_snap(
                 snap, u.ball_id, &u.combat_state, u.expected_system, u.require_persisted_entity,
             )
         }) || check_reloads.iter().any(|op| {
@@ -1033,7 +1035,7 @@ fn should_open_db_tx(
         }) || check_ship_clears.iter().any(|&sid| snap.ship_has_any_active_module_or_charge(sid));
         let mut valid_only = Vec::new();
         for &(sys_id, entries, out_opt) in &check_checkpoints {
-            let (valid, updates) = crate::sp6_lifecycle::prepare_condition_checkpoint_updates_in_snap(snap, sys_id, entries);
+            let (valid, updates) = ship_condition_checkpoints::prepare_condition_checkpoint_updates_in_snap(snap, sys_id, entries);
             if !updates.is_empty() { changed = true; break; }
             if !valid.is_empty() { valid_only.push((sys_id, valid, 0, out_opt.clone())); }
         }
@@ -1095,7 +1097,7 @@ fn apply_intent_in_snap(
         }
         PostUnlockIntent::ItemPosition { ball_id, pos, solar_system_id, space_entry_epoch } => {
             if snap.items.contains_key(&ball_id)
-                && !crate::sp6_lifecycle::is_ship_stale_for_in_space_write_in_snap(
+                && !ship_condition_checkpoints::is_ship_stale_for_in_space_write_in_snap(
                     snap, ball_id, Some(solar_system_id), space_entry_epoch,
                 )
                 && snap.item_positions.get(&ball_id).is_none_or(|&prev| {
@@ -1106,7 +1108,7 @@ fn apply_intent_in_snap(
             }
         }
         PostUnlockIntent::ShipCombatHp(upd) => {
-            crate::sp6_lifecycle::apply_ship_combat_hp_update_in_snap(
+            ship_condition_checkpoints::apply_ship_combat_hp_update_in_snap(
                 snap, upd.ball_id, &upd.combat_state, upd.expected_system, upd.require_persisted_entity,
             );
         }
@@ -1167,9 +1169,9 @@ fn apply_intent_in_snap(
             snap.sp6_lifecycle.as_inner_mut().safe_logoffs.remove(&char_id);
         }
         PostUnlockIntent::ConditionCheckpoint { solar_system_id, entries, written_out } => {
-            let (valid, updates) = crate::sp6_lifecycle::prepare_condition_checkpoint_updates_in_snap(snap, solar_system_id, &entries);
+            let (valid, updates) = ship_condition_checkpoints::prepare_condition_checkpoint_updates_in_snap(snap, solar_system_id, &entries);
             let snap_written = if updates.is_empty() { 0 } else {
-                crate::sp6_lifecycle::apply_condition_checkpoint_updates_in_snap(snap, solar_system_id, updates)
+                ship_condition_checkpoints::apply_condition_checkpoint_updates_in_snap(snap, solar_system_id, updates)
             };
             if !valid.is_empty() || written_out.is_some() {
                 sqlite_checkpoints.push((solar_system_id, valid, snap_written, written_out));
@@ -1539,7 +1541,7 @@ fn execute_post_unlock_ops_inner(
         for (sys_id, valid_entries, snap_written, written_out) in sqlite_checkpoints {
             let sqlite_written = if !valid_entries.is_empty() {
                 db_arc_opt.map_or(0, |db_arc| {
-                    crate::sp6_lifecycle::persist_system_condition_checkpoints_sqlite(
+                    ship_condition_checkpoints::persist_system_condition_checkpoints_sqlite(
                         db_arc,
                         sys_id,
                         &valid_entries,
