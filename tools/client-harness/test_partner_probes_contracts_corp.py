@@ -104,6 +104,7 @@ class _StatefulContractsCorpServer(object):
         inject_non_completed_get_contract_status: Optional[int] = None,
         inject_missing_member_in_get_members: bool = False,
         inject_bad_invbroker_add_reply: bool = False,
+        inject_give_cash_from_corp_noop: bool = False,
         enforce_session_timers: bool = True,
         partner_in_player_corp: bool = True,
     ) -> None:
@@ -124,6 +125,7 @@ class _StatefulContractsCorpServer(object):
         self.inject_non_completed_get_contract_status = inject_non_completed_get_contract_status
         self.inject_missing_member_in_get_members = inject_missing_member_in_get_members
         self.inject_bad_invbroker_add_reply = inject_bad_invbroker_add_reply
+        self.inject_give_cash_from_corp_noop = inject_give_cash_from_corp_noop
         self.enforce_session_timers = enforce_session_timers
 
         self.next_id = 700000
@@ -222,7 +224,13 @@ class _StatefulContractsCorpServer(object):
         self.next_id += 1
         return self.next_id
 
-    def make_driver(self, char_id: int, *, wire_clear_timer: bool = True) -> pd.PartnerDriver:
+    def make_driver(
+        self,
+        char_id: int,
+        *,
+        wire_clear_timer: bool = True,
+        wire_gm_slash: bool = True,
+    ) -> pd.PartnerDriver:
         sm = _FakePartnerSM(self, char_id)
         self.sms[char_id] = sm
         cfg = pd.PartnerConfig(character_id=char_id)
@@ -230,7 +238,7 @@ class _StatefulContractsCorpServer(object):
             config=cfg,
             sm=sm,
             gm_clear_timer_fn=self._gm_clear_timer if wire_clear_timer else None,
-            gm_slash_fn=self._gm_slash,
+            gm_slash_fn=self._gm_slash if wire_gm_slash else None,
             allow_injected_sm=True,
         )
         drv.char_id = char_id
@@ -286,7 +294,7 @@ class _StatefulContractsCorpServer(object):
             }
 
         if service == "account":
-            return self._handle_account(char_id, method, args)
+            return self._handle_account(char_id, method, args, kwargs)
         if service == "invbroker":
             return self._handle_invbroker(char_id, method, args)
         if service in ("ship", "stationSvc"):
@@ -306,8 +314,15 @@ class _StatefulContractsCorpServer(object):
 
         raise ValueError("UnimplementedRPC: %s.%s" % (service, method))
 
-    def _handle_account(self, char_id: int, method: str, args: Tuple[Any, ...]) -> Any:
+    def _handle_account(
+        self,
+        char_id: int,
+        method: str,
+        args: Tuple[Any, ...],
+        kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Any:
         ch = self.chars[char_id]
+        kw = kwargs or {}
         if method == "GetCashBalance":
             is_corp = bool(args[0]) if len(args) > 0 else False
             if not is_corp:
@@ -326,6 +341,7 @@ class _StatefulContractsCorpServer(object):
                 raise ValueError("InsufficientFunds")
             if to_id in self.corps:
                 ch["balance_c"] -= amt_c
+                # Real server (`wallet_serverops.rs:1710-1711`) hardcodes `corp.credit_division(1, amount)` (1000 only).
                 self.corps[to_id]["divisions_c"][1000] += amt_c
                 return ch["balance_c"] / 100.0
             if to_id in self.chars:
@@ -333,6 +349,66 @@ class _StatefulContractsCorpServer(object):
                 self.chars[to_id]["balance_c"] += amt_c
                 return ch["balance_c"] / 100.0
             raise ValueError("InvalidRecipient: %d" % to_id)
+        if method == "GiveCashFromCorpAccount":
+            corp = self.corps.get(ch["corporationID"])
+            if not corp:
+                raise ValueError("NoCorporation")
+            if corp["ceoID"] != char_id:
+                raise ValueError("CrpAccessDenied")
+            # Shape 1 (`wallet_ledger.rs:94-95, 837-947`): 3-arg division-to-division `(1..=7, 1..=7, Real)`
+            if (
+                len(args) == 3
+                and isinstance(args[0], int)
+                and not isinstance(args[0], bool)
+                and 1 <= args[0] <= 7
+                and isinstance(args[2], float)
+            ):
+                from_div = int(args[0])
+                to_div = int(args[1])
+                if from_div == to_div or not (1 <= from_div <= 7) or not (1 <= to_div <= 7):
+                    raise ValueError("InvalidTransferDivision")
+                amt_c = pd.isk_to_cents(float(args[2]))
+                if amt_c <= 0:
+                    raise ValueError("InvalidArgument")
+                from_key = 999 + from_div
+                to_key = 999 + to_div
+                if corp["divisions_c"][from_key] < amt_c:
+                    raise ValueError("InsufficientDivisionFunds")
+                corp["divisions_c"][from_key] -= amt_c
+                if not self.inject_give_cash_from_corp_noop:
+                    corp["divisions_c"][to_key] += amt_c
+                return {
+                    "fromDivisionID": from_div,
+                    "toDivisionID": to_div,
+                    "transferredISK": float(args[2]),
+                }
+            # Shape 2 (`wallet_ledger.rs:187-270`): V24 `(toID, amount, fromAccountKey, toAccountKey=..., reason=...)`
+            to_id = int(args[0])
+            amt_c = pd.isk_to_cents(float(args[1]))
+            if amt_c <= 0:
+                raise ValueError("InvalidArgument")
+            from_key = int(kw["fromAccountKey"] if "fromAccountKey" in kw else args[2])
+            if from_key not in corp["divisions_c"]:
+                raise ValueError("InvalidAccountKey: %d" % from_key)
+            if corp["divisions_c"][from_key] < amt_c:
+                raise ValueError("NotEnoughMoney")
+            to_key_raw = kw.get("toAccountKey", args[3] if len(args) > 3 else None)
+            to_key = int(to_key_raw) if to_key_raw not in (None, 0) else None
+            if to_id == corp["corporationID"]:
+                if to_key is None or to_key not in corp["divisions_c"]:
+                    raise ValueError("InvalidAccountKey: %r" % (to_key,))
+                corp["divisions_c"][from_key] -= amt_c
+                if not self.inject_give_cash_from_corp_noop:
+                    corp["divisions_c"][to_key] += amt_c
+            elif to_id in self.chars:
+                corp["divisions_c"][from_key] -= amt_c
+                self.chars[to_id]["balance_c"] += amt_c
+            elif to_id in self.corps:
+                corp["divisions_c"][from_key] -= amt_c
+                self.corps[to_id]["divisions_c"][1000] += amt_c
+            else:
+                raise ValueError("InvalidRecipient: %d" % to_id)
+            return None
         raise ValueError("Unimplemented account.%s" % method)
 
     def _handle_invbroker(self, char_id: int, method: str, args: Tuple[Any, ...]) -> Any:
@@ -687,6 +763,11 @@ class _StatefulContractsCorpServer(object):
             return None
 
         if method == "AddCorporation":
+            if self.enforce_session_timers and self.session_timer_active.get(char_id, False):
+                raise ValueError("SessionChangeInProgress")
+            cur_corp = self.corps.get(ch["corporationID"])
+            if cur_corp is not None and cur_corp["ceoID"] == char_id:
+                raise ValueError("AlreadyCEO")
             if ch["skills"].get(pp.CORP_MGMT_SKILL_TYPE_ID, 0) < 1:
                 raise ValueError("MissingCorporationManagementSkill")
             if ch["stationID"] is None:
@@ -1036,7 +1117,16 @@ class TestProbeSpecsAndValidation(unittest.TestCase):
         # timer clears, the negative InsufficientFunds step (no_error_reply: false), and GM /tr transit.
         steps12_by_id = {s["id"]: s for s in spec12["steps"]}
         self.assertIn("setup_grant_partner_corp_management_skill", steps12_by_id)
-        self.assertTrue(steps12_by_id["setup_partner_player_corp_and_divisions"]["setup"])
+        setup_corp_step = steps12_by_id["setup_partner_player_corp_and_divisions"]
+        self.assertTrue(setup_corp_step["setup"])
+        self.assertEqual(
+            setup_corp_step["checks"]["rpc_sent"],
+            [
+                {"name": "corpRegistry.AddCorporation", "min_count": 1, "require_ok": True},
+                {"name": "account.GiveCash", "min_count": 1, "require_ok": True},
+                {"name": "account.GiveCashFromCorpAccount", "min_count": 2, "require_ok": True},
+            ],
+        )
         for tc_id in (
             "tc_clear_timers_before_partner_corp_setup",
             "tc_clear_timers_before_corp_multidiv",
@@ -1049,12 +1139,19 @@ class TestProbeSpecsAndValidation(unittest.TestCase):
             self.assertTrue(steps12_by_id[tc_id]["time_control"])
         neg_step = steps12_by_id["phase_12c_2_corp_div2_eco109_insufficient_rebid"]
         self.assertFalse(neg_step["checks"]["no_error_reply"])
+        self.assertEqual(neg_step["expected_error_code"], c_cfg["expected_rejection_code"])
         self.assertEqual(neg_step["expected_error_code"], "InsufficientFunds")
         self.assertEqual(neg_step["expected_error_rpc"], "contractProxy.PlaceBid")
         gm_tr_step = steps12_by_id["setup_courier_1jump_gm_transit_jita_to_perimeter"]
         self.assertTrue(gm_tr_step["setup"])
         self.assertEqual(gm_tr_step["actor"], "primary")
         self.assertIn("/tr 90000002 60003754", gm_tr_step["action"]["command"])
+        cour_done_step = steps12_by_id["phase_12d_2_courier_dock_and_complete_at_perimeter"]
+        self.assertEqual(cour_done_step["actor"], "partner")
+        self.assertNotIn("notification_received", cour_done_step["checks"])
+        cour_notify_step = steps12_by_id["phase_12d_3_primary_receives_courier_completed_notification"]
+        self.assertEqual(cour_notify_step["actor"], "primary")
+        self.assertEqual(cour_notify_step["checks"]["notification_received"], ["OnContractCompleted"])
 
         spec13 = pp.load_probe_spec(pp.PROBE_13_SPEC_PATH)
         val13 = pp.validate_probe_spec(spec13, run_playtester_validator=True)
@@ -1092,6 +1189,49 @@ class TestProbeSpecsAndValidation(unittest.TestCase):
     def test_probe_12_and_13_step_checks_evaluate_cleanly_in_playtester(self) -> None:
         spec12 = pp.load_probe_spec(pp.PROBE_12_SPEC_PATH)
         by12 = {s["id"]: s for s in spec12["steps"]}
+
+        # Step Setup 12C (P1-R2-1): Partner corp founding + Master Wallet GiveCash + 2x GiveCashFromCorpAccount
+        setup_corp_chk = by12["setup_partner_player_corp_and_divisions"]["checks"]
+        fr_setup_corp_ok = {
+            "action_ok": True,
+            "flight_recorder": {
+                "macho_calls": [
+                    {"service": "corpRegistry", "method": "AddCorporation", "status": "OK"},
+                    {"service": "account", "method": "GiveCash", "status": "OK"},
+                    {"service": "account", "method": "GiveCashFromCorpAccount", "status": "OK"},
+                    {"service": "account", "method": "GiveCashFromCorpAccount", "status": "OK"},
+                ],
+                "scatters_observed": [],
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [],
+            },
+        }
+        ok_sc, fk_sc, msg_sc = playtester.evaluate_scenario_checks(setup_corp_chk, {}, {}, fr_setup_corp_ok)
+        self.assertTrue(ok_sc, (fk_sc, msg_sc))
+        # Must fail when GiveCashFromCorpAccount count < 2 (including 1 call or GiveCash alone / 0 calls)
+        for bad_count in (0, 1):
+            fr_sc_few = copy.deepcopy(fr_setup_corp_ok)
+            base_calls = [
+                c for c in fr_sc_few["flight_recorder"]["macho_calls"]
+                if c["method"] != "GiveCashFromCorpAccount"
+            ]
+            fr_sc_few["flight_recorder"]["macho_calls"] = base_calls + [
+                {"service": "account", "method": "GiveCashFromCorpAccount", "status": "OK"}
+                for _ in range(bad_count)
+            ]
+            ok_few, fk_few, _ = playtester.evaluate_scenario_checks(setup_corp_chk, {}, {}, fr_sc_few)
+            self.assertFalse(ok_few, "Expected failure when GiveCashFromCorpAccount count=%d" % bad_count)
+            self.assertEqual(fk_few, "rpc_sent")
+        # Must also fail when one of the two GiveCashFromCorpAccount calls returned ERR (require_ok: true)
+        fr_sc_err = copy.deepcopy(fr_setup_corp_ok)
+        fr_sc_err["flight_recorder"]["macho_calls"][-1]["status"] = "ERR"
+        fr_sc_err["flight_recorder"]["macho_exceptions"].append(
+            {"service": "account", "method": "GiveCashFromCorpAccount", "error": "InvalidAccountKey"}
+        )
+        ok_sc_err, fk_sc_err, _ = playtester.evaluate_scenario_checks(setup_corp_chk, {}, {}, fr_sc_err)
+        self.assertFalse(ok_sc_err)
+        self.assertIn(fk_sc_err, ("no_error_reply", "rpc_sent"))
 
         # Step 12C.1: Opening D1 corp bid (no_error_reply: true)
         eco1_chk = by12["phase_12c_1_corp_div1_opening_bid"]["checks"]
@@ -1184,6 +1324,42 @@ class TestProbeSpecsAndValidation(unittest.TestCase):
         ok12_b, fk12_b, _ = playtester.evaluate_scenario_checks(eco3_chk, {}, {}, fr_eco3_bad)
         self.assertFalse(ok12_b)
         self.assertEqual(fk12_b, "rpc_sent")
+
+        # Step 12D.2 (partner CompleteContract) & 12D.3 (primary OnContractCompleted)
+        cour_done_chk = by12["phase_12d_2_courier_dock_and_complete_at_perimeter"]["checks"]
+        fr_cour_done = {
+            "action_ok": True,
+            "flight_recorder": {
+                "macho_calls": [
+                    {"service": "contractProxy", "method": "CompleteContract", "status": "OK"},
+                ],
+                "scatters_observed": [],
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [],
+            },
+        }
+        ok_cd, fk_cd, msg_cd = playtester.evaluate_scenario_checks(cour_done_chk, {}, {}, fr_cour_done)
+        self.assertTrue(ok_cd, (fk_cd, msg_cd))
+
+        cour_notify_chk = by12["phase_12d_3_primary_receives_courier_completed_notification"]["checks"]
+        fr_cour_notify_ok = {
+            "action_ok": True,
+            "flight_recorder": {
+                "macho_calls": [],
+                "scatters_observed": ["OnContractCompleted"],
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [],
+            },
+        }
+        ok_cn, fk_cn, msg_cn = playtester.evaluate_scenario_checks(cour_notify_chk, {}, {}, fr_cour_notify_ok)
+        self.assertTrue(ok_cn, (fk_cn, msg_cn))
+        fr_cour_notify_bad = copy.deepcopy(fr_cour_notify_ok)
+        fr_cour_notify_bad["flight_recorder"]["scatters_observed"] = []
+        ok_cnb, fk_cnb, _ = playtester.evaluate_scenario_checks(cour_notify_chk, {}, {}, fr_cour_notify_bad)
+        self.assertFalse(ok_cnb)
+        self.assertEqual(fk_cnb, "notification_received")
 
         spec13 = pp.load_probe_spec(pp.PROBE_13_SPEC_PATH)
         by13 = {s["id"]: s for s in spec13["steps"]}
@@ -1777,6 +1953,89 @@ class TestProbe12EndToEndAndMutations(unittest.TestCase):
         ).run_courier_1jump()
         self.assertFalse(res_bad_add["ok"])
         self.assertIn("Failed to load Plastic Wrap", res_bad_add["error"])
+
+    def test_probe_12_setup_partner_corp_divisions_and_full_run_from_npc_corp(self) -> None:
+        # P1-R2-1: Start partner in NPC corp (no pre-populated corp divisions in fake-server memory)
+        srv = _StatefulContractsCorpServer(partner_in_player_corp=False)
+        primary = srv.make_driver(90000001)
+        partner = srv.make_driver(90000002)
+
+        res = pp.run_probe_12(
+            primary,
+            partner,
+            setup_partner_corp=True,
+            allow_gm_courier_travel=True,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertIn("setup_partner_corp_divisions", res["phases"])
+        setup_res = res["phases"]["setup_partner_corp_divisions"]
+        corp_id = setup_res["corp_id"]
+        self.assertGreater(corp_id, 0)
+        self.assertEqual(
+            {k: pd.isk_to_cents(v) for k, v in setup_res["corp_divisions"].items()},
+            {
+                1000: pd.isk_to_cents(500000.0),
+                1001: pd.isk_to_cents(250000.0),
+                1002: pd.isk_to_cents(800000.0),
+                1003: 0,
+                1004: 0,
+                1005: 0,
+                1006: 0,
+            },
+        )
+
+        partner_rpcs = [(svc, m) for cid, svc, m in srv.rpc_log if cid == 90000002]
+        self.assertIn(("corpRegistry", "AddCorporation"), partner_rpcs)
+        self.assertIn(("account", "GiveCash"), partner_rpcs)
+        self.assertGreaterEqual(partner_rpcs.count(("account", "GiveCashFromCorpAccount")), 2)
+
+        # Verify final post-Probe-12 balances:
+        #   Partner started 10,000,000 - 1,599,800 reg - 1,550,000 corp seed
+        #     - 120,000 exchange - 500,000 auction + 75,000 courier = 6,305,200.00 ISK
+        self.assertEqual(srv.chars[90000002]["balance_c"], pd.isk_to_cents(6305200.0))
+        final_divs = srv.corps[corp_id]["divisions_c"]
+        self.assertEqual(final_divs[1000], pd.isk_to_cents(500000.0))
+        self.assertEqual(final_divs[1001], pd.isk_to_cents(250000.0))
+        self.assertEqual(final_divs[1002], pd.isk_to_cents(200000.0))
+
+        # Also verify 3-arg division transfer shape `(fromDiv 1..7, toDiv 1..7, Real)` matches wallet_ledger.rs
+        rep_3arg = partner.sm.RemoteSvc("account").GiveCashFromCorpAccount(1, 2, 50000.0)
+        self.assertEqual(rep_3arg["fromDivisionID"], 1)
+        self.assertEqual(rep_3arg["toDivisionID"], 2)
+        self.assertEqual(final_divs[1000], pd.isk_to_cents(450000.0))
+        self.assertEqual(final_divs[1001], pd.isk_to_cents(300000.0))
+
+        # Negative test: if GiveCashFromCorpAccount fails to credit divisions 1001/1002, setup fails closed
+        srv_noop = _StatefulContractsCorpServer(
+            partner_in_player_corp=False,
+            inject_give_cash_from_corp_noop=True,
+        )
+        res_noop = pp.ContractsProbe12Runner(
+            srv_noop.make_driver(90000001), srv_noop.make_driver(90000002)
+        ).setup_partner_corp_divisions()
+        self.assertFalse(res_noop["ok"])
+        self.assertIn("Corp division seeding failed", res_noop["error"])
+
+    def test_probe_12_courier_gm_travel_fallback_with_nongm_partner(self) -> None:
+        # P2-3: Non-GM partner has wire_gm_slash=False & wire_clear_timer=False; GM primary supplies /tr fallback.
+        srv = _StatefulContractsCorpServer(partner_in_player_corp=True)
+        primary_gm = srv.make_driver(90000001, wire_clear_timer=True, wire_gm_slash=True)
+        partner_nongm = srv.make_driver(90000002, wire_clear_timer=False, wire_gm_slash=False)
+        res = pp.ContractsProbe12Runner(
+            primary_gm, partner_nongm, allow_gm_courier_travel=True
+        ).run_courier_1jump()
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["travel_result"].get("used_gm_fallback"))
+
+        # Fail closed when neither driver has GM /tr helper
+        srv_no_gm = _StatefulContractsCorpServer(partner_in_player_corp=True)
+        p_no_gm = srv_no_gm.make_driver(90000001, wire_clear_timer=True, wire_gm_slash=False)
+        b_no_gm = srv_no_gm.make_driver(90000002, wire_clear_timer=False, wire_gm_slash=False)
+        res_fail = pp.ContractsProbe12Runner(
+            p_no_gm, b_no_gm, allow_gm_courier_travel=True
+        ).run_courier_1jump()
+        self.assertFalse(res_fail["ok"])
+        self.assertIn("Courier 1-jump travel", res_fail["error"])
 
 
 class TestProbe13EndToEndAndMutations(unittest.TestCase):

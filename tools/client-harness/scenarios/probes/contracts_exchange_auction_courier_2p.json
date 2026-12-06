@@ -158,7 +158,7 @@
       "actor": "partner",
       "phase": "setup",
       "probe_op": "setup_partner_corp_divisions",
-      "description": "Partner founds/joins player corp (corpRegistry.AddCorporation) and seeds corp wallet divisions 1000=500,000 ISK, 1001=250,000 ISK, 1002=800,000 ISK (1003..1006=0 ISK) via account.GiveCash for Phase 12C ECO-109 preconditions",
+      "description": "Partner founds player corp (corpRegistry.AddCorporation), donates total treasury ISK (1,550,000 ISK) into Master Wallet division 1000 via account.GiveCash, and transfers 250,000 ISK to division 1001 and 800,000 ISK to division 1002 via account.GiveCashFromCorpAccount, leaving 1000=500,000 ISK, 1001=250,000 ISK, 1002=800,000 ISK (1003..1006=0 ISK) for Phase 12C ECO-109 preconditions",
       "action": {
         "type": "wait",
         "wait_ms": 400
@@ -166,7 +166,8 @@
       "checks": {
         "rpc_sent": [
           {"name": "corpRegistry.AddCorporation", "min_count": 1, "require_ok": true},
-          {"name": "account.GiveCash", "min_count": 1, "require_ok": true}
+          {"name": "account.GiveCash", "min_count": 1, "require_ok": true},
+          {"name": "account.GiveCashFromCorpAccount", "min_count": 2, "require_ok": true}
         ],
         "no_client_exception": true,
         "no_error_reply": true,
@@ -497,6 +498,21 @@
         "rpc_sent": [
           {"name": "contractProxy.CompleteContract", "min_count": 1, "require_ok": true}
         ],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "phase_12d_3_primary_receives_courier_completed_notification",
+      "actor": "primary",
+      "phase": "courier_1jump",
+      "description": "Issuer primary receives OnContractCompleted scatter emitted by contractProxy.CompleteContract (contracts_service.rs:1691 notifies issuer_id)",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
+      "checks": {
         "notification_received": ["OnContractCompleted"],
         "no_client_exception": true,
         "no_error_reply": true,

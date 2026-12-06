@@ -1224,6 +1224,117 @@ def _clear_session_timer_for_char(
         matching_drv._clear_own_session_timer()
 
 
+def _move_driver_to_station_with_gm_fallback(
+    driver: pd.PartnerDriver,
+    station_id: int,
+    *,
+    solar_system_id: Optional[int] = None,
+    allow_gm_travel: bool = False,
+    gm_driver: Optional[pd.PartnerDriver] = None,
+    clear_timer_fn: Optional[Callable[[int], None]] = None,
+) -> Dict[str, Any]:
+    """Moves `driver` to `station_id`, falling back to `gm_driver`'s GM `/tr` helper if needed."""
+    target_st = _require_int(station_id, "station_id")
+    if target_st <= 0:
+        return {"ok": False, "action": "move_to_station", "error": "Invalid station_id=%r" % (station_id,)}
+    if getattr(driver, "_gm_slash_fn", None) is not None or not allow_gm_travel:
+        return driver.move_to_station(
+            target_st,
+            solar_system_id=solar_system_id,
+            allow_gm_travel=allow_gm_travel,
+        )
+    gm_slash_fn = getattr(gm_driver, "_gm_slash_fn", None) if gm_driver is not None else None
+    if gm_slash_fn is None:
+        return driver.move_to_station(
+            target_st,
+            solar_system_id=solar_system_id,
+            allow_gm_travel=allow_gm_travel,
+        )
+    try:
+        sm = driver._require_ready_sm()
+        info = sm.RemoteSvc("charMgr").GetCharacterInfo(driver.char_id)
+        cur_st = pd.extract_int_id(info, ("stationID", "structureID"), default=0)
+        cur_sys = pd.extract_int_id(info, ("solarSystemID",), default=0)
+        target_sys = (
+            _require_int(solar_system_id, "solar_system_id")
+            if solar_system_id is not None
+            else _require_int(cur_sys or driver.config.home_solar_system_id, "solar_system_id")
+        )
+        if cur_st == target_st:
+            return {
+                "ok": True,
+                "action": "move_to_station",
+                "station_id": target_st,
+                "solar_system_id": cur_sys,
+                "already_docked": True,
+            }
+        if not (cur_sys and target_sys and cur_sys != target_sys):
+            return driver.move_to_station(
+                target_st,
+                solar_system_id=solar_system_id,
+                allow_gm_travel=False,
+            )
+        _clear_session_timer_for_char(
+            driver.char_id,
+            clear_timer_fn=clear_timer_fn,
+            primary=gm_driver,
+            partner=driver,
+        )
+        if cur_st > 0:
+            sm.RemoteSvc("stationSvc").Undock()
+            _clear_session_timer_for_char(
+                driver.char_id,
+                clear_timer_fn=clear_timer_fn,
+                primary=gm_driver,
+                partner=driver,
+            )
+        tr_res = gm_slash_fn(
+            "/tr %d %d" % (driver.char_id, target_st),
+            target_char_id=driver.char_id,
+        )
+        if isinstance(tr_res, dict) and tr_res.get("ok") is False:
+            return {
+                "ok": False,
+                "action": "move_to_station",
+                "error": "GM /tr fallback failed: %s" % (tr_res.get("error") or tr_res),
+            }
+        gm_advance_fn = getattr(gm_driver, "_gm_advance_clock_fn", None)
+        if gm_advance_fn is not None:
+            gm_advance_fn(12, target_char_id=driver.char_id)
+        _clear_session_timer_for_char(
+            driver.char_id,
+            clear_timer_fn=clear_timer_fn,
+            primary=gm_driver,
+            partner=driver,
+        )
+        dock_rep = sm.RemoteSvc("stationSvc").Dock(target_st)
+        _clear_session_timer_for_char(
+            driver.char_id,
+            clear_timer_fn=clear_timer_fn,
+            primary=gm_driver,
+            partner=driver,
+        )
+        post_info = sm.RemoteSvc("charMgr").GetCharacterInfo(driver.char_id)
+        post_st = pd.extract_int_id(post_info, ("stationID", "structureID"), default=0)
+        if post_st != target_st:
+            return {
+                "ok": False,
+                "action": "move_to_station",
+                "error": "Expected stationID=%d after Dock, got %r" % (target_st, post_st),
+                "server_reply": pd.to_json_safe(dock_rep),
+            }
+        return {
+            "ok": True,
+            "action": "move_to_station",
+            "station_id": post_st,
+            "solar_system_id": pd.extract_int_id(post_info, ("solarSystemID",), default=target_sys),
+            "server_reply": pd.to_json_safe(dock_rep),
+            "used_gm_fallback": True,
+        }
+    except Exception as exc:
+        return {"ok": False, "action": "move_to_station", "error": str(exc)}
+
+
 def _get_active_ship_id(driver: pd.PartnerDriver) -> int:
     info = driver.sm.RemoteSvc("charMgr").GetCharacterInfo(driver.char_id)
     ship_id = pd.extract_int_id(info, ("shipID",), default=0)
@@ -1288,6 +1399,140 @@ class ContractsProbe12Runner(object):
         if cid <= 0:
             raise RuntimeError("CreateContract returned invalid contractID: %r" % (rep,))
         return cid, rep
+
+    def setup_partner_corp_divisions(
+        self,
+        *,
+        corp_name: Optional[str] = None,
+        corp_ticker: Optional[str] = None,
+        corp_description: str = "Probe 12C ECO-109 Partner Trading Corporation",
+        corp_url: str = "https://evomu.local/probe12c",
+        tax_rate: float = 0.05,
+        expected_registration_fee_isk: float = CORP_REGISTRATION_FEE_ISK,
+    ) -> Dict[str, Any]:
+        """Founds partner's player corp and seeds divisions 1000/1001/1002 via real server RPCs.
+
+        Against the real server, `account.GiveCash` hardcodes `corp.credit_division(1, amount)`
+        (`wallet_serverops.rs:1710-1711`) and can ONLY credit division `1000`. Therefore this
+        helper:
+          1. Founds the player corporation via `corpRegistry.AddCorporation` (`1000..1006=0`).
+          2. Donates total treasury ISK (`1,550,000` ISK) into division `1000` via `account.GiveCash`.
+          3. Transfers `250,000` ISK to division `1001` and `800,000` ISK to division `1002` via
+             `account.GiveCashFromCorpAccount`, leaving `1000=500,000`, `1001=250,000`,
+             `1002=800,000`, and `1003..1006=0`.
+        """
+        self._ensure_both_ready()
+        c_cfg = dict(self.cfg.get("corp_multidiv_auction_eco109") or {})
+        div1_key = _require_int(c_cfg.get("division_1_key", 1000), "division_1_key")
+        div2_key = _require_int(c_cfg.get("division_2_key", 1001), "division_2_key")
+        div3_key = _require_int(c_cfg.get("division_3_key", 1002), "division_3_key")
+        if div1_key != 1000:
+            raise ValueError("account.GiveCash only credits division 1000, got division_1_key=%d" % div1_key)
+        if len({div1_key, div2_key, div3_key}) != 3 or any(
+            k not in self.corp_account_keys for k in (div1_key, div2_key, div3_key)
+        ):
+            raise ValueError(
+                "Invalid division keys (%d, %d, %d) for corp_account_keys=%r"
+                % (div1_key, div2_key, div3_key, self.corp_account_keys)
+            )
+
+        div1_isk = _require_finite_float(c_cfg.get("division_1_initial_isk", 500000.0), "division_1_initial_isk", non_negative=True)
+        div2_isk = _require_finite_float(c_cfg.get("division_2_initial_isk", 250000.0), "division_2_initial_isk", non_negative=True)
+        div3_isk = _require_finite_float(c_cfg.get("division_3_initial_isk", 800000.0), "division_3_initial_isk", non_negative=True)
+        reg_fee_isk = _require_finite_float(expected_registration_fee_isk, "expected_registration_fee_isk", non_negative=True)
+        rate = _require_finite_float(tax_rate, "tax_rate", non_negative=True)
+
+        div1_c = pd.isk_to_cents(div1_isk)
+        div2_c = pd.isk_to_cents(div2_isk)
+        div3_c = pd.isk_to_cents(div3_isk)
+        total_seed_c = div1_c + div2_c + div3_c
+        total_seed_isk = total_seed_c / 100.0
+        reg_fee_c = pd.isk_to_cents(reg_fee_isk)
+
+        acct = self.partner.sm.RemoteSvc("account")
+        partner_isk_before = _require_finite_float(acct.GetCashBalance(0), "partner_isk_before")
+
+        self._clear_timer(self.partner.char_id)
+        c_name = str(corp_name or ("Probe 12 Partner Corp %d" % self.partner.char_id)).strip()
+        c_ticker = str(corp_ticker or ("P12%02d" % (self.partner.char_id % 100))).strip()
+        add_rep = self.partner.sm.RemoteSvc("corpRegistry").AddCorporation(
+            c_name, c_ticker, corp_description, corp_url, rate
+        )
+        corp_id = pd.extract_int_id(add_rep, ("corporationID", "corpID", "id"), default=0)
+        if corp_id <= 0:
+            return {
+                "ok": False,
+                "phase": "setup_partner_corp_divisions",
+                "error": "AddCorporation returned invalid corporationID: %r" % (add_rep,),
+            }
+        self._clear_timer(self.partner.char_id)
+
+        partner_isk_after_found = _require_finite_float(acct.GetCashBalance(0), "partner_isk_after_found")
+        reg_debit_c = pd.isk_to_cents(partner_isk_before) - pd.isk_to_cents(partner_isk_after_found)
+        if abs(reg_debit_c - reg_fee_c) > 1:
+            return {
+                "ok": False,
+                "phase": "setup_partner_corp_divisions",
+                "corp_id": corp_id,
+                "error": "AddCorporation registration fee debit %.2f != expected %.2f"
+                % (reg_debit_c / 100.0, reg_fee_isk),
+            }
+
+        if total_seed_c > 0:
+            acct.GiveCash(corp_id, total_seed_isk, "Probe 12C ECO-109 corp treasury seed")
+        for dest_key, dest_c in ((div2_key, div2_c), (div3_key, div3_c)):
+            if dest_c > 0:
+                acct.GiveCashFromCorpAccount(
+                    corp_id,
+                    dest_c / 100.0,
+                    div1_key,
+                    dest_key,
+                    "Probe 12C ECO-109 division %d seed" % dest_key,
+                )
+
+        divs = capture_corp_wallet_divisions(self.partner.sm, account_keys=self.corp_account_keys)
+        partner_isk_after = _require_finite_float(acct.GetCashBalance(0), "partner_isk_after")
+        expected_divs_c: Dict[int, int] = {k: 0 for k in self.corp_account_keys}
+        expected_divs_c[div1_key] = div1_c
+        expected_divs_c[div2_key] = div2_c
+        expected_divs_c[div3_key] = div3_c
+
+        mismatches: List[str] = []
+        for k in self.corp_account_keys:
+            got_c = pd.isk_to_cents(divs.get(k, 0.0))
+            want_c = expected_divs_c[k]
+            if abs(got_c - want_c) > 1:
+                mismatches.append("division %d=%.2f != expected %.2f" % (k, got_c / 100.0, want_c / 100.0))
+
+        seed_debit_c = pd.isk_to_cents(partner_isk_after_found) - pd.isk_to_cents(partner_isk_after)
+        corp_sum_c = sum(pd.isk_to_cents(v) for v in divs.values())
+        if abs(seed_debit_c - total_seed_c) > 1 or abs(corp_sum_c - total_seed_c) > 1:
+            mismatches.append(
+                "treasury seed conservation mismatch (personal_debit=%.2f corp_sum=%.2f expected=%.2f)"
+                % (seed_debit_c / 100.0, corp_sum_c / 100.0, total_seed_isk)
+            )
+
+        if mismatches:
+            return {
+                "ok": False,
+                "phase": "setup_partner_corp_divisions",
+                "corp_id": corp_id,
+                "corp_divisions": divs,
+                "error": "Corp division seeding failed: %s" % "; ".join(mismatches),
+            }
+
+        return {
+            "ok": True,
+            "phase": "setup_partner_corp_divisions",
+            "corp_id": corp_id,
+            "registration_fee_isk": reg_debit_c / 100.0,
+            "total_treasury_seeded_isk": total_seed_isk,
+            "corp_divisions": divs,
+            "partner_isk_before": partner_isk_before,
+            "partner_isk_after": partner_isk_after,
+            "add_corporation_reply": pd.to_json_safe(add_rep),
+            "error": None,
+        }
 
     def run_private_item_exchange(self, item_id: Optional[int] = None) -> Dict[str, Any]:
         """Executes Phase 12A: private ItemExchange creation, acceptance, and conservation oracle."""
@@ -1991,10 +2236,13 @@ class ContractsProbe12Runner(object):
         if self.courier_travel_fn is not None:
             travel_res = self.courier_travel_fn(self.partner, end_st, end_sys)
         else:
-            travel_res = self.partner.move_to_station(
+            travel_res = _move_driver_to_station_with_gm_fallback(
+                self.partner,
                 end_st,
                 solar_system_id=end_sys,
                 allow_gm_travel=self.allow_gm_courier_travel,
+                gm_driver=self.primary,
+                clear_timer_fn=self.clear_timer_fn,
             )
         if not isinstance(travel_res, dict) or not travel_res.get("ok"):
             return {
@@ -2079,13 +2327,21 @@ class ContractsProbe12Runner(object):
             "error": None if final_cons["ok"] else "; ".join(final_cons["errors"]),
         }
 
-    def run_all(self, *, include_corp_multidiv: bool = True) -> Dict[str, Any]:
+    def run_all(
+        self,
+        *,
+        include_corp_multidiv: bool = True,
+        setup_partner_corp: bool = False,
+    ) -> Dict[str, Any]:
         """Runs all Probe 12 phases in deterministic order and fails closed on the first violation."""
         results: Dict[str, Any] = {}
-        phases: List[Tuple[str, Callable[[], Dict[str, Any]]]] = [
+        phases: List[Tuple[str, Callable[[], Dict[str, Any]]]] = []
+        if include_corp_multidiv and setup_partner_corp:
+            phases.append(("setup_partner_corp_divisions", self.setup_partner_corp_divisions))
+        phases.extend([
             ("private_item_exchange", self.run_private_item_exchange),
             ("public_auction", self.run_public_auction_buyout),
-        ]
+        ])
         if include_corp_multidiv:
             phases.append(("corp_multidiv_auction_eco109", self.run_corp_multidiv_auction_eco109))
         phases.append(("courier_1jump", self.run_courier_1jump))
@@ -2579,6 +2835,7 @@ def run_probe_12(
     *,
     spec: Optional[Dict[str, Any]] = None,
     include_corp_multidiv: bool = True,
+    setup_partner_corp: bool = False,
     clear_timer_fn: Optional[Callable[[int], None]] = None,
     allow_gm_courier_travel: Optional[bool] = None,
     courier_travel_fn: Optional[Callable[[pd.PartnerDriver, int, int], Dict[str, Any]]] = None,
@@ -2592,7 +2849,10 @@ def run_probe_12(
         allow_gm_courier_travel=allow_gm_courier_travel,
         courier_travel_fn=courier_travel_fn,
     )
-    return runner.run_all(include_corp_multidiv=include_corp_multidiv)
+    return runner.run_all(
+        include_corp_multidiv=include_corp_multidiv,
+        setup_partner_corp=setup_partner_corp,
+    )
 
 
 def run_probe_13(
@@ -2624,6 +2884,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--validate-only",
+        "--validate-specs-only",
+        dest="validate_only",
         action="store_true",
         help="Load and statically validate the declarative probe JSON specs.",
     )
