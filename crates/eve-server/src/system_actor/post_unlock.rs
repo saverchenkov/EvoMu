@@ -267,6 +267,7 @@ pub(crate) struct PostUnlockOps {
     pub item_qty_deltas: Vec<(ItemId, i32)>,
     pub crystal_dmg_deltas: Vec<(ItemId, f64)>,
     pub overheat_dmg_deltas: Vec<(ItemId, f64, bool)>,
+    pub reloaded_charge_deltas: Vec<(BallId, ItemId, TypeId, i32)>,
     pub(in crate::system_actor) worker_ewar_sync: Option<WorkerEwarSyncOp>,
 }
 
@@ -289,6 +290,13 @@ impl PostUnlockActorShadows {
         {
             self.pending_overheat_dmg_deltas.pop_front();
         }
+        while self
+            .pending_reloaded_charge_deltas
+            .front()
+            .is_some_and(|&(seq, _, _, _, _)| seq <= done_seq)
+        {
+            self.pending_reloaded_charge_deltas.pop_front();
+        }
     }
 
     pub(in crate::system_actor) fn build_pending_overheat_dmg(&self) -> HashMap<i64, (f64, bool)> {
@@ -297,6 +305,16 @@ impl PostUnlockActorShadows {
             let entry = out.entry(id).or_insert((0.0, false));
             entry.0 += dd;
             entry.1 |= burned;
+        }
+        out
+    }
+
+    pub(in crate::system_actor) fn build_pending_reloaded_charges(
+        &self,
+    ) -> HashMap<(BallId, ItemId, TypeId), i32> {
+        let mut out: HashMap<(BallId, ItemId, TypeId), i32> = HashMap::new();
+        for &(_, ship_id, mod_id, ammo_tid, dq) in &self.pending_reloaded_charge_deltas {
+            *out.entry((ship_id, mod_id, ammo_tid)).or_insert(0) += dq;
         }
         out
     }
@@ -617,6 +635,82 @@ pub(crate) fn collect_nanite_repair_tick(
     NaniteTickCollect::Applied { halted_for_paste, effective_progress }
 }
 
+enum ResolvedSlotCharge {
+    Real { item_id: ItemId, qty: i32, dmg: f64 },
+    VirtualReloaded { ammo_type_id: TypeId, qty: i32 },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_slot_charge_for_module(
+    snap: &eve_db::WorldStateSnapshot,
+    ship_id: BallId,
+    module_id: ItemId,
+    module_flag: InventoryFlag,
+    ammo_type_id: Option<TypeId>,
+    virtual_item_deltas: &HashMap<ItemId, i32>,
+    local_qty: &HashMap<ItemId, i32>,
+    virtual_crystal_dmg_deltas: &HashMap<ItemId, f64>,
+    local_dmg: &HashMap<ItemId, f64>,
+    virtual_reloaded_charges: &HashMap<(BallId, ItemId, TypeId), i32>,
+    local_reloaded: &HashMap<(BallId, ItemId, TypeId), i32>,
+    local_neg_consumed: &mut HashMap<(BallId, ItemId, TypeId), i32>,
+) -> Option<ResolvedSlotCharge> {
+    for i in snap.items.values() {
+        if i.location_id != ship_id
+            || i.flag != module_flag
+            || i.item_id == module_id
+            || (ammo_type_id.is_some() && Some(i.type_id) != ammo_type_id)
+        {
+            continue;
+        }
+        let base_q = i.quantity
+            + virtual_item_deltas.get(&i.item_id).copied().unwrap_or(0)
+            + local_qty.get(&i.item_id).copied().unwrap_or(0);
+        if base_q <= 0 {
+            continue;
+        }
+        let key = (ship_id, module_id, i.type_id);
+        // Negative `virtual_reloaded_charges` means a prior reload already committed to `snap`
+        // while a subsequent consume is still pending in-flight (`pending_reloaded_charge_deltas`).
+        let v_neg = (-virtual_reloaded_charges.get(&key).copied().unwrap_or(0)).max(0);
+        let neg_used = local_neg_consumed.get(&key).copied().unwrap_or(0);
+        let neg_rem = (v_neg - neg_used).max(0);
+        if base_q <= neg_rem {
+            *local_neg_consumed.entry(key).or_insert(0) += base_q;
+            continue;
+        }
+        if neg_rem > 0 {
+            *local_neg_consumed.entry(key).or_insert(0) += neg_rem;
+        }
+        let orig_dmg = i.dynamic_attributes.get(&attr_ids::DAMAGE).copied().unwrap_or(0.0);
+        let dmg = (orig_dmg
+            + virtual_crystal_dmg_deltas.get(&i.item_id).copied().unwrap_or(0.0)
+            + local_dmg.get(&i.item_id).copied().unwrap_or(0.0))
+        .max(0.0);
+        return Some(ResolvedSlotCharge::Real {
+            item_id: i.item_id,
+            qty: base_q - neg_rem,
+            dmg,
+        });
+    }
+    virtual_reloaded_charges
+        .iter()
+        .filter(|(&(s_id, m_id, a_tid), _)| {
+            s_id == ship_id
+                && m_id == module_id
+                && (ammo_type_id.is_none() || Some(a_tid) == ammo_type_id)
+        })
+        .min_by_key(|((_, _, a_tid), _)| *a_tid)
+        .and_then(|(&(s_id, m_id, a_tid), &v_qty)| {
+            let eff_q = v_qty + local_reloaded.get(&(s_id, m_id, a_tid)).copied().unwrap_or(0);
+            (eff_q > 0).then_some(ResolvedSlotCharge::VirtualReloaded {
+                ammo_type_id: a_tid,
+                qty: eff_q,
+            })
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_launcher_consume(
     snap: &eve_db::WorldStateSnapshot,
     eff_char_id: Option<CharacterId>,
@@ -624,33 +718,61 @@ pub(crate) fn collect_launcher_consume(
     launchers: &[ItemId],
     ammo_type_id: Option<TypeId>,
     virtual_item_deltas: &mut HashMap<ItemId, i32>,
+    virtual_reloaded_charges: &mut HashMap<(BallId, ItemId, TypeId), i32>,
     post_unlock: &mut PostUnlockOps,
 ) -> bool {
-    let Some(chosen) = (|| -> Option<Vec<ItemId>> {
+    enum LauncherChargeSource {
+        Real(ItemId),
+        VirtualReloaded(ItemId, TypeId),
+    }
+
+    let Some(chosen) = (|| -> Option<Vec<LauncherChargeSource>> {
         let mut local_used: HashMap<ItemId, i32> = HashMap::new();
+        let mut local_reloaded: HashMap<(BallId, ItemId, TypeId), i32> = HashMap::new();
+        let mut local_neg_consumed: HashMap<(BallId, ItemId, TypeId), i32> = HashMap::new();
+        let empty_dmg: HashMap<ItemId, f64> = HashMap::new();
         let mut chosen = Vec::with_capacity(launchers.len());
         for &lid in launchers {
             let l_flag = snap.items.get(&lid).map(|i| i.flag)?;
-            let cid = snap.items.values()
-                .filter_map(|i| {
-                    let q = i.quantity
-                        + virtual_item_deltas.get(&i.item_id).copied().unwrap_or(0)
-                        - local_used.get(&i.item_id).copied().unwrap_or(0);
-                    (i.location_id == ship_id && i.flag == l_flag && i.item_id != lid
-                        && (ammo_type_id.is_none() || Some(i.type_id) == ammo_type_id) && q > 0)
-                        .then_some(i.item_id)
-                })
-                .next()?;
-            *local_used.entry(cid).or_insert(0) += 1;
-            chosen.push(cid);
+            match resolve_slot_charge_for_module(
+                snap,
+                ship_id,
+                lid,
+                l_flag,
+                ammo_type_id,
+                virtual_item_deltas,
+                &local_used,
+                &empty_dmg,
+                &empty_dmg,
+                virtual_reloaded_charges,
+                &local_reloaded,
+                &mut local_neg_consumed,
+            )? {
+                ResolvedSlotCharge::Real { item_id: cid, .. } => {
+                    *local_used.entry(cid).or_insert(0) -= 1;
+                    chosen.push(LauncherChargeSource::Real(cid));
+                }
+                ResolvedSlotCharge::VirtualReloaded { ammo_type_id: a_tid, .. } => {
+                    *local_reloaded.entry((ship_id, lid, a_tid)).or_insert(0) -= 1;
+                    chosen.push(LauncherChargeSource::VirtualReloaded(lid, a_tid));
+                }
+            }
         }
         Some(chosen)
     })() else {
         return false;
     };
-    for cid in chosen {
-        *virtual_item_deltas.entry(cid).or_insert(0) -= 1;
-        post_unlock.item_qty_deltas.push((cid, -1));
+    for src in chosen {
+        match src {
+            LauncherChargeSource::Real(cid) => {
+                *virtual_item_deltas.entry(cid).or_insert(0) -= 1;
+                post_unlock.item_qty_deltas.push((cid, -1));
+            }
+            LauncherChargeSource::VirtualReloaded(lid, a_tid) => {
+                *virtual_reloaded_charges.entry((ship_id, lid, a_tid)).or_insert(0) -= 1;
+                post_unlock.reloaded_charge_deltas.push((ship_id, lid, a_tid, -1));
+            }
+        }
     }
     post_unlock.push(PostUnlockIntent::MissileLauncherConsume(LauncherConsumeDbOp {
         char_id: eff_char_id, ship_id, launchers: launchers.to_vec(), ammo_type_id,
@@ -674,6 +796,7 @@ pub(crate) fn collect_cycle_ammo_step(
     pending_cycle_actions: &mut Vec<PendingCycleAction>,
     virtual_item_deltas: &mut HashMap<ItemId, i32>,
     virtual_crystal_dmg_deltas: &mut HashMap<ItemId, f64>,
+    virtual_reloaded_charges: &mut HashMap<(BallId, ItemId, TypeId), i32>,
     post_unlock: &mut PostUnlockOps,
 ) -> (bool, bool, f64) {
     let ammo_is_non_volatile_crystal = cycle.ammo_type_id
@@ -689,18 +812,22 @@ pub(crate) fn collect_cycle_ammo_step(
     let pre_consumed_mode = cycle.crystal_volatility_chance < 0.0;
     let consume_pre_round_for_next_cycle = pre_consumed_mode && cycle.repeat > 0 && !burned_out && !target_destroyed_in_cycle;
 
-    enum TurretSim { Delta { cid: ItemId, dq: i32, dd: f64 }, Empty, NoOp }
+    enum TurretSim {
+        Delta { cid: ItemId, dq: i32, dd: f64 },
+        VirtualReloadedDelta { ship_id: BallId, turret_id: ItemId, ammo_type_id: TypeId, dq: i32 },
+        Empty,
+        NoOp,
+    }
 
     let (crystal_shattered_empty, turret_sims, cargo_opt) = {
         let mut shattered = false;
         let mut sims = Vec::with_capacity(cycle.linked_turrets.len());
         let mut local_qty: HashMap<ItemId, i32> = HashMap::new();
         let mut local_dmg: HashMap<ItemId, f64> = HashMap::new();
+        let mut local_reloaded: HashMap<(BallId, ItemId, TypeId), i32> = HashMap::new();
+        let mut local_neg_consumed: HashMap<(BallId, ItemId, TypeId), i32> = HashMap::new();
         let cur_q = |id: ItemId, orig: i32, lq: &HashMap<ItemId, i32>| -> i32 {
             orig + virtual_item_deltas.get(&id).copied().unwrap_or(0) + lq.get(&id).copied().unwrap_or(0)
-        };
-        let cur_d = |id: ItemId, orig: f64, ld: &HashMap<ItemId, f64>| -> f64 {
-            (orig + virtual_crystal_dmg_deltas.get(&id).copied().unwrap_or(0.0) + ld.get(&id).copied().unwrap_or(0.0)).max(0.0)
         };
 
         for &turret_id in &cycle.linked_turrets {
@@ -708,44 +835,73 @@ pub(crate) fn collect_cycle_ammo_step(
                 sims.push(TurretSim::NoOp);
                 continue;
             };
-            let charge_opt = snap.items.values()
-                .find(|i| i.location_id == cycle.ship_id && i.flag == t_flag && i.item_id != turret_id
-                    && (cycle.ammo_type_id.is_none() || Some(i.type_id) == cycle.ammo_type_id)
-                    && cur_q(i.item_id, i.quantity, &local_qty) > 0)
-                .map(|i| (i.item_id, cur_q(i.item_id, i.quantity, &local_qty),
-                    cur_d(i.item_id, i.dynamic_attributes.get(&attr_ids::DAMAGE).copied().unwrap_or(0.0), &local_dmg)));
-            if let Some((cid, qty, dmg)) = charge_opt {
-                if cycle.crystal_volatility_chance > 0.0 && cycle.crystal_volatility_damage > 0.0 {
-                    let next_dmg = dmg + cycle.crystal_volatility_damage;
-                    if next_dmg >= 1.0 - 1e-6 {
-                        *local_qty.entry(cid).or_insert(0) -= 1;
-                        if qty > 1 {
-                            *local_dmg.entry(cid).or_insert(0.0) -= dmg;
-                            sims.push(TurretSim::Delta { cid, dq: -1, dd: -dmg });
+            match resolve_slot_charge_for_module(
+                snap,
+                cycle.ship_id,
+                turret_id,
+                t_flag,
+                cycle.ammo_type_id,
+                virtual_item_deltas,
+                &local_qty,
+                virtual_crystal_dmg_deltas,
+                &local_dmg,
+                virtual_reloaded_charges,
+                &local_reloaded,
+                &mut local_neg_consumed,
+            ) {
+                Some(ResolvedSlotCharge::Real { item_id: cid, qty, dmg }) => {
+                    if cycle.crystal_volatility_chance > 0.0 && cycle.crystal_volatility_damage > 0.0 {
+                        let next_dmg = dmg + cycle.crystal_volatility_damage;
+                        if next_dmg >= 1.0 - 1e-6 {
+                            *local_qty.entry(cid).or_insert(0) -= 1;
+                            if qty > 1 {
+                                *local_dmg.entry(cid).or_insert(0.0) -= dmg;
+                                sims.push(TurretSim::Delta { cid, dq: -1, dd: -dmg });
+                            } else {
+                                shattered = true;
+                                sims.push(TurretSim::Delta { cid, dq: -1, dd: 0.0 });
+                            }
                         } else {
-                            shattered = true;
-                            sims.push(TurretSim::Delta { cid, dq: -1, dd: 0.0 });
+                            *local_dmg.entry(cid).or_insert(0.0) += cycle.crystal_volatility_damage;
+                            sims.push(TurretSim::Delta { cid, dq: 0, dd: cycle.crystal_volatility_damage });
                         }
-                    } else {
-                        *local_dmg.entry(cid).or_insert(0.0) += cycle.crystal_volatility_damage;
-                        sims.push(TurretSim::Delta { cid, dq: 0, dd: cycle.crystal_volatility_damage });
-                    }
-                } else if cycle.crystal_volatility_damage >= 0.0 {
-                    if !pre_consumed_mode || consume_pre_round_for_next_cycle {
-                        *local_qty.entry(cid).or_insert(0) -= 1;
-                        if !pre_consumed_mode && qty <= 1 { shattered = true; }
-                        sims.push(TurretSim::Delta { cid, dq: -1, dd: 0.0 });
+                    } else if cycle.crystal_volatility_damage >= 0.0 {
+                        if !pre_consumed_mode || consume_pre_round_for_next_cycle {
+                            *local_qty.entry(cid).or_insert(0) -= 1;
+                            if !pre_consumed_mode && qty <= 1 { shattered = true; }
+                            sims.push(TurretSim::Delta { cid, dq: -1, dd: 0.0 });
+                        } else {
+                            sims.push(TurretSim::NoOp);
+                        }
                     } else {
                         sims.push(TurretSim::NoOp);
                     }
-                } else {
+                }
+                Some(ResolvedSlotCharge::VirtualReloaded { ammo_type_id: a_tid, qty }) => {
+                    if cycle.crystal_volatility_damage >= 0.0
+                        && (!pre_consumed_mode || consume_pre_round_for_next_cycle)
+                    {
+                        *local_reloaded.entry((cycle.ship_id, turret_id, a_tid)).or_insert(0) -= 1;
+                        if !pre_consumed_mode && qty <= 1 { shattered = true; }
+                        sims.push(TurretSim::VirtualReloadedDelta {
+                            ship_id: cycle.ship_id,
+                            turret_id,
+                            ammo_type_id: a_tid,
+                            dq: -1,
+                        });
+                    } else {
+                        sims.push(TurretSim::NoOp);
+                    }
+                }
+                None if cycle.ammo_type_id.or(cycle.missile_charge_type_id).is_some()
+                    && cycle.damage_vector.total() > 0.0 =>
+                {
+                    shattered = true;
+                    sims.push(TurretSim::Empty);
+                }
+                None => {
                     sims.push(TurretSim::NoOp);
                 }
-            } else if cycle.ammo_type_id.or(cycle.missile_charge_type_id).is_some() && cycle.damage_vector.total() > 0.0 {
-                shattered = true;
-                sims.push(TurretSim::Empty);
-            } else {
-                sims.push(TurretSim::NoOp);
             }
         }
 
@@ -780,6 +936,13 @@ pub(crate) fn collect_cycle_ammo_step(
                 if dd != 0.0 {
                     *virtual_crystal_dmg_deltas.entry(cid).or_insert(0.0) += dd;
                     post_unlock.crystal_dmg_deltas.push((cid, dd));
+                }
+            }
+            TurretSim::VirtualReloadedDelta { ship_id, turret_id, ammo_type_id, dq } => {
+                any_turret_change = true;
+                if dq != 0 {
+                    *virtual_reloaded_charges.entry((ship_id, turret_id, ammo_type_id)).or_insert(0) += dq;
+                    post_unlock.reloaded_charge_deltas.push((ship_id, turret_id, ammo_type_id, dq));
                 }
             }
             TurretSim::Empty => any_turret_change = true,
@@ -830,6 +993,10 @@ pub(crate) fn collect_cycle_ammo_step(
                             min_wall_until_unix: now_unix.saturating_add(reload_sim_secs.ceil().max(1.0) as u64),
                             tidi_stretched: tidi_factor < 0.995,
                         });
+                    }
+                    if snap.items.contains_key(&tid) {
+                        *virtual_reloaded_charges.entry((cycle.ship_id, tid, ammo_tid)).or_insert(0) += actual_per_mod;
+                        post_unlock.reloaded_charge_deltas.push((cycle.ship_id, tid, ammo_tid, actual_per_mod));
                     }
                 }
                 if cycle.weapon_is_guided_missile && cycle.repeat > 0 && !burned_out && !target_destroyed_in_cycle {
@@ -1797,11 +1964,21 @@ pub(in crate::system_actor) fn begin_tick_charge_reservations(
     (tick_snap_opt, qty, dmg)
 }
 
-fn push_pending_deltas(actor_st: &mut SystemActorState, work_seq: u64, qty_deltas: Vec<(ItemId, i32)>, dmg_deltas: Vec<(ItemId, f64)>, overheat_deltas: Vec<(ItemId, f64, bool)>) {
+fn push_pending_deltas(
+    actor_st: &mut SystemActorState,
+    work_seq: u64,
+    qty_deltas: Vec<(ItemId, i32)>,
+    dmg_deltas: Vec<(ItemId, f64)>,
+    overheat_deltas: Vec<(ItemId, f64, bool)>,
+    reloaded_deltas: Vec<(BallId, ItemId, TypeId, i32)>,
+) {
     for (id, dq) in qty_deltas { actor_st.pending_item_qty_deltas.push_back((work_seq, id, dq)); }
     for (id, dd) in dmg_deltas { actor_st.pending_crystal_dmg_deltas.push_back((work_seq, id, dd)); }
     for (id, dd, burned) in overheat_deltas {
         actor_st.post_unlock_shadows.pending_overheat_dmg_deltas.push_back((work_seq, id, dd, burned));
+    }
+    for (ship_id, mod_id, ammo_tid, dq) in reloaded_deltas {
+        actor_st.post_unlock_shadows.pending_reloaded_charge_deltas.push_back((work_seq, ship_id, mod_id, ammo_tid, dq));
     }
 }
 
@@ -1819,17 +1996,18 @@ pub(in crate::system_actor) fn enqueue_actor_cmd_post_unlock_ops(
     let qty_deltas = std::mem::take(&mut ops.item_qty_deltas);
     let dmg_deltas = std::mem::take(&mut ops.crystal_dmg_deltas);
     let overheat_deltas = std::mem::take(&mut ops.overheat_dmg_deltas);
+    let reloaded_deltas = std::mem::take(&mut ops.reloaded_charge_deltas);
     let item = PostUnlockWorkItem {
         db_opt: actor_st.db_opt.clone(), sde_opt: actor_st.sde_opt.clone(),
         ops, replies: Vec::new(), in_flight_guard: None, work_seq,
     };
     match send_post_unlock_item(tx, in_flight, item) {
         Ok(()) => {
-            push_pending_deltas(actor_st, work_seq, qty_deltas, dmg_deltas, overheat_deltas);
+            push_pending_deltas(actor_st, work_seq, qty_deltas, dmg_deltas, overheat_deltas, reloaded_deltas);
             None
         }
         Err(unsent) if allow_direct_fallback => {
-            push_pending_deltas(actor_st, work_seq, qty_deltas, dmg_deltas, overheat_deltas);
+            push_pending_deltas(actor_st, work_seq, qty_deltas, dmg_deltas, overheat_deltas, reloaded_deltas);
             Some(unsent)
         }
         Err(unsent) => {
@@ -1916,11 +2094,12 @@ pub(in crate::system_actor) fn enqueue_tick_post_unlock_or_barrier_under_locks(
     let qty_deltas = std::mem::take(&mut ops.item_qty_deltas);
     let dmg_deltas = std::mem::take(&mut ops.crystal_dmg_deltas);
     let overheat_deltas = std::mem::take(&mut ops.overheat_dmg_deltas);
+    let reloaded_deltas = std::mem::take(&mut ops.reloaded_charge_deltas);
     let (queued, ticket) = enqueue_work_ticket_with_seq(
         handle, actor_st.db_opt.as_ref(), actor_st.sde_opt.as_ref(), ops, caller_can_wait, work_seq,
     );
     if queued {
-        push_pending_deltas(actor_st, work_seq, qty_deltas, dmg_deltas, overheat_deltas);
+        push_pending_deltas(actor_st, work_seq, qty_deltas, dmg_deltas, overheat_deltas, reloaded_deltas);
     }
     ticket
 }
@@ -2577,6 +2756,7 @@ fn is_batch_barrier_cmd(cmd: &SystemCommand) -> bool {
             | SystemCommand::TryStepManual { .. }
             | SystemCommand::StepFullTick { .. }
             | SystemCommand::FireWeaponCycleVolley { .. }
+            | SystemCommand::FastForwardClock { .. }
             | SystemCommand::FlushConditionCheckpoint { .. }
             | SystemCommand::FlushWeaponEffectsCheckpoint { .. }
             | SystemCommand::FlushDirtyConditionCheckpointSync { .. }

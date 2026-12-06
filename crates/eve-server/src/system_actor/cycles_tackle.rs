@@ -2221,6 +2221,9 @@ pub(in crate::system_actor) struct TickChargeReservations {
     pub tick_snap_opt: Option<Arc<eve_db::WorldStateSnapshot>>,
     pub virtual_item_deltas: HashMap<i64, i32>,
     pub virtual_crystal_dmg_deltas: HashMap<i64, f64>,
+    pub virtual_reloaded_charges: HashMap<(BallId, ItemId, eve_sde::TypeId), i32>,
+    pub virtual_overheat_dmg: HashMap<i64, (f64, bool)>,
+    pub virtual_paste_used: HashMap<BallId, i32>,
 }
 
 impl TickChargeReservations {
@@ -2235,10 +2238,15 @@ impl TickChargeReservations {
                 actor_st,
                 completed_seq,
             );
+        let virtual_reloaded_charges = actor_st.post_unlock_shadows.build_pending_reloaded_charges();
+        let virtual_overheat_dmg = actor_st.post_unlock_shadows.build_pending_overheat_dmg();
         Self {
             tick_snap_opt,
             virtual_item_deltas,
             virtual_crystal_dmg_deltas,
+            virtual_reloaded_charges,
+            virtual_overheat_dmg,
+            virtual_paste_used: HashMap::new(),
         }
     }
 
@@ -2246,12 +2254,25 @@ impl TickChargeReservations {
         &mut self,
         qty_deltas: &[(i64, i32)],
         crystal_dmg_deltas: &[(i64, f64)],
+        reloaded_charge_deltas: &[(BallId, ItemId, eve_sde::TypeId, i32)],
+        overheat_dmg_deltas: &[(i64, f64, bool)],
     ) {
         for &(id, dq) in qty_deltas {
             *self.virtual_item_deltas.entry(id).or_insert(0) += dq;
         }
         for &(id, dd) in crystal_dmg_deltas {
             *self.virtual_crystal_dmg_deltas.entry(id).or_insert(0.0) += dd;
+        }
+        for &(ship_id, mod_id, ammo_tid, dq) in reloaded_charge_deltas {
+            *self
+                .virtual_reloaded_charges
+                .entry((ship_id, mod_id, ammo_tid))
+                .or_insert(0) += dq;
+        }
+        for &(id, dd, burned) in overheat_dmg_deltas {
+            let entry = self.virtual_overheat_dmg.entry(id).or_insert((0.0, false));
+            entry.0 += dd;
+            entry.1 |= burned;
         }
     }
 }
@@ -2374,6 +2395,8 @@ pub(in crate::system_actor) fn step_actor_combat_and_cycles_tick_collecting(
     );
     let qty_start = exec_ctx.post_unlock_ops.item_qty_deltas.len();
     let dmg_start = exec_ctx.post_unlock_ops.crystal_dmg_deltas.len();
+    let reloaded_start = exec_ctx.post_unlock_ops.reloaded_charge_deltas.len();
+    let heat_start = exec_ctx.post_unlock_ops.overheat_dmg_deltas.len();
     let mut destroyed_balls = cycles::step_cycles_with_reservations_collecting(
         exec_ctx.solar_system_id,
         exec_ctx.ballpark,
@@ -2402,12 +2425,17 @@ pub(in crate::system_actor) fn step_actor_combat_and_cycles_tick_collecting(
         reservations.tick_snap_opt.clone(),
         reservations.virtual_item_deltas.clone(),
         reservations.virtual_crystal_dmg_deltas.clone(),
+        reservations.virtual_reloaded_charges.clone(),
+        reservations.virtual_overheat_dmg.clone(),
+        &mut reservations.virtual_paste_used,
         Some((&mut exec_ctx.actor_st.post_unlock_shadows, next_pu_seq)),
         exec_ctx.post_unlock_ops,
     );
     reservations.apply_new_post_unlock_deltas(
         &exec_ctx.post_unlock_ops.item_qty_deltas[qty_start..],
         &exec_ctx.post_unlock_ops.crystal_dmg_deltas[dmg_start..],
+        &exec_ctx.post_unlock_ops.reloaded_charge_deltas[reloaded_start..],
+        &exec_ctx.post_unlock_ops.overheat_dmg_deltas[heat_start..],
     );
     destroyed_balls.extend(missile_destroyed);
     missiles::flush_pending_missile_launches(

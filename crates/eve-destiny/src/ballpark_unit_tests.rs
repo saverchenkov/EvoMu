@@ -2022,5 +2022,99 @@ fn same_step_undrained_goto_keeps_first_owner_echo_while_observers_coalesce_late
     assert_eq!(peer_dirs, vec![[0.0, 0.0, 1.0]]);
 }
 
+#[test]
+fn restore_current_tick_and_rebase_stamps_aligns_deferred_removes_fx_and_zarzakh() {
+    let mut bp = Ballpark::new(30_100_000);
+    bp.current_tick = 100;
+    let obs_id = 101_i64;
+    let missile_id = 9_950_000_001_i64;
+    bp.add_ball(make_ship(obs_id, DVec3::ZERO));
+    let _ = bp.drain_observer_events(obs_id);
+
+    // Step to tick 101 and spawn a missile (queues AddBalls2 in undrained observer_events).
+    bp.step(1.0);
+    assert_eq!(bp.current_tick, 101);
+    bp.spawn_balls_batched(vec![(
+        make_ship(missile_id, DVec3::new(500.0, 0.0, 0.0)),
+        CombatState::default(),
+        None,
+    )]);
+
+    // Step to tick 102 and remove the missile (defers RemoveBalls behind undrained AddBalls2).
+    bp.step(1.0);
+    assert_eq!(bp.current_tick, 102);
+    bp.remove_balls_batch(&[missile_id]);
+    assert_eq!(bp.scheduled_observer_events.len(), 1);
+    assert_eq!(bp.scheduled_observer_events[0].0, 103);
+
+    // Advance through tick 105 while recording acquisition, FX metadata, warp-accel entry, and Zarzakh timers.
+    bp.step(1.0);
+    bp.step(1.0);
+    bp.add_ball(make_ship(103, DVec3::new(1_000.0, 0.0, 0.0)));
+    assert_eq!(bp.last_acquired_tick_by_ball.get(&103).copied(), Some(104));
+    bp.pending_pruned_fx_meta.insert(
+        (obs_id, Some(50_001), "effects.MissileDeployment".to_string()),
+        (
+            104,
+            SpecialFxWireMeta {
+                module_type_id: Some(2_410),
+                target_id: Some(202),
+                other_type_id: Some(209),
+                is_offensive: true,
+                duration_ms: Some(2_000.0),
+                repeat: Some(1),
+            },
+        ),
+    );
+    bp.warp_accel_entered_tick.insert(obs_id, 104);
+    bp.zarzakh_tracking.insert(
+        obs_id,
+        crate::ZarzakhExposureState {
+            next_damage_tick: 112,
+            ticks_applied: 2,
+            last_seen_tick: 104,
+            ui_state: 2,
+        },
+    );
+    bp.step(1.0);
+    assert_eq!(bp.current_tick, 105);
+
+    let delta = bp.restore_current_tick_and_rebase_stamps(100);
+    assert_eq!(delta, 5);
+    assert_eq!(bp.current_tick, 100);
+    assert_eq!(bp.scheduled_observer_events[0].0, 101);
+    assert_eq!(bp.last_acquired_tick_by_ball.get(&103).copied(), Some(99));
+    assert_eq!(
+        bp.pending_pruned_fx_meta
+            .get(&(obs_id, Some(50_001), "effects.MissileDeployment".to_string()))
+            .map(|(t, _)| *t),
+        Some(99)
+    );
+    let zz = bp.zarzakh_tracking.get(&obs_id).copied().unwrap();
+    assert_eq!(zz.last_seen_tick, 100);
+    assert_eq!(zz.next_damage_tick, 108);
+    assert_eq!(zz.ticks_applied, 2);
+    assert_eq!(zz.ui_state, 2);
+
+    // Simulate fast-forward broadcast drain at initial_tick = 100 (records AddBalls2 stamp = 100).
+    let ff_obs = bp.drain_observer_events(obs_id);
+    assert!(ff_obs
+        .iter()
+        .any(|e| matches!(e, DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == missile_id))));
+
+    // Very next 1 Hz tick (current_tick = 101) must flush the deferred RemoveBalls immediately.
+    bp.step(1.0);
+    assert_eq!(bp.current_tick, 101);
+    let next_obs = bp.drain_observer_events(obs_id);
+    assert!(
+        next_obs.iter().any(|e| matches!(
+            e,
+            DestinyEvent::RemoveBalls { ball_ids } if ball_ids == &vec![missile_id]
+        )),
+        "rebased RemoveBalls must flush on the immediately following 1 Hz tick: {next_obs:?}"
+    );
+}
+
+
 
 

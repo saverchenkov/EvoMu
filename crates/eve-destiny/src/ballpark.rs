@@ -1198,6 +1198,53 @@ impl Ballpark {
         }
     }
 
+    /// Restores `self.current_tick` to `initial_tick` after a fast-forward simulation burst and
+    /// rebases internal absolute-tick stamps by `final_tick.saturating_sub(initial_tick)` so
+    /// deferred observer removes, FX metadata, acquisition tracking, warp-entry tolerance, and
+    /// Zarzakh exposure timers stay aligned with `initial_tick`.
+    pub fn restore_current_tick_and_rebase_stamps(&mut self, initial_tick: u64) -> u64 {
+        let final_tick = self.current_tick;
+        self.current_tick = initial_tick;
+        let delta = final_tick.saturating_sub(initial_tick);
+        if delta == 0 {
+            return 0;
+        }
+        for add_map in self.observer_last_add_tick.values_mut() {
+            for tick in add_map.values_mut() {
+                *tick = tick.saturating_sub(delta);
+            }
+        }
+        for (deliver_tick, _, _) in &mut self.scheduled_observer_events {
+            *deliver_tick = deliver_tick.saturating_sub(delta);
+        }
+        for tick in self.last_acquired_tick_by_ball.values_mut() {
+            *tick = tick.saturating_sub(delta);
+        }
+        for (emit_tick, _) in self.pending_pruned_fx_meta.values_mut() {
+            *emit_tick = emit_tick.saturating_sub(delta);
+        }
+        for entered in self.warp_accel_entered_tick.values_mut() {
+            *entered = entered.saturating_sub(delta);
+        }
+        for ms in self.mushroom_states.values_mut() {
+            ms.effect_stamp = ms.effect_stamp.saturating_sub(delta);
+        }
+        for ts in self.troll_states.values_mut() {
+            ts.effect_stamp = ts.effect_stamp.saturating_sub(delta);
+        }
+        for fs in self.formation_states.values_mut() {
+            fs.effect_stamp = fs.effect_stamp.saturating_sub(delta);
+        }
+        for entry in self.zarzakh_tracking.values_mut() {
+            if entry.last_seen_tick > initial_tick {
+                let shift = entry.last_seen_tick - initial_tick;
+                entry.last_seen_tick = initial_tick;
+                entry.next_damage_tick = entry.next_damage_tick.saturating_sub(shift);
+            }
+        }
+        delta
+    }
+
     /// Spawns multiple dynamic balls in a single tick, emitting one batched `AddBalls2` event
     /// per grid and one `AddBalls2` event into `pending_events`.
     pub fn spawn_balls_batched(

@@ -1580,33 +1580,34 @@ impl SystemHandle {
     }
 
     pub async fn fast_forward_clock(&self, ship_id: BallId, secs: u64) -> Result<(), String> {
-        let pre_sim_elapsed = f64::from_bits(
-            self.sim_elapsed_secs_bits
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
         let (tx, rx) = oneshot::channel();
-        self.send_actor_cmd(SystemCommand::FastForwardClock { ship_id, secs, reply: tx })
+        self.send_actor_cmd(SystemCommand::FastForwardClock {
+            ship_id,
+            secs,
+            reply: tx,
+        })
+        .await
+        .map_err(|_| "Solar system actor stopped".to_string())?;
+        let ff_out = rx
             .await
-            .map_err(|_| "Solar system actor stopped".to_string())?;
-        rx.await.map_err(|_| "Solar system reply dropped".to_string())?;
-        let post_sim_elapsed = f64::from_bits(
-            self.sim_elapsed_secs_bits
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
-        let stepped_dt = if post_sim_elapsed > pre_sim_elapsed {
-            post_sim_elapsed - pre_sim_elapsed
-        } else {
-            0.0
-        };
-        let (destroyed, lease) = self.pending_destroyed_balls.checkout_for_step();
-        if !destroyed.is_empty() || stepped_dt > 0.0 {
+            .map_err(|_| "Solar system reply dropped".to_string())?;
+        if !ff_out.destroyed_balls.is_empty()
+            || ff_out.has_post_unlock_work
+            || ff_out.stepped_dt > 0.0
+            || self.has_in_flight_post_unlock()
+        {
+            let _ = self.wait_for_post_unlock_barrier().await;
+        }
+        if !ff_out.destroyed_balls.is_empty() || ff_out.stepped_dt > 0.0 {
             self.commit_destroyed_ball_hooks(
-                stepped_dt,
-                &destroyed,
-                lease.as_ref(),
-                stepped_dt > 0.0,
+                ff_out.stepped_dt,
+                &ff_out.destroyed_balls,
+                ff_out.destroyed_lease.as_ref(),
+                ff_out.stepped_dt > 0.0,
             )
             .await;
+        } else if let Some(lease) = ff_out.destroyed_lease.as_ref() {
+            lease.ack();
         }
         Ok(())
     }

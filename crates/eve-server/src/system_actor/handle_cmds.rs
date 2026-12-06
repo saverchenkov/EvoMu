@@ -893,6 +893,9 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         pending_cycle_actions, &mut destroyed, Some(&pending_destroyed), dt,
         Some((&mut post_unlock_shadows.depot_reinforced_until, next_pu_seq)), post_unlock_ops,
     );
+    let virtual_reloaded_charges = post_unlock_shadows.build_pending_reloaded_charges();
+    let virtual_overheat_dmg = post_unlock_shadows.build_pending_overheat_dmg();
+    let mut virtual_paste_used = HashMap::new();
     destroyed.extend(cycles::step_cycles_with_reservations_collecting(
         env.solar_system_id, bp, active_module_cycles, pending_anchoring_disruptors,
         active_nanite_repairs, ship_rack_heat, rah_incoming_damage, base_scramble_strengths,
@@ -901,6 +904,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         tactical, pending_cycle_actions, *sim_elapsed_secs, dt, env.tidi,
         Some(module_reload_sim_remaining), deact_hook_guard.as_ref(), Some(&pending_destroyed),
         tick_snap_opt, virtual_item_deltas, virtual_crystal_dmg_deltas,
+        virtual_reloaded_charges, virtual_overheat_dmg, &mut virtual_paste_used,
         Some((post_unlock_shadows, next_pu_seq)), post_unlock_ops,
     ));
     missiles::flush_pending_missile_launches(

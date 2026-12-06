@@ -1427,6 +1427,887 @@ async fn system_handle_fast_forward_clock_runs_target_lock_and_destruction_hooks
     );
 }
 
+#[tokio::test]
+async fn fast_forward_clock_rebases_guided_missile_timers_and_observer_remove_balls() {
+    use crate::system_actor::types::ActiveModuleCycle;
+    use eve_destiny::{DamageVector, SlimItemMeta};
+
+    let sys_id = 30_000_142u32;
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let ammo_type_id = sde
+        .types
+        .values()
+        .find(|t| t.category_id == 8 && t.group_id == 384)
+        .expect("light missile ammo in canonical SDE")
+        .type_id;
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let reg = SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db));
+    let handle = reg.get_or_spawn(sys_id);
+
+    let char_id = 90_000_001i64;
+    let ship_id = 10_001i64;
+    let observer_id = 10_002i64;
+    let target_id = 20_001i64;
+    let launcher_id = 50_001i64;
+
+    db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            launcher_id,
+            InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: 2_410,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            50_002,
+            InventoryItemRecord {
+                item_id: 50_002,
+                type_id: ammo_type_id,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 20,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(ship_id, DVec3::ZERO, MovementMode::Stop),
+        CombatState::default(),
+        SlimItemMeta {
+            char_id: Some(char_id),
+            ..Default::default()
+        },
+    );
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(observer_id, DVec3::new(100.0, 0.0, 0.0), MovementMode::Stop),
+        CombatState::default(),
+        SlimItemMeta::default(),
+    );
+    let mut tgt_cs = CombatState::default();
+    tgt_cs.shield_hp = 0.0;
+    tgt_cs.max_shield_hp = 100.0;
+    tgt_cs.shield_recharge_time_ms = 0.0;
+    tgt_cs.armor_hp = 0.0;
+    tgt_cs.max_armor_hp = 100.0;
+    tgt_cs.structure_hp = 500.0;
+    tgt_cs.max_structure_hp = 500.0;
+    tgt_cs.structure_resonance = [1.0; 4];
+    tgt_cs.signature_radius = 100.0;
+    let mut tgt_ball = make_ship_ball(target_id, DVec3::new(5_000.0, 0.0, 0.0), MovementMode::Stop);
+    tgt_ball.max_velocity = 0.0;
+    tgt_ball.speed_fraction = 0.0;
+    handle.try_spawn_ball_with_meta(
+        tgt_ball,
+        tgt_cs,
+        SlimItemMeta::default(),
+    );
+
+    // Drain initial spawn events so initial_tick is clean.
+    let _ = handle.step_manual(1.0).await.unwrap();
+    let initial_tick = handle.query_current_tick().await.unwrap();
+
+    // Activate a guided missile launcher that fires at t=+1s (impacts by t=+3s) and queues a
+    // second missile launch on the final fast-forward step (t=+4s) so both deferred RemoveBalls
+    // for missile #1 and pending launch/deploy FX for missile #2 are exercised across rollback.
+    handle
+        .add_module_cycle(ActiveModuleCycle {
+            ship_id,
+            owner_char_id: Some(char_id),
+            module_id: launcher_id,
+            module_type_id: 2_410,
+            target_id: Some(target_id),
+            duration_s: 3.0,
+            elapsed_s: 2.0,
+            repeat: 1,
+            linked_turrets: vec![launcher_id],
+            weapon_is_guided_missile: true,
+            ammo_type_id: Some(ammo_type_id),
+            missile_charge_type_id: Some(ammo_type_id),
+            missile_max_velocity_ms: 20_000.0,
+            missile_flight_time_s: 5.0,
+            missile_ball_radius: 5.0,
+            crystal_volatility_chance: -1.0,
+            damage_vector: DamageVector {
+                em: 0.0,
+                thermal: 0.0,
+                kinetic: 75.0,
+                explosive: 0.0,
+            },
+            effect_name: "missileLaunching".to_string(),
+            max_effective_range_m: Some(50_000.0),
+            ..ActiveModuleCycle::default()
+        })
+        .await
+        .unwrap();
+
+    handle.fast_forward_clock(ship_id, 4).await.unwrap();
+    assert_eq!(handle.query_current_tick().await.unwrap(), initial_tick);
+
+    let hp_after_ff = handle.get_combat_state(target_id).await.unwrap().unwrap().structure_hp;
+    assert!(
+        (hp_after_ff - 425.0).abs() < 1e-6,
+        "first guided missile must impact during fast_forward_clock (expected 425.0 HP, got {hp_after_ff})"
+    );
+    let (queued_ticks, scheduled_ticks) = handle
+        .test_with_ballpark_and_state_mut_async(move |bp, st| {
+            let qt: Vec<u64> = st.pending_missile_launches.iter().map(|l| l.queued_tick).collect();
+            let sched: Vec<u64> = bp
+                .scheduled_observer_events
+                .iter()
+                .filter(|(_, obs, _)| *obs == observer_id)
+                .map(|(t, _, _)| *t)
+                .collect();
+            (qt, sched)
+        })
+        .await;
+    assert_eq!(
+        queued_ticks,
+        vec![initial_tick],
+        "pending missile launch queued on last fast-forward step must rebase to initial_tick"
+    );
+    assert_eq!(
+        scheduled_ticks,
+        vec![initial_tick + 1],
+        "deferred RemoveBalls for missile #1 must rebase to initial_tick + 1"
+    );
+
+    // Very next 1 Hz tick (initial_tick + 1) must deliver RemoveBalls for missile #1 and launch missile #2.
+    let bcast_1 = handle.step_manual(1.0).await.unwrap();
+    assert_eq!(bcast_1.tick, initial_tick + 1);
+    let obs_1 = bcast_1.observer_events.get(&observer_id).cloned().unwrap_or_default();
+    assert!(
+        obs_1.iter().any(|e| matches!(e, DestinyEvent::RemoveBalls { .. })),
+        "dead missile #1 RemoveBalls must flush on initial_tick + 1 instead of stalling 4 ticks: {obs_1:?}"
+    );
+    assert!(
+        obs_1.iter().any(|e| matches!(e, DestinyEvent::AddBalls2 { .. })),
+        "missile #2 must launch on initial_tick + 1: {obs_1:?}"
+    );
+
+    // Next 1 Hz tick (initial_tick + 2) must emit MissileDeployment FX and impact missile #2.
+    let bcast_2 = handle.step_manual(1.0).await.unwrap();
+    assert_eq!(bcast_2.tick, initial_tick + 2);
+    let obs_2 = bcast_2.observer_events.get(&observer_id).cloned().unwrap_or_default();
+    assert!(
+        obs_2.iter().any(|e| matches!(
+            e,
+            DestinyEvent::OnSpecialFX { guid, is_active: true, .. } if guid == "effects.MissileDeployment"
+        )),
+        "missile #2 deploy FX must emit on initial_tick + 2: {obs_2:?}"
+    );
+    let hp_after_second = handle.get_combat_state(target_id).await.unwrap().unwrap().structure_hp;
+    assert!(
+        (hp_after_second - 350.0).abs() < 1e-6,
+        "missile #2 must impact on initial_tick + 2 instead of stalling until elevated spawn_tick (got {hp_after_second})"
+    );
+}
+
+#[tokio::test]
+async fn fast_forward_clock_preserves_zarzakh_hazard_exposure_across_rollback() {
+    use crate::system_actor::types::ActiveModuleCycle;
+    use eve_destiny::SlimItemMeta;
+    use eve_sde::classification::ZARZAKH_SYSTEM_ID;
+
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let reg = SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db));
+    let handle = reg.get_or_spawn(ZARZAKH_SYSTEM_ID);
+
+    let ship_id = 10_050i64;
+    let char_id = 90_000_001i64;
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(ship_id, DVec3::new(500_000_000.0, 0.0, 0.0), MovementMode::Stop),
+        CombatState {
+            structure_hp: 1_000.0,
+            max_structure_hp: 1_000.0,
+            ..CombatState::default()
+        },
+        SlimItemMeta {
+            char_id: Some(char_id),
+            category_id: 6,
+            group_id: 25,
+            ..Default::default()
+        },
+    );
+    let _ = handle.step_manual(1.0).await.unwrap();
+    let initial_tick = handle.query_current_tick().await.unwrap();
+
+    // Keep an active cycle running so Zarzakh hazard ticks advance across fast_forward_clock.
+    handle
+        .add_module_cycle(ActiveModuleCycle {
+            ship_id,
+            owner_char_id: Some(char_id),
+            module_id: 55_001,
+            duration_s: 30.0,
+            repeat: 1,
+            ..ActiveModuleCycle::default()
+        })
+        .await
+        .unwrap();
+
+    // Default Zarzakh safety_duration=10s, damage_tick_period=2s -> ticks at +12s -> 14s covers >=1 damage tick.
+    handle.fast_forward_clock(ship_id, 13).await.unwrap();
+    assert_eq!(handle.query_current_tick().await.unwrap(), initial_tick);
+
+    let (zz_after_ff, hull_after_ff) = handle
+        .test_with_ballpark_and_state_mut_async(move |bp, _| {
+            (
+                bp.zarzakh_tracking.get(&ship_id).copied(),
+                bp.combat_states[&ship_id].structure_hp,
+            )
+        })
+        .await;
+    let zz_after_ff = zz_after_ff.expect("Zarzakh tracking entry present after fast_forward_clock");
+    assert!(
+        zz_after_ff.ticks_applied >= 1 && zz_after_ff.ui_state == 2 && hull_after_ff < 1_000.0,
+        "Zarzakh exposure must ramp into active damage during fast_forward_clock: {zz_after_ff:?}, hull={hull_after_ff}"
+    );
+    assert_eq!(zz_after_ff.last_seen_tick, initial_tick);
+
+    // Next normal 1 Hz tick must NOT reset ticks_applied or ui_state back to 0.
+    let _ = handle.step_manual(1.0).await.unwrap();
+    let _ = handle.step_manual(1.0).await.unwrap();
+    let (zz_after_normal, hull_after_normal) = handle
+        .test_with_ballpark_and_state_mut_async(move |bp, _| {
+            (
+                bp.zarzakh_tracking.get(&ship_id).copied(),
+                bp.combat_states[&ship_id].structure_hp,
+            )
+        })
+        .await;
+    let zz_after_normal = zz_after_normal.expect("Zarzakh tracking preserved after normal ticks");
+    assert!(
+        zz_after_normal.ticks_applied > zz_after_ff.ticks_applied
+            && zz_after_normal.ui_state == 2
+            && hull_after_normal < hull_after_ff,
+        "subsequent 1 Hz ticks must continue Zarzakh exposure rather than resetting it: before={zz_after_ff:?}, after={zz_after_normal:?}, hull_before={hull_after_ff}, hull_after={hull_after_normal}"
+    );
+}
+
+#[tokio::test]
+async fn fast_forward_clock_accumulates_overheat_burnout_within_single_call() {
+    use crate::system_actor::tactical_ballpark_helpers::RACK_HEAT_ATTR_IDS;
+    use crate::system_actor::types::ActiveModuleCycle;
+    use eve_destiny::{DamageVector, SlimItemMeta};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sys_id = 30_000_142u32;
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let rng = Arc::new(crate::rng::MechanicRng::seeded(
+        crate::rng::TEST_MODE_DEFAULT_SEED,
+    ));
+    let reg = SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db))
+        .with_mechanic_rng(rng);
+    let deact_count = Arc::new(AtomicUsize::new(0));
+    let deact_count_c = Arc::clone(&deact_count);
+    reg.set_module_deactivation_hook(Arc::new(move |_, _, _| {
+        deact_count_c.fetch_add(1, Ordering::SeqCst);
+    }));
+    let handle = reg.get_or_spawn(sys_id);
+
+    let char_id = 90_000_001i64;
+    let ship_id = 10_101i64;
+    let mod_id = 51_001i64;
+    let target_id = 20_101i64;
+    db.with_mut_snapshot(|snap| {
+        let mut ship_rec = InventoryItemRecord {
+            item_id: ship_id,
+            type_id: 587,
+            owner_id: char_id,
+            location_id: i64::from(sys_id),
+            flag: InventoryFlag::None,
+            quantity: 1,
+            singleton: true,
+            version: 1,
+            ..Default::default()
+        };
+        ship_rec.dynamic_attributes.insert(14, 1.0);
+        ship_rec.dynamic_attributes.insert(13, 0.0);
+        ship_rec.dynamic_attributes.insert(12, 0.0);
+        ship_rec.dynamic_attributes.insert(1137, 0.0);
+        ship_rec.dynamic_attributes.insert(1179, 0.0);
+        ship_rec.dynamic_attributes.insert(RACK_HEAT_ATTR_IDS[0], 1.0);
+        snap.items.insert(ship_id, ship_rec);
+        snap.transient_item_attributes
+            .entry(ship_id)
+            .or_default()
+            .insert(RACK_HEAT_ATTR_IDS[0], 1.0);
+        let mut mod_rec = InventoryItemRecord {
+            item_id: mod_id,
+            type_id: 484,
+            owner_id: char_id,
+            location_id: ship_id,
+            flag: InventoryFlag::HiSlot0,
+            quantity: 1,
+            singleton: true,
+            version: 1,
+            ..Default::default()
+        };
+        mod_rec.dynamic_attributes.insert(eve_sde::attr_ids::HP_STRUCT, 40.0);
+        snap.items.insert(mod_id, mod_rec);
+        snap.module_online_states.insert(mod_id, true);
+        snap.module_active_states.insert(mod_id);
+    });
+
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(ship_id, DVec3::ZERO, MovementMode::Stop),
+        CombatState::default(),
+        SlimItemMeta {
+            char_id: Some(char_id),
+            ..Default::default()
+        },
+    );
+    let mut tgt_cs = CombatState::default();
+    tgt_cs.shield_hp = 0.0;
+    tgt_cs.max_shield_hp = 100.0;
+    tgt_cs.shield_recharge_time_ms = 0.0;
+    tgt_cs.armor_hp = 0.0;
+    tgt_cs.max_armor_hp = 100.0;
+    tgt_cs.structure_hp = 500.0;
+    tgt_cs.max_structure_hp = 500.0;
+    tgt_cs.structure_resonance = [1.0; 4];
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(target_id, DVec3::new(1_000.0, 0.0, 0.0), MovementMode::Stop),
+        tgt_cs,
+        SlimItemMeta::default(),
+    );
+
+    // Each 2s cycle deals 15.0 heat damage with 100% hit chance (single high-slot at 1.0 rack heat),
+    // so 3 cycles (6s) accumulate 45.0 -> 40.0 burnout within one fast_forward_clock(10) call.
+    handle
+        .add_module_cycle(ActiveModuleCycle {
+            ship_id,
+            owner_char_id: Some(char_id),
+            module_id: mod_id,
+            module_type_id: 484,
+            target_id: Some(target_id),
+            duration_s: 2.0,
+            repeat: 1,
+            rack_idx: 0,
+            is_overloaded: true,
+            heat_damage_per_cycle: 15.0,
+            damage_vector: DamageVector {
+                em: 0.0,
+                thermal: 0.0,
+                kinetic: 25.0,
+                explosive: 0.0,
+            },
+            effect_name: "projectileFired".to_string(),
+            max_effective_range_m: Some(25_000.0),
+            ..ActiveModuleCycle::default()
+        })
+        .await
+        .unwrap();
+
+    handle.fast_forward_clock(ship_id, 10).await.unwrap();
+
+    assert!(
+        !handle.has_module_cycle(ship_id, mod_id).await,
+        "overloaded module must burn out and deactivate within a single fast_forward_clock call"
+    );
+    assert_eq!(deact_count.load(Ordering::SeqCst), 1);
+    let mod_dmg = db.with_snapshot(|s| {
+        s.items[&mod_id]
+            .dynamic_attributes
+            .get(&eve_sde::attr_ids::DAMAGE)
+            .copied()
+    });
+    assert!(
+        mod_dmg.is_some_and(|d| (d - 40.0).abs() < 1e-6),
+        "module heat damage must accumulate to max_hp (40.0), got {mod_dmg:?}"
+    );
+    // 3 cycles * 25 kinetic = 75 damage before burnout (must not fire cycles 4 & 5 past burnout).
+    let tgt_hull = handle.get_combat_state(target_id).await.unwrap().unwrap().structure_hp;
+    assert!(
+        (tgt_hull - 425.0).abs() < 1e-6,
+        "burned-out weapon must stop firing after 3 cycles (expected 425.0 hull, got {tgt_hull})"
+    );
+}
+
+#[tokio::test]
+async fn fast_forward_clock_completes_guided_missile_auto_reload_and_fires_next_volley() {
+    use crate::system_actor::types::ActiveModuleCycle;
+    use eve_destiny::{DamageVector, SlimItemMeta};
+
+    let sys_id = 30_000_142u32;
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let ammo_type_id = sde
+        .types
+        .values()
+        .find(|t| t.category_id == 8 && t.group_id == 384)
+        .expect("light missile ammo in canonical SDE")
+        .type_id;
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let reg = SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db));
+    let handle = reg.get_or_spawn(sys_id);
+
+    let char_id = 90_000_001i64;
+    let ship_id = 10_201i64;
+    let launcher_id = 52_001i64;
+    let cargo_ammo_id = 52_002i64;
+    let target_id = 20_201i64;
+    db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            launcher_id,
+            InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: 2_410,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cargo_ammo_id,
+            InventoryItemRecord {
+                item_id: cargo_ammo_id,
+                type_id: ammo_type_id,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 4,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(ship_id, DVec3::ZERO, MovementMode::Stop),
+        CombatState::default(),
+        SlimItemMeta {
+            char_id: Some(char_id),
+            ..Default::default()
+        },
+    );
+    let mut tgt_cs = CombatState::default();
+    tgt_cs.shield_hp = 0.0;
+    tgt_cs.max_shield_hp = 100.0;
+    tgt_cs.shield_recharge_time_ms = 0.0;
+    tgt_cs.armor_hp = 0.0;
+    tgt_cs.max_armor_hp = 100.0;
+    tgt_cs.structure_hp = 500.0;
+    tgt_cs.max_structure_hp = 500.0;
+    tgt_cs.structure_resonance = [1.0; 4];
+    tgt_cs.signature_radius = 100.0;
+    let mut tgt_ball = make_ship_ball(target_id, DVec3::new(3_000.0, 0.0, 0.0), MovementMode::Stop);
+    tgt_ball.max_velocity = 0.0;
+    tgt_ball.speed_fraction = 0.0;
+    handle.try_spawn_ball_with_meta(
+        tgt_ball,
+        tgt_cs,
+        SlimItemMeta::default(),
+    );
+
+    // Pre-consumed slot is empty -> completes current cycle at +1s, reloads 2 rounds from cargo
+    // over 2s (finishing at +3s), fires volley #1 at +3s (spawns +4s, impacts +5s), and consumes
+    // the 2nd reloaded round at +5s (spawns +6s) all inside one fast_forward_clock(6) call.
+    handle
+        .add_module_cycle(ActiveModuleCycle {
+            ship_id,
+            owner_char_id: Some(char_id),
+            module_id: launcher_id,
+            module_type_id: 2_410,
+            target_id: Some(target_id),
+            duration_s: 2.0,
+            elapsed_s: 1.0,
+            repeat: 1,
+            linked_turrets: vec![launcher_id],
+            weapon_is_guided_missile: true,
+            ammo_type_id: Some(ammo_type_id),
+            missile_charge_type_id: Some(ammo_type_id),
+            missile_charge_capacity: 2,
+            missile_reload_ms: 2_000.0,
+            missile_max_velocity_ms: 20_000.0,
+            missile_flight_time_s: 5.0,
+            missile_ball_radius: 5.0,
+            crystal_volatility_chance: -1.0,
+            damage_vector: DamageVector {
+                em: 0.0,
+                thermal: 0.0,
+                kinetic: 100.0,
+                explosive: 0.0,
+            },
+            effect_name: "missileLaunching".to_string(),
+            max_effective_range_m: Some(50_000.0),
+            ..ActiveModuleCycle::default()
+        })
+        .await
+        .unwrap();
+
+    handle.fast_forward_clock(ship_id, 6).await.unwrap();
+
+    let no_charges_actions: Vec<_> = handle
+        .take_pending_cycle_actions()
+        .into_iter()
+        .filter(|a| matches!(a, crate::system_actor::PendingCycleAction::NoChargesDeactivated { .. }))
+        .collect();
+    assert!(
+        no_charges_actions.is_empty(),
+        "auto-reloaded guided launcher must not emit spurious NoChargesDeactivated: {no_charges_actions:?}"
+    );
+    assert!(
+        handle.has_module_cycle(ship_id, launcher_id).await,
+        "guided missile launcher must stay active after auto-reload inside fast_forward_clock"
+    );
+    let tgt_hull = handle.get_combat_state(target_id).await.unwrap().unwrap().structure_hp;
+    assert!(
+        (tgt_hull - 400.0).abs() < 1e-6,
+        "post-reload guided missile volley #1 must launch and impact within fast_forward_clock(6) (hull={tgt_hull})"
+    );
+    let (cargo_rem, slot_rem) = db.with_snapshot(|snap| {
+        let cargo = snap.items.get(&cargo_ammo_id).map(|i| i.quantity).unwrap_or(0);
+        let slot: i32 = snap
+            .items
+            .values()
+            .filter(|i| {
+                i.location_id == ship_id && i.flag == InventoryFlag::HiSlot0 && i.item_id != launcher_id
+            })
+            .map(|i| i.quantity)
+            .sum();
+        (cargo, slot)
+    });
+    assert_eq!(cargo_rem, 2, "only 2 rounds should have been pulled from cargo on reload #1");
+    assert_eq!(slot_rem, 0, "both reloaded rounds consumed across volleys #1 and #2");
+
+    // Second fast_forward_clock(4) finishes volley #2 impact, runs reload #2, and fires volley #3.
+    handle.fast_forward_clock(ship_id, 4).await.unwrap();
+    let tgt_hull_2 = handle.get_combat_state(target_id).await.unwrap().unwrap().structure_hp;
+    assert!(
+        (tgt_hull_2 - 300.0).abs() < 1e-6,
+        "volley #2 must impact during follow-up fast_forward_clock(4) (hull={tgt_hull_2})"
+    );
+    let (cargo_rem_2, slot_rem_2) = db.with_snapshot(|snap| {
+        let cargo = snap.items.get(&cargo_ammo_id).map(|i| i.quantity).unwrap_or(0);
+        let slot: i32 = snap
+            .items
+            .values()
+            .filter(|i| {
+                i.location_id == ship_id && i.flag == InventoryFlag::HiSlot0 && i.item_id != launcher_id
+            })
+            .map(|i| i.quantity)
+            .sum();
+        (cargo, slot)
+    });
+    assert_eq!(cargo_rem_2, 0, "reload #2 should pull the remaining 2 rounds from cargo");
+    assert_eq!(slot_rem_2, 1, "reload #2 loaded 2 rounds and consumed 1 for volley #3");
+}
+
+#[tokio::test]
+async fn fast_forward_clock_halts_nanite_repair_on_paste_exhaustion() {
+    use crate::system_actor::types::ActiveNaniteRepair;
+
+    let sys_id = 30_000_142u32;
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let reg = SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db));
+    let handle = reg.get_or_spawn(sys_id);
+
+    let char_id = 90_000_001i64;
+    let ship_id = 10_301i64;
+    let mod_id = 53_001i64;
+    let paste_id = 53_002i64;
+    db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        let mut mod_rec = InventoryItemRecord {
+            item_id: mod_id,
+            type_id: 2_048,
+            owner_id: char_id,
+            location_id: ship_id,
+            flag: InventoryFlag::LoSlot0,
+            quantity: 1,
+            singleton: true,
+            version: 1,
+            ..Default::default()
+        };
+        mod_rec.dynamic_attributes.insert(eve_sde::attr_ids::DAMAGE, 100.0);
+        snap.items.insert(mod_id, mod_rec);
+        snap.items.insert(
+            paste_id,
+            InventoryItemRecord {
+                item_id: paste_id,
+                type_id: 28_668,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 3,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    handle
+        .spawn_ball(make_ship_ball(ship_id, DVec3::ZERO, MovementMode::Stop))
+        .await
+        .unwrap();
+    handle
+        .start_nanite_repair(ActiveNaniteRepair {
+            ship_id,
+            char_id,
+            module_id: mod_id,
+            initial_damage_hp: 100.0,
+            duration_s: 10.0,
+            elapsed_s: 0.0,
+            paste_total_needed: 10,
+            paste_consumed_so_far: 0,
+        })
+        .await
+        .unwrap();
+
+    handle.fast_forward_clock(ship_id, 10).await.unwrap();
+
+    assert!(
+        handle.view().active_nanite_repairs.is_empty(),
+        "nanite repair must halt cleanly when paste runs out mid-fast-forward"
+    );
+    let (paste_rem, mod_dmg) = db.with_snapshot(|snap| {
+        let paste: i32 = snap
+            .items
+            .values()
+            .filter(|i| {
+                i.location_id == ship_id && i.flag == InventoryFlag::Cargo && i.type_id == 28_668
+            })
+            .map(|i| i.quantity)
+            .sum();
+        let dmg = snap
+            .items
+            .get(&mod_id)
+            .and_then(|i| i.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE).copied());
+        (paste, dmg)
+    });
+    assert_eq!(paste_rem, 0);
+    assert!(
+        mod_dmg.is_some_and(|d| (d - 70.0).abs() < 1e-6),
+        "nanite repair with 3/10 paste must halt at 70.0 remaining damage instead of repairing to 0.0: {mod_dmg:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_forward_clock_isolates_destroyed_balls_and_stepped_dt_from_concurrent_step_manual() {
+    use crate::system_actor::types::ActiveModuleCycle;
+    use eve_destiny::{DamageVector, SlimItemMeta};
+    use std::sync::{mpsc, Mutex};
+
+    let sys_id = 30_000_142u32;
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let reg = SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db));
+
+    let death_calls: Arc<Mutex<Vec<(u32, i64, Option<i64>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let death_calls_c = Arc::clone(&death_calls);
+    reg.set_npc_death_hook(Arc::new(move |sid, bid, killer| {
+        let calls = Arc::clone(&death_calls_c);
+        Box::pin(async move {
+            calls.lock().unwrap().push((sid, bid, killer));
+        })
+    }));
+
+    let step_hook_calls: Arc<Mutex<Vec<(u32, f64, Vec<(i64, Option<i64>)>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let step_hook_c = Arc::clone(&step_hook_calls);
+    reg.set_system_step_hook(Arc::new(move |sid, dt, destroyed| {
+        let calls = Arc::clone(&step_hook_c);
+        Box::pin(async move {
+            calls.lock().unwrap().push((sid, dt, destroyed));
+        })
+    }));
+
+    let handle = reg.get_or_spawn(sys_id);
+    let char_id = 90_000_001i64;
+    let ship_id = 10_401i64;
+    let npc_id = 20_401i64;
+    let idle_ship_id = 10_402i64;
+
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(ship_id, DVec3::ZERO, MovementMode::Stop),
+        CombatState::default(),
+        SlimItemMeta {
+            char_id: Some(char_id),
+            ..Default::default()
+        },
+    );
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(idle_ship_id, DVec3::new(1_000.0, 0.0, 0.0), MovementMode::Stop),
+        CombatState::default(),
+        SlimItemMeta::default(),
+    );
+    let mut npc_cs = CombatState::default();
+    npc_cs.shield_hp = 0.0;
+    npc_cs.max_shield_hp = 100.0;
+    npc_cs.shield_recharge_time_ms = 0.0;
+    npc_cs.armor_hp = 0.0;
+    npc_cs.max_armor_hp = 100.0;
+    npc_cs.structure_hp = 50.0;
+    npc_cs.max_structure_hp = 50.0;
+    npc_cs.structure_resonance = [1.0; 4];
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(npc_id, DVec3::new(1_500.0, 0.0, 0.0), MovementMode::Stop),
+        npc_cs,
+        SlimItemMeta::default(),
+    );
+    handle
+        .add_module_cycle(ActiveModuleCycle {
+            ship_id,
+            owner_char_id: Some(char_id),
+            module_id: 54_001,
+            target_id: Some(npc_id),
+            duration_s: 2.0,
+            repeat: 1,
+            damage_vector: DamageVector {
+                em: 0.0,
+                thermal: 0.0,
+                kinetic: 80.0,
+                explosive: 0.0,
+            },
+            effect_name: "projectileFired".to_string(),
+            max_effective_range_m: Some(25_000.0),
+            ..ActiveModuleCycle::default()
+        })
+        .await
+        .unwrap();
+
+    // Hold DB writer so FastForwardClock's post-unlock work waits on the barrier while a
+    // concurrent StepManual arrives directly behind it in the actor mailbox.
+    let (held_tx, held_rx) = mpsc::channel();
+    let (rel_tx, rel_rx) = mpsc::channel();
+    let db_hold = Arc::clone(&db);
+    let writer_h = std::thread::spawn(move || {
+        db_hold.with_mut_snapshot(|_| {
+            held_tx.send(()).unwrap();
+            let _ = rel_rx.recv();
+        });
+    });
+    held_rx.recv().unwrap();
+
+    let ff_h = tokio::spawn({
+        let s = handle.clone();
+        async move { s.fast_forward_clock(ship_id, 4).await }
+    });
+    // Wait until FastForwardClock destroyed the NPC inside the actor, then fire concurrent StepManual.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while handle.get_ball_snapshot(npc_id).await.unwrap().is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "npc destroyed by FastForwardClock");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert!(!ff_h.is_finished());
+    let step_h = tokio::spawn({
+        let s = handle.clone();
+        async move { s.step_with_output(1.0).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let _ = rel_tx.send(());
+    writer_h.join().unwrap();
+
+    ff_h.await.unwrap().unwrap();
+    let step_out = step_h.await.unwrap().unwrap();
+    assert!(
+        step_out.destroyed_balls.is_empty(),
+        "concurrent StepManual must not steal FastForwardClock's destroyed balls: {:?}",
+        step_out.destroyed_balls
+    );
+    assert_eq!(
+        *death_calls.lock().unwrap(),
+        vec![(sys_id, npc_id, Some(char_id))],
+        "FastForwardClock must own and commit npc_death_hook for its destroyed NPC"
+    );
+
+    // Part B: idle O(1) fast_forward_clock concurrent with StepManual must report stepped_dt == 0
+    // and must NOT trigger a duplicate system_step_hook with StepManual's dt.
+    step_hook_calls.lock().unwrap().clear();
+    let (held_tx2, held_rx2) = mpsc::channel();
+    let (rel_tx2, rel_rx2) = mpsc::channel();
+    let db_hold2 = Arc::clone(&db);
+    let writer_h2 = std::thread::spawn(move || {
+        db_hold2.with_mut_snapshot(|_| {
+            held_tx2.send(()).unwrap();
+            let _ = rel_rx2.recv();
+        });
+    });
+    held_rx2.recv().unwrap();
+
+    let idle_ff = tokio::spawn({
+        let s = handle.clone();
+        async move { s.fast_forward_clock(idle_ship_id, 5).await }
+    });
+    let concurrent_step = tokio::spawn({
+        let s = handle.clone();
+        async move { s.step_with_output(1.0).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let _ = rel_tx2.send(());
+    writer_h2.join().unwrap();
+
+    idle_ff.await.unwrap().unwrap();
+    let _ = concurrent_step.await.unwrap().unwrap();
+    let hooks = step_hook_calls.lock().unwrap().clone();
+    assert_eq!(
+        hooks.len(),
+        1,
+        "idle O(1) fast_forward_clock concurrent with StepManual(1.0) must not emit a duplicate system_step_hook: {hooks:?}"
+    );
+}
+
+
 
 
 

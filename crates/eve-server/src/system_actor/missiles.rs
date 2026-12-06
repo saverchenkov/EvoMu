@@ -484,6 +484,29 @@ pub(crate) fn flush_pending_missile_launches(
     }
 }
 
+/// Rebases absolute-tick guided missile timers by `tick_delta` after `fast_forward_clock` rolls
+/// `ballpark.current_tick` back to `initial_tick` so launches, impacts, and deploy FX fire on the
+/// immediately following ticks without stalling up to 300 seconds.
+pub(crate) fn rebase_missile_ticks_after_fast_forward(
+    pending_launches: &mut [PendingMissileLaunch],
+    active_missiles: &mut [ActiveGuidedMissile],
+    pending_deploy_fx: &mut [PendingMissileDeployFx],
+    tick_delta: u64,
+) {
+    if tick_delta == 0 {
+        return;
+    }
+    for launch in pending_launches {
+        launch.queued_tick = launch.queued_tick.saturating_sub(tick_delta);
+    }
+    for missile in active_missiles {
+        missile.spawn_tick = missile.spawn_tick.saturating_sub(tick_delta);
+    }
+    for fx in pending_deploy_fx {
+        fx.emit_at_tick = fx.emit_at_tick.saturating_sub(tick_delta);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

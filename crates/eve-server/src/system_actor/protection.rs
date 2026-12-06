@@ -1155,35 +1155,6 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             defer_barrier_cmd_reply(exec_ctx, reply, count);
             None
         }
-        SystemCommand::FastForwardClock {
-            ship_id,
-            secs,
-            reply,
-        } => {
-            let was_warping = matches!(
-                exec_ctx.ballpark.balls.get(&ship_id).map(|b| &b.mode),
-                Some(eve_destiny::MovementMode::Warp { .. })
-            );
-            super::fast_forward_clock_in_exec_ctx(exec_ctx, ship_id, secs);
-            sync_all_protection_registry_in_actor(exec_ctx.ballpark, exec_ctx.actor_st);
-            exec_ctx.sim_elapsed_secs_bits_actor.store(
-                exec_ctx.actor_st.sim_elapsed_secs.to_bits(),
-                std::sync::atomic::Ordering::Release,
-            );
-            let now_warping = matches!(
-                exec_ctx.ballpark.balls.get(&ship_id).map(|b| &b.mode),
-                Some(eve_destiny::MovementMode::Warp { .. })
-            );
-            if was_warping && !now_warping {
-                exec_ctx
-                    .warp_stopped_at_actor
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(ship_id, tokio::time::Instant::now());
-            }
-            defer_barrier_cmd_reply(exec_ctx, reply, ());
-            None
-        }
         other => Some(other),
     }
 }

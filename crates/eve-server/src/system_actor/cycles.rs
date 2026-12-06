@@ -585,7 +585,8 @@ pub(crate) fn step_cycles_and_capacitor_with_missiles_and_tidi_collecting(
         weapon_cycle_start_modules, pending_missile_launches, mechanic_rng_opt, tactical,
         pending_cycle_actions, sim_elapsed_secs, dt, tidi_factor, reload_sim_remaining,
         deactivation_hook, pending_destroyed_outbox, db_opt.as_deref().map(|db| db.published_snapshot_arc()),
-        HashMap::new(), HashMap::new(), None, post_unlock,
+        HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), &mut HashMap::new(),
+        None, post_unlock,
     )
 }
 
@@ -618,6 +619,9 @@ pub(crate) fn step_cycles_with_reservations_collecting(
     tick_snap_opt: Option<Arc<eve_db::WorldStateSnapshot>>,
     mut virtual_item_qty: HashMap<i64, i32>,
     mut virtual_crystal_dmg: HashMap<i64, f64>,
+    mut virtual_reloaded_charges: HashMap<(BallId, ItemId, eve_sde::TypeId), i32>,
+    virtual_overheat_dmg: HashMap<i64, (f64, bool)>,
+    virtual_paste_used: &mut HashMap<BallId, i32>,
     mut shadows_seq: Option<(&mut super::types::PostUnlockActorShadows, u64)>,
     post_unlock: &mut super::post_unlock::PostUnlockOps,
 ) -> Vec<(BallId, Option<CharacterId>)> {
@@ -627,7 +631,6 @@ pub(crate) fn step_cycles_with_reservations_collecting(
         1.0
     };
     let mut destroyed_balls = Vec::new();
-    let mut virtual_paste_used: HashMap<BallId, i32> = HashMap::new();
     super::tactical_ballpark_helpers::step_wubble_probes_and_debuffs(
         ballpark,
         sde_opt,
@@ -684,7 +687,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                 next_elapsed,
                 next_progress,
                 target_consumed,
-                &mut virtual_paste_used,
+                virtual_paste_used,
                 post_unlock,
             ) {
                 super::post_unlock::NaniteTickCollect::Defer => return true,
@@ -764,9 +767,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
     }
     let mut finished_indices = Vec::new();
     let mut burned_ship_modules: Vec<(BallId, i64)> = Vec::new();
-    let mut local_heat_dmg: HashMap<i64, (f64, bool)> = shadows_seq
-        .as_ref()
-        .map_or_else(HashMap::new, |(sh, _)| sh.build_pending_overheat_dmg());
+    let mut local_heat_dmg: HashMap<i64, (f64, bool)> = virtual_overheat_dmg;
     for (idx, cycle) in active_module_cycles.iter_mut().enumerate() {
         // If the source ship was destroyed / removed from space mid-cycle (or decloaked by proximity/physics), cancel module cycle (`feat:combat.active-armor-repair-cycle-end`).
         let cloak_decloaked = cycle.effect_name.starts_with("cloaking") && ballpark.combat_states.get(&cycle.ship_id).is_some_and(|cs| !cs.is_cloaked && cs.cloak_velocity_multiplier.is_none());
@@ -886,6 +887,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                     &launchers,
                     cycle.ammo_type_id,
                     &mut virtual_item_qty,
+                    &mut virtual_reloaded_charges,
                     post_unlock,
                 );
             }
@@ -1185,11 +1187,12 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                 }
             }
             if cycle.is_overloaded {
-                super::tactical_ballpark_helpers::apply_overheat_rack_and_damage_on_cycle_collecting(
+                super::tactical_ballpark_helpers::apply_overheat_rack_and_damage_on_cycle_collecting_with_snap(
                     cycle,
                     ship_rack_heat,
                     sde_opt,
                     db_opt,
+                    tick_snap_opt.as_deref(),
                     mechanic_rng_opt,
                     &mut burned_out,
                     &mut burned_ship_modules,
@@ -1251,6 +1254,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                         pending_cycle_actions,
                         &mut virtual_item_qty,
                         &mut virtual_crystal_dmg,
+                        &mut virtual_reloaded_charges,
                         post_unlock,
                     )
                 } else {

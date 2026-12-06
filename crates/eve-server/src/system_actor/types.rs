@@ -850,6 +850,15 @@ pub struct WeaponVolleyOutput {
     pub(crate) has_post_unlock_work: bool,
 }
 
+/// Structured actor outbox produced by [`super::SystemCommand::FastForwardClock`] (#1762, #1781).
+#[derive(Debug, Clone, Default)]
+pub struct FastForwardOutput {
+    pub stepped_dt: f64,
+    pub destroyed_balls: Vec<(BallId, Option<CharacterId>)>,
+    pub(crate) destroyed_lease: Option<Arc<PendingDestroyedDeliveryGuard>>,
+    pub(crate) has_post_unlock_work: bool,
+}
+
 /// Per-session `beyonce.UpdateStateRequest` cooldown state stored per `ServerContext` on `SystemRegistry` (`#1169`, `RT-91`, `#1196`).
 #[derive(Debug, Clone, Copy)]
 pub struct ExplicitUpdateStateGuard {
@@ -1235,6 +1244,7 @@ pub(crate) struct PostUnlockActorShadows {
     pub fob_states: HashMap<BallId, PendingFobStateShadow>,
     pub rack_heat_pending: HashMap<BallId, ([f64; 3], u64)>,
     pub pending_overheat_dmg_deltas: std::collections::VecDeque<(u64, ItemId, f64, bool)>,
+    pub pending_reloaded_charge_deltas: std::collections::VecDeque<(u64, BallId, ItemId, TypeId, i32)>,
     pub restored_doomsday_cycles: HashMap<(BallId, u64, u32), u64>,
     pub restored_warp_suppressions: HashMap<(BallId, u64), u64>,
 }

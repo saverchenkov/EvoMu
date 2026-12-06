@@ -243,6 +243,10 @@ pub(in crate::system_actor) enum PendingActorDelivery {
         tokio::sync::oneshot::Sender<WeaponVolleyOutput>,
         WeaponVolleyOutput,
     ),
+    FastForward(
+        tokio::sync::oneshot::Sender<FastForwardOutput>,
+        FastForwardOutput,
+    ),
 }
 
 #[inline]
@@ -1165,8 +1169,55 @@ fn handle_remaining_actor_command(
         tokio::sync::oneshot::Sender<WeaponVolleyOutput>,
         WeaponVolleyOutput,
     )>,
+    pending_fast_forward: &mut Option<(
+        tokio::sync::oneshot::Sender<FastForwardOutput>,
+        FastForwardOutput,
+    )>,
     flush_checkpoint_reply: &mut Option<tokio::sync::oneshot::Sender<usize>>,
 ) -> bool {
+    if let SystemCommand::FastForwardClock {
+        ship_id,
+        secs,
+        reply,
+    } = cmd
+    {
+        let pre_sim_elapsed = exec_ctx.actor_st.sim_elapsed_secs;
+        let was_warping = matches!(
+            exec_ctx.ballpark.balls.get(&ship_id).map(|b| &b.mode),
+            Some(eve_destiny::MovementMode::Warp { .. })
+        );
+        celestials::fast_forward_clock_in_exec_ctx(exec_ctx, ship_id, secs);
+        let stepped_dt = (exec_ctx.actor_st.sim_elapsed_secs - pre_sim_elapsed).max(0.0);
+        protection::sync_all_protection_registry_in_actor(exec_ctx.ballpark, exec_ctx.actor_st);
+        exec_ctx.sim_elapsed_secs_bits_actor.store(
+            exec_ctx.actor_st.sim_elapsed_secs.to_bits(),
+            std::sync::atomic::Ordering::Release,
+        );
+        let now_warping = matches!(
+            exec_ctx.ballpark.balls.get(&ship_id).map(|b| &b.mode),
+            Some(eve_destiny::MovementMode::Warp { .. })
+        );
+        if was_warping && !now_warping {
+            exec_ctx
+                .warp_stopped_at_actor
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(ship_id, tokio::time::Instant::now());
+        }
+        let (destroyed_balls, destroyed_lease) =
+            exec_ctx.pending_destroyed_actor.checkout_for_step();
+        let has_post_unlock_work = !exec_ctx.post_unlock_ops.is_empty();
+        *pending_fast_forward = Some((
+            reply,
+            FastForwardOutput {
+                stepped_dt,
+                destroyed_balls,
+                destroyed_lease,
+                has_post_unlock_work,
+            },
+        ));
+        return false;
+    }
     let solar_system_id = exec_ctx.solar_system_id;
                             let mut sync_protection_ball: Option<BallId> = None;
                             {
@@ -2006,6 +2057,10 @@ fn execute_one_actor_command(
                     tokio::sync::oneshot::Sender<WeaponVolleyOutput>,
                     WeaponVolleyOutput,
                 )> = None;
+                let mut pending_fast_forward: Option<(
+                    tokio::sync::oneshot::Sender<FastForwardOutput>,
+                    FastForwardOutput,
+                )> = None;
                 let mut spawned_checkpoint_ball: Option<BallId> = None;
                 let mut removed_checkpoint_ball: Option<BallId> = None;
                 let mut flush_checkpoint_reply: Option<tokio::sync::oneshot::Sender<usize>> = None;
@@ -2075,6 +2130,7 @@ fn execute_one_actor_command(
                         &mut cmd_slim_changed,
                         &mut pending_step,
                         &mut pending_volley,
+                        &mut pending_fast_forward,
                         &mut flush_checkpoint_reply,
                     ) {
                         return None;
@@ -2145,6 +2201,10 @@ fn execute_one_actor_command(
                     handled_view_and_deact_actor = exec_ctx.handled_view_and_deact;
                     pending_volley
                         .map(|(reply, volley_out)| PendingActorDelivery::Volley(reply, volley_out))
+                        .or_else(|| {
+                            pending_fast_forward
+                                .map(|(reply, ff_out)| PendingActorDelivery::FastForward(reply, ff_out))
+                        })
                 }
             })();
             let deact_mutated = if handled_view_and_deact_actor {
@@ -2457,6 +2517,19 @@ fn execute_actor_cmd_batch(
                                 solar_system_id,
                                 retained_destroyed_balls = retained_count,
                                 "SystemActor volley reply receiver dropped; destroyed_balls lease rolled back to pending outbox"
+                            );
+                        }
+                    }
+                }
+                PendingActorDelivery::FastForward(reply, ff_out) => {
+                    if let Err(unsent_ff_out) = reply.send(ff_out) {
+                        let retained_count = unsent_ff_out.destroyed_balls.len();
+                        drop(unsent_ff_out);
+                        if retained_count > 0 {
+                            tracing::warn!(
+                                solar_system_id,
+                                retained_destroyed_balls = retained_count,
+                                "SystemActor fast_forward reply receiver dropped; destroyed_balls lease rolled back to pending outbox"
                             );
                         }
                     }

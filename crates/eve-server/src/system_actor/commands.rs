@@ -257,7 +257,7 @@ pub enum SystemCommand {
     FastForwardClock {
         ship_id: BallId,
         secs: u64,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<FastForwardOutput>,
     },
     GetTargetLocks {
         ball_id: BallId,
@@ -1583,6 +1583,21 @@ impl SystemCommand {
                             }
                         }))
                     }
+                    Self::FastForwardClock { reply, .. } => {
+                        Some(park_oneshot_with(reply, |real_tx, ff_out, solar_system_id| {
+                            if let Err(unsent_ff_out) = real_tx.send(ff_out) {
+                                let retained_count = unsent_ff_out.destroyed_balls.len();
+                                drop(unsent_ff_out);
+                                if retained_count > 0 {
+                                    tracing::warn!(
+                                        solar_system_id,
+                                        retained_destroyed_balls = retained_count,
+                                        "SystemActor fast_forward reply receiver dropped; destroyed_balls lease rolled back to pending outbox"
+                                    );
+                                }
+                            }
+                        }))
+                    }
                     Self::ApplyFitProjection { reply, .. } => park_optional_oneshot(reply),
                     Self::ApplyPersistedCooldownCommit { reply, .. } => park_optional_oneshot(reply),
                     Self::ReleaseInFlightSuperweapon { reply, .. } => park_optional_oneshot(reply),
@@ -1652,7 +1667,6 @@ impl SystemCommand {
             ApplyDamage,
             ApplyTrueDamage,
             FlushConditionCheckpoint,
-            FastForwardClock,
             GetTargetLocks,
             AddTargetLock,
             AddTargetLockBreakingProtection,

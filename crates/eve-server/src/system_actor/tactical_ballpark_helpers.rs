@@ -924,6 +924,74 @@ pub(crate) fn step_rack_heat_per_tick_collecting(
     }
 }
 
+fn collect_overheat_rack_mods_from_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    cycle: &ActiveModuleCycle,
+    r_idx: usize,
+    sde_opt: &Option<Arc<SdeRegistry>>,
+) -> (f64, u16, Vec<(i64, u16, f64, f64)>) {
+    let owner_id = snap
+        .items
+        .get(&cycle.ship_id)
+        .map(|i| i.owner_id)
+        .unwrap_or(0);
+    let thermo_lvl = snap
+        .skills
+        .get(&owner_id)
+        .and_then(|sk| sk.get(&28164))
+        .map(|r| r.level)
+        .unwrap_or(0);
+    let eff_dmg = eve_dogma::thermodynamics::effective_heat_damage(
+        cycle.heat_damage_per_cycle,
+        thermo_lvl,
+    );
+    let active_flag = snap
+        .items
+        .get(&cycle.module_id)
+        .map(|i| i.flag as u16)
+        .unwrap_or(0);
+    if eff_dmg <= 0.0 || !eve_dogma::is_toggleable_module_slot_flag(active_flag) {
+        return (eff_dmg, active_flag, Vec::new());
+    }
+    let mut mods: Vec<(i64, u16, f64, f64)> = snap
+        .items
+        .items_in_location(cycle.ship_id)
+        .filter(|i| {
+            sde_opt
+                .as_ref()
+                .and_then(|sde| sde.types.get(&i.type_id))
+                .map(|t| t.category_id == cat_ids::MODULE)
+                .unwrap_or(true)
+                && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
+                && matches!(
+                    (r_idx, classify_slot_flag(i.flag as u16)),
+                    (0, SlotKind::High) | (1, SlotKind::Med) | (2, SlotKind::Low)
+                )
+        })
+        .map(|i| {
+            let default_hp = sde_opt
+                .as_ref()
+                .and_then(|sde| sde.types.get(&i.type_id))
+                .and_then(|t| t.default_attributes.get(&attr_ids::HP_STRUCT).copied())
+                .unwrap_or(40.0);
+            let cur_dmg = i
+                .dynamic_attributes
+                .get(&attr_ids::DAMAGE)
+                .copied()
+                .unwrap_or(0.0);
+            let max_hp = i
+                .dynamic_attributes
+                .get(&attr_ids::HP_STRUCT)
+                .copied()
+                .unwrap_or(default_hp);
+            (i.item_id, i.flag as u16, cur_dmg, max_hp)
+        })
+        .collect();
+    // Sort deterministically by slot flag so seeded RNG draws are reproducible across runs.
+    mods.sort_unstable_by_key(|&(mid, flag, _, _)| (flag, mid));
+    (eff_dmg, active_flag, mods)
+}
+
 /// Rolls probabilistic heat damage per overloaded cycle using read-only snapshot data and
 /// queues DB module damage / burnout state mutations into `post_unlock` (`#1170`).
 #[allow(clippy::too_many_arguments)]
@@ -932,6 +1000,37 @@ pub(crate) fn apply_overheat_rack_and_damage_on_cycle_collecting(
     ship_rack_heat: &mut HashMap<BallId, [f64; 3]>,
     sde_opt: &Option<Arc<SdeRegistry>>,
     db_opt: &Option<Arc<WorldRepository>>,
+    mechanic_rng_opt: &Option<Arc<crate::rng::MechanicRng>>,
+    burned_out: &mut bool,
+    burned_ship_modules: &mut Vec<(BallId, i64)>,
+    local_heat_dmg: Option<&mut HashMap<i64, (f64, bool)>>,
+    rack_heat_pending: Option<&HashMap<BallId, ([f64; 3], u64)>>,
+    post_unlock: &mut PostUnlockOps,
+) {
+    apply_overheat_rack_and_damage_on_cycle_collecting_with_snap(
+        cycle,
+        ship_rack_heat,
+        sde_opt,
+        db_opt,
+        None,
+        mechanic_rng_opt,
+        burned_out,
+        burned_ship_modules,
+        local_heat_dmg,
+        rack_heat_pending,
+        post_unlock,
+    );
+}
+
+/// Snapshot-pinned variant of [`apply_overheat_rack_and_damage_on_cycle_collecting`] so multi-step
+/// fast-forward loops read `base_dmg` from the same `tick_snap` that seeded `local_heat_dmg`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_overheat_rack_and_damage_on_cycle_collecting_with_snap(
+    cycle: &ActiveModuleCycle,
+    ship_rack_heat: &mut HashMap<BallId, [f64; 3]>,
+    sde_opt: &Option<Arc<SdeRegistry>>,
+    db_opt: &Option<Arc<WorldRepository>>,
+    tick_snap_opt: Option<&eve_db::WorldStateSnapshot>,
     mechanic_rng_opt: &Option<Arc<crate::rng::MechanicRng>>,
     burned_out: &mut bool,
     burned_ship_modules: &mut Vec<(BallId, i64)>,
@@ -974,71 +1073,13 @@ pub(crate) fn apply_overheat_rack_and_damage_on_cycle_collecting(
     let att_base = eval.att_bases[r_idx];
     let slot_ratio = eval.slot_ratio;
 
-    let Some(db_ref) = db_opt.as_ref() else {
+    let (eff_dmg, active_flag, rack_mods) = if let Some(snap) = tick_snap_opt {
+        collect_overheat_rack_mods_from_snap(snap, cycle, r_idx, sde_opt)
+    } else if let Some(db_ref) = db_opt.as_ref() {
+        db_ref.with_snapshot(|snap| collect_overheat_rack_mods_from_snap(snap, cycle, r_idx, sde_opt))
+    } else {
         return;
     };
-    let (eff_dmg, active_flag, rack_mods) = db_ref.with_snapshot(|snap| {
-        let owner_id = snap
-            .items
-            .get(&cycle.ship_id)
-            .map(|i| i.owner_id)
-            .unwrap_or(0);
-        let thermo_lvl = snap
-            .skills
-            .get(&owner_id)
-            .and_then(|sk| sk.get(&28164))
-            .map(|r| r.level)
-            .unwrap_or(0);
-        let eff_dmg = eve_dogma::thermodynamics::effective_heat_damage(
-            cycle.heat_damage_per_cycle,
-            thermo_lvl,
-        );
-        let active_flag = snap
-            .items
-            .get(&cycle.module_id)
-            .map(|i| i.flag as u16)
-            .unwrap_or(0);
-        if eff_dmg <= 0.0 || !eve_dogma::is_toggleable_module_slot_flag(active_flag) {
-            return (eff_dmg, active_flag, Vec::new());
-        }
-        let mut mods: Vec<(i64, u16, f64, f64)> = snap
-            .items
-            .items_in_location(cycle.ship_id)
-            .filter(|i| {
-                sde_opt
-                    .as_ref()
-                    .and_then(|sde| sde.types.get(&i.type_id))
-                    .map(|t| t.category_id == cat_ids::MODULE)
-                    .unwrap_or(true)
-                    && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
-                    && matches!(
-                        (r_idx, classify_slot_flag(i.flag as u16)),
-                        (0, SlotKind::High) | (1, SlotKind::Med) | (2, SlotKind::Low)
-                    )
-            })
-            .map(|i| {
-                let default_hp = sde_opt
-                    .as_ref()
-                    .and_then(|sde| sde.types.get(&i.type_id))
-                    .and_then(|t| t.default_attributes.get(&attr_ids::HP_STRUCT).copied())
-                    .unwrap_or(40.0);
-                let cur_dmg = i
-                    .dynamic_attributes
-                    .get(&attr_ids::DAMAGE)
-                    .copied()
-                    .unwrap_or(0.0);
-                let max_hp = i
-                    .dynamic_attributes
-                    .get(&attr_ids::HP_STRUCT)
-                    .copied()
-                    .unwrap_or(default_hp);
-                (i.item_id, i.flag as u16, cur_dmg, max_hp)
-            })
-            .collect();
-        // Sort deterministically by slot flag so seeded RNG draws are reproducible across runs.
-        mods.sort_unstable_by_key(|&(mid, flag, _, _)| (flag, mid));
-        (eff_dmg, active_flag, mods)
-    });
 
     if eff_dmg <= 0.0 || !eve_dogma::is_toggleable_module_slot_flag(active_flag) || rack_mods.is_empty() {
         return;

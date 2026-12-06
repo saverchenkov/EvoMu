@@ -1551,10 +1551,18 @@ fn finalize_fast_forward_collecting(
     unstepped_secs: u64,
     initial_tick: u64,
     mut all_events: Vec<eve_destiny::DestinyEvent>,
+    missile_state_opt: Option<(
+        &mut Vec<crate::system_actor::PendingMissileLaunch>,
+        &mut Vec<crate::system_actor::ActiveGuidedMissile>,
+        &mut Vec<crate::system_actor::PendingMissileDeployFx>,
+    )>,
     db_opt: &Option<Arc<eve_db::WorldRepository>>,
     ball_space_entry_epochs: &HashMap<BallId, u64>,
     ball_positions_actor: &Arc<BallPositionSyncCache>,
     scrambled_balls_actor: &Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
+    warp_stopped_at_actor: Option<
+        &RankedRwLock<HashMap<BallId, tokio::time::Instant>, RANK_LEAF>,
+    >,
     event_tx_actor: &tokio::sync::broadcast::Sender<crate::system_actor::TickBroadcast>,
     broadcast_seq_gate: Option<&std::sync::Mutex<u64>>,
     fx_stamps_opt: Option<(
@@ -1586,7 +1594,16 @@ fn finalize_fast_forward_collecting(
     // `destiny/net/client/_ticker.pyj` buffers (+1..+2) or forces `_parent_Evolve` / recoverable
     // desync (>= +3) when server stamps drift ahead of client `currentTime` (`#1159`, `#1165`),
     // while `outbound_sequencer` and `_util.merge_state_into_history` accept equal stamps.
-    ballpark.current_tick = initial_tick;
+    // Rebase all absolute-tick ballpark & missile stamps written during the loop by `tick_delta`.
+    let tick_delta = ballpark.restore_current_tick_and_rebase_stamps(initial_tick);
+    if let Some((pending_launches, active_missiles, pending_deploy_fx)) = missile_state_opt {
+        crate::system_actor::missiles::rebase_missile_ticks_after_fast_forward(
+            pending_launches,
+            active_missiles,
+            pending_deploy_fx,
+            tick_delta,
+        );
+    }
     if is_moving {
         if let Some((pos, vel)) = ballpark
             .balls
@@ -1637,6 +1654,9 @@ fn finalize_fast_forward_collecting(
     } else {
         crate::system_actor::build_tick_broadcast(solar_system_id, ballpark, all_events)
     };
+    if let Some(warp_map) = warp_stopped_at_actor {
+        record_warp_stops_from_events_in_map(&broadcast.events, warp_map);
+    }
     if let Some(gate) = broadcast_seq_gate {
         crate::system_actor::send_tick_broadcast_sequenced_owned(event_tx_actor, gate, broadcast);
     } else {
@@ -1855,6 +1875,27 @@ pub(in crate::system_actor) fn fast_forward_clock_in_exec_ctx(
             break;
         }
     }
+    if sim_steps > 0
+        && !exec_ctx
+            .actor_st
+            .module_cooldowns
+            .reactivation_cooldowns
+            .is_empty()
+        && crate::system_actor::ewar_cooldowns::prune_expired_module_cooldowns_in_state(
+            &mut exec_ctx.actor_st.module_cooldowns,
+            exec_ctx.solar_system_id,
+            now_unix_f64,
+            exec_ctx.actor_st.sim_elapsed_secs,
+            tidi,
+            exec_ctx.actor_st.has_tidi_history,
+        )
+    {
+        exec_ctx.actor_st.module_cooldown_checkpoint_dirty = true;
+        exec_ctx.actor_st.module_cooldown_checkpoint_seq = exec_ctx
+            .actor_st
+            .module_cooldown_checkpoint_seq
+            .saturating_add(1);
+    }
     if sim_steps > 0 && exec_ctx.actor_st.db_opt.is_some() {
         if let Some(entries) =
             collect_immediate_armor_hull_checkpoint_entries(
@@ -1874,6 +1915,14 @@ pub(in crate::system_actor) fn fast_forward_clock_in_exec_ctx(
         }
     }
     let unstepped_secs = secs.saturating_sub(sim_steps);
+    let crate::system_actor::SystemActorState {
+        db_opt,
+        ball_space_entry_epochs,
+        pending_missile_launches,
+        active_guided_missiles,
+        pending_missile_deploy_fx,
+        ..
+    } = &mut *exec_ctx.actor_st;
     finalize_fast_forward_collecting(
         exec_ctx.solar_system_id,
         exec_ctx.ballpark,
@@ -1883,10 +1932,16 @@ pub(in crate::system_actor) fn fast_forward_clock_in_exec_ctx(
         unstepped_secs,
         initial_tick,
         all_events,
-        &exec_ctx.actor_st.db_opt,
-        &exec_ctx.actor_st.ball_space_entry_epochs,
+        Some((
+            pending_missile_launches,
+            active_guided_missiles,
+            pending_missile_deploy_fx,
+        )),
+        db_opt,
+        ball_space_entry_epochs,
         exec_ctx.ball_positions_actor,
         exec_ctx.scrambled_balls_actor,
+        Some(exec_ctx.warp_stopped_at_actor),
         exec_ctx.event_tx_actor,
         Some(exec_ctx.broadcast_seq_gate_actor),
         Some((exec_ctx.last_visible_stamp_actor, exec_ctx.last_fx_stamp_actor)),
@@ -2001,10 +2056,12 @@ pub(crate) fn fast_forward_clock_in_actor_collecting(
         unstepped_secs,
         initial_tick,
         all_events,
+        None,
         db_opt,
         ball_space_entry_epochs,
         ball_positions_actor,
         scrambled_balls_actor,
+        None,
         event_tx_actor,
         broadcast_seq_gate,
         None,
