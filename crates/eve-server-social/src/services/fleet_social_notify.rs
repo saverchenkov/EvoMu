@@ -270,9 +270,7 @@ pub fn remove_character_from_chat_channels(
     }
 }
 
-/// Full character logout cleanup (`authentication.Logout` / `userSvc.UserLogOffCharacter`):
-/// immediately removes `char_id` from all fleets and chat channels (including Local and Fleet).
-pub fn on_character_logout(ctx: &ServerContext, char_id: i64) {
+fn cleanup_non_fleet_character_presence(ctx: &ServerContext, char_id: i64) {
     crate::services::wallet_services_ext::cancel_open_trades_for_character(ctx, char_id);
     crate::services::structure_control_ops::release_all_structure_control_for_character(
         ctx, None, char_id,
@@ -282,9 +280,16 @@ pub fn on_character_logout(ctx: &ServerContext, char_id: i64) {
         let st = snap.character_login_stats.entry(char_id).or_default();
         st.last_logout_unix = now_unix;
     });
-    if let Some(sys_id) = ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.solar_system_id as u32)) {
+    if let Some(sys_id) = ctx
+        .db
+        .with_snapshot(|s| s.characters.get(&char_id).map(|c| c.solar_system_id as u32))
+    {
         let _ = crate::services::quasar_social_chat::on_character_leave_local_chat(
-            &ctx.quasar_gateway, &ctx.db, char_id as u32, sys_id, now_unix,
+            &ctx.quasar_gateway,
+            &ctx.db,
+            char_id as u32,
+            sys_id,
+            now_unix,
         );
     }
     if let Ok(mut subs) = ctx.quasar_gateway.subscribers.write() {
@@ -295,6 +300,12 @@ pub fn on_character_logout(ctx: &ServerContext, char_id: i64) {
             }
         }
     }
+}
+
+/// Full character logout cleanup (`authentication.Logout` / `userSvc.UserLogOffCharacter`):
+/// immediately removes `char_id` from all fleets and chat channels (including Local and Fleet).
+pub fn on_character_logout(ctx: &ServerContext, char_id: i64) {
+    cleanup_non_fleet_character_presence(ctx, char_id);
     remove_character_from_all_fleets(ctx, char_id);
     remove_character_from_chat_channels(ctx, char_id, true);
 }
@@ -302,15 +313,7 @@ pub fn on_character_logout(ctx: &ServerContext, char_id: i64) {
 /// Socket disconnect cleanup for a character: removes `char_id` from Local (`solarsystemid2:*`)
 /// and non-fleet chat channels immediately, and starts the 120-second fleet disconnect grace window.
 pub fn handle_character_disconnect(ctx: &ServerContext, char_id: i64) {
-    crate::services::wallet_services_ext::cancel_open_trades_for_character(ctx, char_id);
-    crate::services::structure_control_ops::release_all_structure_control_for_character(
-        ctx, None, char_id,
-    );
-    let now_unix = ctx.now_unix();
-    ctx.db.with_mut_snapshot(|snap| {
-        let st = snap.character_login_stats.entry(char_id).or_default();
-        st.last_logout_unix = now_unix;
-    });
+    cleanup_non_fleet_character_presence(ctx, char_id);
     remove_character_from_chat_channels(ctx, char_id, false);
     let in_fleet = ctx.db.with_snapshot(|snap| {
         snap.fleets

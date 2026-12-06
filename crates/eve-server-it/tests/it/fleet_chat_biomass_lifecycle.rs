@@ -683,3 +683,183 @@ async fn test_skillqueue_omega_lapse_lifecycle() {
         assert!((snap.skills[&char_id][&alpha_skill].skill_points - alpha_rate_sp_per_sec * 300.0).abs() < 1e-4);
     });
 }
+
+#[tokio::test]
+async fn test_fleet_disconnect_teardown_preserves_grace_boss_handover_and_invites() {
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    common::pin_clock(&ctx);
+    let uid3 = ctx.db.provision_player_account("fl_dc_p3", "fl_dc_p3_pass");
+    let p3 = ctx
+        .db
+        .create_character(uid3, "Fleet Disconnect Pilot 3", 1, 1, 11, 17, &ctx.sde)
+        .unwrap()
+        .character_id;
+
+    let mut s1 = login_select(&ctx, 7501, "demo", "demo-secret", P1).await;
+    let mut s2 = login_select(&ctx, 7502, "other", "other-secret", P2).await;
+    let mut s3 = login_select(&ctx, 7503, "fl_dc_p3", "fl_dc_p3_pass", p3).await;
+
+    let fid = call(&ctx, &mut s1, "fleetMgr", "CreateFleet", &[])
+        .await
+        .dict_get("fleetID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    let wid = call(&ctx, &mut s1, FH, "CreateWing", &[PyRep::String("DC Wing".into())])
+        .await
+        .dict_get("wingID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    let sid = call(
+        &ctx,
+        &mut s1,
+        FH,
+        "CreateSquad",
+        &[PyRep::Integer(wid), PyRep::String("DC Squad".into())],
+    )
+    .await
+    .dict_get("squadID")
+    .and_then(|v| v.as_i64())
+    .unwrap();
+
+    call(
+        &ctx,
+        &mut s1,
+        FH,
+        "Invite",
+        &[PyRep::Integer(P2), PyRep::Integer(wid), PyRep::Integer(sid), PyRep::Integer(3)],
+    )
+    .await;
+    eve_server::services::space_destiny::clear_session_change_timer(&ctx, P2);
+    call(&ctx, &mut s2, FH, "AcceptInvite", &[PyRep::Integer(fid)]).await;
+    for c in [P1, P2, p3] {
+        ctx.drain_notifications_for_char(c);
+    }
+
+    // 1. Socket disconnect of member P2 via cleanup_disconnected_client_session preserves 120s grace,
+    //    leaves Local chat while keeping fleetid:{fid} channel, and restores fleet on reconnect.
+    ctx.cleanup_disconnected_client_session(&mut s2).await;
+    ctx.db.with_snapshot(|snap| {
+        let f = snap.fleets.get(&fid).expect("fleet survives P2 disconnect");
+        assert!(f.members.contains(&P2), "P2 must stay in fleet during 120s disconnect grace");
+        assert!(f.member_details.contains_key(&P2));
+        assert!(!snap.chat_channels["solarsystemid2:30000142"].members.contains(&P2));
+        assert!(snap.chat_channels[&format!("fleetid:{fid}")].members.contains(&P2));
+    });
+    assert!(
+        drain_events(&ctx, P1, "OnFleetLeave").is_empty(),
+        "OnFleetLeave must NOT fire during 120s disconnect grace"
+    );
+
+    ctx.advance_virtual_clock(FLEET_DISCONNECT_GRACE_SECS / 2);
+    tick_fleet_lifecycle(&ctx);
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.fleets[&fid].member_details.contains_key(&P2));
+    });
+
+    let mut s2 = login_select(&ctx, 7504, "other", "other-secret", P2).await;
+    assert_eq!(s2.fleet_id, Some(fid), "reconnecting within 120s grace must restore session.fleet_id");
+    assert_eq!(call(&ctx, &mut s2, FH, "GetFleetID", &[]).await, PyRep::Integer(fid));
+    let recon = call(&ctx, &mut s2, FH, "Reconnect", &[]).await;
+    assert_eq!(recon.dict_get("fleetID").and_then(|v| v.as_i64()), Some(fid));
+    assert_eq!(recon.dict_get("wingID").and_then(|v| v.as_i64()), Some(wid));
+    assert_eq!(recon.dict_get("squadID").and_then(|v| v.as_i64()), Some(sid));
+    assert_eq!(recon.dict_get("role").and_then(|v| v.as_i64()), Some(3));
+
+    // 2. Socket disconnect of fleet boss P1 hands over boss to connected P2 immediately while
+    //    keeping P1 in fleet during the 120s grace window.
+    ctx.drain_notifications_for_char(P2);
+    ctx.cleanup_disconnected_client_session(&mut s1).await;
+    ctx.db.with_snapshot(|snap| {
+        let f = snap.fleets.get(&fid).expect("fleet survives boss disconnect");
+        assert_eq!(f.boss_id, P2, "boss must transfer to connected P2 on boss disconnect");
+        assert_ne!(f.member_details[&P2].job & 2, 0, "P2 must gain fleetJobCreator bit");
+        assert_eq!(f.member_details[&P1].job & 2, 0, "disconnected P1 must lose fleetJobCreator bit");
+        assert!(f.members.contains(&P1), "disconnected boss P1 must stay in fleet during 120s grace");
+    });
+    let p2_boss_notifs = ctx.drain_notifications_for_char(P2);
+    assert!(p2_boss_notifs.iter().any(|n| n.event == "OnChangeFleetBoss"));
+    assert!(p2_boss_notifs.iter().any(|n| n.event == "OnFleetMemberChanged"));
+    assert!(!p2_boss_notifs.iter().any(|n| n.event == "OnFleetLeave"));
+
+    // P1 reconnects within 120s grace -> retains fleet membership with P2 as boss.
+    let mut s1 = login_select(&ctx, 7505, "demo", "demo-secret", P1).await;
+    assert_eq!(s1.fleet_id, Some(fid));
+    assert_eq!(call(&ctx, &mut s1, FH, "GetFleetID", &[]).await, PyRep::Integer(fid));
+
+    // 3. Pending fleet invite survives transient socket disconnect AND multiLoginBlocker displacement.
+    call(
+        &ctx,
+        &mut s2,
+        FH,
+        "Invite",
+        &[PyRep::Integer(p3), PyRep::Integer(wid), PyRep::Integer(sid), PyRep::Integer(4)],
+    )
+    .await;
+    eve_server::services::space_destiny::clear_session_change_timer(&ctx, p3);
+
+    // 3a. Transient socket disconnect of invitee p3 preserves pending invite; AcceptInvite succeeds.
+    ctx.cleanup_disconnected_client_session(&mut s3).await;
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            snap.fleets[&fid].invites.contains(&p3),
+            "pending fleet invite must survive transient disconnect"
+        );
+    });
+    let mut s3 = login_select(&ctx, 7506, "fl_dc_p3", "fl_dc_p3_pass", p3).await;
+    ctx.advance_virtual_clock(15);
+    let accept_dc = call(&ctx, &mut s3, "fleetMgr", "AcceptInvite", &[PyRep::Integer(fid)]).await;
+    assert_eq!(accept_dc.dict_get("fleetID").and_then(|v| v.as_i64()), Some(fid));
+    assert_eq!(s3.fleet_id, Some(fid));
+
+    // 3b. Leave fleet, receive new invite, get displaced via Login/multiLoginBlocker.Login, then AcceptInvite.
+    call(&ctx, &mut s3, FH, "LeaveFleet", &[]).await;
+    ctx.advance_virtual_clock(15);
+    call(
+        &ctx,
+        &mut s2,
+        FH,
+        "Invite",
+        &[PyRep::Integer(p3), PyRep::Integer(wid), PyRep::Integer(sid), PyRep::Integer(4)],
+    )
+    .await;
+
+    let mut s3_new = SessionState::new(7507);
+    common::login_pilot(&ctx, &mut s3_new, "fl_dc_p3", "fl_dc_p3_pass").await;
+    let mlb_rep = call(
+        &ctx,
+        &mut s3_new,
+        "multiLoginBlocker",
+        "Login",
+        &[PyRep::String("reconnect-hw-hash".into())],
+    )
+    .await;
+    assert_eq!(mlb_rep, PyRep::Bool(true));
+    ctx.cleanup_disconnected_client_session(&mut s3).await;
+    call(
+        &ctx,
+        &mut s3_new,
+        "charUnboundMgr",
+        "SelectCharacterID",
+        &[PyRep::Integer(p3)],
+    )
+    .await;
+    ctx.advance_virtual_clock(15);
+    let accept_disp = call(&ctx, &mut s3_new, "fleetMgr", "AcceptInvite", &[PyRep::Integer(fid)]).await;
+    assert_eq!(accept_disp.dict_get("fleetID").and_then(|v| v.as_i64()), Some(fid));
+    assert_eq!(s3_new.fleet_id, Some(fid));
+
+    // 4. After >= 120s disconnect without reconnecting, grace expires and member is removed.
+    ctx.drain_notifications_for_char(P2);
+    ctx.cleanup_disconnected_client_session(&mut s3_new).await;
+    ctx.advance_virtual_clock(FLEET_DISCONNECT_GRACE_SECS + 5);
+    tick_fleet_lifecycle(&ctx);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.fleets[&fid].members.contains(&p3));
+    });
+    assert!(
+        drain_events(&ctx, P2, "OnFleetLeave")
+            .iter()
+            .any(|args| args == &vec![PyRep::Integer(p3)]),
+        "OnFleetLeave must fire once 120s disconnect grace expires"
+    );
+}

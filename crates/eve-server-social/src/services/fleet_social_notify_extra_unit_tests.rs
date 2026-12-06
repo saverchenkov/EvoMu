@@ -598,3 +598,138 @@ async fn corp_contacts_and_labels_all_branches_via_corp_registry() {
     .unwrap_err();
     assert_eq!(del_err.code, "LabelNotFound");
 }
+
+#[tokio::test]
+async fn disconnect_vs_explicit_logout_teardown_preserves_invites_and_grace() {
+    let (ctx, clock) = test_ctx_and_clock(1_700_000_000);
+    let (fleet_id, _boss_sess) = seed_multi_member_fleet(&ctx).await;
+    let invitee_id = 90_000_099_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut inv_ch = clone_char_with(snap, invitee_id, "Invitee", 98_000_001, 30_000_142, 100_000_099);
+        inv_ch.user_id = 99;
+        snap.characters.insert(invitee_id, inv_ch);
+        snap.fleets.get_mut(&fleet_id).unwrap().invites.insert(invitee_id);
+        snap.chat_channels.insert(
+            format!("fleetid:{fleet_id}"),
+            ChatChannelRecord {
+                channel_id: format!("fleetid:{fleet_id}"),
+                name: "Fleet".into(),
+                motd: String::new(),
+                owner_id: Some(90_000_001),
+                members: HashSet::from([90_000_001, 90_000_002, 90_000_003, 90_000_004, 90_000_005]),
+                is_system_local: false,
+                solar_system_id: None,
+                is_private: true,
+                operators: HashSet::new(),
+                password: None,
+                is_delayed_local: false,
+            },
+        );
+        snap.chat_channels.insert(
+            "solarsystemid2:30000142".into(),
+            ChatChannelRecord {
+                channel_id: "solarsystemid2:30000142".into(),
+                name: "Local".into(),
+                motd: String::new(),
+                owner_id: None,
+                members: HashSet::from([90_000_001, 90_000_002, invitee_id]),
+                is_system_local: true,
+                solar_system_id: Some(30_000_142),
+                is_private: false,
+                operators: HashSet::new(),
+                password: None,
+                is_delayed_local: false,
+            },
+        );
+    });
+    {
+        let mut ex = ctx.fleet_extras().lock().unwrap();
+        ex.invite_timestamps.insert((fleet_id, invitee_id), ctx.now_unix());
+        ex.invite_details
+            .insert((fleet_id, invitee_id), (1, 1, FleetRole::SquadMember, 90_000_001));
+    }
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let mut watcher_sess = SessionState::new(77_100);
+    watcher_sess.user_id = Some(2);
+    watcher_sess.character_id = Some(90_000_002);
+    watcher_sess.solar_system_id = Some(30_000_142);
+    ctx.quasar_gateway.subscribe_session(&watcher_sess, vec![], ctx.now_unix());
+    let _ = ctx.quasar_gateway.poll_notices(watcher_sess.session_id);
+
+    ctx.quasar_gateway.subscribers.write().unwrap().insert(
+        77_101,
+        crate::quasar_gateway::GatewaySubscriber {
+            session_id: 77_101,
+            subscribed_at_unix: 1_700_000_000,
+            application_instance_uuid: vec![0; 16],
+            user_id: Some(1),
+            character_id: Some(90_000_001),
+            corporation_id: Some(98_000_001),
+            alliance_id: None,
+            solar_system_id: Some(30_000_142),
+            fleet_id: Some(fleet_id),
+            bubble_instance_uuid: None,
+            subscribed_notice_types: Vec::new(),
+            sender: tx,
+            inbox: std::collections::VecDeque::new(),
+        },
+    );
+
+    // 1. Invitee disconnect via run_disconnect_teardown_sync preserves pending invite_timestamps,
+    //    invite_details, and snap.fleets[fleet_id].invites.
+    crate::router::teardown_registry::run_disconnect_teardown_sync(&ctx, invitee_id, None);
+    {
+        let ex = ctx.fleet_extras().lock().unwrap();
+        assert!(ex.invite_timestamps.contains_key(&(fleet_id, invitee_id)));
+        assert!(ex.invite_details.contains_key(&(fleet_id, invitee_id)));
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.fleets[&fleet_id].invites.contains(&invitee_id));
+        assert!(!snap.chat_channels["solarsystemid2:30000142"].members.contains(&invitee_id));
+    });
+
+    // 2. Boss disconnect via run_disconnect_teardown_sync inserts disconnected_members, hands over
+    //    boss to 90_000_002, keeps boss in fleet + fleetid:{fleet_id}, clears Quasar char tenancy,
+    //    and emits Quasar LeaveNotice to remaining system watchers.
+    crate::router::teardown_registry::run_disconnect_teardown_sync(&ctx, 90_000_001, None);
+    assert_eq!(
+        ctx.fleet_extras()
+            .lock()
+            .unwrap()
+            .disconnected_members
+            .get(&90_000_001)
+            .copied(),
+        Some(clock.now_unix_secs())
+    );
+    assert_eq!(ctx.quasar_gateway.subscribers.read().unwrap()[&77_101].character_id, None);
+    assert!(
+        ctx.quasar_gateway
+            .poll_notices(watcher_sess.session_id)
+            .iter()
+            .any(|n| n.payload.as_ref().is_some_and(|p| p.type_url.contains("LeaveNotice"))),
+        "disconnect must publish Quasar local LeaveNotice"
+    );
+    ctx.db.with_snapshot(|snap| {
+        let f = &snap.fleets[&fleet_id];
+        assert_eq!(f.boss_id, 90_000_002);
+        assert!(f.members.contains(&90_000_001));
+        assert!(snap.chat_channels[&format!("fleetid:{fleet_id}")].members.contains(&90_000_001));
+    });
+
+    // 3. Explicit logout teardown immediately removes member and pending invite.
+    crate::router::teardown_registry::run_explicit_logout_teardown_sync(&ctx, invitee_id, None);
+    {
+        let ex = ctx.fleet_extras().lock().unwrap();
+        assert!(!ex.invite_timestamps.contains_key(&(fleet_id, invitee_id)));
+        assert!(!ex.invite_details.contains_key(&(fleet_id, invitee_id)));
+    }
+    crate::router::teardown_registry::run_explicit_logout_teardown_sync(&ctx, 90_000_001, None);
+    ctx.db.with_snapshot(|snap| {
+        let f = &snap.fleets[&fleet_id];
+        assert!(!f.invites.contains(&invitee_id));
+        assert!(!f.members.contains(&90_000_001));
+        assert!(!snap.chat_channels[&format!("fleetid:{fleet_id}")].members.contains(&90_000_001));
+    });
+}

@@ -521,7 +521,7 @@ fn perform_character_logout_and_teardown(
         .map(|(sys_id, ship_id, in_space)| (in_space && ship_id > 0, sys_id))
         .unwrap_or((false, 0));
     if let Some(cid) = cid_opt {
-        ctx.logoff_character_sync(cid, Some(&mut *session));
+        ctx.logout_character_sync(cid, Some(&mut *session));
         crate::quasar_gateway::isolate_side_effect(
             "account_services.logout.pause_milestone_playtime",
             || {

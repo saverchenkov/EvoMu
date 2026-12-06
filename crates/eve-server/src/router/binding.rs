@@ -602,13 +602,11 @@ impl ServerContext {
         self::binding_helpers::prune_simulated_ship_stubs_for_user(self, user_id);
     }
 
-    /// Unified character logoff/disconnect teardown shared across socket disconnects,
-    /// `/kick`, `/ban`, `/suspend`, scheduled daily downtime, `authentication.Logout`,
-    /// `userSvc.UserLogOffCharacter`, and task panic/abort cleanup (`#851` / `B13`, `#881` / `C19`).
-    pub fn logoff_character_sync(
+    fn finish_character_teardown_sync(
         &self,
         char_id: i64,
         mut session_opt: Option<&mut SessionState>,
+        is_explicit_logout: bool,
     ) {
         self::binding_helpers::release_all_structure_control_for_character(
             self,
@@ -628,11 +626,41 @@ impl ServerContext {
                 });
             }
         }
-        super::teardown_registry::run_disconnect_teardown_sync(
-            self,
-            char_id,
-            session_opt.as_deref(),
-        );
+        if is_explicit_logout {
+            super::teardown_registry::run_explicit_logout_teardown_sync(
+                self,
+                char_id,
+                session_opt.as_deref(),
+            );
+        } else {
+            super::teardown_registry::run_disconnect_teardown_sync(
+                self,
+                char_id,
+                session_opt.as_deref(),
+            );
+        }
+    }
+
+    /// Unified character disconnect teardown shared across socket disconnects, displacement,
+    /// `/kick`, `/ban`, `/suspend`, scheduled daily downtime, and task panic/abort cleanup
+    /// (`#851` / `B13`, `#881` / `C19`, `#1760`).
+    pub fn logoff_character_sync(
+        &self,
+        char_id: i64,
+        session_opt: Option<&mut SessionState>,
+    ) {
+        self.finish_character_teardown_sync(char_id, session_opt, false);
+    }
+
+    /// Explicit character logoff/logout teardown used by `authentication.Logout` and
+    /// `userSvc.UserLogOffCharacter` so fleet membership is removed immediately rather than
+    /// entering the 120-second disconnect grace window (`#1760`).
+    pub fn logout_character_sync(
+        &self,
+        char_id: i64,
+        session_opt: Option<&mut SessionState>,
+    ) {
+        self.finish_character_teardown_sync(char_id, session_opt, true);
     }
 
     /// Unified disconnect cleanup shared by both native `machoNet` TCP (`handle_macho_client`)

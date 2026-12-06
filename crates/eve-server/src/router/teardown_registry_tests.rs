@@ -1320,6 +1320,94 @@ fn teardown_hook_table_matches_expected_registrations_and_rejects_duplicates_or_
 }
 
 #[test]
+fn disconnect_vs_explicit_logout_dispatch_disjoint_fleet_social_hooks() {
+    use crate::router::service_layer_bundle::{
+        ServiceLayerBundle, ServiceTeardownHook, ServiceTeardownTrigger,
+    };
+
+    fn record_hook_marker(ctx: &ServerContext, note_id: i64, char_id: i64) {
+        ctx.db.with_mut_snapshot(|snap| {
+            let count = snap.owner_notes.get(&note_id).map_or(0, |n| n.item_id) + 1;
+            snap.owner_notes.insert(
+                note_id,
+                OwnerNoteRecord {
+                    note_id,
+                    character_id: char_id,
+                    item_id: count,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+
+    fn on_logout_stub(ctx: &ServerContext, char_id: i64) {
+        record_hook_marker(ctx, -991_001, char_id);
+    }
+    fn on_disconnect_stub(ctx: &ServerContext, char_id: i64) {
+        record_hook_marker(ctx, -991_002, char_id);
+    }
+    fn bundle_logout_stub(ctx: &ServerContext, char_id: i64) {
+        record_hook_marker(ctx, -991_003, char_id);
+    }
+    fn bundle_disconnect_stub(ctx: &ServerContext, char_id: i64) {
+        record_hook_marker(ctx, -991_004, char_id);
+    }
+
+    static TEST_SLOTS: &[TeardownHookRegistration] = &[
+        TeardownHookRegistration {
+            id: TeardownHookId::FleetSocialOnCharacterLogout,
+            handler: TeardownHookHandler::FleetSocialOnCharacterLogout(on_logout_stub),
+        },
+        TeardownHookRegistration {
+            id: TeardownHookId::FleetSocialHandleCharacterDisconnect,
+            handler: TeardownHookHandler::FleetSocialHandleCharacterDisconnect(on_disconnect_stub),
+        },
+    ];
+    static TEST_BUNDLE_HOOKS: &[ServiceTeardownHook] = &[
+        ServiceTeardownHook {
+            name: "test_1760_explicit_logout_hook",
+            trigger: ServiceTeardownTrigger::Logout,
+            handler: bundle_logout_stub,
+        },
+        ServiceTeardownHook {
+            name: "test_1760_disconnect_hook",
+            trigger: ServiceTeardownTrigger::Disconnect,
+            handler: bundle_disconnect_stub,
+        },
+    ];
+
+    let ctx = test_ctx().with_service_layer_bundle(
+        ServiceLayerBundle::new("test_1760_teardown_split")
+            .with_teardown_registrations(TEST_SLOTS)
+            .with_teardown_hooks(TEST_BUNDLE_HOOKS),
+    );
+    let (jita_sys, jita_st) = jita_station_and_sys(&ctx);
+    let char_dc = 889_001_i64;
+    let char_out = 889_002_i64;
+    let sess_dc = seed_pilot(&ctx, char_dc, 889_001, 889_101, 587, jita_sys, Some(jita_st));
+    let sess_out = seed_pilot(&ctx, char_out, 889_002, 889_102, 587, jita_sys, Some(jita_st));
+
+    let count_of = |note_id: i64| -> i64 {
+        ctx.db
+            .with_snapshot(|snap| snap.owner_notes.get(&note_id).map_or(0, |n| n.item_id))
+    };
+
+    // 1. Disconnect teardown invokes ONLY fleet_social_handle_character_disconnect + Disconnect bundle trigger.
+    run_disconnect_teardown_sync(&ctx, char_dc, Some(&sess_dc));
+    assert_eq!(count_of(-991_001), 0, "disconnect must NOT invoke fleet_social_on_character_logout");
+    assert_eq!(count_of(-991_002), 1, "disconnect must invoke fleet_social_handle_character_disconnect");
+    assert_eq!(count_of(-991_003), 0, "disconnect must NOT fire Logout bundle trigger");
+    assert_eq!(count_of(-991_004), 1, "disconnect must fire Disconnect bundle trigger");
+
+    // 2. Explicit logout teardown invokes ONLY fleet_social_on_character_logout + Logout bundle trigger.
+    run_explicit_logout_teardown_sync(&ctx, char_out, Some(&sess_out));
+    assert_eq!(count_of(-991_001), 1, "explicit logout must invoke fleet_social_on_character_logout");
+    assert_eq!(count_of(-991_002), 1, "explicit logout must NOT invoke fleet_social_handle_character_disconnect");
+    assert_eq!(count_of(-991_003), 1, "explicit logout must fire Logout bundle trigger");
+    assert_eq!(count_of(-991_004), 1, "explicit logout must NOT fire Disconnect bundle trigger");
+}
+
+#[test]
 fn teardown_registry_rs_has_zero_production_services_imports() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")

@@ -1292,13 +1292,12 @@ pub fn run_post_finalize_system_wide_sync(
     );
 }
 
-/// Executes the full declarative `TransitionTrigger::Disconnect` teardown pipeline using the
-/// supplied [`TeardownHookTable`].
-pub fn run_disconnect_teardown_sync_with_hooks(
+fn run_character_logoff_or_disconnect_teardown_sync_with_hooks(
     ctx: &ServerContext,
     char_id: i64,
     session_opt: Option<&SessionState>,
     hooks: &TeardownHookTable,
+    is_explicit_logout: bool,
 ) {
     use TeardownHookAction as A;
     use TeardownSubsystem as S;
@@ -1341,8 +1340,13 @@ pub fn run_disconnect_teardown_sync_with_hooks(
             prune_alsc_shipping_storage(ctx, char_id);
         }
         (hooks.notify_watchlist_presence)(ctx, char_id, false);
-        (hooks.fleet_social_on_character_logout)(ctx, char_id);
-        (hooks.fleet_social_handle_character_disconnect)(ctx, char_id);
+        // Disconnect preserves fleet membership for the 120s grace window, boss handover,
+        // and pending invites (`#1760`); explicit logout immediately leaves all fleets.
+        if is_explicit_logout {
+            (hooks.fleet_social_on_character_logout)(ctx, char_id);
+        } else {
+            (hooks.fleet_social_handle_character_disconnect)(ctx, char_id);
+        }
         (hooks.revoke_xmpp_auth_token)(ctx, char_id);
         if let Ok(mut cn) = ctx.systems.cluster_nodes.write() {
             cn.char_rebased_system_gen.remove(&char_id);
@@ -1356,6 +1360,41 @@ pub fn run_disconnect_teardown_sync_with_hooks(
     ctx.clear_notifications_for_char(char_id);
 }
 
+/// Executes the full declarative `TransitionTrigger::Disconnect` teardown pipeline using the
+/// supplied [`TeardownHookTable`].
+pub fn run_disconnect_teardown_sync_with_hooks(
+    ctx: &ServerContext,
+    char_id: i64,
+    session_opt: Option<&SessionState>,
+    hooks: &TeardownHookTable,
+) {
+    run_character_logoff_or_disconnect_teardown_sync_with_hooks(
+        ctx,
+        char_id,
+        session_opt,
+        hooks,
+        false,
+    );
+}
+
+/// Executes the full character logoff teardown pipeline for explicit logout
+/// (`authentication.Logout` / `userSvc.UserLogOffCharacter`) using the supplied
+/// [`TeardownHookTable`].
+pub fn run_explicit_logout_teardown_sync_with_hooks(
+    ctx: &ServerContext,
+    char_id: i64,
+    session_opt: Option<&SessionState>,
+    hooks: &TeardownHookTable,
+) {
+    run_character_logoff_or_disconnect_teardown_sync_with_hooks(
+        ctx,
+        char_id,
+        session_opt,
+        hooks,
+        true,
+    );
+}
+
 /// Executes the full declarative `TransitionTrigger::Disconnect` teardown pipeline.
 pub fn run_disconnect_teardown_sync(
     ctx: &ServerContext,
@@ -1367,6 +1406,23 @@ pub fn run_disconnect_teardown_sync(
     if char_id > 0 {
         ctx.invoke_service_teardown_hooks(
             crate::router::service_layer_bundle::ServiceTeardownTrigger::Disconnect,
+            char_id,
+        );
+    }
+}
+
+/// Executes the full character teardown pipeline for explicit logout (`authentication.Logout` /
+/// `userSvc.UserLogOffCharacter`).
+pub fn run_explicit_logout_teardown_sync(
+    ctx: &ServerContext,
+    char_id: i64,
+    session_opt: Option<&SessionState>,
+) {
+    let hooks = ctx.teardown_hooks();
+    run_explicit_logout_teardown_sync_with_hooks(ctx, char_id, session_opt, &hooks);
+    if char_id > 0 {
+        ctx.invoke_service_teardown_hooks(
+            crate::router::service_layer_bundle::ServiceTeardownTrigger::Logout,
             char_id,
         );
     }
