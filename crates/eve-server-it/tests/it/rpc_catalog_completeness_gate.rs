@@ -139,8 +139,10 @@ async fn assembled_rpc_registry_matches_rpc_service_catalog_completeness() {
         .with_service_layer_bundle(eve_server_social::service_layer_bundle()),
     );
     let mut combined_modules = COMPILED_RPC_MODULES.to_vec();
+    combined_modules.extend_from_slice(eve_server_economy::compiled_rpc_modules());
     combined_modules.extend_from_slice(eve_server_social::compiled_rpc_modules());
     let mut combined_read_only = eve_server::router::rpc_read_set::READ_ONLY_RPCS.to_vec();
+    combined_read_only.extend_from_slice(eve_server_economy::ECONOMY_READ_ONLY_RPCS);
     combined_read_only.extend_from_slice(eve_server_social::SOCIAL_READ_ONLY_RPCS);
     let expected_registry =
         RpcRegistry::try_from_modules_with_reads(&combined_modules, &combined_read_only)
@@ -156,7 +158,7 @@ async fn assembled_rpc_registry_matches_rpc_service_catalog_completeness() {
     );
 
     // 2. Assembled ServerContext::rpc_registry must equal the combined compiled registries from
-    //    `eve-server` + `eve-server-social` without dropping or duplicating entries.
+    //    `eve-server` + `eve-server-economy` + `eve-server-social` without dropping or duplicating entries.
     let ctx_entries = ctx.rpc_registry.all_entries();
     let expected_entries = expected_registry.all_entries();
     assert_eq!(
@@ -167,6 +169,7 @@ async fn assembled_rpc_registry_matches_rpc_service_catalog_completeness() {
 
     let mut compiled_pairs_from_modules: BTreeSet<(String, String)> = BTreeSet::new();
     let server_src_root = root.join("crates/eve-server/src");
+    let economy_src_root = root.join("crates/eve-server-economy/src");
     for module in &combined_modules {
         assert!(
             !module.rpcs.is_empty(),
@@ -174,7 +177,9 @@ async fn assembled_rpc_registry_matches_rpc_service_catalog_completeness() {
             module.file
         );
         assert!(
-            server_src_root.join(module.file).is_file() || root.join(module.file).is_file(),
+            server_src_root.join(module.file).is_file()
+                || economy_src_root.join(module.file).is_file()
+                || root.join(module.file).is_file(),
             "COMPILED_RPC_MODULES path {} missing on disk",
             module.file
         );

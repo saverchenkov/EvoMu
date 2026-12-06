@@ -16,7 +16,7 @@ use eve_testkit::shadow_client::ShadowClient;
 
 const ATTR_BLUEPRINT_ME: u16 = 1112;
 const ATTR_BLUEPRINT_TE: u16 = 1113;
-use crate::services::notify_emitters_character_services::{
+use super::delta_item_corp::{
     save_industry_material_monitors, IndustryMaterialMonitorSub,
 };
 

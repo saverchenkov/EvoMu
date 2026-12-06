@@ -930,7 +930,7 @@ async fn add_target_success_charge_id_online_map_and_destroyed_guards() {
 
     // 4. Direct `consume_structure_charge_in_snap` returns exact `missile_tid` (not 0 or 1)
     let consumed_tid = ctx.db.try_with_mut_snapshot(|snap| {
-        super::super::consume_structure_charge_in_snap(
+        super::consume_structure_charge_in_snap(
             &ctx,
             snap,
             st_id,

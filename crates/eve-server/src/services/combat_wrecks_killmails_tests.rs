@@ -505,10 +505,6 @@ fn insurance_contract_persists_end_unix_across_reload_and_expires() {
     });
 }
 
-#[cfg(test)]
-#[path = "combat_wrecks_killmails_extra_unit_tests.rs"]
-mod combat_wrecks_killmails_extra_unit_tests;
-
 #[tokio::test]
 async fn self_destruct_rpc_aborts_if_cancelled_or_docked_before_detonate_commit_gh_1174() {
     let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();

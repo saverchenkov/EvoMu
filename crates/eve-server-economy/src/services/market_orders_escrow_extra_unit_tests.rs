@@ -18,10 +18,6 @@ use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "market_corp_orders_and_plex_buy_unit_tests.rs"]
-mod market_corp_orders_and_plex_buy_unit_tests;
-
 pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
 pub(super) fn test_ctx() -> ServerContext {

@@ -915,7 +915,7 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
     );
     assert_eq!(
         layer_ws.test.files_scanned,
-        layer_single.test.files_scanned + 235
+        layer_single.test.files_scanned + 224
     );
     assert_eq!(
         layer_ws

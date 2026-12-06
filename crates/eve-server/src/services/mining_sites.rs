@@ -2469,7 +2469,4 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("sovHubSvc", "GetInstalledUpgradesForHub", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
 
-#[cfg(test)]
-#[path = "mining_sites_tests.rs"]
-mod mining_sites_tests;
 

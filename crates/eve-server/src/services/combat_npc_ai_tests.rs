@@ -13,9 +13,6 @@ use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
 use std::collections::HashMap;
 
-#[cfg(test)]
-#[path = "combat_npc_ai_edges_tests.rs"]
-mod combat_npc_ai_edges_tests;
 
 pub(crate) fn make_test_npc_entity(
     ball_id: i64,

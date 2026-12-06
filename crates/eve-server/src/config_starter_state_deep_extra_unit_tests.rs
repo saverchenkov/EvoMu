@@ -153,7 +153,11 @@ async fn router_session_guards_and_context_state_clocks_and_skill_queues() {
             dynamic_attributes: HashMap::new(), source_mutaplasmid_id: None,
             insured_payout_isk: 0.0, is_blueprint_copy: false, blueprint_runs_remaining: None,
         });
-        crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(snap, 920_001, 1, false);
+        snap.sp6_lifecycle
+            .space_object_meta
+            .entry(920_001)
+            .or_default()
+            .created_unix = Some(1);
 
         snap.items.insert(920_002, InventoryItemRecord {
             item_id: 920_002, type_id: 1230, owner_id: 0, location_id: sys_id as i64,

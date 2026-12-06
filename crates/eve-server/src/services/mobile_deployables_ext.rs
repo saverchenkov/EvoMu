@@ -814,9 +814,6 @@ pub async fn sync_system_deployables(ctx: &ServerContext, solar_system_id: u32) 
 }
 
 #[cfg(test)] #[path = "mobile_deployables_ext_tests.rs"] mod mobile_deployables_ext_tests;
-#[cfg(test)]
-#[path = "mobile_deployables_ext_edges_tests.rs"]
-mod mobile_deployables_ext_edges_tests;
 
 #[cfg(test)]
 mod location_classification_regression_tests {

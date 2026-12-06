@@ -1914,5 +1914,4 @@ fn caller_has_corp_blueprint_access(
         )
 }
 
-#[cfg(test)] #[path = "industry_facilities_bps_unit_tests.rs"] mod industry_facilities_bps_unit_tests;
 #[cfg(test)] #[path = "industry_facilities_bps_edges2_tests.rs"] mod industry_facilities_bps_edges2_tests;

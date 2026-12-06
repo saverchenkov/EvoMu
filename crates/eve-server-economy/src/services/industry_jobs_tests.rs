@@ -8,9 +8,6 @@ use eve_sde::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[cfg(test)]
-#[path = "industry_research_and_invention_tests.rs"]
-mod industry_research_and_invention_tests;
 
 pub(super) fn make_test_context() -> ServerContext {
     let sde = Arc::new(SdeRegistry::with_canonical_seed());

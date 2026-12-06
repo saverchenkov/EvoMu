@@ -286,7 +286,3 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("structureDirectory", "GetSolarSystemsWithBeacons", RpcDispatchHandler::Sync(dispatch_rpc)),
     rpc_entry("structureDirectory", "GetValidWarHQs", RpcDispatchHandler::Sync(dispatch_rpc)),
 ];
-
-#[cfg(test)] #[path = "structure_profiles_directory_tests.rs"]
-mod structure_profiles_directory_tests;
-

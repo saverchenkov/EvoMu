@@ -1648,8 +1648,11 @@ pub fn handle(
 }
 
 #[cfg(test)]
-#[path = "lp_store_tests.rs"]
-mod lp_store_tests;
+#[path = "."]
+mod lp_store_tests {
+    #[path = "lp_store_extra_unit_tests.rs"]
+    mod extra_unit_tests;
+}
 
 
 #[cfg(test)]

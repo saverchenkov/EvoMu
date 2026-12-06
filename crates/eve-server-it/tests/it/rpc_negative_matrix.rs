@@ -195,6 +195,16 @@ fn compiled_modules_discover_rpcs_from_registry_without_rs_scanning() {
             "registered_rpcs missing compiled entry {svc}.{method}"
         );
     }
+    for module in eve_server_economy::compiled_rpc_modules() {
+        for entry in module.rpcs {
+            assert!(
+                discovered.contains(&(entry.service.to_string(), entry.method.to_string())),
+                "registered_rpcs missing economy compiled entry {}.{}",
+                entry.service,
+                entry.method
+            );
+        }
+    }
     for module in eve_server_social::compiled_rpc_modules() {
         for entry in module.rpcs {
             assert!(
@@ -220,11 +230,13 @@ fn compiled_modules_discover_rpcs_from_registry_without_rs_scanning() {
 
 fn assembled_rpc_registry() -> eve_server::router::rpc_registry::RpcRegistry {
     let mut modules = eve_server::router::rpc_registry::COMPILED_RPC_MODULES.to_vec();
+    modules.extend_from_slice(eve_server_economy::compiled_rpc_modules());
     modules.extend_from_slice(eve_server_social::compiled_rpc_modules());
     let mut read_only = eve_server::router::rpc_read_set::READ_ONLY_RPCS.to_vec();
+    read_only.extend_from_slice(eve_server_economy::ECONOMY_READ_ONLY_RPCS);
     read_only.extend_from_slice(eve_server_social::SOCIAL_READ_ONLY_RPCS);
     eve_server::router::rpc_registry::RpcRegistry::try_from_modules_with_reads(&modules, &read_only)
-        .expect("assembled base + social RpcRegistry must validate cleanly")
+        .expect("assembled base + economy + social RpcRegistry must validate cleanly")
 }
 
 fn registered_rpcs() -> (BTreeSet<(String, String)>, BTreeSet<String>) {

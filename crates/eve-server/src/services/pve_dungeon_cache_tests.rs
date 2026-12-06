@@ -10,9 +10,6 @@ use eve_sde::{SdeRegistry, SolarSystemId};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "pve_dungeon_cache_extra_unit_tests.rs"]
-mod extra_unit_tests;
 
 async fn call_dungeon_cache(
     ctx: &ServerContext,

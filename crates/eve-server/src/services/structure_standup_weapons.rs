@@ -1232,8 +1232,8 @@ pub async fn try_activate_standup_weapon(
     }
 }
 #[cfg(test)]
-#[path = "structure_standup_weapons_tests.rs"]
-mod structure_standup_weapons_tests;
+#[path = "structure_standup_weapons_extra_unit_tests.rs"]
+mod structure_standup_weapons_extra_unit_tests;
 
 #[cfg(test)]
 mod r6_standup_weapon_policy_tests {

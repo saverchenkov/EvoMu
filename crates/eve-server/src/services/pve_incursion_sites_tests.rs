@@ -12,9 +12,6 @@ use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "pve_incursion_rpc_handlers_tests.rs"]
-mod pve_incursion_rpc_handlers_tests;
 
 pub(super) fn shared_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();

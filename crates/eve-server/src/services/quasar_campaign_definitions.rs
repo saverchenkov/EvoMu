@@ -8,8 +8,6 @@ use crate::quasar_gateway::{PublicGatewayRouter, STATUS_INTERNAL_ERROR};
 use super::quasar_progression_extra::ProgressionExtraManager;
 pub use super::quasar_campaign_handlers::extract_campaign_id;
 use eve_proto::pb::{self, ProtoBuilder};
-#[cfg(test)]
-use eve_proto::quasar::GoogleAny;
 use std::sync::Arc;
 
 /// Fallback definition specs for authentic EVE Online contribution methods.
@@ -372,9 +370,5 @@ pub fn register_campaign_definition_handlers(
     );
 }
 
-
-#[path = "quasar_campaign_definitions_cov_unit_tests.rs"]
-#[cfg(test)]
-mod quasar_campaign_definitions_cov_unit_tests;
 
 

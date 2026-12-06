@@ -1204,5 +1204,6 @@ pub const RPCS: &[RpcEntry] = &[
     rpc_entry("sovMgr", "GetSovStructuresInfoForLocalSolarSystem", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
 
-#[cfg(test)] #[path = "sov_fw_insurgency_tests.rs"]
-mod sov_fw_insurgency_tests;
+#[cfg(test)]
+#[path = "sov_fw_insurgency_extra_unit_tests.rs"]
+mod sov_fw_insurgency_extra_unit_tests;

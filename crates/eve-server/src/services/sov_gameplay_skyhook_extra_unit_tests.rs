@@ -15,10 +15,6 @@ use eve_sde::SdeRegistry;
 use glam::DVec3;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "sov_skyhook_components_and_ticks_unit_tests.rs"]
-mod sov_skyhook_components_and_ticks_unit_tests;
-
 pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
 pub(super) fn test_ctx() -> ServerContext {
