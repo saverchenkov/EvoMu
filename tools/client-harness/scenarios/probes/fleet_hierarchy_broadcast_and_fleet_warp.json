@@ -1,0 +1,364 @@
+{
+  "schema_version": 1,
+  "id": "fleet_hierarchy_broadcast_and_fleet_warp",
+  "probe_number": 11,
+  "issue": 1241,
+  "dependencies": [1175, 1202, 1203],
+  "players": 2,
+  "mode": "two_player_probe",
+  "title": "Probe 11: 2-Player Fleet Hierarchy, Align-To Broadcast & Fleet Warp (#1175 active_warps)",
+  "description": "Primary forms a fleet (fleetMgr.CreateFleet), invites partner (Invite / AcceptInvite), creates a new Wing and Squad, promotes partner to Squad Commander (role 3), undocks both ships to the same Jita stargate grid, sends an AlignTo fleet broadcast, and executes FleetWarp while probing mid-warp beyonce.UpdateStateRequest to verify the #1175 ctx.active_warps contract so neither ship is force-stopped mid-tunnel and both arrive together.",
+  "starting_state": {
+    "solar_system_id": 30000142,
+    "station_id": 60003760,
+    "primary": {
+      "username": "demo",
+      "password": "demo-secret",
+      "character_id": 90000001,
+      "is_gm": false
+    },
+    "partner": {
+      "username": "other",
+      "password": "other-secret",
+      "character_id": 90000002,
+      "is_gm": false
+    }
+  },
+  "parameters": {
+    "fleet_name": "Probe 11 Tactical Fleet",
+    "fleet_motd": "Probe 11 hierarchy + AlignTo + FleetWarp",
+    "wing_name": "Probe Alpha Wing",
+    "squad_name": "Probe Alpha Squad",
+    "partner_target_role": 3,
+    "staging_gate_id": 50001249,
+    "staging_gate_name": "Stargate (Perimeter)",
+    "warp_destination_id": 50013876,
+    "warp_destination_type_id": 29629,
+    "warp_destination_name": "Stargate (Sobaseki)",
+    "broadcast_name": "AlignTo",
+    "broadcast_scope": 0,
+    "warp_min_range_m": 0.0,
+    "mid_warp_update_probes": 2,
+    "mid_warp_probe_delay_sec": 0.5,
+    "warp_completion_timeout_sec": 90.0,
+    "event_wait_timeout_sec": 3.0,
+    "staging_distance_max_m": 250000.0,
+    "landing_distance_max_m": 250000.0,
+    "fleet_warp_spread_max_m": 250000.0,
+    "cleanup_leave_fleet": true
+  },
+  "oracles": {
+    "fleet_hierarchy": {
+      "fleet_id_positive": true,
+      "wing_created": true,
+      "squad_created_under_wing": true,
+      "partner_role_equals": 3,
+      "partner_in_created_wing_and_squad": true
+    },
+    "staging_on_same_gate": {
+      "both_undocked": true,
+      "same_solar_system_id": 30000142,
+      "mutual_grid_visibility": true
+    },
+    "align_to_broadcast": {
+      "broadcast_name": "AlignTo",
+      "partner_received_on_fleet_broadcast": true,
+      "reply_includes_partner_recipient": true
+    },
+    "fleet_warp_active_warps_contract": {
+      "issue_ref": 1175,
+      "status_equals": "FleetWarpInitiated",
+      "both_chars_in_warped_member_ids": true,
+      "mid_warp_update_state_no_force_stop": true,
+      "both_ships_arrive_together": true,
+      "require_on_warp_finished": true
+    }
+  },
+  "steps": [
+    {
+      "id": "connect_and_form_fleet",
+      "actor": "primary",
+      "phase": "fleet_hierarchy",
+      "probe_op": "fleet_create",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
+      "description": "Connect both players and have primary form a fleet via fleetMgr.CreateFleet.",
+      "rpcs": [
+        "charMgr.GetCharacterInfo",
+        "fleetMgr.CreateFleet"
+      ],
+      "expected_notifications": [
+        "OnFleetJoin"
+      ],
+      "checks": {
+        "rpc_sent": [
+          {"name": "charMgr.GetCharacterInfo", "min_count": 2, "require_ok": true},
+          {"name": "fleetMgr.CreateFleet", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnFleetJoin"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "fleet_id_positive": true
+      }
+    },
+    {
+      "id": "invite_and_accept_partner",
+      "actor": "both",
+      "phase": "fleet_hierarchy",
+      "probe_op": "fleet_invite_and_accept",
+      "action": {
+        "type": "wait",
+        "wait_ms": 300
+      },
+      "description": "Primary invites partner (fleetMgr.Invite), partner receives OnFleetInvite and accepts (fleetMgr.AcceptInvite).",
+      "rpcs": [
+        "fleetMgr.Invite",
+        "fleetMgr.AcceptInvite"
+      ],
+      "expected_notifications": [
+        "OnFleetInvite",
+        "OnFleetJoin"
+      ],
+      "checks": {
+        "rpc_sent": [
+          {"name": "fleetMgr.Invite", "min_count": 1, "require_ok": true},
+          {"name": "fleetMgr.AcceptInvite", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnFleetInvite", "OnFleetJoin"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "partner_received_invite": true,
+        "partner_joined_fleet": true
+      }
+    },
+    {
+      "id": "create_wing_and_squad",
+      "actor": "primary",
+      "phase": "fleet_hierarchy",
+      "probe_op": "fleet_create_wing_and_squad",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
+      "description": "Primary creates a new Wing and a Squad inside that Wing.",
+      "rpcs": [
+        "fleetObjectHandler.CreateWing",
+        "fleetObjectHandler.CreateSquad"
+      ],
+      "expected_notifications": [
+        "OnFleetWingAdded",
+        "OnFleetSquadAdded"
+      ],
+      "checks": {
+        "rpc_sent": [
+          {"name": "fleetObjectHandler.CreateWing", "min_count": 1, "require_ok": true},
+          {"name": "fleetObjectHandler.CreateSquad", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnFleetWingAdded", "OnFleetSquadAdded"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "wing_id_positive": true,
+        "squad_id_positive": true
+      }
+    },
+    {
+      "id": "promote_partner_to_squad_commander",
+      "actor": "primary",
+      "phase": "fleet_hierarchy",
+      "probe_op": "fleet_move_partner_to_squad_commander",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
+      "description": "Primary moves partner into the created Wing and Squad with role 3 (Squad Commander) and verifies hierarchy on both sessions via fleetMgr.GetInitState.",
+      "rpcs": [
+        "fleetObjectHandler.MoveMember",
+        "fleetMgr.GetInitState"
+      ],
+      "expected_notifications": [
+        "OnFleetMove"
+      ],
+      "checks": {
+        "rpc_sent": [
+          {"name": "fleetObjectHandler.MoveMember", "min_count": 1, "require_ok": true},
+          {"name": "fleetMgr.GetInitState", "min_count": 2, "require_ok": true}
+        ],
+        "notification_received": ["OnFleetMove"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "partner_role_equals_3": true,
+        "partner_in_created_wing_and_squad": true
+      }
+    },
+    {
+      "id": "undock_both_to_staging_gate",
+      "actor": "both",
+      "phase": "staging_on_same_gate",
+      "probe_op": "undock_and_stage_at_gate",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "description": "Undock both ships in Jita and warp both to the same stargate grid (Stargate (Perimeter), 50001249), verifying mutual ball visibility.",
+      "rpcs": [
+        "stationSvc.Undock",
+        "beyonce.MachoBindObject",
+        "beyonce.CmdWarpToStuff",
+        "beyonce.UpdateStateRequest"
+      ],
+      "expected_notifications": [
+        "DoDestinyUpdate"
+      ],
+      "checks": {
+        "rpc_sent": [
+          {"name": "stationSvc.Undock", "min_count": 2, "require_ok": true},
+          {"name": "beyonce.MachoBindObject", "min_count": 2, "require_ok": true},
+          {"name": "beyonce.CmdWarpToStuff", "min_count": 2, "require_ok": true},
+          {"name": "beyonce.UpdateStateRequest", "min_count": 2, "require_ok": true}
+        ],
+        "notification_received": ["DoDestinyUpdate"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "both_undocked": true,
+        "both_saw_staging_gate": true,
+        "mutual_grid_visibility": true
+      }
+    },
+    {
+      "id": "send_align_to_broadcast",
+      "actor": "primary",
+      "phase": "align_to_broadcast",
+      "probe_op": "fleet_send_align_to_broadcast",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
+      "description": "Primary sends an AlignTo broadcast targeting the destination gate (Stargate (Sobaseki), 50013876) and verifies partner receives OnFleetBroadcast.",
+      "rpcs": [
+        "fleetMgr.SendBroadcast"
+      ],
+      "expected_notifications": [
+        "OnFleetBroadcast"
+      ],
+      "checks": {
+        "rpc_sent": [
+          {"name": "fleetMgr.SendBroadcast", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnFleetBroadcast"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "broadcast_sent_ok": true,
+        "partner_received_align_to_broadcast": true
+      }
+    },
+    {
+      "id": "execute_fleet_warp",
+      "actor": "primary",
+      "phase": "fleet_warp_active_warps_contract",
+      "probe_op": "fleet_warp",
+      "action": {
+        "type": "wait",
+        "wait_ms": 300
+      },
+      "description": "Primary executes fleetMgr.FleetWarp to Stargate (Sobaseki) and verifies FleetWarpInitiated includes both characters.",
+      "rpcs": [
+        "fleetMgr.FleetWarp"
+      ],
+      "expected_notifications": [
+        "DoDestinyUpdate"
+      ],
+      "checks": {
+        "rpc_sent": [
+          {"name": "fleetMgr.FleetWarp", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["DoDestinyUpdate"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "status_fleet_warp_initiated": true,
+        "both_chars_warped": true
+      }
+    },
+    {
+      "id": "mid_warp_update_state_probe",
+      "actor": "both",
+      "phase": "fleet_warp_active_warps_contract",
+      "probe_op": "verify_mid_warp_active_warps",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "description": "Invoke beyonce.UpdateStateRequest on partner and primary mid-warp to verify #1175 ctx.active_warps tracking prevents mid-tunnel force-stop.",
+      "rpcs": [
+        "beyonce.UpdateStateRequest"
+      ],
+      "expected_notifications": [],
+      "checks": {
+        "rpc_sent": [
+          {"name": "beyonce.UpdateStateRequest", "min_count": 2, "require_ok": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "primary_not_force_stopped": true,
+        "partner_not_force_stopped": true
+      }
+    },
+    {
+      "id": "verify_fleet_warp_arrival_together",
+      "actor": "both",
+      "phase": "fleet_warp_active_warps_contract",
+      "probe_op": "verify_fleet_warp_arrival",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "description": "Wait for fleet warp completion and confirm both ships land together at Stargate (Sobaseki) with mutual grid visibility and bounded spread.",
+      "rpcs": [
+        "beyonce.UpdateStateRequest"
+      ],
+      "expected_notifications": [
+        "OnWarpFinished",
+        "DoDestinyUpdate"
+      ],
+      "checks": {
+        "rpc_sent": [
+          {"name": "beyonce.UpdateStateRequest", "min_count": 2, "require_ok": true}
+        ],
+        "notification_received": ["OnWarpFinished", "DoDestinyUpdate"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
+        "primary_arrived_at_destination": true,
+        "partner_arrived_at_destination": true,
+        "arrived_together": true
+      }
+    }
+  ]
+}
