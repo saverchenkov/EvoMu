@@ -1460,3 +1460,43 @@ async fn issue_1509_rt69_eco93_reconcile_avoids_db_write_on_clean_or_stale_cache
     assert!((module_structure_hp(&sde, Some(&burned), None) - 25.0).abs() < 1e-6);
     assert!(is_item_record_burned_out(&sde, Some(&burned), None));
 }
+
+#[test]
+fn check_can_overload_module_missing_type_emits_module_not_found_facts() {
+    use crate::services::account_services::account_services_tests::test_ctx;
+    use eve_proto::{ClientError, RejectionFacts, UserErrorKey};
+
+    let ctx = test_ctx();
+    let char_id = 92_601_001_i64;
+    let overload_err = check_can_overload_module(&ctx, char_id, 999_999_888)
+        .expect_err("unknown module type must fail with ModuleNotFound");
+    assert_eq!(overload_err.code, "ModuleNotFound");
+    let mapping = overload_err.to_client_error_mapped("dogmaIM", "Overload");
+    assert!(!mapping.used_unmapped_custom_info_fallback);
+    let fr = crate::flight_recorder::FlightRecorder::new();
+    let (wire_err, used_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+        &fr,
+        Some(char_id),
+        "dogmaIM",
+        "Overload",
+        &overload_err,
+    );
+    assert!(!used_fb);
+    assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+    assert_eq!(wire_err, mapping.client_error);
+    let ClientError::Rejected { key, .. } = mapping.client_error else {
+        panic!("expected ClientError::Rejected(ItemNotFound)");
+    };
+    assert_eq!(key, UserErrorKey::ItemNotFound);
+    assert_eq!(
+        overload_err
+            .rejection_facts()
+            .expect("migrated error must carry RejectionFacts"),
+        &RejectionFacts::ModuleNotFound {
+            module_id: 0,
+            owner_entity_id: Some(char_id),
+            type_id: Some(999_999_888),
+        }
+    );
+}
+

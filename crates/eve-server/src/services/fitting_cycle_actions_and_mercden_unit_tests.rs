@@ -440,3 +440,374 @@ async fn execute_pending_cycle_actions_list_with_zero_system_skips_ballpark_emit
         );
     }
 }
+
+fn assert_sov_rejected_wire_facts<'a>(
+    service: &str,
+    method: &str,
+    char_id: Option<i64>,
+    err: &'a eve_proto::BridgeRpcError,
+    expected_code: &str,
+    expected_key: eve_proto::UserErrorKey,
+) -> (&'a eve_proto::RejectionFacts, Vec<(String, eve_proto::PyRep)>) {
+    assert_eq!(err.code, expected_code, "{service}.{method} code mismatch");
+    let mapping = err.to_client_error_mapped(service, method);
+    assert!(
+        !mapping.used_unmapped_custom_info_fallback,
+        "{service}.{method} ({}) must not fall back to unmapped CustomInfo",
+        err.code
+    );
+    let fr = crate::flight_recorder::FlightRecorder::new();
+    let (wire_err, used_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+        &fr, char_id, service, method, err,
+    );
+    assert!(
+        !used_fb,
+        "{service}.{method} ({}) telemetry must not record unmapped CustomInfo fallback",
+        err.code
+    );
+    assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+    assert_eq!(wire_err, mapping.client_error);
+    match mapping.client_error {
+        eve_proto::ClientError::Rejected { key, args, .. } => {
+            assert_eq!(key, expected_key, "{service}.{method} UserErrorKey mismatch");
+            let facts = err
+                .rejection_facts()
+                .expect("migrated error must carry RejectionFacts");
+            (facts, args)
+        }
+        other => panic!(
+            "{service}.{method} expected ClientError::Rejected({expected_key:?}), got {other:?}"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_sov_ship_not_in_space(
+    service: &str,
+    method: &str,
+    char_id: Option<i64>,
+    err: &eve_proto::BridgeRpcError,
+    expected_ship_id: i64,
+    expected_char_id: Option<i64>,
+    expected_sys_id: Option<u32>,
+    expected_action: &str,
+) {
+    let (facts, _) = assert_sov_rejected_wire_facts(
+        service,
+        method,
+        char_id,
+        err,
+        "ShipNotInSpace",
+        eve_proto::UserErrorKey::CantShipNotPresent,
+    );
+    assert_eq!(
+        facts,
+        &eve_proto::RejectionFacts::ShipNotInSpace {
+            ship_id: expected_ship_id,
+            char_id: expected_char_id,
+            solar_system_id: expected_sys_id,
+            action: expected_action.into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn sov_mercden_skyhook_and_hub_ship_not_in_space_emit_typed_facts() {
+    use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+    use crate::services::{sov_gameplay, sov_services};
+    use eve_db::CorporationRecord;
+    use eve_proto::PyRep;
+    use eve_sde::{CelestialInfo, SolarSystem};
+    use std::sync::Arc;
+
+    let mut ctx = test_ctx();
+    let uid = 92_101_u64;
+    let char_id = 92_101_001_i64;
+    let corp_id = 98_201_011_i64;
+    let station_id = 60_003_760_i64;
+    let ship_id = 1_921_000_100_i64;
+    let null_sys_id = if let Some(sys_id) = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| sov_gameplay::is_claimable_nullsec_system(&ctx.sde, s.solar_system_id))
+        .map(|s| s.solar_system_id)
+    {
+        sys_id
+    } else {
+        let sys_id = 30_092_101_u32;
+        Arc::make_mut(&mut ctx.sde).solar_systems.insert(
+            sys_id,
+            SolarSystem {
+                solar_system_id: sys_id,
+                constellation_id: 20_992_101,
+                region_id: 10_992_101,
+                name: "NullsecTest".into(),
+                security_status: -0.5,
+                radius: 1e12,
+                galactic_pos_ly: [0.0; 3],
+                planet_ids: vec![],
+                stations: vec![],
+                wormhole_class_id: None,
+            },
+        );
+        sys_id
+    };
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = char_id;
+        ch.user_id = uid;
+        ch.corporation_id = corp_id;
+        ch.solar_system_id = null_sys_id;
+        ch.station_id = Some(station_id);
+        ch.structure_id = None;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+    });
+
+    let mut docked_sess = auth_session(uid, char_id, corp_id, null_sys_id);
+    docked_sess.station_id = Some(station_id);
+    docked_sess.ship_id = Some(ship_id);
+
+    let mut space_sess = auth_session(uid, char_id, corp_id, null_sys_id);
+    space_sess.ship_id = Some(ship_id);
+
+    // Mercenary Den shield repair when ship ball is absent from Ballpark
+    let repair_err = sov_gameplay::apply_mercenary_den_shield_repair(
+        &ctx,
+        null_sys_id,
+        ship_id,
+        1_921_000_300,
+        250.0,
+    )
+    .await
+    .expect_err("shield repair without ship ball must fail with ShipNotInSpace");
+    assert_sov_ship_not_in_space(
+        "dogmaIM",
+        "Activate",
+        Some(char_id),
+        &repair_err,
+        ship_id,
+        None,
+        Some(null_sys_id),
+        "mercenary_den_shield_repair",
+    );
+
+    let merc_dock_err = sov_gameplay::handle_anchor_mercenary_den_rpc(&ctx, &mut docked_sess, &[])
+        .await
+        .expect_err("docked Mercenary Den anchor must fail");
+    assert_sov_ship_not_in_space(
+        "structureDeployment",
+        "Anchor",
+        Some(char_id),
+        &merc_dock_err,
+        ship_id,
+        Some(char_id),
+        Some(null_sys_id),
+        "anchor_mercenary_den",
+    );
+
+    let merc_space_err = sov_gameplay::handle_anchor_mercenary_den_rpc(&ctx, &mut space_sess, &[])
+        .await
+        .expect_err("unspawned Mercenary Den anchor must fail");
+    assert_sov_ship_not_in_space(
+        "structureDeployment",
+        "Anchor",
+        Some(char_id),
+        &merc_space_err,
+        ship_id,
+        Some(char_id),
+        Some(null_sys_id),
+        "anchor_mercenary_den",
+    );
+
+    let merc_comp_err = sov_gameplay::handle_mercden_component_call(
+        &ctx,
+        &space_sess,
+        null_sys_id,
+        char_id,
+        ship_id,
+        1_921_000_301,
+        "mercenaryDen",
+        "extract_infomorphs",
+        &[],
+    )
+    .await
+    .expect_err("unspawned mercden component call must fail");
+    assert_sov_ship_not_in_space(
+        "beyonce",
+        "CallComponentFromClient",
+        Some(char_id),
+        &merc_comp_err,
+        ship_id,
+        Some(char_id),
+        Some(null_sys_id),
+        "mercden_component_call",
+    );
+
+    let hub_err = sov_gameplay::handle_anchor_sov_hub_rpc(&ctx, &mut space_sess, &[])
+        .await
+        .expect_err("unspawned Sov Hub anchor must fail");
+    assert_sov_ship_not_in_space(
+        "structureDeployment",
+        "Anchor",
+        Some(char_id),
+        &hub_err,
+        ship_id,
+        Some(char_id),
+        Some(null_sys_id),
+        "anchor_sov_hub",
+    );
+
+    let sky_dock_err = sov_gameplay::handle_anchor_skyhook_rpc(&ctx, &mut docked_sess, &[])
+        .await
+        .expect_err("docked Skyhook anchor must fail");
+    assert_sov_ship_not_in_space(
+        "structureDeployment",
+        "Anchor",
+        Some(char_id),
+        &sky_dock_err,
+        ship_id,
+        Some(char_id),
+        Some(null_sys_id),
+        "anchor_skyhook",
+    );
+
+    let mut no_ship_sess = auth_session(uid, char_id, corp_id, null_sys_id);
+    no_ship_sess.ship_id = None;
+    let sky_noship_err = sov_gameplay::handle_anchor_skyhook_rpc(&ctx, &mut no_ship_sess, &[])
+        .await
+        .expect_err("Skyhook anchor without active ship must fail");
+    assert_sov_ship_not_in_space(
+        "structureDeployment",
+        "Anchor",
+        Some(char_id),
+        &sky_noship_err,
+        0,
+        Some(char_id),
+        Some(null_sys_id),
+        "anchor_skyhook",
+    );
+
+    let planet_id = 40_992_101_i64;
+    if !ctx.sde.celestials_in_system(null_sys_id).iter().any(|c| c.group_id == 7) {
+        let reg = Arc::make_mut(&mut ctx.sde);
+        Arc::make_mut(&mut reg.celestials_by_system)
+            .entry(null_sys_id)
+            .or_default()
+            .push(CelestialInfo {
+                celestial_id: planet_id,
+                solar_system_id: null_sys_id,
+                type_id: 11,
+                group_id: 7,
+                name: "SkyhookPlanet".into(),
+                radius: 1_000_000.0,
+                position: DVec3::ZERO,
+                orbit_id: None,
+                orbit_index: Some(1),
+                celestial_index: Some(1),
+            });
+        Arc::make_mut(&mut reg.celestial_system_by_id).insert(planet_id, null_sys_id);
+    }
+    let test_planet_id = ctx
+        .sde
+        .celestials_in_system(null_sys_id)
+        .into_iter()
+        .find(|c| c.group_id == 7)
+        .expect("planet")
+        .celestial_id;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.insert(corp_id, {
+            let mut c = CorporationRecord::default();
+            c.corporation_id = corp_id;
+            c.name = "SovCorp".into();
+            c.ticker = "SOV".into();
+            c.ceo_id = char_id;
+            c
+        });
+    });
+
+    let sky_ball_err = sov_gameplay::handle_anchor_skyhook_rpc(
+        &ctx,
+        &mut space_sess,
+        &[
+            PyRep::Integer(sov_services::TYPE_ORBITAL_SKYHOOK as i64),
+            PyRep::Integer(test_planet_id),
+        ],
+    )
+    .await
+    .expect_err("Skyhook anchor without spawned ship must fail");
+    assert_sov_ship_not_in_space(
+        "structureDeployment",
+        "Anchor",
+        Some(char_id),
+        &sky_ball_err,
+        ship_id,
+        Some(char_id),
+        Some(null_sys_id),
+        "anchor_skyhook",
+    );
+
+    let sky_comp_err = sov_gameplay::handle_skyhook_component_call(
+        &ctx,
+        &space_sess,
+        null_sys_id,
+        char_id,
+        ship_id,
+        1_921_000_302,
+        "orbitalSkyhook",
+        "status",
+        &[],
+    )
+    .await
+    .expect_err("unspawned skyhook component call must fail");
+    assert_sov_ship_not_in_space(
+        "beyonce",
+        "CallComponentFromClient",
+        Some(char_id),
+        &sky_comp_err,
+        ship_id,
+        Some(char_id),
+        Some(null_sys_id),
+        "skyhook_component_call",
+    );
+}
+
+#[test]
+fn sov_clone_jump_reset_role_gate_emits_typed_facts() {
+    use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+    use crate::services::sov_services;
+    use eve_machonet::service_roles;
+    use eve_proto::{RejectionFacts, UserErrorKey};
+
+    let ctx = test_ctx();
+    let uid = 92_501_u64;
+    let char_id = 92_501_001_i64;
+    let corp_id = 98_201_051_i64;
+    let sys_id = 30_000_142_u32;
+
+    let mut session = auth_session(uid, char_id, corp_id, sys_id);
+    session.role = service_roles::ROLE_PLAYER_DEFAULT;
+    ctx.sync_session(&mut session);
+
+    let clone_err = sov_services::handle_reset_last_clone_jump_time(&ctx, &session)
+        .expect_err("non-GM ResetLastCloneJumpTime must fail");
+    let (facts, _) = assert_sov_rejected_wire_facts(
+        "jumpCloneSvc",
+        "ResetLastCloneJumpTime",
+        Some(char_id),
+        &clone_err,
+        "GMRoleRequired",
+        UserErrorKey::InsufficientRoles,
+    );
+    assert_eq!(
+        facts,
+        &RejectionFacts::InsufficientRole {
+            required_role_mask: service_roles::ROLE_GM_MASK,
+            actual_role_mask: session.role,
+            action: "jumpCloneSvc.ResetLastCloneJumpTime".into(),
+        }
+    );
+}
+
