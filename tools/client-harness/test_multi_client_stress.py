@@ -460,6 +460,7 @@ class _FakeClientHandle:
                 elif atype == "jump_gate":
                     dest = int(act.get("destination_system_id") or (mcs.PERIMETER_SYSTEM_ID if self.solar_system_id == mcs.JITA_SYSTEM_ID else mcs.JITA_SYSTEM_ID))
                     self.solar_system_id = dest
+                    self.at_jita_station = False
                     w.sessions[self.worker_id]["solar_system_id"] = dest
                 return {"ok": True, "result": {"ok": True, "action_ok": True, "type": atype}}
 
@@ -490,8 +491,11 @@ class _FakeClientHandle:
                         w.next_order_id += 1
                         oid = w.next_order_id
                         rem = qty
+                        first_matched_oid = 0
                         for ask_id, ask in sorted(w.orders.items(), key=lambda kv: (kv[1]["price_cents"], kv[0])):
                             if not ask["bid"] and ask["type_id"] == tid and ask["vol_remaining"] > 0 and ask["price_cents"] <= price_cents:
+                                if first_matched_oid == 0:
+                                    first_matched_oid = ask_id
                                 fill = min(rem, ask["vol_remaining"])
                                 fill_gross = fill * ask["price_cents"]
                                 tax = (fill_gross * 4) // 100
@@ -525,7 +529,8 @@ class _FakeClientHandle:
                                 "escrow_cents": rem * price_cents,
                                 "created_mono": now_mono,
                             }
-                        return {"ok": True, "result": {"op": "buy", "order_id": oid}}
+                            return {"ok": True, "result": {"op": "buy", "order_id": oid, "filled_immediately": False}}
+                        return {"ok": True, "result": {"op": "buy", "order_id": first_matched_oid, "filled_immediately": True}}
                 elif op == "sell":
                     avail = w.items_by_char[self.char_id].get(tid, 0)
                     sell_qty = min(qty, avail)
@@ -539,8 +544,11 @@ class _FakeClientHandle:
                             w.next_order_id += 1
                             oid = w.next_order_id
                             rem = sell_qty
+                            first_matched_oid = 0
                             for bid_id, bid in sorted(w.orders.items(), key=lambda kv: (-kv[1]["price_cents"], kv[0])):
                                 if bid["bid"] and bid["type_id"] == tid and bid["vol_remaining"] > 0 and bid["price_cents"] >= price_cents:
+                                    if first_matched_oid == 0:
+                                        first_matched_oid = bid_id
                                     fill = min(rem, bid["vol_remaining"])
                                     fill_gross = fill * bid["price_cents"]
                                     tax = (fill_gross * 4) // 100
@@ -572,10 +580,17 @@ class _FakeClientHandle:
                                     "escrow_cents": 0,
                                     "created_mono": now_mono,
                                 }
-                            return {"ok": True, "result": {"op": "sell", "order_id": oid}}
+                                return {"ok": True, "result": {"op": "sell", "order_id": oid, "filled_immediately": False}}
+                            return {"ok": True, "result": {"op": "sell", "order_id": first_matched_oid, "filled_immediately": True}}
                 elif op == "modify":
                     target_oid = int(params.get("order_id", 0) or 0)
                     expect_cooldown = bool(params.get("expect_cooldown", False))
+                    open_char_oids = {
+                        oid for oid, o in w.orders.items()
+                        if o["owner_id"] == self.char_id and o["vol_remaining"] > 0
+                    }
+                    if target_oid > 0 and target_oid not in open_char_oids:
+                        return {"ok": True, "result": {"op": "modify", "skipped": "order_not_open", "order_id": target_oid}}
                     for oid, o in w.orders.items():
                         if o["owner_id"] == self.char_id and o["type_id"] == tid and o["vol_remaining"] > 0 and (target_oid <= 0 or oid == target_oid):
                             if (now_mono - float(o.get("created_mono", 0.0))) < 300.0:
@@ -874,8 +889,15 @@ class MultiClientStressTests(unittest.TestCase):
                     self.assertIn("/tools=evomu_playtester", cmd)
                     self.assertIn("/silent", cmd)
 
-                    # Keep a dummy log & result under --out to verify cleanup never deletes logs.
+                    # Keep a dummy log & result under --out to verify cleanup never deletes logs,
+                    # and verify inclient_cfg_path sits inside logs_dir so client_tracebacks.log is preserved & scanned.
+                    self.assertEqual(spec.inclient_cfg_path.parent, spec.logs_dir)
                     (spec.logs_dir / "exefile.log").write_text("clean log\n", encoding="utf-8")
+                    if spec.worker_index == 1:
+                        (spec.inclient_cfg_path.parent / "client_tracebacks.log").write_text(
+                            "Traceback (most recent call last):\nRuntimeError: sample\n",
+                            encoding="utf-8",
+                        )
 
                 self.assertEqual(len(seen_run_dirs), n_clients)
                 self.assertEqual(len(seen_out_dirs), n_clients)
@@ -895,6 +917,10 @@ class MultiClientStressTests(unittest.TestCase):
                 for spec in specs:
                     self.assertFalse(spec.stage_root.exists())
                     self.assertTrue((spec.logs_dir / "exefile.log").exists())
+                    self.assertTrue(spec.inclient_cfg_path.exists())
+                tb_scan = mcs.scan_stress_logs(None, {s.worker_id: s.logs_dir for s in specs})
+                self.assertFalse(tb_scan["ok"])
+                self.assertEqual(tb_scan["counts"]["client_tracebacks"], 1)
                 self.assertTrue((out_dir / "result.json").exists())
                 self.assertTrue((unrelated_profile / "user_prefs.dat").exists())
 
@@ -1056,7 +1082,8 @@ class MultiClientStressTests(unittest.TestCase):
         ):
             self.assertTrue(ns["install"]())
             srv = fake_hook_mod.PlaytesterRpcServer(_MockSM())
-            # P2-4: Verify full time-warp action & slash alias coverage (case-insensitive).
+            # P2-4 & R2-BF-03: Verify full time-warp action, slash_cmd, flat top-level requests,
+            # host_time_control/time_control overrides, open_structure_cosmetics, and reload_hook blocking.
             for req_blocked in (
                 {"method": "_advance_clock", "params": {"seconds": 60}},
                 {"method": "Advance_Server_Time", "params": {"seconds": 60}},
@@ -1066,9 +1093,27 @@ class MultiClientStressTests(unittest.TestCase):
                 {"method": "complete_industry_jobs", "params": {}},
                 {"method": "execute_action", "params": {"action": {"type": "ADVANCE_SERVER_TIME"}}},
                 {"method": "execute_action", "params": {"action": {"type": "slash_command", "command": "/FastForward 120"}}},
+                {"method": "execute_action", "params": {"action": {"type": "slash_command", "slash_cmd": "/advancetime 60"}}},
                 {"method": "run_slash", "params": {"command": "/ff 30"}},
                 {"method": "run_slash", "params": {"slash": "/completeskills all"}},
+                {"method": "run_slash", "params": {"slash_cmd": "/cleartimers"}},
                 {"method": "run_slash", "params": {"command": "/upwelltimer 123"}},
+                # Flat top-level requests (matching evomu_playtester_hook.py `params = req.get("params") or req`).
+                {"cmd": "run_slash", "slash_cmd": "/advancetime 60"},
+                {"method": "run_slash", "params": {}, "slash_cmd": "/cleartimers"},
+                {"cmd": "execute_action", "action": {"type": "clear_timers"}},
+                # host_time_control / time_control / scenario_mode=False overrides (top-level, params, action).
+                {"method": "execute_action", "host_time_control": True, "params": {"action": {"type": "undock"}}},
+                {"method": "execute_action", "time_control": True, "params": {"action": {"type": "undock"}}},
+                {"method": "execute_action", "params": {"host_time_control": True, "action": {"type": "undock"}}},
+                {"method": "execute_action", "params": {"action": {"type": "undock", "host_time_control": True}}},
+                {"method": "execute_action", "params": {"action": {"type": "undock", "time_control": 1}}},
+                {"method": "execute_action", "params": {"action": {"type": "undock", "scenario_mode": False}}},
+                # open_structure_cosmetics (calls /cleartimers) and reload_hook (unwires _wrapped_dispatch).
+                {"method": "execute_action", "params": {"action": {"type": "open_structure_cosmetics"}}},
+                {"cmd": "open_structure_cosmetics"},
+                {"cmd": "reload_hook"},
+                {"method": "reload_hook", "params": {}},
             ):
                 blocked = srv._dispatch(req_blocked)
                 self.assertFalse(blocked["ok"], req_blocked)
@@ -1166,7 +1211,7 @@ class MultiClientStressTests(unittest.TestCase):
                 self.assertNotIsInstance(starter["initial_balance_isk"], bool)
                 self.assertEqual(starter["initial_balance_isk"], mcs.DEFAULT_STARTER_BALANCE_ISK)
 
-        # P2-4: Verify complete host-side time-warp action & slash alias coverage (case-insensitive).
+        # P2-4 & R2-BF-03: Verify complete host-side time-warp action, slash_cmd, overrides, and reload_hook coverage.
         for forbidden in (
             "_advance_clock",
             "advance_clock",
@@ -1175,6 +1220,8 @@ class MultiClientStressTests(unittest.TestCase):
             "complete_skills",
             "advance_upwell_timer",
             "complete_industry_jobs",
+            "open_structure_cosmetics",
+            "reload_hook",
             "time_control",
         ):
             with self.assertRaises(RuntimeError):
@@ -1199,7 +1246,21 @@ class MultiClientStressTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 mcs.assert_no_time_warp_action("run_slash", {"command": bad_slash})
             with self.assertRaises(RuntimeError):
+                mcs.assert_no_time_warp_action("run_slash", {"slash_cmd": bad_slash})
+            with self.assertRaises(RuntimeError):
                 mcs.assert_no_time_warp_action("execute_action", {"action": {"type": "slash_command", "command": bad_slash}})
+            with self.assertRaises(RuntimeError):
+                mcs.assert_no_time_warp_action("execute_action", {"action": {"type": "slash_command", "slash_cmd": bad_slash}})
+        for bad_override in (
+            {"host_time_control": True, "action": {"type": "undock"}},
+            {"time_control": True, "action": {"type": "undock"}},
+            {"action": {"type": "undock", "host_time_control": True}},
+            {"action": {"type": "undock", "time_control": 1}},
+            {"action": {"type": "undock", "scenario_mode": False}},
+            {"params": {"slash_cmd": "/cleartimers"}},
+        ):
+            with self.assertRaises(RuntimeError):
+                mcs.assert_no_time_warp_action("execute_action", bad_override)
 
     def test_conservation_exact_isk_escrow_fees_taxes_and_mismatch_detection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1533,8 +1594,8 @@ class MultiClientStressTests(unittest.TestCase):
                 self.assertNotIn("distance_m", m)
             warps = [a for a in all_actions if a.get("type") == "warp_to"]
             self.assertTrue(warps)
-            for w_act in warps:
-                self.assertEqual(w_act.get("item_id"), _FakeClientHandle.PERIMETER_GATE_ID)
+            warp_item_ids = {w_act.get("item_id") for w_act in warps}
+            self.assertEqual(warp_item_ids, {_FakeClientHandle.PERIMETER_GATE_ID, mcs.JITA_STATION_ID})
             for h in created_handles:
                 for b_params in h.bootstrap_params_seen:
                     self.assertIs(b_params.get("defer_char_select"), False)
@@ -1894,32 +1955,478 @@ class MultiClientStressTests(unittest.TestCase):
                 cf_runner._dropped_non_killed,
             )
 
-            # P2-2 log watermark check: post-reconnect unexpected drop line in churned worker log MUST fail.
+            # R2-BF-05 churn interval check: exempt ONLY lines inside recorded (pre_kill, post_reconnect] intervals,
+            # while catching pre-churn, inter-churn, and post-churn unexpected drop lines.
             log_dir = tmp_path / "wm_logs"
             log_dir.mkdir(parents=True)
-            log_file = log_dir / "exefile.log"
-            log_file.write_text("INFO boot\nmachoNet disconnect simulated during churn\n", encoding="utf-8")
-            wm = {str(log_file.resolve()): 2}
-            self.assertTrue(
-                mcs.scan_stress_logs(
-                    None,
-                    {"worker_1": log_dir},
-                    churned_workers=["worker_1"],
-                    churn_drop_line_watermarks={"worker_1": wm},
-                )["ok"]
-            )
+            log_file = log_dir / "exefile_stdio.log"
             log_file.write_text(
-                "INFO boot\nmachoNet disconnect simulated during churn\nSession terminated unexpectedly\n",
+                "\n".join(
+                    [
+                        "INFO boot",  # 1
+                        "Session terminated unexpectedly",  # 2: pre-churn drop -> MUST FAIL
+                        "INFO steady before kill 1",  # 3 (pre_kill_1 = 3)
+                        "machoNet disconnect simulated during churn 1",  # 4: inside (3, 5] -> EXEMPT
+                        "INFO reconnected 1",  # 5 (post_reconnect_1 = 5)
+                        "INFO steady inter-churn",  # 6
+                        "Connection lost to machoNet",  # 7: inter-churn drop -> MUST FAIL
+                        "INFO steady before kill 2",  # 8 (pre_kill_2 = 8)
+                        "Unexpected socket EOF",  # 9: inside (8, 10] -> EXEMPT
+                        "INFO reconnected 2",  # 10 (post_reconnect_2 = 10)
+                        "Session terminated unexpectedly",  # 11: post-churn drop -> MUST FAIL
+                    ]
+                )
+                + "\n",
                 encoding="utf-8",
             )
-            post_drop_scan = mcs.scan_stress_logs(
+            intervals = {str(log_file.resolve()): [(3, 5), (8, 10)]}
+            iv_scan = mcs.scan_stress_logs(
                 None,
                 {"worker_1": log_dir},
                 churned_workers=["worker_1"],
-                churn_drop_line_watermarks={"worker_1": wm},
+                churn_drop_line_intervals={"worker_1": intervals},
             )
-            self.assertFalse(post_drop_scan["ok"])
-            self.assertEqual(post_drop_scan["counts"]["unexpected_drops"], 1)
+            self.assertFalse(iv_scan["ok"])
+            self.assertEqual(iv_scan["counts"]["unexpected_drops"], 3)
+            drop_lines = "\n".join(iv_scan["findings"]["unexpected_drops"])
+            self.assertIn(":2:", drop_lines)
+            self.assertIn(":7:", drop_lines)
+            self.assertIn(":11:", drop_lines)
+            self.assertNotIn(":4:", drop_lines)
+            self.assertNotIn(":9:", drop_lines)
+
+            # Verify a clean log with ONLY churn drops inside recorded intervals passes cleanly.
+            clean_log = tmp_path / "clean_wm" / "exefile_stdio.log"
+            clean_log.parent.mkdir(parents=True)
+            clean_log.write_text(
+                "\n".join(
+                    [
+                        "INFO boot",  # 1
+                        "INFO steady",  # 2
+                        "machoNet disconnect during churn 1",  # 3: inside (2, 4]
+                        "INFO reconnected 1",  # 4
+                        "INFO steady",  # 5
+                        "Unexpected socket EOF",  # 6: inside (5, 7]
+                        "INFO reconnected 2",  # 7
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            clean_scan = mcs.scan_stress_logs(
+                None,
+                {"worker_1": clean_log.parent},
+                churned_workers=["worker_1"],
+                churn_drop_line_intervals={"worker_1": {str(clean_log.resolve()): [(2, 4), (5, 7)]}},
+            )
+            self.assertTrue(clean_scan["ok"], clean_scan)
+
+    def test_fleet_accept_waits_10s_post_dock_session_timer_and_retries(self):
+        import evomu_inclient_helpers  # noqa: E402
+
+        src = mcs.render_evomu_stress_hook_source()
+        ns: dict = {}
+        exec(compile(src, "evomu_stress_hook.py", "exec"), ns)
+
+        fake_hook_mod = types.ModuleType("evomu_playtester_hook")
+
+        class _DummySrv:
+            def __init__(self, sm):
+                self.sm = sm
+
+            def _dispatch(self, req):
+                return {"ok": True}
+
+        fake_hook_mod.PlaytesterRpcServer = _DummySrv
+
+        sim_now = [1_000_000_000_000]
+        dock_timer_end = sim_now[0] + 10 * 10_000_000  # 10s FileTime ticks after stationSvc.Dock
+        fake_blue = types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: sim_now[0]))
+        fake_session = types.SimpleNamespace(
+            charid=91000002,
+            userid=2,
+            solarsystemid2=30000142,
+            stationid=60003760,
+            shipid=1002,
+            fleetid=0,
+            regionid=10000002,
+            nextSessionChange=dock_timer_end,
+            mutating=0,
+            changing=None,
+        )
+
+        accept_calls: List[Tuple[int, int]] = []
+        skew_mode = [False]
+
+        class _FleetMgr:
+            def AcceptInvite(self, fid, a, b):
+                accept_calls.append((int(fid), sim_now[0]))
+                if sim_now[0] < dock_timer_end:
+                    raise RuntimeError("SessionChangeTimerActive: dock timer active")
+                if skew_mode[0] and len(accept_calls) == 1:
+                    raise RuntimeError("SessionChangeTimerActive: server clock skew")
+                return True
+
+        class _MockSM:
+            services: Dict[str, Any] = {}
+
+            def RemoteSvc(self, name):
+                if name == "fleetMgr":
+                    return _FleetMgr()
+                raise KeyError(name)
+
+        def _advancing_sleep_ms(ms):
+            sim_now[0] += 2 * 10_000_000  # advance 2s simulated time per 200ms poll
+
+        with mock.patch.dict(
+            sys.modules,
+            {"evomu_playtester_hook": fake_hook_mod, "blue": fake_blue},
+        ), mock.patch.object(builtins, "session", fake_session, create=True), mock.patch.object(
+            evomu_inclient_helpers, "_sleep_ms", side_effect=_advancing_sleep_ms
+        ):
+            self.assertTrue(ns["install"]())
+            srv = fake_hook_mod.PlaytesterRpcServer(_MockSM())
+            res = srv._dispatch({"method": "stress_fleet_op", "params": {"op": "accept", "fleet_id": 5001}})
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["result"]["accepted"])
+            self.assertEqual(len(accept_calls), 1)
+            self.assertGreaterEqual(accept_calls[0][1], dock_timer_end)
+
+            # Also verify retry-once if SessionChangeTimerActive still occurs due to client/server clock skew.
+            accept_calls.clear()
+            skew_mode[0] = True
+            res_retry = srv._dispatch({"method": "stress_fleet_op", "params": {"op": "accept", "fleet_id": 5002}})
+            self.assertTrue(res_retry["ok"], res_retry)
+            self.assertEqual(len(accept_calls), 2)
+
+    def test_immediate_fill_counterparty_id_cooldown_probe_and_warp_exit_polling(self):
+        # 1. Hook-level R2-BF-02: immediate fills returning counterparty orderID must surface filled_immediately=True.
+        src = mcs.render_evomu_stress_hook_source()
+        ns: dict = {}
+        exec(compile(src, "evomu_stress_hook.py", "exec"), ns)
+        fake_hook_mod = types.ModuleType("evomu_playtester_hook")
+
+        class _DummySrv:
+            def __init__(self, sm):
+                self.sm = sm
+
+            def _dispatch(self, req):
+                return {"ok": True}
+
+        fake_hook_mod.PlaytesterRpcServer = _DummySrv
+
+        class _ImmFillMarket:
+            def __init__(self, filled_flag: bool) -> None:
+                self.filled_flag = filled_flag
+
+            def PlaceBuyOrder(self, *args):
+                return types.SimpleNamespace(orderID=700001 if self.filled_flag else 800101, filledImmediately=self.filled_flag)
+
+            def PlaceMultiSellOrder(self, *args):
+                return {"orderID": 700002 if self.filled_flag else 800102, "filledImmediately": self.filled_flag}
+
+        class _ImmInv:
+            def MachoBindObject(self, oid, action):
+                return (None, [{"itemID": 77, "typeID": 34, "quantity": 500, "flag": 4, "locationID": oid}])
+
+        fake_session = types.SimpleNamespace(charid=91000001, userid=1, solarsystemid2=30000142, stationid=60003760, shipid=1001, fleetid=0, regionid=10000002)
+        for is_imm in (True, False):
+            class _SM:
+                services: Dict[str, Any] = {}
+
+                def RemoteSvc(self, name):
+                    if name == "marketProxy":
+                        return _ImmFillMarket(is_imm)
+                    if name == "invbroker":
+                        return _ImmInv()
+                    raise KeyError(name)
+
+            with mock.patch.dict(sys.modules, {"evomu_playtester_hook": fake_hook_mod}), mock.patch.object(
+                builtins, "session", fake_session, create=True
+            ):
+                ns["install"]()
+                srv = fake_hook_mod.PlaytesterRpcServer(_SM())
+                b_res = srv._dispatch({"method": "stress_market_order", "params": {"op": "buy", "type_id": 34, "price": 6.36, "quantity": 5}})
+                s_res = srv._dispatch({"method": "stress_market_order", "params": {"op": "sell", "type_id": 34, "price": 5.64, "quantity": 5}})
+                self.assertEqual(b_res["result"]["filled_immediately"], is_imm)
+                self.assertEqual(s_res["result"]["filled_immediately"], is_imm)
+                self.assertEqual(b_res["result"]["order_id"], 700001 if is_imm else 800101)
+                self.assertEqual(s_res["result"]["order_id"], 700002 if is_imm else 800102)
+
+        # 2. Orchestrator-level R2-BF-02: immediate fills returning counterparty IDs NEVER poison _resting_orders,
+        # skipped=="order_not_open" does NOT set _cooldown_probe_verified=True and prunes dead order IDs,
+        # and non-crossing resting orders verify OrderModificationCooldown cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ports = mcs.allocate_stress_ports(4)
+            specs = mcs.build_worker_specs(4, out_dir=tmp_path / "out", stage_root=tmp_path / "stage", ports=ports)
+            for idx, s in enumerate(specs, start=1):
+                s.character_id = 91000000 + idx
+            specs_by_id = {s.worker_id: s for s in specs}
+
+            class _MarketOnlyHandle:
+                def __init__(self, wid: str, cid: int) -> None:
+                    self.wid = wid
+                    self.cid = cid
+                    self.next_oid = 900000 + cid * 10
+                    self.open_oids: Set[int] = set()
+                    self.ops: List[Dict[str, Any]] = []
+
+                def is_alive(self) -> bool:
+                    return True
+
+                def call(self, method: str, params=None, timeout=60.0):
+                    params = params or {}
+                    if method == "stress_market_order":
+                        op = params.get("op")
+                        self.ops.append(dict(params))
+                        if op == "book":
+                            return {"ok": True, "result": {"op": "book", "lowest_ask": 6.36, "highest_bid": 5.64}}
+                        if op in ("buy", "sell"):
+                            price = float(params["price"])
+                            # Any price strictly inside (5.80..6.30) simulates an immediate fill returning counterparty ID!
+                            if 5.80 <= price <= 6.30:
+                                return {
+                                    "ok": True,
+                                    "result": {
+                                        "op": op,
+                                        "order_id": 700001 if op == "buy" else 700002,
+                                        "filled_immediately": True,
+                                    },
+                                }
+                            self.next_oid += 1
+                            oid = self.next_oid
+                            self.open_oids.add(oid)
+                            return {"ok": True, "result": {"op": op, "order_id": oid, "filled_immediately": False}}
+                        if op == "modify":
+                            oid = int(params.get("order_id", 0))
+                            if oid not in self.open_oids:
+                                return {"ok": True, "result": {"op": "modify", "skipped": "order_not_open", "order_id": oid}}
+                            if params.get("expect_cooldown"):
+                                return {"ok": True, "result": {"op": "modify", "order_id": oid, "cooldown_enforced": True}}
+                            return {"ok": True, "result": {"op": "modify", "order_id": oid}}
+                        if op == "cancel":
+                            self.open_oids.discard(int(params.get("order_id", 0)))
+                            return {"ok": True, "result": {"op": "cancel", "order_id": params.get("order_id")}}
+                    if method == "stress_trade_items":
+                        return {"ok": True, "result": {"trade_id": 1}}
+                    return {"ok": True, "result": {}}
+
+            runner = mcs.MultiClientStressRunner(
+                mcs.StressRunConfig(clients=4, duration_sec=10.0),
+                sleeper=lambda _t: None,
+            )
+            for s in specs:
+                runner._workers[s.worker_id] = _MarketOnlyHandle(s.worker_id, s.character_id)
+
+            # Seed one stale dead resting order ID on worker_1 so probe first hits skipped=="order_not_open"
+            # and must prune it without setting _cooldown_probe_verified=True prematurely!
+            runner._resting_orders["worker_1"] = [
+                {
+                    "order_id": 700999,
+                    "type_id": 34,
+                    "bid": False,
+                    "non_crossing": True,
+                    "created_mono": runner._clock(),
+                    "last_modified_mono": runner._clock(),
+                }
+            ]
+            runner._run_economy_phase([s.worker_id for s in specs], specs_by_id, 1)
+            self.assertTrue(runner._cooldown_probe_verified)
+            for wid, orders in runner._resting_orders.items():
+                oids = {int(o["order_id"]) for o in orders}
+                self.assertNotIn(700001, oids, wid)
+                self.assertNotIn(700002, oids, wid)
+                self.assertNotIn(700999, oids, wid)
+                self.assertGreaterEqual(len(orders), 1, wid)
+
+            # 3. Orchestrator-level R2-BF-04: verify warp-exit polling before dock and return jump_gate.
+            class _WarpStateHandle:
+                def __init__(self, wid: str, cid: int, *, stuck_in_warp: bool = False) -> None:
+                    self.wid = wid
+                    self.cid = cid
+                    self.stuck_in_warp = stuck_in_warp
+                    self.in_space = False
+                    self.warp_polls_left = 0
+                    self.events: List[Tuple[str, Any]] = []
+
+                def is_alive(self) -> bool:
+                    return True
+
+                def call(self, method: str, params=None, timeout=60.0):
+                    params = params or {}
+                    if method == "stress_session_info":
+                        return {
+                            "ok": True,
+                            "result": {
+                                "char_id": self.cid,
+                                "solar_system_id": mcs.JITA_SYSTEM_ID,
+                                "station_id": 0 if self.in_space else mcs.JITA_STATION_ID,
+                                "ship_id": 1000 + self.cid,
+                            },
+                        }
+                    if method == "get_state":
+                        mode = 3 if (self.stuck_in_warp or self.warp_polls_left > 0) else 2
+                        if self.warp_polls_left > 0:
+                            self.warp_polls_left -= 1
+                        self.events.append(("get_state", mode))
+                        return {
+                            "ok": True,
+                            "result": {
+                                "space": {
+                                    "in_space": self.in_space,
+                                    "ego": {"mode": mode},
+                                    "nearby_balls": [
+                                        {
+                                            "item_id": 50001234,
+                                            "group_id": 10,
+                                            "category_id": 2,
+                                            "name": "Stargate (Perimeter)",
+                                            "distance_m": 2_500_000_000.0,
+                                        }
+                                    ],
+                                }
+                            },
+                        }
+                    if method == "execute_action":
+                        act = params.get("action") or {}
+                        atype = act.get("type")
+                        self.events.append((str(atype), act.get("item_id") or act.get("target"), self.warp_polls_left))
+                        if atype in ("dock", "jump_gate") and act.get("target") == "Jita":
+                            # Must NEVER be called while ship still has pending warp polls!
+                            if self.warp_polls_left > 0:
+                                raise AssertionError(f"{atype} invoked while mid-warp (polls_left={self.warp_polls_left})")
+                        if atype == "undock":
+                            self.in_space = True
+                        elif atype == "warp_to":
+                            self.warp_polls_left = 3
+                        elif atype == "jump_gate" and act.get("target") == "Perimeter":
+                            self.warp_polls_left = 2
+                        elif atype == "dock":
+                            self.in_space = False
+                        return {"ok": True, "result": {"ok": True, "action_ok": True}}
+                    return {"ok": True, "result": {}}
+
+            warp_runner = mcs.MultiClientStressRunner(
+                mcs.StressRunConfig(clients=4, duration_sec=10.0),
+                sleeper=lambda _t: None,
+            )
+            warp_handles: Dict[str, _WarpStateHandle] = {}
+            for s in specs:
+                h = _WarpStateHandle(s.worker_id, s.character_id)
+                warp_handles[s.worker_id] = h
+                warp_runner._workers[s.worker_id] = h
+
+            warp_runner._run_space_grid_phase([s.worker_id for s in specs], specs_by_id)
+            # worker_1 (idx=0) warped outbound -> polled get_state until mode!=3 -> warped to Jita 4-4 -> polled -> docked.
+            w1_execs = [ev for ev in warp_handles["worker_1"].events if ev[0] != "get_state"]
+            self.assertEqual([ev[0] for ev in w1_execs], ["undock", "orbit", "warp_to", "warp_to", "dock"])
+            self.assertEqual(w1_execs[2][1], 50001234)
+            self.assertEqual(w1_execs[3][1], mcs.JITA_STATION_ID)
+            self.assertEqual(w1_execs[4][2], 0)
+            self.assertTrue(any(ev == ("get_state", 3) for ev in warp_handles["worker_1"].events))
+            self.assertTrue(any(ev == ("get_state", 2) for ev in warp_handles["worker_1"].events))
+
+            warp_handles["worker_1"].events.clear()
+            warp_runner._run_mass_transitions_phase([s.worker_id for s in specs])
+            w1_mass_execs = [ev for ev in warp_handles["worker_1"].events if ev[0] != "get_state"]
+            self.assertEqual([ev[0] for ev in w1_mass_execs], ["undock", "jump_gate", "jump_gate", "warp_to", "dock"])
+            self.assertEqual(w1_mass_execs[2][2], 0)
+            self.assertEqual(w1_mass_execs[3][1], mcs.JITA_STATION_ID)
+            self.assertEqual(w1_mass_execs[4][2], 0)
+
+            # Timeout failure when ship remains stuck in warp (mode == 3) past max_wait_s.
+            fake_clk = [0.0]
+            stuck_runner = mcs.MultiClientStressRunner(
+                mcs.StressRunConfig(clients=4, duration_sec=10.0),
+                sleeper=lambda dt: fake_clk.__setitem__(0, fake_clk[0] + dt),
+                monotonic_clock=lambda: fake_clk[0],
+            )
+            stuck_runner._workers["worker_1"] = _WarpStateHandle("worker_1", 91000001, stuck_in_warp=True)
+            stuck_runner._workers["worker_1"].in_space = True
+            with self.assertRaises(RuntimeError):
+                stuck_runner._wait_warp_complete("worker_1", max_wait_s=2.0, poll_interval_s=0.5)
+
+    def test_verify_worker_guard_hits_uses_max_of_summary_and_nested_summary(self):
+        # P2 hygiene: partial guard_hits list (1 hit) + higher cumulative_summary (5 hits) must take max=5.
+        res = mcs.verify_worker_guard_hits(
+            {
+                "worker_1": {
+                    "guard_hits": [{"guard": "G1", "classification": "server_bug"}],
+                    "cumulative_summary": {
+                        "client_guards_off": True,
+                        "guard_hits_count": 5,
+                        "server_caused_guard_hits": 3,
+                        "client_only_guard_hits": 2,
+                    },
+                }
+            }
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["guard_hits_count"], 5)
+        self.assertEqual(res["server_caused_guard_hits"], 3)
+        self.assertEqual(res["per_worker"]["worker_1"]["guard_hits_count"], 5)
+        self.assertEqual(res["per_worker"]["worker_1"]["server_caused_guard_hits"], 3)
+        self.assertEqual(res["per_worker"]["worker_1"]["client_only_guard_hits"], 2)
+
+    def test_churn_reconnect_records_exact_pre_kill_to_post_reconnect_intervals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ports = mcs.allocate_stress_ports(4)
+            specs = mcs.build_worker_specs(4, out_dir=tmp_path / "out", stage_root=tmp_path / "stage", ports=ports)
+            target_spec = specs[0]
+            target_spec.logs_dir.mkdir(parents=True, exist_ok=True)
+            stdio_log = target_spec.logs_dir / "exefile_stdio.log"
+            # Pre-churn unexpected drop on line 2 BEFORE first churn kill.
+            stdio_log.write_text("INFO booted\nSession terminated unexpectedly\nINFO running\n", encoding="utf-8")
+
+            class _ChurnHandle:
+                def __init__(self, cid: int) -> None:
+                    self.cid = cid
+
+                def kill_abrupt(self) -> None:
+                    with stdio_log.open("a", encoding="utf-8") as fh:
+                        fh.write("machoNet disconnect during kill_abrupt\n")
+
+                def call(self, method: str, params=None, timeout=60.0):
+                    if method in ("bootstrap_session", "stress_session_info"):
+                        return {"ok": True, "result": {"char_id": self.cid}}
+                    return {"ok": True, "result": {}}
+
+            def _reconnect_starter(spec, *, ports, sso_token, silent, client_wait_sec):
+                with stdio_log.open("a", encoding="utf-8") as fh:
+                    fh.write("INFO reconnected\n")
+                return _ChurnHandle(91000001)
+
+            runner = mcs.MultiClientStressRunner(
+                mcs.StressRunConfig(clients=4, duration_sec=10.0),
+                client_starter=_reconnect_starter,
+                token_minter=lambda _p, u, _pw: f"jwt_{u}",
+                sleeper=lambda _t: None,
+            )
+            runner._workers[target_spec.worker_id] = _ChurnHandle(91000001)
+
+            runner._run_churn_disconnect_and_reconnect(target_spec, ports)
+            # Inter-churn drop written AFTER cycle 1 reconnect and BEFORE cycle 2 kill.
+            with stdio_log.open("a", encoding="utf-8") as fh:
+                fh.write("Connection lost to machoNet\n")
+            runner._run_churn_disconnect_and_reconnect(target_spec, ports)
+
+            ivs = runner._churn_drop_line_intervals[target_spec.worker_id][str(stdio_log.resolve())]
+            self.assertEqual(ivs, [(3, 5), (6, 8)])
+            scan = mcs.scan_stress_logs(
+                None,
+                {target_spec.worker_id: target_spec.logs_dir},
+                churned_workers=runner._churned_workers,
+                churn_drop_line_intervals=runner._churn_drop_line_intervals,
+            )
+            self.assertFalse(scan["ok"])
+            self.assertEqual(scan["counts"]["unexpected_drops"], 2)
+            drops = "\n".join(scan["findings"]["unexpected_drops"])
+            self.assertIn(":2:", drops)
+            self.assertIn(":6:", drops)
+            self.assertNotIn(":4:", drops)
+            self.assertNotIn(":7:", drops)
 
 
 if __name__ == "__main__":
