@@ -704,7 +704,9 @@ fn xmpp_acl_enforces_scoped_rooms_muc_admin_owner_and_token_revocation() {
     )
     .unwrap()
     .expect("SelectCharacterID");
-    // Seed active fleet after SelectCharacterID so `on_character_select` does not purge offline fleet state.
+    // Seed active fleet + `fleetid:700001` chat channel after SelectCharacterID so
+    // `on_character_select` does not purge offline fleet state and `muc#admin` exercises the
+    // `fleetid:*` org-channel ACL path directly (`#1760`).
     ctx.db.with_mut_snapshot(|snap| {
         snap.fleets.insert(
             700_001,
@@ -713,6 +715,22 @@ fn xmpp_acl_enforces_scoped_rooms_muc_admin_owner_and_token_revocation() {
                 boss_id: owner_cid,
                 members: vec![owner_cid],
                 ..Default::default()
+            },
+        );
+        snap.chat_channels.insert(
+            "fleetid:700001".into(),
+            ChatChannelRecord {
+                channel_id: "fleetid:700001".into(),
+                name: "Fleet".into(),
+                motd: String::new(),
+                owner_id: Some(owner_cid),
+                members: HashSet::from([owner_cid]),
+                is_system_local: false,
+                solar_system_id: None,
+                is_private: true,
+                operators: HashSet::new(),
+                password: None,
+                is_delayed_local: false,
             },
         );
     });
@@ -868,9 +886,32 @@ fn xmpp_acl_enforces_scoped_rooms_muc_admin_owner_and_token_revocation() {
     );
     assert!(sys_admin.contains("not-authorized"));
 
+    // Positive baseline: connected fleet boss has `muc#admin` on both canonical `fleetid:700001`
+    // and wire-alias `fleet_700001`, while non-member `mem_auth` is rejected.
+    for fleet_jid in [
+        "fleetid:700001@conference.chat.evomu.local",
+        "fleet_700001@conference.chat.evomu.local",
+    ] {
+        let boss_admin = xmpp_iq_reply_with_auth(
+            Some(&ctx),
+            Some(&owner_auth),
+            &format!("<iq type='get' id='ma-fleet-ok' to='{fleet_jid}'><query xmlns='http://jabber.org/protocol/muc#admin'/></iq>"),
+            "ma-fleet-ok",
+        );
+        assert!(boss_admin.contains("type='result'"), "boss denied muc#admin on {fleet_jid}: {boss_admin}");
+        let mem_fleet_admin = xmpp_iq_reply_with_auth(
+            Some(&ctx),
+            Some(&mem_auth),
+            &format!("<iq type='get' id='ma-fleet-deny' to='{fleet_jid}'><query xmlns='http://jabber.org/protocol/muc#admin'/></iq>"),
+            "ma-fleet-deny",
+        );
+        assert!(mem_fleet_admin.contains("not-authorized"), "non-member granted muc#admin on {fleet_jid}: {mem_fleet_admin}");
+    }
+
     // 4. `logoff_character_sync` (disconnect) revokes the CSPRNG XMPP token (fail-closed) and
-    //    denies XMPP `fleetid:` joins/queries while disconnected, while preserving 120s fleet grace
-    //    until reconnect; `logout_character_sync` (explicit logout) clears fleet membership too.
+    //    denies XMPP `fleetid:`/`fleet_` joins and queries while disconnected, while preserving
+    //    120s fleet grace until reconnect; `logout_character_sync` (explicit logout) clears fleet
+    //    membership too.
     ctx.logoff_character_sync(owner_cid, None);
     let mut post_logoff_auth = XmppStreamAuth::default();
     assert!(xmpp_authenticate_sasl_plain(
@@ -879,32 +920,33 @@ fn xmpp_acl_enforces_scoped_rooms_muc_admin_owner_and_token_revocation() {
         &mut post_logoff_auth,
     )
     .is_err());
-    assert!(!xmpp_can_join_room(
-        &ctx,
-        Some(&owner_auth),
+    for fleet_jid in [
         "fleetid:700001@conference.chat.evomu.local",
-    ));
-    let dc_fleet_info = xmpp_iq_reply_with_auth(
-        Some(&ctx),
-        Some(&owner_auth),
-        "<iq type='get' id='di-dc-fleet' to='fleetid:700001@conference.chat.evomu.local'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>",
-        "di-dc-fleet",
-    );
-    assert!(dc_fleet_info.contains("item-not-found"));
-    let dc_fleet_admin = xmpp_iq_reply_with_auth(
-        Some(&ctx),
-        Some(&owner_auth),
-        "<iq type='get' id='ma-dc-fleet' to='fleetid:700001@conference.chat.evomu.local'><query xmlns='http://jabber.org/protocol/muc#admin'/></iq>",
-        "ma-dc-fleet",
-    );
-    assert!(dc_fleet_admin.contains("not-authorized"));
+        "fleet_700001@conference.chat.evomu.local",
+    ] {
+        assert!(!xmpp_can_join_room(&ctx, Some(&owner_auth), fleet_jid));
+        let dc_fleet_info = xmpp_iq_reply_with_auth(
+            Some(&ctx),
+            Some(&owner_auth),
+            &format!("<iq type='get' id='di-dc-fleet' to='{fleet_jid}'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>"),
+            "di-dc-fleet",
+        );
+        assert!(dc_fleet_info.contains("item-not-found"));
+        let dc_fleet_admin = xmpp_iq_reply_with_auth(
+            Some(&ctx),
+            Some(&owner_auth),
+            &format!("<iq type='get' id='ma-dc-fleet' to='{fleet_jid}'><query xmlns='http://jabber.org/protocol/muc#admin'/></iq>"),
+            "ma-dc-fleet",
+        );
+        assert!(dc_fleet_admin.contains("not-authorized"));
+    }
     assert!(
         ctx.db
             .with_snapshot(|snap| snap.fleets.get(&700_001).is_some_and(|f| f.members.contains(&owner_cid))),
         "disconnect teardown must preserve fleet membership during 120s grace window"
     );
 
-    // Reconnecting via SelectCharacterID restores fleet XMPP room access and mints a fresh token.
+    // Reconnecting via SelectCharacterID restores fleet XMPP room/admin access and mints a fresh token.
     let mut recon_sess = SessionState::new(78);
     recon_sess.user_id = Some(owner_uid);
     crate::services::character_skills::character_gm_tools::handle_char_unbound(
@@ -931,11 +973,19 @@ fn xmpp_acl_enforces_scoped_rooms_muc_admin_owner_and_token_revocation() {
     .unwrap()
     .to_string();
     assert_ne!(recon_tok, tok_1);
-    assert!(xmpp_can_join_room(
-        &ctx,
-        Some(&owner_auth),
+    for fleet_jid in [
         "fleetid:700001@conference.chat.evomu.local",
-    ));
+        "fleet_700001@conference.chat.evomu.local",
+    ] {
+        assert!(xmpp_can_join_room(&ctx, Some(&owner_auth), fleet_jid));
+        let recon_fleet_admin = xmpp_iq_reply_with_auth(
+            Some(&ctx),
+            Some(&owner_auth),
+            &format!("<iq type='get' id='ma-recon-fleet' to='{fleet_jid}'><query xmlns='http://jabber.org/protocol/muc#admin'/></iq>"),
+            "ma-recon-fleet",
+        );
+        assert!(recon_fleet_admin.contains("type='result'"), "reconnected boss denied muc#admin on {fleet_jid}: {recon_fleet_admin}");
+    }
 
     // Explicit logout revokes the new XMPP token and clears fleet membership immediately.
     ctx.logout_character_sync(owner_cid, None);
@@ -947,11 +997,19 @@ fn xmpp_acl_enforces_scoped_rooms_muc_admin_owner_and_token_revocation() {
         &mut post_logout_auth,
     )
     .is_err());
-    assert!(!xmpp_can_join_room(
-        &ctx,
-        Some(&owner_auth),
+    for fleet_jid in [
         "fleetid:700001@conference.chat.evomu.local",
-    ));
+        "fleet_700001@conference.chat.evomu.local",
+    ] {
+        assert!(!xmpp_can_join_room(&ctx, Some(&owner_auth), fleet_jid));
+        let logout_fleet_admin = xmpp_iq_reply_with_auth(
+            Some(&ctx),
+            Some(&owner_auth),
+            &format!("<iq type='get' id='ma-logout-fleet' to='{fleet_jid}'><query xmlns='http://jabber.org/protocol/muc#admin'/></iq>"),
+            "ma-logout-fleet",
+        );
+        assert!(logout_fleet_admin.contains("not-authorized"));
+    }
     assert!(ctx
         .db
         .with_snapshot(|snap| !snap.fleets.get(&700_001).is_some_and(|f| f.members.contains(&owner_cid))));

@@ -877,6 +877,66 @@ async fn finalize_safe_logoff_flushes_staged_dispatch_notifications_before_chars
     }
 }
 
+#[test]
+fn finalize_safe_logoff_invokes_logout_hook_without_duplicate_disconnect_hook() {
+    use crate::router::service_layer_bundle::ServiceLayerBundle;
+    use crate::router::teardown_registry::{TeardownHookHandler, TeardownHookId, TeardownHookRegistration};
+    use eve_db::OwnerNoteRecord;
+
+    fn bump_marker(ctx: &ServerContext, note_id: i64, char_id: i64) {
+        ctx.db.with_mut_snapshot(|snap| {
+            let count = snap.owner_notes.get(&note_id).map_or(0, |n| n.item_id) + 1;
+            snap.owner_notes.insert(
+                note_id,
+                OwnerNoteRecord {
+                    note_id,
+                    character_id: char_id,
+                    item_id: count,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+
+    fn on_logout(ctx: &ServerContext, char_id: i64) {
+        bump_marker(ctx, -992_001, char_id);
+    }
+    fn on_disconnect(ctx: &ServerContext, char_id: i64) {
+        bump_marker(ctx, -992_002, char_id);
+    }
+
+    static HOOKS: &[TeardownHookRegistration] = &[
+        TeardownHookRegistration {
+            id: TeardownHookId::FleetSocialOnCharacterLogout,
+            handler: TeardownHookHandler::FleetSocialOnCharacterLogout(on_logout),
+        },
+        TeardownHookRegistration {
+            id: TeardownHookId::FleetSocialHandleCharacterDisconnect,
+            handler: TeardownHookHandler::FleetSocialHandleCharacterDisconnect(on_disconnect),
+        },
+    ];
+
+    let ctx = test_ctx().with_service_layer_bundle(
+        ServiceLayerBundle::new("test_safe_logoff_single_logout_hook")
+            .with_teardown_registrations(HOOKS),
+    );
+    let char_id = 90_000_001i64;
+    super::disconnect_safe_logoff_sessions(&ctx, char_id);
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.owner_notes.get(&-992_001).map_or(0, |n| n.item_id),
+            1,
+            "safe logoff completion must invoke fleet_social_on_character_logout once"
+        );
+        assert_eq!(
+            snap.owner_notes.get(&-992_002).map_or(0, |n| n.item_id),
+            0,
+            "safe logoff completion must NOT duplicate cleanup via fleet_social_handle_character_disconnect"
+        );
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_system_ai_and_combat_bounded_enforces_deadline_when_sync_npc_ai_stalls() {
     use std::time::Duration;

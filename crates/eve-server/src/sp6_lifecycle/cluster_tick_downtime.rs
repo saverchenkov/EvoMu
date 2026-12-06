@@ -461,8 +461,10 @@ fn finalize_safe_logoff_sessions_inner<F>(
     // upward `world-sim -> social` edges (#1682).
     let hooks = ctx.teardown_hooks();
     (hooks.notify_watchlist_presence)(ctx, char_id, false);
+    // Safe logoff completion is a full character logout: `fleet_social_on_character_logout`
+    // already executes `cleanup_non_fleet_character_presence` (including Quasar local-chat
+    // `LeaveNotice`), removes fleet membership, and clears all chat channels (`#1760`).
     (hooks.fleet_social_on_character_logout)(ctx, char_id);
-    (hooks.fleet_social_handle_character_disconnect)(ctx, char_id);
     (hooks.revoke_xmpp_auth_token)(ctx, char_id);
     if let Ok(mut cn) = ctx.systems.cluster_nodes.write() {
         cn.char_rebased_system_gen.remove(&char_id);

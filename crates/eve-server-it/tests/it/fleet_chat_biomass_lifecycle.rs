@@ -863,3 +863,96 @@ async fn test_fleet_disconnect_teardown_preserves_grace_boss_handover_and_invite
         "OnFleetLeave must fire once 120s disconnect grace expires"
     );
 }
+
+#[tokio::test]
+async fn test_safe_logoff_completion_emits_single_quasar_leave_notice_and_clears_fleet() {
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    common::pin_clock(&ctx);
+
+    let mut s1 = login_select(&ctx, 7601, "demo", "demo-secret", P1).await;
+    let s2 = login_select(&ctx, 7602, "other", "other-secret", P2).await;
+    let sys_id = s1.solar_system_id.unwrap_or(30_000_142);
+
+    // Join P1 and P2 to the same fleet and subscribe P2 as a k-space Quasar gateway watcher.
+    let fid = call(&ctx, &mut s1, "fleetMgr", "CreateFleet", &[])
+        .await
+        .dict_get("fleetID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    let wid = call(&ctx, &mut s1, FH, "CreateWing", &[PyRep::String("SL Wing".into())])
+        .await
+        .dict_get("wingID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    let sid = call(
+        &ctx,
+        &mut s1,
+        FH,
+        "CreateSquad",
+        &[PyRep::Integer(wid), PyRep::String("SL Squad".into())],
+    )
+    .await
+    .dict_get("squadID")
+    .and_then(|v| v.as_i64())
+    .unwrap();
+    call(
+        &ctx,
+        &mut s1,
+        FH,
+        "Invite",
+        &[PyRep::Integer(P2), PyRep::Integer(wid), PyRep::Integer(sid), PyRep::Integer(3)],
+    )
+    .await;
+    eve_server::services::space_destiny::clear_session_change_timer(&ctx, P2);
+    let mut s2_mut = s2;
+    call(&ctx, &mut s2_mut, FH, "AcceptInvite", &[PyRep::Integer(fid)]).await;
+
+    ctx.quasar_gateway
+        .subscribe_session(&s2_mut, vec![], ctx.now_unix());
+    let _ = ctx.quasar_gateway.poll_notices(s2_mut.session_id);
+
+    let xmpp_tok = call(&ctx, &mut s1, "chatAuthenticationService", "GetAuthenticationToken", &[])
+        .await
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!xmpp_tok.is_empty());
+
+    // Safe logoff completion in k-space must emit exactly one LeaveNotice, remove P1 from the
+    // fleet and `fleetid:{fid}` channel, and revoke P1's XMPP token.
+    eve_server::sp6_lifecycle::disconnect_safe_logoff_sessions(&ctx, P1);
+
+    let leave_notices: Vec<_> = ctx
+        .quasar_gateway
+        .poll_notices(s2_mut.session_id)
+        .into_iter()
+        .filter(|n| {
+            n.payload
+                .as_ref()
+                .is_some_and(|p| p.type_url.contains("chat.local.api.LeaveNotice"))
+        })
+        .collect();
+    assert_eq!(
+        leave_notices.len(),
+        1,
+        "k-space safe logoff completion must emit exactly 1 Quasar LeaveNotice (not duplicate): {leave_notices:?}"
+    );
+    assert_eq!(sys_id, 30_000_142);
+    ctx.db.with_snapshot(|snap| {
+        let f = snap.fleets.get(&fid).expect("fleet remains for P2");
+        assert!(!f.members.contains(&P1), "safe logoff must remove P1 from fleet");
+        assert!(f.members.contains(&P2));
+        assert!(
+            !snap.chat_channels[&format!("fleetid:{fid}")]
+                .members
+                .contains(&P1),
+            "safe logoff must remove P1 from fleet chat channel"
+        );
+        assert!(
+            snap.kv(eve_db::Ns::XmppAuthToken)
+                .get::<String>(P1, "")
+                .is_none(),
+            "safe logoff must revoke P1 XMPP token"
+        );
+    });
+}
