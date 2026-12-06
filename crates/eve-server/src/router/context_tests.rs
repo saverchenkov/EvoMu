@@ -97,7 +97,7 @@ fn signature_scan_tracking_and_effective_signal_strength() {
 fn character_skill_levels_respects_alpha_cap_and_omega() {
     let ctx = test_ctx();
     let char_id = 90_000_001_i64;
-    // Skill 3340 (Destroyers) or any skill with alpha cap < 5
+    // Skill 3340 (Gallente Hauler) has Alpha cap 1 (< 5) and Omega cap 5.
     let skill_tid = 3340_u32;
 
     ctx.db.with_mut_snapshot(|snap| {

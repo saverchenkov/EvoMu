@@ -504,3 +504,148 @@ async fn wire_module_deactivation_hook_uses_passed_solar_system_id_not_db_charac
         "zero sys_id must not notify observers in DB character sys_b"
     );
 }
+
+#[test]
+fn tayra_boarding_prerequisites_distinguish_caldari_hauler_3342_from_gallente_hauler_3340() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let tayra_tid = 649_u32;
+    let gallente_hauler = 3_340_u32;
+    let caldari_hauler = 3_342_u32;
+    let spaceship_cmd = 3_327_u32;
+
+    let tayra = ctx.sde.types.get(&tayra_tid).expect("Tayra (649) in SDE");
+    assert_eq!(tayra.name, "Tayra");
+    assert_eq!(
+        tayra.default_attributes.get(&182).map(|v| v.round() as u32),
+        Some(caldari_hauler),
+        "Tayra (649) must require Caldari Hauler (3342), not Gallente Hauler (3340)"
+    );
+    assert_eq!(
+        tayra.default_attributes.get(&277).map(|v| v.round() as u32),
+        Some(1)
+    );
+    assert_eq!(
+        ctx.sde.types[&gallente_hauler].name,
+        "Gallente Hauler"
+    );
+    assert_eq!(
+        ctx.sde.types[&caldari_hauler].name,
+        "Caldari Hauler"
+    );
+
+    let now_ft = ctx.now_blueos_filetime_ticks();
+    ctx.db.with_mut_snapshot(|snap| {
+        {
+            let skills = snap.skills.entry(char_id).or_default();
+            skills.clear();
+            // Grant Spaceship Command L4 and Gallente Hauler (3340) L1, matching #1758/#1759.
+            skills.insert(
+                spaceship_cmd,
+                TrainedSkillRecord {
+                    type_id: spaceship_cmd,
+                    level: 4,
+                    skill_points: 45_255.0,
+                },
+            );
+            skills.insert(
+                gallente_hauler,
+                TrainedSkillRecord {
+                    type_id: gallente_hauler,
+                    level: 1,
+                    skill_points: 1_000.0,
+                },
+            );
+        }
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.clone_grade = 2; // Omega
+        }
+
+        // 1) Gallente Hauler (3340) L1 alone must NOT satisfy Tayra (649).
+        assert_eq!(
+            ctx.check_type_skill_prerequisites_in_snapshot(snap, char_id, tayra_tid)
+                .unwrap_err()
+                .code,
+            "ShipHasSkillPrerequisites"
+        );
+
+        // 2) Caldari Hauler (3342) injected at level 0 still must NOT satisfy Tayra (649).
+        snap.skills.entry(char_id).or_default().insert(
+            caldari_hauler,
+            TrainedSkillRecord {
+                type_id: caldari_hauler,
+                level: 0,
+                skill_points: 0.0,
+            },
+        );
+        assert_eq!(
+            ctx.check_type_skill_prerequisites_in_snapshot(snap, char_id, tayra_tid)
+                .unwrap_err()
+                .code,
+            "ShipHasSkillPrerequisites"
+        );
+
+        // 3) An expired Expert System must NOT grant Caldari Hauler (3342) boarding access.
+        snap.node_graph_state.expert_systems.insert(
+            char_id,
+            std::collections::BTreeMap::from([(
+                57_203,
+                eve_db::ExpertSystemRecord {
+                    type_id: 57_203,
+                    inserted_at_ft: now_ft - 20_000_000,
+                    expires_at_ft: now_ft - 1,
+                    skills_granted: std::collections::BTreeMap::from([(caldari_hauler as i32, 1)]),
+                },
+            )]),
+        );
+        assert_eq!(
+            ctx.check_type_skill_prerequisites_in_snapshot(snap, char_id, tayra_tid)
+                .unwrap_err()
+                .code,
+            "ShipHasSkillPrerequisites"
+        );
+
+        // 4) An active Expert System granting Caldari Hauler (3342) L1 allows boarding for Alpha & Omega.
+        snap.node_graph_state.expert_systems.insert(
+            char_id,
+            std::collections::BTreeMap::from([(
+                57_203,
+                eve_db::ExpertSystemRecord {
+                    type_id: 57_203,
+                    inserted_at_ft: now_ft - 10_000,
+                    expires_at_ft: now_ft + 864_000_000_000,
+                    skills_granted: std::collections::BTreeMap::from([(caldari_hauler as i32, 1)]),
+                },
+            )]),
+        );
+        assert!(ctx
+            .check_type_skill_prerequisites_in_snapshot(snap, char_id, tayra_tid)
+            .is_ok());
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.clone_grade = 1; // Alpha
+        }
+        assert!(ctx
+            .check_type_skill_prerequisites_in_snapshot(snap, char_id, tayra_tid)
+            .is_ok());
+
+        // 5) With Expert System removed and Caldari Hauler (3342) L1 trained, Alpha & Omega both pass.
+        snap.node_graph_state.expert_systems.remove(&char_id);
+        snap.skills.entry(char_id).or_default().insert(
+            caldari_hauler,
+            TrainedSkillRecord {
+                type_id: caldari_hauler,
+                level: 1,
+                skill_points: 1_000.0,
+            },
+        );
+        assert!(ctx
+            .check_type_skill_prerequisites_in_snapshot(snap, char_id, tayra_tid)
+            .is_ok());
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.clone_grade = 2; // Omega
+        }
+        assert!(ctx
+            .check_type_skill_prerequisites_in_snapshot(snap, char_id, tayra_tid)
+            .is_ok());
+    });
+}

@@ -756,3 +756,66 @@ async fn emit_server_skills_changed_expert_system_guards_extract_fields_and_qa_m
     assert_eq!(qa_res.dict_get("moved"), Some(&PyRep::Bool(true)));
     assert_eq!(sess.solar_system_id, Some(30_002_187));
 }
+
+#[test]
+fn emit_server_skills_changed_clamps_effective_and_active_levels_for_alpha_clones() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let uid = ctx.db.with_snapshot(|s| s.characters[&char_id].user_id);
+    ctx.db
+        .acquire_online_lock(uid, 402, Some(char_id), true, ctx.now_unix())
+        .expect("online lock");
+    let caldari_hauler = 3_342_u32;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.clone_grade = 1; // Alpha clone: Caldari Hauler (3342) cap = 1
+        }
+        snap.skills.entry(char_id).or_default().insert(
+            caldari_hauler,
+            eve_db::TrainedSkillRecord {
+                type_id: caldari_hauler,
+                level: 5,
+                skill_points: 1_024_000.0,
+            },
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    emit_server_skills_changed(&ctx, char_id, &[caldari_hauler], None);
+    let alpha_notifs = ctx.drain_notifications_for_char(char_id);
+    let sc = alpha_notifs
+        .iter()
+        .find(|n| n.event == "OnServerSkillsChanged")
+        .expect("OnServerSkillsChanged for Alpha");
+    let PyRep::Dict(entries) = &sc.args[0] else {
+        panic!("expected Dict in OnServerSkillsChanged");
+    };
+    let info = &entries
+        .iter()
+        .find(|(k, _)| k == &PyRep::Integer(i64::from(caldari_hauler)))
+        .expect("Caldari Hauler 3342 entry")
+        .1;
+    assert_eq!(info.dict_get("skillLevel"), Some(&PyRep::Integer(5)));
+    assert_eq!(info.dict_get("trainedSkillLevel"), Some(&PyRep::Integer(5)));
+    assert_eq!(info.dict_get("effectiveSkillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(info.dict_get("activeSkillLevel"), Some(&PyRep::Integer(1)));
+    assert_eq!(info.dict_get("skillRank"), Some(&PyRep::Real(4.0)));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.clone_grade = 2; // Omega clone: uncapped effective/active level 5
+        }
+    });
+    emit_server_skills_changed(&ctx, char_id, &[caldari_hauler], None);
+    let omega_notifs = ctx.drain_notifications_for_char(char_id);
+    let sc_omega = omega_notifs
+        .iter()
+        .find(|n| n.event == "OnServerSkillsChanged")
+        .expect("OnServerSkillsChanged for Omega");
+    let PyRep::Dict(omega_entries) = &sc_omega.args[0] else {
+        panic!("expected Dict in OnServerSkillsChanged");
+    };
+    let omega_info = &omega_entries[0].1;
+    assert_eq!(omega_info.dict_get("effectiveSkillLevel"), Some(&PyRep::Integer(5)));
+    assert_eq!(omega_info.dict_get("activeSkillLevel"), Some(&PyRep::Integer(5)));
+}
