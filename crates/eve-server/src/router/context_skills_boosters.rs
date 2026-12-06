@@ -351,6 +351,11 @@ pub fn emit_server_skills_changed(
             None if matches!(event, Some("ExpertSystemExpired" | "SkillReset")) => &empty_skills,
             None => return Vec::new(),
         };
+        let (clone_grade, race_id) = snap
+            .characters
+            .get(&char_id)
+            .map(|c| (c.clone_grade, c.race_id))
+            .unwrap_or((2, 1));
         skill_type_ids
             .iter()
             .filter_map(|&tid| {
@@ -360,6 +365,13 @@ pub fn emit_server_skills_changed(
                         (0_i64, 0.0_f64)
                     }
                     None => return None,
+                };
+                // Clamp effective/active level to Alpha skill cap when clone_grade <= 1
+                // so mid-session skill deltas match skillMgr2.GetSkills / GetAllSkills.
+                let active_lvl = if clone_grade <= 1 {
+                    (lvl as u8).min(alpha_skill_cap_for_character(&ctx.sde, race_id, tid)) as i64
+                } else {
+                    lvl
                 };
                 let rank = ctx
                     .sde
@@ -377,8 +389,8 @@ pub fn emit_server_skills_changed(
                         ("typeID", PyRep::Integer(tid as i64)),
                         ("skillLevel", PyRep::Integer(lvl)),
                         ("trainedSkillLevel", PyRep::Integer(lvl)),
-                        ("effectiveSkillLevel", PyRep::Integer(lvl)),
-                        ("activeSkillLevel", PyRep::Integer(lvl)),
+                        ("effectiveSkillLevel", PyRep::Integer(active_lvl)),
+                        ("activeSkillLevel", PyRep::Integer(active_lvl)),
                         ("virtualSkillLevel", PyRep::None),
                         ("skillPoints", PyRep::Real(sp)),
                         ("trainedSkillPoints", PyRep::Real(sp)),

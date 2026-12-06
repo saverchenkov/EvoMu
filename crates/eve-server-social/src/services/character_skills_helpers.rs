@@ -242,22 +242,34 @@ fn handle_get_free_skill_points_applied_to_queue(
     Ok(PyRep::Dict(allocations))
 }
 
-fn handle_apply_free_skill_points_to_queue(
+pub(super) fn apply_free_skill_points_to_queue_impl(
     ctx: &ServerContext,
     session: &SessionState,
-) -> Result<PyRep, BridgeRpcError> {
+    requested_sp_opt: Option<f64>,
+) -> Result<(f64, f64), BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     catch_up_skill_queue(ctx, char_id);
+    if let Some(req_sp) = requested_sp_opt {
+        if !req_sp.is_finite() || req_sp <= 0.0 {
+            return Err(BridgeRpcError::new(
+                "InvalidSkillPointAmount",
+                "Requested free skill points to apply must be finite and positive",
+            ));
+        }
+    }
     let now_ft = ctx.now_blueos_filetime_ticks();
     let now_unix = ctx.now_unix();
-    let (changed_skills, rem_free) = ctx.db.try_with_mut_snapshot(|snap| {
+    let (changed_skills, total_sp, rem_free) = ctx.db.try_with_mut_snapshot(|snap| {
         let Some(ch_snap) = snap.characters.get(&char_id).cloned() else {
             return Err(BridgeRpcError::new("CharacterNotFound", format!("Character {char_id} not found")));
         };
-        if ch_snap.free_skill_points <= 0.0 {
+        let available_free_sp = ch_snap.free_skill_points;
+        if available_free_sp <= 0.0 {
             return Err(BridgeRpcError::new("InsufficientFreeSP", "No unallocated free skill points available to apply"));
         }
-        let mut remaining_budget = ch_snap.free_skill_points;
+        let mut remaining_budget = requested_sp_opt
+            .map(|req| available_free_sp.min(req))
+            .unwrap_or(available_free_sp);
         if ch_snap.clone_grade <= 1 {
             let alpha_room = (5_000_000.0 - ch_snap.skill_points).max(0.0);
             if alpha_room <= 0.0 {
@@ -306,6 +318,7 @@ fn handle_apply_free_skill_points_to_queue(
                 }
                 history_to_append.push(SkillHistoryEntry {
                     log_date_ft: now_ft,
+                    // 307 = SkillEventSkillPointsApplied (evemu_Crucible EVE_Skills.h:35)
                     event_type_id: 307,
                     skill_type_id: q.type_id,
                     skill_level: q.target_level,
@@ -352,6 +365,7 @@ fn handle_apply_free_skill_points_to_queue(
                 }
                 history_to_append.push(SkillHistoryEntry {
                     log_date_ft: now_ft,
+                    // 307 = SkillEventSkillPointsApplied (evemu_Crucible EVE_Skills.h:35)
                     event_type_id: 307,
                     skill_type_id: q.type_id,
                     skill_level: achieved_lvl,
@@ -371,18 +385,18 @@ fn handle_apply_free_skill_points_to_queue(
         if !history_to_append.is_empty() {
             snap.skill_history.entry(char_id).or_default().extend(history_to_append);
         }
-        let rem_free = if let Some(ch) = snap.characters.get_mut(&char_id) {
+        let (total_sp, rem_free) = if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.free_skill_points = (ch.free_skill_points - total_applied).max(0.0);
             ch.skill_points += total_applied;
-            ch.free_skill_points
+            (ch.skill_points, ch.free_skill_points)
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        Ok((changed_tids, rem_free))
+        Ok((changed_tids, total_sp, rem_free))
     })?;
 
     if let Some(sid) = session.ship_id {
-        ctx.invalidate_ship_fitting(sid);
+        ctx.invalidate_and_push_ship_fit(sid);
     }
     if !changed_skills.is_empty() {
         crate::services::jump_clone_names::emit_server_skills_changed(
@@ -399,6 +413,14 @@ fn handle_apply_free_skill_points_to_queue(
             new_free_skill_points: rem_free,
         },
     );
+    Ok((total_sp, rem_free))
+}
+
+fn handle_apply_free_skill_points_to_queue(
+    ctx: &ServerContext,
+    session: &SessionState,
+) -> Result<PyRep, BridgeRpcError> {
+    let _ = apply_free_skill_points_to_queue_impl(ctx, session, None)?;
     Ok(PyRep::None)
 }
 

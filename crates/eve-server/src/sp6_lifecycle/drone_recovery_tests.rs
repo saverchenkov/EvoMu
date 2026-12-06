@@ -2,8 +2,7 @@
 
 use super::{
     abandon_drones_and_fighters_for_ship_sync, abandon_drones_on_warp_sync,
-    disconnect_drones_for_ship_on_warp_sync, handle_cmd_return_bay, step_repeating_drone_mining,
-    step_returning_drones,
+    disconnect_drones_for_ship_on_warp_sync, handle_cmd_return_bay, step_returning_drones,
 };
 use crate::probe_test_helpers;
 use crate::router::context::{ActiveFighterSquadron, ActiveScannerProbe};
@@ -18,10 +17,6 @@ use eve_sde::SdeRegistry;
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-
-#[cfg(test)]
-#[path = "drone_mining_extraction_tests.rs"]
-mod drone_mining_extraction_tests;
 
 pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 

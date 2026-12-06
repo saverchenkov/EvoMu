@@ -1278,3 +1278,31 @@ pub(crate) async fn invoke_seed_mining_sites_test_hook(
         .expect("seed_system_mining_sites_from_sde test hook not registered");
     hook(ctx, sys_id).await;
 }
+
+// ============================================================================
+// 13. Ship Self-Destruct Countdown State (`combat_crimewatch`, `#1682`)
+// ============================================================================
+
+/// Active per-ship self-destruct countdown metadata shared between `combat_crimewatch`
+/// and runtime/test helpers without upward `platform -> world-sim` imports (`#1682`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelfDestructCountdown {
+    pub ship_id: i64,
+    pub char_id: i64,
+    pub solar_system_id: u32,
+    pub started_unix: u64,
+    pub detonate_at_unix: u64,
+}
+
+// ============================================================================
+// 14. Per-Connection XMPP Stream Auth State (`fleet_social_chat`, `#1682`)
+// ============================================================================
+
+/// Per-connection XMPP authentication & resource-bind identity tracked by the XMPP TCP loop (`#940`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XmppStreamAuth {
+    pub user_id: Option<u64>,
+    pub character_id: Option<i64>,
+    pub bound_jid: Option<String>,
+    pub sasl_authenticated: bool,
+}

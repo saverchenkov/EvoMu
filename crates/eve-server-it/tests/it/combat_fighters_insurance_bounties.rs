@@ -466,11 +466,20 @@ async fn player_bounties_claim_leaderboards_and_gm_bounty_tools() {
     ctx.dispatch_rpc(&mut s_outlaw, "bountyProxy", None, "AddToBounty", &[PyRep::Integer(hunter_id), PyRep::Real(1_000_000.0)], &kw, None).await.expect("AddToBounty hunter");
 
     // 2. Verify bounty leaderboards rank `outlaw_id` (5M) above `hunter_id` (1M) (`feat:combat.bounty-leaderboards`)
-    let PyRep::List(top_bounties) = ctx.dispatch_rpc(&mut s_hunter, "bountyProxy", None, "GetTopPilotBounties", &[], &kw, None).await.expect("GetTopPilotBounties") else {
-        panic!("Expected list from GetTopPilotBounties");
+    let PyRep::Tuple(top_bounty_parts) = ctx.dispatch_rpc(&mut s_hunter, "bountyProxy", None, "GetTopPilotBounties", &[], &kw, None).await.expect("GetTopPilotBounties") else {
+        panic!("Expected (rows, ticks) tuple from GetTopPilotBounties");
+    };
+    assert_eq!(top_bounty_parts.len(), 2);
+    assert!(top_bounty_parts[1].as_i64().unwrap_or(0) > 0);
+    let PyRep::List(top_bounties) = &top_bounty_parts[0] else {
+        panic!("Expected list in GetTopPilotBounties tuple[0]");
     };
     assert_eq!(top_bounties.len(), 2);
-    assert_eq!(kv_map(&top_bounties[0]).get("targetID"), Some(&PyRep::Integer(outlaw_id)));
+    let top0 = kv_map(&top_bounties[0]);
+    assert_eq!(top0.get("targetID"), Some(&PyRep::Integer(outlaw_id)));
+    assert_eq!(top0.get("bounty"), Some(&PyRep::Real(5_000_000.0)));
+    assert_eq!(top0.get("bountyISK"), Some(&PyRep::Real(5_000_000.0)));
+    assert_eq!(top0.get("rowNumber"), Some(&PyRep::Integer(1)));
 
     // 3. Destroy `outlaw_ship_id` and verify bounty payout (20% of destroyed ship reference value) (`feat:combat.player-bounties`)
     let lowsec_handle = ctx.systems.get_or_spawn(lowsec_sys_id);
@@ -522,15 +531,20 @@ async fn player_bounties_claim_leaderboards_and_gm_bounty_tools() {
     assert!(hunter_bal_after > hunter_bal_before, "Bounty hunter must receive 20% ship value bounty payout");
 
     let res = ctx.dispatch_rpc(&mut s_hunter, "bountyProxy", None, "GetTopPilotBountyHunters", &[], &kw, None).await.expect("GetTopPilotBountyHunters");
-    let top_hunters = match res {
-        PyRep::Tuple(t) => match t.into_iter().next() {
-            Some(PyRep::List(l)) => l,
-            _ => panic!("Expected list in tuple"),
-        },
-        PyRep::List(l) => l,
-        _ => panic!("Expected list from GetTopPilotBountyHunters"),
+    let PyRep::Tuple(t) = res else {
+        panic!("Expected (rows, ticks) tuple from GetTopPilotBountyHunters");
     };
-    assert_eq!(kv_map(&top_hunters[0]).get("targetID"), Some(&PyRep::Integer(hunter_id)));
+    assert_eq!(t.len(), 2);
+    assert!(t[1].as_i64().unwrap_or(0) > 0);
+    let PyRep::List(top_hunters) = &t[0] else {
+        panic!("Expected list in tuple[0]");
+    };
+    let h0 = kv_map(&top_hunters[0]);
+    assert_eq!(h0.get("targetID"), Some(&PyRep::Integer(hunter_id)));
+    assert_eq!(h0.get("bountyHunterID"), Some(&PyRep::Integer(hunter_id)));
+    assert!(h0.get("bounty").is_some());
+    assert_eq!(h0.get("bountiesClaimed"), h0.get("bounty"));
+    assert!(h0.get("numberOfKills").and_then(PyRep::as_i64).unwrap_or(0) >= 1);
 
     // 4. Verify GM Bounty Tools (`feat:admin.gm-bounty-tools`)
     let non_gm_err = ctx.dispatch_rpc(&mut s_hunter, "bountyProxy", None, "GMReimburseBounties", &[PyRep::Integer(outlaw_id)], &kw, None).await.unwrap_err();

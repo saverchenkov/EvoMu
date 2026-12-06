@@ -61,7 +61,7 @@ async fn test_agent_mission_change_notifications() {
 
     ctx.drain_notifications_for_char(P1);
 
-    // OnAgentMissionChange: lifecycle events (offered, offer_accepted, completed, quit)
+    // OnAgentMissionChange: lifecycle events (offered, accepted, completed, quit)
     // Locate an SDE Level 1 distribution agent for deterministic testing
     let (dist_agent_id, dist_corp_id, dist_station_id, dist_sys_id) = ctx
         .sde
@@ -117,7 +117,7 @@ async fn test_agent_mission_change_notifications() {
         "Action 1 must emit OnAgentMissionChange(offered, agent_id)"
     );
 
-    // B. Action 3: Accept mission -> OnAgentMissionChange("offer_accepted", agent_id)
+    // B. Action 3: Accept mission -> OnAgentMissionChange("accepted", agent_id)
     call(
         &ctx,
         &mut s1,
@@ -130,8 +130,8 @@ async fn test_agent_mission_change_notifications() {
     let ev_accepted = events_from(&n_accept, "OnAgentMissionChange");
     assert_eq!(
         ev_accepted,
-        vec![vec![PyRep::String("offer_accepted".into()), PyRep::Integer(dist_agent_id)]],
-        "Action 3 must emit OnAgentMissionChange(offer_accepted, agent_id)"
+        vec![vec![PyRep::String("accepted".into()), PyRep::Integer(dist_agent_id)]],
+        "Action 3 must emit OnAgentMissionChange(accepted, agent_id)"
     );
 
     // C. Action 6: Complete mission -> OnAgentMissionChange("completed", agent_id, None)

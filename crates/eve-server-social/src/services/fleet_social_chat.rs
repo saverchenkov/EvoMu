@@ -1841,14 +1841,8 @@ fn unescape_xml_attr(raw: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Per-connection XMPP authentication & resource-bind identity tracked by the XMPP TCP loop (`#940`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct XmppStreamAuth {
-    pub user_id: Option<u64>,
-    pub character_id: Option<i64>,
-    pub bound_jid: Option<String>,
-    pub sasl_authenticated: bool,
-}
+// Re-exported from `eve-server` runtime state so `eve-server-bin` tests avoid upward `runtime -> social` imports (`#1682`).
+pub use crate::router::service_runtime_state::XmppStreamAuth;
 
 fn xmpp_not_authorized_iq(stanza_id: &str) -> String {
     let esc_id = escape_xml_attr(stanza_id);

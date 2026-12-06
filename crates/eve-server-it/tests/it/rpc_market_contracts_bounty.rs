@@ -686,7 +686,16 @@ async fn test_bounty_proxy_and_kill_rights_rpcs() {
         )
         .await
         .expect("GetTopAllianceBounties");
-    assert!(matches!(top_all, PyRep::List(_)));
+    assert!(
+        matches!(
+            &top_all,
+            PyRep::Tuple(parts)
+                if parts.len() == 2
+                    && matches!(&parts[0], PyRep::List(_))
+                    && parts[1].as_i64().unwrap_or(0) > 0
+        ),
+        "GetTopAllianceBounties must return (rows, lastFetchingTime) 2-tuple, got {top_all:?}"
+    );
 
     // 5. Create a kill right from pilot 1 against pilot 2, sell it, verify, then CancelSellKillRight
     let kr_id = 77_001;

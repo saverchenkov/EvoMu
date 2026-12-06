@@ -96,6 +96,7 @@ HOOK_SCRIPT_PATH = HARNESS_DIR / "evomu_playtester_hook.py"
 SITE_SCRIPT_PATH = HARNESS_DIR / "evomu_site.py"
 HELPERS_SCRIPT_PATH = HARNESS_DIR / "evomu_inclient_helpers.py"
 SCENARIOS_DIR = HARNESS_DIR / "scenarios"
+SCENARIO_PROBES_DIR = SCENARIOS_DIR / "probes"
 TOOLS_DIR = HARNESS_DIR.parent
 if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
@@ -6132,6 +6133,10 @@ _WINDOW_ASSERTION_ALIASES = {
     "nes": ("newedenstore", "aurumstore", "virtualgoodsstore", "store"),
     "newedenstore": ("newedenstore", "aurumstore", "virtualgoodsstore", "store"),
     "plexvault": ("plexvault", "inventory", "inventoryprimary", "inventorywnd"),
+    "marketorders": ("marketorders", "marketorderswnd", "personalmarketorders"),
+    "sellitems": ("sellitems", "sellitemswindow"),
+    "marketmodifyaction": ("marketmodifyaction", "marketactionwindow"),
+    "multibuy": ("multibuy", "multibuywnd"),
 }
 
 
@@ -22076,6 +22081,7 @@ _SCENARIO_ALLOWED_ACTIONS = _DIRECT_NON_WIDGET_ACTIONS | frozenset({
     "align",
     "align_to",
     "stop",
+    "set_clipboard",
 })
 _TIME_CONTROL_SLASH_PREFIXES = (
     "/advancetime",
@@ -22204,6 +22210,7 @@ _SCENARIO_ALLOWED_CHECK_KEYS = frozenset({
     "expect_ball_present",
     "expect_session_field",
     "no_error_reply",
+    "expect_error_reply",
     "no_client_exception",
     "include_startup_rpcs",
     "rpc_sent",
@@ -22226,9 +22233,11 @@ _SCENARIO_ALLOWED_CHECK_KEYS = frozenset({
 })
 _SCENARIO_ALLOWED_RULE_OPS = frozenset({
     "equals",
+    "equals_var",
     "not_equals",
     "non_empty",
     "contains",
+    "not_contains",
     "subset",
     "prefix",
     "min",
@@ -22237,8 +22246,11 @@ _SCENARIO_ALLOWED_RULE_OPS = frozenset({
     "decreased",
     "changed",
     "delta",
+    "delta_terms",
 })
-_SCENARIO_ALLOWED_RULE_KEYS = _SCENARIO_ALLOWED_RULE_OPS | frozenset({"tolerance"})
+_SCENARIO_ALLOWED_RULE_KEYS = _SCENARIO_ALLOWED_RULE_OPS | frozenset({"tolerance", "from_var"})
+_SCENARIO_ALLOWED_DELTA_TERM_KEYS = frozenset({"var", "sign", "scale"})
+_SCENARIO_ALLOWED_EXPECT_ERROR_KEYS = frozenset({"rpc", "error_contains", "modal_contains", "require_modal"})
 _SCENARIO_ALLOWED_WINDOW_POPULATED_KEYS = frozenset({
     "window",
     "name",
@@ -22301,6 +22313,92 @@ def _validate_value_rule_dict(rule: Dict[str, Any], ctx_label: str, *, allow_fie
         raise ScenarioValidationError(f"{ctx_label}: state check item missing non-empty 'field'")
     if not any(op in rule for op in _SCENARIO_ALLOWED_RULE_OPS):
         raise ScenarioValidationError(f"{ctx_label}: rule must specify at least one check operator")
+    for vk in ("from_var", "equals_var"):
+        if vk in rule:
+            if not isinstance(rule[vk], str) or not rule[vk].strip():
+                raise ScenarioValidationError(f"{ctx_label}: {vk!r} must be a non-empty variable name string")
+    if "tolerance" in rule:
+        tol_raw = rule["tolerance"]
+        if (
+            isinstance(tol_raw, bool)
+            or not isinstance(tol_raw, (int, float))
+            or not math.isfinite(float(tol_raw))
+            or float(tol_raw) < 0.0
+        ):
+            raise ScenarioValidationError(
+                f"{ctx_label}: 'tolerance' must be a finite non-negative number"
+            )
+    for num_k in ("min", "max", "delta"):
+        if num_k in rule:
+            num_raw = rule[num_k]
+            if (
+                isinstance(num_raw, bool)
+                or not isinstance(num_raw, (int, float))
+                or not math.isfinite(float(num_raw))
+            ):
+                raise ScenarioValidationError(
+                    f"{ctx_label}: {num_k!r} must be a finite number"
+                )
+    for num_or_bool_k in ("increased", "decreased"):
+        if num_or_bool_k in rule:
+            nb_raw = rule[num_or_bool_k]
+            if not isinstance(nb_raw, bool):
+                if not isinstance(nb_raw, (int, float)) or not math.isfinite(float(nb_raw)):
+                    raise ScenarioValidationError(
+                        f"{ctx_label}: {num_or_bool_k!r} must be a boolean or finite number"
+                    )
+    if "equals" in rule:
+        eq_raw = rule["equals"]
+        if isinstance(eq_raw, float) and not math.isfinite(eq_raw):
+            raise ScenarioValidationError(f"{ctx_label}: 'equals' numeric value must be finite")
+    if "delta_terms" in rule:
+        terms = rule["delta_terms"]
+        if not isinstance(terms, list) or not terms:
+            raise ScenarioValidationError(f"{ctx_label}: 'delta_terms' must be a non-empty list")
+        for t_idx, term in enumerate(terms):
+            if not isinstance(term, dict):
+                raise ScenarioValidationError(f"{ctx_label}.delta_terms[{t_idx}] must be an object")
+            unk_t = sorted(set(term.keys()) - _SCENARIO_ALLOWED_DELTA_TERM_KEYS)
+            if unk_t:
+                raise ScenarioValidationError(f"{ctx_label}.delta_terms[{t_idx}]: unsupported key(s) {unk_t!r}")
+            if not isinstance(term.get("var"), str) or not term["var"].strip():
+                raise ScenarioValidationError(f"{ctx_label}.delta_terms[{t_idx}] missing non-empty string 'var'")
+            if "sign" in term:
+                sgn = term["sign"]
+                if isinstance(sgn, bool) or sgn not in (1, -1, 1.0, -1.0):
+                    raise ScenarioValidationError(f"{ctx_label}.delta_terms[{t_idx}].sign must be 1 or -1")
+            if "scale" in term:
+                scl = term["scale"]
+                if isinstance(scl, bool) or not isinstance(scl, (int, float)) or not math.isfinite(float(scl)):
+                    raise ScenarioValidationError(f"{ctx_label}.delta_terms[{t_idx}].scale must be a finite number")
+
+
+def _validate_expect_error_reply_spec(spec: Any, ctx_label: str) -> None:
+    if not isinstance(spec, dict):
+        raise ScenarioValidationError(f"{ctx_label}: must be an object")
+    unk = sorted(set(spec.keys()) - _SCENARIO_ALLOWED_EXPECT_ERROR_KEYS)
+    if unk:
+        raise ScenarioValidationError(f"{ctx_label}: unsupported key(s) {unk!r}")
+    has_matcher = False
+    if "rpc" in spec and spec["rpc"] is not None:
+        if not isinstance(spec["rpc"], str) or not spec["rpc"].strip():
+            raise ScenarioValidationError(f"{ctx_label}.rpc must be a non-empty string")
+        has_matcher = True
+    for tk in ("error_contains", "modal_contains"):
+        if tk in spec and spec[tk] is not None:
+            raw_v = spec[tk]
+            if isinstance(raw_v, str):
+                if not raw_v.strip():
+                    raise ScenarioValidationError(f"{ctx_label}.{tk} must be non-empty")
+            elif isinstance(raw_v, list) and raw_v and all(isinstance(x, str) and x.strip() for x in raw_v):
+                pass
+            else:
+                raise ScenarioValidationError(f"{ctx_label}.{tk} must be a non-empty string or list of non-empty strings")
+            has_matcher = True
+    if "require_modal" in spec and not isinstance(spec["require_modal"], bool):
+        raise ScenarioValidationError(f"{ctx_label}.require_modal must be a boolean")
+    if not has_matcher:
+        raise ScenarioValidationError(f"{ctx_label}: must specify at least one of 'rpc', 'error_contains', or 'modal_contains'")
 
 
 def _validate_scenario_checks_dict(checks: Dict[str, Any], ctx_label: str) -> None:
@@ -22335,6 +22433,8 @@ def _validate_scenario_checks_dict(checks: Dict[str, Any], ctx_label: str) -> No
         unknown_wc = sorted(set(wc.keys()) - _SCENARIO_ALLOWED_WARP_COMPLETED_KEYS)
         if unknown_wc:
             raise ScenarioValidationError(f"{ctx_label}.warp_completed: unsupported key(s) {unknown_wc!r}")
+    if "expect_error_reply" in checks and checks["expect_error_reply"] is not None:
+        _validate_expect_error_reply_spec(checks["expect_error_reply"], f"{ctx_label}.expect_error_reply")
     if "ship_mode" in checks and checks["ship_mode"] is not None:
         sm_val = checks["ship_mode"]
         valid_sm = (
@@ -22477,6 +22577,12 @@ def validate_scenario(spec: Any, source_name: str = "<scenario>") -> Dict[str, A
                 raise ScenarioValidationError(
                     f"{source_name} step {step_num} ({step_id}): show_info requires positive integer type_id"
                 )
+        elif act_type == "set_clipboard":
+            raw_clip_txt = action.get("text") if action.get("text") not in (None, "") else action.get("command")
+            if not isinstance(raw_clip_txt, str) or not raw_clip_txt.strip():
+                raise ScenarioValidationError(
+                    f"{source_name} step {step_num} ({step_id}): set_clipboard requires non-empty string 'text'"
+                )
 
         is_gm, is_tc, gm_reason = _is_gm_or_time_control_action(action)
         is_setup_declared = bool(raw_step.get("setup", False))
@@ -22519,6 +22625,41 @@ def validate_scenario(spec: Any, source_name: str = "<scenario>") -> Dict[str, A
                         f"{source_name} step {step_num} ({step_id}).wait_until.checks must be an object"
                     )
                 _validate_scenario_checks_dict(wu_checks, f"{source_name} step {step_num} ({step_id}).wait_until.checks")
+
+        capture_spec = raw_step.get("capture")
+        if capture_spec is not None:
+            if not isinstance(capture_spec, dict) or not capture_spec:
+                raise ScenarioValidationError(
+                    f"{source_name} step {step_num} ({step_id}): 'capture' must be a non-empty object"
+                )
+            for cap_k, cap_v in capture_spec.items():
+                if not isinstance(cap_k, str) or not cap_k.strip():
+                    raise ScenarioValidationError(
+                        f"{source_name} step {step_num} ({step_id}).capture: variable names must be non-empty strings"
+                    )
+                if isinstance(cap_v, str):
+                    if not cap_v.strip():
+                        raise ScenarioValidationError(
+                            f"{source_name} step {step_num} ({step_id}).capture[{cap_k!r}]: field path must be non-empty"
+                        )
+                elif isinstance(cap_v, dict):
+                    unk_cap = sorted(set(cap_v.keys()) - {"field", "required"})
+                    if unk_cap:
+                        raise ScenarioValidationError(
+                            f"{source_name} step {step_num} ({step_id}).capture[{cap_k!r}]: unsupported key(s) {unk_cap!r}"
+                        )
+                    if not isinstance(cap_v.get("field"), str) or not cap_v["field"].strip():
+                        raise ScenarioValidationError(
+                            f"{source_name} step {step_num} ({step_id}).capture[{cap_k!r}]: missing non-empty 'field'"
+                        )
+                    if "required" in cap_v and not isinstance(cap_v["required"], bool):
+                        raise ScenarioValidationError(
+                            f"{source_name} step {step_num} ({step_id}).capture[{cap_k!r}].required must be bool"
+                        )
+                else:
+                    raise ScenarioValidationError(
+                        f"{source_name} step {step_num} ({step_id}).capture[{cap_k!r}] must be a field path string or object"
+                    )
 
         step_copy = dict(raw_step)
         step_copy["id"] = step_id
@@ -22661,22 +22802,87 @@ def _extract_state_value(
     return cur
 
 
-def _evaluate_value_rule(label: str, pre_val: Any, post_val: Any, rule: Dict[str, Any]) -> Optional[str]:
+def _coerce_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except Exception:
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _parse_rule_tolerance(rule: Dict[str, Any], default: float = 1e-6) -> Optional[float]:
+    if "tolerance" not in rule:
+        return default
+    tol_raw = rule["tolerance"]
+    if tol_raw is None or isinstance(tol_raw, bool) or not isinstance(tol_raw, (int, float)):
+        return None
+    try:
+        tf = float(tol_raw)
+    except Exception:
+        return None
+    if not math.isfinite(tf) or tf < 0.0:
+        return None
+    return tf
+
+
+def _evaluate_value_rule(
+    label: str,
+    pre_val: Any,
+    post_val: Any,
+    rule: Dict[str, Any],
+    captured_vars: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    eff_pre_val = pre_val
+    if "from_var" in rule:
+        base_var = str(rule["from_var"]).strip()
+        if not isinstance(captured_vars, dict) or base_var not in captured_vars or captured_vars[base_var] is None:
+            return f"{label} missing captured baseline variable {base_var!r}"
+        eff_pre_val = captured_vars[base_var]
+
     if "equals" in rule:
         exp = rule["equals"]
         if isinstance(exp, (int, float)) and not isinstance(exp, bool):
-            try:
-                if post_val is None or abs(float(post_val) - float(exp)) > 1e-6:
-                    return f"{label} expected {exp!r}, got {post_val!r}"
-            except Exception:
-                if post_val != exp:
-                    return f"{label} expected {exp!r}, got {post_val!r}"
+            exp_f = _coerce_finite_float(exp)
+            if exp_f is None:
+                return f"{label} expected numeric value {exp!r} is non-finite"
+            tol_eq = _parse_rule_tolerance(rule)
+            if tol_eq is None:
+                return f"{label} invalid tolerance {rule.get('tolerance')!r}"
+            post_f = _coerce_finite_float(post_val)
+            if post_f is None or abs(post_f - exp_f) > tol_eq:
+                return f"{label} expected {exp!r}, got {post_val!r}"
         elif isinstance(exp, bool):
             if bool(post_val) is not exp:
                 return f"{label} expected {exp!r}, got {post_val!r}"
         else:
             if str(post_val) != str(exp) and post_val != exp:
                 return f"{label} expected {exp!r}, got {post_val!r}"
+
+    if "equals_var" in rule:
+        eq_var = str(rule["equals_var"]).strip()
+        if not isinstance(captured_vars, dict) or eq_var not in captured_vars or captured_vars[eq_var] is None:
+            return f"{label} missing captured variable {eq_var!r} for equals_var check"
+        exp_v = captured_vars[eq_var]
+        if isinstance(exp_v, (int, float)) and not isinstance(exp_v, bool):
+            exp_f = _coerce_finite_float(exp_v)
+            if exp_f is None:
+                return f"{label} captured variable {eq_var}={exp_v!r} is non-finite"
+            tol_v = _parse_rule_tolerance(rule)
+            if tol_v is None:
+                return f"{label} invalid tolerance {rule.get('tolerance')!r}"
+            post_f = _coerce_finite_float(post_val)
+            if post_f is None:
+                return f"{label} non-numeric or non-finite comparison against {eq_var}={exp_v!r}: got {post_val!r}"
+            if abs(post_f - exp_f) > tol_v:
+                return f"{label} expected {eq_var}={exp_v!r} (+/- {tol_v}), got {post_val!r}"
+        elif isinstance(exp_v, bool):
+            if bool(post_val) is not exp_v:
+                return f"{label} expected {eq_var}={exp_v!r}, got {post_val!r}"
+        else:
+            if post_val != exp_v and str(post_val) != str(exp_v):
+                return f"{label} expected {eq_var}={exp_v!r}, got {post_val!r}"
 
     if "not_equals" in rule:
         unexp = rule["not_equals"]
@@ -22689,15 +22895,62 @@ def _evaluate_value_rule(label: str, pre_val: Any, post_val: Any, rule: Dict[str
 
     if "contains" in rule:
         needle = rule["contains"]
+        needle_is_num = isinstance(needle, (int, float)) and not isinstance(needle, bool)
         needle_l = str(needle).strip().lower()
         if isinstance(post_val, (list, tuple, set)):
-            if not any(needle_l == str(item).strip().lower() or needle_l in str(item).lower() for item in post_val):
+            if needle_is_num:
+                needle_f = _coerce_finite_float(needle)
+                if needle_f is None:
+                    return f"{label} non-finite contains needle {needle!r}"
+                matched_c = False
+                for item in post_val:
+                    if isinstance(item, bool):
+                        continue
+                    item_f = _coerce_finite_float(item)
+                    if item_f is not None:
+                        if abs(item_f - needle_f) <= 1e-6:
+                            matched_c = True
+                            break
+                    elif str(item).strip().lower() == needle_l:
+                        matched_c = True
+                        break
+                if not matched_c:
+                    return f"{label} ({post_val!r}) does not contain {needle!r}"
+            elif not any(needle_l == str(item).strip().lower() or needle_l in str(item).lower() for item in post_val):
                 return f"{label} ({post_val!r}) does not contain {needle!r}"
         elif isinstance(post_val, dict):
-            if needle not in post_val and needle_l not in [str(k).lower() for k in post_val.keys()]:
+            if needle not in post_val and str(needle) not in post_val and needle_l not in [str(k).lower() for k in post_val.keys()]:
                 return f"{label} ({post_val!r}) does not contain key {needle!r}"
         elif post_val is None or needle_l not in str(post_val).lower():
             return f"{label} ({post_val!r}) does not contain {needle!r}"
+
+    if "not_contains" in rule:
+        needle = rule["not_contains"]
+        if post_val is None:
+            return f"{label} is None for not_contains check ({needle!r})"
+        needle_is_num = isinstance(needle, (int, float)) and not isinstance(needle, bool)
+        needle_l = str(needle).strip().lower()
+        if isinstance(post_val, (list, tuple, set)):
+            if needle_is_num:
+                needle_f = _coerce_finite_float(needle)
+                if needle_f is None:
+                    return f"{label} non-finite not_contains needle {needle!r}"
+                for item in post_val:
+                    if isinstance(item, bool):
+                        continue
+                    item_f = _coerce_finite_float(item)
+                    if item_f is not None:
+                        if abs(item_f - needle_f) <= 1e-6:
+                            return f"{label} ({post_val!r}) unexpectedly contains {needle!r}"
+                    elif str(item).strip().lower() == needle_l:
+                        return f"{label} ({post_val!r}) unexpectedly contains {needle!r}"
+            elif any(needle_l == str(item).strip().lower() or needle_l in str(item).lower() for item in post_val):
+                return f"{label} ({post_val!r}) unexpectedly contains {needle!r}"
+        elif isinstance(post_val, dict):
+            if needle in post_val or str(needle) in post_val or needle_l in [str(k).lower() for k in post_val.keys()]:
+                return f"{label} ({post_val!r}) unexpectedly contains key {needle!r}"
+        elif needle_l in str(post_val).lower():
+            return f"{label} ({post_val!r}) unexpectedly contains {needle!r}"
 
     if "subset" in rule:
         allowed_spec = rule["subset"]
@@ -22728,60 +22981,113 @@ def _evaluate_value_rule(label: str, pre_val: Any, post_val: Any, rule: Dict[str
                 return f"{label} ({post_val!r}) does not start with prefix {pfx!r}"
 
     if "min" in rule:
-        try:
-            if post_val is None or float(post_val) < float(rule["min"]):
-                return f"{label} expected >= {rule['min']}, got {post_val!r}"
-        except Exception:
-            return f"{label} non-numeric for min check: {post_val!r}"
+        min_f = _coerce_finite_float(rule["min"])
+        if min_f is None:
+            return f"{label} invalid non-finite min bound: {rule['min']!r}"
+        post_f = _coerce_finite_float(post_val)
+        if post_f is None:
+            return f"{label} non-numeric or non-finite for min check: {post_val!r}"
+        if post_f < min_f:
+            return f"{label} expected >= {rule['min']}, got {post_val!r}"
 
     if "max" in rule:
-        try:
-            if post_val is None or float(post_val) > float(rule["max"]):
-                return f"{label} expected <= {rule['max']}, got {post_val!r}"
-        except Exception:
-            return f"{label} non-numeric for max check: {post_val!r}"
+        max_f = _coerce_finite_float(rule["max"])
+        if max_f is None:
+            return f"{label} invalid non-finite max bound: {rule['max']!r}"
+        post_f = _coerce_finite_float(post_val)
+        if post_f is None:
+            return f"{label} non-numeric or non-finite for max check: {post_val!r}"
+        if post_f > max_f:
+            return f"{label} expected <= {rule['max']}, got {post_val!r}"
 
     if "increased" in rule:
         inc_spec = rule["increased"]
-        try:
-            pre_f = float(pre_val)
-            post_f = float(post_val)
-        except Exception:
-            return f"{label} missing numeric pre/post values for increased check (pre={pre_val!r}, post={post_val!r})"
+        pre_f = _coerce_finite_float(eff_pre_val)
+        post_f = _coerce_finite_float(post_val)
+        if pre_f is None or post_f is None:
+            return f"{label} missing finite numeric pre/post values for increased check (pre={eff_pre_val!r}, post={post_val!r})"
         if isinstance(inc_spec, bool):
             if inc_spec and not (post_f > pre_f):
-                return f"{label} did not increase (pre={pre_val!r}, post={post_val!r})"
+                return f"{label} did not increase (pre={eff_pre_val!r}, post={post_val!r})"
         else:
-            if (post_f - pre_f) + 1e-6 < float(inc_spec):
-                return f"{label} increased by {post_f - pre_f:.3f}, expected >= {inc_spec}"
+            inc_f = _coerce_finite_float(inc_spec)
+            diff_inc = post_f - pre_f
+            if inc_f is None or not math.isfinite(diff_inc) or (diff_inc + 1e-6) < inc_f:
+                return f"{label} increased by {diff_inc:.3f}, expected >= {inc_spec}"
 
     if "decreased" in rule:
         dec_spec = rule["decreased"]
-        try:
-            pre_f = float(pre_val)
-            post_f = float(post_val)
-        except Exception:
-            return f"{label} missing numeric pre/post values for decreased check (pre={pre_val!r}, post={post_val!r})"
+        pre_f = _coerce_finite_float(eff_pre_val)
+        post_f = _coerce_finite_float(post_val)
+        if pre_f is None or post_f is None:
+            return f"{label} missing finite numeric pre/post values for decreased check (pre={eff_pre_val!r}, post={post_val!r})"
         if isinstance(dec_spec, bool):
             if dec_spec and not (post_f < pre_f):
-                return f"{label} did not decrease (pre={pre_val!r}, post={post_val!r})"
+                return f"{label} did not decrease (pre={eff_pre_val!r}, post={post_val!r})"
         else:
-            if (pre_f - post_f) + 1e-6 < float(dec_spec):
-                return f"{label} decreased by {pre_f - post_f:.3f}, expected >= {dec_spec}"
+            dec_f = _coerce_finite_float(dec_spec)
+            diff_dec = pre_f - post_f
+            if dec_f is None or not math.isfinite(diff_dec) or (diff_dec + 1e-6) < dec_f:
+                return f"{label} decreased by {diff_dec:.3f}, expected >= {dec_spec}"
 
     if rule.get("changed"):
-        if pre_val == post_val:
+        if eff_pre_val == post_val:
             return f"{label} did not change (remained {post_val!r})"
 
     if "delta" in rule:
-        exp_delta = float(rule["delta"])
-        try:
-            actual_delta = float(post_val) - float(pre_val)
-        except Exception:
-            return f"{label} missing numeric pre/post values for delta check (pre={pre_val!r}, post={post_val!r})"
-        tol = float(rule.get("tolerance", 1e-6))
+        exp_delta = _coerce_finite_float(rule["delta"])
+        if exp_delta is None:
+            return f"{label} invalid non-finite delta expectation: {rule['delta']!r}"
+        tol = _parse_rule_tolerance(rule)
+        if tol is None:
+            return f"{label} invalid tolerance {rule.get('tolerance')!r}"
+        pre_f = _coerce_finite_float(eff_pre_val)
+        post_f = _coerce_finite_float(post_val)
+        if pre_f is None or post_f is None:
+            return f"{label} missing finite numeric pre/post values for delta check (pre={eff_pre_val!r}, post={post_val!r})"
+        actual_delta = post_f - pre_f
+        if not math.isfinite(actual_delta):
+            return f"{label} non-finite delta (pre={eff_pre_val!r}, post={post_val!r})"
         if abs(actual_delta - exp_delta) > tol:
-            return f"{label} delta was {actual_delta}, expected {exp_delta} (pre={pre_val!r}, post={post_val!r})"
+            return f"{label} delta was {actual_delta}, expected {exp_delta} (pre={eff_pre_val!r}, post={post_val!r})"
+
+    if "delta_terms" in rule:
+        terms = rule["delta_terms"]
+        if not isinstance(captured_vars, dict):
+            return f"{label} missing captured_vars context for delta_terms check"
+        tol = _parse_rule_tolerance(rule)
+        if tol is None:
+            return f"{label} invalid tolerance {rule.get('tolerance')!r}"
+        exp_delta = 0.0
+        term_summary: List[str] = []
+        for term in terms:
+            vname = str(term.get("var") or "").strip()
+            sgn_f = _coerce_finite_float(term.get("sign", 1))
+            scl_f = _coerce_finite_float(term.get("scale", 1.0))
+            if sgn_f is None or scl_f is None:
+                return f"{label} invalid non-finite sign/scale in delta_terms for {vname!r}"
+            if vname not in captured_vars or captured_vars[vname] is None or isinstance(captured_vars[vname], bool):
+                return f"{label} missing numeric captured variable {vname!r} for delta_terms"
+            vf = _coerce_finite_float(captured_vars[vname])
+            if vf is None:
+                return f"{label} non-numeric or non-finite captured variable {vname!r}={captured_vars[vname]!r} for delta_terms"
+            exp_delta += sgn_f * scl_f * vf
+            sign_ch = "+" if sgn_f >= 0 else "-"
+            term_summary.append(f"{sign_ch}{vname}({vf:.2f})")
+        if not math.isfinite(exp_delta):
+            return f"{label} non-finite expected delta_terms sum"
+        pre_f = _coerce_finite_float(eff_pre_val)
+        post_f = _coerce_finite_float(post_val)
+        if pre_f is None or post_f is None:
+            return f"{label} missing finite numeric pre/post values for delta_terms (pre={eff_pre_val!r}, post={post_val!r})"
+        actual_delta = post_f - pre_f
+        if not math.isfinite(actual_delta):
+            return f"{label} non-finite delta for delta_terms (pre={eff_pre_val!r}, post={post_val!r})"
+        if abs(actual_delta - exp_delta) > tol:
+            return (
+                f"{label} delta was {actual_delta:.2f}, expected {exp_delta:.2f} "
+                f"[{' '.join(term_summary)}] +/- {tol} (pre={eff_pre_val!r}, post={post_val!r})"
+            )
 
     return None
 
@@ -22834,6 +23140,90 @@ def _check_window_populated(
     return None
 
 
+def _normalize_str_tokens(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, (list, tuple, set)):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    s = str(raw).strip()
+    return [s] if s else []
+
+
+def _matches_expected_error_spec(err_obj: Any, spec: Dict[str, Any]) -> bool:
+    """Return True iff `err_obj` matches the declared `expect_error_reply` RPC and error tokens."""
+    if not isinstance(spec, dict):
+        return False
+    want_rpc = str(spec.get("rpc") or "").strip().lower()
+    want_tokens = [t.lower() for t in _normalize_str_tokens(spec.get("error_contains"))]
+    if isinstance(err_obj, dict):
+        rpc_name = _format_rpc_name(err_obj).lower()
+        if want_rpc and rpc_name != want_rpc:
+            return False
+        err_text = " ".join(
+            str(err_obj.get(k) or "")
+            for k in ("error", "message", "msg", "detail", "reason")
+            if err_obj.get(k)
+        )
+        if not err_text:
+            err_text = str(err_obj)
+    else:
+        if want_rpc:
+            return False
+        err_text = str(err_obj or "")
+    err_low = err_text.lower()
+    if want_tokens and not any(tok in err_low for tok in want_tokens):
+        return False
+    return bool(want_rpc or want_tokens)
+
+
+def _find_matching_error_modal(
+    post_state: Dict[str, Any],
+    spec: Dict[str, Any],
+    flight_recorder: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Return matched modal message text when a current or step-scoped client modal matches `expect_error_reply`."""
+    want_tokens = [t.lower() for t in _normalize_str_tokens(spec.get("modal_contains"))]
+    if not want_tokens:
+        want_tokens = [t.lower() for t in _normalize_str_tokens(spec.get("error_contains"))]
+    ui_sub = post_state.get("ui") if isinstance(post_state.get("ui"), dict) else {}
+    fr_sub = flight_recorder if isinstance(flight_recorder, dict) else {}
+    candidates: List[str] = []
+    # Check ONLY currently active modals and step-scoped `flight_recorder.modals_opened`.
+    # Never scan cumulative session-wide `recent_modal_messages`, which could match stale modals from earlier steps.
+    for src in (
+        post_state.get("modals"),
+        ui_sub.get("modals"),
+        fr_sub.get("modals_opened"),
+    ):
+        if not isinstance(src, list):
+            continue
+        for item in src:
+            if isinstance(item, dict):
+                parts = [
+                    str(item.get(k) or "")
+                    for k in ("msg_key", "params", "message_text", "caption", "title", "name", "text")
+                    if item.get(k)
+                ]
+                samples = item.get("sample_texts")
+                if isinstance(samples, list):
+                    parts.extend(str(s or "") for s in samples)
+                joined = " ".join(p for p in parts if p).strip()
+                if joined:
+                    candidates.append(joined)
+            elif item:
+                s = str(item).strip()
+                if s:
+                    candidates.append(s)
+    for cand in candidates:
+        cand_low = cand.lower()
+        if not want_tokens or any(tok in cand_low for tok in want_tokens):
+            return cand
+    return None
+
+
 def evaluate_scenario_checks(
     checks: Optional[Dict[str, Any]],
     pre_state: Optional[Dict[str, Any]],
@@ -22847,6 +23237,8 @@ def evaluate_scenario_checks(
     """
     chk = dict(checks or {})
     ctx = dict(context or {})
+    captured_vars = ctx.get("captured_vars") if isinstance(ctx.get("captured_vars"), dict) else None
+    exp_err_spec = chk.get("expect_error_reply") if isinstance(chk.get("expect_error_reply"), dict) else None
     res = exec_res if isinstance(exec_res, dict) else {}
     fr_raw = dict(res.get("flight_recorder") or {})
     fr = PlaytesterBugOracle._enrich_fr_with_exec_res(fr_raw, res) or fr_raw
@@ -22868,11 +23260,40 @@ def evaluate_scenario_checks(
     # 1b. Surface underlying action execution failures (e.g. click_widget widget-not-found)
     # ahead of downstream post-action assertions (e.g. expect_context_menu_item with context_menu=[]).
     if chk.get("no_error_reply", True) and res.get("action_ok") is False:
-        act_err_msg = f"action_ok is False: {res.get('action_error') or 'unknown error'}"
-        base_ok_pre, base_msg_pre = _evaluate_step_assertions(chk, res, post)
-        if not base_ok_pre and base_msg_pre:
-            act_err_msg = f"{act_err_msg} (downstream check: {base_msg_pre})"
-        return False, "no_error_reply", act_err_msg
+        raw_act_err = str(res.get("action_error") or "unknown error")
+        exp_act_ok = False
+        if exp_err_spec is not None:
+            raw_act_low = raw_act_err.lower()
+            exp_toks = [t.lower() for t in _normalize_str_tokens(exp_err_spec.get("error_contains"))]
+            exp_rpc = str(exp_err_spec.get("rpc") or "").strip().lower()
+            if exp_toks:
+                if any(t in raw_act_low for t in exp_toks):
+                    exp_act_ok = True
+            elif exp_rpc:
+                dispatch_fail = any(
+                    k in raw_act_low
+                    for k in ("not found", "missing widget", "timed out", "timeout", "unknown action")
+                )
+                if not dispatch_fail and (
+                    exp_rpc in raw_act_low
+                    or any(
+                        isinstance(c, dict)
+                        and str(c.get("status") or "").upper() == "ERR"
+                        and _matches_expected_error_spec(c, exp_err_spec)
+                        for c in (fr.get("macho_calls") or [])
+                    )
+                    or any(
+                        _matches_expected_error_spec(e, exp_err_spec)
+                        for e in (fr.get("macho_exceptions") or [])
+                    )
+                ):
+                    exp_act_ok = True
+        if not exp_act_ok:
+            act_err_msg = f"action_ok is False: {raw_act_err}"
+            base_ok_pre, base_msg_pre = _evaluate_step_assertions(chk, res, post)
+            if not base_ok_pre and base_msg_pre:
+                act_err_msg = f"{act_err_msg} (downstream check: {base_msg_pre})"
+            return False, "no_error_reply", act_err_msg
 
     # 2. Existing scene-graph / window / modal / ball / session assertions
     base_ok, base_msg = _evaluate_step_assertions(chk, res, post)
@@ -22898,7 +23319,8 @@ def evaluate_scenario_checks(
             return False, "no_error_reply", f"quasar_errors observed: {q_errs[:3]}"
         m_excs = [
             e for e in (fr.get("macho_exceptions") or [])
-            if not PlaytesterBugOracle.is_expected_user_error(
+            if not (exp_err_spec is not None and _matches_expected_error_spec(e, exp_err_spec))
+            and not PlaytesterBugOracle.is_expected_user_error(
                 e,
                 expected_text,
                 ui_state=scen_ui_state,
@@ -22912,6 +23334,7 @@ def evaluate_scenario_checks(
             c for c in (fr.get("macho_calls") or [])
             if isinstance(c, dict)
             and str(c.get("status") or "").upper() == "ERR"
+            and not (exp_err_spec is not None and _matches_expected_error_spec(c, exp_err_spec))
             and not PlaytesterBugOracle.is_expected_user_error(
                 c,
                 expected_text,
@@ -22922,6 +23345,35 @@ def evaluate_scenario_checks(
         ]
         if err_calls:
             return False, "no_error_reply", f"failed RPC call(s) recorded: {err_calls[:3]}"
+
+    # 3b. Positive expected-error check (e.g. market modify inside 300s cooldown must be refused)
+    if exp_err_spec is not None:
+        matched_err = any(
+            isinstance(c, dict)
+            and str(c.get("status") or "").upper() == "ERR"
+            and _matches_expected_error_spec(c, exp_err_spec)
+            for c in (fr.get("macho_calls") or [])
+        ) or any(
+            _matches_expected_error_spec(e, exp_err_spec)
+            for e in (fr.get("macho_exceptions") or [])
+        )
+        want_rpc_or_err = bool(exp_err_spec.get("rpc") or exp_err_spec.get("error_contains"))
+        if want_rpc_or_err and not matched_err:
+            return (
+                False,
+                "expect_error_reply",
+                f"expected error reply matching {exp_err_spec!r} was not observed "
+                f"(macho_calls={fr.get('macho_calls') or []!r}, macho_exceptions={fr.get('macho_exceptions') or []!r})",
+            )
+        if exp_err_spec.get("require_modal", False) or exp_err_spec.get("modal_contains"):
+            modal_hit = _find_matching_error_modal(post, exp_err_spec, flight_recorder=fr)
+            if modal_hit is None:
+                return (
+                    False,
+                    "expect_error_reply",
+                    f"expected client error modal matching {exp_err_spec!r} not found "
+                    f"(modals={post.get('modals')!r}, modals_opened={fr.get('modals_opened')!r})",
+                )
 
     # 3. No client Python exception
     if chk.get("no_client_exception", True):
@@ -23172,7 +23624,7 @@ def evaluate_scenario_checks(
             tid = item.get("target_id")
             pre_v = _extract_state_value(pre, fpath, target_id=tid, exec_res=res)
             post_v = _extract_state_value(post, fpath, target_id=tid, exec_res=res)
-            err_msg = _evaluate_value_rule(fpath, pre_v, post_v, item)
+            err_msg = _evaluate_value_rule(fpath, pre_v, post_v, item, captured_vars=captured_vars)
             if err_msg:
                 return False, f"state_checks.{fpath}", err_msg
 
@@ -23482,6 +23934,7 @@ def _is_mutating_scenario_step(
         "click_top_tabs",
         "show_info",
         "select_character",
+        "set_clipboard",
     }
     if act_type not in readonly_actions:
         return True
@@ -24418,6 +24871,7 @@ class ScenarioRunner(PlaytesterRunner):
         all_log_excs: List[Any] = list(init_fr.get("log_exceptions") or [])
         all_quasar_errs: List[Any] = list(init_fr.get("quasar_errors") or [])
         all_macho_excs: List[Any] = list(init_fr.get("macho_exceptions") or [])
+        all_modals_opened: List[Any] = list(init_fr.get("modals_opened") or [])
         all_guard_hits: List[Dict[str, Any]] = []
         seen_guard_keys: set = set()
         latest_guard_summary: Optional[Dict[str, Any]] = None
@@ -24487,6 +24941,7 @@ class ScenarioRunner(PlaytesterRunner):
                 "log_exceptions": all_log_excs,
                 "quasar_errors": all_quasar_errs,
                 "macho_exceptions": all_macho_excs,
+                "modals_opened": list(all_modals_opened),
                 "guard_hits": list(all_guard_hits),
                 "sim_time_injections": list(sim_wait_tracker.events),
             }
@@ -24580,6 +25035,7 @@ class ScenarioRunner(PlaytesterRunner):
             all_log_excs.extend(fr.get("log_exceptions") or [])
             all_quasar_errs.extend(fr.get("quasar_errors") or [])
             all_macho_excs.extend(fr.get("macho_exceptions") or [])
+            all_modals_opened.extend(fr.get("modals_opened") or [])
             _absorb_wait_guard_telemetry(tick_res)
             sim_wait_tracker.absorb_payload(tick_res)
             if isinstance(tick_res.get("post_state"), dict):
@@ -24792,6 +25248,7 @@ class ScenarioRunner(PlaytesterRunner):
                     last_live_skill_state = _extract_sticky_skills_snapshot(boot_state)
                     recent_rpcs: List[str] = [_format_rpc_name(c) for c in startup_calls if _format_rpc_name(c)]
                     primary_char_name = self._resolve_primary_character_name()
+                    captured_vars: Dict[str, Any] = {}
 
                     for idx, step in enumerate(scenario["steps"]):
                         step_num = idx + 1
@@ -24809,6 +25266,7 @@ class ScenarioRunner(PlaytesterRunner):
                             "expected_text": str(act.get("expected_ui_and_state_change") or ""),
                             "ui_state": last_live_skill_state,
                             "action": act,
+                            "captured_vars": captured_vars,
                         }
                         prev_allow_tc = getattr(self, "_active_step_allows_host_time_control", None)
                         prev_allow_gm_slash = getattr(self, "_active_step_allows_host_gm_slash", None)
@@ -24923,6 +25381,18 @@ class ScenarioRunner(PlaytesterRunner):
                                 ok_step = False
                                 fail_chk = "ui_delta_without_relog"
                                 fail_msg = f"Client cache diverged from server SQLite after 2.0s without relog: {delta_msg}"
+                        if ok_step and isinstance(step.get("capture"), dict):
+                            for cap_var, cap_spec in step["capture"].items():
+                                cap_field = cap_spec["field"] if isinstance(cap_spec, dict) else str(cap_spec)
+                                cap_req = bool(cap_spec.get("required", True)) if isinstance(cap_spec, dict) else True
+                                cap_val = _extract_state_value(post_state, cap_field, exec_res=exec_res)
+                                if cap_val is None and cap_req:
+                                    ok_step = False
+                                    fail_chk = f"capture.{cap_var}"
+                                    fail_msg = f"required capture {cap_var!r} ({cap_field!r}) was None in post_state"
+                                    break
+                                if cap_val is not None:
+                                    captured_vars[cap_var] = cap_val
                         cur_logs, cur_tb_path = _gather_client_logs()
                         step_log_exemptions: List[Dict[str, Any]] = []
                         scen_step_state = _merge_ui_state_snapshots(
@@ -25130,6 +25600,7 @@ class ScenarioRunner(PlaytesterRunner):
             "declared_setup_steps": scenario.get("declared_setup_steps") or [],
             "step_timings_ms": step_timings_ms,
             "step_rpcs": step_rpcs,
+            "captured_vars": dict(captured_vars) if "captured_vars" in locals() else {},
             "total_elapsed_sec": total_sec,
             "steps": step_records,
             "failure": failure_info,
@@ -25500,6 +25971,9 @@ def run_self_test(args: argparse.Namespace) -> int:
     if SCENARIOS_DIR.exists():
         for sp in sorted(SCENARIOS_DIR.glob("*.json")):
             load_scenario_file(sp)
+        if SCENARIO_PROBES_DIR.exists():
+            for sp in sorted(SCENARIO_PROBES_DIR.glob("*.json")):
+                load_scenario_file(sp)
         cat_res = ui_scenario_scorecard.validate_catalog_files(
             scenarios_dir=SCENARIOS_DIR,
             loader=load_scenario_file,

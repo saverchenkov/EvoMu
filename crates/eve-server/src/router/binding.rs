@@ -2606,6 +2606,11 @@ impl ServerContext {
         });
         let is_alpha_clone = !is_omega;
         let race_id = char_rec.map(|c| c.race_id).unwrap_or(1);
+        let expert_skills = crate::router::context_skills_boosters::get_active_expert_system_skills(
+            snap,
+            char_id,
+            self.now_blueos_filetime_ticks(),
+        );
         let req_pairs = [
             (182_u16, 277_u16),
             (183, 278),
@@ -2625,6 +2630,7 @@ impl ServerContext {
                         .unwrap_or(1.0)
                         .round()
                         .clamp(1.0, 5.0) as u8;
+                    let expert_lvl = expert_skills.get(&skill_id).copied().unwrap_or(0);
                     let mut raw_trained = char_skills
                         .and_then(|m| m.get(&skill_id))
                         .map(|r| r.level)
@@ -2638,17 +2644,43 @@ impl ServerContext {
                             raw_trained = raw_trained.max(alt_lvl);
                         }
                     }
-                    if raw_trained < req_lvl {
+                    // Active Expert Systems temporarily grant virtual skill levels even when
+                    // the underlying skill book is uninjected or capped by Alpha clone limits.
+                    if raw_trained.max(expert_lvl) < req_lvl {
                         let is_ship = t.category_id == 6;
-                        let code = if is_ship { "ShipHasSkillPrerequisites" } else { "SkillPrerequisitesNotMet" };
-                        return Err(BridgeRpcError::user_error(code));
+                        if is_ship {
+                            let skill_name = self
+                                .sde
+                                .types
+                                .get(&skill_id)
+                                .map(|st| st.name.as_str())
+                                .unwrap_or("Skill");
+                            return Err(BridgeRpcError::with_client_error(
+                                "ShipHasSkillPrerequisites",
+                                format!("{} requires {skill_name} level {req_lvl}", t.name),
+                                eve_proto::ClientError::user_with_args(
+                                    eve_proto::UserErrorKey::ShipHasSkillPrerequisites,
+                                    [
+                                        ("item", eve_proto::UserErrorArg::Int(i64::from(type_id))),
+                                        ("skillCount", eve_proto::UserErrorArg::Int(1)),
+                                        (
+                                            "requiredSkills",
+                                            eve_proto::UserErrorArg::Str(format!(
+                                                "{skill_name} {req_lvl}"
+                                            )),
+                                        ),
+                                    ],
+                                ),
+                            ));
+                        }
+                        return Err(BridgeRpcError::user_error("SkillPrerequisitesNotMet"));
                     }
                     if is_alpha_clone {
                         let alpha_cap = self::binding_helpers::alpha_skill_cap_for_character(
                             &self.sde, race_id, skill_id,
                         );
-                        let effective_trained = raw_trained.min(alpha_cap);
-                        if req_lvl > alpha_cap || effective_trained < req_lvl {
+                        let effective_trained = raw_trained.min(alpha_cap).max(expert_lvl);
+                        if effective_trained < req_lvl {
                             let is_ship = t.category_id == 6;
                             let code = if is_ship { "TrialAccountRestriction" } else { "SkillPrerequisitesNotMet" };
                             return Err(BridgeRpcError::user_error(code));

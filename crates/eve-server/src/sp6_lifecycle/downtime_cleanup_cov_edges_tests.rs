@@ -2,12 +2,12 @@
 //! `flush_pending_bounty_ticks_on_downtime`, `disconnect_safe_logoff_sessions`, `clear_safe_logoff`,
 //! and non-combat Accepted mission reset).
 
-use super::super::{
+use super::{
     cleanup_npc_wrecks_and_reset_missions_on_downtime, clear_safe_logoff,
     disconnect_safe_logoff_sessions, flush_pending_bounty_ticks_on_downtime,
     recover_scanner_probes_on_downtime,
 };
-use super::test_ctx;
+use super::cluster_tick_downtime_extra_tests::test_ctx;
 use crate::probe_test_helpers;
 use crate::router::{ActiveScannerProbe, BoundObjectEntry};
 use crate::services::mission_fixture::{self, MissionFixture};
