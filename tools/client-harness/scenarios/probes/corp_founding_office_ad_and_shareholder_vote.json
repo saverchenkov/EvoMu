@@ -1,0 +1,299 @@
+{
+  "id": "corp_founding_office_ad_and_shareholder_vote",
+  "title": "Probe 13 (#1241): Corporation Founding, Station Office Rent, Recruitment Ad, Partner Application Offer, Share Distribution, and Shareholder Vote",
+  "probe_number": 13,
+  "issue": 1241,
+  "related_issues": [1203],
+  "mode": "two_player_probe",
+  "starting_state": {
+    "account": "demo",
+    "password": "demo-secret",
+    "char_id": 90000001,
+    "defer_char_select": false,
+    "station_id": 60003760,
+    "solar_system_id": 30000142,
+    "partner": {
+      "account": "other",
+      "password": "other-secret",
+      "char_id": 90000002,
+      "station_id": 60003760,
+      "solar_system_id": 30000142,
+      "is_gm": false
+    }
+  },
+  "probe_config": {
+    "station_id": 60003760,
+    "solar_system_id": 30000142,
+    "corp_mgmt_skill_type_id": 3363,
+    "corp_name": "Probe Governance Syndicate",
+    "corp_ticker": "PGS13",
+    "corp_description": "Deterministic 2-player governance and economy verification corporation",
+    "corp_url": "https://evomu.local/pgs13",
+    "tax_rate": 0.05,
+    "expected_registration_fee_isk": 1599800.0,
+    "treasury_seed_isk": 5000000.0,
+    "office_type_id": 27,
+    "recruitment_ad": {
+      "title": "PGS13 Pilots Wanted",
+      "description": "Probe 13 recruitment ad verification",
+      "type_mask": 7,
+      "days": 14,
+      "lang_mask": 0,
+      "expected_fee_isk": 250000.0
+    },
+    "application_message": "o7 applying from Probe 13 partner driver",
+    "shares": {
+      "initial_total": 1000,
+      "founder_grant": 600,
+      "partner_grant": 400
+    },
+    "vote": {
+      "vote_type": 2,
+      "title": "Ratify Probe 13 Governance Charter",
+      "description": "Shareholder governance ballot verification",
+      "options": [
+        [1, "Approve Charter", 1],
+        [2, "Reject Charter", 0]
+      ],
+      "founder_option_id": 1,
+      "partner_option_id": 1
+    }
+  },
+  "governance_invariants": [
+    "corp_founding_fee_and_ceo_assignment",
+    "corp_treasury_seed_zero_fee_conservation",
+    "station_office_rent_fee_and_office_item_creation",
+    "recruitment_ad_fee_and_listing_visibility",
+    "partner_application_and_ceo_acceptance_membership_sync",
+    "company_share_distribution_total_conservation",
+    "shareholder_vote_case_creation_and_weighted_ballot_tally"
+  ],
+  "steps": [
+    {
+      "id": "setup_grant_corp_management_skill",
+      "setup": true,
+      "actor": "primary",
+      "phase": "setup",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveskill 90000001 3363 2",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_seed_founder_isk",
+      "setup": true,
+      "actor": "primary",
+      "phase": "setup",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveisk 90000001 15000000",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "tc_clear_timers_before_corp_founding",
+      "time_control": true,
+      "actor": "primary",
+      "phase": "setup",
+      "description": "GM primary clears session-change timers for founder and partner before AddCorporation",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_corporation_window",
+      "actor": "primary",
+      "phase": "ui_prime",
+      "action": {
+        "type": "open_window",
+        "target": "corp",
+        "wait_ms": 1000
+      },
+      "checks": {
+        "expect_window_open": "corp",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_wallet_window",
+      "actor": "primary",
+      "phase": "ui_prime",
+      "action": {
+        "type": "open_window",
+        "target": "wallet",
+        "wait_ms": 800
+      },
+      "checks": {
+        "expect_window_open": "wallet",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "phase_13a_found_player_corporation",
+      "actor": "primary",
+      "phase": "corp_founding",
+      "probe_op": "add_corporation",
+      "description": "Primary founds player corporation via corpRegistry.AddCorporation; verify 1,599,800 ISK registration debit, CEO assignment, and 1,000 initial shares",
+      "action": {
+        "type": "wait",
+        "wait_ms": 400
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "corpRegistry.AddCorporation", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnCorporationChanged"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "phase_13b_seed_corp_wallet_and_rent_office",
+      "actor": "primary",
+      "phase": "office_rent",
+      "probe_op": "seed_wallet_and_rent_office",
+      "description": "Founder seeds corp Master Wallet (1000) via account.GiveCash, quotes officeManager.GetPriceQuote, and rents Jita station office via officeManager.RentOffice",
+      "action": {
+        "type": "wait",
+        "wait_ms": 400
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "account.GiveCash", "min_count": 1, "require_ok": true},
+          {"name": "officeManager.RentOffice", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnOfficeRentalChange"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "phase_13c_post_recruitment_ad",
+      "actor": "primary",
+      "phase": "recruitment_ad",
+      "probe_op": "create_recruitment_ad",
+      "description": "Founder posts recruitment ad via corpRecProxy.CreateRecruitmentAd; verify 250,000 ISK corp wallet fee and ad visibility",
+      "action": {
+        "type": "wait",
+        "wait_ms": 400
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "corpRecProxy.CreateRecruitmentAd", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnCorporationRecruitmentAdChanged"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "tc_clear_timers_before_application_accept",
+      "time_control": true,
+      "actor": "primary",
+      "phase": "application_flow",
+      "description": "GM primary clears session-change timers for both founder and partner before corp membership transition",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "phase_13d_partner_apply_and_ceo_accept",
+      "actor": "both",
+      "phase": "application_flow",
+      "probe_op": "partner_apply_and_accept",
+      "description": "Partner calls corpRegistry.InsertApplication; CEO calls corpRegistry.UpdateApplicationOffer('Accepted'); verify partner membership transition via GetCorporation (util.Row) and GetMembers (Rowset) with zero ISK leak",
+      "action": {
+        "type": "wait",
+        "wait_ms": 400
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "corpRegistry.InsertApplication", "min_count": 1, "require_ok": true},
+          {"name": "corpRegistry.UpdateApplicationOffer", "min_count": 1, "require_ok": true},
+          {"name": "corpRegistry.GetCorporation", "min_count": 1, "require_ok": true},
+          {"name": "corpRegistry.GetMembers", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnCorporationApplicationChanged"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "phase_13e_distribute_shares_and_shareholder_vote",
+      "actor": "both",
+      "phase": "shareholder_vote",
+      "probe_op": "shares_and_vote",
+      "description": "CEO distributes 600/400 shares via MoveCompanyShares (1,000 conserved), creates vote case via voteManager.InsertVoteCase, and both founder and partner cast weighted ballots via voteManager.InsertVote",
+      "action": {
+        "type": "wait",
+        "wait_ms": 400
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "corpRegistry.MoveCompanyShares", "min_count": 2, "require_ok": true},
+          {"name": "voteManager.InsertVoteCase", "min_count": 1, "require_ok": true},
+          {"name": "voteManager.InsertVote", "min_count": 2, "require_ok": true}
+        ],
+        "notification_received": ["OnVoteCaseChanged", "OnVoteCast"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "close_wallet_window",
+      "actor": "primary",
+      "phase": "cleanup",
+      "action": {
+        "type": "close_window",
+        "target": "wallet",
+        "wait_ms": 300
+      },
+      "checks": {
+        "expect_window_closed": "wallet",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "close_corporation_window",
+      "actor": "primary",
+      "phase": "cleanup",
+      "action": {
+        "type": "close_window",
+        "target": "corp",
+        "wait_ms": 300
+      },
+      "checks": {
+        "expect_window_closed": "corp",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    }
+  ]
+}
