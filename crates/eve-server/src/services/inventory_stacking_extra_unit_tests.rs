@@ -725,17 +725,11 @@ async fn ship_hold_capacity_errors_match_hold_specific_codes_for_add_and_multi_a
     )
     .await
     .unwrap();
-    ctx.dispatch_rpc(
-        &mut sess,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(char_id)],
-        &kw,
-        None,
-    )
-    .await
-    .unwrap();
+    sess.character_id = Some(char_id);
+    ctx.sync_session(&mut sess);
+    ctx.db
+        .acquire_online_lock(sess.user_id.unwrap(), 1, Some(char_id), true, ctx.now_unix())
+        .unwrap();
 
     // MultiAdd Cargo -> NotEnoughCargoSpace
     let err = handle_multi_add(

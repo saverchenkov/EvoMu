@@ -47,11 +47,11 @@ mod tests {
     assert!(!fold_rule.zero_required);
     assert_eq!(fold_rule.owning_issue, Some(1194));
     let expected_fold_files: std::collections::BTreeSet<&str> = [
-        "crates/eve-server/src/services/corp_registry_ops.rs",
-        "crates/eve-server/src/services/fleet_social_corp_gov.rs",
-        "crates/eve-server/src/services/fleet_social_corp_tail.rs",
-        "crates/eve-server/src/services/fleet_social_corp_tail_dispatch.rs",
-        "crates/eve-server/src/services/fleet_social_corps.rs",
+        "crates/eve-server-social/src/services/corp_registry_ops.rs",
+        "crates/eve-server-social/src/services/fleet_social_corp_gov.rs",
+        "crates/eve-server-social/src/services/fleet_social_corp_tail.rs",
+        "crates/eve-server-social/src/services/fleet_social_corp_tail_dispatch.rs",
+        "crates/eve-server-social/src/services/fleet_social_corps.rs",
     ]
     .into_iter()
     .collect();

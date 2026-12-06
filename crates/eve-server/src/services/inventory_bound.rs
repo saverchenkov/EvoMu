@@ -1009,7 +1009,7 @@ pub fn handle_i2_get_item(
     Ok(PyRep::None)
 }
 
-pub(crate) fn item_to_packed_cells(ctx: &ServerContext, i: &eve_db::InventoryItemRecord) -> Vec<PyRep> {
+pub fn item_to_packed_cells(ctx: &ServerContext, i: &eve_db::InventoryItemRecord) -> Vec<PyRep> {
     let (group_id, category_id) = ctx
         .sde
         .types
@@ -2197,7 +2197,7 @@ pub(crate) fn resolve_inv_target_location(
 
 
 
-pub(super) fn save_json_note<T: serde::Serialize>(
+pub fn save_json_note<T: serde::Serialize>(
     snap: &mut eve_db::WorldStateSnapshot,
     note_id: i64,
     owner_tag: i64,

@@ -133,7 +133,7 @@ async fn register_test_pilot(
 
 #[tokio::test]
 async fn test_navy_npc_and_faction_police_response() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     // 1. Outlaw pilot in high-sec piloting a cruiser
@@ -269,7 +269,7 @@ async fn test_npc_standings_aggression_rules() {
     // parity: feat:npc.npc-standings-aggression
     eve_testkit::attest(&["feat:npc.npc-standings-aggression"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     // Pilot 1: Neutral standing (0.0) to Caldari Navy (500001)
@@ -373,7 +373,7 @@ async fn test_npc_standings_aggression_rules() {
 
 #[tokio::test]
 async fn test_hauler_convoy_multi_system_movement_and_cargo_drop() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let convoy_id = 850_001i64;
@@ -518,7 +518,7 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
     // parity: feat:npc.npc-spawn-encounter
     eve_testkit::attest(&["feat:npc.npc-spawn-encounter"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let encounter_id = 77_001u32;

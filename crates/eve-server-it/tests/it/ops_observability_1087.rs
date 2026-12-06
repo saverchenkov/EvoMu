@@ -109,7 +109,7 @@ fn forced_panic_subprocess_writes_lifecycle_jsonl_with_reason_panic() {
 #[test]
 fn ops_telemetry_warn_limiter_bootstrap_and_startup_presence_acceptance() {
     // parity: feat:serverops.server-tick
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // Startup presence summary reports all required categories.
     let presence = log_startup_presence_summary(&ctx, 18);
@@ -244,7 +244,7 @@ fn transient_items_excluded_from_sqlite_and_cross_table_id_guard_survives_restar
 #[tokio::test]
 async fn wire_login_and_undock_record_bootstrap_timings_and_ops_telemetry() {
     // parity: feat:serverops.server-tick
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(91_087);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
 
@@ -305,7 +305,7 @@ async fn wire_login_and_undock_record_bootstrap_timings_and_ops_telemetry() {
 #[tokio::test]
 async fn system_unload_reclaims_transient_items_across_direct_and_persistent_parents() {
     // parity: feat:serverops.persistence
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let idle_sys = 30_002_187_u32;
     let active_sys = 30_000_142_u32;
     let idle_handle = ctx.systems.get_or_spawn(idle_sys);
@@ -370,7 +370,7 @@ async fn system_unload_reclaims_transient_items_across_direct_and_persistent_par
 #[tokio::test]
 async fn ops_http_endpoint_surfaces_ticks_sessions_tidi_warn_suppressed_and_p99() {
     // parity: feat:serverops.server-tick
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_gm_ops_enabled(true);
 
     let expected_sys_id = ctx

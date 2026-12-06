@@ -130,7 +130,7 @@ fn cmd_extractor_program(id: i64, tid: TypeId, radius: f64, heads: i64) -> PyRep
 #[tokio::test]
 async fn test_planet_mgr_launches_commodities_and_lifecycle() {
     // parity: rpc:planetMgr.CancelInstallProgram, rpc:planetMgr.DeleteLaunch, rpc:planetMgr.Flush, rpc:planetMgr.GetMyLaunchesDetails, rpc:planetMgr.RevertChanges, rpc:planetMgr.StartTicking, rpc:planetMgr.UserLaunchCommodities, rpc:planetMgr.UserTransferCommodities, rpc:planetMgr.celestialIndex, rpc:planetMgr.colonies
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 1103, "demo", "demo-secret", char_id).await;
@@ -400,7 +400,7 @@ async fn test_planet_mgr_launches_commodities_and_lifecycle() {
 async fn test_planet_mgr_gm_tools_and_properties() {
     // parity: rpc:planetMgr.GMAddCommodity, rpc:planetMgr.GMConvertCommandCenter, rpc:planetMgr.GMForceInstallProgram, rpc:planetMgr.GMGetLocalDistributionReport, rpc:planetMgr.GMGetSynchedServerState, rpc:planetMgr.GMRunDepletionSim, rpc:planetMgr.GMVerifySimulation, rpc:planetMgr.append, rpc:planetMgr.remoteHandler
     // parity: feat:admin.gm-pi-tools
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 1104, "demo", "demo-secret", char_id).await;

@@ -1740,7 +1740,7 @@ pub fn compute_ship_insurance_reference_value_for_ctx(
 pub(crate) use crate::services::sov_services::has_corp_contract_role;
 
 /// Enforces `is_ceo || ROLE_DIRECTOR || (ROLE_ACCOUNTANT && ROLE_ACCOUNT_CAN_TAKE[div_idx])` on corporate spend endpoints.
-pub(crate) fn require_corp_accountant_spend_role(
+pub fn require_corp_accountant_spend_role(
     snap: &eve_db::WorldStateSnapshot,
     corp_id: i64,
     char_id: i64,

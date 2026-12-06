@@ -23,7 +23,7 @@ fn new_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(
         eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("open evomu_sde.sqlite"),
     );
-    let ctx = ServerContext::with_sde_and_repository(sde, std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    let ctx = ServerContext::with_sde_and_repository(sde, std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

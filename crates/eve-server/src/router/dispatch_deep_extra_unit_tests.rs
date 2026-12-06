@@ -16,9 +16,7 @@ use eve_db::{
     UpwellStructureRecord, VirtualServerClock, WorldRepository,
 };
 use eve_destiny::{Ball, CombatState, MovementMode};
-use eve_machonet::service_roles::{
-    ROLE_GML, ROLE_PLAYER, ROLE_QA, ROLE_ROLEADMIN, ROLE_SPAWN,
-};
+use eve_machonet::service_roles::{ROLE_GML, ROLE_PLAYER, ROLE_QA};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_sde::SdeRegistry;
@@ -260,9 +258,9 @@ async fn feature_flags_time_control_and_gm_qa_role_bitmask_enforcement_matrix() 
     assert_eq!(ff_ok, PyRep::Bool(true));
     assert!(crate::router::session_transition::check_session_change_timer_active(&ctx, char_id, ctx.now_unix(), None).is_none());
 
-    // 4) GM vs QA role gates across slash, sessionMgr, contractProxy, timeControl, keeper, dungeon, publicQaToolsServer
+    // 4) GM vs QA role gates across non-social core services
+    //    (slash.SlashCmd & publicQaToolsServer.SlashCmd moved to `eve-server-social`).
     for (svc, method) in [
-        ("slash", "SlashCmd"),
         ("sessionMgr", "EndAllGameSessions"),
         ("contractProxy", "GM_ExpireContract"),
         ("timeControl", "AdvanceClock"),
@@ -273,7 +271,6 @@ async fn feature_flags_time_control_and_gm_qa_role_bitmask_enforcement_matrix() 
         ("dungeon", "DEGetFactions"),
         ("dungeon", "DEGetRoomObjectPaletteData"),
         ("publicQaToolsServer", "MoveMeTo"),
-        ("publicQaToolsServer", "SlashCmd"),
     ] {
         let err = ctx
             .dispatch_rpc(&mut player_sess, svc, None, method, &[], &kw, None)
@@ -297,24 +294,14 @@ async fn feature_flags_time_control_and_gm_qa_role_bitmask_enforcement_matrix() 
         .expect("player CanGiveItemForMultifit returns Bool(false)");
     assert_eq!(player_can_give, PyRep::Bool(false));
 
-    // ROLE_QA is allowed on `slash` (via slash_subrole) and `publicQaToolsServer`,
-    // but DENIED on `sessionMgr`, `contractProxy.GM_ExpireContract`, `keeper.GetLevelEditor`, and `dungeon.DEGet*`!
+    // ROLE_QA passes core QA gates (`publicQaToolsServer`, `serviceGatewayMgr.qa_*`),
+    // while DENIED on GM-only `sessionMgr`, `contractProxy.GM_ExpireContract`, `keeper.GetLevelEditor`, and `dungeon.DEGet*`!
     let mut qa_sess = make_authed_session(103, 1, char_id, ROLE_QA);
-    let slash_qa = ctx
-        .dispatch_rpc(&mut qa_sess, "slash", None, "SlashCmd", &[PyRep::String("/whoami".into())], &kw, None)
-        .await;
-    assert!(slash_qa.is_ok(), "ROLE_QA must pass slash_subrole check for /whoami");
-    for (subrole, cmd) in [(ROLE_SPAWN, "/spawn 606"), (ROLE_ROLEADMIN, "/role 90000001 0")] {
-        let mut sub_sess = make_authed_session(104, 1, char_id, subrole);
-        let res = ctx
-            .dispatch_rpc(&mut sub_sess, "slash", None, "SlashCmd", &[PyRep::String(cmd.into())], &kw, None)
-            .await;
-        assert_ne!(
-            res.as_ref().err().map(|e| e.message.starts_with("UserError: GM_InsufficientRole")),
-            Some(true),
-            "slash_subrole must bypass central dispatch GM gate"
-        );
-    }
+    let qa_hijack = ctx
+        .dispatch_rpc(&mut qa_sess, "serviceGatewayMgr", None, "qa_is_hijack_mode_enabled", &[], &kw, None)
+        .await
+        .expect("ROLE_QA must pass central Qa gate on qa_is_hijack_mode_enabled");
+    assert_eq!(qa_hijack, PyRep::Bool(false));
     let qa_tools_res = ctx
         .dispatch_rpc(&mut qa_sess, "publicQaToolsServer", None, "CanGiveItemForMultifit", &[], &kw, None)
         .await
@@ -423,52 +410,33 @@ async fn macho_resolve_and_bind_object_argument_shapes_beyonce_and_piggybacked_s
         assert_eq!(err.code, "InvalidArgument");
     }
 
-    // 3) Piggybacked sub-call on charMgr with args & kwargs + machoNet:26000 wire format
+    // 3) Piggybacked sub-call on invbroker with args & kwargs + machoNet:26000 wire format
+    //    (charMgr.GetPublicInfo3 & skillMgr2.GetSkills moved to `eve-server-social`).
+    let station_id = sess.station_id.unwrap_or(60_003_760);
     let piggy_rep = ctx
         .dispatch_rpc(
             &mut sess,
-            "charMgr",
+            "invbroker",
             None,
             "MachoBindObject",
             &[
-                PyRep::Integer(char_id),
+                PyRep::Integer(station_id),
                 PyRep::Tuple(vec![
-                    PyRep::String("GetPublicInfo3".into()),
-                    PyRep::Tuple(vec![PyRep::Integer(char_id)]),
-                    PyRep::Dict(vec![(PyRep::String("flag".into()), PyRep::Integer(1))]),
+                    PyRep::String("GetSelfInvItem".into()),
+                    PyRep::Tuple(Vec::new()),
+                    PyRep::Dict(Vec::new()),
                 ]),
             ],
             &kw,
             Some("machoNet:26000"),
         )
         .await
-        .expect("MachoBindObject with piggybacked GetPublicInfo3");
+        .expect("MachoBindObject with piggybacked GetSelfInvItem");
     let PyRep::Tuple(pair) = piggy_rep else {
         panic!("Expected 2-tuple from MachoBindObject");
     };
     assert!(matches!(pair[0], PyRep::SubStruct(_)));
     assert_ne!(pair[1], PyRep::None);
-
-    // 4) skillMgr2.GetSkills over machoNet:26000 converts Rowset into Dict of KeyVals with skillRank
-    let skills_rep = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "skillMgr2",
-            None,
-            "GetSkills",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("skillMgr2.GetSkills machoNet:26000");
-    let PyRep::Dict(entries) = skills_rep else {
-        panic!("Expected Dict from skillMgr2.GetSkills for machoNet:26000");
-    };
-    assert!(!entries.is_empty());
-    let (_, first_kv) = &entries[0];
-    assert!(first_kv.dict_get("skillRank").is_some());
-    assert!(first_kv.dict_get("effectiveSkillLevel").is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -599,7 +567,7 @@ async fn wal_error_rollback_and_sov_prospecting_deposit_respawn_lifecycle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dispatch_switch_char_dock_undock_charges_and_gas_site_seeding() {
+async fn dispatch_dock_undock_charges_and_gas_site_seeding() {
     let ctx = test_ctx();
     let now = 1_800_000_000_u64;
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now)));
@@ -607,49 +575,10 @@ async fn dispatch_switch_char_dock_undock_charges_and_gas_site_seeding() {
     let mut sess = SessionState::new(991);
     sess.user_id = Some(1);
     sess.role = eve_machonet::service_roles::ROLE_PLAYER;
+    sess.character_id = Some(90_000_001);
+    ctx.sync_session(&mut sess);
 
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(c2) = snap.characters.get_mut(&90_000_002) {
-            c2.user_id = 1;
-        }
-    });
-
-    // 1. Select character A then switch to character B (triggers pause_milestone_playtime for old_cid)
-    ctx.dispatch_rpc(
-        &mut sess,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(90_000_001)],
-        &kw,
-        None,
-    )
-    .await
-    .unwrap();
-    ctx.dispatch_rpc(
-        &mut sess,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(90_000_002)],
-        &kw,
-        None,
-    )
-    .await
-    .unwrap();
-
-    // Select back 90_000_001, Undock -> OnCharNoLongerInStation, then advance clock & Dock -> OnCharNowInStation
-    ctx.dispatch_rpc(
-        &mut sess,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(90_000_001)],
-        &kw,
-        None,
-    )
-    .await
-    .unwrap();
+    // 1. Undock -> Dock cycle charges cleanly (`charUnboundMgr.SelectCharacterID` switch moved to `eve-server-social`)
     let st_id = sess.station_id.unwrap_or(60_003_760);
     ctx.dispatch_rpc(&mut sess, "stationSvc", None, "Undock", &[], &kw, None)
         .await
@@ -701,8 +630,8 @@ async fn dispatch_switch_char_dock_undock_charges_and_gas_site_seeding() {
     assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep_raw).is_some());
     assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep).is_some());
 
-    // 3. WAL failure during dispatch_rpc overrides Ok result with DatabasePersistenceError
-    let wal_err = ctx
+    // 3. Unregistered social slash command fails cleanly in core dispatch without panicking
+    let unimpl_err = ctx
         .dispatch_rpc(
             &mut sess,
             "slash",
@@ -713,7 +642,7 @@ async fn dispatch_switch_char_dock_undock_charges_and_gas_site_seeding() {
             None,
         )
         .await;
-    assert!(wal_err.is_err());
+    assert!(unimpl_err.is_err());
 
     // 4. seed_system_mining_sites_from_sde in a system whose region has GAS_SITES (e.g. Delve)
     let gas_sys_id = crate::services::mining_sites::GAS_SITES
@@ -955,7 +884,7 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
     }
 
     // Pre-existing notifications (seq <= pre_seq) must NOT be forwarded when !live_notify_listener;
-    // ONLY new seq > pre_seq from `/giveisk 500` is forwarded. With live_notify_listener=true, nothing is pushed.
+    // ONLY new seq > pre_seq from `account.GiveCash` is forwarded. With live_notify_listener=true, nothing is pushed.
     ctx.notify(
         crate::router::NotificationTarget::Character(char_a),
         "OldPreSeq1",
@@ -972,15 +901,19 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
     sess_a.live_notify_listener = false;
     ctx.dispatch_rpc(
         &mut sess_a,
-        "slash",
+        "account",
         None,
-        "SlashCmd",
-        &[PyRep::String("/giveisk 500".into())],
+        "GiveCash",
+        &[
+            PyRep::Integer(char_b),
+            PyRep::Real(500.0),
+            PyRep::String("seq-filter".into()),
+        ],
         &kw,
         None,
     )
     .await
-    .expect("/giveisk 500");
+    .expect("account.GiveCash 500");
     let pushed = sess_a.drain_notifications();
     assert_eq!(pushed.len(), 1, "expected only 1 post-pre_seq notification, got {pushed:?}");
     assert_eq!(pushed[0].0, "OnAccountChange");
@@ -988,20 +921,24 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
     sess_a.live_notify_listener = true;
     ctx.dispatch_rpc(
         &mut sess_a,
-        "slash",
+        "account",
         None,
-        "SlashCmd",
-        &[PyRep::String("/giveisk 250".into())],
+        "GiveCash",
+        &[
+            PyRep::Integer(char_b),
+            PyRep::Real(250.0),
+            PyRep::String("seq-live".into()),
+        ],
         &kw,
         None,
     )
     .await
-    .expect("/giveisk 250 with live_notify_listener");
+    .expect("account.GiveCash 250 with live_notify_listener");
     assert!(sess_a.drain_notifications().is_empty());
 
     // 3. machoNet:26000 marketProxy caching gate (L357-358):
     //    `marketProxy.GetOrders` / `GetPlexOrders` wrapped in V24 CachedMethodCallResult,
-    //    while `marketProxy.StartupCheck` and `charMgr.GetPublicInfo` are NOT wrapped.
+    //    while `marketProxy.StartupCheck` and `account.GetEntryTypes` are NOT wrapped.
     let orders_rep = ctx
         .dispatch_rpc(
             &mut sess_a,
@@ -1057,20 +994,20 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
                 || type_name == "objectCaching.CachedMethodCallResult"
     ));
 
-    let pub_rep = ctx
+    let entry_types_rep = ctx
         .dispatch_rpc(
             &mut sess_a,
-            "charMgr",
+            "account",
             None,
-            "GetPublicInfo",
-            &[PyRep::Integer(char_a)],
+            "GetEntryTypes",
+            &[],
             &kw,
             Some("machoNet:26000"),
         )
         .await
-        .expect("charMgr.GetPublicInfo");
+        .expect("account.GetEntryTypes");
     assert!(!matches!(
-        &pub_rep,
+        &entry_types_rep,
         PyRep::Object { type_name, .. }
             if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
                 || type_name == "objectCaching.CachedMethodCallResult"
@@ -1094,6 +1031,7 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
     let wal_repo = WorldRepository::open_sqlite(&wal_db).expect("sqlite repo");
     let wal_ctx = ServerContext::with_sde_and_repository(Arc::clone(&ctx.sde), Arc::new(wal_repo));
     let ch_seed = ctx.db.get_character(char_a).unwrap();
+    let ch_b_seed = ctx.db.get_character(char_b).unwrap();
     let initial_bal = ch_seed.balance;
     let wal_uid = ch_seed.user_id;
     let wal_acct = ctx.db.with_snapshot(|s| s.accounts.values().find(|a| a.user_id == wal_uid).cloned());
@@ -1102,6 +1040,7 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
             snap.accounts.insert(a.username.clone(), a);
         }
         snap.characters.insert(char_a, ch_seed);
+        snap.characters.insert(char_b, ch_b_seed);
     });
     wal_ctx
         .db
@@ -1120,10 +1059,14 @@ async fn dispatch_box_fut_station_peer_notify_seq_filter_market_cache_and_wal_pr
     let wal_err = wal_ctx
         .dispatch_rpc(
             &mut wal_sess,
-            "slash",
+            "account",
             None,
-            "SlashCmd",
-            &[PyRep::String("/giveisk 999".into())],
+            "GiveCash",
+            &[
+                PyRep::Integer(char_b),
+                PyRep::Real(999.0),
+                PyRep::String("wal".into()),
+            ],
             &kw,
             None,
         )

@@ -229,7 +229,7 @@ async fn test_shipcaster_dynamic_fw_beacon_construction_linking_limit_and_disrup
         "notify:OnShipcasterTargetStateChanged",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.advance_secs(4_200);
     let mut sess = SessionState::new(30_101);
@@ -440,7 +440,7 @@ async fn test_shipcaster_dynamic_fw_beacon_construction_linking_limit_and_disrup
 #[tokio::test]
 async fn test_starter_shipcaster_sde_systems_rookie_age_one_time_use_and_timers() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(30_102);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -565,7 +565,7 @@ async fn test_starter_shipcaster_sde_systems_rookie_age_one_time_use_and_timers(
 #[tokio::test]
 async fn test_interstellar_shipcaster_war_hq_jump_and_six_minute_cycle_rotation() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.advance_secs(3_600);
     let mut sess = SessionState::new(30_103);

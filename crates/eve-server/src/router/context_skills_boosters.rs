@@ -234,7 +234,7 @@ pub fn skill_queue_entry_duration_with_attrs(
 }
 
 /// Computes the effective remaining duration of `entry` under `ctx.skill_training_multiplier()` (`#1123`).
-pub(crate) fn effective_skill_queue_entry_duration_seconds(
+pub fn effective_skill_queue_entry_duration_seconds(
     ctx: &ServerContext,
     snap: &WorldStateSnapshot,
     char_id: i64,
@@ -268,7 +268,7 @@ pub(crate) fn effective_skill_queue_entry_duration_seconds(
 /// Subtracts [`ServerContext::unrebased_clock_offset_secs`] from `trainingStartTime` /
 /// `trainingEndTime` so timestamps remain anchored to the live client's `blue.os.GetWallclockTime()`
 /// baseline across `/advancetime` jumps (`#1066`).
-pub(crate) fn skill_queue_rowset(ctx: &ServerContext, char_id: i64) -> PyRep {
+pub fn skill_queue_rowset(ctx: &ServerContext, char_id: i64) -> PyRep {
     let now_unix = ctx.now_unix();
     let unrebased_offset = ctx.unrebased_clock_offset_secs();
     let entries = ctx.db.with_snapshot(|snap| {
@@ -322,7 +322,7 @@ pub(crate) fn skill_queue_rowset(ctx: &ServerContext, char_id: i64) -> PyRep {
 }
 
 /// Returns `true` iff `type_id` is currently injected in `skills_map` and is a published skill.
-pub(crate) fn is_trainable_injected_skill(
+pub fn is_trainable_injected_skill(
     sde: &SdeRegistry,
     skills_map: &HashMap<TypeId, eve_db::TrainedSkillRecord>,
     type_id: TypeId,
@@ -335,7 +335,7 @@ pub(crate) fn is_trainable_injected_skill(
 }
 
 /// Emits `OnServerSkillsChanged(skillInfos, event, timeStamp)` matching `SkillsSvc.OnServerSkillsChanged`.
-pub(crate) fn emit_server_skills_changed(
+pub fn emit_server_skills_changed(
     ctx: &ServerContext,
     char_id: i64,
     skill_type_ids: &[u32],

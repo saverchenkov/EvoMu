@@ -631,4 +631,8 @@ mod quasar_campaign_state_tests;
 mod social_corp_projects_extra_unit_tests;
 mod social_corp_projects_tests;
 mod structure_anchoring_rules_tests;
+mod starter_characters_provisioning;
+mod agents_missions_fleet_warp;
+mod social_cross_layer_space_and_fitting;
+mod macho_listener_social_sessions;
 mod journeys_and_catalog;

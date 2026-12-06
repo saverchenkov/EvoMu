@@ -59,7 +59,7 @@ async fn test_audit_log_container_events_and_protection() {
     // parity: feat:inventory.audit-log-container-events
     eve_testkit::attest(&["feat:inventory.audit-log-container-events"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 60_011, "demo", "demo-secret", CHAR1_ID).await;
     let mut sess2 = select_pilot(&ctx, 60_012, "other", "other-secret", CHAR2_ID).await;
 
@@ -122,7 +122,7 @@ async fn test_container_contents_restrictions_and_manual_reload() {
     // parity: feat:inventory.container-contents-restrictions
     eve_testkit::attest(&["feat:inventory.container-contents-restrictions"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 60_021, "demo", "demo-secret", CHAR1_ID).await;
 
     let (can_id, inside_item_id, ship_id) = (821_001i64, 821_002i64, 821_010i64);
@@ -202,7 +202,7 @@ async fn test_freight_container_space_rules_and_holds() {
     // parity: feat:inventory.freight-container-space-rules
     eve_testkit::attest(&["feat:inventory.freight-container-space-rules"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 60_031, "demo", "demo-secret", CHAR1_ID).await;
 
     let (ship_id, freight_can_id, standard_can_id) = (822_001i64, 822_002i64, 822_003i64);
@@ -276,7 +276,7 @@ async fn test_jetcan_capacity_and_despawn_rules() {
     // parity: feat:inventory.jetcan-capacity-and-despawn
     eve_testkit::attest(&["feat:inventory.jetcan-capacity-and-despawn"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 60_041, "demo", "demo-secret", CHAR1_ID).await;
 
     let (ship_id, ore_id, oversize_ore_id) = (823_001i64, 823_002i64, 823_003i64);
@@ -329,7 +329,7 @@ async fn test_secure_container_anchoring_rules_and_security() {
     // parity: feat:inventory.secure-container-anchoring
     eve_testkit::attest(&["feat:inventory.secure-container-anchoring"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = select_pilot(&ctx, 60_051, "demo", "demo-secret", CHAR1_ID).await;
 

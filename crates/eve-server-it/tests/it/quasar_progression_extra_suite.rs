@@ -58,7 +58,7 @@ async fn quasar_achievements_categories_scores_and_claims() {
     // DATA GAP: Achievement category bucketing, showcase scores, and reward amounts are server-only and not present in res:/staticdata/achievements.static.
     // parity: quasar:eveProto/generated/eve_public/achievement/api/admin/requests_pb2.pyj
     // parity: quasar:eveProto/generated/eve_public/achievement/api/notices_pb2.pyj
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = crate::quasar_progression_complete::build_sess(10_003, 90_000_001, 98_000_001);
     sess.role |= eve_machonet::service_roles::ROLE_GML;
@@ -204,7 +204,7 @@ async fn quasar_community_progression_tales_and_goals() {
         "quasar:eveProto/generated/eve_public/communitytrack/api/requests_pb2.pyj",
         "quasar:eveProto/generated/eve_public/goal/api/requests_pb2.pyj",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = crate::quasar_progression_complete::build_sess(10_005, 90_000_001, 98_000_001);
     sess.role |= eve_machonet::service_roles::ROLE_GML;
@@ -407,7 +407,7 @@ async fn q9_corp_palette_titles_structure_paintwork_and_app_infra() {
         "quasar:eveProto/generated/eve_public/app/eveonline/career/goal_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut session = SessionState::new(20_006);
     session.user_id = Some(106);
@@ -483,7 +483,7 @@ async fn q9_ship_cosmetics_skinr_and_emblems() {
         "quasar:eveProto/generated/eve_public/cosmetic/ship/skin/thirdparty/draft/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut session = SessionState::new(20_005);
     session.user_id = Some(105);
@@ -581,7 +581,7 @@ async fn q9_ship_cosmetics_skinr_and_emblems() {
 
 #[tokio::test]
 async fn test_quasar_state_blobs_persistence_reload_sqlite() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut session = SessionState::new(20_010);
     session.user_id = Some(110);

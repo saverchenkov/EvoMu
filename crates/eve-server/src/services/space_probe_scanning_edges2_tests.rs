@@ -1352,7 +1352,7 @@ async fn combat_probe_destination_scanning_launch_offset_and_sov_ore_exclusion_g
     assert!(!full_sig_ids.contains(&"SOV-ORE-1"), "GetFullState must exclude SovOre");
     assert!(!full_sig_ids.contains(&"ANOM-COLL-1"), "GetFullState must exclude anomaly-colliding sigs");
 
-    let sigs_rowset = crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
+    let sigs_rowset = crate::services::fleet_social_scanning::handle_scanning_and_wormholes(
         &ctx,
         &mut sess,
         "scanMgr",

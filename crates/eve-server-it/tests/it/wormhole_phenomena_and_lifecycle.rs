@@ -69,7 +69,7 @@ async fn setup_pilot_in_space(
 
 #[tokio::test]
 async fn test_wormhole_lifetime_decay_stages_and_expiry_despawn() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let origin_sys = 31_002_000u32;
@@ -189,7 +189,7 @@ async fn test_wormhole_lifetime_decay_stages_and_expiry_despawn() {
 async fn test_wormhole_mass_reduction_destabilization_and_collapse() {
     eve_testkit::attest(&["feat:wormholes.mass-reduction-and-destabilization"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001i64;
@@ -316,7 +316,7 @@ async fn test_wormhole_mass_reduction_destabilization_and_collapse() {
 async fn test_wormhole_static_respawn_on_collapse() {
     eve_testkit::attest(&["feat:wormholes.static-wormhole-respawn"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let sys_id = 31_000_900u32; // C3 wormhole system
@@ -383,7 +383,7 @@ async fn test_wormhole_static_respawn_on_collapse() {
 async fn test_wormhole_system_phenomena_dogma_modifiers() {
     eve_testkit::attest(&["feat:wormholes.system-phenomena-bonuses"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let base_attrs = || {

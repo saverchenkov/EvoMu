@@ -724,7 +724,7 @@ pub(crate) fn publish_stargate_lock_activated_notice(
 
 /// Publishes character-scoped `eve_public.stargate.lock.api.DeactivatedNotice` when a Zarzakh
 /// gate lock expires or is cleared on pod death, clone jump, or shipcaster jump.
-pub(crate) fn publish_stargate_lock_deactivated_notice(
+pub fn publish_stargate_lock_deactivated_notice(
     gateway: &PublicGatewayRouter,
     char_id: i64,
     solar_system_id: u32,

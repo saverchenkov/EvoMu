@@ -607,7 +607,7 @@ fn push_service_acl_row(
     }
 }
 
-pub(crate) fn handle_save_profile_settings(
+pub fn handle_save_profile_settings(
     ctx: &ServerContext,
     session: &SessionState,
     args: &[PyRep],

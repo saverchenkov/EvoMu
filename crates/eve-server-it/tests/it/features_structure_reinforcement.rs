@@ -96,7 +96,7 @@ async fn setup_pilot(
 async fn test_b39_mobile_cyno_beacon_and_covert_variant() {
     // parity: feat:structures.mobile-cyno-beacon
     eve_testkit::attest(&["feat:structures.mobile-cyno-beacon"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let origin_sys = 30_000_014_u32; // Shamahi (2.10 LY from Asabona)
     let dest_sys = 30_000_012_u32;   // Asabona (low-sec)
@@ -218,7 +218,7 @@ async fn test_b39_mobile_cyno_beacon_and_covert_variant() {
 async fn test_b39_mobile_micro_jump_unit_v24_component() {
     // parity: feat:structures.mobile-micro-jump-unit
     eve_testkit::attest(&["feat:structures.mobile-micro-jump-unit"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let sys_id = 30_000_012_u32;
     let (c1, s1) = (91_000_021_i64, 101_000_021_i64);
@@ -294,7 +294,7 @@ async fn test_b39_mobile_micro_jump_unit_v24_component() {
 async fn test_b39_mobile_observatory_decloak_ping() {
     // parity: feat:structures.mobile-observatory-decloak-ping
     eve_testkit::attest(&["feat:structures.mobile-observatory-decloak-ping"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let (hisec_sys, wh_sys, abyss_sys, pochven_sys, lowsec_sys) = (30_000_142_u32, 31_000_007_u32, 32_000_001_u32, 30_000_021_u32, 30_000_012_u32);
     let (c1, s1, obs_id) = (91_000_031_i64, 101_000_031_i64, 101_000_090_i64);
@@ -517,7 +517,7 @@ async fn setup_pilot(
 async fn test_b39_standup_point_defense_battery() {
     // parity: feat:structures.standup-point-defense-battery
     eve_testkit::attest(&["feat:structures.standup-point-defense-battery"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let (hisec_sys, lowsec_sys) = (30_000_144_u32, 30_000_012_u32);
     let (corp_id, ally_corp_id, alliance_id, hostile_corp) = (98_000_555_i64, 98_000_556_i64, 99_000_555_i64, 98_000_599_i64);
@@ -698,7 +698,7 @@ async fn test_b39_standup_guided_bomb_and_arcing_vorton() {
         "feat:structures.standup-guided-bomb-launcher",
         "feat:structures.standup-superweapon-arcing-vorton",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let null_sys = 30_000_199_u32;
     let (corp_id, hostile_corp) = (98_000_655_i64, 98_000_699_i64);
@@ -870,7 +870,7 @@ async fn test_b39_standup_falloff_bomb_safety_timers_and_kills() {
         "feat:structures.standup-guided-bomb-launcher",
         "feat:structures.standup-superweapon-arcing-vorton",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let low_sys = 30_000_012_u32;
     let (corp_id, hostile_corp, neutral_corp) = (98_000_755_i64, 98_000_799_i64, 98_000_788_i64);
@@ -1101,7 +1101,7 @@ async fn setup_pilot(
 async fn test_b39_clone_vat_bay_titan_and_rorqual_install_and_jump() {
     // parity: feat:modules.clone-vat-bay-fuel
     eve_testkit::attest(&["feat:modules.clone-vat-bay-fuel"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let sys_host = 30_000_012_u32; // Asabona (low-sec)
     let jita_sys = 30_000_142_u32;
@@ -1661,7 +1661,7 @@ async fn setup_pilot(
 async fn test_b39_covert_cyno_rules() {
     // parity: feat:modules.covert-cyno-rules
     eve_testkit::attest(&["feat:modules.covert-cyno-rules"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let sys_a = 30_000_012_u32; // Asabona (low-sec)
     let sys_b = 30_000_014_u32; // Shamahi (low-sec, 2.10 LY from Asabona)
@@ -1991,7 +1991,7 @@ async fn test_b39_covert_cyno_rules() {
 async fn test_b39_covert_jump_portal_generator_all_hulls_and_fuel() {
     // parity: feat:modules.covert-jump-portal-generator
     eve_testkit::attest(&["feat:modules.covert-jump-portal-generator"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let sys_a = 30_000_012_u32; // Asabona
     let sys_b = 30_000_014_u32; // Shamahi (2.10 LY)

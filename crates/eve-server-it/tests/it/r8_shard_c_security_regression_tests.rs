@@ -189,7 +189,7 @@ fn r8_503_quasar_corp_freelance_skyhook_vendor_auth_and_stale_role_rejection() {
     assert!(router.dispatch_dyn(&ceo_ctx, "eve_public.freelance.project.api.CreateRequest", &create_msg).is_ok());
     let proj_uuid = db.with_snapshot(|s| {
         let (&pid, _) = s.corp_projects.iter().next().expect("created freelance project");
-        eve_server::services::social_corp_fleet::social_corp_projects::freelance_uuid(1_700_000_000, pid)
+        eve_server::services::social_corp_projects::freelance_uuid(1_700_000_000, pid)
     });
     let mut mgr_get_msg = DynamicQuasarMessage::new("GetForManagerRequest");
     let mut uuid_msg = DynamicQuasarMessage::new("Uuid");

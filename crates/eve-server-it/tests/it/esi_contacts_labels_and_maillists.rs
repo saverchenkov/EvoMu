@@ -233,7 +233,7 @@ async fn test_char_and_corp_contacts_labels_macho_esi_sqlite_roundtrip() {
 
     let (char_l1, char_l2, corp_l1, corp_l2) = {
         let repo1 = seed_orgs_and_pilots_sqlite(&db_path);
-        let ctx1 = Arc::new(ServerContext::with_repository(repo1));
+        let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx1);
         let router1 = EsiRouter::new(Arc::clone(&ctx1));
         let mut ceo_sess = make_session(92_001, ceo_id, exec_corp_id, Some(alliance_id), ROLE_DIRECTOR);
@@ -338,7 +338,7 @@ async fn test_char_and_corp_contacts_labels_macho_esi_sqlite_roundtrip() {
 
     // Reopen SQLite file in a brand-new ServerContext + EsiRouter
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));
 
@@ -443,7 +443,7 @@ async fn test_alliance_contacts_labels_and_mail_lists_macho_esi_sqlite_roundtrip
 
     let (ally_l1, ally_l2, ops_list_id, roam_list_id) = {
         let repo1 = seed_orgs_and_pilots_sqlite(&db_path);
-        let ctx1 = Arc::new(ServerContext::with_repository(repo1));
+        let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx1);
         let router1 = EsiRouter::new(Arc::clone(&ctx1));
 
@@ -544,7 +544,7 @@ async fn test_alliance_contacts_labels_and_mail_lists_macho_esi_sqlite_roundtrip
 
     // Reopen SQLite file in a brand-new ServerContext + EsiRouter
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));
 

@@ -99,7 +99,7 @@ async fn prepare_undocked_gm_wire_harness<'c>(
 
 #[tokio::test]
 async fn gm_giveisk_and_giveskill_update_shadow_client_over_wire() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     let kw = HashMap::new();
     let (mut harness, _ship_id) = prepare_undocked_gm_wire_harness(&ctx, 119_301).await;
@@ -266,7 +266,7 @@ async fn gm_giveisk_and_giveskill_update_shadow_client_over_wire() {
 async fn gm_fit_updates_shadow_client_over_wire() {
     const MODULE_1MN_AB_I: u32 = 439;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     let kw = HashMap::new();
     let (mut harness, ship_id) = prepare_undocked_gm_wire_harness(&ctx, 119_308).await;
@@ -422,7 +422,7 @@ async fn gm_fit_updates_shadow_client_over_wire() {
 
 #[tokio::test]
 async fn gm_heal_updates_shadow_client_over_wire() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     let kw = HashMap::new();
     let (mut harness, ship_id) = prepare_undocked_gm_wire_harness(&ctx, 119_309).await;
@@ -520,7 +520,7 @@ async fn gm_heal_updates_shadow_client_over_wire() {
 /// active-ship `OnItemChange` and converge ship inventory via `dogmaIM.GetAllInfo` without dock/undock.
 #[tokio::test]
 async fn gm_tr_updates_shadow_client_over_wire() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     let kw = HashMap::new();
     let (mut harness, ship_id) = prepare_undocked_gm_wire_harness(&ctx, 119_310).await;
@@ -606,7 +606,7 @@ async fn gm_tr_updates_shadow_client_over_wire() {
 
 #[tokio::test]
 async fn slash_role_gating_rejects_unprivileged_accounts_over_wire() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(acct) = snap.accounts.get_mut("demo") {
             acct.role = service_roles::ROLE_PLAYER;
@@ -662,7 +662,7 @@ async fn slash_structure_case_bypass_rejected_and_createccpevent_role_parity() {
         (119_306, service_roles::ROLE_GML, "/createccpevent 1 test", true),
         (119_307, service_roles::ROLE_GMS, "/createccpevent", false),
     ] {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.db.with_mut_snapshot(|snap| {
             if let Some(acct) = snap.accounts.get_mut("demo") {
                 acct.role = role;
@@ -709,7 +709,7 @@ async fn gm_giveitem_and_createitem_update_shadow_client_in_station_and_cargo_ov
     use eve_db::InventoryFlag;
     use eve_testkit::client_harness::extract_bound_id_from_wire_rep;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     let kw = HashMap::new();
     ctx.db.with_mut_snapshot(|snap| {
@@ -913,7 +913,7 @@ async fn gm_giveitem_and_createitem_update_shadow_client_in_station_and_cargo_ov
 
 #[tokio::test]
 async fn gm_kill_npc_updates_shadow_client_and_invalid_args_reject_over_wire() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     let kw = HashMap::new();
     let (mut harness, _ship_id) = prepare_undocked_gm_wire_harness(&ctx, 119_312).await;
@@ -1022,7 +1022,7 @@ async fn gm_kill_npc_updates_shadow_client_and_invalid_args_reject_over_wire() {
 /// [`eve_testkit::shadow_client::ShadowClient`] convergence against server DB and space state.
 #[tokio::test]
 async fn gm_heal_giveisk_giveskill_fit_tr_update_shadow_client_over_wire() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _guard = common::teardown_guard(&ctx);
     let kw = HashMap::new();
     let (mut harness, ship_id) = prepare_undocked_gm_wire_harness(&ctx, 119_320).await;

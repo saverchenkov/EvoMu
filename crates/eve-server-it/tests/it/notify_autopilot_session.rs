@@ -56,7 +56,7 @@ async fn test_agent_mission_change_notifications() {
         "notify:OnAgentMissionChange",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 812, "demo", "demo-secret", P1).await;
 
     ctx.drain_notifications_for_char(P1);

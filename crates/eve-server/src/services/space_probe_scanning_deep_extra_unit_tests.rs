@@ -5,7 +5,7 @@
 
 use crate::probe_test_helpers;
 use crate::router::{ActiveScannerProbe, ServerContext};
-use crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes;
+use crate::services::fleet_social_scanning::handle_scanning_and_wormholes;
 use crate::services::space_destiny::space_docking_cloaking::space_probe_scanning::{
     activate_scan_probe_launcher, compute_probe_max_deviation_au, expire_all_overdue_probes,
     expire_overdue_probes_for_char, handle_scan_and_wormhole_extras, is_combat_scanner_probe,

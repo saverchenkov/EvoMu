@@ -40,22 +40,26 @@ async fn machonet_cache_authentication_and_subscription_rpcs() {
     let init = get_init_vals(&ctx);
     assert!(matches!(init, PyRep::Tuple(_)));
 
+    let slash = ctx.slash_registry();
     assert_eq!(
-        required_slash_role("/online"),
+        slash.required_slash_role("/online"),
         service_roles::ROLE_QA | service_roles::ROLE_GM_MASK
     );
     assert_eq!(
-        required_slash_role("/spawn 587"),
+        slash.required_slash_role("/spawn 587"),
         service_roles::ROLE_SPAWN | service_roles::ROLE_GM_MASK
     );
     assert_eq!(
-        required_slash_role("/role user GMH"),
+        slash.required_slash_role("/role user GMH"),
         service_roles::ROLE_GMH
             | service_roles::ROLE_GMS
             | service_roles::ROLE_ADMIN
             | service_roles::ROLE_ROLEADMIN
     );
-    assert_eq!(required_slash_role("/giveisk 100"), service_roles::ROLE_GM_MASK);
+    assert_eq!(
+        slash.required_slash_role("/giveisk 100"),
+        service_roles::ROLE_GM_MASK
+    );
 
     // machoNet RPCs
     assert!(
@@ -698,10 +702,11 @@ async fn slash_tr_moveme_translocate_and_teleport_support_me_and_location_types(
     assert!(ship_id > 0);
     let kw = HashMap::new();
 
-    // Verify ALL_REMOTE_SLASH_COMMANDS exposes moveme & translocate for QA/GM roles
-    let qa_cmds = remote_slash_commands_for_role(service_roles::ROLE_QA);
+    // Verify assembled SlashRegistry exposes moveme & translocate for QA/GM roles
+    let slash = ctx.slash_registry();
+    let qa_cmds = slash.remote_slash_commands_for_role(service_roles::ROLE_QA);
     assert!(qa_cmds.contains(&"moveme") && qa_cmds.contains(&"translocate"));
-    let gm_cmds = remote_slash_commands_for_role(service_roles::ROLE_GM_MASK);
+    let gm_cmds = slash.remote_slash_commands_for_role(service_roles::ROLE_GM_MASK);
     for expected in ["teleport", "tr", "moveme", "translocate"] {
         assert!(gm_cmds.contains(&expected), "missing {expected}");
     }
@@ -1589,7 +1594,7 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
         let ctx1 = eve_server::router::ServerContext::with_sde_and_repository(
             std::sync::Arc::clone(&sde),
             db1,
-        );
+        ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx1.advance_secs_without_sim_clock_rebase(791_825);
         ctx1.advance_virtual_clock(120);
         assert_eq!(ctx1.clock().offset_secs(), 791_945);
@@ -1612,7 +1617,7 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
         let ctx2 = eve_server::router::ServerContext::with_sde_and_repository(
             std::sync::Arc::clone(&sde),
             db2,
-        );
+        ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         assert_eq!(ctx2.unrebased_clock_offset_secs(), 791_825);
         let mut sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
         let wall_before = eve_server::router::context::host_wall_blueos_filetime_ticks();
@@ -1655,7 +1660,7 @@ async fn machonet_get_time_stays_anchored_to_wallclock_across_sqlite_restart() {
                 .expect("migrated unrebased offset"),
             791_945
         );
-        let ctx3 = eve_server::router::ServerContext::with_sde_and_repository(sde, db3);
+        let ctx3 = eve_server::router::ServerContext::with_sde_and_repository(sde, db3).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let mut sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
         let wall_before = eve_server::router::context::host_wall_blueos_filetime_ticks();
         let reply = handle(&ctx3, &mut sess, "machoNet", "GetTime", &[], &kw)

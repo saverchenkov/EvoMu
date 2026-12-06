@@ -92,7 +92,7 @@ fn make_item(item_id: i64, type_id: TypeId, owner_id: i64, loc_id: i64, qty: i32
 async fn test_mission_archetypes_combat_courier_mining_and_burner() {
     // parity: feat:pve.anomic-burner-missions
     eve_testkit::attest(&["feat:pve.anomic-burner-missions"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 503).await;
 
@@ -467,7 +467,7 @@ async fn test_mission_archetypes_combat_courier_mining_and_burner() {
 async fn test_courier_mission_accept_quit_reclaims_cargo_regression() {
     // parity: feat:pve.mission-courier
     eve_testkit::attest(&["feat:pve.mission-courier"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 504).await;
 
@@ -639,7 +639,7 @@ async fn test_courier_mission_accept_quit_reclaims_cargo_regression() {
 #[tokio::test]
 async fn test_non_courier_offers_decline_and_expiry_preserve_player_inventory_regression() {
     // parity: feat:pve.mission-decline, feat:pve.mission-expire
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 505).await;
     let ship_id = sess.ship_id.expect("active ship");
@@ -720,7 +720,7 @@ async fn test_non_courier_offers_decline_and_expiry_preserve_player_inventory_re
 async fn test_courier_cargo_anti_stacking_in_invbroker_add_regression() {
     // parity: feat:pve.mission-courier
     eve_testkit::attest(&["feat:pve.mission-courier"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 506).await;
 
@@ -888,7 +888,7 @@ async fn test_courier_cargo_anti_stacking_in_invbroker_add_regression() {
 async fn test_invbroker_partial_split_container_and_multiadd_validation_regression() {
     // parity: feat:inventory.containers, feat:ships.cargo-capacity
     eve_testkit::attest(&["feat:inventory.containers", "feat:ships.cargo-capacity"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 508).await;
     let ship_id = sess.ship_id.expect("active ship");
@@ -1074,7 +1074,7 @@ fn make_mission(char_id: i64, mission_id: u32, agent_id: i64, sys_id: u32, state
 async fn test_mission_lifecycle_offer_accept_complete_decline_abandon_and_expiration() {
     // parity: feat:pve.mission-accept, feat:pve.mission-decline, feat:pve.mission-quit, feat:pve.mission-expire, feat:pve.mission-journal, feat:pve.mission-tracker
     eve_testkit::attest(&["feat:pve.mission-accept", "feat:pve.mission-decline", "feat:pve.mission-quit", "feat:pve.mission-expire", "feat:pve.mission-journal", "feat:pve.mission-tracker"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 502).await;
 
@@ -1350,7 +1350,7 @@ async fn test_mission_lifecycle_offer_accept_complete_decline_abandon_and_expira
 async fn test_standings_formulas_derived_effective_corp_standing_data_and_transactions() {
     // parity: feat:pve.mission-faction-standing-loss, feat:standings.npc-standings, feat:standings.standing-gain-missions, feat:standings.standing-loss, feat:standings.standing-compositions, feat:standings.effective-standing, feat:standings.corp-standings, feat:standings.standing-notifications, feat:standings.trig-edencom-standings
     eve_testkit::attest(&["feat:pve.mission-faction-standing-loss", "feat:standings.npc-standings", "feat:standings.standing-gain-missions", "feat:standings.standing-loss", "feat:standings.standing-compositions", "feat:standings.effective-standing", "feat:standings.corp-standings", "feat:standings.standing-notifications", "feat:standings.trig-edencom-standings"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 505).await;
 
@@ -1556,7 +1556,7 @@ async fn test_standings_formulas_derived_effective_corp_standing_data_and_transa
 async fn test_agent_dialogue_and_access_standings() {
     // parity: feat:pve.agent-finder, feat:pve.agent-conversation, feat:pve.mission-levels, feat:pve.mission-standing-gate
     eve_testkit::attest(&["feat:pve.agent-finder", "feat:pve.agent-conversation", "feat:pve.mission-levels", "feat:pve.mission-standing-gate"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 501).await;
 
@@ -1735,7 +1735,7 @@ fn make_item(
 async fn test_special_agents_storyline_epic_arcs_cosmos_datacenter_career_rd_and_locator() {
     // parity: feat:pve.mission-storyline, feat:pve.epic-arcs, feat:pve.storyline-arcs-soe, feat:pve.data-centers, feat:pve.career-agents, feat:pve.research-agents, feat:pve.locator-agents
     eve_testkit::attest(&["feat:pve.mission-storyline", "feat:pve.epic-arcs", "feat:pve.storyline-arcs-soe", "feat:pve.data-centers", "feat:pve.career-agents", "feat:pve.research-agents", "feat:pve.locator-agents"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 504).await;
 
@@ -2167,7 +2167,7 @@ async fn test_special_agents_storyline_epic_arcs_cosmos_datacenter_career_rd_and
 async fn test_lp_store_offers_exchange_rates_and_purchase_validation() {
     // parity: feat:lp.lp-balance, feat:lp.lp-corp-wallet, feat:lp.concord-lp, feat:lp.lp-reward-logs
     eve_testkit::attest(&["feat:lp.lp-balance", "feat:lp.lp-corp-wallet", "feat:lp.concord-lp", "feat:lp.lp-reward-logs"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 506).await;
     dock_at_station(&ctx, &mut sess, char_id, JITA_STATION_ID);
@@ -2374,7 +2374,7 @@ fn make_item(
 async fn test_pve_courier_mission_distribution_lifecycle_and_destination_transport() {
     // parity: feat:pve.mission-courier
     eve_testkit::attest(&["feat:pve.mission-courier"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 601).await;
 
@@ -2532,7 +2532,7 @@ async fn test_pve_courier_mission_distribution_lifecycle_and_destination_transpo
 async fn test_pve_trade_mission_commodity_delivery_and_consumption() {
     // parity: feat:pve.mission-trade
     eve_testkit::attest(&["feat:pve.mission-trade"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 602).await;
 
@@ -2624,7 +2624,7 @@ async fn test_pve_trade_mission_commodity_delivery_and_consumption() {
 async fn test_pve_security_mission_multi_npc_wave_and_elimination() {
     // parity: feat:pve.mission-security
     eve_testkit::attest(&["feat:pve.mission-security"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 603).await;
 
@@ -2737,7 +2737,7 @@ async fn test_pve_security_mission_multi_npc_wave_and_elimination() {
 async fn test_pve_mining_mission_asteroid_spawn_and_ore_delivery() {
     // parity: feat:mining.mining-missions, feat:pve.mission-mining
     eve_testkit::attest(&["feat:mining.mining-missions", "feat:pve.mission-mining"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 604).await;
 
@@ -2854,7 +2854,7 @@ async fn test_per_mission_complete_courier_burner_storyline_epic_arc_rewards() {
         MissionFixture::new(char_id, mission_id, agent_id, sys_id, state).current_room_id(1)
     };
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (mut sess, char_id) = setup_scenario_pilot(&ctx, 790).await;
 

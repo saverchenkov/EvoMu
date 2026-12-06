@@ -19,7 +19,7 @@ async fn test_b22_corp_governance_shares_dividends_ceo_divisions_autokick() {
         "feat:corporation.share-transfer",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 72_201, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 72_202, "other", "other-secret", PILOT_2).await;
 
@@ -320,7 +320,7 @@ async fn test_b22_corp_governance_shares_dividends_ceo_divisions_autokick() {
         .expect("GetPendingAutoKicks");
     assert!(rowset_rows(&pending).iter().any(|r| r.first() == Some(&PyRep::Integer(PILOT_2))));
 
-    let executed = eve_server::services::fleet_social::execute_pending_auto_kicks_on_downtime(&ctx);
+    let executed = eve_server_social::services::fleet_social::execute_pending_auto_kicks_on_downtime(&ctx);
     assert!(executed >= 1);
     ctx.db.with_snapshot(|s| {
         assert!(!s.corporations[&corp_id].members.contains(&PILOT_2));
@@ -349,7 +349,7 @@ async fn test_b22_corp_projects_and_npc_corp_rules() {
         "feat:esi.corporation.projects",
     ]);
 
-    let ctx = std::sync::Arc::new(ServerContext::new());
+    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess1 = select_pilot(&ctx, 72_301, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 72_302, "other", "other-secret", PILOT_2).await;
@@ -448,7 +448,7 @@ async fn test_b22_corp_projects_and_npc_corp_rules() {
         let rsp = q_req(&sess1, "eve_public.goal.api.CreateRequest", m);
         assert_eq!(rsp.status_code, eve_server::quasar_gateway::STATUS_OK, "{}", rsp.status_message);
         let id_wire = rsp.payload.unwrap().value;
-        let pid = eve_server::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id(&id_wire[4..20]).unwrap();
+        let pid = eve_server::services::social_corp_projects::goal_uuid_to_project_id(&id_wire[4..20]).unwrap();
         (pid, id_wire)
     };
 

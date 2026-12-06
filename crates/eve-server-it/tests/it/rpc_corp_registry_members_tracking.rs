@@ -81,7 +81,7 @@ async fn test_corp_member_tracking_roles_and_expulsion() {
     // parity: rpc:corpRegistry.KickOutMembers
     // parity: rpc:corpRegistry.GetPendingAutoKicks
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 60_002, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 60_003, "other", "other-secret", PILOT_2).await;
 
@@ -521,7 +521,7 @@ async fn test_corp_applications_and_invitations() {
     // parity: rpc:corpRegistry.UpdateApplicationOffer
     // parity: rpc:corpRegistry.InsertInvitation
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 60_004, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 60_005, "other", "other-secret", PILOT_2).await;
     ctx.db.with_mut_snapshot(|snap| {

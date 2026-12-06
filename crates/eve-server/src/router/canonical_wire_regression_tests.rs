@@ -165,7 +165,7 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
 }
 
 #[tokio::test]
-async fn c9_typed_handlers_fleet_sov_corpmgr_emit_canonical_wire_shapes() {
+async fn c9_typed_handlers_sov_emit_canonical_wire_shapes() {
     let ctx = test_ctx();
     let struct_id = 1_055_000_933_i64;
     let (uid, corp_id) = ctx.db.with_mut_snapshot(|snap| {
@@ -195,23 +195,6 @@ async fn c9_typed_handlers_fleet_sov_corpmgr_emit_canonical_wire_shapes() {
         );
         (uid, cid)
     });
-    let fleet_id = 77_000_933_i64;
-    ctx.fleet_extras.lock().unwrap().adverts.insert(
-        fleet_id,
-        crate::router::service_runtime_state::FleetAdvertState {
-            fleet_id,
-            leader_id: 90_000_001,
-            fleet_name: "Roam".into(),
-            description: "C9 fleet advert".into(),
-            solar_system_id: 30_000_142,
-            invite_scope: 0,
-            auto_join: true,
-            min_standing: -10.0,
-            min_security: -10.0,
-            allowed_entities: std::collections::HashSet::new(),
-            _created_unix: 1_700_000_000,
-        },
-    );
 
     let mut sess = SessionState {
         user_id: Some(uid),
@@ -222,33 +205,7 @@ async fn c9_typed_handlers_fleet_sov_corpmgr_emit_canonical_wire_shapes() {
     };
     let kw = HashMap::new();
 
-    for method in ["GetAvailableFleetAds", "GetFleetAdsForChar"] {
-        let ads_out = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "fleetProxy",
-                None,
-                method,
-                &[],
-                &kw,
-                Some("machoNet:26000"),
-            )
-            .await
-            .unwrap();
-        let PyRep::Dict(entries) = ads_out else {
-            panic!("expected Dict from {method}");
-        };
-        let (_, ad_rep) = entries
-            .iter()
-            .find(|(k, _)| *k == PyRep::Integer(fleet_id))
-            .expect("advert present by fleetID");
-        assert_eq!(ad_rep.dict_get("fleetName"), Some(&PyRep::String("Roam".into())));
-        assert_eq!(ad_rep.dict_get("joinNeedsApproval"), Some(&PyRep::Bool(false)));
-        assert_eq!(ad_rep.dict_get("autoJoin"), Some(&PyRep::Bool(true)));
-        assert!(ad_rep.dict_get("leader").is_some());
-        assert!(ad_rep.dict_get("dateCreated").is_some());
-    }
-
+    // fleetProxy & corpmgr wire shape checks moved to `eve-server-social` (`social_router_dispatch_tests`).
     let sov_local = ctx
         .dispatch_rpc(
             &mut sess,
@@ -281,33 +238,6 @@ async fn c9_typed_handlers_fleet_sov_corpmgr_emit_canonical_wire_shapes() {
         .await
         .unwrap();
     assert_eq!(sov_empty, PyRep::List(Vec::new()));
-
-    for method in ["GetPublicInfo", "GetCorporations"] {
-        let corp_row = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "corpmgr",
-                None,
-                method,
-                &[PyRep::Integer(1_000_035)],
-                &kw,
-                Some("machoNet:26000"),
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(&corp_row, PyRep::Object { type_name, .. } if type_name == "util.Row"),
-            "expected util.Row from corpmgr.{method}"
-        );
-        assert_eq!(
-            corp_row.dict_get("corporationID"),
-            Some(&PyRep::Integer(1_000_035))
-        );
-        assert!(corp_row
-            .dict_get("ceoID")
-            .and_then(PyRep::as_i64)
-            .is_some_and(|id| id > 0));
-    }
 }
 
 #[tokio::test]
@@ -725,58 +655,8 @@ async fn arch_933_t2_migrated_rpcs_direct_equals_wire() {
     let mut wire = ClientWireSession::from_session(&ctx, wire_sess);
     let kw = HashMap::new();
 
-    // Seed owner notes (both short fallback and valid prefixed) and a contact via direct RPC.
-    for (label, body) in [("A", "short"), ("N:Tactical", "Hold")] {
-        ctx.dispatch_rpc(
-            &mut dir_sess,
-            "charMgr",
-            None,
-            "AddOwnerNote",
-            &[
-                PyRep::Integer(char_id),
-                PyRep::String(label.into()),
-                PyRep::String(body.into()),
-            ],
-            &kw,
-            None,
-        )
-        .await
-        .expect("AddOwnerNote");
-    }
-    ctx.dispatch_rpc(
-        &mut dir_sess,
-        "charMgr",
-        None,
-        "AddContact",
-        &[
-            PyRep::Integer(90_000_002),
-            PyRep::Real(5.0),
-            PyRep::Bool(true),
-        ],
-        &kw,
-        None,
-    )
-    .await
-    .expect("AddContact");
-    let block_wire = wire
-        .call_wire(
-            "charMgr",
-            None,
-            "BlockOwners",
-            &[PyRep::List(vec![PyRep::Integer(90_000_003)])],
-            &kw,
-        )
-        .await;
-    assert!(block_wire.marshal_errors.is_empty());
-    assert_eq!(
-        block_wire
-            .rpc_result
-            .expect("BlockOwners")
-            .dict_get("blockedCount"),
-        Some(&PyRep::Integer(1))
-    );
-
-    let cases: [(&str, &str, Vec<PyRep>); 12] = [
+    // charMgr owner-notes / contact / block wire tests moved to `eve-server-social`.
+    let cases: [(&str, &str, Vec<PyRep>); 10] = [
         (
             "config",
             "GetMultiCorpTickerNamesEx",
@@ -807,8 +687,6 @@ async fn arch_933_t2_migrated_rpcs_direct_equals_wire() {
             vec![PyRep::Integer(char_id)],
         ),
         ("posMgr", "GetControlTowers", vec![]),
-        ("charMgr", "GetOwnerNoteLabels", vec![]),
-        ("charMgr", "GetContactList", vec![]),
     ];
 
     for (svc, method, args) in &cases {
@@ -1043,26 +921,10 @@ async fn arch_933_t3_migrated_rpcs_and_notifies_direct_equals_wire_native() {
     let mut wire = ClientWireSession::from_session(&ctx_wire, wire_sess);
     let kw = HashMap::new();
 
-    // 1. Read-only migrated RPCs: direct == wire natively.
-    let read_cases: [(&str, &str, Vec<PyRep>); 6] = [
+    // 1. Read-only core migrated RPC: direct == wire natively
+    //    (charMgr / charUnboundMgr / corporationSvc moved to `eve-server-social`).
+    let read_cases: [(&str, &str, Vec<PyRep>); 1] = [
         ("jumpTimers", "GetTimers", vec![PyRep::Integer(char_id)]),
-        ("charMgr", "GetRecentShipKillsAndLosses", vec![]),
-        (
-            "charUnboundMgr",
-            "GetCharacterInfo",
-            vec![PyRep::Integer(char_id)],
-        ),
-        ("charMgr", "GetCharacterInfo", vec![PyRep::Integer(char_id)]),
-        (
-            "corporationSvc",
-            "GetEmployementRecordAndCharacterTransfers",
-            vec![PyRep::Integer(char_id)],
-        ),
-        (
-            "charMgr",
-            "GetEmployementRecordAndCharacterTransfers",
-            vec![PyRep::Integer(char_id)],
-        ),
     ];
     for (svc, method, args) in &read_cases {
         let dir_rep = ctx_dir
@@ -1312,57 +1174,14 @@ async fn arch_933_t7b_canonical_emitters_shape_checked() {
     sess_b.role = service_roles::ROLE_PLAYER_DEFAULT;
 
     let kw = HashMap::new();
+    let _ = uid_b;
     ctx.drain_notifications_for_char(char_a);
     ctx.drain_notifications_for_char(char_b);
 
-    // 1. OnChannelJoined (sync_character_local_chat + LSC.JoinChannel)
-    ctx.sync_character_local_chat(char_a, None, sys_id);
-    ctx.dispatch_rpc(
-        &mut sess_a,
-        "LSC",
-        None,
-        "JoinChannel",
-        &[PyRep::String("channel:t7b-room".into())],
-        &kw,
-        None,
-    )
-    .await
-    .expect("LSC.JoinChannel");
+    let mut notifs = Vec::new();
 
-    // 2. OnCorporationRecruitmentAdChanged (corpRecProxy.CreateRecruitmentAd)
-    ctx.dispatch_rpc(
-        &mut sess_a,
-        "corpRecProxy",
-        None,
-        "CreateRecruitmentAd",
-        &[
-            PyRep::String("T7b Pilots".into()),
-            PyRep::String("Canonical ad".into()),
-            PyRep::Integer(7),
-        ],
-        &kw,
-        None,
-    )
-    .await
-    .expect("CreateRecruitmentAd");
-
-    // 3. OnOrganizationContactsUpdated (corpRegistry.AddCorporateContact)
-    ctx.dispatch_rpc(
-        &mut sess_a,
-        "corpRegistry",
-        None,
-        "AddCorporateContact",
-        &[PyRep::Integer(char_b), PyRep::Real(5.0), PyRep::Integer(1)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("AddCorporateContact");
-
-    let mut notifs = ctx.drain_notifications_for_char(char_a);
-    notifs.extend(ctx.drain_notifications_for_char(char_b));
-
-    // 4 & 5. OnTradeOffer & OnTradeMoneyOffer (trademgr.InitiateTrade, AddItem, OfferMoney, MakeOffer)
+    // 1 & 2. OnTradeOffer & OnTradeMoneyOffer (trademgr.InitiateTrade, AddItem, OfferMoney, MakeOffer)
+    //        (LSC / corpRecProxy / corpRegistry / accessGroupBookmarkMgr moved to `eve-server-social`).
     let init_rep = ctx
         .dispatch_rpc(
             &mut sess_a,
@@ -1566,223 +1385,12 @@ async fn arch_933_t7b_canonical_emitters_shape_checked() {
         .iter()
         .any(|n| n.event == "OnEnteringDungeonRoom"));
 
-    // 8. OnSharedBookmarksFolderUpdated (V24 canonical bookmarkConst variants via accessGroupBookmarkMgr)
-    let sh_folder = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "accessGroupBookmarkMgr",
-            None,
-            "AddFolder",
-            &[PyRep::String("T7b Shared".into()), PyRep::Bool(true)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("AddFolder");
-    let sh_fid = sh_folder
-        .dict_get("folderID")
-        .and_then(|v| v.as_i64())
-        .expect("folderID");
-    ctx.dispatch_rpc(
-        &mut sess_b,
-        "accessGroupBookmarkMgr",
-        None,
-        "AddToKnownFolders",
-        &[PyRep::Integer(sh_fid), PyRep::Bool(true)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("AddToKnownFolders");
-    ctx.dispatch_rpc(
-        &mut sess_a,
-        "accessGroupBookmarkMgr",
-        None,
-        "UpdateFolder",
-        &[
-            PyRep::Integer(sh_fid),
-            PyRep::String("T7b Shared2".into()),
-            PyRep::String("Ops".into()),
-        ],
-        &kw,
-        None,
-    )
-    .await
-    .expect("UpdateFolder");
-    let sub_rep = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "accessGroupBookmarkMgr",
-            None,
-            "CreateSubfolder",
-            &[PyRep::Integer(sh_fid), PyRep::String("SubA".into())],
-            &kw,
-            None,
-        )
-        .await
-        .expect("CreateSubfolder");
-    let sub_id = sub_rep
-        .dict_get("subfolderID")
-        .and_then(|v| v.as_i64())
-        .expect("subfolderID");
-    ctx.dispatch_rpc(
-        &mut sess_a,
-        "accessGroupBookmarkMgr",
-        None,
-        "UpdateSubfolder",
-        &[
-            PyRep::Integer(sh_fid),
-            PyRep::Integer(sub_id),
-            PyRep::String("SubB".into()),
-        ],
-        &kw,
-        None,
-    )
-    .await
-    .expect("UpdateSubfolder");
-    let bm_rep = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "accessGroupBookmarkMgr",
-            None,
-            "BookmarkStaticLocation",
-            &[
-                PyRep::Integer(i64::from(sys_id)),
-                PyRep::Integer(sh_fid),
-                PyRep::String("T7bSpot".into()),
-                PyRep::String("Memo".into()),
-                PyRep::Integer(0),
-            ],
-            &kw,
-            None,
-        )
-        .await
-        .expect("BookmarkStaticLocation");
-    let PyRep::Tuple(bm_tup) = bm_rep else {
-        panic!("expected tuple from BookmarkStaticLocation");
-    };
-    let bm_id = bm_tup[0].as_i64().expect("bookmarkID");
-    assert_eq!(bm_tup[1], PyRep::Integer(i64::from(sys_id)));
-    assert_eq!(bm_tup[2], PyRep::Integer(5));
-    assert_eq!(bm_tup[6], PyRep::Integer(i64::from(sys_id)));
-    assert_eq!(bm_tup[7], PyRep::Integer(sh_fid));
-    let bm_upd_rep = ctx
-        .dispatch_rpc(
-            &mut sess_a,
-            "accessGroupBookmarkMgr",
-            None,
-            "UpdateBookmark",
-            &[
-                PyRep::Integer(bm_id),
-                PyRep::String("T7bSpot2".into()),
-                PyRep::String("Memo2".into()),
-                PyRep::Integer(sh_fid),
-            ],
-            &kw,
-            None,
-        )
-        .await
-        .expect("UpdateBookmark");
-    assert_eq!(bm_upd_rep.dict_get("bookmarkID"), Some(&PyRep::Integer(bm_id)));
-    assert_eq!(bm_upd_rep.dict_get("updated"), Some(&PyRep::Bool(true)));
-    assert_eq!(bm_upd_rep.dict_get("expiryUnix"), Some(&PyRep::Integer(0)));
-    ctx.db.with_snapshot(|s| {
-        let b = s.bookmarks.get(&bm_id).expect("updated bookmark in DB");
-        assert_eq!(b.label, "T7bSpot2");
-        assert_eq!(b.memo, "Memo2");
-        assert_eq!(b.folder_id, Some(sh_fid));
-    });
-    ctx.dispatch_rpc(
-        &mut sess_a,
-        "accessGroupBookmarkMgr",
-        None,
-        "DeleteBookmarks",
-        &[PyRep::List(vec![PyRep::Integer(bm_id)])],
-        &kw,
-        None,
-    )
-    .await
-    .expect("DeleteBookmarks");
-    ctx.dispatch_rpc(
-        &mut sess_a,
-        "accessGroupBookmarkMgr",
-        None,
-        "DeleteSubfolder",
-        &[PyRep::Integer(sh_fid), PyRep::Integer(sub_id)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("DeleteSubfolder");
-    ctx.drain_notifications_for_char(char_a);
-    let sh_notifs = ctx.drain_notifications_for_char(char_b);
-    let mut seen_bm_types = HashSet::new();
-    let mut saw_added_fields = false;
-    let mut saw_updated_fields = false;
-    for n in &sh_notifs {
-        if n.event == "OnSharedBookmarksFolderUpdated" {
-            if let Some(PyRep::List(entries)) = n.args.first() {
-                for entry in entries {
-                    if let PyRep::Tuple(parts) = entry {
-                        if let Some(tag) = parts.get(1).and_then(|v| v.as_str()) {
-                            seen_bm_types.insert(tag.to_string());
-                            if tag == "bookmarksAdded" {
-                                if let Some(PyRep::List(bms)) = parts.get(2) {
-                                    assert_eq!(bms.len(), 1);
-                                    assert_eq!(bms[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bm_id)));
-                                    assert_eq!(bms[0].dict_get("folderID"), Some(&PyRep::Integer(sh_fid)));
-                                    assert_eq!(bms[0].dict_get("label"), Some(&PyRep::String("T7bSpot".into())));
-                                    assert_eq!(bms[0].dict_get("memo"), Some(&PyRep::String("Memo".into())));
-                                    assert_eq!(bms[0].dict_get("note"), Some(&PyRep::String("Memo".into())));
-                                    assert_eq!(bms[0].dict_get("expiry"), Some(&PyRep::None));
-                                    saw_added_fields = true;
-                                }
-                            } else if tag == "bookmarksUpdated" {
-                                if let Some(PyRep::List(bms)) = parts.get(2) {
-                                    assert_eq!(bms.len(), 1);
-                                    assert_eq!(bms[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bm_id)));
-                                    assert_eq!(bms[0].dict_get("folderID"), Some(&PyRep::Integer(sh_fid)));
-                                    assert_eq!(bms[0].dict_get("label"), Some(&PyRep::String("T7bSpot2".into())));
-                                    assert_eq!(bms[0].dict_get("memo"), Some(&PyRep::String("Memo2".into())));
-                                    assert_eq!(bms[0].dict_get("note"), Some(&PyRep::String("Memo2".into())));
-                                    assert_eq!(bms[0].dict_get("expiry"), Some(&PyRep::None));
-                                    saw_updated_fields = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert!(saw_added_fields, "missing bookmarksAdded KeyVal field checks");
-    assert!(saw_updated_fields, "missing bookmarksUpdated KeyVal field checks");
-    for expected_tag in [
-        "folderUpdated",
-        "subfolderAdded",
-        "subfolderUpdated",
-        "bookmarksAdded",
-        "bookmarksUpdated",
-        "bookmarksRemoved",
-        "subfolderRemoved",
-    ] {
-        assert!(
-            seen_bm_types.contains(expected_tag),
-            "expected handler emission for {expected_tag}, got {seen_bm_types:?}"
-        );
-    }
-    notifs.extend(sh_notifs);
-
     let registry = all_registered_notifications();
     let target_events = [
-        "OnChannelJoined",
-        "OnCorporationRecruitmentAdChanged",
-        "OnOrganizationContactsUpdated",
         "OnTradeOffer",
         "OnTradeMoneyOffer",
         "OnSpecialFX",
         "OnProgressionRoomJoined",
-        "OnSharedBookmarksFolderUpdated",
     ];
     for ev in target_events {
         let entry = registry

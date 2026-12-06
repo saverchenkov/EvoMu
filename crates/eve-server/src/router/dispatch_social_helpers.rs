@@ -167,7 +167,75 @@ mod tests {
 
     #[test]
     fn dispatch_social_hooks_registered_on_server_context_execute_kicks_and_fleet_sync() {
+        fn test_docked_kick(ctx: &ServerContext, sess: &mut SessionState, char_id: i64) {
+            let Some(cid) = sess.corporation_id else {
+                return;
+            };
+            let removed = ctx.db.with_mut_snapshot(|snap| {
+                let mut kicked = false;
+                if let Some(gov) = snap.corp_governance.get_mut(&cid) {
+                    if gov.pending_auto_kicks.remove(&char_id).is_some() {
+                        kicked = true;
+                        if let Some(corp) = snap.corporations.get_mut(&cid) {
+                            corp.members.remove(&char_id);
+                        }
+                        if let Some(ch) = snap.characters.get_mut(&char_id) {
+                            ch.corporation_id = 1_000_009;
+                        }
+                    }
+                }
+                kicked
+            });
+            if removed {
+                sess.corporation_id = Some(1_000_009);
+            }
+        }
+        fn test_downtime_kick(ctx: &ServerContext) -> usize {
+            ctx.db.with_mut_snapshot(|snap| {
+                let mut total = 0usize;
+                let corps: Vec<i64> = snap.corp_governance.keys().copied().collect();
+                for cid in corps {
+                    let pending: Vec<i64> = snap.corp_governance[&cid]
+                        .pending_auto_kicks
+                        .keys()
+                        .copied()
+                        .collect();
+                    for char_id in pending {
+                        snap.corp_governance
+                            .get_mut(&cid)
+                            .unwrap()
+                            .pending_auto_kicks
+                            .remove(&char_id);
+                        if let Some(ch) = snap.characters.get_mut(&char_id) {
+                            ch.corporation_id = 1_000_009;
+                        }
+                        if let Some(corp) = snap.corporations.get_mut(&cid) {
+                            corp.members.remove(&char_id);
+                            if corp.members.is_empty() {
+                                snap.corporations.remove(&cid);
+                            }
+                        }
+                        total += 1;
+                    }
+                }
+                total
+            })
+        }
+        fn test_sync_fleet(ctx: &ServerContext, sess: &mut SessionState, char_id: i64) {
+            sess.fleet_id = ctx
+                .db
+                .with_snapshot(|snap| snap.characters.get(&char_id).and_then(|c| c.fleet_id));
+        }
+
         let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed()));
+        register_dispatch_social_hooks(
+            &ctx.db,
+            DispatchSocialHooks {
+                execute_pending_auto_kicks_for_docked_char: test_docked_kick,
+                execute_pending_auto_kicks_on_downtime: test_downtime_kick,
+                sync_session_fleet: test_sync_fleet,
+            },
+        );
         let corp_id = 98_099_111_i64;
         let docked_char = 90_000_001_i64;
         let downtime_char = 90_000_002_i64;

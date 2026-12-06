@@ -43,14 +43,14 @@ fn open_fresh_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
     repo.with_mut_snapshot(|s| *s = demo);
-    let ctx = ServerContext::with_repository(Arc::new(repo));
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }
 
 fn open_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
-    let ctx = ServerContext::with_repository(Arc::new(repo));
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }
@@ -669,14 +669,14 @@ fn open_fresh_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
     repo.with_mut_snapshot(|s| *s = demo);
-    let ctx = ServerContext::with_repository(Arc::new(repo));
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }
 
 fn open_ctx_at(path: &Path, base_unix: u64) -> ServerContext {
     let repo = WorldRepository::open_sqlite(path).expect("open_sqlite");
-    let ctx = ServerContext::with_repository(Arc::new(repo));
+    let ctx = ServerContext::with_repository(Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     ctx
 }

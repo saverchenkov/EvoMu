@@ -44,7 +44,7 @@ fn open_ctx(path: &Path, now_unix: u64) -> Arc<ServerContext> {
             .expect("save_to_sqlite");
     }
     let db = Arc::new(WorldRepository::open_sqlite(path).expect("open_sqlite"));
-    let ctx = Arc::new(ServerContext::with_repository(db));
+    let ctx = Arc::new(ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }
@@ -82,7 +82,7 @@ fn open_mem_ctx(now_unix: u64) -> Arc<ServerContext> {
     let db = Arc::new(WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = base_snap.clone());
     let ctx = Arc::new(
-        ServerContext::with_sde_and_repository(sde.clone(), db)
+        ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
             .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED),
     );
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));

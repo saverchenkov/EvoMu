@@ -250,7 +250,7 @@ async fn test_standup_point_defense_battery_pulse_exclusions_and_capsules() {
         "feat:structures.structure-weapons",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let gunner = 90_000_001;
@@ -372,7 +372,7 @@ async fn test_standup_guided_bomb_launcher_missiles_and_burst_projectors() {
         "feat:structures.structure-weapons",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let gunner = 90_000_001;
@@ -522,7 +522,7 @@ async fn test_keepstar_standup_arcing_vorton_projector_chain_and_immobilization(
         "feat:structures.structure-weapons",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let gunner = 90_000_001;
@@ -623,7 +623,7 @@ async fn test_keepstar_standup_arcing_vorton_projector_chain_and_immobilization(
 
 #[tokio::test]
 async fn standup_missile_and_burst_projector_rof_crimewatch_and_ecm_roll() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let gunner = 90_000_001i64;
     let victim_char = 90_000_002i64;
@@ -764,7 +764,7 @@ async fn standup_missile_and_burst_projector_rof_crimewatch_and_ecm_roll() {
 
 #[tokio::test]
 async fn it_structure_auto_defense_respects_disabled_flag_on_live_damage() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let corp_a = 98_555_001_i64;
     let corp_b = 98_555_002_i64;

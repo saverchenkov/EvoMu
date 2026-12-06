@@ -18,7 +18,7 @@ pub use super::serverops_cluster::*;
 pub use super::serverops_cluster::{
     process_due_automatic_bills, CorpAutoPaySettings, CorpBillRecord,
 };
-use super::serverops_cluster::{autopay_note_id, bill_note_id};
+use super::serverops_cluster::autopay_note_id;
 
 use crate::router::{NotificationTarget, RpcArgs, ServerContext};
 use eve_db::{InventoryFlag, IskCents, WorldStateSnapshot};
@@ -557,7 +557,7 @@ fn handle_run_moon_process_cycle_for_tower(
 /// Writes a corporation or personal bill into `snap` and returns `(bill_id, is_corp_debtor, bill_kv)`
 /// so callers inside `try_with_mut_snapshot` can persist bills atomically with debits.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn create_bill_in_snapshot(
+pub fn create_bill_in_snapshot(
     snap: &mut WorldStateSnapshot,
     now_unix: u64,
     bill_type_id: i64,
@@ -610,7 +610,7 @@ pub(crate) fn create_bill_in_snapshot(
 }
 
 /// Emits the `OnBillReceived` notification after a bill snapshot transaction commits.
-pub(crate) fn emit_bill_received(
+pub fn emit_bill_received(
     ctx: &ServerContext,
     debtor_id: i64,
     is_corp_debtor: bool,
@@ -665,7 +665,7 @@ pub fn create_bill(
     bill_id
 }
 
-pub(super) fn bill_to_row(b: &CorpBillRecord) -> Vec<PyRep> {
+pub fn bill_to_row(b: &CorpBillRecord) -> Vec<PyRep> {
     vec![
         PyRep::Integer(b.bill_id),
         PyRep::Integer(b.bill_type_id),
@@ -680,7 +680,7 @@ pub(super) fn bill_to_row(b: &CorpBillRecord) -> Vec<PyRep> {
     ]
 }
 
-pub(super) fn bill_columns() -> Vec<&'static str> {
+pub fn bill_columns() -> Vec<&'static str> {
     vec![
         "billID",
         "billTypeID",

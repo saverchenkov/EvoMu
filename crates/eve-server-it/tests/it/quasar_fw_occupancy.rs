@@ -93,7 +93,7 @@ async fn test_fw_occupancy_warzone_scope_and_dynamic_threshold() {
         "quasar:eveProto/generated/eve_public/faction/activity/activity_pb2.pyj",
     ]);
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     const FW_SYSTEM_ID: u32 = eve_server::services::fw_services::HQ_SYSTEM_AMO; // 30002055, Amo (Metropolis FW warzone)
@@ -612,7 +612,7 @@ seed_demo = false
     let parsed_cfg = eve_server::config::ServerConfig::from_toml_str(&custom_toml)
         .expect("ServerConfig::from_toml_str");
     let ctx = ServerContext::from_config(&parsed_cfg)
-        .expect("ServerContext::from_config with SQLite world");
+        .expect("ServerContext::from_config with SQLite world").with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 1. Assert all 175 FW warzone systems are backfilled with default threshold 75,000 on fresh SQLite store
     ctx.db.with_snapshot(|snap| {

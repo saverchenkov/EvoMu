@@ -45,7 +45,7 @@ const ALSC_CONTAINER_TYPE_ID: u32 = 17_366;
 
 fn open_ctx_at(path: &Path, now_unix: u64) -> Arc<ServerContext> {
     let db = Arc::new(WorldRepository::open_sqlite(path).expect("open_sqlite"));
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }

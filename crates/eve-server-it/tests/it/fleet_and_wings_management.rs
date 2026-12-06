@@ -79,7 +79,7 @@ async fn test_fleet_movement_optins_formations_and_setups() {
         "feat:fleet.fleet-setups",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 64_001, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 64_002, "other", "other-secret", PILOT_2).await;
 
@@ -299,7 +299,7 @@ async fn test_tactical_fleet_join_watchlist_and_broadcasts() {
         "feat:fleet.broadcast-scope-and-filter",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 64_101, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 64_102, "other", "other-secret", PILOT_2).await;
 
@@ -545,7 +545,7 @@ async fn test_tactical_fleet_join_watchlist_and_broadcasts() {
 
 #[tokio::test]
 async fn test_fleet_boss_handover() {
-    let ctx = std::sync::Arc::new(ServerContext::new());
+    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let sys_id = 30_000_142_u32;
@@ -620,7 +620,7 @@ async fn test_fleet_boss_handover() {
         .await
         .expect("AcceptInvite 2");
     let _ = ctx.drain_notifications_for_char(fc_id);
-    let _ = eve_server::services::fleet_social::fleet_social_notify::remove_character_from_all_fleets(&ctx, boss_id);
+    let _ = eve_server_social::services::fleet_social::fleet_social_notify::remove_character_from_all_fleets(&ctx, boss_id);
     assert_eq!(ctx.db.with_snapshot(|s| s.fleets.get(&fid).unwrap().boss_id), fc_id);
     assert!(ctx.drain_notifications_for_char(fc_id).iter().any(|n| n.event == "OnFleetMemberChanged"));
 }

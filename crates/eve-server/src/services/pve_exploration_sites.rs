@@ -1171,7 +1171,7 @@ pub fn notify_pve_destruction_events(
 
     if let Some(site_id) = cleared_site_id {
         let cleared_did_opt = cleared_sys_did_opt.map(|(_, d)| d);
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_site_removed_with_db(
+        crate::services::fleet_social_scanning::emit_signal_tracker_site_removed_with_db(
             db, pending_notifications, notify_tx, &site_id,
         );
         crate::router::notify_registry::emit_typed_char_core(
@@ -1783,10 +1783,10 @@ where
         }
 
         if was_anom {
-            crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(ctx, solar_system_id, &[], &[canonical_site_id.clone()]);
+            crate::services::fleet_social_scanning::emit_signal_tracker_anomaly_delta(ctx, solar_system_id, &[], &[canonical_site_id.clone()]);
         }
         if was_sig {
-            crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(ctx, solar_system_id, &[], &[canonical_site_id.clone()]);
+            crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(ctx, solar_system_id, &[], &[canonical_site_id.clone()]);
         }
 
         crate::router::notify_registry::push_typed_session_notification(

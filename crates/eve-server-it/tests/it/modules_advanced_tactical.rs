@@ -31,7 +31,7 @@ pub(crate) fn build_ctx() -> ServerContext {
     let (sde, base_snap) = shared_tactical_world();
     let db = std::sync::Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|snap| *snap = base_snap.clone());
-    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db)
+    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     ctx.set_clock_paused(true);
     ctx

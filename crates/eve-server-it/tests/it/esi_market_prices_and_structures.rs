@@ -212,7 +212,7 @@ async fn test_esi_live_market_prices_eiv_insurance_and_structure_orders() {
         "esi:GET /markets/structures/{structure_id}",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     fund_pilots_via_gm_transfer(&ctx, &[(PILOT_1, 80_000_000_000.0), (PILOT_2, 5_000_000_000.0)]).await;

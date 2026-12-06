@@ -1217,7 +1217,7 @@ mod tests {
 
     #[tokio::test]
     async fn destroy_entity_tracked_npc_credits_corp_project_payout_and_achievement_once() {
-        use crate::services::social_corp_fleet::social_corp_projects::{
+        use crate::services::social_corp_projects::{
             create_canonical_project, CanonicalProjectSpec,
         };
         use eve_db::IskCents;

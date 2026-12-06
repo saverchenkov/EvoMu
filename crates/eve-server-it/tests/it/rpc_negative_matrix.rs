@@ -195,6 +195,16 @@ fn compiled_modules_discover_rpcs_from_registry_without_rs_scanning() {
             "registered_rpcs missing compiled entry {svc}.{method}"
         );
     }
+    for module in eve_server_social::compiled_rpc_modules() {
+        for entry in module.rpcs {
+            assert!(
+                discovered.contains(&(entry.service.to_string(), entry.method.to_string())),
+                "registered_rpcs missing social compiled entry {}.{}",
+                entry.service,
+                entry.method
+            );
+        }
+    }
     for &svc in eve_server::router::binding_auth::BINDABLE_SERVICES {
         assert!(
             discovered.contains(&(svc.to_string(), "MachoBindObject".to_string())),
@@ -208,14 +218,23 @@ fn compiled_modules_discover_rpcs_from_registry_without_rs_scanning() {
     assert!(discovered.contains(&("dogmaIM".to_string(), "Overload".to_string())));
 }
 
+fn assembled_rpc_registry() -> eve_server::router::rpc_registry::RpcRegistry {
+    let mut modules = eve_server::router::rpc_registry::COMPILED_RPC_MODULES.to_vec();
+    modules.extend_from_slice(eve_server_social::compiled_rpc_modules());
+    let mut read_only = eve_server::router::rpc_read_set::READ_ONLY_RPCS.to_vec();
+    read_only.extend_from_slice(eve_server_social::SOCIAL_READ_ONLY_RPCS);
+    eve_server::router::rpc_registry::RpcRegistry::try_from_modules_with_reads(&modules, &read_only)
+        .expect("assembled base + social RpcRegistry must validate cleanly")
+}
+
 fn registered_rpcs() -> (BTreeSet<(String, String)>, BTreeSet<String>) {
     let bindable: BTreeSet<String> = eve_server::router::binding_auth::BINDABLE_SERVICES
         .iter()
         .map(|s| (*s).to_string())
         .collect();
     let mut rpcs = BTreeSet::new();
-    for (svc, method) in eve_server::router::rpc_registry::compiled_rpc_pairs() {
-        rpcs.insert((svc.to_string(), method.to_string()));
+    for entry in assembled_rpc_registry().all_entries() {
+        rpcs.insert((entry.service.to_string(), entry.method.to_string()));
     }
 
     // Bindable factory methods (`MachoBindObject`, `MachoResolveObject`).
@@ -1625,7 +1644,7 @@ async fn capture_runtime_baseline(fix: &MatrixFixture) -> RuntimeBaseline {
         )
     };
     let trashed_mails: BTreeSet<(i64, i64)> =
-        eve_server::services::fleet_social::get_trashed_mails(&fix.ctx)
+        eve_server_social::services::fleet_social::get_trashed_mails(&fix.ctx)
             .into_iter()
             .collect();
     let b_fleet_has_extras = fix.ctx.has_fleet_extras_for(fix.b_fleet_id);
@@ -1692,7 +1711,7 @@ async fn check_runtime_changed(
     };
     let social_trashed_dirty = {
         let cur: BTreeSet<(i64, i64)> =
-            eve_server::services::fleet_social::get_trashed_mails(&fix.ctx)
+            eve_server_social::services::fleet_social::get_trashed_mails(&fix.ctx)
                 .into_iter()
                 .collect();
         cur != base.trashed_mails
@@ -1770,7 +1789,7 @@ async fn restore_world_state(
     if db_dirty {
         fix.ctx.db.restore(&base.db).expect("restore DB snapshot");
     }
-    eve_server::services::fleet_social::hydrate_social_state_from_db(&fix.ctx);
+    eve_server_social::services::fleet_social::hydrate_social_state_from_db(&fix.ctx);
     restore_esi_runtime(&fix.ctx.esi_state, &base.esi);
     if bound_dirty {
         *fix.ctx.bound_objects.write().expect("bound_objects") = base.bound_entries.clone();
@@ -1896,7 +1915,8 @@ async fn setup_fixture(sde: Arc<SdeRegistry>) -> MatrixFixture {
     let db = Arc::new(WorldRepository::with_demo_seed());
     let ctx = Arc::new(
         eve_server::router::TestContext::with_sde_and_repository_rate_budget_disabled(sde, db)
-            .into_server(),
+            .into_server()
+            .with_service_layer_bundle(eve_server_social::service_layer_bundle()),
     );
     common::pin_clock(&ctx);
     let bug_dir = TempDirGuard::new("evomu_neg_matrix_bugs");
@@ -4262,7 +4282,7 @@ fn esi_target_b_mutated(fix: &MatrixFixture, base: &EsiRuntimeSig, cur: &EsiRunt
         return true;
     }
     let cur_trashed_b: BTreeSet<(i64, i64)> =
-        eve_server::services::fleet_social::get_trashed_mails(&fix.ctx)
+        eve_server_social::services::fleet_social::get_trashed_mails(&fix.ctx)
             .into_iter()
             .filter(|&(cid, _)| cid == CHAR_B_ID)
             .collect();
@@ -7033,10 +7053,7 @@ async fn rpc_negative_test_matrix_and_ratchet() {
     let root = workspace_root();
     let (discovered_raw, _bindable) = registered_rpcs();
     let allowlist_raw = load_allowlist_and_verify_parity(&root, &discovered_raw);
-    assert_registry_allowlist_policy_parity(
-        &eve_server::router::rpc_registry::RpcRegistry::default_compiled(),
-        &allowlist_raw,
-    );
+    assert_registry_allowlist_policy_parity(&assembled_rpc_registry(), &allowlist_raw);
     let update_baseline = std::env::var("EVOMU_UPDATE_NEG_MATRIX_BASELINE").as_deref() == Ok("1");
     let baseline_ratchet = if update_baseline {
         BTreeSet::new()
@@ -7069,7 +7086,7 @@ async fn rpc_negative_test_matrix_and_ratchet() {
         let allowlist = Arc::clone(&allowlist);
         let svc_methods = Arc::clone(&svc_methods);
         join_set.spawn(async move {
-            run_situation_worker(sde, discovered, allowlist, svc_methods, sit).await
+            Box::pin(run_situation_worker(sde, discovered, allowlist, svc_methods, sit)).await
         });
     }
 
@@ -7605,7 +7622,7 @@ fn target_b_subfield_detectors_catch_target_b_and_ignore_actor_a() {
 
 #[tokio::test]
 async fn typed_allowlist_v2_and_denial_error_code_rules() {
-    use eve_server::router::rpc_registry::{RpcRegistry, RpcSceneClass};
+    use eve_server::router::rpc_registry::RpcSceneClass;
 
     let root = workspace_root();
     let raw = std::fs::read_to_string(
@@ -7635,7 +7652,7 @@ async fn typed_allowlist_v2_and_denial_error_code_rules() {
 
     let (discovered, _) = registered_rpcs();
     let typed = load_allowlist_and_verify_parity(&root, &discovered);
-    let registry = RpcRegistry::default_compiled();
+    let registry = assembled_rpc_registry();
     assert_registry_allowlist_policy_parity(&registry, &typed);
 
     for bad in [
@@ -7738,7 +7755,8 @@ async fn typed_allowlist_v2_and_denial_error_code_rules() {
 
     // Live wire-path gate check without SDE: Situation A -> Unauthorized,
     // RpcSceneClass::InSpace in D -> NotInSpace, RpcSceneClass::Docked in E -> MustBeDocked.
-    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed()));
+    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed()))
+        .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     let mut unauth_sess = SessionState::new(98_801);

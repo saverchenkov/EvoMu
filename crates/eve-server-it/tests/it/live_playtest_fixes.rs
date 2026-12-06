@@ -102,7 +102,7 @@ async fn quasar_rpc(
 
 #[tokio::test]
 async fn test_315_cmd_warp_to_stuff_emits_v24_five_arg_warp_to() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = login_session(&ctx, 31501).await;
     let undock = ctx
@@ -179,7 +179,7 @@ async fn test_315_cmd_warp_to_stuff_emits_v24_five_arg_warp_to() {
 
 #[tokio::test]
 async fn test_316_invbroker_list_by_flags_filters_container_items() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = login_session(&ctx, 31601).await;
     let ship_id = sess.ship_id.expect("active ship");
@@ -265,7 +265,7 @@ async fn test_316_invbroker_list_by_flags_filters_container_items() {
 
 #[tokio::test]
 async fn test_319_320_daily_goals_includes_daily_bonus_job() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_session(&ctx, 31901).await;
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
 
@@ -334,7 +334,7 @@ async fn test_319_320_daily_goals_includes_daily_bonus_job() {
 
 #[tokio::test]
 async fn bounty_proxy_returns_zero_entries_for_requested_unlisted_targets() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_session(&ctx, 77).await;
     let kw = HashMap::new();
 
@@ -441,7 +441,7 @@ async fn bounty_proxy_returns_zero_entries_for_requested_unlisted_targets() {
 
 #[tokio::test]
 async fn on_item_change_emitters_include_owner_group_category_and_singleton() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_session(&ctx, 78).await;
     let kw = HashMap::new();
     let char_id = PILOT;
@@ -559,7 +559,7 @@ async fn test_954_789_machonet_market_orders_and_cached_objects_use_v24_object_c
     use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpStream};
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.db.with_mut_snapshot(|snap| {
         snap.market_orders.retain(|_, o| o.type_id != 34 && o.type_id != 44_992);
         snap.market_orders.insert(
@@ -938,7 +938,7 @@ async fn test_live_playtest_upwell_1055_1056_1057_1059_wire_ratcheted() {
     use eve_testkit::client_harness::ContractValidationMode;
     use glam::DVec3;
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let char_id = PILOT;
@@ -1149,7 +1149,7 @@ async fn test_live_playtest_keepstar_dock_hangar_view_state_wire_ratcheted() {
     use eve_testkit::client_harness::ContractValidationMode;
     use glam::DVec3;
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let char_id = PILOT;
     let mut sess = login_session(&ctx, 106_901).await;
@@ -1402,7 +1402,7 @@ async fn test_1066_advancetime_partial_skill_training_pushes_notifications_and_a
     use eve_testkit::client_harness::ContractValidationMode;
     use std::sync::Arc;
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let base_unix = 1_800_000_000_u64;
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     let char_id: i64 = 90_000_003;
@@ -1616,7 +1616,7 @@ async fn test_1066_advancetime_partial_skill_training_pushes_notifications_and_a
 
 #[tokio::test]
 async fn test_issue_1116_isd_polaris_session_includes_bloodline_and_gender() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.db
         .provision_gm_account("gm_1116", "gm-1116-secret", 90_000_003, "ISD Polaris");
 

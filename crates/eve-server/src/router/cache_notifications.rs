@@ -1824,7 +1824,7 @@ impl ServerContext {
         eve_sde::classification::is_wormhole_system_id_range(sys_id) || sys_id == 30_100_000
     }
 
-    pub(crate) fn get_delayed_local_speakers(&self, chan_id: &str) -> Vec<i64> {
+    pub fn get_delayed_local_speakers(&self, chan_id: &str) -> Vec<i64> {
         self.social_extras
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1834,7 +1834,7 @@ impl ServerContext {
             .unwrap_or_default()
     }
 
-    pub(crate) fn collect_wh_local_witness_speakers_to_drop_in_snap(
+    pub fn collect_wh_local_witness_speakers_to_drop_in_snap(
         snap: &mut eve_db::WorldStateSnapshot,
         chan_id: &str,
         leaving_char_id: i64,
@@ -1857,7 +1857,7 @@ impl ServerContext {
         dropped
     }
 
-    pub(crate) fn remove_delayed_local_speakers(&self, chan_id: &str, dropped_speakers: &[i64]) {
+    pub fn remove_delayed_local_speakers(&self, chan_id: &str, dropped_speakers: &[i64]) {
         if dropped_speakers.is_empty() {
             return;
         }

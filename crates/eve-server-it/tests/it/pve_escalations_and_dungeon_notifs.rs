@@ -34,11 +34,11 @@ const TYPE_RIFTER: u32 = 587;
 
 fn open_sqlite_ctx_at(path: &Path, now_unix: u64) -> Arc<ServerContext> {
     if !path.exists() {
-        let seed_ctx = ServerContext::new();
+        let seed_ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         seed_ctx.db.save_to_sqlite(path).expect("seed_sqlite");
     }
     let db = Arc::new(WorldRepository::open_sqlite(path).expect("open_sqlite"));
-    let ctx = Arc::new(ServerContext::with_repository(db));
+    let ctx = Arc::new(ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }
@@ -572,7 +572,7 @@ async fn test_dungeon_and_escalation_room_entry_completion_and_exit_notification
         "notify:OnExitingDungeon",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let ship_id = 760_002_001i64;

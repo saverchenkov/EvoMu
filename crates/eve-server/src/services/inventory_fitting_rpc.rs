@@ -15,7 +15,7 @@ use crate::router::{BoundObjectEntry, ServerContext};
 /// Intercepts `invbroker.List` and `invbroker.Add` when operating on corporation hangar divisions
 /// (`CorpSAG1..=CorpSAG7`) to enforce 24h-delayed division query/take roles
 /// (`feat:corporation.hangar-divisions`).
-pub(in crate::services) fn handle_corp_hangar_invbroker_ops(
+pub fn handle_corp_hangar_invbroker_ops(
     ctx: &ServerContext,
     session: &SessionState,
     bound_entry: Option<&BoundObjectEntry>,

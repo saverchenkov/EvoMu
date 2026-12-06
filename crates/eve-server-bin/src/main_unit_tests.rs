@@ -535,7 +535,7 @@ async fn xmpp_stream_times_out_idle_connections_and_discovers_player_channels() 
     ));
 
     // Embedded child/attribute `<auth`/`<stream:stream`/`<presence` substrings inside `<iq>` dispatch as `iq`.
-    let mut spoof_auth = eve_server::services::fleet_social::XmppStreamAuth {
+    let mut spoof_auth = eve_server_social::services::fleet_social::XmppStreamAuth {
         user_id: Some(90_000_001),
         character_id: Some(90_000_001),
         bound_jid: Some("char_90000001@chat.evomu.local/eve".into()),
@@ -606,7 +606,7 @@ async fn xmpp_stream_times_out_idle_connections_and_discovers_player_channels() 
         pres_leave.contains("type='unavailable' id='leave_44'"),
         "expected id='leave_44' in unavailable presence reply: {pres_leave}"
     );
-    let mut unauth_pres = eve_server::services::fleet_social::XmppStreamAuth::default();
+    let mut unauth_pres = eve_server_social::services::fleet_social::XmppStreamAuth::default();
     let pres_err = xmpp_stanza_reply_with_ctx_and_auth(
         Some(&ctx),
         Some(&mut unauth_pres),

@@ -420,7 +420,7 @@ pub(crate) fn handle_structure_deliver(ctx: &ServerContext, session: &mut Sessio
     Ok(PyRep::None)
 }
 
-pub(crate) async fn handle_cargo_dropoff(ctx: &ServerContext, session: &mut SessionState, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
+pub async fn handle_cargo_dropoff(ctx: &ServerContext, session: &mut SessionState, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     if session.station_id.is_some() || session.structure_id.is_some() {
         return Err(err("MustBeInSpace", "structureCargoDelivery.DropOffItems requires a ship in space"));

@@ -99,7 +99,7 @@ fn make_item(
 async fn test_mining_scrapmetal_yield_exclusions_at_npc_and_rigged_tatara() {
     // parity: feat:mining.scrapmetal-yield-exclusions
     eve_testkit::attest(&["feat:mining.scrapmetal-yield-exclusions"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -313,7 +313,7 @@ async fn test_mining_scrapmetal_yield_exclusions_at_npc_and_rigged_tatara() {
 async fn test_mining_prismaticite_reprocessing_and_unrefined_mineral_reactions() {
     // parity: feat:mining.prismaticite-reprocessing-and-unrefined-reactions
     eve_testkit::attest(&["feat:mining.prismaticite-reprocessing-and-unrefined-reactions"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -584,7 +584,7 @@ async fn test_mining_prismaticite_reprocessing_and_unrefined_mineral_reactions()
 
 #[tokio::test]
 async fn test_mining_wormhole_ore_sites_and_sleeper_guards() {
-    let ctx = ServerContext::new().with_seeded_rng(0x5EED_1234_5678_9ABC);
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(0x5EED_1234_5678_9ABC);
     crate::common::pin_clock(&ctx);
 
     // 1. Verify full 11-site W-space deposit catalog across C1..=C6 and Shattered C12..=C18
@@ -763,7 +763,7 @@ async fn test_mining_wormhole_ore_sites_and_sleeper_guards() {
         .filter(|b| eve_server::services::mining_sites::WORMHOLE_GUARD_TYPE_IDS.contains(&b.type_id)).count();
     assert_eq!(post_scan_count, initial_guards.len() - 2, "Scan RPCs must NOT respawn killed Sleeper guards");
 
-    let restarted_ctx = ServerContext::with_sde_and_repository(std::sync::Arc::clone(&ctx.sde), std::sync::Arc::clone(&ctx.db));
+    let restarted_ctx = ServerContext::with_sde_and_repository(std::sync::Arc::clone(&ctx.sde), std::sync::Arc::clone(&ctx.db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&restarted_ctx);
     eve_server::router::dispatch::seed_system_mining_sites_from_sde(&restarted_ctx, 31_001_880).await;
     let restarted_guards: Vec<i64> = restarted_ctx.systems.get_or_spawn(31_001_880).list_balls().await.unwrap().into_iter()

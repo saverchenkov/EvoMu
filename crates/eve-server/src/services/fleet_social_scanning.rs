@@ -10,7 +10,7 @@ use eve_sde::classification::{classify_system, is_solar_system_id, SystemClass};
 use glam::DVec3;
 use std::collections::HashMap;
 
-const AU_IN_METERS: f64 = 149_597_870_700.0;
+pub(crate) const AU_IN_METERS: f64 = 149_597_870_700.0;
 
 fn scan_rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     let msg = message.into();

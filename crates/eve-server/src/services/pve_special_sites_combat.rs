@@ -7,7 +7,7 @@
 
 use crate::router::ServerContext;
 use crate::services::pve_incursion_sites::make_site_npc_ball;
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 use crate::services::pve_special_sites::clear_quasar_domain_blobs;
 use crate::services::pve_special_sites::{
     build_special_site_npc_combat_state, deposit_loot_allocating_in_snapshot,
@@ -422,8 +422,8 @@ pub fn load_seasonal_site_details_map(
     map
 }
 
-#[cfg(test)]
-pub(crate) fn save_seasonal_site_details_map(
+#[cfg(any(test, feature = "testkit"))]
+pub fn save_seasonal_site_details_map(
     snap: &mut eve_db::WorldStateSnapshot,
     map: &BTreeMap<i64, SeasonalSiteDetails>,
 ) {
@@ -529,7 +529,7 @@ pub(crate) fn seasonal_system_lock(
     arc
 }
 
-pub(crate) fn seasonal_site_valid_in_snap(
+pub fn seasonal_site_valid_in_snap(
     snap: &eve_db::WorldStateSnapshot,
     sys_id: SolarSystemId,
     site: &crate::services::pve_special_sites::SeasonalEventSiteRecord,
@@ -1835,7 +1835,7 @@ pub(crate) async fn on_seasonal_relay_hacked(
     }
 }
 
-pub(crate) fn active_season_in_snapshot(
+pub fn active_season_in_snapshot(
     snap: &eve_db::WorldStateSnapshot,
     now_ft: i64,
 ) -> Option<crate::services::season_fsd::SeasonConfig> {

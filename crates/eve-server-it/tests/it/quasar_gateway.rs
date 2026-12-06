@@ -44,7 +44,7 @@ async fn q2_gateway_envelope_framing_status_codes_tenancy_and_idempotency() {
         "feat:quasar.gateway-auth",
         "quasar:eveProto/generated/eve_public/public_pb2.pyj",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
 
@@ -350,7 +350,7 @@ async fn q2_service_gateway_mgr_hijack_mode_and_internal_gateway_requests() {
         "quasar:eveProto/generated/eve_public/internal_gateway_pb2.pyj",
         "quasar:eveProto/generated/eve_public/gateway_pb2.pyj",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
 
@@ -591,7 +591,7 @@ async fn q2_service_gateway_mgr_hijack_mode_and_internal_gateway_requests() {
 async fn q2_scoped_notice_fan_out_and_notice_routing_cache_flush_on_session_change() {
     // parity: plan:Q-2, feat:quasar.gateway-events
     eve_testkit::attest(&["plan:Q-2", "feat:quasar.gateway-events"]);
-    let ctx = eve_server::router::TestContext::new_with_rpc_rate_budget_disabled();
+    let ctx = eve_server::router::TestContext::new_with_rpc_rate_budget_disabled().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
 

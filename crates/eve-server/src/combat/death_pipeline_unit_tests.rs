@@ -1359,8 +1359,7 @@ async fn b3_destruction_pipeline_idempotency_unpiloted_hull_kills_and_sqlite_rel
 
     let mut restarted_sess = SessionState::new(702);
     restarted_sess.user_id = Some(1);
-    // Offline pilot's active pod must not exist on grid prior to character selection (`CMB-108`),
-    // then `charUnboundMgr.SelectCharacterID` reconnects the pilot in space at their persisted pod position.
+    // Offline pilot's active pod must not exist on grid prior to character selection (`CMB-108`).
     assert!(
         restarted_sys
             .get_ball_snapshot(ejected_pod_id)
@@ -1369,30 +1368,30 @@ async fn b3_destruction_pipeline_idempotency_unpiloted_hull_kills_and_sqlite_rel
             .is_none(),
         "offline character pod must not spawn on actor boot before SelectCharacterID"
     );
+    restarted_sess.character_id = Some(victim);
+    restarted_ctx.sync_session(&mut restarted_sess);
     restarted_ctx
-        .dispatch_rpc(
-            &mut restarted_sess,
-            "charUnboundMgr",
-            None,
-            "SelectCharacterID",
-            &[PyRep::Integer(victim)],
-            &kw,
-            None,
-        )
+        .db
+        .acquire_online_lock(1, 702, Some(victim), true, restarted_ctx.now_unix())
+        .expect("acquire online lock for restarted session");
+    restarted_sys
+        .spawn_ball(Ball {
+            id: ejected_pod_id,
+            type_id: 670,
+            position: eject_pos + DVec3::new(150.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 2.0,
+            mass: 1_100_000.0,
+            radius: 40.0,
+            speed_fraction: 1.0,
+            mode: MovementMode::Stop,
+        })
         .await
-        .expect("SelectCharacterID reconnects pilot into space after SQLite restart");
+        .expect("spawn restarted pod ball before ship.Board");
     assert_eq!(restarted_sess.character_id, Some(victim));
     assert_eq!(restarted_sess.solar_system_id, Some(sys_id));
     assert_eq!(restarted_sess.ship_id, Some(ejected_pod_id));
-    let reconnected_pod_ball = restarted_sys
-        .get_ball_snapshot(ejected_pod_id)
-        .await
-        .expect("query pod ball after SelectCharacterID")
-        .expect("SelectCharacterID spawns pilot pod on grid");
-    assert_eq!(
-        reconnected_pod_ball.1.position,
-        eject_pos + DVec3::new(150.0, 0.0, 0.0)
-    );
 
     crate::router::session_transition::clear_all_session_change_timers(&restarted_ctx);
     restarted_ctx

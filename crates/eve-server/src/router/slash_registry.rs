@@ -765,7 +765,7 @@ fn insufficient_slash_role_error(
     )
 }
 
-pub(crate) fn unknown_slash_error(cmd: &str) -> BridgeRpcError {
+pub fn unknown_slash_error(cmd: &str) -> BridgeRpcError {
     let msg = format!("Unknown or unsupported slash command '{cmd}'");
     let reason = format!("UnknownSlashCommand: {msg}");
     BridgeRpcError::with_client_error(
@@ -775,7 +775,7 @@ pub(crate) fn unknown_slash_error(cmd: &str) -> BridgeRpcError {
     )
 }
 
-pub(crate) fn invalid_slash_arg_error(msg: impl Into<String>) -> BridgeRpcError {
+pub fn invalid_slash_arg_error(msg: impl Into<String>) -> BridgeRpcError {
     let msg = msg.into();
     let reason = format!("InvalidSlashArgument: {msg}");
     BridgeRpcError::with_client_error(
@@ -785,7 +785,7 @@ pub(crate) fn invalid_slash_arg_error(msg: impl Into<String>) -> BridgeRpcError 
     )
 }
 
-pub(crate) fn invalid_arguments_error(msg: impl Into<String>) -> BridgeRpcError {
+pub fn invalid_arguments_error(msg: impl Into<String>) -> BridgeRpcError {
     let msg = msg.into();
     let reason = format!("InvalidArguments: {msg}");
     BridgeRpcError::with_client_error(
@@ -795,7 +795,7 @@ pub(crate) fn invalid_arguments_error(msg: impl Into<String>) -> BridgeRpcError 
     )
 }
 
-pub(crate) fn char_not_found_error(char_id: i64) -> BridgeRpcError {
+pub fn char_not_found_error(char_id: i64) -> BridgeRpcError {
     BridgeRpcError::new("CharacterNotFound", format!("Character {char_id} not found"))
 }
 
@@ -858,7 +858,7 @@ fn parse_optional_target_char(caller_cid: i64, target: &str) -> Option<i64> {
 
 /// Typed arguments parsed for `/giveisk [me|self|<character_id>] <positive_integer_amount>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GiveIskArgs {
+pub struct GiveIskArgs {
     pub target_char_id: i64,
     pub amount_cents: eve_db::IskCents,
 }
@@ -866,7 +866,7 @@ pub(crate) struct GiveIskArgs {
 impl GiveIskArgs {
     /// Parses `/giveisk` arguments without mutating world state, rejecting bad targets,
     /// non-integer or non-positive amounts, and cent-overflow values.
-    pub(crate) fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
+    pub fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
         let tokens = parse_slash_tokens(rest);
         let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         let (target_char_id, amount_tok) = match token_strs.as_slice() {
@@ -907,7 +907,7 @@ impl GiveIskArgs {
 
 /// Typed arguments parsed for `/setskill` and `/giveskill` (`[me|self|<characterID>] <typeID> <0-5>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SetSkillArgs {
+pub struct SetSkillArgs {
     pub target_char_id: i64,
     pub skill_type_id: eve_sde::TypeId,
     pub level: u8,
@@ -916,7 +916,7 @@ pub(crate) struct SetSkillArgs {
 impl SetSkillArgs {
     /// Parses `/setskill` or `/giveskill` arguments without mutating world state, validating
     /// target character syntax, positive `typeID`, and bounded skill level `0..=5`.
-    pub(crate) fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
+    pub fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
         let tokens = parse_slash_tokens(rest);
         let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         let (target_char_id, skill_id_str, lvl_str) = match token_strs.as_slice() {
@@ -948,7 +948,7 @@ impl SetSkillArgs {
 
 /// Syntax-level target/argument representation for `/giveitem` and `/createitem`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GiveItemArgs {
+pub enum GiveItemArgs {
     Explicit {
         target_char_id: i64,
         type_id: u32,
@@ -965,7 +965,7 @@ pub(crate) enum GiveItemArgs {
 
 /// Fully resolved arguments for `/giveitem` and `/createitem`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedGiveItemArgs {
+pub struct ResolvedGiveItemArgs {
     pub target_char_id: i64,
     pub type_id: u32,
     pub quantity: i32,
@@ -974,7 +974,7 @@ pub(crate) struct ResolvedGiveItemArgs {
 impl GiveItemArgs {
     /// Parses `/giveitem` or `/createitem` syntax without mutating world state, validating
     /// target tokens, positive `typeID`, and positive `i32` quantity.
-    pub(crate) fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
+    pub fn parse(caller_cid: i64, rest: &str) -> Result<Self, BridgeRpcError> {
         let tokens = parse_slash_tokens(rest);
         let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
         match token_strs.as_slice() {
@@ -1038,7 +1038,7 @@ impl GiveItemArgs {
     }
 
     /// Resolves ambiguous two-integer invocations against known characters and SDE types.
-    pub(crate) fn resolve(
+    pub fn resolve(
         self,
         sde: &eve_sde::SdeRegistry,
         char_exists: impl FnOnce(i64) -> bool,
@@ -1099,19 +1099,19 @@ fn is_self_ship_alias(tok: &str) -> bool {
 
 /// Target parsed for `/heal [me|self|myship|<targetID>]` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HealSlashTarget {
+pub enum HealSlashTarget {
     SelfShip,
     EntityOrCharId(i64),
 }
 
 /// Typed arguments parsed for `/heal` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HealSlashArgs {
+pub struct HealSlashArgs {
     pub target: HealSlashTarget,
 }
 
 /// Parses `/heal` arguments, accepting empty args, self aliases, or a single positive entity/character ID.
-pub(crate) fn parse_heal_slash_args(rest: &str) -> Result<HealSlashArgs, BridgeRpcError> {
+pub fn parse_heal_slash_args(rest: &str) -> Result<HealSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
@@ -1135,19 +1135,19 @@ pub(crate) fn parse_heal_slash_args(rest: &str) -> Result<HealSlashArgs, BridgeR
 
 /// Target parsed for `/kill <me|self|myship|targetID>` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KillSlashTarget {
+pub enum KillSlashTarget {
     SelfChar,
     EntityOrCharId(i64),
 }
 
 /// Typed arguments parsed for `/kill` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct KillSlashArgs {
+pub struct KillSlashArgs {
     pub target: KillSlashTarget,
 }
 
 /// Parses `/kill` arguments, requiring either a self alias or a single positive target entity/character ID.
-pub(crate) fn parse_kill_slash_args(rest: &str) -> Result<KillSlashArgs, BridgeRpcError> {
+pub fn parse_kill_slash_args(rest: &str) -> Result<KillSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
@@ -1171,14 +1171,14 @@ const TELEPORT_USAGE: &str =
 
 /// Target resolved syntactically for `/teleport`, `/tr`, `/translocate`, and `/moveme` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TeleportSlashTarget {
+pub enum TeleportSlashTarget {
     SelfChar,
     CharId(i64),
 }
 
 /// Typed arguments parsed for `/teleport`, `/tr`, `/translocate`, and `/moveme` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TeleportSlashArgs {
+pub struct TeleportSlashArgs {
     pub target: TeleportSlashTarget,
     pub location_id: i64,
     pub noblock: bool,
@@ -1186,7 +1186,7 @@ pub(crate) struct TeleportSlashArgs {
 
 /// Parses `/teleport`, `/tr`, `/translocate`, and `/moveme` arguments, accepting
 /// `[me|myship|<char_id>] <location_id> [noblock]` and `<location_id> [me|myship] [noblock]`.
-pub(crate) fn parse_teleport_slash_args(rest: &str) -> Result<TeleportSlashArgs, BridgeRpcError> {
+pub fn parse_teleport_slash_args(rest: &str) -> Result<TeleportSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let mut noblock = false;
     let mut positional: Vec<&str> = Vec::with_capacity(tokens.len());
@@ -1240,7 +1240,7 @@ const FIT_USAGE: &str = "Usage: /fit [me|myship|<ship_id|char_id>] <type_id> [fl
 
 /// Typed arguments parsed syntactically for `/fit` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FitSlashArgs {
+pub enum FitSlashArgs {
     /// `[me|myship] <type_id> [flag_id]` or `<type_id>` targeting the caller's active ship.
     CallerShip {
         type_id: u32,
@@ -1257,7 +1257,7 @@ pub(crate) enum FitSlashArgs {
 }
 
 /// Parses `/fit` arguments syntactically without querying DB/SDE (`#1193`).
-pub(crate) fn parse_fit_slash_args(rest: &str) -> Result<FitSlashArgs, BridgeRpcError> {
+pub fn parse_fit_slash_args(rest: &str) -> Result<FitSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let parse_pos_u32 = |tok: &str| tok.parse::<u32>().ok().filter(|&id| id > 0);
@@ -1341,7 +1341,7 @@ const LOAD_USAGE: &str = "Usage: /load [target|me] <type_id> [quantity]";
 
 /// Typed arguments parsed syntactically for `/load` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LoadSlashArgs {
+pub enum LoadSlashArgs {
     /// `[me|myship] <type_id> [quantity]` or `<type_id>` targeting the caller.
     Caller { type_id: u32, quantity: i32 },
     /// `<target_id> <type_id> <quantity>` targeting a specific character, container, ship, or station.
@@ -1356,7 +1356,7 @@ pub(crate) enum LoadSlashArgs {
 }
 
 /// Parses `/load` arguments syntactically with positive quantity validation (`#1193`).
-pub(crate) fn parse_load_slash_args(rest: &str) -> Result<LoadSlashArgs, BridgeRpcError> {
+pub fn parse_load_slash_args(rest: &str) -> Result<LoadSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let parse_pos_u32 = |tok: &str| tok.parse::<u32>().ok().filter(|&id| id > 0);
@@ -1435,7 +1435,7 @@ const MAX_SPAWNWRECK_ARGS_COUNT: usize = 50;
 
 /// Syntax-level arguments parsed for `/spawn [me|<char_id>] <type_id> [quantity]` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpawnSlashArgs {
+pub enum SpawnSlashArgs {
     Caller {
         type_id: u32,
         quantity: i32,
@@ -1453,7 +1453,7 @@ pub(crate) enum SpawnSlashArgs {
 
 /// Resolved arguments for `/spawn` after checking whether an integer prefix matches a character (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedSpawnSlashArgs {
+pub struct ResolvedSpawnSlashArgs {
     pub target_char_id: i64,
     pub type_id: u32,
     pub quantity: i32,
@@ -1461,7 +1461,7 @@ pub(crate) struct ResolvedSpawnSlashArgs {
 
 impl SpawnSlashArgs {
     /// Resolves ambiguous two-integer invocations against known characters without mutating state.
-    pub(crate) fn resolve(
+    pub fn resolve(
         self,
         caller_cid: i64,
         is_known_char: impl FnOnce(i64) -> bool,
@@ -1517,7 +1517,7 @@ impl SpawnSlashArgs {
 }
 
 /// Parses `/spawn` arguments syntactically (`#1193`).
-pub(crate) fn parse_spawn_slash_args(rest: &str) -> Result<SpawnSlashArgs, BridgeRpcError> {
+pub fn parse_spawn_slash_args(rest: &str) -> Result<SpawnSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let parse_qty = |tok: &str| {
@@ -1592,20 +1592,20 @@ pub(crate) fn parse_spawn_slash_args(rest: &str) -> Result<SpawnSlashArgs, Bridg
 
 /// Target syntax parsed for `/spawnnpc [me|<characterID>] <type_id>` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpawnNpcTarget {
+pub enum SpawnNpcTarget {
     Caller,
     ExplicitCharId(i64),
 }
 
 /// Typed arguments parsed for `/spawnnpc` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SpawnNpcSlashArgs {
+pub struct SpawnNpcSlashArgs {
     pub target: SpawnNpcTarget,
     pub type_id: u32,
 }
 
 /// Parses `/spawnnpc` arguments syntactically (`#1193`).
-pub(crate) fn parse_spawn_npc_slash_args(rest: &str) -> Result<SpawnNpcSlashArgs, BridgeRpcError> {
+pub fn parse_spawn_npc_slash_args(rest: &str) -> Result<SpawnNpcSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let (target, type_str) = match token_strs.as_slice() {
@@ -1632,12 +1632,12 @@ pub(crate) fn parse_spawn_npc_slash_args(rest: &str) -> Result<SpawnNpcSlashArgs
 
 /// Typed arguments parsed for `/unspawn` and `/despawn` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct UnspawnSlashArgs {
+pub struct UnspawnSlashArgs {
     pub target_id: i64,
 }
 
 /// Parses `/unspawn` / `/despawn` arguments, requiring a single positive entity ID (`#1193`).
-pub(crate) fn parse_unspawn_slash_args(rest: &str) -> Result<UnspawnSlashArgs, BridgeRpcError> {
+pub fn parse_unspawn_slash_args(rest: &str) -> Result<UnspawnSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
@@ -1653,21 +1653,21 @@ pub(crate) fn parse_unspawn_slash_args(rest: &str) -> Result<UnspawnSlashArgs, B
 
 /// Target syntax parsed for `/setattr <item_id|me> <attribute_id> <value>` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetAttrTarget {
+pub enum SetAttrTarget {
     SelfShip,
     ItemOrCharId(i64),
 }
 
 /// Typed arguments parsed for `/setattr` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct SetAttrSlashArgs {
+pub struct SetAttrSlashArgs {
     pub target: SetAttrTarget,
     pub attr_id: u16,
     pub value: f64,
 }
 
 /// Parses `/setattr` arguments, validating target syntax, `u16` attribute ID, and finite `f64` value (`#1193`).
-pub(crate) fn parse_setattr_slash_args(rest: &str) -> Result<SetAttrSlashArgs, BridgeRpcError> {
+pub fn parse_setattr_slash_args(rest: &str) -> Result<SetAttrSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let [item_tok, attr_tok, val_tok] = token_strs.as_slice() else {
@@ -1700,7 +1700,7 @@ pub(crate) fn parse_setattr_slash_args(rest: &str) -> Result<SetAttrSlashArgs, B
 
 /// Syntax-level arguments parsed for `/spawnwreck [me|<char_id>] <typeID> [count]` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpawnWreckSlashArgs {
+pub enum SpawnWreckSlashArgs {
     Caller {
         source_type_id: u32,
         count: usize,
@@ -1718,7 +1718,7 @@ pub(crate) enum SpawnWreckSlashArgs {
 
 /// Resolved arguments for `/spawnwreck` after checking whether an integer prefix matches a character (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedSpawnWreckSlashArgs {
+pub struct ResolvedSpawnWreckSlashArgs {
     pub target_char_id: i64,
     pub source_type_id: u32,
     pub count: usize,
@@ -1726,7 +1726,7 @@ pub(crate) struct ResolvedSpawnWreckSlashArgs {
 
 impl SpawnWreckSlashArgs {
     /// Resolves ambiguous two-integer invocations against known characters without mutating state.
-    pub(crate) fn resolve(
+    pub fn resolve(
         self,
         caller_cid: i64,
         is_known_char: impl FnOnce(i64) -> bool,
@@ -1789,7 +1789,7 @@ impl SpawnWreckSlashArgs {
 }
 
 /// Parses `/spawnwreck` arguments syntactically (`#1193`).
-pub(crate) fn parse_spawnwreck_slash_args(
+pub fn parse_spawnwreck_slash_args(
     rest: &str,
 ) -> Result<SpawnWreckSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
@@ -1866,7 +1866,7 @@ pub(crate) fn parse_spawnwreck_slash_args(
 
 /// Sub-action parsed for `/soak logi <count|status|stop>` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SoakLogiAction {
+pub enum SoakLogiAction {
     Status,
     Stop,
     Start { count: usize },
@@ -1874,12 +1874,12 @@ pub(crate) enum SoakLogiAction {
 
 /// Typed arguments parsed for `/soak` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SoakSlashArgs {
+pub enum SoakSlashArgs {
     Logi(SoakLogiAction),
 }
 
 /// Parses `/soak` arguments syntactically (`#1193`).
-pub(crate) fn parse_soak_slash_args(rest: &str) -> Result<SoakSlashArgs, BridgeRpcError> {
+pub fn parse_soak_slash_args(rest: &str) -> Result<SoakSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let arg = match token_strs.as_slice() {
@@ -1907,14 +1907,14 @@ pub(crate) fn parse_soak_slash_args(rest: &str) -> Result<SoakSlashArgs, BridgeR
 
 /// Typed arguments parsed for `/deadwarp [start|status|stop]` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeadwarpSlashArgs {
+pub enum DeadwarpSlashArgs {
     Start,
     Status,
     Stop,
 }
 
 /// Parses `/deadwarp` arguments syntactically (`#1193`).
-pub(crate) fn parse_deadwarp_slash_args(rest: &str) -> Result<DeadwarpSlashArgs, BridgeRpcError> {
+pub fn parse_deadwarp_slash_args(rest: &str) -> Result<DeadwarpSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
     let token_strs: Vec<&str> = tokens.iter().map(String::as_str).collect();
     match token_strs.as_slice() {
@@ -1928,10 +1928,10 @@ pub(crate) fn parse_deadwarp_slash_args(rest: &str) -> Result<DeadwarpSlashArgs,
 
 /// Typed zero-argument marker parsed for `/sysjunkclear` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SysJunkClearSlashArgs;
+pub struct SysJunkClearSlashArgs;
 
 /// Parses `/sysjunkclear` arguments, rejecting any extraneous tokens (`#1193`).
-pub(crate) fn parse_sysjunkclear_slash_args(
+pub fn parse_sysjunkclear_slash_args(
     rest: &str,
 ) -> Result<SysJunkClearSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
@@ -1944,10 +1944,10 @@ pub(crate) fn parse_sysjunkclear_slash_args(
 
 /// Typed marker parsed for `/backintime [me]` (`#1193`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BackInTimeSlashArgs;
+pub struct BackInTimeSlashArgs;
 
 /// Parses `/backintime` arguments, accepting empty arguments or `"me"` (`#1193`).
-pub(crate) fn parse_backintime_slash_args(
+pub fn parse_backintime_slash_args(
     rest: &str,
 ) -> Result<BackInTimeSlashArgs, BridgeRpcError> {
     let tokens = parse_slash_tokens(rest);
@@ -1984,12 +1984,16 @@ fn format_slash_help_for_invocation(reg: &SlashRegistry, role: u64, rest: &str) 
 /// `SlashRegistry` dispatch renders help from the active context's commands while leaving any
 /// custom test override handler untouched (and avoiding edits to forbidden `services/` files).
 fn is_builtin_help_entry(entry: &SlashCommandEntry) -> bool {
-    entry.name == "help"
-        && matches!(
-            (entry.handler, lookup_slash_entry("help").map(|b| b.handler)),
-            (SlashHandler::Sync(h), Some(SlashHandler::Sync(builtin_h)))
-                if std::ptr::fn_addr_eq(h, builtin_h)
-        )
+    if entry.name != "help" {
+        return false;
+    }
+    match lookup_slash_entry("help").map(|b| b.handler) {
+        Some(SlashHandler::Sync(builtin_h)) => {
+            matches!(entry.handler, SlashHandler::Sync(h) if std::ptr::fn_addr_eq(h, builtin_h))
+        }
+        None => entry.description == "List available slash commands or show usage for a command",
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2191,8 +2195,8 @@ pub async fn dispatch_slash_command_async(
     execute_prepared_slash_async(ctx, session, prepared).await
 }
 
-#[cfg(test)]
-pub(crate) fn parse_slash_invocation_preserving_trailing_ws(
+#[cfg(any(test, feature = "testkit"))]
+pub fn parse_slash_invocation_preserving_trailing_ws(
     cmd: &str,
 ) -> Option<SlashInvocation<'_>> {
     let trimmed_start = cmd.trim_start();
@@ -2211,8 +2215,8 @@ pub(crate) fn parse_slash_invocation_preserving_trailing_ws(
     })
 }
 
-#[cfg(test)]
-pub(crate) async fn dispatch_registered_for_test(
+#[cfg(any(test, feature = "testkit"))]
+pub async fn dispatch_registered_for_test(
     ctx: &crate::router::ServerContext,
     session: &mut eve_machonet::SessionState,
     inv: &SlashInvocation<'_>,

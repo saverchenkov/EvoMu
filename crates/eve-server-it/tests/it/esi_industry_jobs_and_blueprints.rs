@@ -252,7 +252,7 @@ async fn test_esi_live_corp_blueprints_and_char_corp_industry_jobs() {
         "feat:esi.corporation.blueprints",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     fund_pilots_via_gm_transfer(&ctx, &[(PILOT_1, 5_000_000_000.0), (PILOT_2, 100_000_000.0)]).await;

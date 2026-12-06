@@ -31,7 +31,7 @@ async fn test_sp7_unobserved_system_simulation_and_background_cluster_tick() {
     // parity: plan:SP-7, feat:lifecycle.world-unobserved-system-sim
     eve_testkit::attest(&["plan:SP-7", "feat:lifecycle.world-unobserved-system-sim"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let empty = HashMap::new();
     // Put pilot 90_000_001 in Amarr (30_002_187) at [90_000, 0, 0] with high shield HP
@@ -250,7 +250,7 @@ async fn test_sp7_restart_reloads_structures_wrecks_jetcans_mwd_bubbles_and_dron
     ]);
 
     let (ctx2, sys_id, structure_id, wreck_id, dropped_loot_ids, jetcan_id, mwd_item_id, depot_item_id, drone_item_id, drone_ball_id, disc_ship_id) = {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx);
         let empty = HashMap::new();
         let (mut sess, old_sys_id, ship_id) = setup_pilot_in_space(&ctx, 90_000_001).await;
@@ -637,7 +637,7 @@ async fn test_sp7_downtime_cleans_npc_wrecks_and_respawns_accepted_mission_waves
         "feat:lifecycle.mission-downtime-respawn",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let day_start = TEST_CLOCK_BASE_UNIX - (TEST_CLOCK_BASE_UNIX % 86_400);
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(
         day_start + 11 * 3_600 - 5,
@@ -768,7 +768,7 @@ async fn test_sqlite_restart_abandons_launched_engaged_drones_and_allows_reconne
     let _ = std::fs::remove_file(std::path::PathBuf::from(format!("{}-wal", db_path.display())));
     let _ = std::fs::remove_file(std::path::PathBuf::from(format!("{}-shm", db_path.display())));
 
-    let sde = ServerContext::new().sde;
+    let sde = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde;
     let empty = HashMap::new();
     let d1_item = 880_950_001i64;
     let d2_item = 880_950_002i64;
@@ -779,7 +779,7 @@ async fn test_sqlite_restart_abandons_launched_engaged_drones_and_allows_reconne
     let (sys_id, ship_id, d1_ball, d2_ball) = {
         let repo1 = Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("open_sqlite 1"));
         repo1.with_mut_snapshot(|snap| *snap = eve_db::WorldRepository::with_demo_seed().with_snapshot(|s| s.clone()));
-        let ctx1 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&repo1));
+        let ctx1 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&repo1)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         pin_clock(&ctx1);
         let (mut sess, sys_id, ship_id) = setup_pilot_in_space(&ctx1, 90_000_001).await;
         ctx1.db.with_mut_snapshot(|snap| {
@@ -854,7 +854,7 @@ async fn test_sqlite_restart_abandons_launched_engaged_drones_and_allows_reconne
 
     // Real SQLite server restart (`WorldRepository::open_sqlite` + `ServerContext::with_sde_and_repository`).
     let repo2 = Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-    let ctx2 = ServerContext::with_sde_and_repository(sde, Arc::clone(&repo2));
+    let ctx2 = ServerContext::with_sde_and_repository(sde, Arc::clone(&repo2)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx2);
 
     assert!(eve_server::services::drone_test_helpers::active_drone(&ctx2, 880_950_097).is_none());

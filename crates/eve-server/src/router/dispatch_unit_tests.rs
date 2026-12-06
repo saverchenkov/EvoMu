@@ -76,17 +76,12 @@ async fn dispatch_rpc_feature_flags_role_gates_and_time_control() {
         flags.enable_quasar_gateway = true;
     }
 
-    // 2. GM & QA role gates
+    // 2. QA & GM role gates (social slash.SlashCmd & publicQaToolsServer.SlashCmd moved to `eve-server-social`)
     sess.role = 0;
-    let gm_err = ctx
-        .dispatch_rpc(&mut sess, "slash", None, "SlashCmd", &[PyRep::String("/healself".into())], &kw, None)
-        .await
-        .unwrap_err();
-    assert_eq!(gm_err.code, "InsufficientRole");
 
     // `publicQaToolsServer.CanGiveItemForMultifit` is a capability query called by V24 Multifit
     // for all authenticated player sessions (`role = 0` -> `false`, GM/QA -> `true`), while
-    // `MoveMeTo` and `SlashCmd` remain gated behind `InsufficientRole`.
+    // `MoveMeTo` remains gated behind `InsufficientRole`.
     let can_give_player = ctx
         .dispatch_rpc(&mut sess, "publicQaToolsServer", None, "CanGiveItemForMultifit", &[], &kw, None)
         .await
@@ -98,12 +93,6 @@ async fn dispatch_rpc_feature_flags_role_gates_and_time_control() {
         .await
         .unwrap_err();
     assert_eq!(move_err.code, "InsufficientRole");
-
-    let qa_slash_err = ctx
-        .dispatch_rpc(&mut sess, "publicQaToolsServer", None, "SlashCmd", &[PyRep::String("/heal".into())], &kw, None)
-        .await
-        .unwrap_err();
-    assert_eq!(qa_slash_err.code, "InsufficientRole");
 
     // Verify authenticated session without character selection fails cleanly with CharacterNotSelected
     let mut no_char_sess = SessionState::new(94_002);
@@ -221,13 +210,13 @@ async fn macho_resolve_bind_object_and_session_revocation() {
     let bind_tuple_piggy = ctx
         .dispatch_rpc(
             &mut sess,
-            "skillMgr2",
+            "invbroker",
             None,
             "MachoBindObject",
             &[
-                PyRep::Tuple(vec![PyRep::Integer(90_000_001)]),
+                PyRep::Tuple(vec![PyRep::Integer(60_003_760), PyRep::Integer(15)]),
                 PyRep::Tuple(vec![
-                    PyRep::String("GetSkills".into()),
+                    PyRep::String("GetSelfInvItem".into()),
                     PyRep::Tuple(Vec::new()),
                     PyRep::Dict(Vec::new()),
                 ]),
@@ -236,10 +225,11 @@ async fn macho_resolve_bind_object_and_session_revocation() {
             Some("machoNet:26000"),
         )
         .await
-        .expect("MachoBindObject with piggybacked GetSkills");
+        .expect("MachoBindObject with piggybacked GetSelfInvItem");
     if let PyRep::Tuple(parts) = bind_tuple_piggy {
         assert_eq!(parts.len(), 2);
-        assert!(matches!(parts[1], PyRep::Dict(_)));
+        assert!(matches!(parts[0], PyRep::SubStruct(_)));
+        assert_ne!(parts[1], PyRep::None);
     } else {
         panic!("expected 2-tuple");
     }
@@ -354,8 +344,9 @@ async fn dispatch_rpc_downtime_exemptions_public_gateway_and_role_gate_matrix() 
         assert_eq!(err_unimpl_quasar.code, "UnimplementedRPC");
     }
 
-    // 2. Role gate matrix driven by RpcCallerClass on compiled RpcRegistry entries;
+    // 2. Role gate matrix driven by RpcCallerClass on compiled core RpcRegistry entries;
     //    unregistered names fall through to UnimplementedRPC for logged-in players.
+    //    (social warRegistry / charUnboundMgr / slash moved to `eve-server-social`).
     sess.role = service_roles::ROLE_PLAYER;
     for (svc, method) in [
         ("keeper", "GetLevelEditor"),
@@ -366,8 +357,6 @@ async fn dispatch_rpc_downtime_exemptions_public_gateway_and_role_gate_matrix() 
         ("raffleMgr", "QA_SeedRaffles"),
         ("userSvc", "CreateRedeemTokenQA"),
         ("serviceGatewayMgr", "qa_enable_hijack_mode"),
-        ("warRegistry", "GMJoinDefender"),
-        ("charUnboundMgr", "GetQAStarterSystemIDs"),
     ] {
         let err = ctx
             .dispatch_rpc(&mut sess, svc, None, method, &[], &kw, None)
@@ -392,43 +381,8 @@ async fn dispatch_rpc_downtime_exemptions_public_gateway_and_role_gate_matrix() 
         assert_eq!(err.code, "UnimplementedRPC", "expected UnimplementedRPC on unregistered {svc}.{method}");
     }
 
-    // `slash.SlashCmd("/")` is allowed past role gate even for ROLE_PLAYER
-    if let Err(err) = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String(" / ".into())],
-            &kw,
-            None,
-        )
-        .await
-    {
-        assert_ne!(err.code, "InsufficientRole");
-    }
-
-    // `ROLE_QA` satisfies `dispatch`'s `slash_subrole` and `RpcCallerClass::Qa` gates
-    // while still failing GM-only (`Gm`) and `SeniorGm` entries.
+    // `ROLE_QA` satisfies `RpcCallerClass::Qa` gates while failing GM-only (`Gm`) entries.
     sess.role = service_roles::ROLE_QA;
-    if let Err(err) = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/help".into())],
-            &kw,
-            None,
-        )
-        .await
-    {
-        assert!(
-            !err.message.contains("V24.01 GM/Admin service role bitmask"),
-            "ROLE_QA must pass central dispatch.rs slash gate, got: {}",
-            err.message
-        );
-    }
     let qa_hijack = ctx
         .dispatch_rpc(
             &mut sess,
@@ -693,6 +647,8 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
         });
     wal_corp.ceo_id = 90_000_001;
     wal_corp.members.insert(90_000_001);
+    wal_corp.set_division_balance(1, eve_db::IskCents::from_isk(100_000));
+    let initial_bal = wal_ch.balance;
     let wal_acct = ctx.db.with_snapshot(|snap| {
         snap.accounts
             .iter()
@@ -729,10 +685,14 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
     let wal_err = wal_ctx
         .dispatch_rpc(
             &mut wal_sess,
-            "corpRegistry",
+            "account",
             None,
-            "SetCorpWelcomeMail",
-            &[PyRep::String("hello wal".into())],
+            "GiveCashFromCorpAccount",
+            &[
+                PyRep::Integer(90_000_001),
+                PyRep::Real(500.0),
+                PyRep::Integer(1000),
+            ],
             &kw,
             None,
         )
@@ -744,9 +704,9 @@ async fn dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered() {
         "unexpected error code on failed SQLite dispatch: {:?}",
         wal_err
     );
-    assert!(!wal_ctx
+    assert!(wal_ctx
         .db
-        .with_snapshot(|s| s.corp_governance.contains_key(&wal_corp_id)));
+        .with_snapshot(|s| s.characters[&90_000_001].balance == initial_bal && s.wallet_journal.is_empty()));
     assert_eq!(wal_ctx.pending_notifications.read().unwrap()[&90_000_001].len(), 1);
     assert!(wal_ctx.has_scanned_signature(90_000_001, 30_000_142, 777));
     drop(wal_ctx);
@@ -1008,22 +968,8 @@ async fn maybe_emit_login_sim_clock_rebase_stays_client_anchored_across_advancet
 
     // 2. Dilated/anchored system after `/advancetime` emits DoSimClockRebase anchored to client
     //    wallclock (within seconds of now_machonet_wallclock_filetime_ticks), never +12.95 days.
-    let mut gm_sess = SessionState::new(9_101);
-    gm_sess.user_id = Some(user_id);
-    gm_sess.character_id = Some(char_id);
-    gm_sess.solar_system_id = Some(sys_id);
-    gm_sess.role = service_roles::ROLE_GM_MASK;
-    ctx.dispatch_rpc(
-        &mut gm_sess,
-        "slash",
-        None,
-        "SlashCmd",
-        &[PyRep::String("/tidi 0.50".into())],
-        &HashMap::new(),
-        None,
-    )
-    .await
-    .expect("/tidi 0.50");
+    //    (slash.SlashCmd "/tidi 0.50" coverage also lives in `eve-server-social`.)
+    ctx.anchor_system_sim_clock_with_offset_ms(sys_id, 0, 0.50);
     let _ = ctx.drain_notifications_for_char(char_id);
     ctx.advance_secs(10); // 10s real/rebased wall advance => sim clock ~5s behind wallclock
     let _ = ctx.drain_notifications_for_char(char_id);
@@ -1053,7 +999,7 @@ async fn maybe_emit_login_sim_clock_rebase_stays_client_anchored_across_advancet
 }
 
 #[tokio::test]
-async fn ship_macho_bind_dirt_timestamp_grace_survives_undock_and_slash_moveme_while_blocking_mutations()
+async fn ship_macho_bind_dirt_timestamp_grace_survives_undock_while_blocking_mutations()
 {
     use eve_db::{InventoryFlag, InventoryItemRecord, VirtualServerClock, WorldRepository};
     use std::sync::OnceLock;
@@ -1410,272 +1356,12 @@ async fn ship_macho_bind_dirt_timestamp_grace_survives_undock_and_slash_moveme_w
         .code,
         "InvalidBoundObject"
     );
-
-    // Part B (#1152 / #1153): `/moveme 30000144` from both home station and non-home station
-    // authorizes stale GetDirtTimestamp via transition grace while still denying Board.
-    for (dock_st, dock_sys) in [(st_id, sys_id), (other_st.station_id, other_st.solar_system_id)] {
-        ctx.db.with_mut_snapshot(|snap| {
-            if let Some(ch) = snap.characters.get_mut(&char_id) {
-                ch.solar_system_id = dock_sys;
-                ch.station_id = Some(dock_st);
-                ch.structure_id = None;
-            }
-            if let Some(ship) = snap.items.get_mut(&ship_1) {
-                ship.location_id = dock_st;
-            }
-        });
-        sess.solar_system_id = Some(dock_sys);
-        sess.station_id = Some(dock_st);
-        sess.structure_id = None;
-        ctx.invalidate_bound_objects_for_session_transition(
-            char_id,
-            dock_sys,
-            Some(dock_st),
-            "dock",
-        );
-
-        ctx.dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/moveme 30000144".into())],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("/moveme 30000144");
-        assert_eq!(sess.solar_system_id, Some(30_000_144));
-        assert!(sess.station_id.is_none());
-
-        let moveme_dirt = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "ship",
-                None,
-                "MachoBindObject",
-                &[
-                    PyRep::Tuple(vec![PyRep::Integer(dock_st), PyRep::Integer(15)]),
-                    PyRep::Tuple(vec![
-                        PyRep::String("GetDirtTimestamp".into()),
-                        PyRep::Tuple(vec![PyRep::Integer(ship_1)]),
-                        PyRep::Dict(Vec::new()),
-                    ]),
-                ],
-                &kw,
-                Some("machoNet:26000"),
-            )
-            .await
-            .expect("MachoBindObject(departed_dock) + GetDirtTimestamp immediately after /moveme");
-        let PyRep::Tuple(items) = moveme_dirt else {
-            panic!("expected (oid_rep, dirt_ts) tuple");
-        };
-        assert!(items[1].as_i64().is_some());
-
-        let moveme_board_err = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "ship",
-                None,
-                "MachoBindObject",
-                &[
-                    PyRep::Tuple(vec![PyRep::Integer(dock_st), PyRep::Integer(15)]),
-                    PyRep::Tuple(vec![
-                        PyRep::String("Board".into()),
-                        PyRep::Tuple(vec![PyRep::Integer(ship_2)]),
-                        PyRep::Dict(Vec::new()),
-                    ]),
-                ],
-                &kw,
-                Some("machoNet:26000"),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(moveme_board_err.code, "BindAuthorizationDenied");
-    }
-
-    // Part C (#1163): `/moveme 30000142` while docked in an Upwell structure (`station_id = None`,
-    // `structure_id = Some(struct_id)`) records departed-dock grace for stale `GetDirtTimestamp`
-    // and pre-bound `invbroker.GetSelfInvItem`, clears `structure_id` + ship `flag`, and blocks `Board`/`List`.
-    let struct_id = 1_001_896_944_936_i64;
-    let struct_sys = 30_000_144_u32;
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.structures.insert(
-            struct_id,
-            eve_db::UpwellStructureRecord {
-                structure_id: struct_id,
-                type_id: 35_832,
-                owner_corp_id: 98_000_001,
-                solar_system_id: struct_sys,
-                name: "1DQ1-A Keepstar".into(),
-                position: [12_000_000.0, 0.0, 0.0],
-                state: "ShieldVulnerable".into(),
-                quantum_core_installed: true,
-                fuel_blocks: 100,
-                shield_hp: 1.0,
-                armor_hp: 1.0,
-                hull_hp: 1.0,
-                reinforced_until_unix: 0,
-                last_damage_tick: 0,
-                last_damage_unix: 0,
-                self_destruct_at_unix: None,
-            },
-        );
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.solar_system_id = struct_sys;
-            ch.station_id = None;
-            ch.structure_id = Some(struct_id);
-            ch.active_ship_id = ship_1;
-        }
-        for id in [ship_1, ship_2] {
-            if let Some(ship) = snap.items.get_mut(&id) {
-                ship.location_id = struct_id;
-                ship.flag = InventoryFlag::Hangar;
-            }
-        }
-    });
-    sess.solar_system_id = Some(struct_sys);
-    sess.station_id = None;
-    sess.structure_id = Some(struct_id);
-    sess.ship_id = Some(ship_1);
-    ctx.invalidate_bound_objects_for_session_transition(
-        char_id,
-        struct_sys,
-        Some(struct_id),
-        "dock",
-    );
-
-    let pre_struct_inv_rep = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "invbroker",
-            None,
-            "MachoBindObject",
-            &[PyRep::Integer(struct_id), PyRep::None],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("bind structure invbroker while docked");
-    let PyRep::Tuple(inv_bind_items) = pre_struct_inv_rep else {
-        panic!("expected (oid_rep, res) tuple from invbroker.MachoBindObject");
-    };
-    let pre_struct_inv_bid = unwrap_bound_id(&inv_bind_items[0]);
-
-    ctx.dispatch_rpc(
-        &mut sess,
-        "slash",
-        None,
-        "SlashCmd",
-        &[PyRep::String("/moveme 30000142".into())],
-        &kw,
-        Some("machoNet:26000"),
-    )
-    .await
-    .expect("/moveme 30000142 from docked Upwell structure");
-    assert_eq!(sess.solar_system_id, Some(30_000_142));
-    assert!(sess.station_id.is_none());
-    assert!(sess.structure_id.is_none());
-    assert_eq!(
-        ctx.verify_bound_object(&sess, pre_struct_inv_bid)
-            .unwrap_err()
-            .code,
-        "InvalidBoundObject"
-    );
-
-    assert!(
-        ctx.dispatch_rpc(
-            &mut sess,
-            "machoNet",
-            Some(pre_struct_inv_bid),
-            "GetSelfInvItem",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .is_ok(),
-        "pre-bound structure GetSelfInvItem() must succeed within 30s grace"
-    );
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut sess,
-            "machoNet",
-            Some(pre_struct_inv_bid),
-            "List",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .unwrap_err()
-        .code,
-        "InvalidBoundObject"
-    );
-
-    let struct_moveme_dirt = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "ship",
-            None,
-            "MachoBindObject",
-            &[
-                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(65)]),
-                PyRep::Tuple(vec![
-                    PyRep::String("GetDirtTimestamp".into()),
-                    PyRep::Tuple(vec![PyRep::Integer(ship_1)]),
-                    PyRep::Dict(Vec::new()),
-                ]),
-            ],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("MachoBindObject(departed_structure) + GetDirtTimestamp immediately after /moveme");
-    let PyRep::Tuple(items) = struct_moveme_dirt else {
-        panic!("expected (oid_rep, dirt_ts) tuple");
-    };
-    assert!(items[1].as_i64().is_some());
-
-    let struct_moveme_board_err = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "ship",
-            None,
-            "MachoBindObject",
-            &[
-                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(65)]),
-                PyRep::Tuple(vec![
-                    PyRep::String("Board".into()),
-                    PyRep::Tuple(vec![PyRep::Integer(ship_2)]),
-                    PyRep::Dict(Vec::new()),
-                ]),
-            ],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(struct_moveme_board_err.code, "BindAuthorizationDenied");
-
-    assert!(
-        !ctx.bound_objects
-            .read()
-            .unwrap()
-            .values()
-            .any(|e| {
-                e.service == "ship"
-                    && (e.object_id == st_id
-                        || e.object_id == other_st.station_id
-                        || e.object_id == struct_id)
-            }),
-        "station-scoped or structure-scoped ship bindings must never linger in active bound_objects after transitions"
-    );
+    // Part B/C (`/moveme` grace checks) moved to `eve-server-social` (`social_router_dispatch_tests`).
 }
 
 #[tokio::test]
 async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
-    use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, TourneyMatch, TourneyPilot, WarRecord};
+    use eve_db::{InventoryFlag, InventoryItemRecord, TourneyMatch, TourneyPilot};
 
     let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
     let kw = HashMap::new();
@@ -1685,17 +1371,14 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
     let before_preauth = ctx.db.snapshot_tables();
     let mut unauth_sess = SessionState::new(94_500);
     for (svc, method, args) in [
-        ("charUnboundMgr", "GetNumCharacters", vec![]),
         ("config", "GetMap", vec![PyRep::Integer(30_000_142)]),
         ("stationSvc", "GetStation", vec![PyRep::Integer(60_003_760)]),
         ("wormholeMgr", "GetWormholePolarization", vec![PyRep::Integer(30_000_142)]),
         ("timeControl", "AdvanceClock", vec![PyRep::Integer(1)]),
         ("publicQaToolsServer", "CanGiveItemForMultifit", vec![]),
         ("publicQaToolsServer", "MoveMeTo", vec![]),
-        ("slash", "SlashCmd", vec![PyRep::String("/moveme".into())]),
         ("invbroker", "MachoResolveObject", vec![]),
         ("keeper", "MachoBindObject", vec![PyRep::Integer(30_000_142), PyRep::None]),
-        ("warRegistry", "GetWars", vec![]),
         ("machoNet", "GetConnectedClusterMode", vec![]),
         ("machoNet", "GetConnectedClusterName", vec![]),
         ("machoNet", "GetConnectionProperties", vec![]),
@@ -1732,18 +1415,7 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
         }
     }
 
-    // 2. GM / QA camelCase role gates reject player roles and ROLE_QA without state mutation,
-    //    allowing ROLE_GMH, ROLE_GML, and ROLE_ADMIN.
-    eve_testkit::legal_fixture::seed_legal_corp_member(
-        &ctx.db,
-        90_000_001,
-        98_000_001,
-        "Dispatch Test Corp",
-        "DTCP",
-        true,
-        u64::MAX,
-        None,
-    );
+    // 2. QA/GM role gates on core `eve-server` services (warRegistry & charUnboundMgr moved to `eve-server-social`)
     let mut sess = SessionState::new(94_501);
     sess.user_id = Some(1);
     sess.character_id = Some(90_000_001);
@@ -1753,14 +1425,9 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
     for bad_role in [0u64, service_roles::ROLE_PLAYER_DEFAULT, service_roles::ROLE_QA] {
         sess.role = bad_role;
         for (svc, method) in [
-            ("warRegistry", "GMActivateDefender"),
-            ("warRegistry", "GMDeactivateDefender"),
-            ("warRegistry", "GMExtendAllyContract"),
-            ("warRegistry", "GMJoinDefender"),
-            ("warRegistry", "GMSetDeclareTime"),
-            ("warRegistry", "GMSetWarFinishTime"),
-            ("charUnboundMgr", "ToggleValidation"),
-            ("charUnboundMgr", "GetQAStarterSystemIDs"),
+            ("keeper", "GetLevelEditor"),
+            ("dungeon", "DEGetDungeons"),
+            ("timeControl", "AdvanceClock"),
         ] {
             let err = ctx
                 .dispatch_rpc(&mut sess, svc, None, method, &[], &kw, None)
@@ -1771,110 +1438,8 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
     }
     assert_eq!(ctx.db.snapshot_tables(), before_gm);
 
-    let gm_war_id = 700_910_099_i64;
-    let gm_ally_corp = 98_999_001_i64;
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.corporations.insert(
-            gm_ally_corp,
-            {
-                let mut c = CorporationRecord::default();
-                c.corporation_id = gm_ally_corp;
-                c.name = "GM Test Ally".into();
-                c.ticker = "GMA".into();
-                c.ceo_id = 90_999_001;
-                c
-            },
-        );
-        snap.wars.insert(
-            gm_war_id,
-            WarRecord {
-                war_id: gm_war_id,
-                aggressor_corp_id: 98_000_001,
-                defender_corp_id: 98_000_002,
-                mutual: false,
-                started_unix: 100,
-                active: true,
-            },
-        );
-    });
-    for ok_role in [
-        service_roles::ROLE_GMH,
-        service_roles::ROLE_GML,
-        service_roles::ROLE_GMS,
-        service_roles::ROLE_ADMIN,
-    ] {
-        sess.role = ok_role;
-        let now_u = ctx.now_unix();
-        let unix_to_ft = |u: u64| (u as i64 + 11_644_473_600) * 10_000_000;
-        let ft_ally_exp = unix_to_ft(now_u + 86_400);
-        let ft_declare = unix_to_ft(now_u.saturating_sub(1_000));
-        let ft_finish = unix_to_ft(now_u + 14_400);
-        for (method, gm_args) in [
-            ("GMJoinDefender", vec![PyRep::Integer(gm_war_id), PyRep::Integer(gm_ally_corp)]),
-            (
-                "GMExtendAllyContract",
-                vec![
-                    PyRep::Integer(gm_war_id),
-                    PyRep::Integer(gm_ally_corp),
-                    PyRep::Integer(ft_ally_exp),
-                ],
-            ),
-            ("GMActivateDefender", vec![PyRep::Integer(gm_war_id), PyRep::Integer(gm_ally_corp)]),
-            ("GMDeactivateDefender", vec![PyRep::Integer(gm_war_id), PyRep::Integer(gm_ally_corp)]),
-            (
-                "GMSetDeclareTime",
-                vec![
-                    PyRep::Integer(gm_war_id),
-                    PyRep::Integer(ft_declare),
-                ],
-            ),
-            (
-                "GMSetWarFinishTime",
-                vec![
-                    PyRep::Integer(gm_war_id),
-                    PyRep::Integer(ft_finish),
-                ],
-            ),
-        ] {
-            assert_eq!(
-                ctx.dispatch_rpc(&mut sess, "warRegistry", None, method, &gm_args, &kw, None)
-                    .await
-                    .expect("GM warRegistry call"),
-                PyRep::Bool(true)
-            );
-        }
-        assert!(matches!(
-            ctx.dispatch_rpc(
-                &mut sess,
-                "charUnboundMgr",
-                None,
-                "GetQAStarterSystemIDs",
-                &[],
-                &kw,
-                None
-            )
-            .await
-            .expect("GM GetQAStarterSystemIDs"),
-            PyRep::List(_)
-        ));
-        assert!(matches!(
-            ctx.dispatch_rpc(
-                &mut sess,
-                "charUnboundMgr",
-                None,
-                "ToggleValidation",
-                &[],
-                &kw,
-                None
-            )
-            .await
-            .expect("GM ToggleValidation"),
-            PyRep::Bool(_)
-        ));
-    }
-
-    // 3. MachoResolveObject & MachoBindObject scoping on keeper, tourneyMgr, planetMgr,
-    //    agentMgr, officeManager, warStatisticMgr, and invbroker.
+    // 3. MachoResolveObject & MachoBindObject scoping on core keeper, tourneyMgr, planetMgr,
+    //    agentMgr, and invbroker (social warStatisticMgr / officeManager moved to `eve-server-social`).
     let valid_dungeon_id = ctx
         .sde
         .dungeons
@@ -1894,8 +1459,6 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
         .get(&30_000_144)
         .and_then(|s| s.planet_ids.first().copied())
         .unwrap_or(40_999_999);
-    let war_own_id = 700_910_001_i64;
-    let war_foreign_id = 700_910_002_i64;
     let tourney_match_id = 800_910_001_i64;
     let other_char_item_id = 880_910_001_i64;
     let rank_char_id = 90_000_777_i64;
@@ -1908,54 +1471,6 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
         rank_ch.structure_id = None;
         rank_ch.solar_system_id = 30_000_142;
         snap.characters.insert(rank_char_id, rank_ch);
-        if let Some(corp) = snap.corporations.get_mut(&98_000_001) {
-            corp.members.insert(rank_char_id);
-            corp.member_roles.insert(rank_char_id, 0);
-        }
-        snap.corporations.insert(
-            98_888_111,
-            {
-                let mut c = CorporationRecord::default();
-                c.corporation_id = 98_888_111;
-                c.name = "Other Corp A".into();
-                c.ticker = "OCA".into();
-                c.ceo_id = 90_999_111;
-                c
-            },
-        );
-        snap.corporations.insert(
-            98_888_222,
-            {
-                let mut c = CorporationRecord::default();
-                c.corporation_id = 98_888_222;
-                c.name = "Other Corp B".into();
-                c.ticker = "OCB".into();
-                c.ceo_id = 90_999_222;
-                c
-            },
-        );
-        snap.wars.insert(
-            war_own_id,
-            WarRecord {
-                war_id: war_own_id,
-                aggressor_corp_id: 98_000_001,
-                defender_corp_id: 98_888_111,
-                mutual: false,
-                started_unix: 10,
-                active: true,
-            },
-        );
-        snap.wars.insert(
-            war_foreign_id,
-            WarRecord {
-                war_id: war_foreign_id,
-                aggressor_corp_id: 98_888_111,
-                defender_corp_id: 98_888_222,
-                mutual: false,
-                started_unix: 10,
-                active: true,
-            },
-        );
         let mut m = TourneyMatch::new(tourney_match_id, 77, 30_000_144, 100, 600, 120, 1);
         m.red_players.push(TourneyPilot {
             character_id: 90_000_001,
@@ -2095,8 +1610,6 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
         ("keeper", 1),
         ("agentMgr", 999_999_999),
         ("tourneyMgr", tourney_match_id), // rank_char_id is not participant
-        ("warStatisticMgr", war_foreign_id),
-        ("officeManager", 98_888_111), // cross-corp officeManager bind denied
     ];
     for (svc, oid) in denied_binds {
         assert_eq!(
@@ -2133,47 +1646,10 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
     );
     assert!(ctx.bound_objects.read().unwrap().is_empty());
 
-    // Positive authorized binds
     assert!(ctx
         .dispatch_rpc(
             &mut sess,
-            "warStatisticMgr",
-            None,
-            "MachoBindObject",
-            &[PyRep::Integer(war_own_id), PyRep::None],
-            &kw,
-            None
-        )
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(
-            &mut sess,
-            "officeManager",
-            None,
-            "MachoBindObject",
-            &[PyRep::Integer(98_000_001), PyRep::None],
-            &kw,
-            None
-        )
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(
-            &mut rank_sess,
-            "officeManager",
-            None,
-            "MachoBindObject",
-            &[PyRep::Integer(98_000_001), PyRep::None],
-            &kw,
-            None
-        )
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(
-            &mut rank_sess,
-            "officeManager",
+            "invbroker",
             None,
             "MachoBindObject",
             &[PyRep::Integer(60_003_760), PyRep::None],
@@ -2182,30 +1658,6 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
         )
         .await
         .is_ok());
-    let mut undocked_rank_sess = rank_sess.clone();
-    undocked_rank_sess.station_id = None;
-    undocked_rank_sess.structure_id = None;
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&rank_char_id) {
-            ch.station_id = None;
-            ch.structure_id = None;
-        }
-    });
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut undocked_rank_sess,
-            "officeManager",
-            None,
-            "MachoBindObject",
-            &[PyRep::Integer(98_000_001), PyRep::None],
-            &kw,
-            None
-        )
-        .await
-        .unwrap_err()
-        .code,
-        "BindAuthorizationDenied"
-    );
 }
 
 #[tokio::test]
@@ -2490,7 +1942,7 @@ async fn dispatch_caller_class_character_account_and_gm_gates_run_before_handler
     prod_no_char.user_id = Some(1);
     prod_no_char.role = service_roles::ROLE_PLAYER_DEFAULT;
     for (svc, method) in [
-        ("skillMgr2", "GetSkills"),
+        ("insuranceSvc", "GetContracts"),
         ("lookupSvc", "LookupCharacters"),
         ("userSvc", "CastUpvote"),
         ("publicGatewaySvc", "PublishEvent"),
@@ -2504,7 +1956,6 @@ async fn dispatch_caller_class_character_account_and_gm_gates_run_before_handler
 
     let mut prod_unauth = SessionState::new(94_905);
     for (svc, method, args) in [
-        ("charUnboundMgr", "GetCharactersToSelect", vec![]),
         ("userSvc", "GetUserName", vec![]),
         ("config", "GetMap", vec![PyRep::Integer(30_000_142)]),
         ("petitioner", "MayPetition", vec![]),

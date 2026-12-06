@@ -45,7 +45,6 @@ pub(super) const CODE_SHIP_IN_WARP: &str = "ShipInWarp";
 pub(super) const CODE_MODULE_NOT_FOUND: &str = "ModuleNotFound";
 pub(super) const CODE_INSUFFICIENT_ROLE: &str = "InsufficientRole";
 pub(super) const CODE_GM_ROLE_REQUIRED: &str = "GMRoleRequired";
-pub(super) const CODE_FITTING_VALIDATION_FAILED: &str = "FittingValidationFailed";
 const CODE_INSUFFICIENT_ROLES: &str = "InsufficientRoles";
 
 const MIGRATED_LIVE_ERROR_FILES: &[&str] = &[
@@ -1085,12 +1084,22 @@ pub(super) fn ensure_nullsec_system(sde: &mut Arc<SdeRegistry>) -> u32 {
 
 #[test]
 fn live_client_error_services_have_zero_raw_amended_sites() {
-    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest_dir.join("src");
+    let social_src_dir = manifest_dir
+        .parent()
+        .expect("crates dir")
+        .join("eve-server-social/src");
     assert_eq!(MIGRATED_LIVE_ERROR_FILES.len(), 24);
 
     let mut violations = Vec::new();
     for rel_file in MIGRATED_LIVE_ERROR_FILES {
-        let path = src_dir.join(rel_file);
+        let primary = src_dir.join(rel_file);
+        let path = if primary.is_file() {
+            primary
+        } else {
+            social_src_dir.join(rel_file)
+        };
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         violations.extend(collect_raw_amended_sites_in_production_src(rel_file, &src));
@@ -2308,36 +2317,6 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         );
     }
 
-    // 2. social_corp_fleet: GMRoleRequired (routed through dispatch_rpc; zero social module import)
-    let ally_err = ctx
-        .dispatch_rpc(
-            &mut session,
-            "allianceRegistry",
-            None,
-            "GMForceAcceptApplication",
-            &[PyRep::Integer(corp_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("non-GM GMForceAcceptApplication must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "allianceRegistry",
-        "GMForceAcceptApplication",
-        Some(char_id),
-        &ally_err,
-        CODE_GM_ROLE_REQUIRED,
-        UserErrorKey::InsufficientRoles,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::InsufficientRole {
-            required_role_mask: service_roles::ROLE_GM_MASK,
-            actual_role_mask: session.role,
-            action: "GMForceAcceptApplication".into(),
-        }
-    );
-
     // 3. sov_services: GMRoleRequired
     let clone_err = services::sov_services::handle_reset_last_clone_jump_time(&ctx, &session)
         .expect_err("non-GM ResetLastCloneJumpTime must fail");
@@ -2405,39 +2384,6 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
             required_role_mask: ServerContext::ROLE_GM_CANONICAL_MASK,
             actual_role_mask: session.role,
             action: "cluster_admin".into(),
-        }
-    );
-
-    let npe_err = ctx
-        .dispatch_rpc(
-            &mut session,
-            "node_graph",
-            None,
-            "process_client_graph_message",
-            &[
-                PyRep::Integer(473),
-                PyRep::Integer(0),
-                PyRep::String("complete_air_npe".into()),
-            ],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("non-GM AIR NPE control message must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "node_graph",
-        "process_client_graph_message",
-        Some(char_id),
-        &npe_err,
-        CODE_INSUFFICIENT_ROLE,
-        UserErrorKey::InsufficientRoles,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::InsufficientRole {
-            required_role_mask: service_roles::ROLE_GM_MASK,
-            actual_role_mask: session.role,
-            action: "air_npe_control_graph".into(),
         }
     );
 

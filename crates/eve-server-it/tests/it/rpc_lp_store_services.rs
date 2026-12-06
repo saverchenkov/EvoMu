@@ -61,7 +61,7 @@ async fn setup_pilot_session(ctx: &ServerContext) -> SessionState {
 
 #[tokio::test]
 async fn test_lp_store_offers_and_purchases() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 
@@ -410,7 +410,7 @@ async fn test_lp_wallet_balances_and_transfers() {
     // parity: rpc:LPSvc.TransferLPFromMyWalletToOtherCorp
     // parity: rpc:LPSvc.TransferLPFromMyCorpWalletToOtherCorp
     // parity: rpc:LPSvc.ExchangeConcordLP
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 
@@ -768,7 +768,7 @@ async fn spawn_test_ship(
 async fn test_lp_store_mgr_gameplay() {
     // Exercises LPStoreMgr offer lookup, LP/ISK deduction, and required item trade-in.
     // Tests authentic LP/ISK deduction, required item trade-in consumption, and hangar delivery mechanics.
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -1011,7 +1011,7 @@ async fn test_lp_store_mgr_gameplay() {
 #[tokio::test]
 async fn test_standing_mgr_npc_npc_standings() {
     // Inter-faction NPC standings sourced from Crucible 1.6 `repStandings.sql.gz` (plus V24 Triglavian/EDENCOM 500_026/500_027 -10.0).
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(4322);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -1057,7 +1057,7 @@ async fn test_standing_mgr_npc_npc_standings() {
 async fn test_shipcaster_and_starter_travel() {
     // Exercises starter and interstellar shipcaster jump validation and ball transfer.
     // Tests CanCharacterJump weapons timer and capital ship restrictions, proximity check, and ball transfer.
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = SessionState::new(4323);
@@ -1515,7 +1515,7 @@ async fn test_lp_store_offers_browsing_and_station_corp_resolution() {
         "rpc:LPStoreMgr.GetAvailableOffersFromCorp",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Negative path 1: unauthenticated session rejected
@@ -1661,7 +1661,7 @@ async fn test_lp_store_character_purchase_costs_standings_and_cargo_consumption(
         "feat:lp.lp-store-buy",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let ship_id = 95_000_002;
@@ -1911,7 +1911,7 @@ async fn test_lp_store_corporation_purchase_and_delivery() {
     // parity: rpc:LPStoreMgr.TakeOfferForCorporation
     eve_testkit::attest(&["rpc:LPStoreMgr.TakeOfferForCorporation"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let ship_id = 95_000_003;

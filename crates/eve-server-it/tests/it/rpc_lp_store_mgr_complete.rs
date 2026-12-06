@@ -86,7 +86,7 @@ async fn test_lp_store_mgr_get_available_offers() {
         "rpc:LPStoreMgr.GetAvailableOffersFromCorp",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Negative 1: unauthenticated session rejected
@@ -226,7 +226,7 @@ async fn test_lp_store_mgr_take_offer_for_character() {
         "feat:lp.lp-store-buy",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_docked_session(&ctx).await;
 
@@ -455,7 +455,7 @@ async fn test_lp_store_mgr_take_offer_notifications_character_and_corporation() 
         "rpc:LPStoreMgr.TakeOfferForCorporation",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_docked_session(&ctx).await;
 
@@ -701,7 +701,7 @@ async fn test_lp_store_mgr_take_offer_for_corporation() {
     // parity: rpc:LPStoreMgr.TakeOfferForCorporation
     eve_testkit::attest(&["rpc:LPStoreMgr.TakeOfferForCorporation"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_docked_session(&ctx).await;
 

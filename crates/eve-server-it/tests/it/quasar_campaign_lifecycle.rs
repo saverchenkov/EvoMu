@@ -437,7 +437,7 @@ async fn test_campaign_version_ticking_and_expiry_lifecycle() {
         "quasar:eveProto/generated/eve_public/campaign/objective/api/requests_pb2.pyj",
         "quasar:eveProto/generated/eve_public/campaign/track/api/requests_pb2.pyj",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = session(78_001, 90_000_001);
     let mut rx = subscribe(&ctx, &mut sess).await;

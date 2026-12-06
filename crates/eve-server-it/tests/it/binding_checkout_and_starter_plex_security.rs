@@ -13,7 +13,7 @@ use crate::common;
 
 #[tokio::test]
 async fn bound_object_monikers_preserve_service_targets_and_evict_on_session_transitions() {
-    let ctx = eve_server::router::ServerContext::new();
+    let ctx = eve_server::router::ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let uid = ctx.db.provision_player_account("pilot1", "pass1");
     let char_id = ctx

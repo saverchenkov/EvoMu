@@ -195,7 +195,7 @@ async fn test_c7_salvager_wreck_difficulty_tiers_and_tractor_beam_physics() {
         "feat:modules.tractor-beam",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 91_000_001;
     let other_char_id = 91_000_002;
     let ship_id = 101_000_001;
@@ -504,7 +504,7 @@ async fn test_c7_drone_lifecycle_bandwidth_control_range_sentries_salvage_logi_e
         "feat:drones.gecko-subverted-bandwidth",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 91_000_010;
     let fleetmate_char_id = 91_000_011;
     let ship_id = 101_000_010;
@@ -1044,7 +1044,7 @@ async fn test_c4_npc_archetypes_triglavian_drifter_sleeper_edencom_clone_soldier
         "feat:npc.clone-soldier-spawns",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 91_000_020;
     let friend_char_id = 91_000_021;
     let ship_id = 101_000_020;
@@ -1295,7 +1295,7 @@ async fn test_c4_bounty_tick_dbs_ess_split_encounter_waves_and_sentry_guns() {
         "feat:npc.sentry-gun-grid-aggression",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 91_000_030;
     let ship_id = 101_000_030;
@@ -1417,7 +1417,7 @@ async fn test_c4_bounty_tick_dbs_ess_split_encounter_waves_and_sentry_guns() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tristan_v24_partial_drone_stack_launch_contract() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_142u32; // Jita
     let kw = HashMap::new();
 
@@ -1605,7 +1605,7 @@ async fn tristan_v24_partial_drone_stack_launch_contract() {
 #[tokio::test]
 async fn test_player_drone_destroyed_via_smartbomb_and_aoe_emits_control_loss_and_cleans_distinct_item_id()
 {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (sys_id, attacker_char, attacker_ship, victim_char, victim_ship, smartbomb_id) =
         (30_002_537u32, 91_000_901i64, 101_000_901i64, 91_000_902i64, 101_000_902i64, 101_900_901i64);
 

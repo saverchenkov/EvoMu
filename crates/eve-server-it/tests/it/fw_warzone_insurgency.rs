@@ -110,12 +110,12 @@ pub(crate) fn fw_cached_sde() -> std::sync::Arc<eve_sde::SdeRegistry> {
 
 pub(crate) fn fw_fast_mem_ctx() -> ServerContext {
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(fw_cached_sde(), db)
+    ServerContext::with_sde_and_repository(fw_cached_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
 pub(crate) fn fw_fast_ctx_from_repo(repo: std::sync::Arc<eve_db::WorldRepository>) -> ServerContext {
-    ServerContext::with_sde_and_repository(fw_cached_sde(), repo)
+    ServerContext::with_sde_and_repository(fw_cached_sde(), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
@@ -136,7 +136,7 @@ pub(crate) fn fw_fast_sqlite_ctx(path: &std::path::Path, seed_demo: bool) -> Ser
     let repo = std::sync::Arc::new(
         eve_db::WorldRepository::open_sqlite(path).expect("open sqlite repo"),
     );
-    ServerContext::with_sde_and_repository(fw_cached_sde(), repo)
+    ServerContext::with_sde_and_repository(fw_cached_sde(), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 

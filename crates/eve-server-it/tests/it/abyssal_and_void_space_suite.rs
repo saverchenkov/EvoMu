@@ -110,7 +110,7 @@ async fn setup_pilot_in_jita(
 #[tokio::test]
 async fn test_abyssal_deadspace_lifecycle_and_gate_progression() {
     // parity: feat:pve.abyssal-pocket, rpc:abyssalMgr.AbyssalEntranceGateActivation, rpc:abyssalMgr.AbyssalGateActivation, rpc:abyssalMgr.AbyssalEndGateActivation, rpc:abyssalMgr.ClientIsReady
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let fil_item_id = 1_300_000_101;
     let mut sess = setup_pilot_in_jita(&ctx, 9_501, "demo", "demo-secret", PILOT_ID, fil_item_id).await;
@@ -458,7 +458,7 @@ async fn test_abyssal_deadspace_lifecycle_and_gate_progression() {
 #[tokio::test]
 async fn test_void_space_jump_lifecycle_and_gate_activation() {
     // parity: rpc:voidSpaceMgr.ClientIsReady, rpc:voidSpaceMgr.VoidSpacePlayerJump, rpc:voidSpaceMgr.VoidSpaceEndGateActivation
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let fil_item_id = 1_300_000_201;
     let mut sess = setup_pilot_in_jita(&ctx, 9_502, "demo", "demo-secret", PILOT_ID, fil_item_id).await;

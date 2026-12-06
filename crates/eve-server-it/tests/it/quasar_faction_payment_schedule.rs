@@ -36,7 +36,7 @@ fn encode_admin_score_req(sys_id: u32, faction_id: u32, score_or_delta: u64) -> 
 
 #[tokio::test]
 async fn test_faction_activity_admin_increment_set_notices_and_auth() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         snap.fw_system_occupations.insert(
             FW_SYS,
@@ -174,7 +174,7 @@ async fn test_faction_activity_admin_increment_set_notices_and_auth() {
 
 #[tokio::test]
 async fn test_payment_schedule_lifecycle_from_omega_purchase_and_auth() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         save_store_catalog(
             snap,

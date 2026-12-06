@@ -2604,14 +2604,12 @@ fn authz_46_52_verify_foreign_ship_bay_rejects_revoked_fleet_and_disabled_access
     assert!(verify_service_binding_context(&ctx, &guest_sess, &flt_entry));
     assert!(verify_service_binding_context(&ctx, &guest_sess, &inv_entry));
 
-    let _restarted = crate::router::ServerContext::with_sde_and_repository(
-        std::sync::Arc::clone(&ctx.sde),
-        std::sync::Arc::clone(&ctx.db),
-    );
-    ctx.db.with_snapshot(|snap| {
-        assert!(!snap.fleets.contains_key(&fleet_id));
-        assert_eq!(snap.characters[&owner_char].fleet_id, None);
-        assert_eq!(snap.characters[&guest_char].fleet_id, None);
+    // Simulate persistent fleet teardown (automatic restart fleet dissolution lives in
+    // `eve-server-social::SOCIAL_CONTEXT_STARTUP_HOOKS` and is covered there) -> bindings reject.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.fleets.remove(&fleet_id);
+        snap.characters.get_mut(&owner_char).unwrap().fleet_id = None;
+        snap.characters.get_mut(&guest_char).unwrap().fleet_id = None;
     });
     assert!(!verify_service_binding_context(&ctx, &guest_sess, &flt_entry));
     assert!(!verify_service_binding_context(&ctx, &guest_sess, &inv_entry));

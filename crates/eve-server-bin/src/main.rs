@@ -40,6 +40,7 @@ const MAX_XMPP_STANZA_BYTES: usize = 64 * 1024;
 /// `CARGO_CRATE_NAME == "eve_server"`).
 const DEFAULT_TRACING_INFO_TARGETS: &[&str] = &[
     "eve_server",
+    "eve_server_social",
     "eve_quasar_grpc",
     "eve_esi",
     "eve_destiny",
@@ -120,6 +121,7 @@ async fn run_server(boot_start: std::time::Instant) -> Result<()> {
             static_data.quasar_descriptors,
         )
         .map_err(|e| anyhow::anyhow!(e))?
+        .with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_esi_http_handler(Some(eve_esi::default_esi_http_handler())),
     );
     ctx.db.set_host_wiki_pve_catalog_autoload(true);
@@ -1365,7 +1367,7 @@ async fn handle_xmpp_stream_with_timeouts<S>(
     let mut stanza_buf: Vec<u8> = Vec::with_capacity(2048);
     let mut stream_count = 0u32;
     let mut ping_seq = 0u64;
-    let mut auth = eve_server::services::fleet_social::XmppStreamAuth::default();
+    let mut auth = eve_server_social::services::fleet_social::XmppStreamAuth::default();
     let mut stanza_deadline: Option<Instant> = None;
 
     'conn: loop {
@@ -1544,7 +1546,7 @@ fn xmpp_extract_attr<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
 
 fn xmpp_stanza_reply_with_ctx_and_auth(
     ctx: Option<&ServerContext>,
-    mut auth: Option<&mut eve_server::services::fleet_social::XmppStreamAuth>,
+    mut auth: Option<&mut eve_server_social::services::fleet_social::XmppStreamAuth>,
     chunk: &str,
     stream_count: &mut u32,
 ) -> Option<String> {
@@ -1572,7 +1574,7 @@ fn xmpp_stanza_reply_with_ctx_and_auth(
                             .to_string(),
                     );
                 };
-                return match eve_server::services::fleet_social::xmpp_authenticate_sasl_plain(
+                return match eve_server_social::services::fleet_social::xmpp_authenticate_sasl_plain(
                     c, chunk, a,
                 ) {
                     Ok(()) => Some("<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>".to_string()),
@@ -1593,7 +1595,7 @@ fn xmpp_stanza_reply_with_ctx_and_auth(
                     .and_then(|a| a.bound_jid.as_deref())
                     .unwrap_or("user@chat.evomu.local/eve");
                 if let Some(c) = ctx {
-                    if !eve_server::services::fleet_social::xmpp_can_join_room(
+                    if !eve_server_social::services::fleet_social::xmpp_can_join_room(
                         c,
                         auth.as_deref(),
                         room_jid,
@@ -1613,16 +1615,16 @@ fn xmpp_stanza_reply_with_ctx_and_auth(
                 if !is_unavailable {
                     if let Some(c) = ctx {
                         if let Some(motd) =
-                            eve_server::services::fleet_social::xmpp_room_motd(c, room_jid)
+                            eve_server_social::services::fleet_social::xmpp_room_motd(c, room_jid)
                         {
                             let bare_room = room_jid.split('/').next().unwrap_or(room_jid).trim();
-                            let esc_from = eve_server::services::fleet_social::xmpp_escape_xml(
+                            let esc_from = eve_server_social::services::fleet_social::xmpp_escape_xml(
                                 &format!("{bare_room}/admin"),
                             );
                             let esc_to =
-                                eve_server::services::fleet_social::xmpp_escape_xml(to_jid);
+                                eve_server_social::services::fleet_social::xmpp_escape_xml(to_jid);
                             let esc_motd =
-                                eve_server::services::fleet_social::xmpp_escape_xml(&motd);
+                                eve_server_social::services::fleet_social::xmpp_escape_xml(&motd);
                             reply.push_str(&format!(
                                 "<message from='{esc_from}' to='{esc_to}' type='groupchat'><subject>{esc_motd}</subject></message>"
                             ));
@@ -1646,7 +1648,7 @@ fn xmpp_stanza_reply_with_ctx_and_auth(
             }
             let stanza_id = xmpp_extract_attr(chunk, "id")?;
             Some(
-                eve_server::services::fleet_social::xmpp_iq_reply_with_auth_mut(
+                eve_server_social::services::fleet_social::xmpp_iq_reply_with_auth_mut(
                     ctx,
                     auth.as_deref_mut(),
                     chunk,
@@ -1743,6 +1745,7 @@ fn test_server_context_with_sde_and_repository(
         db,
         eve_proto::quasar::QuasarDescriptorRegistry::open_default_or_empty(),
     )
+    .with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 /// Builds a canonical demo-seeded test `ServerContext` for `eve-server` binary unit tests
@@ -2080,7 +2083,7 @@ mod tests {
         let directive = default_tracing_env_filter_directive();
         assert_eq!(
             directive,
-            "eve_server=info,eve_quasar_grpc=info,eve_esi=info,eve_destiny=info"
+            "eve_server=info,eve_server_social=info,eve_quasar_grpc=info,eve_esi=info,eve_destiny=info"
         );
         let filter = tracing_subscriber::EnvFilter::try_new(&directive)
             .expect("default tracing EnvFilter directive must parse cleanly");
@@ -2093,6 +2096,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!("bin_target_visible");
             tracing::info!(target: "eve_server::startup", "server_target_visible");
+            tracing::info!(target: "eve_server_social::services::fleet_social", "social_target_visible");
             tracing::info!(target: "eve_quasar_grpc::quasar_grpc", "quasar_grpc_target_visible");
             tracing::info!(target: "eve_esi::esi", "esi_target_visible");
             tracing::info!(target: "eve_destiny::ballpark", "destiny_target_visible");
@@ -2102,6 +2106,7 @@ mod tests {
         let rendered = ring.snapshot_recent(16);
         assert!(rendered.iter().any(|m| m.contains("bin_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("server_target_visible")));
+        assert!(rendered.iter().any(|m| m.contains("social_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("quasar_grpc_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("esi_target_visible")));
         assert!(rendered.iter().any(|m| m.contains("destiny_target_visible")));

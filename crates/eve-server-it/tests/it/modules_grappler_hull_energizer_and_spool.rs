@@ -15,7 +15,7 @@ fn new_ctx() -> ServerContext {
             .expect("open evomu_sde.sqlite"),
     );
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(sde, db)
+    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 

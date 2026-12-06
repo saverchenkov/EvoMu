@@ -13,7 +13,7 @@ async fn test_review_r8_regressions() {
     // parity: rpc:dynamicItemService.CreateDynamicItem, rpc:fighterMgr.CmdActivateAbilitySlots, rpc:industryManager.CompleteJob, rpc:jumpCloneSvc.GetPriceForClone, rpc:keeper.ActivateAccelerationGate, rpc:marketProxy.BuyMultipleItems, rpc:marketProxy.GetCharOrders, rpc:multiLoginBlocker.Login, rpc:planetMgr.UserUpdateNetwork, rpc:repackagingSvc.RepackageItems, rpc:shipCosmeticsMgr.ActivateSkinLicense, rpc:shipCosmeticsMgr.ApplySkinToShip, rpc:shipCosmeticsMgr.GiveSkin, rpc:standingMgr.GetStandingTransactions
     use eve_db::InventoryFlag;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

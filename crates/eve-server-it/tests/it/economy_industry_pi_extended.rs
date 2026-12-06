@@ -136,7 +136,7 @@ async fn test_industry_blueprint_copying_me_te_and_repackage() {
         "feat:industry.blueprint-te-research",
         "feat:industry.blueprint-pack-unpack",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -292,7 +292,7 @@ async fn test_industry_capital_components_restrictions_and_core_temp() {
         "feat:industry.capital-component-construction",
         "feat:industry.capital-core-temperature-components",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -697,7 +697,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             "feat:pi.command-center-import-export-pad",
             "feat:pi.planet-type-resource-restrictions",
         ]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
@@ -910,7 +910,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             "feat:pi.extractor-head-placement-and-decay",
             "feat:pi.schematic-input-output-routing",
         ]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
@@ -1257,7 +1257,7 @@ pub(crate) mod pi_poco_gantry_deploy_reinforce {
             "feat:pi.customs-office-tax-and-standings",
             "feat:pi.poco-customs-office-tax-rates",
         ]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let owner_char = 90_000_001;
@@ -1578,7 +1578,7 @@ pub(crate) mod pi_poco_gantry_deploy_reinforce {
     async fn test_wallet_evermarks_and_item_trader() {
         // parity: feat:wallet.item-trader
         eve_testkit::attest(&["feat:wallet.item-trader"]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
@@ -2073,7 +2073,7 @@ pub(crate) mod industry_eiv_scc_surcharge_alpha {
             "feat:industry.scc-surcharge-alpha-tax",
             "feat:industry.fulcrum-pirate-ship-bonus",
         ]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;
@@ -2237,7 +2237,7 @@ pub(crate) mod industry_eiv_scc_surcharge_alpha {
             "feat:industry.job-pause-on-service-offline",
             "feat:industry.mutaplasmid-stat-roll",
         ]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
         let char_id = 90_000_001;

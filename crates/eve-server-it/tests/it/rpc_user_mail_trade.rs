@@ -114,7 +114,7 @@ async fn test_usersvc_account_profile_and_tokens() {
         "rpc:userSvc.TrashRedeemTokens",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select(&ctx, 1001, "demo", "demo-secret", P1).await;
 
     // 1. GetUserName
@@ -284,7 +284,7 @@ async fn test_usersvc_mct_resculpt_and_moderation() {
         "rpc:userSvc.ActivateCharacterReSculpt",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select(&ctx, 1002, "demo", "demo-secret", P1).await;
     s.role = eve_db::service_roles::ROLE_ADMIN | eve_db::service_roles::ROLE_GMS;
 
@@ -498,7 +498,7 @@ async fn test_mailmgr_labels_and_headers() {
         "rpc:mailMgr.RemoveLabels",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select(&ctx, 1003, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 1004, "other", "other-secret", P2).await;
 
@@ -701,7 +701,7 @@ async fn test_mailmgr_read_states_and_trash() {
         "rpc:mailMgr.EmptyTrash",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = select(&ctx, 1005, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 1006, "other", "other-secret", P2).await;
 
@@ -867,7 +867,7 @@ async fn test_mailmgr_read_states_and_trash() {
     .expect("MoveToTrash");
     let PyRep::KeyVal(mt_kv) = mt_rep else { panic!("expected KeyVal") };
     assert_eq!(mt_kv.get("inTrash"), Some(&PyRep::Bool(true)));
-    assert!(eve_server::services::fleet_social::get_trashed_mails(&ctx).contains(&(P1, m1)));
+    assert!(eve_server_social::services::fleet_social::get_trashed_mails(&ctx).contains(&(P1, m1)));
 
     let mf_rep = rpc(
         &ctx,
@@ -880,7 +880,7 @@ async fn test_mailmgr_read_states_and_trash() {
     .expect("MoveFromTrash");
     let PyRep::KeyVal(mf_kv) = mf_rep else { panic!("expected KeyVal") };
     assert_eq!(mf_kv.get("inTrash"), Some(&PyRep::Bool(false)));
-    assert!(!eve_server::services::fleet_social::get_trashed_mails(&ctx).contains(&(P1, m1)));
+    assert!(!eve_server_social::services::fleet_social::get_trashed_mails(&ctx).contains(&(P1, m1)));
 
     // 6. MoveToTrashByLabel
     let mtl_rep = rpc(
@@ -894,7 +894,7 @@ async fn test_mailmgr_read_states_and_trash() {
     .expect("MoveToTrashByLabel");
     let PyRep::KeyVal(mtl_kv) = mtl_rep else { panic!("expected KeyVal") };
     assert_eq!(mtl_kv.get("inTrash"), Some(&PyRep::Bool(true)));
-    assert!(eve_server::services::fleet_social::get_trashed_mails(&ctx).contains(&(P1, m2)));
+    assert!(eve_server_social::services::fleet_social::get_trashed_mails(&ctx).contains(&(P1, m2)));
 
     // 7. MoveToTrashByList
     let mtlist_rep = rpc(
@@ -908,7 +908,7 @@ async fn test_mailmgr_read_states_and_trash() {
     .expect("MoveToTrashByList");
     let PyRep::KeyVal(mtlist_kv) = mtlist_rep else { panic!("expected KeyVal") };
     assert_eq!(mtlist_kv.get("inTrash"), Some(&PyRep::Bool(true)));
-    assert!(eve_server::services::fleet_social::get_trashed_mails(&ctx).contains(&(P1, m3)));
+    assert!(eve_server_social::services::fleet_social::get_trashed_mails(&ctx).contains(&(P1, m3)));
 
     // 8. MoveAllFromTrash
     let mafr_rep = rpc(&ctx, &mut s, "mailMgr", "MoveAllFromTrash", &[])
@@ -916,7 +916,7 @@ async fn test_mailmgr_read_states_and_trash() {
         .expect("MoveAllFromTrash");
     let PyRep::KeyVal(mafr_kv) = mafr_rep else { panic!("expected KeyVal") };
     assert_eq!(mafr_kv.get("inTrash"), Some(&PyRep::Bool(false)));
-    assert!(!eve_server::services::fleet_social::get_trashed_mails(&ctx).iter().any(|&(cid, _)| cid == P1));
+    assert!(!eve_server_social::services::fleet_social::get_trashed_mails(&ctx).iter().any(|&(cid, _)| cid == P1));
 
     // 9. MoveAllToTrash
     let matr_rep = rpc(&ctx, &mut s, "mailMgr", "MoveAllToTrash", &[])
@@ -924,7 +924,7 @@ async fn test_mailmgr_read_states_and_trash() {
         .expect("MoveAllToTrash");
     let PyRep::KeyVal(matr_kv) = matr_rep else { panic!("expected KeyVal") };
     assert_eq!(matr_kv.get("inTrash"), Some(&PyRep::Bool(true)));
-    let trashed_all = eve_server::services::fleet_social::get_trashed_mails(&ctx);
+    let trashed_all = eve_server_social::services::fleet_social::get_trashed_mails(&ctx);
     assert!(trashed_all.contains(&(P1, m1)));
     assert!(trashed_all.contains(&(P1, m2)));
     assert!(trashed_all.contains(&(P1, m3)));
@@ -935,7 +935,7 @@ async fn test_mailmgr_read_states_and_trash() {
         .expect("EmptyTrash");
     let PyRep::KeyVal(et_kv) = et_rep else { panic!("expected KeyVal") };
     assert_eq!(et_kv.get("deleted"), Some(&PyRep::Bool(true)));
-    assert!(!eve_server::services::fleet_social::get_trashed_mails(&ctx).iter().any(|&(cid, _)| cid == P1));
+    assert!(!eve_server_social::services::fleet_social::get_trashed_mails(&ctx).iter().any(|&(cid, _)| cid == P1));
     assert!(ctx.db.with_snapshot(|snap| {
         snap.deleted_mails.contains(&(P1, m1))
             && snap.deleted_mails.contains(&(P1, m2))
@@ -952,7 +952,7 @@ async fn test_trade_and_contact_blocklist() {
         "rpc:charMgr.UnblockOwners",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 1007, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 1008, "other", "other-secret", P2).await;
 
@@ -1096,7 +1096,7 @@ async fn test_trade_initiate_bound_session_and_manifest_wire() {
     // parity: notify:OnTradeInitiate
     eve_testkit::attest(&["notify:OnTradeInitiate"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         for pid in [P1, P2] {

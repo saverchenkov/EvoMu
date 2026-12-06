@@ -30,7 +30,7 @@ async fn test_so1_mail_no_global_cap() {
     // parity: plan:SO-1, feat:lifecycle.mail-no-global-cap
     eve_testkit::attest(&["plan:SO-1", "feat:lifecycle.mail-no-global-cap"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. Seed 3,001 dummy mails server-wide across many recipients (simulating high server load)
@@ -254,7 +254,7 @@ async fn test_so7_chat_item_fitting_hyperlinks_resolution() {
     // parity: plan:SO-7, feat:social.chat-item-fitting-hyperlinks
     eve_testkit::attest(&["plan:SO-7", "feat:social.chat-item-fitting-hyperlinks"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = SessionState::new(8201);

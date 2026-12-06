@@ -24,7 +24,7 @@ async fn login_pilot(ctx: &ServerContext, session: &mut SessionState, user: &str
 
 #[tokio::test]
 async fn test_r5_212_222_corp_hangar_reprocess_compress_decompress_acl_and_ownership() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(521201);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -248,7 +248,7 @@ async fn test_r5_212_222_corp_hangar_reprocess_compress_decompress_acl_and_owner
 
 #[tokio::test]
 async fn test_r5_213_214_pi_orbital_interbus_spoofing_and_locked_import_protection() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(521301);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -372,7 +372,7 @@ async fn test_r5_213_214_pi_orbital_interbus_spoofing_and_locked_import_protecti
 
 #[tokio::test]
 async fn test_r5_215_acl_manager_cannot_demote_admin_or_leak_group_members() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s_admin = SessionState::new(521501);
     let mut s_mgr = SessionState::new(521502);
     let mut s_outsider = SessionState::new(521503);
@@ -424,7 +424,7 @@ async fn test_r5_215_acl_manager_cannot_demote_admin_or_leak_group_members() {
 
 #[tokio::test]
 async fn test_r5_217_ess_reserve_bank_pulse_cooldown_and_exhaustion() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(521701);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;
@@ -495,7 +495,7 @@ async fn test_r5_217_ess_reserve_bank_pulse_cooldown_and_exhaustion() {
 
 #[tokio::test]
 async fn test_r5_218_219_220_221_223_224_mining_moon_drill_asset_safety_fw_insurgency() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(521801);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let char_id = 90_000_001;

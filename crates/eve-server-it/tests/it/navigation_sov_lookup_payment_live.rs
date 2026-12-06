@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 #[tokio::test]
 async fn test_sov_structures_info() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(1001);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -30,7 +30,7 @@ async fn test_sov_structures_info() {
 
 #[tokio::test]
 async fn test_lookup_warable_entities() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(1001);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -55,7 +55,7 @@ async fn test_lookup_warable_entities() {
 // parity: rpc:cache.Rowset
 #[tokio::test]
 async fn test_cache_rowset_corpmgt_roles() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(1001);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

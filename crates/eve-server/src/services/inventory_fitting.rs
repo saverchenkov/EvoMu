@@ -34,7 +34,7 @@ pub(crate) use fitting_mining_lasers::*;
 
 #[path = "fitting_module_cycles.rs"]
 pub mod fitting_module_cycles;
-pub(crate) use fitting_module_cycles::*;
+pub use fitting_module_cycles::*;
 
 #[path = "fitting_saved_multifit.rs"]
 pub mod fitting_saved_multifit;

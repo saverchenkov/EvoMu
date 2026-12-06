@@ -1919,7 +1919,7 @@ pub fn materialize_pending_notifications(
 
 /// Pushes `#931` `OnItemChange` (and `OnBlueprintsUpdated` when applicable) `TxNotificationEffect`s
 /// into `effects` for `(pre, post)` item diffs produced inside a `WorldRepository::tx` closure.
-pub(crate) fn push_item_diffs_tx_effects(
+pub fn push_item_diffs_tx_effects(
     snap: &WorldStateSnapshot,
     effects: &mut eve_db::Effects,
     sde: &SdeRegistry,

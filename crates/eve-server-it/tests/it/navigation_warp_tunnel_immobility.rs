@@ -43,7 +43,7 @@ async fn aligning_warp_cancellation_cleans_active_warps_and_restores_massive_sta
         "destiny:GotoPoint",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142_u32;
@@ -282,7 +282,7 @@ async fn active_warp_tunnel_rejects_all_subwarp_rpcs_and_prevents_slingshot_past
         "destiny:GotoPoint",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     // Use null-sec system (FD-MLJ: 30_003_307) with a warp disruption bubble on the destination beacon.
@@ -506,7 +506,7 @@ async fn venture_jita_to_maurasi_gate_cloak_break_52au_warp_and_next_jump() {
         "rpc:beyonce.CmdWarpToStuff",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let jita_sys = 30_000_142_u32;
@@ -669,7 +669,7 @@ async fn venture_jita_to_maurasi_gate_cloak_break_52au_warp_and_next_jump() {
 
 #[tokio::test]
 async fn autopilot_approach_rpcs_during_warp_exit_deceleration_do_not_bypass_bubble_or_throw() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     // Use null-sec system (FD-MLJ: 30_003_307) with a warp disruption bubble on the destination beacon.

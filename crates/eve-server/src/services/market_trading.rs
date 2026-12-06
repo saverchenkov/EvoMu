@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(crate) use crate::world_seeder::{
     load_market_order_meta, save_market_order_meta, MarketOrderMeta,
 };
-pub(crate) use crate::services::serverops_cluster::{
+pub use crate::services::serverops_cluster::{
     notify_own_order_changed, resolve_station_solar_system,
     unix_to_filetime_ticks as unix_to_filetime,
 };

@@ -10,6 +10,7 @@ pub(crate) use guards::*;
 #[path = "fitting_module_cycles_helpers.rs"]
 pub(crate) mod helpers;
 pub(crate) use helpers::*;
+pub use helpers::emit_module_fitted_notifications;
 
 /// Builds a `ModuleAlreadyActive` error carrying V24 `EffectAlreadyActive2` (`3252`).
 pub(crate) fn module_already_active_rpc_error(
@@ -1336,7 +1337,7 @@ pub const RPCS: &[crate::router::rpc_registry::RpcEntry] = &[
 ];
 
 #[inline(never)]
-pub(crate) async fn handle_module_cycles(
+pub async fn handle_module_cycles(
     ctx: &ServerContext,
     session: &mut SessionState,
     _bound_entry: Option<&BoundObjectEntry>,

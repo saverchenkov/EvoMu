@@ -26,7 +26,7 @@ async fn test_quasar_sovereignty_and_space_domains_e2e() {
     // parity: feat:quasar.space
     eve_testkit::attest(&["feat:quasar.sovereignty", "feat:quasar.space"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select_char(&ctx, 81_006, "demo", "demo-secret", P1).await;
     p1.role |= ROLE_GM_MASK;
     let mut rx1 = ctx.quasar_gateway.subscribe_session(&p1, vec![], ctx.now_unix());
@@ -223,7 +223,7 @@ async fn test_quasar_store_and_user_domains_e2e() {
     // parity: feat:quasar.user
     eve_testkit::attest(&["feat:quasar.store", "feat:quasar.user"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select_char(&ctx, 81_008, "demo", "demo-secret", P1).await;
     p1.role |= ROLE_GM_MASK;
     let mut rx1 = ctx.quasar_gateway.subscribe_session(&p1, vec![], ctx.now_unix());

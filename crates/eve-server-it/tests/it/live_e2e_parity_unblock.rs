@@ -167,7 +167,7 @@ async fn test_live_e2e_mining_belts_ore_distribution_and_mn02() {
         "feat:mining.belts-as-balls",
         "plan:MN-02",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. Dynamically discover live systems with asteroid belts across security & empire buckets.
@@ -452,7 +452,7 @@ async fn test_live_e2e_mining_belts_ore_distribution_and_mn02() {
 async fn test_live_e2e_omega_weekly_free_sp() {
     // parity: feat:skills.omega-weekly-free-sp
     eve_testkit::attest(&["feat:skills.omega-weekly-free-sp"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     ctx.db.provision_gm_account("gm_omega_sp", "gm-secret", 90_000_471, "GM SP Admin");
@@ -597,7 +597,7 @@ async fn test_live_e2e_omega_weekly_free_sp() {
 async fn test_live_e2e_zarzakh_gravity_hazard_safe_zones() {
     // parity: feat:navigation.gravity-hazard-safe-zones
     eve_testkit::attest(&["feat:navigation.gravity-hazard-safe-zones"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut safe_anchors: Vec<DVec3> = ctx
@@ -766,7 +766,7 @@ async fn test_live_e2e_hypernet_relay_sizing_expiry_and_payout() {
         "feat:wallet.hypernet-relay",
         "feat:wallet.hypernet-hypercore-sizing-expiry",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     ctx.db.provision_gm_account("gm_hyper_s1", "gm-secret", 90_000_472, "Seller Pilot");

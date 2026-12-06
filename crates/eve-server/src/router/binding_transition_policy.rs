@@ -422,14 +422,14 @@ pub(crate) struct ContextGraceStore {
 
 /// RAII guard preserving an in-progress character reconnect against premature `on_advance_secs(0)`
 /// disconnect-hold pruning while the replacement session already holds the online lock (`#1171`).
-pub(crate) struct ReconnectHoldGuard<'a> {
+pub struct ReconnectHoldGuard<'a> {
     ctx: &'a ServerContext,
     char_id: i64,
     session_id: u64,
 }
 
 impl<'a> ReconnectHoldGuard<'a> {
-    pub(crate) fn acquire(ctx: &'a ServerContext, char_id: i64, session_id: u64) -> Self {
+    pub fn acquire(ctx: &'a ServerContext, char_id: i64, session_id: u64) -> Self {
         ctx.with_context_grace_store_mut(|store| {
             store.reconnect_hold_sessions.insert(char_id, session_id);
         });
@@ -855,7 +855,7 @@ impl ServerContext {
             .retain(|_, v| Self::is_pending_displaced_logoff_active(v.recorded_ticks, now_ticks));
     }
 
-    pub(crate) fn record_pending_displaced_logoff(
+    pub fn record_pending_displaced_logoff(
         &self,
         session_id: u64,
         user_id: u64,
@@ -875,7 +875,7 @@ impl ServerContext {
         });
     }
 
-    pub(crate) fn take_pending_displaced_logoff(&self, session_id: u64) -> Option<(u64, i64)> {
+    pub fn take_pending_displaced_logoff(&self, session_id: u64) -> Option<(u64, i64)> {
         let has_any = self.read_context_grace_store(|s| {
             s.is_some_and(|st| !st.pending_displaced_logoffs.is_empty())
         });
@@ -893,7 +893,7 @@ impl ServerContext {
         .flatten()
     }
 
-    pub(crate) fn clear_pending_displaced_logoffs_for_char(&self, user_id: u64, char_id: i64) {
+    pub fn clear_pending_displaced_logoffs_for_char(&self, user_id: u64, char_id: i64) {
         let has_any = self.read_context_grace_store(|s| {
             s.is_some_and(|st| !st.pending_displaced_logoffs.is_empty())
         });
@@ -916,7 +916,7 @@ impl ServerContext {
         })
     }
 
-    pub(crate) fn record_prelogoff_hold_session(
+    pub fn record_prelogoff_hold_session(
         &self,
         char_id: i64,
         session: Option<(u64, u64)>,
@@ -970,7 +970,7 @@ impl ServerContext {
         })
     }
 
-    pub(crate) fn reconnect_hold_session(&self, char_id: i64) -> Option<u64> {
+    pub fn reconnect_hold_session(&self, char_id: i64) -> Option<u64> {
         self.read_context_grace_store(|s| {
             s.and_then(|st| st.reconnect_hold_sessions.get(&char_id).copied())
         })

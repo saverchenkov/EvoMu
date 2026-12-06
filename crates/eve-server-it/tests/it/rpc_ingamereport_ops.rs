@@ -45,7 +45,7 @@ async fn test_ingame_reports_submission_and_persistence() {
     // parity: rpc:ingamereport.report_other
     // parity: rpc:ingamereport.report_questionable_transaction
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 0. Verify unauthenticated session rejection

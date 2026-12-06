@@ -210,7 +210,7 @@ async fn call_keeper_gate(
 async fn test_anomic_burner_gate_ship_group_and_mass_restrictions() {
     let db = Arc::new(WorldRepository::new_empty());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(50_000));
-    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db);
+    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock);
     let char_id = 92_000_001i64;
     let mission_id = 40_001u32;
@@ -269,7 +269,7 @@ async fn test_anomic_burner_gate_ship_group_and_mass_restrictions() {
 async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
     let db = Arc::new(WorldRepository::new_empty());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(60_000));
-    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db);
+    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock);
     let char_id = 92_000_002i64;
     let station_id = 60_003_760i64;
@@ -423,7 +423,7 @@ async fn test_lp_store_trade_in_item_filtering_and_concord_lp_exchange_rates() {
 async fn test_escalation_expedition_progression_and_expiry_pruning() {
     let db = Arc::new(WorldRepository::new_empty());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(80_000));
-    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db);
+    let ctx = ServerContext::with_sde_and_repository(build_pve_extra_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     let char_id = 92_000_003i64;
     let sys_id = 30_000_142u32;

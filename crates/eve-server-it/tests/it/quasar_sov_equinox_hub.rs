@@ -243,7 +243,7 @@ async fn test_equinox_hub_resources_fuel_and_upgrades_state_backed() {
     eve_testkit::attest(&[
         "quasar:eveProto/generated/eve_public/sovereignty/hub/api/notices_pb2.pyj",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     const STABILITY_GEN: u64 = 87_950; // Electric Stability Generator: 200 power, 2,700 workforce, 7 Magmatic Gas/hr
     let null_planets: Vec<i64> = ctx
@@ -401,7 +401,7 @@ async fn test_equinox_hub_resources_fuel_and_upgrades_state_backed() {
 
 #[tokio::test]
 async fn test_equinox_hub_workforce_transfer_network_state_backed() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&PILOT) {
@@ -471,7 +471,7 @@ async fn test_equinox_hub_workforce_transfer_network_state_backed() {
 
 #[tokio::test]
 async fn test_quasar_space_locations_measurements_npcstation_and_tags() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut user = sess(61_020, PILOT, CORP, JITA, 0);
     let mut gm = sess(61_021, PILOT, CORP, JITA, 0);

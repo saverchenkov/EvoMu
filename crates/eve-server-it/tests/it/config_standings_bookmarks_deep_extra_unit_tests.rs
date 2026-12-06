@@ -20,7 +20,7 @@ use eve_server::services::config_service::{
     get_celestial_statistic, get_map_connections, get_map_objects, get_multi_graphics_ex,
     get_multi_inv_types_ex, get_multi_station_ex, handle as handle_config,
 };
-use eve_server::services::fleet_social::handle as handle_social;
+use eve_server_social::services::fleet_social::handle as handle_social;
 use eve_db::{corp_roles, CosmicSignatureRecord, TrainedSkillRecord, VirtualServerClock, WorldRepository};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -48,7 +48,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn test_ctx_at(now_unix: u64) -> ServerContext {
     let db = Arc::new(WorldRepository::with_demo_seed());
     db.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db);
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }

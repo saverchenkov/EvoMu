@@ -92,7 +92,7 @@ fn drain_notices(rx: &mut Receiver<EvePublicNotice>) -> Vec<GoogleAny> {
 async fn test_pve_and_quasar_daily_goals_sde_seeding_and_gameplay_progression() {
 
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001u32;
@@ -481,7 +481,7 @@ async fn test_pve_and_quasar_daily_goals_sde_seeding_and_gameplay_progression() 
 
 #[tokio::test]
 async fn test_daily_goals_reset_at_1100_utc_downtime_not_midnight() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     // Advance to 23:59:00 UTC on the next UTC day
     let next_utc_midnight = (ctx.now_unix() / 86_400 + 1) * 86_400;

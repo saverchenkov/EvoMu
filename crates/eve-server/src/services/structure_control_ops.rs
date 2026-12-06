@@ -97,7 +97,7 @@ fn queue_forced_corp_sync_local(
     s.forced_session_corp_sync_db_baseline.insert(char_id, val);
 }
 
-pub(crate) use crate::domain::structure_acl::is_structure_combat_operational;
+pub use crate::domain::structure_acl::is_structure_combat_operational;
 
 pub(crate) fn can_character_control_structure_with_profile(
     snap: &WorldStateSnapshot,
@@ -481,7 +481,7 @@ pub fn release_unauthorized_structure_controllers_in_snap(snap: &mut WorldStateS
 
 /// Synchronizes live `SessionState` with current DB character spatial/vessel state and
 /// any queued involuntary corp/structure-control release updates (`ServerContext::sync_session`).
-pub(crate) fn sync_character_session(ctx: &ServerContext, session: &mut SessionState) {
+pub fn sync_character_session(ctx: &ServerContext, session: &mut SessionState) {
     let Some(cid) = session.character_id else {
         return;
     };

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 #[tokio::test]
 async fn test_phase_0_s3_cyno_jump_unimplemented_rpc() {
     // parity: plan:S-3, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:structureCynoBeaconMgr.CmdJumpToStructureBeacon
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(903);
     ctx.dispatch_rpc(
@@ -80,7 +80,7 @@ async fn test_phase_0_s5_no_unconditional_demo_spawns_on_empty_world() {
         assert!(snap.system_states.is_empty());
     });
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert!(
         ctx.living_world.list_convoys().is_empty(),
         "S-5: Fresh ServerContext must not spawn demo convoys 800_000_001..003 by default"
@@ -124,7 +124,7 @@ async fn test_phase_0_s5_no_unconditional_demo_spawns_on_empty_world() {
 #[tokio::test]
 async fn test_phase_0_s6_request_scans_unimplemented_rpc() {
     // parity: plan:S-6, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(906);
     ctx.dispatch_rpc(
@@ -186,7 +186,7 @@ async fn test_phase_0_s6_request_scans_unimplemented_rpc() {
 #[tokio::test]
 // parity: plan:SP-1, feat:navigation.celestials-balls
 async fn test_sp1_jita_and_perimeter_celestials_gates_belts_stations_as_balls() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 1. Verify Jita (`30000142`) loads Star, 8 Planets, 33 Moons, 7 Stargates, and 18 Stations
     let jita = ctx.systems.get_or_spawn(30_000_142);
@@ -276,7 +276,7 @@ async fn test_sp1_jita_and_perimeter_celestials_gates_belts_stations_as_balls() 
 // parity: destiny:GotoDirection, destiny:FollowBall, destiny:Orbit, destiny:Stop
 async fn test_p7_destiny_binary_stream_undock_movement_and_stargate_jump() {
     // parity: rpc:authentication.Login, rpc:beyonce.AdminGetBubbleID, rpc:beyonce.GetFormations, rpc:beyonce.UpdateStateRequest, rpc:charUnboundMgr.SelectCharacterID
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(970);
 
@@ -1017,7 +1017,7 @@ async fn test_p7_destiny_binary_stream_undock_movement_and_stargate_jump() {
 #[tokio::test]
 // parity: plan:SP-2, feat:navigation.bubbles-grid, destiny:AddBalls2, destiny:RemoveBalls, rpc:beyonce.AdminGetBubbleID
 async fn test_sp2_spatial_bubbles_10000km_isolation_and_inter_bubble_warp() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let jita = ctx.systems.get_or_spawn(30_000_142);
 
     // Spawn Ship 1 at (0, 0, 0) [creates Grid 1 with fixed walls at [-8,000 km, +8,000 km]],
@@ -1181,7 +1181,7 @@ async fn test_p7_on_slim_item_change_when_pilot_in_space_changes_corp() {
     // parity: destiny:OnSlimItemChange, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:corpRegistry.AddCorporation
     eve_testkit::attest(&["destiny:OnSlimItemChange"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // Pilot 1 (90_000_001) logs in, selects character, and undocks in Jita (30000142)

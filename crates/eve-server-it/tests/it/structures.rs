@@ -8,7 +8,7 @@ use std::collections::HashMap;
 #[tokio::test]
 async fn test_phase_0_s7_no_hardcoded_fallbacks_and_in_space_range_checks() {
     // parity: plan:S-7, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:planetMgr.Flush, rpc:planetMgr.GetPlanetInfo, rpc:planetMgr.GetPlanetResourceInfo, rpc:planetMgr.GetPlanetsForChar, rpc:planetMgr.UserUpdateNetwork, rpc:shipCosmeticsMgr.ApplySkinToShip, rpc:sovMgr.AcquireSkyhooks
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(907);

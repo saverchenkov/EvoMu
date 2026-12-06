@@ -14,8 +14,8 @@ use eve_proto::quasar::{EvePublicRequest, EvePublicResponse, GoogleAny};
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::quasar_gateway::{STATUS_FORBIDDEN, STATUS_OK};
 use eve_server::router::ServerContext;
-use eve_server::services::fleet_social::fleet_social_notify::handle_fleet_member_disconnect;
-use eve_server::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id;
+use eve_server_social::services::fleet_social::fleet_social_notify::handle_fleet_member_disconnect;
+use eve_server::services::social_corp_projects::goal_uuid_to_project_id;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ const PYERITE: u32 = 35;
 
 fn paused_ctx() -> ServerContext {
     let sde = Arc::new(eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("sde"));
-    let ctx = ServerContext::with_sde_and_repository(sde, Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    let ctx = ServerContext::with_sde_and_repository(sde, Arc::new(eve_db::WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

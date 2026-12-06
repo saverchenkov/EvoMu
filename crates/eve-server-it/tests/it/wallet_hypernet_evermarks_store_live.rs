@@ -162,7 +162,7 @@ async fn test_wallet_hypernet_relay_npc_station_enforcement_and_random_tickets_l
             })
     }
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = login_select(&ctx, 1501, "demo", "demo-secret", PILOT_1, true).await;
@@ -397,7 +397,7 @@ async fn test_wallet_evermarks_paragon_accrual_and_emblem_store_live() {
         "rpc:LPStoreMgr.TakeOfferForCharacter",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = login_select(&ctx, 1503, "demo", "demo-secret", PILOT_1, true).await;
@@ -618,7 +618,7 @@ async fn test_wallet_nes_store_catalog_and_purchases_live() {
         "rpc:storeManager.can_purchase_offer",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = login_select(&ctx, 1504, "demo", "demo-secret", PILOT_1, true).await;

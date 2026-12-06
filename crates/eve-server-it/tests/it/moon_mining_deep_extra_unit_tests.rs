@@ -87,7 +87,7 @@ async fn test_moon_extraction_validation_fracture_decay_and_auto_fracture() {
     let sde = build_moon_test_sde();
     let db = Arc::new(WorldRepository::new_empty());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(10_000));
-    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db.clone());
+    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     let char_id = 90_005_001i64;
     let corp_id = 98_005_001i64;
@@ -317,7 +317,7 @@ fn test_metenox_moon_drill_active_out_of_gas_bay_full_and_out_of_fuel() {
     let sde = build_moon_test_sde();
     let db = Arc::new(WorldRepository::new_empty());
     let clock = Arc::new(VirtualServerClock::with_fixed_base(20_000));
-    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db.clone());
+    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock);
     let drill_id = 1_060_000_001i64;
     let corp_id = 98_006_001i64;

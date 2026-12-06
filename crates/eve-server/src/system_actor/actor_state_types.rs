@@ -10,7 +10,7 @@
 use eve_destiny::{Ballpark, DestinyEvent, SpecialFxWireMeta};
 
 /// Remote-repair special FX slot GUIDs and indices used by `/soak logi` (`#1088`).
-pub(crate) const SOAK_LOGI_FX_SLOTS: [(&str, u8); 2] = [
+pub const SOAK_LOGI_FX_SLOTS: [(&str, u8); 2] = [
     ("effects.ShieldTransfer", 0),
     ("effects.RemoteArmourRepair", 1),
 ];
@@ -70,7 +70,7 @@ pub struct GmDeadwarpState {
 }
 
 /// Derives a deterministic synthetic module ID for an NPC logi FX slot and alternating cycle parity.
-pub(crate) fn logi_soak_synthetic_module_id(npc_id: i64, slot: u8, parity: u8) -> i64 {
+pub fn logi_soak_synthetic_module_id(npc_id: i64, slot: u8, parity: u8) -> i64 {
     let encoded = (npc_id.unsigned_abs() % 100_000_000_000)
         .saturating_mul(4)
         .saturating_add(u64::from(slot & 1).saturating_mul(2))
@@ -80,7 +80,7 @@ pub(crate) fn logi_soak_synthetic_module_id(npc_id: i64, slot: u8, parity: u8) -
 }
 
 /// Registers `special_fx_meta` and emits `DestinyEvent::OnSpecialFX` for all FX slots on one NPC.
-pub(crate) fn emit_logi_soak_fx_for_npc(
+pub fn emit_logi_soak_fx_for_npc(
     bp: &mut Ballpark,
     mod_type_ids: [u32; 2],
     npc_id: i64,

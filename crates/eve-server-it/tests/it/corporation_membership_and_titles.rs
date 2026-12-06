@@ -99,7 +99,7 @@ async fn test_corp_creation_public_info_and_edit_details() {
         "feat:corporation.corp-edit-details",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let founder_id = 91_000_001i64;
@@ -258,7 +258,7 @@ async fn test_corp_member_limit_and_applications() {
         "feat:corporation.applications",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let ceo_id = 91_000_101i64;
@@ -398,7 +398,7 @@ async fn test_corp_invitations_and_leave_rules() {
         "feat:corporation.leave-corp",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let ceo_id = 91_000_201i64;
@@ -493,7 +493,7 @@ async fn test_corp_kick_member_and_roles() {
         "feat:corporation.roles",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let ceo_id = 91_000_301i64;
@@ -583,7 +583,7 @@ async fn test_corp_titles_and_role_bundling() {
         "feat:corporation.titles",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let ceo_id = 91_000_401i64;
@@ -706,7 +706,7 @@ async fn test_corp_titles_and_role_bundling() {
 
 #[tokio::test]
 async fn npc_corporation_get_member_resolves_member_and_rejects_non_members() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let npc_corp_id = 1_000_006; // SDE NPC corp (School of Applied Knowledge)
     let pilot_id = 90_000_001;
@@ -753,7 +753,7 @@ async fn npc_corporation_get_member_resolves_member_and_rejects_non_members() {
 
 #[tokio::test]
 async fn select_character_restores_ceo_and_member_corp_roles_without_mutating_snapshot() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let ceo_id = 90_000_001;
     let officer_id = 90_000_002;
@@ -822,7 +822,7 @@ async fn select_character_restores_ceo_and_member_corp_roles_without_mutating_sn
 
 #[tokio::test]
 async fn get_titles_returns_deterministic_10col_rowset_and_live_client_dict_of_util_rows() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let corp_id = 98_090_002;
     let ceo_id = 90_000_030;

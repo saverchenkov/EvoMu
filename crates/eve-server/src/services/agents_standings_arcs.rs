@@ -1265,7 +1265,7 @@ pub fn get_sde_npc_npc_standings(sde: &eve_sde::SdeRegistry) -> Vec<(i64, i64, f
 /// agent/NPC character, player character, player corp, alliance, or an owner registered in
 /// SDE/world state). Prevents non-owner IDs (`<= 0`, solar systems, stations, item IDs, junk)
 /// from entering `standingMgr` rowsets where `cfg.eveowners.Prime(...)` would crash.
-pub(crate) fn is_valid_standing_owner_id(
+pub fn is_valid_standing_owner_id(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     id: i64,

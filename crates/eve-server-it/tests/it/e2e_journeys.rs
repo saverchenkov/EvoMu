@@ -10,7 +10,7 @@ async fn test_e2e_01_to_18_integration_journeys() {
     // parity: rpc:authentication.Login, rpc:charUnboundMgr.CreateCharacterWithDoll, rpc:charUnboundMgr.SelectCharacterID, rpc:dogmaIM.LoadAmmo, rpc:essMgr.AttemptLinkToMainBank, rpc:marketProxy.GetOrders, rpc:wormholeMgr.WormholeJump
     use eve_db::{InventoryFlag, InventoryItemRecord};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
     ctx.db.with_mut_snapshot(|snap| {

@@ -32,6 +32,16 @@ pub enum TeardownHookId {
 }
 
 impl TeardownHookId {
+    pub const CORE: [Self; 7] = [
+        Self::DeactivateShipModulesOnLeaveSpace,
+        Self::CancelOpenTradesForCharacter,
+        Self::CollectActiveSystemWideEffectsInSystem,
+        Self::EmitSystemWideEffectStopForCharacter,
+        Self::ClearShipCloakActivated,
+        Self::ScheduleHighsecCriminalConcordIfNeeded,
+        Self::EmitUpdateSystemWideEffectsInfo,
+    ];
+
     /// Complete canonical list of required service-layer teardown hook slots.
     pub const ALL: [Self; 11] = [
         Self::DeactivateShipModulesOnLeaveSpace,
@@ -207,6 +217,14 @@ pub struct TeardownHookTable {
 }
 
 impl TeardownHookTable {
+    fn noop_notify_watchlist_presence(_ctx: &ServerContext, _char_id: i64, _online: bool) {}
+
+    fn noop_on_character_logout(_ctx: &ServerContext, _char_id: i64) {}
+
+    fn noop_handle_character_disconnect(_ctx: &ServerContext, _char_id: i64) {}
+
+    fn noop_revoke_xmpp_auth_token(_ctx: &ServerContext, _char_id: i64) {}
+
     const fn apply_registration_slot_const(
         &mut self,
         entry: TeardownHookRegistration,
@@ -409,25 +427,23 @@ impl TeardownHookTable {
                 TeardownHookId::EmitUpdateSystemWideEffectsInfo,
             ));
         };
-        let Some(notify_watchlist_presence) = notify_watchlist else {
-            return Err(TeardownHookTableError::Missing(
-                TeardownHookId::NotifyWatchlistPresence,
-            ));
+        // Extracted social-layer teardown slots default to no-ops inside `eve-server`
+        // until `eve_server_social::service_layer_bundle()` overrides them at composition time (#1682).
+        let notify_watchlist_presence = match notify_watchlist {
+            Some(f) => f,
+            None => Self::noop_notify_watchlist_presence,
         };
-        let Some(fleet_social_on_character_logout) = on_logout else {
-            return Err(TeardownHookTableError::Missing(
-                TeardownHookId::FleetSocialOnCharacterLogout,
-            ));
+        let fleet_social_on_character_logout = match on_logout {
+            Some(f) => f,
+            None => Self::noop_on_character_logout,
         };
-        let Some(fleet_social_handle_character_disconnect) = handle_disconnect else {
-            return Err(TeardownHookTableError::Missing(
-                TeardownHookId::FleetSocialHandleCharacterDisconnect,
-            ));
+        let fleet_social_handle_character_disconnect = match handle_disconnect {
+            Some(f) => f,
+            None => Self::noop_handle_character_disconnect,
         };
-        let Some(revoke_xmpp_auth_token) = revoke_xmpp else {
-            return Err(TeardownHookTableError::Missing(
-                TeardownHookId::RevokeXmppAuthToken,
-            ));
+        let revoke_xmpp_auth_token = match revoke_xmpp {
+            Some(f) => f,
+            None => Self::noop_revoke_xmpp_auth_token,
         };
 
         Ok(Self {

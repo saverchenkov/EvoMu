@@ -65,7 +65,7 @@ fn uuid_field(field: u32, uuid: &[u8], out: &mut Vec<u8>) {
 async fn paragon_hub_cosmetic_market_fees_and_component_listings() {
 
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let buyer_cid = 90_000_411u32;
     seed_char(&ctx, buyer_cid as i64, CORP_A, 2_000_000, 100);
@@ -269,7 +269,7 @@ async fn paragon_hub_skin_listings_lifecycle_admin_and_transaction_notices() {
         "quasar:eveProto/generated/eve_public/cosmetic/market/skin/listing/api/admin/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let seller_cid = 90_000_421u32;
     let buyer_cid = 90_000_422u32;
@@ -571,7 +571,7 @@ async fn paragon_hub_skin_listings_lifecycle_admin_and_transaction_notices() {
 
 #[tokio::test]
 async fn break_plastic_wrap_requires_docked_at_wrap_station_and_combat_rng_seeded() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let issuer_cid = 90_000_001i64;
     let courier_cid = 90_000_431i64;
@@ -719,7 +719,7 @@ async fn break_plastic_wrap_requires_docked_at_wrap_station_and_combat_rng_seede
 
 #[tokio::test]
 async fn test_r3_track5_implants_missions_skinr_and_assets_regressions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let cid1 = 90_000_511i64;
     let cid2 = 90_000_512i64;

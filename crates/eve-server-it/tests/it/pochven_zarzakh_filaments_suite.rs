@@ -15,7 +15,7 @@ use crate::common;
 async fn test_filaments_and_pochven_navigation_mechanics() {
     // parity: feat:navigation.filament-pvp
     // parity: feat:navigation.pochven-home-standing-gate, feat:structures.pochven-anchoring-restrictions
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(883_201);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -395,7 +395,7 @@ async fn test_filaments_and_pochven_navigation_mechanics() {
 #[tokio::test]
 async fn test_zarzakh_fulcrum_deathless_shipcaster_mechanics() {
     // parity: feat:navigation.zarzakh-bookmark-dscan-disabled, feat:navigation.zarzakh-capital-gate-ban, feat:navigation.zarzakh-gate-lock
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(883_202);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -625,7 +625,7 @@ async fn test_zarzakh_fulcrum_deathless_shipcaster_mechanics() {
 
 #[tokio::test]
 async fn test_wormhole_bidirectional_polarization() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(883_205);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

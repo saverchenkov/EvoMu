@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use tracing::{info, warn};
 
 #[path = "dispatch_social_helpers.rs"]
-pub(crate) mod dispatch_social_helpers;
+pub mod dispatch_social_helpers;
 pub(crate) use dispatch_social_helpers::execute_pending_auto_kicks_on_downtime;
 pub use dispatch_social_helpers::{
     has_active_disconnected_ship, register_dispatch_milestone_hook,
@@ -736,7 +736,7 @@ impl ServerContext {
             .or_else(|| self.transition_grace_service_for_bound_id(session, bound_id))
     }
 
-    pub(crate) fn has_bound_service(&self, session_id: u64, service: &str) -> bool {
+    pub fn has_bound_service(&self, session_id: u64, service: &str) -> bool {
         self.bound_objects
             .read()
             .ok()
@@ -776,7 +776,7 @@ impl ServerContext {
             .map(|entry| entry.access)
     }
 
-    pub(crate) fn require_senior_gm_role(
+    pub fn require_senior_gm_role(
         session: &SessionState,
         service: &str,
         method: &str,
@@ -1508,7 +1508,7 @@ impl ServerContext {
                     )
                 }
             };
-            let result = crate::router::rpc_fault_policy::apply_rpc_fault_policy(
+            let result = self.service_layers.apply_rpc_fault_policy(
                 effective_service,
                 method,
                 result,
@@ -1633,7 +1633,7 @@ pub use dispatch_test_helpers::seed_system_mining_sites_from_sde;
 
 /// Emits a single `DoSimClockRebase` before ballpark bootstrap when logging into a solar
 /// system whose simulation clock lags behind wallclock (`#1083`, `#1085`).
-pub(crate) fn maybe_emit_login_sim_clock_rebase(
+pub fn maybe_emit_login_sim_clock_rebase(
     ctx: &ServerContext,
     char_id: i64,
     solar_system_id: u32,

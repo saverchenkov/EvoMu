@@ -749,7 +749,7 @@ pub(crate) const ESS_BEACON_TYPE_ID: u32 = 32882; // Encounter Surveillance Syst
 pub(crate) const ESS_RESERVE_KEY_TYPE_ID: u32 = 57720; // ESS-SW-15 Reserve Security Key (group 4102, Delve)
 
 pub(crate) fn build_ctx() -> ServerContext {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx
 }
@@ -1147,7 +1147,7 @@ fn spawn_ship(
 
 #[tokio::test]
 async fn test_e2e_crimewatch_kill_rights_gain_and_sell() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
 
@@ -1432,7 +1432,7 @@ async fn test_e2e_crimewatch_kill_rights_gain_and_sell() {
 
 #[tokio::test]
 async fn test_e2e_crimewatch_sec_status_loss_caps_tags_and_transactions() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
 
@@ -1798,7 +1798,7 @@ async fn insure_new_ship(
 
 #[tokio::test]
 async fn test_e2e_insurance_void_and_expiry() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let sys_id = 30_000_142_u32;

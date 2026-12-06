@@ -142,7 +142,7 @@ async fn skinr_component_licenses_and_item_consumption() {
     ]);
 
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let (cid1, cid2) = (90_000_301u32, 90_000_302u32);
@@ -261,7 +261,7 @@ async fn skinr_custom_skins_licenses_and_sequencing_jobs() {
     ]);
 
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 90_000_310u32;
@@ -433,7 +433,7 @@ async fn character_title_definitions_and_version_notices() {
     ]);
 
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut admin = admin_sess(50_320, 90_000_320, 98_000_001);
@@ -481,7 +481,7 @@ async fn test_skinr_admin_revoke_and_ship_repackage_strip_cosmetics_via_rpc() {
     use eve_proto::quasar::encode_zigzag64;
 
     let reg = QuasarDescriptorRegistry::open_default().expect("registry");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = SessionState::new(50_401);

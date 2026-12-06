@@ -49,7 +49,7 @@ pub(crate) fn fast_full_market_ctx() -> ServerContext {
     let (sde, snap) = shared_market_base();
     let repo = Arc::new(eve_db::WorldRepository::new_empty());
     repo.with_mut_snapshot(|s| *s = snap.clone());
-    ServerContext::with_sde_and_repository(Arc::clone(sde), repo)
+    ServerContext::with_sde_and_repository(Arc::clone(sde), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
@@ -468,7 +468,7 @@ async fn test_shard1_live_industry_costs_corp_debit_pause_and_esi_jobs() {
         let (sde, snap) = shared_market_base();
         let repo = reload_repo(&db_path);
         repo.with_mut_snapshot(|s| *s = snap.clone());
-        let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(sde), repo));
+        let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(sde), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx);
         fund_pilots(&ctx, &[(PILOT_1, 80_000_000_000.0), (PILOT_2, 10_000_000_000.0)]).await;
 
@@ -600,7 +600,7 @@ async fn test_shard1_live_industry_costs_corp_debit_pause_and_esi_jobs() {
     // Reopen SQLite repository from scratch and verify persisted jobs & pause state via ESI
     {
         let repo2 = reload_repo(&db_path);
-        let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&shared_market_base().0), repo2));
+        let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&shared_market_base().0), repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let router2 = EsiRouter::new(Arc::clone(&ctx2));
         let spec2 = OpenApiSpec::pinned();
         let tok1 = issue_token(&ctx2, PILOT_1, &["esi-industry.read_character_jobs.v1"]);

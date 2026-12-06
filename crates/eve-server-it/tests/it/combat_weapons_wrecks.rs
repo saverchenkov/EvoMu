@@ -72,7 +72,7 @@ async fn test_c1_turret_families_hit_formula_wrecking_shots_and_crystal_degradat
         "feat:dogma.resistances",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let ship_id = 100_000_001;
     let sys_id = 30_000_142;
@@ -335,7 +335,7 @@ async fn test_c2_missiles_drf_smartbombs_bombs_breacher_pods_damage_layers_and_s
         "feat:dogma.shield-recharge",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let victim_char_id = 90_000_002;
     let ship_id = 100_000_001;
@@ -789,7 +789,7 @@ async fn test_c1_triglavian_entropic_spool_and_edencom_vorton_arc_and_sig_radius
     // parity: feat:dogma.signature-radius
     eve_testkit::attest(&["feat:modules.turret-precursor", "feat:modules.vorton-projector", "feat:dogma.signature-radius"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001;
     let ship_id = 100_000_001;
     let sys_id = 30_000_142;
@@ -1576,7 +1576,7 @@ pub(crate) mod gh1082_weapons_and_death {
             "notify:OnGodmaShipEffect",
         ]);
 
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let (mut att_sess, att_ship, _vic_sess, vic_ship, _obs_ship, sys) =
             setup_combatant_with_observer(&ctx, 790_000, 16236, 24690, None).await; // Coercer + Maelstrom
         let kw = HashMap::new();
@@ -1751,7 +1751,7 @@ pub(crate) mod gh1082_weapons_and_death {
             "notify:OnDamageMessage",
         ]);
 
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let (mut att_sess, att_ship, _vic_sess, vic_ship, _obs_ship, sys) =
             setup_combatant_with_observer(&ctx, 792_000, 587, 587, None).await;
         let kw = HashMap::new();
@@ -1796,7 +1796,7 @@ pub(crate) mod gh1082_weapons_and_death {
             "notify:OnGodmaShipEffect",
         ]);
 
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let (mut att_sess, att_ship, _vic_sess, vic_ship, _obs_ship, sys) =
             setup_combatant_with_observer(&ctx, 793_000, 16236, 587, Some(1.0)).await;
         let kw = HashMap::new();
@@ -1856,7 +1856,7 @@ pub(crate) mod gh1082_weapons_and_death {
             "notify:OnTarget",
         ]);
 
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let (mut att_sess, att_ship, _vic_sess, vic_ship, _obs_ship, sys) =
             setup_combatant_with_observer(&ctx, 794_000, 16236, 587, Some(1.0)).await;
         let kw = HashMap::new();
@@ -1934,7 +1934,7 @@ pub(crate) mod gh1082_weapons_and_death {
             "destiny:AddBalls2",
         ]);
 
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let (_att_sess, _att_ship, _vic_sess, vic_ship, obs_ship, sys) =
             setup_combatant_with_observer(&ctx, 795_000, 587, 587, None).await;
         let _ = sys.drain_observer_updates(obs_ship).await.unwrap();
@@ -1974,7 +1974,7 @@ pub(crate) mod gh1082_weapons_and_death {
             "destiny:AddBalls2",
         ]);
 
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let (_att_sess, _att_ship, mut vic_sess, vic_ship, obs_ship, sys) =
             setup_combatant_with_observer(&ctx, 796_000, 587, 587, None).await;
         let _ = sys.drain_observer_updates(obs_ship).await.unwrap();
@@ -2026,7 +2026,7 @@ pub(crate) mod gh1082_weapons_and_death {
             "destiny:RemoveBalls",
         ]);
 
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let (_att_sess, _att_ship, _vic_sess, vic_ship, obs_ship, sys) =
             setup_combatant_with_observer(&ctx, 797_000, 587, 587, None).await;
         let death = execute_death_pipeline(&ctx, SYS_ID, VIC_CHAR, vic_ship, ATT_CHAR, DVec3::new(1_500.0, 0.0, 0.0), ctx.now_unix())

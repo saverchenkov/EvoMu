@@ -11,9 +11,8 @@ use crate::quasar_gateway::{
     PublicGatewayRouter, QuasarEventHookRegistration, QuasarGatewayHooks, QuasarServiceRegistration,
 };
 use crate::router::startup_seeds::{
-    needs_legacy_rec_ad_migration, seed_shipcaster_launchers_if_needed, GatewayStartupSeedAction,
-    GatewayStartupSeedEntry, SpecialSiteGlobalSeedEntry, StartupGlobalSeedAction,
-    StartupGlobalSeedEntry,
+    seed_shipcaster_launchers_if_needed, GatewayStartupSeedAction, GatewayStartupSeedEntry,
+    SpecialSiteGlobalSeedEntry, StartupGlobalSeedAction, StartupGlobalSeedEntry,
 };
 use crate::router::teardown_registry::{
     TeardownHookHandler, TeardownHookId, TeardownHookRegistration, TeardownHookTable,
@@ -440,22 +439,9 @@ pub(crate) const DEFAULT_STARTUP_GLOBAL_SEEDS: &[StartupGlobalSeedEntry] = &[
         action: StartupGlobalSeedAction::Context(seed_shipcaster_launchers_if_needed),
     },
     StartupGlobalSeedEntry {
-        name: "legacy_corp_recruitment_ads",
-        action: StartupGlobalSeedAction::ConditionalMutSnapshot {
-            needs_write: needs_legacy_rec_ad_migration,
-            apply: crate::services::fleet_social::fleet_social_corp_gov::ensure_corp_rec_ads_populated_in_snap,
-        },
-    },
-    StartupGlobalSeedEntry {
         name: "legacy_omega_subscriptions",
         action: StartupGlobalSeedAction::WorldRepo(
             crate::services::account_services::migrate_legacy_omega_subscriptions_if_needed,
-        ),
-    },
-    StartupGlobalSeedEntry {
-        name: "social_extras_mailing_lists",
-        action: StartupGlobalSeedAction::Context(
-            crate::services::fleet_social::fleet_social_persistence::ensure_social_extras_mailing_lists_seeded,
         ),
     },
     StartupGlobalSeedEntry {
@@ -595,30 +581,6 @@ pub(crate) const TEARDOWN_HOOK_REGISTRATIONS: &[TeardownHookRegistration] = &[
             crate::services::notify_emitters_tournaments_anomalies::emit_update_system_wide_effects_info,
         ),
     },
-    TeardownHookRegistration {
-        id: TeardownHookId::NotifyWatchlistPresence,
-        handler: TeardownHookHandler::NotifyWatchlistPresence(
-            crate::services::character_skills::notify_watchlist_presence,
-        ),
-    },
-    TeardownHookRegistration {
-        id: TeardownHookId::FleetSocialOnCharacterLogout,
-        handler: TeardownHookHandler::FleetSocialOnCharacterLogout(
-            crate::services::fleet_social::fleet_social_notify::on_character_logout,
-        ),
-    },
-    TeardownHookRegistration {
-        id: TeardownHookId::FleetSocialHandleCharacterDisconnect,
-        handler: TeardownHookHandler::FleetSocialHandleCharacterDisconnect(
-            crate::services::fleet_social::fleet_social_notify::handle_character_disconnect,
-        ),
-    },
-    TeardownHookRegistration {
-        id: TeardownHookId::RevokeXmppAuthToken,
-        handler: TeardownHookHandler::RevokeXmppAuthToken(
-            crate::services::fleet_social::revoke_xmpp_auth_token,
-        ),
-    },
 ];
 
 /// Compile-time validated [`TeardownHookTable`] assembled from [`TEARDOWN_HOOK_REGISTRATIONS`].
@@ -632,9 +594,6 @@ pub(crate) const DEFAULT_TEARDOWN_HOOKS: TeardownHookTable =
 /// (`#1682` Track 5a-2a, Track 5c), keeping `router/context.rs` decoupled from `social`, `economy`,
 /// and `platform` lifecycle/startup/tick/gameplay-event handlers.
 pub(crate) fn install_default_service_layer_bundles(ctx: &mut ServerContext) {
-    ctx.install_service_layer_bundle(
-        crate::services::descriptors::social::social_lifecycle_bundle(),
-    );
     ctx.install_service_layer_bundle(
         crate::services::descriptors::economy::economy_lifecycle_bundle(),
     );

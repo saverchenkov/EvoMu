@@ -37,7 +37,7 @@ async fn login_pilot_char(
 
 #[tokio::test]
 async fn test_project_discovery_tutorial_xp_and_training_live() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db
         .provision_gm_account("gm_pd_1", "gm-pass", 90_000_003, "GM Discovery");
@@ -131,7 +131,7 @@ async fn test_project_discovery_tutorial_xp_and_training_live() {
 
 #[tokio::test]
 async fn test_project_discovery_tasks_url_classification_and_stats_live() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db
         .provision_gm_account("gm_pd_2", "gm-pass", 90_000_003, "GM Discovery");

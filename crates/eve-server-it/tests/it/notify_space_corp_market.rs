@@ -339,7 +339,7 @@ async fn notify_batch9_skill_bundles_refresh_logon_and_mct() {
 
     // 5. OnSkillForcedRefresh: Obsolete skill migration on character logon/refresh
     // Negative 5a: Character with no obsolete skills does NOT emit OnSkillForcedRefresh
-    eve_server::services::character_skill_ops::migrate_obsolete_skills_for_character(&ctx, PILOT_A);
+    eve_server_social::services::character_skill_ops::migrate_obsolete_skills_for_character(&ctx, PILOT_A);
     assert!(!drain_all(&ctx, &mut sess_a, PILOT_A)
         .iter()
         .any(|(e, _)| e == "OnSkillForcedRefresh"));
@@ -362,7 +362,7 @@ async fn notify_batch9_skill_bundles_refresh_logon_and_mct() {
             },
         );
     });
-    eve_server::services::character_skill_ops::migrate_obsolete_skills_for_character(&ctx, PILOT_A);
+    eve_server_social::services::character_skill_ops::migrate_obsolete_skills_for_character(&ctx, PILOT_A);
     let refresh_notifs = drain_all(&ctx, &mut sess_a, PILOT_A);
     assert!(refresh_notifs.iter().any(|(e, _)| e == "OnSkillForcedRefresh"));
 
@@ -2170,7 +2170,7 @@ async fn test_on_industry_materials_v24_dict_shape() {
     // parity: notify:OnIndustryMaterials
     eve_testkit::attest(&["notify:OnIndustryMaterials"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_pilot(&ctx, 8801, "demo", "demo-secret", PILOT_A).await;
 
     let bp_info = ctx
@@ -2526,7 +2526,7 @@ async fn test_industry_window_createitem_and_move_refresh_materials_and_multi_ch
         "notify:OnItemChange",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_pilot(&ctx, 8810, "demo", "demo-secret", PILOT_A).await;
     sess.role |= service_roles::ROLE_GM_MASK;
 
@@ -2774,7 +2774,7 @@ async fn test_on_community_fittings_updated_auth_and_broadcast() {
     // parity: notify:OnCommunityFittingsUpdated
     eve_testkit::attest(&["notify:OnCommunityFittingsUpdated"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess_a = login_pilot(&ctx, 8802, "demo", "demo-secret", PILOT_A).await;
     let _sess_b = login_pilot(&ctx, 8803, "other", "other-secret", PILOT_B).await;
     let _ = ctx.drain_notifications_for_char(PILOT_A);
@@ -2956,7 +2956,7 @@ async fn test_on_tutorial_skipped_air_npe_and_operations() {
     // parity: notify:OnTutorialSkipped
     eve_testkit::attest(&["notify:OnTutorialSkipped"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess_a = login_pilot(&ctx, 8804, "demo", "demo-secret", PILOT_A).await;
     let mut sess_b = login_pilot(&ctx, 8805, "other", "other-secret", PILOT_B).await;
     let _ = ctx.drain_notifications_for_char(PILOT_A);
@@ -3040,7 +3040,7 @@ const SYS_ZARZAKH: u32 = 30_100_000;
 const JITA_STATION: i64 = 60_003_760;
 
 fn new_ctx() -> ServerContext {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }
@@ -3740,7 +3740,7 @@ const JITA_STATION: i64 = 60_003_760;
 const AU_METERS: f64 = 149_597_870_700.0;
 
 fn new_ctx() -> ServerContext {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }
@@ -4064,7 +4064,7 @@ const PILOT_B: i64 = 90_000_002;
 const SYS_JITA: u32 = 30_000_142;
 
 fn new_ctx() -> ServerContext {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

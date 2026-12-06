@@ -35,7 +35,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
     if let Some(sde) = SHARED_SDE.get() {
         Arc::clone(sde)
     } else {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx.sde
     }
@@ -45,7 +45,7 @@ fn fresh_ctx() -> ServerContext {
     let ctx = ServerContext::with_sde_and_repository(
         shared_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx
 }

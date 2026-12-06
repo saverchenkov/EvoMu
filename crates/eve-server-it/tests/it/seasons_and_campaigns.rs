@@ -41,7 +41,7 @@ pub(crate) fn fast_real_sde_ctx() -> ServerContext {
     let snap = fast_demo_snapshot();
     let db = std::sync::Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = snap.clone());
-    ServerContext::with_sde_and_repository(sde.clone(), db)
+    ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn new_ctx() -> ServerContext {

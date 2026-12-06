@@ -1831,7 +1831,7 @@ async fn sync_ship_cloak_and_mjfg_with_options(
 }
 
 /// Returns `true` when `container_loc_id` lies in a non-void solar system ID range.
-pub(crate) fn is_non_void_container_space_location(container_loc_id: i64) -> bool {
+pub fn is_non_void_container_space_location(container_loc_id: i64) -> bool {
     is_non_void_solar_system_id_range(container_loc_id)
 }
 

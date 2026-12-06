@@ -52,7 +52,7 @@ async fn test_booster_duration_extended_by_biology_and_expiry() {
     // parity: feat:attributes.booster-duration-biology
     eve_testkit::attest(&["feat:attributes.booster-duration-biology"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 88_001, PILOT_1).await;
     let kw = HashMap::new();
@@ -81,7 +81,7 @@ async fn test_booster_duration_extended_by_biology_and_expiry() {
     });
 
     let attrs_before = ctx.db.with_snapshot(|s| {
-        eve_server::services::character_skills::effective_character_attributes(&ctx.sde, s, PILOT_1)
+        eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, s, PILOT_1)
     });
 
     let use_rep = ctx
@@ -109,7 +109,7 @@ async fn test_booster_duration_extended_by_biology_and_expiry() {
         .and_then(|t| t.default_attributes.get(&176).or_else(|| t.default_attributes.get(&165)).copied())
         .unwrap_or(6.0);
     let attrs_active = ctx.db.with_snapshot(|s| {
-        eve_server::services::character_skills::effective_character_attributes(&ctx.sde, s, PILOT_1)
+        eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, s, PILOT_1)
     });
     assert!(
         (attrs_active.1 - (attrs_before.1 + bonus_int)).abs() < 1e-4,
@@ -119,7 +119,7 @@ async fn test_booster_duration_extended_by_biology_and_expiry() {
     // Mid-duration (before extended expiry): booster remains active
     ctx.advance_secs((dur_secs as u64) - 60);
     let attrs_mid = ctx.db.with_snapshot(|s| {
-        eve_server::services::character_skills::effective_character_attributes(&ctx.sde, s, PILOT_1)
+        eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, s, PILOT_1)
     });
     assert!(
         (attrs_mid.1 - (attrs_before.1 + bonus_int)).abs() < 1e-4,
@@ -129,7 +129,7 @@ async fn test_booster_duration_extended_by_biology_and_expiry() {
     // Advance past extended expiry: booster expires and attribute bonus ends
     ctx.advance_secs(70);
     let attrs_expired = ctx.db.with_snapshot(|s| {
-        eve_server::services::character_skills::effective_character_attributes(&ctx.sde, s, PILOT_1)
+        eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, s, PILOT_1)
     });
     assert!(
         (attrs_expired.1 - attrs_before.1).abs() < 1e-4,
@@ -142,7 +142,7 @@ async fn test_neural_remap_defaults_constraints_and_consumption_order() {
     // parity: feat:attributes.remap-defaults-and-order
     eve_testkit::attest(&["feat:attributes.remap-defaults-and-order"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 88_002, PILOT_1).await;
     let kw = HashMap::new();
@@ -264,7 +264,7 @@ async fn test_nanite_repair_paste_consumption_skill_scaling_and_burnout() {
     // parity: feat:fitting.nanite-repair-paste-consumption
     eve_testkit::attest(&["feat:fitting.nanite-repair-paste-consumption"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 88_003, PILOT_1).await;
     let kw = HashMap::new();
@@ -432,7 +432,7 @@ async fn test_strip_fitting_docked_modules_charges_drones_and_rig_exclusion() {
     // parity: feat:fitting.strip-fitting
     eve_testkit::attest(&["feat:fitting.strip-fitting"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_and_select(&ctx, 88_004, PILOT_1).await;
     let kw = HashMap::new();

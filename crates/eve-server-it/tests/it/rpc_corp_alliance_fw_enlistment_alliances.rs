@@ -56,7 +56,7 @@ fn keyval(rep: &PyRep) -> HashMap<String, PyRep> {
 #[tokio::test]
 async fn test_corpmgr_attributes_and_queries() {
     // parity: rpc:corpmgr.AuditMember, rpc:corpmgr.GetAggressionSettings, rpc:corpmgr.GetAggressionSettingsForCorps, rpc:corpmgr.GetAssetInventory, rpc:corpmgr.GetAssetInventoryForLocation, rpc:corpmgr.GetCorporationIDForCharacter, rpc:corpmgr.GetCorporations, rpc:corpmgr.GetPublicInfo, rpc:corpmgr.SearchAssets, rpc:corpmgr.allianceID, rpc:corpmgr.ceoID, rpc:corpmgr.corporationID
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = SessionState::new(2201);
@@ -420,7 +420,7 @@ async fn test_corpmgr_attributes_and_queries() {
 #[tokio::test]
 async fn test_alliance_registry_queries_and_attributes() {
     // parity: rpc:allianceRegistry.GetAlliance, rpc:allianceRegistry.GetAllianceMembers, rpc:allianceRegistry.GetAllianceMembersOlderThan, rpc:allianceRegistry.GetAlliancePublicInfo, rpc:allianceRegistry.GetDaysInAlliance, rpc:allianceRegistry.GetEmploymentRecord, rpc:allianceRegistry.GetRankedAlliances, rpc:allianceRegistry.allianceID, rpc:allianceRegistry.allowWar, rpc:allianceRegistry.creatorCharID, rpc:allianceRegistry.creatorCorpID, rpc:allianceRegistry.executorCorpID, rpc:allianceRegistry.shortName
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = SessionState::new(2301);

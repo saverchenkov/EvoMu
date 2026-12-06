@@ -64,7 +64,7 @@ fn decode_wm(payload: Option<&eve_proto::quasar::GoogleAny>) -> Option<WireMessa
 
 #[tokio::test]
 async fn test_skinr_sequencing_studio_and_paragon_hub_listing() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let seller_cid = 90_000_831u32;
     let buyer_cid = 90_000_832u32;
@@ -491,7 +491,7 @@ async fn test_atomic_rollback_all_stores_and_single_source_of_truth() {
 
     {
         let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-        let ctx = Arc::new(ServerContext::with_repository(repo));
+        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         ctx.db.with_mut_snapshot(|snap| *snap = demo);
         common::pin_clock(&ctx);
@@ -612,7 +612,7 @@ async fn test_atomic_rollback_all_stores_and_single_source_of_truth() {
 
     // Reopen SQLite and verify all state matches across Client, ESI, and Snapshot
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let mut sess2 = SessionState::new(7211);
     sess2.user_id = Some(1);
     macho_rpc(&ctx2, &mut sess2, "charUnboundMgr", "SelectCharacterID", &[PyRep::Integer(90_000_001)])

@@ -160,7 +160,7 @@ async fn test_ess_mgr_telemetry_links_and_thefts() {
     // parity: rpc:essMgr.GetMainBankTheftsForClientSolarSystem
     // parity: rpc:essMgr.GetReserveBankTheftsForClientSolarSystem
     // parity: rpc:essMgr.IsClientLinkedToReserveBank
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_ess_environment(&ctx, 15_000_000.0, 35_000_000.0).await;
     let kw = HashMap::new();
@@ -443,7 +443,7 @@ async fn test_ess_mgr_unlinks_unlock_and_cache() {
     // parity: rpc:essMgr.RequestUnlockReserveBank
     // parity: rpc:essMgr.clear_cache
     // parity: rpc:essMgr.prime_cache_result
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_ess_environment(&ctx, 20_000_000.0, 50_000_000.0).await;
     let kw = HashMap::new();

@@ -3211,7 +3211,7 @@ async fn handle_dock(
 pub const WARP_DOCK_SETTLE_DURATION: std::time::Duration =
     std::time::Duration::from_millis(3_500);
 
-pub(crate) struct DockWarpSettlePlan {
+pub struct DockWarpSettlePlan {
     pub sys_id: eve_sde::SolarSystemId,
     pub ship_id: eve_destiny::BallId,
     pub stopped_now: bool,

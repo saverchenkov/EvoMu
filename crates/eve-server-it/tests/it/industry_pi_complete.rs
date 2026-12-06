@@ -75,7 +75,7 @@ async fn test_industry_blueprint_data_owner_limits_facilities_taxes_and_sci() {
         "feat:industry.cost-index", "feat:industry.structure-rigs", "feat:industry.structure-standup-rig-security-multipliers",
         "feat:industry.job-slots", "feat:industry.corp-industry",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let corp_id = 98_000_001;
@@ -199,7 +199,7 @@ async fn test_industry_blueprint_data_owner_limits_facilities_taxes_and_sci() {
 
 #[tokio::test]
 async fn test_industry_capital_construction_restrictions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let p = 90_000_001;
     let corp = 98_000_001;
     let mut sess = setup_pilot(&ctx, 603, "demo", "demo-secret", p).await;
@@ -315,7 +315,7 @@ async fn test_industry_capital_construction_restrictions() {
 
 #[tokio::test]
 async fn test_lifecycle_industry_pause_and_many_jobs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let p = 90_000_001;
     let corp = 98_000_001;
@@ -463,7 +463,7 @@ async fn run_industry_jobs_suite() -> (usize, f64, f64, i64, &'static str) {
         "feat:industry.job-cancel", "feat:industry.job-list", "feat:industry.job-range", "feat:industry.industry-monitor",
         "feat:industry.blueprint-lock", "feat:structures.service-reactions",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let corp_id = 98_000_002;
@@ -739,7 +739,7 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
         "feat:pi.pi-notifications",
         "feat:pi.abandon-colony",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -1218,7 +1218,7 @@ async fn test_p0_issues_18_and_19_industry_auth_and_pi_simulation() {
     const WATER_P1_TYPE_ID: TypeId = 3645;
     const AQUEOUS_LIQUIDS_P0_TYPE_ID: TypeId = 2268;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_ceo = 90_000_001;

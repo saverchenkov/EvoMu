@@ -1113,7 +1113,7 @@ impl ServerContext {
     }
 
     /// Synchronizes runtime mailing lists in `social_extras` into `WorldStateSnapshot::mailing_lists`.
-    pub(crate) fn sync_mailing_lists_to_db(&self) {
+    pub fn sync_mailing_lists_to_db(&self) {
         let lists: HashMap<i64, MailingListRecord> = {
             let s = self.social_extras.lock().unwrap_or_else(|e| e.into_inner());
             s.mailing_lists
@@ -1146,7 +1146,7 @@ impl ServerContext {
     }
 
     /// Synchronizes runtime calendar events in `social_extras` into `WorldStateSnapshot::calendar_events`.
-    pub(crate) fn sync_calendar_events_to_db(&self) {
+    pub fn sync_calendar_events_to_db(&self) {
         let db_evs = self.db.with_snapshot(|snap| snap.calendar_events.clone());
         let events: HashMap<i64, CalendarEventRecord> = {
             let mut s = self.social_extras.lock().unwrap_or_else(|e| e.into_inner());

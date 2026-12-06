@@ -7,8 +7,8 @@ use std::sync::Arc;
 fn track_2g_registry_eliminates_all_non_binding_allowlist_gaps() {
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
-    assert_eq!(COMPILED_RPC_MODULES.len(), 123);
-    assert_eq!(registry.all_entries().len(), 1962);
+    assert_eq!(COMPILED_RPC_MODULES.len(), 97);
+    assert_eq!(registry.all_entries().len(), 1291);
 
     let unique_pairs: BTreeSet<(&str, &str)> = registry
         .all_entries()
@@ -17,21 +17,15 @@ fn track_2g_registry_eliminates_all_non_binding_allowlist_gaps() {
         .collect();
     assert_eq!(unique_pairs.len(), registry.all_entries().len());
 
-    // All 38 RPCs added in Track 2G + exact-spelling corpmgr methods must be registered.
+    // Core non-social Track 2G RPCs must be registered in eve-server (`eve-server-social` covers social Track 2G entries).
     for (svc, method) in [
         ("account", "GiveCashFromCorpAccount"),
         ("agentMgr", "GetMessagesForEpicArcMissions"),
         ("authentication", "Ping"),
         ("beyonce", "ActivateAccelerationGate"),
-        ("beyonce", "GetFormations"),
-        ("charUnboundMgr", "SelectCharacterID"),
-        ("corpmgr", "createcorporation"),
-        ("corpmgr", "getwalletdivisions"),
         ("dungeonInstanceCacheMgr", "GetFactionWarfareBattlefieldInstances"),
         ("dungeonInstanceCacheMgr", "GetHomefrontSiteInstances"),
         ("dungeonInstanceCacheMgr", "GetSignatureInstances"),
-        ("fleetObjectHandler", "CreateFleet"),
-        ("fleetObjectHandler", "MakeLeader"),
         ("harness", "ClearSessionTimer"),
         ("harness", "FastForwardSessionTimer"),
         ("keeper", "ActivateAccelerationGate"),
@@ -51,8 +45,6 @@ fn track_2g_registry_eliminates_all_non_binding_allowlist_gaps() {
         ("serviceGatewayMgr", "qa_disable_hijack_mode"),
         ("serviceGatewayMgr", "qa_enable_hijack_mode"),
         ("serviceGatewayMgr", "qa_is_hijack_mode_enabled"),
-        ("skillMgr2", "GetSkills"),
-        ("slash", "SlashCmd"),
         ("stationSvc", "Dock"),
         ("structureDocking", "Dock"),
         ("timeControl", "AdvanceClock"),
@@ -79,7 +71,8 @@ fn track_2g_registry_eliminates_all_non_binding_allowlist_gaps() {
         );
     }
 
-    // Verify 0 non-binding gaps between rpc_negative_matrix_allowlist.json and COMPILED_RPC_MODULES.
+    // Every core eve-server RPC must appear in rpc_negative_matrix_allowlist.json
+    // (combined non-binding gap audit across eve-server + eve-server-social lives in eve-server-social).
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -106,21 +99,12 @@ fn track_2g_registry_eliminates_all_non_binding_allowlist_gaps() {
         "compiled entries missing from allowlist: {compiled_missing_allowlist:?}"
     );
 
-    let mut binding_only = Vec::new();
-    let mut non_binding_gaps = Vec::new();
-    for key in allowlist_keys.difference(&compiled_keys) {
-        if key.ends_with(".MachoBindObject") || key.ends_with(".MachoResolveObject") {
-            binding_only.push(key.clone());
-        } else {
-            non_binding_gaps.push(key.clone());
-        }
-    }
-    assert!(
-        non_binding_gaps.is_empty(),
-        "allowlist must have 0 non-binding gaps vs compiled registry, found: {non_binding_gaps:?}"
-    );
+    let binding_only_count = allowlist_keys
+        .iter()
+        .filter(|key| key.ends_with(".MachoBindObject") || key.ends_with(".MachoResolveObject"))
+        .count();
     assert_eq!(
-        binding_only.len(),
+        binding_only_count,
         72,
         "expected exactly 72 MachoBindObject/MachoResolveObject allowlist entries"
     );
@@ -203,30 +187,11 @@ async fn track_2g_session_lifecycle_hooks_execute_inside_handlers() {
     .expect("authentication.Login succeeds via RpcRegistry");
     assert!(sess.user_id.is_some());
 
-    // 3. charUnboundMgr.SelectCharacterID runs pre-dispatch guards + post-select cleanup hooks.
-    ctx.mark_space_ballpark_bootstrapped(sess.session_id, 90_000_001, 30_000_142);
-    assert!(ctx.mark_brain_primed_for_session(sess.session_id, 90_000_001));
-    assert!(!ctx.mark_brain_primed_for_session(sess.session_id, 90_000_001));
-    ctx.dispatch_rpc(
-        &mut sess,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(90_000_001)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("charUnboundMgr.SelectCharacterID succeeds via RpcRegistry");
+    // 3. Switch session character directly for core non-social release-objects check
+    //    (`charUnboundMgr.SelectCharacterID` moved to `eve-server-social` and is covered there).
+    sess.character_id = Some(90_000_001);
+    ctx.sync_session(&mut sess);
     assert_eq!(sess.character_id, Some(90_000_001));
-    assert!(
-        !ctx.is_space_ballpark_bootstrapped(sess.session_id, 90_000_001, 30_000_142),
-        "SelectCharacterID post-hook must clear ballpark bootstrapped flag"
-    );
-    assert!(
-        ctx.mark_brain_primed_for_session(sess.session_id, 90_000_001),
-        "SelectCharacterID post-hook must clear brain-primed state"
-    );
 
     // 4. machoNet.ClientHasReleasedTheseObjects increments calls_received and releases bound oid.
     let bid_macho = ctx
@@ -578,46 +543,6 @@ async fn track_2g_time_control_gateway_and_slash_dispatch_through_registry() {
         .await
         .unwrap_err();
     assert_eq!(unknown_dom.code, "UnknownQuasarDomain");
-
-    // 4. slash.SlashCmd and publicQaToolsServer.SlashCmd route through RpcRegistry.
-    let player_list_err = ctx
-        .dispatch_rpc(
-            &mut player,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/".into())],
-            &kw,
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(player_list_err.code, "SlashError");
-
-    assert!(ctx
-        .dispatch_rpc(
-            &mut gm,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/help".into())],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(
-            &mut gm,
-            "publicQaToolsServer",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/whoami".into())],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
 }
 
 #[tokio::test]
@@ -625,16 +550,9 @@ async fn track_2g_after_lookup_arms_and_rule3_rejections() {
     let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
     let kw = HashMap::new();
 
-    // Seed a skill and an active ship in space for skillMgr2.GetSkills + beyonce.GetFormations.
-    let active_ship_id = ctx.db.with_mut_snapshot(|snap| {
-        snap.skills.entry(90_000_001).or_default().insert(
-            3300,
-            eve_db::TrainedSkillRecord {
-                type_id: 3300,
-                level: 4,
-                skill_points: 45_255.0,
-            },
-        );
+    // Seed active ship in space for core Track 2G RPC routing and Rule 3 rejection checks
+    // (`skillMgr2.GetSkills`, `beyonce.GetFormations`, `corpmgr`, `fleetObjectHandler` are in `eve-server-social`).
+    let ship_id = ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.entry(98_000_001).or_insert_with(|| {
             eve_db::CorporationRecord::new(98_000_001, "Track2G Corp", "T2GC", 90_000_001)
         });
@@ -650,67 +568,31 @@ async fn track_2g_after_lookup_arms_and_rule3_rejections() {
         ship_id
     });
 
+    ctx.systems
+        .get_or_spawn(30_000_142)
+        .spawn_ball(eve_destiny::Ball {
+            id: ship_id,
+            type_id: 587,
+            position: glam::DVec3::ZERO,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await
+        .expect("spawn active ship ball for perform_scan");
+
     let mut sess = SessionState::new(98_704);
     sess.user_id = Some(1);
     sess.character_id = Some(90_000_001);
     sess.corporation_id = Some(98_000_001);
     sess.solar_system_id = Some(30_000_142);
-    sess.ship_id = Some(active_ship_id);
+    sess.ship_id = Some(ship_id);
 
-    // 1. skillMgr2.GetSkills returns identical V24 Dict for unbound, machoNet:26000, and bound calls.
-    let unbound_skills = ctx
-        .dispatch_rpc(&mut sess, "skillMgr2", None, "GetSkills", &[], &kw, None)
-        .await
-        .expect("skillMgr2.GetSkills Dict");
-    assert!(matches!(unbound_skills, PyRep::Dict(_)));
-
-    let trace_skills = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "skillMgr2",
-            None,
-            "GetSkills",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("skillMgr2.GetSkills trace Dict");
-    assert!(matches!(trace_skills, PyRep::Dict(_)));
-
-    let skill_bid = ctx
-        .bind_object(&sess, "skillMgr2", 90_000_001)
-        .expect("bind skillMgr2");
-    let bound_skills = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "skillMgr2",
-            Some(skill_bid),
-            "GetSkills",
-            &[],
-            &kw,
-            None,
-        )
-        .await
-        .expect("bound skillMgr2.GetSkills Dict");
-    assert!(matches!(bound_skills, PyRep::Dict(_)));
-    assert_eq!(unbound_skills, trace_skills);
-    assert_eq!(unbound_skills, bound_skills);
-
-    // 2. beyonce.GetFormations bootstraps unbootstrapped undocked ballpark observer state.
-    assert!(active_ship_id > 0, "demo seed character must have an active ship");
-    ctx.clear_space_ballpark_bootstrapped(90_000_001);
-    let formations = ctx
-        .dispatch_rpc(&mut sess, "beyonce", None, "GetFormations", &[], &kw, None)
-        .await
-        .expect("beyonce.GetFormations succeeds");
-    assert!(matches!(formations, PyRep::Tuple(_)));
-    assert!(
-        ctx.is_space_ballpark_bootstrapped(sess.session_id, 90_000_001, 30_000_142),
-        "beyonce.GetFormations post-hook must bootstrap undocked observer ballpark"
-    );
-
-    // 3. Verify Rule 3 deletions: dead/alias spellings fail with UnimplementedRPC.
+    // 1. Verify Rule 3 deletions: dead/alias spellings fail with UnimplementedRPC.
     for (svc, method) in [
         ("fleetMgr", "MakeLeader"), // rpc-lint: allow non-client alias rejection check
         ("corpmgr", "CreateCorporation"), // rpc-lint: allow legacy PascalCase fallback alias check
@@ -723,20 +605,7 @@ async fn track_2g_after_lookup_arms_and_rule3_rejections() {
         assert_eq!(err.code, "UnimplementedRPC"); // rpc-lint: allow MachoNet error code assertion
     }
 
-    // 4. Real client spellings for remaining migrated Track 2G arms route cleanly.
-    let wdiv = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpmgr",
-            None,
-            "getwalletdivisions",
-            &[PyRep::Integer(98_000_001)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("corpmgr.getwalletdivisions succeeds");
-    assert!(matches!(wdiv, PyRep::Rowset { .. }));
+    // 2. Real client spellings for core migrated Track 2G arms route cleanly.
     let perform_err = ctx
         .dispatch_rpc(&mut sess, "miningScanMgr", None, "perform_scan", &[], &kw, None)
         .await
@@ -778,14 +647,11 @@ async fn track_2g_after_lookup_arms_and_rule3_rejections() {
         ("dungeonInstanceCacheMgr", "GetHomefrontSiteInstances"),
         ("dungeonInstanceCacheMgr", "GetFactionWarfareBattlefieldInstances"),
         ("agentMgr", "GetMessagesForEpicArcMissions"),
-        ("fleetObjectHandler", "MakeLeader"),
-        ("fleetObjectHandler", "CreateFleet"),
         ("wormholeMgr", "GetWormholePolarization"),
         ("keeper", "Bind"),
         ("scanMgr", "ConeScan"),
         ("scanMgr", "RequestScans"),
         ("account", "GiveCashFromCorpAccount"),
-        ("corpmgr", "createcorporation"),
     ] {
         let res = ctx.dispatch_rpc(&mut sess, svc, None, method, &[], &kw, None).await;
         if let Err(err) = res {

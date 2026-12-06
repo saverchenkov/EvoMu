@@ -262,8 +262,8 @@ pub(crate) fn iter_quasar_domain_blobs<'a>(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn clear_quasar_domain_blobs(snap: &mut eve_db::WorldStateSnapshot, domain: &str) {
+#[cfg(any(test, feature = "testkit"))]
+pub fn clear_quasar_domain_blobs(snap: &mut eve_db::WorldStateSnapshot, domain: &str) {
     let prefix = format!("{domain}:");
     snap.quasar_state_blobs.retain(|k, _| !k.starts_with(&prefix));
 }

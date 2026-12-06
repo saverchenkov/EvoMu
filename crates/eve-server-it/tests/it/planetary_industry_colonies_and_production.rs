@@ -118,7 +118,7 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
     // parity: feat:pi.planet-info
     // parity: feat:pi.command-center
     // parity: feat:pi.colony-limit
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -342,7 +342,7 @@ async fn test_pi_pins_links_routes_and_extractor_program() {
     // parity: feat:pi.links
     // parity: feat:pi.routes
     // parity: feat:pi.extractor-program
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -474,7 +474,7 @@ async fn test_pi_depletion_factory_cycles_and_storage_overflow() {
     // parity: feat:pi.pi-depletion
     // parity: feat:pi.factory-cycles
     // parity: feat:pi.storage-overflow
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -647,7 +647,7 @@ async fn test_pi_depletion_factory_cycles_and_storage_overflow() {
 
 #[tokio::test]
 async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrupting_stored() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -829,7 +829,7 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
 
 #[tokio::test]
 async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_emptying() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -1029,7 +1029,7 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
     };
     use std::sync::Arc;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -1367,7 +1367,7 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
     }
     ctx.db.save_to_sqlite(&sqlite_path).expect("save_to_sqlite");
     let repo2 = Arc::new(eve_db::WorldRepository::open_sqlite(&sqlite_path).expect("open_sqlite"));
-    let ctx2 = ServerContext::with_sde_and_repository(ctx.sde.clone(), repo2);
+    let ctx2 = ServerContext::with_sde_and_repository(ctx.sde.clone(), repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx2.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(t_save)));
     let mut sess2 = setup_pilot(&ctx2, 7032, char_id).await;
 
@@ -1479,7 +1479,7 @@ async fn test_pi_flush_scaled_yield_no_midcycle_decay_and_multi_colony_isolation
         load_planet_depletion, planet_resource_yield_scale, save_planet_depletion,
     };
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_a = 90_000_001_i64;
@@ -1879,7 +1879,7 @@ async fn test_pi_sde_schematics_facility_tier_validation_and_routing() {
         "feat:pi.schematic-input-output-routing",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     assert!(
         ctx.sde.planet_schematics.len() > 60,
@@ -2137,7 +2137,7 @@ async fn test_pi_sde_schematics_facility_tier_validation_and_routing() {
 #[tokio::test]
 async fn test_wallet_evermarks_sde_paragon_catalog_and_redemption() {
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;

@@ -16,6 +16,10 @@ use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
 
 use crate::quasar_gateway::{QuasarEventHookRegistration, QuasarServiceRegistration};
 use crate::router::context::ServerContext;
+use crate::router::rpc_fault_policy::{
+    apply_fault_policy_with_rules, apply_rpc_fault_policy as apply_core_rpc_fault_policy,
+    RpcFaultPolicyRule,
+};
 use crate::router::rpc_registry::{RpcFamilyDescriptor, RpcRegistry};
 use crate::router::slash_registry::{SlashFamilyDescriptor, SlashRegistry};
 use crate::router::startup_seeds::{
@@ -145,6 +149,10 @@ pub struct ServiceLayerBundle {
     pub name: &'static str,
     /// Compiled MachoNet RPC family descriptors exported by this service layer.
     pub rpc_descriptors: &'static [RpcFamilyDescriptor],
+    /// Read-only `(service, method)` RPC query pairs owned by this service layer.
+    pub read_only_rpcs: &'static [(&'static str, &'static str)],
+    /// Declarative soft-empty / log-suppression rules owned by this service layer.
+    pub fault_policy_rules: &'static [RpcFaultPolicyRule],
     /// Compiled GM/QA slash-command family descriptors exported by this service layer.
     pub slash_descriptors: &'static [SlashFamilyDescriptor],
     /// One-time global `ServerContext` startup seeds and state migrations.
@@ -175,6 +183,8 @@ impl ServiceLayerBundle {
         Self {
             name,
             rpc_descriptors: &[],
+            read_only_rpcs: &[],
+            fault_policy_rules: &[],
             slash_descriptors: &[],
             startup_hooks: &[],
             gateway_startup_hooks: &[],
@@ -195,6 +205,24 @@ impl ServiceLayerBundle {
         rpc_descriptors: &'static [RpcFamilyDescriptor],
     ) -> Self {
         self.rpc_descriptors = rpc_descriptors;
+        self
+    }
+
+    /// Attaches handler-audited read-only `(service, method)` RPC pairs for this layer.
+    pub const fn with_read_only_rpcs(
+        mut self,
+        read_only_rpcs: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        self.read_only_rpcs = read_only_rpcs;
+        self
+    }
+
+    /// Attaches declarative RPC fault-policy rules for this layer.
+    pub const fn with_fault_policy_rules(
+        mut self,
+        fault_policy_rules: &'static [RpcFaultPolicyRule],
+    ) -> Self {
+        self.fault_policy_rules = fault_policy_rules;
         self
     }
 
@@ -303,6 +331,8 @@ impl fmt::Debug for ServiceLayerBundle {
         f.debug_struct("ServiceLayerBundle")
             .field("name", &self.name)
             .field("rpc_families", &self.rpc_descriptors.len())
+            .field("read_only_rpcs", &self.read_only_rpcs.len())
+            .field("fault_policy_rules", &self.fault_policy_rules.len())
             .field("slash_families", &self.slash_descriptors.len())
             .field("startup_hooks", &self.startup_hooks.len())
             .field("gateway_startup_hooks", &self.gateway_startup_hooks.len())
@@ -325,6 +355,7 @@ struct ServiceLayerRegistryState {
     installed_bundles: Vec<&'static str>,
     installed_bundle_names: HashSet<&'static str>,
     rpc_registry: Arc<RpcRegistry>,
+    fault_policy_rules: Vec<RpcFaultPolicyRule>,
     /// Populated lazily on first slash lookup or bundle slash extension so contexts that never
     /// handle slash commands skip building `SlashRegistry::default_compiled()`.
     slash_registry: Option<Arc<SlashRegistry>>,
@@ -368,6 +399,7 @@ impl ServiceLayerRuntimeState {
                 installed_bundles: Vec::new(),
                 installed_bundle_names: HashSet::new(),
                 rpc_registry,
+                fault_policy_rules: Vec::new(),
                 slash_registry: None,
                 teardown_hooks: *crate::default_teardown_hooks(),
                 claimed_teardown_slots: HashSet::new(),
@@ -427,6 +459,27 @@ impl ServiceLayerRuntimeState {
     pub(crate) fn installed_bundles(&self) -> Vec<&'static str> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard.installed_bundles.clone()
+    }
+
+    /// Applies core RPC fault policy rules followed by any installed bundle fault-policy rules.
+    pub(crate) fn apply_rpc_fault_policy(
+        &self,
+        service: &str,
+        method: &str,
+        result: Result<eve_proto::PyRep, eve_proto::BridgeRpcError>,
+    ) -> Result<eve_proto::PyRep, eve_proto::BridgeRpcError> {
+        let res = apply_core_rpc_fault_policy(service, method, result);
+        if res.is_ok() {
+            return res;
+        }
+        let rules: Vec<RpcFaultPolicyRule> = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if guard.fault_policy_rules.is_empty() {
+                return res;
+            }
+            guard.fault_policy_rules.clone()
+        };
+        apply_fault_policy_with_rules(&rules, service, method, res)
     }
 
     /// Runs additive [`ServiceTeardownHook`] callbacks matching `trigger`, cloning the function
@@ -638,11 +691,24 @@ impl ServiceLayerRuntimeState {
             }
         }
 
-        let staged_rpc = if bundle.rpc_descriptors.is_empty() {
+        let staged_rpc = if bundle.rpc_descriptors.is_empty() && bundle.read_only_rpcs.is_empty() {
+            if !bundle.fault_policy_rules.is_empty() {
+                guard
+                    .rpc_registry
+                    .validate_fault_policy_table(bundle.fault_policy_rules)?;
+            }
             None
         } else {
             let mut next_rpc = (*guard.rpc_registry).clone();
-            next_rpc.try_extend_from_descriptors(bundle.rpc_descriptors)?;
+            if !bundle.rpc_descriptors.is_empty() {
+                next_rpc.try_extend_from_descriptors(bundle.rpc_descriptors)?;
+            }
+            if !bundle.read_only_rpcs.is_empty() {
+                next_rpc.try_apply_read_only_set(bundle.read_only_rpcs)?;
+            }
+            if !bundle.fault_policy_rules.is_empty() {
+                next_rpc.validate_fault_policy_table(bundle.fault_policy_rules)?;
+            }
             Some(Arc::new(next_rpc))
         };
 
@@ -718,6 +784,9 @@ impl ServiceLayerRuntimeState {
             guard.gameplay_event_hook_names.insert(hook.name);
             guard.gameplay_event_hooks.push(*hook);
         }
+        guard
+            .fault_policy_rules
+            .extend_from_slice(bundle.fault_policy_rules);
 
         Arc::clone(&guard.rpc_registry)
     }
@@ -1252,35 +1321,6 @@ mod tests {
         .expect("bundle slash command");
         assert_eq!(slash_res, PyRep::String("slash_bundle:hello".to_string()));
 
-        let help_all = dispatch_slash_command_async(
-            &ctx,
-            &mut session,
-            "slash",
-            &[PyRep::String("/help".to_string())],
-        )
-        .await
-        .expect("/help lists bundle command");
-        let PyRep::String(help_all_str) = help_all else {
-            panic!("expected string reply from /help, got {help_all:?}");
-        };
-        assert!(
-            help_all_str.contains("/bundleping"),
-            "/help output must include bundle-installed command: {help_all_str}"
-        );
-
-        let help_topic = dispatch_slash_command_async(
-            &ctx,
-            &mut session,
-            "slash",
-            &[PyRep::String("/help bundleping".to_string())],
-        )
-        .await
-        .expect("/help bundleping succeeds");
-        assert_eq!(
-            help_topic,
-            PyRep::String("Usage: /bundleping [arg] - bundle test help".to_string())
-        );
-
         let list_err = dispatch_slash_command_async(
             &ctx,
             &mut session,
@@ -1406,20 +1446,20 @@ mod tests {
             family: "unique_before_slash_fail",
             modules: UNIQUE_MODS,
         }];
-        static DUP_WHOAMI_SLASH: &[SlashCommandEntry] = &[SlashCommandEntry {
-            name: "whoami",
+        static DUP_ACHIEVEMENTS_SLASH: &[SlashCommandEntry] = &[SlashCommandEntry {
+            name: "achievements",
             aliases: &[],
             min_role: ROLE_GM,
             advertised: true,
             case_insensitive: true,
-            usage: "/whoami",
-            description: "Collides with built-in /whoami",
+            usage: "/achievements",
+            description: "Collides with built-in /achievements",
             detailed_usage: None,
             handler: SlashHandler::Sync(bundle_slash_echo),
         }];
         static DUP_SLASH_DESC: &[SlashFamilyDescriptor] = &[SlashFamilyDescriptor {
             family: "dup_slash_bundle_family",
-            commands: DUP_WHOAMI_SLASH,
+            commands: DUP_ACHIEVEMENTS_SLASH,
         }];
         let bad_slash_bundle = ServiceLayerBundle::new("bad_slash_bundle")
             .with_rpc_descriptors(UNIQUE_DESC)
@@ -1427,7 +1467,7 @@ mod tests {
         let slash_err = ctx
             .try_install_service_layer_bundle(bad_slash_bundle)
             .expect_err("duplicate slash command must fail atomically");
-        assert!(slash_err.contains("duplicate slash command registration: 'whoami'"));
+        assert!(slash_err.contains("duplicate slash command registration: 'achievements'"));
         assert_eq!(ctx.rpc_registry.all_entries().len(), initial_rpc_count);
         assert!(ctx
             .rpc_registry

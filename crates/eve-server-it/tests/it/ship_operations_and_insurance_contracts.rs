@@ -10,7 +10,7 @@ use std::collections::HashMap;
 fn new_test_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("sde"));
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx
 }
@@ -227,7 +227,7 @@ async fn test_insurance_contracts_get_for_ship_and_corp_roles() {
     let _ = std::fs::remove_file(&sqlite_shm);
     ctx.db.save_to_sqlite(&sqlite_path).expect("save_to_sqlite");
     let reopened_repo = std::sync::Arc::new(eve_db::WorldRepository::open_sqlite(&sqlite_path).expect("reopen"));
-    let ctx2 = ServerContext::with_repository(reopened_repo);
+    let ctx2 = ServerContext::with_repository(reopened_repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let restored_res = ctx2.dispatch_rpc(&mut sess, "insuranceSvc", None, "GetContractForShip", &[PyRep::Integer(ship_id)], &kw, None).await.unwrap();
     let PyRep::KeyVal(res_kv) = restored_res else { panic!("expected KeyVal") };
     assert!((res_kv.get("fraction").and_then(|v| v.as_f64()).unwrap() - 1.0).abs() < 1e-6);
@@ -469,7 +469,7 @@ use std::collections::HashMap;
 fn new_test_ctx() -> ServerContext {
     let sde = std::sync::Arc::new(eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("sde"));
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx
 }

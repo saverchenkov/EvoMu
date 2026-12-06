@@ -181,7 +181,7 @@ async fn test_structure_reactions_moon_drill_and_access_lists() {
         "feat:structures.access-lists",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
     let roles = corp_roles::ROLE_DIRECTOR | corp_roles::ROLE_STATION_MANAGER;
     let mut sess = setup_pilot_session(&ctx, 7001, OWNER, CORP_ID, roles, JITA);
@@ -315,7 +315,7 @@ async fn test_structure_repair_timer_damage_caps_and_vulnerability_schedule() {
         "feat:structures.vulnerability-schedule",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
     let roles = corp_roles::ROLE_DIRECTOR | corp_roles::ROLE_STATION_MANAGER;
     let mut sess = setup_pilot_session(&ctx, 7002, OWNER, CORP_ID, roles, LOWSEC_SYS);
@@ -449,7 +449,7 @@ async fn test_structure_control_weapons_killmail_and_asset_safety() {
         "feat:structures.structure-weapons",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
     let roles = corp_roles::ROLE_DIRECTOR | corp_roles::ROLE_STATION_MANAGER;
     let mut sess = setup_pilot_session(&ctx, 7004, OWNER, CORP_ID, roles, LOWSEC_SYS);

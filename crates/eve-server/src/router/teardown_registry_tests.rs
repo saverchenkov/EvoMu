@@ -1196,7 +1196,7 @@ fn transition_and_disconnect_teardown_clears_hacking_session_only_for_departing_
 fn teardown_hook_table_matches_expected_registrations_and_rejects_duplicates_or_missing() {
     let regs = crate::services::runtime_hooks::TEARDOWN_HOOK_REGISTRATIONS;
     let ids: Vec<TeardownHookId> = regs.iter().map(|r| r.id).collect();
-    assert_eq!(ids, TeardownHookId::ALL);
+    assert_eq!(ids, TeardownHookId::CORE);
 
     let table = TeardownHookTable::from_registrations(regs);
     let defaults = crate::default_teardown_hooks();

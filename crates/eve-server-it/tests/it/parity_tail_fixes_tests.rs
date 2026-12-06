@@ -195,7 +195,7 @@ async fn non_gm_raffle_mgr_character_seeding_hangar_e2e_and_sqlite_reload() {
     let (raffle_1_id, raffle_2_id, seller_bal_after, buyer_bal_after, remaining_cores_expected);
 
     {
-        let ctx = ServerContext::from_sqlite(&db_path).expect("open sqlite");
+        let ctx = ServerContext::from_sqlite(&db_path).expect("open sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         let active_ship_id = seed_non_gm_pilot(&ctx.db, seller_cid, 7101, "HangarRaffleHost", 98_000_101, 10_000_000_00, 0, 0);
@@ -304,7 +304,7 @@ async fn non_gm_raffle_mgr_character_seeding_hangar_e2e_and_sqlite_reload() {
 
     // 4. Reload fresh ServerContext from SQLite and verify items, HyperCores, wallets & active Raffle 2 persist
     {
-        let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen sqlite");
+        let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let mut buyer2 = player_session(812, 7102, buyer_cid, 98_000_102, Some(JITA_STATION_ID));
 
         let PyRep::List(active_raffles) = mrpc(&ctx2, &mut buyer2, "raffleProxy", "Grab", &[]).await.expect("Grab") else { panic!("expected List") };
@@ -348,7 +348,7 @@ async fn non_gm_paragon_hub_and_skinr_sde_grounded_e2e_and_sqlite_reload() {
     let (skin_hex_saved, seller_isk_final, buyer_isk_final, seller_plex_final, buyer_plex_final, buyer_em_final);
 
     {
-        let ctx = ServerContext::from_sqlite(&db_path).expect("open sqlite");
+        let ctx = ServerContext::from_sqlite(&db_path).expect("open sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         seed_non_gm_pilot(&ctx.db, seller_cid, 7201, "ParagonDesigner", shared_corp, 5_000_000_000_00, 50_000, 50_000);
@@ -540,7 +540,7 @@ async fn non_gm_paragon_hub_and_skinr_sde_grounded_e2e_and_sqlite_reload() {
 
     // 5. Reload fresh ServerContext from SQLite and verify listings, SKIN licenses & balances persist
     {
-        let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen sqlite");
+        let ctx2 = ServerContext::from_sqlite(&db_path).expect("reopen sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let mut buyer2 = player_session(832, 7202, buyer_cid, shared_corp, Some(JITA_STATION_ID));
 
         let all_after = qrpc(&ctx2, &mut buyer2, "eve_public.cosmetic.market.skin.listing.api.GetAllRequest", Vec::new()).await;

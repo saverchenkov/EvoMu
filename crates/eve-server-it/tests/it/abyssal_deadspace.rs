@@ -28,7 +28,7 @@ pub(crate) fn fast_ctx() -> ServerContext {
     });
     let db = std::sync::Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = base_snap.clone());
-    ServerContext::with_sde_and_repository(sde.clone(), db)
+    ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
@@ -1603,8 +1603,8 @@ async fn test_world_repository_distinct_instance_id_and_ballpark_isolation() {
     assert_ne!(r2.instance_id(), r3.instance_id());
     assert_ne!(r1.instance_id(), r3.instance_id());
 
-    let ctx_a = ServerContext::with_repository(r1.clone());
-    let ctx_b = ServerContext::with_repository(r2.clone());
+    let ctx_a = ServerContext::with_repository(r1.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let ctx_b = ServerContext::with_repository(r2.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = SYS_08_LASHESIH;
     let ball_id = 742_900_001_i64;
     let h_a = ctx_a.systems.get_or_spawn(sys_id);

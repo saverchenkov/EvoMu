@@ -226,45 +226,45 @@ impl Drop for ActiveFuelReserveGuard {
 // ============================================================================
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct FleetAdvertState {
-    pub(crate) fleet_id: i64,
-    pub(crate) leader_id: i64,
-    pub(crate) fleet_name: String,
-    pub(crate) description: String,
-    pub(crate) solar_system_id: u32,
-    pub(crate) invite_scope: u8,
-    pub(crate) auto_join: bool,
-    pub(crate) min_standing: f64,
-    pub(crate) min_security: f64,
-    pub(crate) allowed_entities: HashSet<i64>,
-    pub(crate) _created_unix: u64,
+pub struct FleetAdvertState {
+    pub fleet_id: i64,
+    pub leader_id: i64,
+    pub fleet_name: String,
+    pub description: String,
+    pub solar_system_id: u32,
+    pub invite_scope: u8,
+    pub auto_join: bool,
+    pub min_standing: f64,
+    pub min_security: f64,
+    pub allowed_entities: HashSet<i64>,
+    pub _created_unix: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct FleetExtrasState {
-    pub(crate) fleet_names: HashMap<i64, String>,
-    pub(crate) max_sizes: HashMap<i64, u16>,
-    pub(crate) auto_join_squads: HashMap<i64, Option<i64>>,
+    pub fleet_names: HashMap<i64, String>,
+    pub max_sizes: HashMap<i64, u16>,
+    pub auto_join_squads: HashMap<i64, Option<i64>>,
     /// `(fleetID, inviteeID)` -> `(wingID, squadID, role, inviterID)`.
-    pub(crate) invite_details: HashMap<(i64, i64), (i64, i64, FleetRole, i64)>,
+    pub invite_details: HashMap<(i64, i64), (i64, i64, FleetRole, i64)>,
     /// `(fleetID, inviteeID)` -> `invited_at_unix`.
-    pub(crate) invite_timestamps: HashMap<(i64, i64), u64>,
+    pub invite_timestamps: HashMap<(i64, i64), u64>,
     /// `character_id` -> `disconnected_at_unix`.
-    pub(crate) disconnected_members: HashMap<i64, u64>,
-    pub(crate) adverts: HashMap<i64, FleetAdvertState>,
-    pub(crate) watchlist: HashMap<i64, HashSet<i64>>,
-    pub(crate) target_tags: HashMap<i64, HashMap<i64, String>>,
-    pub(crate) options: HashMap<i64, PyRep>,
-    pub(crate) wing_squad_hierarchy: HashMap<i64, (Vec<i64>, Vec<i64>)>,
-    pub(crate) join_requests: HashMap<i64, HashSet<i64>>,
+    pub disconnected_members: HashMap<i64, u64>,
+    pub adverts: HashMap<i64, FleetAdvertState>,
+    pub watchlist: HashMap<i64, HashSet<i64>>,
+    pub target_tags: HashMap<i64, HashMap<i64, String>>,
+    pub options: HashMap<i64, PyRep>,
+    pub wing_squad_hierarchy: HashMap<i64, (Vec<i64>, Vec<i64>)>,
+    pub join_requests: HashMap<i64, HashSet<i64>>,
     pub voice_enabled: HashMap<i64, bool>,
     pub loot_logging: HashMap<i64, bool>,
-    pub(crate) watchlist_loaded: bool,
-    pub(crate) saved_setups: HashMap<i64, HashMap<String, FleetSetupRecord>>,
-    pub(crate) stored_formations: HashMap<i64, (i64, f64, f64)>,
-    pub(crate) broadcast_filters: HashMap<i64, HashSet<String>>,
-    pub(crate) last_broadcast: HashMap<i64, (u64, String, i64, i64, Option<i64>)>,
-    pub(crate) broadcast_history: HashMap<i64, Vec<(u64, i64, String, i64, Option<i64>, Option<i64>)>>,
+    pub watchlist_loaded: bool,
+    pub saved_setups: HashMap<i64, HashMap<String, FleetSetupRecord>>,
+    pub stored_formations: HashMap<i64, (i64, f64, f64)>,
+    pub broadcast_filters: HashMap<i64, HashSet<String>>,
+    pub last_broadcast: HashMap<i64, (u64, String, i64, i64, Option<i64>)>,
+    pub broadcast_history: HashMap<i64, Vec<(u64, i64, String, i64, Option<i64>, Option<i64>)>>,
 }
 
 // ============================================================================
@@ -309,29 +309,29 @@ pub struct CalendarEventState {
 
 #[derive(Clone, Debug, Default)]
 pub struct SocialExtrasState {
-    pub(crate) next_id: i64,
-    pub(crate) mailing_lists_seeded: bool,
-    pub(crate) cspa_charges: HashMap<i64, IskCents>,
-    pub(crate) trashed_mails: HashSet<(i64, i64)>,
+    pub next_id: i64,
+    pub mailing_lists_seeded: bool,
+    pub cspa_charges: HashMap<i64, IskCents>,
+    pub trashed_mails: HashSet<(i64, i64)>,
     pub mailing_lists: HashMap<i64, MailingListState>,
     pub mail_headers_meta: HashMap<i64, MailHeaderMeta>,
-    pub(crate) contacts: HashMap<i64, HashMap<i64, (f64, bool, u64)>>,
+    pub contacts: HashMap<i64, HashMap<i64, (f64, bool, u64)>>,
     pub blocked: HashMap<i64, HashSet<i64>>,
-    pub(crate) char_notes: HashMap<(i64, i64), String>,
+    pub char_notes: HashMap<(i64, i64), String>,
     pub calendar_events: HashMap<i64, CalendarEventState>,
-    pub(crate) muted_in_channel: HashMap<(String, i64), (u64, String)>,
-    pub(crate) blocked_in_channel: HashMap<String, HashSet<i64>>,
-    pub(crate) delayed_local_speakers: HashMap<String, HashSet<i64>>,
-    pub(crate) chat_rate_window: HashMap<i64, (u64, u32)>,
-    pub(crate) active_probes: HashMap<i64, Vec<(i64, [f64; 3], f64, u64)>>,
+    pub muted_in_channel: HashMap<(String, i64), (u64, String)>,
+    pub blocked_in_channel: HashMap<String, HashSet<i64>>,
+    pub delayed_local_speakers: HashMap<String, HashSet<i64>>,
+    pub chat_rate_window: HashMap<i64, (u64, u32)>,
+    pub active_probes: HashMap<i64, Vec<(i64, [f64; 3], f64, u64)>>,
     /// Per-probe `(probe_id, solar_system_id, probe_type_id)` metadata preventing cross-system replay.
-    pub(crate) active_probe_entry_systems: HashMap<i64, Vec<(i64, u32, u32)>>,
+    pub active_probe_entry_systems: HashMap<i64, Vec<(i64, u32, u32)>>,
     /// Active `ship_id` that performed `LaunchProbes` so same-system ship swaps invalidate cached positions.
-    pub(crate) active_probe_ships: HashMap<i64, i64>,
-    pub(crate) forced_session_corp_sync: HashMap<i64, (i64, Option<i64>, u64)>,
-    pub(crate) forced_session_corp_sync_db_baseline: HashMap<i64, (i64, Option<i64>, u64)>,
-    pub(crate) forced_war_faction_sync_db_baseline: HashMap<i64, Option<i64>>,
-    pub(crate) forced_session_ship_sync: HashMap<i64, (i64, Option<i64>)>,
+    pub active_probe_ships: HashMap<i64, i64>,
+    pub forced_session_corp_sync: HashMap<i64, (i64, Option<i64>, u64)>,
+    pub forced_session_corp_sync_db_baseline: HashMap<i64, (i64, Option<i64>, u64)>,
+    pub forced_war_faction_sync_db_baseline: HashMap<i64, Option<i64>>,
+    pub forced_session_ship_sync: HashMap<i64, (i64, Option<i64>)>,
 }
 
 impl SocialExtrasState {
@@ -506,8 +506,8 @@ pub(crate) fn starter_launcher_to_db(l: &StarterLauncherRecord) -> PersistedStar
 
 /// Options controlling `CreateCharacterWithDoll` behavior (`#1583`, `#1682`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StarterCharOptions {
-    pub(crate) grant_default_starter_plex: bool,
+pub struct StarterCharOptions {
+    pub grant_default_starter_plex: bool,
 }
 
 impl Default for StarterCharOptions {
@@ -1079,4 +1079,31 @@ pub type PreTakeBallHook = Box<
 pub(crate) struct StargateJumpTestHooks {
     pub(crate) pre_take_ball: std::sync::Mutex<HashMap<i64, PreTakeBallHook>>,
     pub(crate) post_dest_spawn: std::sync::Mutex<HashMap<i64, PreTakeBallHook>>,
+}
+
+impl crate::router::ServerContext {
+    /// Returns a shared handle to `fleet_extras` for sibling service-layer crates (`#1682`).
+    #[inline]
+    pub fn fleet_extras(
+        &self,
+    ) -> &std::sync::Arc<eve_db::lock_rank::RankedMutex<FleetExtrasState, { eve_db::lock_rank::RANK_LEAF }>>
+    {
+        &self.fleet_extras
+    }
+
+    /// Returns a shared handle to `social_extras` for sibling service-layer crates (`#1682`).
+    #[inline]
+    pub fn social_extras(
+        &self,
+    ) -> &std::sync::Arc<
+        eve_db::lock_rank::RankedMutex<SocialExtrasState, { eve_db::lock_rank::RANK_LEAF }>,
+    > {
+        &self.social_extras
+    }
+
+    /// Invalidates cached fit state and pushes a fresh fit revision to listeners (`#1682`).
+    #[inline]
+    pub fn invalidate_and_push_ship_fit(&self, ship_id: i64) -> Option<eve_dogma::FitRev> {
+        self.invalidate_and_push_fit(ship_id)
+    }
 }

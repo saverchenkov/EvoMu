@@ -629,7 +629,7 @@ fn emit_structure_left_space_and_spawn_drops(
             );
         }
     }
-    out.pending_signal_tracker_notifs.extend(crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_structure_removed_with_snap(ctx, snap, st.solar_system_id, st.structure_id));
+    out.pending_signal_tracker_notifs.extend(crate::services::fleet_social_scanning::emit_signal_tracker_structure_removed_with_snap(ctx, snap, st.solar_system_id, st.structure_id));
 }
 
 type PreLeaveWorkforce = (
@@ -1738,7 +1738,7 @@ pub fn sync_all_structures(ctx: &ServerContext) -> Vec<(i64, DisposalOutcome)> {
     emit_structure_state_transition_notifs(ctx, state_transitions);
     crate::services::structure_control_ops::notify_released_structure_controllers(ctx, &released);
     for (_, out) in &gone {
-        crate::services::fleet_social::fleet_social_scanning::dispatch_signal_tracker_notifications(ctx, out.pending_signal_tracker_notifs.clone());
+        crate::services::fleet_social_scanning::dispatch_signal_tracker_notifications(ctx, out.pending_signal_tracker_notifs.clone());
         flush_disposal_quasar_notices(ctx, out, now);
     }
     for (sys_id, aid, corp_id, hub_id) in sov_claims {

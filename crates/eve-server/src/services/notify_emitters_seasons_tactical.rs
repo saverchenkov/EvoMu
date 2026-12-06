@@ -382,7 +382,7 @@ fn reset_seasonal_goals_impl(ctx: &ServerContext, target_cid: i64) -> Result<PyR
 }
 
 /// Handles GM `/season` slash subcommands given trimmed arguments `rest` (`start`, `end`, `clear_selection`, `reset_goals`).
-pub(crate) fn handle_season_slash_rest(
+pub fn handle_season_slash_rest(
     ctx: &ServerContext,
     caller_char_id: i64,
     rest: &str,

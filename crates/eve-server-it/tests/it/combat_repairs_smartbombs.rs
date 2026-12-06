@@ -122,7 +122,7 @@ async fn test_combat_repairs_ancillary_smartbomb_and_salvage_legality_impl() {
     assert!((compute_falloff_with_cutoff(15_000.0, 10_000.0, 5_000.0) - 0.5).abs() < 1e-6);
     assert_eq!(compute_falloff_with_cutoff(25_001.0, 10_000.0, 5_000.0), 0.0, "Remote repair must be 0% beyond optimal + 3 * falloff");
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let test_fit = ShipFittingEngine::from_sde(1, 587, &ctx.sde);
     let rsb_item = DogmaItemState::from_sde(2, 3586, &ctx.sde);
     assert_eq!(test_fit.evaluate_projected_remote_repair(&rsb_item, 100_000.0, &ctx.sde), 0.0);
@@ -708,7 +708,7 @@ use std::collections::HashMap;
 
 #[tokio::test]
 async fn test_regression_spawn_ball_with_meta_untackled_warp_scramble_strength_zero() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys = ctx.systems.get_or_spawn(30000142);
     let ball_id = 999_888_777i64;
     let ball = Ball {
@@ -745,7 +745,7 @@ async fn test_zero_shield_passive_recharge_and_single_rate_capacitor_and_cooldow
         "feat:combat.ancillary-shield-booster-charges",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(9261);
@@ -973,7 +973,7 @@ async fn test_subcap_additive_remote_repairs_and_smartbomb_salvager_cycle_and_lo
         "feat:combat.wreck-salvaging-vs-looting-legality",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let win_salv_seed = (0u64..1000).find(|&s| {
         ctx.set_mechanic_rng_seed(Some(s));

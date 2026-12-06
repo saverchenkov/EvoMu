@@ -45,7 +45,7 @@ pub(crate) fn fleet_role_to_i64(role: FleetRole) -> i64 {
 /// `evefleet/members.pyj` `GetNewMemberOptOutsKeyval(acceptsFleetWarp)`: `KeyVal(acceptsFleetWarp,
 /// acceptsConduitJumps=True, acceptsFleetRegroups=True)`. `FleetMemberRecord` stores one flag, so the
 /// conduit/regroup opt-outs use that function's defaults.
-pub(crate) fn member_opt_outs(m: &FleetMemberRecord) -> PyRep {
+pub fn member_opt_outs(m: &FleetMemberRecord) -> PyRep {
     PyRep::keyval([
         ("acceptsFleetWarp", PyRep::Bool(m.takes_fleet_warp)),
         ("acceptsConduitJumps", PyRep::Bool(m.accepts_conduit_jumps)),
@@ -56,7 +56,7 @@ pub(crate) fn member_opt_outs(m: &FleetMemberRecord) -> PyRep {
 
 /// `FleetSvc.OnFleetLeave(charID)` to the leaver (client `Clear()`s when `charID == session.charid`)
 /// and to the remaining members (already removed from `WorldRepository` when this runs).
-pub(crate) fn emit_leave(ctx: &ServerContext, fleet_id: i64, char_id: i64) {
+pub fn emit_leave(ctx: &ServerContext, fleet_id: i64, char_id: i64) {
     ctx.emit_typed_with_id_type(
         NotificationTarget::Character(char_id),
         "charid",
@@ -213,7 +213,7 @@ pub fn remove_character_from_all_fleets(
 
 /// Collects and removes expired pending fleet invites (`>= 120s`) and expired disconnected
 /// fleet members (`>= 120s`) from already-locked `FleetExtrasState` maps.
-pub(crate) fn collect_expired_fleet_lifecycle<V>(
+pub fn collect_expired_fleet_lifecycle<V>(
     invite_timestamps: &mut std::collections::HashMap<(i64, i64), u64>,
     invite_details: &mut std::collections::HashMap<(i64, i64), V>,
     disconnected_members: &mut std::collections::HashMap<i64, u64>,
@@ -241,7 +241,7 @@ pub(crate) fn collect_expired_fleet_lifecycle<V>(
 
 /// Applies expired fleet invite and disconnected-member removals collected by
 /// [`collect_expired_fleet_lifecycle`] to `WorldRepository` and emits fleet leave/boss-handover updates.
-pub(crate) fn apply_expired_fleet_lifecycle(
+pub fn apply_expired_fleet_lifecycle(
     ctx: &ServerContext,
     expired_invites: Vec<(i64, i64)>,
     expired_members: Vec<i64>,
@@ -278,7 +278,7 @@ pub fn tick_fleet_lifecycle(ctx: &ServerContext) {
 }
 
 /// Looks up the active `fleet_id` that `char_id` currently belongs to without ticking timers.
-pub(crate) fn lookup_character_active_fleet_id(ctx: &ServerContext, char_id: i64) -> Option<i64> {
+pub fn lookup_character_active_fleet_id(ctx: &ServerContext, char_id: i64) -> Option<i64> {
     ctx.db.with_snapshot(|snap| {
         snap.fleets
             .values()

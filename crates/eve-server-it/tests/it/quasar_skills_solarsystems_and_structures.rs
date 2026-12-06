@@ -120,7 +120,7 @@ async fn test_quasar_skill_and_solarsystem() {
     assert!(reg.messages_by_full_name.contains_key("eve_public.skill.plan.GetAllRequest"));
     assert!(reg.messages_by_full_name.contains_key("eve_public.skill.plan.CreateRequest"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_001u32;
@@ -237,7 +237,7 @@ async fn test_quasar_spacecomponent_and_standing() {
     assert!(reg.messages_by_full_name.contains_key("eve.spacecomponent.deploy.api.Deployed"));
     assert!(reg.messages_by_full_name.contains_key("eve.spacecomponent.phaseable.api.PhasedIn"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_202u32;
@@ -343,7 +343,7 @@ async fn test_quasar_star_and_starbase() {
     assert!(reg.messages_by_full_name.contains_key("eve.star.Attributes"));
     assert!(reg.messages_by_full_name.contains_key("eve.star.resources.api.GetPowerProductionRequest"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_203u32;
@@ -437,7 +437,7 @@ async fn test_quasar_starterspace_and_station() {
     assert!(reg.messages_by_full_name.contains_key("eve.starterspace.api.CanJumpShipCasterResponse"));
     assert!(reg.messages_by_full_name.contains_key("eve.starterspace.admin.ResetJumpShipCasterRequest"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_204u32;
@@ -532,7 +532,7 @@ async fn test_quasar_structure_and_tag() {
     assert!(reg.messages_by_full_name.contains_key("eve.structure.api.GetResponse"));
     assert!(reg.messages_by_full_name.contains_key("eve.structure.upwell.api.StateTransitioned"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_001u32;

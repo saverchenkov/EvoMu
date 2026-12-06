@@ -30,7 +30,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 
 fn make_ctx_and_session() -> (ServerContext, SessionState, i64, u32) {
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db);
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(
         1_776_200_000,
     )));

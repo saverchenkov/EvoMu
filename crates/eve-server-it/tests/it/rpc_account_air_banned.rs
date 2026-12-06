@@ -70,7 +70,7 @@ async fn login_pilot_char(
 // parity: rpc:alert.GroupBeanDelivery
 // parity: rpc:alert.SendClientStackTraceAlert
 async fn test_account_and_alert_rpcs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = login_pilot_char(&ctx, 3001, "demo", "demo-secret", PILOT_1).await;
     let _sess2 = login_pilot_char(&ctx, 3002, "other", "other-secret", PILOT_2).await;
@@ -209,7 +209,7 @@ async fn test_account_and_alert_rpcs() {
 // parity: rpc:eventLog.LogClientStats
 // parity: rpc:eventLog.LogPlayerRequestedDisconnect
 async fn test_air_npe_and_bannedwords_and_eventlog() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = login_pilot_char(&ctx, 4001, "demo", "demo-secret", PILOT_1).await;
 
@@ -329,7 +329,7 @@ async fn test_air_npe_and_bannedwords_and_eventlog() {
 // parity: rpc:paperDollServer.GetPaperDollPortraitDataFor
 // parity: rpc:paperDollServer.UpdateExistingCharacterLimited
 async fn test_paperdoll_server_rpcs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = login_pilot_char(&ctx, 5001, "demo", "demo-secret", PILOT_1).await;
     let _sess2 = login_pilot_char(&ctx, 5002, "other", "other-secret", PILOT_2).await;

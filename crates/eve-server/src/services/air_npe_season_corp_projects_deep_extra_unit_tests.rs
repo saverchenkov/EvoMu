@@ -7,7 +7,7 @@ use crate::services::quasar_social_corp::corp_projects::{
     redeem_all_corp_goal_rewards_for_char, redeem_corp_goal_reward_for_char,
     redeem_freelance_reward_for_char, sweep_expired_corp_projects_in_snap, CanonicalProjectSpec,
 };
-use crate::services::social_corp_fleet::social_corp_projects::handle_edit_project;
+use crate::services::social_corp_projects::handle_edit_project;
 use crate::services::{air_npe_nodegraph_runner as air, season_manager};
 use eve_db::{
     corp_roles, IskCents, VirtualServerClock, WorldRepository,

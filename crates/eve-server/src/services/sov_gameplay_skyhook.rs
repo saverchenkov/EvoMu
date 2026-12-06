@@ -827,7 +827,7 @@ pub(crate) fn apply_skyhook_weapon_damage_with_attacker_fault(
     })?;
 
     if !pending_sig.is_empty() {
-        crate::services::fleet_social::fleet_social_scanning::dispatch_signal_tracker_notifications(
+        crate::services::fleet_social_scanning::dispatch_signal_tracker_notifications(
             ctx,
             pending_sig,
         );

@@ -61,7 +61,7 @@ async fn create(ctx: &ServerContext, sess: &mut SessionState, name: &str) -> Res
 async fn character_slots_limit_three_per_account() {
     // parity: feat:character.char-slots
     eve_testkit::attest(&["feat:character.char-slots"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = SessionState::new(52_001);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
     let uid = s.user_id.unwrap();
@@ -96,7 +96,7 @@ async fn character_slots_limit_three_per_account() {
 async fn character_delete_prepare_cancel_and_biomass_to_doomheim() {
     // parity: feat:character.delete-character
     eve_testkit::attest(&["feat:character.delete-character"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s = SessionState::new(52_010);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
@@ -204,7 +204,7 @@ fn clone_rows(rep: PyRep) -> Vec<Vec<PyRep>> {
 async fn jump_clone_name_is_persisted_and_shown_in_clone_state() {
     // parity: feat:clones.jump-clone-name
     eve_testkit::attest(&["feat:clones.jump-clone-name"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = SessionState::new(52_020);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
     rpc(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", vec![PyRep::Integer(PILOT)]).await.unwrap();
@@ -265,7 +265,7 @@ async fn jump_clone_name_is_persisted_and_shown_in_clone_state() {
 async fn test_jump_clone_state_clones_implants_and_timers() {
     // parity: feat:clones.jump-clone-state
     eve_testkit::attest(&["feat:clones.jump-clone-state"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s = SessionState::new(52_030);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
@@ -399,7 +399,7 @@ fn ship_attr(all_info: &PyRep, attr_id: i64) -> f64 {
 async fn test_implant_plug_and_remove_destroys_implant() {
     // parity: feat:attributes.implant-plug, feat:attributes.implant-remove
     eve_testkit::attest(&["feat:attributes.implant-plug", "feat:attributes.implant-remove"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = SessionState::new(52_040);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;
     rpc(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", vec![PyRep::Integer(PILOT)]).await.unwrap();
@@ -442,7 +442,7 @@ async fn test_implant_plug_and_remove_destroys_implant() {
     let base_ship_attrs = rpc(&ctx, &mut s, "dogmaIM", "GetAllInfo", vec![]).await.unwrap();
     let base_shield = ship_attr(&base_ship_attrs, 263);
     let base_per = ctx.db.with_snapshot(|snap| {
-        eve_server::services::character_skills::effective_character_attributes(&ctx.sde, snap, PILOT).3
+        eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, snap, PILOT).3
     });
 
     // 1. Skill check: plugging 16246 (requires Cybernetics IV) at Cybernetics I fails with SkillPrerequisitesNotMet.
@@ -456,7 +456,7 @@ async fn test_implant_plug_and_remove_destroys_implant() {
         .await
         .expect("InjectImplant 9899");
     let boosted_per = ctx.db.with_snapshot(|snap| {
-        eve_server::services::character_skills::effective_character_attributes(&ctx.sde, snap, PILOT).3
+        eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, snap, PILOT).3
     });
     assert!((boosted_per - (base_per + 3.0)).abs() < 1e-6, "expected +3 perception from 9899");
 
@@ -500,7 +500,7 @@ async fn test_implant_plug_and_remove_destroys_implant() {
     });
     assert!(!item_exists, "destroyed implant must not exist anywhere in inventory");
     let after_destroy_per = ctx.db.with_snapshot(|snap| {
-        eve_server::services::character_skills::effective_character_attributes(&ctx.sde, snap, PILOT).3
+        eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, snap, PILOT).3
     });
     assert!((after_destroy_per - base_per).abs() < 1e-6, "perception bonus removed after DestroyImplant");
 
@@ -509,7 +509,7 @@ async fn test_implant_plug_and_remove_destroys_implant() {
         .await
         .expect("InjectImplant 10216 after slot 1 freed");
     let std_per = ctx.db.with_snapshot(|snap| {
-        eve_server::services::character_skills::effective_character_attributes(&ctx.sde, snap, PILOT).3
+        eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, snap, PILOT).3
     });
     assert!((std_per - (base_per + 4.0)).abs() < 1e-6, "expected +4 perception from 10216");
     let _ = ship_id;
@@ -522,7 +522,7 @@ async fn test_booster_consume_and_side_effects_neurotoxin_skills() {
         "feat:attributes.booster-consume",
         "feat:attributes.booster-side-effects",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s = SessionState::new(52_050);
     common::login_pilot(&ctx, &mut s, "demo", "demo-secret").await;

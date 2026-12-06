@@ -60,7 +60,7 @@ async fn test_store_manager_categories_offers_and_purchases() {
     // execution against the persisted NES store catalog and character PLEX
     // vault balance, verifying item delivery and wallet transaction records.
     //
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 
@@ -295,7 +295,7 @@ async fn test_ship_cosmetics_manager_licenses_and_first_party() {
     // parity: rpc:shipCosmeticsMgr.GetLicencedSkins
     // parity: rpc:shipCosmeticsMgr.GetLicencedSkinsForShipType
     // parity: rpc:shipCosmeticsMgr.RemoveSkin
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 

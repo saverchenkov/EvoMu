@@ -260,7 +260,7 @@ async fn test_quasar_achievements_career_and_daily_goals_live() {
         "quasar:eveProto/generated/eve_public/dailygoal/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut gm = boot_gm(&ctx).await;
     let (mut pilot, cid) = create_live_pilot(&ctx, &mut gm, 91_001, "ach_pilot", "Ach Pilot", true).await;
     let mut rx = subscribe(&ctx, &pilot);
@@ -473,7 +473,7 @@ async fn test_quasar_cosmetics_market_and_skinr_live() {
         "quasar:eveProto/generated/eve_public/cosmetic/ship/skin/thirdparty/sequencing/job/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut gm = boot_gm(&ctx).await;
     let (mut seller, seller_cid) = create_live_pilot(&ctx, &mut gm, 92_001, "skin_seller", "Skin Seller", true).await;
     let (mut buyer, _buyer_cid) = create_live_pilot(&ctx, &mut gm, 92_002, "skin_buyer", "Skin Buyer", true).await;
@@ -630,7 +630,7 @@ async fn test_quasar_ai_chat_campaign_triggers_and_faction_admin_live() {
         "quasar:eveProto/generated/eve_public/faction/activity/admin_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut gm = boot_gm(&ctx).await;
     let (mut gm_pilot, _gm_cid) = create_live_pilot(&ctx, &mut gm, 93_001, "fw_gm_pilot", "FW GM Pilot", true).await;
     let (mut norm_pilot, _norm_cid) = create_live_pilot(&ctx, &mut gm, 93_002, "fw_norm_pilot", "FW Norm Pilot", false).await;

@@ -1049,7 +1049,7 @@ pub fn evaluate_domain_acl_on_profile(
 
 // ---- Structure Control / Defense ACL Evaluation ----
 
-pub(crate) fn is_structure_combat_operational(
+pub fn is_structure_combat_operational(
     ctx_opt: Option<&ServerContext>,
     st: &UpwellStructureRecord,
 ) -> bool {

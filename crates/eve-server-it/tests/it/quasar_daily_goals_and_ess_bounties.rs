@@ -151,7 +151,7 @@ fn make_lp_op_req(op_uuid: [u8; 16], cid: Option<u32>, corp_id: Option<u32>, iss
 #[tokio::test]
 async fn test_daily_goal_admin_and_events() {
     // parity: quasar:eveProto/generated/eve/dailygoal/api/admin/requests_pb2.pyj, quasar:eveProto/generated/eve/dailygoal/api/api_pb2.pyj, quasar:eveProto/generated/eve/dailygoal/api/events_pb2.pyj
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
 
@@ -331,7 +331,7 @@ async fn test_daily_goal_admin_and_events() {
 #[tokio::test]
 async fn test_loyalty_points_wallet_assetholding() {
     // parity: quasar:eveProto/generated/eve/loyaltypoints/wallet/wallet_pb2.pyj, quasar:eveProto/generated/eve/loyaltypoints/wallet/api/api_pb2.pyj, quasar:eveProto/generated/eve/loyaltypoints/wallet/assetholding/operation/operation_pb2.pyj, quasar:eveProto/generated/eve/loyaltypoints/wallet/assetholding/operation/api/requests_pb2.pyj, quasar:eveProto/generated/eve/loyaltypoints/wallet/assetholding/operation/api/events_pb2.pyj
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
 
@@ -488,7 +488,7 @@ async fn test_loyalty_points_wallet_assetholding() {
 #[tokio::test]
 async fn test_solarsystem_bounty_npc_and_ess_bank() {
     // parity: quasar:eveProto/generated/eve/solarsystem/bounty/npc_pb2.pyj, quasar:eveProto/generated/eve/solarsystem/bounty/bank/bank_pb2.pyj, quasar:eveProto/generated/eve/solarsystem/bounty/bank/mainbank_pb2.pyj, quasar:eveProto/generated/eve/solarsystem/bounty/bank/reservebank_pb2.pyj
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
 

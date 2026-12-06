@@ -4,7 +4,7 @@ use eve_machonet::SessionState;
 use eve_proto::quasar::{DynamicQuasarMessage, DynamicValue};
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
-use eve_server::services::social_corp_fleet::social_corp_projects::*;
+use eve_server::services::social_corp_projects::*;
 
 fn setup_corp_projects_ctx() -> (ServerContext, SessionState, i64, i64) {
     let (ctx, mut sess, char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();

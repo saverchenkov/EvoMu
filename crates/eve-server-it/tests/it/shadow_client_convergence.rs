@@ -82,7 +82,7 @@ async fn login_and_select_pilot(ctx: &ServerContext, sess_id: u64) -> SessionSta
 
 #[tokio::test]
 async fn test_shadow_client_catches_missing_deltas_and_converges_on_live_rpcs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(acc) = snap.accounts.get_mut("demo") {
@@ -160,7 +160,7 @@ async fn test_shadow_client_catches_missing_deltas_and_converges_on_live_rpcs() 
 
 #[tokio::test]
 async fn test_shadow_client_941_948_loaded_charges_across_login_undock_jump_and_unload() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = login_and_select_pilot(&ctx, 930_002).await;
@@ -438,7 +438,7 @@ async fn test_shadow_client_941_948_loaded_charges_across_login_undock_jump_and_
 
 #[tokio::test]
 async fn wire_harness_auto_attaches_and_converges_shadow_client_without_from_world() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(acct) = snap.accounts.get_mut("demo") {
             acct.role = u64::MAX;

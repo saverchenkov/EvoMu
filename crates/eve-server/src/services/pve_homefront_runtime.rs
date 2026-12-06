@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Returns `true` when `item_id` belongs to an active (non-completed, non-failed) Homefront
 /// operation's space containers/wrecks/objectives so downtime and jetcan decay sweeps do not
 /// destroy live mission state across server restarts or under TiDi (`#1196` RT-36).
-pub(crate) fn is_active_homefront_space_object_in_snap(
+pub fn is_active_homefront_space_object_in_snap(
     snap: &eve_db::WorldStateSnapshot,
     item_id: i64,
 ) -> bool {

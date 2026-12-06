@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 #[tokio::test]
 async fn r6_t4_02_certificate_activation_enforces_locks_escrow_trades_location_and_replay() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let uid = ctx.db.provision_player_account("r6_t4_mct_user", "pass_m");
     let char_id = 91_000_201i64;
     let corp_id = 98_000_201i64;
@@ -150,7 +150,7 @@ fn domain_market_acl_structure_access_market_visibility_and_industry_activity() 
     };
     use eve_db::{WarRecord, WorldStateSnapshot};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let owner_corp = 1_500_001_i64; // < 98_000_000 so public unless access profile denies
     let ally_corp = 98_500_002_i64;
     let neutral_corp = 98_500_003_i64;

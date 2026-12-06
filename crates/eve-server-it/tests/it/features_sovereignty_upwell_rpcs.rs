@@ -90,7 +90,7 @@ const JITA_SYS: u32 = 30_000_142;
 #[tokio::test]
 async fn test_cosmetics_skin_apply_in_space_broadcast_and_persistence() {
     // parity: feat:cosmetics.skin-apply
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = setup_pilot(&ctx, PILOT_1).await;
     let _sess2 = setup_pilot_for_user(&ctx, 77_002, "other", "other-secret", PILOT_2).await;
 
@@ -350,7 +350,7 @@ async fn test_cosmetics_skin_apply_in_space_broadcast_and_persistence() {
 
 #[tokio::test]
 async fn test_structure_directory_accessible_services_and_acl() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut unauth = SessionState::new(997);
     assert!(
         rpc(&ctx, &mut unauth, "structureDirectory", "GetStructures", &[])

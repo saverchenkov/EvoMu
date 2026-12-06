@@ -69,7 +69,7 @@ async fn test_sov_skyhooks_and_structures_audit() {
         "rpc:insurgencySolarsystem.GetAllVisibleCampaigns",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let null_sys = 30_004_759u32;
@@ -308,7 +308,7 @@ async fn test_fw_occupation_and_interference_decay_audit() {
         "rpc:solarsystemInterferenceMgr.GetLocalInterferenceState",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid = ctx.db.provision_player_account("fw_tester", "sec123");
@@ -456,7 +456,7 @@ async fn test_abyssal_deployment_and_weather_audit() {
         "feat:pve.abyssal-weather",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid = ctx.db.provision_player_account("abyssal_tester", "sec123");
@@ -657,7 +657,7 @@ async fn test_ess_reserve_pulses_audit() {
     // parity: rpc:essMgr.RequestUnlockReserveBank
     eve_testkit::attest(&["rpc:essMgr.RequestUnlockReserveBank"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid = ctx.db.provision_player_account("ess_tester", "sec123");
@@ -800,7 +800,7 @@ async fn test_fighters_tubes_and_multi_activation_audit() {
         "rpc:fighterMgr.CmdActivateAbilitySlots",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid = ctx.db.provision_player_account("fighter_tester", "sec123");
@@ -935,7 +935,7 @@ async fn test_structure_ops_and_asset_safety_audit() {
         "feat:lifecycle.asset_safety-auto_delivery",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let corp_id = 98_000_106i64;
@@ -1244,7 +1244,7 @@ async fn test_structure_ops_and_asset_safety_audit() {
 
 #[tokio::test]
 async fn playtest_batch_i_autofit_slash_notifications_and_dogma_get_all_info() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid = ctx.db.provision_player_account("batch_i_tester", "sec123");
@@ -1469,7 +1469,7 @@ async fn playtest_batch_i_autofit_slash_notifications_and_dogma_get_all_info() {
 
 #[tokio::test]
 async fn inventory_autofit_slash_fit_undock_dock_and_mining_ledger_regressions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let uid = ctx.db.provision_player_account("v24audit724", "pass");
     let char_id = ctx
@@ -1847,7 +1847,7 @@ async fn live_client_hotfixes_1054_1058_1060_wire_harness() {
     use eve_machonet::service_roles;
     use eve_testkit::client_harness::ContractValidationMode;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let now = ctx.now_unix();
@@ -2158,7 +2158,7 @@ async fn live_client_hotfixes_1054_1058_1060_wire_harness() {
 async fn live_client_hotfixes_1062_1063_structure_dock_invbroker_and_godma_wire_harness() {
     use eve_testkit::client_harness::{extract_bound_id_from_wire_rep, ContractValidationMode};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -2480,7 +2480,7 @@ async fn live_client_hotfixes_1062_1063_structure_dock_invbroker_and_godma_wire_
 async fn live_client_hotfix_1065_assemble_ship_get_inventory_from_keyval_wire_harness() {
     use eve_testkit::client_harness::{extract_bound_id_from_wire_rep, ContractValidationMode};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -2624,7 +2624,7 @@ async fn live_client_hotfix_1064_char_brain_and_server_brain_updated_wire_harnes
     use eve_machonet::service_roles;
     use eve_testkit::client_harness::ContractValidationMode;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;

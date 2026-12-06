@@ -36,51 +36,6 @@ async fn quasar_c9_typed_handlers_direct_dispatch_wire_shapes() {
     ctx.sync_session(&mut sess);
     let kw = std::collections::HashMap::new();
 
-    let leave = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpRegistry",
-            None,
-            "CanLeaveCurrentCorporation",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("CanLeaveCurrentCorporation");
-    assert!(matches!(leave, PyRep::Tuple(parts) if parts.len() == 3));
-
-    let reinf = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpRegistry",
-            None,
-            "GetStructureReinforceDefault",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("GetStructureReinforceDefault");
-    assert_eq!(reinf, PyRep::Tuple(vec![PyRep::Integer(18), PyRep::Integer(0)]));
-
-    let audit = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpmgr",
-            None,
-            "AuditMember",
-            &[PyRep::Integer(90_000_001)],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("corpmgr.AuditMember");
-    assert!(matches!(
-        audit,
-        PyRep::Tuple(parts) if parts.len() == 2 && matches!(&parts[0], PyRep::Rowset { .. })
-    ));
-
     let dev = ctx
         .dispatch_rpc(
             &mut sess,
@@ -112,21 +67,4 @@ async fn quasar_c9_typed_handlers_direct_dispatch_wire_shapes() {
     };
     assert_eq!(vp_parts[0], PyRep::Integer(30_000_142));
     assert_eq!(vp_parts[1].dict_get("victoryPoints"), Some(&PyRep::Integer(1_500)));
-
-    let peace = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "peaceTreatyMgr",
-            None,
-            "GetPeaceTreatiesForSession",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("GetPeaceTreatiesForSession");
-    assert_eq!(
-        peace,
-        PyRep::Tuple(vec![PyRep::List(Vec::new()), PyRep::List(Vec::new())])
-    );
 }

@@ -60,7 +60,7 @@ async fn test_operations_tutorial_and_career_progression() {
         "rpc:operationsManager.is_category_complete",
         "rpc:operationsManager.is_main_tutorial_finished",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 70_001, "demo", "demo-secret", P1).await;
 
     // 1. Tutorial state queries
@@ -195,7 +195,7 @@ async fn test_operations_tasks_operations_and_telemetry() {
         "rpc:survey.GetActiveSurveyID",
         "rpc:survey.PerformSurveyChecks",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 70_002, "demo", "demo-secret", P1).await;
 
     // 1. Initial avoidance systems and completed operations
@@ -416,7 +416,7 @@ async fn test_dungeon_instance_cache_queries_and_counts() {
     // parity: rpc:dungeonInstanceCacheMgr.GetIceBeltsCount, rpc:dungeonInstanceCacheMgr.GetOreAnomaliesCount
     // parity: rpc:dungeonInstanceCacheMgr.GetOreAnomaliesCountInRange, rpc:dungeonInstanceCacheMgr.GetPirateInsurgencyIceHeistInstances
     // parity: rpc:dungeonInstanceCacheMgr.GetPirateInsurgencyInstances, rpc:dungeonInstanceCacheMgr.GetSignatureInstances
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 70_003, "demo", "demo-secret", P1).await;
     let sys_id: u32 = 30_000_142; // Jita solar system
     p1.solar_system_id = Some(sys_id);

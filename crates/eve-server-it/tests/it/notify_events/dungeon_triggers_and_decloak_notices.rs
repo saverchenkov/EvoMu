@@ -160,7 +160,7 @@ async fn setup_pilot_in_space(
 
 #[tokio::test]
 async fn b23_dungeon_triggers_and_camera_interest_notifications() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let ship_id = 700_002_i64;
     let mut sess = setup_pilot_in_space(&ctx, PILOT_A, ship_id, 587, false).await;
 
@@ -336,7 +336,7 @@ async fn b23_dungeon_triggers_and_camera_interest_notifications() {
 
 #[tokio::test]
 async fn b23_fleet_escalation_and_decloak_notifications() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let ship_a = 700_010_i64;
     let mut sess_a = setup_pilot_in_space(&ctx, PILOT_A, ship_a, 587, false).await;
 

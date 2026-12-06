@@ -38,7 +38,7 @@ async fn test_macho_net_cluster_mgmt_rpcs() {
         "rpc:machoNet.TerminateAllClients",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     reset_cluster_state(&ctx);
 
     let mut regular_sess = SessionState::new(9001);

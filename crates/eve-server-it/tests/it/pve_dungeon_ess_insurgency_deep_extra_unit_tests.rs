@@ -69,7 +69,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 
 fn fast_test_context(base_unix: u64) -> (Arc<ServerContext>, Arc<VirtualServerClock>) {
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(base_unix));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
     (ctx, clock)

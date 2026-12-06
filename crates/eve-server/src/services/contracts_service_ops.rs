@@ -12,7 +12,7 @@ use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContractStatus {
+pub enum ContractStatus {
     Outstanding,
     InProgress,
     Completed,
@@ -24,7 +24,7 @@ pub(crate) enum ContractStatus {
 }
 
 impl ContractStatus {
-    pub(crate) fn from_wire(s: &str) -> Self {
+    pub fn from_wire(s: &str) -> Self {
         match s {
             "Outstanding" => Self::Outstanding,
             "InProgress" => Self::InProgress,
@@ -109,7 +109,7 @@ pub(crate) fn refund_auction_bid_with_journal(
 
 /// Settles all personal contracts touching `char_id` inside a biomass transaction (`ECO-74`),
 /// using the same checked bidder/reward/escrow/journal domain helpers as live contract RPCs.
-pub(crate) fn cleanup_character_contracts_for_biomass_in_snap(
+pub fn cleanup_character_contracts_for_biomass_in_snap(
     snap: &mut WorldStateSnapshot,
     char_id: i64,
     now_unix: u64,

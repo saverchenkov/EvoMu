@@ -62,7 +62,7 @@ async fn rpc(
 #[tokio::test]
 async fn test_agent_mgr_attributes_and_system() {
     // parity: rpc:agentMgr.agentID, rpc:agentMgr.corporationID, rpc:agentMgr.factionID, rpc:agentMgr.solarsystemID, rpc:agentMgr.stationID, rpc:agentMgr.GetSolarSystemOfAgent
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = setup_pilot(&ctx, 503, "demo", "demo-secret", PILOT1).await;
@@ -171,7 +171,7 @@ async fn test_agent_mgr_attributes_and_system() {
 #[tokio::test]
 async fn test_agent_mgr_career_and_epic_arcs() {
     // parity: rpc:agentMgr.GetCompletedCareerAgentIDs, rpc:agentMgr.GetDisabledMissions, rpc:agentMgr.GetMessagesForEpicArcMissions, rpc:agentMgr.GetMyEpicArcStatus
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = setup_pilot(&ctx, 504, "demo", "demo-secret", PILOT1).await;
@@ -260,7 +260,7 @@ async fn test_agent_mgr_career_and_epic_arcs() {
 #[tokio::test]
 async fn test_vote_manager_cases_and_actions() {
     // parity: rpc:voteManager.CanViewVotes, rpc:voteManager.CanRunForCEO, rpc:voteManager.GetVoteCasesByCorporation, rpc:voteManager.GetVoteCase, rpc:voteManager.GetVoteCaseOptions, rpc:voteManager.GetVotes, rpc:voteManager.InsertVoteCase, rpc:voteManager.InsertVote, rpc:voteManager.GetCorpSanctionedActions, rpc:voteManager.ActivateSanctionedAction
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = setup_pilot(&ctx, 505, "demo", "demo-secret", PILOT1).await;
@@ -704,7 +704,7 @@ async fn test_vote_manager_cases_and_actions() {
 
 #[tokio::test]
 async fn test_r3_track4_agents_skills_corp_and_clones_regressions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot(&ctx, 1401, "demo", "demo-secret", PILOT1).await;
 
