@@ -3,7 +3,7 @@
 
 Covers:
   - All 6 existing UI scenario JSON files under `tools/client-harness/scenarios/`
-    exist, parse, pass `ScenarioRunner` validation, total exactly 358 steps, and
+    exist, parse, pass `ScenarioRunner` validation, total exactly 359 steps, and
     only reference action types / check keys / window targets actually supported by
     `playtester.py` and `evomu_playtester_hook.py`.
   - Canonical catalog mapping (`UI_SCENARIO_CATALOG`, `JOURNEY_UI_SCENARIO_MAP`)
@@ -83,11 +83,11 @@ def _extract_hook_supported_actions(hook_path: Path) -> set:
 
 
 class TestAllSixUIScenariosAndCatalog(unittest.TestCase):
-    def test_all_six_scenarios_exist_validate_and_total_358_steps(self):
+    def test_all_six_scenarios_exist_validate_and_total_359_steps(self):
         expected_map = {
             "launch_login": ("launch_login.json", "launch_login", 3, True),
             "station_ui": ("station_ui.json", "station_ui", 34, True),
-            "undock_navigate": ("undock_navigate.json", "undock_navigate", 18, True),
+            "undock_navigate": ("undock_navigate.json", "undock_navigate", 19, True),
             "missions": ("agent_missions_lp_store.json", "agent_missions_lp_store", 61, True),
             "pve_combat": ("combat_aftermath.json", "combat_aftermath", 108, True),
             "window_sweep": ("window_sweep.json", "window_and_showinfo_sweep", 134, False),
@@ -123,11 +123,11 @@ class TestAllSixUIScenariosAndCatalog(unittest.TestCase):
             self.assertEqual(len(step_ids), len(set(step_ids)), f"Duplicate step IDs in {fname}")
             total_steps += len(loaded["steps"])
 
-        self.assertEqual(total_steps, 358)
+        self.assertEqual(total_steps, 359)
         cat_res = usc.validate_catalog_files(loader=playtester.load_scenario_file)
         self.assertTrue(cat_res["ok"], cat_res["errors"])
         self.assertEqual(cat_res["scenario_count"], 6)
-        self.assertEqual(cat_res["total_steps"], 358)
+        self.assertEqual(cat_res["total_steps"], 359)
 
     def test_every_action_and_check_in_all_six_scenarios_is_supported_by_runner_and_hook(self):
         hook_actions = _extract_hook_supported_actions(HARNESS_DIR / "evomu_playtester_hook.py")
@@ -257,10 +257,10 @@ class TestDualLayerScorecardSemanticsAndLegacyMigration(unittest.TestCase):
         self.assertEqual(migrated["coverage_summary"]["ui_passed"], 0)
         self.assertEqual(migrated["coverage_summary"]["ui_total"], 6)
         self.assertEqual(migrated["coverage_summary"]["ui_steps_passed"], 0)
-        self.assertEqual(migrated["coverage_summary"]["ui_steps_total"], 358)
+        self.assertEqual(migrated["coverage_summary"]["ui_steps_total"], 359)
         self.assertEqual(
             migrated["coverage_summary"]["formatted"],
-            "rpc_passed: 18/29, ui_passed: 0/6 (0/358 steps)",
+            "rpc_passed: 18/29, ui_passed: 0/6 (0/359 steps)",
         )
         # Preserves custom baseline_summary fields and unattributed legacy top-level errors
         self.assertEqual(migrated["baseline_summary"]["verified_closed_issues"], [1707, 1708])
@@ -443,7 +443,7 @@ class TestAtomicNonClobberingMergeAndScreenshots(unittest.TestCase):
             self.assertEqual(d1["coverage_summary"]["ui_passed"], 0)
             self.assertEqual(
                 d1["coverage_summary"]["formatted"],
-                "rpc_passed: 25/29, ui_passed: 0/6 (0/358 steps)",
+                "rpc_passed: 25/29, ui_passed: 0/6 (0/359 steps)",
             )
 
             # Step 2: UI sweep runs all 6 UI scenarios: 5 pass, pve_combat fails at step 42 with screenshot
@@ -476,8 +476,8 @@ class TestAtomicNonClobberingMergeAndScreenshots(unittest.TestCase):
                         "passed": True,
                         "ui_scenario": True,
                         "log_errors": [],
-                        "steps": _make_steps(18),
-                        "ui_steps_total": 18,
+                        "steps": _make_steps(19),
+                        "ui_steps_total": 19,
                         "failure": None,
                         "evidence": "undock ok",
                     },
@@ -527,14 +527,14 @@ class TestAtomicNonClobberingMergeAndScreenshots(unittest.TestCase):
                 real=True,
             )
 
-            # RPC counts completely preserved; UI shows 5/6 and 291/358 steps (3+34+18+61+41+134)
+            # RPC counts completely preserved; UI shows 5/6 and 292/359 steps (3+34+19+61+41+134)
             self.assertEqual(d2["coverage_summary"]["rpc_passed"], 25)
             self.assertEqual(d2["coverage_summary"]["ui_passed"], 5)
-            self.assertEqual(d2["coverage_summary"]["ui_steps_passed"], 291)
-            self.assertEqual(d2["coverage_summary"]["ui_steps_total"], 358)
+            self.assertEqual(d2["coverage_summary"]["ui_steps_passed"], 292)
+            self.assertEqual(d2["coverage_summary"]["ui_steps_total"], 359)
             self.assertEqual(
                 d2["coverage_summary"]["formatted"],
-                "rpc_passed: 25/29, ui_passed: 5/6 (291/358 steps)",
+                "rpc_passed: 25/29, ui_passed: 5/6 (292/359 steps)",
             )
             # Combined pve_combat MUST fail closed because UI failed even though RPC passed!
             pve = d2["journeys"]["pve_combat"]
@@ -638,11 +638,11 @@ class TestAtomicNonClobberingMergeAndScreenshots(unittest.TestCase):
             self.assertEqual(pve4["ui_steps_total"], 108)
             self.assertEqual(pve4["ui_failure_screenshots"], [])
             self.assertEqual(d4["coverage_summary"]["ui_passed"], 6)
-            self.assertEqual(d4["coverage_summary"]["ui_steps_passed"], 358)
-            self.assertEqual(d4["coverage_summary"]["ui_steps_total"], 358)
+            self.assertEqual(d4["coverage_summary"]["ui_steps_passed"], 359)
+            self.assertEqual(d4["coverage_summary"]["ui_steps_total"], 359)
             self.assertEqual(
                 d4["coverage_summary"]["formatted"],
-                "rpc_passed: 26/29, ui_passed: 6/6 (358/358 steps)",
+                "rpc_passed: 26/29, ui_passed: 6/6 (359/359 steps)",
             )
 
             # Step 5: Same-commit RPC pass on ddddddd4444444 aligns both layers -> status="passed" & dual_verified=1!
@@ -1100,7 +1100,7 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
             self.assertTrue(Path(st["ui_failure_screenshots"][0]).is_file())
             self.assertEqual(
                 sc["coverage_summary"]["formatted"],
-                "rpc_passed: 2/29, ui_passed: 1/6 (4/358 steps)",
+                "rpc_passed: 2/29, ui_passed: 1/6 (4/359 steps)",
             )
 
     def test_run_journeys_scorecard_helper_and_parallel_worker_cmd_exclusion(self):
@@ -1160,7 +1160,7 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
             self.assertIs(updated["journeys"]["station_ui"]["ui_passed"], True)
             self.assertEqual(updated["journeys"]["station_ui"]["status"], "passed")
             self.assertIs(updated["journeys"]["station_ui"]["ui_scenario"], True)
-            self.assertIn("rpc_passed: 1/29, ui_passed: 1/6 (34/358 steps)", err_buf.getvalue())
+            self.assertIn("rpc_passed: 1/29, ui_passed: 1/6 (34/359 steps)", err_buf.getvalue())
 
             # Parallel worker subprocess command must NEVER receive --scorecard (coordinator owns atomic writes)
             fake_args = mock.Mock(
@@ -1224,7 +1224,7 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
                 self.assertEqual(usc.main(["--list", "--json"]), 0)
             listed = json.loads(out_list.getvalue())
             self.assertEqual(len(listed["scenarios"]), 6)
-            self.assertEqual(listed["total_steps"], 358)
+            self.assertEqual(listed["total_steps"], 359)
 
             out_val = io.StringIO()
             with contextlib.redirect_stdout(out_val):
@@ -1237,7 +1237,7 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
                     usc.main(["--merge-ui", str(ui_json), "--scorecard", str(sc_path)]),
                     0,
                 )
-            self.assertIn("rpc_passed: 0/29, ui_passed: 1/6 (3/358 steps)", out_merge.getvalue())
+            self.assertIn("rpc_passed: 0/29, ui_passed: 1/6 (3/359 steps)", out_merge.getvalue())
 
             out_sum = io.StringIO()
             with contextlib.redirect_stdout(out_sum):
@@ -1248,7 +1248,7 @@ class TestScenarioRunnerUIWiringIsolationAndCLI(unittest.TestCase):
             sum_obj = json.loads(out_sum.getvalue())
             self.assertEqual(sum_obj["ui_passed"], 1)
             self.assertEqual(sum_obj["ui_steps_passed"], 3)
-            self.assertEqual(sum_obj["ui_steps_total"], 358)
+            self.assertEqual(sum_obj["ui_steps_total"], 359)
 
 
 class TestBFW701ProvenanceAndFullZ6Integrity(unittest.TestCase):
