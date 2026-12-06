@@ -1409,6 +1409,38 @@ fn join_rel_unix(base: &str, sub: &str) -> String {
     parts.join("/")
 }
 
+fn validate_repo_report(ratchet: &LayerRatchet, report: &LayerScanReport) -> Result<(), String> {
+    if let Err(err) = ratchet.assert_ratchet(report) {
+        return Err(format!("{err}\n\n{}", report.format_matrix_report()));
+    }
+    if report.production.files_scanned == 0 {
+        return Err("layer scanner scanned 0 production files — check scanner roots".to_string());
+    }
+    if report.test.files_scanned == 0 {
+        return Err("layer scanner scanned 0 test files — check scanner roots".to_string());
+    }
+    if report.production.total_cross_layer_refs == 0 {
+        return Err(
+            "layer scanner returned 0 production cross-layer refs — check scanner roots"
+                .to_string(),
+        );
+    }
+    if report.test.total_cross_layer_refs == 0 {
+        return Err(
+            "layer scanner returned 0 test cross-layer refs — check scanner roots".to_string(),
+        );
+    }
+    let valid_layers: BTreeSet<&str> = ratchet.layers.iter().map(String::as_str).collect();
+    for (scope_name, scope) in [("production", &report.production), ("test", &report.test)] {
+        for (file, layer) in &scope.file_layers {
+            if !valid_layers.contains(layer.as_str()) {
+                return Err(format!("{scope_name} file '{file}' unknown layer '{layer}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Loads `layer_ratchet.json`, scans `crates/eve-server/src`, validates schema/layer
 /// assignments and (when `enforce == true`) wrong-direction budgets, and returns
 /// `(ratchet, report)` (panicking on failure).
@@ -1418,21 +1450,8 @@ pub fn verify_repo_ratchet() -> (LayerRatchet, LayerScanReport) {
     let report = ratchet
         .scan_default()
         .expect("scan crates/eve-server/src");
-    if let Err(err) = ratchet.assert_ratchet(&report) {
-        panic!("{err}\n\n{}", report.format_matrix_report());
-    }
-    let valid_layers: BTreeSet<&str> = ratchet.layers.iter().map(String::as_str).collect();
-    assert!(report.production.files_scanned > 0);
-    assert!(report.test.files_scanned > 0);
-    assert!(report.production.wrong_direction_total > 0);
-    assert!(report.test.wrong_direction_total > 0);
-    for (scope_name, scope) in [("production", &report.production), ("test", &report.test)] {
-        for (file, layer) in &scope.file_layers {
-            assert!(
-                valid_layers.contains(layer.as_str()),
-                "{scope_name} file '{file}' unknown layer '{layer}'"
-            );
-        }
+    if let Err(err) = validate_repo_report(&ratchet, &report) {
+        panic!("{err}");
     }
     (ratchet, report)
 }
@@ -1459,5 +1478,115 @@ mod tests {
             vec!["runtime", "platform", "world-sim", "economy", "social", "esi"]
         );
         println!("{}", report.format_matrix_report());
+    }
+
+    #[test]
+    fn verify_repo_report_allows_zero_wrong_direction_and_still_rejects_regressions() {
+        struct ScratchDir(PathBuf);
+        impl Drop for ScratchDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = ScratchDir(std::env::temp_dir().join(format!(
+            "evomu_layer_ratchet_zero_wrong_dir_{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("create scratch dir");
+        std::fs::write(dir.0.join("lib.rs"), "pub mod router;\npub mod domain;\n").expect("write lib.rs");
+        std::fs::write(dir.0.join("router.rs"), "pub fn wake() {}\n").expect("write router.rs");
+        std::fs::write(
+            dir.0.join("domain.rs"),
+            "pub fn init() { crate::router::wake(); }\n",
+        )
+        .expect("write domain.rs");
+        std::fs::write(
+            dir.0.join("domain_tests.rs"),
+            "#[test]\nfn ok() { crate::router::wake(); }\n",
+        )
+        .expect("write domain_tests.rs");
+
+        let mut ratchet = LayerRatchet {
+            version: 1,
+            owning_issue: 1682,
+            description: "zero wrong-direction non-vacuity test".to_string(),
+            enforce: true,
+            layers: vec!["runtime".into(), "platform".into()],
+            top_level: BTreeMap::from([
+                ("lib".into(), "runtime".into()),
+                ("router".into(), "runtime".into()),
+                ("domain".into(), "platform".into()),
+            ]),
+            service_exact: BTreeMap::new(),
+            service_prefix: BTreeMap::new(),
+            service_default: "platform".to_string(),
+            service_aliases: BTreeMap::new(),
+            budgets: LayerBudgets {
+                production: BTreeMap::from([("runtime->platform".into(), 0)]),
+                test: BTreeMap::from([("runtime->platform".into(), 0)]),
+            },
+        };
+
+        // 1. Both production and test have files_scanned > 0, total_cross_layer_refs > 0,
+        //    and wrong_direction_total == 0: repo validation must PASS.
+        let clean = ratchet.scan(&dir.0).expect("scan clean zero-wrong-direction tree");
+        assert!(clean.production.files_scanned > 0);
+        assert!(clean.test.files_scanned > 0);
+        assert!(clean.production.total_cross_layer_refs > 0);
+        assert!(clean.test.total_cross_layer_refs > 0);
+        assert_eq!(clean.production.wrong_direction_total, 0);
+        assert_eq!(clean.test.wrong_direction_total, 0);
+        validate_repo_report(&ratchet, &clean)
+            .expect("zero wrong_direction_total in both prod and test must pass");
+
+        // 2. Real non-vacuity guard must still fail when cross-layer refs or scanned files drop to 0.
+        let mut empty_prod_refs = clean.clone();
+        empty_prod_refs.production.total_cross_layer_refs = 0;
+        let err_prod_refs = validate_repo_report(&ratchet, &empty_prod_refs)
+            .expect_err("0 production cross-layer refs must fail non-vacuity check");
+        assert!(err_prod_refs.contains("0 production cross-layer refs"), "got: {err_prod_refs}");
+
+        let mut empty_test_refs = clean.clone();
+        empty_test_refs.test.total_cross_layer_refs = 0;
+        let err_test_refs = validate_repo_report(&ratchet, &empty_test_refs)
+            .expect_err("0 test cross-layer refs must fail non-vacuity check");
+        assert!(err_test_refs.contains("0 test cross-layer refs"), "got: {err_test_refs}");
+
+        // 3. Regressing test wrong-direction above its 0 ceiling must still fail loudly.
+        std::fs::write(
+            dir.0.join("router_tests.rs"),
+            "#[test]\nfn bad() { crate::domain::init(); }\n",
+        )
+        .expect("write router_tests.rs");
+        let test_regressed = ratchet.scan(&dir.0).expect("scan regressed test tree");
+        assert_eq!(test_regressed.test.wrong_direction_total, 1);
+        let err_test_reg = validate_repo_report(&ratchet, &test_regressed)
+            .expect_err("test regression above 0 ceiling must fail");
+        assert!(
+            err_test_reg.contains("test runtime->platform: observed 1 > budget 0"),
+            "got: {err_test_reg}"
+        );
+
+        // 4. Mixed state (non-zero prod within ceiling, test == 0) passes, and prod > ceiling fails.
+        std::fs::remove_file(dir.0.join("router_tests.rs")).expect("remove router_tests.rs");
+        std::fs::write(
+            dir.0.join("router.rs"),
+            "pub fn wake() { crate::domain::init(); }\n",
+        )
+        .expect("write regressed router.rs");
+        let prod_regressed = ratchet.scan(&dir.0).expect("scan regressed prod tree");
+        assert_eq!(prod_regressed.production.wrong_direction_total, 1);
+        assert_eq!(prod_regressed.test.wrong_direction_total, 0);
+        let err_prod_reg = validate_repo_report(&ratchet, &prod_regressed)
+            .expect_err("prod regression above 0 ceiling must fail");
+        assert!(
+            err_prod_reg.contains("production runtime->platform: observed 1 > budget 0"),
+            "got: {err_prod_reg}"
+        );
+
+        ratchet.budgets.production.insert("runtime->platform".into(), 1);
+        validate_repo_report(&ratchet, &prod_regressed)
+            .expect("non-zero prod within ceiling with test wrong_direction_total == 0 must pass");
     }
 }
