@@ -2599,6 +2599,13 @@ impl ServerContext {
 
     fn verify_ship_fit_access(&self, char_id: i64, ship_id: i64) -> Result<(), BridgeRpcError> {
         let allowed = self.db.with_snapshot(|s| {
+            // Anchored Upwell structures live in `s.structures` with no `s.items` row (#1782).
+            if s.structures
+                .get(&ship_id)
+                .is_some_and(|st| st.state != "Destroyed")
+            {
+                return true;
+            }
             let Some(item) = s.items.get(&ship_id) else {
                 return false;
             };
@@ -2606,7 +2613,6 @@ impl ServerContext {
                 || s.characters
                     .get(&char_id)
                     .is_some_and(|c| c.active_ship_id == ship_id)
-                || s.structures.contains_key(&ship_id)
         });
         if allowed {
             Ok(())
@@ -2690,14 +2696,22 @@ impl ServerContext {
         ship_id: i64,
         external: &ShipFittingExternalInputs,
     ) -> Result<(ShipFittingEngine, Vec<i64>), BridgeRpcError> {
-        let Some(ship_item) = snap.items.get(&ship_id).filter(|it| {
+        let structure_opt = snap
+            .structures
+            .get(&ship_id)
+            .filter(|st| st.state != "Destroyed");
+        let ship_item_opt = snap.items.get(&ship_id).filter(|it| {
             it.owner_id == char_id
-                || snap.structures.contains_key(&ship_id)
+                || structure_opt.is_some()
                 || snap
                     .characters
                     .get(&char_id)
                     .is_some_and(|c| c.active_ship_id == ship_id)
-        }) else {
+        });
+        let Some(ship_type_id) = ship_item_opt
+            .map(|it| it.type_id)
+            .or_else(|| structure_opt.map(|st| st.type_id))
+        else {
             return Err(Self::ship_not_found_err(char_id, ship_id));
         };
 
@@ -2714,22 +2728,36 @@ impl ServerContext {
                 self.now_unix(),
             );
 
-        let mut fit = ShipFittingEngine::from_sde(ship_id, ship_item.type_id, &self.sde)
+        let mut fit = ShipFittingEngine::from_sde(ship_id, ship_type_id, &self.sde)
             .with_character_skills(skill_levels)
             .with_implants(active_implants)
             .with_boosters(active_boosters);
         fit.booster_side_effects = active_booster_side_effects;
         fit.projected_ewar = external.projected_ewar.clone();
         fit.gang_bursts = external.gang_bursts.clone();
-        for (&attr_id, &val) in &ship_item.dynamic_attributes {
-            fit.ship.base_attributes.insert(attr_id, val);
+        if let Some(ship_item) = ship_item_opt {
+            for (&attr_id, &val) in &ship_item.dynamic_attributes {
+                fit.ship.base_attributes.insert(attr_id, val);
+            }
         }
 
-        let mut owned_ship_items: Vec<&eve_db::InventoryItemRecord> = snap
-            .items
-            .items_in_location(ship_id)
-            .filter(|item| item.owner_id == char_id)
-            .collect();
+        // Upwell structure slots and fighter bays hold corp/controller equipment while docked
+        // players keep personal ships and cargo in `Hangar` at the same `location_id` (#1782).
+        let mut owned_ship_items: Vec<&eve_db::InventoryItemRecord> = if let Some(st) = structure_opt {
+            snap.items
+                .items_in_location(ship_id)
+                .filter(|item| {
+                    (item.owner_id == st.owner_corp_id || item.owner_id == char_id)
+                        && (crate::domain::fitting::is_structure_fitting_slot_flag(item.flag)
+                            || item.flag == eve_db::InventoryFlag::FighterBay)
+                })
+                .collect()
+        } else {
+            snap.items
+                .items_in_location(ship_id)
+                .filter(|item| item.owner_id == char_id)
+                .collect()
+        };
         owned_ship_items.sort_by_key(|item| item.item_id);
 
         let mut fittable_items: Vec<&eve_db::InventoryItemRecord> = owned_ship_items
@@ -2738,7 +2766,11 @@ impl ServerContext {
             .filter(|item| {
                 (item.flag as u16) >= 11 && {
                     let cat = self.sde.types.get(&item.type_id).map(|t| t.category_id);
-                    cat == Some(7) || cat == Some(32)
+                    if structure_opt.is_some() {
+                        cat == Some(66) || cat == Some(7)
+                    } else {
+                        cat == Some(7) || cat == Some(32)
+                    }
                 }
             })
             .collect();
@@ -2756,112 +2788,190 @@ impl ServerContext {
             )
         });
 
+        fn apply_snapshot_module_metadata(
+            m: &mut eve_dogma::FittedModule,
+            item: &eve_db::InventoryItemRecord,
+            active_charge: Option<u32>,
+        ) {
+            if let Some(&dmg) = item.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE) {
+                m.damage_hp = dmg;
+            }
+            if let Some(&hp) = item.dynamic_attributes.get(&eve_sde::attr_ids::HP_STRUCT) {
+                m.max_hp = hp;
+            }
+            let mut overrides = item.dynamic_attributes.clone();
+            overrides.remove(&eve_sde::attr_ids::DAMAGE);
+            overrides.remove(&eve_sde::attr_ids::HP_STRUCT);
+            if !overrides.is_empty() {
+                m.dynamic_attribute_overrides = overrides;
+            }
+            if let Some(charge_tid) = active_charge {
+                m.charge_type_id = Some(charge_tid);
+                m.charge_quantity = m.charge_quantity.max(1);
+            }
+        }
+
         let mut auto_offlined = Vec::new();
-        let mut fitted_items = Vec::with_capacity(fittable_items.len());
-        for item in fittable_items {
-            let flag_u16 = item.flag as u16;
-            let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(flag_u16);
-            if fit
-                .fit_module_with_state(
-                    item.item_id,
-                    item.type_id,
-                    flag_u16,
-                    false,
-                    &self.sde,
-                )
-                .is_err()
-            {
-                continue;
-            }
-            if let Some(m) = fit.modules.get_mut(&item.item_id) {
-                if let Some(&dmg) = item.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE) {
-                    m.damage_hp = dmg;
-                }
-                if let Some(&hp) = item.dynamic_attributes.get(&eve_sde::attr_ids::HP_STRUCT) {
-                    m.max_hp = hp;
-                }
-                let mut overrides = item.dynamic_attributes.clone();
-                overrides.remove(&eve_sde::attr_ids::DAMAGE);
-                overrides.remove(&eve_sde::attr_ids::HP_STRUCT);
-                if !overrides.is_empty() {
-                    m.dynamic_attribute_overrides = overrides;
-                }
-                if let Some(&active_charge) = snap.module_active_charges.get(&item.item_id) {
-                    m.charge_type_id = Some(active_charge);
-                    m.charge_quantity = m.charge_quantity.max(1);
-                }
-            }
-            let want_online = snap
-                .module_online_states
-                .get(&item.item_id)
-                .copied()
-                .unwrap_or(true);
-            if !is_toggleable {
-                if want_online {
-                    let check_skills = matches!(
-                        eve_sde::classification::classify_slot_flag(flag_u16),
-                        eve_sde::classification::SlotKind::Subsystem
-                    );
-                    let _ = fit.online_fitted_slot_for_fit_or_rebuild(
-                        item.item_id,
-                        check_skills,
-                        &self.sde,
-                    );
-                }
-            } else {
-                fitted_items.push((item.item_id, item.type_id, want_online));
-            }
-        }
-        fit.recalculate_stats(&self.sde);
         let active_states = &snap.module_active_states;
-        // Pass 1: Online fitted modules whose skill prerequisites are met so skilled modules
-        // receive hull CPU/PG priority, and record genuine post-unfit CPU/PG overloads.
-        let mut unskilled_want_online = Vec::new();
-        for (item_id, type_id, want_online) in fitted_items {
-            if !want_online {
-                continue;
-            }
-            if !fit.has_required_skills_for_type(type_id, &self.sde) {
-                unskilled_want_online.push(item_id);
-                continue;
-            }
-            match fit.online_fitted_slot_for_fit_or_rebuild(item_id, true, &self.sde) {
-                Ok(()) => {
-                    if active_states.contains(&item_id) {
-                        let _ = fit.activate_module(item_id, false, &self.sde);
-                    }
+        if structure_opt.is_some() {
+            // Standup modules (category 66) and service slots (164..=171) are rejected by
+            // ship-oriented `fit_module_with_state`; populate `fit.modules` directly so Dogma
+            // evaluates structure hull + fitted module/rig/service modifiers cleanly.
+            let ext_state =
+                crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+            for item in fittable_items {
+                let flag_u16 = item.flag as u16;
+                if fit.modules.values().any(|m| m.flag_id == flag_u16) {
+                    continue;
                 }
-                Err(ref err_msg) => {
-                    if err_msg.contains("Insufficient CPU")
-                        || err_msg.contains("Insufficient Powergrid")
-                    {
-                        auto_offlined.push(item_id);
-                    }
-                }
+                let is_service = item.flag.is_service_slot();
+                let is_rig = (92..=94).contains(&flag_u16);
+                let want_online = if is_rig {
+                    true
+                } else if is_service {
+                    snap.module_online_states
+                        .get(&item.item_id)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            ext_state
+                                .lifecycle
+                                .get(&ship_id)
+                                .is_some_and(|lf| lf.online_modules.contains(&item.item_id))
+                        })
+                } else {
+                    snap.module_online_states
+                        .get(&item.item_id)
+                        .copied()
+                        .unwrap_or(true)
+                };
+                let state = if !want_online {
+                    eve_dogma::ModuleState::Offline
+                } else if active_states.contains(&item.item_id) && !is_rig {
+                    eve_dogma::ModuleState::Active
+                } else {
+                    eve_dogma::ModuleState::Online
+                };
+                let default_max_hp = self
+                    .sde
+                    .types
+                    .get(&item.type_id)
+                    .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::HP_STRUCT))
+                    .copied()
+                    .unwrap_or(40.0);
+                let mut fitted = eve_dogma::FittedModule {
+                    item_id: item.item_id,
+                    type_id: item.type_id,
+                    flag_id: flag_u16,
+                    state,
+                    damage_hp: 0.0,
+                    max_hp: default_max_hp,
+                    charge_type_id: None,
+                    charge_quantity: 0,
+                    dynamic_attribute_overrides: HashMap::new(),
+                };
+                apply_snapshot_module_metadata(
+                    &mut fitted,
+                    item,
+                    snap.module_active_charges.get(&item.item_id).copied(),
+                );
+                fit.modules.insert(item.item_id, fitted);
             }
-        }
-        if !unskilled_want_online.is_empty() {
             fit.recalculate_stats(&self.sde);
-            // Pass 2: DB-seeded modules with `want_online == true` but missing pilot skills come
-            // online if remaining CPU/PG permits; otherwise drop them from `fit.modules` without
-            // mutating `snap.module_online_states` (matching pre-fit skill rejection for seeded items
-            // while keeping explicitly offline `want_online == false` modules in `fit.modules` for `GetAllInfo`).
-            for item_id in unskilled_want_online {
-                match fit.online_fitted_slot_for_fit_or_rebuild(item_id, false, &self.sde) {
+        } else {
+            let mut fitted_items = Vec::with_capacity(fittable_items.len());
+            for item in fittable_items {
+                let flag_u16 = item.flag as u16;
+                let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(flag_u16);
+                if fit
+                    .fit_module_with_state(
+                        item.item_id,
+                        item.type_id,
+                        flag_u16,
+                        false,
+                        &self.sde,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Some(m) = fit.modules.get_mut(&item.item_id) {
+                    apply_snapshot_module_metadata(
+                        m,
+                        item,
+                        snap.module_active_charges.get(&item.item_id).copied(),
+                    );
+                }
+                let want_online = snap
+                    .module_online_states
+                    .get(&item.item_id)
+                    .copied()
+                    .unwrap_or(true);
+                if !is_toggleable {
+                    if want_online {
+                        let check_skills = matches!(
+                            eve_sde::classification::classify_slot_flag(flag_u16),
+                            eve_sde::classification::SlotKind::Subsystem
+                        );
+                        let _ = fit.online_fitted_slot_for_fit_or_rebuild(
+                            item.item_id,
+                            check_skills,
+                            &self.sde,
+                        );
+                    }
+                } else {
+                    fitted_items.push((item.item_id, item.type_id, want_online));
+                }
+            }
+            fit.recalculate_stats(&self.sde);
+            // Pass 1: Online fitted modules whose skill prerequisites are met so skilled modules
+            // receive hull CPU/PG priority, and record genuine post-unfit CPU/PG overloads.
+            let mut unskilled_want_online = Vec::new();
+            for (item_id, type_id, want_online) in fitted_items {
+                if !want_online {
+                    continue;
+                }
+                if !fit.has_required_skills_for_type(type_id, &self.sde) {
+                    unskilled_want_online.push(item_id);
+                    continue;
+                }
+                match fit.online_fitted_slot_for_fit_or_rebuild(item_id, true, &self.sde) {
                     Ok(()) => {
                         if active_states.contains(&item_id) {
                             let _ = fit.activate_module(item_id, false, &self.sde);
                         }
                     }
-                    Err(_) => {
-                        let _ = fit.unfit_module(item_id, &self.sde);
+                    Err(ref err_msg) => {
+                        if err_msg.contains("Insufficient CPU")
+                            || err_msg.contains("Insufficient Powergrid")
+                        {
+                            auto_offlined.push(item_id);
+                        }
                     }
                 }
             }
+            if !unskilled_want_online.is_empty() {
+                fit.recalculate_stats(&self.sde);
+                // Pass 2: DB-seeded modules with `want_online == true` but missing pilot skills come
+                // online if remaining CPU/PG permits; otherwise drop them from `fit.modules` without
+                // mutating `snap.module_online_states` (matching pre-fit skill rejection for seeded items
+                // while keeping explicitly offline `want_online == false` modules in `fit.modules` for `GetAllInfo`).
+                for item_id in unskilled_want_online {
+                    match fit.online_fitted_slot_for_fit_or_rebuild(item_id, false, &self.sde) {
+                        Ok(()) => {
+                            if active_states.contains(&item_id) {
+                                let _ = fit.activate_module(item_id, false, &self.sde);
+                            }
+                        }
+                        Err(_) => {
+                            let _ = fit.unfit_module(item_id, &self.sde);
+                        }
+                    }
+                }
+            }
+            fit.recalculate_stats(&self.sde);
+            let post_offlined = fit.enforce_post_unfit_or_offline_constraints(&self.sde);
+            auto_offlined.extend(post_offlined);
         }
-        fit.recalculate_stats(&self.sde);
-        let post_offlined = fit.enforce_post_unfit_or_offline_constraints(&self.sde);
-        auto_offlined.extend(post_offlined);
 
         // Attach loaded charges / scripts, scanner probes, and owned drones
         for item in owned_ship_items {
@@ -3042,16 +3152,22 @@ impl ServerContext {
         let ship_type_id = self
             .db
             .with_snapshot(|s| {
+                let structure_type = s
+                    .structures
+                    .get(&ship_id)
+                    .filter(|st| st.state != "Destroyed")
+                    .map(|st| st.type_id);
                 s.items
                     .get(&ship_id)
                     .filter(|it| {
                         it.owner_id == char_id
-                            || s.structures.contains_key(&ship_id)
+                            || structure_type.is_some()
                             || s.characters
                                 .get(&char_id)
                                 .is_some_and(|c| c.active_ship_id == ship_id)
                     })
                     .map(|it| it.type_id)
+                    .or(structure_type)
             })
             .ok_or_else(|| Self::ship_not_found_err(char_id, ship_id))?;
         let external = self.collect_ship_fitting_external_inputs(char_id, ship_id, ship_type_id, &[]);

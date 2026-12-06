@@ -5061,3 +5061,367 @@ fn validate_load_ammo_module_in_snap_missing_module_emits_typed_facts() {
     );
 }
 
+#[tokio::test]
+async fn take_control_of_structure_only_hull_succeeds_in_dogma_prime_set_session_check_and_undock() {
+    use eve_db::corp_roles::ROLE_DIRECTOR;
+    use eve_db::{CorporationRecord, UpwellStructureRecord};
+
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let char_id = 96_500_001i64;
+    let outsider_id = 96_500_002i64;
+    let corp_id = 98_500_001i64;
+    let outsider_corp_id = 98_500_002i64;
+    let sys_id = 30_000_142u32;
+    let player_ship_id = 96_500_100i64;
+    let struct_id = 1_000_200_782_001i64;
+    let hi_mod_id = 96_500_201i64;
+    let svc_mod_id = 96_500_202i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, cid_corp) in [(char_id, corp_id), (outsider_id, outsider_corp_id)] {
+            snap.accounts.insert(
+                format!("user_{cid}"),
+                AccountRecord {
+                    user_id: cid as u64,
+                    username: format!("user_{cid}"),
+                    password_token: String::new(),
+                    role: 0,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+            let mut ch = snap.characters.values().next().cloned().expect("seed char");
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.name = format!("Pilot {cid}");
+            ch.corporation_id = cid_corp;
+            ch.station_id = None;
+            ch.structure_id = if cid == char_id { Some(struct_id) } else { None };
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = if cid == char_id { player_ship_id } else { 0 };
+            snap.characters.insert(cid, ch);
+        }
+
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = char_id;
+        corp.members.insert(char_id);
+        corp.member_roles.insert(char_id, ROLE_DIRECTOR);
+        snap.corporations.insert(corp_id, corp);
+
+        // Anchor-style Upwell structure present ONLY in `snap.structures` (no `snap.items` entry).
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Hotfix1782Astrahus".into(),
+                position: [15_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 500_000.0,
+                armor_hp: 400_000.0,
+                hull_hp: 300_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+        snap.items.insert(
+            player_ship_id,
+            InventoryItemRecord {
+                item_id: player_ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: struct_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            hi_mod_id,
+            InventoryItemRecord {
+                item_id: hi_mod_id,
+                type_id: 35_926,
+                owner_id: corp_id,
+                location_id: struct_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            svc_mod_id,
+            InventoryItemRecord {
+                item_id: svc_mod_id,
+                type_id: 35_892,
+                owner_id: corp_id,
+                location_id: struct_id,
+                flag: InventoryFlag::ServiceSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(hi_mod_id, true);
+        snap.module_online_states.insert(svc_mod_id, true);
+    });
+
+    let mut sess = SessionState::new(char_id as u64);
+    sess.user_id = Some(char_id as u64);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.solar_system_id = Some(sys_id);
+    sess.structure_id = Some(struct_id);
+    sess.ship_id = Some(player_ship_id);
+    ctx.sync_session(&mut sess);
+
+    let mut outsider_sess = SessionState::new(outsider_id as u64);
+    outsider_sess.user_id = Some(outsider_id as u64);
+    outsider_sess.character_id = Some(outsider_id);
+    outsider_sess.corporation_id = Some(outsider_corp_id);
+    outsider_sess.solar_system_id = Some(sys_id);
+    outsider_sess.structure_id = None;
+    outsider_sess.ship_id = None;
+    ctx.sync_session(&mut outsider_sess);
+
+    let kw = HashMap::new();
+
+    // 1. Before TakeControl, binding dogmaIM to `struct_id` while docked must still return `player_ship_id`.
+    let docked_bind_rep = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true), PyRep::Integer(struct_id)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("docked MachoBindObject(GetAllInfo) succeeds");
+    let PyRep::Tuple(docked_pair) = docked_bind_rep else {
+        panic!("expected MachoBindObject tuple");
+    };
+    let PyRep::Dict(docked_ship_info) = docked_pair[1].dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected shipInfo Dict");
+    };
+    assert!(
+        docked_ship_info.iter().any(|(k, _)| k.as_i64() == Some(player_ship_id)),
+        "docked pilot GetAllInfo must prime personal docked ship"
+    );
+
+    // 2. TakeControl switches `sess.ship_id` to `struct_id` and dogmaIM MachoBindObject/GetAllInfo/GetShipAttributes succeed.
+    crate::services::structure_control_ops::handle_take_control(
+        &ctx,
+        &mut sess,
+        &[PyRep::Integer(struct_id)],
+    )
+    .await
+    .expect("TakeControl succeeds");
+    assert_eq!(sess.ship_id, Some(struct_id));
+
+    let ctrl_sys_bind = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(i64::from(sys_id)), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true), PyRep::Bool(true)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("TakeControl MachoBindObject(sys_id, GetAllInfo) must not fail with ShipNotFound");
+    let PyRep::Tuple(ctrl_pair) = ctrl_sys_bind else {
+        panic!("expected MachoBindObject tuple");
+    };
+    let PyRep::Dict(ctrl_ship_info) = ctrl_pair[1].dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected shipInfo Dict");
+    };
+    let (_, struct_entry) = ctrl_ship_info
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(struct_id))
+        .expect("shipInfo must contain controlled struct_id");
+    assert!(ctrl_ship_info.iter().any(|(k, _)| k.as_i64() == Some(hi_mod_id)));
+    assert!(ctrl_ship_info.iter().any(|(k, _)| k.as_i64() == Some(svc_mod_id)));
+    let PyRep::DBRow { columns: inv_cols, .. } = struct_entry.dict_get("invItem").expect("invItem") else {
+        panic!("expected DBRow invItem");
+    };
+    let col = |name: &str| inv_cols.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    assert_eq!(col("ownerID"), Some(PyRep::Integer(corp_id)));
+    assert_eq!(col("locationID"), Some(PyRep::Integer(i64::from(sys_id))));
+    assert_eq!(col("flagID"), Some(PyRep::Integer(0)));
+
+    let ctrl_struct_attrs = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetShipAttributes".into()),
+                    PyRep::Tuple(Vec::new()),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("MachoBindObject(struct_id, GetShipAttributes) succeeds");
+    let PyRep::Tuple(attr_pair) = ctrl_struct_attrs else {
+        panic!("expected MachoBindObject tuple");
+    };
+    let PyRep::Dict(attr_entries) = &attr_pair[1] else {
+        panic!("expected Dict shipAttributes");
+    };
+    assert_eq!(
+        attr_entries.iter().find(|(k, _)| k.as_i64() == Some(48)).and_then(|(_, v)| v.as_f64()),
+        Some(24_000.0)
+    );
+    assert_eq!(
+        attr_entries.iter().find(|(k, _)| k.as_i64() == Some(11)).and_then(|(_, v)| v.as_f64()),
+        Some(1_500_000.0)
+    );
+
+    // 3. SetSessionCheck reports fittingValid=true, ItemGetInfo and GetLayerDamageValuesByItems resolve structure.
+    let sc_spec = PyRep::Dict(vec![(PyRep::String("shipid".into()), PyRep::Integer(struct_id))]);
+    let sc_rep = handle_dogma_set_session_check(&ctx, &sess, None, &[sc_spec], &kw)
+        .expect("SetSessionCheck succeeds");
+    assert_eq!(sc_rep.dict_get("fittingValid"), Some(&PyRep::Bool(true)));
+
+    let info_rep = handle_dogma_im(
+        &ctx,
+        &mut sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("controller ItemGetInfo(struct_id) succeeds");
+    assert_eq!(info_rep.dict_get("customName"), Some(&PyRep::String("Hotfix1782Astrahus".into())));
+    let Some(PyRep::DBRow { columns: info_inv_cols, .. }) = info_rep.dict_get("invItem") else {
+        panic!("expected DBRow invItem from controller ItemGetInfo(struct_id), got {:?}", info_rep.dict_get("invItem"));
+    };
+    assert_eq!(
+        info_inv_cols.iter().find(|(k, _)| k == "locationID").map(|(_, v)| v.clone()),
+        Some(PyRep::Integer(i64::from(sys_id)))
+    );
+    assert_eq!(
+        info_inv_cols.iter().find(|(k, _)| k == "ownerID").map(|(_, v)| v.clone()),
+        Some(PyRep::Integer(corp_id))
+    );
+
+    let denied = handle_dogma_im(
+        &ctx,
+        &mut outsider_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("outsider ItemGetInfo(struct_id) denied");
+    assert_eq!(denied.code, "AccessDenied");
+
+    let dmg_rep = handle_dogma_im(
+        &ctx,
+        &mut sess,
+        None,
+        "dogmaIM",
+        "GetLayerDamageValuesByItems",
+        &[PyRep::Tuple(vec![PyRep::Integer(struct_id)])],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("GetLayerDamageValuesByItems succeeds");
+    let PyRep::Dict(dmg_rows) = dmg_rep else {
+        panic!("expected Dict");
+    };
+    let (_, row) = dmg_rows
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(struct_id))
+        .expect("damage entry for struct_id");
+    let PyRep::Tuple(shield_info) = row.dict_get("shieldInfo").expect("shieldInfo") else {
+        panic!("expected shieldInfo tuple");
+    };
+    let shield_ratio = shield_info[0].as_f64().expect("shield ratio");
+    assert!(shield_ratio > 0.0 && shield_ratio < 0.9, "expected structure shield ratio < 0.9, got {shield_ratio}");
+
+    // 4. ReleaseControl + structureDocking.Undock cleanly restore `player_ship_id` and clear `structure_id`.
+    crate::services::structure_control_ops::handle_release_control(
+        &ctx,
+        &mut sess,
+        &[PyRep::Integer(struct_id)],
+    )
+    .expect("ReleaseControl succeeds");
+    assert_eq!(sess.ship_id, Some(player_ship_id));
+    assert_eq!(sess.structure_id, Some(struct_id));
+
+    crate::services::station_structure::handle(
+        &ctx,
+        &mut sess,
+        "structureDocking",
+        "Undock",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("structureDocking.Undock succeeds");
+    assert_eq!(sess.structure_id, None);
+    assert_eq!(sess.ship_id, Some(player_ship_id));
+
+    let post_undock_all = handle_dogma_im(
+        &ctx,
+        &mut sess,
+        None,
+        "dogmaIM",
+        "GetAllInfo",
+        &[PyRep::Bool(false), PyRep::Bool(true)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("post-undock GetAllInfo restores personal ship cleanly");
+    let PyRep::Dict(post_ship_info) = post_undock_all.dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected shipInfo Dict");
+    };
+    assert!(post_ship_info.iter().any(|(k, _)| k.as_i64() == Some(player_ship_id)));
+}

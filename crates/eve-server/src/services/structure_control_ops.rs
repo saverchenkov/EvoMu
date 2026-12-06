@@ -360,6 +360,7 @@ async fn engage_structure_control(
         .with_apply_db(false)
         .with_emit_on_session_changed(false),
     );
+    ctx.invalidate_ship_fitting_cache_only(structure_id);
     emit_ship_session_change(ctx, session, char_id, old_ship, Some(structure_id));
     let assume_notif = OnAssumeStructureControl {
         char_id: None,
@@ -754,6 +755,7 @@ pub fn handle_release_control(ctx: &ServerContext, session: &mut SessionState, a
     })?;
     wake_for_in_space_capsule_eject(ctx, sys_id, char_id, orig_ship_id);
     ensure_in_space_capsule_ball_spawned(ctx, sys_id, char_id, orig_ship_id);
+    ctx.invalidate_ship_fitting_cache_only(structure_id);
     sync_released_ship_on_session(ctx, session, char_id, structure_id, orig_ship_id);
     ctx.emit_typed(
         NotificationTarget::Character(char_id),
@@ -781,6 +783,7 @@ pub fn handle_eject_from_structure(ctx: &ServerContext, session: &mut SessionSta
     })?;
     wake_for_in_space_capsule_eject(ctx, sys_id, char_id, orig_ship_id);
     ensure_in_space_capsule_ball_spawned(ctx, sys_id, char_id, orig_ship_id);
+    ctx.invalidate_ship_fitting_cache_only(structure_id);
     sync_released_ship_on_session(ctx, session, char_id, structure_id, orig_ship_id);
     Ok(PyRep::keyval([
         ("structureID", PyRep::Integer(structure_id)),

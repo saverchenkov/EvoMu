@@ -973,6 +973,35 @@ pub(crate) fn evaluate_ship_dogma_attributes(
 /// primes `itemsByLocationID[structure_id]` before priming ships located inside the structure.
 /// Returns `None` when `struct_id` cannot be resolved from persisted structures/items or lacks an
 /// authoritative persisted solar system ID (never fabricating from caller session state).
+/// Builds the canonical 9-column V24 `invItem` `DBRow` for an Upwell structure (`#1782`).
+pub(crate) fn build_structure_inv_item_dbrow(
+    ctx: &ServerContext,
+    header: &eve_proto::DBRowDescriptor,
+    struct_id: i64,
+    type_id: u32,
+    owner_id: i64,
+    solar_system_id: i64,
+    name: String,
+) -> PyRep {
+    let (grp, cat) = ctx
+        .sde
+        .types
+        .get(&type_id)
+        .map(|t| (i64::from(t.group_id), i64::from(t.category_id)))
+        .unwrap_or((1657, 65));
+    header.build_dbrow(vec![
+        PyRep::Integer(struct_id),
+        PyRep::Integer(i64::from(type_id)),
+        PyRep::Integer(owner_id),
+        PyRep::Integer(solar_system_id),
+        PyRep::Integer(0),
+        PyRep::Integer(-1),
+        PyRep::Integer(grp),
+        PyRep::Integer(cat),
+        PyRep::String(name),
+    ])
+}
+
 fn build_structure_info_entries(
     ctx: &ServerContext,
     struct_id: i64,
@@ -1023,17 +1052,16 @@ fn build_structure_info_entries(
             (i64::from(t.group_id), i64::from(t.category_id), attrs)
         })
         .unwrap_or_else(|| (1657, 65, Vec::new()));
-    let struct_inv_row = header.build_dbrow(vec![
-        PyRep::Integer(struct_id),
-        PyRep::Integer(i64::from(type_id)),
-        PyRep::Integer(owner_id),
-        PyRep::Integer(solar_system_id),
-        PyRep::Integer(0),
-        PyRep::Integer(-1),
-        PyRep::Integer(grp),
-        PyRep::Integer(cat),
-        PyRep::String(name),
-    ]);
+    let _ = (grp, cat);
+    let struct_inv_row = build_structure_inv_item_dbrow(
+        ctx,
+        header,
+        struct_id,
+        type_id,
+        owner_id,
+        solar_system_id,
+        name,
+    );
     Some(vec![(
         PyRep::Integer(struct_id),
         PyRep::keyval([
@@ -1065,6 +1093,26 @@ fn emit_godma_prime_location_and_ship_state(
             it.location_id,
             header.build_dbrow(super::super::item_to_packed_cells(ctx, &it)),
         )
+    } else if let Some(st) = ctx
+        .db
+        .with_snapshot(|snap| snap.structures.get(&ship_id).cloned())
+        .filter(|st| st.state != "Destroyed")
+    {
+        let sys_id = if st.solar_system_id > 0 {
+            i64::from(st.solar_system_id)
+        } else {
+            session.solar_system_id.map(i64::from).unwrap_or(0)
+        };
+        let row = build_structure_inv_item_dbrow(
+            ctx,
+            header,
+            ship_id,
+            ship_type_id,
+            st.owner_corp_id,
+            sys_id,
+            st.name,
+        );
+        (sys_id, row)
     } else {
         let (grp, cat) = ctx
             .sde

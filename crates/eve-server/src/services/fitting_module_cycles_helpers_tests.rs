@@ -1153,3 +1153,126 @@ fn build_all_info_does_not_fabricate_missing_structure_and_resolves_item_structu
     );
     assert_eq!(unresolvable_info.dict_get("structureInfo"), Some(&PyRep::None));
 }
+
+#[test]
+fn build_all_info_primes_controlled_structure_without_self_location() {
+    let ctx = test_ctx();
+    let char_id = 93_001_782;
+    let corp_id = 98_001_782;
+    let sys_id = 30_000_142u32;
+    let struct_id = 1_000_782_002_i64;
+    let hi_mod_id = 1_000_782_010_i64;
+    let svc_mod_id = 1_000_782_011_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            struct_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Controlled Citadel".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(hi_mod_id, true);
+        snap.module_online_states.insert(svc_mod_id, true);
+    });
+    ensure_char(&ctx, char_id, corp_id, sys_id, struct_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.structure_id = Some(struct_id);
+        }
+    });
+    insert_item(
+        &ctx,
+        hi_mod_id,
+        35_926,
+        corp_id,
+        struct_id,
+        InventoryFlag::HiSlot0,
+        1,
+        true,
+    );
+    insert_item(
+        &ctx,
+        svc_mod_id,
+        35_892,
+        corp_id,
+        struct_id,
+        InventoryFlag::ServiceSlot0,
+        1,
+        true,
+    );
+
+    let sess = SessionState {
+        user_id: Some(char_id as u64),
+        character_id: Some(char_id),
+        corporation_id: Some(corp_id),
+        ship_id: Some(struct_id),
+        solar_system_id: Some(sys_id),
+        station_id: None,
+        structure_id: Some(struct_id),
+        ..Default::default()
+    };
+    let (ship_type_id, active_stance, entries, module_entries) =
+        evaluate_ship_dogma_attributes(&ctx, char_id, struct_id)
+            .expect("evaluate_ship_dogma_attributes succeeds on controlled structure");
+    assert_eq!(ship_type_id, 35_832);
+
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let all_info = build_all_info(
+        &ctx,
+        &sess,
+        char_id,
+        struct_id,
+        ship_type_id,
+        active_stance,
+        entries,
+        module_entries,
+        &[PyRep::Bool(false), PyRep::Bool(true), PyRep::Integer(struct_id)],
+    );
+
+    let PyRep::Dict(ship_entries) = all_info.dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected Dict shipInfo");
+    };
+    let (_, ship_state) = ship_entries
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(struct_id))
+        .expect("shipInfo must contain controlled structure entry");
+    let inv_row = ship_state.dict_get("invItem").expect("structure invItem");
+    let PyRep::DBRow { columns, .. } = inv_row else {
+        panic!("expected DBRow invItem for structure, got {inv_row:?}");
+    };
+    let col = |name: &str| columns.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    assert_eq!(col("itemID"), Some(PyRep::Integer(struct_id)));
+    assert_eq!(col("typeID"), Some(PyRep::Integer(35_832)));
+    assert_eq!(col("ownerID"), Some(PyRep::Integer(corp_id)));
+    assert_eq!(
+        col("locationID"),
+        Some(PyRep::Integer(i64::from(sys_id))),
+        "controlled structure invItem locationID must be solar system (never self-referential)"
+    );
+    assert_eq!(col("flagID"), Some(PyRep::Integer(0)));
+    assert_eq!(col("quantity"), Some(PyRep::Integer(-1)));
+    assert_eq!(col("customInfo"), Some(PyRep::String("Controlled Citadel".into())));
+
+    assert!(ship_entries.iter().any(|(k, _)| k.as_i64() == Some(hi_mod_id)));
+    assert!(ship_entries.iter().any(|(k, _)| k.as_i64() == Some(svc_mod_id)));
+
+    let prime_notifs: Vec<_> = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .filter(|n| n.event == "ProcessGodmaPrimeLocation")
+        .collect();
+    assert_eq!(
+        prime_notifs.len(),
+        1,
+        "controlling a structure must emit one ProcessGodmaPrimeLocation for struct_id"
+    );
+    assert_eq!(prime_notifs[0].args.first(), Some(&PyRep::Integer(struct_id)));
+}

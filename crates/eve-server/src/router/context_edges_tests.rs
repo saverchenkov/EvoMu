@@ -686,3 +686,139 @@ async fn rpc_rate_budget_default_enabled_and_test_disable_toggle() {
     }
     assert!(!ctx_sibling_default.try_consume_rpc_token_at(sid_unit, t0, false));
 }
+
+#[test]
+fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_items() {
+    let ctx = edge_ctx(1_750_000_000);
+    let char_id = 90_000_001_i64;
+    let corp_id = 98_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let struct_id = 1_000_782_001_i64;
+    let hi_mod_id = 200_782_010_i64;
+    let rig_mod_id = 200_782_011_i64;
+    let svc_online_id = 200_782_012_i64;
+    let svc_offline_id = 200_782_013_i64;
+    let hangar_drone_id = 200_782_020_i64;
+    let hangar_mod_id = 200_782_021_i64;
+    let core_id = 200_782_022_i64;
+    let corp_sag_id = 200_782_023_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = Some(struct_id);
+            ch.active_ship_id = struct_id;
+        }
+        // Seed Upwell structure ONLY in `snap.structures` (no `snap.items` row).
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "StructureOnlyCitadel".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 100_000.0,
+                armor_hp: 100_000.0,
+                hull_hp: 100_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+        // Fitted Standup hi-slot weapon, rig, and services (owned by corp or pilot).
+        snap.items.insert(
+            hi_mod_id,
+            make_item(hi_mod_id, 35_926, corp_id, struct_id, InventoryFlag::HiSlot0),
+        );
+        snap.items.insert(
+            rig_mod_id,
+            make_item(rig_mod_id, 37_148, corp_id, struct_id, InventoryFlag::RigSlot0),
+        );
+        snap.items.insert(
+            svc_online_id,
+            make_item(svc_online_id, 35_892, corp_id, struct_id, InventoryFlag::ServiceSlot0),
+        );
+        snap.items.insert(
+            svc_offline_id,
+            make_item(svc_offline_id, 35_894, corp_id, struct_id, InventoryFlag::ServiceSlot1),
+        );
+        snap.module_online_states.insert(hi_mod_id, true);
+        snap.module_online_states.insert(rig_mod_id, false);
+        snap.module_online_states.insert(svc_online_id, true);
+        snap.module_online_states.insert(svc_offline_id, false);
+
+        // Non-fitting items at `location_id = struct_id` (docked Hangar / QuantumCore / CorpSAG1)
+        // must never be included in the structure's active fit or drone list.
+        snap.items.insert(
+            hangar_drone_id,
+            make_item(hangar_drone_id, 2454, char_id, struct_id, InventoryFlag::Hangar),
+        );
+        snap.items.insert(
+            hangar_mod_id,
+            make_item(hangar_mod_id, 2889, char_id, struct_id, InventoryFlag::Hangar),
+        );
+        snap.items.insert(
+            core_id,
+            make_item(core_id, 56_201, corp_id, struct_id, InventoryFlag::QuantumCoreRoom),
+        );
+        snap.items.insert(
+            corp_sag_id,
+            make_item(corp_sag_id, 34, corp_id, struct_id, InventoryFlag::CorpSAG1),
+        );
+    });
+
+    let fit = ctx
+        .get_or_rebuild_ship_fitting(char_id, struct_id)
+        .expect("structure-only Upwell hull must resolve in ctx.fit");
+    assert_eq!(fit.ship.item_id, struct_id);
+    assert_eq!(fit.ship.type_id, 35_832);
+    assert_eq!(fit.modules.len(), 4);
+    assert_eq!(
+        fit.modules.get(&hi_mod_id).map(|m| m.state),
+        Some(eve_dogma::ModuleState::Online)
+    );
+    assert_eq!(
+        fit.modules.get(&rig_mod_id).map(|m| m.state),
+        Some(eve_dogma::ModuleState::Online)
+    );
+    assert_eq!(
+        fit.modules.get(&svc_online_id).map(|m| m.state),
+        Some(eve_dogma::ModuleState::Online)
+    );
+    assert_eq!(
+        fit.modules.get(&svc_offline_id).map(|m| m.state),
+        Some(eve_dogma::ModuleState::Offline)
+    );
+    assert!(
+        fit.drones.is_empty(),
+        "docked Hangar drones must not leak into structure fit: {:?}",
+        fit.drones
+    );
+    assert!(
+        (fit.ship.get_attribute(eve_sde::attr_ids::HI_SLOTS, &ctx.sde) - 4.0).abs() < 1e-6
+    );
+    assert!(
+        fit.ship.get_attribute(eve_sde::attr_ids::CPU_OUTPUT, &ctx.sde) >= 24_000.0
+    );
+    assert!(
+        fit.ship.get_attribute(eve_sde::attr_ids::POWER_OUTPUT, &ctx.sde) >= 1_500_000.0
+    );
+
+    // Destroyed structures must still be rejected with ShipNotFound.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.get_mut(&struct_id).unwrap().state = "Destroyed".into();
+    });
+    ctx.invalidate_ship_fitting(struct_id);
+    let err = ctx
+        .get_or_rebuild_ship_fitting(char_id, struct_id)
+        .expect_err("destroyed structure without items entry must fail");
+    assert_eq!(err.code, "ShipNotFound");
+}

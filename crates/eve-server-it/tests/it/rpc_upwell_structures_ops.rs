@@ -521,19 +521,16 @@ async fn test_structure_jumpbridge_safety_and_deliveries() {
     });
 }
 
-#[tokio::test]
-async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authorized() {
-    // parity: notify:OnAssumeStructureControl
-    // parity: notify:OnRelinquishStructureControl
-    use eve_db::corp_roles;
+mod tcp_wire_support {
+    use super::*;
     use eve_machonet::{
         placebo_crypto_hash, CryptoChallengePacket, CryptoHandshakeAck, CryptoHandshakeResult,
         CryptoRequestPacket, CryptoServerHandshake, MachoAddress, MachoPacket, MachoPacketType,
-        SessionChange, MACHO_PROXY_NODE_ID, V24_BOOT_BUILD, V24_CODENAME_AT_REGION,
-        V24_MACHO_VERSION, V24_VERSION_NUMBER,
+        MACHO_PROXY_NODE_ID, V24_BOOT_BUILD, V24_CODENAME_AT_REGION, V24_MACHO_VERSION,
+        V24_VERSION_NUMBER,
     };
     use eve_proto::{marshal, MACHONETERR_WRAPPEDEXCEPTION};
-    use eve_server::macho_listener::{handle_macho_client, read_framed_pyrep, write_framed_pyrep};
+    use eve_server::macho_listener::{read_framed_pyrep, write_framed_pyrep};
     use eve_testkit::client_contract::SemanticLookupContext;
     use eve_testkit::client_harness::{
         ClientErrorResponse, ClientHarness, ClientWireExchange, ClientWireFrame,
@@ -545,7 +542,7 @@ async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authoriz
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::tcp::OwnedWriteHalf;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpStream;
     use tokio::sync::mpsc;
 
     fn call_id_from_addr(addr: &MachoAddress) -> u64 {
@@ -557,7 +554,7 @@ async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authoriz
         }
     }
 
-    fn decode_tcp_wire_frame(
+    pub fn decode_tcp_wire_frame(
         req_call_id: u64,
         wire_rep: PyRep,
         rpc_result: &mut Option<Result<PyRep, ClientErrorResponse>>,
@@ -615,7 +612,7 @@ async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authoriz
         }
     }
 
-    fn decode_wrapped_user_error(body: &PyRep) -> (String, Vec<(PyRep, PyRep)>) {
+    pub fn decode_wrapped_user_error(body: &PyRep) -> (String, Vec<(PyRep, PyRep)>) {
         let PyRep::Tuple(parts) = body else {
             panic!("expected ErrorResponse tuple, got {body:?}");
         };
@@ -643,7 +640,7 @@ async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authoriz
         (name, entries.clone())
     }
 
-    struct TcpMachoWireTransport {
+    pub struct TcpMachoWireTransport {
         ctx: Arc<ServerContext>,
         wr: OwnedWriteHalf,
         rx: mpsc::UnboundedReceiver<PyRep>,
@@ -750,7 +747,7 @@ async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authoriz
         }
     }
 
-    async fn connect_tcp_harness(
+    pub async fn connect_tcp_harness(
         ctx: Arc<ServerContext>,
         addr: SocketAddr,
         username: &str,
@@ -832,6 +829,18 @@ async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authoriz
         assert!(sel_out.violations.is_empty(), "SelectCharacterID violations: {:?}", sel_out.violations);
         (harness, reader_task)
     }
+}
+
+#[tokio::test]
+async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authorized() {
+    // parity: notify:OnAssumeStructureControl
+    // parity: notify:OnRelinquishStructureControl
+    use eve_db::corp_roles;
+    use eve_machonet::SessionChange;
+    use eve_server::macho_listener::handle_macho_client;
+    use std::sync::Arc;
+    use tcp_wire_support::{connect_tcp_harness, decode_wrapped_user_error};
+    use tokio::net::TcpListener;
 
     let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::ensure_quasar_tap_hook_installed(&ctx);
@@ -1023,5 +1032,310 @@ async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authoriz
 
     drop(auth);
     auth_reader.abort();
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn structure_take_control_dogma_macho_bind_and_undock_wire_tcp_roundtrip() {
+    use eve_db::corp_roles;
+    use eve_machonet::SessionChange;
+    use eve_server::macho_listener::handle_macho_client;
+    use std::sync::Arc;
+    use tcp_wire_support::connect_tcp_harness;
+    use tokio::net::TcpListener;
+
+    let ctx = Arc::new(
+        ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()),
+    );
+    common::ensure_quasar_tap_hook_installed(&ctx);
+    common::pin_clock(&ctx);
+
+    let sys_id: u32 = 30_000_142;
+    let struct_id: i64 = 1_000_200_024_090;
+    let hi_mod_id: i64 = 991_782_101;
+    let svc_mod_id: i64 = 991_782_102;
+    let orig_ship_1 = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&PILOT_1).expect("seeded pilot");
+        ch.corporation_id = CORP_1;
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = Some(struct_id);
+        let sid = ch.active_ship_id;
+        if let Some(item) = snap.items.get_mut(&sid) {
+            item.location_id = struct_id;
+            item.flag = InventoryFlag::Hangar;
+        }
+        let corp = snap.corporations.entry(CORP_1).or_default();
+        corp.corporation_id = CORP_1;
+        corp.ceo_id = PILOT_1;
+        corp.members.insert(PILOT_1);
+        corp.member_roles.insert(PILOT_1, corp_roles::ROLE_DIRECTOR);
+        // Upwell structure present ONLY in `snap.structures` (matching `structureDeployment.Anchor`).
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: CORP_1,
+                solar_system_id: sys_id,
+                name: "Wire1782Astrahus".into(),
+                position: [12_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 100_000.0,
+                armor_hp: 100_000.0,
+                hull_hp: 100_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+        snap.items.insert(
+            hi_mod_id,
+            InventoryItemRecord {
+                item_id: hi_mod_id,
+                type_id: 35_926,
+                owner_id: CORP_1,
+                location_id: struct_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            svc_mod_id,
+            InventoryItemRecord {
+                item_id: svc_mod_id,
+                type_id: 35_892,
+                owner_id: CORP_1,
+                location_id: struct_id,
+                flag: InventoryFlag::ServiceSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(hi_mod_id, true);
+        snap.module_online_states.insert(svc_mod_id, true);
+        sid
+    });
+    let _ = ctx.systems.get_or_spawn(sys_id);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let accept_ctx = Arc::clone(&ctx);
+    let accept_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let client_ctx = Arc::clone(&accept_ctx);
+            tokio::spawn(async move {
+                let _ = handle_macho_client(stream, client_ctx).await;
+            });
+        }
+    });
+
+    let (mut client, reader) = connect_tcp_harness(
+        Arc::clone(&ctx),
+        addr,
+        "demo",
+        "demo-secret",
+        PILOT_1,
+    )
+    .await;
+    let kw = HashMap::new();
+
+    // 1. Before TakeControl, binding dogmaIM on struct_id primes the pilot's docked ship.
+    let pre_bind = client
+        .call_exchange(
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true), PyRep::Integer(struct_id)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+        )
+        .await;
+    let PyRep::Tuple(pre_pair) = pre_bind.result.expect("docked MachoBindObject(GetAllInfo)") else {
+        panic!("expected tuple");
+    };
+    let PyRep::Dict(pre_ship_info) = pre_pair[1].dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected shipInfo Dict");
+    };
+    assert!(pre_ship_info.iter().any(|(k, _)| k.as_i64() == Some(orig_ship_1)));
+
+    // 2. TakeControl shifts `shipid` -> `struct_id`.
+    let take_out = client
+        .call_exchange(
+            "structureControl",
+            None,
+            "TakeControl",
+            &[PyRep::Integer(struct_id)],
+            &kw,
+        )
+        .await;
+    assert!(take_out.result.is_ok(), "TakeControl failed: {:?}", take_out.result);
+    assert!(take_out.violations.is_empty(), "TakeControl violations: {:?}", take_out.violations);
+    assert!(
+        take_out.session_change_packets.iter().any(|p| {
+            SessionChange::from_pyrep(p).is_some_and(|sc| {
+                sc.changes.iter().any(|(k, (old_v, new_v))| {
+                    k == "shipid"
+                        && *old_v == PyRep::Integer(orig_ship_1)
+                        && *new_v == PyRep::Integer(struct_id)
+                })
+            })
+        }),
+        "TakeControl must transition shipid -> struct_id"
+    );
+
+    // 3. Reproduces V24 `godma.Prime(struct_id)` via `dogmaIM.MachoBindObject`: succeeds without `ShipNotFound`.
+    let prime_out = client
+        .call_exchange(
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(i64::from(sys_id)), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true), PyRep::Bool(true)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+        )
+        .await;
+    assert!(
+        prime_out.violations.is_empty(),
+        "dogmaIM.MachoBindObject violations: {:?}",
+        prime_out.violations
+    );
+    let PyRep::Tuple(prime_pair) = prime_out.result.expect("dogmaIM.MachoBindObject(GetAllInfo) must succeed") else {
+        panic!("expected tuple");
+    };
+    let PyRep::Dict(ctrl_ship_info) = prime_pair[1].dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected shipInfo Dict");
+    };
+    let (_, st_entry) = ctrl_ship_info
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(struct_id))
+        .expect("shipInfo must include struct_id");
+    assert!(ctrl_ship_info.iter().any(|(k, _)| k.as_i64() == Some(hi_mod_id)));
+    assert!(ctrl_ship_info.iter().any(|(k, _)| k.as_i64() == Some(svc_mod_id)));
+    let PyRep::DBRow { columns: st_cols, .. } = st_entry.dict_get("invItem").expect("invItem") else {
+        panic!("expected DBRow invItem");
+    };
+    let st_col = |name: &str| st_cols.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    assert_eq!(st_col("locationID"), Some(PyRep::Integer(i64::from(sys_id))));
+    assert_eq!(st_col("flagID"), Some(PyRep::Integer(0)));
+    assert!(
+        prime_out
+            .notifications
+            .iter()
+            .any(|(ev, args)| ev == "ProcessGodmaPrimeLocation" && args.first() == Some(&PyRep::Integer(struct_id))),
+        "expected ProcessGodmaPrimeLocation for controlled struct_id"
+    );
+
+    let sc_out = client
+        .call_exchange(
+            "dogmaIM",
+            None,
+            "SetSessionCheck",
+            &[PyRep::Dict(vec![(
+                PyRep::String("shipid".into()),
+                PyRep::Integer(struct_id),
+            )])],
+            &kw,
+        )
+        .await;
+    let sc_rep = sc_out.result.expect("SetSessionCheck");
+    assert_eq!(sc_rep.dict_get("fittingValid"), Some(&PyRep::Bool(true)));
+
+    // 4. ReleaseControl restores `orig_ship_1`, and Undock cleanly clears `structureid`.
+    let rel_out = client
+        .call_exchange(
+            "structureControl",
+            None,
+            "ReleaseControl",
+            &[PyRep::Integer(struct_id)],
+            &kw,
+        )
+        .await;
+    assert!(rel_out.result.is_ok(), "ReleaseControl failed: {:?}", rel_out.result);
+    assert!(
+        rel_out.session_change_packets.iter().any(|p| {
+            SessionChange::from_pyrep(p).is_some_and(|sc| {
+                sc.changes.iter().any(|(k, (old_v, new_v))| {
+                    k == "shipid"
+                        && *old_v == PyRep::Integer(struct_id)
+                        && *new_v == PyRep::Integer(orig_ship_1)
+                })
+            })
+        }),
+        "ReleaseControl must restore shipid -> orig_ship_1"
+    );
+
+    let undock_out = client
+        .call_exchange(
+            "structureDocking",
+            None,
+            "Undock",
+            &[PyRep::Integer(struct_id)],
+            &kw,
+        )
+        .await;
+    assert!(undock_out.result.is_ok(), "Undock failed: {:?}", undock_out.result);
+    assert!(
+        undock_out.session_change_packets.iter().any(|p| {
+            SessionChange::from_pyrep(p).is_some_and(|sc| {
+                sc.changes.iter().any(|(k, (old_v, new_v))| {
+                    k == "structureid"
+                        && *old_v == PyRep::Integer(struct_id)
+                        && *new_v == PyRep::None
+                })
+            })
+        }),
+        "Undock must emit SessionChangeNotification clearing structureid"
+    );
+
+    let post_undock = client
+        .call_exchange(
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(i64::from(sys_id)), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true), PyRep::Bool(false)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+        )
+        .await;
+    let PyRep::Tuple(post_pair) = post_undock.result.expect("post-undock MachoBindObject(GetAllInfo)") else {
+        panic!("expected tuple");
+    };
+    let PyRep::Dict(post_ship_info) = post_pair[1].dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected shipInfo Dict");
+    };
+    assert!(post_ship_info.iter().any(|(k, _)| k.as_i64() == Some(orig_ship_1)));
+
+    drop(client);
+    reader.abort();
     accept_task.abort();
 }
