@@ -2,11 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::living_world::{LivingWorldConvoy, LivingWorldDirector, NpcArchetype};
 use eve_db::clock::VirtualServerClock;
+use eve_db::WorldRepository;
 use eve_destiny::MovementMode;
 use eve_sde::{SdeRegistry, StargateJump};
+use eve_server::living_world::{
+    sde_ball_and_combat, ConvoyStepStatus, LivingWorldConvoy, LivingWorldDirector, NpcArchetype,
+};
+use eve_server::living_world_haulers::*;
+use eve_server::system_actor::{SessionArrivalWakeReason, SystemRegistry};
 use glam::DVec3;
 use std::sync::Arc;
 
@@ -335,7 +339,7 @@ async fn cold_next_system_hauler_jump_stays_cold_and_demotes_lod_to_1() {
     let prev_handle = systems
         .wake_for_session_arrival(
             prev_sys,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake prev_sys");
     let (ball, combat) = sde_ball_and_combat(&sde, cid, 648, DVec3::ZERO);
@@ -369,7 +373,7 @@ async fn cold_next_system_hauler_jump_stays_cold_and_demotes_lod_to_1() {
     systems
         .wake_for_session_arrival(
             cold_next_sys,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake cold_next_sys");
     assert_eq!(

@@ -1,16 +1,12 @@
 //! Extended unit tests for `living_world` covering fallback tiers, boundary conditions,
 //! market order updates, and multi-system hauler convoy route stepping.
 
-use super::*;
 use eve_db::ServerClock;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::MovementMode;
 use eve_sde::{FactionInfo, NpcCorporationInfo, SdeRegistry, SolarSystem, StationInfo};
+use eve_server::living_world::*;
 use glam::DVec3;
-
-#[cfg(test)]
-#[path = "living_world_convoy_and_mining_tests.rs"]
-mod living_world_convoy_and_mining_tests;
 
 #[test]
 fn sde_ball_and_combat_attribute_clamping_and_defaults() {
@@ -349,7 +345,7 @@ async fn mining_op_ore_4_sig_fig_price_fallback_and_60s_cadence_sync() {
     let clock = std::sync::Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000));
     let db = std::sync::Arc::new(WorldRepository::new_empty());
     db.set_clock(clock.clone());
-    let systems = std::sync::Arc::new(crate::system_actor::SystemRegistry::with_sde_and_db(
+    let systems = std::sync::Arc::new(eve_server::system_actor::SystemRegistry::with_sde_and_db(
         std::sync::Arc::clone(&sde),
         std::sync::Arc::clone(&db),
     ));
@@ -375,7 +371,7 @@ async fn mining_op_ore_4_sig_fig_price_fallback_and_60s_cadence_sync() {
     systems
         .wake_for_session_arrival(
             30_000_144,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake Perimeter");
     let r1 = dir.step_npc_mining_op(cid, &systems, &db, &sde).await.unwrap();
@@ -418,7 +414,7 @@ async fn mining_op_ore_4_sig_fig_price_fallback_and_60s_cadence_sync() {
 async fn step_all_hauler_convoys_and_query_boundary_checks() {
     let sde = std::sync::Arc::new(SdeRegistry::with_canonical_seed());
     let db = std::sync::Arc::new(WorldRepository::new_empty());
-    let systems = std::sync::Arc::new(crate::system_actor::SystemRegistry::with_sde_and_db(
+    let systems = std::sync::Arc::new(eve_server::system_actor::SystemRegistry::with_sde_and_db(
         std::sync::Arc::clone(&sde),
         std::sync::Arc::clone(&db),
     ));

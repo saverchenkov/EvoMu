@@ -1,6 +1,6 @@
 //! Semantic unit tests split from `living_world_extra_tests`.
 
-use super::super::*;
+use super::*;
 use crate::system_actor::SystemRegistry;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, MarketOrderRecord, WorldRepository};

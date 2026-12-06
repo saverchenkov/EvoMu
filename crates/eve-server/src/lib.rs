@@ -135,8 +135,6 @@ mod fast_checkout_offers_and_tokens_tests;
 #[cfg(test)]
 mod living_world_seeder_deep_extra_unit_tests;
 #[cfg(test)]
-mod lifecycle_bug_reporting_deep_extra_unit_tests;
-#[cfg(test)]
 mod macho_listener_deep_extra_unit_tests;
 #[cfg(test)]
 mod quasar_grpc_unit_tests;
@@ -144,8 +142,6 @@ mod quasar_grpc_unit_tests;
 mod bug_reporting_cluster_salvage_security_tests;
 #[cfg(test)]
 mod sp6_system_actor_edge_unit_tests;
-#[cfg(test)]
-mod starter_characters_deep_extra_unit_tests;
 #[cfg(test)]
 mod server_core_cov_unit_tests;
 #[cfg(test)]

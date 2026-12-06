@@ -1385,8 +1385,8 @@ fn stack_or_insert_npc_ore_in_snap(
 mod living_world_tests;
 
 #[cfg(test)]
-#[path = "living_world_extra_tests.rs"]
-mod living_world_extra_tests;
+#[path = "living_world_convoy_and_mining_tests.rs"]
+mod living_world_convoy_and_mining_tests;
 
 #[path = "living_world_cov_unit_tests.rs"]
 #[cfg(test)]

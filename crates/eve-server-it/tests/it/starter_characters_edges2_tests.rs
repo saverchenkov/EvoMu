@@ -2,27 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::config::{FeatureFlagsConfig, PlayerAccountConfig, ServerConfig, StarterCharacterConfig};
-use crate::router::ServerContext;
-use eve_db::{ServerClock, VirtualServerClock, WorldRepository};
-use eve_sde::SdeRegistry;
-use std::sync::{Arc, OnceLock};
-
-fn shared_sde() -> Arc<SdeRegistry> {
-    static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-    Arc::clone(SDE.get_or_init(|| {
-        Arc::new(SdeRegistry::open(SdeRegistry::default_db_path()).expect("open default SDE"))
-    }))
-}
-
-fn fast_test_context(base_unix: u64) -> Arc<ServerContext> {
-    let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db));
-    let clock = Arc::new(VirtualServerClock::with_fixed_base(base_unix));
-    ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
-    ctx
-}
+use eve_server::config::{
+    FeatureFlagsConfig, PlayerAccountConfig, ServerConfig, StarterCharacterConfig,
+};
+use eve_server::starter_characters::*;
+use std::sync::Arc;
 
 #[test]
 fn should_grant_default_starter_plex_respects_starter_char_options() {
@@ -39,7 +23,9 @@ fn should_grant_default_starter_plex_respects_starter_char_options() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provision_starter_characters_existing_char_plex_topup_and_empty_config() {
-    let ctx = fast_test_context(1_850_000_000);
+    let ctx = Arc::new(crate::service_test_fixtures::test_ctx_with_clock(
+        1_850_000_000,
+    ));
 
     // Empty config returns empty vec cleanly.
     let empty_cfg = ServerConfig::default();
@@ -169,7 +155,7 @@ fn grant_starter_plex_in_snapshot_clamps_negative_next_entity_id_and_is_idempote
     );
 
     let txs_after_first: Vec<_> =
-        crate::services::quasar_payment_store::get_plex_transactions(&snap)
+        eve_server::services::quasar_payment_store::get_plex_transactions(&snap)
             .into_iter()
             .filter(|t| t.user_id == 7001)
             .collect();
@@ -185,7 +171,7 @@ fn grant_starter_plex_in_snapshot_clamps_negative_next_entity_id_and_is_idempote
     assert_eq!(snap.account_plex_vault.get(&7001).copied(), Some(250));
     assert_eq!(snap.next_entity_id, -4);
     let txs_after_second: Vec<_> =
-        crate::services::quasar_payment_store::get_plex_transactions(&snap)
+        eve_server::services::quasar_payment_store::get_plex_transactions(&snap)
             .into_iter()
             .filter(|t| t.user_id == 7001)
             .collect();
@@ -203,7 +189,7 @@ fn grant_starter_plex_in_snapshot_clamps_negative_next_entity_id_and_is_idempote
     grant_starter_plex_in_snapshot(&mut snap, 7002, 999_123_456, 1, 1_850_000_020);
     assert_eq!(snap.account_plex_vault.get(&7002).copied(), Some(1));
     assert_eq!(snap.next_entity_id, 41);
-    let txs_7002: Vec<_> = crate::services::quasar_payment_store::get_plex_transactions(&snap)
+    let txs_7002: Vec<_> = eve_server::services::quasar_payment_store::get_plex_transactions(&snap)
         .into_iter()
         .filter(|t| t.user_id == 7002)
         .collect();

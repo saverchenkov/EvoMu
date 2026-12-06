@@ -2,28 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::starter_characters::{
+use eve_server::starter_characters::{
     grant_starter_plex_in_snapshot, should_grant_default_starter_plex, StarterCharOptions,
 };
-use eve_db::{ServerClock, VirtualServerClock, WorldRepository};
-use eve_sde::SdeRegistry;
-use std::sync::{Arc, OnceLock};
-
-fn shared_sde() -> Arc<SdeRegistry> {
-    static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-    Arc::clone(SDE.get_or_init(|| {
-        Arc::new(SdeRegistry::open(SdeRegistry::default_db_path()).expect("open default SDE"))
-    }))
-}
-
-fn fast_test_context(base_unix: u64) -> Arc<ServerContext> {
-    let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db));
-    let clock = Arc::new(VirtualServerClock::with_fixed_base(base_unix));
-    ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
-    ctx
-}
 
 #[tokio::test]
 async fn starter_characters_task_local_and_plex_snapshot_grants_cover_all_branches() {
@@ -34,7 +15,7 @@ async fn starter_characters_task_local_and_plex_snapshot_grants_cover_all_branch
         grant_default_starter_plex: false,
     }));
 
-    let ctx = fast_test_context(1_800_000_000);
+    let ctx = crate::service_test_fixtures::test_ctx_with_clock(1_800_000_000);
     ctx.db.with_mut_snapshot(|snap| {
         // 1. Non-positive grants (0 and <0) are exact no-ops
         grant_starter_plex_in_snapshot(snap, 801, 90_000_001, 0, 1_800_000_000);

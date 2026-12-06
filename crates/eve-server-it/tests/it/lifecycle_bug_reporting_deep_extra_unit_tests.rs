@@ -4,27 +4,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::bug_reporting::{
+use eve_proto::PyRep;
+use eve_server::bug_reporting::{
     build_client_global_config, extract_text_files_from_zip, handle_bugs_http_request,
     BugIncidentBundle, BugReportingRuntime,
 };
-use crate::router::ServerContext;
-use eve_db::{ServerClock, VirtualServerClock, WorldRepository};
-use eve_proto::PyRep;
-use eve_sde::SdeRegistry;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use uuid::Uuid;
-
-fn fast_test_context(base_unix: u64) -> (Arc<ServerContext>, Arc<VirtualServerClock>) {
-    static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-    let sde = Arc::clone(SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())));
-    let clock = Arc::new(VirtualServerClock::with_fixed_base(base_unix));
-    let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db);
-    ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
-    (Arc::new(ctx), clock)
-}
 
 fn make_stored_and_deflated_zip(stored_name: &str, stored_data: &[u8], defl_name: &str, defl_data: &[u8]) -> Vec<u8> {
     let mut zip = Vec::new();
@@ -83,7 +70,9 @@ fn make_stored_and_deflated_zip(stored_name: &str, stored_data: &[u8], defl_name
 async fn bug_reporting_http_zip_multipart_and_incident_edge_cases() {
     let tmp_dir = std::env::temp_dir().join(format!("evomu_bug_deep_{}", Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&tmp_dir);
-    let (ctx, _) = fast_test_context(1_800_000_000);
+    let ctx = Arc::new(crate::service_test_fixtures::test_ctx_with_clock(
+        1_800_000_000,
+    ));
     ctx.bug_reporting.set_queue_dir_override(Some(tmp_dir.clone()));
 
     // Global config extra values

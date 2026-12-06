@@ -1,9 +1,13 @@
 //! Unit tests for `living_world_haulers` trade routing, SDE cargo loot generation, and convoy transit.
 
-use super::*;
-use crate::living_world::{LivingWorldConvoy, NpcArchetype};
 use eve_db::clock::VirtualServerClock;
+use eve_db::WorldRepository;
 use eve_sde::{SdeRegistry, StargateJump};
+use eve_server::living_world::{
+    sde_ball_and_combat, ConvoyStepStatus, LivingWorldConvoy, LivingWorldDirector, NpcArchetype,
+};
+use eve_server::living_world_haulers::*;
+use eve_server::system_actor::{SessionArrivalWakeReason, SystemRegistry};
 use glam::DVec3;
 use std::sync::Arc;
 
@@ -207,7 +211,7 @@ async fn step_hauler_convoy_full_route_warp_jump_dock_and_errors() {
     systems
         .wake_for_session_arrival(
             30_800_002,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake sys 30_800_002");
     db.clock().advance_secs(500);
@@ -225,7 +229,7 @@ async fn step_hauler_convoy_full_route_warp_jump_dock_and_errors() {
     systems
         .wake_for_session_arrival(
             30_800_003,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake sys 30_800_003");
     db.clock().advance_secs(500);
