@@ -1,0 +1,213 @@
+{
+  "schema_version": 1,
+  "id": "p2p_station_trade_and_disconnect_rollback",
+  "probe_number": 10,
+  "issue": 1241,
+  "dependencies": [1188, 1202, 1203],
+  "players": 2,
+  "title": "Probe 10: 2-Player Station Trade Conservation & Mid-Trade Disconnect Rollback",
+  "description": "Primary initiates station trade with partner (trademgr.InitiateTrade, verifying #1188 OnTradeInitiate bound session), offers an item stack plus ISK while partner offers ISK, and both accept. Then a second trade stages an item and ISK before partner disconnects mid-trade; verifies exact ISK_1 + ISK_2 == const, items_1 U items_2 == const (including item IDs and quantities), OnTradeCancel delivery, zero item duplication, and zero stuck escrow.",
+  "starting_state": {
+    "solar_system_id": 30000142,
+    "station_id": 60003760,
+    "primary": {
+      "username": "demo",
+      "password": "demo-secret",
+      "character_id": 90000001,
+      "is_gm": false
+    },
+    "partner": {
+      "username": "other",
+      "password": "other-secret",
+      "character_id": 90000002,
+      "is_gm": false
+    }
+  },
+  "parameters": {
+    "trade1_primary_item_type_id": 34,
+    "trade1_primary_item_qty": 25,
+    "trade1_primary_offer_isk": 10000.0,
+    "trade1_partner_offer_isk": 25000.0,
+    "trade2_staged_item_type_id": 34,
+    "trade2_staged_item_qty": 10,
+    "trade2_staged_offer_isk": 5000.0,
+    "tolerance_isk": 0.01,
+    "event_wait_timeout_sec": 3.0,
+    "verify_post_rollback_trade_lock": true
+  },
+  "oracles": {
+    "trade1_conservation": {
+      "isk_sum_constant": true,
+      "stated_fees_isk": 0.0,
+      "items_union_constant": true,
+      "item_ids_conserved": true,
+      "zero_cross_owner_item_id_overlap": true,
+      "require_on_trade_initiate_bound_session": true,
+      "require_on_trade_complete_both_parties": true
+    },
+    "trade2_disconnect_rollback": {
+      "isk_zero_delta_both_parties": true,
+      "items_exact_restoration_both_parties": true,
+      "zero_item_duplication": true,
+      "zero_stuck_escrow": true,
+      "require_on_trade_cancel_for_survivor": true,
+      "require_stale_trade_rejected": true,
+      "require_post_rollback_lock_free": true
+    }
+  },
+  "steps": [
+    {
+      "id": "connect_and_snapshot_t0",
+      "actor": "both",
+      "action": "ensure_ready_and_snapshot",
+      "description": "Connect both primary and partner sessions, verify both are docked in the trade station, and capture baseline t0 wallet and station inventory snapshots.",
+      "rpcs": [
+        "charMgr.GetCharacterInfo",
+        "account.GetCashBalance",
+        "invbroker.MachoBindObject"
+      ],
+      "checks": {
+        "both_docked_at_station": true,
+        "primary_has_trade_stack": true,
+        "both_have_sufficient_isk": true
+      }
+    },
+    {
+      "id": "trade1_initiate",
+      "actor": "primary",
+      "action": "trade_initiate",
+      "description": "Primary initiates Trade 1 via trademgr.InitiateTrade and partner receives OnTradeInitiate with a valid bound trade session (#1188).",
+      "rpcs": [
+        "trademgr.InitiateTrade",
+        "trademgr.List"
+      ],
+      "expected_notifications": [
+        "OnTradeInitiate"
+      ],
+      "checks": {
+        "trade_id_positive": true,
+        "partner_bound_session_present": true
+      }
+    },
+    {
+      "id": "trade1_primary_offer_stack_and_isk",
+      "actor": "primary",
+      "action": "trade_stage_stack_and_isk",
+      "description": "Primary stages the configured item stack via AddItem and offers ISK via OfferMoney.",
+      "rpcs": [
+        "trademgr.AddItem",
+        "trademgr.OfferMoney"
+      ],
+      "expected_notifications": [
+        "OnTradeOfferReset",
+        "OnTradeMoneyOffer"
+      ],
+      "checks": {
+        "item_staged_ok": true,
+        "money_offered_ok": true
+      }
+    },
+    {
+      "id": "trade1_partner_offer_isk",
+      "actor": "partner",
+      "action": "trade_offer_money",
+      "description": "Partner offers ISK on Trade 1 through its bound trade session.",
+      "rpcs": [
+        "trademgr.OfferMoney"
+      ],
+      "expected_notifications": [
+        "OnTradeMoneyOffer"
+      ],
+      "checks": {
+        "money_offered_ok": true
+      }
+    },
+    {
+      "id": "trade1_both_accept",
+      "actor": "both",
+      "action": "trade_both_accept",
+      "description": "Primary accepts first (remains uncommitted), then partner accepts and commits Trade 1 atomically with OnTradeComplete delivered to both characters.",
+      "rpcs": [
+        "trademgr.MakeOffer"
+      ],
+      "expected_notifications": [
+        "OnTradeComplete"
+      ],
+      "checks": {
+        "first_accept_not_completed": true,
+        "second_accept_completed": true,
+        "both_received_on_trade_complete": true
+      }
+    },
+    {
+      "id": "trade1_verify_conservation",
+      "actor": "both",
+      "action": "verify_trade1_conservation",
+      "description": "Capture t1 snapshots and verify exact ISK_1 + ISK_2 == const, per-party net ISK deltas, exact items_1 U items_2 == const for all typeIDs, exact item transfer deltas, and exact itemID conservation with zero duplication.",
+      "rpcs": [
+        "account.GetCashBalance",
+        "invbroker.MachoBindObject"
+      ],
+      "checks": {
+        "isk_conserved": true,
+        "items_conserved": true,
+        "item_ids_conserved": true,
+        "expected_transfer_verified": true
+      }
+    },
+    {
+      "id": "trade2_initiate_and_stage",
+      "actor": "primary",
+      "action": "trade2_initiate_and_stage",
+      "description": "Primary initiates Trade 2, partner receives OnTradeInitiate, and primary stages an item stack and ISK without either side completing the trade.",
+      "rpcs": [
+        "trademgr.InitiateTrade",
+        "trademgr.AddItem",
+        "trademgr.OfferMoney"
+      ],
+      "expected_notifications": [
+        "OnTradeInitiate"
+      ],
+      "checks": {
+        "trade_id_positive": true,
+        "partner_bound_session_present": true,
+        "item_staged_ok": true
+      }
+    },
+    {
+      "id": "trade2_partner_disconnect_mid_trade",
+      "actor": "partner",
+      "action": "trade_disconnect",
+      "description": "Partner disconnects its MachoNet bridge mid-trade without calling MakeOffer or Abort.",
+      "rpcs": [],
+      "expected_notifications": [
+        "OnTradeCancel"
+      ],
+      "checks": {
+        "partner_disconnected": true,
+        "primary_received_on_trade_cancel": true
+      }
+    },
+    {
+      "id": "trade2_verify_rollback_and_zero_escrow",
+      "actor": "both",
+      "action": "verify_trade2_disconnect_rollback",
+      "description": "Verify stale Trade 2 handle is rejected, reconnect partner, capture t2 snapshots, verify zero ISK delta and exact itemID/quantity restoration for both parties, and confirm neither party is stuck in trade escrow or a trade lock.",
+      "rpcs": [
+        "trademgr.MakeOffer",
+        "account.GetCashBalance",
+        "invbroker.MachoBindObject",
+        "trademgr.InitiateTrade",
+        "trademgr.Abort"
+      ],
+      "checks": {
+        "stale_trade_rejected": true,
+        "isk_restored": true,
+        "items_restored": true,
+        "zero_duplication": true,
+        "zero_stuck_escrow": true,
+        "lock_free_verified": true
+      }
+    }
+  ]
+}
