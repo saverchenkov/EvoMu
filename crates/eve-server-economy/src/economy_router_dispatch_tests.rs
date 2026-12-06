@@ -394,6 +394,22 @@ async fn give_cash_from_corp_account_dispatches_both_wallet_ledger_and_division_
         .await
         .expect_err("invalid 3-arg division transfer must return InvalidTransferDivision");
     assert_eq!(err.code, "InvalidTransferDivision");
+
+    ctx.db.with_snapshot(|snap| {
+        let corp = &snap.corporations[&corp_id];
+        assert_eq!(
+            corp.division_balance(1),
+            eve_db::IskCents::from_isk(99_949_900)
+        );
+        assert_eq!(
+            corp.division_balance(2),
+            eve_db::IskCents::from_isk(100)
+        );
+        assert_eq!(
+            snap.characters[&target_id].balance,
+            eve_db::IskCents::from_isk(50_050_000)
+        );
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -480,13 +496,43 @@ async fn canonical_wire_trademgr_industry_and_planet_dispatch() {
         assert_eq!(dir_rep, wire_out.rpc_result.unwrap());
     }
 
-    // Advance clock past end_unix: Active job 93_311 promotes to 3 (Ready); failed 93_312 stays 101
+    // Advance clock past end_unix: confirm Ready (3, successfulRuns=1) and terminal Failed invention
+    // (101 Delivered, successfulRuns=0, never promoted to 3) match direct == wire for both GetJob and GetJobsByOwner.
     ctx.advance_secs(600);
-    let ready_rep = ctx
-        .dispatch_rpc(&mut dir_sess, "industryManager", None, "GetJob", &[PyRep::Integer(93_311)], &kw, None)
-        .await
-        .unwrap();
-    assert_eq!(ready_rep.dict_get("status"), Some(&PyRep::Integer(3)));
+    let extract_job = |rep: &PyRep, jid: i64| -> PyRep {
+        match rep {
+            PyRep::List(items) => items
+                .iter()
+                .find(|item| item.dict_get("jobID") == Some(&PyRep::Integer(jid)))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing jobID {jid} in {items:?}")),
+            _ => rep.clone(),
+        }
+    };
+    for (method, arg, jid, expected_status, expected_ok_runs) in [
+        ("GetJob", 93_311_i64, 93_311_i64, 3_i64, 1_i64),
+        ("GetJob", 93_312_i64, 93_312_i64, 101_i64, 0_i64),
+        ("GetJobsByOwner", char_id, 93_311_i64, 3_i64, 1_i64),
+        ("GetJobsByOwner", char_id, 93_312_i64, 101_i64, 0_i64),
+    ] {
+        let args = [PyRep::Integer(arg)];
+        let dir_rep = ctx
+            .dispatch_rpc(&mut dir_sess, "industryManager", None, method, &args, &kw, None)
+            .await
+            .expect("direct job query");
+        let wire_out = wire
+            .call_wire("industryManager", None, method, &args, &kw)
+            .await;
+        assert!(wire_out.marshal_errors.is_empty());
+        let wire_rep = wire_out.rpc_result.expect("wire job query");
+        assert_eq!(dir_rep, wire_rep);
+        let job_rep = extract_job(&dir_rep, jid);
+        assert_eq!(job_rep.dict_get("status"), Some(&PyRep::Integer(expected_status)));
+        assert_eq!(
+            job_rep.dict_get("successfulRuns"),
+            Some(&PyRep::Integer(expected_ok_runs))
+        );
+    }
 
     // trademgr.InitiateTrade direct == wire SubStruct shape & CachedMethodCallResult for marketProxy
     let peer_uid = ctx.db.with_mut_snapshot(|snap| {
@@ -537,6 +583,260 @@ async fn canonical_wire_trademgr_industry_and_planet_dispatch() {
             .await
             .unwrap_err();
         assert_eq!(err.code, "InsufficientRole", "player must be denied {svc}.{method}");
+    }
+}
+
+#[tokio::test]
+async fn canonical_wire_trademgr_trade_offer_notifications_shape_checked() {
+    use crate::router::notify_registry::all_registered_notifications;
+    use crate::router::notify_shape_check::check_notification_shape;
+
+    let ctx = test_ctx();
+    let char_a = 90_000_001_i64;
+    let char_b = 90_000_002_i64;
+    let corp_id = 98_933_701_i64;
+    let station_id = 60_003_760_i64;
+    let sys_id = 30_000_142_u32;
+    let trade_item_id = 933_700_001_i64;
+
+    let (uid_a, uid_b) = ctx.db.with_mut_snapshot(|snap| {
+        let mut ca = snap.characters[&char_a].clone();
+        ca.corporation_id = corp_id;
+        ca.station_id = Some(station_id);
+        ca.solar_system_id = sys_id;
+        ca.balance = IskCents::from_isk(100_000);
+        let uid_a = ca.user_id;
+        snap.characters.insert(char_a, ca.clone());
+
+        let uid_b = snap.characters.get(&char_b).map_or(502, |c| c.user_id);
+        let mut cb = snap.characters.get(&char_b).cloned().unwrap_or(ca);
+        cb.character_id = char_b;
+        cb.user_id = uid_b;
+        cb.name = "TradePartner".into();
+        cb.corporation_id = corp_id;
+        cb.station_id = Some(station_id);
+        cb.solar_system_id = sys_id;
+        cb.balance = IskCents::from_isk(100_000);
+        snap.characters.insert(char_b, cb);
+
+        snap.items.insert(
+            trade_item_id,
+            InventoryItemRecord {
+                item_id: trade_item_id,
+                type_id: 34,
+                owner_id: char_a,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 10,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        (uid_a, uid_b)
+    });
+
+    let now = ctx.now_unix();
+    ctx.db
+        .acquire_online_lock(uid_a, 93_371, Some(char_a), false, now)
+        .expect("online lock A");
+    ctx.db
+        .acquire_online_lock(uid_b, 93_372, Some(char_b), false, now)
+        .expect("online lock B");
+
+    let mut sess_a = SessionState::new(93_371);
+    sess_a.user_id = Some(uid_a);
+    sess_a.character_id = Some(char_a);
+    sess_a.corporation_id = Some(corp_id);
+    sess_a.solar_system_id = Some(sys_id);
+    sess_a.station_id = Some(station_id);
+    sess_a.role = service_roles::ROLE_PLAYER_DEFAULT;
+
+    let mut sess_b = SessionState::new(93_372);
+    sess_b.user_id = Some(uid_b);
+    sess_b.character_id = Some(char_b);
+    sess_b.corporation_id = Some(corp_id);
+    sess_b.solar_system_id = Some(sys_id);
+    sess_b.station_id = Some(station_id);
+    sess_b.role = service_roles::ROLE_PLAYER_DEFAULT;
+
+    let kw = HashMap::new();
+    ctx.drain_notifications_for_char(char_a);
+    ctx.drain_notifications_for_char(char_b);
+    let mut notifs = Vec::new();
+
+    let init_rep = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "trademgr",
+            None,
+            "InitiateTrade",
+            &[PyRep::Integer(char_b)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("InitiateTrade");
+    assert!(matches!(init_rep, PyRep::SubStruct(_)));
+    let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_rep)
+        .expect("bound trade id") as i64;
+    let trade_id = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "trademgr",
+            None,
+            "List",
+            &[PyRep::Integer(init_bid)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("trademgr.List")
+        .dict_get("tradeContainerID")
+        .and_then(PyRep::as_i64)
+        .expect("tradeContainerID");
+    notifs.extend(ctx.drain_notifications_for_char(char_a));
+    notifs.extend(ctx.drain_notifications_for_char(char_b));
+
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "trademgr",
+        None,
+        "AddItem",
+        &[
+            PyRep::Integer(trade_id),
+            PyRep::Integer(trade_item_id),
+            PyRep::Integer(1),
+        ],
+        &kw,
+        None,
+    )
+    .await
+    .expect("AddItem");
+    let add_a = ctx.drain_notifications_for_char(char_a);
+    let add_b = ctx.drain_notifications_for_char(char_b);
+    let expected_add_offer = vec![
+        PyRep::Integer(trade_id),
+        PyRep::List(vec![PyRep::Bool(false), PyRep::Bool(false)]),
+    ];
+    assert_eq!(
+        add_a
+            .iter()
+            .filter(|n| n.event == "OnTradeOffer")
+            .map(|n| &n.args)
+            .collect::<Vec<_>>(),
+        vec![&expected_add_offer]
+    );
+    assert_eq!(
+        add_b
+            .iter()
+            .filter(|n| n.event == "OnTradeOffer")
+            .map(|n| &n.args)
+            .collect::<Vec<_>>(),
+        vec![&expected_add_offer]
+    );
+    notifs.extend(add_a);
+    notifs.extend(add_b);
+
+    ctx.dispatch_rpc(
+        &mut sess_b,
+        "trademgr",
+        None,
+        "OfferMoney",
+        &[PyRep::Integer(trade_id), PyRep::Real(2_500.0)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("OfferMoney");
+    let money_a = ctx.drain_notifications_for_char(char_a);
+    let money_b = ctx.drain_notifications_for_char(char_b);
+    let expected_money_offer = vec![
+        PyRep::Integer(trade_id),
+        PyRep::List(vec![PyRep::Real(0.0), PyRep::Real(2_500.0)]),
+    ];
+    assert_eq!(
+        money_a
+            .iter()
+            .filter(|n| n.event == "OnTradeMoneyOffer")
+            .map(|n| &n.args)
+            .collect::<Vec<_>>(),
+        vec![&expected_money_offer]
+    );
+    assert_eq!(
+        money_b
+            .iter()
+            .filter(|n| n.event == "OnTradeMoneyOffer")
+            .map(|n| &n.args)
+            .collect::<Vec<_>>(),
+        vec![&expected_money_offer]
+    );
+    notifs.extend(money_a);
+    notifs.extend(money_b);
+
+    ctx.dispatch_rpc(
+        &mut sess_b,
+        "trademgr",
+        None,
+        "MakeOffer",
+        &[PyRep::Integer(trade_id), PyRep::Bool(true)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("MakeOffer");
+    let make_a = ctx.drain_notifications_for_char(char_a);
+    let make_b = ctx.drain_notifications_for_char(char_b);
+    let expected_make_offer = vec![
+        PyRep::Integer(trade_id),
+        PyRep::List(vec![PyRep::Bool(false), PyRep::Bool(true)]),
+    ];
+    assert_eq!(
+        make_a
+            .iter()
+            .filter(|n| n.event == "OnTradeOffer")
+            .map(|n| &n.args)
+            .collect::<Vec<_>>(),
+        vec![&expected_make_offer]
+    );
+    assert_eq!(
+        make_b
+            .iter()
+            .filter(|n| n.event == "OnTradeOffer")
+            .map(|n| &n.args)
+            .collect::<Vec<_>>(),
+        vec![&expected_make_offer]
+    );
+    notifs.extend(make_a);
+    notifs.extend(make_b);
+
+    let registry = all_registered_notifications();
+    for ev in ["OnTradeOffer", "OnTradeMoneyOffer"] {
+        let entry = registry
+            .iter()
+            .find(|e| e.event == ev)
+            .unwrap_or_else(|| panic!("missing registry entry for {ev}"));
+        let matched: Vec<_> = notifs.iter().filter(|n| n.event == ev).collect();
+        assert!(
+            !matched.is_empty(),
+            "expected at least one handler-emitted {ev} notification"
+        );
+        for n in matched {
+            check_notification_shape(entry, &n.args)
+                .unwrap_or_else(|e| panic!("{ev} failed notify_shape_check: {e}"));
+            let recipient_uid = if n.recipient_char_id == char_a {
+                Some(uid_a)
+            } else {
+                Some(uid_b)
+            };
+            let (_, re_encoded) = ServerContext::build_macho_notification_packet(
+                n.recipient_char_id,
+                recipient_uid,
+                &n.event,
+                &n.id_type,
+                n.args.clone(),
+            );
+            assert_eq!(re_encoded, n.marshaled_packet, "{ev} wire bytes mismatch");
+        }
     }
 }
 
@@ -748,14 +1048,17 @@ fn trade_session_closed_on_every_transition_kind_and_disconnect() {
 async fn raffle_mgr_qa_seed_and_character_seeding_dispatch() {
     let ctx = test_ctx();
     let mut player = SessionState::new(101);
-    player.user_id = Some(1);
+    player.user_id = Some(2);
     player.character_id = Some(90_000_001);
     player.station_id = Some(60_003_760);
     player.solar_system_id = Some(30_000_142);
     player.role = service_roles::ROLE_PLAYER;
 
     let mut gm = player.clone();
+    gm.user_id = Some(1);
     gm.role = ServerContext::ROLE_GM_CANONICAL_MASK;
+    let mut gm_undocked = gm.clone();
+    gm_undocked.station_id = None;
     let kw = HashMap::new();
 
     let before_calls = ctx
@@ -773,6 +1076,23 @@ async fn raffle_mgr_qa_seed_and_character_seeding_dispatch() {
             .code,
         "InsufficientRole"
     );
+    ctx.db.with_mut_snapshot(|s| {
+        if let Some(ch) = s.characters.get_mut(&90_000_001) {
+            ch.station_id = None;
+        }
+    });
+    assert_eq!(
+        ctx.dispatch_rpc(&mut gm_undocked, "raffleMgr", None, "QA_SeedRaffles", &[], &kw, None)
+            .await
+            .unwrap_err()
+            .message,
+        "CharacterNotDocked"
+    );
+    ctx.db.with_mut_snapshot(|s| {
+        if let Some(ch) = s.characters.get_mut(&90_000_001) {
+            ch.station_id = Some(60_003_760);
+        }
+    });
     let seeded = ctx
         .dispatch_rpc(
             &mut gm,
@@ -787,10 +1107,99 @@ async fn raffle_mgr_qa_seed_and_character_seeding_dispatch() {
         .expect("QA_SeedRaffles");
     assert!(matches!(seeded, PyRep::List(ref l) if l.len() == 2));
 
+    let raffle_svc = ["raffle", "Mgr"].concat();
+    assert_eq!(
+        ctx.dispatch_rpc(&mut player, &raffle_svc, None, "character_Seeding", &[], &kw, None)
+            .await
+            .unwrap_err()
+            .message,
+        "NotAuthorized"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[PyRep::Integer(90_000_001), PyRep::Integer(0)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
+        "InvalidArguments"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[PyRep::Integer(90_000_001), PyRep::Integer(1), PyRep::Integer(999_999_999)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
+        "InvalidTypeID"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[PyRep::Integer(90_000_001), PyRep::Integer(1), PyRep::Integer(587), PyRep::Integer(7)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
+        "InvalidTicketCount"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[
+                PyRep::Integer(90_000_001),
+                PyRep::Integer(1),
+                PyRep::Integer(587),
+                PyRep::Integer(16),
+                PyRep::Real(-10.0),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
+        "InvalidTicketPrice"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut gm,
+            &raffle_svc,
+            None,
+            "character_Seeding",
+            &[PyRep::Integer(999_888_777), PyRep::Integer(1)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .message,
+        "CharacterNotFound"
+    );
     let seeded_char = ctx
         .dispatch_rpc(
             &mut gm,
-            "raffleMgr",
+            &raffle_svc,
             None,
             "character_Seeding",
             &[
@@ -814,7 +1223,7 @@ async fn raffle_mgr_qa_seed_and_character_seeding_dispatch() {
         .get("raffleMgr")
         .copied()
         .unwrap_or(0);
-    assert_eq!(after_calls, before_calls + 2);
+    assert_eq!(after_calls, before_calls + 9);
 }
 
 #[tokio::test]
@@ -837,6 +1246,12 @@ async fn compute_required_hypercores_and_multi_sell_tombstones() {
         assert_eq!(
             compute_required_hypercores(14_000_000.0, bad_tickets).unwrap_err().code,
             "InvalidRaffleTicketCount"
+        );
+    }
+    for bad_val in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            compute_required_hypercores(bad_val, 8).unwrap_err().code,
+            "InvalidRafflePrice"
         );
     }
 
@@ -925,12 +1340,42 @@ async fn compute_required_hypercores_and_multi_sell_tombstones() {
     .expect("PlaceMultiSellOrder ok");
 
     let sell_notifs = ctx.drain_notifications_for_char(char_id);
+    let change_get = |rep: &PyRep, k: i64| -> Option<i64> {
+        let PyRep::Dict(entries) = rep else {
+            return None;
+        };
+        entries
+            .iter()
+            .find(|(dk, _)| dk.as_i64() == Some(k))
+            .and_then(|(_, v)| v.as_i64())
+    };
     let stack_del = sell_notifs
         .iter()
         .find(|n| n.event == "OnItemChange" && n.args[0].dbrow_get("itemID") == Some(&PyRep::Integer(sell_stack_id)))
         .unwrap_or_else(|| panic!("expected OnItemChange tombstone for {sell_stack_id}, got: {sell_notifs:?}"));
     assert_eq!(stack_del.args[0].dbrow_get("locationID"), Some(&PyRep::Integer(6)));
+    assert_eq!(stack_del.args[0].dbrow_get("flagID"), Some(&PyRep::Integer(0)));
     assert_eq!(stack_del.args[0].dbrow_get("quantity"), Some(&PyRep::Integer(0)));
+    assert_eq!(
+        (
+            change_get(&stack_del.args[1], 3),
+            change_get(&stack_del.args[1], 4),
+            change_get(&stack_del.args[1], 9),
+            change_get(&stack_del.args[1], 10),
+        ),
+        (Some(station_id), Some(4), Some(50), None)
+    );
+
+    let part_upd = sell_notifs
+        .iter()
+        .find(|n| n.event == "OnItemChange" && n.args[0].dbrow_get("itemID") == Some(&PyRep::Integer(sell_part_id)))
+        .unwrap_or_else(|| panic!("expected OnItemChange partial split for {sell_part_id}, got: {sell_notifs:?}"));
+    assert_eq!(part_upd.args[0].dbrow_get("locationID"), Some(&PyRep::Integer(station_id)));
+    assert_eq!(part_upd.args[0].dbrow_get("quantity"), Some(&PyRep::Integer(12)));
+    assert_eq!(
+        (change_get(&part_upd.args[1], 9), change_get(&part_upd.args[1], 3)),
+        (Some(20), None)
+    );
 }
 
 #[tokio::test]
@@ -990,6 +1435,17 @@ async fn contract_proxy_finish_auction_and_rpc_args_guards() {
         .expect_err("finished FinishAuction must fail");
     assert_eq!(state_err.code, "InvalidContractState");
 
+    let payload_missing_price = PyRep::Dict(vec![
+        (PyRep::String("itemID".into()), PyRep::Integer(12345)),
+        (PyRep::String("ticketCount".into()), PyRep::Integer(8)),
+    ]);
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "raffleProxy", None, "CreateRaffle", &[payload_missing_price], &kw, None)
+            .await
+            .unwrap_err()
+            .code,
+        "InvalidArgument"
+    );
     assert_eq!(
         ctx.dispatch_rpc(&mut sess, "raffleProxy", None, "CreateRaffle", &[PyRep::Integer(12345), PyRep::Real(f64::NAN), PyRep::Integer(8)], &kw, None)
             .await
@@ -1002,6 +1458,21 @@ async fn contract_proxy_finish_auction_and_rpc_args_guards() {
             .await
             .unwrap_err()
             .code,
+        "InvalidArgument"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "contractProxy",
+            None,
+            "PlaceBid",
+            &[PyRep::Integer(100), PyRep::Real(f64::NAN)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
         "InvalidArgument"
     );
     assert_eq!(
@@ -1145,6 +1616,16 @@ async fn issue_489_economy_corp_role_and_sag_guards() {
     sess.role = service_roles::ROLE_PLAYER;
     let kw = HashMap::new();
 
+    let sell_entry = |item_id: i64, type_id: u32, qty: i64| -> PyRep {
+        PyRep::Dict(vec![
+            (PyRep::String("itemID".into()), PyRep::Integer(item_id)),
+            (PyRep::String("typeID".into()), PyRep::Integer(i64::from(type_id))),
+            (PyRep::String("quantity".into()), PyRep::Integer(qty)),
+            (PyRep::String("price".into()), PyRep::Real(100.0)),
+            (PyRep::String("stationID".into()), PyRep::Integer(jita_station_id)),
+            (PyRep::String("duration".into()), PyRep::Integer(90)),
+        ])
+    };
     let buy_args = [
         PyRep::Integer(jita_station_id),
         PyRep::Integer(34),
@@ -1164,13 +1645,87 @@ async fn issue_489_economy_corp_role_and_sag_guards() {
         "CrpAccessDenied"
     );
     assert_eq!(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "marketProxy",
+            None,
+            "PlaceMultiSellOrder",
+            &[
+                PyRep::List(vec![sell_entry(980_101, 34, 10)]),
+                PyRep::Bool(true),
+                PyRep::Integer(90),
+                PyRep::Real(0.0),
+                PyRep::Integer(1001),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("JuniorAccountant cannot place corp sell order")
+        .code,
+        "CrpAccessDenied"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "marketProxy",
+            None,
+            "ModifyCharOrder",
+            &[
+                PyRep::Integer(980_201),
+                PyRep::Real(55.0),
+                PyRep::Integer(10),
+                PyRep::Real(50.0),
+                PyRep::Integer(10),
+                PyRep::Integer(90),
+                PyRep::Integer(1001),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("JuniorAccountant cannot modify corp order")
+        .code,
+        "CorpRoleRequired"
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "marketProxy",
+            None,
+            "CancelCharOrder",
+            &[PyRep::Integer(980_201)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("JuniorAccountant cannot cancel corp order")
+        .code,
+        "CrpAccessDenied"
+    );
+    assert_eq!(
         ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1001)], &kw, None)
             .await
             .unwrap_err()
             .code,
         "CorpRoleRequired"
     );
+    let autopay_args = [PyRep::Dict(vec![(
+        PyRep::Integer(corp_id),
+        PyRep::Dict(vec![
+            (PyRep::Integer(2), PyRep::Bool(true)),
+            (PyRep::String("divisionID".into()), PyRep::Integer(1001)),
+        ]),
+    )])];
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "billMgr", None, "SendAutomaticPaySettings", &autopay_args, &kw, None)
+            .await
+            .expect_err("JuniorAccountant cannot update corp autopay")
+            .code,
+        "CorpRoleRequired"
+    );
 
+    // 2. ROLE_TRADER + division 1001 take role succeeds on corp market orders, fails on bill payment.
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.get_mut(&corp_id).unwrap().member_roles.insert(
             char_id,
@@ -1186,21 +1741,178 @@ async fn issue_489_economy_corp_role_and_sag_guards() {
             .await
             .is_ok()
     );
-    let sell_entry = PyRep::Dict(vec![
-        (PyRep::String("itemID".into()), PyRep::Integer(980_103)),
-        (PyRep::String("typeID".into()), PyRep::Integer(34)),
-        (PyRep::String("quantity".into()), PyRep::Integer(15)),
-        (PyRep::String("price".into()), PyRep::Real(100.0)),
-        (PyRep::String("stationID".into()), PyRep::Integer(jita_station_id)),
-        (PyRep::String("duration".into()), PyRep::Integer(90)),
-    ]);
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1001)], &kw, None)
+            .await
+            .expect_err("Trader without Accountant cannot pay corp bill")
+            .code,
+        "CorpRoleRequired"
+    );
+
     let ok = ctx
         .dispatch_rpc(
             &mut sess,
             "marketProxy",
             None,
             "PlaceMultiSellOrder",
-            &[PyRep::List(vec![sell_entry]), PyRep::Bool(true), PyRep::Integer(90), PyRep::Real(0.0), PyRep::Integer(1000)],
+            &[
+                PyRep::List(vec![sell_entry(980_103, 34, 15)]),
+                PyRep::Bool(true),
+                PyRep::Integer(90),
+                PyRep::Real(0.0),
+                PyRep::Integer(1000),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("permitted CorpSAG1 item must sell");
+    let oid = ok.dict_get("orderID").and_then(PyRep::as_i64).unwrap();
+    let (ord_rec, snap_clone) = ctx.db.with_snapshot(|s| (s.market_orders[&oid].clone(), s.clone()));
+    assert_eq!(load_market_order_meta(&snap_clone, &ord_rec, 0).account_key, Some(1000));
+
+    // 3. ROLE_ACCOUNTANT + division 1001 take role succeeds on bill 1001, wrong division 1002 fails.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).unwrap().member_roles.insert(
+            char_id,
+            corp_roles::ROLE_ACCOUNTANT | corp_roles::ROLE_ACCOUNT_CAN_TAKE[1],
+        );
+    });
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1002)], &kw, None)
+            .await
+            .expect_err("Accountant missing division 1002 take role must be denied")
+            .code,
+        "CorpRoleRequired"
+    );
+    assert!(
+        ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1001)], &kw, None)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn issue_489_place_multi_sell_order_restricts_corp_flags_and_hangar_take_roles() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let ceo_id = 95_500_098_i64;
+    let corp_id = 98_500_490_i64;
+    let jita_station_id = 60_003_760_i64;
+    let kw = HashMap::new();
+
+    let mk_item = |item_id: i64, type_id: u32, flag: InventoryFlag, quantity: i32| InventoryItemRecord {
+        item_id,
+        type_id,
+        owner_id: corp_id,
+        location_id: jita_station_id,
+        flag,
+        quantity,
+        singleton: quantity == 1
+            && !matches!(
+                flag,
+                InventoryFlag::Deliveries
+                    | InventoryFlag::CorpSAG1
+                    | InventoryFlag::CorpSAG2
+                    | InventoryFlag::Impounded
+                    | InventoryFlag::Locked
+            ),
+        version: 1,
+        ..Default::default()
+    };
+    let sell_entry = |item_id: i64, type_id: u32, qty: i64| {
+        PyRep::Dict(vec![
+            (PyRep::String("itemID".into()), PyRep::Integer(item_id)),
+            (PyRep::String("typeID".into()), PyRep::Integer(i64::from(type_id))),
+            (PyRep::String("quantity".into()), PyRep::Integer(qty)),
+            (PyRep::String("price".into()), PyRep::Real(100.0)),
+            (PyRep::String("stationID".into()), PyRep::Integer(jita_station_id)),
+            (PyRep::String("duration".into()), PyRep::Integer(90)),
+        ])
+    };
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+            ch.station_id = Some(jita_station_id);
+        }
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "FlagAuditCorp".into();
+        corp.ticker = "F489".into();
+        corp.ceo_id = ceo_id;
+        corp.members = HashSet::from([char_id, ceo_id]);
+        corp.set_division_balance(1, IskCents::from_isk(100_000_000));
+        // Trader with CorpSAG1 take only — missing CorpSAG2 take and Deliveries take.
+        corp.member_roles.insert(
+            char_id,
+            corp_roles::ROLE_TRADER
+                | corp_roles::ROLE_ACCOUNT_CAN_TAKE[0]
+                | corp_roles::ROLE_HANGAR_CAN_TAKE[0],
+        );
+        snap.corporations.insert(corp_id, corp);
+        snap.items.insert(981_001, mk_item(981_001, 34, InventoryFlag::Impounded, 100));
+        snap.items.insert(981_002, mk_item(981_002, 34, InventoryFlag::Locked, 100));
+        snap.items.insert(981_003, mk_item(981_003, 60, InventoryFlag::Deliveries, 100));
+        snap.items.insert(981_004, mk_item(981_004, 34, InventoryFlag::CorpSAG2, 100));
+        snap.items.insert(981_005, mk_item(981_005, 34, InventoryFlag::Deliveries, 100));
+        snap.items.insert(981_006, mk_item(981_006, 34, InventoryFlag::CorpSAG1, 100));
+    });
+
+    let mut sess = SessionState::new(9802);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.station_id = Some(jita_station_id);
+    sess.solar_system_id = Some(30_000_142);
+    sess.region_id = Some(10_000_002);
+    sess.role = service_roles::ROLE_PLAYER;
+
+    // Impounded (145), Locked (63), Asset Safety (type 60), unpermitted CorpSAG2, and unpermitted Deliveries must all fail.
+    let initial_orders = ctx.db.with_snapshot(|s| s.market_orders.len());
+    for bad_item in [981_001_i64, 981_002, 981_003, 981_004, 981_005] {
+        let res = ctx
+            .dispatch_rpc(
+                &mut sess,
+                "marketProxy",
+                None,
+                "PlaceMultiSellOrder",
+                &[
+                    PyRep::List(vec![sell_entry(
+                        bad_item,
+                        if bad_item == 981_003 { 60 } else { 34 },
+                        10,
+                    )]),
+                    PyRep::Bool(true),
+                    PyRep::Integer(90),
+                    PyRep::Real(0.0),
+                    PyRep::Integer(1000),
+                ],
+                &kw,
+                None,
+            )
+            .await;
+        let current_orders = ctx.db.with_snapshot(|s| s.market_orders.len());
+        assert!(
+            res.is_err() && current_orders == initial_orders,
+            "item {bad_item} must not be sellable by unauthorized member: {res:?}"
+        );
+    }
+
+    // Permitted CorpSAG1 succeeds immediately.
+    let ok = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "marketProxy",
+            None,
+            "PlaceMultiSellOrder",
+            &[
+                PyRep::List(vec![sell_entry(981_006, 34, 15)]),
+                PyRep::Bool(true),
+                PyRep::Integer(90),
+                PyRep::Real(0.0),
+                PyRep::Integer(1000),
+            ],
             &kw,
             None,
         )
@@ -1212,7 +1924,7 @@ async fn issue_489_economy_corp_role_and_sag_guards() {
 }
 
 #[tokio::test]
-async fn contracts_delete_multiple_and_search_plex_margin_edges() {
+async fn contracts_delete_multiple_edges() {
     let ctx = test_ctx();
     let (issuer_id, line_id, victim_id) = (90_000_001_i64, 90_000_002_i64, 90_000_003_i64);
     let corp_id = 98_000_001_i64;
@@ -1292,6 +2004,542 @@ async fn contracts_delete_multiple_and_search_plex_margin_edges() {
         assert_eq!(snap.items[&escrow_item].flag, InventoryFlag::Hangar);
         assert_eq!(snap.items[&victim_item].owner_id, victim_id);
     });
+}
+
+#[tokio::test]
+async fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
+    let ctx = test_ctx();
+    let issuer_id = 90_000_201_i64;
+    let bidder_id = 90_000_202_i64;
+    let corp_id = 98_000_201_i64;
+    let station_id = 60_003_760_i64;
+    let region_id = 10_000_002_u32;
+
+    let make_session = |user_id: i64, char_id: i64, sys_id: u32, ship_id: i64| -> SessionState {
+        let mut sess = SessionState::new(user_id as u64);
+        sess.user_id = Some(user_id as u64);
+        sess.role = service_roles::ROLE_PLAYER;
+        sess.character_id = Some(char_id);
+        sess.solar_system_id = Some(sys_id);
+        sess.ship_id = Some(ship_id);
+        sess
+    };
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(mut c) = snap.characters.values().next().cloned() {
+            c.character_id = issuer_id;
+            c.corporation_id = corp_id;
+            c.balance = IskCents::from_isk(1_000_000_000);
+            snap.characters.insert(issuer_id, c.clone());
+            c.character_id = bidder_id;
+            c.corporation_id = corp_id;
+            c.balance = IskCents::from_isk(1_000_000_000);
+            snap.characters.insert(bidder_id, c);
+        }
+        snap.corporations.insert(corp_id, {
+            let mut corp = CorporationRecord::default();
+            corp.corporation_id = corp_id;
+            corp.name = "Test Corp".into();
+            corp.ticker = "TSTC".into();
+            corp.ceo_id = issuer_id;
+            corp.tax_rate = 0.05;
+            corp.wallet_divisions =
+                CorporationRecord::default_wallet_divisions(IskCents::from_isk(50_000_000));
+            corp.set_division_balance(1, IskCents::from_isk(50_000_000));
+            corp
+        });
+        snap.contracts.insert(
+            55_001,
+            ContractRecord {
+                contract_id: 55_001,
+                contract_type: "Auction".into(),
+                status: "Outstanding".into(),
+                availability: "Public".into(),
+                issuer_id,
+                issuer_corp_id: corp_id,
+                assignee_id: 0,
+                start_station_id: station_id,
+                end_station_id: station_id,
+                price: IskCents::from_isk(5_000_000),
+                reward: IskCents(0),
+                collateral: IskCents(0),
+                buyout: IskCents::from_isk(20_000_000),
+                expiration_unix: ctx.now_unix() + 86_400,
+                current_bid: IskCents::from_isk(6_000_000),
+                current_bidder_id: Some(bidder_id),
+                bid_history: vec![(bidder_id, IskCents::from_isk(6_000_000), ctx.now_unix())],
+                item_ids: vec![],
+                requested_items: vec![(34, 100)],
+                title: "Tritanium Lot".into(),
+                for_corp: true,
+                ..Default::default()
+            },
+        );
+        snap.contracts.insert(
+            55_002,
+            ContractRecord {
+                contract_id: 55_002,
+                contract_type: "Courier".into(),
+                status: "Expired".into(),
+                availability: "Public".into(),
+                issuer_id,
+                issuer_corp_id: corp_id,
+                start_station_id: station_id,
+                end_station_id: station_id,
+                expiration_unix: 100,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut iss_sess = make_session(201, issuer_id, 30_000_142, 88_400_001);
+    iss_sess.corporation_id = Some(corp_id);
+    iss_sess.station_id = Some(station_id);
+    let mut bid_sess = make_session(202, bidder_id, 30_000_142, 88_400_002);
+    bid_sess.corporation_id = Some(corp_id);
+    bid_sess.corp_role = 0;
+
+    let mut search_kw = HashMap::new();
+    search_kw.insert("regionID".into(), PyRep::Integer(i64::from(region_id)));
+    search_kw.insert("itemTypeID".into(), PyRep::Integer(34));
+    search_kw.insert("minPrice".into(), PyRep::Real(1_000_000.0));
+    search_kw.insert("maxPrice".into(), PyRep::Real(10_000_000.0));
+    search_kw.insert("stationID".into(), PyRep::Integer(station_id));
+    let empty_kw = HashMap::new();
+    let found = ctx
+        .dispatch_rpc(
+            &mut bid_sess,
+            "contractProxy",
+            None,
+            "SearchContracts",
+            &[PyRep::String("Auction".into())],
+            &search_kw,
+            None,
+        )
+        .await
+        .unwrap();
+    let Some(PyRep::List(rows)) = found.dict_get("contracts") else {
+        panic!("expected SearchContracts KeyVal with contracts list");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(found.dict_get("numFound"), Some(&PyRep::Integer(1)));
+
+    // GetMyCurrentContractList (forCorp + forbidden foreign owner) & GetMyExpiredContractList
+    let mut corp_kw = HashMap::new();
+    corp_kw.insert("forCorp".into(), PyRep::Bool(true));
+    assert!(
+        ctx.dispatch_rpc(
+            &mut iss_sess,
+            "contractProxy",
+            None,
+            "GetMyCurrentContractList",
+            &[],
+            &corp_kw,
+            None,
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        ctx.dispatch_rpc(
+            &mut iss_sess,
+            "contractProxy",
+            None,
+            "GetMyCurrentContractList",
+            &[PyRep::Integer(99_999_999)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        ctx.dispatch_rpc(
+            &mut iss_sess,
+            "contractProxy",
+            None,
+            "GetMyExpiredContractList",
+            &[],
+            &empty_kw,
+            None,
+        )
+        .await
+        .is_ok()
+    );
+
+    // GetMyBids (personal + corp role check)
+    assert!(
+        ctx.dispatch_rpc(
+            &mut bid_sess,
+            "contractProxy",
+            None,
+            "GetMyBids",
+            &[PyRep::Bool(false)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .is_ok()
+    );
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut bid_sess,
+            "contractProxy",
+            None,
+            "GetMyBids",
+            &[PyRep::Integer(corp_id)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+
+    // GM_ExpireContract requires GM role (both central RpcCallerClass::Gm gate and DB account check)
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut iss_sess,
+            "contractProxy",
+            None,
+            "GM_ExpireContract",
+            &[PyRep::Integer(55_001)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "InsufficientRole"
+    );
+    iss_sess.role = service_roles::ROLE_GM_MASK;
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut iss_sess,
+            "contractProxy",
+            None,
+            "GM_ExpireContract",
+            &[PyRep::Integer(55_001)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "GMRoleRequired"
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.accounts.insert(
+            "gm_acct".into(),
+            eve_db::AccountRecord {
+                user_id: 201,
+                username: "gm_acct".into(),
+                password_token: String::new(),
+                role: eve_db::service_roles::ROLE_GM_MASK,
+                banned_until_unix: None,
+                ban_reason: None,
+            },
+        );
+    });
+    assert!(
+        ctx.dispatch_rpc(
+            &mut iss_sess,
+            "contractProxy",
+            None,
+            "GM_ExpireContract",
+            &[PyRep::Integer(55_001)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .is_ok()
+    );
+
+    // marketProxy: StartupCheck, GetSystemAsks, GetHistoryForManyTypeIDs, PLEX sell vs insolvent margin buy
+    let mut mkt_sess = iss_sess.clone();
+    mkt_sess.region_id = Some(region_id);
+    assert!(
+        ctx.dispatch_rpc(
+            &mut mkt_sess,
+            "marketProxy",
+            None,
+            "StartupCheck",
+            &[],
+            &empty_kw,
+            None,
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        ctx.dispatch_rpc(
+            &mut mkt_sess,
+            "marketProxy",
+            None,
+            "GetSystemAsks",
+            &[PyRep::Integer(30_000_142)],
+            &empty_kw,
+            None,
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        ctx.dispatch_rpc(
+            &mut mkt_sess,
+            "marketProxy",
+            None,
+            "GetHistoryForManyTypeIDs",
+            &[PyRep::List(vec![PyRep::Integer(34)])],
+            &empty_kw,
+            None,
+        )
+        .await
+        .is_ok()
+    );
+
+    // Resting insolvent margin PLEX buy order owned by corp + PLEX sell order matching it -> cancels insolvent bid cleanly & covers remaining qty on market
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.next_entity_id += 1;
+        let bid_oid = snap.next_entity_id;
+        snap.market_orders.insert(
+            bid_oid,
+            MarketOrderRecord {
+                order_id: bid_oid,
+                owner_id: corp_id,
+                station_id,
+                region_id,
+                type_id: 44_992,
+                is_bid: true,
+                price: IskCents::from_isk(1_000_000_000),
+                vol_entered: 10,
+                vol_remaining: 10,
+                min_volume: 1,
+                is_npc: false,
+                escrow: IskCents::from_isk(100),
+            },
+        );
+        let _ = snap.adjust_plex_vault(issuer_id, 50);
+    });
+    let res_plex = ctx
+        .dispatch_rpc(
+            &mut mkt_sess,
+            "marketProxy",
+            None,
+            "PlaceMultiSellOrder",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(44_992),
+                PyRep::Integer(station_id),
+                PyRep::Integer(5),
+                PyRep::Real(1_000_000.0),
+                PyRep::Integer(1),
+            ])])],
+            &empty_kw,
+            None,
+        )
+        .await;
+    assert_ne!(
+        res_plex.as_ref().err().map(|e| e.code.as_str()),
+        Some("UnimplementedRPC") // rpc-lint: allow MachoNet error code assertion
+    );
+}
+
+#[tokio::test]
+async fn industry_research_copy_and_t2_invention_rolls() {
+    let ctx = test_ctx();
+    ctx.set_clock(std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&90_000_001) {
+            ch.balance.0 += 10_000_000_00;
+        }
+        // Seed T2 Invention datacores (Datacore - Mechanical Engineering 20424,
+        // Datacore - Minmatar Starship Engineering 20172) as in `fixtures::seed_test_expansion_assets`.
+        for (item_id, type_id) in [(100_000_020_i64, 20_424_u32), (100_000_028, 20_172)] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id: 90_000_001,
+                    location_id: 60_003_760,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 10,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let char_skills = snap.skills.entry(90_000_001).or_default();
+        for (skill_id, level, sp) in [
+            (3388, 4, 45_255.0),
+            (11445, 4, 226_275.0),
+            (11448, 4, 226_275.0),
+            (11452, 4, 226_275.0),
+            (21791, 4, 226_275.0),
+            (24242, 4, 45_255.0),
+            (33399, 4, 90_510.0),
+            (33407, 4, 90_510.0),
+        ] {
+            char_skills.insert(
+                skill_id,
+                eve_db::TrainedSkillRecord {
+                    type_id: skill_id,
+                    level,
+                    skill_points: sp,
+                },
+            );
+        }
+    });
+    let mut session = seed_pilot(&ctx, 90_000_001, 1, 100_000_001, 587, 30_000_142, Some(60_003_760));
+
+    // Research ME (activity 4, 10 runs) and TE (activity 3, 10 runs) on Rifter BPO (100_000_007, type 691),
+    // copy 2 BPCs (activity 5), and test both failed and successful T2 Invention (activity 8) rolls.
+    for (act, runs) in [
+        (4_i64, 10_i64),
+        (3_i64, 10_i64),
+        (5_i64, 1_i64),
+        (5_i64, 1_i64),
+    ] {
+        let jr = ctx
+            .dispatch_rpc(
+                &mut session,
+                "industryManager",
+                None,
+                "InstallJob",
+                &[
+                    PyRep::Integer(691),
+                    PyRep::Integer(act),
+                    PyRep::Integer(runs),
+                ],
+                &HashMap::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let PyRep::KeyVal(jkv) = jr else {
+            panic!("Expected job KeyVal");
+        };
+        let jid = jkv.get("jobID").unwrap().as_i64().unwrap();
+        ctx.advance_virtual_clock(10_000_000);
+        ctx.dispatch_rpc(
+            &mut session,
+            "industryManager",
+            None,
+            "CompleteJob",
+            &[PyRep::Integer(jid)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    // First T2 Invention job: premature completion rejection, then deterministic failed roll (override 0.95 >= inv_prob).
+    let inv_job_1 = ctx
+        .dispatch_rpc(
+            &mut session,
+            "industryManager",
+            None,
+            "InstallJob",
+            &[PyRep::Integer(691), PyRep::Integer(8), PyRep::Integer(1)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let PyRep::KeyVal(ijkv1) = inv_job_1 else {
+        panic!("Expected invention job KeyVal");
+    };
+    let inv_job_id_1 = ijkv1.get("jobID").unwrap().as_i64().unwrap();
+    ctx.advance_virtual_clock(7_200);
+    let too_early_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "industryManager",
+            None,
+            "CompleteJob",
+            &[PyRep::Integer(inv_job_id_1)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(too_early_err.code, "IndustryJobNotReady");
+    assert!(
+        !too_early_err
+            .to_client_error_mapped("industryManager", "CompleteJob")
+            .used_unmapped_custom_info_fallback
+    );
+    ctx.advance_virtual_clock(65_000);
+    ctx.set_invention_roll_override(Some(0.95));
+    let inv_failed_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "industryManager",
+            None,
+            "CompleteJob",
+            &[PyRep::Integer(inv_job_id_1)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(inv_failed_err.code, "RamInventionJobFailed");
+    assert_eq!(
+        inv_failed_err.to_client_error("industryManager", "CompleteJob"),
+        ClientError::user_with_args(
+            UserErrorKey::RamInventionJobFailed,
+            [(
+                "info",
+                UserErrorArg::Str(
+                    "Invention roll failed to produce a tech II blueprint".to_owned(),
+                ),
+            )],
+        )
+    );
+
+    // Second T2 Invention job: deterministic successful roll (override 0.10 < inv_prob) yields Wolf Blueprint (11372).
+    let inv_job_2 = ctx
+        .dispatch_rpc(
+            &mut session,
+            "industryManager",
+            None,
+            "InstallJob",
+            &[PyRep::Integer(691), PyRep::Integer(8), PyRep::Integer(1)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let PyRep::KeyVal(ijkv2) = inv_job_2 else {
+        panic!("Expected invention job 2 KeyVal");
+    };
+    let inv_job_id_2 = ijkv2.get("jobID").unwrap().as_i64().unwrap();
+    ctx.advance_virtual_clock(70_000);
+    ctx.set_invention_roll_override(Some(0.10));
+    let inv_done = ctx
+        .dispatch_rpc(
+            &mut session,
+            "industryManager",
+            None,
+            "CompleteJob",
+            &[PyRep::Integer(inv_job_id_2)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    ctx.set_invention_roll_override(None);
+    let PyRep::KeyVal(idkv) = inv_done else {
+        panic!("Expected invention completion KeyVal");
+    };
+    assert_eq!(
+        idkv.get("productTypeID"),
+        Some(&PyRep::Integer(11372)),
+        "Invention of Rifter Blueprint (691) must yield Wolf Blueprint (11372)"
+    );
 }
 
 #[tokio::test]

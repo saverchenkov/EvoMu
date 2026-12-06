@@ -1319,11 +1319,6 @@ async fn issue_818_target_lost_notifications_in_step_manual_and_try_step_full_ti
     assert!(rx.try_recv().is_ok());
 }
 
-#[test]
-fn compute_required_hypercores_boundaries() {
-    // Wait: test logic relocated to `eve-server-economy` (`economy_router_dispatch_tests.rs`).
-}
-
 #[tokio::test]
 async fn reprocess_ship_ore_hold_flag_resolution() {
     use crate::services::space_entity_mining::handle as handle_mining;

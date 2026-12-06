@@ -13,7 +13,6 @@ eve-machonet = { path = "../eve-machonet" }
 eve-proto = { path = "../eve-proto" }
 eve-dogma = { path = "../eve-dogma" }
 eve-destiny = { path = "../eve-destiny" }
-eve-quasar-grpc = { path = "../eve-quasar-grpc" }
 eve-testkit = { path = "../eve-testkit", optional = true }
 getrandom.workspace = true
 glam.workspace = true

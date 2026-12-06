@@ -449,7 +449,6 @@ dependencies = [
  "eve-dogma",
  "eve-machonet",
  "eve-proto",
- "eve-quasar-grpc",
  "eve-sde",
  "eve-server",
  "eve-testkit",
