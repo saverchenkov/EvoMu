@@ -1164,27 +1164,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                 exec_ctx.ballpark.balls.get(&ship_id).map(|b| &b.mode),
                 Some(eve_destiny::MovementMode::Warp { .. })
             );
-            let ff_in_flight = exec_ctx
-                .post_unlock_in_flight_actor
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
-                || !exec_ctx.post_unlock_ops.is_empty();
-            super::fast_forward_clock_in_actor_collecting(
-                exec_ctx.solar_system_id,
-                exec_ctx.ballpark,
-                ship_id,
-                secs,
-                &mut exec_ctx.actor_st.sim_elapsed_secs,
-                &exec_ctx.actor_st.db_opt,
-                &mut exec_ctx.actor_st.ball_space_entry_epochs,
-                exec_ctx.ball_positions_actor,
-                exec_ctx.scrambled_balls_actor,
-                exec_ctx.event_tx_actor,
-                Some(exec_ctx.broadcast_seq_gate_actor),
-                &mut exec_ctx.actor_st.warp_state,
-                ff_in_flight,
-                exec_ctx.post_unlock_ops,
-            );
+            super::fast_forward_clock_in_exec_ctx(exec_ctx, ship_id, secs);
             sync_all_protection_registry_in_actor(exec_ctx.ballpark, exec_ctx.actor_st);
             exec_ctx.sim_elapsed_secs_bits_actor.store(
                 exec_ctx.actor_st.sim_elapsed_secs.to_bits(),

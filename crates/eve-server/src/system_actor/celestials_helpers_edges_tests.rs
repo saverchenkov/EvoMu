@@ -1120,5 +1120,313 @@ fn apply_pending_post_warp_actions_preserves_grid_transition_removals_and_drops_
     );
 }
 
+#[test]
+fn fast_forward_clock_steps_stationary_target_locks_and_emits_lock_hooks() {
+    use crate::system_actor::post_unlock::{DeferredTargetLockHookOp, PostUnlockIntent, PostUnlockOps};
+    use crate::system_actor::types::ActorWarpState;
+    use eve_destiny::{SlimItemMeta, TargetLock};
+
+    let sys_id = 30_000_142u32;
+    let ship_id = 1_001i64;
+    let rock_id = 2_001i64;
+    let char_id = 90_000_001i64;
+
+    // 1. Stationary idle ship without invuln, locks, or active work still fast-paths O(1) recharge.
+    let mut bp_idle = Ballpark::new(sys_id);
+    let mut cs_idle = CombatState::default();
+    cs_idle.shield_hp = 100.0;
+    cs_idle.capacitor = 100.0;
+    bp_idle.add_ball(make_ship_ball(ship_id, DVec3::ZERO, MovementMode::Stop));
+    bp_idle.combat_states.insert(ship_id, cs_idle);
+    let ball_positions = Arc::new(BallPositionSyncCache::new_standalone());
+    let scrambled = Arc::new(eve_db::lock_rank::RankedRwLock::new(HashSet::new()));
+    let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(16);
+    let mut sim_elapsed_idle = 0.0;
+    let mut warp_state = ActorWarpState::default();
+    let mut post_unlock_idle = PostUnlockOps::default();
+    fast_forward_clock_in_actor_collecting(
+        sys_id,
+        &mut bp_idle,
+        ship_id,
+        60,
+        &mut sim_elapsed_idle,
+        &None,
+        &HashMap::new(),
+        &ball_positions,
+        &scrambled,
+        &event_tx,
+        None,
+        &mut warp_state,
+        false,
+        &mut post_unlock_idle,
+    );
+    assert_eq!(sim_elapsed_idle, 0.0, "idle stationary ship must not step simulation");
+    assert!(event_rx.try_recv().is_err(), "idle stationary ship must not emit TickBroadcast");
+    assert!(bp_idle.combat_states[&ship_id].shield_hp > 100.0);
+
+    // 2. Stationary non-invulnerable ship with a pending target lock MUST step ballpark (#1762)
+    // and push PostUnlockIntent::TargetLockHook (#1781), then recharge remaining unstepped secs.
+    let mut bp_stat = Ballpark::new(sys_id);
+    let mut cs_stat = CombatState::default();
+    cs_stat.shield_hp = 100.0;
+    cs_stat.capacitor = 100.0;
+    assert!(!cs_stat.is_invulnerable());
+    bp_stat.add_ball(make_ship_ball(ship_id, DVec3::ZERO, MovementMode::Stop));
+    bp_stat.combat_states.insert(ship_id, cs_stat);
+    bp_stat.add_ball(make_ship_ball(rock_id, DVec3::new(3_000.0, 0.0, 0.0), MovementMode::Stop));
+    bp_stat.combat_states.insert(rock_id, CombatState::default());
+    bp_stat.ball_slim_meta.insert(
+        ship_id,
+        SlimItemMeta {
+            char_id: Some(char_id),
+            ..Default::default()
+        },
+    );
+    let _ = bp_stat.add_target_lock(
+        ship_id,
+        TargetLock {
+            target_id: rock_id,
+            lock_time_ms: 2_500.0,
+            remaining_lock_ms: 2_500.0,
+            locked: false,
+            max_range_m: Some(50_000.0),
+        },
+    );
+    let mut sim_elapsed_stat = 0.0;
+    let mut post_unlock_stat = PostUnlockOps::default();
+    let initial_tick = bp_stat.current_tick;
+    fast_forward_clock_in_actor_collecting(
+        sys_id,
+        &mut bp_stat,
+        ship_id,
+        6,
+        &mut sim_elapsed_stat,
+        &None,
+        &HashMap::new(),
+        &ball_positions,
+        &scrambled,
+        &event_tx,
+        None,
+        &mut warp_state,
+        false,
+        &mut post_unlock_stat,
+    );
+    assert_eq!(sim_elapsed_stat, 3.0, "2.5s lock should step 3s and stop once lock completes");
+    assert_eq!(bp_stat.current_tick, initial_tick, "fast_forward must preserve initial tick stamp");
+    let locks_stat = bp_stat.get_target_locks(ship_id);
+    assert_eq!(locks_stat.len(), 1);
+    assert!(locks_stat[0].locked, "stationary target lock must finish during fast_forward (#1762)");
+    assert_eq!(locks_stat[0].remaining_lock_ms, 0.0);
+    assert!(
+        post_unlock_stat.intents.iter().any(|intent| matches!(
+            intent,
+            PostUnlockIntent::TargetLockHook(DeferredTargetLockHookOp {
+                char_id: c,
+                target_id: t,
+            }) if *c == char_id && *t == rock_id
+        )),
+        "stationary lock completion must queue TargetLockHook (#1781): {:?}",
+        post_unlock_stat.intents
+    );
+    assert!(bp_stat.combat_states[&ship_id].shield_hp > 100.0);
+    let _ = event_rx.try_recv().expect("stationary stepped fast_forward emits TickBroadcast");
+
+    // 3. Moving ship completing a target lock inside fast_forward must also queue TargetLockHook (#1781).
+    let mut bp_mov = Ballpark::new(sys_id);
+    bp_mov.add_ball(make_ship_ball(
+        ship_id,
+        DVec3::ZERO,
+        MovementMode::Follow {
+            target_id: rock_id,
+            range: 1_000.0,
+        },
+    ));
+    bp_mov.combat_states.insert(ship_id, CombatState::default());
+    bp_mov.add_ball(make_ship_ball(rock_id, DVec3::new(5_000.0, 0.0, 0.0), MovementMode::Stop));
+    bp_mov.combat_states.insert(rock_id, CombatState::default());
+    bp_mov.ball_slim_meta.insert(
+        ship_id,
+        SlimItemMeta {
+            char_id: Some(char_id),
+            ..Default::default()
+        },
+    );
+    let _ = bp_mov.add_target_lock(
+        ship_id,
+        TargetLock {
+            target_id: rock_id,
+            lock_time_ms: 2_500.0,
+            remaining_lock_ms: 2_500.0,
+            locked: false,
+            max_range_m: Some(50_000.0),
+        },
+    );
+    let mut sim_elapsed_mov = 0.0;
+    let mut post_unlock_mov = PostUnlockOps::default();
+    fast_forward_clock_in_actor_collecting(
+        sys_id,
+        &mut bp_mov,
+        ship_id,
+        4,
+        &mut sim_elapsed_mov,
+        &None,
+        &HashMap::new(),
+        &ball_positions,
+        &scrambled,
+        &event_tx,
+        None,
+        &mut warp_state,
+        false,
+        &mut post_unlock_mov,
+    );
+    assert_eq!(sim_elapsed_mov, 4.0);
+    assert!(bp_mov.get_target_locks(ship_id)[0].locked);
+    assert!(
+        post_unlock_mov.intents.iter().any(|intent| matches!(
+            intent,
+            PostUnlockIntent::TargetLockHook(DeferredTargetLockHookOp {
+                char_id: c,
+                target_id: t,
+            }) if *c == char_id && *t == rock_id
+        )),
+        "moving lock completion inside fast_forward must queue TargetLockHook (#1781): {:?}",
+        post_unlock_mov.intents
+    );
+}
+
+#[tokio::test]
+async fn system_handle_fast_forward_clock_runs_target_lock_and_destruction_hooks() {
+    use crate::system_actor::types::ActiveModuleCycle;
+    use eve_destiny::{DamageVector, SlimItemMeta, TargetLock};
+    use std::sync::Mutex;
+
+    let sys_id = 30_000_142u32;
+    let reg = SystemRegistry::new();
+    let lock_calls: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let lock_calls_c = Arc::clone(&lock_calls);
+    reg.set_target_lock_completed_hook(Arc::new(move |cid, tid| {
+        lock_calls_c.lock().unwrap().push((cid, tid));
+    }));
+
+    let death_calls: Arc<Mutex<Vec<(u32, i64, Option<i64>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let death_calls_c = Arc::clone(&death_calls);
+    reg.set_npc_death_hook(Arc::new(move |sid, bid, killer| {
+        let calls = Arc::clone(&death_calls_c);
+        Box::pin(async move {
+            calls.lock().unwrap().push((sid, bid, killer));
+        })
+    }));
+
+    let step_hook_calls: Arc<Mutex<Vec<(u32, f64, Vec<(i64, Option<i64>)>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let step_hook_c = Arc::clone(&step_hook_calls);
+    reg.set_system_step_hook(Arc::new(move |sid, dt, destroyed| {
+        let calls = Arc::clone(&step_hook_c);
+        Box::pin(async move {
+            calls.lock().unwrap().push((sid, dt, destroyed));
+        })
+    }));
+
+    let handle = reg.get_or_spawn(sys_id);
+    let ship_id = 10_001i64;
+    let npc_id = 20_001i64;
+    let char_id = 90_000_001i64;
+
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(ship_id, DVec3::ZERO, MovementMode::Stop),
+        CombatState::default(),
+        SlimItemMeta {
+            char_id: Some(char_id),
+            ..Default::default()
+        },
+    );
+    let mut npc_cs = CombatState::default();
+    npc_cs.shield_hp = 0.0;
+    npc_cs.max_shield_hp = 100.0;
+    npc_cs.shield_resonance = [1.0; 4];
+    npc_cs.armor_hp = 0.0;
+    npc_cs.max_armor_hp = 100.0;
+    npc_cs.armor_resonance = [1.0; 4];
+    npc_cs.structure_hp = 100.0;
+    npc_cs.max_structure_hp = 100.0;
+    npc_cs.structure_resonance = [1.0; 4];
+    handle.try_spawn_ball_with_meta(
+        make_ship_ball(npc_id, DVec3::new(2_500.0, 0.0, 0.0), MovementMode::Stop),
+        npc_cs,
+        SlimItemMeta::default(),
+    );
+
+    // 1. Stationary non-invulnerable target lock completes and fires target_lock_completed_hook.
+    handle
+        .add_target_lock(
+            ship_id,
+            TargetLock {
+                target_id: npc_id,
+                lock_time_ms: 2_000.0,
+                remaining_lock_ms: 2_000.0,
+                locked: false,
+                max_range_m: Some(50_000.0),
+            },
+        )
+        .await
+        .expect("add_target_lock");
+    handle.fast_forward_clock(ship_id, 5).await.expect("ff lock");
+    let locks = handle.get_target_locks(ship_id).await.expect("get_target_locks");
+    assert_eq!(locks.len(), 1);
+    assert!(locks[0].locked, "SystemHandle::fast_forward_clock must finish stationary lock");
+    assert_eq!(
+        *lock_calls.lock().unwrap(),
+        vec![(char_id, npc_id)],
+        "TargetLockHook must fire before fast_forward_clock resolves (#1781)"
+    );
+
+    // 2. Active auto-repeating turret cycle advances across fast_forward_clock, destroys target,
+    // and commits npc_death_hook + system_step_hook before fast_forward_clock returns (#1762).
+    handle
+        .add_module_cycle(ActiveModuleCycle {
+            ship_id,
+            owner_char_id: Some(char_id),
+            module_id: 50_001,
+            target_id: Some(npc_id),
+            duration_s: 2.0,
+            elapsed_s: 0.0,
+            repeat: 1,
+            damage_vector: DamageVector {
+                em: 0.0,
+                thermal: 0.0,
+                kinetic: 60.0,
+                explosive: 0.0,
+            },
+            effect_name: "projectileFired".to_string(),
+            max_effective_range_m: Some(25_000.0),
+            ..ActiveModuleCycle::default()
+        })
+        .await
+        .expect("add_module_cycle");
+
+    handle.fast_forward_clock(ship_id, 6).await.expect("ff combat cycles");
+    assert!(
+        handle.get_ball_snapshot(npc_id).await.unwrap().is_none(),
+        "auto-repeat turret cycles (2x 60 kinetic > 100 hull in 4s) must destroy NPC during fast_forward_clock (#1762)"
+    );
+    assert!(
+        handle.get_target_locks(ship_id).await.unwrap().is_empty(),
+        "destroying target must clean up attacker target locks"
+    );
+    assert_eq!(
+        *death_calls.lock().unwrap(),
+        vec![(sys_id, npc_id, Some(char_id))],
+        "npc_death_hook must fire during fast_forward_clock destruction"
+    );
+    let step_calls = step_hook_calls.lock().unwrap();
+    assert!(
+        step_calls
+            .iter()
+            .any(|(s, dt, d)| *s == sys_id && *dt > 0.0 && d.contains(&(npc_id, Some(char_id)))),
+        "system_step_hook must receive destroyed ball batch during fast_forward_clock: {step_calls:?}"
+    );
+}
+
+
 
 

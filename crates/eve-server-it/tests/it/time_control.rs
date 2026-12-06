@@ -924,3 +924,509 @@ async fn test_machonet_get_time_sqlite_restart_preserves_clock_offset_without_wa
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+async fn setup_gm_in_space_harness<'a>(
+    ctx: &'a Arc<ServerContext>,
+    client_id: u64,
+) -> (
+    eve_testkit::client_harness::ClientHarness<ServerWireTransport<'a>>,
+    u64,
+    u32,
+) {
+    use eve_db::{InventoryFlag, InventoryItemRecord};
+    use eve_machonet::service_roles::ROLE_GM_MASK;
+    use eve_testkit::client_harness::ContractValidationMode;
+
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let gun_id = 100_000_005_i64;
+    ctx.seed_demo_world_fixtures();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(acc) = snap.accounts.get_mut("demo") {
+            acc.role |= ROLE_GM_MASK;
+        }
+        snap.items.retain(|_, it| {
+            !(it.location_id == ship_id && it.flag == InventoryFlag::HiSlot0 && !it.singleton)
+        });
+        snap.next_entity_id += 1;
+        let ammo_id = snap.next_entity_id;
+        snap.items.insert(
+            ammo_id,
+            InventoryItemRecord {
+                item_id: ammo_id,
+                type_id: 21_924,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 120,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(gun_id, true);
+        for sk in [3300_u32, 3301_u32, 12_201_u32] {
+            snap.skills.entry(char_id).or_default().insert(
+                sk,
+                eve_db::TrainedSkillRecord {
+                    type_id: sk,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+        snap.combat_crimewatch_state.pending_bounty_ticks.clear();
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+
+    let kw = HashMap::new();
+    let mut harness =
+        new_wire_harness(ctx, client_id).with_mode(ContractValidationMode::Ratcheted);
+    harness
+        .call_ok(
+            "authentication",
+            None,
+            "Login",
+            &[
+                PyRep::String("demo".into()),
+                PyRep::String("demo-secret".into()),
+            ],
+            &kw,
+        )
+        .await;
+    harness
+        .call_ok(
+            "charUnboundMgr",
+            None,
+            "SelectCharacterID",
+            &[PyRep::Integer(char_id)],
+            &kw,
+        )
+        .await;
+    harness
+        .call_ok("stationSvc", None, "Undock", &[], &kw)
+        .await;
+    let dogma_bind = harness
+        .call_ok(
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(ship_id), PyRep::None],
+            &kw,
+        )
+        .await;
+    let dogma_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&dogma_bind)
+        .expect("dogmaIM bound id");
+    let sys_id = ctx.db.with_snapshot(|s| s.characters[&char_id].solar_system_id);
+    (harness, dogma_bid, sys_id)
+}
+
+#[tokio::test]
+async fn test_advance_clock_completes_stationary_and_moving_locks_with_on_target_multievent() {
+    use eve_destiny::{Ball, CombatState, DVec3, MovementMode};
+
+    let ctx = Arc::new(
+        ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()),
+    );
+    pin_clock(&ctx);
+    let kw = HashMap::new();
+    let (mut harness, dogma_bid, sys_id) =
+        setup_gm_in_space_harness(&ctx, 98_101).await;
+
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let gun_id = 100_000_005_i64;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let (_, ship_ball) = sys
+        .get_ball_snapshot(ship_id)
+        .await
+        .expect("get_ball_snapshot")
+        .expect("ship ball");
+
+    let rock_target_id = 991_000_001_i64;
+    let moving_target_id = 991_000_002_i64;
+    for tid in [rock_target_id, moving_target_id] {
+        sys.spawn_ball_with_combat(
+            Ball {
+                id: tid,
+                type_id: 587,
+                position: ship_ball.position + DVec3::new(3_500.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 3.2,
+                mass: 1_350_000.0,
+                radius: 35.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .expect("spawn target");
+    }
+
+    // Ensure ship is explicitly stationary (MovementMode::Stop) and non-invulnerable (#1762).
+    sys.set_movement_mode(ship_id, MovementMode::Stop)
+        .await
+        .expect("stop ship");
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let _ = harness.drain_notifications();
+
+    // 1. AddTarget breaks invulnerability and queues lock; verify !is_invulnerable & !locked before AdvanceClock.
+    harness
+        .call_ok(
+            "dogmaIM",
+            Some(dogma_bid),
+            "AddTarget",
+            &[PyRep::Integer(rock_target_id)],
+            &kw,
+        )
+        .await;
+    let cs_before = sys.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        !cs_before.is_invulnerable(),
+        "AddTarget must break invulnerability before AdvanceClock reproduces #1762"
+    );
+    let locks_before = sys.get_target_locks(ship_id).await.unwrap();
+    assert_eq!(locks_before.len(), 1);
+    assert!(!locks_before[0].locked);
+
+    harness
+        .call_ok(
+            "timeControl",
+            None,
+            "AdvanceClock",
+            &[PyRep::Integer(6)],
+            &kw,
+        )
+        .await;
+
+    let locks_after = sys.get_target_locks(ship_id).await.unwrap();
+    assert_eq!(locks_after.len(), 1);
+    assert!(
+        locks_after[0].locked,
+        "stationary non-invulnerable target lock must complete during AdvanceClock (#1762)"
+    );
+    let mut notes: Vec<(String, Vec<PyRep>)> = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .map(|n| (n.event, n.args))
+        .collect();
+    notes.extend(harness.drain_notifications());
+    let expected_stat_add = vec![PyRep::List(vec![PyRep::Tuple(vec![
+        PyRep::Tuple(vec![
+            PyRep::String("OnTarget".into()),
+            PyRep::String("add".into()),
+            PyRep::Integer(rock_target_id),
+            PyRep::String(String::new()),
+        ]),
+        PyRep::Integer(0),
+    ])])];
+    assert!(
+        notes
+            .iter()
+            .any(|(n, args)| n == "OnMultiEvent" && args == &expected_stat_add),
+        "stationary AdvanceClock lock completion must emit OnMultiEvent OnTarget add (#1781), got: {notes:?}"
+    );
+
+    // Module activation on the newly locked target must succeed immediately (no TargetNotLocked).
+    harness
+        .call_ok(
+            "dogmaIM",
+            Some(dogma_bid),
+            "Activate",
+            &[
+                PyRep::Integer(gun_id),
+                PyRep::String("projectileFired".into()),
+                PyRep::Integer(rock_target_id),
+                PyRep::Integer(1),
+            ],
+            &kw,
+        )
+        .await;
+    harness
+        .call_ok(
+            "dogmaIM",
+            Some(dogma_bid),
+            "Deactivate",
+            &[PyRep::Integer(gun_id)],
+            &kw,
+        )
+        .await;
+    harness
+        .call_ok(
+            "dogmaIM",
+            Some(dogma_bid),
+            "RemoveTarget",
+            &[PyRep::Integer(rock_target_id)],
+            &kw,
+        )
+        .await;
+
+    // 2. Moving ship (MovementMode::Follow) completing lock inside AdvanceClock (#1781 diag_ff_4s).
+    sys.set_movement_mode(
+        ship_id,
+        MovementMode::Follow {
+            target_id: moving_target_id,
+            range: 1_000.0,
+        },
+    )
+    .await
+    .expect("Follow moving_target_id");
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let _ = harness.drain_notifications();
+    harness
+        .call_ok(
+            "dogmaIM",
+            Some(dogma_bid),
+            "AddTarget",
+            &[PyRep::Integer(moving_target_id)],
+            &kw,
+        )
+        .await;
+    harness
+        .call_ok(
+            "timeControl",
+            None,
+            "AdvanceClock",
+            &[PyRep::Integer(5)],
+            &kw,
+        )
+        .await;
+
+    let locks_mov = sys.get_target_locks(ship_id).await.unwrap();
+    assert_eq!(locks_mov.len(), 1);
+    assert!(
+        locks_mov[0].locked,
+        "moving target lock must complete inside AdvanceClock"
+    );
+    let mut mov_notes: Vec<(String, Vec<PyRep>)> = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .map(|n| (n.event, n.args))
+        .collect();
+    mov_notes.extend(harness.drain_notifications());
+    let expected_mov_add = vec![PyRep::List(vec![PyRep::Tuple(vec![
+        PyRep::Tuple(vec![
+            PyRep::String("OnTarget".into()),
+            PyRep::String("add".into()),
+            PyRep::Integer(moving_target_id),
+            PyRep::String(String::new()),
+        ]),
+        PyRep::Integer(0),
+    ])])];
+    assert!(
+        mov_notes
+            .iter()
+            .any(|(n, args)| n == "OnMultiEvent" && args == &expected_mov_add),
+        "moving AdvanceClock lock completion must emit OnMultiEvent OnTarget add (#1781), got: {mov_notes:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_advance_clock_steps_stationary_auto_repeat_turrets_to_kill_wreck_and_bounty() {
+    use eve_destiny::{Ball, DamageVector, DVec3, MovementMode};
+    use eve_server::combat::npc_ai::npc_test_helpers::with_or_insert_npc_spawn_manager;
+    use eve_server::combat::npc_ai::{NpcAiState, NpcCombatEntity};
+
+    let ctx = Arc::new(
+        ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()),
+    );
+    pin_clock(&ctx);
+    let kw = HashMap::new();
+    let (mut harness, dogma_bid, sys_id) =
+        setup_gm_in_space_harness(&ctx, 98_102).await;
+
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let t1_id = 100_000_005_i64; // Seeded 200mm AutoCannon II in HiSlot0
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    sys_h
+        .set_movement_mode(ship_id, MovementMode::Stop)
+        .await
+        .unwrap();
+    let (_, ship_ball) = sys_h.get_ball_snapshot(ship_id).await.unwrap().unwrap();
+
+    // Spawn a real tracked Pithi Invader (16997) belt rat in NpcSpawnManager (#1762 Comment 1 repro).
+    let npc_type_id = ctx
+        .sde
+        .types
+        .get(&16_997)
+        .map(|t| t.type_id)
+        .unwrap_or_else(|| {
+            ctx.sde
+                .types
+                .iter()
+                .find(|(_, t)| {
+                    t.category_id == 11 && ctx.sde.resolve_wreck_type_id(t.type_id, None).is_some()
+                })
+                .map(|(&tid, _)| tid)
+                .expect("at least one NPC entity type in SDE")
+        });
+    let npc_id = 992_000_001_i64;
+    let npc_pos = ship_ball.position + DVec3::new(1_200.0, 0.0, 0.0);
+    sys_h
+        .spawn_ball_with_combat(
+            Ball {
+                id: npc_id,
+                type_id: npc_type_id,
+                position: npc_pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 200.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            ctx.build_type_combat_state(npc_type_id),
+        )
+        .await
+        .expect("spawn tracked rat ball");
+    with_or_insert_npc_spawn_manager(&ctx, sys_id, |mgr| {
+        mgr.entities.insert(
+            npc_id,
+            NpcCombatEntity {
+                ball_id: npc_id,
+                type_id: npc_type_id,
+                faction_id: 500_010,
+                state: NpcAiState::Idle,
+                spawn_group_id: 0,
+                spawn_pos: npc_pos,
+                target_id: None,
+                bounty_isk: 12_500.0,
+                optimal_range: 5_000.0,
+                orbit_range: 3_000.0,
+                base_dps: 10.0,
+                damage_vector: DamageVector::default(),
+                last_attack_tick: 0,
+                has_shield_rep: false,
+                has_armor_rep: false,
+            },
+        );
+    });
+
+    let cs_npc_initial = sys_h.get_combat_state(npc_id).await.unwrap().unwrap();
+    let initial_hp =
+        cs_npc_initial.shield_hp + cs_npc_initial.armor_hp + cs_npc_initial.structure_hp;
+    assert!(
+        initial_hp > 150.0,
+        "expected rat HP > 150 for multi-cycle test, got {initial_hp}"
+    );
+
+    // Lock stationary rat via AddTarget + AdvanceClock(6)
+    harness
+        .call_ok(
+            "dogmaIM",
+            Some(dogma_bid),
+            "AddTarget",
+            &[PyRep::Integer(npc_id)],
+            &kw,
+        )
+        .await;
+    harness
+        .call_ok(
+            "timeControl",
+            None,
+            "AdvanceClock",
+            &[PyRep::Integer(6)],
+            &kw,
+        )
+        .await;
+    assert!(sys_h.get_target_locks(ship_id).await.unwrap()[0].locked);
+
+    let (km_before, wallet_before) = ctx
+        .db
+        .with_snapshot(|s| (s.killmails.len(), s.characters[&char_id].balance));
+    let items_before: std::collections::HashSet<i64> =
+        ctx.db.with_snapshot(|s| s.items.keys().copied().collect());
+
+    // Activate repeating turret: deals initial t=0 volley, leaving NPC alive for AdvanceClock cycles.
+    harness
+        .call_ok(
+            "dogmaIM",
+            Some(dogma_bid),
+            "Activate",
+            &[
+                PyRep::Integer(t1_id),
+                PyRep::String("projectileFired".into()),
+                PyRep::Integer(npc_id),
+                PyRep::Integer(1),
+            ],
+            &kw,
+        )
+        .await;
+    let cs_after_initial = sys_h
+        .get_combat_state(npc_id)
+        .await
+        .unwrap()
+        .expect("NPC must survive initial volley so auto-repeat cycles decide the kill");
+    let hp_after_initial =
+        cs_after_initial.shield_hp + cs_after_initial.armor_hp + cs_after_initial.structure_hp;
+    assert!(
+        hp_after_initial < initial_hp,
+        "initial turret activation shot should damage NPC ({hp_after_initial} < {initial_hp})"
+    );
+
+    // Advance clock solely via timeControl.AdvanceClock(6) — NO step_manual or world tick!
+    let mut destroyed = false;
+    for _ in 0..15 {
+        harness
+            .call_ok(
+                "timeControl",
+                None,
+                "AdvanceClock",
+                &[PyRep::Integer(6)],
+                &kw,
+            )
+            .await;
+        if sys_h.get_ball_snapshot(npc_id).await.unwrap().is_none() {
+            destroyed = true;
+            break;
+        }
+    }
+    assert!(
+        destroyed,
+        "stationary ship auto-repeat turret cycles must destroy NPC across AdvanceClock (#1762 Comment 1)"
+    );
+
+    let (km_after, pending_bounty, wallet_after, new_wrecks) = ctx.db.with_snapshot(|snap| {
+        let km_len = snap.killmails.len();
+        let pending_bounty = snap
+            .combat_crimewatch_state
+            .pending_bounty_ticks
+            .get(&(sys_id, char_id))
+            .copied()
+            .unwrap_or(0.0);
+        let wallet = snap.characters[&char_id].balance;
+        let wrecks: Vec<i64> = snap
+            .items
+            .iter()
+            .filter(|(id, it)| {
+                !items_before.contains(id)
+                    && it.location_id == i64::from(sys_id)
+                    && ctx
+                        .sde
+                        .types
+                        .get(&it.type_id)
+                        .is_some_and(|t| t.group_id == 186)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        (km_len, pending_bounty, wallet, wrecks)
+    });
+    assert_eq!(
+        km_after,
+        km_before + 1,
+        "NPC death inside AdvanceClock must produce a killmail (#1762 Comment 1)"
+    );
+    assert!(
+        !new_wrecks.is_empty(),
+        "NPC death inside AdvanceClock must spawn a wreck (#1762 Comment 1)"
+    );
+    assert!(
+        pending_bounty > 0.0 || wallet_after > wallet_before,
+        "NPC death inside AdvanceClock must credit or accrue bounty (pending={pending_bounty}, wallet={wallet_after:?} vs {wallet_before:?})"
+    );
+}
+

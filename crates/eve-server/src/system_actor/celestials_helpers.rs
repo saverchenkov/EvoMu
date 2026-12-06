@@ -1449,90 +1449,120 @@ pub(crate) fn fast_forward_clock_in_actor_with_epochs_and_seq(
     }
 }
 
+fn ballpark_fast_forward_flags(ballpark: &Ballpark, ship_id: BallId) -> (bool, bool, bool) {
+    let is_moving = ballpark
+        .balls
+        .get(&ship_id)
+        .is_some_and(|b| !matches!(b.mode, eve_destiny::MovementMode::Stop));
+    let is_invuln = ballpark
+        .combat_states
+        .get(&ship_id)
+        .is_some_and(|cs| cs.is_invulnerable());
+    let has_pending_locks = ballpark
+        .target_locks
+        .values()
+        .flatten()
+        .any(|l| !l.locked);
+    let has_moving_lock_participant = ballpark.target_locks.iter().any(|(&src, locks)| {
+        let src_moving = ballpark
+            .balls
+            .get(&src)
+            .is_some_and(|b| !matches!(b.mode, eve_destiny::MovementMode::Stop));
+        locks.iter().any(|l| {
+            (src == ship_id || l.target_id == ship_id)
+                && (src_moving
+                    || ballpark
+                        .balls
+                        .get(&l.target_id)
+                        .is_some_and(|b| !matches!(b.mode, eve_destiny::MovementMode::Stop)))
+        })
+    });
+    let has_timed_combat_timers = ballpark.combat_states.iter().any(|(&bid, cs)| {
+        !ballpark.is_static_ball(bid)
+            && (cs.ecm_jammed_remaining_s > 0.0
+                || cs.cloak_stabilization_remaining_s > 0.0
+                || cs.decloak_targeting_delay_remaining_s > 0.0
+                || cs.mjfg_spool_remaining_s > 0.0
+                || cs.lance_disrupted_remaining_s > 0.0
+                || cs.active_breacher_dot.is_some())
+    });
+    (
+        is_moving,
+        is_invuln,
+        has_pending_locks || has_moving_lock_participant || has_timed_combat_timers,
+    )
+}
+
+fn actor_has_cycle_or_combat_step_work(actor_st: &crate::system_actor::SystemActorState) -> bool {
+    !actor_st.active_module_cycles.is_empty()
+        || !actor_st.active_guided_missiles.is_empty()
+        || !actor_st.pending_missile_launches.is_empty()
+        || !actor_st.pending_anchoring_disruptors.is_empty()
+        || !actor_st.active_nanite_repairs.is_empty()
+        || !actor_st.module_reload_sim_remaining.is_empty()
+        || !actor_st.tactical.active_wubble_debuffs.is_empty()
+        || !actor_st.tactical.active_interdiction_probes.is_empty()
+}
+
+fn actor_has_fast_forward_work(actor_st: &crate::system_actor::SystemActorState) -> bool {
+    actor_has_cycle_or_combat_step_work(actor_st)
+        || !actor_st.external_active_modules.is_empty()
+        || !actor_st.mining_cycles.is_empty()
+        || !actor_st.active_drone_miners.is_empty()
+        || actor_st
+            .active_drones_in_space
+            .values()
+            .any(|d| d.ball_id > 0 && !d.is_abandoned && (d.activity_state != 0 || d.target_id.is_some()))
+}
+
+fn should_break_fast_forward_loop(
+    ballpark: &Ballpark,
+    ship_id: BallId,
+    started_moving: bool,
+    saw_warp: &mut bool,
+    warp_exited: bool,
+    has_actor_work: bool,
+) -> bool {
+    let mode_now = ballpark.balls.get(&ship_id).map(|b| &b.mode);
+    if matches!(mode_now, Some(eve_destiny::MovementMode::Warp { .. })) {
+        *saw_warp = true;
+    }
+    if mode_now.is_none()
+        || warp_exited
+        || (*saw_warp && !matches!(mode_now, Some(eve_destiny::MovementMode::Warp { .. })))
+    {
+        return true;
+    }
+    let (still_moving, still_invuln, still_bp_work) =
+        ballpark_fast_forward_flags(ballpark, ship_id);
+    if started_moving && !still_moving && !still_bp_work && !has_actor_work {
+        return true;
+    }
+    !still_moving && !still_invuln && !still_bp_work && !has_actor_work
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fast_forward_clock_in_actor_collecting(
+fn finalize_fast_forward_collecting(
     solar_system_id: SolarSystemId,
     ballpark: &mut Ballpark,
     ship_id: BallId,
-    secs: u64,
-    sim_elapsed_secs: &mut f64,
+    is_moving: bool,
+    sim_steps: u64,
+    unstepped_secs: u64,
+    initial_tick: u64,
+    mut all_events: Vec<eve_destiny::DestinyEvent>,
     db_opt: &Option<Arc<eve_db::WorldRepository>>,
     ball_space_entry_epochs: &HashMap<BallId, u64>,
     ball_positions_actor: &Arc<BallPositionSyncCache>,
     scrambled_balls_actor: &Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
     event_tx_actor: &tokio::sync::broadcast::Sender<crate::system_actor::TickBroadcast>,
     broadcast_seq_gate: Option<&std::sync::Mutex<u64>>,
-    warp_state: &mut crate::system_actor::types::ActorWarpState,
-    has_in_flight: bool,
+    fx_stamps_opt: Option<(
+        &std::sync::atomic::AtomicU64,
+        &std::sync::atomic::AtomicU64,
+    )>,
     post_unlock: &mut post_unlock::PostUnlockOps,
 ) {
-    let Some(ball0) = ballpark.balls.get(&ship_id) else {
-        return;
-    };
-    let mut saw_warp = matches!(ball0.mode, eve_destiny::MovementMode::Warp { .. });
-    let is_moving = !matches!(ball0.mode, eve_destiny::MovementMode::Stop);
-    let was_invuln = ballpark
-        .combat_states
-        .get(&ship_id)
-        .is_some_and(|cs| cs.is_invulnerable());
-    if !is_moving && !was_invuln {
-        recharge_ship_combat_state_on_fast_forward_collecting(
-            solar_system_id,
-            ballpark,
-            ship_id,
-            secs,
-            post_unlock,
-        );
-        return;
-    }
-    let max_sim = if is_moving {
-        secs.min(300)
-    } else {
-        secs.min(65)
-    };
-    let initial_tick = ballpark.current_tick;
-    let mut all_events = Vec::new();
-    let mut sim_steps: u64 = 0;
-    for _ in 0..max_sim {
-        *sim_elapsed_secs += 1.0;
-        sim_steps += 1;
-        let evs = ballpark.step(1.0);
-        collect_landed_warps_for_post_unlock_with_in_flight(
-            ballpark,
-            &evs,
-            db_opt,
-            ball_space_entry_epochs,
-            has_in_flight || !post_unlock.is_empty(),
-            post_unlock,
-        );
-        clear_landed_warp_tracking_from_events(ballpark, &evs, warp_state);
-        let warp_exited = evs.iter().any(|e| {
-            matches!(
-                e,
-                eve_destiny::DestinyEvent::OnDeactivatingWarp { ball_id } if *ball_id == ship_id
-            )
-        });
-        all_events.extend(evs);
-        let mode_now = ballpark.balls.get(&ship_id).map(|b| &b.mode);
-        if matches!(mode_now, Some(eve_destiny::MovementMode::Warp { .. })) {
-            saw_warp = true;
-        }
-        if warp_exited
-            || (saw_warp && !matches!(mode_now, Some(eve_destiny::MovementMode::Warp { .. })))
-            || (is_moving && matches!(mode_now, Some(eve_destiny::MovementMode::Stop) | None))
-        {
-            break;
-        }
-        if !is_moving
-            && ballpark
-                .combat_states
-                .get(&ship_id)
-                .is_none_or(|cs| !cs.is_invulnerable())
-        {
-            break;
-        }
-    }
-    let unstepped_secs = secs.saturating_sub(sim_steps);
     if unstepped_secs > 0 {
         recharge_ship_combat_state_on_fast_forward_collecting(
             solar_system_id,
@@ -1592,12 +1622,394 @@ pub(crate) fn fast_forward_clock_in_actor_collecting(
         );
     }
     crate::system_actor::sync_ball_positions(ballpark, ball_positions_actor, scrambled_balls_actor);
-    let broadcast = crate::system_actor::build_tick_broadcast(solar_system_id, ballpark, all_events);
+    let broadcast = if let Some((last_vis, last_fx)) = fx_stamps_opt {
+        let fx_floor = last_vis
+            .load(std::sync::atomic::Ordering::Acquire)
+            .max(last_fx.load(std::sync::atomic::Ordering::Acquire)) as u32;
+        crate::system_actor::belts::build_tick_broadcast_with_fx_floor(
+            solar_system_id,
+            ballpark,
+            all_events,
+            fx_floor,
+            Some(last_vis),
+            Some(last_fx),
+        )
+    } else {
+        crate::system_actor::build_tick_broadcast(solar_system_id, ballpark, all_events)
+    };
     if let Some(gate) = broadcast_seq_gate {
         crate::system_actor::send_tick_broadcast_sequenced_owned(event_tx_actor, gate, broadcast);
     } else {
         let _ = event_tx_actor.send(broadcast);
     }
+}
+
+/// Fast-forwards space simulation for `ship_id` inside the full actor execution context, stepping
+/// movement, target locks (emitting `TargetLockHook` / `OnMultiEvent` on completion), active module
+/// cycles, missiles, hazards, and destroyed-ball teardown (#1762, #1781).
+pub(in crate::system_actor) fn fast_forward_clock_in_exec_ctx(
+    exec_ctx: &mut ActorExecCtx<'_>,
+    ship_id: BallId,
+    secs: u64,
+) {
+    if !exec_ctx.ballpark.balls.contains_key(&ship_id) {
+        return;
+    }
+    let (is_moving, was_invuln, has_bp_work) =
+        ballpark_fast_forward_flags(exec_ctx.ballpark, ship_id);
+    let has_actor_work = actor_has_fast_forward_work(exec_ctx.actor_st);
+    if !is_moving && !was_invuln && !has_bp_work && !has_actor_work {
+        recharge_ship_combat_state_on_fast_forward_collecting(
+            exec_ctx.solar_system_id,
+            exec_ctx.ballpark,
+            ship_id,
+            secs,
+            exec_ctx.post_unlock_ops,
+        );
+        return;
+    }
+    let raw_tidi = f64::from_bits(
+        exec_ctx
+            .tidi_factor_bits_actor
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let tidi = if raw_tidi.is_finite() {
+        raw_tidi.clamp(0.10, 1.0)
+    } else {
+        1.0
+    };
+    if tidi < 0.999_999 {
+        exec_ctx.actor_st.has_tidi_history = true;
+    }
+    let dt_sim = tidi;
+    let max_sim = if is_moving || has_bp_work || has_actor_work {
+        secs.min(300)
+    } else {
+        secs.min(65)
+    };
+    let now_unix_f64 = exec_ctx
+        .actor_st
+        .db_opt
+        .as_ref()
+        .map(|db| db.clock().now_unix_secs() as f64)
+        .unwrap_or(0.0);
+    if !exec_ctx
+        .actor_st
+        .module_cooldowns
+        .reactivation_cooldowns
+        .is_empty()
+        && crate::system_actor::ewar_cooldowns::prune_expired_module_cooldowns_in_state(
+            &mut exec_ctx.actor_st.module_cooldowns,
+            exec_ctx.solar_system_id,
+            now_unix_f64,
+            exec_ctx.actor_st.sim_elapsed_secs,
+            tidi,
+            exec_ctx.actor_st.has_tidi_history,
+        )
+    {
+        exec_ctx.actor_st.module_cooldown_checkpoint_dirty = true;
+        exec_ctx.actor_st.module_cooldown_checkpoint_seq = exec_ctx
+            .actor_st
+            .module_cooldown_checkpoint_seq
+            .saturating_add(1);
+    }
+    crate::system_actor::belts::respawn_due_asteroids_collecting(
+        exec_ctx.ballpark,
+        &mut exec_ctx.actor_st.asteroids,
+        &exec_ctx.actor_st.asteroid_templates,
+        &exec_ctx.actor_st.sde_opt,
+        &exec_ctx.actor_st.db_opt,
+        exec_ctx.post_unlock_ops,
+    );
+    crate::system_actor::belts::sync_player_slim_items(exec_ctx.ballpark, &exec_ctx.actor_st.db_opt);
+    if let Some(db) = exec_ctx.actor_st.db_opt.as_ref() {
+        let now_unix = db.clock().now_unix_secs();
+        if now_unix > exec_ctx.ballpark.sim_unix_secs {
+            exec_ctx.ballpark.sim_unix_secs = now_unix;
+        }
+        let now_ms = crate::system_actor::machonet_wallclock_ms(
+            db.clock().as_ref(),
+            exec_ctx.unrebased_clock_offset_secs_actor,
+        );
+        if now_ms > 0 {
+            let _ = exec_ctx
+                .ballpark
+                .settle_stargate_activation_transitions(0.0, Some(now_ms));
+        }
+    }
+    let mut reservations_opt: Option<crate::system_actor::cycles_tackle::TickChargeReservations> =
+        None;
+    let initial_tick = exec_ctx.ballpark.current_tick;
+    let mut saw_warp = matches!(
+        exec_ctx.ballpark.balls.get(&ship_id).map(|b| &b.mode),
+        Some(eve_destiny::MovementMode::Warp { .. })
+    );
+    let mut all_events = Vec::new();
+    let mut sim_steps: u64 = 0;
+    for _ in 0..max_sim {
+        let has_in_flight = exec_ctx
+            .post_unlock_in_flight_actor
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+            || !exec_ctx.post_unlock_ops.is_empty();
+        exec_ctx.actor_st.sim_elapsed_secs += dt_sim;
+        sim_steps += 1;
+        let step_combat = actor_has_cycle_or_combat_step_work(exec_ctx.actor_st);
+        let pre_step = if step_combat {
+            Some((
+                cycles::snapshot_player_ship_capacitors(
+                    exec_ctx.ballpark,
+                    exec_ctx.actor_st.db_opt.as_ref(),
+                ),
+                crate::system_actor::missiles::snapshot_missile_positions(
+                    exec_ctx.ballpark,
+                    &exec_ctx.actor_st.active_guided_missiles,
+                ),
+            ))
+        } else {
+            None
+        };
+        let prev_tick = exec_ctx.ballpark.current_tick;
+        let mut evs = exec_ctx.ballpark.step(dt_sim);
+        let completed_sim_steps = exec_ctx.ballpark.current_tick.saturating_sub(prev_tick);
+        crate::system_actor::missiles::flush_pending_missile_deploy_fx(
+            exec_ctx.ballpark,
+            &mut exec_ctx.actor_st.pending_missile_deploy_fx,
+        );
+        collect_landed_warps_for_post_unlock_with_in_flight(
+            exec_ctx.ballpark,
+            &evs,
+            &exec_ctx.actor_st.db_opt,
+            &exec_ctx.actor_st.ball_space_entry_epochs,
+            has_in_flight,
+            exec_ctx.post_unlock_ops,
+        );
+        let post_warp_events = {
+            let mut pctx = protection::ActorProtectionMutCtx::from_exec_ctx(exec_ctx);
+            apply_pending_post_warp_actions_in_step(&mut pctx, &evs)
+        };
+        clear_landed_warp_tracking_from_events(
+            exec_ctx.ballpark,
+            &evs,
+            &mut exec_ctx.actor_st.warp_state,
+        );
+        evs.extend(post_warp_events);
+        let warp_exited = evs.iter().any(|e| {
+            matches!(
+                e,
+                eve_destiny::DestinyEvent::OnDeactivatingWarp { ball_id } if *ball_id == ship_id
+            )
+        });
+        let lock_hook_enabled = exec_ctx
+            .target_lock_completed_hook_actor
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let deact_guard = exec_ctx.deactivation_sink_hook.clone();
+        let _ = crate::system_actor::cycles_tackle::handle_step_target_lock_events_collecting(
+            exec_ctx.solar_system_id,
+            exec_ctx.ballpark,
+            Some(&mut exec_ctx.actor_st.active_module_cycles),
+            &exec_ctx.actor_st.base_scramble_strengths,
+            &exec_ctx.actor_st.base_core_strengths,
+            &exec_ctx.actor_st.db_opt,
+            exec_ctx
+                .actor_st
+                .pending_notifications_opt
+                .as_deref()
+                .map(|r| r as &dyn crate::system_actor::AnyRwLock<_>),
+            exec_ctx.actor_st.notify_tx_opt.as_ref(),
+            deact_guard.as_ref(),
+            lock_hook_enabled,
+            &evs,
+            exec_ctx.post_unlock_ops,
+        );
+        if let Some((pre_tick_caps, pre_missile_positions)) = pre_step {
+            let reservations = reservations_opt.get_or_insert_with(|| {
+                crate::system_actor::cycles_tackle::TickChargeReservations::begin(
+                    exec_ctx.solar_system_id,
+                    exec_ctx.actor_st,
+                    exec_ctx.completed_post_unlock_seq_actor,
+                )
+            });
+            crate::system_actor::cycles_tackle::step_actor_combat_and_cycles_tick_collecting(
+                exec_ctx,
+                dt_sim,
+                tidi,
+                completed_sim_steps,
+                &pre_tick_caps,
+                &pre_missile_positions,
+                reservations,
+            );
+        }
+        all_events.extend(evs);
+        let still_actor_work = actor_has_fast_forward_work(exec_ctx.actor_st);
+        if should_break_fast_forward_loop(
+            exec_ctx.ballpark,
+            ship_id,
+            is_moving,
+            &mut saw_warp,
+            warp_exited,
+            still_actor_work,
+        ) {
+            break;
+        }
+    }
+    if sim_steps > 0 && exec_ctx.actor_st.db_opt.is_some() {
+        if let Some(entries) =
+            collect_immediate_armor_hull_checkpoint_entries(
+                exec_ctx.actor_st,
+                exec_ctx.ballpark,
+            )
+        {
+            if !entries.is_empty() {
+                exec_ctx
+                    .post_unlock_ops
+                    .push(post_unlock::PostUnlockIntent::ConditionCheckpoint {
+                        solar_system_id: exec_ctx.solar_system_id,
+                        entries,
+                        written_out: None,
+                    });
+            }
+        }
+    }
+    let unstepped_secs = secs.saturating_sub(sim_steps);
+    finalize_fast_forward_collecting(
+        exec_ctx.solar_system_id,
+        exec_ctx.ballpark,
+        ship_id,
+        is_moving,
+        sim_steps,
+        unstepped_secs,
+        initial_tick,
+        all_events,
+        &exec_ctx.actor_st.db_opt,
+        &exec_ctx.actor_st.ball_space_entry_epochs,
+        exec_ctx.ball_positions_actor,
+        exec_ctx.scrambled_balls_actor,
+        exec_ctx.event_tx_actor,
+        Some(exec_ctx.broadcast_seq_gate_actor),
+        Some((exec_ctx.last_visible_stamp_actor, exec_ctx.last_fx_stamp_actor)),
+        exec_ctx.post_unlock_ops,
+    );
+    protection::sync_active_module_ships_cache(
+        &exec_ctx.actor_st.active_module_cycles,
+        &exec_ctx.actor_st.external_active_modules,
+        exec_ctx.active_module_ships_actor,
+    );
+    update_system_hibernation_flag(
+        exec_ctx.actor_st,
+        exec_ctx.ballpark,
+        exec_ctx.event_tx_actor.receiver_count(),
+    );
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fast_forward_clock_in_actor_collecting(
+    solar_system_id: SolarSystemId,
+    ballpark: &mut Ballpark,
+    ship_id: BallId,
+    secs: u64,
+    sim_elapsed_secs: &mut f64,
+    db_opt: &Option<Arc<eve_db::WorldRepository>>,
+    ball_space_entry_epochs: &HashMap<BallId, u64>,
+    ball_positions_actor: &Arc<BallPositionSyncCache>,
+    scrambled_balls_actor: &Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
+    event_tx_actor: &tokio::sync::broadcast::Sender<crate::system_actor::TickBroadcast>,
+    broadcast_seq_gate: Option<&std::sync::Mutex<u64>>,
+    warp_state: &mut crate::system_actor::types::ActorWarpState,
+    has_in_flight: bool,
+    post_unlock: &mut post_unlock::PostUnlockOps,
+) {
+    let Some(ball0) = ballpark.balls.get(&ship_id) else {
+        return;
+    };
+    let mut saw_warp = matches!(ball0.mode, eve_destiny::MovementMode::Warp { .. });
+    let (is_moving, was_invuln, has_bp_work) = ballpark_fast_forward_flags(ballpark, ship_id);
+    if !is_moving && !was_invuln && !has_bp_work {
+        recharge_ship_combat_state_on_fast_forward_collecting(
+            solar_system_id,
+            ballpark,
+            ship_id,
+            secs,
+            post_unlock,
+        );
+        return;
+    }
+    let max_sim = if is_moving || has_bp_work {
+        secs.min(300)
+    } else {
+        secs.min(65)
+    };
+    let initial_tick = ballpark.current_tick;
+    let empty_strengths = HashMap::new();
+    let mut all_events = Vec::new();
+    let mut sim_steps: u64 = 0;
+    for _ in 0..max_sim {
+        *sim_elapsed_secs += 1.0;
+        sim_steps += 1;
+        let evs = ballpark.step(1.0);
+        collect_landed_warps_for_post_unlock_with_in_flight(
+            ballpark,
+            &evs,
+            db_opt,
+            ball_space_entry_epochs,
+            has_in_flight || !post_unlock.is_empty(),
+            post_unlock,
+        );
+        clear_landed_warp_tracking_from_events(ballpark, &evs, warp_state);
+        let warp_exited = evs.iter().any(|e| {
+            matches!(
+                e,
+                eve_destiny::DestinyEvent::OnDeactivatingWarp { ball_id } if *ball_id == ship_id
+            )
+        });
+        let _ = crate::system_actor::cycles_tackle::handle_step_target_lock_events_collecting(
+            solar_system_id,
+            ballpark,
+            None,
+            &empty_strengths,
+            &empty_strengths,
+            db_opt,
+            None,
+            None,
+            None,
+            true,
+            &evs,
+            post_unlock,
+        );
+        all_events.extend(evs);
+        if should_break_fast_forward_loop(
+            ballpark,
+            ship_id,
+            is_moving,
+            &mut saw_warp,
+            warp_exited,
+            false,
+        ) {
+            break;
+        }
+    }
+    let unstepped_secs = secs.saturating_sub(sim_steps);
+    finalize_fast_forward_collecting(
+        solar_system_id,
+        ballpark,
+        ship_id,
+        is_moving,
+        sim_steps,
+        unstepped_secs,
+        initial_tick,
+        all_events,
+        db_opt,
+        ball_space_entry_epochs,
+        ball_positions_actor,
+        scrambled_balls_actor,
+        event_tx_actor,
+        broadcast_seq_gate,
+        None,
+        post_unlock,
+    );
 }
 
 /// Records wallclock warp-stop timestamps (`tokio::time::Instant`) whenever warp ends via

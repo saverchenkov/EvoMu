@@ -2217,6 +2217,421 @@ pub(in crate::system_actor) fn emit_target_lock_completed_collecting(
     Some(cid)
 }
 
+pub(in crate::system_actor) struct TickChargeReservations {
+    pub tick_snap_opt: Option<Arc<eve_db::WorldStateSnapshot>>,
+    pub virtual_item_deltas: HashMap<i64, i32>,
+    pub virtual_crystal_dmg_deltas: HashMap<i64, f64>,
+}
+
+impl TickChargeReservations {
+    pub(in crate::system_actor) fn begin(
+        solar_system_id: SolarSystemId,
+        actor_st: &mut SystemActorState,
+        completed_seq: &std::sync::atomic::AtomicU64,
+    ) -> Self {
+        let (tick_snap_opt, virtual_item_deltas, virtual_crystal_dmg_deltas) =
+            super::post_unlock::begin_tick_charge_reservations(
+                solar_system_id,
+                actor_st,
+                completed_seq,
+            );
+        Self {
+            tick_snap_opt,
+            virtual_item_deltas,
+            virtual_crystal_dmg_deltas,
+        }
+    }
+
+    fn apply_new_post_unlock_deltas(
+        &mut self,
+        qty_deltas: &[(i64, i32)],
+        crystal_dmg_deltas: &[(i64, f64)],
+    ) {
+        for &(id, dq) in qty_deltas {
+            *self.virtual_item_deltas.entry(id).or_insert(0) += dq;
+        }
+        for &(id, dd) in crystal_dmg_deltas {
+            *self.virtual_crystal_dmg_deltas.entry(id).or_insert(0.0) += dd;
+        }
+    }
+}
+
+/// Processes `TargetLockFailed` and `DestinyEvent::OnTarget` lock completion/loss events from a
+/// simulation step, tearing down cycles on lost locks and queuing `PostUnlockIntent::TargetLockHook`
+/// so V24 clients receive `OnMultiEvent` (`"add"` / `"otheradd"`) notifications (#1781).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::system_actor) fn handle_step_target_lock_events_collecting(
+    solar_system_id: SolarSystemId,
+    ballpark: &mut Ballpark,
+    mut active_module_cycles: Option<&mut Vec<ActiveModuleCycle>>,
+    base_scramble_strengths: &HashMap<BallId, i32>,
+    base_core_strengths: &HashMap<BallId, i32>,
+    db_opt: &Option<Arc<eve_db::WorldRepository>>,
+    pending_notifications_opt: Option<
+        &dyn AnyRwLock<HashMap<i64, Vec<crate::router::PendingMachoNotification>>>,
+    >,
+    notify_tx_opt: Option<
+        &tokio::sync::broadcast::Sender<(i64, crate::router::PendingMachoNotification)>,
+    >,
+    deactivation_hook: Option<&ModuleDeactivationHook>,
+    lock_hook_enabled: bool,
+    events: &[DestinyEvent],
+    post_unlock: &mut super::post_unlock::PostUnlockOps,
+) -> (Vec<(CharacterId, BallId)>, Vec<(CharacterId, BallId)>) {
+    cycles::flush_target_lost_notifications(
+        ballpark,
+        events,
+        db_opt.as_ref(),
+        pending_notifications_opt,
+        notify_tx_opt,
+    );
+    let mut lock_completed_events = Vec::new();
+    let mut target_lost_events = Vec::new();
+    for ev in events {
+        if let DestinyEvent::OnTarget {
+            mode,
+            source_id,
+            target_id,
+        } = ev
+        {
+            if mode == "lost" {
+                if let Some(cycles_vec) = active_module_cycles.as_deref_mut() {
+                    on_target_unlocked_in_actor_collecting(
+                        solar_system_id,
+                        ballpark,
+                        cycles_vec,
+                        base_scramble_strengths,
+                        base_core_strengths,
+                        db_opt,
+                        *source_id,
+                        Some(*target_id),
+                        deactivation_hook,
+                        post_unlock,
+                    );
+                }
+            }
+            if mode == "locked" || mode == "lost" {
+                if let Some(cid) = emit_target_lock_completed_collecting(
+                    ballpark,
+                    db_opt,
+                    *source_id,
+                    *target_id,
+                    mode == "locked" && lock_hook_enabled,
+                    post_unlock,
+                ) {
+                    if mode == "locked" {
+                        lock_completed_events.push((cid, *target_id));
+                    } else {
+                        target_lost_events.push((cid, *target_id));
+                    }
+                }
+            }
+        }
+    }
+    (lock_completed_events, target_lost_events)
+}
+
+/// Steps reloads, guided missiles, active module cycles, hazards, deployables, and destroyed-ball
+/// teardown for one simulation tick inside [`ActorExecCtx`] (#1762).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::system_actor) fn step_actor_combat_and_cycles_tick_collecting(
+    exec_ctx: &mut ActorExecCtx<'_>,
+    dt_sim: f64,
+    tidi: f64,
+    completed_sim_steps: u64,
+    pre_tick_caps: &HashMap<BallId, (CharacterId, f64)>,
+    pre_missile_positions: &HashMap<BallId, (DVec3, DVec3)>,
+    reservations: &mut TickChargeReservations,
+) {
+    let deact_guard = exec_ctx.deactivation_sink_hook.clone();
+    super::post_unlock::step_module_reloads_sim_clock_collecting(
+        &mut exec_ctx.actor_st.module_reload_sim_remaining,
+        Some(&mut exec_ctx.actor_st.module_cooldowns.reload_sim_deadlines),
+        &exec_ctx.actor_st.db_opt,
+        dt_sim,
+        tidi,
+        exec_ctx.post_unlock_ops,
+    );
+    let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
+    let actions_start = exec_ctx.actor_st.pending_cycle_actions.len();
+    let mut missile_destroyed = Vec::new();
+    missiles::step_guided_missiles_in_actor(
+        exec_ctx.ballpark,
+        &mut exec_ctx.actor_st.active_guided_missiles,
+        pre_missile_positions,
+        &mut exec_ctx.actor_st.rah_incoming_damage,
+        &exec_ctx.actor_st.sde_opt,
+        &exec_ctx.actor_st.db_opt,
+        &mut exec_ctx.actor_st.pending_cycle_actions,
+        &mut missile_destroyed,
+        Some(exec_ctx.pending_destroyed_actor),
+        dt_sim,
+        Some((
+            &mut exec_ctx.actor_st.post_unlock_shadows.depot_reinforced_until,
+            next_pu_seq,
+        )),
+        exec_ctx.post_unlock_ops,
+    );
+    let qty_start = exec_ctx.post_unlock_ops.item_qty_deltas.len();
+    let dmg_start = exec_ctx.post_unlock_ops.crystal_dmg_deltas.len();
+    let mut destroyed_balls = cycles::step_cycles_with_reservations_collecting(
+        exec_ctx.solar_system_id,
+        exec_ctx.ballpark,
+        &mut exec_ctx.actor_st.active_module_cycles,
+        &mut exec_ctx.actor_st.pending_anchoring_disruptors,
+        &mut exec_ctx.actor_st.active_nanite_repairs,
+        &mut exec_ctx.actor_st.ship_rack_heat,
+        &mut exec_ctx.actor_st.rah_incoming_damage,
+        &exec_ctx.actor_st.base_scramble_strengths,
+        &exec_ctx.actor_st.base_core_strengths,
+        &exec_ctx.actor_st.sde_opt,
+        &exec_ctx.actor_st.db_opt,
+        &exec_ctx.actor_st.ball_space_entry_epochs,
+        &exec_ctx.actor_st.fit_projections,
+        &mut exec_ctx.actor_st.weapon_cycle_start_modules,
+        &mut exec_ctx.actor_st.pending_missile_launches,
+        &exec_ctx.actor_st.mechanic_rng_opt,
+        &mut exec_ctx.actor_st.tactical,
+        &mut exec_ctx.actor_st.pending_cycle_actions,
+        exec_ctx.actor_st.sim_elapsed_secs,
+        dt_sim,
+        tidi,
+        Some(&mut exec_ctx.actor_st.module_reload_sim_remaining),
+        deact_guard.as_ref(),
+        Some(exec_ctx.pending_destroyed_actor),
+        reservations.tick_snap_opt.clone(),
+        reservations.virtual_item_deltas.clone(),
+        reservations.virtual_crystal_dmg_deltas.clone(),
+        Some((&mut exec_ctx.actor_st.post_unlock_shadows, next_pu_seq)),
+        exec_ctx.post_unlock_ops,
+    );
+    reservations.apply_new_post_unlock_deltas(
+        &exec_ctx.post_unlock_ops.item_qty_deltas[qty_start..],
+        &exec_ctx.post_unlock_ops.crystal_dmg_deltas[dmg_start..],
+    );
+    destroyed_balls.extend(missile_destroyed);
+    missiles::flush_pending_missile_launches(
+        exec_ctx.ballpark,
+        &mut exec_ctx.actor_st.pending_missile_launches,
+        &mut exec_ctx.actor_st.active_guided_missiles,
+        &mut exec_ctx.actor_st.pending_missile_deploy_fx,
+        &mut exec_ctx.actor_st.next_missile_ball_id,
+        &exec_ctx.actor_st.sde_opt,
+    );
+    for action in &exec_ctx.actor_st.pending_cycle_actions[actions_start..] {
+        if let PendingCycleAction::AutoReloadStarted {
+            module_ids,
+            sim_deadline_s,
+            ..
+        } = action
+        {
+            for &mid in module_ids {
+                exec_ctx
+                    .actor_st
+                    .module_cooldowns
+                    .reload_sim_deadlines
+                    .insert(
+                        mid,
+                        super::ModuleReloadSimDeadline {
+                            sim_start_s: exec_ctx.actor_st.sim_elapsed_secs,
+                            sim_deadline_s: *sim_deadline_s,
+                        },
+                    );
+            }
+        }
+    }
+    cycles::record_player_ship_capacitor_deltas(
+        exec_ctx.ballpark,
+        pre_tick_caps,
+        &mut exec_ctx.actor_st.pending_cycle_actions,
+    );
+    cycles::flush_pending_cycle_damage_notifications_with_ballpark(
+        exec_ctx.ballpark,
+        exec_ctx.actor_st.sde_opt.as_deref(),
+        exec_ctx.actor_st.db_opt.as_ref(),
+        exec_ctx
+            .actor_st
+            .pending_notifications_opt
+            .as_deref()
+            .map(|r| r as &dyn AnyRwLock<_>),
+        exec_ctx.actor_st.notify_tx_opt.as_ref(),
+        &mut exec_ctx.actor_st.pending_cycle_actions,
+    );
+    for &(target_ball_id, _) in &destroyed_balls {
+        if let Some(db) = exec_ctx.actor_st.db_opt.as_ref() {
+            super::space_hazard_actor_ops::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
+                exec_ctx.ballpark,
+                db,
+                exec_ctx.solar_system_id,
+                target_ball_id,
+                exec_ctx.post_unlock_ops,
+            );
+        }
+    }
+    let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
+    for _ in 0..completed_sim_steps {
+        for bid in super::space_hazard_actor_ops::step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting(
+            exec_ctx.ballpark,
+            exec_ctx.actor_st.sde_opt.as_deref(),
+            exec_ctx.actor_st.db_opt.as_ref(),
+            exec_ctx.solar_system_id,
+            Some((
+                &mut exec_ctx.actor_st.post_unlock_shadows.abyssal_boundary_ticks,
+                next_pu_seq,
+            )),
+            Some((
+                &mut exec_ctx.actor_st.post_unlock_shadows.abyssal_active_clouds,
+                next_pu_seq,
+            )),
+            exec_ctx.post_unlock_ops,
+        ) {
+            destroyed_balls.push((bid, None));
+            exec_ctx.pending_destroyed_actor.record_one(bid, None);
+        }
+        for bid in super::space_hazard_actor_ops::step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting(
+            exec_ctx.ballpark,
+            exec_ctx.actor_st.sde_opt.as_deref(),
+            exec_ctx.actor_st.db_opt.as_ref(),
+            exec_ctx.solar_system_id,
+            exec_ctx.actor_st.pending_notifications_opt.as_ref(),
+            exec_ctx.actor_st.notify_tx_opt.as_ref(),
+            Some((
+                &mut exec_ctx.actor_st.post_unlock_shadows.arena_hazard_ticks,
+                next_pu_seq,
+            )),
+            exec_ctx.post_unlock_ops,
+        ) {
+            destroyed_balls.push((bid, None));
+            exec_ctx.pending_destroyed_actor.record_one(bid, None);
+        }
+        for bid in super::space_hazard_actor_ops::step_zarzakh_gravity_hazard_with_notifications(
+            exec_ctx.ballpark,
+            exec_ctx.actor_st.sde_opt.as_deref(),
+            exec_ctx.actor_st.db_opt.as_ref(),
+            exec_ctx.solar_system_id,
+            exec_ctx
+                .actor_st
+                .pending_notifications_opt
+                .as_deref()
+                .map(|r| r as &dyn AnyRwLock<_>),
+            exec_ctx.actor_st.notify_tx_opt.as_ref(),
+        ) {
+            destroyed_balls.push((bid, None));
+            exec_ctx.pending_destroyed_actor.record_one(bid, None);
+        }
+    }
+    {
+        let step_now_unix = exec_ctx
+            .actor_st
+            .db_opt
+            .as_ref()
+            .map(|db| db.clock().now_unix_secs())
+            .unwrap_or(0);
+        let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
+        super::deployables_actor_ops::step_mobile_deployables_in_actor_collecting(
+            exec_ctx.ballpark,
+            &mut exec_ctx.actor_st.active_module_cycles,
+            exec_ctx.mechanic_rng,
+            exec_ctx.actor_st.sde_opt.as_deref(),
+            exec_ctx.actor_st.db_opt.as_ref(),
+            exec_ctx.actor_st.mechanic_rng_opt.as_deref(),
+            exec_ctx.solar_system_id,
+            dt_sim,
+            step_now_unix,
+            Some((
+                &mut exec_ctx.actor_st.post_unlock_shadows.mmju_spool_fired_at,
+                next_pu_seq,
+            )),
+            Some((
+                &mut exec_ctx.actor_st.post_unlock_shadows.observatory_pings_done,
+                next_pu_seq,
+            )),
+            exec_ctx.post_unlock_ops,
+        );
+        let pre_bosonic_len = destroyed_balls.len();
+        cycles_runtime_ops::step_bosonic_doomsday_in_ballpark_collecting(
+            exec_ctx.ballpark,
+            &mut exec_ctx.actor_st.base_scramble_strengths,
+            exec_ctx.actor_st.sde_opt.as_ref(),
+            exec_ctx.actor_st.db_opt.as_ref(),
+            exec_ctx.solar_system_id,
+            step_now_unix,
+            &mut destroyed_balls,
+            Some((
+                &mut exec_ctx
+                    .actor_st
+                    .post_unlock_shadows
+                    .restored_doomsday_cycles,
+                &mut exec_ctx
+                    .actor_st
+                    .post_unlock_shadows
+                    .restored_warp_suppressions,
+                next_pu_seq,
+            )),
+            exec_ctx.post_unlock_ops,
+        );
+        exec_ctx
+            .pending_destroyed_actor
+            .record_batch(&destroyed_balls[pre_bosonic_len..]);
+        if !destroyed_balls.is_empty() {
+            let dead_ids: Vec<BallId> = destroyed_balls.iter().map(|&(bid, _)| bid).collect();
+            exec_ctx
+                .actor_st
+                .external_active_modules
+                .retain(|(sid, _)| !dead_ids.contains(sid));
+            exec_ctx
+                .actor_st
+                .mining_cycles
+                .retain(|_, c| !dead_ids.contains(&c.ship_id));
+            for &did in &dead_ids {
+                super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
+                    exec_ctx.ballpark,
+                    &mut exec_ctx.actor_st.tactical,
+                    did,
+                );
+                exec_ctx.actor_st.active_drone_miners.remove(&did);
+                exec_ctx.actor_st.drone_next_ready_unix.remove(&did);
+                super::weapon_effects::clear_removed_ball_weapon_effects_in_state(
+                    exec_ctx.actor_st,
+                    did,
+                );
+            }
+            cycles::teardown_attacker_locks_and_cycles_for_destroyed_balls_collecting(
+                exec_ctx.solar_system_id,
+                exec_ctx.ballpark,
+                &mut exec_ctx.actor_st.active_module_cycles,
+                &exec_ctx.actor_st.base_scramble_strengths,
+                &exec_ctx.actor_st.base_core_strengths,
+                &exec_ctx.actor_st.db_opt,
+                exec_ctx
+                    .actor_st
+                    .pending_notifications_opt
+                    .as_deref()
+                    .map(|r| r as &dyn AnyRwLock<_>),
+                exec_ctx.actor_st.notify_tx_opt.as_ref(),
+                deact_guard.as_ref(),
+                &dead_ids,
+                exec_ctx.post_unlock_ops,
+            );
+        }
+        snapshot_active_tackle_totals(
+            exec_ctx.ballpark,
+            &exec_ctx.actor_st.active_module_cycles,
+            exec_ctx.last_active_totals,
+        );
+        reconcile_tackle_and_bubbles_collecting(
+            exec_ctx.solar_system_id,
+            exec_ctx.ballpark,
+            &mut exec_ctx.actor_st.active_module_cycles,
+            &exec_ctx.actor_st.base_scramble_strengths,
+            &exec_ctx.actor_st.base_core_strengths,
+            &exec_ctx.actor_st.db_opt,
+            deact_guard.as_ref(),
+            exec_ctx.post_unlock_ops,
+        );
+    }
+}
+
 pub(in crate::system_actor) fn execute_pending_step_in_actor(
     exec_ctx: &mut ActorExecCtx<'_>,
     dt: f64,
@@ -2330,320 +2745,45 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
         &mut exec_ctx.actor_st.warp_state,
     );
     events.extend(post_warp_events);
-    cycles::flush_target_lost_notifications(
-        exec_ctx.ballpark,
-        &events,
-        exec_ctx.actor_st.db_opt.as_ref(),
-        exec_ctx
-            .actor_st
-            .pending_notifications_opt
-            .as_deref()
-            .map(|r| r as &dyn AnyRwLock<_>),
-        exec_ctx.actor_st.notify_tx_opt.as_ref(),
-    );
-    let mut lock_completed_events = Vec::new();
-    let mut target_lost_events = Vec::new();
-    let lock_hook_opt = exec_ctx
+    let lock_hook_enabled = exec_ctx
         .target_lock_completed_hook_actor
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
+        .is_some();
     let deact_guard = exec_ctx.deactivation_sink_hook.clone();
-    for ev in &events {
-        if let DestinyEvent::OnTarget {
-            mode,
-            source_id,
-            target_id,
-        } = ev
-        {
-            if mode == "lost" {
-                on_target_unlocked_in_actor_collecting(
-                    exec_ctx.solar_system_id, exec_ctx.ballpark,
-                    &mut exec_ctx.actor_st.active_module_cycles,
-                    &exec_ctx.actor_st.base_scramble_strengths,
-                    &exec_ctx.actor_st.base_core_strengths,
-                    &exec_ctx.actor_st.db_opt,
-                    *source_id,
-                    Some(*target_id),
-                    deact_guard.as_ref(),
-                    exec_ctx.post_unlock_ops,
-                );
-            }
-            if mode == "locked" || mode == "lost" {
-                if let Some(cid) = emit_target_lock_completed_collecting(
-                    exec_ctx.ballpark,
-                    &exec_ctx.actor_st.db_opt,
-                    *source_id,
-                    *target_id,
-                    mode == "locked" && lock_hook_opt.is_some(),
-                    exec_ctx.post_unlock_ops,
-                ) {
-                    if mode == "locked" {
-                        lock_completed_events.push((cid, *target_id));
-                    } else {
-                        target_lost_events.push((cid, *target_id));
-                    }
-                }
-            }
-        }
-    }
-    super::post_unlock::step_module_reloads_sim_clock_collecting(
-        &mut exec_ctx.actor_st.module_reload_sim_remaining,
-        Some(&mut exec_ctx.actor_st.module_cooldowns.reload_sim_deadlines),
-        &exec_ctx.actor_st.db_opt,
-        dt_sim,
-        tidi,
-        exec_ctx.post_unlock_ops,
-    );
-    let (tick_snap_opt, virtual_item_deltas, virtual_crystal_dmg_deltas) =
-        super::post_unlock::begin_tick_charge_reservations(
-            exec_ctx.solar_system_id,
-            exec_ctx.actor_st,
-            exec_ctx.completed_post_unlock_seq_actor,
-        );
-    let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
-    let mut missile_destroyed = Vec::new();
-    missiles::step_guided_missiles_in_actor(
+    let (lock_completed_events, target_lost_events) = handle_step_target_lock_events_collecting(
+        exec_ctx.solar_system_id,
         exec_ctx.ballpark,
-        &mut exec_ctx.actor_st.active_guided_missiles,
-        &pre_missile_positions,
-        &mut exec_ctx.actor_st.rah_incoming_damage,
-        &exec_ctx.actor_st.sde_opt,
-        &exec_ctx.actor_st.db_opt,
-        &mut exec_ctx.actor_st.pending_cycle_actions,
-        &mut missile_destroyed,
-        Some(exec_ctx.pending_destroyed_actor),
-        dt_sim,
-        Some((&mut exec_ctx.actor_st.post_unlock_shadows.depot_reinforced_until, next_pu_seq)),
-        exec_ctx.post_unlock_ops,
-    );
-    let mut destroyed_balls = cycles::step_cycles_with_reservations_collecting(
-        exec_ctx.solar_system_id, exec_ctx.ballpark,
-        &mut exec_ctx.actor_st.active_module_cycles,
-        &mut exec_ctx.actor_st.pending_anchoring_disruptors,
-        &mut exec_ctx.actor_st.active_nanite_repairs,
-        &mut exec_ctx.actor_st.ship_rack_heat,
-        &mut exec_ctx.actor_st.rah_incoming_damage,
+        Some(&mut exec_ctx.actor_st.active_module_cycles),
         &exec_ctx.actor_st.base_scramble_strengths,
         &exec_ctx.actor_st.base_core_strengths,
-        &exec_ctx.actor_st.sde_opt,
         &exec_ctx.actor_st.db_opt,
-        &exec_ctx.actor_st.ball_space_entry_epochs,
-        &exec_ctx.actor_st.fit_projections,
-        &mut exec_ctx.actor_st.weapon_cycle_start_modules,
-        &mut exec_ctx.actor_st.pending_missile_launches,
-        &exec_ctx.actor_st.mechanic_rng_opt,
-        &mut exec_ctx.actor_st.tactical,
-        &mut exec_ctx.actor_st.pending_cycle_actions,
-        exec_ctx.actor_st.sim_elapsed_secs,
-        dt_sim,
-        tidi,
-        Some(&mut exec_ctx.actor_st.module_reload_sim_remaining),
-        deact_guard.as_ref(),
-        Some(exec_ctx.pending_destroyed_actor),
-        tick_snap_opt,
-        virtual_item_deltas,
-        virtual_crystal_dmg_deltas,
-        Some((&mut exec_ctx.actor_st.post_unlock_shadows, next_pu_seq)),
-        exec_ctx.post_unlock_ops,
-    );
-    destroyed_balls.extend(missile_destroyed);
-    missiles::flush_pending_missile_launches(
-        exec_ctx.ballpark,
-        &mut exec_ctx.actor_st.pending_missile_launches,
-        &mut exec_ctx.actor_st.active_guided_missiles,
-        &mut exec_ctx.actor_st.pending_missile_deploy_fx,
-        &mut exec_ctx.actor_st.next_missile_ball_id,
-        &exec_ctx.actor_st.sde_opt,
-    );
-    for action in exec_ctx.actor_st.pending_cycle_actions.iter() {
-        if let PendingCycleAction::AutoReloadStarted {
-            module_ids,
-            sim_deadline_s,
-            ..
-        } = action
-        {
-            for &mid in module_ids {
-                exec_ctx
-                    .actor_st
-                    .module_cooldowns
-                    .reload_sim_deadlines
-                    .insert(
-                        mid,
-                        super::ModuleReloadSimDeadline {
-                            sim_start_s: exec_ctx.actor_st.sim_elapsed_secs,
-                            sim_deadline_s: *sim_deadline_s,
-                        },
-                    );
-            }
-        }
-    }
-    cycles::record_player_ship_capacitor_deltas(
-        exec_ctx.ballpark,
-        &pre_tick_caps,
-        &mut exec_ctx.actor_st.pending_cycle_actions,
-    );
-    cycles::flush_pending_cycle_damage_notifications_with_ballpark(
-        exec_ctx.ballpark,
-        exec_ctx.actor_st.sde_opt.as_deref(),
-        exec_ctx.actor_st.db_opt.as_ref(),
         exec_ctx
             .actor_st
             .pending_notifications_opt
             .as_deref()
             .map(|r| r as &dyn AnyRwLock<_>),
         exec_ctx.actor_st.notify_tx_opt.as_ref(),
-        &mut exec_ctx.actor_st.pending_cycle_actions,
+        deact_guard.as_ref(),
+        lock_hook_enabled,
+        &events,
+        exec_ctx.post_unlock_ops,
+    );
+    let mut reservations = TickChargeReservations::begin(
+        exec_ctx.solar_system_id,
+        exec_ctx.actor_st,
+        exec_ctx.completed_post_unlock_seq_actor,
+    );
+    step_actor_combat_and_cycles_tick_collecting(
+        exec_ctx,
+        dt_sim,
+        tidi,
+        completed_sim_steps,
+        &pre_tick_caps,
+        &pre_missile_positions,
+        &mut reservations,
     );
     let cycle_actions = exec_ctx.actor_st.pending_cycle_actions.clone();
-    for &(target_ball_id, _) in &destroyed_balls {
-        if let Some(db) = exec_ctx.actor_st.db_opt.as_ref() {
-            super::space_hazard_actor_ops::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
-                exec_ctx.ballpark,
-                db,
-                exec_ctx.solar_system_id,
-                target_ball_id,
-                exec_ctx.post_unlock_ops,
-            );
-        }
-    }
-    let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
-    for _ in 0..completed_sim_steps {
-        for bid in super::space_hazard_actor_ops::step_abyssal_hazards_and_pylons_in_ballpark_for_tick_collecting(
-            exec_ctx.ballpark,
-            exec_ctx.actor_st.sde_opt.as_deref(),
-            exec_ctx.actor_st.db_opt.as_ref(),
-            exec_ctx.solar_system_id,
-            Some((&mut exec_ctx.actor_st.post_unlock_shadows.abyssal_boundary_ticks, next_pu_seq)),
-            Some((&mut exec_ctx.actor_st.post_unlock_shadows.abyssal_active_clouds, next_pu_seq)),
-            exec_ctx.post_unlock_ops,
-        ) {
-            destroyed_balls.push((bid, None));
-            exec_ctx.pending_destroyed_actor.record_one(bid, None);
-        }
-        for bid in super::space_hazard_actor_ops::step_proving_grounds_arena_hazards_in_ballpark_for_tick_collecting(
-            exec_ctx.ballpark,
-            exec_ctx.actor_st.sde_opt.as_deref(),
-            exec_ctx.actor_st.db_opt.as_ref(),
-            exec_ctx.solar_system_id,
-            exec_ctx.actor_st.pending_notifications_opt.as_ref(),
-            exec_ctx.actor_st.notify_tx_opt.as_ref(),
-            Some((&mut exec_ctx.actor_st.post_unlock_shadows.arena_hazard_ticks, next_pu_seq)),
-            exec_ctx.post_unlock_ops,
-        ) {
-            destroyed_balls.push((bid, None));
-            exec_ctx.pending_destroyed_actor.record_one(bid, None);
-        }
-        for bid in super::space_hazard_actor_ops::step_zarzakh_gravity_hazard_with_notifications(
-            exec_ctx.ballpark,
-            exec_ctx.actor_st.sde_opt.as_deref(),
-            exec_ctx.actor_st.db_opt.as_ref(),
-            exec_ctx.solar_system_id,
-            exec_ctx
-                .actor_st
-                .pending_notifications_opt
-                .as_deref()
-                .map(|r| r as &dyn AnyRwLock<_>),
-            exec_ctx.actor_st.notify_tx_opt.as_ref(),
-        ) {
-            destroyed_balls.push((bid, None));
-            exec_ctx.pending_destroyed_actor.record_one(bid, None);
-        }
-    }
-    {
-        let step_now_unix = exec_ctx
-            .actor_st
-            .db_opt
-            .as_ref()
-            .map(|db| db.clock().now_unix_secs())
-            .unwrap_or(0);
-        let _ = &deact_guard;
-        let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
-        super::deployables_actor_ops::step_mobile_deployables_in_actor_collecting(
-            exec_ctx.ballpark,
-            &mut exec_ctx.actor_st.active_module_cycles,
-            exec_ctx.mechanic_rng,
-            exec_ctx.actor_st.sde_opt.as_deref(),
-            exec_ctx.actor_st.db_opt.as_ref(),
-            exec_ctx.actor_st.mechanic_rng_opt.as_deref(),
-            exec_ctx.solar_system_id,
-            dt_sim,
-            step_now_unix,
-            Some((&mut exec_ctx.actor_st.post_unlock_shadows.mmju_spool_fired_at, next_pu_seq)),
-            Some((&mut exec_ctx.actor_st.post_unlock_shadows.observatory_pings_done, next_pu_seq)),
-            exec_ctx.post_unlock_ops,
-        );
-        let pre_bosonic_len = destroyed_balls.len();
-        cycles_runtime_ops::step_bosonic_doomsday_in_ballpark_collecting(
-            exec_ctx.ballpark,
-            &mut exec_ctx.actor_st.base_scramble_strengths,
-            exec_ctx.actor_st.sde_opt.as_ref(),
-            exec_ctx.actor_st.db_opt.as_ref(),
-            exec_ctx.solar_system_id,
-            step_now_unix,
-            &mut destroyed_balls,
-            Some((
-                &mut exec_ctx.actor_st.post_unlock_shadows.restored_doomsday_cycles,
-                &mut exec_ctx.actor_st.post_unlock_shadows.restored_warp_suppressions,
-                next_pu_seq,
-            )),
-            exec_ctx.post_unlock_ops,
-        );
-        exec_ctx
-            .pending_destroyed_actor
-            .record_batch(&destroyed_balls[pre_bosonic_len..]);
-        if !destroyed_balls.is_empty() {
-            let dead_ids: Vec<BallId> = destroyed_balls.iter().map(|&(bid, _)| bid).collect();
-            exec_ctx
-                .actor_st
-                .external_active_modules
-                .retain(|(sid, _)| !dead_ids.contains(sid));
-            exec_ctx
-                .actor_st
-                .mining_cycles
-                .retain(|_, c| !dead_ids.contains(&c.ship_id));
-            for &did in &dead_ids {
-                super::tactical_ballpark_helpers::on_probe_ball_removed_in_actor(
-                    exec_ctx.ballpark,
-                    &mut exec_ctx.actor_st.tactical,
-                    did,
-                );
-                exec_ctx.actor_st.active_drone_miners.remove(&did);
-                exec_ctx.actor_st.drone_next_ready_unix.remove(&did);
-                super::weapon_effects::clear_removed_ball_weapon_effects_in_state(exec_ctx.actor_st, did);
-            }
-            cycles::teardown_attacker_locks_and_cycles_for_destroyed_balls_collecting(
-                exec_ctx.solar_system_id, exec_ctx.ballpark,
-                &mut exec_ctx.actor_st.active_module_cycles,
-                &exec_ctx.actor_st.base_scramble_strengths,
-                &exec_ctx.actor_st.base_core_strengths,
-                &exec_ctx.actor_st.db_opt,
-                exec_ctx
-                    .actor_st
-                    .pending_notifications_opt
-                    .as_deref()
-                    .map(|r| r as &dyn AnyRwLock<_>),
-                exec_ctx.actor_st.notify_tx_opt.as_ref(),
-                deact_guard.as_ref(),
-                &dead_ids,
-                exec_ctx.post_unlock_ops,
-            );
-        }
-        snapshot_active_tackle_totals(
-            exec_ctx.ballpark,
-            &exec_ctx.actor_st.active_module_cycles,
-            exec_ctx.last_active_totals,
-        );
-        reconcile_tackle_and_bubbles_collecting(
-            exec_ctx.solar_system_id, exec_ctx.ballpark,
-            &mut exec_ctx.actor_st.active_module_cycles,
-            &exec_ctx.actor_st.base_scramble_strengths,
-            &exec_ctx.actor_st.base_core_strengths,
-            &exec_ctx.actor_st.db_opt,
-            deact_guard.as_ref(),
-            exec_ctx.post_unlock_ops,
-        );
-    }
     super::protection::sync_all_protection_registry_in_actor(exec_ctx.ballpark, exec_ctx.actor_st);
     sync_ball_positions(
         exec_ctx.ballpark,

@@ -1580,11 +1580,35 @@ impl SystemHandle {
     }
 
     pub async fn fast_forward_clock(&self, ship_id: BallId, secs: u64) -> Result<(), String> {
+        let pre_sim_elapsed = f64::from_bits(
+            self.sim_elapsed_secs_bits
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         let (tx, rx) = oneshot::channel();
         self.send_actor_cmd(SystemCommand::FastForwardClock { ship_id, secs, reply: tx })
             .await
             .map_err(|_| "Solar system actor stopped".to_string())?;
-        rx.await.map_err(|_| "Solar system reply dropped".to_string())
+        rx.await.map_err(|_| "Solar system reply dropped".to_string())?;
+        let post_sim_elapsed = f64::from_bits(
+            self.sim_elapsed_secs_bits
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        let stepped_dt = if post_sim_elapsed > pre_sim_elapsed {
+            post_sim_elapsed - pre_sim_elapsed
+        } else {
+            0.0
+        };
+        let (destroyed, lease) = self.pending_destroyed_balls.checkout_for_step();
+        if !destroyed.is_empty() || stepped_dt > 0.0 {
+            self.commit_destroyed_ball_hooks(
+                stepped_dt,
+                &destroyed,
+                lease.as_ref(),
+                stepped_dt > 0.0,
+            )
+            .await;
+        }
+        Ok(())
     }
 
     pub async fn get_target_locks(&self, ball_id: BallId) -> Result<Vec<TargetLock>, String> {
@@ -2323,7 +2347,8 @@ impl SystemHandle {
 mod celestials_helpers;
 pub use celestials_helpers::try_remove_ball_for_db;
 pub(in crate::system_actor) use celestials_helpers::{
-    apply_pending_post_warp_actions_in_step, queue_post_warp_action_in_actor,
+    apply_pending_post_warp_actions_in_step, fast_forward_clock_in_exec_ctx,
+    queue_post_warp_action_in_actor,
 };
 pub(crate) use celestials_helpers::{
     clear_landed_warp_tracking_from_events,
@@ -2332,7 +2357,6 @@ pub(crate) use celestials_helpers::{
     collect_immediate_armor_hull_checkpoint_entries,
     collect_landed_warp_positions,
     collect_landed_warps_for_post_unlock_with_in_flight,
-    fast_forward_clock_in_actor_collecting,
     record_spawned_ball_checkpoint_baseline, record_warp_stops_from_events_in_map,
     BallPositionSyncCache, register_db_system_ballpark_arc,
     remove_ball_checkpoint_tracking, send_tick_broadcast_sequenced,
