@@ -1,0 +1,1017 @@
+{
+  "id": "market_sell_modify_probe",
+  "title": "Real-Client Market Sell, Modify, Cooldown, Cancel, Multibuy, Fee/Escrow, Wallet & History Probe (#1205)",
+  "starting_state": {
+    "account": "demo",
+    "password": "demo-secret",
+    "char_id": 90000001,
+    "defer_char_select": false
+  },
+  "steps": [
+    {
+      "id": "setup_give_mineral_200",
+      "setup": true,
+      "description": "Seed 200 units of tradeable mineral Megacyte (type 40) in Jita 4-4 station hangar",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveitem 90000001 40 200"
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_give_repackaged_module",
+      "setup": true,
+      "description": "Seed one unfitted, repackaged module (Medium Shield Extender I, type 3829) in station hangar",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveitem 90000001 3829 1"
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_give_known_isk",
+      "setup": true,
+      "description": "Ensure ample known wallet balance for broker fees, relist fee, and multibuy purchases",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveisk 90000001 10000000"
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_item_hangar_baseline",
+      "description": "Open Station Item Hangar, verify 200 Megacyte + repackaged module in hangar UI view, and capture baseline wallet/stack",
+      "action": {
+        "type": "open_window",
+        "target": "itemhangar",
+        "wait_ms": 1500
+      },
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "expect_window_open": "StationItems",
+          "state_checks": [
+            {"field": "inventory_state.hangar_view_open", "equals": true},
+            {"field": "inventory_state.hangar_view_quantities.40", "equals": 200},
+            {"field": "inventory_state.hangar_view_quantities.3829", "equals": 1},
+            {"field": "wallet_isk", "min": 10000000.0}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_open": "StationItems",
+        "state_checks": [
+          {"field": "inventory_state.hangar_view_open", "equals": true},
+          {"field": "inventory_state.hangar_view_quantities.40", "equals": 200},
+          {"field": "inventory_state.hangar_view_quantities.3829", "equals": 1},
+          {"field": "wallet_isk", "min": 10000000.0}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      },
+      "capture": {
+        "probe_start_wallet": "wallet_isk",
+        "start_mineral_hangar_qty": "inventory_state.hangar_view_quantities.40"
+      }
+    },
+    {
+      "id": "rclick_mineral_for_sell_order",
+      "description": "Step 1: Right-click Megacyte stack in open station hangar",
+      "action": {
+        "type": "click_widget",
+        "target": "ItemEntry_40",
+        "right_click": true,
+        "wait_ms": 800
+      },
+      "checks": {
+        "expect_context_menu_item": "Sell This Item",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_sell_dialog_order",
+      "description": "Step 1: Choose 'Sell This Item' to open Multi-Sell dialog",
+      "action": {
+        "type": "click_widget",
+        "target": "context_menu_Sell This Item",
+        "wait_ms": 1500
+      },
+      "wait_until": {
+        "timeout_ms": 8000,
+        "poll_interval_ms": 400,
+        "checks": {
+          "expect_window_open": "SellItems",
+          "state_checks": [
+            {"field": "market_state.sell_dialog.open", "equals": true}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_open": "SellItems",
+        "state_checks": [
+          {"field": "market_state.sell_dialog.open", "equals": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_sell_duration_combo_90d",
+      "description": "Step 1: Open duration selector in SellItems dialog",
+      "action": {
+        "type": "click_widget",
+        "target": "durationCombo",
+        "wait_ms": 600
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "select_sell_duration_90d",
+      "description": "Step 1: Select 3 Months (90 days) duration",
+      "action": {
+        "type": "click_widget",
+        "target": "3 Months",
+        "wait_ms": 800
+      },
+      "checks": {
+        "state_checks": [
+          {"field": "market_state.sell_dialog.duration", "equals": 90}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "set_sell_order_price",
+      "description": "Step 1: Set sell price above seeded best bid (8500.00 > 7700.00)",
+      "action": {
+        "type": "type_text",
+        "target": "priceEdit",
+        "text": "8500.00",
+        "wait_ms": 600
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "set_sell_order_quantity_and_capture_fee",
+      "description": "Step 1: Set sell quantity to 100 and capture dialog-displayed broker fee",
+      "action": {
+        "type": "type_text",
+        "target": "qtyEdit",
+        "text": "100",
+        "wait_ms": 1000
+      },
+      "wait_until": {
+        "timeout_ms": 8000,
+        "poll_interval_ms": 400,
+        "checks": {
+          "state_checks": [
+            {"field": "market_state.sell_dialog.open", "equals": true},
+            {"field": "market_state.sell_dialog.duration", "equals": 90},
+            {"field": "market_state.sell_dialog.total_quantity", "equals": 100},
+            {"field": "market_state.sell_dialog.first_price", "equals": 8500.0, "tolerance": 0.01},
+            {"field": "market_state.sell_dialog.broker_fee_isk", "min": 100.0}
+          ]
+        }
+      },
+      "checks": {
+        "state_checks": [
+          {"field": "market_state.sell_dialog.open", "equals": true},
+          {"field": "market_state.sell_dialog.duration", "equals": 90},
+          {"field": "market_state.sell_dialog.total_quantity", "equals": 100},
+          {"field": "market_state.sell_dialog.first_price", "equals": 8500.0, "tolerance": 0.01},
+          {"field": "market_state.sell_dialog.broker_fee_isk", "min": 100.0}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      },
+      "capture": {
+        "step1_broker_fee": "market_state.sell_dialog.broker_fee_isk"
+      }
+    },
+    {
+      "id": "confirm_sell_order_90d",
+      "description": "Step 1: Confirm 90-day sell order; verify open hangar UI view drops by 100 without reopening and wallet drops by exact dialog broker fee",
+      "action": {
+        "type": "click_widget",
+        "target": "confirm_sell_button",
+        "wait_ms": 1800
+      },
+      "wait_until": {
+        "timeout_ms": 12000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "expect_window_closed": "SellItems",
+          "state_checks": [
+            {"field": "inventory_state.hangar_view_open", "equals": true},
+            {"field": "inventory_state.hangar_view_quantities.40", "from_var": "start_mineral_hangar_qty", "delta": -100},
+            {"field": "wallet_isk", "delta_terms": [{"var": "step1_broker_fee", "sign": -1}], "tolerance": 0.01}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_closed": "SellItems",
+        "rpc_sent": [
+          {"name": "marketProxy.PlaceMultiSellOrder", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnOwnOrdersChanged", "OnAccountChange", "OnItemChange"],
+        "state_checks": [
+          {"field": "inventory_state.hangar_view_open", "equals": true},
+          {"field": "inventory_state.hangar_view_quantities.40", "from_var": "start_mineral_hangar_qty", "delta": -100},
+          {"field": "inventory_state.hangar_view_quantities.40", "equals": 100},
+          {"field": "wallet_isk", "delta_terms": [{"var": "step1_broker_fee", "sign": -1}], "tolerance": 0.01}
+        ],
+        "ui_delta_without_relog": true,
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_market_window",
+      "description": "Step 2: Open Regional Market window",
+      "action": {
+        "type": "open_window",
+        "target": "market",
+        "wait_ms": 1500
+      },
+      "checks": {
+        "expect_window_open": "market",
+        "window_populated": {"window": "market", "min_populated": 1, "require_rpc_or_data": false},
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_my_orders_from_market",
+      "description": "Step 2: Open My Orders and verify the 100-unit 8500.00 ISK Megacyte sell order is listed",
+      "action": {
+        "type": "open_window",
+        "target": "marketorders",
+        "wait_ms": 1500
+      },
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "expect_window_open": "marketOrders",
+          "state_checks": [
+            {"field": "market_state.my_orders_ui.open", "equals": true},
+            {"field": "market_state.my_orders_ui.sell_by_type.40.count", "min": 1}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_open": "marketOrders",
+        "rpc_sent": [
+          {"name": "marketProxy.GetCharOrders", "min_count": 1, "require_ok": true}
+        ],
+        "state_checks": [
+          {"field": "market_state.my_orders_ui.open", "equals": true},
+          {"field": "market_state.my_orders_ui.sell_count", "min": 1},
+          {"field": "market_state.my_orders_ui.sell_by_type.40.price", "equals": 8500.0, "tolerance": 0.01},
+          {"field": "market_state.my_orders_ui.sell_by_type.40.vol_remaining", "equals": 100}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "tc_advance_modify_cooldown",
+      "time_control": true,
+      "description": "Step 3: Advance server clock past the 300-second order modification cooldown",
+      "action": {
+        "type": "advance_server_time",
+        "seconds": 305
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "rclick_sell_order_for_modify",
+      "description": "Step 3: Right-click active sell order in My Orders",
+      "action": {
+        "type": "click_widget",
+        "target": "sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
+        "right_click": true,
+        "wait_ms": 800
+      },
+      "checks": {
+        "expect_context_menu_item": "Modify Order",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_modify_order_dialog",
+      "description": "Step 3: Click 'Modify Order' to open MarketActionWindow in modify mode",
+      "action": {
+        "type": "click_widget",
+        "target": "context_menu_Modify Order",
+        "wait_ms": 1200
+      },
+      "wait_until": {
+        "timeout_ms": 8000,
+        "poll_interval_ms": 400,
+        "checks": {
+          "expect_window_open": "marketmodifyaction",
+          "state_checks": [
+            {"field": "market_state.modify_dialog.open", "equals": true}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_open": "marketmodifyaction",
+        "state_checks": [
+          {"field": "market_state.modify_dialog.open", "equals": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "set_modify_order_lower_price_and_capture_relist_fee",
+      "description": "Step 3: Lower sell order price to 8200.00 ISK and capture announced relist fee",
+      "action": {
+        "type": "type_text",
+        "target": "price",
+        "text": "8200.00",
+        "wait_ms": 1000
+      },
+      "wait_until": {
+        "timeout_ms": 8000,
+        "poll_interval_ms": 400,
+        "checks": {
+          "state_checks": [
+            {"field": "market_state.modify_dialog.open", "equals": true},
+            {"field": "market_state.modify_dialog.new_price", "equals": 8200.0, "tolerance": 0.01},
+            {"field": "market_state.modify_dialog.relist_fee_isk", "min": 100.0}
+          ]
+        }
+      },
+      "checks": {
+        "state_checks": [
+          {"field": "market_state.modify_dialog.open", "equals": true},
+          {"field": "market_state.modify_dialog.new_price", "equals": 8200.0, "tolerance": 0.01},
+          {"field": "market_state.modify_dialog.relist_fee_isk", "min": 100.0}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      },
+      "capture": {
+        "step3_relist_fee": "market_state.modify_dialog.relist_fee_isk"
+      }
+    },
+    {
+      "id": "confirm_modify_order_lower_price",
+      "description": "Step 3: Confirm modified order price; verify order shows 8200.00 and wallet dropped by exact dialog relist fee",
+      "action": {
+        "type": "click_widget",
+        "target": "OK",
+        "wait_ms": 1800
+      },
+      "wait_until": {
+        "timeout_ms": 12000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "expect_window_closed": "marketmodifyaction",
+          "state_checks": [
+            {"field": "market_state.my_orders_ui.sell_by_type.40.price", "equals": 8200.0, "tolerance": 0.01},
+            {"field": "wallet_isk", "delta_terms": [{"var": "step3_relist_fee", "sign": -1}], "tolerance": 0.01}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_closed": "marketmodifyaction",
+        "rpc_sent": [
+          {"name": "marketProxy.ModifyCharOrder", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnOwnOrdersChanged", "OnAccountChange"],
+        "state_checks": [
+          {"field": "market_state.my_orders_ui.sell_by_type.40.price", "equals": 8200.0, "tolerance": 0.01},
+          {"field": "market_state.my_orders_ui.sell_by_type.40.vol_remaining", "equals": 100},
+          {"field": "wallet_isk", "delta_terms": [{"var": "step3_relist_fee", "sign": -1}], "tolerance": 0.01}
+        ],
+        "ui_delta_without_relog": true,
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "rclick_sell_order_for_cooldown_modify",
+      "description": "Step 3b: Immediately right-click order inside 300s cooldown without advancing clock",
+      "action": {
+        "type": "click_widget",
+        "target": "sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
+        "right_click": true,
+        "wait_ms": 800
+      },
+      "checks": {
+        "expect_context_menu_item": "Modify Order",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_modify_order_dialog_cooldown",
+      "description": "Step 3b: Open Modify Order dialog again inside cooldown",
+      "action": {
+        "type": "click_widget",
+        "target": "context_menu_Modify Order",
+        "wait_ms": 1200
+      },
+      "wait_until": {
+        "timeout_ms": 8000,
+        "poll_interval_ms": 400,
+        "checks": {
+          "expect_window_open": "marketmodifyaction",
+          "state_checks": [
+            {"field": "market_state.modify_dialog.open", "equals": true}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_open": "marketmodifyaction",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "set_modify_order_cooldown_price",
+      "description": "Step 3b: Enter another lower price (8100.00) inside cooldown",
+      "action": {
+        "type": "type_text",
+        "target": "price",
+        "text": "8100.00",
+        "wait_ms": 800
+      },
+      "checks": {
+        "state_checks": [
+          {"field": "market_state.modify_dialog.new_price", "equals": 8100.0, "tolerance": 0.01}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "confirm_modify_order_expect_cooldown_refusal",
+      "description": "Step 3b: Confirm inside cooldown; must be refused with client cooldown message and zero wallet/price change",
+      "action": {
+        "type": "click_widget",
+        "target": "OK",
+        "wait_ms": 1800
+      },
+      "checks": {
+        "expect_error_reply": {
+          "rpc": "marketProxy.ModifyCharOrder",
+          "error_contains": ["OrderModificationCooldown", "cooldown", "5 minutes", "MktOrderDelay"],
+          "modal_contains": ["OrderModificationCooldown", "cooldown", "5 minutes", "modify", "MktOrderDelay"],
+          "require_modal": true
+        },
+        "state_checks": [
+          {"field": "wallet_isk", "delta": 0.0, "tolerance": 0.01},
+          {"field": "market_state.my_orders_ui.sell_by_type.40.price", "equals": 8200.0, "tolerance": 0.01}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "dismiss_cooldown_modal",
+      "description": "Step 3b: Dismiss the client's cooldown refusal modal",
+      "action": {
+        "type": "click_widget",
+        "target": "ok_dialog_button",
+        "wait_ms": 800
+      },
+      "checks": {
+        "expect_modal_absent": true,
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "rclick_remaining_mineral_for_immediate_sell",
+      "description": "Step 4: Right-click remaining 100 Megacyte stack in open station hangar",
+      "action": {
+        "type": "click_widget",
+        "target": "ItemEntry_40",
+        "right_click": true,
+        "wait_ms": 800
+      },
+      "checks": {
+        "expect_context_menu_item": "Sell This Item",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_sell_dialog_immediate",
+      "description": "Step 4: Open Multi-Sell dialog for remaining 100 units",
+      "action": {
+        "type": "click_widget",
+        "target": "context_menu_Sell This Item",
+        "wait_ms": 1500
+      },
+      "wait_until": {
+        "timeout_ms": 8000,
+        "poll_interval_ms": 400,
+        "checks": {
+          "expect_window_open": "SellItems",
+          "state_checks": [
+            {"field": "market_state.sell_dialog.open", "equals": true}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_open": "SellItems",
+        "state_checks": [
+          {"field": "market_state.sell_dialog.open", "equals": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_sell_duration_combo_immediate",
+      "description": "Step 4: Open duration selector in SellItems to switch to Immediate sale",
+      "action": {
+        "type": "click_widget",
+        "target": "durationCombo",
+        "wait_ms": 600
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "select_sell_duration_immediate_and_capture_tax",
+      "description": "Step 4: Select Immediate (crosses seeded best buy order) and capture gross proceeds and dialog sales tax",
+      "action": {
+        "type": "click_widget",
+        "target": "Immediate",
+        "wait_ms": 1000
+      },
+      "wait_until": {
+        "timeout_ms": 8000,
+        "poll_interval_ms": 400,
+        "checks": {
+          "state_checks": [
+            {"field": "market_state.sell_dialog.open", "equals": true},
+            {"field": "market_state.sell_dialog.duration", "equals": 0},
+            {"field": "market_state.sell_dialog.total_quantity", "equals": 100},
+            {"field": "market_state.sell_dialog.gross_isk", "min": 1.0},
+            {"field": "market_state.sell_dialog.sales_tax_isk", "min": 0.01}
+          ]
+        }
+      },
+      "checks": {
+        "state_checks": [
+          {"field": "market_state.sell_dialog.open", "equals": true},
+          {"field": "market_state.sell_dialog.duration", "equals": 0},
+          {"field": "market_state.sell_dialog.total_quantity", "equals": 100},
+          {"field": "market_state.sell_dialog.gross_isk", "min": 1.0},
+          {"field": "market_state.sell_dialog.sales_tax_isk", "min": 0.01},
+          {"field": "market_state.sell_dialog.broker_fee_isk", "equals": 0.0, "tolerance": 0.01}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      },
+      "capture": {
+        "step4_sale_gross": "market_state.sell_dialog.gross_isk",
+        "step4_sales_tax": "market_state.sell_dialog.sales_tax_isk"
+      }
+    },
+    {
+      "id": "confirm_immediate_sell_remaining_100",
+      "description": "Step 4: Confirm immediate sale; verify hangar stack emptied and wallet rose by exact price*qty minus dialog sales tax",
+      "action": {
+        "type": "click_widget",
+        "target": "confirm_sell_button",
+        "wait_ms": 1800
+      },
+      "wait_until": {
+        "timeout_ms": 12000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "expect_window_closed": "SellItems",
+          "state_checks": [
+            {"field": "inventory_state.hangar_view_open", "equals": true},
+            {"field": "inventory_state.hangar_view_type_ids", "not_contains": 40},
+            {
+              "field": "wallet_isk",
+              "delta_terms": [
+                {"var": "step4_sale_gross", "sign": 1},
+                {"var": "step4_sales_tax", "sign": -1}
+              ],
+              "tolerance": 0.01
+            }
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_closed": "SellItems",
+        "rpc_sent": [
+          {"name": "marketProxy.PlaceMultiSellOrder", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnAccountChange", "OnItemChange"],
+        "state_checks": [
+          {"field": "inventory_state.hangar_view_open", "equals": true},
+          {"field": "inventory_state.hangar_view_type_ids", "not_contains": 40},
+          {
+            "field": "wallet_isk",
+            "delta_terms": [
+              {"var": "step4_sale_gross", "sign": 1},
+              {"var": "step4_sales_tax", "sign": -1}
+            ],
+            "tolerance": 0.01
+          }
+        ],
+        "ui_delta_without_relog": true,
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "rclick_sell_order_for_cancel",
+      "description": "Step 5: Right-click the first resting sell order in My Orders",
+      "action": {
+        "type": "click_widget",
+        "target": "sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
+        "right_click": true,
+        "wait_ms": 800
+      },
+      "checks": {
+        "expect_context_menu_item": "Cancel Order",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "click_cancel_order",
+      "description": "Step 5: Select 'Cancel Order' from context menu",
+      "action": {
+        "type": "click_widget",
+        "target": "context_menu_Cancel Order",
+        "wait_ms": 1000
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "confirm_cancel_order",
+      "description": "Step 5: Confirm order cancellation; verify 100 units returned to open hangar view and order removed from My Orders",
+      "action": {
+        "type": "click_widget",
+        "target": "yes_dialog_button",
+        "wait_ms": 1800
+      },
+      "wait_until": {
+        "timeout_ms": 12000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "expect_modal_absent": true,
+          "state_checks": [
+            {"field": "market_state.my_orders_ui.sell_count", "equals": 0},
+            {"field": "market_state.my_orders_ui.sell_type_ids", "not_contains": 40},
+            {"field": "inventory_state.hangar_view_open", "equals": true},
+            {"field": "inventory_state.hangar_view_quantities.40", "equals": 100}
+          ]
+        }
+      },
+      "checks": {
+        "expect_modal_absent": true,
+        "rpc_sent": [
+          {"name": "marketProxy.CancelCharOrder", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnOwnOrdersChanged", "OnItemChange"],
+        "state_checks": [
+          {"field": "market_state.my_orders_ui.sell_count", "equals": 0},
+          {"field": "market_state.my_orders_ui.sell_type_ids", "not_contains": 40},
+          {"field": "inventory_state.hangar_view_open", "equals": true},
+          {"field": "inventory_state.hangar_view_quantities.40", "equals": 100},
+          {"field": "wallet_isk", "delta": 0.0, "tolerance": 0.01}
+        ],
+        "ui_delta_without_relog": true,
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_multibuy_window",
+      "description": "Step 6: Open Multibuy window",
+      "action": {
+        "type": "open_window",
+        "target": "multibuy",
+        "wait_ms": 1500
+      },
+      "wait_until": {
+        "timeout_ms": 8000,
+        "poll_interval_ms": 400,
+        "checks": {
+          "expect_window_open": "MultiBuy",
+          "state_checks": [
+            {"field": "market_state.multibuy_dialog.open", "equals": true}
+          ]
+        }
+      },
+      "checks": {
+        "expect_window_open": "MultiBuy",
+        "state_checks": [
+          {"field": "market_state.multibuy_dialog.open", "equals": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "copy_multibuy_shopping_list",
+      "description": "Step 6: Copy two distinct items (Nocxium 10, Zydrine 5) to clipboard for Multibuy import",
+      "action": {
+        "type": "set_clipboard",
+        "text": "Nocxium 10\nZydrine 5",
+        "wait_ms": 300
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "paste_multibuy_shopping_list_and_capture_total",
+      "description": "Step 6: Click Paste from Clipboard in Multibuy, verify both items populated, and capture displayed total",
+      "action": {
+        "type": "click_widget",
+        "target": "importMenu",
+        "wait_ms": 1500
+      },
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "state_checks": [
+            {"field": "market_state.multibuy_dialog.item_count", "equals": 2},
+            {"field": "market_state.multibuy_dialog.type_ids", "contains": 38},
+            {"field": "market_state.multibuy_dialog.type_ids", "contains": 39},
+            {"field": "market_state.multibuy_dialog.total_isk", "min": 1.0}
+          ]
+        }
+      },
+      "checks": {
+        "state_checks": [
+          {"field": "market_state.multibuy_dialog.item_count", "equals": 2},
+          {"field": "market_state.multibuy_dialog.type_ids", "contains": 38},
+          {"field": "market_state.multibuy_dialog.type_ids", "contains": 39},
+          {"field": "market_state.multibuy_dialog.total_isk", "min": 1.0}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      },
+      "capture": {
+        "step6_multibuy_total": "market_state.multibuy_dialog.total_isk"
+      }
+    },
+    {
+      "id": "confirm_multibuy_purchase",
+      "description": "Step 6: Confirm Multibuy; verify both items delivered to hangar view and wallet dropped by exact Multibuy total",
+      "action": {
+        "type": "click_widget",
+        "target": "confirm_sell_button",
+        "wait_ms": 2000
+      },
+      "wait_until": {
+        "timeout_ms": 12000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "state_checks": [
+            {"field": "inventory_state.hangar_view_open", "equals": true},
+            {"field": "inventory_state.hangar_view_quantities.38", "equals": 10},
+            {"field": "inventory_state.hangar_view_quantities.39", "equals": 5},
+            {"field": "wallet_isk", "delta_terms": [{"var": "step6_multibuy_total", "sign": -1}], "tolerance": 0.01}
+          ]
+        }
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "marketProxy.BuyMultipleItems", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnAccountChange", "OnItemChange"],
+        "state_checks": [
+          {"field": "inventory_state.hangar_view_open", "equals": true},
+          {"field": "inventory_state.hangar_view_quantities.38", "equals": 10},
+          {"field": "inventory_state.hangar_view_quantities.39", "equals": 5},
+          {"field": "wallet_isk", "delta_terms": [{"var": "step6_multibuy_total", "sign": -1}], "tolerance": 0.01}
+        ],
+        "ui_delta_without_relog": true,
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_wallet_window",
+      "description": "Step 7: Open Wallet window",
+      "action": {
+        "type": "open_window",
+        "target": "wallet",
+        "wait_ms": 1200
+      },
+      "checks": {
+        "expect_window_open": "walletWindow",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "select_wallet_personal_tab",
+      "description": "Step 7: Select Personal tab in Wallet window",
+      "action": {
+        "type": "click_widget",
+        "target": "personal",
+        "wait_ms": 800
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_wallet_market_transactions_tab",
+      "description": "Step 7: Open Market Transactions tab and verify mineral sale and multibuy transaction rows",
+      "action": {
+        "type": "click_widget",
+        "target": "IskPanelTab_marketTransactions",
+        "wait_ms": 1800
+      },
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "state_checks": [
+            {"field": "wallet_state.ui_market_transactions_count", "min": 1},
+            {"field": "wallet_state.ui_market_transaction_type_ids", "contains": 40}
+          ]
+        }
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "marketProxy.CharGetTransactions", "min_count": 1, "require_ok": true}
+        ],
+        "window_populated": {"window": "walletWindow", "min_populated": 1, "require_rpc_or_data": false},
+        "state_checks": [
+          {"field": "wallet_state.ui_market_transactions_count", "min": 1},
+          {"field": "wallet_state.ui_market_transaction_type_ids", "contains": 40},
+          {"field": "wallet_state.ui_market_transaction_type_ids", "contains": 38},
+          {"field": "wallet_state.ui_market_transaction_type_ids", "contains": 39}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_wallet_journal_tab",
+      "description": "Step 7: Open Wallet Journal (ISK Transactions) tab and verify sales tax and broker fee entries",
+      "action": {
+        "type": "click_widget",
+        "target": "IskPanelTab_transactions",
+        "wait_ms": 1800
+      },
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "state_checks": [
+            {"field": "wallet_state.ui_journal_count", "min": 1},
+            {"field": "wallet_state.ui_journal_has_sales_tax", "equals": true}
+          ]
+        }
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "account.GetTransactions", "min_count": 1, "require_ok": true}
+        ],
+        "window_populated": {"window": "walletWindow", "min_populated": 1, "require_rpc_or_data": false},
+        "state_checks": [
+          {"field": "wallet_state.ui_journal_count", "min": 1},
+          {"field": "wallet_state.ui_journal_has_sales_tax", "equals": true},
+          {"field": "wallet_state.ui_journal_has_broker_fee", "equals": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "search_mineral_in_market",
+      "description": "Step 7: Search for Megacyte in Regional Market search box",
+      "action": {
+        "type": "type_text",
+        "target": "searchField",
+        "text": "Megacyte\n",
+        "wait_ms": 1200
+      },
+      "checks": {
+        "expect_window_open": "market",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "select_mineral_search_result",
+      "description": "Step 7: Select Megacyte entry in Regional Market search results",
+      "action": {
+        "type": "click_widget",
+        "target": "typescroll/maincontainer/__clipper/__content/entry_0",
+        "wait_ms": 1200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_market_price_history_tab",
+      "description": "Step 7: Open Price History graph tab for Megacyte and verify GetOldPriceHistory/GetNewPriceHistory",
+      "action": {
+        "type": "click_widget",
+        "target": "Price History",
+        "wait_ms": 1800
+      },
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "state_checks": [
+            {"field": "market_state.price_history_ui.open", "equals": true},
+            {"field": "market_state.price_history_ui.has_graph", "equals": true}
+          ]
+        }
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "marketProxy.GetOldPriceHistory", "min_count": 1, "require_ok": true},
+          {"name": "marketProxy.GetNewPriceHistory", "min_count": 1, "require_ok": true}
+        ],
+        "window_populated": {"window": "market", "min_populated": 1, "require_rpc_or_data": false},
+        "state_checks": [
+          {"field": "market_state.price_history_ui.open", "equals": true},
+          {"field": "market_state.price_history_ui.has_graph", "equals": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "verify_probe_wallet_totals_balance",
+      "description": "Final invariant: total wallet change equals sales minus purchases minus fees and taxes to the cent, with clean hangar and zero errors",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "checks": {
+        "expect_modal_absent": true,
+        "state_checks": [
+          {
+            "field": "wallet_isk",
+            "from_var": "probe_start_wallet",
+            "delta_terms": [
+              {"var": "step4_sale_gross", "sign": 1},
+              {"var": "step6_multibuy_total", "sign": -1},
+              {"var": "step1_broker_fee", "sign": -1},
+              {"var": "step3_relist_fee", "sign": -1},
+              {"var": "step4_sales_tax", "sign": -1}
+            ],
+            "tolerance": 0.01
+          },
+          {"field": "inventory_state.hangar_view_open", "equals": true},
+          {"field": "inventory_state.hangar_view_quantities.40", "equals": 100},
+          {"field": "inventory_state.hangar_view_quantities.38", "equals": 10},
+          {"field": "inventory_state.hangar_view_quantities.39", "equals": 5},
+          {"field": "inventory_state.hangar_view_quantities.3829", "equals": 1}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    }
+  ]
+}
