@@ -1177,15 +1177,18 @@ def _handle_stress_cmd(srv, method, params):
         if op == "accept":
             fid = int(params["fleet_id"])
             # stationSvc.Dock sets a 10s "dock" session-change timer that rejects AcceptInvite with SessionChangeTimerActive.
-            _wait_session_timer_clear(max_wait_sec=12.0)
-            try:
-                res = fmgr.AcceptInvite(fid, 0, 0)
-            except Exception as exc:
-                if "SessionChangeTimerActive" not in _safe_str(exc):
-                    raise
-                _wait_session_timer_clear(max_wait_sec=12.0)
-                _sleep_ms_safe(1000)
-                res = fmgr.AcceptInvite(fid, 0, 0)
+            # Client session.nextSessionChange may be None or trail server time, so retry in a bounded 12.0s real-time loop.
+            deadline = time.time() + 12.0
+            while True:
+                rem = max(0.0, deadline - time.time())
+                _wait_session_timer_clear(max_wait_sec=rem)
+                try:
+                    res = fmgr.AcceptInvite(fid, 0, 0)
+                    break
+                except Exception as exc:
+                    if "SessionChangeTimerActive" not in _safe_str(exc) or time.time() >= deadline:
+                        raise
+                    _sleep_ms_safe(1000)
             return {"ok": True, "result": {"fleet_id": fid, "accepted": res is not None}}
         if op == "broadcast":
             res = fmgr.SendBroadcast("Target", 0, None, None)
@@ -2235,6 +2238,202 @@ def scan_stress_logs(
     }
 
 
+def _extract_guard_payload_from_rpc(resp: Any) -> Optional[Dict[str, Any]]:
+    """Normalize a worker `get_guard_hits` RPC response into its inner guard payload dict."""
+    if not isinstance(resp, dict) or not resp.get("ok", False):
+        return None
+    inner = resp.get("result")
+    if isinstance(inner, dict) and inner:
+        return dict(inner)
+    return dict(resp)
+
+
+def _extract_guard_counts_and_flags(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Reconcile counts, summary dicts, hit list, and `client_guards_off` for one guard payload."""
+    cum_sum = payload.get("cumulative_summary")
+    if not isinstance(cum_sum, dict):
+        cum_sum = {}
+    grd_sum = payload.get("guard_summary")
+    if not isinstance(grd_sum, dict):
+        grd_sum = {}
+    nested_summary = cum_sum or grd_sum
+
+    off_candidates = [
+        val
+        for val in (
+            payload.get("client_guards_off"),
+            cum_sum.get("client_guards_off"),
+            grd_sum.get("client_guards_off"),
+        )
+        if val is not None
+    ]
+    guards_off = bool(off_candidates) and all(bool(val) for val in off_candidates) and not payload.get("error")
+
+    hits = payload.get("guard_hits")
+    if isinstance(hits, list):
+        summary = guard_registry.summarize_guard_hits(
+            hits,
+            client_guards_off=guards_off,
+        )
+    else:
+        summary = {
+            "client_guards_off": guards_off,
+            "guard_hits_count": 0,
+            "guard_hits_by_guard": {},
+            "client_only_guard_hits": 0,
+            "client_only_guard_hits_by_guard": {},
+            "server_caused_guard_hits": 0,
+        }
+
+    def _reconcile_max(key: str) -> int:
+        return max(
+            int(summary.get(key, 0) or 0),
+            int(payload.get(key, 0) or 0),
+            int(cum_sum.get(key, 0) or 0),
+            int(grd_sum.get(key, 0) or 0),
+        )
+
+    total_hits = _reconcile_max("guard_hits_count")
+    server_hits = _reconcile_max("server_caused_guard_hits")
+    client_only_hits = _reconcile_max("client_only_guard_hits")
+    workaround_hits = _reconcile_max("harness_workaround_hits")
+
+    sum_by_guard = dict(summary.get("guard_hits_by_guard") or {})
+    nested_by_guard = dict(nested_summary.get("guard_hits_by_guard") or {})
+    by_guard = (
+        nested_by_guard
+        if sum(int(v or 0) for v in nested_by_guard.values()) > sum(int(v or 0) for v in sum_by_guard.values())
+        else sum_by_guard
+    )
+
+    sum_client_by_guard = dict(summary.get("client_only_guard_hits_by_guard") or {})
+    nested_client_by_guard = dict(nested_summary.get("client_only_guard_hits_by_guard") or {})
+    client_only_by_guard = (
+        nested_client_by_guard
+        if sum(int(v or 0) for v in nested_client_by_guard.values())
+        > sum(int(v or 0) for v in sum_client_by_guard.values())
+        else sum_client_by_guard
+    )
+
+    return {
+        "client_guards_off": guards_off,
+        "hits": hits if isinstance(hits, list) else None,
+        "guard_hits_count": total_hits,
+        "server_caused_guard_hits": server_hits,
+        "client_only_guard_hits": client_only_hits,
+        "harness_workaround_hits": workaround_hits,
+        "guard_hits_by_guard": by_guard,
+        "client_only_guard_hits_by_guard": client_only_by_guard,
+    }
+
+
+def merge_worker_guard_payloads(incarnations: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Merge `get_guard_hits` payloads across all incarnations of a worker (pre-churn
+    snapshots captured immediately before `kill_abrupt` plus the final post-soak snapshot).
+
+    - Sums `guard_hits_count`, `server_caused_guard_hits`, `client_only_guard_hits`,
+      and `harness_workaround_hits` (mirroring totals into `guard_summary` and `cumulative_summary`).
+    - Concatenates `guard_hits` lists in chronological order, tagging each entry with
+      `"incarnation"` (when unset) without mutating caller dicts.
+    - Logical-ANDs `client_guards_off` across all incarnations so any incarnation with
+      guards enabled or a failed telemetry query fails closed.
+    """
+    if not incarnations:
+        empty_summary: Dict[str, Any] = {
+            "client_guards_off": False,
+            "guard_hits_count": 0,
+            "guard_hits_by_guard": {},
+            "client_only_guard_hits": 0,
+            "client_only_guard_hits_by_guard": {},
+            "server_caused_guard_hits": 0,
+            "harness_workaround_hits": 0,
+        }
+        return {
+            "client_guards_off": False,
+            "guard_hits": [],
+            "guard_hits_count": 0,
+            "server_caused_guard_hits": 0,
+            "client_only_guard_hits": 0,
+            "harness_workaround_hits": 0,
+            "guard_summary": dict(empty_summary),
+            "cumulative_summary": dict(empty_summary),
+            "incarnation_count": 0,
+        }
+
+    merged_client_guards_off = True
+    merged_hits: List[Any] = []
+    total_hits = 0
+    total_server_hits = 0
+    total_client_only = 0
+    total_workaround = 0
+    by_guard: Dict[str, int] = {}
+    client_only_by_guard: Dict[str, int] = {}
+    errors: List[str] = []
+
+    for inc_idx, payload in enumerate(incarnations):
+        if not isinstance(payload, dict):
+            merged_client_guards_off = False
+            total_hits += 1
+            total_server_hits += 1
+            errors.append(f"incarnation {inc_idx}: invalid guard payload type {type(payload).__name__}")
+            continue
+        if payload.get("error"):
+            errors.append(f"incarnation {inc_idx}: {payload.get('error')}")
+        if isinstance(payload.get("errors"), list):
+            errors.extend(str(e) for e in payload["errors"])
+
+        info = _extract_guard_counts_and_flags(payload)
+        merged_client_guards_off = merged_client_guards_off and bool(info["client_guards_off"])
+        total_hits += int(info["guard_hits_count"])
+        total_server_hits += int(info["server_caused_guard_hits"])
+        total_client_only += int(info["client_only_guard_hits"])
+        total_workaround += int(info["harness_workaround_hits"])
+
+        for gid, cnt in info["guard_hits_by_guard"].items():
+            by_guard[str(gid)] = by_guard.get(str(gid), 0) + int(cnt or 0)
+        for gid, cnt in info["client_only_guard_hits_by_guard"].items():
+            client_only_by_guard[str(gid)] = client_only_by_guard.get(str(gid), 0) + int(cnt or 0)
+
+        inc_hits = info["hits"]
+        if isinstance(inc_hits, list):
+            for hit in inc_hits:
+                if isinstance(hit, dict):
+                    entry = dict(hit)
+                    entry.setdefault("incarnation", inc_idx)
+                    merged_hits.append(entry)
+                else:
+                    merged_hits.append(hit)
+
+    ordered_by_guard = {gid: by_guard[gid] for gid in sorted(by_guard.keys())}
+    ordered_client_only_by_guard = {
+        gid: client_only_by_guard[gid] for gid in sorted(client_only_by_guard.keys())
+    }
+    merged_summary: Dict[str, Any] = {
+        "client_guards_off": merged_client_guards_off,
+        "guard_hits_count": total_hits,
+        "guard_hits_by_guard": ordered_by_guard,
+        "client_only_guard_hits": total_client_only,
+        "client_only_guard_hits_by_guard": ordered_client_only_by_guard,
+        "server_caused_guard_hits": total_server_hits,
+        "harness_workaround_hits": total_workaround,
+    }
+    merged: Dict[str, Any] = {
+        "client_guards_off": merged_client_guards_off,
+        "guard_hits": merged_hits,
+        "guard_hits_count": total_hits,
+        "server_caused_guard_hits": total_server_hits,
+        "client_only_guard_hits": total_client_only,
+        "harness_workaround_hits": total_workaround,
+        "guard_summary": dict(merged_summary),
+        "cumulative_summary": dict(merged_summary),
+        "incarnation_count": len(incarnations),
+    }
+    if errors:
+        merged["errors"] = errors
+    return merged
+
+
 def verify_worker_guard_hits(worker_guard_payloads: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     """
     Validate guard telemetry for every worker using `guard_registry.summarize_guard_hits`.
@@ -2260,36 +2459,60 @@ def verify_worker_guard_hits(worker_guard_payloads: Dict[str, Dict[str, Any]]) -
                 hits,
                 client_guards_off=bool(raw_off),
             )
-            # Reconcile cumulative counts from nested_summary via max() so cumulative hits are never masked by partial lists.
+            # Reconcile cumulative counts from payload and nested_summary via max() so cumulative hits are never masked by partial lists.
             summary["guard_hits_count"] = max(
                 int(summary.get("guard_hits_count", 0) or 0),
+                int(payload.get("guard_hits_count", 0) or 0),
                 int(nested_summary.get("guard_hits_count", 0) or 0),
             )
             summary["server_caused_guard_hits"] = max(
                 int(summary.get("server_caused_guard_hits", 0) or 0),
+                int(payload.get("server_caused_guard_hits", 0) or 0),
                 int(nested_summary.get("server_caused_guard_hits", 0) or 0),
             )
-            if "client_only_guard_hits" in summary or "client_only_guard_hits" in nested_summary:
+            if (
+                "client_only_guard_hits" in summary
+                or "client_only_guard_hits" in payload
+                or "client_only_guard_hits" in nested_summary
+            ):
                 summary["client_only_guard_hits"] = max(
                     int(summary.get("client_only_guard_hits", 0) or 0),
+                    int(payload.get("client_only_guard_hits", 0) or 0),
                     int(nested_summary.get("client_only_guard_hits", 0) or 0),
                 )
-            if "harness_workaround_hits" in summary or "harness_workaround_hits" in nested_summary:
+            if (
+                "harness_workaround_hits" in summary
+                or "harness_workaround_hits" in payload
+                or "harness_workaround_hits" in nested_summary
+            ):
                 summary["harness_workaround_hits"] = max(
                     int(summary.get("harness_workaround_hits", 0) or 0),
+                    int(payload.get("harness_workaround_hits", 0) or 0),
                     int(nested_summary.get("harness_workaround_hits", 0) or 0),
                 )
         else:
-            count = int(payload.get("guard_hits_count", nested_summary.get("guard_hits_count", 0)) or 0)
-            srv_count = int(payload.get("server_caused_guard_hits", nested_summary.get("server_caused_guard_hits", 0)) or 0)
+            count = max(
+                int(payload.get("guard_hits_count", 0) or 0),
+                int(nested_summary.get("guard_hits_count", 0) or 0),
+            )
+            srv_count = max(
+                int(payload.get("server_caused_guard_hits", 0) or 0),
+                int(nested_summary.get("server_caused_guard_hits", 0) or 0),
+            )
             summary = {
                 "guard_hits_count": count,
                 "server_caused_guard_hits": srv_count,
-                "harness_workaround_hits": int(
-                    payload.get("harness_workaround_hits", nested_summary.get("harness_workaround_hits", 0)) or 0
+                "harness_workaround_hits": max(
+                    int(payload.get("harness_workaround_hits", 0) or 0),
+                    int(nested_summary.get("harness_workaround_hits", 0) or 0),
                 ),
                 "client_guards_off": bool(raw_off),
             }
+            if "client_only_guard_hits" in payload or "client_only_guard_hits" in nested_summary:
+                summary["client_only_guard_hits"] = max(
+                    int(payload.get("client_only_guard_hits", 0) or 0),
+                    int(nested_summary.get("client_only_guard_hits", 0) or 0),
+                )
 
         c_off = bool(summary.get("client_guards_off", False))
         g_cnt = int(summary.get("guard_hits_count", 0) or 0)
@@ -2744,6 +2967,7 @@ class MultiClientStressRunner:
         self._churned_workers: Set[str] = set()
         self._active_churn_workers: Set[str] = set()
         self._churn_drop_line_intervals: Dict[str, Dict[str, List[Tuple[int, int]]]] = {}
+        self._pre_churn_guard_payloads: Dict[str, List[Dict[str, Any]]] = {}
         self._churn_events: List[Dict[str, Any]] = []
         self._dropped_non_killed: List[str] = []
         self._peer_grid_sightings = 0
@@ -3386,9 +3610,50 @@ class MultiClientStressRunner:
             self._phase_counts["comms_fleet_mail"] += 1
 
     def _run_mass_transitions_phase(self, active_ids: Sequence[str]) -> None:
-        # Undock -> Jump Jita->Perimeter -> Jump Perimeter->Jita -> Warp Jita 4-4 -> Dock.
+        # Undock -> Pre-warp Perimeter gate -> Jump Jita->Perimeter -> Jump Perimeter->Jita -> Warp Jita 4-4 -> Dock.
         def _jump_cycle(wid: str) -> None:
             self._call_worker(wid, "execute_action", {"action": {"type": "undock"}})
+            state_resp = self._call_worker(wid, "get_state", {})
+            state = state_resp.get("result") or state_resp.get("state") or {}
+            space_state = state.get("space") if isinstance(state.get("space"), dict) else {}
+            nearby = (
+                space_state.get("nearby_balls")
+                or state.get("nearby_balls")
+                or []
+            )
+            perimeter_gate: Optional[Dict[str, Any]] = None
+            for entry in nearby:
+                if not isinstance(entry, dict):
+                    continue
+                if int(entry.get("group_id") or 0) != 10:
+                    continue
+                if "perimeter" in str(entry.get("name") or "").lower():
+                    perimeter_gate = entry
+                    break
+            if perimeter_gate is not None:
+                raw_dist = perimeter_gate.get("distance_m")
+                if raw_dist is None or float(raw_dist) >= MIN_WARP_DISTANCE_M:
+                    warp_act: Dict[str, Any] = {
+                        "type": "warp_to",
+                        "target": str(perimeter_gate.get("name") or "Perimeter"),
+                    }
+                    gate_iid = int(perimeter_gate.get("item_id") or 0)
+                    if gate_iid > 0:
+                        warp_act["item_id"] = gate_iid
+                    self._call_worker(wid, "execute_action", {"action": warp_act})
+                    self._wait_warp_complete(wid)
+            else:
+                self._call_worker(
+                    wid,
+                    "execute_action",
+                    {
+                        "action": {
+                            "type": "warp_to",
+                            "target": "Perimeter",
+                        }
+                    },
+                )
+                self._wait_warp_complete(wid)
             self._call_worker(
                 wid,
                 "execute_action",
@@ -3492,6 +3757,35 @@ class MultiClientStressRunner:
         t_kill = self._clock()
         try:
             if old_handle is not None:
+                is_alive_fn = getattr(old_handle, "is_alive", None)
+                old_alive = bool(is_alive_fn()) if callable(is_alive_fn) else True
+                if old_alive:
+                    try:
+                        g_res = old_handle.call("get_guard_hits", {}, timeout=3.0)
+                        pre_payload = _extract_guard_payload_from_rpc(g_res)
+                        if pre_payload is None:
+                            pre_payload = {
+                                "client_guards_off": False,
+                                "guard_hits_count": 1,
+                                "server_caused_guard_hits": 1,
+                                "error": f"pre-churn get_guard_hits non-ok: {g_res!r}",
+                            }
+                    except Exception as exc:
+                        pre_payload = {
+                            "client_guards_off": False,
+                            "guard_hits_count": 1,
+                            "server_caused_guard_hits": 1,
+                            "error": f"pre-churn get_guard_hits failed: {exc}",
+                        }
+                else:
+                    pre_payload = {
+                        "client_guards_off": False,
+                        "guard_hits_count": 1,
+                        "server_caused_guard_hits": 1,
+                        "error": "pre-churn worker not alive before kill_abrupt",
+                    }
+                with self._lock:
+                    self._pre_churn_guard_payloads.setdefault(wid, []).append(pre_payload)
                 old_handle.kill_abrupt()
 
             # Re-mint SSO token and bring worker cleanly back online while siblings keep running.
@@ -3778,14 +4072,26 @@ class MultiClientStressRunner:
                 post_worker_snaps[spec.worker_id] = dict(snap_res.get("result") or {})
                 try:
                     g_res = self._call_worker(spec.worker_id, "get_guard_hits", {})
-                    guard_payloads[spec.worker_id] = dict(g_res.get("result") or g_res)
+                    final_guard_payload = _extract_guard_payload_from_rpc(g_res)
+                    if final_guard_payload is None:
+                        final_guard_payload = {
+                            "client_guards_off": False,
+                            "guard_hits_count": 1,
+                            "server_caused_guard_hits": 1,
+                            "error": f"post-soak get_guard_hits non-ok: {g_res!r}",
+                        }
                 except Exception as exc:
-                    guard_payloads[spec.worker_id] = {
+                    final_guard_payload = {
                         "client_guards_off": False,
                         "guard_hits_count": 1,
                         "server_caused_guard_hits": 1,
                         "error": str(exc),
                     }
+                with self._lock:
+                    pre_churn_payloads = list(self._pre_churn_guard_payloads.get(spec.worker_id, []))
+                guard_payloads[spec.worker_id] = merge_worker_guard_payloads(
+                    [*pre_churn_payloads, final_guard_payload]
+                )
             post_rpc_snapshot = build_rpc_conservation_snapshot(
                 post_worker_snaps,
                 [self.cfg.shared_type_id],
@@ -3851,6 +4157,23 @@ class MultiClientStressRunner:
                 "ok": False,
                 "issues": ["Missing pre/post asset snapshots for conservation check"],
             }
+
+        with self._lock:
+            pre_churn_map = {k: list(v) for k, v in self._pre_churn_guard_payloads.items()}
+        if pre_churn_map and (not guard_payloads or len(guard_payloads) < len(specs)):
+            for spec in specs:
+                if spec.worker_id not in guard_payloads:
+                    guard_payloads[spec.worker_id] = merge_worker_guard_payloads(
+                        [
+                            *pre_churn_map.get(spec.worker_id, []),
+                            {
+                                "client_guards_off": False,
+                                "guard_hits_count": 1,
+                                "server_caused_guard_hits": 1,
+                                "error": "post-soak get_guard_hits not collected before abort",
+                            },
+                        ]
+                    )
 
         guard_res = (
             verify_worker_guard_hits(guard_payloads)

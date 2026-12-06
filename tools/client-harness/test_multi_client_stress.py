@@ -2092,12 +2092,72 @@ class MultiClientStressTests(unittest.TestCase):
             self.assertEqual(len(accept_calls), 1)
             self.assertGreaterEqual(accept_calls[0][1], dock_timer_end)
 
-            # Also verify retry-once if SessionChangeTimerActive still occurs due to client/server clock skew.
+            # Also verify bounded real-time retry loop when SessionChangeTimerActive persists >1s
+            # (e.g. session.nextSessionChange is None or trails server's 10s dock timer across 5 retries).
             accept_calls.clear()
             skew_mode[0] = True
             res_retry = srv._dispatch({"method": "stress_fleet_op", "params": {"op": "accept", "fleet_id": 5002}})
             self.assertTrue(res_retry["ok"], res_retry)
             self.assertEqual(len(accept_calls), 2)
+
+            skew_mode[0] = False
+            fake_session.nextSessionChange = None
+            wall_now = [1000.0]
+            multi_attempts = [0]
+
+            class _MultiRetryFleetMgr:
+                def AcceptInvite(self, fid, a, b):
+                    multi_attempts[0] += 1
+                    if multi_attempts[0] <= 5:
+                        raise RuntimeError("SessionChangeTimerActive: dock timer trails client clock")
+                    return True
+
+            class _MultiRetrySM:
+                services: Dict[str, Any] = {}
+
+                def RemoteSvc(self, name):
+                    if name == "fleetMgr":
+                        return _MultiRetryFleetMgr()
+                    raise KeyError(name)
+
+            def _wall_sleep_ms(ms):
+                wall_now[0] += float(ms) / 1000.0
+
+            with mock.patch.object(evomu_inclient_helpers, "_sleep_ms", side_effect=_wall_sleep_ms), mock.patch.object(
+                time, "time", side_effect=lambda: wall_now[0]
+            ):
+                srv_multi = fake_hook_mod.PlaytesterRpcServer(_MultiRetrySM())
+                res_multi = srv_multi._dispatch(
+                    {"method": "stress_fleet_op", "params": {"op": "accept", "fleet_id": 5003}}
+                )
+                self.assertTrue(res_multi["ok"], res_multi)
+                self.assertTrue(res_multi["result"]["accepted"])
+                self.assertEqual(multi_attempts[0], 6)
+
+                # Persistent SessionChangeTimerActive past 12.0s deadline must fail cleanly without hanging.
+                stuck_attempts = [0]
+
+                class _StuckFleetMgr:
+                    def AcceptInvite(self, fid, a, b):
+                        stuck_attempts[0] += 1
+                        raise RuntimeError("SessionChangeTimerActive: stuck")
+
+                class _StuckSM:
+                    services: Dict[str, Any] = {}
+
+                    def RemoteSvc(self, name):
+                        if name == "fleetMgr":
+                            return _StuckFleetMgr()
+                        raise KeyError(name)
+
+                wall_now[0] = 2000.0
+                srv_stuck = fake_hook_mod.PlaytesterRpcServer(_StuckSM())
+                res_stuck = srv_stuck._dispatch(
+                    {"method": "stress_fleet_op", "params": {"op": "accept", "fleet_id": 5004}}
+                )
+                self.assertFalse(res_stuck["ok"], res_stuck)
+                self.assertIn("SessionChangeTimerActive", res_stuck["error"])
+                self.assertGreaterEqual(stuck_attempts[0], 12)
 
     def test_immediate_fill_counterparty_id_cooldown_probe_and_warp_exit_polling(self):
         # 1. Hook-level R2-BF-02: immediate fills returning counterparty orderID must surface filled_immediately=True.
@@ -2292,7 +2352,7 @@ class MultiClientStressTests(unittest.TestCase):
                         act = params.get("action") or {}
                         atype = act.get("type")
                         self.events.append((str(atype), act.get("item_id") or act.get("target"), self.warp_polls_left))
-                        if atype in ("dock", "jump_gate") and act.get("target") == "Jita":
+                        if atype in ("dock", "jump_gate"):
                             # Must NEVER be called while ship still has pending warp polls!
                             if self.warp_polls_left > 0:
                                 raise AssertionError(f"{atype} invoked while mid-warp (polls_left={self.warp_polls_left})")
@@ -2330,10 +2390,15 @@ class MultiClientStressTests(unittest.TestCase):
             warp_handles["worker_1"].events.clear()
             warp_runner._run_mass_transitions_phase([s.worker_id for s in specs])
             w1_mass_execs = [ev for ev in warp_handles["worker_1"].events if ev[0] != "get_state"]
-            self.assertEqual([ev[0] for ev in w1_mass_execs], ["undock", "jump_gate", "jump_gate", "warp_to", "dock"])
+            self.assertEqual(
+                [ev[0] for ev in w1_mass_execs],
+                ["undock", "warp_to", "jump_gate", "jump_gate", "warp_to", "dock"],
+            )
+            self.assertEqual(w1_mass_execs[1][1], 50001234)
             self.assertEqual(w1_mass_execs[2][2], 0)
-            self.assertEqual(w1_mass_execs[3][1], mcs.JITA_STATION_ID)
-            self.assertEqual(w1_mass_execs[4][2], 0)
+            self.assertEqual(w1_mass_execs[3][2], 0)
+            self.assertEqual(w1_mass_execs[4][1], mcs.JITA_STATION_ID)
+            self.assertEqual(w1_mass_execs[5][2], 0)
 
             # Timeout failure when ship remains stuck in warp (mode == 3) past max_wait_s.
             fake_clk = [0.0]
@@ -2368,6 +2433,32 @@ class MultiClientStressTests(unittest.TestCase):
         self.assertEqual(res["per_worker"]["worker_1"]["guard_hits_count"], 5)
         self.assertEqual(res["per_worker"]["worker_1"]["server_caused_guard_hits"], 3)
         self.assertEqual(res["per_worker"]["worker_1"]["client_only_guard_hits"], 2)
+
+        # Summary-only else branch (no guard_hits list) must also take max(payload, nested_summary).
+        summary_only_res = mcs.verify_worker_guard_hits(
+            {
+                "worker_1": {
+                    "client_guards_off": True,
+                    "guard_hits_count": 0,
+                    "server_caused_guard_hits": 0,
+                    "harness_workaround_hits": 0,
+                    "cumulative_summary": {
+                        "client_guards_off": True,
+                        "guard_hits_count": 4,
+                        "server_caused_guard_hits": 2,
+                        "client_only_guard_hits": 1,
+                        "harness_workaround_hits": 1,
+                    },
+                }
+            }
+        )
+        self.assertFalse(summary_only_res["ok"])
+        self.assertEqual(summary_only_res["guard_hits_count"], 4)
+        self.assertEqual(summary_only_res["server_caused_guard_hits"], 2)
+        self.assertEqual(summary_only_res["per_worker"]["worker_1"]["guard_hits_count"], 4)
+        self.assertEqual(summary_only_res["per_worker"]["worker_1"]["server_caused_guard_hits"], 2)
+        self.assertEqual(summary_only_res["per_worker"]["worker_1"]["client_only_guard_hits"], 1)
+        self.assertEqual(summary_only_res["per_worker"]["worker_1"]["harness_workaround_hits"], 1)
 
     def test_churn_reconnect_records_exact_pre_kill_to_post_reconnect_intervals(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2427,6 +2518,196 @@ class MultiClientStressTests(unittest.TestCase):
             self.assertIn(":6:", drops)
             self.assertNotIn(":4:", drops)
             self.assertNotIn(":7:", drops)
+
+    def test_pre_churn_guard_hits_preserved_across_sigkill_and_fail_verification(self):
+        # 1. Direct merge_worker_guard_payloads coverage: sums counts, concatenates hits, ANDs client_guards_off.
+        merged_hits = mcs.merge_worker_guard_payloads(
+            [
+                {
+                    "guard_hits": [{"guard": "G_pre_1", "function": "MachoBind", "reason": "server err", "seq": 1}],
+                    "guard_summary": {
+                        "client_guards_off": True,
+                        "guard_hits_count": 1,
+                        "server_caused_guard_hits": 1,
+                        "client_only_guard_hits": 0,
+                        "harness_workaround_hits": 0,
+                    },
+                },
+                {
+                    "guard_hits": [],
+                    "cumulative_summary": {
+                        "client_guards_off": True,
+                        "guard_hits_count": 0,
+                        "server_caused_guard_hits": 0,
+                        "client_only_guard_hits": 0,
+                        "harness_workaround_hits": 2,
+                    },
+                },
+            ]
+        )
+        self.assertTrue(merged_hits["client_guards_off"])
+        self.assertEqual(merged_hits["guard_hits_count"], 1)
+        self.assertEqual(merged_hits["server_caused_guard_hits"], 1)
+        self.assertEqual(merged_hits["harness_workaround_hits"], 2)
+        self.assertEqual(len(merged_hits["guard_hits"]), 1)
+        self.assertEqual(merged_hits["guard_hits"][0]["guard"], "G_pre_1")
+        self.assertEqual(merged_hits["guard_hits"][0]["incarnation"], 0)
+        self.assertEqual(merged_hits["cumulative_summary"]["guard_hits_count"], 1)
+        self.assertEqual(merged_hits["cumulative_summary"]["server_caused_guard_hits"], 1)
+        self.assertEqual(merged_hits["cumulative_summary"]["harness_workaround_hits"], 2)
+
+        v_merged = mcs.verify_worker_guard_hits({"worker_1": merged_hits})
+        self.assertFalse(v_merged["ok"])
+        self.assertEqual(v_merged["guard_hits_count"], 1)
+        self.assertEqual(v_merged["server_caused_guard_hits"], 1)
+
+        # If any incarnation had client_guards_off=False, merged result MUST fail closed with False.
+        merged_guards_on = mcs.merge_worker_guard_payloads(
+            [
+                {"client_guards_off": False, "guard_hits": []},
+                {"client_guards_off": True, "guard_hits": []},
+            ]
+        )
+        self.assertFalse(merged_guards_on["client_guards_off"])
+        v_guards_on = mcs.verify_worker_guard_hits({"worker_1": merged_guards_on})
+        self.assertFalse(v_guards_on["ok"])
+        self.assertFalse(v_guards_on["client_guards_off"])
+
+        # 2. Failed pre-churn get_guard_hits query before kill_abrupt must fail closed rather than silently passing.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ports = mcs.allocate_stress_ports(4)
+            specs = mcs.build_worker_specs(4, out_dir=tmp_path / "fail_q", stage_root=tmp_path / "fail_stage", ports=ports)
+            target_spec = specs[0]
+            target_spec.logs_dir.mkdir(parents=True, exist_ok=True)
+
+            class _FailingGuardOldHandle:
+                def is_alive(self) -> bool:
+                    return True
+
+                def kill_abrupt(self) -> None:
+                    return None
+
+                def call(self, method: str, params=None, timeout=60.0):
+                    if method == "get_guard_hits":
+                        raise RuntimeError("bridge timeout before SIGKILL")
+                    return {"ok": True, "result": {}}
+
+            class _CleanNewHandle:
+                def is_alive(self) -> bool:
+                    return True
+
+                def call(self, method: str, params=None, timeout=60.0):
+                    if method in ("bootstrap_session", "stress_session_info"):
+                        return {"ok": True, "result": {"char_id": 91000001}}
+                    return {
+                        "ok": True,
+                        "result": {
+                            "guard_hits": [],
+                            "cumulative_summary": {
+                                "client_guards_off": True,
+                                "guard_hits_count": 0,
+                                "server_caused_guard_hits": 0,
+                            },
+                        },
+                    }
+
+            fail_runner = mcs.MultiClientStressRunner(
+                mcs.StressRunConfig(clients=4, duration_sec=10.0),
+                client_starter=lambda *a, **kw: _CleanNewHandle(),
+                token_minter=lambda _p, u, _pw: f"jwt_{u}",
+                sleeper=lambda _t: None,
+            )
+            fail_runner._workers[target_spec.worker_id] = _FailingGuardOldHandle()
+            fail_runner._run_churn_disconnect_and_reconnect(target_spec, ports)
+            merged_err = mcs.merge_worker_guard_payloads(
+                [
+                    *fail_runner._pre_churn_guard_payloads[target_spec.worker_id],
+                    _CleanNewHandle().call("get_guard_hits")["result"],
+                ]
+            )
+            v_err = mcs.verify_worker_guard_hits({target_spec.worker_id: merged_err})
+            self.assertFalse(v_err["ok"])
+            self.assertFalse(v_err["client_guards_off"])
+            self.assertGreaterEqual(v_err["guard_hits_count"], 1)
+
+        # 3. Full E2E runner soak with churn: guard hit recorded BEFORE kill_abrupt MUST fail
+        # report["guards"]["ok"] and report["passed"] even when respawned incarnation reports 0 hits.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            run_out = tmp_path / "pre_churn_hit_out"
+            fake_app_support = tmp_path / "CCP_EVE"
+            fake_app_support.mkdir(parents=True)
+            cfg = mcs.StressRunConfig(
+                clients=4,
+                duration_sec=0.15,
+                out_dir=run_out,
+                worktree=tmp_path,
+                churn_interval_sec=0.01,
+                poll_interval_sec=0.05,
+                copy_client_tree=False,
+                cleanup_stage=True,
+                cleanup_profiles=True,
+            )
+            holder: dict = {"launch_counts": {}}
+
+            def _port_alloc(_n):
+                p = mcs.allocate_stress_ports(cfg.clients)
+                holder["specs"] = mcs.build_worker_specs(
+                    cfg.clients,
+                    out_dir=run_out.resolve(),
+                    stage_root=(run_out / "stage_root").resolve(),
+                    ports=p,
+                    profile_prefix=cfg.settings_profile_prefix,
+                    initial_balance_isk=cfg.starter_isk,
+                )
+                return p
+
+            def _srv_start(*, ports, world_db_path, server_log, lifecycle_dir, **kw):
+                w = _FakeSharedWorld(holder["specs"], world_db_path)
+                holder["world"] = w
+                return _FakeServerHandle(w, ports, server_log, lifecycle_dir)
+
+            def _cli_start(spec, *, ports, sso_token, silent, client_wait_sec):
+                (fake_app_support / f"localhost_{spec.settings_profile}").mkdir(parents=True, exist_ok=True)
+                (spec.logs_dir / "exefile.log").write_text("INFO ok\n", encoding="utf-8")
+                cnt = holder["launch_counts"].get(spec.worker_id, 0) + 1
+                holder["launch_counts"][spec.worker_id] = cnt
+                h = _FakeClientHandle(spec, holder["world"])
+                if spec.worker_id == "worker_1" and cnt == 1:
+                    h.guard_hits.append(
+                        {
+                            "guard": "pre_churn_test_guard",
+                            "function": "MachoBindObject",
+                            "reason": "server returned unexpected error before SIGKILL",
+                            "seq": 1,
+                        }
+                    )
+                return h
+
+            def _seeder(ports, specs, *, type_id, quantity):
+                w = holder["world"]
+                with w.lock:
+                    for s in specs:
+                        w.items_by_char[s.character_id][type_id] = w.items_by_char[s.character_id].get(type_id, 0) + quantity
+
+            runner = mcs.MultiClientStressRunner(
+                cfg,
+                port_allocator=_port_alloc,
+                server_starter=_srv_start,
+                client_starter=_cli_start,
+                token_minter=lambda _p, u, _pw: f"jwt_{u}",
+                item_seeder=_seeder,
+                app_support_root=fake_app_support,
+                sleeper=lambda _t: None,
+            )
+            report = runner.run()
+            self.assertGreaterEqual(holder["launch_counts"]["worker_1"], 2)
+            self.assertGreaterEqual(report["phase_counts"]["churn_reconnect"], 1)
+            self.assertFalse(report["guards"]["ok"], report["guards"])
+            self.assertGreaterEqual(report["guards"]["guard_hits_count"], 1)
+            self.assertGreaterEqual(report["guards"]["server_caused_guard_hits"], 1)
+            self.assertFalse(report["passed"])
 
 
 if __name__ == "__main__":
