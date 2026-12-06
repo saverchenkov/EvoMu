@@ -5,6 +5,7 @@
   "issue": 1241,
   "dependencies": [1188, 1202, 1203],
   "players": 2,
+  "mode": "two_player_probe",
   "title": "Probe 10: 2-Player Station Trade Conservation & Mid-Trade Disconnect Rollback",
   "description": "Primary initiates station trade with partner (trademgr.InitiateTrade, verifying #1188 OnTradeInitiate bound session), offers an item stack plus ISK while partner offers ISK, and both accept. Then a second trade stages an item and ISK before partner disconnects mid-trade; verifies exact ISK_1 + ISK_2 == const, items_1 U items_2 == const (including item IDs and quantities), OnTradeCancel delivery, zero item duplication, and zero stuck escrow.",
   "starting_state": {
@@ -59,7 +60,12 @@
     {
       "id": "connect_and_snapshot_t0",
       "actor": "both",
-      "action": "ensure_ready_and_snapshot",
+      "phase": "baseline",
+      "probe_op": "ensure_ready_and_snapshot",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
       "description": "Connect both primary and partner sessions, verify both are docked in the trade station, and capture baseline t0 wallet and station inventory snapshots.",
       "rpcs": [
         "charMgr.GetCharacterInfo",
@@ -67,6 +73,16 @@
         "invbroker.MachoBindObject"
       ],
       "checks": {
+        "rpc_sent": [
+          {"name": "charMgr.GetCharacterInfo", "min_count": 2, "require_ok": true},
+          {"name": "account.GetCashBalance", "min_count": 2, "require_ok": true},
+          {"name": "invbroker.MachoBindObject", "min_count": 2, "require_ok": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "both_docked_at_station": true,
         "primary_has_trade_stack": true,
         "both_have_sufficient_isk": true
@@ -75,7 +91,12 @@
     {
       "id": "trade1_initiate",
       "actor": "primary",
-      "action": "trade_initiate",
+      "phase": "trade1_conservation",
+      "probe_op": "trade_initiate",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
       "description": "Primary initiates Trade 1 via trademgr.InitiateTrade and partner receives OnTradeInitiate with a valid bound trade session (#1188).",
       "rpcs": [
         "trademgr.InitiateTrade",
@@ -85,6 +106,16 @@
         "OnTradeInitiate"
       ],
       "checks": {
+        "rpc_sent": [
+          {"name": "trademgr.InitiateTrade", "min_count": 1, "require_ok": true},
+          {"name": "trademgr.List", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnTradeInitiate"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "trade_id_positive": true,
         "partner_bound_session_present": true
       }
@@ -92,7 +123,12 @@
     {
       "id": "trade1_primary_offer_stack_and_isk",
       "actor": "primary",
-      "action": "trade_stage_stack_and_isk",
+      "phase": "trade1_conservation",
+      "probe_op": "trade_stage_stack_and_isk",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
       "description": "Primary stages the configured item stack via AddItem and offers ISK via OfferMoney.",
       "rpcs": [
         "trademgr.AddItem",
@@ -103,6 +139,16 @@
         "OnTradeMoneyOffer"
       ],
       "checks": {
+        "rpc_sent": [
+          {"name": "trademgr.AddItem", "min_count": 1, "require_ok": true},
+          {"name": "trademgr.OfferMoney", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnTradeOfferReset", "OnTradeMoneyOffer"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "item_staged_ok": true,
         "money_offered_ok": true
       }
@@ -110,7 +156,12 @@
     {
       "id": "trade1_partner_offer_isk",
       "actor": "partner",
-      "action": "trade_offer_money",
+      "phase": "trade1_conservation",
+      "probe_op": "trade_offer_money",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
       "description": "Partner offers ISK on Trade 1 through its bound trade session.",
       "rpcs": [
         "trademgr.OfferMoney"
@@ -119,13 +170,27 @@
         "OnTradeMoneyOffer"
       ],
       "checks": {
+        "rpc_sent": [
+          {"name": "trademgr.OfferMoney", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnTradeMoneyOffer"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "money_offered_ok": true
       }
     },
     {
       "id": "trade1_both_accept",
       "actor": "both",
-      "action": "trade_both_accept",
+      "phase": "trade1_conservation",
+      "probe_op": "trade_both_accept",
+      "action": {
+        "type": "wait",
+        "wait_ms": 300
+      },
       "description": "Primary accepts first (remains uncommitted), then partner accepts and commits Trade 1 atomically with OnTradeComplete delivered to both characters.",
       "rpcs": [
         "trademgr.MakeOffer"
@@ -134,6 +199,15 @@
         "OnTradeComplete"
       ],
       "checks": {
+        "rpc_sent": [
+          {"name": "trademgr.MakeOffer", "min_count": 2, "require_ok": true}
+        ],
+        "notification_received": ["OnTradeComplete"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "first_accept_not_completed": true,
         "second_accept_completed": true,
         "both_received_on_trade_complete": true
@@ -142,13 +216,27 @@
     {
       "id": "trade1_verify_conservation",
       "actor": "both",
-      "action": "verify_trade1_conservation",
+      "phase": "trade1_conservation",
+      "probe_op": "verify_trade1_conservation",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
       "description": "Capture t1 snapshots and verify exact ISK_1 + ISK_2 == const, per-party net ISK deltas, exact items_1 U items_2 == const for all typeIDs, exact item transfer deltas, and exact itemID conservation with zero duplication.",
       "rpcs": [
         "account.GetCashBalance",
         "invbroker.MachoBindObject"
       ],
       "checks": {
+        "rpc_sent": [
+          {"name": "account.GetCashBalance", "min_count": 2, "require_ok": true},
+          {"name": "invbroker.MachoBindObject", "min_count": 2, "require_ok": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "isk_conserved": true,
         "items_conserved": true,
         "item_ids_conserved": true,
@@ -158,7 +246,12 @@
     {
       "id": "trade2_initiate_and_stage",
       "actor": "primary",
-      "action": "trade2_initiate_and_stage",
+      "phase": "trade2_disconnect_rollback",
+      "probe_op": "trade2_initiate_and_stage",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
       "description": "Primary initiates Trade 2, partner receives OnTradeInitiate, and primary stages an item stack and ISK without either side completing the trade.",
       "rpcs": [
         "trademgr.InitiateTrade",
@@ -169,6 +262,17 @@
         "OnTradeInitiate"
       ],
       "checks": {
+        "rpc_sent": [
+          {"name": "trademgr.InitiateTrade", "min_count": 1, "require_ok": true},
+          {"name": "trademgr.AddItem", "min_count": 1, "require_ok": true},
+          {"name": "trademgr.OfferMoney", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnTradeInitiate"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "trade_id_positive": true,
         "partner_bound_session_present": true,
         "item_staged_ok": true
@@ -177,13 +281,24 @@
     {
       "id": "trade2_partner_disconnect_mid_trade",
       "actor": "partner",
-      "action": "trade_disconnect",
+      "phase": "trade2_disconnect_rollback",
+      "probe_op": "trade_disconnect",
+      "action": {
+        "type": "wait",
+        "wait_ms": 200
+      },
       "description": "Partner disconnects its MachoNet bridge mid-trade without calling MakeOffer or Abort.",
       "rpcs": [],
       "expected_notifications": [
         "OnTradeCancel"
       ],
       "checks": {
+        "notification_received": ["OnTradeCancel"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "partner_disconnected": true,
         "primary_received_on_trade_cancel": true
       }
@@ -191,16 +306,38 @@
     {
       "id": "trade2_verify_rollback_and_zero_escrow",
       "actor": "both",
-      "action": "verify_trade2_disconnect_rollback",
+      "phase": "trade2_disconnect_rollback",
+      "probe_op": "verify_trade2_disconnect_rollback",
+      "action": {
+        "type": "wait",
+        "wait_ms": 300
+      },
       "description": "Verify stale Trade 2 handle is rejected, reconnect partner, capture t2 snapshots, verify zero ISK delta and exact itemID/quantity restoration for both parties, and confirm neither party is stuck in trade escrow or a trade lock.",
       "rpcs": [
         "trademgr.MakeOffer",
         "account.GetCashBalance",
         "invbroker.MachoBindObject",
         "trademgr.InitiateTrade",
+        "trademgr.AddItem",
         "trademgr.Abort"
       ],
       "checks": {
+        "rpc_sent": [
+          {"name": "trademgr.MakeOffer", "min_count": 1, "require_ok": false},
+          {"name": "account.GetCashBalance", "min_count": 2, "require_ok": true},
+          {"name": "invbroker.MachoBindObject", "min_count": 2, "require_ok": true},
+          {"name": "trademgr.InitiateTrade", "min_count": 1, "require_ok": true},
+          {"name": "trademgr.AddItem", "min_count": 1, "require_ok": true},
+          {"name": "trademgr.Abort", "min_count": 1, "require_ok": true}
+        ],
+        "expect_error_reply": {
+          "rpc": "trademgr.MakeOffer"
+        },
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      },
+      "probe_checks": {
         "stale_trade_rejected": true,
         "isk_restored": true,
         "items_restored": true,

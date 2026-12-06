@@ -100,7 +100,12 @@ FORBIDDEN_PROBE_ACTIONS = frozenset(
     {
         "slash_command",
         "run_slash",
+        "train_skill",
+        "open_structure_cosmetics",
         "advance_server_time",
+        "advance_upwell_timer",
+        "complete_industry_jobs",
+        "complete_skills",
         "advance_clock",
         "clear_timers",
         "time_control",
@@ -210,6 +215,8 @@ def resolve_probe_spec_path(path_or_id: Union[str, os.PathLike]) -> Path:
 def validate_probe_spec(
     spec: Dict[str, Any],
     expected_probe_id: Optional[str] = None,
+    *,
+    run_playtester_validator: bool = True,
 ) -> Dict[str, Any]:
     """Validates a Probe 10 or Probe 11 declarative JSON contract fail-closed."""
     if not isinstance(spec, dict):
@@ -390,14 +397,49 @@ def validate_probe_spec(
         actor = str(step.get("actor") or "").strip()
         if actor not in ("primary", "partner", "both"):
             raise ProbeSpecValidationError("step %r has invalid actor %r" % (sid, actor))
-        act = str(step.get("action") or "").strip()
-        if not act:
-            raise ProbeSpecValidationError("step %r missing action" % (sid,))
-        if act.lower() in FORBIDDEN_PROBE_ACTIONS or act.startswith("/"):
-            raise ProbeSpecValidationError("step %r uses forbidden GM/time-control action %r" % (sid, act))
+        if step.get("setup") or step.get("time_control"):
+            raise ProbeSpecValidationError(
+                "step %r declares forbidden setup/time_control bypass in non-GM probe" % (sid,)
+            )
+        act_obj = step.get("action")
+        if not isinstance(act_obj, dict):
+            raise ProbeSpecValidationError(
+                "step %r action must be a playtester-compatible object with 'type'" % (sid,)
+            )
+        act_type = str(act_obj.get("type") or "").strip()
+        if not act_type:
+            raise ProbeSpecValidationError("step %r missing action.type" % (sid,))
+        for act_field in ("command", "slash_cmd", "target", "text"):
+            raw_val = act_obj.get(act_field)
+            if isinstance(raw_val, str) and raw_val.strip().startswith("/"):
+                raise ProbeSpecValidationError(
+                    "step %r uses forbidden slash command in action.%s: %r" % (sid, act_field, raw_val)
+                )
+        if act_type.lower() in FORBIDDEN_PROBE_ACTIONS or act_type.startswith("/"):
+            raise ProbeSpecValidationError(
+                "step %r uses forbidden GM/time-control action %r" % (sid, act_type)
+            )
+        probe_op = str(step.get("probe_op") or "").strip()
+        if not probe_op:
+            raise ProbeSpecValidationError("step %r missing probe_op" % (sid,))
+        if probe_op.lower() in FORBIDDEN_PROBE_ACTIONS or probe_op.startswith("/"):
+            raise ProbeSpecValidationError(
+                "step %r uses forbidden GM/time-control probe_op %r" % (sid, probe_op)
+            )
         checks = step.get("checks")
         if not isinstance(checks, dict) or not checks:
             raise ProbeSpecValidationError("step %r must declare non-empty checks" % (sid,))
+        probe_checks = step.get("probe_checks")
+        if not isinstance(probe_checks, dict) or not probe_checks:
+            raise ProbeSpecValidationError("step %r must declare non-empty probe_checks" % (sid,))
+
+    if run_playtester_validator:
+        import playtester  # noqa: E402
+
+        try:
+            playtester.validate_scenario(spec, source_name=probe_id)
+        except playtester.ScenarioValidationError as exc:
+            raise ProbeSpecValidationError(str(exc)) from exc
 
     return dict(spec)
 

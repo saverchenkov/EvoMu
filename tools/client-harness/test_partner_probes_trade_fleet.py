@@ -38,6 +38,7 @@ for _p in (HERE, BRIDGE_DIR):
 import evomu_bridge  # noqa: E402
 import partner_driver as pd  # noqa: E402
 import partner_probes_trade_fleet as probes  # noqa: E402
+import playtester  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -1044,6 +1045,246 @@ class TestProbeSpecsValidation(unittest.TestCase):
         self.assertTrue(spec11["oracles"]["fleet_warp_active_warps_contract"]["require_on_warp_finished"])
         self.assertTrue(spec11["oracles"]["align_to_broadcast"]["reply_includes_partner_recipient"])
 
+        for spec in (spec10, spec11):
+            for step in spec["steps"]:
+                self.assertIsInstance(step.get("action"), dict)
+                self.assertEqual(step["action"].get("type"), "wait")
+                self.assertTrue(str(step.get("probe_op") or "").strip())
+                self.assertIsInstance(step.get("probe_checks"), dict)
+                self.assertTrue(step["probe_checks"])
+                self.assertFalse(step.get("setup", False))
+                self.assertFalse(step.get("time_control", False))
+
+    def test_probe_10_and_11_json_pass_playtester_load_and_evaluate_checks(self):
+        pt10 = playtester.load_scenario_file(probes.PROBE_10_SPEC_PATH)
+        pt11 = playtester.load_scenario_file(probes.PROBE_11_SPEC_PATH)
+        self.assertEqual(pt10["id"], probes.PROBE_10_ID)
+        self.assertEqual(pt11["id"], probes.PROBE_11_ID)
+        self.assertEqual(len(pt10["steps"]), 9)
+        self.assertEqual(len(pt11["steps"]), 9)
+        self.assertEqual(pt10["declared_setup_steps"], [])
+        self.assertEqual(pt11["declared_setup_steps"], [])
+
+        def _ok_exec(calls, scatters=()):
+            return {
+                "action_ok": True,
+                "flight_recorder": {
+                    "macho_calls": [
+                        {"service": svc, "method": meth, "status": "OK"}
+                        for svc, meth in calls
+                    ],
+                    "scatters_observed": list(scatters),
+                    "log_exceptions": [],
+                    "quasar_errors": [],
+                    "macho_exceptions": [],
+                },
+            }
+
+        by10 = {s["id"]: s for s in pt10["steps"]}
+        ok10_inputs = {
+            "connect_and_snapshot_t0": _ok_exec(
+                [
+                    ("charMgr", "GetCharacterInfo"),
+                    ("charMgr", "GetCharacterInfo"),
+                    ("account", "GetCashBalance"),
+                    ("account", "GetCashBalance"),
+                    ("invbroker", "MachoBindObject"),
+                    ("invbroker", "MachoBindObject"),
+                ]
+            ),
+            "trade1_initiate": _ok_exec(
+                [("trademgr", "InitiateTrade"), ("trademgr", "List")],
+                scatters=["OnTradeInitiate"],
+            ),
+            "trade1_primary_offer_stack_and_isk": _ok_exec(
+                [("trademgr", "AddItem"), ("trademgr", "OfferMoney")],
+                scatters=["OnTradeOfferReset", "OnTradeMoneyOffer"],
+            ),
+            "trade1_partner_offer_isk": _ok_exec(
+                [("trademgr", "OfferMoney")],
+                scatters=["OnTradeMoneyOffer"],
+            ),
+            "trade1_both_accept": _ok_exec(
+                [("trademgr", "MakeOffer"), ("trademgr", "MakeOffer")],
+                scatters=["OnTradeComplete"],
+            ),
+            "trade1_verify_conservation": _ok_exec(
+                [
+                    ("account", "GetCashBalance"),
+                    ("account", "GetCashBalance"),
+                    ("invbroker", "MachoBindObject"),
+                    ("invbroker", "MachoBindObject"),
+                ]
+            ),
+            "trade2_initiate_and_stage": _ok_exec(
+                [
+                    ("trademgr", "InitiateTrade"),
+                    ("trademgr", "List"),
+                    ("trademgr", "AddItem"),
+                    ("trademgr", "OfferMoney"),
+                ],
+                scatters=["OnTradeInitiate"],
+            ),
+            "trade2_partner_disconnect_mid_trade": _ok_exec([], scatters=["OnTradeCancel"]),
+            "trade2_verify_rollback_and_zero_escrow": {
+                "action_ok": True,
+                "flight_recorder": {
+                    "macho_calls": [
+                        {"service": "trademgr", "method": "MakeOffer", "status": "ERR", "error": "TradeClosed"},
+                        {"service": "account", "method": "GetCashBalance", "status": "OK"},
+                        {"service": "account", "method": "GetCashBalance", "status": "OK"},
+                        {"service": "invbroker", "method": "MachoBindObject", "status": "OK"},
+                        {"service": "invbroker", "method": "MachoBindObject", "status": "OK"},
+                        {"service": "trademgr", "method": "InitiateTrade", "status": "OK"},
+                        {"service": "trademgr", "method": "AddItem", "status": "OK"},
+                        {"service": "trademgr", "method": "Abort", "status": "OK"},
+                    ],
+                    "scatters_observed": ["OnTradeCancel"],
+                    "log_exceptions": [],
+                    "quasar_errors": [],
+                    "macho_exceptions": [
+                        {"service": "trademgr", "method": "MakeOffer", "error": "TradeClosed"},
+                    ],
+                },
+            },
+        }
+        self.assertEqual(set(ok10_inputs.keys()), set(by10.keys()))
+        for sid, exec_res in ok10_inputs.items():
+            passed, fail_key, reason = playtester.evaluate_scenario_checks(
+                by10[sid]["checks"], {}, {}, exec_res
+            )
+            self.assertTrue(passed, "Probe 10 step %s failed (%s: %s)" % (sid, fail_key, reason))
+
+        # Fail-closed negative checks on Probe 10 steps
+        # 1) Single MakeOffer instead of 2 on trade1_both_accept fails rpc_sent
+        bad_accept = copy.deepcopy(ok10_inputs["trade1_both_accept"])
+        bad_accept["flight_recorder"]["macho_calls"] = [
+            {"service": "trademgr", "method": "MakeOffer", "status": "OK"}
+        ]
+        ok_ba, fk_ba, _ = playtester.evaluate_scenario_checks(
+            by10["trade1_both_accept"]["checks"], {}, {}, bad_accept
+        )
+        self.assertFalse(ok_ba)
+        self.assertEqual(fk_ba, "rpc_sent")
+
+        # 2) Missing OnTradeCancel fails notification_received on disconnect step
+        bad_disc = copy.deepcopy(ok10_inputs["trade2_partner_disconnect_mid_trade"])
+        bad_disc["flight_recorder"]["scatters_observed"] = []
+        ok_bd, fk_bd, _ = playtester.evaluate_scenario_checks(
+            by10["trade2_partner_disconnect_mid_trade"]["checks"], {}, {}, bad_disc
+        )
+        self.assertFalse(ok_bd)
+        self.assertEqual(fk_bd, "notification_received")
+
+        # 3) Stale MakeOffer unexpectedly succeeding (no ERR) fails expect_error_reply on step 9
+        bad_stale_ok = copy.deepcopy(ok10_inputs["trade2_verify_rollback_and_zero_escrow"])
+        bad_stale_ok["flight_recorder"]["macho_calls"][0]["status"] = "OK"
+        bad_stale_ok["flight_recorder"]["macho_exceptions"] = []
+        ok_so, fk_so, _ = playtester.evaluate_scenario_checks(
+            by10["trade2_verify_rollback_and_zero_escrow"]["checks"], {}, {}, bad_stale_ok
+        )
+        self.assertFalse(ok_so)
+        self.assertEqual(fk_so, "expect_error_reply")
+
+        # 4) Unexpected ERR on Abort during step 9 still fails no_error_reply
+        bad_abort_err = copy.deepcopy(ok10_inputs["trade2_verify_rollback_and_zero_escrow"])
+        bad_abort_err["flight_recorder"]["macho_calls"][-1]["status"] = "ERR"
+        bad_abort_err["flight_recorder"]["macho_exceptions"].append(
+            {"service": "trademgr", "method": "Abort", "error": "TradeLocked"}
+        )
+        ok_ae, fk_ae, _ = playtester.evaluate_scenario_checks(
+            by10["trade2_verify_rollback_and_zero_escrow"]["checks"], {}, {}, bad_abort_err
+        )
+        self.assertFalse(ok_ae)
+        self.assertEqual(fk_ae, "no_error_reply")
+
+        by11 = {s["id"]: s for s in pt11["steps"]}
+        ok11_inputs = {
+            "connect_and_form_fleet": _ok_exec(
+                [
+                    ("charMgr", "GetCharacterInfo"),
+                    ("charMgr", "GetCharacterInfo"),
+                    ("fleetMgr", "CreateFleet"),
+                ],
+                scatters=["OnFleetJoin"],
+            ),
+            "invite_and_accept_partner": _ok_exec(
+                [("fleetMgr", "Invite"), ("fleetMgr", "AcceptInvite")],
+                scatters=["OnFleetInvite", "OnFleetJoin"],
+            ),
+            "create_wing_and_squad": _ok_exec(
+                [("fleetObjectHandler", "CreateWing"), ("fleetObjectHandler", "CreateSquad")],
+                scatters=["OnFleetWingAdded", "OnFleetSquadAdded"],
+            ),
+            "promote_partner_to_squad_commander": _ok_exec(
+                [
+                    ("fleetObjectHandler", "MoveMember"),
+                    ("fleetMgr", "GetInitState"),
+                    ("fleetMgr", "GetInitState"),
+                ],
+                scatters=["OnFleetMove"],
+            ),
+            "undock_both_to_staging_gate": _ok_exec(
+                [
+                    ("stationSvc", "Undock"),
+                    ("stationSvc", "Undock"),
+                    ("beyonce", "MachoBindObject"),
+                    ("beyonce", "MachoBindObject"),
+                    ("beyonce", "CmdWarpToStuff"),
+                    ("beyonce", "CmdWarpToStuff"),
+                    ("beyonce", "UpdateStateRequest"),
+                    ("beyonce", "UpdateStateRequest"),
+                ],
+                scatters=["DoDestinyUpdate"],
+            ),
+            "send_align_to_broadcast": _ok_exec(
+                [("fleetMgr", "SendBroadcast")],
+                scatters=["OnFleetBroadcast"],
+            ),
+            "execute_fleet_warp": _ok_exec(
+                [("fleetMgr", "FleetWarp")],
+                scatters=["DoDestinyUpdate"],
+            ),
+            "mid_warp_update_state_probe": _ok_exec(
+                [("beyonce", "UpdateStateRequest"), ("beyonce", "UpdateStateRequest")]
+            ),
+            "verify_fleet_warp_arrival_together": _ok_exec(
+                [("beyonce", "UpdateStateRequest"), ("beyonce", "UpdateStateRequest")],
+                scatters=["OnWarpFinished", "DoDestinyUpdate"],
+            ),
+        }
+        self.assertEqual(set(ok11_inputs.keys()), set(by11.keys()))
+        for sid, exec_res in ok11_inputs.items():
+            passed, fail_key, reason = playtester.evaluate_scenario_checks(
+                by11[sid]["checks"], {}, {}, exec_res
+            )
+            self.assertTrue(passed, "Probe 11 step %s failed (%s: %s)" % (sid, fail_key, reason))
+
+        # Fail-closed negative checks on Probe 11 steps
+        bad_bc = copy.deepcopy(ok11_inputs["send_align_to_broadcast"])
+        bad_bc["flight_recorder"]["scatters_observed"] = []
+        ok_bc, fk_bc, _ = playtester.evaluate_scenario_checks(
+            by11["send_align_to_broadcast"]["checks"], {}, {}, bad_bc
+        )
+        self.assertFalse(ok_bc)
+        self.assertEqual(fk_bc, "notification_received")
+
+        bad_wf = copy.deepcopy(ok11_inputs["verify_fleet_warp_arrival_together"])
+        bad_wf["flight_recorder"]["scatters_observed"] = ["DoDestinyUpdate"]
+        ok_wf, fk_wf, _ = playtester.evaluate_scenario_checks(
+            by11["verify_fleet_warp_arrival_together"]["checks"], {}, {}, bad_wf
+        )
+        self.assertFalse(ok_wf)
+        self.assertEqual(fk_wf, "notification_received")
+
+        bad_mid_exc = copy.deepcopy(ok11_inputs["mid_warp_update_state_probe"])
+        bad_mid_exc["flight_recorder"]["log_exceptions"] = ["Traceback (most recent call last): boom"]
+        ok_me, fk_me, _ = playtester.evaluate_scenario_checks(
+            by11["mid_warp_update_state_probe"]["checks"], {}, {}, bad_mid_exc
+        )
+        self.assertFalse(ok_me)
+        self.assertEqual(fk_me, "no_client_exception")
+
     def test_invalid_spec_mutations_and_cross_probe_mismatch_fail_closed(self):
         base10 = probes.load_probe_spec(probes.PROBE_10_ID)
         base11 = probes.load_probe_spec(probes.PROBE_11_ID)
@@ -1074,8 +1315,29 @@ class TestProbeSpecsValidation(unittest.TestCase):
         mutations.append(("missing 1188 dependency", m_missing_1188))
 
         m_forbidden_step = copy.deepcopy(base10)
-        m_forbidden_step["steps"][0]["action"] = "advance_server_time"
+        m_forbidden_step["steps"][0]["action"] = {"type": "advance_server_time"}
         mutations.append(("forbidden time_control step", m_forbidden_step))
+
+        m_string_action = copy.deepcopy(base10)
+        m_string_action["steps"][0]["action"] = "advance_server_time"
+        mutations.append(("non-object legacy string action", m_string_action))
+
+        m_slash_setup = copy.deepcopy(base10)
+        m_slash_setup["steps"][0]["setup"] = True
+        m_slash_setup["steps"][0]["action"] = {"type": "slash_command", "command": "/giveisk 90000001 1000"}
+        mutations.append(("forbidden setup GM slash_command step", m_slash_setup))
+
+        m_bad_probe_op = copy.deepcopy(base10)
+        m_bad_probe_op["steps"][0]["probe_op"] = "clear_timers"
+        mutations.append(("forbidden time-control probe_op", m_bad_probe_op))
+
+        m_missing_probe_checks = copy.deepcopy(base10)
+        m_missing_probe_checks["steps"][0]["probe_checks"] = {}
+        mutations.append(("empty probe_checks", m_missing_probe_checks))
+
+        m_unsupported_check = copy.deepcopy(base10)
+        m_unsupported_check["steps"][0]["checks"] = {"unsupported_playtester_check": True}
+        mutations.append(("unsupported playtester check key", m_unsupported_check))
 
         m_wrong_role = copy.deepcopy(base11)
         m_wrong_role["parameters"]["partner_target_role"] = 4
