@@ -136,6 +136,7 @@ async fn special_wh_seeded_hackable_containers_persist_positions_spawn_balls_and
                     .unwrap_or_else(|| panic!("special WH {sys_id} missing live Ballpark ball for can {cid}"));
                 assert_eq!(ball.type_id, item.type_id);
                 assert_eq!(ball.position, pos_v);
+                let ball_type_id = ball.type_id;
 
                 let (group_id, category_id) = h1
                     .test_with_ballpark_async(move |bp| {
@@ -143,8 +144,17 @@ async fn special_wh_seeded_hackable_containers_persist_positions_spawn_balls_and
                         (meta.group_id, meta.category_id)
                     })
                     .await;
-                assert_ne!(category_id, 11);
-                assert!(group_id > 0 && category_id > 0);
+                let sde_ty = ctx
+                    .sde
+                    .types
+                    .get(&ball_type_id)
+                    .unwrap_or_else(|| panic!("special WH can {cid} type {ball_type_id} must exist in SDE"));
+                assert!(
+                    eve_sde::classification::is_container_type(&ctx.sde, ball_type_id),
+                    "special WH can {cid} type {ball_type_id} must belong to an SDE container group"
+                );
+                assert_eq!(group_id, sde_ty.group_id);
+                assert_eq!(category_id, sde_ty.category_id);
                 expected_cans.push((cid, item.type_id, pos_v));
             }
         }
@@ -166,4 +176,60 @@ async fn special_wh_seeded_hackable_containers_persist_positions_spawn_balls_and
             assert_eq!(ball.position, expected_pos);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn special_wh_duplicate_site_guard_skips_allocating_duplicate_cans_and_balls() {
+    use crate::services::pve_exploration::with_pve_exploration_reg;
+
+    let sys_id = 31_002_510_u32;
+    let ctx = ServerContext::new();
+    let h = ctx.systems.get_or_spawn(sys_id);
+    assert!(seed_special_wormhole_pve_sites(&ctx, sys_id).await);
+
+    let (items_before, pos_before, ast_before, balls_before, cans_before) = {
+        let (items_n, pos_n, ast_n) = ctx.db.with_snapshot(|snap| {
+            (snap.items.len(), snap.item_positions.len(), snap.asteroids.len())
+        });
+        let balls_n = h.view().balls.len();
+        let cans = with_pve_exploration_reg(&ctx, |reg| {
+            reg.seeded_systems.remove(&sys_id);
+            reg.sites_by_system[&sys_id]
+                .iter()
+                .flat_map(|s| s.hackable_can_ids.iter().copied())
+                .collect::<Vec<_>>()
+        });
+        (items_n, pos_n, ast_n, balls_n, cans)
+    };
+    assert_eq!(cans_before.len(), 6);
+
+    assert!(seed_special_wormhole_pve_sites(&ctx, sys_id).await);
+
+    let (items_after, pos_after, ast_after) = ctx.db.with_snapshot(|snap| {
+        (snap.items.len(), snap.item_positions.len(), snap.asteroids.len())
+    });
+    assert_eq!(
+        items_after, items_before,
+        "duplicate special WH seed must not insert orphaned container items"
+    );
+    assert_eq!(
+        pos_after, pos_before,
+        "duplicate special WH seed must not insert orphaned container item_positions"
+    );
+    assert_eq!(
+        ast_after, ast_before,
+        "duplicate special WH seed must not insert duplicate shattered asteroids"
+    );
+    assert_eq!(
+        h.view().balls.len(),
+        balls_before,
+        "duplicate special WH seed must not spawn duplicate container balls"
+    );
+    let cans_after = with_pve_exploration_reg(&ctx, |reg| {
+        reg.sites_by_system[&sys_id]
+            .iter()
+            .flat_map(|s| s.hackable_can_ids.iter().copied())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(cans_after, cans_before);
 }

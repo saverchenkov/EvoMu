@@ -440,7 +440,7 @@ enum SpecialWhPlan {
         lifetime: u64,
         combat_specs: Vec<SpecialWhCombatSpec>,
         sig_specs: Vec<SpecialWhSigSpec>,
-        resource_asteroids: Vec<(u32, i64, [f64; 3], f64)>,
+        resource_asteroids: Vec<(String, TypeId, i64, [f64; 3], f64)>,
         pre_built_anoms: Vec<CosmicAnomalyRecord>,
         pre_built_sites: Vec<PveSiteInstance>,
         pre_built_site_id_keys: Vec<String>,
@@ -502,11 +502,23 @@ fn prepare_special_wh_plan(sde: &SdeRegistry, solar_system_id: SolarSystemId, no
         .enumerate()
         .map(|(s_idx, site_c)| {
             let is_relic = s_idx % 2 == 1;
-            let (did, fallback_name, grp, cat, can_tid) = if is_relic {
-                (3722u32, "Forgotten Core Data Field", "Relic", "Relic", 21_741u32)
+            let (did, fallback_name, grp, cat) = if is_relic {
+                (3722u32, "Forgotten Core Data Field", "Relic", "Relic")
             } else {
-                (3729u32, "Unsecured Frontier Enclave Relay", "Data", "Data", 21_740u32)
+                (3729u32, "Unsecured Frontier Enclave Relay", "Data", "Data")
             };
+            let can_tid =
+                crate::services::pve_exploration_seeding::resolve_hackable_container_type_id(
+                    sde,
+                    if is_relic {
+                        crate::services::pve_exploration_seeding::HackableSiteKind::Relic
+                    } else {
+                        crate::services::pve_exploration_seeding::HackableSiteKind::Data
+                    },
+                    solar_system_id,
+                    Some(site_c),
+                    -1.0,
+                );
             let sig_id = format!("{}-{solar_system_id}-{}", if is_relic { "REL" } else { "DAT" }, s_idx + 1);
             let name = sde
                 .dungeons
@@ -531,7 +543,7 @@ fn prepare_special_wh_plan(sde: &SdeRegistry, solar_system_id: SolarSystemId, no
         })
         .collect();
 
-    let mut resource_asteroids: Vec<(u32, i64, [f64; 3], f64)> = Vec::new();
+    let mut resource_asteroids: Vec<(String, TypeId, i64, [f64; 3], f64)> = Vec::new();
     let mut pre_built_anoms = Vec::new();
     let mut pre_built_sites = Vec::new();
     let mut pre_built_site_id_keys = Vec::new();
@@ -552,7 +564,7 @@ fn prepare_special_wh_plan(sde: &SdeRegistry, solar_system_id: SolarSystemId, no
                 debris_pos[1] + ((i % 3) as f64) * 1_200.0,
                 debris_pos[2],
             ];
-            resource_asteroids.push((ore_tid, qty, apos, rad));
+            resource_asteroids.push((debris_id.clone(), ore_tid, qty, apos, rad));
         }
         pre_built_anoms.push(CosmicAnomalyRecord {
             anomaly_id: debris_id.clone(),
@@ -605,7 +617,7 @@ fn prepare_special_wh_plan(sde: &SdeRegistry, solar_system_id: SolarSystemId, no
                 ice_pos[1] + ((i % 2) as f64) * 1_500.0,
                 ice_pos[2],
             ];
-            resource_asteroids.push((ice_tid, qty, apos, rad));
+            resource_asteroids.push((ice_id.clone(), ice_tid, qty, apos, rad));
         }
         pre_built_anoms.push(CosmicAnomalyRecord {
             anomaly_id: ice_id.clone(),
@@ -671,7 +683,7 @@ fn commit_special_wh_plan_db(
     lifetime: u64,
     combat_specs: Vec<SpecialWhCombatSpec>,
     sig_specs: Vec<SpecialWhSigSpec>,
-    resource_asteroids: Vec<(u32, i64, [f64; 3], f64)>,
+    resource_asteroids: Vec<(String, TypeId, i64, [f64; 3], f64)>,
     pre_built_anoms: Vec<CosmicAnomalyRecord>,
     pre_built_sites: Vec<PveSiteInstance>,
     pre_built_site_id_keys: Vec<String>,
@@ -682,6 +694,12 @@ fn commit_special_wh_plan_db(
         }
         reg.seeded_systems.insert(solar_system_id, true);
 
+        let existing_site_ids: std::collections::HashSet<String> = reg
+            .sites_by_system
+            .get(&solar_system_id)
+            .map(|list| list.iter().map(|s| s.site_id.clone()).collect())
+            .unwrap_or_default();
+
         let mut sites = Vec::new();
         let mut site_instance_ids: Vec<(String, ExplorationSiteId)> = Vec::new();
         let mut new_anoms = pre_built_anoms;
@@ -691,6 +709,9 @@ fn commit_special_wh_plan_db(
         let mut sleeper_waves = Vec::with_capacity(combat_specs.len() + sig_specs.len());
 
         for spec in combat_specs {
+            if existing_site_ids.contains(&spec.site_id) {
+                continue;
+            }
             let sid = ExplorationSiteId::new(snap.alloc_entity_id());
             let wave_plan = crate::services::pve_exploration_sites::plan_sleeper_wave_in_snap(
                 sde,
@@ -739,6 +760,9 @@ fn commit_special_wh_plan_db(
         }
 
         for spec in sig_specs {
+            if existing_site_ids.contains(&spec.sig_id) {
+                continue;
+            }
             let sid = ExplorationSiteId::new(snap.alloc_entity_id());
             let wave_plan = crate::services::pve_exploration_sites::plan_sleeper_wave_in_snap(
                 sde,
@@ -801,10 +825,17 @@ fn commit_special_wh_plan_db(
         }
 
         for key in pre_built_site_id_keys {
+            if existing_site_ids.contains(&key) {
+                continue;
+            }
             let sid = ExplorationSiteId::new(snap.alloc_entity_id());
             site_instance_ids.push((key, sid));
         }
-        sites.extend(pre_built_sites);
+        for site in pre_built_sites {
+            if !existing_site_ids.contains(&site.site_id) {
+                sites.push(site);
+            }
+        }
 
         let mut added_a = Vec::new();
         let sys_anoms = snap.cosmic_anomalies.entry(solar_system_id).or_default();
@@ -829,7 +860,10 @@ fn commit_special_wh_plan_db(
             snap.item_positions.insert(cid, can_pos);
         }
         let mut ast_balls = Vec::with_capacity(resource_asteroids.len());
-        for (tid, qty, apos, rad) in resource_asteroids {
+        for (site_id, tid, qty, apos, rad) in resource_asteroids {
+            if existing_site_ids.contains(&site_id) {
+                continue;
+            }
             let aid = snap.alloc_entity_id();
             snap.asteroids.insert(
                 aid,
@@ -1062,11 +1096,13 @@ pub(crate) async fn seed_special_wormhole_pve_sites_locked(
                 let _ = sys_handle.spawn_asteroid(ast, ball).await;
             }
             for (cid, tid, cpos) in spawned_can_balls {
-                let (ball, cs, meta) =
-                    crate::services::pve_exploration_seeding::build_hackable_can_ball_and_meta(
-                        &ctx.sde, cid, tid, cpos,
-                    );
-                let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
+                if sys_handle.get_ball_snapshot(cid).await.ok().flatten().is_none() {
+                    let (ball, cs, meta) =
+                        crate::services::pve_exploration_seeding::build_hackable_can_ball_and_meta(
+                            &ctx.sde, cid, tid, cpos,
+                        );
+                    let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
+                }
             }
         }
         crate::services::pve_exploration_sites::spawn_prepared_sleeper_waves_in_system(

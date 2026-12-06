@@ -698,10 +698,55 @@ pub(crate) struct ExpiredSitePruneResult {
     pub(crate) site_id: String,
     pub(crate) solar_system_id: SolarSystemId,
     pub(crate) drained_balls: Vec<(SolarSystemId, Vec<i64>)>,
+    pub(crate) drained_can_ids: Vec<i64>,
     pub(crate) escalation_cleanup: crate::services::pve_expeditions::PrunedEscalationsCleanup,
 }
 
-/// Marks an expired site cleared, drains its NPC balls, and prunes any expired linked escalation.
+/// Removes active hacking sessions, spewed loot cans, and failure/hacked markers tied to `can_ids`.
+pub(crate) fn cleanup_hacking_state_for_cans_in_reg(
+    reg: &mut PveExplorationRegistry,
+    solar_system_id: SolarSystemId,
+    can_ids: &[i64],
+) {
+    if can_ids.is_empty() {
+        return;
+    }
+    reg.spewed_cans
+        .retain(|_, c| !can_ids.contains(&c.parent_container_id));
+    let doomed_games: Vec<(i64, i64)> = reg
+        .hacking_games
+        .iter()
+        .filter_map(|(&k, g)| can_ids.contains(&g.container_id).then_some(k))
+        .collect();
+    for k in doomed_games {
+        reg.hacking_games.remove(&k);
+        reg.hacking_target_kinds.remove(&k);
+        reg.self_repair_turns.remove(&k);
+    }
+    for &cid in can_ids {
+        reg.hacked_containers.remove(&(solar_system_id, cid));
+        reg.failure_counts.remove(&(solar_system_id, cid));
+    }
+}
+
+/// Removes persisted container inventory items, contained loot, and `item_positions` for `can_ids`.
+pub(crate) fn remove_hackable_cans_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    can_ids: &[i64],
+) {
+    for &cid in can_ids {
+        let mut ids_to_remove: Vec<ItemId> = snap.items.ids_in_location(cid).collect();
+        if snap.items.contains_key(&cid) && !ids_to_remove.contains(&cid) {
+            ids_to_remove.push(cid);
+        }
+        for id in ids_to_remove {
+            let _ = snap.remove_system_cleanup_item(id);
+        }
+        snap.item_positions.remove(&cid);
+    }
+}
+
+/// Marks an expired site cleared, drains its NPC and container balls, and prunes any expired linked escalation.
 pub(crate) fn expire_and_prune_site_in_reg(
     reg: &mut PveExplorationRegistry,
     solar_system_id: SolarSystemId,
@@ -716,19 +761,22 @@ pub(crate) fn expire_and_prune_site_in_reg(
     if !should_prune {
         return None;
     }
-    let (exp_inst_id, drained_balls) = {
+    let (exp_inst_id, drained_can_ids, drained_balls) = {
         let sites = reg.sites_by_system.get_mut(&solar_system_id)?;
         let site = find_site_by_canonical_id_mut(sites, target_site_id)?;
         let exp_inst_id = site.expedition_instance_id;
         site.cleared = true;
-        let balls: Vec<i64> = site.active_npc_ball_ids.drain(..).collect();
+        let can_ids: Vec<i64> = site.hackable_can_ids.drain(..).collect();
+        let mut balls: Vec<i64> = site.active_npc_ball_ids.drain(..).collect();
+        balls.extend(can_ids.iter().copied());
         let drained = if balls.is_empty() {
             Vec::new()
         } else {
             vec![(solar_system_id, balls)]
         };
-        (exp_inst_id, drained)
+        (exp_inst_id, can_ids, drained)
     };
+    cleanup_hacking_state_for_cans_in_reg(reg, solar_system_id, &drained_can_ids);
     let escalation_cleanup = exp_inst_id
         .map(|inst_id| {
             crate::services::pve_expeditions::prune_expired_escalation_for_instance_in_reg(
@@ -740,6 +788,7 @@ pub(crate) fn expire_and_prune_site_in_reg(
         site_id: target_site_id.to_string(),
         solar_system_id,
         drained_balls,
+        drained_can_ids,
         escalation_cleanup,
     })
 }
@@ -780,6 +829,7 @@ fn apply_expired_site_prune_in_db(
                 s.collapsed = true;
             }
         }
+        remove_hackable_cans_in_snap(snap, &pruned.drained_can_ids);
     });
     let combined = crate::services::pve_expeditions::merge_despawn_ball_batches(
         pruned.escalation_cleanup.site_npc_batches,
@@ -820,15 +870,11 @@ pub(crate) fn finalize_expired_site_prune_sync(
     Vec<EscalatingPathEntry>,
 )> {
     let (expired_chars, removed_balls) = apply_expired_site_prune_in_db(&ctx.db, pruned);
-    if !removed_balls.is_empty() {
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let systems = std::sync::Arc::clone(&ctx.systems);
-            rt.spawn(
-                crate::services::pve_expeditions::despawn_escalation_balls_in_loaded_systems(
-                    &systems,
-                    removed_balls,
-                ),
-            );
+    for (sys_id, bids) in removed_balls {
+        if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+            for bid in bids {
+                sys_handle.try_remove_ball(bid);
+            }
         }
     }
     expired_chars

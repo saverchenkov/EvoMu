@@ -693,9 +693,10 @@ async fn activate_random_jump_filament_defers_set_state_across_pre_bind_rpcs_gh1
         "ActivateRandomJumpFilament must not leak SetState/AddBalls before scene switch: {jump_actions:?}"
     );
 
-    // 2. Step destination system ticks and issue pre-bind RPCs (`beyonce.GetFormations`,
-    //    `essMgr.GetDataForClientSolarSystem`) for both caller and fleetmate BEFORE calling
-    //    `beyonce.MachoBindObject(dest_sys)` — zero SetState or AddBalls* may leak before bind!
+    // 2. Step destination system ticks and issue non-ballpark pre-bind RPCs
+    //    (`essMgr.GetDataForClientSolarSystem`) for both caller and fleetmate BEFORE calling
+    //    `beyonce.MachoBindObject(dest_sys)` — zero SetState or AddBalls* may leak before
+    //    destination ballpark init (`beyonce.MachoBindObject` / `GetFormations` / `UpdateStateRequest`).
     let dest_h = ctx.systems.get_or_spawn(dest_sys);
     dest_h.step_manual(1.0).await.expect("step dest system tick 1");
     dest_h.step_manual(1.0).await.expect("step dest system tick 2");

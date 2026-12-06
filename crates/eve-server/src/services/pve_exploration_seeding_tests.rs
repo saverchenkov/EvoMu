@@ -912,6 +912,7 @@ async fn kspace_and_wh_seeded_hackable_containers_persist_positions_spawn_balls_
                 assert_eq!(ball.type_id, item.type_id);
                 assert_eq!(ball.mode, MovementMode::Stop);
                 assert_eq!(ball.position, pos_v);
+                let ball_type_id = ball.type_id;
 
                 let (group_id, category_id, is_hib_block) = sys_h
                     .test_with_ballpark_async(move |bp| {
@@ -919,8 +920,21 @@ async fn kspace_and_wh_seeded_hackable_containers_persist_positions_spawn_balls_
                         (meta.group_id, meta.category_id, bp.is_hibernation_blocking_ball(cid))
                     })
                     .await;
-                assert_ne!(category_id, 11, "can {cid} must never fall back to NPC category 11");
-                assert!(group_id > 0 && category_id > 0, "can {cid} must have valid slim type metadata");
+                let sde_ty = sde
+                    .types
+                    .get(&ball_type_id)
+                    .unwrap_or_else(|| panic!("can {cid} type {ball_type_id} must exist in SDE"));
+                assert!(
+                    eve_sde::classification::is_container_type(&sde, ball_type_id),
+                    "can {cid} type {ball_type_id} must belong to an SDE container group"
+                );
+                assert!(
+                    eve_sde::classification::classify_npc_type(&sde, ball_type_id)
+                        .is_some_and(|k| !k.is_attackable()),
+                    "can {cid} type {ball_type_id} must be a non-attackable entity container"
+                );
+                assert_eq!(group_id, sde_ty.group_id, "can {cid} slim group_id must match SDE");
+                assert_eq!(category_id, sde_ty.category_id, "can {cid} slim category_id must match SDE");
                 assert!(!is_hib_block, "can {cid} must not block empty-system hibernation");
 
                 expected_cans.push((cid, item.type_id, pos_v));
@@ -950,6 +964,193 @@ async fn kspace_and_wh_seeded_hackable_containers_persist_positions_spawn_balls_
                 .unwrap_or_else(|| panic!("sys {sys_id} missing rehydrated Ballpark ball for can {cid}"));
             assert_eq!(ball.type_id, tid);
             assert_eq!(ball.position, expected_pos);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_exploration_site_prune_cleans_hackable_containers_items_positions_and_balls() {
+    use crate::services::pve_exploration::{
+        expire_and_prune_site_in_reg, finalize_expired_site_prune_core,
+    };
+    use crate::services::pve_exploration_seeding::ensure_system_pve_sites_seeded;
+
+    let sde = shared_sde();
+    let t0 = 1_776_700_000_u64;
+    let sys_id: SolarSystemId = 30_000_142;
+    let (_db, ctx) = setup_live_pilot_repo_sys(&sde, t0, 811, sys_id, 90_000_011, 100_000_011);
+    let sys_h = ctx.systems.get_handle(sys_id).expect("system handle");
+
+    ensure_system_pve_sites_seeded(&ctx, sys_id).await;
+
+    let (target_site_id, old_can_ids) = with_pve_exploration_reg(&ctx, |reg| {
+        let sites = reg.sites_by_system.get_mut(&sys_id).expect("seeded sites");
+        let site = sites
+            .iter_mut()
+            .find(|s| s.site_id == format!("DAT-{sys_id}"))
+            .expect("seeded Data site");
+        assert_eq!(site.hackable_can_ids.len(), 3);
+        site.created_unix = t0.saturating_sub(site.lifetime_seconds + 10);
+        (site.site_id.clone(), site.hackable_can_ids.clone())
+    });
+
+    for &cid in &old_can_ids {
+        assert!(sys_h.get_ball_snapshot(cid).await.unwrap().is_some());
+        ctx.db.with_snapshot(|snap| {
+            assert!(snap.items.contains_key(&cid));
+            assert!(snap.item_positions.contains_key(&cid));
+        });
+    }
+
+    let pruned = with_pve_exploration_reg(&ctx, |reg| {
+        expire_and_prune_site_in_reg(reg, sys_id, &target_site_id, t0)
+            .expect("expired site must prune")
+    });
+    assert_eq!(pruned.drained_can_ids, old_can_ids);
+    let _ = finalize_expired_site_prune_core(&ctx.db, &ctx.systems, pruned).await;
+
+    read_pve_exploration_reg(&ctx, |reg| {
+        let site = reg.sites_by_system[&sys_id]
+            .iter()
+            .find(|s| s.site_id == target_site_id)
+            .expect("site entry");
+        assert!(site.cleared);
+        assert!(site.hackable_can_ids.is_empty());
+    });
+    for &cid in &old_can_ids {
+        assert!(
+            sys_h.get_ball_snapshot(cid).await.unwrap().is_none(),
+            "expired site container ball {cid} must be despawned from Ballpark"
+        );
+        ctx.db.with_snapshot(|snap| {
+            assert!(!snap.items.contains_key(&cid), "expired container item {cid} must be deleted");
+            assert!(
+                !snap.item_positions.contains_key(&cid),
+                "expired container position {cid} must be deleted"
+            );
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reseed_evicts_dropped_site_hackable_containers_from_db_and_ballpark_without_stacking() {
+    use crate::services::pve_content_providers::ActivationBallSink;
+    use crate::services::pve_exploration_seeding::{
+        ensure_system_pve_sites_seeded, seed_exploration_sites_in_activation,
+    };
+
+    let sde = shared_sde();
+    let t0 = 1_776_750_000_u64;
+
+    // 1. Async re-seed path in K-space (30_000_142).
+    {
+        let (_db, ctx) = setup_live_pilot_repo_sys(&sde, t0, 812, 30_000_142, 90_000_012, 100_000_012);
+        let sys_id = 30_000_142_u32;
+        let sys_h = ctx.systems.get_handle(sys_id).expect("system handle");
+        ensure_system_pve_sites_seeded(&ctx, sys_id).await;
+
+        let (site_id, old_cans) = with_pve_exploration_reg(&ctx, |reg| {
+            let sites = reg.sites_by_system.get_mut(&sys_id).expect("seeded sites");
+            let site = sites
+                .iter_mut()
+                .find(|s| s.site_id == format!("DAT-{sys_id}"))
+                .expect("Data site");
+            site.cleared = true;
+            let old = site.hackable_can_ids.clone();
+            reg.seeded_systems.remove(&sys_id);
+            (site.site_id.clone(), old)
+        });
+        assert_eq!(old_cans.len(), 3);
+
+        ensure_system_pve_sites_seeded(&ctx, sys_id).await;
+
+        let new_cans = read_pve_exploration_reg(&ctx, |reg| {
+            let matching: Vec<_> = reg.sites_by_system[&sys_id]
+                .iter()
+                .filter(|s| s.site_id == site_id)
+                .collect();
+            assert_eq!(matching.len(), 1);
+            assert!(!matching[0].cleared);
+            matching[0].hackable_can_ids.clone()
+        });
+        assert_eq!(new_cans.len(), 3);
+        for &old_cid in &old_cans {
+            assert!(!new_cans.contains(&old_cid));
+            assert!(
+                sys_h.get_ball_snapshot(old_cid).await.unwrap().is_none(),
+                "re-seed must despawn dropped site container ball {old_cid}"
+            );
+            ctx.db.with_snapshot(|snap| {
+                assert!(!snap.items.contains_key(&old_cid));
+                assert!(!snap.item_positions.contains_key(&old_cid));
+            });
+        }
+        for &new_cid in &new_cans {
+            assert!(sys_h.get_ball_snapshot(new_cid).await.unwrap().is_some());
+            ctx.db.with_snapshot(|snap| {
+                assert!(snap.items.contains_key(&new_cid));
+                assert!(snap.item_positions.contains_key(&new_cid));
+            });
+        }
+    }
+
+    // 2. Sync activation re-seed path (`ActivationBallSink::LiveHandle`) in standard WH (31_000_005).
+    {
+        let (_db, ctx) = setup_live_pilot_repo_sys(&sde, t0, 813, 31_000_005, 90_000_013, 100_000_013);
+        let sys_id = 31_000_005_u32;
+        let sys_h = ctx.systems.get_handle(sys_id).expect("system handle");
+        ensure_system_pve_sites_seeded(&ctx, sys_id).await;
+
+        let (site_id, old_cans) = with_pve_exploration_reg(&ctx, |reg| {
+            let sites = reg.sites_by_system.get_mut(&sys_id).expect("seeded sites");
+            let site = sites
+                .iter_mut()
+                .find(|s| s.site_id == format!("REL-{sys_id}"))
+                .expect("Relic site");
+            site.cleared = true;
+            let old = site.hackable_can_ids.clone();
+            reg.seeded_systems.remove(&sys_id);
+            (site.site_id.clone(), old)
+        });
+        assert_eq!(old_cans.len(), 3);
+
+        let mut sink = ActivationBallSink::from_live_handle_parts(
+            sys_id,
+            &ctx.systems,
+            &sys_h,
+            &ctx.sde,
+            t0,
+        );
+        seed_exploration_sites_in_activation(
+            &mut sink,
+            &ctx.sde,
+            &ctx.db,
+            &ctx.systems,
+            &ctx.mechanic_rng,
+        );
+
+        let new_cans = read_pve_exploration_reg(&ctx, |reg| {
+            reg.sites_by_system[&sys_id]
+                .iter()
+                .find(|s| s.site_id == site_id)
+                .expect("reseeded Relic site")
+                .hackable_can_ids
+                .clone()
+        });
+        assert_eq!(new_cans.len(), 3);
+        for &old_cid in &old_cans {
+            assert!(!new_cans.contains(&old_cid));
+            assert!(
+                sys_h.get_ball_snapshot(old_cid).await.unwrap().is_none(),
+                "activation re-seed must despawn dropped container ball {old_cid}"
+            );
+            ctx.db.with_snapshot(|snap| {
+                assert!(!snap.items.contains_key(&old_cid));
+                assert!(!snap.item_positions.contains_key(&old_cid));
+            });
+        }
+        for &new_cid in &new_cans {
+            assert!(sys_h.get_ball_snapshot(new_cid).await.unwrap().is_some());
         }
     }
 }

@@ -882,8 +882,8 @@ async fn handle_random_jump_filament(
     let pvp_until = now_unix.saturating_add(crate::sp6_lifecycle::PVP_TIMER_SECS);
     // Execute caller session transition (and advance scene_epoch / invalidate source-system bindings)
     // before spawning destination balls or emitting destination notifications/timers, and defer
-    // `SetState` until the client transitions scenes and calls `beyonce.MachoBindObject` /
-    // `UpdateStateRequest` (#1779).
+    // `SetState` until the client transitions scenes and initializes the destination ballpark via
+    // `beyonce.MachoBindObject`, `beyonce.GetFormations`, or `beyonce.UpdateStateRequest` (#1779).
     let _ = ctx.execute_session_transition_sync(
         Some(session),
         crate::router::SessionTransitionSpec::for_kind(
@@ -922,10 +922,13 @@ async fn handle_random_jump_filament(
             .spawn_ball_with_meta(b, combat_state, slim_meta)
             .await
             .unwrap_or(0);
-        // Do NOT call `new_handle.push_set_state(p_ship)` here (#1779): pre-queued `SetState`
-        // causes pre-bind RPCs (such as `beyonce.GetFormations`) during the client's system-change
-        // scene transition to flush `SetState`/`DoBallsAdded_` while `sceneManager` has no scene,
-        // raising `None.SendMessageToItem` in `spaceMgr.LoadObject`.
+        // Do NOT call `new_handle.push_set_state(p_ship)` here (#1779): pre-queuing `SetState`
+        // lets non-ballpark pre-bind RPCs (such as `essMgr.GetDataForClientSolarSystem` or
+        // `skillMgr2.GetSkills`) or destination ticks flush `SetState`/`DoBallsAdded_` while
+        // `sceneManager` still has no destination scene, raising `None.SendMessageToItem` in
+        // `spaceMgr.LoadObject`. `macho_listener` delivers `SetState` once on the client's
+        // destination ballpark-init RPC (`beyonce.MachoBindObject`, `beyonce.GetFormations`, or
+        // `beyonce.UpdateStateRequest`).
         crate::services::space_destiny::record_session_change_timer(
             ctx,
             p_char,

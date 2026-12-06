@@ -290,7 +290,109 @@ pub(crate) fn build_hackable_can_ball(can_id: i64, type_id: TypeId, pos: [f64; 3
     }
 }
 
-/// Builds `(Ball, CombatState, SlimItemMeta)` for a hackable exploration container (`21740`/`21741`).
+/// Exploration signature site archetype used to pick an authentic SDE hackable container type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HackableSiteKind {
+    Data,
+    Relic,
+    Ghost,
+    SleeperCache,
+}
+
+fn hackable_faction_prefix(sde: &SdeRegistry, solar_system_id: SolarSystemId) -> &'static str {
+    match pirate_faction_for_system(sde, solar_system_id) {
+        PirateFaction::Guristas => "Guristas ",
+        PirateFaction::BloodRaiders => "Blood ",
+        PirateFaction::Sansha => "Sansha ",
+        PirateFaction::Serpentis => "Serpentis ",
+        PirateFaction::AngelCartel => "Angel ",
+    }
+}
+
+/// Resolves an authentic V24 hackable container `TypeId` directly from `sde.types`
+/// (`category_id == cat_ids::ENTITY`, container group in `eve_sde::classification`, matching
+/// required skill `182` and security/site tier `1919`).
+pub(crate) fn resolve_hackable_container_type_id(
+    sde: &SdeRegistry,
+    kind: HackableSiteKind,
+    solar_system_id: SolarSystemId,
+    wh_class: Option<u8>,
+    true_sec: f64,
+) -> TypeId {
+    const ATTR_REQUIRED_SKILL_1: u16 = 182;
+    const ATTR_HACKING_DIFFICULTY: u16 = 1919;
+    const SKILL_ARCHAEOLOGY: f64 = 13_278.0;
+    const SKILL_HACKING: f64 = 21_718.0;
+
+    let (required_skill, target_diff, empty_sde_fallback) = match kind {
+        HackableSiteKind::Relic => {
+            let diff = if wh_class.is_some() || true_sec <= 0.0 {
+                3_i32
+            } else {
+                2
+            };
+            let fb = if wh_class.is_some() { 21_690 } else { 33_246 };
+            (SKILL_ARCHAEOLOGY, diff, fb)
+        }
+        HackableSiteKind::Data => {
+            let diff = if wh_class.is_some() || true_sec <= 0.0 {
+                3_i32
+            } else if true_sec < 0.45 {
+                2
+            } else {
+                1
+            };
+            let fb = if wh_class.is_some() { 30_518 } else { 33_249 };
+            (SKILL_HACKING, diff, fb)
+        }
+        HackableSiteKind::Ghost => (SKILL_HACKING, 4_i32, 33_534),
+        HackableSiteKind::SleeperCache => (SKILL_HACKING, 4_i32, 34_572),
+    };
+
+    let faction_prefix = hackable_faction_prefix(sde, solar_system_id);
+    let pick_best = |theme_match: &dyn Fn(&eve_sde::InvType) -> bool, require_skill: bool| {
+        sde.types
+            .values()
+            .filter(|t| {
+                t.category_id == eve_sde::classification::cat_ids::ENTITY
+                    && eve_sde::classification::is_container_type(sde, t.type_id)
+                    && (!require_skill
+                        || t.default_attributes.get(&ATTR_REQUIRED_SKILL_1).copied()
+                            == Some(required_skill))
+                    && theme_match(t)
+            })
+            .min_by_key(|t| {
+                let diff_delta = t
+                    .default_attributes
+                    .get(&ATTR_HACKING_DIFFICULTY)
+                    .copied()
+                    .map(|d| ((d as i32) - target_diff).abs())
+                    .unwrap_or(99);
+                (diff_delta, t.type_id)
+            })
+            .map(|t| t.type_id)
+    };
+
+    let theme_hit = match kind {
+        HackableSiteKind::Ghost => pick_best(&|t| t.name.starts_with("Secure "), true),
+        HackableSiteKind::SleeperCache => {
+            pick_best(&|t| t.name.contains("Sleeper Databank"), true)
+        }
+        HackableSiteKind::Data | HackableSiteKind::Relic if wh_class.is_some() => {
+            pick_best(&|t| t.name.contains("Sleeper "), true)
+        }
+        HackableSiteKind::Data | HackableSiteKind::Relic => {
+            pick_best(&|t| t.name.starts_with(faction_prefix), true)
+        }
+    };
+
+    theme_hit
+        .or_else(|| pick_best(&|_| true, true))
+        .or_else(|| pick_best(&|_| true, false))
+        .unwrap_or(empty_sde_fallback)
+}
+
+/// Builds `(Ball, CombatState, SlimItemMeta)` for a hackable exploration container resolved from SDE.
 pub(crate) fn build_hackable_can_ball_and_meta(
     sde: &SdeRegistry,
     can_id: i64,
@@ -298,14 +400,7 @@ pub(crate) fn build_hackable_can_ball_and_meta(
     pos: [f64; 3],
 ) -> (Ball, CombatState, SlimItemMeta) {
     let ball = build_hackable_can_ball(can_id, type_id, pos);
-    let mut meta = build_default_slim_meta_from_sde(sde, type_id);
-    // Relic container type 21741 may be absent from pruned client SDE exports; use RelicContainer
-    // (group 716, category 2 Celestial) rather than (0, 0) or category 11 NPC fallback.
-    if meta.category_id == 0 && type_id == 21_741 {
-        meta.group_id = 716;
-        meta.category_id = 2;
-        meta.name.get_or_insert_with(|| "Relic Container".to_string());
-    }
+    let meta = build_default_slim_meta_from_sde(sde, type_id);
     (ball, CombatState::default(), meta)
 }
 
@@ -433,6 +528,7 @@ struct KspaceOrWhExplorationPlan {
 struct CommittedKspaceOrWhExploration {
     added_anoms: Vec<CosmicAnomalyRecord>,
     added_sigs: Vec<CosmicSignatureRecord>,
+    stale_ball_ids: Vec<i64>,
     balls_to_spawn: Vec<Ball>,
     sleeper_waves: Vec<crate::services::pve_exploration_sites::PreparedSleeperWavePlan>,
     dsg_gates: Vec<(i64, [f64; 3], Option<u32>)>,
@@ -547,6 +643,34 @@ fn prepare_kspace_or_wh_exploration_plan(
     let (gho_did, gho_name) =
         ghost_site_dungeon_for_system(sde, solar_system_id, true_sec, wh_class);
     let (slc_did, slc_name) = sleeper_cache_dungeon_for_system(sde, true_sec, wh_class);
+    let data_can_tid = resolve_hackable_container_type_id(
+        sde,
+        HackableSiteKind::Data,
+        solar_system_id,
+        wh_class,
+        true_sec,
+    );
+    let relic_can_tid = resolve_hackable_container_type_id(
+        sde,
+        HackableSiteKind::Relic,
+        solar_system_id,
+        wh_class,
+        true_sec,
+    );
+    let ghost_can_tid = resolve_hackable_container_type_id(
+        sde,
+        HackableSiteKind::Ghost,
+        solar_system_id,
+        wh_class,
+        true_sec,
+    );
+    let sleeper_cache_can_tid = resolve_hackable_container_type_id(
+        sde,
+        HackableSiteKind::SleeperCache,
+        solar_system_id,
+        wh_class,
+        true_sec,
+    );
     let raw_sig_specs = [
         (
             format!("DAT-{solar_system_id}"),
@@ -559,7 +683,7 @@ fn prepare_kspace_or_wh_exploration_plan(
             "Data",
             "Data",
             [-32_000_000.0, 28_000_000.0, -10_000_000.0],
-            21_740,
+            data_can_tid,
             guarded,
         ),
         (
@@ -573,7 +697,7 @@ fn prepare_kspace_or_wh_exploration_plan(
             "Relic",
             "Relic",
             [-38_000_000.0, -30_000_000.0, 22_000_000.0],
-            21_741,
+            relic_can_tid,
             guarded,
         ),
         (
@@ -583,7 +707,7 @@ fn prepare_kspace_or_wh_exploration_plan(
             "Data",
             "Ghost",
             [52_000_000.0, 42_000_000.0, -18_000_000.0],
-            21_740,
+            ghost_can_tid,
             false,
         ),
         (
@@ -593,7 +717,7 @@ fn prepare_kspace_or_wh_exploration_plan(
             "Data",
             "SleeperCache",
             [-58_000_000.0, 14_000_000.0, 35_000_000.0],
-            21_740,
+            sleeper_cache_can_tid,
             true,
         ),
     ];
@@ -678,16 +802,28 @@ fn commit_kspace_or_wh_exploration_db(
         reg.seeded_systems.insert(solar_system_id, true);
 
         let effective_now = now_sec(reg);
-        let retained_existing: Vec<PveSiteInstance> = reg
-            .sites_by_system
-            .get(&solar_system_id)
-            .map(|list| {
-                list.iter()
-                    .filter(|s| should_retain_site_on_reseed(reg, s, effective_now))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut retained_existing = Vec::new();
+        let mut dropped_can_ids = Vec::new();
+        let mut stale_ball_ids = Vec::new();
+        if let Some(list) = reg.sites_by_system.get(&solar_system_id) {
+            for s in list {
+                if should_retain_site_on_reseed(reg, s, effective_now) {
+                    retained_existing.push(s.clone());
+                } else {
+                    dropped_can_ids.extend(s.hackable_can_ids.iter().copied());
+                    stale_ball_ids.extend(s.hackable_can_ids.iter().copied());
+                    stale_ball_ids.extend(s.active_npc_ball_ids.iter().copied());
+                    if let Some(gid) = s.gate_ball_id {
+                        stale_ball_ids.push(gid);
+                    }
+                }
+            }
+        }
+        crate::services::pve_exploration::cleanup_hacking_state_for_cans_in_reg(
+            reg,
+            solar_system_id,
+            &dropped_can_ids,
+        );
         let retained_ids: HashSet<String> = retained_existing
             .iter()
             .map(|s| s.site_id.clone())
@@ -698,7 +834,7 @@ fn commit_kspace_or_wh_exploration_db(
         let mut new_anoms = Vec::new();
         let mut new_sigs = Vec::new();
         let mut cans_to_insert = Vec::new();
-        let mut can_spawns: Vec<(i64, TypeId, [f64; 3])> = Vec::new();
+        let mut can_spawns: Vec<(i64, [f64; 3])> = Vec::new();
         let mut balls_to_spawn = Vec::new();
         let mut sleeper_waves = Vec::new();
 
@@ -908,7 +1044,7 @@ fn commit_kspace_or_wh_exploration_db(
             for (idx, &cid) in can_ids.iter().enumerate() {
                 let can_pos = clustered_can_position(spec.pos, idx);
                 cans_to_insert.push(make_can_record(cid, spec.can_tid, solar_system_id));
-                can_spawns.push((cid, spec.can_tid, can_pos));
+                can_spawns.push((cid, can_pos));
                 balls_to_spawn.push(build_hackable_can_ball(cid, spec.can_tid, can_pos));
             }
             let guard_ids: Vec<i64> = if let (true, Some(wh_c)) = (spec.has_guards, plan.wh_class)
@@ -973,6 +1109,7 @@ fn commit_kspace_or_wh_exploration_db(
             });
         }
 
+        crate::services::pve_exploration::remove_hackable_cans_in_snap(snap, &dropped_can_ids);
         let mut added_a = Vec::new();
         let sys_anoms = snap.cosmic_anomalies.entry(solar_system_id).or_default();
         for (aid, next_pos) in plan.updated_anom_positions {
@@ -989,7 +1126,12 @@ fn commit_kspace_or_wh_exploration_db(
         let mut added_s = Vec::new();
         let sys_sigs = snap.cosmic_signatures.entry(solar_system_id).or_default();
         for s in new_sigs {
-            if !sys_sigs.iter().any(|x| x.signature_id == s.signature_id) {
+            if let Some(existing_sig) = sys_sigs.iter_mut().find(|x| x.signature_id == s.signature_id) {
+                if existing_sig.collapsed {
+                    *existing_sig = s.clone();
+                    added_s.push(s);
+                }
+            } else {
                 added_s.push(s.clone());
                 sys_sigs.push(s);
             }
@@ -997,7 +1139,7 @@ fn commit_kspace_or_wh_exploration_db(
         for item in cans_to_insert {
             snap.items.insert(item.item_id, item);
         }
-        for (cid, _, can_pos) in can_spawns {
+        for (cid, can_pos) in can_spawns {
             snap.item_positions.insert(cid, can_pos);
         }
 
@@ -1015,6 +1157,7 @@ fn commit_kspace_or_wh_exploration_db(
         Some(CommittedKspaceOrWhExploration {
             added_anoms: added_a,
             added_sigs: added_s,
+            stale_ball_ids,
             balls_to_spawn,
             sleeper_waves,
             dsg_gates,
@@ -1075,6 +1218,9 @@ pub async fn ensure_system_pve_sites_seeded(ctx: &ServerContext, solar_system_id
     };
 
     if let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) {
+        for stale_bid in committed.stale_ball_ids {
+            let _ = sys_handle.remove_ball(stale_bid).await;
+        }
         for ball in committed.balls_to_spawn {
             let (cs, meta) = build_ball_meta_from_sde(&ctx.sde, ball.type_id, solar_system_id);
             let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
@@ -1163,7 +1309,7 @@ fn build_ball_meta_from_sde(
     ball_type_id: TypeId,
     solar_system_id: SolarSystemId,
 ) -> (CombatState, SlimItemMeta) {
-    if matches!(ball_type_id, 21_740 | 21_741) {
+    if eve_sde::classification::is_container_type(sde, ball_type_id) {
         let (_, cs, meta) = build_hackable_can_ball_and_meta(sde, 0, ball_type_id, [0.0; 3]);
         return (cs, meta);
     }
@@ -2176,6 +2322,9 @@ pub(crate) fn seed_exploration_sites_in_activation(
         return;
     };
 
+    for stale_bid in committed.stale_ball_ids {
+        target.remove_ball(stale_bid);
+    }
     for ball in committed.balls_to_spawn {
         if !target.has_ball(ball.id) {
             let (cs, meta) = build_ball_meta_from_sde(sde, ball.type_id, solar_system_id);
