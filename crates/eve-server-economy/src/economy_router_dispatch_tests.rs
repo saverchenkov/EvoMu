@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use crate::router::client_wire::ClientWireSession;
-use crate::router::rpc_registry::RpcRegistry;
+use crate::router::rpc_registry::{RpcCallerClass, RpcRegistry};
 use crate::router::session_transition::{SessionTransitionSpec, TransitionKind};
 use crate::router::ServerContext;
 use crate::services::serverops_cluster::{bill_note_id, CorpBillRecord};
@@ -21,8 +21,51 @@ use eve_db::{
     InventoryItemRecord, IskCents, MarketOrderRecord, OwnerNoteRecord,
 };
 use eve_machonet::{service_roles, SessionState};
-use eve_proto::{ClientError, PyRep, RejectionFacts, UserErrorArg, UserErrorKey};
+use eve_proto::{BridgeRpcError, ClientError, PyRep, RejectionFacts, UserErrorArg, UserErrorKey};
 use std::collections::{HashMap, HashSet};
+
+fn assert_rejected_wire_facts(
+    service: &str,
+    method: &str,
+    char_id: Option<i64>,
+    err: &BridgeRpcError,
+    expected_code: &str,
+    expected_key: UserErrorKey,
+) -> (RejectionFacts, Vec<(String, PyRep)>) {
+    use eve_server::flight_recorder::FlightRecorder;
+    use eve_server::router::rpc_fault_policy::map_call_req_error_with_telemetry;
+
+    assert_eq!(err.code, expected_code, "{service}.{method} code mismatch");
+    let mapping = err.to_client_error_mapped(service, method);
+    assert!(
+        !mapping.used_unmapped_custom_info_fallback,
+        "{service}.{method} ({}) must not fall back to unmapped CustomInfo",
+        err.code
+    );
+    let fr = FlightRecorder::new();
+    let (wire_err, used_fb) =
+        map_call_req_error_with_telemetry(&fr, char_id, service, method, err);
+    assert!(
+        !used_fb,
+        "{service}.{method} ({}) telemetry must not record unmapped CustomInfo fallback",
+        err.code
+    );
+    assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+    assert_eq!(wire_err, mapping.client_error);
+    match mapping.client_error {
+        ClientError::Rejected { key, args, .. } => {
+            assert_eq!(key, expected_key, "{service}.{method} UserErrorKey mismatch");
+            let facts = err
+                .rejection_facts()
+                .expect("migrated error must carry RejectionFacts")
+                .clone();
+            (facts, args)
+        }
+        other => panic!(
+            "{service}.{method} expected ClientError::Rejected({expected_key:?}), got {other:?}"
+        ),
+    }
+}
 
 fn extract_substruct_bound_id(rep: &PyRep) -> Option<u64> {
     match rep {
@@ -555,22 +598,69 @@ async fn canonical_wire_trademgr_industry_and_planet_dispatch() {
         .expect("direct trademgr.InitiateTrade");
     assert!(extract_substruct_bound_id(&direct_trade).is_some());
 
-    let orders_rep = ctx
-        .dispatch_rpc(&mut dir_sess, "marketProxy", None, "GetOrders", &[PyRep::Integer(34)], &kw, Some("machoNet:26000"))
-        .await
-        .expect("marketProxy.GetOrders");
-    assert!(matches!(
-        &orders_rep,
-        PyRep::Object { type_name, .. } if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
-    ));
-    let entry_types_rep = ctx
-        .dispatch_rpc(&mut dir_sess, "account", None, "GetEntryTypes", &[], &kw, Some("machoNet:26000"))
-        .await
-        .expect("account.GetEntryTypes");
-    assert!(!matches!(
-        &entry_types_rep,
-        PyRep::Object { type_name, .. } if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
-    ));
+    for (method, call_args) in [
+        ("GetOrders", vec![PyRep::Integer(34)]),
+        ("GetPlexOrders", vec![]),
+    ] {
+        let rep = ctx
+            .dispatch_rpc(
+                &mut dir_sess,
+                "marketProxy",
+                None,
+                method,
+                &call_args,
+                &kw,
+                Some("machoNet:26000"),
+            )
+            .await
+            .expect(method);
+        let PyRep::Object { type_name, args } = rep else {
+            panic!("expected V24 CachedMethodCallResult for marketProxy.{method}");
+        };
+        assert_eq!(
+            type_name,
+            eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS,
+            "marketProxy.{method} must wrap in V24 CachedMethodCallResult"
+        );
+        let PyRep::Tuple(items) = *args else {
+            panic!("expected 3-tuple args in CachedMethodCallResult for marketProxy.{method}");
+        };
+        assert_eq!(items.len(), 3);
+        let PyRep::Dict(entries) = &items[0] else {
+            panic!("expected versionCheck dict in CachedMethodCallResult for marketProxy.{method}");
+        };
+        let vc = entries
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("versionCheck"))
+            .map(|(_, v)| v);
+        assert_eq!(
+            vc,
+            Some(&PyRep::Tuple(vec![
+                PyRep::String("always".into()),
+                PyRep::None,
+                PyRep::None,
+            ]))
+        );
+        assert!(matches!(items[1], PyRep::SubStream(_)));
+    }
+    for (svc, method) in [
+        ("marketProxy", "StartupCheck"),
+        ("account", "GetEntryTypes"),
+    ] {
+        let rep = ctx
+            .dispatch_rpc(&mut dir_sess, svc, None, method, &[], &kw, Some("machoNet:26000"))
+            .await
+            .expect(method);
+        assert!(
+            !matches!(
+                &rep,
+                PyRep::Object { type_name, .. }
+                    if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
+                        || type_name == "objectCaching.CachedMethodCallResult"
+            ),
+            "{svc}.{method} must not be wrapped in CachedMethodCallResult"
+        );
+    }
 
     // Role gate check on economy GM/QA RPCs
     dir_sess.role = service_roles::ROLE_PLAYER;
@@ -584,6 +674,24 @@ async fn canonical_wire_trademgr_industry_and_planet_dispatch() {
             .unwrap_err();
         assert_eq!(err.code, "InsufficientRole", "player must be denied {svc}.{method}");
     }
+    dir_sess.role = service_roles::ROLE_QA;
+    let qa_gm_err = ctx
+        .dispatch_rpc(
+            &mut dir_sess,
+            "contractProxy",
+            None,
+            "GM_ExpireContract",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        qa_gm_err.code,
+        "InsufficientRole",
+        "ROLE_QA without GM role must be denied contractProxy.GM_ExpireContract"
+    );
 }
 
 #[tokio::test]
@@ -1652,21 +1760,52 @@ async fn contract_proxy_finish_auction_and_rpc_args_guards() {
     sess.solar_system_id = Some(30_000_142);
     let kw = HashMap::new();
 
+    const CODE_CONTRACT_OWNERSHIP: &str = "ContractOwnershipViolation";
+    const CODE_INVALID_CONTRACT_STATE: &str = "InvalidContractState";
+
     let owner_err = ctx
         .dispatch_rpc(&mut sess, "contractProxy", None, "FinishAuction", &[PyRep::Integer(open_auc_id)], &kw, None)
         .await
         .expect_err("non-owner FinishAuction must fail");
-    assert_eq!(owner_err.code, "ContractOwnershipViolation");
-    assert!(matches!(
-        owner_err.rejection_facts(),
-        Some(RejectionFacts::OwnershipOrLocationViolation { item_id, .. }) if *item_id == open_auc_id
-    ));
+    let (facts, _) = assert_rejected_wire_facts(
+        "contractProxy",
+        "FinishAuction",
+        Some(char_id),
+        &owner_err,
+        CODE_CONTRACT_OWNERSHIP,
+        UserErrorKey::AccessDenied,
+    );
+    assert_eq!(
+        facts,
+        RejectionFacts::OwnershipOrLocationViolation {
+            item_id: open_auc_id,
+            owner_id: Some(char_id),
+            location_id: None,
+            required_owner_id: Some(foreign_id),
+            required_location_id: None,
+        }
+    );
 
     let state_err = ctx
         .dispatch_rpc(&mut sess, "contractProxy", None, "FinishAuction", &[PyRep::Integer(finished_auc_id)], &kw, None)
         .await
         .expect_err("finished FinishAuction must fail");
-    assert_eq!(state_err.code, "InvalidContractState");
+    let (facts, _) = assert_rejected_wire_facts(
+        "contractProxy",
+        "FinishAuction",
+        Some(char_id),
+        &state_err,
+        CODE_INVALID_CONTRACT_STATE,
+        UserErrorKey::ConContractNotOutstanding,
+    );
+    assert_eq!(
+        facts,
+        RejectionFacts::InvalidContractState {
+            contract_id: finished_auc_id,
+            expected_state: "Outstanding".into(),
+            actual_state: "Finished".into(),
+        }
+    );
 
     let payload_missing_price = PyRep::Dict(vec![
         (PyRep::String("itemID".into()), PyRep::Integer(12345)),
@@ -2203,10 +2342,11 @@ async fn contracts_delete_multiple_edges() {
         .dispatch_rpc(&mut line_sess, "contractProxy", None, "DeleteMultipleContracts", &[PyRep::List(vec![PyRep::Integer(cid_corp)])], &kw, None)
         .await
         .unwrap();
-    if let PyRep::Tuple(parts) = r1 {
-        assert_eq!(parts[0].row_count(), Some(0));
-        assert_eq!(parts[1].row_count(), Some(1));
-    }
+    let PyRep::Tuple(parts) = r1 else {
+        panic!("expected Tuple from DeleteMultipleContracts (line member), got {r1:?}");
+    };
+    assert_eq!(parts[0].row_count(), Some(0));
+    assert_eq!(parts[1].row_count(), Some(1));
 
     let mut mgr_sess = line_sess.clone();
     mgr_sess.user_id = Some(1);
@@ -2228,15 +2368,35 @@ async fn contracts_delete_multiple_edges() {
         )
         .await
         .unwrap();
-    if let PyRep::Tuple(parts) = r2 {
-        assert_eq!(parts[0].row_count(), Some(2));
-        assert_eq!(parts[1].row_count(), Some(1));
-    }
+    let PyRep::Tuple(parts) = r2 else {
+        panic!("expected Tuple from DeleteMultipleContracts (contract manager), got {r2:?}");
+    };
+    assert_eq!(parts[0].row_count(), Some(2));
+    assert_eq!(parts[1].row_count(), Some(1));
+
     ctx.db.with_snapshot(|snap| {
-        assert_eq!(snap.items[&corp_item].flag, InventoryFlag::CorpDeliveries);
-        assert_eq!(snap.items[&escrow_item].flag, InventoryFlag::Hangar);
-        assert_eq!(snap.items[&victim_item].owner_id, victim_id);
+        let ci = &snap.items[&corp_item];
+        assert_eq!(ci.owner_id, corp_id);
+        assert_eq!(ci.location_id, station_id);
+        assert_eq!(ci.flag, InventoryFlag::CorpDeliveries);
+        assert!(ci.version > 1);
+
+        let ei = &snap.items[&escrow_item];
+        assert_eq!(ei.owner_id, issuer_id);
+        assert_eq!(ei.flag, InventoryFlag::Hangar);
+        assert!(ei.version > 1);
+
+        let vi = &snap.items[&victim_item];
+        assert_eq!(vi.owner_id, victim_id);
+        assert_eq!(vi.location_id, station_id);
+        assert_eq!(vi.flag, InventoryFlag::Hangar);
     });
+    assert!(
+        ctx.drain_notifications_for_char(issuer_id)
+            .iter()
+            .any(|n| n.event == "OnItemChange"),
+        "DeleteMultipleContracts must emit OnItemChange for issuer"
+    );
 }
 
 #[tokio::test]
@@ -2431,21 +2591,24 @@ async fn contracts_and_market_order_search_plex_margin_and_expiry_edges() {
     );
 
     // GM_ExpireContract requires GM role (both central RpcCallerClass::Gm gate and DB account check)
-    assert_eq!(
-        ctx.dispatch_rpc(
-            &mut iss_sess,
-            "contractProxy",
-            None,
-            "GM_ExpireContract",
-            &[PyRep::Integer(55_001)],
-            &empty_kw,
-            None,
-        )
-        .await
-        .unwrap_err()
-        .code,
-        "InsufficientRole"
-    );
+    for role in [service_roles::ROLE_PLAYER, service_roles::ROLE_QA] {
+        iss_sess.role = role;
+        assert_eq!(
+            ctx.dispatch_rpc(
+                &mut iss_sess,
+                "contractProxy",
+                None,
+                "GM_ExpireContract",
+                &[PyRep::Integer(55_001)],
+                &empty_kw,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "InsufficientRole"
+        );
+    }
     iss_sess.role = service_roles::ROLE_GM_MASK;
     assert_eq!(
         ctx.dispatch_rpc(
@@ -2783,12 +2946,23 @@ async fn economy_serverops_canonical_wire_and_corp_wallet_checks() {
         ("posMgr", "SetSessionCheck"),
         ("machoNet", "GetClusterGameStatisticsForClient"),
         ("pingService", "Ping"),
-        ("localizationServer", "UpdateLocalizationQAWrap"),
-        ("localizationServer", "ReloadFSDPickle"),
     ] {
         assert!(
             registry.lookup(svc, method).is_some(),
             "missing economy registry lookup for {svc}.{method}"
+        );
+    }
+    for (svc, method) in [
+        ("localizationServer", "UpdateLocalizationQAWrap"),
+        ("localizationServer", "ReloadFSDPickle"),
+    ] {
+        let entry = registry
+            .lookup(svc, method)
+            .unwrap_or_else(|| panic!("missing economy registry lookup for {svc}.{method}"));
+        assert_eq!(
+            entry.caller,
+            RpcCallerClass::Character,
+            "{svc}.{method} exclusion must remain Character"
         );
     }
 
@@ -2975,9 +3149,6 @@ async fn economy_serverops_canonical_wire_and_corp_wallet_checks() {
 #[tokio::test]
 async fn t3a_invalid_target_pos_change_provision_type_emits_typed_facts() {
     use eve_db::UpwellStructureRecord;
-    use eve_proto::BridgeRpcError;
-    use eve_server::flight_recorder::FlightRecorder;
-    use eve_server::router::rpc_fault_policy::map_call_req_error_with_telemetry;
 
     const CODE_INVALID_TARGET: &str = "InvalidTarget";
 
@@ -2988,45 +3159,6 @@ async fn t3a_invalid_target_pos_change_provision_type_emits_typed_facts() {
         s.corporation_id = Some(corp_id);
         s.solar_system_id = Some(sys_id);
         s
-    };
-
-    let assert_rejected_wire_facts = |service: &str,
-                                      method: &str,
-                                      char_id: Option<i64>,
-                                      err: &BridgeRpcError,
-                                      expected_code: &str,
-                                      expected_key: UserErrorKey|
-     -> (RejectionFacts, Vec<(String, PyRep)>) {
-        assert_eq!(err.code, expected_code, "{service}.{method} code mismatch");
-        let mapping = err.to_client_error_mapped(service, method);
-        assert!(
-            !mapping.used_unmapped_custom_info_fallback,
-            "{service}.{method} ({}) must not fall back to unmapped CustomInfo",
-            err.code
-        );
-        let fr = FlightRecorder::new();
-        let (wire_err, used_fb) =
-            map_call_req_error_with_telemetry(&fr, char_id, service, method, err);
-        assert!(
-            !used_fb,
-            "{service}.{method} ({}) telemetry must not record unmapped CustomInfo fallback",
-            err.code
-        );
-        assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
-        assert_eq!(wire_err, mapping.client_error);
-        match mapping.client_error {
-            ClientError::Rejected { key, args, .. } => {
-                assert_eq!(key, expected_key, "{service}.{method} UserErrorKey mismatch");
-                let facts = err
-                    .rejection_facts()
-                    .expect("migrated error must carry RejectionFacts")
-                    .clone();
-                (facts, args)
-            }
-            other => panic!(
-                "{service}.{method} expected ClientError::Rejected({expected_key:?}), got {other:?}"
-            ),
-        }
     };
 
     let ctx = test_ctx();
@@ -4708,5 +4840,128 @@ async fn pi_import_export_transfer_and_error_branches() {
         ctx.dispatch_rpc(&mut sess, "invbroker", None, "ImportExportWithPlanet", &[PyRep::Integer(other_sys_orb), PyRep::Integer(pin_b), PyRep::None, PyRep::Dict(vec![(PyRep::Integer(997_005), PyRep::Integer(5_000))])], &kw, None)
             .await.unwrap_err().code,
         "InsufficientFunds"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn insurance_payout_persists_journal_meta_and_emits_get_transactions_crowset() {
+    use eve_destiny::{Ball, MovementMode};
+    use eve_server::combat::execute_death_pipeline_sync;
+    use glam::DVec3;
+
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let victim = 90_000_001_i64;
+    let attacker = 90_000_002_i64;
+    let ship_id = 100_240_001_i64;
+    let pos = DVec3::new(5_000.0, 0.0, 0.0);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: victim,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                insured_payout_isk: 150_000.0,
+                ..Default::default()
+            },
+        );
+        snap.item_positions.insert(ship_id, [pos.x, pos.y, pos.z]);
+        if let Some(ch) = snap.characters.get_mut(&victim) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+    });
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let cs = ctx.build_ship_combat_state(victim, ship_id, 587);
+    sys_handle.try_spawn_ball_with_combat(
+        Ball {
+            id: ship_id,
+            type_id: 587,
+            position: pos,
+            velocity: DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 2.0,
+            mass: 1_100_000.0,
+            radius: 40.0,
+            speed_fraction: 1.0,
+            mode: MovementMode::Stop,
+        },
+        cs,
+    );
+    ctx.db
+        .acquire_online_lock(1, 9_770, Some(victim), true, ctx.now_unix())
+        .expect("acquire online lock for victim");
+    let _ = ctx.drain_notifications_for_char(victim);
+
+    let res = execute_death_pipeline_sync(&ctx, sys_id, victim, ship_id, attacker, pos, 1)
+        .expect("death pipeline succeeds");
+    assert!(res.insurance_payout_isk > 0.0);
+
+    // #731 / #770: Insurance payout records ref_types::INSURANCE with ship typeID as context_id
+    // (V24 walletEntryFormat passes referenceID for entryTypeID=19 to evetypes.GetName)
+    let has_insurance_journal = ctx.db.with_snapshot(|snap| {
+        snap.wallet_journal.iter().any(|entry| {
+            entry.character_id == victim
+                && entry.amount == IskCents::from_f64_isk(res.insurance_payout_isk)
+                && snap
+                    .wallet_journal_meta
+                    .get(&entry.entry_id)
+                    .map(|m| {
+                        m.ref_type_id == eve_db::ledger::ref_types::INSURANCE
+                            && m.context == eve_db::ledger::JournalContext::Type
+                            && m.context_id == 587
+                    })
+                    .unwrap_or(false)
+        })
+    });
+    assert!(
+        has_insurance_journal,
+        "insurance payout must persist wallet_journal_meta with ref_types::INSURANCE and ship type_id context (#731, #770)"
+    );
+
+    let mut victim_sess = SessionState::new(9_770);
+    victim_sess.character_id = Some(victim);
+    victim_sess.user_id = Some(victim as u64);
+    let tx_res = ctx
+        .dispatch_rpc(
+            &mut victim_sess,
+            "account",
+            None,
+            "GetTransactions",
+            &[],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("account.GetTransactions ok");
+    let tx_rows = tx_res
+        .crowset_rows()
+        .expect("expected CRowset from account.GetTransactions");
+    assert!(
+        tx_rows.iter().any(|r| {
+            r.dbrow_get("entryTypeID").and_then(PyRep::as_i64)
+                == Some(i64::from(eve_db::ledger::ref_types::INSURANCE))
+                && r.dbrow_get("referenceID").and_then(PyRep::as_i64) == Some(587)
+        }),
+        "account.GetTransactions must emit destroyed ship typeID (587) as referenceID for insurance entryTypeID=19 (#770)"
+    );
+
+    let notifs = ctx.drain_notifications_for_char(victim);
+    assert!(
+        notifs.iter().any(|n| n.event == "OnAccountChange"),
+        "insurance payout must emit OnAccountChange (#731)"
+    );
+    assert!(
+        notifs.iter().any(|n| n.event == "OnMailSent"),
+        "insurance payout must emit OnMailSent mail notification (#731)"
     );
 }
