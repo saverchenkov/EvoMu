@@ -1,0 +1,343 @@
+{
+  "id": "contracts_exchange_auction_courier_2p",
+  "title": "Probe 12 (#1241 / #1478 ECO-109): 2-Player Private Item Exchange, Public Auction Buyout, Corp Multi-Division Auction Re-Bid Conservation, and 1-Jump Courier with Plastic Wrap",
+  "probe_number": 12,
+  "issue": 1241,
+  "related_issues": [1203, 1478],
+  "mode": "two_player_probe",
+  "starting_state": {
+    "account": "demo",
+    "password": "demo-secret",
+    "char_id": 90000001,
+    "defer_char_select": false,
+    "station_id": 60003760,
+    "solar_system_id": 30000142,
+    "partner": {
+      "account": "other",
+      "password": "other-secret",
+      "char_id": 90000002,
+      "station_id": 60003760,
+      "solar_system_id": 30000142,
+      "is_gm": false
+    }
+  },
+  "probe_config": {
+    "start_station_id": 60003760,
+    "start_system_id": 30000142,
+    "dest_station_id": 60003754,
+    "dest_system_id": 30000144,
+    "courier_jumps": 1,
+    "item_type_id": 34,
+    "plastic_wrap_type_id": 3468,
+    "private_exchange": {
+      "availability": "Personal",
+      "price_isk": 120000.0,
+      "reward_isk": 0.0,
+      "quantity": 250,
+      "expected_broker_fee_isk": 10000.0,
+      "expected_deposit_isk": 0.0
+    },
+    "public_auction": {
+      "availability": "Public",
+      "starting_bid_isk": 200000.0,
+      "opening_bid_isk": 250000.0,
+      "buyout_isk": 500000.0,
+      "quantity": 100,
+      "expected_broker_fee_isk": 10000.0,
+      "expected_deposit_isk": 100000.0
+    },
+    "corp_multidiv_auction_eco109": {
+      "availability": "Public",
+      "starting_bid_isk": 200000.0,
+      "buyout_isk": 600000.0,
+      "quantity": 50,
+      "expected_broker_fee_isk": 10000.0,
+      "expected_deposit_isk": 100000.0,
+      "division_1_key": 1000,
+      "division_2_key": 1001,
+      "division_3_key": 1002,
+      "division_1_initial_isk": 500000.0,
+      "division_2_initial_isk": 250000.0,
+      "division_3_initial_isk": 800000.0,
+      "first_corp_bid_isk": 300000.0,
+      "insufficient_rebid_isk": 400000.0,
+      "valid_cross_div_rebid_isk": 400000.0,
+      "final_buyout_bid_isk": 600000.0,
+      "expected_rejection_code": "InsufficientFunds",
+      "expected_delivery_flag": 62
+    },
+    "courier_1jump": {
+      "availability": "Personal",
+      "start_station_id": 60003760,
+      "end_station_id": 60003754,
+      "end_system_id": 30000144,
+      "reward_isk": 75000.0,
+      "collateral_isk": 200000.0,
+      "quantity": 150,
+      "num_days": 1,
+      "expected_broker_fee_isk": 10000.0,
+      "expected_deposit_isk": 0.0
+    }
+  },
+  "conservation_invariants": [
+    "private_item_exchange_dual_wallet_and_items",
+    "public_auction_mid_bid_escrow_conservation",
+    "public_auction_buyout_deposit_refund_and_items",
+    "corp_multidiv_eco109_insufficient_rebid_rejected_without_isk_minting",
+    "corp_multidiv_eco109_cross_division_refund_origin_and_buyout_conservation",
+    "courier_1jump_accept_collateral_and_plastic_wrap_escrow",
+    "courier_1jump_complete_collateral_return_reward_and_destination_delivery"
+  ],
+  "steps": [
+    {
+      "id": "setup_seed_primary_isk",
+      "setup": true,
+      "actor": "primary",
+      "phase": "setup",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveisk 90000001 10000000",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_seed_partner_isk",
+      "setup": true,
+      "actor": "partner",
+      "phase": "setup",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveisk 90000002 10000000",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_seed_primary_tritanium_exchange",
+      "setup": true,
+      "actor": "primary",
+      "phase": "setup",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveitem 90000001 34 250",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_seed_primary_tritanium_auction",
+      "setup": true,
+      "actor": "primary",
+      "phase": "setup",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveitem 90000001 34 100",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_seed_primary_tritanium_corp_auction",
+      "setup": true,
+      "actor": "primary",
+      "phase": "setup",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveitem 90000001 34 50",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_seed_primary_tritanium_courier",
+      "setup": true,
+      "actor": "primary",
+      "phase": "setup",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveitem 90000001 34 150",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_contracts_window",
+      "actor": "primary",
+      "phase": "ui_prime",
+      "action": {
+        "type": "open_window",
+        "target": "contracts",
+        "wait_ms": 1000
+      },
+      "checks": {
+        "expect_window_open": "contracts",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "open_wallet_window",
+      "actor": "primary",
+      "phase": "ui_prime",
+      "action": {
+        "type": "open_window",
+        "target": "wallet",
+        "wait_ms": 800
+      },
+      "checks": {
+        "expect_window_open": "wallet",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "phase_12a_private_item_exchange_create_and_accept",
+      "actor": "both",
+      "phase": "private_item_exchange",
+      "probe_op": "private_item_exchange",
+      "description": "Primary creates private ItemExchange assigned to partner; partner accepts; assert dual-wallet + item conservation minus 10,000 ISK broker fee",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "contractProxy.CreateContract", "min_count": 1, "require_ok": true},
+          {"name": "contractProxy.AcceptContract", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnContractCreated", "OnContractAccepted", "OnContractCompleted"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "phase_12b_public_auction_bid_and_buyout",
+      "actor": "both",
+      "phase": "public_auction",
+      "probe_op": "public_auction_buyout",
+      "description": "Primary creates public Auction with buyout; partner places opening PlaceBid then buyout PlaceBid; assert deposit refund and dual-wallet + item conservation",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "contractProxy.CreateContract", "min_count": 1, "require_ok": true},
+          {"name": "contractProxy.PlaceBid", "min_count": 2, "require_ok": true}
+        ],
+        "notification_received": ["OnContractCreated", "OnContractBuyout", "OnContractCompleted"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "tc_clear_timers_before_corp_multidiv",
+      "time_control": true,
+      "actor": "partner",
+      "phase": "corp_multidiv_auction_eco109",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "phase_12c_corp_multidiv_auction_rebid_eco109",
+      "actor": "both",
+      "phase": "corp_multidiv_auction_eco109",
+      "probe_op": "corp_multidiv_auction_eco109",
+      "description": "Verify #1478 ECO-109: corp bid from D1 (1000), insufficient D2 (1001) re-bid rejected with InsufficientFunds and zero ISK minting, valid D3 (1002) re-bid refunds originating D1, same-div buyout delivers to CorpDeliveries (flag 62)",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "contractProxy.CreateContract", "min_count": 1, "require_ok": true},
+          {"name": "corpRegistry.SetAccountKey", "min_count": 2, "require_ok": true},
+          {"name": "contractProxy.PlaceBid", "min_count": 3, "require_ok": true}
+        ],
+        "notification_received": ["OnContractCreated", "OnContractBuyout", "OnContractCompleted"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "phase_12d_courier_1jump_plastic_wrap_and_complete",
+      "actor": "both",
+      "phase": "courier_1jump",
+      "probe_op": "courier_1jump_complete",
+      "description": "Primary creates 1-jump Courier Jita (60003760) -> Perimeter (60003754); partner accepts (collateral escrowed, Plastic Wrap 3468 created), loads ship cargo, transports 1 jump to Perimeter, calls CompleteContract; assert exact collateral+reward payout and destination delivery",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "contractProxy.CreateContract", "min_count": 1, "require_ok": true},
+          {"name": "contractProxy.AcceptContract", "min_count": 1, "require_ok": true},
+          {"name": "contractProxy.CompleteContract", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnContractCreated", "OnContractAccepted", "OnContractCompleted"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "close_wallet_window",
+      "actor": "primary",
+      "phase": "cleanup",
+      "action": {
+        "type": "close_window",
+        "target": "wallet",
+        "wait_ms": 300
+      },
+      "checks": {
+        "expect_window_closed": "wallet",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "close_contracts_window",
+      "actor": "primary",
+      "phase": "cleanup",
+      "action": {
+        "type": "close_window",
+        "target": "contracts",
+        "wait_ms": 300
+      },
+      "checks": {
+        "expect_window_closed": "contracts",
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    }
+  ]
+}
