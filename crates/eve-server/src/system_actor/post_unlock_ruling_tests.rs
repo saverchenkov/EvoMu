@@ -1086,10 +1086,9 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
 /// and Insurgency FOB damage emit zero DB writes during actor execution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_zero_db_writes_under_actor_locks_abyssal_bosonic_arena_insurgency() {
-    // Unavoidable without editing production files (`services/doomsday_aoe_ops.rs:17` has a #[cfg(test)] re-export shim with only this test caller).
-    use crate::services::doomsday_aoe_ops::step_bosonic_doomsday_in_ballpark_collecting;
     use crate::system_actor::cycles_tackle::cycles_runtime_ops::{
-        handle_fob_ball_damage_in_actor_collecting, PIRATE_STRONGHOLD_GURISTAS_TYPE,
+        handle_fob_ball_damage_in_actor_collecting, step_bosonic_doomsday_in_ballpark_collecting,
+        PIRATE_STRONGHOLD_GURISTAS_TYPE,
     };
     use crate::system_actor::space_hazard_actor_ops::{
         on_abyssal_room_npc_destroyed_in_ballpark_collecting,
@@ -1308,11 +1307,9 @@ async fn track_1d_writer_held_1500ms_does_not_block_actor_ticks_for_external_ser
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_bf01_bf02_multi_hit_held_writer_depot_reinforce_and_fob_state() {
     use crate::router::binding::binding_helpers::GROUP_MOBILE_DEPOT;
-    // Unavoidable without editing production files (`services/fw_gameplay_insurgency.rs:27` has #[cfg(test)] re-export shims with only this test caller).
-    use crate::services::fw_gameplay::fw_gameplay_insurgency::{
-        apply_fob_ball_damage_in_snap, FobBallDamageDbOp,
+    use crate::system_actor::cycles_tackle::cycles_runtime_ops::{
+        apply_fob_ball_damage_in_snap, FobBallDamageDbOp, PIRATE_STRONGHOLD_GURISTAS_TYPE,
     };
-    use crate::system_actor::cycles_tackle::cycles_runtime_ops::PIRATE_STRONGHOLD_GURISTAS_TYPE;
     use crate::system_actor::deployables_actor_ops::{
         apply_mobile_deployable_in_snap, MobileDeployableDbOp,
     };

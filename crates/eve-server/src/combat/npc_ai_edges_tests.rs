@@ -1261,3 +1261,458 @@ async fn cold_system_spawn_group_and_belt_rats_do_not_wake_system() {
     assert!(ctx.systems.get_handle(cold_belt_sys).is_none());
     assert!(ctx.systems.get_handle(cold_wh_sys).is_none());
 }
+const JITA_SYSTEM_ID: u32 = 30_000_142;
+
+fn make_g3r_npc_entity(
+    ball_id: i64,
+    type_id: u32,
+    faction_id: u32,
+    spawn_group_id: u32,
+    spawn_pos: DVec3,
+) -> crate::system_actor::npc_tactical_state_types::NpcCombatEntity {
+    crate::system_actor::npc_tactical_state_types::NpcCombatEntity {
+        ball_id,
+        type_id,
+        faction_id,
+        state: crate::system_actor::npc_tactical_state_types::NpcAiState::Idle,
+        spawn_group_id,
+        spawn_pos,
+        target_id: None,
+        bounty_isk: 25_000.0,
+        optimal_range: 5_000.0,
+        orbit_range: 2_500.0,
+        base_dps: 50.0,
+        damage_vector: eve_destiny::DamageVector::new(12.5, 12.5, 12.5, 12.5),
+        last_attack_tick: 0,
+        has_shield_rep: false,
+        has_armor_rep: false,
+    }
+}
+
+#[test]
+fn g3r_no_cold_wake_for_npc_paths() {
+    use crate::system_actor::SystemLifecycleState;
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::new_empty(),
+    ));
+    let cold_sys = 30_002_187_u32;
+    let npc_ball_id = 991_301_i64;
+
+    let before_summary = crate::ops_telemetry::compute_startup_presence_summary(&ctx, 1);
+
+    let mut mgr = crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new();
+    mgr.entities.insert(
+        npc_ball_id,
+        make_g3r_npc_entity(npc_ball_id, 597, 500_010, 12, DVec3::ZERO),
+    );
+    crate::combat::npc_ai::npc_test_helpers::insert_npc_spawn_manager(&ctx, cold_sys, mgr);
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    assert!(!ctx.systems.is_system_loaded(cold_sys));
+
+    // 1. Synchronous AI step on Cold system.
+    crate::combat::npc_ai::step_system_npc_spawns_ai_sync(&ctx, cold_sys, 10, 1.0);
+    // 2. Tracked NPC destruction hook on Cold system.
+    assert!(crate::combat::npc_ai::handle_tracked_npc_destroyed_sync(
+        &ctx,
+        cold_sys,
+        npc_ball_id,
+        90_000_001,
+        1_750_000_000,
+        crate::combat::npc_ai::NpcDestroyedOptions::default(),
+    )
+    .is_none());
+    // 3. Telemetry summary includes parked entity without waking Cold system.
+    let after_summary = crate::ops_telemetry::compute_startup_presence_summary(&ctx, 2);
+    assert_eq!(
+        after_summary.npc_entities_live,
+        before_summary.npc_entities_live + 1
+    );
+    // 4. Entosis military-index kill check sees parked entity without waking Cold system.
+    crate::services::sov_gameplay::sov_gameplay_entosis::record_rat_kill_military_index(
+        &ctx,
+        cold_sys,
+        npc_ball_id,
+        0,
+        false,
+    );
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.system_kill_events
+            .iter()
+            .any(|e| e.solar_system_id == cold_sys && e.npc_kills == 1)
+    }));
+
+    // Verify zero live slot created and parked entity intact.
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    assert!(!ctx.systems.is_system_loaded(cold_sys));
+    assert!(ctx.systems.current_system_generation(cold_sys).is_none());
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert!(ctx.systems.recent_lifecycle_transitions().is_empty());
+    assert!(ctx.systems.npc_spawn_entity_tracked(cold_sys, npc_ball_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3r_test_helpers_live_and_parked_parity_and_caller_thread() {
+    use crate::system_actor::{SessionArrivalWakeReason, SystemLifecycleState};
+    use crate::combat::npc_ai::npc_test_helpers::{
+        insert_npc_spawn_manager, with_mut_npc_spawn_manager, with_npc_spawn_manager,
+        with_or_insert_npc_spawn_manager,
+    };
+
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::with_demo_seed(),
+    ));
+    let cold_sys = 30_002_187_u32;
+    let live_sys = JITA_SYSTEM_ID;
+    let empty_sys = 30_002_659_u32;
+    let caller_tid = std::thread::current().id();
+
+    let h_live = ctx
+        .systems
+        .wake_for_session_arrival_async(live_sys, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake live_sys");
+
+    for (is_live, sys_id, base_id) in [(false, cold_sys, 991_500_i64), (true, live_sys, 991_600_i64)] {
+        assert!(with_npc_spawn_manager(&ctx, sys_id, |_| ()).is_none());
+        assert!(with_mut_npc_spawn_manager(&ctx, sys_id, |_| ()).is_none());
+
+        let (e1, e2, e3) = (base_id + 1, base_id + 2, base_id + 3);
+        let init_ret = with_or_insert_npc_spawn_manager(&ctx, sys_id, |mgr| {
+            assert_eq!(std::thread::current().id(), caller_tid, "R5: closure must run on caller thread");
+            // Prove closures borrowing `&ctx` can access `ctx.db` cleanly while holding no actor/registry locks.
+            let char_count = ctx.db.with_snapshot(|s| s.characters.len());
+            mgr.entities
+                .insert(e1, make_g3r_npc_entity(e1, 597, 500_010, 10, DVec3::ZERO));
+            mgr.respawn_timers.insert((sys_id, 10), 12_345 + char_count as u64);
+            char_count
+        });
+        assert!(init_ret > 0);
+        if is_live {
+            assert!(h_live.view().npc_spawn_entity_ids.contains(&e1));
+        }
+
+        let snap = with_npc_spawn_manager(&ctx, sys_id, |mgr| {
+            assert_eq!(std::thread::current().id(), caller_tid);
+            (mgr.entities.len(), mgr.respawn_timers.get(&(sys_id, 10)).copied())
+        });
+        assert_eq!(snap, Some((1, Some(12_345 + init_ret as u64))));
+
+        let mut_ret = with_mut_npc_spawn_manager(&ctx, sys_id, |mgr| {
+            assert_eq!(std::thread::current().id(), caller_tid);
+            mgr.entities
+                .insert(e2, make_g3r_npc_entity(e2, 597, 500_010, 11, DVec3::ZERO));
+            mgr.entities.len()
+        });
+        assert_eq!(mut_ret, Some(2));
+        if is_live {
+            assert!(h_live.view().npc_spawn_entity_ids.contains(&e2));
+        }
+
+        let mut replacement = crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new();
+        replacement
+            .entities
+            .insert(e3, make_g3r_npc_entity(e3, 597, 500_010, 12, DVec3::ZERO));
+        insert_npc_spawn_manager(&ctx, sys_id, replacement);
+        let after_insert = with_npc_spawn_manager(&ctx, sys_id, |mgr| {
+            assert_eq!(std::thread::current().id(), caller_tid);
+            (mgr.entities.contains_key(&e3), !mgr.entities.contains_key(&e1))
+        });
+        assert_eq!(after_insert, Some((true, true)));
+        if is_live {
+            assert!(h_live.view().npc_spawn_entity_ids.contains(&e3));
+            assert!(!h_live.view().npc_spawn_entity_ids.contains(&e1));
+        } else {
+            assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+        }
+    }
+
+    // Empty NpcSpawnManager must NOT be parked on eviction (R2).
+    let h_empty = ctx
+        .systems
+        .wake_for_session_arrival_async(empty_sys, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake empty_sys");
+    insert_npc_spawn_manager(&ctx, empty_sys, crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new());
+    assert!(with_npc_spawn_manager(&ctx, empty_sys, |m| m.is_empty()) == Some(true));
+    drop(h_empty);
+    assert!(ctx.systems.stop_system(empty_sys).await);
+    assert!(
+        !ctx.systems
+            .parked_npc_spawns
+            .read()
+            .unwrap()
+            .contains_key(&empty_sys),
+        "R2: eviction must skip parking when all 5 NpcSpawnManager maps are empty"
+    );
+
+    drop(h_live);
+    assert!(ctx.systems.stop_system(live_sys).await);
+    assert!(ctx.systems.npc_spawn_entity_tracked(live_sys, 991_603));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3r_ai_cleanup_closed_actor_still_finalizes_destroyed_balls() {
+    use crate::system_actor::{SessionArrivalWakeReason, SystemLifecycleState};
+    use std::collections::HashMap;
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::with_demo_seed_in_memory(),
+    ));
+    let sys_id = JITA_SYSTEM_ID;
+    let victim = 90_000_001_i64;
+    let ship_id = 991_701_i64;
+    let npc_attacker = 1_895_000_701_i64;
+    let pos = DVec3::new(1_200.0, -300.0, 450.0);
+
+    let kms_before = ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: victim,
+                location_id: i64::from(sys_id),
+                flag: eve_db::InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                dynamic_attributes: HashMap::new(),
+                source_mutaplasmid_id: None,
+                insured_payout_isk: 400_000.0,
+                is_blueprint_copy: false,
+                blueprint_runs_remaining: None,
+            },
+        );
+        snap.item_positions.insert(ship_id, [pos.x, pos.y, pos.z]);
+        if let Some(ch) = snap.characters.get_mut(&victim) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+        snap.killmails.len()
+    });
+
+    let ship_ball = eve_destiny::Ball {
+        id: ship_id,
+        type_id: 587,
+        position: pos,
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 2.0,
+        mass: 1_100_000.0,
+        radius: 40.0,
+        speed_fraction: 1.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+
+    let h = ctx
+        .systems
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake sys_id");
+    h.try_spawn_ball_with_combat(
+        ship_ball.clone(),
+        ctx.build_ship_combat_state(victim, ship_id, 587),
+    );
+    let removed_ball = h
+        .remove_ball_sync(ship_id)
+        .expect("remove_ball_sync")
+        .expect("spawned ship ball must be removed from ballpark");
+    assert_eq!(removed_ball.id, ship_id);
+
+    let closed_handle = h.clone();
+    drop(h);
+    assert!(ctx.systems.stop_system(sys_id).await);
+    assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+    // P2 #1: non-waking registry read helpers must not panic when a RANK_LEAF lock is already held.
+    {
+        let _leaf_guard = ctx
+            .systems
+            .cold_scanner_probes
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!ctx.systems.npc_spawn_entity_tracked(sys_id, 991_799));
+        let _ = ctx.systems.all_npc_spawn_entity_ids();
+    }
+
+    // BF-01: even when the actor closes after apply_ai_step_world_effects, complete_ai_step_cleanup_sync
+    // falls back and delivers already-removed balls to death_pipeline::on_ball_destroyed_sync.
+    crate::combat::npc_ai::complete_ai_step_cleanup_sync(
+        &ctx,
+        sys_id,
+        &closed_handle,
+        Vec::new(),
+        vec![(npc_attacker, ship_id, removed_ball)],
+        ctx.now_unix(),
+    );
+
+    assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+    assert!(!ctx.systems.is_system_loaded(sys_id));
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap.items.contains_key(&ship_id),
+            "destroyed ship must be removed from DB on closed-actor fallback"
+        );
+        assert_eq!(snap.killmails.len(), kms_before + 1);
+        assert!(snap
+            .killmails
+            .values()
+            .any(|km| km.victim_character_id == victim));
+        let capsule_id = snap.characters[&victim].active_ship_id;
+        assert_ne!(capsule_id, ship_id, "victim must be ejected into capsule");
+        assert_eq!(snap.items.get(&capsule_id).map(|c| c.type_id), Some(670));
+        assert!(
+            snap.item_positions
+                .iter()
+                .any(|(&id, &p)| id != ship_id && p == [pos.x, pos.y, pos.z]),
+            "wreck must be created at ship destruction position"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3r_ai_cleanup_live_partitions_tracked_npcs_and_preserves_order() {
+    use crate::system_actor::SessionArrivalWakeReason;
+    use std::collections::HashMap;
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::with_demo_seed_in_memory(),
+    ));
+    let sys_id = JITA_SYSTEM_ID;
+    let victim = 90_000_001_i64;
+    let owner_two = 90_000_002_i64;
+    let npc_stale = 991_801_i64;
+    let npc_killed_1 = 991_802_i64;
+    let npc_killed_2 = 991_803_i64;
+    let ship_1 = 991_804_i64;
+    let ship_2 = 991_805_i64;
+    let pos_1 = DVec3::new(2_100.0, 100.0, -400.0);
+    let pos_2 = DVec3::new(3_400.0, -250.0, 600.0);
+
+    let make_ball = |id: i64, type_id: u32, pos: DVec3| eve_destiny::Ball {
+        id,
+        type_id,
+        position: pos,
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 2.0,
+        mass: 1_100_000.0,
+        radius: 40.0,
+        speed_fraction: 1.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+
+    // Duplicate target_id edge case in partition_ai_cleanup_actions / apply_ai_step_cleanup_ids_with_sde:
+    // first index removes tracked NPC; duplicate second index stays in remaining_destructions.
+    let mut dup_mgr = crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new();
+    dup_mgr.entities.insert(
+        npc_killed_1,
+        make_g3r_npc_entity(npc_killed_1, 597, 500_010, 10, pos_1),
+    );
+    let dup_res = dup_mgr.apply_ai_step_cleanup_ids_with_sde(
+        &ctx.sde,
+        sys_id,
+        Vec::new(),
+        vec![npc_killed_1, npc_killed_1],
+        ctx.now_unix(),
+    );
+    let dup_actions = crate::combat::npc_ai::partition_ai_cleanup_actions(
+        dup_res,
+        vec![
+            (npc_stale, npc_killed_1, make_ball(npc_killed_1, 597, pos_1)),
+            (owner_two, npc_killed_1, make_ball(npc_killed_1, 597, pos_2)),
+        ],
+    );
+    assert_eq!(dup_actions.destroyed_tracked_npcs.len(), 1);
+    assert_eq!(dup_actions.destroyed_tracked_npcs[0].0, npc_stale);
+    assert_eq!(dup_actions.remaining_destructions.len(), 1);
+    assert_eq!(dup_actions.remaining_destructions[0].0, owner_two);
+
+    let kms_before = ctx.db.with_mut_snapshot(|snap| {
+        for (sid, owner, pos) in [(ship_1, victim, pos_1), (ship_2, owner_two, pos_2)] {
+            snap.items.insert(
+                sid,
+                eve_db::InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: owner,
+                    location_id: i64::from(sys_id),
+                    flag: eve_db::InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    dynamic_attributes: HashMap::new(),
+                    source_mutaplasmid_id: None,
+                    insured_payout_isk: 300_000.0,
+                    is_blueprint_copy: false,
+                    blueprint_runs_remaining: None,
+                },
+            );
+            snap.item_positions.insert(sid, [pos.x, pos.y, pos.z]);
+        }
+        if let Some(ch) = snap.characters.get_mut(&victim) {
+            ch.active_ship_id = ship_1;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+        snap.killmails.len()
+    });
+
+    let h = ctx
+        .systems
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake sys_id");
+    let mut live_mgr = crate::system_actor::npc_tactical_state_types::NpcSpawnManager::new();
+    for (nid, pos) in [
+        (npc_stale, pos_1),
+        (npc_killed_1, pos_1),
+        (npc_killed_2, pos_2),
+    ] {
+        live_mgr
+            .entities
+            .insert(nid, make_g3r_npc_entity(nid, 597, 500_010, 10, pos));
+    }
+    crate::combat::npc_ai::npc_test_helpers::insert_npc_spawn_manager(&ctx, sys_id, live_mgr);
+    assert_eq!(h.view().npc_spawn_entity_ids.len(), 3);
+
+    crate::combat::npc_ai::complete_ai_step_cleanup_sync(
+        &ctx,
+        sys_id,
+        &h,
+        vec![npc_stale],
+        vec![
+            (npc_stale, npc_killed_1, make_ball(npc_killed_1, 597, pos_1)),
+            (npc_stale, ship_1, make_ball(ship_1, 587, pos_1)),
+            (npc_stale, npc_killed_2, make_ball(npc_killed_2, 597, pos_2)),
+            (npc_stale, ship_2, make_ball(ship_2, 587, pos_2)),
+        ],
+        ctx.now_unix(),
+    );
+
+    assert!(h.view().npc_spawn_entity_ids.is_empty());
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&ship_1));
+        assert!(!snap.items.contains_key(&ship_2));
+        assert!(snap.killmails.len() >= kms_before + 4);
+        assert!(snap
+            .killmails
+            .values()
+            .any(|km| km.victim_character_id == victim));
+        assert!(snap
+            .killmails
+            .values()
+            .any(|km| km.victim_character_id == npc_killed_1));
+        assert!(snap
+            .killmails
+            .values()
+            .any(|km| km.victim_character_id == npc_killed_2));
+        let capsule_id = snap.characters[&victim].active_ship_id;
+        assert_ne!(capsule_id, ship_1);
+        assert_eq!(snap.items.get(&capsule_id).map(|c| c.type_id), Some(670));
+    });
+
+    drop(h);
+    assert!(ctx.systems.stop_system(sys_id).await);
+}
