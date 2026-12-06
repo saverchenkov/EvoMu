@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use eve_server::services::sov_fw_insurgency::fw_insurgency::*;
+use eve_server::router::ServerContext;
+use eve_db::CosmicSignatureRecord;
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use crate::service_test_fixtures::{auth_session, test_ctx};
 use std::collections::HashMap;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -563,14 +567,14 @@ async fn fw_insurgency_sov_hub_save_config_scan_results_and_cone_scan() {
     let ally_id = 99_555_001_i64;
     let hub_id = 1_055_555_001_i64;
     let ship_id = 100_555_111_i64;
-    let upgrade_tid = crate::services::mining_sites::SOV_PROSPECTING_DEPOSITS[0].upgrade_type_id;
+    let upgrade_tid = eve_server::services::mining_sites::SOV_PROSPECTING_DEPOSITS[0].upgrade_type_id;
     let unmodelled_upgrade_tid = ctx
         .sde
         .types
         .values()
         .find(|t| {
             t.group_id == 4768
-                && !crate::services::mining_sites::SOV_PROSPECTING_DEPOSITS
+                && !eve_server::services::mining_sites::SOV_PROSPECTING_DEPOSITS
                     .iter()
                     .any(|d| d.upgrade_type_id == t.type_id)
         })

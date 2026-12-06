@@ -753,7 +753,3 @@ async fn create_raffle_consumes_split_hypercore_stacks_in_station_hangar() {
     });
     assert_eq!(remaining_cores, 1);
 }
-
-#[cfg(test)]
-#[path = "hypernet_raffle_ops_extra_unit_tests.rs"]
-mod extra_unit_tests;

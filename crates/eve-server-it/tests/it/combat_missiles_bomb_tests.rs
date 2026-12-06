@@ -1,9 +1,183 @@
-use super::combat_missiles_aoe_tests::{make_fighter_item, make_missile_and_aoe_ctx, py_val, spawn_missile_target_ball};
-use super::*;
+use crate::service_test_fixtures::{make_fighter_ctx_and_session, make_fighter_item, make_fighter_type};
+use eve_destiny::CombatState;
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use eve_server::router::ServerContext;
+use eve_server::services::combat_crimewatch::combat_missiles_aoe::*;
+use eve_server::services::combat_crimewatch::SafetyLevel;
+use eve_server::system_actor::InFlightMissileState;
+use std::sync::Arc;
 use eve_db::InventoryFlag;
 use eve_destiny::{Ball, DamageVector, MovementMode, TargetLock};
 use glam::DVec3;
 use std::collections::HashMap;
+
+fn make_missile_and_aoe_ctx() -> (ServerContext, SessionState, i64, i64, u32) {
+    let (mut ctx, session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let mut sde = (*ctx.sde).clone();
+
+    // Frigate/cruiser 587
+    sde.types.insert(
+        587,
+        make_fighter_type(587, 25, 6, 10_000.0, vec![(263, 500.0), (265, 500.0), (9, 500.0)]),
+    );
+    // Capsule pod 670
+    sde.types.insert(
+        670,
+        make_fighter_type(670, 29, 6, 500.0, vec![(9, 400.0)]),
+    );
+    // Wreck / container 26470 (non-ship cat 2)
+    sde.types.insert(
+        26_470,
+        make_fighter_type(26_470, 186, 2, 100.0, vec![]),
+    );
+    // Light Missile Launcher 2410 (cat 7, group 509)
+    sde.types.insert(
+        2_410,
+        make_fighter_type(2_410, 509, 7, 5.0, vec![(51, 3_000.0)]),
+    );
+    // Scourge Light Missile 209 (cat 8, group 384: vel 3750, flight 6000ms, hp 75, expVel 170, expRad 40, drf 0.604)
+    sde.types.insert(
+        209,
+        make_fighter_type(
+            209,
+            384,
+            8,
+            0.015,
+            vec![
+                (37, 3_750.0),
+                (281, 6_000.0),
+                (9, 75.0),
+                (653, 170.0),
+                (654, 40.0),
+                (1353, 0.604),
+            ],
+        ),
+    );
+    // Breacher Pod charge 85001 (cat 8, group 4070: dur 12000ms, flat 150, pct 2.0%)
+    sde.types.insert(
+        85_001,
+        make_fighter_type(
+            85_001,
+            4070,
+            8,
+            0.1,
+            vec![
+                (37, 5_000.0),
+                (281, 6_000.0),
+                (5735, 30_000.0),
+                (5736, 150.0),
+                (5737, 5.0),
+            ],
+        ),
+    );
+    // Smartbomb 12219 (cat 7, group 72: range 5000, dmg 250 all, cap 30)
+    sde.types.insert(
+        12_219,
+        make_fighter_type(
+            12_219,
+            72,
+            7,
+            5.0,
+            vec![(99, 5_000.0), (114, 250.0), (116, 250.0), (117, 250.0), (118, 250.0), (6, 30.0)],
+        ),
+    );
+    // Bomb Launcher 27912 (cat 7, group 862: flight 3000ms, vel 2000)
+    sde.types.insert(
+        27_912,
+        make_fighter_type(27_912, 862, 7, 10.0, vec![(281, 3_000.0), (37, 2_000.0)]),
+    );
+    // Damage Bomb 27916 (group 90, flight 3000ms, vel 2000, blast 15_000, expRad 400, 6400 therm)
+    sde.types.insert(
+        27_916,
+        make_fighter_type(
+            27_916,
+            90,
+            8,
+            75.0,
+            vec![(281, 3_000.0), (37, 2_000.0), (99, 15_000.0), (654, 400.0), (118, 6_400.0)],
+        ),
+    );
+    // Focused Void Bomb 27920 (group 864, flight 3000ms, vel 2000, neut 2500)
+    sde.types.insert(
+        27_920,
+        make_fighter_type(
+            27_920,
+            864,
+            8,
+            75.0,
+            vec![(281, 3_000.0), (37, 2_000.0), (99, 15_000.0), (654, 400.0), (97, 2_500.0)],
+        ),
+    );
+    // Lockbreaker Bomb 27924 (group 863, flight 3000ms, vel 2000)
+    sde.types.insert(
+        27_924,
+        make_fighter_type(27_924, 863, 8, 75.0, vec![(281, 3_000.0), (37, 2_000.0), (99, 15_000.0), (654, 400.0)]),
+    );
+    // Defender Launcher 1599 (cat 7, group 512) + Defender Missile 267 (group 88)
+    sde.types.insert(1_599, make_fighter_type(1_599, 512, 7, 5.0, vec![]));
+    sde.types.insert(267, make_fighter_type(267, 88, 8, 0.015, vec![]));
+    // Scanner probe 30013 (cat 8, group 479)
+    sde.types.insert(30_013, make_fighter_type(30_013, 479, 8, 1.0, vec![]));
+
+    ctx.sde = Arc::new(sde);
+    (ctx, session, char_id, ship_id, sys_id)
+}
+
+fn py_val<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
+    match rep {
+        PyRep::Dict(entries) => entries
+            .iter()
+            .find(|(k, _)| matches!(k, PyRep::String(s) if s == key))
+            .map(|(_, v)| v),
+        PyRep::KeyVal(entries) => entries.get(key),
+        _ => None,
+    }
+}
+
+async fn spawn_missile_target_ball(
+    ctx: &ServerContext,
+    sys_id: u32,
+    id: i64,
+    type_id: u32,
+    pos: DVec3,
+    shield: f64,
+    armor: f64,
+    hull: f64,
+    cap: f64,
+) {
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id,
+                type_id,
+                position: pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 250.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                shield_hp: shield,
+                max_shield_hp: shield.max(100.0),
+                armor_hp: armor,
+                max_armor_hp: armor.max(100.0),
+                structure_hp: hull,
+                max_structure_hp: hull.max(100.0),
+                capacitor: cap,
+                max_capacitor: cap.max(100.0),
+                signature_radius: 120.0,
+                base_signature_radius: Some(120.0),
+                ..CombatState::default()
+            },
+        )
+        .await
+        .unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn smartbomb_hits_missiles_probes_drones_ships_and_triggers_concord() {
@@ -32,7 +206,7 @@ async fn smartbomb_hits_missiles_probes_drones_ships_and_triggers_concord() {
     let now_unix = ctx.now_unix();
 
     // 1. Highsec Green safety blocks smartbomb -> CantDoInCurrentSafetyLevel
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Green);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Green);
     let err_safety = activate_aoe_or_defender_module_with_cap(
         &ctx, char_id, ship_id, sys_id, 0.9, now_unix, 720_001, &sb_mod, sb_type, &attacker_ball, None, &kwargs, true,
     )
@@ -42,7 +216,7 @@ async fn smartbomb_hits_missiles_probes_drones_ships_and_triggers_concord() {
     assert_eq!(err_safety.code, "CantDoInCurrentSafetyLevel");
 
     // 2. Red safety with only 20 GJ cap vs 30 GJ cost -> NotEnoughCapacitor
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
     let err_cap = activate_aoe_or_defender_module(
         &ctx, char_id, ship_id, sys_id, 0.9, now_unix, 720_001, &sb_mod, sb_type, &attacker_ball, None, &kwargs,
     )
@@ -172,7 +346,7 @@ async fn bomb_launcher_damage_void_lockbreaker_and_defender_interception() {
     assert_eq!(err_hi.code, "BombDisallowedInHighSec");
 
     // 2. Empty bomb launcher & empty defender launcher -> NoAmmoLoaded
-    crate::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
+    eve_server::services::combat_crimewatch::set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
     assert_eq!(
         activate_aoe_or_defender_module(
             &ctx, char_id, ship_id, low_sys, 0.2, now_unix, 730_001, &bomb_mod, bomb_mod_t, &attacker_ball, None, &kwargs,
@@ -386,10 +560,10 @@ async fn smartbomb_and_damage_bomb_protect_invuln_ship_only_not_pilot_drone_or_c
         );
     });
 
-    crate::services::combat_crimewatch::set_char_safety_level(
+    eve_server::services::combat_crimewatch::set_char_safety_level(
         &ctx,
         char_id,
-        crate::services::combat_crimewatch::SafetyLevel::Red,
+        eve_server::services::combat_crimewatch::SafetyLevel::Red,
     );
     // Both protected ships are shielded by ballpark CombatState timers (`blocks_area_effect()`),
     // while victim_char's drone, CEO corp ship, module-cloaked ship, and broken-jump-cloak ship take damage.

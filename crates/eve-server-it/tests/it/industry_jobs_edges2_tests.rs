@@ -1,8 +1,8 @@
 //! Additional edge-case and branch coverage tests for `services::industry_jobs`.
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::inventory_fitting::fitting_containers_ships::set_container_password_snap;
+use eve_server::services::industry_pi::industry_jobs::*;
+use eve_server::services::industry_pi::{ATTR_BLUEPRINT_ME, ATTR_BLUEPRINT_TE};
+use eve_server::router::ServerContext;
 use eve_db::{
     CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents,
     TrainedSkillRecord, UpwellStructureRecord, WorldRepository,
@@ -182,20 +182,19 @@ fn setup_ctx_and_sde() -> ServerContext {
     );
 
     ServerContext::with_sde_and_repository(Arc::new(sde), Arc::new(WorldRepository::with_demo_seed()))
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
 fn char_session(char_id: i64, corp_id: i64, station_id: Option<i64>, structure_id: Option<i64>) -> SessionState {
-    SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(corp_id),
-        solar_system_id: Some(30_000_142),
-        station_id,
-        structure_id,
-        corp_role: 0,
-        ..Default::default()
-    }
+    let mut sess = SessionState::default();
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = station_id;
+    sess.structure_id = structure_id;
+    sess.corp_role = 0;
+    sess
 }
 
 #[test]
@@ -577,7 +576,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         snap.items.insert(maxed_bpo_id, maxed_item);
         snap.items.insert(corp_bpo_id, make_item(corp_bpo_id, 688, corp_id, station_id, InventoryFlag::CorpSAG1, 1, true));
 
-        set_container_password_snap(snap, pw_cont_id, 1, "secret", 1000).unwrap();
+        snap.kv_mut(eve_db::Ns::ContainerPassword).set_with_unix(pw_cont_id, "1", &"secret", 1000).unwrap();
     });
 
     let mut sess = char_session(char_id, corp_id, Some(station_id), None);

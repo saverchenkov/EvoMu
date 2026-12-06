@@ -1397,9 +1397,6 @@ fn handle_get_pirate_ice_heist_instances(
 }
 
 #[cfg(test)] #[path = "insurgency_services_tests.rs"] mod insurgency_services_tests;
-#[cfg(test)]
-#[path = "insurgency_services_edges_tests.rs"]
-mod insurgency_services_edges_tests;
 
 #[cfg(test)] #[path = "insurgency_services_edges2_tests.rs"] mod insurgency_services_edges2_tests;
 

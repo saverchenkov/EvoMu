@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::inventory_fitting::ActiveDbuffEntry;
-use crate::services::mining_cycle::*;
+use eve_server::router::ServerContext;
+use eve_server::router::service_runtime_state::ActiveDbuffEntry;
+use eve_server::services::mining_cycle::*;
 use eve_db::{
     AsteroidRecord, InventoryFlag, InventoryItemRecord, StandingTransactionRecord,
     TrainedSkillRecord, VirtualServerClock, WorldRepository,
@@ -229,7 +229,7 @@ fn build_mining_ctx() -> ServerContext {
         sk.insert(11395, TrainedSkillRecord { type_id: 11395, level: 5, skill_points: 256_000.0 });
     });
     let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db)
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     ctx
 }

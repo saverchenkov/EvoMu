@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::air_npe_nodegraph_runner::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
+use eve_server::services::air_npe_nodegraph_runner::*;
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
 use eve_proto::PyRep;
 
 #[tokio::test]
@@ -60,7 +60,7 @@ async fn graph_id_boundaries_and_blackboard_all_keys_and_custom_types() {
         r.blackboard.insert("custom_bool_t".into(), "true".into());
         r.blackboard.insert("custom_bool_f".into(), "false".into());
         r.blackboard.insert("custom_str".into(), "hello_npe".into());
-        save_runner_state(snap, &r);
+        snap.node_graph_state.air_npe_runners.insert(r.char_id, r.clone());
     });
 
     ctx.db.with_snapshot(|snap| {

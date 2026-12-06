@@ -1,8 +1,9 @@
 //! Edge-case behavioral tests for `hypernet_raffle_ops`.
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::account_services::account_services_tests::{
+use eve_proto::PyRep;
+use eve_server::services::hypernet_raffle_ops::*;
+use eve_server::router::ServerContext;
+use crate::service_test_fixtures::{
     auth_session, test_ctx, PyRepTestExt,
 };
 use eve_db::{
@@ -12,6 +13,34 @@ use eve_machonet::service_roles;
 use eve_sde::InvType;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+fn raffle_note_id(raffle_id: i64) -> i64 {
+    -(7_400_000_000_000_i64.saturating_add(raffle_id.abs()))
+}
+
+fn save_json_note<T: serde::Serialize>(
+    snap: &mut eve_db::WorldStateSnapshot,
+    note_id: i64,
+    owner_tag: i64,
+    item_id: i64,
+    label: String,
+    val: &T,
+    now_unix: u64,
+) {
+    if let Ok(note) = serde_json::to_string(val) {
+        snap.owner_notes.insert(
+            note_id,
+            eve_db::OwnerNoteRecord {
+                note_id,
+                character_id: owner_tag,
+                item_id,
+                label,
+                note,
+                timestamp_unix: now_unix,
+            },
+        );
+    }
+}
 
 fn add_item(
     ctx: &ServerContext,

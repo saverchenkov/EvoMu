@@ -2,16 +2,56 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use super::make_test_npc_entity;
-use crate::combat::npc_ai::npc_test_helpers::{
+use eve_server::services::combat_crimewatch::ExtendedNpcEntity;
+use eve_server::services::combat_crimewatch::combat_npc_ai::*;
+use std::collections::HashMap;
+use eve_server::combat::npc_ai::npc_test_helpers::{
     get_npc_entity, has_npc_entity, remove_npc_entity, seed_destroyed_npc_cache, seed_npc_entity,
 };
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
+use crate::service_test_fixtures::{
     make_fighter_ctx_and_session, make_fighter_type,
 };
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode, SlimItemMeta};
 use glam::DVec3;
+
+fn make_test_npc_entity(
+    ball_id: i64,
+    type_id: u32,
+    solar_system_id: u32,
+    archetype: &str,
+) -> ExtendedNpcEntity {
+    ExtendedNpcEntity {
+        ball_id,
+        type_id,
+        faction_id: 500_027,
+        archetype: archetype.to_string(),
+        solar_system_id,
+        spawn_group_id: 1,
+        target_id: None,
+        aggression_threat: HashMap::new(),
+        threat_table: HashMap::new(),
+        bounty_isk: 0.0,
+        optimal_range: 15_000.0,
+        orbit_range: 10_000.0,
+        damage_vector: DamageVector::default(),
+        entropic_cycles: 0,
+        drifter_overshield_hp: 0.0,
+        drifter_doomsday_fired: false,
+        web_speed_factor: 0.0,
+        web_range: 0.0,
+        scram_strength: 0.0,
+        scram_range: 0.0,
+        neut_amount: 0.0,
+        ecm_jammed: false,
+        remote_shield_rep: 0.0,
+        remote_armor_rep: 0.0,
+        remote_rep_range: 0.0,
+        tag_drop_type_id: None,
+        spawn_position: DVec3::ZERO,
+        sleeper_wh_class: 0,
+        custom_cargo_loot: None,
+    }
+}
 
 #[tokio::test]
 async fn sleeper_wh_class_scram_capital_damage_ecm_jammed_and_scram_cleanup() {

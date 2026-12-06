@@ -2,17 +2,16 @@
 
 #![forbid(unsafe_code)]
 
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
+use crate::service_test_fixtures::{
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
-use crate::services::combat_crimewatch::combat_wrecks_killmails::*;
-use crate::services::combat_crimewatch::{
+use eve_server::services::combat_crimewatch::combat_wrecks_killmails::*;
+use eve_server::services::combat_crimewatch::{
     DetailedKillmail, KillmailAttackerEntry, KillmailItemEntry, SELF_DESTRUCT_COUNTDOWN_SECS,
 };
-use crate::services::npc_runtime_test_helpers::{
+use eve_server::services::npc_runtime_test_helpers::{
     assist_log_for_ship, get_container_lifetime,
 };
-use crate::services::inventory_fitting::set_container_password_snap;
 use eve_db::{
     CorpWalletDivisionRecord, CorporationRecord, InventoryFlag, IskCents, KillmailRecord,
     PersistedSpaceObjectMeta,
@@ -216,7 +215,7 @@ async fn bubble_decay_precursor_deactivate_loot_all_split_and_killmail_variants(
         get_container_lifetime(&ctx, sec_cont_id)
             .expect("secure container lifetime")
             .lifetime_secs,
-        crate::sp6_lifecycle::SECURE_CONTAINER_DECAY_SECS
+        eve_server::sp6_lifecycle::SECURE_CONTAINER_DECAY_SECS
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
@@ -337,7 +336,7 @@ async fn bubble_decay_precursor_deactivate_loot_all_split_and_killmail_variants(
         );
     });
     ctx.db.with_mut_snapshot(|snap| {
-        set_container_password_snap(snap, locked_sc_id, 1, "secret", 0).unwrap();
+        snap.kv_mut(eve_db::Ns::ContainerPassword).set_with_unix(locked_sc_id, "1", &"secret", 0).unwrap();
     });
 
     assert_eq!(

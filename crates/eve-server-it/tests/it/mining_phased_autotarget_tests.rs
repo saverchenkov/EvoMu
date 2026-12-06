@@ -1,5 +1,5 @@
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::mining_phased_autotarget::*;
+use eve_server::router::ServerContext;
 use eve_db::{FleetRecord, InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, Ballpark, CombatState, MovementMode, SlimItemMeta};
 use eve_sde::{InvType, SdeRegistry};
@@ -326,7 +326,7 @@ fn test_command_burst_hull_allowed_and_offensive_cycle() {
     assert!(ensure_command_burst_hull_allowed(&ctx.sde, &type_restricted, 28_352).is_ok());
     assert!(ensure_command_burst_hull_allowed(&ctx.sde, &type_restricted, 28_606).is_err());
 
-    let base_cycle = crate::system_actor::ActiveModuleCycle {
+    let base_cycle = eve_server::system_actor::ActiveModuleCycle {
         ship_id: 100,
         module_id: 10,
         module_type_id: 200,

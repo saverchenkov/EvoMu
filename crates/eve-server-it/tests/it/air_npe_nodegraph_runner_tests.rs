@@ -1,5 +1,6 @@
-use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
+use eve_proto::PyRep;
+use eve_server::services::air_npe_nodegraph_runner::*;
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
 
 #[tokio::test]
 async fn test_air_npe_nodegraph_runner_lifecycle_checkpoints_and_skip() {
@@ -87,10 +88,6 @@ async fn test_air_npe_nodegraph_runner_lifecycle_checkpoints_and_skip() {
     assert!(skipped_comp);
 }
 
-#[cfg(test)]
-#[path = "air_npe_nodegraph_runner_extra_unit_tests.rs"]
-mod air_npe_nodegraph_runner_extra_unit_tests;
-
 #[tokio::test]
 async fn test_air_npe_runner_auth_errors_trusted_checkpoints_and_none_session() {
     let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
@@ -140,7 +137,7 @@ async fn test_air_npe_runner_auth_errors_trusted_checkpoints_and_none_session() 
         let mut r = load_runner_state(snap, char_id).unwrap();
         r.pocket_instance_id = None;
         r.pocket_dungeon_id = None;
-        save_runner_state(snap, &r);
+        snap.node_graph_state.air_npe_runners.insert(r.char_id, r.clone());
     });
     ctx.db.with_snapshot(|snap| {
         assert_eq!(
@@ -157,7 +154,7 @@ async fn test_air_npe_runner_auth_errors_trusted_checkpoints_and_none_session() 
     ctx.db.with_mut_snapshot(|snap| {
         let mut r = load_runner_state(snap, char_id).unwrap();
         r.state_id = AIR_NPE_STATE_DISABLED;
-        save_runner_state(snap, &r);
+        snap.node_graph_state.air_npe_runners.insert(r.char_id, r.clone());
     });
     on_server_gameplay_event(&ctx, char_id, "new_eden_intro", &[]);
     assert_eq!(
@@ -167,7 +164,7 @@ async fn test_air_npe_runner_auth_errors_trusted_checkpoints_and_none_session() 
     ctx.db.with_mut_snapshot(|snap| {
         let mut r = load_runner_state(snap, char_id).unwrap();
         r.state_id = AIR_NPE_STATE_ACTIVE;
-        save_runner_state(snap, &r);
+        snap.node_graph_state.air_npe_runners.insert(r.char_id, r.clone());
     });
 
     // 4. Client cannot advance trusted checkpoints (18+) without GM role

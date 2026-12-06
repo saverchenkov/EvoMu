@@ -3,8 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use eve_server::services::insurgency_services::*;
+use eve_proto::PyRep;
+use crate::service_test_fixtures::{auth_session, test_ctx};
 use eve_db::{CharacterRecord, FwSystemOccupationRecord, InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, MovementMode};
 use glam::DVec3;
@@ -28,7 +29,7 @@ async fn insurgency_phases_modifiers_outcomes_and_stronghold_destruction() {
         vec![second_sys],
     );
     let fob_id = spawn_pirate_stronghold(&ctx, camp_id).unwrap();
-    assert_eq!(fob_id, unified_fob_id(camp_id));
+    assert_eq!(fob_id, PIRATE_FOB_STRUCTURE_BASE_ID + camp_id);
     ctx.db.with_snapshot(|snap| {
         let st = snap.structures.get(&fob_id).unwrap();
         assert_eq!(st.type_id, PIRATE_STRONGHOLD_ANGEL_TYPE);

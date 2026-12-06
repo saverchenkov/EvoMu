@@ -1,5 +1,6 @@
-use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
+use eve_server::services::lp_store::*;
+use eve_proto::PyRep;
+use crate::service_test_fixtures::{
     make_fighter_ctx_and_session, make_fighter_item,
 };
 use eve_db::{corp_roles, CorporationRecord, InventoryFlag, IskCents};
@@ -283,6 +284,3 @@ fn test_lp_store_offers_and_take_offer_char_and_corp() {
     assert!(matches!(delayed, PyRep::Dict(_)));
 }
 
-#[cfg(test)]
-#[path = "lp_store_extra_unit_tests.rs"]
-mod extra_unit_tests;
