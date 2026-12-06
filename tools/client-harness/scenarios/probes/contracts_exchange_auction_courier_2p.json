@@ -75,6 +75,7 @@
       "collateral_isk": 200000.0,
       "quantity": 150,
       "num_days": 1,
+      "allow_gm_courier_travel": true,
       "expected_broker_fee_isk": 10000.0,
       "expected_deposit_isk": 0.0
     }
@@ -107,16 +108,69 @@
     {
       "id": "setup_seed_partner_isk",
       "setup": true,
-      "actor": "partner",
+      "actor": "primary",
       "phase": "setup",
+      "description": "GM primary seeds partner personal ISK for exchange, auction, courier collateral, and Phase 12C player-corp setup",
       "action": {
         "type": "slash_command",
-        "command": "/giveisk 90000002 10000000",
+        "command": "/giveisk 90000002 15000000",
         "wait_ms": 200
       },
       "checks": {
         "no_client_exception": true,
         "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_grant_partner_corp_management_skill",
+      "setup": true,
+      "actor": "primary",
+      "phase": "setup",
+      "description": "GM primary grants Corporation Management (3363) L2 to partner so partner can found a player corp for Phase 12C",
+      "action": {
+        "type": "slash_command",
+        "command": "/giveskill 90000002 3363 2",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "tc_clear_timers_before_partner_corp_setup",
+      "time_control": true,
+      "actor": "primary",
+      "phase": "setup",
+      "description": "GM primary clears session-change timers before partner player-corp founding and division funding",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "setup_partner_player_corp_and_divisions",
+      "setup": true,
+      "actor": "partner",
+      "phase": "setup",
+      "probe_op": "setup_partner_corp_divisions",
+      "description": "Partner founds/joins player corp (corpRegistry.AddCorporation) and seeds corp wallet divisions 1000=500,000 ISK, 1001=250,000 ISK, 1002=800,000 ISK (1003..1006=0 ISK) via account.GiveCash for Phase 12C ECO-109 preconditions",
+      "action": {
+        "type": "wait",
+        "wait_ms": 400
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "corpRegistry.AddCorporation", "min_count": 1, "require_ok": true},
+          {"name": "account.GiveCash", "min_count": 1, "require_ok": true}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
       }
     },
     {
@@ -254,8 +308,9 @@
     {
       "id": "tc_clear_timers_before_corp_multidiv",
       "time_control": true,
-      "actor": "partner",
+      "actor": "primary",
       "phase": "corp_multidiv_auction_eco109",
+      "description": "GM primary clears partner session-change timer before selecting Division 1 (1000)",
       "action": {
         "type": "clear_timers",
         "wait_ms": 200
@@ -266,44 +321,183 @@
       }
     },
     {
-      "id": "phase_12c_corp_multidiv_auction_rebid_eco109",
+      "id": "phase_12c_1_corp_div1_opening_bid",
       "actor": "both",
       "phase": "corp_multidiv_auction_eco109",
-      "probe_op": "corp_multidiv_auction_eco109",
-      "description": "Verify #1478 ECO-109: corp bid from D1 (1000), insufficient D2 (1001) re-bid rejected with InsufficientFunds and zero ISK minting, valid D3 (1002) re-bid refunds originating D1, same-div buyout delivers to CorpDeliveries (flag 62)",
+      "probe_op": "corp_multidiv_auction_eco109_div1_bid",
+      "description": "Primary creates public auction; partner selects Corp Division 1 (1000) and places opening corp bid (300,000 ISK); assert exact Division 1 escrow debit",
       "action": {
         "type": "wait",
-        "wait_ms": 500
+        "wait_ms": 400
       },
       "checks": {
         "rpc_sent": [
           {"name": "contractProxy.CreateContract", "min_count": 1, "require_ok": true},
-          {"name": "corpRegistry.SetAccountKey", "min_count": 2, "require_ok": true},
-          {"name": "contractProxy.PlaceBid", "min_count": 3, "require_ok": true}
+          {"name": "corpRegistry.SetAccountKey", "min_count": 1, "require_ok": true},
+          {"name": "contractProxy.PlaceBid", "min_count": 1, "require_ok": true}
         ],
-        "notification_received": ["OnContractCreated", "OnContractBuyout", "OnContractCompleted"],
+        "notification_received": ["OnContractCreated"],
         "no_client_exception": true,
         "no_error_reply": true,
         "no_server_unimplemented_rpc": true
       }
     },
     {
-      "id": "phase_12d_courier_1jump_plastic_wrap_and_complete",
+      "id": "tc_clear_timers_before_corp_div2_eco109",
+      "time_control": true,
+      "actor": "primary",
+      "phase": "corp_multidiv_auction_eco109",
+      "description": "GM primary clears 10s session-change timer before SetAccountKey(1001) transition",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "phase_12c_2_corp_div2_eco109_insufficient_rebid",
+      "actor": "partner",
+      "phase": "corp_multidiv_auction_eco109",
+      "probe_op": "corp_multidiv_auction_eco109_div2_reject",
+      "expected_error_code": "InsufficientFunds",
+      "expected_error_rpc": "contractProxy.PlaceBid",
+      "description": "Intentional negative ECO-109 check (#1478): partner switches to underfunded Division 2 (1001, 250k ISK) and calls PlaceBid(400k, forCorp=true), expecting InsufficientFunds server error reply with zero ISK minting across all 7 divisions and personal wallets",
+      "action": {
+        "type": "wait",
+        "wait_ms": 400
+      },
+      "checks": {
+        "rpc_sent": [
+          {"name": "corpRegistry.SetAccountKey", "min_count": 1, "require_ok": true},
+          {"name": "contractProxy.PlaceBid", "min_count": 1, "require_ok": false}
+        ],
+        "no_client_exception": true,
+        "no_error_reply": false,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "tc_clear_timers_before_corp_div3_rebid",
+      "time_control": true,
+      "actor": "primary",
+      "phase": "corp_multidiv_auction_eco109",
+      "description": "GM primary clears 10s session-change timer before SetAccountKey(1002) transition",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "phase_12c_3_corp_div3_rebid_and_buyout",
       "actor": "both",
-      "phase": "courier_1jump",
-      "probe_op": "courier_1jump_complete",
-      "description": "Primary creates 1-jump Courier Jita (60003760) -> Perimeter (60003754); partner accepts (collateral escrowed, Plastic Wrap 3468 created), loads ship cargo, transports 1 jump to Perimeter, calls CompleteContract; assert exact collateral+reward payout and destination delivery",
+      "phase": "corp_multidiv_auction_eco109",
+      "probe_op": "corp_multidiv_auction_eco109_div3_buyout",
+      "description": "Partner switches to Division 3 (1002, 800k ISK), places valid cross-division re-bid (400k, refunding originating Division 1 1000), then same-division buyout (600k, delivering item to CorpDeliveries flag 62)",
       "action": {
         "type": "wait",
         "wait_ms": 500
       },
       "checks": {
         "rpc_sent": [
+          {"name": "corpRegistry.SetAccountKey", "min_count": 1, "require_ok": true},
+          {"name": "contractProxy.PlaceBid", "min_count": 2, "require_ok": true}
+        ],
+        "notification_received": ["OnContractBuyout", "OnContractCompleted"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "tc_clear_timers_restore_corp_div1",
+      "time_control": true,
+      "actor": "primary",
+      "phase": "corp_multidiv_auction_eco109",
+      "description": "GM primary clears 10s session-change timer before cleanup restores SetAccountKey(1000)",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "phase_12d_1_courier_create_accept_and_load_wrap",
+      "actor": "both",
+      "phase": "courier_1jump",
+      "probe_op": "courier_1jump_accept_and_load",
+      "description": "Primary creates 1-jump Courier Jita (60003760) -> Perimeter (60003754); partner accepts (200k collateral escrowed, Plastic Wrap 3468 created) and loads wrap into active ship cargo (flag 5)",
+      "action": {
+        "type": "wait",
+        "wait_ms": 400
+      },
+      "checks": {
+        "rpc_sent": [
           {"name": "contractProxy.CreateContract", "min_count": 1, "require_ok": true},
-          {"name": "contractProxy.AcceptContract", "min_count": 1, "require_ok": true},
+          {"name": "contractProxy.AcceptContract", "min_count": 1, "require_ok": true}
+        ],
+        "notification_received": ["OnContractCreated", "OnContractAccepted"],
+        "no_client_exception": true,
+        "no_error_reply": true,
+        "no_server_unimplemented_rpc": true
+      }
+    },
+    {
+      "id": "setup_courier_1jump_gm_transit_jita_to_perimeter",
+      "setup": true,
+      "actor": "primary",
+      "phase": "courier_1jump",
+      "probe_op": "courier_1jump_gm_transit",
+      "description": "Explicitly declared GM /tr transit for PartnerDriver.move_to_station(..., allow_gm_travel=True) across 1 jump Jita -> Perimeter (unless overridden by a stargate courier_travel_fn)",
+      "action": {
+        "type": "slash_command",
+        "command": "/tr 90000002 60003754",
+        "wait_ms": 300
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "tc_clear_timers_courier_transit_and_dock",
+      "time_control": true,
+      "actor": "primary",
+      "phase": "courier_1jump",
+      "description": "GM primary clears session-change timers around undock/transit/dock at Perimeter (60003754)",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
+      "id": "phase_12d_2_courier_dock_and_complete_at_perimeter",
+      "actor": "partner",
+      "phase": "courier_1jump",
+      "probe_op": "courier_1jump_complete",
+      "description": "Partner docks at Perimeter (60003754) and calls CompleteContract; assert exact collateral+reward payout, Plastic Wrap 3468 removal, and destination station delivery",
+      "action": {
+        "type": "wait",
+        "wait_ms": 500
+      },
+      "checks": {
+        "rpc_sent": [
           {"name": "contractProxy.CompleteContract", "min_count": 1, "require_ok": true}
         ],
-        "notification_received": ["OnContractCreated", "OnContractAccepted", "OnContractCompleted"],
+        "notification_received": ["OnContractCompleted"],
         "no_client_exception": true,
         "no_error_reply": true,
         "no_server_unimplemented_rpc": true

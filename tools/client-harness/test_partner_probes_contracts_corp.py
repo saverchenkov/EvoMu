@@ -32,9 +32,12 @@ import unittest
 from typing import Any, Dict, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
+BRIDGE_DIR = os.path.abspath(os.path.join(HERE, "..", "..", "client-bridge"))
+for _p in (HERE, BRIDGE_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+import evomu_bridge  # noqa: E402
 import partner_driver as pd  # noqa: E402
 import partner_probes_contracts_corp as pp  # noqa: E402
 import playtester  # noqa: E402
@@ -98,6 +101,10 @@ class _StatefulContractsCorpServer(object):
         inject_corrupt_get_votes_weight: bool = False,
         inject_empty_votes_query: bool = False,
         inject_wrong_ad_fee: bool = False,
+        inject_non_completed_get_contract_status: Optional[int] = None,
+        inject_missing_member_in_get_members: bool = False,
+        inject_bad_invbroker_add_reply: bool = False,
+        enforce_session_timers: bool = True,
         partner_in_player_corp: bool = True,
     ) -> None:
         self.inject_eco109_bug = inject_eco109_bug
@@ -114,10 +121,16 @@ class _StatefulContractsCorpServer(object):
         self.inject_corrupt_get_votes_weight = inject_corrupt_get_votes_weight
         self.inject_empty_votes_query = inject_empty_votes_query
         self.inject_wrong_ad_fee = inject_wrong_ad_fee
+        self.inject_non_completed_get_contract_status = inject_non_completed_get_contract_status
+        self.inject_missing_member_in_get_members = inject_missing_member_in_get_members
+        self.inject_bad_invbroker_add_reply = inject_bad_invbroker_add_reply
+        self.enforce_session_timers = enforce_session_timers
 
         self.next_id = 700000
         self.rpc_log: List[Tuple[int, str, str]] = []
         self.sms: Dict[int, _FakePartnerSM] = {}
+        self.session_timer_active: Dict[int, bool] = {90000001: False, 90000002: False}
+        self.timer_clear_calls: List[int] = []
 
         # Primary (90000001) starts in NPC corp 1000045 (so Probe 13 can found a new corp cleanly);
         # Partner (90000002) starts in player corp 98000002 for Probe 12 ECO-109, or NPC corp for Probe 13.
@@ -209,19 +222,31 @@ class _StatefulContractsCorpServer(object):
         self.next_id += 1
         return self.next_id
 
-    def make_driver(self, char_id: int) -> pd.PartnerDriver:
+    def make_driver(self, char_id: int, *, wire_clear_timer: bool = True) -> pd.PartnerDriver:
         sm = _FakePartnerSM(self, char_id)
         self.sms[char_id] = sm
         cfg = pd.PartnerConfig(character_id=char_id)
         drv = pd.PartnerDriver(
             config=cfg,
             sm=sm,
+            gm_clear_timer_fn=self._gm_clear_timer if wire_clear_timer else None,
             gm_slash_fn=self._gm_slash,
             allow_injected_sm=True,
         )
         drv.char_id = char_id
         drv.authenticated = True
         return drv
+
+    def _gm_clear_timer(self, target_char_id: Optional[int] = None) -> Dict[str, Any]:
+        if target_char_id is None:
+            for cid in list(self.session_timer_active.keys()):
+                self.session_timer_active[cid] = False
+                self.timer_clear_calls.append(cid)
+        else:
+            cid = int(target_char_id)
+            self.session_timer_active[cid] = False
+            self.timer_clear_calls.append(cid)
+        return {"ok": True}
 
     def _gm_slash(self, cmd: str, target_char_id: Optional[int] = None) -> Dict[str, Any]:
         parts = str(cmd).strip().split()
@@ -355,6 +380,8 @@ class _StatefulContractsCorpServer(object):
                 it = self.items.get(item_id)
                 if not it or it["ownerID"] != char_id:
                     raise ValueError("ItemNotFound: %d" % item_id)
+                if self.inject_bad_invbroker_add_reply:
+                    return (("N=1:%d" % self._alloc()).encode("ascii"), None)
                 it["locationID"] = loc_id
                 it["flagID"] = dest_flag
                 return (("N=1:%d" % self._alloc()).encode("ascii"), item_id)
@@ -443,7 +470,8 @@ class _StatefulContractsCorpServer(object):
             self._emit(char_id, "OnContractCreated", cid)
             if assignee_id > 0:
                 self._emit(assignee_id, "OnContractAssigned", cid)
-            return {"contractID": cid}
+            # Real server `CreatedContractsReply::single(cid).to_pyrep()` returns `[cid]`.
+            return [cid]
 
         cid = int(args[0])
         c = self.contracts.get(cid)
@@ -451,10 +479,16 @@ class _StatefulContractsCorpServer(object):
             raise ValueError("ContractNotFound: %d" % cid)
 
         if method in ("GetContract", "GetContractInfo"):
+            # Real server `ContractReply::to_pyrep()` encodes `"status"` as integer code `0..9` (`4` = Completed).
+            status_code = (
+                int(self.inject_non_completed_get_contract_status)
+                if self.inject_non_completed_get_contract_status is not None
+                else int(pp.CONTRACT_STATUS_NAME_TO_CODE[c["status"].lower()])
+            )
             return {
                 "contractID": cid,
                 "type": c["type"],
-                "status": c["status"],
+                "status": status_code,
                 "issuerID": c["issuerID"],
                 "assigneeID": c["assigneeID"],
                 "acceptorID": c["acceptorID"],
@@ -643,7 +677,12 @@ class _StatefulContractsCorpServer(object):
             key = int(args[0])
             if key not in pp.CORP_WALLET_ACCOUNT_KEYS:
                 raise ValueError("InvalidAccountKey")
-            ch["corp_account_key"] = key
+            old_key = int(ch["corp_account_key"])
+            if old_key != key:
+                if self.enforce_session_timers and self.session_timer_active.get(char_id, False):
+                    raise ValueError("SessionChangeInProgress")
+                ch["corp_account_key"] = key
+                self.session_timer_active[char_id] = True
             self._emit(char_id, "OnSessionChanged", {"corpAccountKey": key})
             return None
 
@@ -675,6 +714,7 @@ class _StatefulContractsCorpServer(object):
             }
             ch["corporationID"] = corp_id
             ch["corp_account_key"] = 1000
+            self.session_timer_active[char_id] = True
             self._emit(char_id, "OnCorporationChanged", corp_id)
             return {"corporationID": corp_id, "corporationName": name, "ticker": ticker, "ceoID": char_id}
 
@@ -683,14 +723,64 @@ class _StatefulContractsCorpServer(object):
             corp = self.corps.get(cid)
             if not corp:
                 raise ValueError("CorporationNotFound")
-            return {
-                "corporationID": cid,
-                "corporationName": corp["corporationName"],
-                "ticker": corp["ticker"],
-                "ceoID": corp["ceoID"],
-                "memberCount": len(corp["members"]),
-                "members": sorted(corp["members"]),
+            # Real server `CorpInfoReply::into_util_row()` (`fleet_social_corps.rs:980-1046`)
+            # emits `PyRep::Object { type_name: "util.Row", args: Tuple([List(header), List(line)]) }`
+            # with NO `members` column; `evomu_bridge.from_pyrep_json` hydrates this as
+            # `LocalKeyVal({"__klass__": "util.Row", "type_name": "util.Row", "args": (header, line)})`.
+            row_fields = [
+                ("ceoID", corp["ceoID"]),
+                ("corporationID", cid),
+                ("corporationName", corp["corporationName"]),
+                ("creatorID", corp["ceoID"]),
+                ("memberCount", len(corp["members"])),
+                ("shares", pp.DEFAULT_INITIAL_CORP_SHARES),
+                ("ticker", corp["ticker"]),
+                ("tickerName", corp["ticker"]),
+            ]
+            pyrep_node = {
+                "$py": "Object",
+                "val": {
+                    "type_name": "util.Row",
+                    "args": {
+                        "$py": "Tuple",
+                        "val": [
+                            {"$py": "List", "val": [evomu_bridge.to_pyrep_json(k) for k, _ in row_fields]},
+                            {"$py": "List", "val": [evomu_bridge.to_pyrep_json(v) for _, v in row_fields]},
+                        ],
+                    },
+                },
             }
+            return evomu_bridge.from_pyrep_json(pyrep_node)
+
+        if method == "GetMembers":
+            cid = int(args[0]) if args else ch["corporationID"]
+            corp = self.corps.get(cid)
+            if not corp:
+                raise ValueError("CorporationNotFound")
+            # Real server `handle_get_members_rpc` (`fleet_social_corps.rs:530-546`) returns
+            # `PyRep::rowset(MEMBER_COLS, rows)` -> `evomu_bridge.LocalRowset`.
+            cols = [
+                "characterID", "name", "role", "title", "corporationID", "locationID",
+                "shipTypeID", "logonDateTime", "roles", "grantableRoles",
+                "rolesAtHQ", "grantableRolesAtHQ", "rolesAtBase", "grantableRolesAtBase",
+                "rolesAtOther", "grantableRolesAtOther", "titleMask", "baseID",
+                "startDateTime", "accountKey", "divisionID", "squadronID",
+                "blockRoles", "blocksRoles",
+            ]
+            member_ids = sorted(corp["members"])
+            if self.inject_missing_member_in_get_members:
+                member_ids = [mid for mid in member_ids if mid == corp["ceoID"]]
+            rows: List[List[Any]] = []
+            for mid in member_ids:
+                mch = self.chars[mid]
+                rows.append([
+                    mid, mch["characterName"], 1 if mid == corp["ceoID"] else 0,
+                    "CEO" if mid == corp["ceoID"] else "", cid, mch["solarSystemID"],
+                    587, 0, 1 if mid == corp["ceoID"] else 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, mch["stationID"], 0, mch["corp_account_key"],
+                    0, 0, 0, 0,
+                ])
+            return evomu_bridge.LocalRowset(cols, rows)
 
         if method == "InsertApplication":
             cid = int(args[0])
@@ -923,11 +1013,48 @@ class TestProbeSpecsAndValidation(unittest.TestCase):
             c_cfg["insufficient_rebid_isk"],
         )
         self.assertEqual(c_cfg["expected_delivery_flag"], pp.CORP_DELIVERIES_FLAG_ID)
-        # Verify 1-jump courier stations are distinct (Jita -> Perimeter)
+        # Verify 1-jump courier stations are distinct (Jita -> Perimeter) and GM transit matches spec
         cour_cfg = spec12["probe_config"]["courier_1jump"]
         self.assertEqual(cour_cfg["start_station_id"], pp.JITA_STATION_ID)
         self.assertEqual(cour_cfg["end_station_id"], pp.PERIMETER_STATION_ID)
         self.assertEqual(cour_cfg["end_system_id"], pp.PERIMETER_SYSTEM_ID)
+        self.assertTrue(cour_cfg["allow_gm_courier_travel"])
+
+        # P1-4: Verify NO GM slash_command or clear_timers step is assigned to non-GM actor "partner"
+        self.assertFalse(spec12["starting_state"]["partner"]["is_gm"])
+        for step in spec12["steps"]:
+            act_type = step.get("action", {}).get("type", "")
+            if act_type in ("slash_command", "clear_timers"):
+                self.assertEqual(
+                    step.get("actor"),
+                    "primary",
+                    "GM/time-control step %s must use GM primary actor, got %r"
+                    % (step.get("id"), step.get("actor")),
+                )
+
+        # P1-4: Verify Probe 12 explicitly declares partner corp/division setup, inter-SetAccountKey
+        # timer clears, the negative InsufficientFunds step (no_error_reply: false), and GM /tr transit.
+        steps12_by_id = {s["id"]: s for s in spec12["steps"]}
+        self.assertIn("setup_grant_partner_corp_management_skill", steps12_by_id)
+        self.assertTrue(steps12_by_id["setup_partner_player_corp_and_divisions"]["setup"])
+        for tc_id in (
+            "tc_clear_timers_before_partner_corp_setup",
+            "tc_clear_timers_before_corp_multidiv",
+            "tc_clear_timers_before_corp_div2_eco109",
+            "tc_clear_timers_before_corp_div3_rebid",
+            "tc_clear_timers_restore_corp_div1",
+            "tc_clear_timers_courier_transit_and_dock",
+        ):
+            self.assertIn(tc_id, steps12_by_id)
+            self.assertTrue(steps12_by_id[tc_id]["time_control"])
+        neg_step = steps12_by_id["phase_12c_2_corp_div2_eco109_insufficient_rebid"]
+        self.assertFalse(neg_step["checks"]["no_error_reply"])
+        self.assertEqual(neg_step["expected_error_code"], "InsufficientFunds")
+        self.assertEqual(neg_step["expected_error_rpc"], "contractProxy.PlaceBid")
+        gm_tr_step = steps12_by_id["setup_courier_1jump_gm_transit_jita_to_perimeter"]
+        self.assertTrue(gm_tr_step["setup"])
+        self.assertEqual(gm_tr_step["actor"], "primary")
+        self.assertIn("/tr 90000002 60003754", gm_tr_step["action"]["command"])
 
         spec13 = pp.load_probe_spec(pp.PROBE_13_SPEC_PATH)
         val13 = pp.validate_probe_spec(spec13, run_playtester_validator=True)
@@ -937,6 +1064,10 @@ class TestProbeSpecsAndValidation(unittest.TestCase):
         self.assertEqual(pt13["id"], "corp_founding_office_ad_and_shareholder_vote")
         sh_cfg = spec13["probe_config"]["shares"]
         self.assertEqual(sh_cfg["founder_grant"] + sh_cfg["partner_grant"], sh_cfg["initial_total"])
+        for step in spec13["steps"]:
+            act_type = step.get("action", {}).get("type", "")
+            if act_type in ("slash_command", "clear_timers"):
+                self.assertEqual(step.get("actor"), "primary")
 
     def test_validate_probe_spec_rejects_malformed_and_undeclared_gm_specs(self) -> None:
         with self.assertRaises(ValueError):
@@ -961,37 +1092,120 @@ class TestProbeSpecsAndValidation(unittest.TestCase):
     def test_probe_12_and_13_step_checks_evaluate_cleanly_in_playtester(self) -> None:
         spec12 = pp.load_probe_spec(pp.PROBE_12_SPEC_PATH)
         by12 = {s["id"]: s for s in spec12["steps"]}
-        eco_chk = by12["phase_12c_corp_multidiv_auction_rebid_eco109"]["checks"]
-        fr_eco_ok = {
+
+        # Step 12C.1: Opening D1 corp bid (no_error_reply: true)
+        eco1_chk = by12["phase_12c_1_corp_div1_opening_bid"]["checks"]
+        fr_eco1_ok = {
             "action_ok": True,
             "flight_recorder": {
                 "macho_calls": [
                     {"service": "contractProxy", "method": "CreateContract", "status": "OK"},
                     {"service": "corpRegistry", "method": "SetAccountKey", "status": "OK"},
-                    {"service": "corpRegistry", "method": "SetAccountKey", "status": "OK"},
-                    {"service": "contractProxy", "method": "PlaceBid", "status": "OK"},
-                    {"service": "contractProxy", "method": "PlaceBid", "status": "OK"},
                     {"service": "contractProxy", "method": "PlaceBid", "status": "OK"},
                 ],
-                "scatters_observed": ["OnContractCreated", "OnContractBuyout", "OnContractCompleted"],
+                "scatters_observed": ["OnContractCreated"],
                 "log_exceptions": [],
                 "quasar_errors": [],
                 "macho_exceptions": [],
             },
         }
-        ok12, fk12, msg12 = playtester.evaluate_scenario_checks(eco_chk, {}, {}, fr_eco_ok)
-        self.assertTrue(ok12, (fk12, msg12))
-        # Missing SetAccountKey fails rpc_sent
-        fr_eco_bad = copy.deepcopy(fr_eco_ok)
-        fr_eco_bad["flight_recorder"]["macho_calls"] = [
-            c for c in fr_eco_bad["flight_recorder"]["macho_calls"] if c["method"] != "SetAccountKey"
+        ok12_1, fk12_1, msg12_1 = playtester.evaluate_scenario_checks(eco1_chk, {}, {}, fr_eco1_ok)
+        self.assertTrue(ok12_1, (fk12_1, msg12_1))
+
+        # Step 12C.2 (P1-4): Intentional InsufficientFunds rejection on underfunded Division 2 (1001)
+        # MUST pass with the REAL ERR PlaceBid call and macho_exceptions entry!
+        eco2_chk = by12["phase_12c_2_corp_div2_eco109_insufficient_rebid"]["checks"]
+        fr_eco2_reject = {
+            "action_ok": True,
+            "flight_recorder": {
+                "macho_calls": [
+                    {"service": "corpRegistry", "method": "SetAccountKey", "status": "OK"},
+                    {
+                        "service": "contractProxy",
+                        "method": "PlaceBid",
+                        "status": "ERR",
+                        "error": "InsufficientFunds",
+                    },
+                ],
+                "scatters_observed": [],
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [
+                    {
+                        "service": "contractProxy",
+                        "method": "PlaceBid",
+                        "error": "InsufficientFunds",
+                    }
+                ],
+            },
+        }
+        ok12_2, fk12_2, msg12_2 = playtester.evaluate_scenario_checks(eco2_chk, {}, {}, fr_eco2_reject)
+        self.assertTrue(ok12_2, (fk12_2, msg12_2))
+        # The same ERR PlaceBid fails on a no_error_reply=True step (confirming no_error_reply still enforces).
+        fr_eco1_with_err = copy.deepcopy(fr_eco1_ok)
+        fr_eco1_with_err["flight_recorder"]["macho_calls"].append(
+            {"service": "contractProxy", "method": "PlaceBid", "status": "ERR", "error": "InsufficientFunds"}
+        )
+        fr_eco1_with_err["flight_recorder"]["macho_exceptions"].append(
+            {"service": "contractProxy", "method": "PlaceBid", "error": "InsufficientFunds"}
+        )
+        ok12_err, fk12_err, _ = playtester.evaluate_scenario_checks(eco1_chk, {}, {}, fr_eco1_with_err)
+        self.assertFalse(ok12_err)
+        self.assertEqual(fk12_err, "no_error_reply")
+        # Even on step 12C.2, SetAccountKey failing (require_ok: true) or missing fails rpc_sent!
+        fr_eco2_bad_sak = copy.deepcopy(fr_eco2_reject)
+        fr_eco2_bad_sak["flight_recorder"]["macho_calls"][0]["status"] = "ERR"
+        ok12_2b, fk12_2b, _ = playtester.evaluate_scenario_checks(eco2_chk, {}, {}, fr_eco2_bad_sak)
+        self.assertFalse(ok12_2b)
+        self.assertEqual(fk12_2b, "rpc_sent")
+
+        # Step 12C.3: Valid D3 cross-div re-bid + buyout (no_error_reply: true)
+        eco3_chk = by12["phase_12c_3_corp_div3_rebid_and_buyout"]["checks"]
+        fr_eco3_ok = {
+            "action_ok": True,
+            "flight_recorder": {
+                "macho_calls": [
+                    {"service": "corpRegistry", "method": "SetAccountKey", "status": "OK"},
+                    {"service": "contractProxy", "method": "PlaceBid", "status": "OK"},
+                    {"service": "contractProxy", "method": "PlaceBid", "status": "OK"},
+                ],
+                "scatters_observed": ["OnContractBuyout", "OnContractCompleted"],
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [],
+            },
+        }
+        ok12_3, fk12_3, msg12_3 = playtester.evaluate_scenario_checks(eco3_chk, {}, {}, fr_eco3_ok)
+        self.assertTrue(ok12_3, (fk12_3, msg12_3))
+        fr_eco3_bad = copy.deepcopy(fr_eco3_ok)
+        fr_eco3_bad["flight_recorder"]["macho_calls"] = [
+            c for c in fr_eco3_bad["flight_recorder"]["macho_calls"] if c["method"] != "SetAccountKey"
         ]
-        ok12_b, fk12_b, _ = playtester.evaluate_scenario_checks(eco_chk, {}, {}, fr_eco_bad)
+        ok12_b, fk12_b, _ = playtester.evaluate_scenario_checks(eco3_chk, {}, {}, fr_eco3_bad)
         self.assertFalse(ok12_b)
         self.assertEqual(fk12_b, "rpc_sent")
 
         spec13 = pp.load_probe_spec(pp.PROBE_13_SPEC_PATH)
         by13 = {s["id"]: s for s in spec13["steps"]}
+        app_chk = by13["phase_13d_partner_apply_and_ceo_accept"]["checks"]
+        fr_app_ok = {
+            "action_ok": True,
+            "flight_recorder": {
+                "macho_calls": [
+                    {"service": "corpRegistry", "method": "InsertApplication", "status": "OK"},
+                    {"service": "corpRegistry", "method": "UpdateApplicationOffer", "status": "OK"},
+                    {"service": "corpRegistry", "method": "GetCorporation", "status": "OK"},
+                    {"service": "corpRegistry", "method": "GetMembers", "status": "OK"},
+                ],
+                "scatters_observed": ["OnCorporationApplicationChanged"],
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [],
+            },
+        }
+        ok13_app, fk13_app, msg13_app = playtester.evaluate_scenario_checks(app_chk, {}, {}, fr_app_ok)
+        self.assertTrue(ok13_app, (fk13_app, msg13_app))
+
         vote_chk = by13["phase_13e_distribute_shares_and_shareholder_vote"]["checks"]
         fr_vote_ok = {
             "action_ok": True,
@@ -1294,6 +1508,71 @@ class TestFeeScheduleAndOracles(unittest.TestCase):
         self.assertFalse(res_pisk["ok"])
         self.assertFalse(res_pisk["isk_conserved"])
 
+        # Negative mutation 4: Per-holder shares imbalanced even while total == 1000
+        bad_holder_shares = dict(
+            base_kwargs,
+            shares_by_holder={98000099: 100, 90000001: 500, 90000002: 400},
+            expected_shares_by_holder={98000099: 0, 90000001: 600, 90000002: 400},
+        )
+        res_hsh = pp.verify_corp_governance_and_economy(**bad_holder_shares)
+        self.assertFalse(res_hsh["ok"])
+        self.assertFalse(res_hsh["shares_conserved"])
+
+    def test_wire_normalizers_and_rowset_helpers(self) -> None:
+        # P1-1: Real integer contract status codes 0..9 + rejection of booleans/out-of-range
+        self.assertEqual(pp.normalize_contract_status_code(0), pp.CONTRACT_STATUS_OUTSTANDING)
+        self.assertEqual(pp.normalize_contract_status_code(1), pp.CONTRACT_STATUS_IN_PROGRESS)
+        self.assertEqual(pp.normalize_contract_status_code(4), pp.CONTRACT_STATUS_FINISHED)
+        self.assertEqual(pp.normalize_contract_status_code("4"), pp.CONTRACT_STATUS_FINISHED)
+        self.assertEqual(pp.normalize_contract_status_code("Completed"), pp.CONTRACT_STATUS_FINISHED)
+        self.assertIsNone(pp.normalize_contract_status_code(True))
+        self.assertIsNone(pp.normalize_contract_status_code(None))
+        self.assertIsNone(pp.normalize_contract_status_code(99))
+
+        # P1-2: Real evomu_bridge.from_pyrep_json hydration of PyRep::Object util.Row args=(header, line)
+        raw_pyrep = {
+            "$py": "Object",
+            "val": {
+                "type_name": "util.Row",
+                "args": {
+                    "$py": "Tuple",
+                    "val": [
+                        {"$py": "List", "val": [{"$py": "String", "val": "ceoID"}, {"$py": "String", "val": "memberCount"}]},
+                        {"$py": "List", "val": [{"$py": "Integer", "val": 90000001}, {"$py": "Integer", "val": 2}]},
+                    ],
+                },
+            },
+        }
+        hydrated = evomu_bridge.from_pyrep_json(raw_pyrep)
+        self.assertIsInstance(hydrated, evomu_bridge.LocalKeyVal)
+        self.assertEqual(hydrated["__klass__"], "util.Row")
+        self.assertNotIn("ceoID", hydrated)
+        flat = pp.normalize_util_row(hydrated)
+        self.assertEqual(flat["ceoID"], 90000001)
+        self.assertEqual(flat["memberCount"], 2)
+
+        # P2: _extract_rows_from_reply handles LocalRowset, LocalIndexRowset, hydrated util.Row, and empty dict
+        rs = evomu_bridge.LocalRowset(["characterID", "name"], [[90000001, "Alpha"], [90000002, "Beta"]])
+        self.assertEqual([r["characterID"] for r in pp._extract_rows_from_reply(rs)], [90000001, 90000002])
+        irs = evomu_bridge.LocalIndexRowset(
+            ["itemID", "typeID"], "itemID", {101: [101, 34], 102: [102, 34]}
+        )
+        self.assertEqual(sorted(r["itemID"] for r in pp._extract_rows_from_reply(irs)), [101, 102])
+        self.assertEqual(pp._extract_rows_from_reply(hydrated), [{"ceoID": 90000001, "memberCount": 2}])
+        self.assertEqual(pp._extract_rows_from_reply({}), [])
+
+        # P2: Independent per-party plastic_wrap_count fallback
+        snap_a_with_key = {"isk": 100.0, "items_by_type": {34: 10}, "plastic_wrap_count": 1}
+        snap_b_no_key = {"isk": 100.0, "items_by_type": {pp.PLASTIC_WRAP_TYPE_ID: 1}}
+        res_wraps = pp.verify_dual_wallet_and_collateral_conservation(
+            {"isk": 100.0, "items_by_type": {34: 10}},
+            snap_a_with_key,
+            {"isk": 100.0, "items_by_type": {}},
+            snap_b_no_key,
+            expected_plastic_wrap_count=2,
+        )
+        self.assertTrue(res_wraps["ok"], res_wraps)
+
 
 class TestProbe12EndToEndAndMutations(unittest.TestCase):
     def _run_p12(self, **server_flags: Any) -> Tuple[Dict[str, Any], _StatefulContractsCorpServer]:
@@ -1422,6 +1701,83 @@ class TestProbe12EndToEndAndMutations(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("Precondition failed", res["error"])
 
+    def test_probe_12_get_contract_real_integer_status_4_and_rejects_non_finished(self) -> None:
+        # P1-1: Verify CreateContract returns `[cid]` and GetContract returns real int `4`
+        srv = _StatefulContractsCorpServer(partner_in_player_corp=True)
+        primary = srv.make_driver(90000001)
+        partner = srv.make_driver(90000002)
+        runner = pp.ContractsProbe12Runner(primary, partner)
+        res = runner.run_private_item_exchange()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["info_status_code"], pp.CONTRACT_STATUS_FINISHED)
+        self.assertIsInstance(res["create_reply"], list)
+        raw_info = partner.sm.RemoteSvc("contractProxy").GetContract(res["contract_id"])
+        self.assertIs(type(raw_info["status"]), int)
+        self.assertEqual(raw_info["status"], pp.CONTRACT_STATUS_FINISHED)
+
+        # Negative: GetContract returning integer 0 (Outstanding) or 1 (InProgress) must fail Phase 12A
+        for bad_code in (pp.CONTRACT_STATUS_OUTSTANDING, pp.CONTRACT_STATUS_IN_PROGRESS):
+            srv_bad = _StatefulContractsCorpServer(
+                partner_in_player_corp=True,
+                inject_non_completed_get_contract_status=bad_code,
+            )
+            r_bad = pp.ContractsProbe12Runner(
+                srv_bad.make_driver(90000001), srv_bad.make_driver(90000002)
+            ).run_private_item_exchange()
+            self.assertFalse(r_bad["ok"])
+            self.assertIn("status code 4", r_bad["error"])
+
+    def test_probe_12_clear_timer_fallback_and_session_change_timer_enforcement(self) -> None:
+        # P1-3: Default clear_timer_fn=None clears partner timer via PartnerDriver._clear_own_session_timer()
+        srv = _StatefulContractsCorpServer(partner_in_player_corp=True, enforce_session_timers=True)
+        primary = srv.make_driver(90000001, wire_clear_timer=True)
+        partner = srv.make_driver(90000002, wire_clear_timer=True)
+        res = pp.ContractsProbe12Runner(primary, partner, clear_timer_fn=None).run_corp_multidiv_auction_eco109()
+        self.assertTrue(res["ok"], res)
+        self.assertGreaterEqual(srv.timer_clear_calls.count(90000002), 4)
+
+        # P1-3: Also works when ONLY GM primary carries gm_clear_timer_fn (non-GM partner has None)
+        srv_gm_only = _StatefulContractsCorpServer(partner_in_player_corp=True, enforce_session_timers=True)
+        primary_gm = srv_gm_only.make_driver(90000001, wire_clear_timer=True)
+        partner_nongm = srv_gm_only.make_driver(90000002, wire_clear_timer=False)
+        res_gm = pp.ContractsProbe12Runner(
+            primary_gm, partner_nongm, clear_timer_fn=None
+        ).run_corp_multidiv_auction_eco109()
+        self.assertTrue(res_gm["ok"], res_gm)
+        self.assertGreaterEqual(srv_gm_only.timer_clear_calls.count(90000002), 4)
+
+        # P1-3 negative: Without any timer clearing callback, SetAccountKey hits SessionChangeInProgress
+        srv_no_clear = _StatefulContractsCorpServer(partner_in_player_corp=True, enforce_session_timers=True)
+        p_no = srv_no_clear.make_driver(90000001, wire_clear_timer=False)
+        b_no = srv_no_clear.make_driver(90000002, wire_clear_timer=False)
+        with self.assertRaises(ValueError) as ctx:
+            pp.ContractsProbe12Runner(p_no, b_no, clear_timer_fn=None).run_corp_multidiv_auction_eco109()
+        self.assertIn("SessionChangeInProgress", str(ctx.exception))
+
+    def test_probe_12_p2_guards_explicit_item_id_buyout_and_invbroker_add(self) -> None:
+        srv = _StatefulContractsCorpServer(partner_in_player_corp=True)
+        primary = srv.make_driver(90000001)
+        partner = srv.make_driver(90000002)
+        runner = pp.ContractsProbe12Runner(primary, partner)
+        with self.assertRaises(RuntimeError):
+            runner.run_private_item_exchange(item_id=999999999)
+
+        bad_spec = copy.deepcopy(pp.load_probe_spec(pp.PROBE_12_SPEC_PATH))
+        bad_spec["probe_config"]["corp_multidiv_auction_eco109"]["final_buyout_bid_isk"] = 500000.0
+        bad_runner = pp.ContractsProbe12Runner(primary, partner, spec=bad_spec)
+        res_bad_bo = bad_runner.run_corp_multidiv_auction_eco109()
+        self.assertFalse(res_bad_bo["ok"])
+        self.assertIn("final_buyout_bid_isk", res_bad_bo["error"])
+
+        srv_bad_add = _StatefulContractsCorpServer(
+            partner_in_player_corp=True, inject_bad_invbroker_add_reply=True
+        )
+        res_bad_add = pp.ContractsProbe12Runner(
+            srv_bad_add.make_driver(90000001), srv_bad_add.make_driver(90000002)
+        ).run_courier_1jump()
+        self.assertFalse(res_bad_add["ok"])
+        self.assertIn("Failed to load Plastic Wrap", res_bad_add["error"])
+
 
 class TestProbe13EndToEndAndMutations(unittest.TestCase):
     def _run_p13(self, **server_flags: Any) -> Tuple[Dict[str, Any], _StatefulContractsCorpServer]:
@@ -1454,6 +1810,8 @@ class TestProbe13EndToEndAndMutations(unittest.TestCase):
             ("corpRecProxy", "GetRecruitmentAdsForCorporation"),
             ("corpRegistry", "InsertApplication"),
             ("corpRegistry", "UpdateApplicationOffer"),
+            ("corpRegistry", "GetCorporation"),
+            ("corpRegistry", "GetMembers"),
             ("corpRegistry", "MoveCompanyShares"),
             ("corpRegistry", "GetSharesByShareholder"),
             ("voteManager", "InsertVoteCase"),
@@ -1473,6 +1831,22 @@ class TestProbe13EndToEndAndMutations(unittest.TestCase):
         self.assertEqual(srv.chars[90000002]["corporationID"], corp_id)
         self.assertEqual(res["oracle"]["total_shares"], 1000)
         self.assertEqual(res["oracle"]["total_cast_weight"], 1000)
+        # P1-2: Confirm GetCorporation wire shape was hydrated util.Row and GetMembers returned both IDs
+        raw_corp = srv.call(90000001, "corpRegistry", "GetCorporation", (corp_id,), {})
+        self.assertIsInstance(raw_corp, evomu_bridge.LocalKeyVal)
+        self.assertEqual(raw_corp["__klass__"], "util.Row")
+        self.assertNotIn("ceoID", raw_corp)
+        self.assertEqual(res["phases"]["application_flow"]["member_ids"], [90000001, 90000002])
+        # P1-3: Confirm both primary and partner timers were cleared via PartnerDriver fallback
+        self.assertIn(90000001, srv.timer_clear_calls)
+        self.assertIn(90000002, srv.timer_clear_calls)
+
+    def test_probe_13_fails_closed_when_get_members_omits_partner(self) -> None:
+        # P1-2: Must NOT fabricate [primary, partner] from GetCorporation.memberCount == 2!
+        res, _ = self._run_p13(inject_missing_member_in_get_members=True)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["failed_phase"], "application_flow")
+        self.assertIn("Corp membership sync failed", res["error"])
 
     def test_probe_13_catches_share_inflation_bug(self) -> None:
         res, _ = self._run_p13(inject_corp_share_mint_bug=True)

@@ -76,6 +76,32 @@ DEFAULT_INITIAL_CORP_SHARES = 1000
 CORP_WALLET_ACCOUNT_KEYS: Tuple[int, ...] = (1000, 1001, 1002, 1003, 1004, 1005, 1006)
 DEFAULT_TOLERANCE_ISK = 0.01
 
+# Real server `ContractReply.status` integer codes (`contracts_service_ops.rs:518-532`)
+CONTRACT_STATUS_OUTSTANDING = 0
+CONTRACT_STATUS_IN_PROGRESS = 1
+CONTRACT_STATUS_FINISHED_ISSUER = 2
+CONTRACT_STATUS_FINISHED_CONTRACTOR = 3
+CONTRACT_STATUS_FINISHED = 4  # "Finished" / "Completed"
+CONTRACT_STATUS_CANCELLED = 5
+CONTRACT_STATUS_REJECTED = 6
+CONTRACT_STATUS_FAILED = 7
+CONTRACT_STATUS_DELETED = 8
+CONTRACT_STATUS_REVERSED = 9
+
+CONTRACT_STATUS_NAME_TO_CODE: Dict[str, int] = {
+    "outstanding": CONTRACT_STATUS_OUTSTANDING,
+    "inprogress": CONTRACT_STATUS_IN_PROGRESS,
+    "finishedissuer": CONTRACT_STATUS_FINISHED_ISSUER,
+    "finishedcontractor": CONTRACT_STATUS_FINISHED_CONTRACTOR,
+    "finished": CONTRACT_STATUS_FINISHED,
+    "completed": CONTRACT_STATUS_FINISHED,
+    "cancelled": CONTRACT_STATUS_CANCELLED,
+    "rejected": CONTRACT_STATUS_REJECTED,
+    "failed": CONTRACT_STATUS_FAILED,
+    "deleted": CONTRACT_STATUS_DELETED,
+    "reversed": CONTRACT_STATUS_REVERSED,
+}
+
 
 # ---------------------------------------------------------------------------
 # Spec Loading & Validation
@@ -219,11 +245,82 @@ def _extract_contract_id(reply: Any) -> int:
     return 0
 
 
+def normalize_contract_status_code(raw_status: Any) -> Optional[int]:
+    """Normalizes real server `GetContract` integer status codes (`0..9`) and canonical names."""
+    if raw_status is None or isinstance(raw_status, bool):
+        return None
+    if isinstance(raw_status, int):
+        return raw_status if 0 <= raw_status <= 9 else None
+    if isinstance(raw_status, str):
+        text = raw_status.strip()
+        if not text:
+            return None
+        if text.isdigit():
+            val = int(text)
+            return val if 0 <= val <= 9 else None
+        return CONTRACT_STATUS_NAME_TO_CODE.get(text.lower())
+    return None
+
+
+def _is_util_row_dict(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    args = obj.get("args")
+    if not (isinstance(args, (list, tuple)) and len(args) == 2):
+        return False
+    header, line = args[0], args[1]
+    if not (isinstance(header, (list, tuple)) and isinstance(line, (list, tuple))):
+        return False
+    klass = str(obj.get("__klass__") or obj.get("type_name") or "")
+    return klass in ("util.Row", "utillib.Row", "Row") or klass.endswith(".Row")
+
+
+def normalize_util_row(obj: Any) -> Dict[str, Any]:
+    """Hydrates `evomu_bridge` `util.Row` (`args=(header, line)`) or native Row objects into a flat dict."""
+    if obj is None:
+        return {}
+    if _is_util_row_dict(obj):
+        header, line = obj["args"][0], obj["args"][1]
+        return {str(header[i]): line[i] for i in range(min(len(header), len(line)))}
+    if isinstance(obj, dict):
+        return dict(obj)
+    if hasattr(obj, "header") and hasattr(obj, "line"):
+        header = getattr(obj, "header")
+        line = getattr(obj, "line")
+        if isinstance(header, (list, tuple)) and isinstance(line, (list, tuple)):
+            return {str(header[i]): line[i] for i in range(min(len(header), len(line)))}
+    raw_args = getattr(obj, "args", None)
+    klass = str(getattr(obj, "__klass__", "") or getattr(obj, "type_name", "") or "")
+    if (
+        (klass in ("util.Row", "utillib.Row", "Row") or klass.endswith(".Row"))
+        and isinstance(raw_args, (list, tuple))
+        and len(raw_args) == 2
+        and isinstance(raw_args[0], (list, tuple))
+        and isinstance(raw_args[1], (list, tuple))
+    ):
+        header, line = raw_args[0], raw_args[1]
+        return {str(header[i]): line[i] for i in range(min(len(header), len(line)))}
+    if hasattr(obj, "__dict__"):
+        return dict(pd.to_json_safe(obj))
+    return {}
+
+
 def _extract_rows_from_reply(reply: Any) -> List[Dict[str, Any]]:
-    """Normalizes list/tuple/Rowset/CRowset/dict replies into a list of row dicts."""
+    """Normalizes list/tuple/Rowset/IndexRowset/CRowset/util.Row/dict replies into a list of row dicts."""
     if reply is None:
         return []
     if isinstance(reply, dict):
+        if _is_util_row_dict(reply):
+            return [normalize_util_row(reply)]
+        # Support `evomu_bridge.LocalIndexRowset` (dict subclass keyed by `idName`).
+        if hasattr(reply, "idName") and hasattr(reply, "header"):
+            idx_rows: List[Dict[str, Any]] = []
+            for v in reply.values():
+                if isinstance(v, dict):
+                    idx_rows.append(normalize_util_row(v))
+                elif hasattr(v, "__dict__"):
+                    idx_rows.append(normalize_util_row(v))
+            return idx_rows
         # Support Rowset-like {header/columns, lines/rows} or wrapped list/dict keys.
         cols = reply.get("header") or reply.get("columns")
         lines = reply.get("lines") if "lines" in reply else reply.get("rows")
@@ -231,7 +328,7 @@ def _extract_rows_from_reply(reply: Any) -> List[Dict[str, Any]]:
             out_rows: List[Dict[str, Any]] = []
             for ln in lines:
                 if isinstance(ln, dict):
-                    out_rows.append(dict(ln))
+                    out_rows.append(normalize_util_row(ln))
                 elif isinstance(ln, (list, tuple)):
                     out_rows.append({str(cols[i]): ln[i] for i in range(min(len(cols), len(ln)))})
             return out_rows
@@ -242,16 +339,20 @@ def _extract_rows_from_reply(reply: Any) -> List[Dict[str, Any]]:
                 if bucket_key in reply:
                     combined.extend(_extract_rows_from_reply(reply[bucket_key]))
             return combined
-        for k in ("items", "rows", "votes", "cases", "ads", "offices", "open", "ballots"):
+        for k in ("items", "rows", "votes", "cases", "ads", "offices", "open", "ballots", "members"):
             val = reply.get(k)
             if isinstance(val, (list, tuple, dict)) or (hasattr(val, "header") and hasattr(val, "lines")):
                 return _extract_rows_from_reply(val)
+        if not reply:
+            return []
         return [dict(reply)]
     if isinstance(reply, (list, tuple)):
         out: List[Dict[str, Any]] = []
         for entry in reply:
             if isinstance(entry, dict):
-                out.append(dict(entry))
+                out.append(normalize_util_row(entry))
+            elif hasattr(entry, "header") and hasattr(entry, "line"):
+                out.append(normalize_util_row(entry))
             elif hasattr(entry, "__dict__"):
                 out.append(pd.to_json_safe(entry))
             elif isinstance(entry, (list, tuple)):
@@ -263,10 +364,12 @@ def _extract_rows_from_reply(reply: Any) -> List[Dict[str, Any]]:
         out_r: List[Dict[str, Any]] = []
         for ln in lines:
             if isinstance(ln, dict):
-                out_r.append(dict(ln))
+                out_r.append(normalize_util_row(ln))
             elif isinstance(ln, (list, tuple)):
                 out_r.append({str(cols[i]): ln[i] for i in range(min(len(cols), len(ln)))})
         return out_r
+    if hasattr(reply, "header") and hasattr(reply, "line"):
+        return [normalize_util_row(reply)]
     return []
 
 
@@ -296,6 +399,15 @@ def capture_corp_wallet_divisions(
     return divisions
 
 
+def _coerce_inventory_rows(raw: Any) -> List[Any]:
+    """Coerces Rowset/CRowset/IndexRowset/dict/list inventory replies into a list of rows."""
+    if raw is None:
+        return []
+    if isinstance(raw, dict) or (hasattr(raw, "header") and hasattr(raw, "lines")):
+        return _extract_rows_from_reply(raw)
+    return list(raw)
+
+
 def _query_location_inventory_rows(
     inv: Any,
     loc_id: int,
@@ -303,10 +415,7 @@ def _query_location_inventory_rows(
     is_remote_station: bool = False,
 ) -> List[Any]:
     """Queries inventory rows at `loc_id`, using `ListStationItems` for remote stations."""
-    def _coerce_rows(raw: Any) -> List[Any]:
-        if isinstance(raw, dict) or (hasattr(raw, "header") and hasattr(raw, "lines")):
-            return _extract_rows_from_reply(raw)
-        return list(raw)
+    _coerce_rows = _coerce_inventory_rows
 
     if is_remote_station:
         remote_rows = inv.ListStationItems(loc_id)
@@ -409,7 +518,7 @@ def capture_multi_location_party_snapshot(
                 raise RuntimeError(
                     "invbroker.MachoBindObject(%d, List(62)) returned None" % st_id
                 )
-            _ingest_rows(st_id, list(cd_rows), corp_del_only=True)
+            _ingest_rows(st_id, _coerce_inventory_rows(cd_rows), corp_del_only=True)
 
     corp_divisions: Dict[int, float] = {}
     corp_total_isk = 0.0
@@ -512,11 +621,19 @@ def verify_dual_wallet_and_collateral_conservation(
 
         if expected_plastic_wrap_count is not None:
             exp_wraps = _require_int(expected_plastic_wrap_count, "expected_plastic_wrap_count")
-            wraps_a = int(party_a_after.get("plastic_wrap_count", 0))
-            wraps_b = int(party_b_after.get("plastic_wrap_count", 0))
-            if wraps_a == 0 and wraps_b == 0:
-                wraps_a = int((party_a_after.get("items_by_type") or {}).get(PLASTIC_WRAP_TYPE_ID, 0))
-                wraps_b = int((party_b_after.get("items_by_type") or {}).get(PLASTIC_WRAP_TYPE_ID, 0))
+
+            def _party_wrap_count(snap: Dict[str, Any]) -> int:
+                if "plastic_wrap_count" in snap and snap["plastic_wrap_count"] is not None:
+                    return _require_int(snap["plastic_wrap_count"], "plastic_wrap_count")
+                raw_types = snap.get("items_by_type") or {}
+                raw_val = raw_types.get(
+                    PLASTIC_WRAP_TYPE_ID,
+                    raw_types.get(str(PLASTIC_WRAP_TYPE_ID), 0),
+                )
+                return _require_int(raw_val, "plastic_wrap_count")
+
+            wraps_a = _party_wrap_count(party_a_after)
+            wraps_b = _party_wrap_count(party_b_after)
             total_wraps = wraps_a + wraps_b
             if total_wraps != exp_wraps:
                 items_ok = False
@@ -802,6 +919,7 @@ def verify_corp_governance_and_economy(
     vote_ballots: Sequence[Dict[str, Any]],
     expected_voter_weights: Dict[int, int],
     expected_voter_options: Optional[Dict[int, int]] = None,
+    expected_shares_by_holder: Optional[Dict[int, int]] = None,
     tolerance_isk: float = DEFAULT_TOLERANCE_ISK,
 ) -> Dict[str, Any]:
     """Verifies all Probe 13 economy, membership, office, ad, share, and voting invariants."""
@@ -903,12 +1021,14 @@ def verify_corp_governance_and_economy(
 
         # Share conservation check
         total_shares_actual = 0
+        normalized_shares: Dict[int, int] = {}
         for raw_holder, raw_cnt in (shares_by_holder or {}).items():
             h_id = _require_int(raw_holder, "shareholder_id")
             cnt = _require_int(raw_cnt, "share_count")
             if cnt < 0:
                 shares_ok = False
                 errors.append("Negative share count %d for holder %d" % (cnt, h_id))
+            normalized_shares[h_id] = cnt
             total_shares_actual += cnt
         if init_shares <= 0 or total_shares_actual != init_shares:
             shares_ok = False
@@ -916,6 +1036,26 @@ def verify_corp_governance_and_economy(
                 "Share conservation violated: total_shares=%d != initial_total=%d (by_holder=%r)"
                 % (total_shares_actual, init_shares, shares_by_holder)
             )
+        if expected_shares_by_holder is not None:
+            exp_share_map: Dict[int, int] = {}
+            for raw_h, raw_exp in expected_shares_by_holder.items():
+                exp_share_map[_require_int(raw_h, "expected_shareholder_id")] = _require_int(
+                    raw_exp, "expected_share_count"
+                )
+            for h_id, exp_cnt in exp_share_map.items():
+                got_cnt = normalized_shares.get(h_id, 0)
+                if got_cnt != exp_cnt:
+                    shares_ok = False
+                    errors.append(
+                        "Shareholder %d balance mismatch: actual=%d expected=%d"
+                        % (h_id, got_cnt, exp_cnt)
+                    )
+            for h_id, got_cnt in normalized_shares.items():
+                if h_id not in exp_share_map and got_cnt != 0:
+                    shares_ok = False
+                    errors.append(
+                        "Unexpected non-zero shareholding for holder %d: %d" % (h_id, got_cnt)
+                    )
 
         # Shareholder vote checks
         if vc_id <= 0:
@@ -1034,6 +1174,56 @@ def _find_matching_item_id(
     return candidates[0][1]
 
 
+def _resolve_offered_item(
+    snapshot: Dict[str, Any],
+    type_id: int,
+    min_qty: int,
+    explicit_item_id: Optional[int] = None,
+) -> Tuple[int, int]:
+    """Resolves `(item_id, qty)` from issuer snapshot, failing with RuntimeError on unknown explicit item_id."""
+    items_by_id = snapshot.get("items_by_id") or {}
+    if explicit_item_id is not None and int(explicit_item_id) > 0:
+        cid = _require_int(explicit_item_id, "item_id")
+        if cid not in items_by_id:
+            raise RuntimeError(
+                "Explicit item_id=%d not found in issuer inventory snapshot (available=%r)"
+                % (cid, sorted(items_by_id.keys()))
+            )
+        return cid, int(items_by_id[cid]["qty"])
+    chosen = _find_matching_item_id(snapshot, type_id, min_qty)
+    return chosen, int(items_by_id[chosen]["qty"])
+
+
+def _clear_session_timer_for_char(
+    char_id: int,
+    *,
+    clear_timer_fn: Optional[Callable[[int], None]],
+    primary: Optional[pd.PartnerDriver],
+    partner: Optional[pd.PartnerDriver],
+) -> None:
+    """Clears session-change timer via explicit callback or `PartnerDriver._clear_own_session_timer()`."""
+    target_id = _require_int(char_id, "char_id")
+    if clear_timer_fn is not None:
+        clear_timer_fn(target_id)
+        return
+    matching_drv: Optional[pd.PartnerDriver] = None
+    for drv in (primary, partner):
+        if drv is not None and drv.char_id == target_id:
+            matching_drv = drv
+            if getattr(drv, "_gm_clear_timer_fn", None) is not None:
+                drv._clear_own_session_timer()
+                return
+            break
+    # Fallback when only the GM driver carries `gm_clear_timer_fn` (e.g. non-GM partner session).
+    for drv in (primary, partner):
+        gm_fn = getattr(drv, "_gm_clear_timer_fn", None) if drv is not None else None
+        if gm_fn is not None:
+            gm_fn(target_char_id=target_id)
+            return
+    if matching_drv is not None:
+        matching_drv._clear_own_session_timer()
+
+
 def _get_active_ship_id(driver: pd.PartnerDriver) -> int:
     info = driver.sm.RemoteSvc("charMgr").GetCharacterInfo(driver.char_id)
     ship_id = pd.extract_int_id(info, ("shipID",), default=0)
@@ -1060,7 +1250,7 @@ class ContractsProbe12Runner(object):
         spec: Optional[Dict[str, Any]] = None,
         *,
         clear_timer_fn: Optional[Callable[[int], None]] = None,
-        allow_gm_courier_travel: bool = True,
+        allow_gm_courier_travel: Optional[bool] = None,
         courier_travel_fn: Optional[Callable[[pd.PartnerDriver, int, int], Dict[str, Any]]] = None,
         corp_account_keys: Sequence[int] = CORP_WALLET_ACCOUNT_KEYS,
     ) -> None:
@@ -1069,13 +1259,21 @@ class ContractsProbe12Runner(object):
         self.spec = spec if spec is not None else load_probe_spec(PROBE_12_SPEC_PATH)
         self.cfg = dict(self.spec.get("probe_config") or {})
         self.clear_timer_fn = clear_timer_fn
-        self.allow_gm_courier_travel = bool(allow_gm_courier_travel)
+        if allow_gm_courier_travel is None:
+            cour_cfg = dict(self.cfg.get("courier_1jump") or {})
+            self.allow_gm_courier_travel = bool(cour_cfg.get("allow_gm_courier_travel", False))
+        else:
+            self.allow_gm_courier_travel = bool(allow_gm_courier_travel)
         self.courier_travel_fn = courier_travel_fn
         self.corp_account_keys = tuple(int(k) for k in corp_account_keys)
 
     def _clear_timer(self, char_id: int) -> None:
-        if self.clear_timer_fn is not None:
-            self.clear_timer_fn(int(char_id))
+        _clear_session_timer_for_char(
+            char_id,
+            clear_timer_fn=self.clear_timer_fn,
+            primary=self.primary,
+            partner=self.partner,
+        )
 
     def _ensure_both_ready(self) -> None:
         for label, drv in (("primary", self.primary), ("partner", self.partner)):
@@ -1110,10 +1308,9 @@ class ContractsProbe12Runner(object):
         a_before = capture_multi_location_party_snapshot(self.primary.sm, [start_st])
         b_before = capture_multi_location_party_snapshot(self.partner.sm, [start_st])
 
-        chosen_item_id = item_id if (item_id is not None and int(item_id) > 0) else _find_matching_item_id(
-            a_before, type_id, qty
+        chosen_item_id, offered_qty = _resolve_offered_item(
+            a_before, type_id, qty, explicit_item_id=item_id
         )
-        offered_qty = int(a_before["items_by_id"][chosen_item_id]["qty"])
 
         payload = {
             "type": "ItemExchange",
@@ -1162,15 +1359,29 @@ class ContractsProbe12Runner(object):
                 "error": "Partner AcceptContract failed: %s" % accept_res.get("error"),
                 "accept_result": accept_res,
             }
-
-        info_res = self.partner.contract_get_info(cid)
-        status = str(pd.get_field(info_res.get("server_reply"), "status", "") or "")
-        if not info_res.get("ok") or status != "Completed":
+        accept_rep = accept_res.get("server_reply") or {}
+        accept_status = str(pd.get_field(accept_rep, "status", "") or "")
+        if accept_status != "Completed":
             return {
                 "ok": False,
                 "phase": "private_item_exchange",
                 "contract_id": cid,
-                "error": "Expected Completed status after AcceptContract, got %r" % (status,),
+                "error": "Expected Completed status from AcceptContract, got %r" % (accept_status,),
+                "accept_result": accept_res,
+            }
+
+        info_res = self.partner.contract_get_info(cid)
+        raw_info_status = pd.get_field(info_res.get("server_reply"), "status", None)
+        info_status_code = normalize_contract_status_code(raw_info_status)
+        if not info_res.get("ok") or info_status_code != CONTRACT_STATUS_FINISHED:
+            return {
+                "ok": False,
+                "phase": "private_item_exchange",
+                "contract_id": cid,
+                "error": (
+                    "Expected GetContract status code %d (Finished/Completed) after AcceptContract, got %r"
+                    % (CONTRACT_STATUS_FINISHED, raw_info_status)
+                ),
                 "info_result": info_res,
             }
 
@@ -1203,6 +1414,7 @@ class ContractsProbe12Runner(object):
             "fees": fees,
             "create_reply": pd.to_json_safe(create_rep),
             "accept_result": accept_res,
+            "info_status_code": info_status_code,
             "mid_conservation": mid_cons,
             "conservation": final_cons,
             "error": None if final_cons["ok"] else "; ".join(final_cons["errors"]),
@@ -1223,10 +1435,9 @@ class ContractsProbe12Runner(object):
         a_before = capture_multi_location_party_snapshot(self.primary.sm, [start_st])
         b_before = capture_multi_location_party_snapshot(self.partner.sm, [start_st])
 
-        chosen_item_id = item_id if (item_id is not None and int(item_id) > 0) else _find_matching_item_id(
-            a_before, type_id, qty
+        chosen_item_id, offered_qty = _resolve_offered_item(
+            a_before, type_id, qty, explicit_item_id=item_id
         )
-        offered_qty = int(a_before["items_by_id"][chosen_item_id]["qty"])
 
         payload = {
             "type": "Auction",
@@ -1362,6 +1573,16 @@ class ContractsProbe12Runner(object):
         final_buyout = _require_finite_float(c_cfg.get("final_buyout_bid_isk", buyout_isk), "final_buyout_bid_isk", non_negative=True)
         expected_err_code = str(c_cfg.get("expected_rejection_code") or "InsufficientFunds")
 
+        if pd.isk_to_cents(buyout_isk) <= 0 or pd.isk_to_cents(final_buyout) < pd.isk_to_cents(buyout_isk):
+            return {
+                "ok": False,
+                "phase": "corp_multidiv_auction_eco109",
+                "error": (
+                    "Precondition failed: final_buyout_bid_isk %.2f must be >= positive buyout_isk %.2f"
+                    % (final_buyout, buyout_isk)
+                ),
+            }
+
         fees = compute_contract_fees("Auction", "Public", assignee_id=0, price_isk=start_bid)
 
         a0 = capture_multi_location_party_snapshot(self.primary.sm, [start_st])
@@ -1406,10 +1627,9 @@ class ContractsProbe12Runner(object):
                 % (div3_key, d3_bal_c / 100.0, max(valid_c, buyout_c) / 100.0),
             }
 
-        chosen_item_id = item_id if (item_id is not None and int(item_id) > 0) else _find_matching_item_id(
-            a0, type_id, qty
+        chosen_item_id, offered_qty = _resolve_offered_item(
+            a0, type_id, qty, explicit_item_id=item_id
         )
-        offered_qty = int(a0["items_by_id"][chosen_item_id]["qty"])
 
         payload = {
             "type": "Auction",
@@ -1664,10 +1884,9 @@ class ContractsProbe12Runner(object):
             self.partner.sm, stations, ship_id=partner_ship_id, docked_station_id=start_st
         )
 
-        chosen_item_id = item_id if (item_id is not None and int(item_id) > 0) else _find_matching_item_id(
-            a_before, type_id, qty
+        chosen_item_id, offered_qty = _resolve_offered_item(
+            a_before, type_id, qty, explicit_item_id=item_id
         )
-        offered_qty = int(a_before["items_by_id"][chosen_item_id]["qty"])
 
         payload = {
             "type": "Courier",
@@ -1746,10 +1965,27 @@ class ContractsProbe12Runner(object):
             }
 
         # Load Plastic Wrap (3468) into partner's active ship cargo (flagID = 5)
-        self.partner.sm.RemoteSvc("invbroker").MachoBindObject(
+        add_rep = self.partner.sm.RemoteSvc("invbroker").MachoBindObject(
             partner_ship_id,
             ("Add", (wrap_id, start_st, CARGO_FLAG_ID), {}),
         )
+        add_inner = (
+            add_rep[1]
+            if isinstance(add_rep, (list, tuple)) and len(add_rep) >= 2
+            else add_rep
+        )
+        added_id = pd.extract_int_id(add_inner, ("itemID", "id"), default=0)
+        if added_id <= 0:
+            return {
+                "ok": False,
+                "phase": "courier_1jump",
+                "contract_id": cid,
+                "plastic_wrap_id": wrap_id,
+                "error": (
+                    "Failed to load Plastic Wrap %d into ship %d cargo: Add returned %r"
+                    % (wrap_id, partner_ship_id, add_rep)
+                ),
+            }
 
         # Transport 1 jump from start_st (Jita) to end_st (Perimeter)
         if self.courier_travel_fn is not None:
@@ -1900,8 +2136,12 @@ class CorpGovernanceProbe13Runner(object):
         self.corp_account_keys = tuple(int(k) for k in corp_account_keys)
 
     def _clear_timer(self, char_id: int) -> None:
-        if self.clear_timer_fn is not None:
-            self.clear_timer_fn(int(char_id))
+        _clear_session_timer_for_char(
+            char_id,
+            clear_timer_fn=self.clear_timer_fn,
+            primary=self.primary,
+            partner=self.partner,
+        )
 
     def _ensure_both_ready(self) -> None:
         for label, drv in (("primary", self.primary), ("partner", self.partner)):
@@ -2022,18 +2262,18 @@ class CorpGovernanceProbe13Runner(object):
         office_quote = _require_finite_float(quote_raw, "office_price_quote", non_negative=True)
         rent_rep = office_mgr.RentOffice(station_id)
         office_id = pd.extract_int_id(rent_rep, ("officeID", "officeFolderID", "id"), default=0)
-        office_st = pd.extract_int_id(rent_rep, ("stationID",), default=station_id)
+        office_st = pd.extract_int_id(rent_rep, ("stationID",), default=0)
         rent_cost_raw = pd.get_field(rent_rep, "cost", office_quote)
         office_fee_isk = _require_finite_float(rent_cost_raw, "office_cost", non_negative=True)
         corp_divs_after_office, corp_total_after_office = self._read_corp_total_isk()
         actual_office_debit_c = pd.isk_to_cents(corp_total_after_seed) - pd.isk_to_cents(corp_total_after_office)
-        if office_id <= 0 or abs(actual_office_debit_c - pd.isk_to_cents(office_fee_isk)) > 1:
+        if office_id <= 0 or office_st != station_id or abs(actual_office_debit_c - pd.isk_to_cents(office_fee_isk)) > 1:
             return {
                 "ok": False,
                 "probe_id": self.spec.get("id", "corp_founding_office_ad_and_shareholder_vote"),
                 "failed_phase": "office_rent",
-                "error": "RentOffice verification failed: office_id=%d debit=%.2f expected_cost=%.2f"
-                % (office_id, actual_office_debit_c / 100.0, office_fee_isk),
+                "error": "RentOffice verification failed: office_id=%d station_id=%d expected_station=%d debit=%.2f expected_cost=%.2f"
+                % (office_id, office_st, station_id, actual_office_debit_c / 100.0, office_fee_isk),
                 "phases": phases,
             }
         offices_rep = office_mgr.GetMyCorporationsOffices()
@@ -2113,28 +2353,41 @@ class CorpGovernanceProbe13Runner(object):
                 "error": "CEO UpdateApplicationOffer('Accepted') failed: %s" % accept_app_res.get("error"),
                 "phases": phases,
             }
-        app_status = str(pd.get_field(accept_app_res.get("server_reply"), "status", "Accepted") or "Accepted")
+        app_status = str(pd.get_field(accept_app_res.get("server_reply"), "status", "") or "")
         partner_info = self.partner.sm.RemoteSvc("charMgr").GetCharacterInfo(self.partner.char_id)
         partner_corp_after = pd.extract_int_id(partner_info, ("corporationID", "corpID"), default=0)
-        corp_info = self.primary.sm.RemoteSvc("corpRegistry").GetCorporation(corp_id)
+        corp_info_raw = self.primary.sm.RemoteSvc("corpRegistry").GetCorporation(corp_id)
+        corp_info = normalize_util_row(corp_info_raw)
         ceo_id = pd.extract_int_id(corp_info, ("ceoID",), default=0)
-        raw_members = pd.get_field(corp_info, "members", None)
-        if isinstance(raw_members, (list, tuple, set)):
-            member_ids = [pd.extract_int_id(m, ("characterID", "charID", "id"), default=0) for m in raw_members]
-            member_ids = [m for m in member_ids if m > 0]
-        else:
-            member_count = pd.extract_int_id(corp_info, ("memberCount",), default=0)
-            member_ids = [self.primary.char_id, self.partner.char_id] if (
-                member_count >= 2 and partner_corp_after == corp_id
-            ) else [self.primary.char_id]
+        member_count = pd.extract_int_id(corp_info, ("memberCount",), default=0)
+
+        # Query real server member roster (`corpRegistry.GetMembers`) rather than synthesizing IDs.
+        members_rep = self.primary.sm.RemoteSvc("corpRegistry").GetMembers(corp_id)
+        member_rows = _extract_rows_from_reply(members_rep)
+        member_ids = sorted(
+            {
+                pd.extract_int_id(r, ("characterID", "charID", "id"), default=0)
+                for r in member_rows
+            }
+            - {0}
+        )
 
         phases["application_flow"] = {
-            "ok": partner_corp_after == corp_id and self.partner.char_id in member_ids and ceo_id == self.primary.char_id,
+            "ok": (
+                app_status.lower() == "accepted"
+                and partner_corp_after == corp_id
+                and ceo_id == self.primary.char_id
+                and self.primary.char_id in member_ids
+                and self.partner.char_id in member_ids
+                and member_count == len(member_ids)
+                and member_count >= 2
+            ),
             "application_id": app_id,
             "status": app_status,
             "partner_corp_id_after": partner_corp_after,
             "ceo_id": ceo_id,
-            "member_ids": sorted(set(member_ids)),
+            "member_count": member_count,
+            "member_ids": member_ids,
         }
         if not phases["application_flow"]["ok"]:
             return {
@@ -2143,8 +2396,8 @@ class CorpGovernanceProbe13Runner(object):
                 "failed_phase": "application_flow",
                 "error": (
                     "Corp membership sync failed after UpdateApplicationOffer: "
-                    "partner_corp=%d expected=%d ceo=%d members=%r"
-                    % (partner_corp_after, corp_id, ceo_id, sorted(set(member_ids)))
+                    "status=%r partner_corp=%d expected=%d ceo=%d member_count=%d members=%r"
+                    % (app_status, partner_corp_after, corp_id, ceo_id, member_count, member_ids)
                 ),
                 "phases": phases,
             }
@@ -2292,6 +2545,11 @@ class CorpGovernanceProbe13Runner(object):
                 self.primary.char_id: founder_opt,
                 self.partner.char_id: partner_opt,
             },
+            expected_shares_by_holder={
+                corp_id: initial_total_shares - founder_grant - partner_grant,
+                self.primary.char_id: founder_grant,
+                self.partner.char_id: partner_grant,
+            },
         )
 
         return {
@@ -2322,7 +2580,7 @@ def run_probe_12(
     spec: Optional[Dict[str, Any]] = None,
     include_corp_multidiv: bool = True,
     clear_timer_fn: Optional[Callable[[int], None]] = None,
-    allow_gm_courier_travel: bool = True,
+    allow_gm_courier_travel: Optional[bool] = None,
     courier_travel_fn: Optional[Callable[[pd.PartnerDriver, int, int], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Convenience wrapper executing Probe 12 via `ContractsProbe12Runner`."""

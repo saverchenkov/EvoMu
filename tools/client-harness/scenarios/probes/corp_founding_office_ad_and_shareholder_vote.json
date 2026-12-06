@@ -102,8 +102,9 @@
     {
       "id": "tc_clear_timers_before_corp_founding",
       "time_control": true,
-      "actor": "both",
+      "actor": "primary",
       "phase": "setup",
+      "description": "GM primary clears session-change timers for founder and partner before AddCorporation",
       "action": {
         "type": "clear_timers",
         "wait_ms": 200
@@ -205,11 +206,26 @@
       }
     },
     {
+      "id": "tc_clear_timers_before_application_accept",
+      "time_control": true,
+      "actor": "primary",
+      "phase": "application_flow",
+      "description": "GM primary clears session-change timers for both founder and partner before corp membership transition",
+      "action": {
+        "type": "clear_timers",
+        "wait_ms": 200
+      },
+      "checks": {
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
       "id": "phase_13d_partner_apply_and_ceo_accept",
       "actor": "both",
       "phase": "application_flow",
       "probe_op": "partner_apply_and_accept",
-      "description": "Partner calls corpRegistry.InsertApplication; CEO calls corpRegistry.UpdateApplicationOffer('Accepted'); verify partner membership transition and zero ISK leak",
+      "description": "Partner calls corpRegistry.InsertApplication; CEO calls corpRegistry.UpdateApplicationOffer('Accepted'); verify partner membership transition via GetCorporation (util.Row) and GetMembers (Rowset) with zero ISK leak",
       "action": {
         "type": "wait",
         "wait_ms": 400
@@ -217,7 +233,9 @@
       "checks": {
         "rpc_sent": [
           {"name": "corpRegistry.InsertApplication", "min_count": 1, "require_ok": true},
-          {"name": "corpRegistry.UpdateApplicationOffer", "min_count": 1, "require_ok": true}
+          {"name": "corpRegistry.UpdateApplicationOffer", "min_count": 1, "require_ok": true},
+          {"name": "corpRegistry.GetCorporation", "min_count": 1, "require_ok": true},
+          {"name": "corpRegistry.GetMembers", "min_count": 1, "require_ok": true}
         ],
         "notification_received": ["OnCorporationApplicationChanged"],
         "no_client_exception": true,
