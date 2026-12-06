@@ -5687,7 +5687,7 @@ async fn dogma_im_dual_item_structure_authz_warm_refit_cache_and_full_power_laye
     gm_sess.ship_id = None;
     let kw = HashMap::new();
 
-    // F-01: Docked non-controlling pilot binding dogmaIM to dual-rep `struct_id` still gets `member_ship_id` (not structure!).
+    // Docked non-controlling pilot binding dogmaIM to dual-rep `struct_id` still gets `member_ship_id` (not structure!).
     let mem_bind = ctx
         .dispatch_rpc(
             &mut member_sess,
@@ -5716,7 +5716,7 @@ async fn dogma_im_dual_item_structure_authz_warm_refit_cache_and_full_power_laye
     assert!(mem_ship_info.iter().any(|(k, _)| k.as_i64() == Some(member_ship_id)));
     assert!(!mem_ship_info.iter().any(|(k, _)| k.as_i64() == Some(hi_mod_id)));
 
-    // F-01: Cross-corp outsider binding dogmaIM to dual-rep `struct_id` with an active personal ship gets
+    // Cross-corp outsider binding dogmaIM to dual-rep `struct_id` with an active personal ship gets
     // their own ship (never the structure), with no personal ship fails NoActiveShip, and direct `ctx.fit` fails `ShipNotFound`.
     let out_on_grid_bind = ctx
         .dispatch_rpc(
@@ -5792,7 +5792,7 @@ async fn dogma_im_dual_item_structure_authz_warm_refit_cache_and_full_power_laye
     assert_eq!(ctx.fit(outsider_off_grid_id, struct_id).expect_err("ShipNotFound").code, "ShipNotFound");
     assert_eq!(ctx.fit(outsider_podless_in_sys_id, struct_id).expect_err("ShipNotFound").code, "ShipNotFound");
 
-    // F-02: Controller takes control, warms `ship_fittings`, then mutates online state and refits.
+    // Controller takes control, warms `ship_fittings`, then mutates online state and refits.
     handle_take_control(&ctx, &mut dir_sess, &[PyRep::Integer(struct_id)])
         .await
         .expect("director TakeControl");
@@ -5819,7 +5819,7 @@ async fn dogma_im_dual_item_structure_authz_warm_refit_cache_and_full_power_laye
         Some(eve_dogma::ModuleState::Online)
     );
 
-    // F-03: Damage a FullPower structure above bare SDE shield capacity (still < FullPower max shield).
+    // Damage a FullPower structure above bare SDE shield capacity (still < FullPower max shield).
     let (base_shield, full_power_max) = ctx.db.with_snapshot(|snap| {
         let profile = life::structure_profile(&ctx, 35_832).expect("Astrahus profile");
         let max_full = life::effective_max_shield(&ctx, snap, &profile, struct_id, life::PowerState::FullPower);
@@ -5876,4 +5876,636 @@ async fn dogma_im_dual_item_structure_authz_warm_refit_cache_and_full_power_laye
     // Releasing control on undock invalidates cached `ship_fittings[struct_id]`.
     release_structure_control_on_undock(&ctx, &mut dir_sess, struct_id, director_id);
     assert!(!ctx.ship_fittings.read().unwrap().contains_key(&struct_id));
+}
+
+#[tokio::test]
+async fn dual_represented_structure_item_get_info_authz_and_custom_name() {
+    use crate::services::station_structure::structure_upwell_ops::{
+        load_ext_state, save_ext_state, StructureAccessProfile,
+    };
+    use crate::services::structure_control_ops::{handle_release_control, handle_take_control};
+    use eve_db::corp_roles::{ROLE_DIRECTOR, ROLE_STATION_MANAGER};
+    use eve_db::{CorporationRecord, UpwellStructureRecord};
+    use std::collections::HashSet;
+
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let sys_id = 30_000_142u32;
+    let corp_id = 98_601_001i64;
+    let ally_corp_id = 98_601_002i64;
+    let director_id = 96_601_001i64;
+    let station_mgr_id = 96_601_002i64;
+    let docked_member_id = 96_601_003i64;
+    let ally_gunner_id = 96_601_004i64;
+    let outsider_off_grid_id = 96_601_005i64;
+    let struct_id = 1_000_200_782_201i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_char = snap.characters.values().next().cloned().expect("seed char");
+        for (cid, c_corp, c_sys, dock_sid) in [
+            (director_id, corp_id, sys_id, Some(struct_id)),
+            (station_mgr_id, corp_id, sys_id, Some(struct_id)),
+            (docked_member_id, corp_id, sys_id, Some(struct_id)),
+            (ally_gunner_id, ally_corp_id, sys_id, Some(struct_id)),
+            (outsider_off_grid_id, ally_corp_id, 30_000_144, None),
+        ] {
+            snap.accounts.insert(
+                format!("user_{cid}"),
+                AccountRecord {
+                    user_id: cid as u64,
+                    username: format!("user_{cid}"),
+                    password_token: String::new(),
+                    role: 0,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+            let mut ch = base_char.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = c_corp;
+            ch.station_id = None;
+            ch.structure_id = dock_sid;
+            ch.solar_system_id = c_sys;
+            ch.active_ship_id = 0;
+            snap.characters.insert(cid, ch);
+        }
+
+        let mut corp = CorporationRecord::new(corp_id, "DualRepCorp", "DRC", director_id);
+        for cid in [director_id, station_mgr_id, docked_member_id] {
+            corp.members.insert(cid);
+        }
+        corp.member_roles.insert(director_id, ROLE_DIRECTOR);
+        corp.member_roles.insert(station_mgr_id, ROLE_STATION_MANAGER);
+        snap.corporations.insert(corp_id, corp);
+
+        let mut ally_corp = CorporationRecord::new(ally_corp_id, "AllyCorp", "ALC", ally_gunner_id);
+        ally_corp.members.insert(ally_gunner_id);
+        snap.corporations.insert(ally_corp_id, ally_corp);
+
+        snap.items.insert(
+            struct_id,
+            InventoryItemRecord {
+                item_id: struct_id,
+                type_id: 35_832,
+                owner_id: corp_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "DualRepCustomNameFort".into(),
+                position: [10_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 1_000_000.0,
+                armor_hp: 1_000_000.0,
+                hull_hp: 1_000_000.0,
+                ..Default::default()
+            },
+        );
+
+        let mut ext = load_ext_state(snap);
+        let prof = StructureAccessProfile {
+            profile_id: 782_201,
+            owner_corp_id: corp_id,
+            defense_allowed_characters: HashSet::from([ally_gunner_id]),
+            ..Default::default()
+        };
+        ext.profiles_by_id.insert(prof.profile_id, prof.clone());
+        ext.structure_profile_id.insert(struct_id, prof.profile_id);
+        ext.access_profiles.insert(struct_id, prof);
+        save_ext_state(snap, &ext);
+    });
+
+    let mk_sess = |cid: i64, c_corp: i64, c_sys: u32, dock: Option<i64>| {
+        let mut s = SessionState::new(cid as u64);
+        s.user_id = Some(cid as u64);
+        s.character_id = Some(cid);
+        s.corporation_id = Some(c_corp);
+        s.solar_system_id = Some(c_sys);
+        s.structure_id = dock;
+        ctx.sync_session(&mut s);
+        s
+    };
+
+    let mut dir_sess = mk_sess(director_id, corp_id, sys_id, Some(struct_id));
+    let mut mgr_sess = mk_sess(station_mgr_id, corp_id, sys_id, Some(struct_id));
+    let mut docked_sess = mk_sess(docked_member_id, corp_id, sys_id, Some(struct_id));
+    let mut ally_sess = mk_sess(ally_gunner_id, ally_corp_id, sys_id, Some(struct_id));
+    let mut off_grid_sess = mk_sess(outsider_off_grid_id, ally_corp_id, 30_000_144, None);
+    let kw = HashMap::new();
+
+    // 1. Defense-ACL active controller gets Full ItemGetInfo + st.name on dual-represented hull.
+    handle_take_control(&ctx, &mut ally_sess, &[PyRep::Integer(struct_id)])
+        .await
+        .expect("ally TakeControl succeeds");
+    let ally_info = handle_dogma_im(
+        &ctx,
+        &mut ally_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("active Defense-ACL controller gets Full ItemGetInfo on dual-rep structure");
+    assert!(matches!(ally_info.dict_get("invItem"), Some(PyRep::DBRow { .. })));
+    assert_eq!(
+        ally_info.dict_get("customName"),
+        Some(&PyRep::String("DualRepCustomNameFort".into()))
+    );
+    handle_release_control(&ctx, &mut ally_sess, &[PyRep::Integer(struct_id)])
+        .expect("ally ReleaseControl");
+
+    // 2. Non-director ROLE_STATION_MANAGER active controller gets Full ItemGetInfo + st.name.
+    handle_take_control(&ctx, &mut mgr_sess, &[PyRep::Integer(struct_id)])
+        .await
+        .expect("station manager TakeControl succeeds");
+    let mgr_info = handle_dogma_im(
+        &ctx,
+        &mut mgr_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("active ROLE_STATION_MANAGER controller gets Full ItemGetInfo on dual-rep structure");
+    assert!(matches!(mgr_info.dict_get("invItem"), Some(PyRep::DBRow { .. })));
+    assert_eq!(
+        mgr_info.dict_get("customName"),
+        Some(&PyRep::String("DualRepCustomNameFort".into()))
+    );
+    handle_release_control(&ctx, &mut mgr_sess, &[PyRep::Integer(struct_id)])
+        .expect("mgr ReleaseControl");
+
+    // 3. Docked roleless pilot gets sanitized OnGridPublicOnly (not AccessDenied).
+    let docked_info = handle_dogma_im(
+        &ctx,
+        &mut docked_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("docked pilot gets OnGridPublicOnly ItemGetInfo on dual-rep structure");
+    assert_eq!(docked_info.dict_get("invItem"), Some(&PyRep::None));
+    assert_eq!(docked_info.dict_get("dynamicAttributes"), Some(&PyRep::Dict(Vec::new())));
+    assert_eq!(docked_info.dict_get("activeEffects"), Some(&PyRep::Dict(Vec::new())));
+    assert_eq!(
+        docked_info.dict_get("customName"),
+        Some(&PyRep::String("DualRepCustomNameFort".into()))
+    );
+
+    // 4. Off-grid unauthorized outsider receives AccessDenied.
+    let off_err = handle_dogma_im(
+        &ctx,
+        &mut off_grid_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("off-grid outsider denied");
+    assert_eq!(off_err.code, "AccessDenied");
+
+    // 5. Non-combat-operational live structure (NoCore) preserves CEO/Director/StationManager Full access.
+    ctx.db.with_mut_snapshot(|snap| {
+        let st = snap.structures.get_mut(&struct_id).unwrap();
+        st.quantum_core_installed = false;
+        st.state = "Anchoring".into();
+    });
+    for sess in [&mut dir_sess, &mut mgr_sess] {
+        let info = handle_dogma_im(
+            &ctx,
+            sess,
+            None,
+            "dogmaIM",
+            "ItemGetInfo",
+            &[PyRep::Integer(struct_id)],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("Director/StationManager keep Full access on Anchoring dual-rep hull");
+        assert!(matches!(info.dict_get("invItem"), Some(PyRep::DBRow { .. })));
+    }
+
+    // 6. Destroyed dual-represented structure returns PyRep::None even for Director.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.get_mut(&struct_id).unwrap().state = "Destroyed".into();
+    });
+    let destroyed_rep = handle_dogma_im(
+        &ctx,
+        &mut dir_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("destroyed dual-rep structure returns PyRep::None");
+    assert_eq!(destroyed_rep, PyRep::None);
+}
+
+#[tokio::test]
+async fn structure_only_fitted_modules_item_get_info_and_dual_rep_cache_safety() {
+    use crate::services::structure_control_ops::handle_take_control;
+    use eve_db::corp_roles::{ROLE_DIRECTOR, ROLE_STATION_MANAGER};
+    use eve_db::{CorporationRecord, UpwellStructureRecord};
+
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let sys_id = 30_000_142u32;
+    let corp_id = 98_602_001i64;
+    let other_corp_id = 98_602_002i64;
+    let director_id = 96_602_001i64;
+    let former_mgr_id = 96_602_002i64;
+    let struct_only_id = 1_000_200_782_301i64;
+    let dual_rep_id = 1_000_200_782_302i64;
+    let corp_hi_mod_id = 96_602_101i64;
+    let corp_svc_mod_id = 96_602_102i64;
+    let former_personal_mod_id = 96_602_103i64;
+    let dual_corp_hi_mod_id = 96_602_104i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_char = snap.characters.values().next().cloned().expect("seed char");
+        for (cid, c_corp, dock_sid) in [
+            (director_id, corp_id, Some(struct_only_id)),
+            (former_mgr_id, other_corp_id, None),
+        ] {
+            snap.accounts.insert(
+                format!("user_{cid}"),
+                AccountRecord {
+                    user_id: cid as u64,
+                    username: format!("user_{cid}"),
+                    password_token: String::new(),
+                    role: 0,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+            let mut ch = base_char.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = c_corp;
+            ch.station_id = None;
+            ch.structure_id = dock_sid;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = 0;
+            snap.characters.insert(cid, ch);
+        }
+        // Seed distinctive skill level on director to verify dual-rep cache is never overwritten.
+        snap.skills.entry(director_id).or_default().insert(
+            3300,
+            eve_db::TrainedSkillRecord {
+                type_id: 3300,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+
+        let mut corp = CorporationRecord::new(corp_id, "ModTestCorp", "MTC", director_id);
+        corp.members.insert(director_id);
+        corp.member_roles
+            .insert(director_id, ROLE_DIRECTOR | ROLE_STATION_MANAGER);
+        snap.corporations.insert(corp_id, corp);
+
+        for sid in [struct_only_id, dual_rep_id] {
+            snap.structures.insert(
+                sid,
+                UpwellStructureRecord {
+                    structure_id: sid,
+                    type_id: 35_832,
+                    owner_corp_id: corp_id,
+                    solar_system_id: sys_id,
+                    name: format!("Struct {sid}"),
+                    state: "ShieldVulnerable".into(),
+                    quantum_core_installed: true,
+                    fuel_blocks: 500,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.items.insert(
+            dual_rep_id,
+            InventoryItemRecord {
+                item_id: dual_rep_id,
+                type_id: 35_832,
+                owner_id: corp_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+
+        for (iid, tid, owner, loc, flag) in [
+            (corp_hi_mod_id, 35_926, corp_id, struct_only_id, InventoryFlag::HiSlot0),
+            (corp_svc_mod_id, 35_894, corp_id, struct_only_id, InventoryFlag::ServiceSlot0),
+            (former_personal_mod_id, 35_926, former_mgr_id, struct_only_id, InventoryFlag::HiSlot1),
+            (dual_corp_hi_mod_id, 35_926, corp_id, dual_rep_id, InventoryFlag::HiSlot0),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            snap.module_online_states.insert(iid, true);
+        }
+    });
+
+    let mut dir_sess = SessionState::new(director_id as u64);
+    dir_sess.user_id = Some(director_id as u64);
+    dir_sess.character_id = Some(director_id);
+    dir_sess.corporation_id = Some(corp_id);
+    dir_sess.solar_system_id = Some(sys_id);
+    dir_sess.structure_id = Some(struct_only_id);
+    ctx.sync_session(&mut dir_sess);
+
+    let mut former_sess = SessionState::new(former_mgr_id as u64);
+    former_sess.user_id = Some(former_mgr_id as u64);
+    former_sess.character_id = Some(former_mgr_id);
+    former_sess.corporation_id = Some(other_corp_id);
+    former_sess.solar_system_id = Some(sys_id);
+    ctx.sync_session(&mut former_sess);
+
+    let kw = HashMap::new();
+    handle_take_control(&ctx, &mut dir_sess, &[PyRep::Integer(struct_only_id)])
+        .await
+        .expect("director takes control of structure-only hull");
+
+    let attr_val = |info: &PyRep, aid: i64| -> Option<f64> {
+        let PyRep::Dict(attrs) = info.dict_get("attributes")? else {
+            return None;
+        };
+        attrs
+            .iter()
+            .find(|(k, _)| k.as_i64() == Some(aid))
+            .and_then(|(_, v)| v.as_f64())
+    };
+    let has_online_effect_by = |info: &PyRep, expected_char: i64| -> bool {
+        let Some(PyRep::Dict(effs)) = info.dict_get("activeEffects") else {
+            return false;
+        };
+        effs.iter().any(|(eid, row)| {
+            eid.as_i64() == Some(16)
+                && matches!(row, PyRep::List(vals) if vals.get(1).and_then(|v| v.as_i64()) == Some(expected_char))
+        })
+    };
+
+    // 1. Corp-owned Standup weapon on structure-only hull returns attributeIsOnline=1.0 and online activeEffect with controller ID.
+    let hi_info = handle_dogma_im(
+        &ctx,
+        &mut dir_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(corp_hi_mod_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("corp Standup hi-slot weapon ItemGetInfo succeeds");
+    assert_eq!(attr_val(&hi_info, 2), Some(1.0));
+    assert!(
+        has_online_effect_by(&hi_info, director_id),
+        "online activeEffect must use active pilot character ID, not corp ID: {hi_info:?}"
+    );
+
+    // 2. ServiceSlot0 module on structure-only hull evaluates online/offline state via structure fitting.
+    let svc_info = handle_dogma_im(
+        &ctx,
+        &mut dir_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(corp_svc_mod_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("ServiceSlot0 ItemGetInfo succeeds");
+    assert_eq!(attr_val(&svc_info, 2), Some(1.0));
+    assert!(has_online_effect_by(&svc_info, director_id));
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(corp_svc_mod_id, false);
+    });
+    let svc_offline_info = handle_dogma_im(
+        &ctx,
+        &mut dir_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(corp_svc_mod_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("offline ServiceSlot0 ItemGetInfo succeeds");
+    assert_eq!(attr_val(&svc_offline_info, 2), Some(0.0));
+    assert_eq!(svc_offline_info.dict_get("activeEffects"), Some(&PyRep::Dict(Vec::new())));
+
+    // 3. Former-manager personal module fitted on structure-only hull works for both director and owner.
+    for viewer in [&mut dir_sess, &mut former_sess] {
+        let former_info = handle_dogma_im(
+            &ctx,
+            viewer,
+            None,
+            "dogmaIM",
+            "ItemGetInfo",
+            &[PyRep::Integer(former_personal_mod_id)],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("former-manager fitted module ItemGetInfo succeeds");
+        assert_eq!(attr_val(&former_info, 2), Some(1.0));
+        assert!(has_online_effect_by(&former_info, director_id));
+    }
+
+    // 4. Dual-represented corp weapon ItemGetInfo must NOT overwrite director's cached skilled fit with empty corp skills.
+    let warm_dual = ctx.fit(director_id, dual_rep_id).expect("director fits dual-rep hull");
+    assert_eq!(warm_dual.character_skills.get(&3300).copied(), Some(5));
+    let dual_hi_info = handle_dogma_im(
+        &ctx,
+        &mut dir_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(dual_corp_hi_mod_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("dual-rep corp weapon ItemGetInfo succeeds");
+    assert_eq!(attr_val(&dual_hi_info, 2), Some(1.0));
+    let cached_after = ctx
+        .ship_fittings
+        .read()
+        .unwrap()
+        .get(&dual_rep_id)
+        .cloned()
+        .expect("dual-rep fit remains cached");
+    assert_eq!(
+        cached_after.character_skills.get(&3300).copied(),
+        Some(5),
+        "ItemGetInfo on corp structure module must never overwrite pilot skill cache with corp ID"
+    );
+}
+
+#[tokio::test]
+async fn displaced_pilot_stale_session_cannot_inspect_item_info_or_layer_damage() {
+    use crate::services::station_structure::structure_lifecycle as life;
+    use crate::services::structure_control_ops::handle_take_control;
+    use eve_db::corp_roles::ROLE_DIRECTOR;
+    use eve_db::{CorporationRecord, UpwellStructureRecord};
+
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let sys_id = 30_000_142u32;
+    let corp_id = 98_603_001i64;
+    let pilot_id = 96_603_001i64;
+    let struct_id = 1_000_200_782_401i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = pilot_id;
+        ch.user_id = pilot_id as u64;
+        ch.corporation_id = corp_id;
+        ch.station_id = None;
+        ch.structure_id = Some(struct_id);
+        ch.solar_system_id = sys_id;
+        ch.active_ship_id = 0;
+        snap.characters.insert(pilot_id, ch);
+
+        let mut corp = CorporationRecord::new(corp_id, "DisplaceCorp", "DSPC", pilot_id);
+        corp.members.insert(pilot_id);
+        corp.member_roles.insert(pilot_id, ROLE_DIRECTOR);
+        snap.corporations.insert(corp_id, corp);
+
+        let prof = life::structure_profile(&ctx, 35_832).expect("Astrahus profile");
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "DisplacedTargetAstra".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: prof.shield_hp * 0.4,
+                armor_hp: prof.armor_hp * 0.5,
+                hull_hp: prof.hull_hp * 0.6,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut stale_sess = SessionState::new(pilot_id as u64);
+    stale_sess.user_id = Some(pilot_id as u64);
+    stale_sess.character_id = Some(pilot_id);
+    stale_sess.corporation_id = Some(corp_id);
+    stale_sess.solar_system_id = Some(sys_id);
+    stale_sess.structure_id = Some(struct_id);
+    ctx.sync_session(&mut stale_sess);
+
+    handle_take_control(&ctx, &mut stale_sess, &[PyRep::Integer(struct_id)])
+        .await
+        .expect("pilot initially takes control");
+    assert_eq!(stale_sess.ship_id, Some(struct_id));
+    assert_eq!(stale_sess.structure_id, Some(struct_id));
+
+    // Asynchronously displace pilot in DB (kicked/replaced/undocked) WITHOUT refreshing `stale_sess`.
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        ext.active_pilot_by_structure.remove(&struct_id);
+        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+        let ch = snap.characters.get_mut(&pilot_id).unwrap();
+        ch.active_ship_id = 0;
+        ch.structure_id = None;
+        ch.corporation_id = 1_000_170;
+        if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+            corp.ceo_id = 90_000_001;
+            corp.members.remove(&pilot_id);
+            corp.member_roles.remove(&pilot_id);
+        }
+    });
+
+    let kw = HashMap::new();
+    // Stale `ship_id` and stale `structure_id` must NOT grant Full or OnGridPublicOnly ItemGetInfo.
+    let info_err = handle_dogma_im(
+        &ctx,
+        &mut stale_sess,
+        None,
+        "dogmaIM",
+        "ItemGetInfo",
+        &[PyRep::Integer(struct_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("displaced pilot with stale session must receive AccessDenied");
+    assert_eq!(info_err.code, "AccessDenied");
+
+    // Stale `ship_id` and stale `structure_id` must NOT disclose live damaged HP in GetLayerDamageValuesByItems.
+    let dmg_rep = handle_dogma_im(
+        &ctx,
+        &mut stale_sess,
+        None,
+        "dogmaIM",
+        "GetLayerDamageValuesByItems",
+        &[PyRep::Tuple(vec![PyRep::Integer(struct_id)])],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("returns default fallback");
+    let PyRep::Dict(rows) = dmg_rep else { panic!("expected Dict") };
+    let (_, entry) = rows.iter().find(|(k, _)| k.as_i64() == Some(struct_id)).expect("row");
+    let PyRep::Tuple(s_info) = entry.dict_get("shieldInfo").expect("shieldInfo") else { panic!() };
+    assert_eq!(s_info[0].as_f64(), Some(1.0));
+    assert_eq!(entry.dict_get("armorDamage"), Some(&PyRep::Real(0.0)));
+    assert_eq!(entry.dict_get("hullDamage"), Some(&PyRep::Real(0.0)));
 }

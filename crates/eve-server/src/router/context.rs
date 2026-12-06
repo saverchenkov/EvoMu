@@ -2642,7 +2642,7 @@ fn defense_groups_match_role(
     group_ids: &HashSet<i64>,
     char_id: i64,
     caller_corp: i64,
-    caller_ally: i64,
+    caller_allies: &[i64],
     include_public_wildcard: bool,
     predicate: fn(i64) -> bool,
 ) -> bool {
@@ -2651,7 +2651,9 @@ fn defense_groups_match_role(
             (include_public_wildcard && grp.members.get(&0).copied().is_some_and(predicate))
                 || grp.members.get(&char_id).copied().is_some_and(predicate)
                 || (caller_corp > 0 && grp.members.get(&caller_corp).copied().is_some_and(predicate))
-                || (caller_ally > 0 && grp.members.get(&caller_ally).copied().is_some_and(predicate))
+                || caller_allies
+                    .iter()
+                    .any(|&ally| ally > 0 && grp.members.get(&ally).copied().is_some_and(predicate))
         })
     })
 }
@@ -2675,15 +2677,33 @@ impl ServerContext {
         if is_active_ctrl {
             return true;
         }
+        if st.owner_corp_id <= 0
+            || eve_db::corp_actor::is_npc_corporation(&self.sde, st.owner_corp_id)
+            || !s.corporations.contains_key(&st.owner_corp_id)
+        {
+            return false;
+        }
 
         let now_unix = self.now_unix();
-        let caller_corp = s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
-        let caller_ally = s
+        // Resolve verified player-corp membership and authoritative `snap.alliances` attribution so
+        // excluded members or stale cached `alliance_id` hints cannot bypass Defense ACL allow rules,
+        // while deny/block checks inspect raw corp and both authoritative + cached alliance IDs.
+        let raw_corp = s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
+        let cached_ally = s
             .characters
             .get(&char_id)
             .and_then(|c| c.alliance_id)
-            .or_else(|| s.corporations.get(&caller_corp).and_then(|c| c.alliance_id))
+            .or_else(|| s.corporations.get(&raw_corp).and_then(|c| c.alliance_id))
             .unwrap_or(0);
+        let actor = eve_db::CorpActor::resolve(s, &self.sde, char_id, now_unix);
+        let (verified_corp, verified_ally) = if actor.is_player_corp_member() {
+            (
+                actor.corp_id,
+                s.alliances.alliance_of_corp(actor.corp_id).unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
 
         let defense_acl_allowed = crate::router::binding::binding_helpers::effective_profile_for_structure_maps(
             &ext.access_profiles,
@@ -2695,8 +2715,9 @@ impl ServerContext {
         .is_some_and(|p| {
             if p.blocked_characters.contains(&char_id)
                 || p.defense_blocked_characters.contains(&char_id)
-                || (caller_corp > 0 && p.blocked_corporations.contains(&caller_corp))
-                || (caller_ally > 0 && p.blocked_alliances.contains(&caller_ally))
+                || (raw_corp > 0 && p.blocked_corporations.contains(&raw_corp))
+                || (verified_ally > 0 && p.blocked_alliances.contains(&verified_ally))
+                || (cached_ally > 0 && p.blocked_alliances.contains(&cached_ally))
             {
                 return false;
             }
@@ -2704,8 +2725,8 @@ impl ServerContext {
                 &ext.owner_groups,
                 &p.defense_group_ids,
                 char_id,
-                caller_corp,
-                caller_ally,
+                raw_corp,
+                &[verified_ally, cached_ally],
                 false,
                 crate::router::binding::binding_helpers::is_acl_role_excluded,
             ) {
@@ -2716,8 +2737,8 @@ impl ServerContext {
                     &ext.owner_groups,
                     &p.defense_group_ids,
                     char_id,
-                    caller_corp,
-                    caller_ally,
+                    verified_corp,
+                    &[verified_ally],
                     true,
                     crate::router::binding::binding_helpers::is_acl_role_allowed,
                 )
@@ -2727,23 +2748,20 @@ impl ServerContext {
         }
 
         // DB-authoritative corp director / station-manager role check without upward service deps.
-        caller_corp == st.owner_corp_id
-            && !eve_db::corp_actor::is_npc_corporation(&self.sde, st.owner_corp_id)
+        verified_corp == st.owner_corp_id
             && s.corporations.get(&st.owner_corp_id).is_some_and(|corp| {
-                !eve_db::corp_actor::is_excluded_corp_member(corp, char_id) && {
-                    let (is_ceo, eff_roles) = s.effective_corp_roles_at_db(
-                        st.owner_corp_id,
-                        char_id,
-                        Some(st.structure_id),
-                        now_unix,
-                    );
-                    corp.ceo_id == char_id
-                        || is_ceo
-                        || (eff_roles
-                            & (eve_db::corp_roles::ROLE_DIRECTOR
-                                | eve_db::corp_roles::ROLE_STATION_MANAGER))
-                            != 0
-                }
+                let (is_ceo, eff_roles) = s.effective_corp_roles_at_db(
+                    st.owner_corp_id,
+                    char_id,
+                    Some(st.structure_id),
+                    now_unix,
+                );
+                corp.ceo_id == char_id
+                    || is_ceo
+                    || (eff_roles
+                        & (eve_db::corp_roles::ROLE_DIRECTOR
+                            | eve_db::corp_roles::ROLE_STATION_MANAGER))
+                        != 0
             })
     }
 

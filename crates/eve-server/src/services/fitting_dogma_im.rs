@@ -157,54 +157,6 @@ fn is_structure_combat_gunnery_flag(flag: InventoryFlag, flag_u16: u16) -> bool 
         || matches!(flag, InventoryFlag::SpecializedAmmoHold)
 }
 
-fn char_granted_by_defense_acl(
-    snap: &eve_db::WorldStateSnapshot,
-    ext: &crate::services::station_structure::structure_upwell_ops::StructureExtendedState,
-    prof_opt: Option<&crate::services::station_structure::structure_upwell_ops::StructureAccessProfile>,
-    char_id: i64,
-) -> bool {
-    let Some(p) = prof_opt else {
-        return false;
-    };
-    let caller_corp = snap
-        .characters
-        .get(&char_id)
-        .map(|c| c.corporation_id)
-        .unwrap_or(0);
-    let caller_ally = snap
-        .characters
-        .get(&char_id)
-        .and_then(|c| c.alliance_id)
-        .or_else(|| snap.corporations.get(&caller_corp).and_then(|c| c.alliance_id))
-        .unwrap_or(0);
-    if p.blocked_characters.contains(&char_id)
-        || p.defense_blocked_characters.contains(&char_id)
-        || (caller_corp > 0 && p.blocked_corporations.contains(&caller_corp))
-        || (caller_ally > 0 && p.blocked_alliances.contains(&caller_ally))
-    {
-        return false;
-    }
-    use crate::services::structure_acl_defense_rules::{is_acl_role_allowed, is_acl_role_excluded};
-    if p.defense_group_ids.iter().any(|gid| {
-        ext.owner_groups.get(gid).is_some_and(|grp| {
-            grp.members.get(&char_id).copied().is_some_and(is_acl_role_excluded)
-                || (caller_corp > 0 && grp.members.get(&caller_corp).copied().is_some_and(is_acl_role_excluded))
-                || (caller_ally > 0 && grp.members.get(&caller_ally).copied().is_some_and(is_acl_role_excluded))
-        })
-    }) {
-        return false;
-    }
-    p.defense_allowed_characters.contains(&char_id)
-        || p.defense_group_ids.iter().any(|gid| {
-            ext.owner_groups.get(gid).is_some_and(|g| {
-                g.members.get(&0).copied().is_some_and(is_acl_role_allowed)
-                    || g.members.get(&char_id).copied().is_some_and(is_acl_role_allowed)
-                    || (caller_corp > 0 && g.members.get(&caller_corp).copied().is_some_and(is_acl_role_allowed))
-                    || (caller_ally > 0 && g.members.get(&caller_ally).copied().is_some_and(is_acl_role_allowed))
-            })
-        })
-}
-
 pub(crate) fn is_active_structure_controller_in_snap(
     snap: &eve_db::WorldStateSnapshot,
     structure_id: i64,
@@ -218,6 +170,41 @@ pub(crate) fn is_active_structure_controller_in_snap(
             .get(&structure_id)
             .copied()
             == Some(char_id)
+}
+
+fn has_structure_corp_control_or_management_role(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    st: &eve_db::UpwellStructureRecord,
+    char_id: i64,
+) -> bool {
+    const STRUCT_INFO_ROLES: u64 = eve_db::corp_roles::ROLE_DIRECTOR
+        | eve_db::corp_roles::ROLE_STATION_MANAGER
+        | eve_db::corp_roles::ROLE_STARBASE_OPERATOR
+        | eve_db::corp_roles::ROLE_STARBASE_CONFIG;
+    crate::services::station_structure::structure_upwell_ops::has_db_structure_corp_role(
+        ctx,
+        snap,
+        char_id,
+        st,
+        STRUCT_INFO_ROLES,
+        ctx.now_unix(),
+    )
+}
+
+fn active_structure_pilot_or_caller(
+    ctx: &ServerContext,
+    structure_id: i64,
+    fallback_char_id: i64,
+) -> i64 {
+    ctx.db
+        .with_snapshot(|snap| {
+            crate::services::station_structure::structure_upwell_ops::load_ext_state(snap)
+                .active_pilot_by_structure
+                .get(&structure_id)
+                .copied()
+        })
+        .unwrap_or(fallback_char_id)
 }
 
 pub(crate) fn can_gunner_access_structure_combat(
@@ -249,7 +236,15 @@ pub(crate) fn can_gunner_access_structure_combat(
     }
     // Fail closed unless `char_id` itself is granted by the defense ACL or is an
     // active owner-corp member (not excluded from `corp.members`) with CEO/control role.
-    if !char_granted_by_defense_acl(snap, &ext, prof_opt, char_id) {
+    if !crate::domain::structure_acl::has_defense_acl_permission_with_sde_domain(
+        snap,
+        Some(&ctx.sde),
+        &ext,
+        prof_opt,
+        char_id,
+    )
+    .unwrap_or(false)
+    {
         const CTRL_ROLES: u64 = eve_db::corp_roles::ROLE_DIRECTOR
             | eve_db::corp_roles::ROLE_STATION_MANAGER
             | eve_db::corp_roles::ROLE_STARBASE_OPERATOR
@@ -484,6 +479,30 @@ fn authorize_item_info_access(
                 {
                     return true;
                 }
+            }
+        }
+
+        // 2c. Personal modules fitted by a former manager directly into a live Upwell structure's
+        // fitting slots remain inspectable by authorized corp equipment managers and combat gunners.
+        if let Some(st) = snap
+            .structures
+            .get(&item.location_id)
+            .filter(|st| st.state != "Destroyed")
+        {
+            if crate::domain::fitting::is_structure_fitting_slot_flag(item.flag)
+                && (authorize_corp_flag_access(
+                    ctx,
+                    snap,
+                    session,
+                    char_id,
+                    st.owner_corp_id,
+                    st.structure_id,
+                    item.flag,
+                    item.flag as u16,
+                ) || (is_structure_combat_gunnery_flag(item.flag, item.flag as u16)
+                    && can_gunner_access_structure_combat(ctx, snap, st, char_id)))
+            {
+                return true;
             }
         }
         false
@@ -792,28 +811,35 @@ fn handle_item_get_info(
         (None, item_opt, raw_id)
     };
 
-    // 1. Check if raw_id is an item in the world DB, a launched space drone ball,
-    // or a live Upwell structure (authorized controller/gunner/corp or on-grid/docked public).
-    let space_drone_opt = if subloc_key_opt.is_none() {
-        ctx.systems.find_active_drone_by_item(raw_id).map(|(_, d)| d)
+    // 1. Check `snap.structures` BEFORE `snap.items` when `subloc_key_opt.is_none()` so
+    // dual-represented Upwell hulls use DB-authoritative structure authorization and never
+    // disclose destroyed hulls or reject non-director controllers/docked pilots.
+    let structure_lookup = if subloc_key_opt.is_none() {
+        ctx.db.with_snapshot(|snap| {
+            let st = snap.structures.get(&raw_id)?;
+            if st.state == "Destroyed" {
+                return Some((st.clone(), false, false, true));
+            }
+            let is_docked = snap
+                .characters
+                .get(&char_id)
+                .is_some_and(|c| c.structure_id == Some(raw_id));
+            let allowed_full = is_gm_session(session)
+                || is_active_structure_controller_in_snap(snap, raw_id, char_id)
+                || can_gunner_access_structure_combat(ctx, snap, st, char_id)
+                || has_structure_corp_control_or_management_role(ctx, snap, st, char_id);
+            Some((st.clone(), allowed_full, is_docked, false))
+        })
     } else {
         None
     };
-    let structure_opt = if subloc_key_opt.is_none()
-        && item_opt.is_none()
-        && space_drone_opt.is_none()
-    {
-        ctx.db.with_snapshot(|snap| {
-            let st = snap
-                .structures
-                .get(&raw_id)
-                .filter(|st| st.state != "Destroyed")?;
-            let allowed = is_gm_session(session)
-                || is_active_structure_controller_in_snap(snap, raw_id, char_id)
-                || session.ship_id == Some(raw_id)
-                || can_gunner_access_structure_combat(ctx, snap, st, char_id);
-            Some((st.clone(), allowed))
-        })
+    let structure_opt = match structure_lookup {
+        Some((_, _, _, true)) => return Ok(PyRep::None),
+        Some((st, allowed_full, is_docked, false)) => Some((st, allowed_full, is_docked)),
+        None => None,
+    };
+    let space_drone_opt = if subloc_key_opt.is_none() && structure_opt.is_none() {
+        ctx.systems.find_active_drone_by_item(raw_id).map(|(_, d)| d)
     } else {
         None
     };
@@ -863,6 +889,18 @@ fn handle_item_get_info(
         if let Some(ref charge_item) = item_opt {
             authorize_item_info_access(ctx, session, char_id, charge_item, false)?;
         }
+    } else if let Some((ref st, allowed, is_docked)) = structure_opt {
+        if allowed {
+            info_access = ItemInfoAccess::Full;
+        } else if is_docked || is_on_grid_visible_ball(ctx, session, raw_id, st.solar_system_id) {
+            info_access = ItemInfoAccess::OnGridPublicOnly;
+        } else {
+            return Err(BridgeRpcError {
+                code: "AccessDenied".into(),
+                message: format!("Not authorized to inspect structure {raw_id}"),
+                client_error: None,
+            });
+        }
     } else if let Some(ref item) = item_opt {
         info_access = authorize_item_info_access(ctx, session, char_id, item, true)?;
     } else if let Some(ref sd) = space_drone_opt {
@@ -878,25 +916,23 @@ fn handle_item_get_info(
                 });
             }
         }
-    } else if let Some((ref st, allowed)) = structure_opt {
-        if allowed {
-            info_access = ItemInfoAccess::Full;
-        } else if session.structure_id == Some(raw_id)
-            || is_on_grid_visible_ball(ctx, session, raw_id, st.solar_system_id)
-        {
-            info_access = ItemInfoAccess::OnGridPublicOnly;
-        } else {
-            return Err(BridgeRpcError {
-                code: "AccessDenied".into(),
-                message: format!("Not authorized to inspect structure {raw_id}"),
-                client_error: None,
-            });
-        }
     }
 
     let is_public_only = info_access == ItemInfoAccess::OnGridPublicOnly;
 
-    let (type_id, owner_id, mut dyn_attrs, location_id, qty, singleton) = if let Some(ref item) = item_opt {
+    let (type_id, owner_id, mut dyn_attrs, location_id, qty, singleton) = if let Some((ref st, _, _)) = structure_opt {
+        (
+            st.type_id,
+            PyRep::Integer(st.owner_corp_id),
+            item_opt
+                .as_ref()
+                .map(|it| it.dynamic_attributes.clone())
+                .unwrap_or_default(),
+            Some(i64::from(st.solar_system_id)),
+            1,
+            true,
+        )
+    } else if let Some(ref item) = item_opt {
         (
             item.type_id,
             PyRep::Integer(item.owner_id),
@@ -928,15 +964,6 @@ fn handle_item_get_info(
             PyRep::Integer(sd.owner_char_id),
             HashMap::new(),
             Some(sd.parent_ship_id),
-            1,
-            true,
-        )
-    } else if let Some((ref st, _)) = structure_opt {
-        (
-            st.type_id,
-            PyRep::Integer(st.owner_corp_id),
-            HashMap::new(),
-            Some(i64::from(st.solar_system_id)),
             1,
             true,
         )
@@ -1038,17 +1065,7 @@ fn handle_item_get_info(
             || (item_cat == 65 && (item_opt.is_some() || structure_opt.is_some()))
         {
             let fit_res = if item_cat == 65 {
-                let eval_char_id = ctx
-                    .db
-                    .with_snapshot(|snap| {
-                        crate::services::station_structure::structure_upwell_ops::load_ext_state(
-                            snap,
-                        )
-                        .active_pilot_by_structure
-                        .get(&raw_id)
-                        .copied()
-                    })
-                    .unwrap_or(char_id);
+                let eval_char_id = active_structure_pilot_or_caller(ctx, raw_id, char_id);
                 ctx.fit_structure_for_authorized_inspector(eval_char_id, raw_id)
             } else {
                 let fit_owner = item_opt.as_ref().map(|it| it.owner_id).unwrap_or(char_id);
@@ -1086,8 +1103,26 @@ fn handle_item_get_info(
                 );
             }
         } else if let Some(ref item) = item_opt {
-            if crate::domain::fitting::is_ship_fitting_slot_flag(item.flag) {
-                if let Ok(fit) = ctx.fit(item.owner_id, item.location_id) {
+            let is_on_structure = ctx
+                .db
+                .with_snapshot(|snap| snap.structures.contains_key(&item.location_id));
+            let is_fitted_slot = if is_on_structure {
+                crate::domain::fitting::is_structure_fitting_slot_flag(item.flag)
+            } else {
+                crate::domain::fitting::is_ship_fitting_slot_flag(item.flag)
+            };
+            if is_fitted_slot {
+                let (eval_char_id, fit_res) = if is_on_structure {
+                    let eval_char_id =
+                        active_structure_pilot_or_caller(ctx, item.location_id, char_id);
+                    (
+                        eval_char_id,
+                        ctx.fit_structure_for_authorized_inspector(eval_char_id, item.location_id),
+                    )
+                } else {
+                    (item.owner_id, ctx.fit(item.owner_id, item.location_id))
+                };
+                if let Ok(fit) = fit_res {
                     if item_cat == 8 {
                         let slot_flag = item.flag as u16;
                         let launcher_id_opt = fit
@@ -1142,7 +1177,7 @@ fn handle_item_get_info(
                             });
                         merged_attrs.insert(2, if is_mod_online { 1.0 } else { 0.0 });
                         if is_mod_online {
-                            fitted_online_ship = Some((item.owner_id, item.location_id));
+                            fitted_online_ship = Some((eval_char_id, item.location_id));
                         }
                     }
                     for &aid in &[3u16, 9, 84, 267, 268, 269, 270] {
@@ -1181,8 +1216,14 @@ fn handle_item_get_info(
     dyn_entries.sort_by_key(|(k, _)| k.as_i64().unwrap_or(0));
 
     let var_reps: Vec<PyRep> = show_info.variations.into_iter().map(|v| PyRep::Integer(v as i64)).collect();
-    let custom_name = if let Some((ref st, _)) = structure_opt {
-        st.name.clone()
+    let custom_name = if let Some((ref st, _, _)) = structure_opt {
+        if !st.name.is_empty() {
+            st.name.clone()
+        } else {
+            ctx.db
+                .with_snapshot(|snap| snap.item_custom_names.get(&raw_id).cloned())
+                .unwrap_or_default()
+        }
     } else if raw_id > 0 {
         ctx.db.with_snapshot(|snap| snap.item_custom_names.get(&raw_id).cloned()).unwrap_or_default()
     } else {
@@ -1193,7 +1234,7 @@ fn handle_item_get_info(
         PyRep::None
     } else if let Some(it) = ctx.db.get_item(raw_id) {
         eve_proto::DBRowDescriptor::inv_item_header().build_dbrow(item_to_packed_cells(ctx, &it))
-    } else if let Some((ref st, _)) = structure_opt {
+    } else if let Some((ref st, _, _)) = structure_opt {
         let header = eve_proto::DBRowDescriptor::inv_item_header();
         super::fitting_module_cycles::helpers::build_structure_inv_item_dbrow(
             ctx,
@@ -2548,10 +2589,12 @@ pub(crate) async fn handle_dogma_im(
                         let (armor_dmg, hull_dmg, shield_cur, shield_cap, recharge_ms) =
                             if let Some(st) = snap.structures.get(&iid) {
                                 let authorized = st.state != "Destroyed"
-                                    && (session.has_gm_role()
+                                    && (is_gm_session(session)
                                         || is_active_structure_controller_in_snap(snap, iid, char_id)
-                                        || session.ship_id == Some(iid)
-                                        || session.structure_id == Some(iid)
+                                        || snap
+                                            .characters
+                                            .get(&char_id)
+                                            .is_some_and(|c| c.structure_id == Some(iid))
                                         || on_grid_visible.contains(&iid)
                                         || can_gunner_access_structure_combat(ctx, snap, st, char_id));
                                 if authorized {
@@ -2617,20 +2660,25 @@ pub(crate) async fn handle_dogma_im(
                                         .and_then(|t| t.default_attributes.get(&479).copied())
                                         .filter(|&v| v > 0.0)
                                         .unwrap_or(100_000.0);
-                                    let armor_dmg = if def_armor > 0.0 {
-                                        (def_armor - st.armor_hp).max(0.0)
+                                    let armor_dmg = if def_armor > 0.0 && st.armor_hp.is_finite() {
+                                        (def_armor - st.armor_hp).clamp(0.0, def_armor)
                                     } else {
                                         0.0
                                     };
-                                    let hull_dmg = if def_hull > 0.0 {
-                                        (def_hull - st.hull_hp).max(0.0)
+                                    let hull_dmg = if def_hull > 0.0 && st.hull_hp.is_finite() {
+                                        (def_hull - st.hull_hp).clamp(0.0, def_hull)
+                                    } else {
+                                        0.0
+                                    };
+                                    let shield_cur = if st.shield_hp.is_finite() {
+                                        st.shield_hp.max(0.0)
                                     } else {
                                         0.0
                                     };
                                     (
                                         armor_dmg,
                                         hull_dmg,
-                                        st.shield_hp.max(0.0),
+                                        shield_cur,
                                         def_shield.max(1.0),
                                         recharge,
                                     )
@@ -2640,7 +2688,7 @@ pub(crate) async fn handle_dogma_im(
                             } else {
                                 snap.items
                                     .get(&iid)
-                                    .filter(|it| it.owner_id == char_id || session.has_gm_role())
+                                    .filter(|it| it.owner_id == char_id || is_gm_session(session))
                                     .map(|it| {
                                         let state =
                                             crate::sp6_lifecycle::read_unified_ship_damage_state(

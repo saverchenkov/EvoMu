@@ -860,7 +860,7 @@ fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_
         fit.ship.get_attribute(eve_sde::attr_ids::POWER_OUTPUT, &ctx.sde) >= 1_500_000.0
     );
 
-    // Warm cache must detect snapshot module additions and online/offline state changes (F-02).
+    // Warm cache must detect snapshot module additions and online/offline state changes.
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
             extra_med_mod_id,
@@ -886,4 +886,216 @@ fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_
         .get_or_rebuild_ship_fitting(char_id, struct_id)
         .expect_err("destroyed structure without items entry must fail");
     assert_eq!(err.code, "ShipNotFound");
+}
+
+#[test]
+fn structure_fit_defense_acl_verifies_corp_membership_and_authoritative_alliances() {
+    use crate::router::binding::binding_helpers::{
+        AccessGroupRecord, StructureAccessProfile, ACL_ROLE_EXCLUDED, ACL_ROLE_MEMBER,
+    };
+    use std::collections::HashSet;
+
+    let ctx = edge_ctx(1_750_000_000);
+    let sys_id = 30_000_142_u32;
+    let struct_id = 1_000_782_100_i64;
+    let owner_corp_id = 98_782_001_i64;
+    let unreg_owner_corp_id = 98_782_999_i64;
+    let npc_owner_corp_id = 1_000_045_i64;
+    let allowed_corp_id = 98_782_002_i64;
+    let stale_unallied_corp_id = 98_782_003_i64;
+    let real_allied_corp_id = 98_782_004_i64;
+    let blocked_allied_corp_id = 98_782_005_i64;
+
+    let allowed_ally_id = 99_782_001_i64;
+    let blocked_ally_id = 99_782_002_i64;
+    let group_id = 88_782_001_i64;
+    let exclude_group_id = 88_782_002_i64;
+
+    let excluded_owner_dir_id = 90_782_001_i64;
+    let excluded_acl_member_id = 90_782_002_i64;
+    let stale_ally_char_id = 90_782_003_i64;
+    let real_ally_char_id = 90_782_004_i64;
+    let blocked_ally_char_id = 90_782_005_i64;
+    let owner_ceo_id = 90_782_000_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_char = snap.characters.values().next().cloned().expect("seed char");
+        for (cid, corp_id, cached_ally) in [
+            (owner_ceo_id, owner_corp_id, None),
+            (excluded_owner_dir_id, owner_corp_id, None),
+            (excluded_acl_member_id, allowed_corp_id, None),
+            (stale_ally_char_id, stale_unallied_corp_id, Some(allowed_ally_id)),
+            (real_ally_char_id, real_allied_corp_id, None),
+            (blocked_ally_char_id, blocked_allied_corp_id, None),
+        ] {
+            let mut ch = base_char.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = corp_id;
+            ch.alliance_id = cached_ally;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = 0;
+            snap.characters.insert(cid, ch);
+        }
+
+        // Owner corp: CEO is member, `excluded_owner_dir_id` has director role entry but is NOT in `corp.members`.
+        let mut owner_corp = eve_db::CorporationRecord::new(owner_corp_id, "Owner", "OWN", owner_ceo_id);
+        owner_corp.members.insert(owner_ceo_id);
+        owner_corp
+            .member_roles
+            .insert(excluded_owner_dir_id, eve_db::corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(owner_corp_id, owner_corp);
+
+        // Allowed corp: `excluded_acl_member_id` claims `corporation_id = allowed_corp_id` but is NOT in `corp.members`.
+        let allowed_corp = eve_db::CorporationRecord::new(allowed_corp_id, "Allowed", "ALLW", 90_782_090);
+        snap.corporations.insert(allowed_corp_id, allowed_corp);
+
+        // Corp with stale cached `alliance_id = Some(allowed_ally_id)` while absent from `snap.alliances`.
+        let mut stale_corp =
+            eve_db::CorporationRecord::new(stale_unallied_corp_id, "Stale", "STLE", stale_ally_char_id);
+        stale_corp.members.insert(stale_ally_char_id);
+        stale_corp.alliance_id = Some(allowed_ally_id);
+        snap.corporations.insert(stale_unallied_corp_id, stale_corp);
+
+        // Corp in `allowed_ally_id` via `snap.alliances` ONLY (cached `alliance_id` fields are `None`).
+        let mut real_ally_corp =
+            eve_db::CorporationRecord::new(real_allied_corp_id, "RealAlly", "RALY", real_ally_char_id);
+        real_ally_corp.members.insert(real_ally_char_id);
+        real_ally_corp.alliance_id = None;
+        snap.corporations.insert(real_allied_corp_id, real_ally_corp);
+
+        // Corp in `blocked_ally_id` via `snap.alliances` ONLY (cached `alliance_id` fields are `None`).
+        let mut blocked_ally_corp = eve_db::CorporationRecord::new(
+            blocked_allied_corp_id,
+            "BlockedAlly",
+            "BALY",
+            blocked_ally_char_id,
+        );
+        blocked_ally_corp.members.insert(blocked_ally_char_id);
+        blocked_ally_corp.alliance_id = None;
+        snap.corporations.insert(blocked_allied_corp_id, blocked_ally_corp);
+
+        snap.alliances.insert(
+            allowed_ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: allowed_ally_id,
+                name: "Allowed Alliance".into(),
+                short_name: "ALYA".into(),
+                executor_corp_id: real_allied_corp_id,
+                member_corp_ids: HashSet::from([real_allied_corp_id]),
+            },
+        );
+        snap.alliances.insert(
+            blocked_ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: blocked_ally_id,
+                name: "Blocked Alliance".into(),
+                short_name: "ALYB".into(),
+                executor_corp_id: blocked_allied_corp_id,
+                member_corp_ids: HashSet::from([blocked_allied_corp_id]),
+            },
+        );
+
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id,
+                solar_system_id: sys_id,
+                name: "DefenseAclFort".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 100_000.0,
+                armor_hp: 100_000.0,
+                hull_hp: 100_000.0,
+                ..Default::default()
+            },
+        );
+
+        let prof = StructureAccessProfile {
+            profile_id: 782_001,
+            owner_corp_id,
+            blocked_alliances: HashSet::from([blocked_ally_id]),
+            defense_allowed_characters: HashSet::from([blocked_ally_char_id]),
+            defense_group_ids: HashSet::from([group_id]),
+            ..Default::default()
+        };
+        let grp = AccessGroupRecord {
+            group_id,
+            owner_corp_id,
+            members: HashMap::from([
+                (allowed_corp_id, ACL_ROLE_MEMBER),
+                (allowed_ally_id, ACL_ROLE_MEMBER),
+            ]),
+            ..Default::default()
+        };
+        let ext_json = serde_json::json!({
+            "access_profiles": { struct_id.to_string(): prof },
+            "profiles_by_id": { "782001": prof },
+            "owner_groups": { group_id.to_string(): grp },
+        })
+        .to_string();
+        snap.item_custom_names.insert(-7_700_001, ext_json);
+    });
+
+    // Excluded corp member cannot bypass owner-corp role or Defense ACL corp allow rules.
+    assert_eq!(ctx.fit(excluded_owner_dir_id, struct_id).unwrap_err().code, "ShipNotFound");
+    assert_eq!(ctx.fit(excluded_acl_member_id, struct_id).unwrap_err().code, "ShipNotFound");
+
+    // Stale cached `alliance_id` on character and corporation cannot bypass Defense ACL allow rules.
+    assert_eq!(ctx.fit(stale_ally_char_id, struct_id).unwrap_err().code, "ShipNotFound");
+
+    // Authoritative `snap.alliances`-only allowed alliance succeeds even when cached fields are `None`.
+    assert_eq!(ctx.fit(real_ally_char_id, struct_id).expect("snap.alliances allow").ship.item_id, struct_id);
+
+    // Authoritative `snap.alliances`-only blocked alliance overrides `defense_allowed_characters`.
+    assert_eq!(ctx.fit(blocked_ally_char_id, struct_id).unwrap_err().code, "ShipNotFound");
+
+    // ACL-group `ACL_ROLE_EXCLUDED` on `snap.alliances`-only alliance also blocks even without `blocked_alliances`.
+    ctx.db.with_mut_snapshot(|snap| {
+        let prof = StructureAccessProfile {
+            profile_id: 782_002,
+            owner_corp_id,
+            defense_allowed_characters: HashSet::from([blocked_ally_char_id]),
+            defense_group_ids: HashSet::from([exclude_group_id]),
+            ..Default::default()
+        };
+        let grp = AccessGroupRecord {
+            group_id: exclude_group_id,
+            owner_corp_id,
+            members: HashMap::from([(blocked_ally_id, ACL_ROLE_EXCLUDED)]),
+            ..Default::default()
+        };
+        let ext_json = serde_json::json!({
+            "access_profiles": { struct_id.to_string(): prof },
+            "profiles_by_id": { "782002": prof },
+            "owner_groups": { exclude_group_id.to_string(): grp },
+        })
+        .to_string();
+        snap.item_custom_names.insert(-7_700_001, ext_json);
+    });
+    assert_eq!(ctx.fit(blocked_ally_char_id, struct_id).unwrap_err().code, "ShipNotFound");
+
+    // Unregistered or NPC `st.owner_corp_id` rejects Defense ACL evaluation entirely.
+    for bad_owner in [npc_owner_corp_id, unreg_owner_corp_id] {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.structures.get_mut(&struct_id).unwrap().owner_corp_id = bad_owner;
+            let prof = StructureAccessProfile {
+                profile_id: 782_003,
+                owner_corp_id: bad_owner,
+                defense_allowed_characters: HashSet::from([real_ally_char_id]),
+                ..Default::default()
+            };
+            let ext_json = serde_json::json!({
+                "access_profiles": { struct_id.to_string(): prof },
+                "profiles_by_id": { "782003": prof },
+            })
+            .to_string();
+            snap.item_custom_names.insert(-7_700_001, ext_json);
+        });
+        assert_eq!(ctx.fit(real_ally_char_id, struct_id).unwrap_err().code, "ShipNotFound");
+    }
 }

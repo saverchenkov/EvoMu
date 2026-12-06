@@ -584,7 +584,7 @@ async fn context_ship_fitting_cache_recalc_structure_fallback_and_charges_drones
     let fit2 = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).expect("recalc warm cache");
     assert_eq!(fit2.projected_ewar.len(), 1);
 
-    // invalidate_ship_fitting + store_ship_fitting + structure-as-ship fallback
+    // invalidate_ship_fitting + store_ship_fitting + structure-as-ship fallback (requires corp/controller authz)
     ctx.invalidate_ship_fitting(ship_id);
     ctx.store_ship_fitting(ship_id, ShipFittingEngine::from_sde(ship_id, 587, &ctx.sde));
     let struct_id = 1_000_940_001_i64;
@@ -604,6 +604,13 @@ async fn context_ship_fitting_cache_recalc_structure_fallback_and_charges_drones
             dynamic_attributes: HashMap::new(), source_mutaplasmid_id: None,
             insured_payout_isk: 0.0, is_blueprint_copy: false, blueprint_runs_remaining: None,
         });
+    });
+    // Demo seed char 90_000_001 starts in NPC corp 1_000_170, so fit fails until moved into owner corp 98_000_001 (where 90_000_001 is CEO).
+    assert_eq!(ctx.get_or_rebuild_ship_fitting(char_id, struct_id).unwrap_err().code, "ShipNotFound");
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = 98_000_001;
+        }
     });
     assert!(ctx.get_or_rebuild_ship_fitting(char_id, struct_id).is_ok());
 
