@@ -662,6 +662,184 @@ async fn full_mission_lifecycle_offer_accept_journal_briefing_complete_and_quit_
     );
 }
 
+#[tokio::test]
+async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states() {
+    use crate::router::BoundObjectEntry;
+    use crate::services::mission_fixture::MissionFixture;
+
+    // 1. Producer `agents_missions::build_agent_do_action_reply` state & fallback branches (`#796`, `#797`, `#933`)
+    for (state_str, m_state, exp_comp, exp_dec, exp_quit) in [
+        ("Accepted", 2_i64, false, false, false),
+        ("Completed", 4_i64, true, false, false),
+        ("Declined", 5_i64, false, true, false),
+        ("Quit", 6_i64, false, false, true),
+        ("Refused", 0_i64, false, false, false),
+    ] {
+        let rep = build_agent_do_action_reply(PyRep::keyval([
+            ("missionID", PyRep::Integer(901)),
+            ("state", PyRep::String(state_str.into())),
+            ("missionState", PyRep::Integer(m_state)),
+            ("dialogue", PyRep::List(vec![PyRep::Integer(2), PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(6)])])),
+        ]));
+        let PyRep::Tuple(outer) = rep else { panic!("expected 2-tuple for state={state_str}") };
+        let PyRep::Tuple(inner) = &outer[0] else { panic!("expected inner tuple") };
+        assert_eq!(inner[1], PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Integer(2)]), PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(6)])]));
+        assert_eq!(outer[1].dict_get("missionCompleted"), Some(&PyRep::Bool(exp_comp)));
+        assert_eq!(outer[1].dict_get("missionDeclined"), Some(&PyRep::Bool(exp_dec)));
+        assert_eq!(outer[1].dict_get("missionQuit"), Some(&PyRep::Bool(exp_quit)));
+    }
+
+    // 2. `handle_with_bound("agentMgr", "DoAction", &[])` (`is_implicit_greeting == true`) vs explicit `DoAction([2])` (`#796`, `#797`), plus native space GetAgentLocationWrap:
+    let mut ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+
+    if let Some(mut space_ag) = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+    {
+        space_ag.agent_id = 3_999_934;
+        space_ag.station_id = None;
+        std::sync::Arc::make_mut(&mut ctx.sde)
+            .agents
+            .insert(space_ag.agent_id, space_ag.clone());
+        let mut space_sess = SessionState::new(7959);
+        space_sess.user_id = Some(1);
+        space_sess.character_id = Some(char_id);
+        space_sess.solar_system_id = space_ag.solar_system_id;
+        let loc_space = handle_with_bound(
+            &ctx,
+            &mut space_sess,
+            None,
+            "agentMgr",
+            "GetAgentLocationWrap",
+            &[PyRep::Integer(space_ag.agent_id)],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            loc_space.dict_get("locationID"),
+            Some(&PyRep::Integer(i64::from(space_ag.solar_system_id.unwrap())))
+        );
+        assert_eq!(loc_space.dict_get("typeID"), Some(&PyRep::Integer(5)));
+    }
+
+    let l2_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.level == 2 && a.agent_type_id == 2 && a.station_id.is_some() && a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .unwrap();
+    let (l2_sys, l2_st) = (l2_ag.solar_system_id.unwrap(), l2_ag.station_id.unwrap());
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = l2_sys;
+            ch.station_id = Some(l2_st);
+            ch.standings.clear();
+            ch.standings.insert(l2_ag.agent_id, 0.5);
+        }
+    });
+    let mut sess = SessionState::new(7960);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(l2_sys);
+    sess.station_id = Some(l2_st);
+    let sess_id = sess.session_id;
+    let make_bound = |aid: i64| BoundObjectEntry {
+        bound_id: 1, session_id: sess_id, user_id: 1, character_id: char_id,
+        service: "agentMgr".into(), object_id: aid, oid_str: format!("agentMgr:{aid}"), ref_id: 1,
+        is_simulated_stub: false,
+    };
+
+    let bound_l2 = make_bound(l2_ag.agent_id);
+    let greet_l2 = handle_with_bound(&ctx, &mut sess, Some(&bound_l2), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
+    let greet_l2_info = agent_action_info(&greet_l2);
+    assert_eq!(greet_l2_info.dict_get("state"), Some(&PyRep::String("Refused".into())));
+    assert_eq!(greet_l2_info.dict_get("missionState"), Some(&PyRep::Integer(0)));
+    assert_eq!(greet_l2_info.dict_get("dialogue"), Some(&PyRep::List(Vec::new())));
+
+    let explicit_l2_err = handle_with_bound(&ctx, &mut sess, Some(&bound_l2), "agentMgr", "DoAction", &[PyRep::Integer(2)], &kw).await.unwrap().unwrap_err();
+    assert_eq!(explicit_l2_err.code, "InsufficientAgentStanding");
+
+    let l1_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.level == 1 && a.agent_type_id == 2 && a.station_id.is_some() && a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .unwrap();
+    let (l1_sys, l1_st) = (l1_ag.solar_system_id.unwrap(), l1_ag.station_id.unwrap());
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = l1_sys;
+            ch.station_id = Some(l1_st);
+            ch.standings.clear();
+            ch.standings.insert(l1_ag.agent_id, -2.0);
+        }
+    });
+    sess.solar_system_id = Some(l1_sys);
+    sess.station_id = Some(l1_st);
+    let bound_l1 = make_bound(l1_ag.agent_id);
+    let greet_l1 = handle_with_bound(&ctx, &mut sess, Some(&bound_l1), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
+    assert_eq!(agent_action_info(&greet_l1).dict_get("state"), Some(&PyRep::String("Refused".into())));
+
+    let mid = ctx.sde.missions.keys().copied().min().unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) { ch.standings.clear(); }
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, mid, l1_ag.agent_id, l1_sys)
+                .current_room_id(1)
+                .npcs_remaining(1),
+        );
+    });
+    let greet_acc = handle_with_bound(&ctx, &mut sess, Some(&bound_l1), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
+    let greet_acc_info = agent_action_info(&greet_acc);
+    assert_eq!(greet_acc_info.dict_get("state"), Some(&PyRep::String("Accepted".into())));
+    assert_eq!(greet_acc_info.dict_get("missionState"), Some(&PyRep::Integer(2)));
+    assert_eq!(greet_acc_info.dict_get("missionID"), Some(&PyRep::Integer(mid as i64)));
+
+    if let Some(rnd_ag) = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.agent_type_id == 4 && a.station_id.is_some() && a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+    {
+        let (r_sys, r_st) = (rnd_ag.solar_system_id.unwrap(), rnd_ag.station_id.unwrap());
+        ctx.db.with_mut_snapshot(|snap| {
+            mission_fixture::clear_all(snap);
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.solar_system_id = r_sys;
+                ch.station_id = Some(r_st);
+                ch.standings.insert(rnd_ag.agent_id, 10.0);
+                ch.standings.insert(rnd_ag.corporation_id, 10.0);
+            }
+        });
+        sess.solar_system_id = Some(r_sys);
+        sess.station_id = Some(r_st);
+        let bound_rnd = make_bound(rnd_ag.agent_id);
+        let greet_rnd = handle_with_bound(&ctx, &mut sess, Some(&bound_rnd), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
+        let greet_rnd_info = agent_action_info(&greet_rnd);
+        assert_eq!(greet_rnd_info.dict_get("state"), Some(&PyRep::String("Greeting".into())));
+        assert_eq!(greet_rnd_info.dict_get("missionState"), Some(&PyRep::Integer(0)));
+        let Some((_, PyRep::List(actions))) = agent_action_dialogue(&greet_rnd) else {
+            panic!("expected canonical dialogue actions")
+        };
+        assert!(actions.contains(&PyRep::Tuple(vec![PyRep::Integer(12), PyRep::Integer(12)])));
+    }
+}
+
 #[cfg(test)]
 #[path = "agents_missions_actions_and_completion_unit_tests.rs"]
 mod agents_missions_actions_and_completion_unit_tests;

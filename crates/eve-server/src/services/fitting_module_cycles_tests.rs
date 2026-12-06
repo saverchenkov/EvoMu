@@ -6144,6 +6144,187 @@ async fn issue_1509_nosferatu_neutralizer_and_grappler_do_not_route_to_weapons_o
     }
 }
 
+#[tokio::test]
+async fn cycle_weapon_damage_flush_and_execute_pending_actions_boundaries() {
+    use crate::system_actor::{flush_pending_cycle_damage_notifications, PendingCycleAction};
+    use std::sync::RwLock;
+
+    let ctx = ServerContext::new();
+    let acid = 90_000_001_i64;
+    let vcid = 90_000_002_i64;
+    let pending_map = RwLock::new(HashMap::new());
+    let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+
+    // 1. pending_opt == None returns early without flipping `notified`
+    let mut actions = vec![PendingCycleAction::CycleWeaponDamage {
+        attacker_char_id: Some(acid),
+        attacker_ship_id: 200_100,
+        attacker_ship_type_id: 587,
+        target_id: 200_200,
+        target_char_id: Some(vcid),
+        module_type_id: 3640,
+        applied_dmg: 25.0,
+        notified: false,
+    }];
+    flush_pending_cycle_damage_notifications(Some(&ctx.db), None, Some(&tx), &mut actions);
+    assert!(matches!(
+        actions[0],
+        PendingCycleAction::CycleWeaponDamage { notified: false, .. }
+    ));
+
+    // 2. applied_dmg <= 0.0 (0.0 and -5.0) is skipped; self-damage (target_char_id == attacker_char_id)
+    //    suppresses AttackedBy; attacker_char_id == Some(0) suppresses AttackHit
+    let mut edge_actions = vec![
+        PendingCycleAction::CycleWeaponDamage {
+            attacker_char_id: Some(acid),
+            attacker_ship_id: 200_100,
+            attacker_ship_type_id: 587,
+            target_id: 200_200,
+            target_char_id: Some(vcid),
+            module_type_id: 3640,
+            applied_dmg: 0.0,
+            notified: false,
+        },
+        PendingCycleAction::CycleWeaponDamage {
+            attacker_char_id: Some(acid),
+            attacker_ship_id: 200_100,
+            attacker_ship_type_id: 587,
+            target_id: 200_100,
+            target_char_id: Some(acid), // self-damage: no AttackedBy
+            module_type_id: 3640,
+            applied_dmg: 15.0,
+            notified: false,
+        },
+        PendingCycleAction::CycleWeaponDamage {
+            attacker_char_id: Some(0), // NPC/non-char attacker: no AttackHit
+            attacker_ship_id: 200_300,
+            attacker_ship_type_id: 10_001,
+            target_id: 200_200,
+            target_char_id: Some(vcid),
+            module_type_id: 3640,
+            applied_dmg: 30.0,
+            notified: false,
+        },
+    ];
+    flush_pending_cycle_damage_notifications(
+        Some(&ctx.db),
+        Some(&pending_map),
+        Some(&tx),
+        &mut edge_actions,
+    );
+    assert!(matches!(
+        edge_actions[0],
+        PendingCycleAction::CycleWeaponDamage { notified: false, .. }
+    ));
+    assert!(matches!(
+        edge_actions[1],
+        PendingCycleAction::CycleWeaponDamage { notified: true, .. }
+    ));
+    assert!(matches!(
+        edge_actions[2],
+        PendingCycleAction::CycleWeaponDamage { notified: true, .. }
+    ));
+    {
+        let g = pending_map.read().unwrap();
+        assert!(!g.contains_key(&0));
+        // acid only received AttackHit (OnDamageMessage + OnDamageMessages = 2), no AttackedBy
+        let a_list = g.get(&acid).expect("acid notifications");
+        assert_eq!(a_list.len(), 2);
+        assert_eq!(a_list[0].args.len(), 1);
+        assert_eq!(
+            a_list[0].args.first().and_then(|d| d.dict_get("attackType")),
+            Some(&PyRep::String("me".into()))
+        );
+        assert_eq!(
+            a_list[0].args.first().and_then(|d| d.dict_get("isBanked")),
+            Some(&PyRep::Bool(false))
+        );
+        // vcid only received AttackedBy from action[2] (OnDamageMessage + OnDamageMessages = 2)
+        let v_list = g.get(&vcid).expect("vcid notifications");
+        assert_eq!(v_list.len(), 2);
+        assert_eq!(v_list[0].args.len(), 1);
+        assert_eq!(
+            v_list[0].args.first().and_then(|d| d.dict_get("attackType")),
+            Some(&PyRep::String("otherPlayerWeapons".into()))
+        );
+        assert_eq!(
+            v_list[0].args.first().and_then(|d| d.dict_get("isBanked")),
+            Some(&PyRep::Bool(false))
+        );
+    }
+    assert!(rx.try_recv().is_ok());
+
+    // Calling a second time on already-notified slice is a no-op
+    flush_pending_cycle_damage_notifications(
+        Some(&ctx.db),
+        Some(&pending_map),
+        Some(&tx),
+        &mut edge_actions,
+    );
+    assert_eq!(pending_map.read().unwrap().get(&acid).map(Vec::len), Some(2));
+
+    // 3. execute_pending_cycle_actions: unnotified CycleWeaponDamage emits AttackHit + AttackedBy,
+    //    while notified == true or applied_dmg == 0.0 skips duplicate notifications
+    let sys_id = 30_000_142_u32;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    for (sid, cid) in [(501_u64, acid), (502_u64, vcid)] {
+        let uid = ctx
+            .db
+            .with_snapshot(|s| s.characters.get(&cid).map(|c| c.user_id).unwrap_or(sid));
+        let _ = ctx
+            .db
+            .acquire_online_lock(uid, sid, Some(cid), false, ctx.now_unix());
+    }
+    let _ = ctx.drain_notifications_for_char(acid);
+    let _ = ctx.drain_notifications_for_char(vcid);
+    sys_handle
+        .test_with_actor_state_mut_async(move |st| {
+            st.pending_cycle_actions.push(PendingCycleAction::CycleWeaponDamage {
+                attacker_char_id: Some(acid),
+                attacker_ship_id: 200_100,
+                attacker_ship_type_id: 587,
+                target_id: 200_200,
+                target_char_id: Some(vcid),
+                module_type_id: 3640,
+                applied_dmg: 40.0,
+                notified: false,
+            });
+            st.pending_cycle_actions.push(PendingCycleAction::CycleWeaponDamage {
+                attacker_char_id: Some(acid),
+                attacker_ship_id: 200_100,
+                attacker_ship_type_id: 587,
+                target_id: 200_200,
+                target_char_id: Some(vcid),
+                module_type_id: 3640,
+                applied_dmg: 40.0,
+                notified: true,
+            });
+            st.pending_cycle_actions.push(PendingCycleAction::CycleWeaponDamage {
+                attacker_char_id: Some(acid),
+                attacker_ship_id: 200_100,
+                attacker_ship_type_id: 587,
+                target_id: 200_200,
+                target_char_id: Some(vcid),
+                module_type_id: 3640,
+                applied_dmg: 0.0,
+                notified: false,
+            });
+        })
+        .await;
+    execute_pending_cycle_actions(&ctx, sys_id).await;
+    let a_notifs = ctx.drain_notifications_for_char(acid);
+    let v_notifs = ctx.drain_notifications_for_char(vcid);
+    assert_eq!(
+        a_notifs.iter().filter(|n| n.event == "OnDamageMessage").count(),
+        1
+    );
+    assert_eq!(
+        v_notifs.iter().filter(|n| n.event == "OnDamageMessage").count(),
+        1
+    );
+}
+
+
 
 
 

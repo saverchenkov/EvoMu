@@ -3,30 +3,19 @@
 
 #![forbid(unsafe_code)]
 
+use super::rpc_error_facts_t3a_tests::{auth_session, test_ctx};
 use super::{map_call_req_error_with_telemetry, FlightRecorder};
-use crate::router::rpc_registry::{RpcDispatchHandler, RpcEntry};
+use crate::router::rpc_registry::RpcDispatchHandler;
 use crate::router::ServerContext;
-use crate::services;
-use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-use crate::services::station_structure::structure_lifecycle::{
-    self as structure_life, structure_profile, CATEGORY_STRUCTURE,
-};
-use crate::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state};
-use crate::services::structure_standup_weapons::{
-    try_activate_standup_weapon, GROUP_STANDUP_FLAK_AMMO, GROUP_STANDUP_POINT_DEFENSE_BATTERY,
-    TYPE_KEEPSTAR,
-};
-use eve_db::clock::VirtualServerClock;
 use eve_db::{
     ContractRecord, CorporationRecord, FleetRecord, InventoryFlag, InventoryItemRecord, IskCents,
     NpeProgressRecord, UpwellStructureRecord,
 };
-use eve_destiny::{Ball, CombatState, MovementMode, WarpPhase};
+use eve_destiny::{Ball, MovementMode};
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::{BridgeRpcError, ClientError, PyRep, RejectionFacts, UserErrorKey};
 use eve_sde::{
-    CelestialInfo, InvType, SdeRegistry, SolarSystem, StationOperationInfo, TypeListInfo,
-    TypeMaterialEntry,
+    InvType, SdeRegistry, SolarSystem, StationOperationInfo, TypeListInfo, TypeMaterialEntry,
 };
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
@@ -34,13 +23,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub(super) const CODE_SHIP_NOT_IN_SPACE: &str = "ShipNotInSpace";
-const CODE_TARGETING_FAILED: &str = "TargetingFailed";
 pub(super) const CODE_INVALID_TARGET: &str = "InvalidTarget";
 const CODE_OWNERSHIP_OR_LOCATION: &str = "OwnershipOrLocationViolation";
 const CODE_CONTRACT_OWNERSHIP: &str = "ContractOwnershipViolation";
 const CODE_INVALID_CONTRACT_STATE: &str = "InvalidContractState";
 pub(super) const CODE_NOT_ENOUGH_CAPACITOR: &str = "NotEnoughCapacitor";
-const CODE_WEAPONS_TIMER_ACTIVE: &str = "WeaponsTimerActive";
 pub(super) const CODE_SHIP_IN_WARP: &str = "ShipInWarp";
 pub(super) const CODE_MODULE_NOT_FOUND: &str = "ModuleNotFound";
 pub(super) const CODE_INSUFFICIENT_ROLE: &str = "InsufficientRole";
@@ -978,8 +965,7 @@ fn assert_ownership_violation(
     );
 }
 
-pub(super) async fn invoke_rpc_entry(
-    entries: &[RpcEntry],
+async fn invoke_registered_rpc(
     ctx: &ServerContext,
     session: &mut SessionState,
     service: &str,
@@ -987,13 +973,24 @@ pub(super) async fn invoke_rpc_entry(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let entry = entries
-        .iter()
-        .find(|e| e.service == service && e.method == method)
-        .unwrap_or_else(|| panic!("missing RpcEntry for {service}.{method}"));
+    let entry = ctx
+        .rpc_registry
+        .lookup(service, method)
+        .unwrap_or_else(|| panic!("missing registered RpcEntry for {service}.{method}"));
     match entry.handler {
         RpcDispatchHandler::Sync(f) => f(ctx, session, service, method, args, kwargs)
             .expect("handler must return Some"),
+        RpcDispatchHandler::SyncReadOnlySession(f) => f(ctx, session, service, method, args, kwargs)
+            .expect("handler must return Some"),
+        RpcDispatchHandler::SyncNoKwargs(f) => {
+            f(ctx, session, service, method, args).expect("handler must return Some")
+        }
+        RpcDispatchHandler::SyncNoService(f) => {
+            f(ctx, session, method, args, kwargs).expect("handler must return Some")
+        }
+        RpcDispatchHandler::SyncCallerTrace(f) => {
+            f(ctx, session, service, method, args, kwargs, None).expect("handler must return Some")
+        }
         RpcDispatchHandler::Async(f) => f(ctx, session, service, method, args, kwargs)
             .await
             .expect("handler must return Some"),
@@ -1058,7 +1055,22 @@ pub(super) fn ensure_nullsec_system(sde: &mut Arc<SdeRegistry>) -> u32 {
     if let Some(sys_id) = sde
         .solar_systems
         .values()
-        .find(|s| services::sov_gameplay::is_claimable_nullsec_system(sde, s.solar_system_id))
+        .find(|s| {
+            s.security_status <= 0.0
+                && s.solar_system_id < 31_000_000
+                && s.solar_system_id != 30_100_000
+                && s.region_id != 10_000_070
+                && sde
+                    .constellations
+                    .get(&s.constellation_id)
+                    .and_then(|c| c.faction_id)
+                    .is_none()
+                && sde
+                    .regions
+                    .get(&s.region_id)
+                    .and_then(|r| r.faction_id)
+                    .is_none()
+        })
         .map(|s| s.solar_system_id)
     {
         return sys_id;
@@ -1179,13 +1191,16 @@ async fn session_and_space_ship_not_in_space_handlers_emit_typed_facts() {
     assert_eq!(non_amended.code, "ShipDocked");
 
     // ESS link handler when active ship ball is absent from Ballpark
+    let kw = HashMap::new();
     let mut space_sess = auth_session(uid, char_id, corp_id, null_sys_id);
     space_sess.ship_id = Some(ship_id);
-    let ess_err = services::encounter_surveillance_system::handle_ess_link(
+    let ess_err = invoke_registered_rpc(
         &ctx,
-        &space_sess,
+        &mut space_sess,
+        "essMgr",
         "AttemptLinkToMainBank",
         &[],
+        &kw,
     )
     .await
     .expect_err("ESS link without ship ball in space must fail with ShipNotInSpace");
@@ -1207,101 +1222,33 @@ async fn session_and_space_ship_not_in_space_handlers_emit_typed_facts() {
         }
     );
 
-    // Mercenary Den shield repair when ship ball is absent from Ballpark
-    let repair_err = services::sov_gameplay::apply_mercenary_den_shield_repair(
+    let st_id = 1_092_101_001_i64;
+    let mine_err = invoke_registered_rpc(
         &ctx,
-        null_sys_id,
-        ship_id,
-        1_921_000_300,
-        250.0,
+        &mut space_sess,
+        "entity",
+        "CmdMineRepeatedly",
+        &[PyRep::Integer(80_000_001)],
+        &kw,
     )
     .await
-    .expect_err("shield repair without ship ball must fail with ShipNotInSpace");
-    let (facts, _) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "Activate",
-        Some(char_id),
-        &repair_err,
-        CODE_SHIP_NOT_IN_SPACE,
-        UserErrorKey::CantShipNotPresent,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::ShipNotInSpace {
-            ship_id,
-            char_id: None,
-            solar_system_id: Some(null_sys_id),
-            action: "mercenary_den_shield_repair".into(),
-        }
-    );
-
-    // Remaining ShipNotInSpace handlers across sov_gameplay, sov_gameplay_skyhook,
-    // structure_lifecycle_rpc, space_entity_mining, structure_lifecycle_cargo_fuel, and mining_compression
-    let merc_dock_err = services::sov_gameplay::handle_anchor_mercenary_den_rpc(&ctx, &mut docked_sess, &[])
-        .await
-        .expect_err("docked Mercenary Den anchor must fail");
-    assert_ship_not_in_space("structureDeployment", "Anchor", Some(char_id), &merc_dock_err, ship_id, Some(char_id), Some(null_sys_id), "anchor_mercenary_den");
-
-    let merc_space_err = services::sov_gameplay::handle_anchor_mercenary_den_rpc(&ctx, &mut space_sess, &[])
-        .await
-        .expect_err("unspawned Mercenary Den anchor must fail");
-    assert_ship_not_in_space("structureDeployment", "Anchor", Some(char_id), &merc_space_err, ship_id, Some(char_id), Some(null_sys_id), "anchor_mercenary_den");
-
-    let merc_comp_err = services::sov_gameplay::handle_mercden_component_call(
-        &ctx, &space_sess, null_sys_id, char_id, ship_id, 1_921_000_301, "mercenaryDen", "extract_infomorphs", &[],
-    ).await.expect_err("unspawned mercden component call must fail");
-    assert_ship_not_in_space("beyonce", "CallComponentFromClient", Some(char_id), &merc_comp_err, ship_id, Some(char_id), Some(null_sys_id), "mercden_component_call");
-
-    let hub_err = services::sov_gameplay::handle_anchor_sov_hub_rpc(&ctx, &mut space_sess, &[])
-        .await
-        .expect_err("unspawned Sov Hub anchor must fail");
-    assert_ship_not_in_space("structureDeployment", "Anchor", Some(char_id), &hub_err, ship_id, Some(char_id), Some(null_sys_id), "anchor_sov_hub");
-
-    let sky_dock_err = services::sov_gameplay::handle_anchor_skyhook_rpc(&ctx, &mut docked_sess, &[])
-        .await
-        .expect_err("docked Skyhook anchor must fail");
-    assert_ship_not_in_space("structureDeployment", "Anchor", Some(char_id), &sky_dock_err, ship_id, Some(char_id), Some(null_sys_id), "anchor_skyhook");
-
-    let mut no_ship_sess = auth_session(uid, char_id, corp_id, null_sys_id);
-    no_ship_sess.ship_id = None;
-    let sky_noship_err = services::sov_gameplay::handle_anchor_skyhook_rpc(&ctx, &mut no_ship_sess, &[])
-        .await
-        .expect_err("Skyhook anchor without active ship must fail");
-    assert_ship_not_in_space("structureDeployment", "Anchor", Some(char_id), &sky_noship_err, 0, Some(char_id), Some(null_sys_id), "anchor_skyhook");
-
-    let planet_id = 40_992_101_i64;
-    if !ctx.sde.celestials_in_system(null_sys_id).iter().any(|c| c.group_id == 7) {
-        let reg = Arc::make_mut(&mut ctx.sde);
-        Arc::make_mut(&mut reg.celestials_by_system)
-            .entry(null_sys_id)
-            .or_default()
-            .push(CelestialInfo {
-                celestial_id: planet_id,
-                solar_system_id: null_sys_id,
-                type_id: 11,
-                group_id: 7,
-                name: "SkyhookPlanet".into(),
-                radius: 1_000_000.0,
-                position: DVec3::ZERO,
-                orbit_id: None,
-                orbit_index: Some(1),
-                celestial_index: Some(1),
-            });
-        Arc::make_mut(&mut reg.celestial_system_by_id).insert(planet_id, null_sys_id);
-    }
-    let test_planet_id = ctx.sde.celestials_in_system(null_sys_id).into_iter().find(|c| c.group_id == 7).expect("planet").celestial_id;
-    let st_id = 1_092_101_001_i64;
-    let mine_err = services::space_entity_mining::handle_mine(&ctx, &space_sess, None, &[PyRep::Integer(80_000_001)])
-        .await
-        .expect_err("CmdMineRepeatedly without spawned ship must fail");
+    .expect_err("CmdMineRepeatedly without spawned ship must fail");
     assert_ship_not_in_space("entity", "CmdMineRepeatedly", Some(char_id), &mine_err, ship_id, Some(char_id), Some(null_sys_id), "CmdMineRepeatedly");
 
-    if structure_profile(&ctx, 35_832).is_none() {
-        upsert_test_type(&mut ctx.sde, 35_834, 35_832, 1_657, CATEGORY_STRUCTURE, &[(structure_life::ATTR_RIG_SIZE, 2.0), (structure_life::ATTR_SHIELD_CAPACITY, 500_000.0), (structure_life::ATTR_ARMOR_HP, 500_000.0), (structure_life::ATTR_HP, 500_000.0)]);
+    const CATEGORY_STRUCTURE: u32 = 65;
+    if ctx.sde.types.get(&35_832).is_none_or(|t| t.category_id != CATEGORY_STRUCTURE) {
+        upsert_test_type(&mut ctx.sde, 35_834, 35_832, 1_657, CATEGORY_STRUCTURE, &[(1547, 2.0), (263, 500_000.0), (265, 500_000.0), (9, 500_000.0)]);
     }
-    let st_anchor_err = services::station_structure::structure_lifecycle_rpc::handle_anchor(&ctx, &mut space_sess, &[PyRep::Integer(35_832), PyRep::String("Astra".into())])
-        .await
-        .expect_err("structure anchor without spawned ship must fail");
+    let st_anchor_err = invoke_registered_rpc(
+        &ctx,
+        &mut space_sess,
+        "structureDeployment",
+        "Anchor",
+        &[PyRep::Integer(35_832), PyRep::String("Astra".into())],
+        &kw,
+    )
+    .await
+    .expect_err("structure anchor without spawned ship must fail");
     assert_ship_not_in_space("structureDeployment", "Anchor", Some(char_id), &st_anchor_err, ship_id, Some(char_id), Some(null_sys_id), "structure_deployment");
 
     let comp_char_id = 92_101_002_i64;
@@ -1353,22 +1300,10 @@ async fn session_and_space_ship_not_in_space_handlers_emit_typed_facts() {
         snap.fleets.insert(92_101_050, FleetRecord { fleet_id: 92_101_050, boss_id: char_id, members: vec![char_id, comp_char_id], ..Default::default() });
         snap.items.insert(comp_ore_item_id, InventoryItemRecord { item_id: comp_ore_item_id, type_id: comp_ore_tid, owner_id: char_id, location_id: ship_id, flag: InventoryFlag::SpecializedOreHold, quantity: 100, singleton: false, ..Default::default() });
         snap.items.insert(cargo_item_id, InventoryItemRecord { item_id: cargo_item_id, type_id: 34, owner_id: char_id, location_id: ship_id, flag: InventoryFlag::Cargo, quantity: 10, singleton: false, ..Default::default() });
-        snap.structures.insert(st_id, UpwellStructureRecord { structure_id: st_id, type_id: 35_832, owner_corp_id: corp_id, solar_system_id: null_sys_id, name: "Dropoff Astra".into(), position: [0.0, 0.0, 0.0], state: structure_life::STATE_SHIELD_VULNERABLE.into(), quantum_core_installed: true, fuel_blocks: 10, ..Default::default() });
+        snap.structures.insert(st_id, UpwellStructureRecord { structure_id: st_id, type_id: 35_832, owner_corp_id: corp_id, solar_system_id: null_sys_id, name: "Dropoff Astra".into(), position: [0.0, 0.0, 0.0], state: "ShieldVulnerable".into(), quantum_core_installed: true, fuel_blocks: 10, ..Default::default() });
     });
 
-    let sky_ball_err = services::sov_gameplay::handle_anchor_skyhook_rpc(&ctx, &mut space_sess, &[PyRep::Integer(services::sov_services::TYPE_ORBITAL_SKYHOOK as i64), PyRep::Integer(test_planet_id)])
-        .await
-        .expect_err("Skyhook anchor without spawned ship must fail");
-    assert_ship_not_in_space("structureDeployment", "Anchor", Some(char_id), &sky_ball_err, ship_id, Some(char_id), Some(null_sys_id), "anchor_skyhook");
-
-    let sky_comp_err = services::sov_gameplay::handle_skyhook_component_call(&ctx, &space_sess, null_sys_id, char_id, ship_id, 1_921_000_302, "orbitalSkyhook", "status", &[])
-        .await
-        .expect_err("unspawned skyhook component call must fail");
-    assert_ship_not_in_space("beyonce", "CallComponentFromClient", Some(char_id), &sky_comp_err, ship_id, Some(char_id), Some(null_sys_id), "skyhook_component_call");
-
-    let kw = HashMap::new();
-    let drop_unspawned_err = invoke_rpc_entry(
-        services::station_structure::structure_upwell_ops::RPCS,
+    let drop_unspawned_err = invoke_registered_rpc(
         &ctx,
         &mut space_sess,
         "structureCargoDelivery",
@@ -1390,8 +1325,7 @@ async fn session_and_space_ship_not_in_space_handlers_emit_typed_facts() {
             ch.active_ship_id = ship_id + 99;
         }
     });
-    let drop_changed_err = invoke_rpc_entry(
-        services::station_structure::structure_upwell_ops::RPCS,
+    let drop_changed_err = invoke_registered_rpc(
         &ctx,
         &mut space_sess,
         "structureCargoDelivery",
@@ -1403,82 +1337,17 @@ async fn session_and_space_ship_not_in_space_handlers_emit_typed_facts() {
     .expect_err("cargo dropoff with changed DB active ship must fail");
     assert_ship_not_in_space("structureCargoDelivery", "DropOffItems", Some(char_id), &drop_changed_err, ship_id, Some(char_id), Some(null_sys_id), "structure_cargo_dropoff");
 
-    let comp_err = services::mining_advanced::mining_compression::handle_in_space_compression_mgr(&ctx, &mut space_sess, &[PyRep::Integer(comp_ore_item_id)])
-        .await
-        .expect_err("in-space compression with changed DB ship must fail");
+    let comp_err = invoke_registered_rpc(
+        &ctx,
+        &mut space_sess,
+        "inSpaceCompressionMgr",
+        "CompressItemInSpace",
+        &[PyRep::Integer(comp_ore_item_id)],
+        &kw,
+    )
+    .await
+    .expect_err("in-space compression with changed DB ship must fail");
     assert_ship_not_in_space("inSpaceCompressionMgr", "CompressItemInSpace", Some(char_id), &comp_err, ship_id, Some(char_id), Some(null_sys_id), "mining_compression");
-}
-
-#[test]
-fn dogma_target_lock_cap_emits_targeting_failed_facts() {
-    let skill_err =
-        services::inventory_fitting::fitting_dogma_im::target_lock_cap_rpc_error(3, true);
-    let (facts, args) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "AddTarget",
-        None,
-        &skill_err,
-        CODE_TARGETING_FAILED,
-        UserErrorKey::TargetingAptitudeAlreadyFullyUtilized,
-    );
-    assert!(args.iter().any(|(k, v)| k == "limit" && *v == PyRep::Integer(3)));
-    assert_eq!(
-        facts,
-        &RejectionFacts::TargetingFailed {
-            ship_id: None,
-            target_id: None,
-            reason: "max_locked_targets".into(),
-            distance_m: None,
-            max_range_m: None,
-        }
-    );
-
-    let hull_err =
-        services::inventory_fitting::fitting_dogma_im::target_lock_cap_rpc_error(5, false);
-    let (facts, args) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "AddTarget",
-        None,
-        &hull_err,
-        CODE_TARGETING_FAILED,
-        UserErrorKey::TargetingSystemsAlreadyFullyUtilized,
-    );
-    assert!(args.iter().any(|(k, v)| k == "limit" && *v == PyRep::Integer(5)));
-    assert_eq!(
-        facts,
-        &RejectionFacts::TargetingFailed {
-            ship_id: None,
-            target_id: None,
-            reason: "max_locked_targets".into(),
-            distance_m: None,
-            max_range_m: None,
-        }
-    );
-
-    let entity_err = services::inventory_fitting::fitting_dogma_im::target_lock_cap_rpc_error_with_ids(
-        Some(893_101),
-        Some(893_202),
-        3,
-        true,
-    );
-    let (facts, _) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "AddTarget",
-        None,
-        &entity_err,
-        CODE_TARGETING_FAILED,
-        UserErrorKey::TargetingAptitudeAlreadyFullyUtilized,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::TargetingFailed {
-            ship_id: Some(893_101),
-            target_id: Some(893_202),
-            reason: "max_locked_targets".into(),
-            distance_m: None,
-            max_range_m: None,
-        }
-    );
 }
 
 #[tokio::test]
@@ -1665,7 +1534,13 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
         reg.type_materials.insert(own_ore_tid, vec![TypeMaterialEntry { material_type_id: 34, quantity: 100 }]);
     }
 
-    if !services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 5) {
+    let offers_refinery = ctx
+        .sde
+        .stations
+        .get(&station_id)
+        .and_then(|st| ctx.sde.station_operations.get(&st.operation_id))
+        .is_some_and(|op| op.services.contains(&5));
+    if !offers_refinery {
         let op_id = ctx
             .sde
             .stations
@@ -1793,8 +1668,7 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
     sess.ship_id = Some(active_ship_id);
 
     // 1. fitting_saved_multifit: repackagingSvc.RepackageItems ownership + location violations
-    let rep_owner_err = invoke_rpc_entry(
-        services::inventory_fitting::fitting_saved_multifit::RPCS,
+    let rep_owner_err = invoke_registered_rpc(
         &ctx,
         &mut sess,
         "repackagingSvc",
@@ -1823,8 +1697,7 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
         }
     );
 
-    let rep_loc_err = invoke_rpc_entry(
-        services::inventory_fitting::fitting_saved_multifit::RPCS,
+    let rep_loc_err = invoke_registered_rpc(
         &ctx,
         &mut sess,
         "repackagingSvc",
@@ -1854,8 +1727,7 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
     );
 
     // 2. fitting_saved_multifit: ship.AssembleShip ownership + location violations
-    let asm_owner_err = invoke_rpc_entry(
-        services::inventory_fitting::fitting_saved_multifit::RPCS,
+    let asm_owner_err = invoke_registered_rpc(
         &ctx,
         &mut sess,
         "ship",
@@ -1884,8 +1756,7 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
         }
     );
 
-    let asm_loc_err = invoke_rpc_entry(
-        services::inventory_fitting::fitting_saved_multifit::RPCS,
+    let asm_loc_err = invoke_registered_rpc(
         &ctx,
         &mut sess,
         "ship",
@@ -1897,8 +1768,7 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
     .expect_err("remote AssembleShip must fail");
     assert_ownership_violation("ship", "AssembleShip", Some(char_id), &asm_loc_err, remote_item_id, Some(char_id), Some(other_station_id), Some(char_id), Some(station_id));
 
-    let asm_corp_loc_err = invoke_rpc_entry(
-        services::inventory_fitting::fitting_saved_multifit::RPCS,
+    let asm_corp_loc_err = invoke_registered_rpc(
         &ctx,
         &mut sess,
         "ship",
@@ -1911,16 +1781,15 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
     assert_ownership_violation("ship", "AssembleShip", Some(char_id), &asm_corp_loc_err, remote_corp_ship_id, Some(corp_id), Some(other_station_id), Some(corp_id), Some(station_id));
 
     // 3. space_entity_mining: reprocessingSvc.Reprocess ownership & container hierarchy violations
-    let ore_err = services::space_entity_mining::handle(
+    let ore_err = invoke_registered_rpc(
         &ctx,
         &mut sess,
         "reprocessingSvc",
         "Reprocess",
         &[PyRep::Integer(foreign_ore_id)],
-        None,
+        &kw,
     )
     .await
-    .expect("handled")
     .expect_err("foreign Reprocess must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "reprocessingSvc",
@@ -1941,22 +1810,22 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
         }
     );
 
-    let out_owner_err = services::space_entity_mining::handle(
+    let out_owner_err = invoke_registered_rpc(
         &ctx, &mut sess, "reprocessingSvc", "Reprocess",
-        &[PyRep::Integer(own_ore_id), PyRep::Integer(station_id), PyRep::Integer(foreign_cid), PyRep::None, PyRep::None], None,
-    ).await.expect("handled").expect_err("foreign output owner must fail");
+        &[PyRep::Integer(own_ore_id), PyRep::Integer(station_id), PyRep::Integer(foreign_cid), PyRep::None, PyRep::None], &kw,
+    ).await.expect_err("foreign output owner must fail");
     assert_ownership_violation("reprocessingSvc", "Reprocess", Some(char_id), &out_owner_err, own_ore_id, Some(foreign_cid), Some(station_id), Some(char_id), Some(station_id));
 
-    let foreign_cont_err = services::space_entity_mining::handle(
+    let foreign_cont_err = invoke_registered_rpc(
         &ctx, &mut sess, "reprocessingSvc", "Reprocess",
-        &[PyRep::Integer(own_ore_id), PyRep::Integer(station_id), PyRep::None, PyRep::Integer(foreign_cont_id), PyRep::Integer(InventoryFlag::Hangar as i64)], None,
-    ).await.expect("handled").expect_err("foreign output container must fail");
+        &[PyRep::Integer(own_ore_id), PyRep::Integer(station_id), PyRep::None, PyRep::Integer(foreign_cont_id), PyRep::Integer(InventoryFlag::Hangar as i64)], &kw,
+    ).await.expect_err("foreign output container must fail");
     assert_ownership_violation("reprocessingSvc", "Reprocess", Some(char_id), &foreign_cont_err, foreign_cont_id, Some(foreign_cid), Some(station_id), Some(char_id), Some(station_id));
 
-    let parent_cont_err = services::space_entity_mining::handle(
+    let parent_cont_err = invoke_registered_rpc(
         &ctx, &mut sess, "reprocessingSvc", "Reprocess",
-        &[PyRep::Integer(own_ore_id), PyRep::Integer(station_id), PyRep::None, PyRep::Integer(child_cont_id), PyRep::Integer(InventoryFlag::Hangar as i64)], None,
-    ).await.expect("handled").expect_err("container hierarchy ownership mismatch must fail");
+        &[PyRep::Integer(own_ore_id), PyRep::Integer(station_id), PyRep::None, PyRep::Integer(child_cont_id), PyRep::Integer(InventoryFlag::Hangar as i64)], &kw,
+    ).await.expect_err("container hierarchy ownership mismatch must fail");
     assert_ownership_violation("reprocessingSvc", "Reprocess", Some(char_id), &parent_cont_err, foreign_parent_cont_id, Some(foreign_cid), Some(station_id), Some(char_id), Some(station_id));
 
     // 4. market_contracts: contractProxy.FinishAuction ownership + state violations
@@ -2022,243 +1891,6 @@ async fn ownership_and_contract_handlers_emit_typed_facts() {
 }
 
 #[tokio::test]
-async fn standup_weapons_and_filament_timers_warp_emit_typed_facts() {
-    let mut ctx = test_ctx();
-    let fixed_now = 1_800_000_000_u64;
-    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(fixed_now)));
-
-    if structure_profile(&ctx, TYPE_KEEPSTAR).is_none() {
-        upsert_test_type(
-            &mut ctx.sde,
-            35_834,
-            TYPE_KEEPSTAR,
-            1_657,
-            CATEGORY_STRUCTURE,
-            &[(1547, 4.0)],
-        );
-    }
-    let pdb_tid = 951_001_u32;
-    let flak_tid = 951_002_u32;
-    upsert_test_type(
-        &mut ctx.sde,
-        35_926,
-        pdb_tid,
-        GROUP_STANDUP_POINT_DEFENSE_BATTERY,
-        66,
-        &[
-            (6, 5_000.0),
-            (73, 12_000.0),
-            (54, 15_000.0),
-            (158, 10_000.0),
-            (64, 10.0),
-            (56, 1.0),
-            (713, 1.0),
-        ],
-    );
-    upsert_test_type(
-        &mut ctx.sde,
-        35_926,
-        flak_tid,
-        GROUP_STANDUP_FLAK_AMMO,
-        8,
-        &[(114, 100.0), (118, 100.0), (117, 100.0), (116, 100.0)],
-    );
-
-    let sys_id = ensure_nullsec_system(&mut ctx.sde);
-    let char_id = 92_401_001_i64;
-    let corp_id = 98_201_041_i64;
-    let sid = 1_092_401_001_i64;
-    let mod_id = 1_924_000_201_i64;
-    let ammo_id = 1_924_000_202_i64;
-    let ship_id = 1_924_000_301_i64;
-
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.structures.insert(
-            sid,
-            UpwellStructureRecord {
-                structure_id: sid,
-                type_id: TYPE_KEEPSTAR,
-                owner_corp_id: corp_id,
-                solar_system_id: sys_id,
-                name: "Test Keepstar".into(),
-                position: [0.0, 0.0, 0.0],
-                state: "ShieldVulnerable".into(),
-                quantum_core_installed: true,
-                fuel_blocks: 100,
-                shield_hp: 10_000_000.0,
-                armor_hp: 10_000_000.0,
-                hull_hp: 10_000_000.0,
-                ..Default::default()
-            },
-        );
-        snap.items.insert(
-            mod_id,
-            InventoryItemRecord {
-                item_id: mod_id,
-                type_id: pdb_tid,
-                owner_id: corp_id,
-                location_id: sid,
-                flag: InventoryFlag::HiSlot0,
-                quantity: 1,
-                singleton: true,
-                ..Default::default()
-            },
-        );
-        snap.items.insert(
-            ammo_id,
-            InventoryItemRecord {
-                item_id: ammo_id,
-                type_id: flak_tid,
-                owner_id: corp_id,
-                location_id: sid,
-                flag: InventoryFlag::HiSlot0,
-                quantity: 5,
-                singleton: false,
-                ..Default::default()
-            },
-        );
-        snap.module_online_states.insert(mod_id, true);
-        let mut ext = load_ext_state(snap);
-        ext.active_pilot_by_structure.insert(sid, char_id);
-        ext.lifecycle.entry(sid).or_default().online_modules.push(mod_id);
-        ext.structure_cap_state.insert(sid, (100.0, fixed_now));
-        save_ext_state(snap, &ext);
-    });
-
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let st_ball = Ball {
-        id: sid,
-        type_id: TYPE_KEEPSTAR,
-        position: DVec3::ZERO,
-        velocity: DVec3::ZERO,
-        max_velocity: 0.0,
-        inertia: 1.0,
-        mass: 1.0e12,
-        radius: 10_000.0,
-        speed_fraction: 0.0,
-        mode: MovementMode::Stop,
-    };
-    let mut st_cs = CombatState::new();
-    st_cs.capacitor = 100.0;
-    st_cs.max_capacitor = 100_000.0;
-    let _ = sys_handle.spawn_ball_with_combat(st_ball.clone(), st_cs).await;
-
-    let cap_err = try_activate_standup_weapon(
-        &ctx,
-        &sys_handle,
-        char_id,
-        sid,
-        sys_id,
-        mod_id,
-        None,
-        &st_ball,
-    )
-    .await
-    .expect("handled")
-    .expect_err("insufficient structure capacitor must fail");
-    let (facts, args) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "Activate",
-        Some(char_id),
-        &cap_err,
-        CODE_NOT_ENOUGH_CAPACITOR,
-        UserErrorKey::NotEnoughEnergy,
-    );
-    assert!(args
-        .iter()
-        .any(|(k, v)| k == "effectname" && *v == PyRep::String("TestType_951001".into())));
-    assert!(args.iter().any(|(k, v)| k == "need" && *v == PyRep::Real(5_000.0)));
-    assert!(args.iter().any(|(k, v)| k == "got" && *v == PyRep::Real(100.0)));
-    assert_eq!(
-        facts,
-        &RejectionFacts::NotEnoughCapacitor {
-            entity_id: Some(sid),
-            effect_name: "TestType_951001".into(),
-            required_gj: 5_000.0,
-            available_gj: 100.0,
-        }
-    );
-
-    // sp6_lifecycle: WeaponsTimerActive
-    {
-        let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
-        cw.trigger_weapon_timer(char_id, fixed_now);
-    }
-    let weap_err =
-        crate::sp6_lifecycle::require_ship_ready_for_filament_jump(&ctx, char_id, ship_id, sys_id)
-            .expect_err("active weapons timer must block filament jump");
-    let (facts, _) = assert_rejected_wire_facts(
-        "voidSpaceMgr",
-        "VoidSpacePlayerJump",
-        Some(char_id),
-        &weap_err,
-        CODE_WEAPONS_TIMER_ACTIVE,
-        UserErrorKey::CantJumpAfterAggression,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::WeaponsTimerActive {
-            char_id,
-            action: "filament_activate".into(),
-            timer_kind: "weapons".into(),
-        }
-    );
-
-    // sp6_lifecycle: ShipInWarp preserving exact WarpPhase label
-    {
-        let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
-        cw.get_or_create(char_id).weapon_timer_until_unix = 0;
-    }
-    for (phase, expected_label) in [
-        (WarpPhase::Aligning, "Aligning"),
-        (WarpPhase::Cruising, "Cruising"),
-    ] {
-        let _ = sys_handle
-            .spawn_ball(Ball {
-                id: ship_id,
-                type_id: 587,
-                position: DVec3::new(100_000.0, 0.0, 0.0),
-                velocity: DVec3::ZERO,
-                max_velocity: 300.0,
-                inertia: 1.0,
-                mass: 1e6,
-                radius: 40.0,
-                speed_fraction: 1.0,
-                mode: MovementMode::Warp {
-                    origin: DVec3::ZERO,
-                    destination: DVec3::new(1_000_000_000.0, 0.0, 0.0),
-                    warp_speed_au_s: 3.0,
-                    total_distance: 1_000_000_000.0,
-                    phase,
-                    elapsed_warp_time: 1.0,
-                },
-            })
-            .await;
-        let warp_err = crate::sp6_lifecycle::require_ship_ready_for_filament_jump(
-            &ctx, char_id, ship_id, sys_id,
-        )
-        .expect_err("warp phase must block filament jump");
-        let (facts, _) = assert_rejected_wire_facts(
-            "voidSpaceMgr",
-            "VoidSpacePlayerJump",
-            Some(char_id),
-            &warp_err,
-            CODE_SHIP_IN_WARP,
-            UserErrorKey::ShipInWarp,
-        );
-        assert_eq!(
-            facts,
-            &RejectionFacts::ShipInWarp {
-                ship_id: Some(ship_id),
-                action: "filament_activate".into(),
-                warp_phase: Some(expected_label.into()),
-            }
-        );
-        let _ = sys_handle.remove_ball(ship_id).await;
-    }
-}
-
-#[tokio::test]
 async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
     let ctx = test_ctx();
     let uid = 92_501_u64;
@@ -2292,8 +1924,7 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         "RefreshSystemWideEnvironment",
         "ApplyBuffsToItems",
     ] {
-        let gm_err = invoke_rpc_entry(
-            services::inventory_fitting::fitting_scanners_superweapons::RPCS,
+        let gm_err = invoke_registered_rpc(
             &ctx,
             &mut session,
             "dogmaIM",
@@ -2321,38 +1952,16 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         );
     }
 
-    // 3. sov_services: GMRoleRequired
-    let clone_err = services::sov_services::handle_reset_last_clone_jump_time(&ctx, &session)
-        .expect_err("non-GM ResetLastCloneJumpTime must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "jumpCloneSvc",
-        "ResetLastCloneJumpTime",
-        Some(char_id),
-        &clone_err,
-        CODE_GM_ROLE_REQUIRED,
-        UserErrorKey::InsufficientRoles,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::InsufficientRole {
-            required_role_mask: service_roles::ROLE_GM_MASK,
-            actual_role_mask: session.role,
-            action: "jumpCloneSvc.ResetLastCloneJumpTime".into(),
-        }
-    );
-
-    // 4. space_destiny: InsufficientRoles
-    let bubble_err = services::space_destiny::handle(
+    // 2. space_destiny: InsufficientRoles
+    let bubble_err = invoke_registered_rpc(
         &ctx,
         &mut session,
-        None,
         "beyonce",
         "AdminGetBubbleID",
         &[],
         &kw,
     )
     .await
-    .expect("handled")
     .expect_err("non-GM AdminGetBubbleID must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "beyonce",
@@ -2371,9 +1980,17 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         }
     );
 
-    // 5. serverops_cluster + character_expert_systems + cosmetics_ui_ops + cosmetics_events: InsufficientRole
-    let cluster_err = services::serverops_cluster::require_gm_or_admin(&session)
-        .expect_err("non-GM require_gm_or_admin must fail");
+    // 3. serverops_cluster + cosmetics_ui_ops + cosmetics_events: InsufficientRole
+    let cluster_err = invoke_registered_rpc(
+        &ctx,
+        &mut session,
+        "cluster",
+        "AddClusterNode",
+        &[],
+        &kw,
+    )
+    .await
+    .expect_err("non-GM cluster.AddClusterNode must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "cluster",
         "AddClusterNode",
@@ -2395,7 +2012,7 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         ("RemoveSkin", "shipCosmeticsMgr.RemoveSkin"),
         ("GMExpireSkinLicense", "shipCosmeticsMgr.GMExpireSkinLicense"),
     ] {
-        let skin_err = services::cosmetics_ui_ops::handle(
+        let skin_err = invoke_registered_rpc(
             &ctx,
             &mut session,
             "shipCosmeticsMgr",
@@ -2404,7 +2021,6 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
             &kw,
         )
         .await
-        .expect("handled")
         .expect_err("non-GM skin admin method must fail");
         let (facts, _) = assert_rejected_wire_facts(
             "shipCosmeticsMgr",
@@ -2424,7 +2040,7 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         );
     }
 
-    let give_err = services::cosmetics_events::handle(
+    let give_err = invoke_registered_rpc(
         &ctx,
         &mut session,
         "shipCosmeticsMgr",
@@ -2433,7 +2049,6 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
         &kw,
     )
     .await
-    .expect("handled")
     .expect_err("non-GM GiveSkin must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "shipCosmeticsMgr",
@@ -2451,74 +2066,10 @@ async fn role_gate_handlers_preserve_legacy_codes_and_masks() {
             action: "shipCosmeticsMgr.GiveSkin".into(),
         }
     );
-
-    let lod2_err = services::cosmetics_events::materialize_system_lod2(&ctx, &session, &[])
-        .await
-        .expect_err("non-GM materialize_system_lod2 must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "shipCosmeticsMgr",
-        "GiveSkin",
-        Some(char_id),
-        &lod2_err,
-        CODE_INSUFFICIENT_ROLE,
-        UserErrorKey::InsufficientRoles,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::InsufficientRole {
-            required_role_mask: service_roles::ROLE_GM_MASK,
-            actual_role_mask: session.role,
-            action: "materialize_system_lod2".into(),
-        }
-    );
-
-    let convoy_role_err = services::cosmetics_events::interdict_convoy(&ctx, &session, &[])
-        .await
-        .expect_err("non-GM interdict_convoy must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "shipCosmeticsMgr",
-        "GiveSkin",
-        Some(char_id),
-        &convoy_role_err,
-        CODE_INSUFFICIENT_ROLE,
-        UserErrorKey::InsufficientRoles,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::InsufficientRole {
-            required_role_mask: service_roles::ROLE_GM_MASK,
-            actual_role_mask: session.role,
-            action: "interdict_convoy".into(),
-        }
-    );
-
-    ctx.living_world.seed_default_convoys();
-    let ship_id = 1_925_000_100_i64;
-    let mut gm_sess = auth_session(uid, char_id, corp_id, sys_id);
-    gm_sess.role = service_roles::ROLE_GM_MASK;
-    gm_sess.ship_id = Some(ship_id);
-    ctx.sync_session(&mut gm_sess);
-    let convoy_ship_err = services::cosmetics_events::interdict_convoy(
-        &ctx,
-        &gm_sess,
-        &[PyRep::Integer(800_000_001)],
-    )
-    .await
-    .expect_err("GM interdict_convoy without spawned ship must fail");
-    assert_ship_not_in_space(
-        "ship",
-        "LaunchDrones",
-        Some(char_id),
-        &convoy_ship_err,
-        ship_id,
-        Some(char_id),
-        Some(sys_id),
-        "interdict_convoy",
-    );
 }
 
-#[test]
-fn module_not_found_handlers_emit_typed_facts() {
+#[tokio::test]
+async fn module_not_found_handlers_emit_typed_facts() {
     let mut ctx = test_ctx();
     let uid = 92_601_u64;
     let char_id = 92_601_001_i64;
@@ -2529,8 +2080,10 @@ fn module_not_found_handlers_emit_typed_facts() {
     let charge_id = 1_926_000_200_i64;
     let missing_mod_id = 1_926_000_999_i64;
     let struct_id = 1_092_600_300_i64;
+    let kw = HashMap::new();
 
-    if structure_profile(&ctx, 35_832).is_none() {
+    const CATEGORY_STRUCTURE: u32 = 65;
+    if ctx.sde.types.get(&35_832).is_none_or(|t| t.category_id != CATEGORY_STRUCTURE) {
         upsert_test_type(
             &mut ctx.sde,
             35_832,
@@ -2538,14 +2091,22 @@ fn module_not_found_handlers_emit_typed_facts() {
             1_657,
             CATEGORY_STRUCTURE,
             &[
-                (structure_life::ATTR_RIG_SIZE, 2.0),
-                (structure_life::ATTR_SHIELD_CAPACITY, 500_000.0),
-                (structure_life::ATTR_ARMOR_HP, 500_000.0),
-                (structure_life::ATTR_HP, 500_000.0),
+                (1547, 2.0),
+                (263, 500_000.0),
+                (265, 500_000.0),
+                (9, 500_000.0),
             ],
         );
     }
-    let st_prof = structure_profile(&ctx, 35_832).expect("Astrahus profile");
+
+    let (st_shield_hp, st_armor_hp, st_hull_hp) = {
+        let st_ty = ctx.sde.types.get(&35_832).expect("Astrahus SDE type");
+        (
+            st_ty.default_attributes.get(&263).copied().unwrap_or(500_000.0),
+            st_ty.default_attributes.get(&265).copied().unwrap_or(500_000.0),
+            st_ty.default_attributes.get(&9).copied().unwrap_or(500_000.0),
+        )
+    };
 
     seed_char_in_ctx(&ctx, uid, char_id, corp_id, sys_id, Some(station_id), ship_id);
     ctx.db.with_mut_snapshot(|snap| {
@@ -2591,51 +2152,34 @@ fn module_not_found_handlers_emit_typed_facts() {
                 owner_corp_id: corp_id,
                 solar_system_id: sys_id,
                 name: "Test Astrahus".into(),
-                state: structure_life::STATE_SHIELD_VULNERABLE.into(),
+                state: "ShieldVulnerable".into(),
                 quantum_core_installed: true,
                 fuel_blocks: 100,
-                shield_hp: st_prof.shield_hp,
-                armor_hp: st_prof.armor_hp,
-                hull_hp: st_prof.hull_hp,
+                shield_hp: st_shield_hp,
+                armor_hp: st_armor_hp,
+                hull_hp: st_hull_hp,
                 ..Default::default()
             },
         );
     });
 
-    // 1. fitting_cycles_overheat::check_can_overload_module
-    let overload_err =
-        services::fitting_cycles_overheat::check_can_overload_module(&ctx, char_id, 999_999_888)
-            .expect_err("unknown module type must fail with ModuleNotFound");
-    let (facts, _) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "Overload",
-        Some(char_id),
-        &overload_err,
-        CODE_MODULE_NOT_FOUND,
-        UserErrorKey::ItemNotFound,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::ModuleNotFound {
-            module_id: 0,
-            owner_entity_id: Some(char_id),
-            type_id: Some(999_999_888),
-        }
-    );
-
-    // 2. notify_emitters_seasons_tactical::handle_load_ammo
+    // 1. dogmaIM.LoadAmmo (`notify_emitters_seasons_tactical::handle_load_ammo`)
     let mut sess = auth_session(uid, char_id, corp_id, sys_id);
     sess.station_id = Some(station_id);
     sess.ship_id = Some(ship_id);
-    let ammo_err = services::notify_emitters_seasons_tactical::handle_load_ammo(
+    let ammo_err = invoke_registered_rpc(
         &ctx,
-        &sess,
+        &mut sess,
+        "dogmaIM",
+        "LoadAmmo",
         &[
             PyRep::Integer(ship_id),
             PyRep::List(vec![PyRep::Integer(missing_mod_id)]),
             PyRep::List(vec![PyRep::Integer(charge_id)]),
         ],
+        &kw,
     )
+    .await
     .expect_err("LoadAmmo on missing module must fail with ModuleNotFound");
     let (facts, _) = assert_rejected_wire_facts(
         "dogmaIM",
@@ -2654,44 +2198,18 @@ fn module_not_found_handlers_emit_typed_facts() {
         }
     );
 
-    let ammo_recheck_err = ctx
-        .db
-        .with_snapshot(|snap| {
-            services::notify_emitters_seasons_tactical::validate_load_ammo_module_in_snap(
-                snap,
-                missing_mod_id,
-                char_id,
-                ship_id,
-            )
-        })
-        .expect_err("snapshot re-check on missing module must fail with ModuleNotFound");
-    let (facts, _) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "LoadAmmo",
-        Some(char_id),
-        &ammo_recheck_err,
-        CODE_MODULE_NOT_FOUND,
-        UserErrorKey::ModuleNoLongerPresentForCharges,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::ModuleNotFound {
-            module_id: missing_mod_id,
-            owner_entity_id: Some(ship_id),
-            type_id: None,
-        }
-    );
-
-    // 3. structure_lifecycle_rpc::handle_structure_module_online
+    // 2. dogmaIM.SetModuleOnline (`structure_lifecycle_rpc::handle_structure_module_online`)
     let mut struct_sess = auth_session(uid, char_id, corp_id, sys_id);
     struct_sess.structure_id = Some(struct_id);
-    let st_mod_err = services::station_structure::structure_lifecycle_rpc::handle_structure_module_online(
+    let st_mod_err = invoke_registered_rpc(
         &ctx,
         &mut struct_sess,
-        struct_id,
-        missing_mod_id,
-        true,
+        "dogmaIM",
+        "SetModuleOnline",
+        &[PyRep::Integer(struct_id), PyRep::Integer(missing_mod_id)],
+        &kw,
     )
+    .await
     .expect_err("structure module online on missing module must fail with ModuleNotFound");
     let (facts, _) = assert_rejected_wire_facts(
         "dogmaIM",

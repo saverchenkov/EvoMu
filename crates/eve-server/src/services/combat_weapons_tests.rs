@@ -4920,4 +4920,243 @@ async fn overload_ignores_args1_effect_id_and_preheats_safely_while_tethered_or_
     assert_eq!(targeted_err.code, "CantActivateWhileTethered");
 }
 
+#[tokio::test]
+async fn standup_weapons_not_enough_capacitor_emits_typed_facts() {
+    use crate::services::account_services::account_services_tests::test_ctx;
+    use crate::services::sov_gameplay::is_claimable_nullsec_system;
+    use crate::services::station_structure::structure_lifecycle::{
+        structure_profile, CATEGORY_STRUCTURE,
+    };
+    use crate::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state};
+    use crate::services::structure_standup_weapons::{
+        try_activate_standup_weapon, GROUP_STANDUP_FLAK_AMMO,
+        GROUP_STANDUP_POINT_DEFENSE_BATTERY, TYPE_KEEPSTAR,
+    };
+    use eve_db::clock::VirtualServerClock;
+    use eve_db::{InventoryItemRecord, UpwellStructureRecord};
+    use eve_proto::{ClientError, RejectionFacts, UserErrorKey};
+    use eve_sde::{InvType, SolarSystem};
+    use std::sync::Arc;
+
+    let mut ctx = test_ctx();
+    let fixed_now = 1_800_000_000_u64;
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(fixed_now)));
+
+    let upsert_type = |sde: &mut Arc<eve_sde::SdeRegistry>,
+                       base_tid: u32,
+                       new_tid: u32,
+                       group_id: u32,
+                       category_id: u32,
+                       attrs: &[(u16, f64)]| {
+        let reg = Arc::make_mut(sde);
+        let mut rec: InvType = reg
+            .types
+            .get(&base_tid)
+            .or_else(|| reg.types.values().next())
+            .cloned()
+            .expect("base SDE type");
+        rec.type_id = new_tid;
+        rec.group_id = group_id;
+        rec.category_id = category_id;
+        rec.name = format!("TestType_{new_tid}");
+        rec.radius = 5_000.0;
+        rec.mass = 1.0e11;
+        rec.default_attributes.clear();
+        for &(k, v) in attrs {
+            rec.default_attributes.insert(k, v);
+        }
+        reg.types.insert(new_tid, rec);
+    };
+
+    if structure_profile(&ctx, TYPE_KEEPSTAR).is_none() {
+        upsert_type(
+            &mut ctx.sde,
+            35_834,
+            TYPE_KEEPSTAR,
+            1_657,
+            CATEGORY_STRUCTURE,
+            &[(1547, 4.0)],
+        );
+    }
+    let pdb_tid = 951_001_u32;
+    let flak_tid = 951_002_u32;
+    upsert_type(
+        &mut ctx.sde,
+        35_926,
+        pdb_tid,
+        GROUP_STANDUP_POINT_DEFENSE_BATTERY,
+        66,
+        &[
+            (6, 5_000.0),
+            (73, 12_000.0),
+            (54, 15_000.0),
+            (158, 10_000.0),
+            (64, 10.0),
+            (56, 1.0),
+            (713, 1.0),
+        ],
+    );
+    upsert_type(
+        &mut ctx.sde,
+        35_926,
+        flak_tid,
+        GROUP_STANDUP_FLAK_AMMO,
+        8,
+        &[(114, 100.0), (118, 100.0), (117, 100.0), (116, 100.0)],
+    );
+
+    let sys_id = if let Some(s) = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| is_claimable_nullsec_system(&ctx.sde, s.solar_system_id))
+        .map(|s| s.solar_system_id)
+    {
+        s
+    } else {
+        let s = 30_092_101_u32;
+        Arc::make_mut(&mut ctx.sde).solar_systems.insert(
+            s,
+            SolarSystem {
+                solar_system_id: s,
+                constellation_id: 20_992_101,
+                region_id: 10_992_101,
+                name: "NullsecTest".into(),
+                security_status: -0.5,
+                radius: 1e12,
+                galactic_pos_ly: [0.0; 3],
+                planet_ids: vec![],
+                stations: vec![],
+                wormhole_class_id: None,
+            },
+        );
+        s
+    };
+    let char_id = 92_401_001_i64;
+    let corp_id = 98_201_041_i64;
+    let sid = 1_092_401_001_i64;
+    let mod_id = 1_924_000_201_i64;
+    let ammo_id = 1_924_000_202_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            sid,
+            UpwellStructureRecord {
+                structure_id: sid,
+                type_id: TYPE_KEEPSTAR,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Test Keepstar".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 100,
+                shield_hp: 10_000_000.0,
+                armor_hp: 10_000_000.0,
+                hull_hp: 10_000_000.0,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mod_id,
+            InventoryItemRecord {
+                item_id: mod_id,
+                type_id: pdb_tid,
+                owner_id: corp_id,
+                location_id: sid,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            ammo_id,
+            InventoryItemRecord {
+                item_id: ammo_id,
+                type_id: flak_tid,
+                owner_id: corp_id,
+                location_id: sid,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 5,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(mod_id, true);
+        let mut ext = load_ext_state(snap);
+        ext.active_pilot_by_structure.insert(sid, char_id);
+        ext.lifecycle.entry(sid).or_default().online_modules.push(mod_id);
+        ext.structure_cap_state.insert(sid, (100.0, fixed_now));
+        save_ext_state(snap, &ext);
+    });
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let st_ball = Ball {
+        id: sid,
+        type_id: TYPE_KEEPSTAR,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 1.0e12,
+        radius: 10_000.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let mut st_cs = CombatState::new();
+    st_cs.capacitor = 100.0;
+    st_cs.max_capacitor = 100_000.0;
+    let _ = sys_handle.spawn_ball_with_combat(st_ball.clone(), st_cs).await;
+
+    let cap_err = try_activate_standup_weapon(
+        &ctx,
+        &sys_handle,
+        char_id,
+        sid,
+        sys_id,
+        mod_id,
+        None,
+        &st_ball,
+    )
+    .await
+    .expect("handled")
+    .expect_err("insufficient structure capacitor must fail");
+    assert_eq!(cap_err.code, "NotEnoughCapacitor");
+    let mapping = cap_err.to_client_error_mapped("dogmaIM", "Activate");
+    assert!(!mapping.used_unmapped_custom_info_fallback);
+    let fr = crate::flight_recorder::FlightRecorder::new();
+    let (wire_err, used_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+        &fr,
+        Some(char_id),
+        "dogmaIM",
+        "Activate",
+        &cap_err,
+    );
+    assert!(!used_fb);
+    assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+    assert_eq!(wire_err, mapping.client_error);
+    let ClientError::Rejected { key, args, .. } = mapping.client_error else {
+        panic!("expected ClientError::Rejected(NotEnoughEnergy)");
+    };
+    assert_eq!(key, UserErrorKey::NotEnoughEnergy);
+    assert!(args
+        .iter()
+        .any(|(k, v)| k == "effectname" && *v == PyRep::String("TestType_951001".into())));
+    assert!(args.iter().any(|(k, v)| k == "need" && *v == PyRep::Real(5_000.0)));
+    assert!(args.iter().any(|(k, v)| k == "got" && *v == PyRep::Real(100.0)));
+    assert_eq!(
+        cap_err
+            .rejection_facts()
+            .expect("migrated error must carry RejectionFacts"),
+        &RejectionFacts::NotEnoughCapacitor {
+            entity_id: Some(sid),
+            effect_name: "TestType_951001".into(),
+            required_gj: 5_000.0,
+            available_gj: 100.0,
+        }
+    );
+}
+
+
 
