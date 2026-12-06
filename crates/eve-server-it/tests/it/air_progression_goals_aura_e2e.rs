@@ -192,7 +192,7 @@ async fn achievements_sde_rewards_showcase_and_admin_progression() {
     let db_path = std::env::temp_dir().join(format!("evomu_shard4_ach_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("sqlite open"));
-    let ctx = ServerContext::with_repository(Arc::clone(&db));
+    let ctx = ServerContext::with_repository(Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_200_001i64;
@@ -281,7 +281,7 @@ async fn achievements_sde_rewards_showcase_and_admin_progression() {
 // parity: quasar:eveProto/generated/eve_public/campaign/trigger/eventmatch/definition/api/requests_pb2.pyj
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn air_career_program_and_campaign_definitions_sde() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_200_011i64;
@@ -362,7 +362,7 @@ async fn air_career_program_and_campaign_definitions_sde() {
 // parity: quasar:eveProto/generated/eve_public/ai/assistant/chat/api/requests_pb2.pyj
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daily_goals_evermark_redemption_and_ai_assistant() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_200_021i64;
@@ -428,7 +428,7 @@ async fn daily_goals_evermark_redemption_and_ai_assistant() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn achievements_cat5_and_live_daily_damage_ships_capsuleer_vs_npc() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     let atk_cid = 2_115_200_101i64;
@@ -753,7 +753,7 @@ async fn achievements_cat5_and_live_daily_damage_ships_capsuleer_vs_npc() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn career_program_live_rpc_duels_social_fw_and_market() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let c1 = 2_115_200_201i64;
@@ -969,7 +969,7 @@ async fn career_program_live_rpc_duels_social_fw_and_market() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn career_program_warp_arrival_dedup_and_corp_fw_enlist_e2e() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let killer_cid = 2_115_200_301i64;
@@ -1281,7 +1281,7 @@ async fn career_program_warp_arrival_dedup_and_corp_fw_enlist_e2e() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quasar_local_chat_broadcast_career_progress_e2e() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let chat_cid = 2_115_200_401_i64;
@@ -1391,7 +1391,7 @@ async fn quasar_local_chat_broadcast_career_progress_e2e() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn salvage_live_rpc_dogma_and_cmd_salvage_career_e2e() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let salv_cid = 2_115_200_501_i64;
@@ -1590,7 +1590,7 @@ async fn salvage_live_rpc_dogma_and_cmd_salvage_career_e2e() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duel_spam_and_active_limited_engagement_guards_e2e() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let d1 = 2_115_200_601_i64;

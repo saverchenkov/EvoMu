@@ -45,7 +45,7 @@ pub use lifecycle::{
     SystemWakeReason,
 };
 mod lifecycle_sm;
-pub(crate) mod actor_state_types;
+pub mod actor_state_types;
 pub(crate) mod deployables_actor_ops;
 pub(crate) mod npc_actor_combat_ops;
 pub(crate) mod npc_tactical_state_types;
@@ -582,6 +582,10 @@ pub struct SystemRegistry {
     pub(crate) discarded_stale_completions: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pub(crate) lifecycle_test_hooks: lifecycle_sm::LifecycleTestHooks,
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) pre_undock_dispatch_hooks: std::sync::Mutex<
+        HashMap<(i64, bool), crate::macho_listener::PreUndockDispatchHook>,
+    >,
     /// Per-solar-system environment effect overrides owned by this `SystemRegistry` (`#1583` Track 2).
     pub system_wide_effects: RankedRwLock<view::SystemWideEffectsState, RANK_LEAF>,
     pub(crate) drone_rt_state: drones::RegistryDroneRuntimeState,
@@ -1081,9 +1085,9 @@ struct ActorCmdExecEnv<'a> {
     actor_rt_handle_actor: &'a tokio::runtime::Handle,
     ball_spawn_tokens: &'a mut HashMap<BallId, u64>,
     last_active_totals: &'a mut HashMap<BallId, (Option<i32>, Option<i32>)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     panic_next_command_actor: &'a Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     panic_on_command_countdown_actor: &'a Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     panic_after_destruction_actor: &'a Arc<std::sync::atomic::AtomicBool>,
@@ -1941,7 +1945,7 @@ fn execute_one_actor_command(
     let mut deferred_replies: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
     let mut deferred_db_replies: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
     let cmd_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         let countdown_hit = {
             let rem = env
                 .panic_on_command_countdown_actor
@@ -1952,12 +1956,12 @@ fn execute_one_actor_command(
             }
             rem == 1
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         let should_panic = env
             .panic_next_command_actor
             .swap(false, std::sync::atomic::Ordering::SeqCst)
             || countdown_hit;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         if should_panic {
             panic!("injected SystemActor command panic for #841 supervision test");
         }
@@ -2896,6 +2900,8 @@ impl SystemRegistry {
             discarded_stale_completions: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             lifecycle_test_hooks: Default::default(),
+            #[cfg(any(test, feature = "testkit"))]
+            pre_undock_dispatch_hooks: std::sync::Mutex::new(HashMap::new()),
             system_wide_effects: RankedRwLock::new(view::SystemWideEffectsState::default()),
             drone_rt_state: drones::RegistryDroneRuntimeState::default(),
             cold_npc_runtime: Arc::new(RankedRwLock::new(ColdProbeStore::default())),
@@ -2919,7 +2925,7 @@ impl SystemRegistry {
         created
     }
 
-    pub(crate) fn runtime_handle(&self) -> Option<tokio::runtime::Handle> { self.runtime_handle.read().ok().and_then(|g| g.clone()) }
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> { self.runtime_handle.read().ok().and_then(|g| g.clone()) }
 
     pub(crate) fn sde(&self) -> Option<&Arc<SdeRegistry>> {
         self.sde.as_ref()
@@ -5629,15 +5635,15 @@ impl SystemRegistry {
         let explicit_update_state_guards_actor = Arc::clone(&self.explicit_update_state_guards);
         let command_panics = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let command_panics_actor = command_panics.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         let panic_next_command_for_test = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         let panic_next_command_actor = panic_next_command_for_test.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         let panic_on_command_countdown_for_test = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
         let after_shutdown_view_clear_hook = Arc::clone(&self.lifecycle_test_hooks.after_shutdown_view_clear_hook);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testkit"))]
         let panic_on_command_countdown_actor = panic_on_command_countdown_for_test.clone();
         #[cfg(test)]
         let panic_after_destruction_for_test = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -6202,9 +6208,9 @@ impl SystemRegistry {
                         actor_rt_handle_actor: &actor_rt_handle_actor,
                         ball_spawn_tokens: &mut ball_spawn_tokens,
                         last_active_totals: &mut last_active_totals,
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "testkit"))]
                         panic_next_command_actor: &panic_next_command_actor,
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "testkit"))]
                         panic_on_command_countdown_actor: &panic_on_command_countdown_actor,
                         #[cfg(test)]
                         panic_after_destruction_actor: &panic_after_destruction_actor,
@@ -6515,8 +6521,8 @@ impl SystemRegistry {
             handle_ref_token, drone_hydration: drone_hydration_for_handle, view_tx, view_rx,
             last_auto_stepped_unix, tidi_factor_bits, sim_elapsed_secs_bits, last_visible_stamp, last_fx_stamp,
             command_panics, pending_destroyed_balls, pending_cold_probes: pending_cold_probes_for_handle, hibernated, hibernated_since_unix, idle_ticks, dynamic_ball_count,
-            #[cfg(test)] panic_next_command_for_test,
-            #[cfg(test)] panic_on_command_countdown_for_test,
+            #[cfg(any(test, feature = "testkit"))] panic_next_command_for_test,
+            #[cfg(any(test, feature = "testkit"))] panic_on_command_countdown_for_test,
             #[cfg(test)] panic_after_destruction_for_test,
             #[cfg(test)] panic_after_command_guards_for_test,
             #[cfg(test)] before_step_reply_hook_for_test,

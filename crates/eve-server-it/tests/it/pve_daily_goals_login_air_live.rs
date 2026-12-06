@@ -67,7 +67,7 @@ async fn test_live_pve_daily_goals_and_air_career_program() {
         "feat:pve.air-career-program",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let char_id = 93_000_001i64;
@@ -367,7 +367,7 @@ async fn test_live_pve_daily_goals_and_air_career_program() {
 
 #[tokio::test]
 async fn test_live_pve_login_campaign_and_mission_reward_formula() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     // 1. Unauthenticated or unselected character queries return error / PyRep::None
@@ -795,7 +795,7 @@ async fn test_live_npc_corp_mission_isk_tax_and_untaxed_lp() {
         "feat:pve.mission-lp-isk-reward-formula",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
 
     let char_id = 93_000_201_i64;

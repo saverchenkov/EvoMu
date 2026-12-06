@@ -80,7 +80,7 @@ async fn test_tourney_setup_pairings_and_teleportation() {
         "rpc:tourneyMgr.TeleportToStation",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = select_pilot(&ctx, 80_101, "demo", "demo-secret", P1).await;
     sess.role = eve_machonet::service_roles::ROLE_GMH;
@@ -267,7 +267,7 @@ async fn test_tourney_setup_pairings_and_teleportation() {
 
 #[tokio::test]
 async fn test_slash_teleport_evicts_space_and_pi_bindings_and_blocks_cross_system_binds() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = select_pilot(&ctx, 80_201, "demo", "demo-secret", P1).await;
     sess.role |= eve_machonet::service_roles::ROLE_GMH;
@@ -349,7 +349,7 @@ async fn test_slash_teleport_evicts_space_and_pi_bindings_and_blocks_cross_syste
 
 #[tokio::test]
 async fn test_same_system_slash_teleport_preserves_scan_mgr_and_space_bindings() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = select_pilot(&ctx, 80_202, "demo", "demo-secret", P1).await;
     sess.role |= eve_machonet::service_roles::ROLE_GMH;

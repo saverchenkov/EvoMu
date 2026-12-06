@@ -86,7 +86,7 @@ async fn test_quasar_chat_and_presence_complete() {
         "quasar:eveProto/generated/eve_public/chat/local/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let mut sess = make_auth_session(101, 1, 90000001, 98000001);
@@ -383,7 +383,7 @@ async fn test_quasar_chat_and_presence_complete() {
 
 #[tokio::test]
 async fn test_quasar_alliance_complete() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let sess = make_auth_session(102, 1, 90000001, 98000001);
@@ -433,7 +433,7 @@ async fn test_quasar_corporation_skill_plans_complete() {
         "quasar:eveProto/generated/eve_public/corporation/skill/plan/plan_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let sess = make_auth_session(103, 1, 90000001, 98000001);
@@ -523,7 +523,7 @@ async fn test_quasar_corporation_skill_plans_complete() {
 #[tokio::test]
 async fn test_quasar_corporation_governance_complete() {
     // Seeded regression only; feat:quasar.corporation is attested live in quasar_freelance_and_corporation_live.rs.
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let sess = make_auth_session(104, 1, 90000001, 98000001);

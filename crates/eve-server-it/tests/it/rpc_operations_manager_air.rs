@@ -85,7 +85,7 @@ async fn test_operations_tutorial_and_categories() {
         "rpc:operationsManager.is_main_tutorial_finished",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = setup_pilot(&ctx, 80_001, PILOT_AIR).await;
 
     // 1. Initial tutorial queries: get_tutorial_state, has_skipped_tutorial, is_main_tutorial_finished
@@ -351,7 +351,7 @@ async fn test_operations_tasks_sites_and_events() {
         "rpc:operationsManager.unblock_task",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = setup_pilot(&ctx, 80_002, PILOT_AIR).await;
 
     // 1. Mission avoidance systems and completed operations initially empty
@@ -503,7 +503,7 @@ async fn test_operations_tasks_sites_and_events() {
 
 #[tokio::test]
 async fn test_new_character_tutorial_enabled_by_default() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(1);
     sess.user_id = Some(80_099);
     let doll = PyRep::Dict(vec![(PyRep::String("genderID".into()), PyRep::Integer(1))]);

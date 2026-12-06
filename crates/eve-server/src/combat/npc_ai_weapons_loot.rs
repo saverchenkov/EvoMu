@@ -1447,7 +1447,7 @@ pub(crate) fn clear_extended_npc_weapon_runtime_with_rt(
     });
 }
 
-pub(crate) fn clear_extended_npc_weapon_runtime(
+pub fn clear_extended_npc_weapon_runtime(
     ctx: &ServerContext,
     solar_system_id: u32,
     ball_ids: &[i64],

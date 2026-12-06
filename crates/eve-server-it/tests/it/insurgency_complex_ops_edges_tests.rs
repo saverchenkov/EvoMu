@@ -83,7 +83,7 @@ fn build_insurgency_test_ctx() -> ServerContext {
     }
 
     let db = Arc::new(WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(Arc::new(sde), db)
+    ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn make_ball(id: i64, type_id: u32, pos: DVec3) -> Ball {

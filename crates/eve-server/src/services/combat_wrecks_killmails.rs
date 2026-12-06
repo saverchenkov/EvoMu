@@ -19,7 +19,7 @@ use std::collections::HashMap;
 #[path = "combat_wrecks_loot_ops.rs"]
 mod combat_wrecks_loot_ops;
 
-pub(crate) use combat_wrecks_loot_ops::authorize_killmail_read;
+pub use combat_wrecks_loot_ops::authorize_killmail_read;
 
 pub const INSURANCE_CONTRACT_DURATION_SECS: u64 = 84 * 86_400; // 12 weeks (84 days)
 

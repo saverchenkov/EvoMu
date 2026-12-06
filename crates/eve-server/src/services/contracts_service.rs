@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 #[path = "contracts_service_ops.rs"]
-pub(crate) mod contracts_service_ops;
+pub mod contracts_service_ops;
 pub use contracts_service_ops::notify_contract;
 #[cfg(test)]
 pub(crate) use contracts_service_ops::check_contract_visibility;

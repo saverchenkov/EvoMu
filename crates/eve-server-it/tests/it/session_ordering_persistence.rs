@@ -699,7 +699,7 @@ async fn test_1085_deferred_ship_id_on_dock_from_space_hangar_and_timeout() {
         "rpc:structureDocking.Dock",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -986,7 +986,7 @@ async fn test_1085_deferred_ship_id_on_dock_from_space_hangar_and_timeout() {
 
     // Live TCP handle_macho_client 350ms timer test:
     drop(harness);
-    let tcp_ctx = Arc::new(ServerContext::new());
+    let tcp_ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&tcp_ctx);
     let tcp_ship_id = tcp_ctx.db.with_snapshot(|s| s.characters[&char_id].active_ship_id);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
@@ -1097,7 +1097,7 @@ async fn test_1140_1141_structure_dock_preserves_shipid_and_station_machonet_han
         "notify:OnSessionChanged",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -1323,7 +1323,7 @@ async fn test_1085_hull_item_change_before_session_change_vs_space_and_structure
         "destiny:SetState",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -1626,7 +1626,7 @@ async fn test_1085_transition_cooldown_ready_at_wallclock_and_set_session_check_
         "rpc:beyonce.GetFormations",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -1855,7 +1855,7 @@ async fn test_1085_disconnect_persistence_guard_and_velocity_roundtrip() {
         "rpc:userSvc.UserLogOffCharacter",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
@@ -1994,7 +1994,7 @@ async fn test_1085_reconnect_do_sim_clock_rebase_and_attach_ordering() {
         "destiny:SetState",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;

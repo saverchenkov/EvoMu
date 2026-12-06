@@ -2295,7 +2295,7 @@ pub(crate) fn sweep_expired_cosmic_anomalies_and_signatures(ctx: &ServerContext,
             }
         });
         for (sys_id, removed_ids) in expired_anoms_by_sys {
-            crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+            crate::services::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
                 ctx,
                 sys_id,
                 &[],
@@ -2303,7 +2303,7 @@ pub(crate) fn sweep_expired_cosmic_anomalies_and_signatures(ctx: &ServerContext,
             );
         }
         for (sys_id, removed_ids) in expired_sigs_by_sys {
-            crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+            crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
                 ctx,
                 sys_id,
                 &[],

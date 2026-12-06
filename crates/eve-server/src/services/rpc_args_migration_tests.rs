@@ -270,42 +270,6 @@ async fn navigation_superweapon_corp_fitting_and_contacts_reject_unchecked_defau
         .await
         .expect_err("CmdGotoDirection with missing y/z must fail");
     assert_eq!(err_dir.code, "InvalidArguments");
-
-    // Corp PayoutDividend with NaN -> InvalidArgument
-    let err_div = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpRegistry",
-            None,
-            "PayoutDividend",
-            &[PyRep::Bool(false), PyRep::Real(f64::NAN)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("PayoutDividend(NaN) must fail");
-    assert_eq!(err_div.code, "InvalidArgument");
-
-    // AddContact with integer 2 for watchlist bool -> strict bool check rejects it
-    ctx.db.with_mut_snapshot(|s| {
-        let mut target = s.characters.values().next().expect("demo char seeded").clone();
-        target.character_id = 991_006;
-        target.name = "Contact Target".into();
-        s.characters.insert(991_006, target);
-    });
-    let err_contact = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "charMgr",
-            None,
-            "AddContact",
-            &[PyRep::Integer(991_006), PyRep::Real(5.0), PyRep::Integer(2)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("AddContact with non-bool 2 for inWatchlist must fail");
-    assert_eq!(err_contact.code, "InvalidArgument");
 }
 
 #[test]

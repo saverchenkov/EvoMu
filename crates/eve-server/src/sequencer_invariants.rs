@@ -551,7 +551,7 @@ fn extract_slim_ball_id(rep: &PyRep) -> Option<BallId> {
         .and_then(positive_i64)
 }
 
-pub(crate) fn parse_destiny_entry(entry: &PyRep) -> Option<(Option<u32>, &str, Option<&PyRep>)> {
+pub fn parse_destiny_entry(entry: &PyRep) -> Option<(Option<u32>, &str, Option<&PyRep>)> {
     let outer = match entry {
         PyRep::Tuple(items) | PyRep::List(items) if items.len() >= 2 => items,
         _ => return None,

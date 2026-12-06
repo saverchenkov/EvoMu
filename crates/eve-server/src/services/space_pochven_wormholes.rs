@@ -752,7 +752,7 @@ pub async fn open_pochven_wormhole_and_spawn_guards(
                 }
             });
             if !added_k162.is_empty() {
-                crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+                crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
                     ctx,
                     dest_sys,
                     &added_k162,

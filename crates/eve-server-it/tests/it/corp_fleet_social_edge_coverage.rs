@@ -180,7 +180,7 @@ async fn create_item(ctx: &ServerContext, sess: &mut SessionState, type_id: u32,
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corp_creation_governance_and_member_rbac_errors() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     ctx.db.provision_gm_account("p3_corp", "p3-secret", P3, "Pilot Three");
@@ -668,7 +668,7 @@ async fn corp_creation_governance_and_member_rbac_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corp_medals_bulletins_votes_offices_and_hangars_errors() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     ctx.db.provision_gm_account("p3_med", "p3-secret", P3, "Pilot Three");
@@ -1021,7 +1021,7 @@ async fn corp_medals_bulletins_votes_offices_and_hangars_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn alliance_lifecycle_and_war_declaration_errors() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     ctx.db.provision_gm_account("p3_ally", "p3-secret", P3, "Pilot Three");
@@ -1389,7 +1389,7 @@ async fn alliance_lifecycle_and_war_declaration_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fleet_hierarchy_invites_adverts_and_ops_errors() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     ctx.db.provision_gm_account("p3_flt", "p3-secret", P3, "Fleet Pilot 3");
@@ -1688,7 +1688,7 @@ async fn fleet_hierarchy_invites_adverts_and_ops_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contracts_and_wallet_division_bill_trade_errors() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     ctx.db.provision_gm_account("p3_con", "p3-secret", P3, "Contract Pilot 3");
@@ -2004,7 +2004,7 @@ async fn contracts_and_wallet_division_bill_trade_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_lists_chat_calendar_notifications_and_contacts_errors() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     ctx.db.provision_gm_account("p3_soc", "p3-secret", P3, "Social Pilot 3");
@@ -2447,7 +2447,7 @@ async fn mail_lists_chat_calendar_notifications_and_contacts_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_contract_creation_while_undocked_and_cross_station() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let mut s1 = grant_gm_and_setup(&ctx, "demo", "demo-secret", 500_000_000, false).await;

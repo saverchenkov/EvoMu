@@ -63,7 +63,7 @@ fn test_ctx_with_sde(sde: SdeRegistry) -> ServerContext {
     ServerContext::with_sde_and_repository(
         Arc::new(sde),
         Arc::new(WorldRepository::with_demo_seed()),
-    )
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle())
     .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 

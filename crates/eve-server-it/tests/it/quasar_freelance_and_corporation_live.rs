@@ -197,7 +197,7 @@ async fn freelance_item_delivery_reward_close_and_pagination_under_player_sessio
         "quasar:eveProto/generated/eve_public/freelance/contributionmethod/itemdelivery/api/requests_pb2.pyj",
         "quasar:eveProto/generated/eve_public/freelance/contributionmethod/itemdelivery/api/notices_pb2.pyj",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, corp_id) = founder_with_corp(&ctx, 20_000_000.0).await;
     let mut rx = subscribe(&ctx, &mut sess).await;
@@ -292,7 +292,7 @@ async fn freelance_item_delivery_reward_close_and_pagination_under_player_sessio
 async fn freelance_manufacture_items_project_progresses_from_real_industry_job() {
     // parity: feat:quasar.freelance
     eve_testkit::attest(&["feat:quasar.freelance"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, corp_id) = founder_with_corp(&ctx, 5_000_000.0).await;
     let mut rx = subscribe(&ctx, &mut sess).await;
@@ -349,7 +349,7 @@ fn sint(v: u64) -> i64 {
 async fn quasar_corporation_endpoints_reflect_live_corp_registry_industry_and_market_activity() {
     // parity: feat:quasar.corporation
     eve_testkit::attest(&["feat:quasar.corporation"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, corp_id) = founder_with_corp(&ctx, 3_000_000.0).await;
 

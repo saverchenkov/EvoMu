@@ -834,7 +834,7 @@ fn dispatch_rpc(
 
 /// Transfers ISK between two distinct corporation wallet divisions (`1..=7`) for the 3-arg
 /// `account.GiveCashFromCorpAccount(fromDivision, toDivision, amountISK)` shape.
-pub(crate) fn give_cash_between_corp_divisions(
+pub fn give_cash_between_corp_divisions(
     ctx: &ServerContext,
     session: &SessionState,
     args: &[PyRep],

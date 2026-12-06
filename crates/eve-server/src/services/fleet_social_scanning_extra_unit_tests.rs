@@ -1,7 +1,7 @@
 //! Extra unit and mutation-killing tests for `fleet_social_scanning.rs`.
 
 use crate::router::context_test_helpers_tests::test_ctx_and_clock;
-use crate::services::fleet_social::fleet_social_scanning::{
+use crate::services::fleet_social_scanning::{
     build_signal_tracker_anomaly_kv, build_signal_tracker_signature_kv,
     build_signal_tracker_structure_kv, dispatch_signal_tracker_notifications,
     emit_signal_tracker_anomaly_delta, emit_signal_tracker_signature_delta,
@@ -882,7 +882,7 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
 
 #[tokio::test]
 async fn gate_cloak_break_subscriber_retention_and_anomaly_dungeon_metadata_matrix() {
-    use crate::services::fleet_social::fleet_social_scanning::resolve_anomaly_dungeon_metadata;
+    use crate::services::fleet_social_scanning::resolve_anomaly_dungeon_metadata;
 
     let (mut ctx, _clock) = test_ctx_and_clock(1_700_000_000);
     let (char_a, char_b, sys1, sys2, ship_id, gate_id) = (

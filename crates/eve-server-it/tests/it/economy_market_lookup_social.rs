@@ -25,7 +25,7 @@ fn extract_rowset_lines(rep: &PyRep) -> Vec<Vec<PyRep>> {
 }
 #[tokio::test]
 async fn test_npc_npc_standings_rowset_and_auth() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let empty_kw = HashMap::new();
     let mut unauth = SessionState::new(4101);
@@ -77,7 +77,7 @@ async fn test_npc_npc_standings_rowset_and_auth() {
 }
 #[tokio::test]
 async fn test_nes_store_plex_purchase_delivery_and_negative_cases() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let empty_kw = HashMap::new();
     let mut unauth = SessionState::new(4103);
@@ -261,7 +261,7 @@ async fn test_nes_store_plex_purchase_delivery_and_negative_cases() {
 #[tokio::test]
 async fn test_people_and_places_search_query_and_quick_query() {
     // parity: feat:ui.search, rpc:search.Query, rpc:search.QuickQuery
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let empty_kw = HashMap::new();
     let allowed_struct_id = 1_030_000_111_001i64;
@@ -650,7 +650,7 @@ pub(crate) mod milestone_logon_browser_lockdown_policy {
     #[tokio::test]
     async fn test_milestone_logon_and_browser_lockdown_policy() {
         // parity: feat:ui.browser-lockdown
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.seed_demo_world_fixtures();
         common::pin_clock(&ctx);
         let mut unauth = SessionState::new(4106);
@@ -741,7 +741,7 @@ pub(crate) mod milestone_logon_browser_lockdown_policy {
     #[tokio::test]
     async fn test_cosmetics_apparel_inventory_and_paperdoll_shape() {
         // parity: feat:cosmetics.apparel
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.seed_demo_world_fixtures();
         common::pin_clock(&ctx);
         let mut sess = crate::common::station_pilot_session(
@@ -973,7 +973,7 @@ pub(crate) mod milestone_logon_browser_lockdown_policy {
     #[tokio::test]
     async fn test_neocom_badges_mail_notifications_and_login_skills() {
         // parity: feat:ui.neocom-badges
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.seed_demo_world_fixtures();
         common::pin_clock(&ctx);
         let now_unix = ctx.now_unix();
@@ -1103,7 +1103,7 @@ pub(crate) mod milestone_logon_browser_lockdown_policy {
     #[tokio::test]
     async fn test_star_map_data_feeds_and_fw_zone_upgrades() {
         // parity: feat:ui.star-map-data, rpc:map.GetFacWarZoneInfo
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.seed_demo_world_fixtures();
         common::pin_clock(&ctx);
 
@@ -1217,7 +1217,7 @@ pub(crate) mod milestone_logon_browser_lockdown_policy {
     #[tokio::test]
     async fn test_map_history_jumps_kills_timeframes_and_visit_stats() {
         // parity: feat:ui.map-stats, rpc:map.GetHistory
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.seed_demo_world_fixtures();
         common::pin_clock(&ctx);
         let now_unix = ctx.now_unix();
@@ -1311,7 +1311,7 @@ pub(crate) mod milestone_logon_browser_lockdown_policy {
 
     #[test]
     fn test_record_system_jump_and_kill_prunes_events_older_than_24h() {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let now = 1_700_200_000u64;
         ctx.db.with_mut_snapshot(|snap| {
             snap.record_system_jump(30_000_142, 90_000_001, now - 86_401);

@@ -224,10 +224,10 @@ pub async fn tick_sov_prospecting_deposit_respawn(ctx: &ServerContext, sys_id: u
     });
     let added_anoms: Vec<CosmicAnomalyRecord> = added_anom_opt.into_iter().collect();
     let added_sigs: Vec<CosmicSignatureRecord> = added_sig_opt.into_iter().collect();
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+    crate::services::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
         ctx, sys_id, &added_anoms, &cleared_anom_ids,
     );
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+    crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
         ctx, sys_id, &added_sigs, &cleared_anom_ids,
     );
 

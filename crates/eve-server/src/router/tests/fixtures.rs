@@ -261,16 +261,14 @@ pub(crate) async fn login_and_select_aura(ctx: &ServerContext, session: &mut Ses
     .await
     .unwrap();
 
-    ctx.dispatch_rpc(
-        session,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(90_000_001)],
-        &HashMap::new(),
-        None,
-    )
-    .await
-    .unwrap();
+    // Social `charUnboundMgr.SelectCharacterID` moved to `eve-server-social`;
+    // sync core fixture character `90_000_001` directly onto the authenticated session.
+    session.character_id = Some(90_000_001);
+    ctx.sync_session(session);
+    if let Some(uid) = session.user_id {
+        ctx.db
+            .acquire_online_lock(uid, session.session_id, Some(90_000_001), false, ctx.now_unix())
+            .expect("fixture online lock for Aura");
+    }
     ctx.advance_secs(12);
 }

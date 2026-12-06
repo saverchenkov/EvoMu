@@ -74,7 +74,7 @@ async fn test_mail_mgr_trash_and_read_state_operations() {
         "rpc:mailMgr.MarkAsReadByLabel",
         "rpc:mailMgr.MarkAsUnreadByLabel",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let mut s1 = select_pilot(&ctx, 801, "demo", "demo-secret", P1).await;
     let mut s2 = select_pilot(&ctx, 802, "other", "other-secret", P2).await;
@@ -316,7 +316,7 @@ async fn test_mail_mgr_trash_and_read_state_operations() {
 #[tokio::test]
 async fn test_mailing_lists_mgr_lifecycle_access_and_welcome_operations() {
     // parity: rpc:mailingListsMgr.ClearEntityAccess, rpc:mailingListsMgr.ClearWelcomeMail, rpc:mailingListsMgr.Delete, rpc:mailingListsMgr.GetSettings, rpc:mailingListsMgr.KickMembers, rpc:mailingListsMgr.SaveWelcomeMail, rpc:mailingListsMgr.SendWelcomeMail, rpc:mailingListsMgr.SetDefaultAccess, rpc:mailingListsMgr.SetEntitiesAccess, rpc:mailingListsMgr.SetMembersClear, rpc:mailingListsMgr.SetMembersMuted, rpc:mailingListsMgr.SetMembersOperator
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
 
     let mut s1 = select_pilot(&ctx, 811, "demo", "demo-secret", P1).await;

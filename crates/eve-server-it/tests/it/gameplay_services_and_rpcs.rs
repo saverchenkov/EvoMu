@@ -741,11 +741,11 @@ async fn test_rpc_char_unbound_mgr_batch() {
     assert!(premature_del.is_err());
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut store = eve_server::services::character_lifecycle::load_store(snap);
+        let mut store = eve_server_social::services::character_lifecycle::load_store(snap);
         store
             .delete_prepared_unix
             .insert(temp_char_id, ctx.now_unix().saturating_sub(36000 + 10));
-        eve_server::services::character_lifecycle::save_store(snap, &store);
+        eve_server_social::services::character_lifecycle::save_store(snap, &store);
     });
 
     let res = ctx
@@ -1684,7 +1684,7 @@ async fn test_rpc_map_svc_stations_history_visits() {
         .with_snapshot(|s| s.clone());
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = demo_snap);
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db);
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let now = ctx.now_unix_secs();
     ctx.db.with_mut_snapshot(|snap| {
@@ -2348,7 +2348,7 @@ async fn test_rpc_utility_services_batch_complete() {
 
     // State mutation: mutate energy state via set_character_energy and verify updated state
     let _ = ctx.drain_notifications_for_char(PILOT1);
-    let mutated_state = eve_server::services::character_energy::set_character_energy(&ctx, PILOT1, 40);
+    let mutated_state = eve_server_social::services::character_energy::set_character_energy(&ctx, PILOT1, 40);
     assert_eq!(mutated_state.current_energy, 40);
     let energy_notifs = ctx.drain_notifications_for_char(PILOT1);
     assert!(
@@ -2592,7 +2592,7 @@ async fn test_rpc_utility_services_batch_complete() {
     let ctx_reloaded = ServerContext::with_sde_and_repository(
         std::sync::Arc::clone(&ctx.sde),
         std::sync::Arc::clone(&ctx.db),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx_reloaded);
     let mut sess_reloaded = SessionState::new(1003);
     common::login_pilot(&ctx_reloaded, &mut sess_reloaded, "demo", "demo-secret").await;

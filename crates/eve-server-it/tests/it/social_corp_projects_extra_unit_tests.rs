@@ -4,7 +4,7 @@ use eve_server::quasar_gateway::{STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_PR
 use eve_server::router::ServerContext;
 use crate::service_test_fixtures::make_fighter_ctx_and_session;
 use eve_server::services::quasar_goal_tale_notices::CORP_GOAL_UUID_PREFIX;
-use eve_server::services::social_corp_fleet::social_corp_projects::*;
+use eve_server::services::social_corp_projects::*;
 use eve_db::{corp_roles, CorpWalletDivisionRecord, CorporationRecord, IskCents};
 use eve_machonet::SessionState;
 use eve_proto::quasar::{DynamicQuasarMessage, DynamicValue};

@@ -12,7 +12,7 @@ async fn test_review_r6_np0_np1_regressions() {
     // parity: rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:dogmaIM.LoadAmmo, rpc:planetMgr.Flush, rpc:planetMgr.UserUpdateNetwork
     use eve_db::{IskCents, MarketOrderRecord};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

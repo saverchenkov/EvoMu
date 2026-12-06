@@ -4449,7 +4449,6 @@ async fn g3s2b_stopped_actor_and_cold_system_return_none_or_false_without_spawni
             .await,
             (false, 0.0)
         );
-        crate::services::gm_soak_commands::step_gm_soak_and_deadwarp_for_system(&ctx, sys);
         crate::services::security_mgr::sync_corruption_security_status_change(&ctx, sys, 4, 5);
         assert!(get_sentry_gun_aggression(&ctx, sys, 1001).is_none());
         assert!(!mutate_sentry_gun_aggression(&ctx, sys, 1001, |_| {}));

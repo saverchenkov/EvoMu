@@ -18,7 +18,7 @@ use std::sync::Arc;
 #[tokio::test]
 async fn test_fw_warzones_victory_points_and_system_capture() {
     // parity: feat:fw.warzones, feat:fw.victory-points
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(10_001);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -254,7 +254,7 @@ async fn test_fw_warzones_victory_points_and_system_capture() {
 #[tokio::test]
 async fn test_fw_advantage_ranks_and_war_targets() {
     // parity: feat:fw.advantage, feat:fw.fw-ranks, feat:fw.fw-war-targets
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(10_002);
     login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

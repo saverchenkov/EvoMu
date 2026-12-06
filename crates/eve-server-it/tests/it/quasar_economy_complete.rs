@@ -265,7 +265,7 @@ fn encode_uuid_field(tag: u32, uuid: &[u8], out: &mut Vec<u8>) {
 #[tokio::test]
 async fn test_quasar_market_complete() {
     eve_testkit::attest(&["plan:Q-6"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_pilot_char(&ctx, 1001, "demo", "demo-secret", 90_000_001).await;
     ctx.advance_secs(11);
@@ -528,7 +528,7 @@ async fn test_quasar_market_complete() {
 #[tokio::test]
 async fn test_quasar_inventory_asset_container_blueprint_ore() {
     eve_testkit::attest(&["plan:Q-6"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_pilot_char(&ctx, 1001, "demo", "demo-secret", 90_000_001).await;
 
@@ -669,7 +669,7 @@ async fn test_quasar_inventory_asset_container_blueprint_ore() {
 #[tokio::test]
 async fn test_quasar_assetholding_entitlements() {
     eve_testkit::attest(&["plan:Q-6"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_pilot_char(&ctx, 1001, "demo", "demo-secret", 90_000_001).await;
     let mut gm_sess = login_pilot_char(&ctx, 1002, "other", "other-secret", 90_000_002).await;
@@ -866,7 +866,7 @@ pub(crate) mod quasar_economy_ext {
 #[tokio::test]
 async fn test_quasar_accounting_loyalty_contracts() {
     eve_testkit::attest(&["plan:Q-6"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_pilot_char(&ctx, 1001, "demo", "demo-secret", 90_000_001).await;
     let mut other_sess = login_pilot_char(&ctx, 1002, "other", "other-secret", 90_000_002).await;
@@ -1032,7 +1032,7 @@ async fn test_quasar_accounting_loyalty_contracts() {
 #[tokio::test]
 async fn test_quasar_industry_planetary_moon_asteroidbelt() {
     eve_testkit::attest(&["plan:Q-6"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         let mut bpo = eve_db::InventoryItemRecord {
@@ -1323,7 +1323,7 @@ async fn test_quasar_industry_planetary_moon_asteroidbelt() {
 
 #[tokio::test]
 async fn test_p1_track_a_regressions_issues_20_21_22() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 1. Issue #20: Contract Creation Fees with empty title / 14+ args & Corporate Auction FinishAuction payout
     let mut sess_corp = SessionState::new(2001);

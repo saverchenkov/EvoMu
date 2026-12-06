@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Private JSON side-store key in `item_custom_names` (same pattern as the account/char stores).
-pub(crate) const FW_ENLISTMENT_STORE_KEY: i64 = -10_000_003;
+pub const FW_ENLISTMENT_STORE_KEY: i64 = -10_000_003;
 
 /// DERIVED: cooldown applied after leaving a militia via `RemoveMyDirectEnlistment`.
 /// The exact live-server value is not present in the client or SDE; 24 hours is an assumption
@@ -26,7 +26,7 @@ pub(crate) const FW_ENLISTMENT_STORE_KEY: i64 = -10_000_003;
 pub(crate) const DIRECT_ENLISTMENT_COOLDOWN_SECS: u64 = 24 * 3_600;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct FwEnlistmentStore {
+pub struct FwEnlistmentStore {
     /// characterID -> unix time until which direct enlistment is blocked.
     #[serde(default)]
     pub cooldown_until: HashMap<i64, u64>,
@@ -52,7 +52,7 @@ pub(crate) type FwMemberMutation = (i64, Option<i64>, Option<i64>, Option<i64>, 
 /// `!snap.corporations.contains_key(&old_corp_id)`, so no player-corporation role/title grant
 /// tables apply) and by `fleet_social_corps::record_corp_join_in_snap` after clearing player-corp
 /// role/title tables.
-pub(crate) fn record_employment_history_and_release_controllers_in_snap(
+pub fn record_employment_history_and_release_controllers_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,
     char_id: i64,
     old_corp_id: i64,
@@ -96,7 +96,7 @@ pub(crate) fn unix_to_filetime(unix_secs: u64) -> i64 {
     (unix_secs as i64 + 11_644_473_600).saturating_mul(10_000_000)
 }
 
-pub(crate) fn load_store(snap: &eve_db::WorldStateSnapshot) -> FwEnlistmentStore {
+pub fn load_store(snap: &eve_db::WorldStateSnapshot) -> FwEnlistmentStore {
     snap.item_custom_names
         .get(&FW_ENLISTMENT_STORE_KEY)
         .and_then(|s| serde_json::from_str(s).ok())
@@ -126,7 +126,7 @@ pub(crate) fn clear_forced_war_faction_sync_baseline(ctx: &ServerContext, char_i
 
 /// Resolves the bloodline default NPC corporation for `char_id` (`feat:corporation.npc-corp-placement-rules`,
 /// `feat:lifecycle.corp-quit-cleanup`). Never returns the character's school starter corporation.
-pub(crate) fn bloodline_default_npc_corp(
+pub fn bloodline_default_npc_corp(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
@@ -141,7 +141,7 @@ pub(crate) fn bloodline_default_npc_corp(
 
 /// Queues a forced `warfactionid` session sync alongside its DB baseline at enqueue time so
 /// out-of-band DB mutations between queueing and the first `sync_character_session` still win.
-pub(crate) fn queue_forced_war_faction_sync(
+pub fn queue_forced_war_faction_sync(
     ctx: &ServerContext,
     char_id: i64,
     war_faction_id: Option<i64>,
@@ -159,7 +159,7 @@ pub(crate) fn queue_forced_war_faction_sync(
     }
 }
 
-pub(crate) fn take_forced_war_faction_sync(ctx: &ServerContext, char_id: i64) -> Option<Option<i64>> {
+pub fn take_forced_war_faction_sync(ctx: &ServerContext, char_id: i64) -> Option<Option<i64>> {
     clear_forced_war_faction_sync_baseline(ctx, char_id);
     if !ctx.db.with_snapshot(|s| load_store(s).forced_war_faction_sync.contains_key(&char_id)) {
         return None;

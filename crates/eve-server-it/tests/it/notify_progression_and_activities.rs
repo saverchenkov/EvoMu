@@ -2469,7 +2469,7 @@ async fn batch10_destiny_clock_esi_map_industry_energy_and_discovery() {
         snap.item_positions.insert(crab_id, [2_000.0, 0.0, 0.0]);
     });
     // Deduct 90 CEQ so PILOT_A has 10 CEQ (< 30 cost) for negative InsufficientEnergy test
-    let _ = eve_server::services::character_energy::consume_character_energy(&ctx, PILOT_A, 90);
+    let _ = eve_server_social::services::character_energy::consume_character_energy(&ctx, PILOT_A, 90);
     sess.solar_system_id = Some(null_sys);
     sess.station_id = None;
     sess.ship_id = Some(dread_id);

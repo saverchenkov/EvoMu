@@ -96,7 +96,7 @@ pub struct TradeSessionState {
 }
 
 /// Maps `trade_id` to its negative `owner_notes` key.
-pub(crate) fn trade_note_id(trade_id: i64) -> i64 {
+pub fn trade_note_id(trade_id: i64) -> i64 {
     -(7_300_000_000_000_i64.saturating_add(trade_id.abs()))
 }
 
@@ -175,22 +175,22 @@ pub fn is_war_participant(
 
 pub const GROUP_MOBILE_DEPOT: u32 = 1246;
 pub const GROUP_CRAB_BEACON: u32 = 4137;
-pub(crate) const TYPE_CARGO_CONTAINER_JETCAN: TypeId = 23;
-pub(crate) const TYPE_CORP_OFFICE: TypeId = 27;
-pub(crate) const GROUP_CARGO_CONTAINER: u32 = 12;
-pub(crate) const GROUP_WRECK: u32 = 186;
-pub(crate) const GROUP_SECURE_CARGO_CONTAINER: u32 = 340;
-pub(crate) const GROUP_AUDIT_LOG_SECURE_CONTAINER: u32 = 448;
-pub(crate) const GROUP_FREIGHT_CONTAINER: u32 = 649;
-pub(crate) const GROUP_MOBILE_SIPHON_UNIT: u32 = 1247;
-pub(crate) const ATTR_SHIP_MAINTENANCE_BAY_CAPACITY: u16 = 908;
-pub(crate) const ATTR_FLEET_HANGAR_CAPACITY: u16 = 912;
-pub(crate) const MAX_IN_SPACE_CONTAINER_RANGE_M: f64 = 2_500.0;
-pub(crate) const MAX_SHIPPING_STORAGE_RANGE_M: f64 = 5_000.0;
+pub const TYPE_CARGO_CONTAINER_JETCAN: TypeId = 23;
+pub const TYPE_CORP_OFFICE: TypeId = 27;
+pub const GROUP_CARGO_CONTAINER: u32 = 12;
+pub const GROUP_WRECK: u32 = 186;
+pub const GROUP_SECURE_CARGO_CONTAINER: u32 = 340;
+pub const GROUP_AUDIT_LOG_SECURE_CONTAINER: u32 = 448;
+pub const GROUP_FREIGHT_CONTAINER: u32 = 649;
+pub const GROUP_MOBILE_SIPHON_UNIT: u32 = 1247;
+pub const ATTR_SHIP_MAINTENANCE_BAY_CAPACITY: u16 = 908;
+pub const ATTR_FLEET_HANGAR_CAPACITY: u16 = 912;
+pub const MAX_IN_SPACE_CONTAINER_RANGE_M: f64 = 2_500.0;
+pub const MAX_SHIPPING_STORAGE_RANGE_M: f64 = 5_000.0;
 
 /// Semantic classification of container item groups (`AUTHZ-20`, `AUTHZ-34`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContainerKind {
+pub enum ContainerKind {
     /// Any inventory container or deployable storage item (`12, 340, 448, 649, 1247`,
     /// Mobile Depot, CRAB beacon, or Jetcan type `23`).
     AnyInventoryContainer,
@@ -201,7 +201,7 @@ pub(crate) enum ContainerKind {
 }
 
 /// Authoritative container-group predicate with explicit semantic variant (`AUTHZ-20`, `AUTHZ-34`).
-pub(crate) fn matches_container_kind(
+pub fn matches_container_kind(
     group_id: u32,
     type_id: TypeId,
     kind: ContainerKind,
@@ -230,7 +230,7 @@ pub(crate) fn matches_container_kind(
     }
 }
 
-pub(crate) fn is_container_group(group_id: u32, type_id: TypeId) -> bool {
+pub fn is_container_group(group_id: u32, type_id: TypeId) -> bool {
     matches_container_kind(group_id, type_id, ContainerKind::AnyInventoryContainer)
 }
 
@@ -3935,7 +3935,7 @@ pub(crate) fn evaluate_dock_perimeter(
 pub const WARP_DOCK_SETTLE_DURATION: std::time::Duration =
     std::time::Duration::from_millis(3_500);
 
-pub(crate) struct DockWarpSettlePlan {
+pub struct DockWarpSettlePlan {
     pub sys_id: SolarSystemId,
     pub ship_id: eve_destiny::BallId,
     pub stopped_now: bool,

@@ -21,7 +21,7 @@ async fn saved_multifit_insurance_dynamic_item_repackage_assemble_repair_all_and
     let ctx = ServerContext::with_sde_and_repository(
         shared_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 96_600_001i64;
     let station_id = 60_003_760i64;
     let active_ship_id = 96_600_100i64;

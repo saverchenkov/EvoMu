@@ -1086,13 +1086,13 @@ pub async fn ensure_system_pve_sites_seeded(ctx: &ServerContext, solar_system_id
         }
     }
 
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+    crate::services::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
         ctx,
         solar_system_id,
         &committed.added_anoms,
         &[],
     );
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+    crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
         ctx,
         solar_system_id,
         &committed.added_sigs,
@@ -2219,7 +2219,7 @@ async fn seed_pochven_hypnosian_sites_and_celestials_locked(
         );
     }
     if !added_anoms.is_empty() {
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+        crate::services::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
             ctx,
             solar_system_id,
             &added_anoms,

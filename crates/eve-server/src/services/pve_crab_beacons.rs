@@ -60,7 +60,7 @@ pub const DEFAULT_MAX_ENERGY: i64 = 100;
 /// Default CEQ regeneration rate: `100 / 1320` CEQ per minute (`~4.545` CEQ / hour, regenerating `0 -> 100` in 22 hours).
 pub const DEFAULT_RECHARGE_RATE: f64 = 100.0 / 1_320.0;
 
-pub(crate) fn default_energy_state(now_ft: i64) -> CharacterEnergyState {
+pub fn default_energy_state(now_ft: i64) -> CharacterEnergyState {
     CharacterEnergyState {
         current_energy: DEFAULT_MAX_ENERGY,
         max_energy: DEFAULT_MAX_ENERGY,
@@ -72,7 +72,7 @@ pub(crate) fn default_energy_state(now_ft: i64) -> CharacterEnergyState {
 
 /// Normalizes legacy pre-nerf energy entries (`max_energy > DEFAULT_MAX_ENERGY`, e.g. 5,000 CEQ
 /// even when partially depleted) onto the canonical `100` CEQ pool.
-pub(crate) fn migrate_legacy_energy_state(entry: &mut CharacterEnergyState) -> bool {
+pub fn migrate_legacy_energy_state(entry: &mut CharacterEnergyState) -> bool {
     if entry.max_energy > DEFAULT_MAX_ENERGY {
         entry.max_energy = DEFAULT_MAX_ENERGY;
         entry.current_energy = entry.current_energy.clamp(0, DEFAULT_MAX_ENERGY);
@@ -112,7 +112,7 @@ pub fn energy_to_keyval(state: &CharacterEnergyState) -> PyRep {
 
 /// Applies legacy max-energy migration and elapsed regeneration onto `entry` in place,
 /// returning `(changed, regenerated)`.
-pub(crate) fn compute_regenerated_energy(entry: &mut CharacterEnergyState, now_ft: i64) -> (bool, bool) {
+pub fn compute_regenerated_energy(entry: &mut CharacterEnergyState, now_ft: i64) -> (bool, bool) {
     let mut changed = migrate_legacy_energy_state(entry);
     let mut regenerated = false;
     if entry.current_energy >= entry.max_energy {

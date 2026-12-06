@@ -74,7 +74,7 @@ fn encode_goal_create_with_escrow(name: &str, target: u64, escrow_isk: i64, init
 
 #[tokio::test]
 async fn test_r7_p0_01_corp_roles_never_escalate_to_quasar_gm_or_bypass_escrow_auth() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let now = ctx.now_unix();
     let (ceo_id, member_id, other_ceo_id) = (90_000_001_i64, 90_000_002_i64, 90_000_003_i64);
@@ -165,7 +165,7 @@ async fn test_r7_p0_01_corp_roles_never_escalate_to_quasar_gm_or_bypass_escrow_a
 
 #[tokio::test]
 async fn test_r7_p0_02_title_bitmask_shift_24h_role_delay_edit_project_and_goal_lifecycle() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let now = ctx.now_unix();
     let (ceo_id, pilot_id) = (90_000_001_i64, 90_000_002_i64);
@@ -227,7 +227,7 @@ async fn test_r7_p0_02_title_bitmask_shift_24h_role_delay_edit_project_and_goal_
         now,
     );
     assert_eq!(created.status_code, STATUS_OK);
-    let pid = eve_server::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id(
+    let pid = eve_server::services::social_corp_projects::goal_uuid_to_project_id(
         &created.payload.unwrap().value[4..20],
     )
     .expect("canonical project id");
@@ -239,7 +239,7 @@ async fn test_r7_p0_02_title_bitmask_shift_24h_role_delay_edit_project_and_goal_
         "CorpRoleDenied"
     );
     assert_eq!(
-        eve_server::services::social_corp_fleet::social_corp_projects::handle_edit_project(
+        eve_server::services::social_corp_projects::handle_edit_project(
             &ctx,
             &mut sess_p,
             &[PyRep::Integer(pid), PyRep::String("Hijacked".into())],
@@ -255,7 +255,7 @@ async fn test_r7_p0_02_title_bitmask_shift_24h_role_delay_edit_project_and_goal_
     // 2. Grant Title 2 via live 15-arg `UpdateMember(roles=0, titleMask=1|(1<<1))`: `EditProject` works immediately, Div 2 escrow delayed 24h
     ctx.dispatch_rpc(&mut sess_ceo, "corpRegistry", None, "UpdateMember", &upd_member_15(0, 1 | (1 << 1)), &kw, None).await.unwrap();
     sess_p.corp_role = 0;
-    eve_server::services::social_corp_fleet::social_corp_projects::handle_edit_project(
+    eve_server::services::social_corp_projects::handle_edit_project(
         &ctx,
         &mut sess_p,
         &[PyRep::Integer(pid), PyRep::String("PM Edited".into())],
@@ -379,7 +379,7 @@ async fn test_r7_p0_02_title_bitmask_shift_24h_role_delay_edit_project_and_goal_
 
 #[tokio::test]
 async fn test_r7_p1_01_fw_complex_despawn_no_oscillation_solar_system_vp_pct_and_defender_advantage() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let kw = HashMap::new();
     let fw_sys = 30_002_537_u32;
@@ -506,7 +506,7 @@ async fn test_r7_p1_01_fw_complex_despawn_no_oscillation_solar_system_vp_pct_and
 
 #[tokio::test]
 async fn test_r7_p1_02_entitlement_hangar_volume_capacity_enforced_on_delivery_and_redeem() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let now = ctx.now_unix();
     let (holder_id, corp_id, container_loc_id) = (90_000_001_i64, 1_000_009_i64, 770_704_001_i64);

@@ -44,7 +44,7 @@ fn fast_ctx() -> Arc<ServerContext> {
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = base_snap.clone());
     Arc::new(
-        ServerContext::with_sde_and_repository(sde.clone(), db)
+        ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
             .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED),
     )
 }

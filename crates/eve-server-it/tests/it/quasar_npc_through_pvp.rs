@@ -122,7 +122,7 @@ async fn test_quasar_npc_and_omega() {
     assert!(reg.messages_by_full_name.contains_key("eve.npc.loot.api.Spawned"));
     assert!(reg.messages_by_full_name.contains_key("eve.npc.ship.api.Exploded"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let mut sess = make_session(1001, 101, 90_000_101, 1_000_101);
@@ -212,7 +212,7 @@ async fn test_quasar_ore_and_piratestronghold() {
     let dyn_ore = reg.decode_dynamic("eve.ore.oretype.Identifier", &ore_buf).expect("decode oretype");
     assert_eq!(get_u64(&dyn_ore, 1), Some(1230));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     // Verify Veldspar in SDE
@@ -289,7 +289,7 @@ async fn test_quasar_planet_and_planetinteraction() {
     }
     assert_eq!(reg.files_by_domain.get("planet").map(|v| v.len()), Some(11));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sess = make_session(1003, 103, 90_000_103, 1_000_103);
 
@@ -396,7 +396,7 @@ async fn test_quasar_presence_and_probe() {
     assert!(reg.messages_by_full_name.contains_key("eve_public.presence.api.GetFactionRequest"));
     assert!(reg.messages_by_full_name.contains_key("eve_public.presence.api.GetFactionResponse"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_104u32;
@@ -502,7 +502,7 @@ async fn test_quasar_projectdiscovery_and_pvp() {
     assert!(reg.messages_by_full_name.contains_key("eve.projectdiscovery.event.LootBoxGiven"));
     assert!(reg.messages_by_full_name.contains_key("eve.projectdiscovery.event.AnalysisKreditsGiven"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_106u32;

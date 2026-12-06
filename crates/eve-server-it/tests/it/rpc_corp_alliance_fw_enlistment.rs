@@ -39,7 +39,7 @@ fn keyval(rep: &PyRep) -> HashMap<String, PyRep> {
 #[tokio::test]
 async fn test_fw_character_enlistment_lifecycle() {
     // parity: rpc:fwCharacterEnlistmentMgr.CreateMyDirectEnlistment, rpc:fwCharacterEnlistmentMgr.GetCorpAllowedEnlistmentFactions, rpc:fwCharacterEnlistmentMgr.GetMyDirectEnlistmentCooldownTimestamp, rpc:fwCharacterEnlistmentMgr.GetMyEnlistment, rpc:fwCharacterEnlistmentMgr.RemoveMyDirectEnlistment, rpc:fwCharacterEnlistmentMgr.SetMyCorpAllowedEnlistmentFactions
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = SessionState::new(2001);
@@ -264,7 +264,7 @@ async fn test_fw_character_enlistment_lifecycle() {
 #[tokio::test]
 async fn test_corporation_medals_and_employment() {
     // parity: rpc:corporationSvc.CreateMedal, rpc:corporationSvc.GetAllCorpMedals, rpc:corporationSvc.GetCorpInfo, rpc:corporationSvc.GetEmploymentRecord, rpc:corporationSvc.GetMedalDetails, rpc:corporationSvc.GetMedalsReceived, rpc:corporationSvc.GetRecipientsOfMedal, rpc:corporationSvc.GiveMedalToCharacters, rpc:corporationSvc.SetMedalStatus
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = SessionState::new(2101);

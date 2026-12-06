@@ -64,7 +64,7 @@ async fn test_live_mining_belts_as_balls_and_sec_band_ore_distribution() {
         "feat:mining.belt-ore-distribution",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. Verify authentic security-band & empire-quarter ore distribution
@@ -177,7 +177,7 @@ async fn test_live_navy_npc_standing_response_and_npc_hauler_convoy() {
     eve_testkit::attest(&["feat:npc.navy-npc"]);
 
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_700_000_000));
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
 
     // 1. Navy NPC standing-driven aggression: spawn pilot in Caldari space (Jita, faction 500001)
@@ -261,7 +261,7 @@ async fn test_live_crimewatch_system_criminal_and_disapproval_flag_notifications
         "notify:OnSystemDisapprovalFlagUpdates",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // 1. High-sec Jita illegal aggression -> OnSystemCriminalFlagUpdates
@@ -452,7 +452,7 @@ async fn test_live_campaign_enrollment_and_tournament_ban_notifications() {
     // parity: notify:OnTournamentPerformBan
     eve_testkit::attest(&["notify:OnTournamentPerformBan"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = SessionState::new(95_301);
@@ -566,7 +566,7 @@ async fn test_live_cache_setting_raffle_seeding_and_plan_e5_missions() {
         "rpc:raffleMgr.QA_SeedRaffles",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     const OTHER_CHAR: i64 = 90_000_002;

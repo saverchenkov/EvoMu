@@ -1005,7 +1005,7 @@ fn corp_asset_required_role(flag: eve_db::InventoryFlag) -> Option<u64> {
 /// `["stationID", "solarSystemID", "itemCount", "typeID"]` for NPC stations and in-space
 /// Upwell structures owned by `char_id` (or the authorized corporation when `is_corp` is set),
 /// using indexed owner iteration and per-call office/station/role caches.
-pub(crate) fn handle_list_stations(
+pub fn handle_list_stations(
     ctx: &ServerContext,
     session: &SessionState,
     args: &[PyRep],

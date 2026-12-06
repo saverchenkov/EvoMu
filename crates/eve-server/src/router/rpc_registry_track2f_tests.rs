@@ -41,8 +41,8 @@ fn track_2f_registry_registers_all_modules_without_duplicates() {
 
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
-    assert!(COMPILED_RPC_MODULES.len() >= 120);
-    assert!(registry.all_entries().len() >= 1924);
+    assert!(COMPILED_RPC_MODULES.len() >= 97);
+    assert!(registry.all_entries().len() >= 1291);
 
     for (svc, method) in [
         ("authentication", "Logout"),
@@ -91,10 +91,8 @@ fn track_2f_registry_registers_all_modules_without_duplicates() {
         );
     }
 
-    // Track 2G entries are now migrated into COMPILED_RPC_MODULES.
+    // Core Track 2G entries are now migrated into COMPILED_RPC_MODULES.
     for (svc, method) in [
-        ("slash", "SlashCmd"),
-        ("charUnboundMgr", "SelectCharacterID"),
         ("keeper", "ActivateAccelerationGate"),
         ("beyonce", "ActivateAccelerationGate"),
         ("keeper", "Bind"),
@@ -283,22 +281,6 @@ async fn track_2f_dispatch_routes_new_modules_and_preserves_hooks() {
         matches!(cone_scan_rep, PyRep::List(_)),
         "scanMgr.ConeScan must return PyRep::List, got {cone_scan_rep:?}"
     );
-
-    // Track 2G slash.SlashCmd 3-way dispatch preserved cleanly
-    if let Err(err) = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/help".into())],
-            &kw,
-            None,
-        )
-        .await
-    {
-        assert_ne!(err.code, "UnimplementedRPC"); // rpc-lint: allow MachoNet error code assertion
-    }
 
     // Unregistered method on a Track 2F service rejects cleanly
     let err = ctx

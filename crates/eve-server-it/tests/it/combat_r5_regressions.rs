@@ -105,7 +105,7 @@ async fn setup_pilot_in_space(
 
 #[tokio::test]
 async fn test_r5_199_200_205_fighter_point_targeted_charges_death_pipeline_and_recall_acl() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30_002_813u32;
     let (char_id, other_id, ship_id, other_ship_id) =
@@ -220,7 +220,7 @@ async fn test_r5_199_200_205_fighter_point_targeted_charges_death_pipeline_and_r
 
 #[tokio::test]
 async fn test_r5_201_insurance_single_use_consumption_and_self_destruct_bounty_block() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let sys_id = 30_002_813u32;
@@ -264,7 +264,7 @@ async fn test_r5_201_insurance_single_use_consumption_and_self_destruct_bounty_b
 
 #[tokio::test]
 async fn test_r5_202_207_weapon_zero_lock_deactivation_and_vorton_secondary_arc_safety() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30_000_142u32;
     let (char_id, ship_id, gun_id, ammo_id) =
@@ -316,7 +316,7 @@ async fn test_r5_202_207_weapon_zero_lock_deactivation_and_vorton_secondary_arc_
 
 #[tokio::test]
 async fn test_r5_203_superweapon_doomsday_fuel_before_damage_and_cooldown() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30_002_813u32;
     let (char_id, vic_id, ship_id, vic_ship_id, lance_id) =
@@ -354,7 +354,7 @@ async fn test_r5_203_superweapon_doomsday_fuel_before_damage_and_cooldown() {
 
 #[tokio::test]
 async fn test_r5_204_206_filament_fleetmate_scramble_and_wormhole_hp_preservation() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (sys_a, sys_b) = (30_002_813u32, 31_000_005u32);
     let (c1, c2, s1, s2, fil_id) =
@@ -502,7 +502,7 @@ async fn test_r5_204_206_filament_fleetmate_scramble_and_wormhole_hp_preservatio
 
 #[tokio::test]
 async fn test_r5_208_209_breacher_dot_impact_system_scoping_and_smartbomb_wreck_crimewatch() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (sys_a, sys_b) = (30_002_813u32, 30_000_142u32);
     let (atk_id, vic_id, atk_ship, vic_ship, sb_id, wreck_id) =
@@ -578,7 +578,7 @@ async fn test_r5_208_209_breacher_dot_impact_system_scoping_and_smartbomb_wreck_
 
 #[tokio::test]
 async fn test_r5_210_211_probe_full_cargo_preservation_and_hacking_cloak_ghost_quit() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let sys_id = 30_002_813u32;
     let (char_id, ship_id, probe_id, cargo_probe_id, filler_id, analyzer_id, can_id) =

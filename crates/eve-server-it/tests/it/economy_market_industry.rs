@@ -48,7 +48,7 @@ async fn setup_pilot(
 async fn test_market_broker_fee_and_sales_tax() {
     // parity: feat:market.broker-fee, feat:market.sales-tax, rpc:facilityManager.SetFacilityTaxes, rpc:marketProxy.CancelCharOrder, rpc:marketProxy.PlaceBuyOrder, rpc:marketProxy.PlaceMultiSellOrder
     eve_testkit::attest(&["feat:market.broker-fee", "feat:market.sales-tax"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -516,7 +516,7 @@ async fn test_market_broker_fee_and_sales_tax() {
 async fn test_effective_standing_and_broker_discount() {
     // parity: feat:standings.effective-standing, rpc:marketProxy.CancelCharOrder, rpc:marketProxy.PlaceBuyOrder
     eve_testkit::attest(&["feat:standings.effective-standing"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     let mut s1 = setup_pilot(&ctx, 103, "demo", "demo-secret", 90_000_001).await;
@@ -652,7 +652,7 @@ pub(crate) mod market_orders_limit_escrow_queries {
     async fn test_market_orders_limit_escrow_queries_cancellation() {
         // parity: feat:market.escrow, feat:market.get-orders, feat:market.place-buy, feat:market.place-sell, rpc:marketProxy.CancelCharOrder, rpc:marketProxy.GetCharEscrow, rpc:marketProxy.GetOrders, rpc:marketProxy.PlaceBuyOrder, rpc:marketProxy.PlaceMultiSellOrder
         eve_testkit::attest(&["feat:market.escrow", "feat:market.get-orders", "feat:market.place-buy", "feat:market.place-sell"]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let kw = HashMap::new();
 

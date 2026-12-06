@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
 fn test_ctx() -> ServerContext {
-    if let Some(sde) = SHARED_SDE.get() {
+    let ctx = if let Some(sde) = SHARED_SDE.get() {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),
             Arc::new(WorldRepository::with_demo_seed()),
@@ -35,7 +35,8 @@ fn test_ctx() -> ServerContext {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
-    }
+    };
+    ctx.with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {

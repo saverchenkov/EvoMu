@@ -102,7 +102,7 @@ fn get_dict_val<'a>(dict: &'a PyRep, key: &str) -> Option<&'a PyRep> {
 async fn test_phase_5m_mn05_specialized_holds_volume_and_stack_merging() {
 
     eve_testkit::attest(&[]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001;
     let mut sess = setup_session(&ctx, char_id).await;
@@ -268,7 +268,7 @@ async fn test_phase_5m_mn05_specialized_holds_volume_and_stack_merging() {
 async fn test_phase_5m_mn07_ice_and_gas_harvesting() {
 
     eve_testkit::attest(&[]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001;
     let mut sess = setup_session(&ctx, char_id).await;
@@ -388,7 +388,7 @@ async fn test_phase_5m_mn07_ice_and_gas_harvesting() {
 async fn test_phase_5m_mn11_space_and_structure_compression() {
     // parity: rpc:inSpaceCompressionMgr.CompressItemInSpace, rpc:structureCompressionMgr.CompressItemInStructure
     eve_testkit::attest(&["rpc:inSpaceCompressionMgr.CompressItemInSpace", "rpc:structureCompressionMgr.CompressItemInStructure"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001;
     let mut sess = setup_session(&ctx, char_id).await;
@@ -724,7 +724,7 @@ async fn test_phase_5m_mn11_space_and_structure_compression() {
 async fn test_phase_5m_mn12_reprocessing_service() {
 
     eve_testkit::attest(&[]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001;
     let mut sess = setup_session(&ctx, char_id).await;
@@ -971,7 +971,7 @@ async fn test_phase_5m_mn12_reprocessing_service() {
 async fn reprocess_tax_debit_and_notenoughmoney_leaves_state() {
     // parity: feat:mining.reprocessing-tax, feat:mining.reprocessing-yield
     eve_testkit::attest(&["feat:mining.reprocessing-tax", "feat:mining.reprocessing-yield"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001i64;
     let station_id = 60_003_760i64;

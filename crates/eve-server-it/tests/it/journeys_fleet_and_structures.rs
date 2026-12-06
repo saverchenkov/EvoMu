@@ -77,7 +77,7 @@ async fn quasar_rpc(
 
 #[tokio::test]
 async fn test_journey_fleet() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -144,7 +144,7 @@ async fn test_journey_fleet() {
 
 #[tokio::test]
 async fn test_journey_structures() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -257,7 +257,7 @@ async fn test_journey_structures() {
 
 #[tokio::test]
 async fn test_journey_sovereignty_fw() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -367,7 +367,7 @@ async fn test_journey_sovereignty_fw() {
 
 #[tokio::test]
 async fn test_journey_daily_goals_events() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 

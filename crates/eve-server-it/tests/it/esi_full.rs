@@ -88,7 +88,7 @@ fn validate_and_json(
 }
 
 fn setup_esi_test_environment() -> (Arc<ServerContext>, Arc<EsiRouter>, OpenApiSpec) {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
     let char_id = 90_000_001;
@@ -912,7 +912,7 @@ async fn http_expect_status(
 
 #[tokio::test]
 async fn test_esi_b2_corp_mining_and_customs_offices_live_http_and_sqlite() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     let ceo_id = 90_000_001_i64;
@@ -1147,7 +1147,7 @@ async fn test_esi_b2_character_planets_and_orders_live_http_and_sqlite() {
         "esi:GET /characters/{character_id}/orders/history",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -1288,7 +1288,7 @@ async fn test_esi_b2_market_history_structure_and_corp_orders_live_http_and_sqli
         "esi:GET /corporations/{corporation_id}/orders/history",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     let ceo_id = 90_000_001_i64;
@@ -1637,7 +1637,7 @@ async fn test_esi_b6_fw_stats_systems_leaderboards_and_wars_live_rpc_driven() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
     }
-    let ctx = Arc::new(ServerContext::from_sqlite(&db_path).expect("sqlite ctx"));
+    let ctx = Arc::new(ServerContext::from_sqlite(&db_path).expect("sqlite ctx").with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     let (char_a, corp_a, mut sess_a) =
@@ -1876,7 +1876,7 @@ async fn test_esi_b6_fw_stats_systems_leaderboards_and_wars_live_rpc_driven() {
     // 7. SQLite persistence across ServerContext reload
     drop(router);
     drop(ctx);
-    let ctx_reloaded = Arc::new(ServerContext::from_sqlite(&db_path).expect("reload sqlite"));
+    let ctx_reloaded = Arc::new(ServerContext::from_sqlite(&db_path).expect("reload sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let reloaded_token = issue_token_with_scopes(
         &ctx_reloaded,
         "fw_pilot_a",
@@ -1904,7 +1904,7 @@ async fn test_esi_b6_incursions_and_sovereignty_campaigns_structures_live_state(
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
     }
-    let ctx = Arc::new(ServerContext::from_sqlite(&db_path).expect("sqlite ctx"));
+    let ctx = Arc::new(ServerContext::from_sqlite(&db_path).expect("sqlite ctx").with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     // 1. Seed live SDE-topology incursions via ensure_special_sites_spawned
@@ -2030,7 +2030,7 @@ async fn test_esi_b6_incursions_and_sovereignty_campaigns_structures_live_state(
     // 3. SQLite persistence across reload
     drop(router);
     drop(ctx);
-    let ctx_reloaded = Arc::new(ServerContext::from_sqlite(&db_path).expect("reload sqlite"));
+    let ctx_reloaded = Arc::new(ServerContext::from_sqlite(&db_path).expect("reload sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let router_reloaded = EsiRouter::new(ctx_reloaded);
     let (campaigns_after, _) = validate_and_json(
         &router_reloaded,
@@ -2051,7 +2051,7 @@ async fn test_esi_b6_incursions_and_sovereignty_campaigns_structures_live_state(
 
 #[tokio::test]
 async fn test_esi_b6_loyalty_store_offers_sde_and_rpc_parity() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -2142,7 +2142,7 @@ fn temp_sqlite_path(tag: &str) -> std::path::PathBuf {
 fn open_seeded_sqlite_ctx(tag: &str) -> (std::path::PathBuf, Arc<ServerContext>) {
     let db_path = temp_sqlite_path(tag);
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = Arc::new(ServerContext::with_repository(repo));
+    let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db
         .try_with_mut_snapshot(|snap| {
@@ -2329,7 +2329,7 @@ async fn test_esi_p6_char_and_public_contracts_live_rpc_and_sqlite_persistence()
     drop(router);
     drop(ctx);
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let router2 = EsiRouter::new(ctx2);
     let pub_bids2 = get_json(&router2, &spec, format!("/v1/contracts/public/bids/{cid}/"), None);
     assert_eq!(pub_bids2.as_array().unwrap().len(), 1);
@@ -2536,7 +2536,7 @@ async fn test_esi_p6_corp_contracts_live_rpc_auth_and_sqlite_persistence() {
     drop(router);
     drop(ctx);
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let router2 = EsiRouter::new(ctx2);
     let tok_member2 = issue_token_with_scopes(&router2.ctx, member_char, vec!["esi-contracts.read_corporation_contracts.v1"]);
     let corp_bids2 = get_json(
@@ -2733,7 +2733,7 @@ async fn test_esi_p6_industry_jobs_and_facilities_live_rpc_and_sqlite_persistenc
     drop(router);
     drop(ctx);
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let router2 = EsiRouter::new(ctx2);
     let tok_char2 = issue_token_with_scopes(&router2.ctx, char1, vec!["esi-industry.read_character_jobs.v1"]);
     let persisted = get_json(&router2, &spec, format!("/v1/characters/{char1}/industry/jobs/?include_completed=true"), Some(&tok_char2));
@@ -2835,7 +2835,7 @@ fn temp_sqlite_path(tag: &str) -> std::path::PathBuf {
 fn open_seeded_sqlite_ctx(tag: &str) -> (std::path::PathBuf, Arc<ServerContext>) {
     let db_path = temp_sqlite_path(tag);
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = Arc::new(ServerContext::with_repository(repo));
+    let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db
         .try_with_mut_snapshot(|snap| {
@@ -3410,7 +3410,7 @@ async fn test_esi_p6_public_contract_204_on_accept_and_expiry_and_30d_retention(
     drop(router);
     drop(ctx);
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx2);
     ctx2.db.clock().advance_secs(31 * 86_400);
     let router2 = EsiRouter::new(ctx2);

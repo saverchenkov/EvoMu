@@ -13,7 +13,7 @@ use std::collections::HashMap;
 async fn test_account_bans_suspensions_and_gm_ban_live_session_kick() {
     // parity: feat:account.account-bans, feat:admin.gm-ban, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:slash.SlashCmd
     eve_testkit::attest(&["feat:account.account-bans", "feat:admin.gm-ban"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     // Deterministic virtual time: the suspension expiry assertion must not race the host wall clock.
     ctx.set_clock(std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
     let kw = HashMap::new();
@@ -153,7 +153,7 @@ async fn test_account_bans_suspensions_and_gm_ban_live_session_kick() {
 async fn test_account_alpha_omega_switch_and_subscription_time() {
     // parity: feat:account.alpha-omega-switch, feat:account.clone-state-subscription, rpc:charUnboundMgr.SelectCharacterID, rpc:slash.SlashCmd, rpc:subscriptionMgr.GetCloneGrade, rpc:subscriptionMgr.GetSubscriptionTime
     eve_testkit::attest(&["feat:account.alpha-omega-switch", "feat:account.clone-state-subscription"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -267,7 +267,7 @@ async fn test_account_kiring_disabled_and_accrued_playtime() {
         "feat:account.underage-accrued-time",
         "rpc:kiringMgr.GetKiringConfiguration",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(30_020);
@@ -355,7 +355,7 @@ async fn test_account_kiring_disabled_and_accrued_playtime() {
 async fn test_account_redeem_tokens_claim_to_character_station() {
     // parity: feat:account.redeem-tokens, rpc:charUnboundMgr.SelectCharacterID, rpc:userSvc.ClaimRedeemTokens, rpc:userSvc.CreateRedeemTokenQA, rpc:userSvc.GetRedeemTokens
     eve_testkit::attest(&["feat:account.redeem-tokens"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     ctx.db.provision_gm_account("gm_gifts", "gm-pass", 90_000_003, "GM Gifts");
     let mut gm = SessionState::new(30_030);
@@ -449,7 +449,7 @@ async fn test_account_redeem_tokens_claim_to_character_station() {
 async fn test_account_logout_saves_location_and_removes_ship_from_space() {
     // parity: feat:account.logout, rpc:authentication.Logout, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:account.logout"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001;
     let mut sess = SessionState::new(30_040);
@@ -502,7 +502,7 @@ async fn test_account_logout_saves_location_and_removes_ship_from_space() {
 async fn test_petitions_player_and_gm_flow() {
     // parity: feat:account.petitions, feat:admin.gm-petitions, rpc:charUnboundMgr.SelectCharacterID, rpc:petitioner.AddPetitionRating, rpc:petitioner.CancelPetition, rpc:petitioner.ClaimPetition, rpc:petitioner.CreatePetition, rpc:petitioner.GetLog, rpc:petitioner.GetMyPetitionsEx, rpc:petitioner.GetPetitionQueue
     eve_testkit::attest(&["feat:account.petitions", "feat:admin.gm-petitions"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let player_cid = 90_000_001;
     let mut player = SessionState::new(30_050);
@@ -614,7 +614,7 @@ async fn test_petitions_player_and_gm_flow() {
 #[tokio::test]
 async fn test_user_svc_profile_logoff_feedback_and_multi_training() {
     // parity: rpc:userSvc.GetUserName, rpc:userSvc.GetCreateDate, rpc:userSvc.GetUserToken, rpc:userSvc.UserLogOffCharacter, rpc:userSvc.CastUpvote, rpc:userSvc.CastDownvote, rpc:userSvc.ReportBot, rpc:userSvc.ReportISKSpammer, rpc:userSvc.ActivateMultiTraining, rpc:userSvc.ActivateSoulboundMultiTraining, rpc:userSvc.GetUpdatedMultiCharacterTraining, rpc:userSvc.InvalidateMultiCharacterTrainingCache, rpc:userSvc.ActivateCharacterReSculpt, rpc:userSvc.TrashRedeemTokens, rpc:userSvc.ReverseRedeem
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(30_050);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

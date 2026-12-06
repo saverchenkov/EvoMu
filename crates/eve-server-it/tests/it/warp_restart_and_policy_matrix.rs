@@ -176,7 +176,7 @@ async fn mid_warp_clean_restart_reconnect_syncs_warp_fx_prevents_ship_already_in
     // --- Phase 1: Boot cluster #1, undock Venture, warp 50 AU, advance mid-warp, clean shutdown ---
     {
         let db1 = Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("open_sqlite"));
-        let ctx1 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&sde), db1));
+        let ctx1 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&sde), db1).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         pin_clock(&ctx1);
         let _guard1 = teardown_guard(&ctx1);
 
@@ -288,7 +288,7 @@ async fn mid_warp_clean_restart_reconnect_syncs_warp_fx_prevents_ship_already_in
 
     // --- Phase 2: Boot fresh cluster #2, preload system, reconnect client over wire ---
     let db2 = Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&sde), db2));
+    let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&sde), db2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx2);
     let _guard2 = teardown_guard(&ctx2);
     ctx2.hydrate_server_runtime_from_db();
@@ -549,7 +549,7 @@ fn eval_outcome(
 
 #[tokio::test]
 async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();
@@ -1547,7 +1547,7 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
 
 #[tokio::test]
 async fn deferred_post_warp_action_lifecycle_cleanup_and_side_effects() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();

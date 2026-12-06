@@ -52,7 +52,7 @@ fn make_filament_type(
 }
 
 fn make_pvp_ctx() -> ServerContext {
-    let base_ctx = ServerContext::new();
+    let base_ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _ = get_pvp_filament_match_spec(&base_ctx.sde, 56_088);
     let mut sde = (*base_ctx.sde).clone();
     // Custom filament types for heuristic fallbacks (3v3, 2v2, FFA, 1v1) in group 4050
@@ -141,7 +141,7 @@ fn make_pvp_ctx() -> ServerContext {
     }
 
     let db = Arc::new(WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(Arc::new(sde), db)
+    ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 

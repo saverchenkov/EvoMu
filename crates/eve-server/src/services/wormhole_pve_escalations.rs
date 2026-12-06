@@ -1148,13 +1148,13 @@ pub fn process_wormhole_sites_on_downtime(ctx: &ServerContext) -> usize {
     }
 
     for (sys_id, ids) in per_sys_removed_ids {
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+        crate::services::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
             ctx,
             sys_id,
             &[],
             &ids,
         );
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+        crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
             ctx,
             sys_id,
             &[],

@@ -93,7 +93,7 @@ fn fit(ctx: &ServerContext, item_id: i64, type_id: u32, location_id: i64, flag: 
 async fn test_set_state_emitted_on_update_state_request() {
     // parity: destiny:SetState, rpc:beyonce.UpdateStateRequest
     eve_testkit::attest(&["destiny:SetState"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut sess, beyonce, ship_id) = login_and_undock(&ctx, 8101).await;
     let handle = ctx.systems.get_or_spawn(JITA);
     let _ = drain_actions(&handle, ship_id).await;
@@ -129,7 +129,7 @@ async fn test_set_state_emitted_on_update_state_request() {
 async fn test_warp_to_and_warp_special_fx_emitted_on_warp() {
     // parity: destiny:WarpTo, destiny:OnSpecialFX
     eve_testkit::attest(&["destiny:WarpTo", "destiny:OnSpecialFX"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, beyonce, ship_id) = login_and_undock(&ctx, 8102).await;
     let handle = ctx.systems.get_or_spawn(JITA);
@@ -189,7 +189,7 @@ async fn test_warp_to_and_warp_special_fx_emitted_on_warp() {
 async fn test_goto_point_emitted_by_cmd_goto_point() {
     // parity: destiny:GotoPoint
     eve_testkit::attest(&["destiny:GotoPoint"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut sess, beyonce, ship_id) = login_and_undock(&ctx, 8103).await;
     let handle = ctx.systems.get_or_spawn(JITA);
     let (_, start) = handle.get_ball_snapshot(ship_id).await.unwrap().unwrap();
@@ -231,7 +231,7 @@ async fn test_damage_state_change_emitted_on_damage() {
         "destiny:OnFleetDamageStateChange",
         "destiny:TerminalPlayDestructionEffect",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (_sess, _beyonce, ship_id) = login_and_undock(&ctx, 8104).await;
     let handle = ctx.systems.get_or_spawn(JITA);
     clear_invulnerability(&handle, ship_id).await;
@@ -281,7 +281,7 @@ async fn test_damage_state_change_emitted_on_damage() {
 async fn test_cloak_ball_emitted_on_cloak_toggle() {
     // parity: destiny:CloakBall, destiny:OnShipStateUpdate
     eve_testkit::attest(&["destiny:CloakBall", "destiny:OnShipStateUpdate"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut sess, beyonce, ship_id) = login_and_undock(&ctx, 8105).await;
     let handle = ctx.systems.get_or_spawn(JITA);
     clear_invulnerability(&handle, ship_id).await;
@@ -334,7 +334,7 @@ async fn test_cloak_ball_emitted_on_cloak_toggle() {
 async fn test_drone_state_change_emitted_on_launch() {
     // parity: destiny:OnDroneStateChange, rpc:ship.LaunchDrones
     eve_testkit::attest(&["destiny:OnDroneStateChange"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut sess, _beyonce, ship_id) = login_and_undock(&ctx, 8106).await;
     let handle = ctx.systems.get_or_spawn(JITA);
     // Vexor hull (SDE drone bandwidth) with a Hobgoblin I in the drone bay.
@@ -381,7 +381,7 @@ async fn test_drone_state_change_emitted_on_launch() {
 async fn test_on_dbuff_updated_and_on_dot_victim_updated() {
     // parity: destiny:OnDbuffUpdated, destiny:OnDotVictimUpdated, rpc:beyonce.UpdateStateRequest
     eve_testkit::attest(&["destiny:OnDbuffUpdated", "destiny:OnDotVictimUpdated"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, beyonce, ship_id) = login_and_undock(&ctx, 8107).await;
     let handle = ctx.systems.get_or_spawn(JITA);
@@ -472,7 +472,7 @@ async fn test_slim_item_interactive_and_packaged_action_on_eject_and_board() {
         "destiny:SetBallInteractive",
         "destiny:PackagedAction",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut sess, _beyonce, ship_id) = login_and_undock(&ctx, 8108).await;
     let handle = ctx.systems.get_or_spawn(JITA);
     clear_invulnerability(&handle, ship_id).await;
@@ -525,7 +525,7 @@ async fn test_set_ball_free_radius_harmonic_sovereignty_and_controller_event() {
         "destiny:SetBallHarmonic",
         "destiny:OnSovereigntyChanged",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (mut sess, beyonce, ship_id) = login_and_undock(&ctx, 8109).await;
     let kw = HashMap::new();

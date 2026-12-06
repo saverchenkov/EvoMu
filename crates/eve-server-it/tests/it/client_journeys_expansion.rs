@@ -114,7 +114,7 @@ fn make_admin_progress(uuid: [u8; 16], delta: u64) -> Vec<u8> {
 
 #[tokio::test]
 async fn test_journey_launch_login() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -202,7 +202,7 @@ async fn test_journey_launch_login() {
 
 #[tokio::test]
 async fn test_journey_station_ui() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(31_002);
     crate::common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -284,7 +284,7 @@ async fn test_journey_station_ui() {
 
 #[tokio::test]
 async fn test_journey_undock_navigate() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(31_003);
     crate::common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -348,7 +348,7 @@ async fn test_journey_undock_navigate() {
 
 #[tokio::test]
 async fn test_journey_market_trade() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(31_004);
     crate::common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -415,7 +415,7 @@ async fn test_journey_market_trade() {
 
 #[tokio::test]
 async fn test_journey_pve_combat() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let (char_id, ship_id, sys_id, turret_mod_id, ammo_item_id) = (90_000_001i64, 100_000_001i64, 30_000_142u32, 200_501i64, 200_502i64);
 
@@ -528,7 +528,7 @@ async fn test_journey_pve_combat() {
 
 #[tokio::test]
 async fn test_journey_daily_goals_events() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(31_006);
     (sess.user_id, sess.character_id, sess.corporation_id, sess.solar_system_id, sess.role) =
@@ -586,7 +586,7 @@ async fn test_journey_daily_goals_events() {
 
 #[tokio::test]
 async fn test_journey_cosmetics_store() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let (char_id, ship_id, ship_type_id, skin_lic_id) = (90_000_001i64, 100_000_001i64, 587u32, 34_748u32);
 
@@ -681,7 +681,7 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn test_v24_client_market_ui_every_tab_and_click_flow() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(31_099);
     crate::common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

@@ -23,7 +23,7 @@ pub use eve_db::ActiveEntosisLinkRecord as ActiveEntosisLinkState;
 /// Returns `true` when `target_char_id` is within `booster_char_id`'s Command Burst fleet
 /// boost hierarchy (`FleetCommander` -> whole fleet, `WingCommander` -> same wing,
 /// `SquadCommander` -> same squad, `SquadMember` -> self only).
-pub(crate) fn is_in_fleet_boost_scope(
+pub fn is_in_fleet_boost_scope(
     fleet: &eve_db::FleetRecord,
     booster_char_id: i64,
     target_char_id: i64,
@@ -1141,7 +1141,7 @@ pub async fn activate_command_burst(
 ///
 /// `in_boost_scope` checks whether a fleetmate falls within the booster's command hierarchy scope
 /// and is evaluated only for `"Activate"`; `"Deactivate"` never projects fleet boosts.
-pub(in crate::services) async fn handle_fleet_burst_fallback_with_scope<F>(
+pub async fn handle_fleet_burst_fallback_with_scope<F>(
     ctx: &ServerContext,
     session: &SessionState,
     service: &str,

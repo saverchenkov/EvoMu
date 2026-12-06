@@ -48,7 +48,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 
 fn new_ctx(now_unix: u64) -> ServerContext {
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db);
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }
@@ -361,7 +361,7 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
 
     // #397: SelectCharacterID with charID in kwargs must still enforce lock and pending deletion
     assert_eq!(
-        eve_server::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", &[], &kw_select)
+        eve_server_social::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", &[], &kw_select)
             .unwrap()
             .unwrap_err()
             .code,
@@ -371,11 +371,11 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
         snap.cluster_and_runtime.character_locks.remove(&cid);
     });
     let kw = HashMap::new();
-    eve_server::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "PrepareCharacterForDelete", &[PyRep::Integer(cid)], &kw)
+    eve_server_social::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "PrepareCharacterForDelete", &[PyRep::Integer(cid)], &kw)
         .unwrap()
         .unwrap();
     assert_eq!(
-        eve_server::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", &[], &kw_select)
+        eve_server_social::services::character_lifecycle::handle(&ctx, &mut s, "charUnboundMgr", "SelectCharacterID", &[], &kw_select)
             .unwrap()
             .unwrap_err()
             .code,
@@ -389,7 +389,7 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
         snap.skills.remove(&cid);
         snap.cluster_and_runtime.account_resculpt_tokens.insert(uid.to_string(), 1);
     });
-    eve_server::services::character_lifecycle::handle(
+    eve_server_social::services::character_lifecycle::handle(
         &ctx, &mut s, "charUnboundMgr", "UpdateCharacterBloodline",
         &[PyRep::Integer(cid), PyRep::Integer(minmatar_bl as i64)], &kw,
     ).unwrap().unwrap();
@@ -398,7 +398,7 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
         assert_eq!(snap.characters[&cid].race_id, minmatar_race);
     });
     assert_eq!(
-        eve_server::services::character_lifecycle::handle(
+        eve_server_social::services::character_lifecycle::handle(
             &ctx, &mut s, "charUnboundMgr", "UpdateCharacterBloodline",
             &[PyRep::Integer(cid), PyRep::Integer(1)], &kw,
         ).unwrap().unwrap_err().code,
@@ -414,7 +414,7 @@ fn r6_t3_14_and_15_select_character_kwargs_lock_and_bloodline_race_token_guards(
         });
     });
     assert_eq!(
-        eve_server::services::character_lifecycle::handle(
+        eve_server_social::services::character_lifecycle::handle(
             &ctx, &mut s, "charUnboundMgr", "UpdateCharacterBloodline",
             &[PyRep::Integer(cid), PyRep::Integer(1)], &kw,
         ).unwrap().unwrap_err().code,

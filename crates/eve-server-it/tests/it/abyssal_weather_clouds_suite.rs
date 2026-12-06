@@ -20,7 +20,7 @@ use crate::common;
 
 #[tokio::test]
 async fn test_abyssal_weather_all_types_and_tier_scaling() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_101_i64;
     let ship_id = 100_000_101_i64;
 
@@ -110,7 +110,7 @@ async fn test_abyssal_weather_all_types_and_tier_scaling() {
 
 #[tokio::test]
 async fn test_abyssal_spatial_hazard_clouds_and_composed_velocity() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let abyssal_sys = 32_000_001_u32;
     let char_id = 90_000_102_i64;
     let ship_id = 100_000_102_i64;
@@ -277,7 +277,7 @@ async fn test_abyssal_spatial_hazard_clouds_and_composed_velocity() {
 
 #[tokio::test]
 async fn test_abyssal_automated_pylons_and_field_disable_on_destruction() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let abyssal_sys = 32_000_001_u32;
     let char_id = 90_000_103_i64;
     let ship_id = 100_000_104_i64;
@@ -417,7 +417,7 @@ async fn test_abyssal_automated_pylons_and_field_disable_on_destruction() {
 #[tokio::test]
 async fn test_abyssal_trace_scanning_and_fleet_entry() {
     // parity: feat:navigation.abyssal-trace-collapse, feat:navigation.filament-abyssal
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let origin_sys = 30_000_002_u32; // Lashesih (0.8 high-sec)
     let char1 = 90_000_001_i64;
@@ -558,7 +558,7 @@ async fn test_abyssal_trace_scanning_and_fleet_entry() {
 #[tokio::test]
 async fn test_abyssal_timer_collapse_and_pod_death() {
     // parity: feat:abyssal.timer-collapse-death, feat:navigation.filament-abyssal
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let origin_sys = 30_000_002_u32; // Lashesih (0.8 high-sec)

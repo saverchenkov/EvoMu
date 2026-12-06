@@ -313,6 +313,7 @@ dependencies = [
  "eve-proto",
  "eve-sde",
  "eve-server",
+ "eve-server-social",
  "eve-testkit",
  "glam",
  "rusqlite",
@@ -428,6 +429,7 @@ dependencies = [
  "eve-quasar-grpc",
  "eve-sde",
  "eve-server",
+ "eve-server-social",
  "eve-testkit",
  "rusqlite",
  "serde_json",
@@ -450,6 +452,7 @@ dependencies = [
  "eve-quasar-grpc",
  "eve-sde",
  "eve-server",
+ "eve-server-social",
  "eve-testkit",
  "flate2",
  "glam",
@@ -463,6 +466,31 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "eve-server-social"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "eve-db",
+ "eve-destiny",
+ "eve-dogma",
+ "eve-machonet",
+ "eve-proto",
+ "eve-sde",
+ "eve-server",
+ "eve-testkit",
+ "getrandom 0.2.17",
+ "glam",
+ "http",
+ "miniz_oxide",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

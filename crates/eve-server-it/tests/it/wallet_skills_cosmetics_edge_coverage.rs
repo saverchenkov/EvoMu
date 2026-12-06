@@ -216,7 +216,7 @@ async fn join_corp_member(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_wallet_billing_plex_vault_and_store_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s_demo = login_select(&ctx, 57_001, "demo", "demo-secret", CHAR_DEMO).await;
@@ -1012,7 +1012,7 @@ async fn test_wallet_billing_plex_vault_and_store_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s_demo = login_select(&ctx, 57_011, "demo", "demo-secret", CHAR_DEMO).await;
@@ -1739,7 +1739,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_skills_clones_implants_and_certificates_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Create an Alpha player account cleanly via provision_player_account (no GM role, clone_grade=1)
@@ -1811,7 +1811,7 @@ async fn test_skills_clones_implants_and_certificates_edges() {
         .filter(|(&tid, t)| {
             t.category_id == 16
                 && t.published
-                && eve_server::services::character_skills::alpha_skill_cap_for_character(
+                && eve_server_social::services::character_skills::alpha_skill_cap_for_character(
                     &ctx.sde,
                     1,
                     tid,
@@ -2449,7 +2449,7 @@ async fn test_skills_clones_implants_and_certificates_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_cosmetics_skinr_fast_checkout_and_char_lifecycle_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s_demo = login_select(&ctx, 57_031, "demo", "demo-secret", CHAR_DEMO).await;

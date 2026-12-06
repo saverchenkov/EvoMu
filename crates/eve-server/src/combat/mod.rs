@@ -9,7 +9,7 @@ pub mod death_pipeline;
 pub(crate) mod domain_hooks;
 pub mod drones_salvage_tractor;
 pub mod npc_ai;
-pub(crate) mod npc_ai_weapons_loot;
+pub mod npc_ai_weapons_loot;
 
 pub use crimewatch::{
     compute_sec_status_loss, AggressionEvaluation, AggressionManager, AggressionRecord,

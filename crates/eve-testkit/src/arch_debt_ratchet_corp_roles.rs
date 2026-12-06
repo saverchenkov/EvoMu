@@ -432,7 +432,7 @@ mod tests {
             .contains_key("crates/eve-server/src/domain/corp_governance.rs"));
         assert!(!rule
             .files
-            .contains_key("crates/eve-server/src/services/character_clones_implants.rs"));
+            .contains_key("crates/eve-server-social/src/services/character_clones_implants.rs"));
         assert!(!rule.files.contains_key("crates/eve-server/src/macho_listener.rs"));
 
         let report = scan_arch_debt_in_dir(&src).expect("scan corp_role_table_reads");

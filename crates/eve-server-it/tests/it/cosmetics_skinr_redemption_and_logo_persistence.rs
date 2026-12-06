@@ -213,7 +213,7 @@ async fn cross_character_redeemed_skin_survives_recipient_skinr_mutations_and_sq
             });
         }
 
-        let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+        let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         let gm_creator = sess_for(&db, 8201, creator_id, service_roles::ROLE_GM_DEFAULT, 0);
@@ -336,7 +336,7 @@ async fn cross_character_redeemed_skin_survives_recipient_skinr_mutations_and_sq
     // Cold reload from SQLite into a brand-new WorldRepository + ServerContext and verify zero data loss.
     let reloaded_db = Arc::new(WorldRepository::open_sqlite(&tmp_db.path).expect("reopen sqlite"));
     let recipient_sess = sess_for(&reloaded_db, 8301, recipient_id, service_roles::ROLE_PLAYER_DEFAULT, 0);
-    let reloaded_ctx = ServerContext::with_sde_and_repository(sde, reloaded_db);
+    let reloaded_ctx = ServerContext::with_sde_and_repository(sde, reloaded_db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     for hex in [&creator_skin_hex, &fresh_skin_hex] {
         let mut get_skin = Vec::new();
@@ -429,7 +429,7 @@ async fn revoked_hull_emblems_never_resurrect_after_live_cosmetics_mutations_and
             sid
         });
 
-        let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+        let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         let mut director = sess_for(&db, 8501, cid, service_roles::ROLE_PLAYER_DEFAULT, corp_roles::ROLE_DIRECTOR);
         let gm = sess_for(&db, 8502, cid, service_roles::ROLE_GM_DEFAULT, corp_roles::ROLE_DIRECTOR);
@@ -526,7 +526,7 @@ async fn revoked_hull_emblems_never_resurrect_after_live_cosmetics_mutations_and
 
     let reloaded_db = Arc::new(WorldRepository::open_sqlite(&tmp_db.path).expect("reopen sqlite"));
     let mut director = sess_for(&reloaded_db, 8601, cid, service_roles::ROLE_PLAYER_DEFAULT, corp_roles::ROLE_DIRECTOR);
-    let reloaded_ctx = ServerContext::with_sde_and_repository(sde, reloaded_db);
+    let reloaded_ctx = ServerContext::with_sde_and_repository(sde, reloaded_db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert_eq!(
         reloaded_ctx
             .dispatch_rpc(&mut director, "shipCosmeticsMgr", None, "GetEnabledCosmetics", &[PyRep::Integer(ship_id)], &HashMap::new(), None)

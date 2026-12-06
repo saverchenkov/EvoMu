@@ -9,7 +9,7 @@ use eve_server::quasar_gateway::{
 };
 use eve_server::services::quasar_progression_extra::*;
 use eve_server::services::quasar_social_corp::QuasarCorpState;
-use eve_server::services::social_corp_fleet::social_corp_projects;
+use eve_server::services::social_corp_projects;
 use eve_db::{
     corp_roles,
     d6_types::{CorpGovState, PersistedProjectDetails}, CorporationRecord, IskCents, WorldRepository,

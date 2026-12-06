@@ -128,7 +128,7 @@ async fn test_quasar_asteroidbelt_and_capacitor() {
     assert!(reg.messages_by_full_name.contains_key("eve.asteroidbelt.GetBeltsOfPlanetResponse"));
     assert_eq!(reg.files_by_domain.get("asteroidbelt").map(|v| v.len()), Some(1));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sess = make_session(101, 1001, 90_000_001, 1_000_001);
 
@@ -204,7 +204,7 @@ async fn test_quasar_auth_and_bubble() {
     }
     assert_eq!(reg.files_by_domain.get("auth").map(|v| v.len()), Some(4));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     // Provision account for auth test
@@ -355,7 +355,7 @@ async fn test_quasar_battlepass_and_campaign() {
     assert_eq!(get_u64(&dyn_score, 2), Some(100));
     assert_eq!(get_u64(&dyn_score, 3), Some(750));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = make_session(301, 1003, 90_000_003, 1_000_001);
     ctx.dispatch_rpc(&mut sess, "publicGatewaySvc", None, "Subscribe", &[], &HashMap::new(), None)
@@ -427,7 +427,7 @@ async fn test_quasar_bloodline_and_blueprint() {
     assert!(reg.messages_by_full_name.contains_key("eve.bloodline.GetAllRequest"));
     assert!(reg.messages_by_full_name.contains_key("eve.bloodline.GetAllResponse"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sess = make_session(401, 1004, 90_000_004, 1_000_001);
 
@@ -531,7 +531,7 @@ async fn test_quasar_bookmark_and_calendar() {
     assert_eq!(get_str(&dyn_folder, 1), Some("Corporate Tactical Bookmarks"));
     assert_eq!(get_str(&dyn_folder, 2), Some("War room shared pings"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = make_session(501, 1005, 90_000_005, 1_000_001);
     ctx.dispatch_rpc(&mut sess, "publicGatewaySvc", None, "Subscribe", &[], &HashMap::new(), None)

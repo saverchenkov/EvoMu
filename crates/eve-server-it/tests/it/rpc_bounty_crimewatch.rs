@@ -75,7 +75,7 @@ async fn test_bounty_proxy_operations() {
     // parity: rpc:bountyProxy.SearchCorpBounties
     // parity: rpc:bountyProxy.SellKillRight
     // parity: rpc:bountyProxy.clear_memoized
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 1101, "demo", "demo-secret", P1).await;
     let mut s2 = setup_pilot(&ctx, 1102, "other", "other-secret", P2).await;
@@ -235,7 +235,7 @@ async fn test_bounty_proxy_operations() {
 
     // Verify hunter leaderboard persists across snapshot reload
     let snap_data = ctx.db.with_snapshot(|s| s.clone());
-    let ctx2 = ServerContext::new();
+    let ctx2 = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx2.db.with_mut_snapshot(|s| *s = snap_data);
     let mut s1_reloaded = setup_pilot(&ctx2, 1103, "demo", "demo-secret", P1).await;
     let top_pilot_hunters2 = ctx2
@@ -443,7 +443,7 @@ async fn test_crimewatch_security_and_duels() {
     // parity: rpc:crimewatch.RespondToDuelChallenge
     // parity: rpc:crimewatch.SetSafetyLevel
     // parity: rpc:crimewatch.StartDuelChallenge
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 1201, "demo", "demo-secret", P1).await;
     let mut s2 = setup_pilot(&ctx, 1202, "other", "other-secret", P2).await;

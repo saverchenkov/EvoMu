@@ -82,7 +82,7 @@ async fn test_phase_t_t1_machonet_get_time_rpc_parity() {
 
     eve_testkit::attest(&["rpc:machoNet.GetTime", "plan:T-1"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(101);
 
@@ -323,7 +323,7 @@ async fn test_sde_skins_static_and_cosmetics_validation() {
     use eve_server::router::ServerContext;
     use std::collections::HashMap;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(9910);
     sess.user_id = Some(1);

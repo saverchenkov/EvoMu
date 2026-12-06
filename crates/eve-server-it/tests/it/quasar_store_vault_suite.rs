@@ -130,7 +130,7 @@ async fn test_unified_plex_vault_and_transactions() {
         "quasar:eveProto/generated/eve_public/plex/vault/api/notices_pb2.pyj",
         "quasar:eveProto/generated/eve_public/plex/vault/transaction/api/requests_pb2.pyj",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (uid, cid) = (1u64, 90_000_001);
     let mut sess = build_sess(&ctx, 3501, cid as i64, true);
@@ -267,7 +267,7 @@ async fn test_unified_plex_vault_and_transactions() {
 #[tokio::test]
 async fn test_quasar_store_catalog_products_and_offers() {
     // Quasar store catalog, products, and offers check
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = build_sess(&ctx, 3502, 90_000_001, true);
 
     // 0. Unseeded catalog returns empty list and 404 Not Found
@@ -370,7 +370,7 @@ async fn test_payment_schedules_tokens_and_user_license() {
     // Exercises payment purchase schedules, tokens, and user license activation notices.
     // parity: quasar:eveProto/generated/eve_public/user/license/api/requests_pb2.pyj
     // parity: quasar:eveProto/generated/eve_public/user/license/api/notices_pb2.pyj
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (uid, cid) = (1u64, 90_000_001);
     let mut sess = build_sess(&ctx, 3503, cid as i64, true);
@@ -567,7 +567,7 @@ async fn test_quasar_achievements_progression_and_claims() {
     // DATA GAP: Achievement categories, showcase scores, and milestone rewards are server-only and not present in res:/staticdata/achievements.static.
     // parity: quasar:eveProto/generated/eve_public/achievement/api/admin/requests_pb2.pyj
     // parity: quasar:eveProto/generated/eve_public/achievement/api/notices_pb2.pyj
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let (uid, cid) = (1u64, 90_000_001);
     let mut sess = build_sess(&ctx, 3504, cid as i64, true);
@@ -728,7 +728,7 @@ async fn test_quasar_achievements_progression_and_claims() {
     let tmp_db = std::env::temp_dir().join(format!("evomu_store_vault_roundtrip_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&tmp_db);
     ctx.db.save_to_sqlite(&tmp_db).expect("save_to_sqlite");
-    let ctx_reloaded = ServerContext::from_sqlite(&tmp_db).expect("from_sqlite");
+    let ctx_reloaded = ServerContext::from_sqlite(&tmp_db).expect("from_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 10a. Assert PLEX vault balance persists across SQLite reload
     let reloaded_plex = ctx_reloaded.db.with_snapshot(|snap| {
@@ -801,7 +801,7 @@ async fn test_v2402_omega_upsell_store_flow_and_license_notices() {
         "quasar:eveProto/generated/eve_public/user/license/api/notices_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let reg = QuasarDescriptorRegistry::open_default_or_empty();
     let (uid, cid) = (1u64, 90_000_001);

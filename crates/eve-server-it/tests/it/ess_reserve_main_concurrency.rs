@@ -38,7 +38,7 @@ fn kv_map(rep: &PyRep) -> HashMap<String, PyRep> {
 
 #[tokio::test]
 async fn test_ess_concurrent_main_and_reserve_links() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let sys_handle = ctx.systems.get_or_spawn(NULLSEC_SYS_ID);
 

@@ -28,7 +28,7 @@ async fn call_rpc(
 
 #[tokio::test]
 async fn test_journey_ship_loss() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -176,7 +176,7 @@ async fn test_journey_ship_loss() {
 
 #[tokio::test]
 async fn test_journey_clones() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -234,7 +234,7 @@ async fn test_journey_clones() {
 
 #[tokio::test]
 async fn test_journey_industry() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -288,7 +288,7 @@ async fn test_journey_industry() {
 
 #[tokio::test]
 async fn test_journey_planetary() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -340,7 +340,7 @@ async fn test_journey_planetary() {
 
 #[tokio::test]
 async fn test_journey_corporation() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 

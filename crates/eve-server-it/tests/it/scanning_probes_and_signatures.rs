@@ -131,7 +131,7 @@ async fn place_actor_in_jita<'c>(ctx: &'c ServerContext, actor: &mut BuiltActor<
 async fn test_scanning_moon_survey_probe_launch_rules() {
     eve_testkit::attest(&["feat:scanning.moon-survey-probe-launch-rules"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let station_id = 60_003_760i64;
@@ -357,7 +357,7 @@ async fn test_scanning_probe_range_deviation_targets_thresholds_and_levels() {
         "feat:scanning.signature-strength-levels",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (sys_id, launcher_id) = (30_000_142u32, 610_000_010i64);
@@ -606,7 +606,7 @@ async fn test_scanning_probe_range_deviation_targets_thresholds_and_levels() {
 
 #[tokio::test]
 async fn test_gh962_probe_launcher_sublocations_godma_and_ship_state() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut actor = build_scan_actor(&ctx, 0x5C03, "gh962", 606, &[3412, 3426, 3413], false).await;
@@ -962,7 +962,7 @@ async fn test_gh962_probe_launcher_sublocations_godma_and_ship_state() {
 
 #[tokio::test]
 async fn test_gh1034_mining_anomaly_not_duplicated_in_signal_tracker_or_probe_scan() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (sys_id, launcher_id) = (30_000_119_u32, 610_103_410_i64);
@@ -1184,7 +1184,7 @@ async fn request_scans_started_stopped_payloads() {
         "feat:scanning.signatures",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (sys_id, launcher_id) = (30_000_142_u32, 610_107_710_i64);

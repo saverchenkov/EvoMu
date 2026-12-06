@@ -43,7 +43,7 @@ fn get_bool(rep: &PyRep, key: &str) -> Option<bool> {
 #[tokio::test]
 async fn test_fleet_object_and_manager_lifecycle() {
     // parity: rpc:fleetObjectHandler.CreateFleet, rpc:fleetObjectHandler.FinishMove, rpc:fleetObjectHandler.GetInitState, rpc:fleetObjectHandler.GetJoinRequests, rpc:fleetObjectHandler.GetWings, rpc:fleetObjectHandler.Init, rpc:fleetObjectHandler.MakeLeader, rpc:fleetMgr.AddToWatchlist, rpc:fleetMgr.RegisterForDamageUpdates, rpc:fleetMgr.RemoveFromWatchlist
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid3 = ctx.db.provision_player_account("pilot3", "p3-sec");
@@ -304,7 +304,7 @@ async fn test_fleet_object_and_manager_lifecycle() {
         s.fleet_and_social_ops = snap_reloaded.fleet_and_social_ops;
         s.service_state_blobs = snap_reloaded.service_state_blobs;
     });
-    eve_server::services::fleet_social::hydrate_social_state_from_db(&ctx);
+    eve_server_social::services::fleet_social::hydrate_social_state_from_db(&ctx);
     let reqs_after_reload = ctx.dispatch_rpc(&mut sess1, "fleetObjectHandler", None, "GetJoinRequests", &[], &kw, None).await.expect("GetJoinRequests after SQLite reload");
     let PyRep::Dict(reqs_reloaded_dict) = reqs_after_reload else { panic!("expected dict") };
     assert!(!reqs_reloaded_dict.iter().any(|(k, _)| k == &PyRep::Integer(pilot3)), "Rejected applicant must remain absent after SQLite reload");
@@ -378,7 +378,7 @@ async fn test_fleet_object_and_manager_lifecycle() {
         s.fleet_and_social_ops = snap_wl.fleet_and_social_ops;
         s.service_state_blobs = snap_wl.service_state_blobs;
     });
-    eve_server::services::fleet_social::hydrate_social_state_from_db(&ctx);
+    eve_server_social::services::fleet_social::hydrate_social_state_from_db(&ctx);
     let init_reloaded = ctx.dispatch_rpc(&mut sess2, "fleetObjectHandler", None, "GetInitState", &[], &kw, None).await.expect("GetInitState after SQLite reload");
     let opts_reloaded = init_reloaded.dict_get("options").expect("options after reload");
     assert_eq!(get_bool(opts_reloaded, "isVoiceEnabled"), Some(true));

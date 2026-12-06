@@ -455,7 +455,7 @@ pub async fn execute_shipcaster_jump(
         .is_some_and(|(_, dmg)| !dmg.is_empty());
 
     let (outcome, ()) =
-        crate::domain::transitions::relocate_character_in_space_with_pre_spawn(
+        Box::pin(crate::domain::transitions::relocate_character_in_space_with_pre_spawn(
             ctx,
             Some(session),
             crate::domain::transitions::RelocateInSpaceRequest {
@@ -510,7 +510,7 @@ pub async fn execute_shipcaster_jump(
                     }
                 }
             },
-        )
+        ))
         .await
         .map_err(crate::services::domain_err_to_rpc)?;
 

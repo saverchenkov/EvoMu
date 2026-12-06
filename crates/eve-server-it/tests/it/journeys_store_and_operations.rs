@@ -77,7 +77,7 @@ async fn quasar_rpc(
 
 #[tokio::test]
 async fn test_journey_cosmetics_store() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -150,7 +150,7 @@ async fn test_journey_cosmetics_store() {
 
 #[tokio::test]
 async fn test_journey_mail_notifications() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -223,7 +223,7 @@ async fn test_journey_mail_notifications() {
 
 #[tokio::test]
 async fn test_journey_esi_external() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -302,7 +302,7 @@ async fn test_journey_downtime_persistence() {
 
     let expected_bal = {
         let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 1"));
-        let ctx = Arc::new(ServerContext::with_repository(db));
+        let ctx = Arc::new(ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
         ctx.seed_demo_world_fixtures();
         ctx.db.set_account_role("demo", service_roles::ROLE_GM_DEFAULT).expect("set_account_role");
@@ -328,7 +328,7 @@ async fn test_journey_downtime_persistence() {
     // Reopen ServerContext from SQLite after downtime restart and verify persistence
     {
         let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-        let ctx = Arc::new(ServerContext::with_repository(db));
+        let ctx = Arc::new(ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_600)));
 
         let mut sess = SessionState::new(604);
@@ -350,7 +350,7 @@ async fn test_journey_downtime_persistence() {
 
 #[tokio::test]
 async fn test_journey_gm_tools() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 

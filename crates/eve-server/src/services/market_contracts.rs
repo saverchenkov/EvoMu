@@ -124,7 +124,7 @@ pub fn compute_relist_fee_cents(
 }
 
 
-pub(crate) fn sweep_and_notify_expired_for_char(ctx: &ServerContext, char_id: i64) {
+pub fn sweep_and_notify_expired_for_char(ctx: &ServerContext, char_id: i64) {
     let now = ctx.now_unix();
     let swept = ctx.db.with_mut_snapshot(|s| {
         let corp_id = s.characters.get(&char_id).map(|c| c.corporation_id);

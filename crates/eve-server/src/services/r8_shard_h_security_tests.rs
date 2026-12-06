@@ -433,7 +433,11 @@ async fn issue_500_jump_drive_capacitor_validation_deduction_and_pre_move_ewar()
 
     let mut sess = SessionState::new(9805);
     ctx.dispatch_rpc(&mut sess, "authentication", None, "Login", &[PyRep::String("demo".into()), PyRep::String("demo-secret".into())], &kw, None).await.unwrap();
-    ctx.dispatch_rpc(&mut sess, "charUnboundMgr", None, "SelectCharacterID", &[PyRep::Integer(char_id)], &kw, None).await.unwrap();
+    sess.character_id = Some(char_id);
+    ctx.sync_session(&mut sess);
+    ctx.db
+        .acquire_online_lock(sess.user_id.unwrap(), 9805, Some(char_id), true, ctx.now_unix())
+        .unwrap();
     let undock = ctx.dispatch_rpc(&mut sess, "stationSvc", None, "Undock", &[], &kw, None).await.unwrap();
     let beyonce = match &undock {
         PyRep::KeyVal(kv) => kv["beyonceBoundID"].as_i64().unwrap() as u64,

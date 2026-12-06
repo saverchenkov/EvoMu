@@ -20,7 +20,7 @@ async fn test_b22_mobile_observatory_and_standup_point_defense() {
         "feat:structures.point-defense-system",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = select_pilot(&ctx, 55_201, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, 55_202, "other", "other-secret", PILOT_2).await;
@@ -316,7 +316,7 @@ async fn test_b22_mobile_observatory_and_standup_point_defense() {
 }
 
 async fn run_overheat_fit(thermo_lvl: u8) -> Result<(f64, f64, f64, f64, f64, f64, f64, f64), eve_proto::BridgeRpcError> {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, 55_203, "demo", "demo-secret", PILOT_1).await;
 
     let ship_id = 77_103_001_i64;

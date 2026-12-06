@@ -67,7 +67,7 @@ async fn form_fleet_with_two(ctx: &ServerContext, s1: &mut SessionState, s2: &mu
 
 #[tokio::test]
 async fn test_fleet_boss_handover_on_leave_and_disconnect() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let p3: i64 = 90_000_003;
     ctx.db.provision_gm_account("pilot3", "pilot3-secret", p3, "PilotThree");
     let mut s1 = select_pilot(&ctx, 1, "demo", "demo-secret", PILOT_1).await;
@@ -98,9 +98,9 @@ async fn test_fleet_boss_handover_on_leave_and_disconnect() {
     assert!(n3.iter().any(|n| n.event == "OnFleetMemberChanged"));
 
     // 2. New boss (PILOT_2) disconnects -> after grace expiry, boss passes to p3 and p3 is notified
-    eve_server::services::fleet_social::fleet_social_notify::handle_fleet_member_disconnect(&ctx, &mut s2);
+    eve_server_social::services::fleet_social::fleet_social_notify::handle_fleet_member_disconnect(&ctx, &mut s2);
     ctx.advance_virtual_clock(125);
-    eve_server::services::fleet_social::fleet_social_notify::tick_fleet_lifecycle(&ctx);
+    eve_server_social::services::fleet_social::fleet_social_notify::tick_fleet_lifecycle(&ctx);
 
     assert_eq!(ctx.db.with_snapshot(|snap| snap.fleets.get(&fleet_id).map(|f| f.boss_id)), Some(p3));
     let n3_dc = ctx.drain_notifications_for_char(p3);
@@ -110,7 +110,7 @@ async fn test_fleet_boss_handover_on_leave_and_disconnect() {
 
 #[tokio::test]
 async fn test_fleet_stored_formations_and_warp_shapes() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, 11, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, 12, "other", "other-secret", PILOT_2).await;
 
@@ -187,7 +187,7 @@ async fn test_fleet_stored_formations_and_warp_shapes() {
 
 #[tokio::test]
 async fn test_fleet_target_tagging_validation_lock_and_destruction() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, 21, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, 22, "other", "other-secret", PILOT_2).await;
 
@@ -223,14 +223,14 @@ async fn test_fleet_target_tagging_validation_lock_and_destruction() {
     assert_eq!(tag_res, PyRep::None);
     assert!(ctx.drain_notifications_for_char(PILOT_2).iter().any(|n| n.event == "OnFleetStateChange"));
 
-    eve_server::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(&ctx, ship2);
+    eve_server_social::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(&ctx, ship2);
     let fs_after = rpc(&ctx, &mut s1, "beyonce", "GetFleetState", &[]).await.expect("GetFleetState");
     assert_eq!(fs_after.dict_get("targetTags"), Some(&PyRep::Dict(Vec::new())));
 }
 
 #[tokio::test]
 async fn test_fleet_warp_member_update_state_mid_tunnel_preserves_warp_and_clears_on_landing() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut s1 = select_pilot(&ctx, 31, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, 32, "other", "other-secret", PILOT_2).await;

@@ -20,7 +20,7 @@ const JITA_STATION_ID: i64 = 60_003_760;
 async fn test_plan_ch2_skill_queue_and_brain_injection() {
     // parity: plan:CH-2
     eve_testkit::attest(&["plan:CH-2"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(9201);
@@ -189,7 +189,7 @@ async fn test_plan_dg6_ammo_and_weapon_grouping() {
     // parity: notify:OnChargeBeingLoadedToModule
     eve_testkit::attest(&["plan:DG-6", "notify:OnChargeBeingLoadedToModule"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(9202);
@@ -401,7 +401,7 @@ async fn test_plan_esi3_universe_status_routes_killmails() {
     // parity: plan:ESI-3
     eve_testkit::attest(&["plan:ESI-3"]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let kill_id = 990_001i64;
     let now = ctx.now_unix();
@@ -471,7 +471,7 @@ async fn test_plan_esi4_character_skills_clones_assets_mail() {
     // parity: plan:ESI-4
     eve_testkit::attest(&["plan:ESI-4"]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -555,7 +555,7 @@ async fn test_plan_so2_fleets_lifecycle_and_warp() {
     // parity: plan:SO-2
     eve_testkit::attest(&["plan:SO-2"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

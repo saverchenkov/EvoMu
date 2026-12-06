@@ -87,7 +87,7 @@ fn make_system_dynamic_state(sys_id: u32) -> eve_db::SystemDynamicState {
 async fn fw_direct_enlistment_standings_and_leave_cooldown() {
     // parity: feat:fw.enlist, feat:fw.leave-militia
     eve_testkit::attest(&["feat:fw.enlist", "feat:fw.leave-militia"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = SessionState::new(41_001);
     select(&ctx, &mut sess, "demo", "demo-secret", PILOT).await;
@@ -166,7 +166,7 @@ async fn fw_direct_enlistment_standings_and_leave_cooldown() {
 async fn fw_corp_allowed_enlistment_factions_gate_member_enlistment() {
     // parity: feat:fw.corp-enlist
     eve_testkit::attest(&["feat:fw.corp-enlist"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let corp_id: i64 = 98_000_777;
     ctx.db.with_mut_snapshot(|s| {
@@ -263,7 +263,7 @@ async fn fw_corp_allowed_enlistment_factions_gate_member_enlistment() {
 
 #[tokio::test]
 async fn sov_hub_anchoring_claims_unclaimed_nullsec_and_emits_notifications() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id: u32 = 30000208; // LZ-6SU (null-sec system)
     let corp_id: i64 = 98_000_100;
@@ -363,7 +363,7 @@ async fn sov_info_adm_scaling_dev_indices_and_map_data() {
         "feat:sovereignty.sov-map-data",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id: u32 = 30000208;
     let corp_id: i64 = 98_000_100;
@@ -603,7 +603,7 @@ async fn sov_hub_vulnerability_fuel_jammer_sites_and_hacking() {
         "feat:sovereignty.sov-cyno-jammer-upgrade",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sys_ids: Vec<u32> = ctx.sde.solar_systems.keys().copied().filter(|&id| eve_server::services::sov_gameplay::is_claimable_nullsec_system(&ctx.sde, id)).collect();
     sys_ids.sort_unstable();
@@ -892,7 +892,7 @@ async fn sov_hub_vulnerability_fuel_jammer_sites_and_hacking() {
 
 #[tokio::test]
 async fn skyhook_acquisition_theft_and_reagent_loss() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id: u32 = 30000208;
     let corp_id: i64 = 98_000_100;
@@ -1002,7 +1002,7 @@ async fn skyhook_acquisition_theft_and_reagent_loss() {
 
 #[tokio::test]
 async fn fw_warzones_victory_points_and_advantage_scaling() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id: u32 = 30000012; // Asabona (0.32 low-sec FW system)
 
     let mut sess = SessionState::new(42_005);
@@ -1087,7 +1087,7 @@ async fn fw_warzones_victory_points_and_advantage_scaling() {
 
 #[tokio::test]
 async fn pirate_insurgency_campaigns_corruption_suppression_and_instances() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id: u32 = 30000012; // Asabona
     let campaign_id: i64 = 880_001;
@@ -1203,7 +1203,7 @@ async fn pirate_insurgency_campaigns_corruption_suppression_and_instances() {
 
 #[tokio::test]
 async fn test_fw_allied_militia_kill_awards_zero_lp() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30002813u32;
     ctx.db.with_mut_snapshot(|s| {
         s.fw_system_occupations.insert(sys_id, eve_db::FwSystemOccupationRecord {

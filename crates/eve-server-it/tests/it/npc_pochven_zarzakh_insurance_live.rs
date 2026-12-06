@@ -21,7 +21,7 @@ async fn test_npc_mining_op_and_defense_fleet_live() {
     // parity: feat:npc.mining-op-npc
     eve_testkit::attest(&["feat:npc.mining-op-npc"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let sys_id = 30_000_001u32; // Tanoo (high-sec with asteroid belt and stations)
@@ -165,7 +165,7 @@ async fn test_pochven_hypnosian_sleepers_live() {
     // parity: feat:npc.pochven-hypnosian-sleepers
     eve_testkit::attest(&["feat:npc.pochven-hypnosian-sleepers"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let pochven_sys = 30_000_157u32; // Otela (Pochven region 10000070)
@@ -244,7 +244,7 @@ async fn test_zarzakh_gate_guns_and_patrols_live() {
     // parity: feat:npc.zarzakh-gate-guns-patrols
     eve_testkit::attest(&["feat:npc.zarzakh-gate-guns-patrols"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let zarzakh_sys = 30_100_000u32; // Zarzakh
@@ -374,7 +374,7 @@ async fn test_combat_insurance_void_and_expiry_live() {
     // parity: feat:combat.insurance-void-and-expiry
     eve_testkit::attest(&["feat:combat.insurance-void-and-expiry"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let jita_sys = 30_000_142u32;

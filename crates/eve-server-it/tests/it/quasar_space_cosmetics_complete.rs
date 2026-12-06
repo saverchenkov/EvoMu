@@ -86,7 +86,7 @@ pub(crate) fn call_req(
 
 #[tokio::test]
 async fn q7_space_celestials_navigation_and_dbs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
 
@@ -233,7 +233,7 @@ async fn q7_space_celestials_navigation_and_dbs() {
 
 #[tokio::test]
 async fn q7_bubble_presence_and_pirate_insurgency() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut session = SessionState::new(20_002);
     session.user_id = Some(102);
@@ -408,7 +408,7 @@ async fn q7_bubble_presence_and_pirate_insurgency() {
 
 #[tokio::test]
 async fn q8_sovereignty_hub_skyhooks_and_workforce() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut session = SessionState::new(20_003);
     session.user_id = Some(103);
@@ -481,7 +481,7 @@ async fn q8_faction_warfare_and_operations() {
         "quasar:eveProto/generated/eve_public/operation/recommendation/recommendation_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut session = SessionState::new(20_004);
     session.user_id = Some(104);

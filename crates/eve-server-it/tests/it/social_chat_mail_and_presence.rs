@@ -35,7 +35,7 @@ async fn test_social_chat_item_fitting_hyperlinks() {
     // parity:feat:social.chat-item-fitting-hyperlinks
     eve_testkit::attest(&["feat:social.chat-item-fitting-hyperlinks"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = SessionState::new(8401);
@@ -294,7 +294,7 @@ async fn test_social_mail_mailbox_and_notification_limits() {
     // parity:feat:social.mail-mailbox-limits
     eve_testkit::attest(&["feat:social.mail-mailbox-limits"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = SessionState::new(8411);
@@ -466,7 +466,7 @@ async fn test_social_wormhole_local_chat_delayed() {
     // parity:feat:social.wormhole-local-chat-delayed
     eve_testkit::attest(&["feat:social.wormhole-local-chat-delayed"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     ctx.db.with_mut_snapshot(|snap| {

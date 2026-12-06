@@ -144,7 +144,7 @@ pub(crate) fn mark_season_session_initialized(ctx: &ServerContext, char_id: i64,
 }
 
 /// Clears any initialized `SeasonService` session marker for `char_id`.
-pub(crate) fn clear_season_session_initialized(ctx: &ServerContext, char_id: i64) {
+pub fn clear_season_session_initialized(ctx: &ServerContext, char_id: i64) {
     if char_id <= 0 {
         return;
     }

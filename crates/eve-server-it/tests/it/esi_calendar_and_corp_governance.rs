@@ -33,7 +33,7 @@ fn fast_demo_ctx() -> ServerContext {
     });
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = snap.clone());
-    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), db)
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     common::pin_clock(&ctx);
     ctx
@@ -287,16 +287,16 @@ async fn test_esi_calendar_machonet_roundtrip_and_sqlite_durability() {
         rpc(&ctx1, &mut ceo_sess, "calendarMgr", "DeleteEvent", &[PyRep::Integer(id_3)]).await;
         get_json(&router1, spec, &format!("/v3/characters/{CEO_ID}/calendar/{id_3}/"), Some(&ceo_tok), 404);
 
-        eve_server::services::fleet_social::persist_social_state(&ctx1);
+        eve_server_social::services::fleet_social::persist_social_state(&ctx1);
         ctx1.db.save_to_sqlite(&db_path).expect("save_to_sqlite");
         (id_1, id_2, id_3, ccp_id, corp_id, alliance_id)
     };
 
     // Reopen fresh ServerContext from SQLite and verify full durability
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), repo2));
+    let ctx2 = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
-    eve_server::services::fleet_social::hydrate_social_state_from_db(&ctx2);
+    eve_server_social::services::fleet_social::hydrate_social_state_from_db(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));
     let ceo_tok2 = issue_pkce_token(&ctx2, "demo", "demo-secret", CEO_ID, &["esi-calendar.read_calendar_events.v1"]);
 

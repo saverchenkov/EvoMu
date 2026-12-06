@@ -12,7 +12,6 @@ pub mod foundation;
 pub mod meta;
 pub mod pve;
 pub mod quasar;
-pub mod social;
 pub mod space;
 pub mod structures;
 
@@ -28,7 +27,6 @@ pub const ALL_RPC_FAMILY_DESCRIPTORS: &[RpcFamilyDescriptor] = &[
     structures::RPC_DESCRIPTOR,
     space::RPC_DESCRIPTOR,
     economy::RPC_DESCRIPTOR,
-    social::RPC_DESCRIPTOR,
 ];
 
 /// All compiled per-family slash-command descriptors in layer order (`#1681`).
@@ -40,7 +38,6 @@ pub const ALL_SLASH_FAMILY_DESCRIPTORS: &[SlashFamilyDescriptor] = &[
     structures::SLASH_DESCRIPTOR,
     space::SLASH_DESCRIPTOR,
     economy::SLASH_DESCRIPTOR,
-    social::SLASH_DESCRIPTOR,
 ];
 
 const fn count_rpc_modules(descriptors: &[RpcFamilyDescriptor]) -> usize {

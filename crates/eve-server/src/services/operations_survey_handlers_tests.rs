@@ -178,8 +178,8 @@ fn test_operations_survey_handlers_edge_errors_eligibility_and_redeem_delivery()
 
     // 5. execute_survey_slash & registry routing edge paths
     assert_eq!(
-        crate::router::slash_registry::lookup_slash_entry("/help").map(|e| e.name),
-        Some("help")
+        crate::router::slash_registry::lookup_slash_entry("/survey").map(|e| e.name),
+        Some("survey")
     );
     assert_eq!(
         execute_survey_slash(&ctx, char_id, "/survey bogus", "bogus").unwrap_err().code,

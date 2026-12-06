@@ -75,7 +75,7 @@ async fn test_bounty_proxy_bounties_and_pool_search() {
     // parity: rpc:bountyProxy.SearchAllianceBounties
     // parity: rpc:bountyProxy.GMClearBountyCache
     // parity: rpc:bountyProxy.GMReimburseBounties
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let empty_kw = HashMap::new();
@@ -376,7 +376,7 @@ async fn test_bounty_proxy_kill_rights_and_marketplace() {
     // parity: rpc:bountyProxy.CancelSellKillRight
     // parity: rpc:bountyProxy.GetMyKillRights
     // parity: rpc:bountyProxy.GetKillRightsOnCharacters
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let p3_uid = ctx.db.provision_player_account("third", "third-secret");

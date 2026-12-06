@@ -54,7 +54,7 @@ async fn test_tourney_match_lifecycle_and_teams() {
     // parity: rpc:tourneyMgr.StartCountdown, rpc:tourneyMgr.AbortCountdown
     // parity: rpc:tourneyMgr.MatchCompleted, rpc:tourneyMgr.ResetMatch
     // parity: rpc:tourneyMgr.GetActiveMatchForCamera, rpc:tourneyMgr.GetMatchSystem
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 80_001, "demo", "demo-secret", P1).await;
 
     // Verify non-GM pilot is denied from creating tournament match
@@ -347,7 +347,7 @@ async fn test_tourney_bans_and_restrictions() {
     // parity: rpc:tourneyMgr.OverrideDroneRestrict, rpc:tourneyMgr.OverrideLockRestrict
     // parity: rpc:tourneyMgr.OverrideMoveRestrict, rpc:tourneyMgr.OverrideWarpRestrict
     // parity: rpc:tourneyMgr.IsOtherMatchInProgress
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 80_002, "demo", "demo-secret", P1).await;
 
     // 1. Query ship list and verify canonical subcapital tournament hulls (Rifter 587, Osprey 620, Moa 624)
@@ -612,7 +612,7 @@ async fn test_tourney_referee_overrides_and_teleport() {
     // parity: rpc:tourneyMgr.ReturnAllPlayers, rpc:tourneyMgr.ReturnTeamPlayers
     // parity: rpc:tourneyMgr.TeleportPlayers, rpc:tourneyMgr.TeleportRefHome
     // parity: rpc:tourneyMgr.UpdateFleetDetails, rpc:tourneyMgr.CleanupGrid
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_pilot(&ctx, 80_003, "demo", "demo-secret", P1).await;
     sess.role = eve_machonet::service_roles::ROLE_GMH;
 
@@ -1004,7 +1004,7 @@ async fn test_tourney_referee_overrides_and_teleport() {
 
 #[tokio::test]
 async fn test_tourney_warpin_beacons_cannot_be_damaged_or_destroyed_by_armed_pilot() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     let sys_id = 30_000_142_u32;
     let match_id = 4_447_i64;

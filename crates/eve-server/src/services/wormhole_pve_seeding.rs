@@ -1030,13 +1030,13 @@ pub(crate) async fn seed_special_wormhole_pve_sites_locked(
         )
         .await;
 
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+        crate::services::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
             ctx,
             solar_system_id,
             &added_anoms,
             &[],
         );
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+        crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
             ctx,
             solar_system_id,
             &added_sigs,

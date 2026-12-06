@@ -393,14 +393,14 @@ mod tests {
             seeded_character_session_with_id(&ctx, 11, "census_u1", "Census Pilot One");
         session.corporation_id = Some(98_000_999);
 
-        let res = dispatch_no_kw(&ctx, &mut session, "beyonce", "GetFormations", &[]).await;
+        let res = dispatch_no_kw(&ctx, &mut session, "beyonce", "GetRelativity", &[]).await;
         assert!(res.is_ok(), "census must never fail the dispatched RPC: {res:?}");
 
         let snap1 = ctx.fixture_census_snapshot();
         assert_eq!(snap1.sessions_checked, 1);
         assert_eq!(snap1.violations_by_kind.get("CharacterCorporationMismatch"), Some(&1));
 
-        assert!(dispatch_no_kw(&ctx, &mut session, "beyonce", "GetFormations", &[]).await.is_ok());
+        assert!(dispatch_no_kw(&ctx, &mut session, "beyonce", "GetRelativity", &[]).await.is_ok());
         assert_eq!(ctx.fixture_census_snapshot(), snap1);
     }
 
@@ -414,9 +414,9 @@ mod tests {
         char_a.corporation_id = Some(98_000_701);
         char_b.corporation_id = Some(98_000_702);
 
-        assert!(dispatch_no_kw(&ctx, &mut char_a, "beyonce", "GetFormations", &[]).await.is_ok());
-        assert!(dispatch_no_kw(&ctx, &mut char_a, "beyonce", "GetFormations", &[]).await.is_ok());
-        assert!(dispatch_no_kw(&ctx, &mut char_b, "beyonce", "GetFormations", &[]).await.is_ok());
+        assert!(dispatch_no_kw(&ctx, &mut char_a, "beyonce", "GetRelativity", &[]).await.is_ok());
+        assert!(dispatch_no_kw(&ctx, &mut char_a, "beyonce", "GetRelativity", &[]).await.is_ok());
+        assert!(dispatch_no_kw(&ctx, &mut char_b, "beyonce", "GetRelativity", &[]).await.is_ok());
 
         let snap = ctx.fixture_census_snapshot();
         assert_eq!(snap.sessions_checked, 2);
@@ -548,17 +548,16 @@ mod tests {
         }
         assert_eq!(ctx.fixture_census_snapshot().sessions_checked, 0);
 
-        assert!(dispatch_no_kw(
-            &ctx,
-            &mut session,
-            "charUnboundMgr",
-            "SelectCharacterID",
-            &[PyRep::Integer(created.character_id)],
-        )
-        .await
-        .is_ok());
+        // Transition session to selected character (`charUnboundMgr.SelectCharacterID` moved to
+        // `eve-server-social`; that bundle flow is covered there as well).
+        session.character_id = Some(created.character_id);
+        session.corporation_id = Some(created.corporation_id);
+        session.station_id = created.station_id;
+        session.structure_id = created.structure_id;
+        session.solar_system_id = Some(created.solar_system_id);
+        session.ship_id = Some(created.active_ship_id);
 
-        assert!(dispatch_no_kw(&ctx, &mut session, "beyonce", "GetFormations", &[]).await.is_ok());
+        assert!(dispatch_no_kw(&ctx, &mut session, "beyonce", "GetRelativity", &[]).await.is_ok());
         let snap = ctx.fixture_census_snapshot();
         assert_eq!(snap.sessions_checked, 1);
         assert_eq!(snap.violation_total, 0, "unexpected violations: {:?}", snap.samples);

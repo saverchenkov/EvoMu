@@ -19,10 +19,10 @@ pub(crate) fn test_ctx() -> ServerContext {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
-        )
+        ).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
     }
@@ -291,7 +291,7 @@ fn ops_ctx_with_clock(now_unix: u64, extra_systems: &[u32]) -> (ServerContext, A
     ensure_test_type(&mut sde, TYPE_ORE_RORQUAL_WRECK, 186, None);
 
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db)
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     let clock = Arc::new(eve_db::VirtualServerClock::with_fixed_base(now_unix));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn eve_db::ServerClock>);

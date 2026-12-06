@@ -178,7 +178,7 @@ async fn seed_carrier_and_target(
 
 #[tokio::test]
 async fn test_support_fighter_squadrons_ewar_scaling_siren_dromi_cenobite_scarab() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_002_187; // Lowsec system
     let carrier_char_id = 90_000_001i64;
     let carrier_ship_id = 104_000_101i64;
@@ -322,7 +322,7 @@ async fn test_support_fighter_squadrons_ewar_scaling_siren_dromi_cenobite_scarab
 
 #[tokio::test]
 async fn test_heavy_fighter_point_targeted_aoe_bomb_ability() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 30_000_021; // Kuharah (-1.0 nullsec; point-targeted AoE bombs forbidden in highsec)
     let carrier_char_id = 90_000_001i64;
     let carrier_ship_id = 104_000_201i64;
@@ -414,7 +414,7 @@ async fn test_heavy_fighter_point_targeted_aoe_bomb_ability() {
 
 #[tokio::test]
 async fn test_fighter_tube_refuel_rearm_repair_and_space_superiority() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30_002_187;
     let carrier_char_id = 90_000_001i64;

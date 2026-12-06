@@ -65,7 +65,7 @@ async fn test_corporation_lifecycle_recruitment_and_aggression_notifications() {
         "notify:OnCorporationWelcomeMailChanged",
         "notify:OnCorpAggressionSettingsChange",
     ]);
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     fund_pilot(&ctx, P1, 500_000_000);
     let mut s1 = select(&ctx, 801, "demo", "demo-secret", P1).await;
@@ -414,7 +414,7 @@ async fn test_corporation_governance_shares_titles_votes_and_medals_notification
         "notify:OnMedalIssued",
         "notify:OnMedalStatusChanged",
     ]);
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     fund_pilot(&ctx, P1, 500_000_000);
     let mut s1 = select(&ctx, 811, "demo", "demo-secret", P1).await;

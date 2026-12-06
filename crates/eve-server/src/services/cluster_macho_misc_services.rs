@@ -77,7 +77,7 @@ pub(crate) fn with_misc_state_arc<R>(
 }
 
 /// Persists the character settings and cluster travel state to SQLite via `service_state_blobs`.
-pub(crate) fn persist_misc_state(ctx: &ServerContext) {
+pub fn persist_misc_state(ctx: &ServerContext) {
     persist_misc_state_arc(&ctx.cluster_misc_state, &ctx.sde, &ctx.db);
 }
 

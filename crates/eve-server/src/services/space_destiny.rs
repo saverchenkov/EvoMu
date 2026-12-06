@@ -25,11 +25,6 @@ fn is_ess_eligible_nullsec(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
 
 const UPDATE_STATE_COOLDOWN_TICKS: u64 = 5;
 
-#[cfg(test)]
-pub(crate) use crate::router::service_runtime_state::reset_update_state_rate_limit;
-#[cfg(test)]
-pub(crate) use crate::router::service_runtime_state::take_pending_structure_set_state;
-
 pub use eve_db::EssReservePulseState;
 
 pub fn get_ess_reserve_pulses(snap: &eve_db::WorldStateSnapshot, sys_id: u32) -> EssReservePulseState {
@@ -63,7 +58,7 @@ pub use space_pochven_wormholes::*;
 #[path = "space_nav_travel.rs"]
 pub mod space_nav_travel;
 
-pub(crate) const AU_IN_METERS: f64 = 149_597_870_700.0;
+pub const AU_IN_METERS: f64 = 149_597_870_700.0;
 const BEYONCE_SVC: &str = "beyonce";
 
 pub use crate::router::session_transition::{
@@ -72,7 +67,7 @@ pub use crate::router::session_transition::{
     STARGATE_SESSION_CHANGE_TIMER_SECS,
 };
 
-pub(crate) fn emit_protection_break_notifications(
+pub fn emit_protection_break_notifications(
     ctx: &ServerContext,
     char_id: i64,
     ship_id: i64,
@@ -623,7 +618,7 @@ pub async fn handle(
     }
 }
 
-pub(crate) async fn handle_update_state_request(
+pub async fn handle_update_state_request(
     ctx: &ServerContext,
     session: &SessionState,
     bound_entry: Option<&BoundObjectEntry>,
@@ -1053,7 +1048,7 @@ async fn handle_update_state_request_inner(
 
 /// Records a player or fleet warp in the owning system actor while clearing any stale
 /// reconnect-return or deferred-landing markers (`#1175`, `#1541`).
-pub(crate) fn track_player_or_fleet_warp(
+pub fn track_player_or_fleet_warp(
     sys_handle: &crate::system_actor::SystemHandle,
     ship_id: i64,
     char_id: i64,
@@ -1061,7 +1056,7 @@ pub(crate) fn track_player_or_fleet_warp(
     sys_handle.track_player_or_fleet_warp(ship_id, char_id);
 }
 
-pub(crate) use crate::domain::transitions::clear_warp_tracking;
+pub use crate::domain::transitions::clear_warp_tracking;
 
 async fn handle_admin_get_bubble_id(
     ctx: &ServerContext,
@@ -1586,6 +1581,11 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("essMgr", "clear_cache", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
     rpc_entry("essMgr", "prime_cache_result", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
 ];
+
+#[cfg(test)]
+pub(crate) use crate::router::service_runtime_state::reset_update_state_rate_limit;
+#[cfg(test)]
+pub(crate) use crate::router::service_runtime_state::take_pending_structure_set_state;
 
 #[cfg(test)]
 #[path = "space_destiny_tests.rs"]

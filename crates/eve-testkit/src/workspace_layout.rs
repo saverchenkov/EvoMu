@@ -579,12 +579,19 @@ mod tests {
         let names: Vec<&str> = servers.iter().map(|r| r.crate_name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["eve-esi", "eve-quasar-grpc", "eve-server", "eve-server-bin"]
+            vec![
+                "eve-esi",
+                "eve-quasar-grpc",
+                "eve-server",
+                "eve-server-bin",
+                "eve-server-social",
+            ]
         );
         assert_eq!(servers[0].src_dir, root.join("crates/eve-esi/src"));
         assert_eq!(servers[1].src_dir, root.join("crates/eve-quasar-grpc/src"));
         assert_eq!(servers[2].src_dir, root.join("crates/eve-server/src"));
         assert_eq!(servers[3].src_dir, root.join("crates/eve-server-bin/src"));
+        assert_eq!(servers[4].src_dir, root.join("crates/eve-server-social/src"));
 
         let it_dir = resolve_it_tests_dir(&root).expect("resolve live IT dir");
         assert_eq!(it_dir, root.join("crates/eve-server-it/tests/it"));

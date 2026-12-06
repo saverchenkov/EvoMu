@@ -48,7 +48,8 @@ pub(crate) use cluster_tick::{
 pub(crate) use cluster_tick::build_bonused_ship_state_from_snap;
 pub use cluster_tick_downtime::{
     cleanup_npc_wrecks_and_reset_missions_on_downtime, clear_safe_logoff,
-    disconnect_safe_logoff_sessions, recover_scanner_probes_on_downtime,
+    disconnect_safe_logoff_sessions, finalize_safe_logoff_sessions_with_hook,
+    recover_scanner_probes_on_downtime,
     spawn_mission_wave_on_pocket_entry_for_mission_if_needed,
     spawn_mission_wave_on_pocket_entry_if_needed,
 };
@@ -1894,8 +1895,8 @@ pub fn clear_abyssal_session(ctx: &ServerContext, char_id: i64) {
     });
 }
 
-#[cfg(test)]
-pub(crate) fn is_disconnected_ship_valid_for_snap(
+#[cfg(any(test, feature = "testkit"))]
+pub fn is_disconnected_ship_valid_for_snap(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     cid: i64,

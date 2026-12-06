@@ -26,7 +26,7 @@ const CORP_ID: i64 = 98_000_001;
 fn create_test_context() -> ServerContext {
     let sde = Arc::new(eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("open sde"));
     let repo = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, repo);
+    let ctx = ServerContext::with_sde_and_repository(sde, repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     ctx.db.with_mut_snapshot(|snap| {

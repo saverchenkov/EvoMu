@@ -33,16 +33,16 @@ pub(crate) fn shared_demo_snapshot() -> eve_db::WorldStateSnapshot {
 pub(crate) fn fast_demo_ctx() -> ServerContext {
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = shared_demo_snapshot());
-    ServerContext::with_sde_and_repository(shared_sde(), db)
+    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 pub(crate) fn fast_with_repo(db: Arc<eve_db::WorldRepository>) -> ServerContext {
-    ServerContext::with_sde_and_repository(shared_sde(), db)
+    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 pub(crate) fn fast_from_sqlite(path: impl AsRef<std::path::Path>) -> Result<ServerContext, String> {
     let db = Arc::new(eve_db::WorldRepository::open_sqlite(path)?);
-    Ok(ServerContext::with_sde_and_repository(shared_sde(), db))
+    Ok(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()))
 }
 
 const PKCE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";

@@ -97,7 +97,7 @@ async fn quasar_rpc(ctx: &ServerContext, sess: &mut SessionState, type_url: &str
 async fn test_feat_skills_alpha_skill_caps() {
     // parity: feat:skills.alpha-skill-caps
     eve_testkit::attest(&["feat:skills.alpha-skill-caps"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let (mut sess, char_id) = create_and_select_alpha_pilot(&ctx, 1001, "alpha_cap_u", "alpha-pass", "Alpha Cap Pilot").await;
@@ -147,7 +147,7 @@ async fn test_feat_skills_history_events_and_obsolete_refund() {
     let db_path = std::env::temp_dir().join(format!("evomu_skill_hist_rem_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = ServerContext::with_repository(repo);
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db.with_mut_snapshot(|snap| {
         *snap = demo;
@@ -208,17 +208,17 @@ async fn test_feat_skills_history_events_and_obsolete_refund() {
 
     drop(ctx);
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let mut ctx_partial = ServerContext::with_repository(repo2.clone());
+    let mut ctx_partial = ServerContext::with_repository(repo2.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut empty_sde = (*ctx_partial.sde).clone();
     empty_sde.types.clear();
     ctx_partial.sde = Arc::new(empty_sde);
-    assert_eq!(eve_server::services::character_skill_ops::migrate_obsolete_skills_for_character(&ctx_partial, char_id), (0, 0.0));
+    assert_eq!(eve_server_social::services::character_skill_ops::migrate_obsolete_skills_for_character(&ctx_partial, char_id), (0, 0.0));
     assert!(repo2.with_snapshot(|s| {
         let sk = &s.skills[&char_id];
         sk.contains_key(&3327) && sk.contains_key(&3374) && sk.contains_key(&3362) && sk.contains_key(&888_888)
     }));
 
-    let ctx2 = ServerContext::with_repository(repo2);
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx2);
     ctx2.advance_secs(1_500);
     let mut sess2 = login_and_select(&ctx2, 1012, "hist_pilot_u", "hist-pass", char_id).await;
@@ -258,7 +258,7 @@ async fn test_feat_skills_certificates_and_plans_and_accelerators() {
     let db_path = std::env::temp_dir().join(format!("evomu_cert_plan_acc_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = ServerContext::with_repository(repo);
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db.with_mut_snapshot(|snap| {
         *snap = demo;
@@ -304,7 +304,7 @@ async fn test_feat_skills_certificates_and_plans_and_accelerators() {
     let PyRep::Dict(d_before) = c_before.dict_get("certificates").unwrap() else { panic!("expected Dict") };
     assert_eq!(d_before.iter().find(|(k, _)| k.as_i64() == Some(196)).and_then(|(_, v)| v.as_i64()), Some(4));
     assert_eq!(d_before.iter().find(|(k, _)| k.as_i64() == Some(2269)), None, "Untrained Gas Cloud Harvesting must yield cert 2269 level 0");
-    assert_eq!(eve_server::services::character_certificates::derive_ship_mastery_level(&ctx, char_id, 587), 0);
+    assert_eq!(eve_server_social::services::character_certificates::derive_ship_mastery_level(&ctx, char_id, 587), 0);
 
     place_hangar_item(&ctx, 991_000_202, 40_520, char_id, 2);
     rpc(&ctx, &mut alpha_sess, "skillMgr2", "InjectSkillpoints", &[PyRep::Integer(991_000_202)]).await.unwrap();
@@ -338,7 +338,7 @@ async fn test_feat_skills_certificates_and_plans_and_accelerators() {
             sk.insert(stid, TrainedSkillRecord { type_id: stid, level: lvl, skill_points: 256_000.0 });
         }
     });
-    assert_eq!(eve_server::services::character_certificates::derive_ship_mastery_level(&ctx, char_id, 587), 1);
+    assert_eq!(eve_server_social::services::character_certificates::derive_ship_mastery_level(&ctx, char_id, 587), 1);
     assert_eq!(rpc(&ctx, &mut alpha_sess, "dogmaIM", "GetCurrCharMasteryLevel", &[]).await.unwrap_err().code, "InvalidShipTypeID");
     assert_eq!(rpc(&ctx, &mut alpha_sess, "dogmaIM", "GetCurrCharMasteryLevel", &[PyRep::Integer(587)]).await.unwrap().as_i64(), Some(1));
     assert_eq!(rpc(&ctx, &mut alpha_sess, "ship", "GetCurrCharMasteryLevel", &[PyRep::Integer(587)]).await.unwrap().as_i64(), Some(1));
@@ -509,7 +509,7 @@ async fn test_feat_skills_certificates_and_plans_and_accelerators() {
     // Verify SQLite reload persistence of active personal & corporation skill plans
     drop(ctx);
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = ServerContext::with_repository(repo2);
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx2);
     let mut ceo2 = login_and_select(&ctx2, 1025, "demo", "demo-secret", 90_000_001).await;
     let active_reloaded = quasar_rpc(&ctx2, &mut ceo2, "eve_public.character.skill.plan.GetActiveRequest", Vec::new()).await;
@@ -577,7 +577,7 @@ async fn test_skills_alpha_5m_cap_direct_purchase_weekly_sp_and_history() {
     let db_path = std::env::temp_dir().join(format!("evomu_skills_clos_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = ServerContext::with_repository(repo);
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db.with_mut_snapshot(|snap| {
         *snap = demo;
@@ -688,12 +688,12 @@ async fn test_skills_alpha_5m_cap_direct_purchase_weekly_sp_and_history() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(char_id).or_default().insert(obs_skill_id, TrainedSkillRecord { type_id: obs_skill_id, level: 1, skill_points: 500.0 });
     });
-    let (removed_cnt, _) = eve_server::services::character_skill_ops::migrate_obsolete_skills_for_character(&ctx, char_id);
+    let (removed_cnt, _) = eve_server_social::services::character_skill_ops::migrate_obsolete_skills_for_character(&ctx, char_id);
     assert_eq!(removed_cnt, 1);
 
     drop(ctx);
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = ServerContext::with_repository(repo2);
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess2 = SessionState::new(9302);
     common::login_pilot(&ctx2, &mut sess2, "demo", "demo-secret").await;
     ctx2.dispatch_rpc(&mut sess2, "charUnboundMgr", None, "SelectCharacterID", &[PyRep::Integer(char_id)], &kw, None).await.unwrap();
@@ -717,7 +717,7 @@ async fn test_attributes_boosters_biology_contraband_remap_and_age_cohorts() {
         "feat:character.character-age-cohorts",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -765,18 +765,18 @@ async fn test_attributes_boosters_biology_contraband_remap_and_age_cohorts() {
             flag: InventoryFlag::Hangar, quantity: 1, singleton: false, version: 1, ..Default::default()
         });
     });
-    let attrs_before = ctx.db.with_snapshot(|s| eve_server::services::character_skills::effective_character_attributes(&ctx.sde, s, char_id));
+    let attrs_before = ctx.db.with_snapshot(|s| eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, s, char_id));
     let use_rep = ctx.dispatch_rpc(&mut sess, "dogmaIM", None, "UseBooster", &[PyRep::Integer(accel_item_id)], &kw, None).await.expect("UseBooster cerebral accelerator");
     let dur_secs = use_rep.dict_get("durationSeconds").and_then(|v| v.as_i64()).unwrap_or(0);
     let base_dur_secs = (ctx.sde.types.get(&49539).and_then(|t| t.default_attributes.get(&330).copied()).unwrap_or(1_800_000.0) / 1000.0).round() as i64;
     assert_eq!(dur_secs, base_dur_secs * 2, "Biology V must double booster duration to 2.0x");
     let bonus_int = ctx.sde.types.get(&49539).and_then(|t| t.default_attributes.get(&176).or_else(|| t.default_attributes.get(&165)).copied()).unwrap_or(6.0);
-    let attrs_active = ctx.db.with_snapshot(|s| eve_server::services::character_skills::effective_character_attributes(&ctx.sde, s, char_id));
+    let attrs_active = ctx.db.with_snapshot(|s| eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, s, char_id));
     assert!((attrs_active.1 - (attrs_before.1 + bonus_int)).abs() < 1e-4, "Active cerebral accelerator must add attribute bonus");
 
     // Advance past 2x duration -> booster expires and attribute bonus is removed
     ctx.advance_secs((dur_secs as u64) + 10);
-    let attrs_expired = ctx.db.with_snapshot(|s| eve_server::services::character_skills::effective_character_attributes(&ctx.sde, s, char_id));
+    let attrs_expired = ctx.db.with_snapshot(|s| eve_server_social::services::character_skills::effective_character_attributes(&ctx.sde, s, char_id));
     assert!((attrs_expired.1 - attrs_before.1).abs() < 1e-4, "Expired cerebral accelerator bonus must be removed");
 
     // 3. feat:attributes.booster-highsec-contraband:
@@ -825,7 +825,7 @@ async fn test_account_character_transfer_csat_surveys_steam_epic_and_twitch_drop
         "feat:account.twitch-drops",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let char_id = 90_000_001;
@@ -957,7 +957,7 @@ async fn test_strip_fitting_jetcan_capacity_despawn_and_secure_container_anchori
         "feat:inventory.secure-container-anchoring",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (c1, c2) = (90_000_001, 90_000_002);
@@ -1108,7 +1108,7 @@ async fn test_social_hyperlinks_mailbox_limits_and_wormhole_delayed_local() {
         "feat:social.wormhole-local-chat-delayed",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (c1, c2) = (90_000_001, 90_000_002);
@@ -1215,7 +1215,7 @@ async fn queue_save_user_errors() {
         "feat:skills.prereq-check",
         "notify:OnNewSkillQueueSaved",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let (mut sess, char_id) =
@@ -1406,7 +1406,7 @@ async fn queue_save_user_errors() {
 
 #[tokio::test]
 async fn test_skill_queue_requires_injected_and_published_skills_e2e() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     eve_server::world_seeder::seed_dual_anchor_markets(&ctx.db, &ctx.sde);
 

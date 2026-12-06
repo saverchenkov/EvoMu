@@ -77,7 +77,7 @@ async fn setup_pilot_in_space(
 
 #[tokio::test]
 async fn test_r4_153_fighter_tube_duplicate_load_and_launch_ownership_validation() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30_000_142u32;
     let (char_id, other_char_id, ship_id) = (97_153_001i64, 97_153_002i64, 87_153_100i64);
@@ -157,7 +157,7 @@ async fn test_r4_153_fighter_tube_duplicate_load_and_launch_ownership_validation
 
 #[tokio::test]
 async fn test_r4_154_self_destruct_docked_rejection_countdown_and_pvp_assist_attribution() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30_002_813u32; // Tama
     let (vic_id, atk_id, vic_ship_id, atk_ship_id) =
@@ -259,7 +259,7 @@ async fn test_r4_154_self_destruct_docked_rejection_countdown_and_pvp_assist_att
 
 #[tokio::test]
 async fn test_r4_155_156_smartbomb_safety_invulnerability_and_breacher_dot_lethal_death() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let jita_sys = 30_000_142u32;
     let (atk_id, vic_id, atk_ship_id, vic_ship_id, sb_mod_id) = (
@@ -363,7 +363,7 @@ async fn test_r4_155_156_smartbomb_safety_invulnerability_and_breacher_dot_letha
 
 #[tokio::test]
 async fn test_r4_157_sec_tag_turn_in_requires_local_hangar_and_not_contract_locked() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 97_157_001i64;
     let ship_id = 87_157_101i64;
@@ -467,7 +467,7 @@ async fn test_r4_157_sec_tag_turn_in_requires_local_hangar_and_not_contract_lock
 
 #[tokio::test]
 async fn test_r4_158_159_160_161_162_163_exploration_wormhole_dscan_and_salvage() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30_000_142u32;
     let (char_id, ship_id) = (97_158_001i64, 87_158_101i64);

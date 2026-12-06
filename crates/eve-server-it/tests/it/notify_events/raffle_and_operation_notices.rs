@@ -111,7 +111,7 @@ async fn test_notify_live_hypernet_raffle_notifications() {
         "notify:OnRaffleFinishedServer",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let prize_id = 640_000_110_i64;
     ctx.db.with_mut_snapshot(|snap| {
@@ -213,7 +213,7 @@ fn new_ctx() -> ServerContext {
         eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("open sde"),
     );
     let db = std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

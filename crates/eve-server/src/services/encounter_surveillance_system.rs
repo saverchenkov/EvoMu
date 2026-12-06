@@ -161,20 +161,6 @@ pub(crate) fn select_valid_ess_reserve_key_in_cargo(
     })
 }
 
-/// Validates and selects an ESS Reserve Security Key (`57714..=57721`, group `4102`) in `ship_id`
-/// cargo matching `sys_id`'s SCC quadrant. Never accepts non-key cargo items even when `target_arg` is provided.
-#[cfg(test)]
-pub(crate) fn select_ess_reserve_key_in_cargo<'a>(
-    sde: &eve_sde::SdeRegistry,
-    items: impl Iterator<Item = &'a eve_db::InventoryItemRecord>,
-    char_id: i64,
-    ship_id: i64,
-    sys_id: u32,
-    target_arg: Option<i64>,
-) -> Result<(i64, u32, u64), BridgeRpcError> {
-    select_ess_reserve_key_inner(sde, items, char_id, ship_id, sys_id, target_arg, |_| true)
-}
-
 /// Canonical cache priming structure for system ESS reserve and main banks.
 ///
 /// Returns the expected cache priming structure for system ESS reserve and main banks
@@ -982,6 +968,20 @@ pub async fn tick_ess_main_bank_links(ctx: &ServerContext) -> usize {
         }
     }
     severed_count
+}
+
+/// Validates and selects an ESS Reserve Security Key (`57714..=57721`, group `4102`) in `ship_id`
+/// cargo matching `sys_id`'s SCC quadrant. Never accepts non-key cargo items even when `target_arg` is provided.
+#[cfg(test)]
+pub(crate) fn select_ess_reserve_key_in_cargo<'a>(
+    sde: &eve_sde::SdeRegistry,
+    items: impl Iterator<Item = &'a eve_db::InventoryItemRecord>,
+    char_id: i64,
+    ship_id: i64,
+    sys_id: u32,
+    target_arg: Option<i64>,
+) -> Result<(i64, u32, u64), BridgeRpcError> {
+    select_ess_reserve_key_inner(sde, items, char_id, ship_id, sys_id, target_arg, |_| true)
 }
 
 #[cfg(test)]

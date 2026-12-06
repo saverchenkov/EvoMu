@@ -98,7 +98,7 @@ async fn test_fleet_structure_membership_notifications() {
         "notify:OnFleetLeave",
         "notify:OnFleetDisbanded",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut s1, mut s2, _s3, p3) = three_pilots(&ctx).await;
     const FH: &str = "fleetObjectHandler";
 
@@ -194,7 +194,7 @@ async fn test_fleet_motd_options_requests_broadcast_notifications() {
         "notify:OnFleetJoinRejected",
         "notify:OnFleetBroadcast",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut s1, mut s2, mut s3, p3) = three_pilots(&ctx).await;
     const FH: &str = "fleetObjectHandler";
     call(&ctx, &mut s1, "fleetMgr", "CreateFleet", &[]).await;
@@ -289,7 +289,7 @@ async fn test_fleet_motd_options_requests_broadcast_notifications() {
 #[tokio::test]
 async fn test_fleet_accept_retry_broadcast_location_guards() {
     // Regression for review 20261021-161834 P2 notes 1 and 3 (no ledger rows claimed here).
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut s1, mut s2, _s3, _p3) = three_pilots(&ctx).await;
     const FH: &str = "fleetObjectHandler";
     call(&ctx, &mut s1, "fleetMgr", "CreateFleet", &[]).await;
@@ -316,7 +316,7 @@ async fn test_fleet_accept_retry_broadcast_location_guards() {
 #[tokio::test]
 async fn test_fleet_object_handler_management_lifecycle() {
     // parity: rpc:fleetObjectHandler.CreateFleet, rpc:fleetObjectHandler.GetFleetID, rpc:fleetObjectHandler.GetWings, rpc:fleetObjectHandler.SetAutoJoinSquadID, rpc:fleetObjectHandler.GetJoinRequests, rpc:fleetObjectHandler.SetAcceptsRegroupValue, rpc:fleetObjectHandler.SetAcceptsConduitJumpsValue, rpc:fleetObjectHandler.Reconnect, rpc:fleetObjectHandler.UpdateMemberInfo, rpc:fleetObjectHandler.FinishMove, rpc:fleetObjectHandler.MassMoveMembers, rpc:fleetObjectHandler.LoadFleetSetup
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (mut s1, mut s2, _s3, _p3) = three_pilots(&ctx).await;
     const FH: &str = "fleetObjectHandler";
 

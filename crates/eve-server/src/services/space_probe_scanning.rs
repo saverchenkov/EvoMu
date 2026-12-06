@@ -959,7 +959,7 @@ async fn handle_get_full_state(
     let anom_entries: Vec<(PyRep, PyRep)> = anomalies
         .into_iter()
         .map(|a| {
-            let kv = crate::services::fleet_social::fleet_social_scanning::build_signal_tracker_anomaly_kv(&ctx.sde, &a);
+            let kv = crate::services::fleet_social_scanning::build_signal_tracker_anomaly_kv(&ctx.sde, &a);
             (PyRep::String(a.anomaly_id), kv)
         })
         .collect();
@@ -967,7 +967,7 @@ async fn handle_get_full_state(
         .into_iter()
         .filter(|s| {
             s.is_active(now_unix)
-                && !crate::services::fleet_social::fleet_social_scanning::is_anomaly_colliding_signature(
+                && !crate::services::fleet_social_scanning::is_anomaly_colliding_signature(
                     s,
                     &anom_id_refs,
                 )
@@ -979,7 +979,7 @@ async fn handle_get_full_state(
                 ctx.effective_signature_signal_strength(char_id, sys_id, &s)
             };
             s.signal_strength = eff_strength;
-            let kv = crate::services::fleet_social::fleet_social_scanning::build_signal_tracker_signature_kv(&ctx.sde, &s);
+            let kv = crate::services::fleet_social_scanning::build_signal_tracker_signature_kv(&ctx.sde, &s);
             (PyRep::String(s.signature_id), kv)
         })
         .collect();
@@ -1071,7 +1071,7 @@ async fn handle_qa_scan_sites(
     let mut results = format_anomalies(anomalies, now_unix);
     for s in sigs {
         if s.collapsed
-            || crate::services::fleet_social::fleet_social_scanning::is_anomaly_colliding_signature(
+            || crate::services::fleet_social_scanning::is_anomaly_colliding_signature(
                 &s,
                 &anom_id_refs,
             )
@@ -2090,7 +2090,7 @@ async fn handle_coordinate_request_scans(
         let mut out = Vec::new();
         for sig in sigs {
             if !sig.is_active(now_unix)
-                || crate::services::fleet_social::fleet_social_scanning::is_anomaly_colliding_signature(
+                || crate::services::fleet_social_scanning::is_anomaly_colliding_signature(
                     sig, &anom_ids,
                 )
             {
@@ -2636,7 +2636,7 @@ async fn handle_request_scans(
         if let Some(sigs) = snap.cosmic_signatures.get(&sys_id) {
             for sig in sigs {
                 if !sig.is_active(now_unix)
-                    || crate::services::fleet_social::fleet_social_scanning::is_anomaly_colliding_signature(
+                    || crate::services::fleet_social_scanning::is_anomaly_colliding_signature(
                         sig,
                         &anom_ids,
                     )

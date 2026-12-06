@@ -86,7 +86,7 @@ async fn goal_notices_follow_project_lifecycle_and_contributions() {
         "quasar:eveProto/generated/eve_public/goal/api/notices_pb2.pyj",
         "quasar:eveProto/generated/eve_public/goal/contribution/api/notices_pb2.pyj",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut creator = crate::common::gateway_session(&ctx, 51_001, 90_000_001, Some(CORP as i64), true);
     let mut mate = crate::common::gateway_session(&ctx, 51_002, 90_000_002, Some(CORP as i64), true);
@@ -198,7 +198,7 @@ async fn goal_notices_follow_project_lifecycle_and_contributions() {
 #[tokio::test]
 async fn tale_notices_follow_admin_tale_lifecycle() {
     // parity: quasar:eveProto/generated/eve_public/tale/api/notices_pb2.pyj
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut gm = crate::common::gateway_session(&ctx, 52_001, 90_000_001, Some(CORP as i64), true);
     let mut pilot = crate::common::gateway_session(&ctx, 52_002, 90_000_002, Some(OTHER_CORP as i64), false);
@@ -267,7 +267,7 @@ async fn incursion_tale_notices_follow_seeding_and_mothership_defeat() {
     // parity: quasar:eveProto/generated/eve_public/tale/api/notices_pb2.pyj
     use eve_destiny::DamageVector;
     use eve_server::services::pve_special_sites::{ensure_special_sites_spawned, with_pve_special_reg};
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut pilot = crate::common::gateway_session(&ctx, 53_001, 90_000_001, Some(CORP as i64), true);
     let mut rx = subscribe(&ctx, &mut pilot).await;
 

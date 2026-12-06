@@ -334,7 +334,7 @@ fn validate_navigation_and_immobilizing_locks(
 
 /// Validates system-level locks, navigation-lock modules, immobilizing modules,
 /// and piloted Upwell structure control before resolving a warp target.
-pub(crate) fn validate_pre_movement_locks(
+pub fn validate_pre_movement_locks(
     ctx: &ServerContext,
     ship_id: i64,
     intent: &MovementIntent,

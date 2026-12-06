@@ -30,7 +30,7 @@ use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::quasar_gateway::STATUS_FORBIDDEN;
 use eve_server::router::ServerContext;
 use eve_server::services::mission_fixture;
-use eve_server::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id;
+use eve_server::services::social_corp_projects::goal_uuid_to_project_id;
 use eve_server::services::station_structure::structure_lifecycle;
 use serde_json::json;
 use std::sync::Arc;
@@ -75,7 +75,7 @@ async fn test_shard1_live_corp_projects_methods_audit_and_reinforce_default() {
         let (sde, snap) = shared_market_base();
         let repo = reload_repo(&db_path);
         repo.with_mut_snapshot(|s| *s = snap.clone());
-        let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(sde), repo));
+        let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(sde), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx);
         fund_pilots(&ctx, &[(PILOT_1, 60_000_000_000.0), (PILOT_2, 2_000_000_000.0)]).await;
         let mut s1 = login(&ctx, 9421, "demo", PILOT_1).await;
@@ -332,7 +332,7 @@ async fn test_shard1_live_corp_projects_methods_audit_and_reinforce_default() {
     // SQLite persistence check across server restart
     {
         let repo2 = reload_repo(&db_path);
-        let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&shared_market_base().0), repo2));
+        let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&shared_market_base().0), repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let router2 = EsiRouter::new(Arc::clone(&ctx2));
         let spec2 = OpenApiSpec::pinned();
         let tok2 = issue_token(&ctx2, PILOT_2, &["esi-corporations.read_projects.v1", "esi-corporations.read_structures.v1"]);
@@ -380,7 +380,7 @@ async fn test_shard1_live_corp_governance_members_roles_bps_and_structures() {
         let (sde, snap) = shared_market_base();
         let repo = reload_repo(&db_path);
         repo.with_mut_snapshot(|s| *s = snap.clone());
-        let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(sde), repo));
+        let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(sde), repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx);
         fund_pilots(&ctx, &[(PILOT_1, 60_000_000_000.0), (PILOT_2, 1_000_000_000.0)]).await;
 
@@ -513,7 +513,7 @@ async fn test_shard1_live_corp_governance_members_roles_bps_and_structures() {
     // Reopen SQLite repo and confirm persistence
     {
         let repo2 = reload_repo(&db_path);
-        let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&shared_market_base().0), repo2));
+        let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&shared_market_base().0), repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let router2 = EsiRouter::new(Arc::clone(&ctx2));
         let spec2 = OpenApiSpec::pinned();
         let tok2 = issue_token(

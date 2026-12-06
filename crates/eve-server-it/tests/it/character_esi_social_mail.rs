@@ -124,7 +124,7 @@ async fn test_esi4_assets_char_and_corp_locations_and_names() {
         "feat:esi.assets.corp-locations-names",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -357,7 +357,7 @@ async fn test_esi4_assets_char_and_corp_locations_and_names() {
 
 #[tokio::test]
 async fn test_esi4_calendar_list_event_respond_and_attendees() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -448,7 +448,7 @@ async fn test_esi4_calendar_list_event_respond_and_attendees() {
                 },
             );
         });
-        eve_server::services::fleet_social::hydrate_social_state_from_db(&ctx);
+        eve_server_social::services::fleet_social::hydrate_social_state_from_db(&ctx);
         ctx.esi_state.calendar_events.write().unwrap().clear();
         ctx.esi_state.calendar_responses.write().unwrap().clear();
     }
@@ -602,7 +602,7 @@ async fn test_esi4_character_public_history_cspa_roles_titles() {
         "feat:esi.character.titles",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -772,7 +772,7 @@ async fn test_esi4_character_notifications_and_loyalty_points() {
         "feat:esi.loyalty.points",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -976,7 +976,7 @@ async fn test_esi4_contacts_char_crud_and_labels() {
 
     {
         let repo1 = seed_demo_sqlite(&db_path);
-        let ctx1 = ServerContext::with_repository(repo1);
+        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx1);
         let mut sess = SessionState::new(81_001);
         sess.user_id = Some(1);
@@ -993,7 +993,7 @@ async fn test_esi4_contacts_char_crud_and_labels() {
     }
 
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx = Arc::new(ServerContext::with_repository(repo2));
+    let ctx = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -1133,7 +1133,7 @@ async fn test_esi4_contacts_corp_and_alliance() {
                 },
             );
         });
-        let ctx1 = ServerContext::with_repository(repo1);
+        let ctx1 = ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx1);
         let mut sess = SessionState::new(81_002);
         sess.user_id = Some(1);
@@ -1192,7 +1192,7 @@ async fn test_esi4_contacts_corp_and_alliance() {
     };
 
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx = Arc::new(ServerContext::with_repository(repo2));
+    let ctx = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -1309,7 +1309,7 @@ async fn test_esi4_mail_send_list_read_update_delete_labels_lists() {
     let recipient_id = 90_000_002;
 
     let repo1 = seed_demo_sqlite(&db_path);
-    let ctx1 = Arc::new(ServerContext::with_repository(repo1));
+    let ctx1 = Arc::new(ServerContext::with_repository(repo1).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx1);
     let router1 = EsiRouter::new(Arc::clone(&ctx1));
     let spec = OpenApiSpec::pinned();
@@ -1526,7 +1526,7 @@ async fn test_esi4_mail_send_list_read_update_delete_labels_lists() {
     drop(ctx1);
 
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx2);
     let router2 = EsiRouter::new(Arc::clone(&ctx2));
     let token2 = issue_token_with_scopes(&ctx2, char_id, vec!["esi-mail.read_mail.v1".to_string()]);

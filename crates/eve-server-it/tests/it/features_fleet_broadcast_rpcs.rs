@@ -80,7 +80,7 @@ async fn test_serverops_session_changes_all_attributes() {
     // parity: feat:serverops.session-changes
     eve_testkit::attest(&["feat:serverops.session-changes"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut p1 = select_char(&ctx, 71_001, "demo", "demo-secret", P1).await;
     let mut p2 = select_char(&ctx, 71_002, "other", "other-secret", P2).await;
@@ -315,7 +315,7 @@ async fn test_removed_medical_clone_grades_free_clone_and_zero_sp_loss() {
     // parity: feat:removed.medical-clone-grades
     eve_testkit::attest(&["feat:removed.medical-clone-grades"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut p1 = select_char(&ctx, 71_010, "demo", "demo-secret", P1).await;
 
@@ -467,7 +467,7 @@ async fn test_removed_medical_clone_grades_free_clone_and_zero_sp_loss() {
 
 #[tokio::test]
 async fn test_cluster_admin_and_db2_fail_closed_guards() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut admin = select_char(&ctx, 71_020, "demo", "demo-secret", P1).await;
     let mut unpriv = select_char(&ctx, 71_021, "other", "other-secret", P2).await;
 
@@ -751,7 +751,7 @@ pub(crate) fn capture_observable_state(ctx: &ServerContext) -> ObservableWorldSt
 async fn test_invariant_atomic_rollback_randomized_fault_injection() {
     let db_path = temp_sqlite_path("b11_atomic_rollback");
     let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite"));
-    let ctx = Arc::new(ServerContext::with_repository(repo));
+    let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     ctx.db.with_mut_snapshot(|snap| *snap = demo);
     common::pin_clock(&ctx);
@@ -1012,7 +1012,7 @@ async fn test_invariant_atomic_rollback_randomized_fault_injection() {
         ctx.db.with_snapshot(|s| s.service_state_blobs.clone())
     );
     assert!(repo2.with_snapshot(|s| !s.service_state_blobs.contains_key("uncommitted_blob")));
-    let ctx2 = ServerContext::with_repository(repo2);
+    let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert_eq!(capture_observable_state(&ctx2), pre_persist_fault);
 
     cleanup_sqlite_path(&db_path);
@@ -1023,7 +1023,7 @@ async fn test_quasar_plex_character_and_user_gateway_domains() {
     // Hardened Quasar PLEX, character, and user flows (reopened pending full sub-feature coverage)
 
     let reg = QuasarDescriptorRegistry::open_default().expect("descriptor registry");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut unauth = SessionState::new(72_040);
@@ -1293,7 +1293,7 @@ async fn test_invariant_single_source_of_truth_client_esi_quasar_and_restart() {
 
     let (mail_deleted, mail_kept, mail_label_id) = {
         let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite 1"));
-        let ctx = Arc::new(ServerContext::with_repository(repo));
+        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         ctx.db.with_mut_snapshot(|snap| {
             *snap = demo;
@@ -1508,7 +1508,7 @@ async fn test_invariant_single_source_of_truth_client_esi_quasar_and_restart() {
     };
 
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite 2"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
     let mut s1_re = select_char(&ctx2, 72_022, "demo", "demo-secret", P1).await;
     verify_all_seven_ssot_domains(
@@ -1760,7 +1760,7 @@ async fn verify_all_seven_ssot_domains(
 
 #[tokio::test]
 async fn test_b11_quasar_social_fail_closed_and_ssot_guards() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut anon = SessionState::new(72_099);
     assert_eq!(
         quasar_rpc(&ctx, &mut anon, "eve.mail.cspa.GetRequest", vec![]).await.status_code,
@@ -1802,9 +1802,9 @@ async fn test_b11_quasar_social_fail_closed_and_ssot_guards() {
 async fn test_b11_multithread_wal_error_survives_await_and_rolls_back() {
     let db_path = std::env::temp_dir().join(format!("b11_mt_wal_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
-    let mem_ctx = ServerContext::new();
+    let mem_ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     mem_ctx.db.save_to_sqlite(&db_path).expect("save_to_sqlite");
-    let ctx = ServerContext::from_sqlite(&db_path).expect("from_sqlite");
+    let ctx = ServerContext::from_sqlite(&db_path).expect("from_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = select_char(&ctx, 72_049, "demo", "demo-secret", P1).await;
     let before = crate::features_fleet_broadcast_rpcs::atomic_rollback_and_quasar_gateway_domains::capture_observable_state(&ctx);
     let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");

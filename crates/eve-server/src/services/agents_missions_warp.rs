@@ -48,7 +48,7 @@ fn is_bookmark_acl_role_allowed(role: i64) -> bool {
     )
 }
 
-pub(crate) fn is_bookmark_expired_in_snap(
+pub fn is_bookmark_expired_in_snap(
     snap: &WorldStateSnapshot,
     bookmark_id: i64,
     now_unix: u64,
@@ -59,7 +59,7 @@ pub(crate) fn is_bookmark_expired_in_snap(
 }
 
 /// Resolves a character's effective corporation and alliance strictly from authoritative DB state.
-pub(crate) fn effective_char_corp_and_alliance(
+pub fn effective_char_corp_and_alliance(
     snap: &WorldStateSnapshot,
     _session: &SessionState,
     char_id: i64,
@@ -67,7 +67,7 @@ pub(crate) fn effective_char_corp_and_alliance(
     eve_db::corp_actor::resolve_char_corp_and_alliance(snap, None, char_id)
 }
 
-pub(crate) fn has_corp_bookmark_admin_role(
+pub fn has_corp_bookmark_admin_role(
     snap: &WorldStateSnapshot,
     _session: &SessionState,
     char_id: i64,
@@ -80,7 +80,7 @@ pub(crate) fn has_corp_bookmark_admin_role(
 }
 
 /// Check if a character (or their corp/alliance) has membership in an access group.
-pub(crate) fn is_in_access_group(
+pub fn is_in_access_group(
     snap: &WorldStateSnapshot,
     session: &SessionState,
     char_id: i64,
@@ -369,7 +369,7 @@ pub(crate) fn resolve_mission_pocket_origin_in_snap(
 /// Resolves an accepted mission target (`template_id` or `agent_id`) in `sys_id` to its canonical
 /// pocket origin (`site_origin_f64` -> valid non-expired ACL `bookmark_id` -> `mission_site_origin_for_instance`),
 /// enforcing the Zarzakh dungeon warp ban matching `mission_dungeon_warp_target`.
-pub(crate) fn resolve_accepted_mission_warp_origin(
+pub fn resolve_accepted_mission_warp_origin(
     ctx: &ServerContext,
     session: &SessionState,
     char_id: i64,
@@ -546,7 +546,7 @@ pub(crate) async fn materialize_mission_pocket_on_cmd_warp(
 /// Materializes mission pockets for warped fleet members whose actual landing points reached within
 /// `200 km` of the pocket (`CmdWarpToStuff(..., fleet=true)` / direct `handle_fleet_warp`),
 /// deduplicating snapshot matches into one snapshot scan (`P2-2`).
-pub(crate) async fn materialize_mission_pocket_on_fleet_warp(
+pub async fn materialize_mission_pocket_on_fleet_warp(
     ctx: &ServerContext,
     handle: &crate::system_actor::SystemHandle,
     caller_char_id: i64,

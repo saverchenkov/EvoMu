@@ -528,7 +528,7 @@ async fn npc_edencom_vorton_secondary_arc_reaches_beyond_optimal_and_skips_prote
 
     let sde = Arc::clone(&ctx.sde);
     let rng = Arc::clone(&ctx.mechanic_rng);
-    let (fired, pri_after, sec_after, cloak_after, warp_after, invuln_after, loc_invuln_after, broken_after, dead_after) = sys
+    let (fired, pri_after, sec_after, cloak_after, warp_after, invuln_after, loc_invuln_after, broken_after, dead_after) = Box::pin(sys
         .test_with_ballpark_mut_async(move |bp| {
             bp.balls.insert(npc_id, npc_ball);
             bp.combat_states.insert(npc_id, npc_cs);
@@ -589,7 +589,7 @@ async fn npc_edencom_vorton_secondary_arc_reaches_beyond_optimal_and_skips_prote
                 bp.combat_states[&broken_jump_cloak_id].shield_hp,
                 bp.combat_states[&dead_id].shield_hp,
             )
-        })
+        }))
         .await;
     assert!(fired);
 

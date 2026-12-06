@@ -145,7 +145,7 @@ fn cmd_extractor_program(id: i64, tid: TypeId, radius: f64, heads: i64) -> PyRep
 #[tokio::test]
 async fn test_planet_mgr_colony_queries_and_network_updates() {
     // parity: rpc:planetMgr.GetColony, rpc:planetMgr.GetCommandCenterLevel, rpc:planetMgr.GetCommandPinsForPlanet, rpc:planetMgr.GetExtractorsForPlanet, rpc:planetMgr.GetFullNetworkForOwner, rpc:planetMgr.GetPin, rpc:planetMgr.UserAbandonPlanet, rpc:planetMgr.UserUpdateNetwork
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 1101, "demo", "demo-secret", char_id).await;
@@ -312,7 +312,7 @@ async fn test_planet_mgr_colony_queries_and_network_updates() {
 #[tokio::test]
 async fn test_planet_mgr_resource_info_and_planet_queries() {
     // parity: rpc:planetMgr.GetLocalDistributionReport, rpc:planetMgr.GetPlanetInfo, rpc:planetMgr.GetPlanetResourceInfo, rpc:planetMgr.GetPlanetsForChar, rpc:planetMgr.GetProgramResultInfo, rpc:planetMgr.GetResourceData, rpc:planetMgr.id, rpc:planetMgr.planetID
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = setup_pilot(&ctx, 1102, "demo", "demo-secret", char_id).await;

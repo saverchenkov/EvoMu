@@ -1,7 +1,5 @@
 //! Deep branch and mutation-killing tests for `crate::quasar_grpc` covering JWT/SSO
-//! authentication, HTTP/2 gRPC stream teardown, and C9 typed handler wire shapes.
-
-use eve_proto::PyRep;
+//! and HTTP/2 gRPC stream teardown.
 
 #[tokio::test]
 async fn grpc_auth_expired_ban_revocation_gm_demotion_and_subscriber_guard_drop_unit() {
@@ -235,92 +233,4 @@ async fn grpc_auth_expired_ban_revocation_gm_demotion_and_subscriber_guard_drop_
             .and_then(|v| v.to_str().ok()),
         Some("16")
     );
-}
-
-#[tokio::test]
-async fn c9_audit_member_and_dev_index_direct_handler_wire_shapes() {
-    let ctx = crate::router::ServerContext::new();
-    let corp_id = 98_000_001_i64;
-    eve_testkit::legal_fixture::seed_legal_corp_member(
-        &ctx.db,
-        90_000_001,
-        corp_id,
-        "C9 Audit Corp",
-        "C9AC",
-        false,
-        u64::MAX,
-        None,
-    );
-    eve_testkit::legal_fixture::seed_legal_corp_member(
-        &ctx.db,
-        90_000_002,
-        corp_id,
-        "C9 Audit Corp",
-        "C9AC",
-        false,
-        0,
-        None,
-    );
-    let uid = ctx.db.with_mut_snapshot(|snap| {
-        let uid = snap.characters.get(&90_000_001).unwrap().user_id;
-        snap.corp_governance.entry(corp_id).or_default().role_audit_log.push((
-            90_000_002,
-            90_000_001,
-            0,
-            1,
-            1_800_025_000,
-        ));
-        let st = snap.system_states.entry(30_000_144).or_default();
-        st.military_index = 4;
-        st.industrial_index = 5;
-        st.strategic_index = 1;
-        uid
-    });
-    let mut sess = eve_machonet::SessionState::new(93_601);
-    sess.user_id = Some(uid);
-    sess.character_id = Some(90_000_001);
-    ctx.sync_session(&mut sess);
-    let kw = std::collections::HashMap::new();
-
-    let audit = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpmgr",
-            None,
-            "AuditMember",
-            &[PyRep::Integer(90_000_002)],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("corpmgr.AuditMember");
-    let PyRep::Tuple(parts) = audit else {
-        panic!("expected 2-tuple from AuditMember");
-    };
-    assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0], parts[1]);
-    assert!(matches!(&parts[0], PyRep::Rowset { rows, .. } if rows.len() == 1));
-
-    let dev = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "devIndexManager",
-            None,
-            "GetAllDevelopmentIndices",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("devIndexManager.GetAllDevelopmentIndices");
-    let PyRep::Dict(entries) = dev else {
-        panic!("expected Dict from GetAllDevelopmentIndices");
-    };
-    let (_, entry) = entries
-        .iter()
-        .find(|(k, _)| *k == PyRep::Integer(30_000_144))
-        .expect("system 30000144 dev index entry");
-    assert_eq!(entry.dict_get("militaryPoints"), Some(&PyRep::Integer(4_000)));
-    assert_eq!(entry.dict_get("industrialPoints"), Some(&PyRep::Integer(5_000)));
-    assert_eq!(entry.dict_get("claimedFor"), Some(&PyRep::Integer(1)));
 }

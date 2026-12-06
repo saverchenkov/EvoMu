@@ -215,7 +215,7 @@ async fn execute_one_unit_self_trade(
 
 #[tokio::test]
 async fn test_insurance_rejects_one_unit_and_ten_region_same_day_mineral_self_trades() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     ctx.db

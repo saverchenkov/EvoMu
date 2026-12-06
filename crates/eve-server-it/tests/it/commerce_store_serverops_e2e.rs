@@ -181,7 +181,7 @@ fn uuid_msg(field: u32, uuid: &[u8; 16], out: &mut Vec<u8>) {
 // parity: quasar:eveProto/generated/eve_public/store/targetaudience/offer/api/requests_pb2.pyj
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nes_store_sde_hydration_catalog_and_purchase_flow() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_400_001i64;
@@ -275,7 +275,7 @@ async fn nes_store_sde_hydration_catalog_and_purchase_flow() {
 // parity: rpc:FastCheckoutService.RequestMiningCycleOutput
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payment_purchase_schedules_tokens_and_fast_checkout() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_400_011i64;
@@ -391,7 +391,7 @@ async fn payment_purchase_schedules_tokens_and_fast_checkout() {
 // parity: quasar:eveProto/generated/eve_public/freelance/contributionmethod/itemdelivery/api/notices_pb2.pyj
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn freelance_project_delete_and_hypernet_relay_lifecycle() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let dir_cid = 2_115_400_021i64;
@@ -530,7 +530,7 @@ async fn entitlements_serverops_and_sqlite_restart_persistence() {
     let db_path = std::env::temp_dir().join(format!("evomu_shard4_ops_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("sqlite open"));
-    let ctx = ServerContext::with_repository(Arc::clone(&db));
+    let ctx = ServerContext::with_repository(Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_400_031i64;
@@ -559,11 +559,104 @@ async fn entitlements_serverops_and_sqlite_restart_persistence() {
     drop(ctx);
     drop(db);
     let reopened = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
-    let ctx2 = ServerContext::with_repository(Arc::clone(&reopened));
+    let ctx2 = ServerContext::with_repository(Arc::clone(&reopened)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert!((get_system_tidi_factor(&ctx2, JITA) - 0.35).abs() < 1e-6);
     reopened.with_snapshot(|snap| {
         assert_eq!(snap.characters[&cid].balance.0, 25_000_000_00);
         assert_eq!(snap.unified_plex_balance(cid), 750);
     });
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn downtime_window_disconnects_sessions_and_blocks_non_gm_rpcs_442() {
+    let ctx = ServerContext::new()
+        .with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let (player_uid, player_cid) = ctx.db.with_snapshot(|snap| {
+        let ch = snap.characters.values().next().expect("seeded player character");
+        (ch.user_id, ch.character_id)
+    });
+    let player_sid: u64 = 91_010;
+    let _ = ctx.db.acquire_online_lock(
+        player_uid,
+        player_sid,
+        Some(player_cid),
+        false,
+        ctx.now_unix(),
+    );
+
+    let is_dt_active = |ctx: &ServerContext| -> bool {
+        let now = ctx.now_unix();
+        ctx.db.with_snapshot(|snap| {
+            snap.cluster_and_runtime
+                .cluster_downtime_state
+                .downtime_until_unix
+                .is_some_and(|until| now < until)
+        })
+    };
+
+    let report = eve_server::services::serverops_cluster::start_daily_downtime_window(&ctx);
+    assert!(report["disconnectedSessions"] >= 1);
+    assert!(is_dt_active(&ctx));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.sessions.contains_key(&player_uid));
+    });
+
+    // Even if `ctx.cluster_state.shutdown_in_progress` is cleared in memory while DB downtime
+    // remains active, non-GM gameplay RPCs are still rejected and session state cleared.
+    if let Ok(mut cs) = ctx.cluster_state.write() {
+        cs.shutdown_in_progress = false;
+    }
+    assert!(is_dt_active(&ctx));
+
+    let mut player_sess = SessionState::new(player_sid);
+    player_sess.user_id = Some(player_uid);
+    player_sess.role = service_roles::ROLE_PLAYER;
+    player_sess.character_id = Some(player_cid);
+    player_sess.solar_system_id = Some(30_000_142);
+
+    let rpc_err = ctx
+        .dispatch_rpc(
+            &mut player_sess,
+            "beyonce",
+            None,
+            "CmdWarpToStuff",
+            &[PyRep::Integer(50_000_001)],
+            &HashMap::new(),
+            Some("machoNet:26000"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_err.code, "ClusterShuttingDown");
+    assert_eq!(player_sess.user_id, None);
+    assert_eq!(player_sess.character_id, None);
+
+    // Completing cluster restart / daily downtime job re-enables gameplay.
+    let _ = eve_server::services::serverops_cluster::complete_cluster_downtime_restart(&ctx);
+    assert!(!is_dt_active(&ctx));
+    let mut gm_sess = SessionState::new(player_sid + 1);
+    gm_sess.user_id = Some(player_uid);
+    gm_sess.character_id = Some(player_cid);
+    gm_sess.solar_system_id = Some(30_000_142);
+    gm_sess.role = service_roles::ROLE_GM_MASK;
+    let full_rep = ctx
+        .dispatch_rpc(
+            &mut gm_sess,
+            "slash",
+            None,
+            "SlashCmd",
+            &[PyRep::String("/downtime".into())],
+            &HashMap::new(),
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("/downtime");
+    assert!(
+        full_rep
+            .dict_get("clusterRestartEpoch")
+            .and_then(PyRep::as_i64)
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(!is_dt_active(&ctx));
 }

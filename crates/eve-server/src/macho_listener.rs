@@ -28,7 +28,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 #[path = "macho_listener_actor_asks.rs"]
-mod actor_asks;
+pub mod actor_asks;
 use actor_asks::*;
 
 fn extract_handshake_client_build(pyrep: &PyRep) -> Option<u32> {
@@ -848,7 +848,7 @@ async fn emit_ready_held_frames_with_observability<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-async fn emit_tick_batch_with_observability<W: AsyncWriteExt + Unpin>(
+pub async fn emit_tick_batch_with_observability<W: AsyncWriteExt + Unpin>(
     ctx: &ServerContext,
     wire_state: &mut crate::outbound_sequencer::SessionWireState,
     writer: &mut W,
@@ -972,7 +972,7 @@ async fn dispatch_call_req_to_wire<W: AsyncWriteExt + Unpin>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SelfDestinyWireContext {
+pub enum SelfDestinyWireContext {
     /// Live space ticks, sub-warp/warp RPCs, and cross-system leave-space drains.
     /// Suppresses self `TerminalPlayDestructionEffect` (`#1039`) and self stop
     /// `OnSpecialFX("effects.Warping", 0)` (`#1147`) so V24 `Warp.WarpLoop` exits cleanly once
@@ -1077,7 +1077,7 @@ pub(crate) fn strip_self_non_dock_warp_stop_fx(
     })
 }
 
-fn build_destiny_batch(
+pub fn build_destiny_batch(
     _ctx: &ServerContext,
     epoch: u32,
     stamp: u64,
@@ -1275,35 +1275,33 @@ fn detach_structure_view_outside_on_beyonce_release(
     ctx.prune_bound_service_without_notify(session.session_id, "beyonce");
 }
 
-#[cfg(test)]
-type PreUndockDispatchHook = Box<dyn FnOnce() + Send + 'static>;
+#[cfg(any(test, feature = "testkit"))]
+pub type PreUndockDispatchHook = Box<dyn FnOnce() + Send + 'static>;
 
-#[cfg(test)]
-static PRE_UNDOCK_DISPATCH_HOOKS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<(u64, i64, bool), PreUndockDispatchHook>>,
-> = std::sync::OnceLock::new();
-
-#[cfg(test)]
-fn set_undock_dispatch_hook_for_test(
+#[cfg(any(test, feature = "testkit"))]
+pub fn set_undock_dispatch_hook_for_test(
     ctx: &ServerContext,
     char_id: i64,
     is_post: bool,
     hook: Option<PreUndockDispatchHook>,
 ) {
-    let map = PRE_UNDOCK_DISPATCH_HOOKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = ctx
+        .systems
+        .pre_undock_dispatch_hooks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     match hook {
         Some(h) => {
-            guard.insert((ctx.instance_id, char_id, is_post), h);
+            guard.insert((char_id, is_post), h);
         }
         None => {
-            guard.remove(&(ctx.instance_id, char_id, is_post));
+            guard.remove(&(char_id, is_post));
         }
     }
 }
 
-#[cfg(test)]
-fn set_pre_undock_dispatch_hook_for_test(
+#[cfg(any(test, feature = "testkit"))]
+pub fn set_pre_undock_dispatch_hook_for_test(
     ctx: &ServerContext,
     char_id: i64,
     hook: Option<PreUndockDispatchHook>,
@@ -1311,25 +1309,27 @@ fn set_pre_undock_dispatch_hook_for_test(
     set_undock_dispatch_hook_for_test(ctx, char_id, false, hook);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 fn run_pre_undock_dispatch_hook_for_test(ctx: &ServerContext, char_id: i64) {
-    let hook = PRE_UNDOCK_DISPATCH_HOOKS.get().and_then(|map| {
-        map.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(ctx.instance_id, char_id, false))
-    });
+    let hook = ctx
+        .systems
+        .pre_undock_dispatch_hooks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(char_id, false));
     if let Some(h) = hook {
         h();
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 fn run_post_undock_dispatch_hook_for_test(ctx: &ServerContext, char_id: i64) {
-    let hook = PRE_UNDOCK_DISPATCH_HOOKS.get().and_then(|map| {
-        map.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(ctx.instance_id, char_id, true))
-    });
+    let hook = ctx
+        .systems
+        .pre_undock_dispatch_hooks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(char_id, true));
     if let Some(h) = hook {
         h();
     }
@@ -1586,7 +1586,7 @@ async fn execute_call_req_wire_inner(
         }
     }
     let had_beyonce_before_rpc = ctx.has_bound_service(session.session_id, "beyonce");
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     if matches!(
         (effective_service, method),
         ("ship" | "structureDocking" | "stationSvc", "Undock")
@@ -1608,7 +1608,7 @@ async fn execute_call_req_wire_inner(
         ),
     )
     .await;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     if matches!(
         (effective_service, method),
         ("ship" | "structureDocking" | "stationSvc", "Undock")
@@ -4857,7 +4857,7 @@ pub(crate) fn flush_deferred_ship_id_if_due(
 /// Drains any pending `TickBroadcast` destiny updates, session changes, and queued notifications
 /// for an idle `ClientWireSession` without issuing an RPC (`GH #1077 §C`).
 #[cfg(any(test, feature = "testkit"))]
-pub(crate) fn drain_pending_tick_frames_for_wire_session(
+pub fn drain_pending_tick_frames_for_wire_session(
     ctx: &ServerContext,
     session: &mut SessionState,
     wire: &mut CallReqWireRefs<'_>,

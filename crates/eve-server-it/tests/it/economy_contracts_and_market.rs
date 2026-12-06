@@ -20,7 +20,7 @@ const JITA_SYSTEM_ID: u32 = 30_000_142;
 const JITA_STATION_ID: i64 = 60_003_760;
 
 fn setup_test_context() -> ServerContext {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         let template = snap.characters.values().next().unwrap().clone();
@@ -629,7 +629,7 @@ pub(crate) mod hypernet_raffle_sizing_rng_expiry {
     const JITA_STATION_ID: i64 = 60_003_760;
 
     fn setup_test_context() -> ServerContext {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
         ctx.db.with_mut_snapshot(|snap| {
             let template = snap.characters.values().next().unwrap().clone();
@@ -816,7 +816,7 @@ pub(crate) mod hypernet_raffle_sizing_rng_expiry {
 
         let (ship_dyn_before, rah_dyn_before, mut_dyn_before, dread_dyn_before, fax_dyn_before, mutated_ar_dyn_before, mutated_dcu_dyn_before) = {
             let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open repo 1"));
-            let ctx = ServerContext::with_repository(repo);
+            let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
             let mut sess = make_session(char_id, corp_id, JITA_SYSTEM_ID);
             let mutadaptive_tid = ctx
                 .sde
@@ -826,7 +826,7 @@ pub(crate) mod hypernet_raffle_sizing_rng_expiry {
                 .map(|t| t.type_id)
                 .unwrap_or(48_636);
 
-            let template_ch = ServerContext::new()
+            let template_ch = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle())
                 .db
                 .with_snapshot(|s| s.characters.values().next().unwrap().clone());
             ctx.db.with_mut_snapshot(|snap| {
@@ -1129,7 +1129,7 @@ pub(crate) mod hypernet_raffle_sizing_rng_expiry {
         };
 
         let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open repo 2"));
-        let ctx2 = ServerContext::with_repository(repo2);
+        let ctx2 = ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx2.db.with_snapshot(|snap| {
             assert_eq!(snap.characters.get(&char_id).unwrap().balance, IskCents::from_isk(50_000_000));
             assert!(

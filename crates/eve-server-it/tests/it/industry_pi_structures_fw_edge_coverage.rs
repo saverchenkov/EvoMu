@@ -246,7 +246,7 @@ fn quasar_call(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_industry_bp_facility_and_job_validation_errors() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut gm = setup_gm_pilot(&ctx, 1101, 91_100_001).await;
@@ -666,7 +666,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_pi_orbitals_gm_and_colony_validation_paths() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut non_gm = setup_demo_pilot(&ctx, 1201).await;
@@ -1078,7 +1078,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_structure_anchoring_profiles_acl_and_lifecycle_ops() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut ceo = setup_gm_pilot(&ctx, 1301, 91_300_001).await;
@@ -1463,7 +1463,7 @@ async fn test_structure_anchoring_profiles_acl_and_lifecycle_ops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_fw_enlistment_warzone_insurgency_and_sov_ops() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut gm = setup_gm_pilot(&ctx, 1401, 91_400_001).await;
@@ -1722,7 +1722,7 @@ async fn test_fw_enlistment_warzone_insurgency_and_sov_ops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_set_facility_taxes_npc_station_denied_and_upwell_rbac_persists_across_reload() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut demo = setup_demo_pilot(&ctx, 118_201).await;

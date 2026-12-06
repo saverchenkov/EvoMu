@@ -2240,7 +2240,7 @@ impl SystemHandle {
 
     /// Atomically validates `deadwarp_id` + phase and applies `/deadwarp` transitions, return-warp
     /// launches, warp-tracking cleanup, and completions inside the actor (`G3s-2b`, `#1541`).
-    pub(crate) fn step_deadwarps_sync(
+    pub fn step_deadwarps_sync(
         &self,
         input: StepDeadwarpsActorInput,
     ) -> Result<StepDeadwarpsActorOutput, String> {

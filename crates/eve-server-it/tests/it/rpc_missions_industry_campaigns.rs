@@ -67,7 +67,7 @@ async fn login_pilot_char(
 // parity: rpc:standingMgr.GetCorpStandings
 // parity: rpc:standingMgr.GetStandingCompositions
 async fn test_mission_tracker_and_standing_mgr_rpcs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_pilot_char(&ctx, 28_004, "demo", "demo-secret", PILOT_1).await;
     sess.solar_system_id = Some(30_000_142);
 
@@ -212,7 +212,7 @@ async fn test_plan_e5_mission_complete_tracker_standings_and_reward_payouts() {
     use eve_db::{IskCents, TrainedSkillRecord};
     use eve_server::services::mission_fixture::{self, MissionFixture};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = login_pilot_char(&ctx, 51_990, "demo", "demo-secret", PILOT_1).await;
 
@@ -326,7 +326,7 @@ async fn test_plan_e5_mission_complete_tracker_standings_and_reward_payouts() {
 // parity: rpc:industryManager.GetJob
 // parity: rpc:industryManager.GetJobCounts
 async fn test_industry_and_campaign_mgr_rpcs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_pilot_char(&ctx, 28_005, "demo", "demo-secret", PILOT_1).await;
 
     // 1. industryManager.GetJobCounts: returns max and used slot counts
@@ -532,7 +532,7 @@ async fn test_industry_and_campaign_mgr_rpcs() {
 // parity: rpc:userSvc.ClaimRedeemTokens
 // parity: rpc:userSvc.GetRedeemTokens
 async fn test_docked_login_reward_does_not_enqueue_redeem_token() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let pilot_id: i64 = PILOT_1;
     let mut sess = login_pilot_char(&ctx, 28_006, "demo", "demo-secret", pilot_id).await;
 

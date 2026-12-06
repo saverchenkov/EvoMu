@@ -15,7 +15,7 @@ const VELATOR_TYPE: u32 = 606;
 const CHARON_TYPE: u32 = 20_185;
 
 fn paused_ctx() -> ServerContext {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx
 }

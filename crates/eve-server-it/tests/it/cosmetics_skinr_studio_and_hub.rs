@@ -71,7 +71,7 @@ fn encode_pattern_slot(slot_id: u32, comp_id: u32) -> Vec<u8> {
 
 #[tokio::test]
 async fn test_skinr_sequencing_studio_design_components_and_skills() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let designer_cid = 90_000_851u32;
     let ship_id = 890_021i64;
@@ -293,7 +293,7 @@ async fn test_skinr_sequencing_studio_design_components_and_skills() {
 
 #[tokio::test]
 async fn test_skinr_paragon_hub_listing_fees_and_purchase() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let reg = eve_proto::quasar::QuasarDescriptorRegistry::open_default().unwrap();

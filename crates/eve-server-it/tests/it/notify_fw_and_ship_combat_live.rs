@@ -23,7 +23,7 @@ const SYS_AMO: u32 = 30_002_055;
 const SYS_ZARZAKH: u32 = 30_100_000;
 
 fn new_ctx() -> ServerContext {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock_paused(true);
     ctx
 }

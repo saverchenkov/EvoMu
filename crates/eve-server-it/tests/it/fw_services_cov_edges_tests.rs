@@ -288,7 +288,7 @@ async fn mutant_kill_fw_hq_system_ids_and_all_warzones() {
     let empty_sde_ctx = ServerContext::with_sde_and_repository(
         std::sync::Arc::new(custom_sde),
         std::sync::Arc::new(eve_db::WorldRepository::new_empty()),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let PyRep::Dict(hqs_empty) = handle(&empty_sde_ctx, &mut sess, "fwWarzoneSolarsystem", "GetHQSystemIDs", &[], &kw)
         .await
         .expect("handled")

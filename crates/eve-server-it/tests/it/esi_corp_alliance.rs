@@ -146,7 +146,7 @@ async fn test_esi5_alliance_and_corporation_public_identity() {
         "feat:esi.corporation.icons",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
 
@@ -446,7 +446,7 @@ async fn test_esi5_corporation_membership_tracking_limit_and_roles() {
         "feat:esi.corporation.membertracking",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -674,7 +674,7 @@ async fn test_esi5_corporation_divisions_blueprints_and_standings() {
         "feat:esi.corporation.standings",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -905,7 +905,7 @@ async fn test_esi5_corporation_structures_facilities_and_starbases() {
         "feat:esi.corporation.starbases",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -1221,7 +1221,7 @@ async fn test_esi_corp_role_gated_mining_customs_and_orders() {
     ));
     assert!(is_operation_implemented("GET", "/corporations/{corporation_id}/customs_offices"));
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
 
@@ -1560,7 +1560,7 @@ async fn test_esi_corp_role_gated_mining_customs_and_orders() {
 
 #[tokio::test]
 async fn test_esi_market_history_prices_structures_and_industry_jobs() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
 

@@ -505,7 +505,7 @@ pub(crate) fn finalize_completed_dungeon_effects_sync(
         });
         if let (Some(pend), Some(tx)) = (pending_notifications, notify_tx) {
             for sig_id in &collapsed_now {
-                crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_site_removed_with_db(
+                crate::services::fleet_social_scanning::emit_signal_tracker_site_removed_with_db(
                     db, pend, tx, sig_id,
                 );
             }

@@ -69,7 +69,7 @@ async fn test_live_serverops_daily_downtime_and_jobs() {
         "feat:serverops.daily-jobs",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let perim_handle = ctx.systems.get_or_spawn(PERIMETER_SYSTEM);
@@ -176,7 +176,7 @@ async fn test_live_crimewatch_weapons_pvp_and_criminal_timers() {
         "notify:OnCriminalTimerUpdate",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let mut sess_atk = select_gm_pilot(&ctx, 61_001, "demo", "demo-secret", PILOT_1).await;
@@ -296,7 +296,7 @@ async fn test_live_crimewatch_npc_and_disapproval_timers() {
         "notify:OnDisapprovalTimerUpdate",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let mut sess_atk = select_gm_pilot(&ctx, 62_001, "demo", "demo-secret", PILOT_1).await;

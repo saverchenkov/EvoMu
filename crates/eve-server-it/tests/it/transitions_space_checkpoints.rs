@@ -55,7 +55,7 @@ fn seed_test_pilot(ctx: &ServerContext, cid: i64, ship_id: i64, sys_id: u32) {
 
 #[tokio::test]
 async fn spawn_arrival_ship_ball_failure_rolls_back_cleanups_modules_damage_and_fit_cache() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_993_001_i64;
     let ship_id = 91_993_001_i64;
     let mod_id = 92_993_001_i64;
@@ -363,7 +363,7 @@ async fn spawn_arrival_ship_ball_failure_rolls_back_cleanups_modules_damage_and_
 
 #[tokio::test]
 async fn post_relocation_epoch_and_fresh_hp_stay_synced_for_checkpoints_and_positions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_995_001_i64;
     let ship_id = 91_995_001_i64;
     seed_test_pilot(&ctx, cid, ship_id, JITA);
@@ -596,7 +596,7 @@ async fn assert_dest_checkpoint_persists_after_gm_teleport(
 
 #[tokio::test]
 async fn docked_cross_system_gm_teleport_clears_dock_marker_and_persists_dest_checkpoints() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_996_001_i64;
     let ship_id = 91_996_001_i64;
     let station_id = 60_003_760_i64;
@@ -639,7 +639,7 @@ async fn docked_cross_system_gm_teleport_clears_dock_marker_and_persists_dest_ch
 
 #[tokio::test]
 async fn docked_same_system_gm_teleport_clears_dock_marker_and_persists_dest_checkpoints() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_996_002_i64;
     let ship_id = 91_996_002_i64;
     let station_id = 60_003_760_i64;
@@ -681,7 +681,7 @@ async fn docked_same_system_gm_teleport_clears_dock_marker_and_persists_dest_che
 
 #[tokio::test]
 async fn cold_origin_in_space_gm_teleport_updates_dest_system_epoch_and_persists_checkpoints() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_996_003_i64;
     let ship_id = 91_996_003_i64;
     seed_test_pilot(&ctx, cid, ship_id, MAURASI);

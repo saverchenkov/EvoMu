@@ -56,7 +56,7 @@ async fn rpc(
 #[tokio::test]
 async fn test_corporation_member_roles_and_audit_log_tracking() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 60_031, "demo", "demo-secret", CEO_PILOT).await;
     let mut sess2 = select_pilot(&ctx, 60_032, "other", "other-secret", MEMBER_PILOT).await;
 
@@ -146,7 +146,7 @@ async fn test_corporation_member_roles_and_audit_log_tracking() {
 
 #[tokio::test]
 async fn test_corporation_project_contribution_methods_and_milestones() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let _sess1 = select_pilot(&ctx, 60_041, "demo", "demo-secret", CEO_PILOT).await;
     let mut sess2 = select_pilot(&ctx, 60_042, "other", "other-secret", MEMBER_PILOT).await;
 
@@ -378,7 +378,7 @@ async fn test_corporation_project_contribution_methods_and_milestones() {
 
     // Corporation goal rewards are claimed by the contributor (backing store of
     // eve_public.corporationgoal.api.RedeemAllMyRewardsRequest), not auto-paid on contribution.
-    let redeemed = eve_server::services::social_corp_fleet::social_corp_projects::redeem_all_corp_goal_rewards_for_char(
+    let redeemed = eve_server::services::social_corp_projects::redeem_all_corp_goal_rewards_for_char(
         &ctx.db, MEMBER_PILOT, ctx.now_unix(),
     )
     .expect("redeem corporation goal rewards");
@@ -392,7 +392,7 @@ async fn test_corporation_project_contribution_methods_and_milestones() {
 #[tokio::test]
 async fn test_corporation_structure_default_reinforcement_and_anchoring_inheritance() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 60_051, "demo", "demo-secret", CEO_PILOT).await;
     let mut sess2 = select_pilot(&ctx, 60_052, "other", "other-secret", MEMBER_PILOT).await;
 
@@ -635,7 +635,7 @@ async fn test_corp_governance_welcome_mails_structures_alliance() {
         "feat:corporation.corp-logo",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 63_001, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 63_002, "other", "other-secret", PILOT_2).await;
 
@@ -893,7 +893,7 @@ async fn test_corp_projects_goals_and_freelance_workflows() {
         "plan:SO-3",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 63_101, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 63_102, "other", "other-secret", PILOT_2).await;
 
@@ -970,7 +970,7 @@ async fn test_corp_projects_goals_and_freelance_workflows() {
     assert_eq!(create_proj.status_code, eve_server::quasar_gateway::STATUS_OK, "{}", create_proj.status_message);
     let goal_id_wire = create_proj.payload.unwrap().value;
     let goal_uuid = goal_id_wire[4..20].to_vec();
-    let pid = eve_server::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id(&goal_uuid).expect("projectID");
+    let pid = eve_server::services::social_corp_projects::goal_uuid_to_project_id(&goal_uuid).expect("projectID");
 
     // Verify division escrow debited from corp wallet
     ctx.db.with_snapshot(|s| {
@@ -1008,7 +1008,7 @@ async fn test_corp_projects_goals_and_freelance_workflows() {
     });
 
     // Server-observed activity matches matcher
-    eve_server::services::social_corp_fleet::social_corp_projects::record_server_project_activity(
+    eve_server::services::social_corp_projects::record_server_project_activity(
         &ctx,
         PILOT_2,
         &["DestroyNPCShips"],
@@ -1185,7 +1185,7 @@ async fn test_corp_lifecycle_kick_join_invite_quit() {
         "feat:lifecycle.corp-invite-consent",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         snap.accounts.insert(
             "third".to_string(),
@@ -1375,7 +1375,7 @@ async fn test_corp_lifecycle_kick_join_invite_quit() {
     ctx.db.with_mut_snapshot(|s| {
         s.characters.get_mut(&PILOT_2).unwrap().station_id = Some(60003760);
     });
-    eve_server::services::fleet_social::execute_pending_auto_kicks_for_docked_char(&ctx, &mut sess2, PILOT_2);
+    eve_server_social::services::fleet_social::execute_pending_auto_kicks_for_docked_char(&ctx, &mut sess2, PILOT_2);
 
     ctx.db.with_snapshot(|s| {
         let corp = s.corporations.get(&corp_id).expect("corp");
@@ -1454,7 +1454,7 @@ async fn test_corp_governance_divisions_ceo_placement_tax() {
         "feat:corporation.npc-corp-tax-rate",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = select_pilot(&ctx, 62_101, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 62_102, "other", "other-secret", PILOT_2).await;
 
@@ -1534,7 +1534,7 @@ async fn test_corp_governance_divisions_ceo_placement_tax() {
     assert!(rows.iter().any(|r| r.first() == Some(&PyRep::Integer(PILOT_2))), "Pilot 2 must appear in GetPendingAutoKicks");
 
     // Execute on downtime
-    let dt_count = eve_server::services::fleet_social::execute_pending_auto_kicks_on_downtime(&ctx);
+    let dt_count = eve_server_social::services::fleet_social::execute_pending_auto_kicks_on_downtime(&ctx);
     assert!(dt_count >= 1, "Downtime auto-kick must execute queued removals");
     ctx.db.with_snapshot(|s| {
         let corp = s.corporations.get(&corp_id).unwrap();
@@ -1720,7 +1720,7 @@ async fn test_corp_authorization_negative_checks_r_nav_01() {
     // parity: rpc:corpRegistry.MoveCompanyShares
     eve_testkit::attest(&["rpc:corpRegistry.MoveCompanyShares"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let corp_id = 2_000_100;
     let member_no_roles = PILOT_2;
     let other_ceo = PILOT_1;

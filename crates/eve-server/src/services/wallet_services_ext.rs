@@ -24,16 +24,14 @@ fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
 }
 
 pub use crate::services::serverops_cluster::{CorpAutoPaySettings, CorpBillRecord};
-pub(super) use crate::services::serverops_cluster::bill_note_id;
-#[cfg(test)]
-pub(super) use crate::services::serverops_cluster::autopay_note_id;
+pub use crate::services::serverops_cluster::bill_note_id;
 
 pub use super::inventory_bound::initiate_trade_session;
-pub(super) use super::inventory_bound::save_json_note;
+pub use super::inventory_bound::save_json_note;
 pub use crate::router::binding::binding_helpers::{
     is_active_trade_participant, TradeSessionState,
 };
-pub(crate) use crate::router::binding::binding_helpers::trade_note_id;
+pub use crate::router::binding::binding_helpers::trade_note_id;
 
 pub use crate::router::session_transition::cancel_open_trades_for_character_in_snap;
 
@@ -415,7 +413,7 @@ pub fn handle(
 
 /// Tuesday 11:00 UTC downtime weekly window ID (`feat:skills.omega-weekly-free-sp`).
 /// Epoch `0` is Thursday 1970-01-01 00:00:00 UTC; Tuesday 11:00 UTC is +471,600s from Thursday 00:00 UTC.
-pub(crate) fn current_tuesday_downtime_week_id(now_unix: u64) -> u64 {
+pub fn current_tuesday_downtime_week_id(now_unix: u64) -> u64 {
     now_unix.saturating_add(604_800 - 471_600) / 604_800
 }
 
@@ -556,8 +554,8 @@ pub(crate) fn try_handle_store_omega_weekly_free_sp_offer(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn handle_omega_weekly_free_sp_offer(
+#[cfg(any(test, feature = "testkit"))]
+pub fn handle_omega_weekly_free_sp_offer(
     ctx: &ServerContext,
     session: &mut SessionState,
     offer_id: i64,
@@ -1449,6 +1447,9 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("trademgr", "MakeOffer", RpcDispatchHandler::BoundAsync(dispatch_trademgr_rpc)),
     rpc_entry("trademgr", "Abort", RpcDispatchHandler::BoundAsync(dispatch_trademgr_rpc)),
 ];
+
+#[cfg(test)]
+pub(super) use crate::services::serverops_cluster::autopay_note_id;
 
 #[cfg(test)]
 #[path = "wallet_services_ext_tests.rs"]

@@ -534,7 +534,7 @@ pub(crate) fn drain_ready_held_frames_into(
     }
 }
 
-pub(crate) const fn space_scope(
+pub const fn space_scope(
     solar_system_id: Option<u32>,
     scene_epoch: Option<u64>,
 ) -> Option<OutboundSceneScope> {

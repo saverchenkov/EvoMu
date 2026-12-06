@@ -4,15 +4,15 @@ use super::*;
 
 const MAX_SET_STATE_RESYNC_ATTEMPTS: usize = 3;
 
-pub(super) struct ResyncedSetState {
-    pub(super) tick: u64,
-    pub(super) events: Vec<eve_destiny::DestinyEvent>,
-    pub(super) updates_pyrep: PyRep,
-    pub(super) post_batches: Vec<crate::outbound_sequencer::DestinyBatch>,
+pub struct ResyncedSetState {
+    pub tick: u64,
+    pub events: Vec<eve_destiny::DestinyEvent>,
+    pub updates_pyrep: PyRep,
+    pub post_batches: Vec<crate::outbound_sequencer::DestinyBatch>,
 }
 
 /// Bounded deadline for post-RPC session asks against a solar system actor (`#1170`).
-pub(super) const POST_RPC_ACTOR_ASK_TIMEOUT: std::time::Duration =
+pub const POST_RPC_ACTOR_ASK_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(2);
 
 /// Single owner for handling a timed-out or failed `SystemActor` session ask (`#1170` A1).
@@ -20,7 +20,7 @@ pub(super) const POST_RPC_ACTOR_ASK_TIMEOUT: std::time::Duration =
 /// Always places `wire_state` into the same `AwaitingSetState` recovery state as a lagged
 /// broadcast (`on_broadcast_lagged`), logs the failure once, and formats the canonical retryable
 /// `ServiceTemporarilyUnavailable` (`ClientError::CustomNotify`) error.
-pub(super) fn on_actor_ask_timeout_or_failure(
+pub fn on_actor_ask_timeout_or_failure(
     wire_state: &mut crate::outbound_sequencer::SessionWireState,
     label: &str,
     context: &str,
@@ -44,7 +44,7 @@ pub(super) fn on_actor_ask_timeout_or_failure(
 
 /// Executes a `SystemActor` ask with a bounded deadline, routing both deadline expiry and actor
 /// errors through [`on_actor_ask_timeout_or_failure`].
-pub(super) async fn bounded_actor_ask<T, F>(
+pub async fn bounded_actor_ask<T, F>(
     wire_state: &mut crate::outbound_sequencer::SessionWireState,
     label: &str,
     context: &str,
@@ -73,7 +73,7 @@ where
 
 /// Flushes peer observer updates with a bounded deadline, transitioning `wire_state` via
 /// [`on_actor_ask_timeout_or_failure`] if the actor ask times out or fails.
-pub(super) async fn best_effort_flush_peer_observer_updates(
+pub async fn best_effort_flush_peer_observer_updates(
     wire_state: &mut crate::outbound_sequencer::SessionWireState,
     sys_handle: &crate::system_actor::SystemHandle,
     exclude_observer_id: Option<i64>,
@@ -94,7 +94,7 @@ pub(super) async fn best_effort_flush_peer_observer_updates(
 /// Flushes peer observer updates along a `Detach` / `leave_space` path under a bounded deadline
 /// without mutating `wire_state` (`BF-1`): preserves already-drained `pre_detach` frames on the
 /// wire before [`SessionWireState::leave_space`].
-pub(super) async fn best_effort_flush_peer_observer_updates_detach(
+pub async fn best_effort_flush_peer_observer_updates_detach(
     session_id: u64,
     sys_handle: &crate::system_actor::SystemHandle,
     exclude_observer_id: Option<i64>,
@@ -130,7 +130,7 @@ pub(super) async fn best_effort_flush_peer_observer_updates_detach(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn resync_set_state_with_sys_rx_with_mode_bounded(
+pub async fn resync_set_state_with_sys_rx_with_mode_bounded(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     sys_rx: &mut tokio::sync::broadcast::Receiver<crate::system_actor::TickBroadcast>,
@@ -157,7 +157,7 @@ pub(super) async fn resync_set_state_with_sys_rx_with_mode_bounded(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn resync_set_state_with_sys_rx_with_floor_bounded(
+pub async fn resync_set_state_with_sys_rx_with_floor_bounded(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     sys_rx: &mut tokio::sync::broadcast::Receiver<crate::system_actor::TickBroadcast>,
@@ -232,7 +232,7 @@ pub(super) async fn resync_set_state_with_sys_rx_with_floor_bounded(
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 #[allow(clippy::too_many_arguments)]
 async fn resync_set_state_with_sys_rx_with_mode(
     ctx: &ServerContext,
@@ -264,8 +264,8 @@ async fn resync_set_state_with_sys_rx_with_mode(
 /// and catches up `sys_rx` while checking `drain_sys_rx_discarding_up_to_seq` continuity.
 /// Retries boundedly if `sys_rx` suffers post-watermark lag during the resync; leaves `wire_state`
 /// in `AwaitingSetState` (`on_broadcast_lagged()`) and returns `None` if retries exhaust or asks fail.
-#[cfg(test)]
-pub(super) async fn resync_set_state_with_sys_rx(
+#[cfg(any(test, feature = "testkit"))]
+pub async fn resync_set_state_with_sys_rx(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     sys_rx: &mut tokio::sync::broadcast::Receiver<crate::system_actor::TickBroadcast>,
@@ -291,8 +291,8 @@ pub(super) async fn resync_set_state_with_sys_rx(
 /// observer `structure_id` (`#1461` F-2, F-1461-04) without enqueueing into or draining
 /// `observer_events[structure_id]`, so concurrent pilots viewing the same structure never steal
 /// each other's events or drop/replay same-tick broadcasts.
-#[cfg(test)]
-pub(super) async fn resync_structure_set_state_with_sys_rx(
+#[cfg(any(test, feature = "testkit"))]
+pub async fn resync_structure_set_state_with_sys_rx(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     sys_rx: &mut tokio::sync::broadcast::Receiver<crate::system_actor::TickBroadcast>,
@@ -314,10 +314,10 @@ pub(super) async fn resync_structure_set_state_with_sys_rx(
     .await
 }
 
-pub(super) struct ShipSwapDestinySync {
-    pub(super) pre_batches: Vec<crate::outbound_sequencer::DestinyBatch>,
-    pub(super) direct_batch: Option<crate::outbound_sequencer::DestinyBatch>,
-    pub(super) post_batches: Vec<crate::outbound_sequencer::DestinyBatch>,
+pub struct ShipSwapDestinySync {
+    pub pre_batches: Vec<crate::outbound_sequencer::DestinyBatch>,
+    pub direct_batch: Option<crate::outbound_sequencer::DestinyBatch>,
+    pub post_batches: Vec<crate::outbound_sequencer::DestinyBatch>,
 }
 
 /// Synchronizes Destiny state across an asynchronous same-system in-space ship swap (`notify_rx`).
@@ -325,7 +325,7 @@ pub(super) struct ShipSwapDestinySync {
 /// `TryRecvError::Lagged`, and re-snapshots `SetState` whenever `wire_state.destiny` is
 /// `AwaitingSetState` without a `SetState` or post-watermark `sys_rx` lag occurred (`#1172`).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn sync_in_space_ship_swap_destiny(
+pub async fn sync_in_space_ship_swap_destiny(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     sys_rx: &mut tokio::sync::broadcast::Receiver<crate::system_actor::TickBroadcast>,
@@ -352,7 +352,7 @@ pub(super) async fn sync_in_space_ship_swap_destiny(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn sync_in_space_ship_swap_destiny_bounded(
+pub async fn sync_in_space_ship_swap_destiny_bounded(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     sys_rx: &mut tokio::sync::broadcast::Receiver<crate::system_actor::TickBroadcast>,
@@ -499,7 +499,7 @@ pub(super) async fn sync_in_space_ship_swap_destiny_bounded(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn emit_live_space_tick_set_state_resync<W: AsyncWriteExt + Unpin>(
+pub async fn emit_live_space_tick_set_state_resync<W: AsyncWriteExt + Unpin>(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     writer: &mut W,
@@ -528,7 +528,7 @@ pub(super) async fn emit_live_space_tick_set_state_resync<W: AsyncWriteExt + Unp
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn emit_live_space_tick_set_state_resync_bounded<W: AsyncWriteExt + Unpin>(
+pub async fn emit_live_space_tick_set_state_resync_bounded<W: AsyncWriteExt + Unpin>(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     writer: &mut W,
@@ -609,7 +609,7 @@ pub(super) async fn emit_live_space_tick_set_state_resync_bounded<W: AsyncWriteE
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn emit_live_space_tick_broadcast<W: AsyncWriteExt + Unpin>(
+pub async fn emit_live_space_tick_broadcast<W: AsyncWriteExt + Unpin>(
     ctx: &ServerContext,
     writer: &mut W,
     wire_state: &mut crate::outbound_sequencer::SessionWireState,
@@ -655,7 +655,7 @@ pub(super) async fn emit_live_space_tick_broadcast<W: AsyncWriteExt + Unpin>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_live_space_tick_broadcast<W: AsyncWriteExt + Unpin>(
+pub async fn handle_live_space_tick_broadcast<W: AsyncWriteExt + Unpin>(
     ctx: &ServerContext,
     sys_handle: Option<&crate::system_actor::SystemHandle>,
     writer: &mut W,
@@ -699,7 +699,7 @@ pub(super) async fn handle_live_space_tick_broadcast<W: AsyncWriteExt + Unpin>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_death_respawn_docking_ask_bounded(
+pub async fn run_death_respawn_docking_ask_bounded(
     wire_state: &mut crate::outbound_sequencer::SessionWireState,
     old_sys_handle: &crate::system_actor::SystemHandle,
     old_obs_id: i64,
@@ -717,7 +717,7 @@ pub(super) async fn run_death_respawn_docking_ask_bounded(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_pre_dock_observer_ask_bounded(
+pub async fn run_pre_dock_observer_ask_bounded(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     wire_state: &mut crate::outbound_sequencer::SessionWireState,
@@ -786,7 +786,7 @@ pub(super) async fn run_pre_dock_observer_ask_bounded(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn prepare_dock_warp_settle_bounded(
+pub async fn prepare_dock_warp_settle_bounded(
     ctx: &ServerContext,
     session: &SessionState,
     wire_state: &mut crate::outbound_sequencer::SessionWireState,
@@ -817,7 +817,7 @@ pub(super) async fn prepare_dock_warp_settle_bounded(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_pending_dock_settle_destiny_sync<W: AsyncWriteExt + Unpin>(
+pub async fn run_pending_dock_settle_destiny_sync<W: AsyncWriteExt + Unpin>(
     ctx: &ServerContext,
     handle: &crate::system_actor::SystemHandle,
     writer: &mut W,
@@ -938,9 +938,9 @@ pub(super) async fn run_pending_dock_settle_destiny_sync<W: AsyncWriteExt + Unpi
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn execute_call_req_wire_with_ask_timeout(
+pub async fn execute_call_req_wire_with_ask_timeout(
     ctx: &ServerContext,
     session: &mut SessionState,
     wire: &mut CallReqWireRefs<'_>,
@@ -976,6 +976,3 @@ pub(super) async fn execute_call_req_wire_with_ask_timeout(
     .await
 }
 
-#[cfg(test)]
-#[path = "macho_listener_actor_asks_tests.rs"]
-mod macho_listener_actor_asks_tests;

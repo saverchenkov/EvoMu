@@ -8,16 +8,14 @@ use super::rpc_error_facts_domain_services_tests::{
     assert_rejected_wire_facts, assert_ship_not_in_space, collect_raw_amended_sites_with_helpers,
     ensure_nullsec_system, seed_char_in_ctx, strip_cfg_test_items_preserving_strings,
     strip_rust_comments_keep_strings, upsert_test_type, AMENDED_LIVE_CLIENT_ERROR_CODES,
-    CODE_FITTING_VALIDATION_FAILED, CODE_GM_ROLE_REQUIRED, CODE_INSUFFICIENT_ROLE,
-    CODE_INVALID_TARGET, CODE_NOT_ENOUGH_CAPACITOR, CODE_SHIP_IN_WARP,
+    CODE_GM_ROLE_REQUIRED, CODE_INSUFFICIENT_ROLE, CODE_INVALID_TARGET,
+    CODE_NOT_ENOUGH_CAPACITOR, CODE_SHIP_IN_WARP,
 };
 use super::rpc_error_facts_t3a_tests::{auth_session, test_ctx};
 use crate::router::rpc_registry::RpcDispatchHandler;
-use crate::router::slash_registry::SlashInvocation;
 use crate::router::ServerContext;
 use eve_db::{
-    AsteroidRecord, CosmicAnomalyRecord, FleetMemberRecord, FleetRecord, FleetRole, InventoryFlag,
-    InventoryItemRecord, TrainedSkillRecord,
+    AsteroidRecord, CosmicAnomalyRecord, InventoryFlag, InventoryItemRecord, TrainedSkillRecord,
 };
 use eve_destiny::{Ball, CombatState, MovementMode, TargetLock, WarpPhase};
 use eve_machonet::{service_roles, SessionState};
@@ -191,42 +189,7 @@ async fn dispatch_and_rbac_handlers_emit_typed_insufficient_role_facts() {
 
     seed_char_in_ctx(&ctx, uid, char_id, corp_id, sys_id, Some(60_003_760), ship_id);
 
-    // 1. router/dispatch.rs SeniorGm gate (ROLE_QA rejected against SeniorGm mask)
-    let mut qa_sess = auth_session(uid, char_id, corp_id, sys_id);
-    qa_sess.role = service_roles::ROLE_QA;
-    let senior_err = ctx
-        .dispatch_rpc(
-            &mut qa_sess,
-            "charUnboundMgr",
-            None,
-            "GetQAStarterSystemIDs",
-            &[],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("ROLE_QA must fail SeniorGm dispatch gate");
-    let (facts, _) = assert_rejected_wire_facts(
-        "charUnboundMgr",
-        "GetQAStarterSystemIDs",
-        Some(char_id),
-        &senior_err,
-        CODE_INSUFFICIENT_ROLE,
-        UserErrorKey::InsufficientRoles,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::InsufficientRole {
-            required_role_mask: service_roles::ROLE_GMH
-                | service_roles::ROLE_GML
-                | service_roles::ROLE_GMS
-                | service_roles::ROLE_ADMIN,
-            actual_role_mask: service_roles::ROLE_QA,
-            action: "charUnboundMgr.GetQAStarterSystemIDs".into(),
-        }
-    );
-
-    // 2. router/dispatch.rs Gm gate (ROLE_PLAYER_DEFAULT rejected against ROLE_GM_MASK)
+    // 1. router/dispatch.rs Gm gate (ROLE_PLAYER_DEFAULT rejected against ROLE_GM_MASK)
     let mut player_sess = auth_session(uid, char_id, corp_id, sys_id);
     player_sess.role = service_roles::ROLE_PLAYER_DEFAULT;
     let gm_dispatch_err = ctx
@@ -343,55 +306,7 @@ async fn dispatch_and_rbac_handlers_emit_typed_insufficient_role_facts() {
         }
     );
 
-    let mut gml_sess = player_sess.clone();
-    gml_sess.role = service_roles::ROLE_GML;
-    let ccp_inv = SlashInvocation {
-        raw: "/createccpevent 1 60 1 Gala | Desc",
-        head_raw: "createccpevent",
-        head_lower: "createccpevent".into(),
-        rest: "1 60 1 Gala | Desc",
-        had_whitespace_after_head: true,
-    };
-    let ccp_err = crate::router::slash_registry::dispatch_registered_for_test(
-        &ctx,
-        &mut gml_sess,
-        &ccp_inv,
-    )
-    .await
-    .expect("createccpevent slash registered")
-    .expect_err("ROLE_GML without ROLE_GMH must fail /createccpevent");
-    assert_eq!(ccp_err.code, CODE_INSUFFICIENT_ROLE);
-    assert!(matches!(
-        ccp_err.client_error.as_deref(),
-        Some(eve_proto::ClientError::Rejected {
-            key: UserErrorKey::InsufficientRoles,
-            facts,
-            ..
-        }) if facts == &RejectionFacts::InsufficientRole {
-            required_role_mask: service_roles::ROLE_GMH,
-            actual_role_mask: service_roles::ROLE_GML,
-            action: "slash./createccpevent".into(),
-        }
-    ));
-    let (ccp_wire, ccp_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
-        &crate::flight_recorder::FlightRecorder::new(),
-        Some(char_id),
-        "slash",
-        "SlashCmd",
-        &ccp_err,
-    );
-    assert!(!ccp_fb);
-    assert!(matches!(
-        ccp_wire,
-        eve_proto::ClientError::User {
-            key: UserErrorKey::SlashError,
-            ..
-        }
-    ));
-
-    // 5. jump_clone_names (publicQaToolsServer.MoveMeTo), fitting_ships_mastery (SetShipKillCounter),
-    //    combat_crimewatch (bountyProxy.ClearBounty -> gm_admin_bounty_action),
-    //    space_probe_scanning (QAScanSites / QAOverrideProbeExpiry)
+    // MoveMeTo / SetShipKillCounter / gm_admin_bounty_action / QAScanSites / QAOverrideProbeExpiry
     let move_err = invoke_registered_rpc(
         &ctx,
         &mut player_sess,
@@ -1085,12 +1000,7 @@ async fn mining_combat_gm_fit_and_remaining_space_handlers_emit_typed_facts() {
     let corp_id = 98_304_001_i64;
     let sys_id = ensure_nullsec_system(&mut ctx.sde);
     let ship_id = 1_934_000_100_i64;
-    let fleet_id = 93_401_777_i64;
     let kw = HashMap::new();
-
-    // Synthetic type for drone (category 18) used by `/fit` rejection test
-    let drone_tid = 993_401_u32;
-    upsert_test_type(&mut ctx.sde, 34, drone_tid, 100, 18, &[]);
 
     seed_char_in_ctx(&ctx, uid, char_id, corp_id, sys_id, None, ship_id);
     seed_char_in_ctx(&ctx, uid + 1, other_char_id, corp_id, sys_id, None, ship_id + 1);
@@ -1108,93 +1018,9 @@ async fn mining_combat_gm_fit_and_remaining_space_handlers_emit_typed_facts() {
                 ..Default::default()
             },
         );
-        snap.fleets.insert(
-            fleet_id,
-            FleetRecord {
-                fleet_id,
-                boss_id: char_id,
-                members: vec![char_id, other_char_id],
-                member_details: HashMap::from([
-                    (
-                        char_id,
-                        FleetMemberRecord {
-                            character_id: char_id,
-                            role: FleetRole::FleetCommander,
-                            job: 2,
-                            ..Default::default()
-                        },
-                    ),
-                    (
-                        other_char_id,
-                        FleetMemberRecord {
-                            character_id: other_char_id,
-                            role: FleetRole::SquadMember,
-                            job: 0,
-                            ..Default::default()
-                        },
-                    ),
-                ]),
-                ..Default::default()
-            },
-        );
     });
-
-    // 1. character_gm_tools FittingValidationFailed (/fit drone into HiSlot0 = 11)
-    let mut gm_sess = auth_session(uid, char_id, corp_id, sys_id);
-    gm_sess.role = service_roles::ROLE_GM_MASK;
-    gm_sess.ship_id = Some(ship_id);
-    let fit_err = ctx
-        .dispatch_rpc(
-            &mut gm_sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String(format!("/fit {ship_id} {drone_tid} 11"))],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("/fit drone into HiSlot0 must fail with FittingValidationFailed");
-    assert_eq!(fit_err.code, CODE_FITTING_VALIDATION_FAILED);
-    let Some(eve_proto::ClientError::Rejected { key, args, facts }) =
-        fit_err.client_error.as_deref()
-    else {
-        panic!("expected ClientError::Rejected on /fit error, got {:?}", fit_err.client_error);
-    };
-    assert_eq!(*key, UserErrorKey::ModuleFitFailed);
-    assert!(args
-        .iter()
-        .any(|(k, v)| k == "moduleName" && v == &PyRep::String(format!("TestType_{drone_tid}"))));
-    assert!(matches!(
-        facts,
-        RejectionFacts::FittingValidationFailed {
-            ship_id: Some(sid),
-            item_id: None,
-            module_type_id: Some(tid),
-            reason,
-        } if *sid == ship_id && *tid == i64::from(drone_tid) && reason.contains("cannot be fitted")
-    ));
-    let (fit_wire, fit_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
-        &crate::flight_recorder::FlightRecorder::new(),
-        Some(char_id),
-        "slash",
-        "SlashCmd",
-        &fit_err,
-    );
-    assert!(!fit_fb);
-    assert!(matches!(
-        fit_wire,
-        eve_proto::ClientError::User {
-            key: UserErrorKey::SlashError,
-            ..
-        }
-    ));
-
-    // 2. fleet_social_fleet_ops & generic beyonce.ActivateAccelerationGate ShipNotInSpace
-    //    (Direct world-sim mining_cycle / ESS / probe / homefront / smartbomb checks relocated to `combat_crimewatch_tests`.)
     let mut player_sess = auth_session(uid, char_id, corp_id, sys_id);
     player_sess.ship_id = Some(ship_id);
-    player_sess.fleet_id = Some(fleet_id);
     let sys_h = ctx.systems.get_or_spawn(sys_id);
     let other_ship_id = ship_id + 1;
     let _ = sys_h
@@ -1211,37 +1037,6 @@ async fn mining_combat_gm_fit_and_remaining_space_handlers_emit_typed_facts() {
             mode: MovementMode::Stop,
         })
         .await;
-    // 2a. fleetMgr.WarpToMember while caller is docked -> fleet_social_fleet_ops ShipNotInSpace ("fleet_warp")
-    player_sess.station_id = Some(60_003_760);
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_003_760);
-    });
-    let fleet_warp_err = ctx
-        .dispatch_rpc(
-            &mut player_sess,
-            "fleetMgr",
-            None,
-            "WarpToMember",
-            &[PyRep::Integer(other_char_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("WarpToMember while caller is docked must fail with ShipNotInSpace");
-    assert_ship_not_in_space(
-        "fleetMgr",
-        "WarpToMember",
-        Some(char_id),
-        &fleet_warp_err,
-        ship_id,
-        Some(char_id),
-        Some(sys_id),
-        "fleet_warp",
-    );
-    player_sess.station_id = None;
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.characters.get_mut(&char_id).unwrap().station_id = None;
-    });
 
     let generic_gate_err = ctx
         .dispatch_rpc(

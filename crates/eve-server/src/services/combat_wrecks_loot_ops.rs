@@ -416,7 +416,7 @@ pub(super) async fn handle_loot_all(
     ]))
 }
 
-pub(crate) fn authorize_killmail_read(
+pub fn authorize_killmail_read(
     session: &SessionState,
     char_id: i64,
     snap: &eve_db::WorldStateSnapshot,

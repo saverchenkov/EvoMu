@@ -117,7 +117,7 @@ fn packaged_ship_volume_for_group(group_id: u32, raw_volume: f64) -> f64 {
 }
 
 /// Computes unit volume of an inventory item, respecting packaged hull/container volumes when `!item.singleton`.
-pub(crate) fn effective_item_unit_volume(sde: &SdeRegistry, item: &InventoryItemRecord) -> f64 {
+pub fn effective_item_unit_volume(sde: &SdeRegistry, item: &InventoryItemRecord) -> f64 {
     let Some(t) = sde.types.get(&item.type_id) else {
         return 0.0;
     };

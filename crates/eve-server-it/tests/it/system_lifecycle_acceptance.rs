@@ -93,7 +93,7 @@ fn benign_docked_args(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn docked_pilot_registered_rpc_matrix_never_wakes_cold_systems() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let initial_loaded = active_system_ids(&ctx);
@@ -275,7 +275,7 @@ fn assert_set_state_has_ship_and_gates(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jump_woken_cold_destination_has_gates_belts_and_sites_before_first_set_state() {
     // Part A: Persisted K-space destination evicted to Cold and woken by Stargate Jump (#1413, #1470, #1534).
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.systems.set_lazy_stargate_activation(true);
     let _teardown = common::teardown_guard(&ctx);
@@ -649,7 +649,7 @@ async fn jump_woken_cold_destination_has_gates_belts_and_sites_before_first_set_
     assert_set_state_has_ship_and_gates(wire_payload, ship_id, dest_sys, &dest_gate_ids);
 
     // Part B: Unvisited Cold Pochven system woken via Jump seeds Hypnosian Sleepers & Hive before SetState (#1534).
-    let poch_ctx = ServerContext::new();
+    let poch_ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&poch_ctx);
     poch_ctx.systems.set_lazy_stargate_activation(true);
     let _poch_teardown = common::teardown_guard(&poch_ctx);

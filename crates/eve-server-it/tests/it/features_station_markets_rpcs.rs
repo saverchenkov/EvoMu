@@ -790,7 +790,7 @@ async fn test_gm_tournament_match_bans_and_cleanup_grid() {
     // parity: feat:admin.gm-tournament
     eve_testkit::attest(&["feat:admin.gm-tournament"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut gm_sess = login_pilot(&ctx, 8901, "demo", "demo-secret", PILOT_A).await;
     let mut p2_sess = login_pilot(&ctx, 8902, "other", "other-secret", PILOT_B).await;
 
@@ -969,7 +969,7 @@ async fn test_session_attribute_changes_propagate_across_location_ship_corp_and_
     // parity: feat:serverops.session-changes
     eve_testkit::attest(&["feat:serverops.session-changes"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess_a = login_pilot(&ctx, 8903, "demo", "demo-secret", PILOT_A).await;
     let mut sess_b = login_pilot(&ctx, 8904, "other", "other-secret", PILOT_B).await;
 
@@ -1179,7 +1179,7 @@ async fn test_medical_clone_grades_removed_free_respawn_zero_sp_loss() {
     // parity: feat:removed.medical-clone-grades
     eve_testkit::attest(&["feat:removed.medical-clone-grades"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_pilot(&ctx, 8905, "demo", "demo-secret", PILOT_A).await;
 
     // Seed a 52,000,000 SP veteran pilot (far above pre-Rhea 900,000 SP basic medical clone cap)
@@ -1252,7 +1252,7 @@ async fn test_medical_clone_grades_removed_free_respawn_zero_sp_loss() {
 
 #[tokio::test]
 async fn test_eiv_market_adjusted_prices_and_warable_lookup_regressions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_pilot(&ctx, 8906, "demo", "demo-secret", PILOT_A).await;
 
     let bp = ctx.sde.blueprints.get(&687).cloned().expect("Rifter BP");
@@ -1358,7 +1358,7 @@ async fn test_eiv_market_adjusted_prices_and_warable_lookup_regressions() {
 
 #[tokio::test]
 async fn test_industry_container_division_and_reactor_gates() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = login_pilot(&ctx, 8911, "demo", "demo-secret", PILOT_A).await;
     let corp_id = 98_700_001_i64;
     let fm_sag1_only = eve_db::corp_roles::ROLE_FACTORY_MANAGER | (1u64 << 13);

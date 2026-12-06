@@ -62,7 +62,7 @@ fn find_nullsec_system_with_power(ctx: &ServerContext) -> (u32, i64) {
 
 #[tokio::test]
 async fn test_live_sov_hub_anchor_and_claim() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let (sys_id, _, _, _, _) = crate::sovereignty_equinox_gameplay::find_nullsec_planets(&ctx);
     let mut sess = select_gm_pilot(&ctx, 88_001, "demo", "demo-secret", PILOT_1).await;
@@ -118,7 +118,7 @@ async fn test_live_sov_hub_anchor_and_claim() {
 
 #[tokio::test]
 async fn test_live_sov_adm_and_entosis_scaling() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let (sys_id, _, _, _, _) = crate::sovereignty_equinox_gameplay::find_nullsec_planets(&ctx);
     let mut sess = select_gm_pilot(&ctx, 88_002, "demo", "demo-secret", PILOT_1).await;
@@ -174,7 +174,7 @@ async fn test_live_sov_adm_and_entosis_scaling() {
 
 #[tokio::test]
 async fn test_live_sov_dev_indices_progression_and_notifications() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let (sys_id, _, _, _, _) = crate::sovereignty_equinox_gameplay::find_nullsec_planets(&ctx);
     let mut sess = select_gm_pilot(&ctx, 88_003, "demo", "demo-secret", PILOT_1).await;
@@ -219,7 +219,7 @@ async fn test_live_sov_dev_indices_progression_and_notifications() {
 
 #[tokio::test]
 async fn test_live_sov_upgrade_sites_spawning() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let (sys_id, temp_planet) = find_nullsec_system_with_power(&ctx);
     let mut sess = select_gm_pilot(&ctx, 88_004, "demo", "demo-secret", PILOT_1).await;
@@ -316,7 +316,7 @@ async fn test_live_sov_upgrade_sites_spawning() {
 
 #[tokio::test]
 async fn test_live_sov_changed_broadcasts_on_capture_and_loss() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let (sys_id, _, _, _, _) = crate::sovereignty_equinox_gameplay::find_nullsec_planets(&ctx);
     let mut sess = select_gm_pilot(&ctx, 88_005, "demo", "demo-secret", PILOT_1).await;
@@ -425,7 +425,7 @@ async fn test_live_skyhook_harvest_split_and_reagent_maturity() {
         out.result.expect("CallComponentFromClient ok")
     }
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let (sys_id, _, lava_planet, ice_planet, _) = crate::sovereignty_equinox_gameplay::find_nullsec_planets(&ctx);
     let mut sess = select_gm_pilot(&ctx, 88_006, "demo", "demo-secret", PILOT_1).await;

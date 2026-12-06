@@ -144,7 +144,7 @@ async fn create_fresh_alpha_pilot(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_unauthenticated_and_pre_char_select_guards_across_services() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut anon = SessionState::new(1001);
@@ -275,7 +275,7 @@ impl UnwrapErrExt for Result<PyRep, BridgeRpcError> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_station_clones_certificates_and_skills_edge_paths() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 2001, "demo", "demo-secret", PILOT1).await;
@@ -684,7 +684,7 @@ async fn test_station_clones_certificates_and_skills_edge_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_character_standings_lookup_search_and_bannedwords_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 3001, "demo", "demo-secret", PILOT1).await;
@@ -856,7 +856,7 @@ async fn test_character_standings_lookup_search_and_bannedwords_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_market_contracts_lp_and_hypernet_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 4001, "demo", "demo-secret", PILOT1).await;
@@ -1319,7 +1319,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_industry_pi_and_moon_extractions_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 5001, "demo", "demo-secret", PILOT1).await;
@@ -1439,7 +1439,7 @@ async fn test_industry_pi_and_moon_extractions_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_corp_alliance_war_fw_and_sov_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 6001, "demo", "demo-secret", PILOT1).await;
@@ -1686,7 +1686,7 @@ async fn test_corp_alliance_war_fw_and_sov_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_bounty_crimewatch_fleet_bookmarks_and_space_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 7001, "demo", "demo-secret", PILOT1).await;
@@ -2010,7 +2010,7 @@ async fn test_bounty_crimewatch_fleet_bookmarks_and_space_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_agent_mail_calendar_petition_discovery_season_map_report_and_tourney_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut s1 = setup_pilot(&ctx, 8001, "demo", "demo-secret", PILOT1).await;
@@ -2300,7 +2300,7 @@ async fn test_gh829_state_navy_cerberus_archetype_faction_and_npc_corp_id() {
     use eve_server::services::wormhole_pve_seeding::spawn_sleeper_sentry_tower;
     use glam::DVec3;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = SYS_JITA as u32;
 
     // 1. Secondary root cause (#829): State Navy Cerberus (52936, group 4034, SDE faction 500027)

@@ -59,7 +59,7 @@ async fn unload(ctx: &ServerContext, sess: &mut SessionState, type_id: u32, hang
 #[tokio::test]
 async fn test_live_serverops_time_dilation_and_node_balancing() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Spawn Pilot A in space in Jita and Pilot B in Perimeter
@@ -168,7 +168,7 @@ async fn test_live_serverops_time_dilation_and_node_balancing() {
 
 #[tokio::test]
 async fn test_live_industry_pause_resume_and_batch_complete() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
 

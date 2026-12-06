@@ -683,7 +683,7 @@ where
 
 /// Single canonical expiration rule for `PveSiteInstance`: checks both its own finite positive
 /// lifetime (`is_lifetime_expired`) and any linked escalation expiration in `reg`.
-pub(crate) fn is_site_expired_in_reg(
+pub fn is_site_expired_in_reg(
     reg: &PveExplorationRegistry,
     site: &PveSiteInstance,
     now: u64,
@@ -2394,7 +2394,7 @@ fn dispatch_activate_acceleration_gate<'a>(
                 return Some(res);
             }
         }
-        crate::services::fleet_social::fleet_social_scanning::handle_scanning_and_wormholes(
+        crate::services::fleet_social_scanning::handle_scanning_and_wormholes(
             ctx, session, service, method, args, kwargs,
         )
         .await

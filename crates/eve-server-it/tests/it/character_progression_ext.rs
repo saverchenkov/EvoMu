@@ -14,7 +14,7 @@ use std::collections::HashMap;
 async fn test_inv1_repackage_item() {
     // parity: feat:ships.repackage, rpc:charUnboundMgr.SelectCharacterID, rpc:repackagingSvc.RepackageItems, rpc:ship.AssembleShip
     eve_testkit::attest(&["feat:ships.repackage"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(924);
@@ -392,7 +392,7 @@ async fn test_inv1_repackage_item() {
 async fn test_inv2_stack_split_destroy_inventory() {
     // parity: feat:inventory.split-merge, feat:inventory.trash-items, rpc:charUnboundMgr.SelectCharacterID, rpc:invbroker.SplitStack, rpc:invbroker.TrashItems
     eve_testkit::attest(&["feat:inventory.split-merge", "feat:inventory.trash-items"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(925);
@@ -879,7 +879,7 @@ async fn test_inv3_dna_fitting_string_encoder_decoder() {
     repo.with_mut_snapshot(|snap| {
         *snap = eve_db::WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     });
-    let ctx = ServerContext::with_repository(repo);
+    let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(926);

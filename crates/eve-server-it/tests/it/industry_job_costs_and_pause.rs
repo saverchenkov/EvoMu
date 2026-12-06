@@ -34,7 +34,7 @@ fn fast_full_market_ctx() -> ServerContext {
     });
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = snap.clone());
-    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), db)
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     common::pin_clock(&ctx);
     ctx

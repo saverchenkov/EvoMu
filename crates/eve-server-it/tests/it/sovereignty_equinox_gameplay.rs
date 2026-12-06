@@ -187,7 +187,7 @@ pub(crate) fn open_sqlite_ctx(path: &std::path::Path, seed_demo: bool) -> Server
     if seed_demo || repo.with_snapshot(|s| !s.markets_seeded) {
         repo.with_mut_snapshot(|snap| apply_open_defaults(snap, seed_demo));
     }
-    let ctx = ServerContext::with_sde_and_repository(cached_sde(), std::sync::Arc::new(repo))
+    let ctx = ServerContext::with_sde_and_repository(cached_sde(), std::sync::Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     crate::common::pin_clock(&ctx);
     ctx
@@ -195,7 +195,7 @@ pub(crate) fn open_sqlite_ctx(path: &std::path::Path, seed_demo: bool) -> Server
 
 pub(crate) fn open_sqlite_raw(path: &std::path::Path) -> ServerContext {
     let repo = eve_db::WorldRepository::open_sqlite(path).expect("open_sqlite");
-    let ctx = ServerContext::with_sde_and_repository(cached_sde(), std::sync::Arc::new(repo))
+    let ctx = ServerContext::with_sde_and_repository(cached_sde(), std::sync::Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     crate::common::pin_clock(&ctx);
     ctx
@@ -232,7 +232,7 @@ pub(crate) fn open_mem_ctx() -> ServerContext {
     let repo = eve_db::WorldRepository::new_in_memory()
         .expect("in-memory WorldRepository");
     repo.with_mut_snapshot(|snap| apply_open_defaults(snap, true));
-    let ctx = ServerContext::with_sde_and_repository(cached_sde(), std::sync::Arc::new(repo))
+    let ctx = ServerContext::with_sde_and_repository(cached_sde(), std::sync::Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     crate::common::pin_clock(&ctx);
     ctx
@@ -242,7 +242,7 @@ pub(crate) fn fast_demo_ctx() -> ServerContext {
     let repo = eve_db::WorldRepository::new_in_memory()
         .expect("in-memory WorldRepository");
     repo.with_mut_snapshot(|snap| *snap = full_demo_template().clone());
-    ServerContext::with_sde_and_repository(cached_sde(), std::sync::Arc::new(repo))
+    ServerContext::with_sde_and_repository(cached_sde(), std::sync::Arc::new(repo)).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
