@@ -9,10 +9,16 @@ import io
 import json
 import os
 from pathlib import Path
+import socketserver
 import sqlite3
 import sys
 import tempfile
 import threading
+import time
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover
+    import tomli as tomllib  # type: ignore[no-redef]
 import types
 from typing import Any, Dict, List, Optional, Set, Tuple
 import unittest
@@ -23,6 +29,7 @@ if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
 import multi_client_stress as mcs  # noqa: E402
+import playtester  # noqa: E402
 
 
 def _create_test_world_sqlite(db_path: Path) -> None:
@@ -69,6 +76,12 @@ def _create_test_world_sqlite(db_path: Path) -> None:
                 balance_after_cents INTEGER NOT NULL,
                 reason TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS domain_rows (
+                domain TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (domain, key)
+            );
             """
         )
         conn.commit()
@@ -79,9 +92,20 @@ def _create_test_world_sqlite(db_path: Path) -> None:
 class _FakeSharedWorld:
     """Thread-safe simulated eve-server world + SQLite backing for E2E orchestrator tests."""
 
-    def __init__(self, specs: list, world_db_path: Path, starter_item_qty: int = 5000) -> None:
+    NPC_ASK_OWNER_ID = 1_000_035
+    NPC_BID_OWNER_ID = 1_000_125
+
+    def __init__(
+        self,
+        specs: list,
+        world_db_path: Path,
+        *,
+        seed_npc_dual_anchor: bool = True,
+        clock: Any = time.monotonic,
+    ) -> None:
         self.lock = threading.Lock()
         self.world_db_path = world_db_path
+        self.clock = clock
         _create_test_world_sqlite(world_db_path)
         self.next_order_id = 800000
         self.next_item_id = 600000
@@ -89,12 +113,14 @@ class _FakeSharedWorld:
         self.next_mail_id = 9000
         self.next_trade_id = 7000
         self.next_entry_id = 100
+        self.next_tx_id = 40000
         self.tick_seq = 1
         self.sessions: Dict[str, Dict[str, Any]] = {}
         self.balances_cents: Dict[int, int] = {}
         self.items_by_char: Dict[int, Dict[int, int]] = {}
         self.orders: Dict[int, Dict[str, Any]] = {}
         self.journal: List[Dict[str, Any]] = []
+        self.market_transactions: Dict[int, Dict[str, Any]] = {}
         self.trades: Dict[int, Dict[str, Any]] = {}
         self.chat_members: Set[int] = set()
         self.chat_messages: List[Tuple[int, str]] = []
@@ -105,6 +131,30 @@ class _FakeSharedWorld:
             cid = 91000000 + idx
             self.balances_cents[cid] = mcs.isk_to_cents(s.initial_balance_isk)
             self.items_by_char[cid] = {}
+        if seed_npc_dual_anchor:
+            # Mirror world_seeder.rs Dual-Anchor NPC Jita 4-4 book (type_id=34 Tritanium).
+            self.orders[700001] = {
+                "owner_id": self.NPC_ASK_OWNER_ID,
+                "type_id": mcs.DEFAULT_SHARED_TYPE_ID,
+                "bid": False,
+                "is_npc": True,
+                "price_cents": 636,  # 6.36 ISK
+                "vol_entered": 1_000_000,
+                "vol_remaining": 1_000_000,
+                "escrow_cents": 0,
+                "created_mono": 0.0,
+            }
+            self.orders[700002] = {
+                "owner_id": self.NPC_BID_OWNER_ID,
+                "type_id": mcs.DEFAULT_SHARED_TYPE_ID,
+                "bid": True,
+                "is_npc": False,
+                "price_cents": 564,  # 5.64 ISK
+                "vol_entered": 500_000,
+                "vol_remaining": 500_000,
+                "escrow_cents": 564 * 500_000,
+                "created_mono": 0.0,
+            }
         self._flush_sqlite()
 
     def _flush_sqlite(self) -> None:
@@ -114,6 +164,7 @@ class _FakeSharedWorld:
             conn.execute("DELETE FROM items")
             conn.execute("DELETE FROM market_orders")
             conn.execute("DELETE FROM wallet_journal")
+            conn.execute("DELETE FROM domain_rows WHERE domain = 'ledger.market_transactions'")
             for idx, (user, spec) in enumerate(sorted(self.specs_by_user.items()), start=1):
                 cid = 91000000 + idx
                 conn.execute(
@@ -135,7 +186,7 @@ class _FakeSharedWorld:
                     conn.execute(
                         "INSERT INTO market_orders (order_id, owner_id, station_id, region_id, type_id, is_bid, "
                         "price_cents, vol_entered, vol_remaining, min_volume, is_npc, escrow_cents) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
                         (
                             oid,
                             o["owner_id"],
@@ -146,6 +197,7 @@ class _FakeSharedWorld:
                             o["price_cents"],
                             o["vol_entered"],
                             o["vol_remaining"],
+                            1 if o.get("is_npc") else 0,
                             o["escrow_cents"],
                         ),
                     )
@@ -155,9 +207,39 @@ class _FakeSharedWorld:
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (seq, j["entry_id"], j["character_id"], j["entry_type"], j["amount_cents"], j["balance_after_cents"], j["reason"]),
                 )
+            for tx_id, tx in self.market_transactions.items():
+                conn.execute(
+                    "INSERT INTO domain_rows (domain, key, value) VALUES ('ledger.market_transactions', ?, ?)",
+                    (str(tx_id), json.dumps(tx)),
+                )
             conn.commit()
         finally:
             conn.close()
+
+    def _record_market_tx(
+        self,
+        *,
+        type_id: int,
+        quantity: int,
+        price_cents: int,
+        buyer_id: int,
+        seller_id: int,
+    ) -> None:
+        self.next_tx_id += 1
+        tx_id = self.next_tx_id
+        self.market_transactions[tx_id] = {
+            "transaction_id": tx_id,
+            "date_unix": 1700000000,
+            "type_id": type_id,
+            "quantity": quantity,
+            "price": price_cents,
+            "location_id": mcs.JITA_STATION_ID,
+            "buyer_id": buyer_id,
+            "seller_id": seller_id,
+            "buyer_account_key": 1000,
+            "seller_account_key": 1000,
+            "journal_ref_id": 0,
+        }
 
     def _record_journal(self, cid: int, entry_type: str, amount_cents: int, reason: str) -> None:
         self.next_entry_id += 1
@@ -174,22 +256,38 @@ class _FakeSharedWorld:
 
 
 class _FakeClientHandle:
-    """Simulates a real EVE.app worker connected to _FakeSharedWorld."""
+    """Simulates a real EVE.app worker connected to _FakeSharedWorld with real server rules."""
 
-    def __init__(self, spec: mcs.WorkerSpec, world: _FakeSharedWorld, *, unexpected_drop: bool = False) -> None:
+    PERIMETER_GATE_ID = 50001234
+
+    def __init__(
+        self,
+        spec: mcs.WorkerSpec,
+        world: _FakeSharedWorld,
+        *,
+        unexpected_drop: bool = False,
+        stuck_char_id_zero: bool = False,
+        drop_after_reconnect: bool = False,
+    ) -> None:
         self.spec = spec
         self.world = world
         self.worker_id = spec.worker_id
         self.alive = True
         self.killed_intentionally = False
         self.unexpected_drop = unexpected_drop
+        self.stuck_char_id_zero = stuck_char_id_zero
+        self.drop_after_reconnect = drop_after_reconnect
         self.call_count = 0
-        self.char_id = 91000000 + spec.worker_index
+        self.char_id = 0 if stuck_char_id_zero else (91000000 + spec.worker_index)
         self.ship_id = 100000000 + spec.worker_index
         self.in_space = False
+        self.at_jita_station = True
         self.solar_system_id = mcs.JITA_SYSTEM_ID
         self.station_id = mcs.JITA_STATION_ID
         self.guard_hits: list = []
+        self.recorded_actions: List[Dict[str, Any]] = []
+        self.recorded_market_ops: List[Dict[str, Any]] = []
+        self.bootstrap_params_seen: List[Dict[str, Any]] = []
         with world.lock:
             world.sessions[self.worker_id] = {
                 "char_id": self.char_id,
@@ -220,7 +318,7 @@ class _FakeClientHandle:
         self,
         method: str,
         params: Optional[Dict[str, Any]] = None,
-        timeout: float = 30.0,
+        timeout: float = mcs.DEFAULT_WORKER_RPC_TIMEOUT,
     ) -> Dict[str, Any]:
         mcs.assert_no_time_warp_action(method, params)
         params = params or {}
@@ -228,12 +326,18 @@ class _FakeClientHandle:
         if self.unexpected_drop and self.call_count >= 4:
             self.alive = False
             raise RuntimeError("Simulated unexpected non-killed client drop")
+        if self.drop_after_reconnect and self.call_count >= 3:
+            self.alive = False
+            return {"ok": False, "error": "Simulated post-reconnect crash of churned worker"}
         if not self.alive:
             raise RuntimeError("Client already dead")
 
         w = self.world
         with w.lock:
             if method == "bootstrap_session":
+                self.bootstrap_params_seen.append(dict(params))
+                if self.stuck_char_id_zero or params.get("defer_char_select", False):
+                    return {"ok": True, "result": {"char_id": 0}}
                 return {"ok": True, "result": {"char_id": self.char_id}}
 
             if method == "stress_session_info":
@@ -247,12 +351,6 @@ class _FakeClientHandle:
                         "bound_objects_count": 6 if not self.in_space else 11,
                     },
                 }
-
-            if method == "stress_setup_items":
-                tid = int(params.get("type_id", 34))
-                qty = int(params.get("quantity", 5000))
-                w.items_by_char[self.char_id][tid] = w.items_by_char[self.char_id].get(tid, 0) + qty
-                return {"ok": True, "result": {"type_id": tid, "quantity": qty}}
 
             if method == "stress_snapshot_state":
                 orders_out = [
@@ -299,41 +397,90 @@ class _FakeClientHandle:
                 }
 
             if method == "get_state":
+                # Mirror evomu_playtester_hook.py:8378 nesting strictly inside result["space"]["nearby_balls"].
                 peer_balls = [
-                    {"item_id": sess["ship_id"]}
+                    {
+                        "item_id": sess["ship_id"],
+                        "type_id": 587,
+                        "group_id": 25,
+                        "category_id": 6,
+                        "name": wid,
+                        "distance_m": 1200.0,
+                    }
                     for wid, sess in w.sessions.items()
                     if wid != self.worker_id and sess.get("in_space") and sess.get("solar_system_id") == self.solar_system_id
                 ]
+                peer_balls.append(
+                    {
+                        "item_id": self.PERIMETER_GATE_ID,
+                        "type_id": 16,
+                        "group_id": 10,
+                        "category_id": 2,
+                        "name": "Stargate (Perimeter)",
+                        "distance_m": 2_500_000_000.0,
+                    }
+                )
                 return {
                     "ok": True,
-                    "state": {
-                        "solar_system_id": self.solar_system_id,
-                        "station_id": 0 if self.in_space else self.station_id,
-                        "nearby_balls": peer_balls,
+                    "result": {
+                        "session": {
+                            "solar_system_id": self.solar_system_id,
+                            "station_id": 0 if self.in_space else self.station_id,
+                        },
+                        "space": {
+                            "in_space": self.in_space,
+                            "ballpark_ready": True,
+                            "nearby_balls": peer_balls,
+                        },
                     },
                 }
 
             if method == "execute_action":
                 act = params.get("action") or {}
+                self.recorded_actions.append(dict(act))
                 atype = act.get("type")
                 if atype == "undock":
                     self.in_space = True
+                    self.at_jita_station = True
                     w.sessions[self.worker_id]["in_space"] = True
+                elif atype == "warp_to":
+                    tgt_id = int(act.get("item_id") or 0)
+                    if tgt_id == mcs.JITA_STATION_ID and self.at_jita_station:
+                        return {
+                            "ok": False,
+                            "error": "WarpDistanceTooShort: cannot warp to Jita 4-4 inside 150 km",
+                            "result": {"ok": False, "action_ok": False, "error": "WarpDistanceTooShort"},
+                        }
+                    self.at_jita_station = (tgt_id == mcs.JITA_STATION_ID)
                 elif atype == "dock":
                     self.in_space = False
+                    self.at_jita_station = True
                     self.station_id = int(act.get("station_id") or mcs.JITA_STATION_ID)
                     w.sessions[self.worker_id]["in_space"] = False
                 elif atype == "jump_gate":
                     dest = int(act.get("destination_system_id") or (mcs.PERIMETER_SYSTEM_ID if self.solar_system_id == mcs.JITA_SYSTEM_ID else mcs.JITA_SYSTEM_ID))
                     self.solar_system_id = dest
                     w.sessions[self.worker_id]["solar_system_id"] = dest
-                return {"ok": True, "action_result": {"ok": True, "type": atype}}
+                return {"ok": True, "result": {"ok": True, "action_ok": True, "type": atype}}
 
             if method == "stress_market_order":
                 op = params.get("op")
+                self.recorded_market_ops.append(dict(params))
                 tid = int(params.get("type_id", 34))
                 price_cents = mcs.isk_to_cents(float(params.get("price", 10.0)))
                 qty = int(params.get("quantity", 10))
+                now_mono = float(w.clock())
+                if op == "book":
+                    asks = [mcs.cents_to_isk(o["price_cents"]) for o in w.orders.values() if o["type_id"] == tid and not o["bid"] and o["vol_remaining"] > 0]
+                    bids = [mcs.cents_to_isk(o["price_cents"]) for o in w.orders.values() if o["type_id"] == tid and o["bid"] and o["vol_remaining"] > 0]
+                    return {
+                        "ok": True,
+                        "result": {
+                            "op": "book",
+                            "lowest_ask": min(asks) if asks else None,
+                            "highest_bid": max(bids) if bids else None,
+                        },
+                    }
                 if op == "buy":
                     escrow = price_cents * qty
                     broker = max(1, (escrow * 3) // 100)
@@ -342,9 +489,8 @@ class _FakeClientHandle:
                         w._record_journal(self.char_id, "MarketBrokerFee", -broker, "Broker fee")
                         w.next_order_id += 1
                         oid = w.next_order_id
-                        # Check crossing resting sell orders cleanly with exact conservation.
                         rem = qty
-                        for ask_id, ask in sorted(w.orders.items()):
+                        for ask_id, ask in sorted(w.orders.items(), key=lambda kv: (kv[1]["price_cents"], kv[0])):
                             if not ask["bid"] and ask["type_id"] == tid and ask["vol_remaining"] > 0 and ask["price_cents"] <= price_cents:
                                 fill = min(rem, ask["vol_remaining"])
                                 fill_gross = fill * ask["price_cents"]
@@ -352,8 +498,16 @@ class _FakeClientHandle:
                                 ask["vol_remaining"] -= fill
                                 rem -= fill
                                 w.items_by_char[self.char_id][tid] = w.items_by_char[self.char_id].get(tid, 0) + fill
-                                w.balances_cents[ask["owner_id"]] += fill_gross - tax
-                                w._record_journal(ask["owner_id"], "TransactionTax", -tax, "Sales tax")
+                                if ask["owner_id"] in w.balances_cents:
+                                    w.balances_cents[ask["owner_id"]] += fill_gross - tax
+                                    w._record_journal(ask["owner_id"], "TransactionTax", -tax, "Sales tax")
+                                w._record_market_tx(
+                                    type_id=tid,
+                                    quantity=fill,
+                                    price_cents=ask["price_cents"],
+                                    buyer_id=self.char_id,
+                                    seller_id=ask["owner_id"],
+                                )
                                 refund = fill * (price_cents - ask["price_cents"])
                                 w.balances_cents[self.char_id] += refund
                                 escrow -= fill * price_cents
@@ -364,10 +518,12 @@ class _FakeClientHandle:
                                 "owner_id": self.char_id,
                                 "type_id": tid,
                                 "bid": True,
+                                "is_npc": False,
                                 "price_cents": price_cents,
                                 "vol_entered": qty,
                                 "vol_remaining": rem,
                                 "escrow_cents": rem * price_cents,
+                                "created_mono": now_mono,
                             }
                         return {"ok": True, "result": {"op": "buy", "order_id": oid}}
                 elif op == "sell":
@@ -382,26 +538,61 @@ class _FakeClientHandle:
                             w._record_journal(self.char_id, "MarketBrokerFee", -broker, "Broker fee")
                             w.next_order_id += 1
                             oid = w.next_order_id
-                            w.orders[oid] = {
-                                "owner_id": self.char_id,
-                                "type_id": tid,
-                                "bid": False,
-                                "price_cents": price_cents,
-                                "vol_entered": sell_qty,
-                                "vol_remaining": sell_qty,
-                                "escrow_cents": 0,
-                            }
+                            rem = sell_qty
+                            for bid_id, bid in sorted(w.orders.items(), key=lambda kv: (-kv[1]["price_cents"], kv[0])):
+                                if bid["bid"] and bid["type_id"] == tid and bid["vol_remaining"] > 0 and bid["price_cents"] >= price_cents:
+                                    fill = min(rem, bid["vol_remaining"])
+                                    fill_gross = fill * bid["price_cents"]
+                                    tax = (fill_gross * 4) // 100
+                                    bid["vol_remaining"] -= fill
+                                    bid["escrow_cents"] = max(0, bid["escrow_cents"] - fill_gross)
+                                    rem -= fill
+                                    if bid["owner_id"] in w.items_by_char:
+                                        w.items_by_char[bid["owner_id"]][tid] = w.items_by_char[bid["owner_id"]].get(tid, 0) + fill
+                                    w.balances_cents[self.char_id] += fill_gross - tax
+                                    w._record_journal(self.char_id, "TransactionTax", -tax, "Sales tax")
+                                    w._record_market_tx(
+                                        type_id=tid,
+                                        quantity=fill,
+                                        price_cents=bid["price_cents"],
+                                        buyer_id=bid["owner_id"],
+                                        seller_id=self.char_id,
+                                    )
+                                    if rem == 0:
+                                        break
+                            if rem > 0:
+                                w.orders[oid] = {
+                                    "owner_id": self.char_id,
+                                    "type_id": tid,
+                                    "bid": False,
+                                    "is_npc": False,
+                                    "price_cents": price_cents,
+                                    "vol_entered": sell_qty,
+                                    "vol_remaining": rem,
+                                    "escrow_cents": 0,
+                                    "created_mono": now_mono,
+                                }
                             return {"ok": True, "result": {"op": "sell", "order_id": oid}}
                 elif op == "modify":
+                    target_oid = int(params.get("order_id", 0) or 0)
+                    expect_cooldown = bool(params.get("expect_cooldown", False))
                     for oid, o in w.orders.items():
-                        if o["owner_id"] == self.char_id and o["type_id"] == tid and o["vol_remaining"] > 0:
+                        if o["owner_id"] == self.char_id and o["type_id"] == tid and o["vol_remaining"] > 0 and (target_oid <= 0 or oid == target_oid):
+                            if (now_mono - float(o.get("created_mono", 0.0))) < 300.0:
+                                if expect_cooldown:
+                                    return {"ok": True, "result": {"op": "modify", "order_id": oid, "cooldown_enforced": True}}
+                                return {"ok": False, "error": "OrderModificationCooldown: < 300s"}
+                            if expect_cooldown:
+                                return {"ok": False, "error": "Expected OrderModificationCooldown"}
                             if not o["bid"]:
                                 o["price_cents"] = price_cents
+                            o["created_mono"] = now_mono
                             return {"ok": True, "result": {"op": "modify", "order_id": oid}}
                     return {"ok": True, "result": {"op": "modify", "skipped": "no_open_order"}}
                 elif op == "cancel":
+                    target_oid = int(params.get("order_id", 0) or 0)
                     for oid, o in list(w.orders.items()):
-                        if o["owner_id"] == self.char_id and o["vol_remaining"] > 0:
+                        if o["owner_id"] == self.char_id and o["vol_remaining"] > 0 and (target_oid <= 0 or oid == target_oid):
                             if o["bid"]:
                                 w.balances_cents[self.char_id] += o["escrow_cents"]
                                 o["escrow_cents"] = 0
@@ -425,13 +616,14 @@ class _FakeClientHandle:
             if method == "stress_trade_items":
                 role = params.get("role")
                 tid = int(params.get("type_id", 34))
+                req_qty = max(1, int(params.get("quantity", 1) or 1))
                 if role == "initiate":
                     w.next_trade_id += 1
                     tr_id = w.next_trade_id
                     partner = int(params["partner_char_id"])
                     offer_cents = mcs.isk_to_cents(float(params.get("offer_isk", 0.0)))
-                    has_item = w.items_by_char[self.char_id].get(tid, 0) > 0
-                    qty = 1 if has_item else 0
+                    avail = w.items_by_char[self.char_id].get(tid, 0)
+                    qty = min(req_qty, avail) if avail > 0 else 0
                     if qty > 0:
                         w.items_by_char[self.char_id][tid] -= qty
                     if w.balances_cents[self.char_id] >= offer_cents:
@@ -445,7 +637,7 @@ class _FakeClientHandle:
                         "qty": qty,
                         "cents": offer_cents,
                     }
-                    return {"ok": True, "result": {"trade_id": tr_id}}
+                    return {"ok": True, "result": {"trade_id": tr_id, "quantity": qty}}
                 tr_id = int(params["trade_id"])
                 tr = w.trades.pop(tr_id, None)
                 if tr is not None:
@@ -587,6 +779,24 @@ class MultiClientStressTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             mcs.parse_args(["--duration", "0"])
 
+        # BF-01: whole-ISK validation on CLI & programmatic builders.
+        cfg_isk = mcs.parse_args(["--clients", "4", "--starter-isk", "25000000"])
+        self.assertIs(type(cfg_isk.starter_isk), int)
+        self.assertEqual(cfg_isk.starter_isk, 25_000_000)
+        for bad_isk in ("100.5", "0", "-500", "abc"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                mcs.parse_args(["--clients", "4", "--starter-isk", bad_isk])
+        ports_tmp = mcs.allocate_stress_ports(4)
+        for bad_val in (100.5, 0, -1, True, float("nan")):
+            with self.assertRaises(ValueError):
+                mcs.build_worker_specs(
+                    4,
+                    out_dir=Path("/tmp/out_bad"),
+                    stage_root=Path("/tmp/stage_bad"),
+                    ports=ports_tmp,
+                    initial_balance_isk=bad_val,  # type: ignore[arg-type]
+                )
+
     def test_worker_provisioning_isolation_and_profile_cleanup_4_and_8_clients(self):
         for n_clients in (4, 8):
             with tempfile.TemporaryDirectory() as tmp:
@@ -614,6 +824,8 @@ class MultiClientStressTests(unittest.TestCase):
                 )
                 self.assertEqual(len(specs), n_clients)
 
+                seen_run_dirs: Set[str] = set()
+                seen_out_dirs: Set[str] = set()
                 for spec in specs:
                     mcs.stage_stress_worker_client(spec, copy_client_tree=False)
                     self.assertTrue((spec.stage_dir / "evomu_py_site" / "evomu_stress_hook.py").exists())
@@ -623,6 +835,13 @@ class MultiClientStressTests(unittest.TestCase):
                     cfg_obj = json.loads(spec.inclient_cfg_path.read_text(encoding="utf-8"))
                     self.assertFalse(cfg_obj["allow_time_control"])
                     self.assertEqual(cfg_obj["host_gm_port"], 0)
+                    # BF-04: defer_char_select must be False so workers enter game and resolve char_id > 0.
+                    self.assertIs(cfg_obj["defer_char_select"], False)
+                    # BF-10: run_dir and out_dir must isolate playtester_hook_ready.json per worker.
+                    self.assertEqual(cfg_obj["run_dir"], str(spec.logs_dir))
+                    self.assertEqual(cfg_obj["out_dir"], str(spec.logs_dir))
+                    seen_run_dirs.add(cfg_obj["run_dir"])
+                    seen_out_dirs.add(cfg_obj["out_dir"])
 
                     # Simulate EVE creating per-worker CCP profile dirs under ~/Library/Application Support/CCP/EVE.
                     pdir = fake_app_support / f"localhost_{spec.settings_profile}"
@@ -643,6 +862,9 @@ class MultiClientStressTests(unittest.TestCase):
                         )
                     self.assertNotIn("EVOMU_HOST_GM_PORT", env)
                     self.assertNotIn("EVOMU_FORCE_FOREGROUND", env)
+                    # BF-03: Quasar Public Gateway address must target quasar_grpc_port, NOT esi_port.
+                    self.assertEqual(env["EVE_PUBLIC_GATEWAY_ADDRESS"], f"127.0.0.1:{ports.quasar_grpc_port}")
+                    self.assertNotEqual(env["EVE_PUBLIC_GATEWAY_ADDRESS"], f"127.0.0.1:{ports.esi_port}")
                     self.assertEqual(env["EVOMU_BACKGROUND_MODE"], "order_out")
                     self.assertEqual(env["EVOMU_DISABLE_SERVER_GUARDS"], "1")
                     self.assertEqual(env["EVOMU_PARALLEL_WORKER"], "1")
@@ -654,6 +876,9 @@ class MultiClientStressTests(unittest.TestCase):
 
                     # Keep a dummy log & result under --out to verify cleanup never deletes logs.
                     (spec.logs_dir / "exefile.log").write_text("clean log\n", encoding="utf-8")
+
+                self.assertEqual(len(seen_run_dirs), n_clients)
+                self.assertEqual(len(seen_out_dirs), n_clients)
 
                 (out_dir / "result.json").write_text("{}", encoding="utf-8")
 
@@ -691,6 +916,17 @@ class MultiClientStressTests(unittest.TestCase):
 
         fake_hook_mod.PlaytesterRpcServer = _DummySrv
 
+        trade_calls: List[Tuple[str, Tuple[Any, ...]]] = []
+
+        class _NoLenRowset:
+            """Simulates a PyRep::rowset iterable without __len__ inside utillib.KeyVal."""
+
+            def __init__(self, rows: List[Dict[str, Any]]) -> None:
+                self._rows = list(rows)
+
+            def __iter__(self):
+                return iter(self._rows)
+
         class _MockRemoteSvc:
             def __init__(self, name):
                 self.name = name
@@ -703,6 +939,12 @@ class MultiClientStressTests(unittest.TestCase):
 
             def GetCharOrders(self):
                 return [{"orderID": 55, "typeID": 34, "bid": True, "price": 10.0, "volRemaining": 4, "escrow": 40.0}]
+
+            def GetOrders(self, type_id):
+                return (
+                    [{"stationID": 60003760, "typeID": type_id, "price": 6.36, "volRemaining": 1000000}],
+                    [{"stationID": 60003760, "typeID": type_id, "price": 5.64, "volRemaining": 500000}],
+                )
 
             def PlaceBuyOrder(self, *args):
                 return 888
@@ -719,7 +961,8 @@ class MultiClientStressTests(unittest.TestCase):
             def InitiateTrade(self, partner_id, station_id):
                 return 901
 
-            def AddItem(self, trade_id, item_id):
+            def AddItem(self, trade_id, item_id, qty=None):
+                trade_calls.append(("AddItem", (trade_id, item_id, qty)))
                 return True
 
             def OfferMoney(self, trade_id, amt):
@@ -750,7 +993,7 @@ class MultiClientStressTests(unittest.TestCase):
                 return {"body": "hello"}
 
             def SlashCmd(self, cmd):
-                return {"itemID": 77}
+                raise AssertionError(f"Non-GM worker hook must never invoke SlashCmd({cmd!r})")
 
             def ResyncSystemChannelAccess(self, sys_id):
                 return [sys_id]
@@ -759,7 +1002,27 @@ class MultiClientStressTests(unittest.TestCase):
                 return True
 
             def GetMembers(self, cid):
-                return {"memberCount": 4}
+                # BF-09: utillib.KeyVal has 12 metadata attributes, NO __len__, and NO memberCount.
+                return types.SimpleNamespace(
+                    channelID=cid,
+                    name="Jita",
+                    displayName="Jita",
+                    motd="",
+                    isDelayedLocal=False,
+                    passwordRequired=False,
+                    ownerID=None,
+                    operators=[],
+                    allowList=[],
+                    denyList=[],
+                    mutedList=[],
+                    members=_NoLenRowset(
+                        [
+                            {"characterID": 91000001, "channelID": cid},
+                            {"characterID": 91000002, "channelID": cid},
+                            {"characterID": 91000003, "channelID": cid},
+                        ]
+                    ),
+                )
 
             def SendMessage(self, cid, msg):
                 return {"sent": True}
@@ -793,17 +1056,30 @@ class MultiClientStressTests(unittest.TestCase):
         ):
             self.assertTrue(ns["install"]())
             srv = fake_hook_mod.PlaytesterRpcServer(_MockSM())
-            blocked = srv._dispatch({"method": "_advance_clock", "params": {"seconds": 60}})
-            self.assertFalse(blocked["ok"])
-            self.assertIn("disabled", blocked["error"])
+            # P2-4: Verify full time-warp action & slash alias coverage (case-insensitive).
+            for req_blocked in (
+                {"method": "_advance_clock", "params": {"seconds": 60}},
+                {"method": "Advance_Server_Time", "params": {"seconds": 60}},
+                {"method": "complete_skills", "params": {}},
+                {"method": "clear_timers", "params": {}},
+                {"method": "advance_upwell_timer", "params": {}},
+                {"method": "complete_industry_jobs", "params": {}},
+                {"method": "execute_action", "params": {"action": {"type": "ADVANCE_SERVER_TIME"}}},
+                {"method": "execute_action", "params": {"action": {"type": "slash_command", "command": "/FastForward 120"}}},
+                {"method": "run_slash", "params": {"command": "/ff 30"}},
+                {"method": "run_slash", "params": {"slash": "/completeskills all"}},
+                {"method": "run_slash", "params": {"command": "/upwelltimer 123"}},
+            ):
+                blocked = srv._dispatch(req_blocked)
+                self.assertFalse(blocked["ok"], req_blocked)
+                self.assertIn("disabled", blocked["error"])
 
             sinfo = srv._dispatch({"method": "stress_session_info", "params": {}})
             self.assertTrue(sinfo["ok"])
             self.assertEqual(sinfo["result"]["char_id"], 91000001)
 
-            setup = srv._dispatch({"method": "stress_setup_items", "params": {"type_id": 34, "quantity": 500}})
-            self.assertTrue(setup["ok"])
-            self.assertEqual(setup["result"]["item_id"], 77)
+            # BF-05: stress_setup_items is not exposed to non-GM workers.
+            self.assertIsNone(ns["_handle_stress_cmd"](srv, "stress_setup_items", {"type_id": 34, "quantity": 500}))
 
             snap = srv._dispatch({"method": "stress_snapshot_state", "params": {"station_id": 60003760}})
             self.assertTrue(snap["ok"])
@@ -811,22 +1087,42 @@ class MultiClientStressTests(unittest.TestCase):
             self.assertEqual(snap["result"]["items_by_type"]["34"], 500)
             self.assertEqual(snap["result"]["bound_objects_count"], 2)
 
-            for m_op in ("buy", "sell", "modify", "cancel", "list"):
+            for m_op in ("book", "buy", "sell", "modify", "cancel", "list"):
                 m_res = srv._dispatch({"method": "stress_market_order", "params": {"op": m_op, "type_id": 34, "price": 12.0, "quantity": 5}})
                 self.assertTrue(m_res["ok"], m_res)
+                if m_op == "book":
+                    self.assertEqual(m_res["result"]["lowest_ask"], 6.36)
+                    self.assertEqual(m_res["result"]["highest_bid"], 5.64)
 
-            g_res = srv._dispatch({"method": "stress_give_cash", "params": {"target_char_id": 91000002, "amount_isk": 100.0}})
-            self.assertTrue(g_res["ok"])
-
-            tr_init = srv._dispatch({"method": "stress_trade_items", "params": {"role": "initiate", "partner_char_id": 91000002, "type_id": 34, "offer_isk": 50.0}})
+            # P2-3: Trade passes explicit partial quantity rather than draining entire 500-unit stack.
+            tr_init = srv._dispatch(
+                {
+                    "method": "stress_trade_items",
+                    "params": {"role": "initiate", "partner_char_id": 91000002, "type_id": 34, "quantity": 7, "offer_isk": 50.0},
+                }
+            )
             self.assertTrue(tr_init["ok"])
             self.assertEqual(tr_init["result"]["trade_id"], 901)
+            self.assertEqual(tr_init["result"]["quantity"], 7)
+            self.assertEqual(trade_calls[-1], ("AddItem", (901, 77, 7)))
             tr_comp = srv._dispatch({"method": "stress_trade_items", "params": {"role": "complete", "trade_id": 901}})
             self.assertTrue(tr_comp["ok"])
 
+            # BF-09: KeyVal without __len__ and without memberCount must yield exact member_count=3.
             for c_op in ("resync", "send", "members"):
                 c_res = srv._dispatch({"method": "stress_chat_op", "params": {"op": c_op, "message": "o7"}})
                 self.assertTrue(c_res["ok"], c_res)
+                if c_op in ("resync", "members"):
+                    self.assertEqual(c_res["result"]["member_count"], 3)
+
+            # Also verify dict GetMembers with 12 metadata fields + "members" list reports member count (not 12).
+            with mock.patch.object(
+                _MockRemoteSvc,
+                "GetMembers",
+                lambda _self, cid: {"channelID": cid, "name": "Jita", "members": [{"characterID": 1}, {"characterID": 2}]},
+            ):
+                m_dict = srv._dispatch({"method": "stress_chat_op", "params": {"op": "members"}})
+                self.assertEqual(m_dict["result"]["member_count"], 2)
 
             for f_op in ("create", "invite", "accept", "broadcast", "leave"):
                 f_res = srv._dispatch({"method": "stress_fleet_op", "params": {"op": f_op, "target_char_id": 91000002, "fleet_id": 404}})
@@ -850,21 +1146,60 @@ class MultiClientStressTests(unittest.TestCase):
                 worker_specs=specs,
             )
             text = toml_path.read_text(encoding="utf-8")
-            self.assertIn("scheduled_downtime_enabled = false", text)
-            self.assertIn("gm_mode = true", text)
-            self.assertIn("seed_demo = false", text)
-            self.assertEqual(text.count("[[player_accounts]]"), 4)
-            for s in specs:
-                self.assertIn(s.username, text)
-                self.assertIn(s.character_name, text)
+            parsed = tomllib.loads(text)
+            self.assertIs(parsed["scheduled_downtime_enabled"], False)
+            self.assertIs(parsed["feature_flags"]["gm_mode"], True)
+            self.assertIs(parsed["feature_flags"]["seed_demo"], False)
+            # BF-05: dedicated GM seeder in [[admin_accounts]] separate from non-GM [[player_accounts]].
+            self.assertEqual(len(parsed["admin_accounts"]), 1)
+            self.assertEqual(parsed["admin_accounts"][0]["username"], mcs.STRESS_GM_USER)
+            self.assertEqual(parsed["admin_accounts"][0]["character_id"], mcs.STRESS_GM_CHAR_ID)
+            self.assertEqual(len(parsed["player_accounts"]), 4)
+            worker_usernames = {s.username for s in specs}
+            self.assertNotIn(mcs.STRESS_GM_USER, worker_usernames)
+            for idx, acct in enumerate(parsed["player_accounts"]):
+                self.assertEqual(acct["username"], specs[idx].username)
+                starter = acct["starter_character"]
+                self.assertEqual(starter["name"], specs[idx].character_name)
+                # BF-01: must parse as strict TOML int (never float or bool) for Option<i64>.
+                self.assertIsInstance(starter["initial_balance_isk"], int)
+                self.assertNotIsInstance(starter["initial_balance_isk"], bool)
+                self.assertEqual(starter["initial_balance_isk"], mcs.DEFAULT_STARTER_BALANCE_ISK)
 
-        for forbidden in ("_advance_clock", "advance_clock", "time_control"):
+        # P2-4: Verify complete host-side time-warp action & slash alias coverage (case-insensitive).
+        for forbidden in (
+            "_advance_clock",
+            "advance_clock",
+            "ADVANCE_SERVER_TIME",
+            "clear_timers",
+            "complete_skills",
+            "advance_upwell_timer",
+            "complete_industry_jobs",
+            "time_control",
+        ):
             with self.assertRaises(RuntimeError):
                 mcs.assert_no_time_warp_action(forbidden)
-        with self.assertRaises(RuntimeError):
-            mcs.assert_no_time_warp_action("execute_action", {"action": {"type": "_advance_clock"}})
-        with self.assertRaises(RuntimeError):
-            mcs.assert_no_time_warp_action("run_slash", {"command": "/advancetime 60"})
+            with self.assertRaises(RuntimeError):
+                mcs.assert_no_time_warp_action("execute_action", {"action": {"type": forbidden}})
+        for bad_slash in (
+            "/advancetime 60",
+            "/cleartimers",
+            "/fastforward 120",
+            "/FF 30",
+            "/completeskills all",
+            "/finishskills",
+            "/trainskills",
+            "/completeindustry",
+            "/finishjobs",
+            "/industrytimer",
+            "/finishstructure",
+            "/structuretimer",
+            "/upwelltimer 999",
+        ):
+            with self.assertRaises(RuntimeError):
+                mcs.assert_no_time_warp_action("run_slash", {"command": bad_slash})
+            with self.assertRaises(RuntimeError):
+                mcs.assert_no_time_warp_action("execute_action", {"action": {"type": "slash_command", "command": bad_slash}})
 
     def test_conservation_exact_isk_escrow_fees_taxes_and_mismatch_detection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -888,36 +1223,56 @@ class MultiClientStressTests(unittest.TestCase):
             self.assertEqual(pre["total_isk_cents"], 40_000_000)
             self.assertEqual(pre["items_total_by_type"]["34"], 1000)
 
-            # Simulate:
-            # - Pilot 1 puts 300 Tritanium up for sell @ 20.00 ISK (broker fee 18,000 cents),
-            #   and later 100 units sell to Pilot 2 @ 20.00 ISK (gross 200,000c, sales tax 8,000c -> net +192,000c).
-            # - Pilot 2 buys 100 units from Pilot 1 AND leaves open buy order for 50 units @ 18.00 ISK
-            #   (escrow 90,000c + broker fee 2,700c).
-            # - Pilot 3 transfers 50,000c via GiveCash to Pilot 4.
+            # Simulate worker trades, GMGiveIsk, and Dual-Anchor NPC counterparty fills:
+            # - Pilot 1 puts 300 Tritanium up for sell @ 20.00 ISK (broker fee 18,000c),
+            #   and 100 units sell to Pilot 2 @ 20.00 ISK (gross 200,000c, sales tax 8,000c -> net +192,000c).
+            # - Pilot 2 buys 100 units from Pilot 1, leaves open buy order for 50 units @ 18.00 ISK
+            #   (escrow 90,000c + broker fee 2,700c), AND buys 40 units from NPC ask 1_000_035 @ 6.36 ISK (25,440c).
+            # - Pilot 1 sells 25 units to NPC bid 1_000_125 @ 5.64 ISK (gross 14,100c, tax 564c -> net +13,536c).
+            # - Pilot 3 transfers 50,000c via GiveCash to Pilot 4 AND receives +100,000c via "GMGiveIsk".
             conn = sqlite3.connect(str(db_path))
             try:
-                conn.execute("UPDATE characters SET balance_cents = ? WHERE character_id = ?", (10_000_000 - 18_000 + 192_000, chars[0]))
-                conn.execute("UPDATE characters SET balance_cents = ? WHERE character_id = ?", (10_000_000 - 200_000 - 90_000 - 2_700, chars[1]))
-                conn.execute("UPDATE characters SET balance_cents = ? WHERE character_id = ?", (10_000_000 - 50_000, chars[2]))
+                conn.execute("UPDATE characters SET balance_cents = ? WHERE character_id = ?", (10_000_000 - 18_000 + 192_000 + 13_536, chars[0]))
+                conn.execute("UPDATE characters SET balance_cents = ? WHERE character_id = ?", (10_000_000 - 200_000 - 90_000 - 2_700 - 25_440, chars[1]))
+                conn.execute("UPDATE characters SET balance_cents = ? WHERE character_id = ?", (10_000_000 - 50_000 + 100_000, chars[2]))
                 conn.execute("UPDATE characters SET balance_cents = ? WHERE character_id = ?", (10_000_000 + 50_000, chars[3]))
-                # Pilot 1: 700 in hangar + 200 remaining on sell order; Pilot 2: 100 in hangar + 50*18.00 ISK buy escrow.
-                conn.execute("UPDATE items SET quantity = 700 WHERE item_id = 1")
-                conn.execute("INSERT INTO items VALUES (2, 34, ?, 60003760, 4, 100, 0)", (chars[1],))
+                # Pilot 1: 700 - 25 = 675 in hangar + 200 on sell order; Pilot 2: 100 + 40 = 140 in hangar + 50*18.00 ISK buy escrow.
+                conn.execute("UPDATE items SET quantity = 675 WHERE item_id = 1")
+                conn.execute("INSERT INTO items VALUES (2, 34, ?, 60003760, 4, 140, 0)", (chars[1],))
                 conn.execute("INSERT INTO market_orders VALUES (101, ?, 60003760, 10000002, 34, 0, 2000, 300, 200, 1, 0, 0)", (chars[0],))
                 conn.execute("INSERT INTO market_orders VALUES (102, ?, 60003760, 10000002, 34, 1, 1800, 50, 50, 1, 0, 90000)", (chars[1],))
                 conn.execute("INSERT INTO wallet_journal (entry_id, character_id, entry_type, amount_cents, balance_after_cents, reason) VALUES (1, ?, 'MarketBrokerFee', -18000, 0, 'fee')", (chars[0],))
                 conn.execute("INSERT INTO wallet_journal (entry_id, character_id, entry_type, amount_cents, balance_after_cents, reason) VALUES (2, ?, 'TransactionTax', -8000, 0, 'tax')", (chars[0],))
                 conn.execute("INSERT INTO wallet_journal (entry_id, character_id, entry_type, amount_cents, balance_after_cents, reason) VALUES (3, ?, 'MarketBrokerFee', -2700, 0, 'fee')", (chars[1],))
+                conn.execute("INSERT INTO wallet_journal (entry_id, character_id, entry_type, amount_cents, balance_after_cents, reason) VALUES (4, ?, 'TransactionTax', -564, 0, 'npc sell tax')", (chars[0],))
+                conn.execute("INSERT INTO wallet_journal (entry_id, character_id, entry_type, amount_cents, balance_after_cents, reason) VALUES (5, ?, 'GMGiveIsk', 100000, 10050000, 'GM /giveisk')", (chars[2],))
+                conn.execute(
+                    "INSERT INTO domain_rows (domain, key, value) VALUES ('ledger.market_transactions', '501', ?)",
+                    (json.dumps({"transaction_id": 501, "date_unix": 1700000001, "type_id": 34, "quantity": 40, "price": 636, "location_id": 60003760, "buyer_id": chars[1], "seller_id": 1000035}),),
+                )
+                conn.execute(
+                    "INSERT INTO domain_rows (domain, key, value) VALUES ('ledger.market_transactions', '502', ?)",
+                    (json.dumps({"transaction_id": 502, "date_unix": 1700000002, "type_id": 34, "quantity": 25, "price": 564, "location_id": 60003760, "buyer_id": 1000125, "seller_id": chars[0]}),),
+                )
                 conn.commit()
             finally:
                 conn.close()
 
-            post = mcs.read_sqlite_conservation_snapshot(db_path, chars, [34], since_seq_idx=pre["max_journal_seq_idx"])
+            post = mcs.read_sqlite_conservation_snapshot(
+                db_path,
+                chars,
+                [34],
+                since_seq_idx=pre["max_journal_seq_idx"],
+                since_market_tx_id=pre["max_market_tx_id"],
+            )
+            self.assertEqual(post["fees_since_baseline"]["external_grants_cents"], 100_000)
+            self.assertEqual(post["fees_since_baseline"]["external_counterparty_isk_cents"], -25_440 + 14_100)
+            self.assertEqual(post["fees_since_baseline"]["external_counterparty_item_deltas"]["34"], 15)
             verdict = mcs.verify_conservation(pre, post, [34])
             self.assertTrue(verdict["ok"], verdict)
             self.assertEqual(verdict["isk_discrepancy_cents"], 0)
             self.assertEqual(verdict["broker_fees_paid_cents"], 20700)
-            self.assertEqual(verdict["sales_taxes_paid_cents"], 8000)
+            self.assertEqual(verdict["sales_taxes_paid_cents"], 8564)
             self.assertEqual(verdict["items"]["34"]["discrepancy_qty"], 0)
 
             # Corrupt 1 cent & 1 item -> conservation check MUST FAIL.
@@ -1100,10 +1455,24 @@ class MultiClientStressTests(unittest.TestCase):
                 holder["world"] = world
                 return _FakeServerHandle(world, ports, server_log, lifecycle_dir)
 
+            created_handles: List[_FakeClientHandle] = []
+
             def _fake_client_starter(spec, *, ports, sso_token, silent, client_wait_sec):
                 (fake_app_support / f"localhost_{spec.settings_profile}").mkdir(parents=True, exist_ok=True)
                 (spec.logs_dir / "exefile.log").write_text("INFO client ready\n", encoding="utf-8")
-                return _FakeClientHandle(spec, holder["world"])
+                h = _FakeClientHandle(spec, holder["world"])
+                created_handles.append(h)
+                return h
+
+            seeded_batches: List[Tuple[int, int, int]] = []
+
+            def _fake_item_seeder(ports, specs, *, type_id, quantity):
+                w = holder["world"]
+                with w.lock:
+                    for s in specs:
+                        self.assertGreater(s.character_id, 0)
+                        w.items_by_char[s.character_id][type_id] = w.items_by_char[s.character_id].get(type_id, 0) + quantity
+                seeded_batches.append((len(specs), type_id, quantity))
 
             orig_build = mcs.build_worker_specs
 
@@ -1125,6 +1494,7 @@ class MultiClientStressTests(unittest.TestCase):
                 server_starter=_fake_server_starter,
                 client_starter=_fake_client_starter,
                 token_minter=lambda _p, user, _pw: f"jwt_{user}",
+                item_seeder=_fake_item_seeder,
                 app_support_root=fake_app_support,
                 sleeper=lambda _t: None,
             )
@@ -1132,6 +1502,7 @@ class MultiClientStressTests(unittest.TestCase):
             self.assertTrue(report["passed"], report)
             self.assertTrue(report["zero_time_warp_enforced"])
             self.assertEqual(report["clients"], 4)
+            self.assertEqual(seeded_batches, [(4, mcs.DEFAULT_SHARED_TYPE_ID, mcs.DEFAULT_STARTER_ITEM_QTY)])
             self.assertGreaterEqual(report["phase_counts"]["space_grid"], 1)
             self.assertGreaterEqual(report["phase_counts"]["economy_market"], 1)
             self.assertGreaterEqual(report["phase_counts"]["comms_fleet_mail"], 1)
@@ -1151,6 +1522,22 @@ class MultiClientStressTests(unittest.TestCase):
             self.assertGreater(report["latency_summary"]["client_rpc_ms"]["count"], 0)
             self.assertGreater(report["latency_summary"]["server_tick_ms"]["count"], 0)
             self.assertTrue((run_out / "result.json").exists())
+
+            # Verify BF-04, BF-08, P2-1 in recorded client actions & telemetry.
+            self.assertTrue(any(s.get("worker_bound_objects") for s in runner._telemetry_samples))
+            all_actions = [a for h in created_handles for a in h.recorded_actions]
+            maneuvers = [a for a in all_actions if a.get("type") in ("orbit", "approach")]
+            self.assertTrue(maneuvers)
+            for m in maneuvers:
+                self.assertEqual(m.get("distance"), 2500.0)
+                self.assertNotIn("distance_m", m)
+            warps = [a for a in all_actions if a.get("type") == "warp_to"]
+            self.assertTrue(warps)
+            for w_act in warps:
+                self.assertEqual(w_act.get("item_id"), _FakeClientHandle.PERIMETER_GATE_ID)
+            for h in created_handles:
+                for b_params in h.bootstrap_params_seen:
+                    self.assertIs(b_params.get("defer_char_select"), False)
 
             # 3. Unexpected drop of non-killed sibling client MUST cause overall failure.
             bad_out = tmp_path / "bad_out"
@@ -1196,6 +1583,7 @@ class MultiClientStressTests(unittest.TestCase):
                 server_starter=_bad_server_starter,
                 client_starter=_bad_client_starter,
                 token_minter=lambda _p, user, _pw: f"jwt_{user}",
+                item_seeder=lambda *_a, **_kw: {},
                 app_support_root=fake_app_support,
                 sleeper=lambda _t: None,
             )
@@ -1204,6 +1592,334 @@ class MultiClientStressTests(unittest.TestCase):
             self.assertTrue(
                 bad_report["rpc_errors"] or bad_report["dropped_non_killed_sessions"] or bad_report["run_exception"]
             )
+
+    def test_real_inclient_rpc_bridge_loopback_contract_and_timeouts(self):
+        # BF-02 & P2-5: Exercise real playtester.InClientRpcBridge over loopback TCP matching
+        # evomu_playtester_hook.py's exact wire envelope ({"ok": True, "result": ...}).
+        self.assertEqual(mcs.DEFAULT_WORKER_RPC_TIMEOUT, 60.0)
+        self.assertGreater(mcs.DEFAULT_WORKER_RPC_TIMEOUT, 45.0)
+
+        class _HookProtoHandler(socketserver.StreamRequestHandler):
+            def handle(self):
+                raw = self.rfile.readline()
+                if not raw:
+                    return
+                req = json.loads(raw.decode("utf-8"))
+                cmd = req.get("method")
+                if cmd == "ping":
+                    resp = {"ok": True, "result": {"pong": True, "pid": 4321, "ts": 123.4}, "pid": 4321, "ts": 123.4}
+                elif cmd == "stress_session_info":
+                    resp = {"ok": True, "result": {"char_id": 91000001, "bound_objects_count": 17}}
+                elif cmd == "execute_action":
+                    act = (req.get("params") or {}).get("action") or {}
+                    if act.get("type") == "warp_to" and int(act.get("item_id") or 0) == mcs.JITA_STATION_ID:
+                        # Hook returns outer ok=True while inner action_ok=False!
+                        resp = {"ok": True, "result": {"ok": True, "action_ok": False, "error": "WarpDistanceTooShort"}}
+                    else:
+                        resp = {"ok": True, "result": {"ok": True, "action_ok": True}}
+                else:
+                    resp = {"ok": False, "error": f"unsupported {cmd}"}
+                self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+
+        class _LoopbackServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+
+        with _LoopbackServer(("127.0.0.1", 0), _HookProtoHandler) as srv:
+            port = int(srv.server_address[1])
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    ports = mcs.StressPortSet(27100, 27101, 27102, 27103, 27104, [port, 27105, 27106, 27107])
+                    specs = mcs.build_worker_specs(4, out_dir=tmp_path / "out", stage_root=tmp_path / "stage", ports=ports)
+                    spec = specs[0]
+                    spec.logs_dir.mkdir(parents=True, exist_ok=True)
+                    dummy_proc = types.SimpleNamespace(poll=lambda: None, pid=99999)
+                    with mock.patch.object(mcs.subprocess, "Popen", return_value=dummy_proc):
+                        handle = mcs._default_start_client(
+                            spec,
+                            ports=ports,
+                            sso_token="jwt_test",
+                            silent=True,
+                            client_wait_sec=5.0,
+                        )
+                    self.assertIsInstance(handle, mcs._DefaultClientHandle)
+                    info_res = handle.call("stress_session_info", {})
+                    self.assertTrue(info_res["ok"])
+                    self.assertEqual(info_res["result"]["bound_objects_count"], 17)
+
+                    fail_act = handle.call("execute_action", {"action": {"type": "warp_to", "item_id": mcs.JITA_STATION_ID}})
+                    self.assertFalse(fail_act["ok"])
+                    self.assertIn("WarpDistanceTooShort", fail_act["error"])
+
+                    ok_act = handle.call("execute_action", {"action": {"type": "undock"}})
+                    self.assertTrue(ok_act["ok"])
+
+                    runner = mcs.MultiClientStressRunner(mcs.StressRunConfig(clients=4, duration_sec=1.0))
+                    runner._workers[spec.worker_id] = handle
+                    fake_srv = types.SimpleNamespace(
+                        fetch_ops=lambda timeout=2.0: {"per_system_sessions": [{"session_count": 1}]},
+                        read_rss_bytes=lambda: 128 * 1024 * 1024,
+                        fetch_status=lambda timeout=1.5: {"players": 1},
+                    )
+                    sample = runner._sample_telemetry(fake_srv)
+                    self.assertEqual(sample["worker_bound_objects"][spec.worker_id], 17)
+            finally:
+                srv.shutdown()
+
+    def test_gm_bridge_item_seeder_and_defer_char_select_guard(self):
+        # BF-05: _default_seed_worker_items runs /createitem <charID> <typeID> <qty> via dedicated GM bridge.
+        ports = mcs.allocate_stress_ports(4)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            specs = mcs.build_worker_specs(4, out_dir=tmp_path / "out", stage_root=tmp_path / "stage", ports=ports)
+            for idx, spec in enumerate(specs, start=1):
+                spec.character_id = 91000000 + idx
+
+            calls: List[Tuple[str, str, Tuple[Any, ...]]] = []
+            closed = {"count": 0}
+
+            class _FakeConn:
+                def close(self) -> None:
+                    closed["count"] += 1
+
+            def _fake_install(sm, host="127.0.0.1", port=26001):
+                calls.append(("connect", f"{host}:{port}", ()))
+
+                class _Svc:
+                    def __init__(self, name: str) -> None:
+                        self.name = name
+
+                    def __getattr__(self, method_name: str):
+                        def _fn(*args: Any):
+                            calls.append((self.name, method_name, args))
+                            if self.name == "charUnboundMgr" and method_name == "GetCharactersToSelect":
+                                return [{"characterID": mcs.STRESS_GM_CHAR_ID}]
+                            if self.name == "slash" and method_name == "SlashCmd":
+                                return {"itemID": 777}
+                            return True
+                        return _fn
+
+                sm.RemoteSvc = lambda name: _Svc(name)
+                return _FakeConn()
+
+            fake_bridge = types.ModuleType("evomu_bridge")
+            fake_bridge.install_service_manager_hook = _fake_install
+            with mock.patch.dict(sys.modules, {"evomu_bridge": fake_bridge}):
+                res = mcs._default_seed_worker_items(ports, specs, type_id=34, quantity=5000)
+            self.assertEqual(closed["count"], 1)
+            self.assertEqual(len(res), 4)
+            self.assertIn(("connect", f"127.0.0.1:{ports.bridge_port}", ()), calls)
+            self.assertIn(("authentication", "Login", (mcs.STRESS_GM_USER, mcs.STRESS_GM_PASSWORD)), calls)
+            self.assertIn(("charUnboundMgr", "SelectCharacterID", (mcs.STRESS_GM_CHAR_ID,)), calls)
+            slash_cmds = [args[0] for svc, meth, args in calls if svc == "slash" and meth == "SlashCmd"]
+            self.assertEqual(
+                slash_cmds,
+                [f"/createitem {91000000 + idx} 34 5000" for idx in range(1, 5)],
+            )
+
+            # BF-04: Stuck char_id == 0 after bootstrap_session MUST raise & fail the run.
+            cfg_stuck = mcs.StressRunConfig(
+                clients=4,
+                duration_sec=0.1,
+                out_dir=tmp_path / "stuck_out",
+                worktree=tmp_path,
+                churn_interval_sec=0.0,
+                copy_client_tree=False,
+            )
+            stuck_holder: dict = {}
+
+            def _stuck_ports(_n):
+                p = mcs.allocate_stress_ports(4)
+                stuck_holder["specs"] = mcs.build_worker_specs(4, out_dir=cfg_stuck.out_dir.resolve(), stage_root=(cfg_stuck.out_dir / "stage_root").resolve(), ports=p)
+                return p
+
+            stuck_runner = mcs.MultiClientStressRunner(
+                cfg_stuck,
+                port_allocator=_stuck_ports,
+                server_starter=lambda *, world_db_path, server_log, lifecycle_dir, ports, **kw: _FakeServerHandle(
+                    _FakeSharedWorld(stuck_holder["specs"], world_db_path), ports, server_log, lifecycle_dir
+                ),
+                client_starter=lambda spec, **kw: _FakeClientHandle(
+                    spec,
+                    _FakeSharedWorld(stuck_holder["specs"], cfg_stuck.out_dir / "unused.sqlite"),
+                    stuck_char_id_zero=(spec.worker_index == 2),
+                ),
+                token_minter=lambda _p, u, _pw: f"jwt_{u}",
+                item_seeder=lambda *_a, **_kw: {},
+                sleeper=lambda _t: None,
+            )
+            stuck_report = stuck_runner.run()
+            self.assertFalse(stuck_report["passed"])
+            self.assertIn("failed character selection", str(stuck_report["run_exception"]))
+
+    def test_order_modify_cooldown_300s_and_post_reconnect_crash_detection(self):
+        # BF-06: Verify orders aged < 300s trigger expected cooldown probe only, while orders
+        # aged >= 300s invoke real ModifyCharOrder without tripping OrderModificationCooldown.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_now = [1000.0]
+
+            def _fake_clock() -> float:
+                return fake_now[0]
+
+            def _fake_sleep(_dt: float) -> None:
+                fake_now[0] += 160.0  # advances clock across rounds so resting order ages > 300s
+
+            cfg = mcs.StressRunConfig(
+                clients=4,
+                duration_sec=500.0,
+                out_dir=tmp_path / "cd_out",
+                worktree=tmp_path,
+                churn_interval_sec=0.0,
+                poll_interval_sec=10.0,
+                copy_client_tree=False,
+            )
+            holder: dict = {}
+
+            def _port_alloc(_n):
+                p = mcs.allocate_stress_ports(4)
+                holder["specs"] = mcs.build_worker_specs(4, out_dir=cfg.out_dir.resolve(), stage_root=(cfg.out_dir / "stage_root").resolve(), ports=p)
+                return p
+
+            def _srv_start(*, ports, world_db_path, server_log, lifecycle_dir, **kw):
+                w = _FakeSharedWorld(holder["specs"], world_db_path, clock=_fake_clock)
+                holder["world"] = w
+                return _FakeServerHandle(w, ports, server_log, lifecycle_dir)
+
+            handles: List[_FakeClientHandle] = []
+
+            def _cli_start(spec, **kw):
+                (spec.logs_dir / "exefile.log").write_text("INFO ok\n", encoding="utf-8")
+                h = _FakeClientHandle(spec, holder["world"])
+                handles.append(h)
+                return h
+
+            def _seeder(ports, specs, *, type_id, quantity):
+                w = holder["world"]
+                with w.lock:
+                    for s in specs:
+                        w.items_by_char[s.character_id][type_id] = quantity
+
+            runner = mcs.MultiClientStressRunner(
+                cfg,
+                port_allocator=_port_alloc,
+                server_starter=_srv_start,
+                client_starter=_cli_start,
+                token_minter=lambda _p, u, _pw: f"jwt_{u}",
+                item_seeder=_seeder,
+                sleeper=_fake_sleep,
+                monotonic_clock=_fake_clock,
+            )
+            # Advance fake clock each round inside _run_economy_phase wrap via sleeper/phase loop.
+            orig_econ = runner._run_economy_phase
+
+            def _advancing_econ(active_ids, specs_by_id, round_idx):
+                orig_econ(active_ids, specs_by_id, round_idx)
+                fake_now[0] += 180.0
+
+            runner._run_economy_phase = _advancing_econ  # type: ignore[method-assign]
+            report = runner.run()
+            self.assertTrue(report["passed"], report)
+            self.assertTrue(runner._cooldown_probe_verified)
+            self.assertEqual(report["rpc_errors"], [])
+            real_modifies = [
+                m for h in handles for m in h.recorded_market_ops
+                if m.get("op") == "modify" and not m.get("expect_cooldown")
+            ]
+            self.assertGreaterEqual(len(real_modifies), 1)
+
+            # P2-2: Churned worker reconnects cleanly and THEN dies unexpectedly -> MUST FAIL!
+            churn_fail_out = tmp_path / "churn_fail"
+            cfg_cf = mcs.StressRunConfig(
+                clients=4,
+                duration_sec=0.35,
+                out_dir=churn_fail_out,
+                worktree=tmp_path,
+                churn_interval_sec=0.01,
+                poll_interval_sec=0.02,
+                copy_client_tree=False,
+            )
+            cf_holder: dict = {"launch_counts": {}, "handles": {}}
+
+            def _cf_ports(_n):
+                p = mcs.allocate_stress_ports(4)
+                cf_holder["specs"] = mcs.build_worker_specs(4, out_dir=cfg_cf.out_dir.resolve(), stage_root=(cfg_cf.out_dir / "stage_root").resolve(), ports=p)
+                return p
+
+            def _cf_srv(*, ports, world_db_path, server_log, lifecycle_dir, **kw):
+                w = _FakeSharedWorld(cf_holder["specs"], world_db_path)
+                cf_holder["world"] = w
+                return _FakeServerHandle(w, ports, server_log, lifecycle_dir)
+
+            def _cf_cli(spec, **kw):
+                cnt = cf_holder["launch_counts"].get(spec.worker_id, 0) + 1
+                cf_holder["launch_counts"][spec.worker_id] = cnt
+                (spec.logs_dir / "exefile.log").write_text("INFO ok\n", encoding="utf-8")
+                h = _FakeClientHandle(
+                    spec,
+                    cf_holder["world"],
+                    drop_after_reconnect=(spec.worker_id == "worker_1" and cnt >= 2),
+                )
+                cf_holder["handles"][spec.worker_id] = h
+                return h
+
+            cf_runner = mcs.MultiClientStressRunner(
+                cfg_cf,
+                port_allocator=_cf_ports,
+                server_starter=_cf_srv,
+                client_starter=_cf_cli,
+                token_minter=lambda _p, u, _pw: f"jwt_{u}",
+                item_seeder=lambda *_a, **_kw: {},
+                sleeper=lambda _t: None,
+            )
+            cf_report = cf_runner.run()
+            self.assertFalse(cf_report["passed"])
+            self.assertTrue(
+                cf_report["rpc_errors"] or cf_report["dropped_non_killed_sessions"] or cf_report["run_exception"]
+            )
+            # Also explicitly verify _check_non_killed_liveness catches silent post-reconnect crash of churned worker.
+            silent_drop_handle = types.SimpleNamespace(
+                is_alive=lambda: False,
+                killed_intentionally=False,
+                returncode=lambda: -11,
+            )
+            cf_runner._workers["worker_1"] = silent_drop_handle
+            cf_runner._active_churn_workers.clear()
+            cf_runner._dropped_non_killed.clear()
+            cf_runner._check_non_killed_liveness()
+            self.assertTrue(
+                any("worker_1" in msg for msg in cf_runner._dropped_non_killed),
+                cf_runner._dropped_non_killed,
+            )
+
+            # P2-2 log watermark check: post-reconnect unexpected drop line in churned worker log MUST fail.
+            log_dir = tmp_path / "wm_logs"
+            log_dir.mkdir(parents=True)
+            log_file = log_dir / "exefile.log"
+            log_file.write_text("INFO boot\nmachoNet disconnect simulated during churn\n", encoding="utf-8")
+            wm = {str(log_file.resolve()): 2}
+            self.assertTrue(
+                mcs.scan_stress_logs(
+                    None,
+                    {"worker_1": log_dir},
+                    churned_workers=["worker_1"],
+                    churn_drop_line_watermarks={"worker_1": wm},
+                )["ok"]
+            )
+            log_file.write_text(
+                "INFO boot\nmachoNet disconnect simulated during churn\nSession terminated unexpectedly\n",
+                encoding="utf-8",
+            )
+            post_drop_scan = mcs.scan_stress_logs(
+                None,
+                {"worker_1": log_dir},
+                churned_workers=["worker_1"],
+                churn_drop_line_watermarks={"worker_1": wm},
+            )
+            self.assertFalse(post_drop_scan["ok"])
+            self.assertEqual(post_drop_scan["counts"]["unexpected_drops"], 1)
 
 
 if __name__ == "__main__":

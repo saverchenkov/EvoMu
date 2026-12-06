@@ -67,8 +67,11 @@ DEFAULT_MAX_RSS_MB = 2048.0
 DEFAULT_MAX_RSS_GROWTH_MB = 512.0
 DEFAULT_MAX_BOUND_OBJECTS_PER_SESSION = 500
 DEFAULT_TICK_LATENCY_WARN_MS = 250.0
-DEFAULT_STARTER_BALANCE_ISK = 50_000_000.0
+DEFAULT_STARTER_BALANCE_ISK = 50_000_000
 DEFAULT_STARTER_ITEM_QTY = 5000
+DEFAULT_WORKER_RPC_TIMEOUT = 60.0
+ORDER_MODIFY_COOLDOWN_SEC = 300.0
+MIN_WARP_DISTANCE_M = 150_000.0
 
 JITA_SYSTEM_ID = 30000142
 JITA_STATION_ID = 60003760
@@ -76,16 +79,51 @@ JITA_REGION_ID = 10000002
 PERIMETER_SYSTEM_ID = 30000144
 DEFAULT_SHARED_TYPE_ID = 34  # Tritanium
 
+# Dedicated GM account used ONLY by pre-soak item seeding via evomu_bridge;
+# worker accounts remain strictly non-GM [[player_accounts]].
+STRESS_GM_USER = "evomu_stress_gm"
+STRESS_GM_PASSWORD = "evomu-stress-gm-secret"
+STRESS_GM_CHAR_ID = 90_000_099
+STRESS_GM_CHAR_NAME = "Stress GM Seeder"
+
+# Journal entry types representing external GM ISK injections (crates/eve-server/src/services/character_gm_auth_slash.rs).
+GM_GRANT_ENTRY_TYPES = frozenset({"GMGiveIsk", "GmGrant", "SlashGiveIsk"})
+
 # Hard-enforced exclusion list: stress runner must NEVER invoke artificial time-warps.
 FORBIDDEN_TIME_WARP_ACTIONS = frozenset(
     {
         "_advance_clock",
         "advance_clock",
+        "advance_server_time",
+        "clear_timers",
+        "ClearSessionTimer",
+        "complete_skills",
+        "advance_upwell_timer",
+        "complete_industry_jobs",
         "time_control",
         "timeControl",
         "AdvanceTime",
         "ClearTimers",
         "set_clock_offset",
+    }
+)
+FORBIDDEN_TIME_WARP_ACTIONS_LOWER = frozenset(m.lower() for m in FORBIDDEN_TIME_WARP_ACTIONS)
+
+FORBIDDEN_TIME_WARP_SLASH_VERBS = frozenset(
+    {
+        "/advancetime",
+        "/cleartimers",
+        "/fastforward",
+        "/ff",
+        "/completeskills",
+        "/finishskills",
+        "/trainskills",
+        "/completeindustry",
+        "/finishjobs",
+        "/industrytimer",
+        "/finishstructure",
+        "/structuretimer",
+        "/upwelltimer",
     }
 )
 
@@ -149,28 +187,69 @@ def validate_client_count(clients: int) -> int:
     return clients
 
 
+def _extract_slash_verb(raw: Any) -> str:
+    txt = str(raw or "").strip().lower()
+    if not txt.startswith("/"):
+        return ""
+    return txt.split(None, 1)[0]
+
+
 def assert_no_time_warp_action(action_or_method: str, params: Optional[Dict[str, Any]] = None) -> None:
-    """Reject any accidental invocation of clock-jumping / time-warp helpers."""
+    """Reject any accidental invocation of clock-jumping / time-warp helpers or slash aliases."""
     name = (action_or_method or "").strip()
-    if name in FORBIDDEN_TIME_WARP_ACTIONS or name.lower() in {
-        m.lower() for m in FORBIDDEN_TIME_WARP_ACTIONS
-    }:
+    if name.lower() in FORBIDDEN_TIME_WARP_ACTIONS_LOWER:
         raise RuntimeError(
             f"Time-warp action {name!r} is forbidden in multi-client stress mode (zero _advance_clock)"
+        )
+    verb_top = _extract_slash_verb(name)
+    if verb_top in FORBIDDEN_TIME_WARP_SLASH_VERBS:
+        raise RuntimeError(
+            f"Time-warp slash command {name!r} is forbidden in multi-client stress mode"
         )
     if params:
         act = params.get("action")
         if isinstance(act, dict):
             sub_type = str(act.get("type") or act.get("action") or "").strip()
-            if sub_type in FORBIDDEN_TIME_WARP_ACTIONS:
+            if sub_type.lower() in FORBIDDEN_TIME_WARP_ACTIONS_LOWER:
                 raise RuntimeError(
                     f"Time-warp sub-action {sub_type!r} is forbidden in multi-client stress mode"
                 )
-        cmd = str(params.get("command") or params.get("slash") or "").strip().lower()
-        if cmd.startswith("/advancetime") or cmd.startswith("/cleartimers"):
-            raise RuntimeError(
-                f"Time-warp slash command {cmd!r} is forbidden in multi-client stress mode"
-            )
+            for key in ("command", "slash", "target"):
+                sub_cmd = str(act.get(key) or "").strip()
+                if _extract_slash_verb(sub_cmd) in FORBIDDEN_TIME_WARP_SLASH_VERBS:
+                    raise RuntimeError(
+                        f"Time-warp slash sub-command {sub_cmd!r} is forbidden in multi-client stress mode"
+                    )
+        for key in ("command", "slash", "target"):
+            cmd = str(params.get(key) or "").strip()
+            if _extract_slash_verb(cmd) in FORBIDDEN_TIME_WARP_SLASH_VERBS:
+                raise RuntimeError(
+                    f"Time-warp slash command {cmd!r} is forbidden in multi-client stress mode"
+                )
+
+
+def validate_whole_isk_amount(value: Any, name: str = "initial_balance_isk") -> int:
+    """Validate that an ISK amount is a positive whole integer (matching Option<i64> config)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive whole-ISK integer, got {value!r}")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be a whole-ISK integer (no fractional ISK), got {value!r}")
+    whole = int(round(float(value)))
+    if whole <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}")
+    return whole
+
+
+def round_to_4_sig_figs(price: float) -> float:
+    """Round a positive price to EVE's 4-significant-figure market tick rule."""
+    val = float(price)
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.01
+    exp = math.floor(math.log10(abs(val)))
+    scale = 10.0 ** (3 - exp)
+    rounded = round(val * scale) / scale
+    return round(max(0.01, rounded), 2)
 
 
 def isk_to_cents(amount_isk: float) -> int:
@@ -266,7 +345,7 @@ class WorkerSpec:
     inclient_cfg_path: Path
     logs_dir: Path
     rpc_port: int
-    initial_balance_isk: float
+    initial_balance_isk: int
     solar_system_id: int = JITA_SYSTEM_ID
     station_id: int = JITA_STATION_ID
     character_id: int = 0
@@ -283,7 +362,7 @@ def build_worker_specs(
     stage_root: Path,
     ports: StressPortSet,
     profile_prefix: str = "evomu_stress",
-    initial_balance_isk: float = DEFAULT_STARTER_BALANCE_ISK,
+    initial_balance_isk: int = DEFAULT_STARTER_BALANCE_ISK,
     client_build_id: str = "local",
 ) -> List[WorkerSpec]:
     """Construct N completely disjoint WorkerSpec instances with verified uniqueness."""
@@ -293,8 +372,7 @@ def build_worker_specs(
         raise ValueError(
             f"worker_rpc_ports length ({len(ports.worker_rpc_ports)}) != num_workers ({num_workers})"
         )
-    if initial_balance_isk <= 0.0 or not math.isfinite(initial_balance_isk):
-        raise ValueError(f"initial_balance_isk must be positive finite, got {initial_balance_isk!r}")
+    whole_isk = validate_whole_isk_amount(initial_balance_isk, "initial_balance_isk")
 
     safe_prefix = sanitize_profile_token(profile_prefix, "evomu_stress")
     safe_build = sanitize_profile_token(client_build_id, "local")
@@ -326,7 +404,7 @@ def build_worker_specs(
                 inclient_cfg_path=w_cfg_path,
                 logs_dir=w_logs_dir,
                 rpc_port=ports.worker_rpc_ports[idx - 1],
-                initial_balance_isk=float(initial_balance_isk),
+                initial_balance_isk=whole_isk,
                 solar_system_id=JITA_SYSTEM_ID,
                 station_id=JITA_STATION_ID,
                 window_left=col_i * 320,
@@ -499,9 +577,12 @@ def write_stress_server_config(
     world_db_path: Path,
     worker_specs: Sequence[WorkerSpec],
 ) -> Path:
-    """Generate eve-server TOML configuring 1 shared server + N distinct starter accounts."""
+    """Generate eve-server TOML configuring 1 shared server, N non-GM players, and 1 GM seeder."""
     ports.validate_distinct()
     verify_worker_specs_isolation(worker_specs)
+    for spec in worker_specs:
+        if spec.username == STRESS_GM_USER:
+            raise ValueError(f"Worker username collides with dedicated GM seeder {STRESS_GM_USER!r}")
     lines: List[str] = [
         "# Auto-generated by multi_client_stress.py (Issue #1757)",
         'bind_address = "127.0.0.1"',
@@ -524,9 +605,17 @@ def write_stress_server_config(
         "allow_local_dev_gateway_jwt = true",
         "gm_mode = true",
         "",
+        "# Dedicated pre-soak GM seeder account (seed_demo = false; worker accounts remain non-GM).",
+        "[[admin_accounts]]",
+        f"username = {_toml_str(STRESS_GM_USER)}",
+        f"password_token = {_toml_str(STRESS_GM_PASSWORD)}",
+        f"character_id = {int(STRESS_GM_CHAR_ID)}",
+        f"character_name = {_toml_str(STRESS_GM_CHAR_NAME)}",
+        "",
     ]
 
     for spec in worker_specs:
+        whole_isk = validate_whole_isk_amount(spec.initial_balance_isk, f"{spec.worker_id}.initial_balance_isk")
         # Alternate bloodline/ancestry/school conservatively across valid starter presets.
         lines.extend(
             [
@@ -542,7 +631,7 @@ def write_stress_server_config(
                 "school_id = 11",
                 f"solar_system_id = {int(spec.solar_system_id)}",
                 f"station_id = {int(spec.station_id)}",
-                f"initial_balance_isk = {spec.initial_balance_isk:.2f}",
+                f"initial_balance_isk = {int(round(whole_isk))}",
                 "initial_balance_plex = 1000",
                 "",
             ]
@@ -571,6 +660,81 @@ import sys
 
 _STR_TYPES = (str,) if sys.version_info[0] >= 3 else (str, unicode)
 _NUM_TYPES = (int, float) if sys.version_info[0] >= 3 else (int, long, float)
+
+_FORBIDDEN_TIME_WARP_ACTIONS_LOWER = frozenset([
+    "_advance_clock",
+    "advance_clock",
+    "advance_server_time",
+    "clear_timers",
+    "clearsessiontimer",
+    "complete_skills",
+    "advance_upwell_timer",
+    "complete_industry_jobs",
+    "time_control",
+    "timecontrol",
+    "advancetime",
+    "cleartimers",
+    "set_clock_offset",
+])
+
+_FORBIDDEN_TIME_WARP_SLASH_VERBS = frozenset([
+    "/advancetime",
+    "/cleartimers",
+    "/fastforward",
+    "/ff",
+    "/completeskills",
+    "/finishskills",
+    "/trainskills",
+    "/completeindustry",
+    "/finishjobs",
+    "/industrytimer",
+    "/finishstructure",
+    "/structuretimer",
+    "/upwelltimer",
+])
+
+
+def _extract_slash_verb(raw):
+    txt = _safe_str(raw or "").strip().lower()
+    if not txt.startswith("/"):
+        return ""
+    parts = txt.split(None, 1)
+    return parts[0] if parts else ""
+
+
+def _safe_seq_len(val):
+    if val is None:
+        return 0
+    if isinstance(val, (list, tuple, set, dict)):
+        return len(val)
+    try:
+        return len(val)
+    except Exception:
+        pass
+    try:
+        cnt = 0
+        for _ in val:
+            cnt += 1
+        return cnt
+    except Exception:
+        return 0
+
+
+def _count_chat_members(members):
+    if members is None:
+        return 0
+    rows = _get_field(members, "members", None)
+    if rows is not None:
+        return _safe_seq_len(rows)
+    explicit = _get_field(members, "memberCount", None)
+    if explicit is not None and not isinstance(explicit, bool):
+        try:
+            return int(explicit)
+        except Exception:
+            pass
+    if isinstance(members, (list, tuple)):
+        return len(members)
+    return 0
 
 
 def _safe_str(val):
@@ -734,19 +898,6 @@ def _handle_stress_cmd(srv, method, params):
             },
         }
 
-    if method == "stress_setup_items":
-        type_id = int(params.get("type_id", 34))
-        qty = int(params.get("quantity", 5000))
-        res = sm.RemoteSvc("slash").SlashCmd("/createitem %d %d" % (type_id, qty))
-        return {
-            "ok": True,
-            "result": {
-                "type_id": type_id,
-                "quantity": qty,
-                "item_id": _extract_id(res, ("itemID", "id")),
-            },
-        }
-
     if method == "stress_snapshot_state":
         bal_raw = sm.RemoteSvc("account").GetCashBalance(0)
         bal_isk = float(bal_raw) if isinstance(bal_raw, _NUM_TYPES) and not isinstance(bal_raw, bool) else 0.0
@@ -805,24 +956,74 @@ def _handle_stress_cmd(srv, method, params):
                 90,
             )
             return {"ok": True, "result": {"op": "sell", "order_id": _extract_id(res, ("orderID", "id"))}}
+        if op == "book":
+            res = mkt.GetOrders(type_id)
+            sells = res[0] if isinstance(res, (list, tuple)) and len(res) >= 1 else []
+            buys = res[1] if isinstance(res, (list, tuple)) and len(res) >= 2 else []
+            sell_prices = []
+            buy_prices = []
+            for row in (sells or []):
+                row_station = int(_get_field(row, "stationID", station_id) or 0)
+                if row_station == station_id:
+                    p = float(_get_field(row, "price", 0.0) or 0.0)
+                    if p > 0.0:
+                        sell_prices.append(p)
+            for row in (buys or []):
+                row_station = int(_get_field(row, "stationID", station_id) or 0)
+                if row_station == station_id:
+                    p = float(_get_field(row, "price", 0.0) or 0.0)
+                    if p > 0.0:
+                        buy_prices.append(p)
+            return {
+                "ok": True,
+                "result": {
+                    "op": "book",
+                    "lowest_ask": min(sell_prices) if sell_prices else None,
+                    "highest_bid": max(buy_prices) if buy_prices else None,
+                },
+            }
         if op == "modify":
             order_id = int(params.get("order_id", 0) or 0)
+            expect_cooldown = bool(params.get("expect_cooldown", False))
+            char_orders = mkt.GetCharOrders() or []
+            open_ids = set(int(_get_field(o, "orderID", 0) or 0) for o in char_orders)
             if order_id <= 0:
-                char_orders = mkt.GetCharOrders() or []
                 for o in char_orders:
                     if int(_get_field(o, "typeID", 0) or 0) == type_id:
                         order_id = int(_get_field(o, "orderID", 0) or 0)
                         break
+            elif order_id not in open_ids:
+                return {"ok": True, "result": {"op": "modify", "skipped": "order_not_open", "order_id": order_id}}
             if order_id <= 0:
                 return {"ok": True, "result": {"op": "modify", "skipped": "no_open_order"}}
-            mkt.ModifyCharOrder(order_id, price, False, True, False)
+            try:
+                mkt.ModifyCharOrder(order_id, price, False, True, False)
+            except Exception as exc:
+                if expect_cooldown and "OrderModificationCooldown" in _safe_str(exc):
+                    return {
+                        "ok": True,
+                        "result": {
+                            "op": "modify",
+                            "order_id": order_id,
+                            "cooldown_enforced": True,
+                        },
+                    }
+                raise
+            if expect_cooldown:
+                return {
+                    "ok": False,
+                    "error": "Expected OrderModificationCooldown rejection on fresh order %d" % (order_id,),
+                }
             return {"ok": True, "result": {"op": "modify", "order_id": order_id}}
         if op == "cancel":
             order_id = int(params.get("order_id", 0) or 0)
+            char_orders = mkt.GetCharOrders() or []
+            open_ids = set(int(_get_field(o, "orderID", 0) or 0) for o in char_orders)
             if order_id <= 0:
-                char_orders = mkt.GetCharOrders() or []
                 if char_orders:
                     order_id = int(_get_field(char_orders[0], "orderID", 0) or 0)
+            elif order_id not in open_ids:
+                return {"ok": True, "result": {"op": "cancel", "skipped": "order_not_open", "order_id": order_id}}
             if order_id <= 0:
                 return {"ok": True, "result": {"op": "cancel", "skipped": "no_open_order"}}
             mkt.CancelCharOrder(order_id, region_id)
@@ -843,26 +1044,28 @@ def _handle_stress_cmd(srv, method, params):
         if role == "initiate":
             partner_id = int(params["partner_char_id"])
             type_id = int(params.get("type_id", 34))
+            req_qty = max(1, int(params.get("quantity", 1) or 1))
             offer_isk = float(params.get("offer_isk", 0.0))
-            item_id, _ = _find_hangar_item(sm, station_id, type_id, min_qty=1)
+            item_id, avail_qty = _find_hangar_item(sm, station_id, type_id, min_qty=1)
+            offer_qty = min(req_qty, int(avail_qty)) if item_id > 0 else 0
             t_res = trade_mgr.InitiateTrade(partner_id, station_id)
             list_fn = getattr(t_res, "List", None)
             if callable(list_fn):
                 t_info = list_fn()
                 trade_id = _extract_id(t_info, ("tradeContainerID", "tradeID", "id"))
-                if item_id > 0:
-                    t_res.AddItem(item_id)
+                if item_id > 0 and offer_qty > 0:
+                    t_res.AddItem(item_id, offer_qty)
                 if offer_isk > 0.0:
                     t_res.OfferMoney(offer_isk)
                 t_res.MakeOffer()
             else:
                 trade_id = _extract_id(t_res, ("tradeContainerID", "tradeID", "id"))
-                if item_id > 0:
-                    trade_mgr.AddItem(trade_id, item_id)
+                if item_id > 0 and offer_qty > 0:
+                    trade_mgr.AddItem(trade_id, item_id, offer_qty)
                 if offer_isk > 0.0:
                     trade_mgr.OfferMoney(trade_id, offer_isk)
                 trade_mgr.MakeOffer(trade_id)
-            return {"ok": True, "result": {"trade_id": trade_id, "item_id": item_id}}
+            return {"ok": True, "result": {"trade_id": trade_id, "item_id": item_id, "quantity": offer_qty}}
         trade_id = int(params["trade_id"])
         res = trade_mgr.MakeOffer(trade_id, True)
         return {"ok": True, "result": {"trade_id": trade_id, "completed": res is not None}}
@@ -879,17 +1082,14 @@ def _handle_stress_cmd(srv, method, params):
                 "ok": True,
                 "result": {
                     "channel_id": channel_id,
-                    "system_channels": len(chans or []),
+                    "system_channels": _safe_seq_len(chans),
                     "joined": join_res is not None,
-                    "member_count": int(_get_field(members, "memberCount", len(members or [])) if not isinstance(members, (list, tuple)) else len(members)),
+                    "member_count": _count_chat_members(members),
                 },
             }
         if op == "members":
             members = xmpp.GetMembers(channel_id)
-            cnt = _get_field(members, "memberCount", None)
-            if cnt is None and isinstance(members, (list, tuple, dict)):
-                cnt = len(members)
-            return {"ok": True, "result": {"channel_id": channel_id, "member_count": int(cnt or 0)}}
+            return {"ok": True, "result": {"channel_id": channel_id, "member_count": _count_chat_members(members)}}
         msg = _safe_str(params.get("message", "stress ping"))
         sent = xmpp.SendMessage(channel_id, msg)
         return {"ok": True, "result": {"channel_id": channel_id, "sent": sent is not None}}
@@ -956,11 +1156,23 @@ def install():
     def _wrapped_dispatch(self_srv, req):
         req_dict = req if isinstance(req, dict) else {}
         method = req_dict.get("method") or req_dict.get("cmd") or ""
+        method_s = _safe_str(method).strip()
         params = req_dict.get("params") or {}
         if not isinstance(params, dict):
             params = {}
-        if method in ("_advance_clock", "advance_clock", "time_control", "timeControl"):
+        if method_s.lower() in _FORBIDDEN_TIME_WARP_ACTIONS_LOWER or _extract_slash_verb(method_s) in _FORBIDDEN_TIME_WARP_SLASH_VERBS:
             return {"ok": False, "error": "time-warp method %r disabled in stress mode" % (method,)}
+        act = params.get("action")
+        if isinstance(act, dict):
+            sub_type = _safe_str(act.get("type") or act.get("action") or "").strip()
+            if sub_type.lower() in _FORBIDDEN_TIME_WARP_ACTIONS_LOWER:
+                return {"ok": False, "error": "time-warp sub-action %r disabled in stress mode" % (sub_type,)}
+            for _k in ("command", "slash", "target"):
+                if _extract_slash_verb(act.get(_k)) in _FORBIDDEN_TIME_WARP_SLASH_VERBS:
+                    return {"ok": False, "error": "time-warp slash %r disabled in stress mode" % (act.get(_k),)}
+        for _k in ("command", "slash", "target"):
+            if _extract_slash_verb(params.get(_k)) in _FORBIDDEN_TIME_WARP_SLASH_VERBS:
+                return {"ok": False, "error": "time-warp slash %r disabled in stress mode" % (params.get(_k),)}
         if str(method).startswith("stress_"):
             try:
                 handled = _handle_stress_cmd(self_srv, str(method), params)
@@ -1012,7 +1224,7 @@ def build_worker_launch_env_and_cmd(
         pp_parts.append(existing_pp)
 
     env["PYTHONPATH"] = os.pathsep.join(pp_parts)
-    env["EVE_PUBLIC_GATEWAY_ADDRESS"] = f"127.0.0.1:{ports.esi_port}"
+    env["EVE_PUBLIC_GATEWAY_ADDRESS"] = f"127.0.0.1:{ports.quasar_grpc_port}"
     env["EVOMU_HARNESS_DIR"] = str(HARNESS_DIR)
     env["EVOMU_INCLIENT_CFG"] = str(spec.inclient_cfg_path)
     env["EVOMU_PLAYTESTER_CFG"] = str(spec.inclient_cfg_path)
@@ -1102,16 +1314,19 @@ def stage_stress_worker_client(
         else:
             subprocess.run(["rsync", "-a", f"{src_dir}/", f"{spec.stage_dir}/"], check=True)
 
-    # Write per-worker in-client JSON configuration with allow_time_control=False & host_gm_port=0.
+    # Write per-worker in-client JSON configuration with allow_time_control=False, host_gm_port=0,
+    # defer_char_select=False, and per-worker isolated run_dir/out_dir.
     inclient_cfg = {
         "user": spec.username,
         "password": spec.password_token,
         "char_id": int(spec.character_id or 0),
-        "defer_char_select": True,
+        "defer_char_select": False,
         "scenario_mode": True,
         "allow_time_control": False,
         "host_gm_port": 0,
         "playtester_port": int(spec.rpc_port),
+        "run_dir": str(spec.logs_dir),
+        "out_dir": str(spec.logs_dir),
         "client_logs_dir": str(spec.logs_dir),
         "window_width": int(spec.window_width),
         "window_height": int(spec.window_height),
@@ -1464,19 +1679,39 @@ def evaluate_resource_stability(
 # ---------------------------------------------------------------------------
 
 
+def _parse_isk_cents_json(raw: Any) -> int:
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(round(raw))
+    if isinstance(raw, (list, tuple)) and raw:
+        return _parse_isk_cents_json(raw[0])
+    if isinstance(raw, dict):
+        for k in ("cents", "raw_cents", "0"):
+            if k in raw:
+                return _parse_isk_cents_json(raw[k])
+    return 0
+
+
 def read_sqlite_conservation_snapshot(
     world_db_path: Path,
     character_ids: Sequence[int],
     tracked_type_ids: Sequence[int],
     *,
     since_seq_idx: int = 0,
+    since_market_tx_id: int = 0,
 ) -> Dict[str, Any]:
     """
     Read exact character balances, open buy order escrow, inventory + sell-order item counts,
-    and wallet journal fee/tax deltas directly from flushed world SQLite database.
+    wallet journal fee/tax/GM-grant deltas, and non-worker market counterparty fills directly
+    from flushed world SQLite database.
     """
     char_list = sorted({int(c) for c in character_ids if int(c) > 0})
+    char_set = set(char_list)
     type_list = sorted({int(t) for t in tracked_type_ids if int(t) > 0})
+    type_set = set(type_list)
     if not char_list:
         raise ValueError("character_ids must be non-empty for SQLite conservation snapshot")
 
@@ -1486,6 +1721,9 @@ def read_sqlite_conservation_snapshot(
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         placeholders = ",".join("?" for _ in char_list)
+
+        cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        existing_tables = {str(r["name"]) for r in cur.fetchall()}
 
         cur.execute(
             f"SELECT character_id, name, balance_cents FROM characters WHERE character_id IN ({placeholders})",
@@ -1552,8 +1790,70 @@ def read_sqlite_conservation_snapshot(
                 broker_fees_paid_cents += -amt if amt < 0 else amt
             elif etype == "TransactionTax":
                 sales_taxes_paid_cents += -amt if amt < 0 else amt
-            elif etype in ("GmGrant", "SlashGiveIsk"):
+            elif etype in GM_GRANT_ENTRY_TYPES:
                 external_grants_cents += amt
+
+        # Reconcile fills against non-worker counterparties (e.g. Dual-Anchor NPC orders
+        # owner_id=1_000_035 / 1_000_125) stored in domain_rows or legacy market_transactions.
+        market_txs_by_id: Dict[int, Dict[str, Any]] = {}
+        if "domain_rows" in existing_tables:
+            cur.execute(
+                "SELECT key, value FROM domain_rows WHERE domain = 'ledger.market_transactions'"
+            )
+            for row in cur.fetchall():
+                try:
+                    rec = json.loads(str(row["value"]))
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    tx_id = int(rec.get("transaction_id") or row["key"] or 0)
+                    if tx_id > 0:
+                        market_txs_by_id[tx_id] = rec
+        if "market_transactions" in existing_tables:
+            cur.execute("SELECT transaction_id, tx_json FROM market_transactions")
+            for row in cur.fetchall():
+                try:
+                    rec = json.loads(str(row["tx_json"]))
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    tx_id = int(rec.get("transaction_id") or row["transaction_id"] or 0)
+                    if tx_id > 0 and tx_id not in market_txs_by_id:
+                        market_txs_by_id[tx_id] = rec
+
+        max_market_tx_id = max(market_txs_by_id.keys()) if market_txs_by_id else 0
+        external_counterparty_isk_cents = 0
+        external_counterparty_item_deltas: Dict[int, int] = {tid: 0 for tid in type_list}
+        non_worker_fills_seen = 0
+        for tx_id, rec in sorted(market_txs_by_id.items()):
+            if tx_id <= int(since_market_tx_id):
+                continue
+            buyer_id = int(rec.get("buyer_id") or 0)
+            seller_id = int(rec.get("seller_id") or 0)
+            buyer_in_pool = buyer_id in char_set
+            seller_in_pool = seller_id in char_set
+            if buyer_in_pool == seller_in_pool:
+                continue
+            tid = int(rec.get("type_id") or 0)
+            qty = max(0, int(rec.get("quantity") or 0))
+            price_cents = _parse_isk_cents_json(rec.get("price"))
+            gross_cents = qty * price_cents
+            non_worker_fills_seen += 1
+            if buyer_in_pool and not seller_in_pool:
+                # Worker paid gross_cents out of pool to NPC/external seller and gained +qty items.
+                external_counterparty_isk_cents -= gross_cents
+                if tid in type_set:
+                    external_counterparty_item_deltas[tid] = (
+                        external_counterparty_item_deltas.get(tid, 0) + qty
+                    )
+            elif seller_in_pool and not buyer_in_pool:
+                # Worker sold qty items to NPC/external buyer: gross_cents flowed into pool
+                # (seller's TransactionTax debit is already accounted for in sales_taxes_paid_cents).
+                external_counterparty_isk_cents += gross_cents
+                if tid in type_set:
+                    external_counterparty_item_deltas[tid] = (
+                        external_counterparty_item_deltas.get(tid, 0) - qty
+                    )
 
         items_total_by_type = {
             str(tid): inv_qty_by_type.get(tid, 0) + sell_order_qty_by_type.get(tid, 0)
@@ -1570,10 +1870,16 @@ def read_sqlite_conservation_snapshot(
             "sell_order_qty_by_type": {str(k): v for k, v in sell_order_qty_by_type.items()},
             "items_total_by_type": items_total_by_type,
             "max_journal_seq_idx": max_seq_idx,
+            "max_market_tx_id": max_market_tx_id,
             "fees_since_baseline": {
                 "broker_fees_paid_cents": broker_fees_paid_cents,
                 "sales_taxes_paid_cents": sales_taxes_paid_cents,
                 "external_grants_cents": external_grants_cents,
+                "external_counterparty_isk_cents": external_counterparty_isk_cents,
+                "external_counterparty_item_deltas": {
+                    str(k): v for k, v in external_counterparty_item_deltas.items() if v != 0
+                },
+                "non_worker_fills_seen": non_worker_fills_seen,
                 "journal_entries_seen": journal_entries_seen,
             },
         }
@@ -1658,7 +1964,11 @@ def verify_conservation(
         broker_fees_paid_cents = int(post_fees.get("broker_fees_paid_cents", 0))
     if sales_taxes_paid_cents is None:
         sales_taxes_paid_cents = int(post_fees.get("sales_taxes_paid_cents", 0))
-    ext_isk = int(external_net_isk_cents) + int(post_fees.get("external_grants_cents", 0))
+    ext_isk = (
+        int(external_net_isk_cents)
+        + int(post_fees.get("external_grants_cents", 0))
+        + int(post_fees.get("external_counterparty_isk_cents", 0))
+    )
 
     pre_total_isk = int(pre_snapshot["total_isk_cents"])
     post_total_isk = int(post_snapshot["total_isk_cents"])
@@ -1681,7 +1991,14 @@ def verify_conservation(
             )
         )
 
-    ext_items = external_item_deltas or {}
+    ext_items: Dict[int, int] = {}
+    raw_npc_items = post_fees.get("external_counterparty_item_deltas") or {}
+    if isinstance(raw_npc_items, dict):
+        for k, v in raw_npc_items.items():
+            ext_items[int(k)] = ext_items.get(int(k), 0) + int(v or 0)
+    if external_item_deltas:
+        for k, v in external_item_deltas.items():
+            ext_items[int(k)] = ext_items.get(int(k), 0) + int(v or 0)
     item_results: Dict[str, Dict[str, Any]] = {}
     items_ok = True
     pre_items = pre_snapshot.get("items_total_by_type") or {}
@@ -1733,14 +2050,16 @@ def scan_stress_logs(
     *,
     lifecycle_dir: Optional[Path] = None,
     churned_workers: Optional[Iterable[str]] = None,
+    churn_drop_line_watermarks: Optional[Dict[str, Dict[str, int]]] = None,
     max_excerpts_per_kind: int = 20,
 ) -> Dict[str, Any]:
     """
     Scan eve-server logs, lifecycle.jsonl, and every worker's client logs/tracebacks
     for panics, deadlocks, lock-rank violations, UnimplementedRPC, tracebacks, and
-    unexpected session drops among non-killed clients.
+    unexpected session drops among non-killed clients (or post-reconnect lines after churn).
     """
     churn_set = set(churned_workers or ())
+    watermarks_by_worker = churn_drop_line_watermarks or {}
     findings: Dict[str, List[str]] = {
         "server_panics": [],
         "deadlocks": [],
@@ -1792,17 +2111,24 @@ def scan_stress_logs(
             log_files = sorted(
                 p for p in wpath.rglob("*") if p.is_file() and p.suffix.lower() in (".log", ".txt")
             )
+        wid_watermarks = watermarks_by_worker.get(wid)
         for lfile in log_files:
             try:
                 lines = lfile.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 continue
+            exempt_until_line = 0
+            if wid in churn_set:
+                if wid_watermarks is not None:
+                    exempt_until_line = int(wid_watermarks.get(str(lfile.resolve()), 0))
+                else:
+                    exempt_until_line = len(lines)
             for idx, line in enumerate(lines, start=1):
                 if CLIENT_TRACEBACK_RE.search(line):
                     _push("client_tracebacks", f"{wid}/{lfile.name}:{idx}: {line[:240]}")
                 if CLIENT_EXCEPTION_RE.search(line):
                     _push("client_exceptions", f"{wid}/{lfile.name}:{idx}: {line[:240]}")
-                if wid not in churn_set and CLIENT_UNEXPECTED_DROP_RE.search(line):
+                if idx > exempt_until_line and CLIENT_UNEXPECTED_DROP_RE.search(line):
                     _push("unexpected_drops", f"{wid}/{lfile.name}:{idx}: {line[:240]}")
 
     total_errors = sum(len(v) for v in findings.values())
@@ -1921,9 +2247,27 @@ class _DefaultClientHandle:
     def returncode(self) -> Optional[int]:
         return self.proc.poll()
 
-    def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 30.0) -> Dict[str, Any]:
+    def call(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: float = DEFAULT_WORKER_RPC_TIMEOUT,
+    ) -> Dict[str, Any]:
         assert_no_time_warp_action(method, params)
-        return self.bridge.call(method, params or {}, timeout=timeout)
+        try:
+            inner = self.bridge.call(method, params or {}, timeout=timeout)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        inner_dict: Dict[str, Any] = inner if isinstance(inner, dict) else {"value": inner}
+        if method in ("execute_action", "act"):
+            act_ok = bool(inner_dict.get("ok", True)) and bool(inner_dict.get("action_ok", True))
+            if not act_ok:
+                return {
+                    "ok": False,
+                    "error": str(inner_dict.get("error") or f"{method} failed"),
+                    "result": inner_dict,
+                }
+        return {"ok": True, "result": inner_dict}
 
     def kill_abrupt(self) -> None:
         self.killed_intentionally = True
@@ -2130,7 +2474,7 @@ def _default_start_client(
             )
         try:
             pong = bridge.call("ping", {}, timeout=2.0)
-            if isinstance(pong, dict) and pong.get("ok"):
+            if isinstance(pong, dict) and bool(pong.get("pong")):
                 return _DefaultClientHandle(spec=spec, proc=proc, bridge=bridge, stdio_log=stdio_log)
         except Exception:
             pass
@@ -2138,6 +2482,77 @@ def _default_start_client(
     handle = _DefaultClientHandle(spec=spec, proc=proc, bridge=bridge, stdio_log=stdio_log)
     handle.shutdown_graceful()
     raise RuntimeError(f"{spec.worker_id} timed out waiting for in-client RPC hook on {spec.rpc_port}")
+
+
+def _default_seed_worker_items(
+    ports: StressPortSet,
+    specs: Sequence[WorkerSpec],
+    *,
+    type_id: int,
+    quantity: int,
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Pre-soak item seeder using a dedicated [[admin_accounts]] GM connection via evomu_bridge
+    and disconnecting before baseline conservation snapshotting. Worker accounts stay non-GM.
+    """
+    if int(quantity) <= 0:
+        return {}
+    bridge_dir = str(REPO_ROOT / "client-bridge")
+    if bridge_dir not in sys.path:
+        sys.path.insert(0, bridge_dir)
+    import evomu_bridge  # type: ignore
+
+    class _GmSeederLog:
+        def info(self, _msg: str) -> None:
+            pass
+
+        def warn(self, _msg: str) -> None:
+            pass
+
+        def error(self, _msg: str) -> None:
+            pass
+
+    class _GmSeederSM:
+        def __init__(self) -> None:
+            self.services: Dict[str, Any] = {}
+            self.logger = _GmSeederLog()
+
+        def ScatterEvent(self, *_args: Any, **_kw: Any) -> None:
+            pass
+
+    gm_sm = _GmSeederSM()
+    bridge_conn = evomu_bridge.install_service_manager_hook(
+        gm_sm,
+        host="127.0.0.1",
+        port=int(ports.bridge_port),
+    )
+    results: Dict[int, Dict[str, Any]] = {}
+    try:
+        gm_sm.RemoteSvc("authentication").Login(STRESS_GM_USER, STRESS_GM_PASSWORD)
+        chars = gm_sm.RemoteSvc("charUnboundMgr").GetCharactersToSelect() or []
+        sel_cid = int(STRESS_GM_CHAR_ID)
+        avail_ids: List[int] = []
+        for ch in chars:
+            cid_raw = ch.get("characterID") if isinstance(ch, dict) else getattr(ch, "characterID", None)
+            if cid_raw is not None:
+                avail_ids.append(int(cid_raw))
+        if avail_ids and sel_cid not in avail_ids:
+            sel_cid = avail_ids[0]
+        gm_sm.RemoteSvc("charUnboundMgr").SelectCharacterID(sel_cid)
+        slash_svc = gm_sm.RemoteSvc("slash")
+        for spec in specs:
+            cid = int(spec.character_id or 0)
+            if cid <= 0:
+                raise RuntimeError(f"Cannot GM-seed items for {spec.worker_id}: invalid character_id={cid}")
+            res = slash_svc.SlashCmd(f"/createitem {cid} {int(type_id)} {int(quantity)}")
+            item_id = int(res.get("itemID", 0) or 0) if isinstance(res, dict) else int(getattr(res, "itemID", 0) or 0)
+            results[cid] = {"item_id": item_id, "type_id": int(type_id), "quantity": int(quantity)}
+    finally:
+        try:
+            bridge_conn.close()
+        except Exception:
+            pass
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -2156,7 +2571,7 @@ class StressRunConfig:
     client_app: Optional[Path] = None
     settings_profile_prefix: str = "evomu_stress"
     shared_type_id: int = DEFAULT_SHARED_TYPE_ID
-    starter_isk: float = DEFAULT_STARTER_BALANCE_ISK
+    starter_isk: int = DEFAULT_STARTER_BALANCE_ISK
     starter_item_qty: int = DEFAULT_STARTER_ITEM_QTY
     churn_interval_sec: float = DEFAULT_CHURN_INTERVAL_SEC
     poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC
@@ -2187,10 +2602,14 @@ class MultiClientStressRunner:
         client_starter: Callable[..., Any] = _default_start_client,
         token_minter: Callable[[int, str, str], str] = _default_mint_sso_token,
         client_stager: Callable[..., Path] = stage_stress_worker_client,
+        item_seeder: Callable[..., Any] = _default_seed_worker_items,
         app_support_root: Optional[Path] = None,
         sleeper: Callable[[float], None] = time.sleep,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        order_modify_cooldown_sec: float = ORDER_MODIFY_COOLDOWN_SEC,
     ) -> None:
         validate_client_count(cfg.clients)
+        validate_whole_isk_amount(cfg.starter_isk, "starter_isk")
         if cfg.duration_sec <= 0.0:
             raise ValueError(f"--duration must be > 0, got {cfg.duration_sec}")
         if cfg.poll_interval_sec <= 0.0:
@@ -2201,8 +2620,11 @@ class MultiClientStressRunner:
         self._client_starter = client_starter
         self._token_minter = token_minter
         self._client_stager = client_stager
+        self._item_seeder = item_seeder
         self._app_support_root = app_support_root
         self._sleeper = sleeper
+        self._clock = monotonic_clock
+        self._order_modify_cooldown_sec = float(order_modify_cooldown_sec)
 
         self._lock = threading.Lock()
         self._workers: Dict[str, Any] = {}
@@ -2210,10 +2632,15 @@ class MultiClientStressRunner:
         self._rpc_errors: List[str] = []
         self._telemetry_samples: List[Dict[str, Any]] = []
         self._churned_workers: Set[str] = set()
+        self._active_churn_workers: Set[str] = set()
+        self._churn_drop_line_watermarks: Dict[str, Dict[str, int]] = {}
         self._churn_events: List[Dict[str, Any]] = []
         self._dropped_non_killed: List[str] = []
         self._peer_grid_sightings = 0
         self._chat_member_observations: List[int] = []
+        self._resting_orders: Dict[str, List[Dict[str, Any]]] = {}
+        self._cooldown_probe_verified = False
+        self._npc_spread_bounds: Optional[Tuple[float, float]] = None
         self._phase_counts: Dict[str, int] = {
             "space_grid": 0,
             "economy_market": 0,
@@ -2229,16 +2656,16 @@ class MultiClientStressRunner:
         method: str,
         params: Optional[Dict[str, Any]] = None,
         *,
-        timeout: float = 30.0,
+        timeout: float = DEFAULT_WORKER_RPC_TIMEOUT,
     ) -> Dict[str, Any]:
         assert_no_time_warp_action(method, params)
         with self._lock:
             handle = self._workers.get(worker_id)
         if handle is None:
             raise RuntimeError(f"Worker {worker_id} handle missing")
-        t0 = time.monotonic()
+        t0 = self._clock()
         resp = handle.call(method, params or {}, timeout=timeout)
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        elapsed_ms = max(0.0, (self._clock() - t0) * 1000.0)
         with self._lock:
             self._rpc_latencies_ms.append(elapsed_ms)
         if not isinstance(resp, dict) or not resp.get("ok", False):
@@ -2251,9 +2678,9 @@ class MultiClientStressRunner:
     def _check_non_killed_liveness(self) -> None:
         with self._lock:
             items = list(self._workers.items())
-            churned = set(self._churned_workers)
+            active_churn = set(self._active_churn_workers)
         for wid, handle in items:
-            if wid in churned:
+            if wid in active_churn:
                 continue
             if getattr(handle, "killed_intentionally", False):
                 continue
@@ -2314,11 +2741,41 @@ class MultiClientStressRunner:
                 peer_ships[wid] = fut.result()
 
         # Verify shared-grid fan-out / perform orbit, approach, stop movements.
+        all_peer_ship_ids = {sid for sid in peer_ships.values() if sid > 0}
+
+        def _select_warp_target(nearby_entries: Iterable[Any]) -> Optional[Dict[str, Any]]:
+            candidates: List[Tuple[int, float, Dict[str, Any]]] = []
+            for entry in nearby_entries:
+                if not isinstance(entry, dict):
+                    continue
+                item_id = int(entry.get("item_id") or 0)
+                dist_m = float(entry.get("distance_m") or 0.0)
+                if item_id <= 0 or item_id == JITA_STATION_ID or item_id in all_peer_ship_ids:
+                    continue
+                if dist_m < MIN_WARP_DISTANCE_M:
+                    continue
+                group_id = int(entry.get("group_id") or 0)
+                cat_id = int(entry.get("category_id") or 0)
+                # Prefer stargates (group 10), then celestials/stations/structures (cat 2, 3, 65).
+                prio = 0 if group_id == 10 else (1 if cat_id in (2, 3, 65) else 2)
+                candidates.append((prio, dist_m, entry))
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            return candidates[0][2]
+
         def _maneuver_one(wid: str, idx: int) -> None:
             state_resp = self._call_worker(wid, "get_state", {})
-            state = state_resp.get("state") or state_resp.get("result") or {}
+            state = state_resp.get("result") or state_resp.get("state") or {}
+            space_state = state.get("space") if isinstance(state.get("space"), dict) else {}
             target_peer_ids = [sid for peer_w, sid in peer_ships.items() if peer_w != wid and sid > 0]
-            nearby = state.get("nearby_balls") or state.get("ballpark_item_ids") or []
+            nearby = (
+                space_state.get("nearby_balls")
+                or space_state.get("ballpark_item_ids")
+                or state.get("nearby_balls")
+                or state.get("ballpark_item_ids")
+                or []
+            )
             nearby_ids = {
                 int(entry.get("item_id") if isinstance(entry, dict) else entry)
                 for entry in nearby
@@ -2333,20 +2790,33 @@ class MultiClientStressRunner:
                 if target_peer_ids:
                     action["item_id"] = target_peer_ids[0]
                     action["target"] = str(target_peer_ids[0])
-                action["distance_m"] = 2500
+                action["distance"] = 2500.0
             self._call_worker(wid, "execute_action", {"action": action})
             if idx % 2 == 0:
-                self._call_worker(
-                    wid,
-                    "execute_action",
-                    {
-                        "action": {
-                            "type": "warp_to",
-                            "target": "Jita IV - Moon 4 - Caldari Navy Assembly Plant",
-                            "item_id": JITA_STATION_ID,
-                        }
-                    },
-                )
+                warp_target = _select_warp_target(nearby)
+                if warp_target is not None:
+                    self._call_worker(
+                        wid,
+                        "execute_action",
+                        {
+                            "action": {
+                                "type": "warp_to",
+                                "target": str(warp_target.get("name") or warp_target["item_id"]),
+                                "item_id": int(warp_target["item_id"]),
+                            }
+                        },
+                    )
+                else:
+                    self._call_worker(
+                        wid,
+                        "execute_action",
+                        {
+                            "action": {
+                                "type": "warp_to",
+                                "target": "Perimeter",
+                            }
+                        },
+                    )
             self._call_worker(
                 wid,
                 "execute_action",
@@ -2368,6 +2838,23 @@ class MultiClientStressRunner:
         with self._lock:
             self._phase_counts["space_grid"] += 1
 
+    def _compute_worker_market_prices(self, idx: int, round_idx: int) -> Tuple[float, float, float]:
+        bounds = self._npc_spread_bounds
+        if bounds is not None:
+            npc_bid, npc_ask = bounds
+            spread = npc_ask - npc_bid
+            if spread >= 0.06:
+                sell_p = round_to_4_sig_figs(npc_bid + spread * min(0.85, 0.55 + 0.05 * (idx % 6)))
+                buy_p = round_to_4_sig_figs(npc_bid + spread * min(0.80, 0.25 + 0.12 * (idx % 6)))
+                mod_p = round_to_4_sig_figs(npc_bid + spread * (0.40 + 0.05 * (round_idx % 6)))
+                if npc_bid < sell_p < npc_ask and npc_bid < buy_p < npc_ask and npc_bid < mod_p < npc_ask:
+                    return sell_p, buy_p, mod_p
+        return (
+            round_to_4_sig_figs(12.0 + float(idx % 6)),
+            round_to_4_sig_figs(11.0 + float(idx % 6)),
+            round_to_4_sig_figs(13.0 + float(round_idx % 5)),
+        )
+
     def _run_economy_phase(
         self,
         active_ids: Sequence[str],
@@ -2375,33 +2862,125 @@ class MultiClientStressRunner:
         round_idx: int,
     ) -> None:
         tid = self.cfg.shared_type_id
-        # Competing buy / sell / modify / cancel waves across workers on shared type_id.
+        if self._npc_spread_bounds is None and active_ids:
+            try:
+                book_resp = self._call_worker(
+                    active_ids[0],
+                    "stress_market_order",
+                    {"op": "book", "type_id": tid, "station_id": JITA_STATION_ID},
+                )
+                book = book_resp.get("result") or {}
+                lo_bid = book.get("highest_bid")
+                hi_ask = book.get("lowest_ask")
+                if lo_bid is not None and hi_ask is not None and float(hi_ask) > float(lo_bid):
+                    self._npc_spread_bounds = (float(lo_bid), float(hi_ask))
+            except Exception:
+                pass
+
+        # Competing buy / sell / cooldown-safe modify / cancel waves across workers on shared type_id.
         def _market_worker(idx: int, wid: str) -> None:
+            sell_price, buy_price, mod_price = self._compute_worker_market_prices(idx, round_idx)
+            now_mono = self._clock()
             if idx % 2 == 0:
-                self._call_worker(
+                placed = self._call_worker(
                     wid,
                     "stress_market_order",
-                    {"op": "sell", "type_id": tid, "price": 12.0 + float(idx), "quantity": 10, "station_id": JITA_STATION_ID},
+                    {"op": "sell", "type_id": tid, "price": sell_price, "quantity": 10, "station_id": JITA_STATION_ID},
                 )
+                is_bid = False
             else:
+                placed = self._call_worker(
+                    wid,
+                    "stress_market_order",
+                    {"op": "buy", "type_id": tid, "price": buy_price, "quantity": 5, "station_id": JITA_STATION_ID},
+                )
+                is_bid = True
+            placed_res = placed.get("result") or {}
+            placed_oid = int(placed_res.get("order_id", 0) or 0)
+            if placed_oid > 0 and not placed_res.get("skipped"):
+                with self._lock:
+                    self._resting_orders.setdefault(wid, []).append(
+                        {
+                            "order_id": placed_oid,
+                            "type_id": tid,
+                            "bid": is_bid,
+                            "created_mono": now_mono,
+                            "last_modified_mono": now_mono,
+                        }
+                    )
+
+            # Respect server's 300s OrderModificationCooldown: only modify orders aged >= 300s,
+            # and verify an expected OrderModificationCooldown probe once without failing the soak.
+            aged_order: Optional[Dict[str, Any]] = None
+            fresh_probe_oid = 0
+            cancel_oid = 0
+            with self._lock:
+                worker_orders = self._resting_orders.get(wid, [])
+                for o in worker_orders:
+                    if (now_mono - float(o["last_modified_mono"])) >= self._order_modify_cooldown_sec:
+                        aged_order = o
+                        break
+                if aged_order is None and not self._cooldown_probe_verified and worker_orders:
+                    fresh_probe_oid = int(worker_orders[0]["order_id"])
+                    self._cooldown_probe_verified = True
+                if len(worker_orders) > 1:
+                    # Keep the oldest resting order open so it ages past 300s; cancel excess newest order.
+                    for cand in reversed(worker_orders):
+                        if aged_order is None or cand["order_id"] != aged_order["order_id"]:
+                            cancel_oid = int(cand["order_id"])
+                            break
+
+            if aged_order is not None:
+                mod_resp = self._call_worker(
+                    wid,
+                    "stress_market_order",
+                    {
+                        "op": "modify",
+                        "order_id": int(aged_order["order_id"]),
+                        "type_id": tid,
+                        "price": mod_price,
+                        "station_id": JITA_STATION_ID,
+                    },
+                )
+                mod_res = mod_resp.get("result") or {}
+                with self._lock:
+                    if mod_res.get("skipped"):
+                        self._resting_orders[wid] = [
+                            o for o in self._resting_orders.get(wid, []) if o["order_id"] != aged_order["order_id"]
+                        ]
+                    else:
+                        aged_order["last_modified_mono"] = self._clock()
+            elif fresh_probe_oid > 0:
                 self._call_worker(
                     wid,
                     "stress_market_order",
-                    {"op": "buy", "type_id": tid, "price": 15.0 + float(idx), "quantity": 5, "station_id": JITA_STATION_ID},
+                    {
+                        "op": "modify",
+                        "order_id": fresh_probe_oid,
+                        "type_id": tid,
+                        "price": mod_price,
+                        "station_id": JITA_STATION_ID,
+                        "expect_cooldown": True,
+                    },
                 )
-            self._call_worker(
-                wid,
-                "stress_market_order",
-                {"op": "modify", "type_id": tid, "price": 14.0 + float(round_idx % 5), "station_id": JITA_STATION_ID},
-            )
-            self._call_worker(wid, "stress_market_order", {"op": "cancel", "type_id": tid})
+
+            if cancel_oid > 0:
+                self._call_worker(
+                    wid,
+                    "stress_market_order",
+                    {"op": "cancel", "order_id": cancel_oid, "type_id": tid},
+                )
+                with self._lock:
+                    self._resting_orders[wid] = [
+                        o for o in self._resting_orders.get(wid, []) if o["order_id"] != cancel_oid
+                    ]
 
         with ThreadPoolExecutor(max_workers=len(active_ids)) as pool:
             futs = [pool.submit(_market_worker, idx, wid) for idx, wid in enumerate(active_ids)]
             for fut in as_completed(futs):
                 fut.result()
 
-        # Concurrent wallet GiveCash rotation + station item trade pair.
+        # Concurrent wallet GiveCash rotation + partial-stack station item trade pair.
         if len(active_ids) >= 2:
             def _transfer_pair(idx: int) -> None:
                 src_wid = active_ids[idx]
@@ -2434,6 +3013,7 @@ class MultiClientStressRunner:
                         "role": "initiate",
                         "partner_char_id": partner_cid,
                         "type_id": tid,
+                        "quantity": 10,
                         "offer_isk": 1000.0,
                         "station_id": JITA_STATION_ID,
                     },
@@ -2586,6 +3166,23 @@ class MultiClientStressRunner:
         with self._lock:
             self._phase_counts["mass_transitions"] += 1
 
+    def _record_churn_log_watermarks(self, spec: WorkerSpec) -> None:
+        wdir = spec.logs_dir
+        if not wdir.exists():
+            return
+        marks: Dict[str, int] = {}
+        for lfile in sorted(
+            p for p in wdir.rglob("*") if p.is_file() and p.suffix.lower() in (".log", ".txt")
+        ):
+            try:
+                marks[str(lfile.resolve())] = len(
+                    lfile.read_text(encoding="utf-8", errors="replace").splitlines()
+                )
+            except OSError:
+                continue
+        with self._lock:
+            self._churn_drop_line_watermarks[spec.worker_id] = marks
+
     def _run_churn_disconnect_and_reconnect(
         self,
         target_spec: WorkerSpec,
@@ -2594,35 +3191,53 @@ class MultiClientStressRunner:
         wid = target_spec.worker_id
         with self._lock:
             self._churned_workers.add(wid)
+            self._active_churn_workers.add(wid)
             old_handle = self._workers.get(wid)
 
-        t_kill = time.monotonic()
-        if old_handle is not None:
-            old_handle.kill_abrupt()
+        t_kill = self._clock()
+        try:
+            if old_handle is not None:
+                old_handle.kill_abrupt()
 
-        # Re-mint SSO token and bring worker cleanly back online while siblings keep running.
-        fresh_sso = self._token_minter(ports.esi_port, target_spec.username, target_spec.password_token)
-        new_handle = self._client_starter(
-            target_spec,
-            ports=ports,
-            sso_token=fresh_sso,
-            silent=self.cfg.silent,
-            client_wait_sec=self.cfg.client_wait_sec,
-        )
-        with self._lock:
-            self._workers[wid] = new_handle
+            # Re-mint SSO token and bring worker cleanly back online while siblings keep running.
+            fresh_sso = self._token_minter(ports.esi_port, target_spec.username, target_spec.password_token)
+            new_handle = self._client_starter(
+                target_spec,
+                ports=ports,
+                sso_token=fresh_sso,
+                silent=self.cfg.silent,
+                client_wait_sec=self.cfg.client_wait_sec,
+            )
+            with self._lock:
+                self._workers[wid] = new_handle
 
-        self._call_worker(wid, "bootstrap_session", {"user": target_spec.username})
-        info = self._call_worker(wid, "stress_session_info", {}).get("result") or {}
-        if int(info.get("char_id", 0) or 0) > 0:
-            target_spec.character_id = int(info["char_id"])
+            boot_resp = self._call_worker(
+                wid,
+                "bootstrap_session",
+                {"user": target_spec.username, "defer_char_select": False},
+                timeout=self.cfg.client_wait_sec,
+            )
+            boot_res = boot_resp.get("result") or {}
+            info = self._call_worker(wid, "stress_session_info", {}).get("result") or {}
+            cid = int(info.get("char_id") or boot_res.get("char_id") or 0)
+            if cid <= 0:
+                raise RuntimeError(
+                    f"{wid} failed character selection on churn reconnect (resolved char_id={cid})"
+                )
+            target_spec.character_id = cid
+            self._record_churn_log_watermarks(target_spec)
+        finally:
+            # Always clear active churn exemption once reconnect finishes or aborts so
+            # subsequent unexpected drops of this worker are never hidden.
+            with self._lock:
+                self._active_churn_workers.discard(wid)
 
         with self._lock:
             self._phase_counts["churn_reconnect"] += 1
             self._churn_events.append(
                 {
                     "worker_id": wid,
-                    "reconnect_elapsed_sec": round(time.monotonic() - t_kill, 3),
+                    "reconnect_elapsed_sec": round(max(0.0, self._clock() - t_kill), 3),
                     "recovered_char_id": target_spec.character_id,
                     "timestamp": utc_now_iso(),
                 }
@@ -2747,24 +3362,32 @@ class MultiClientStressRunner:
                     with self._lock:
                         self._workers[wid] = handle
 
-            # Pre-soak login bootstrap & starter hangar market liquidity seeding BEFORE pre_snapshot.
+            # Pre-soak login bootstrap (defer_char_select=False) & dedicated GM item seeding BEFORE pre_snapshot.
             for spec in specs:
-                self._call_worker(spec.worker_id, "bootstrap_session", {"user": spec.username})
-                info = self._call_worker(spec.worker_id, "stress_session_info", {}).get("result") or {}
-                cid = int(info.get("char_id", 0) or 0)
-                if cid > 0:
-                    spec.character_id = cid
-                self._call_worker(
+                boot_resp = self._call_worker(
                     spec.worker_id,
-                    "stress_setup_items",
-                    {
-                        "type_id": self.cfg.shared_type_id,
-                        "quantity": self.cfg.starter_item_qty,
-                        "station_id": JITA_STATION_ID,
-                    },
+                    "bootstrap_session",
+                    {"user": spec.username, "defer_char_select": False},
+                    timeout=self.cfg.client_wait_sec,
+                )
+                boot_res = boot_resp.get("result") or {}
+                info = self._call_worker(spec.worker_id, "stress_session_info", {}).get("result") or {}
+                cid = int(info.get("char_id") or boot_res.get("char_id") or 0)
+                if cid <= 0:
+                    raise RuntimeError(
+                        f"{spec.worker_id} failed character selection after bootstrap_session (resolved char_id={cid})"
+                    )
+                spec.character_id = cid
+
+            if self.cfg.starter_item_qty > 0:
+                self._item_seeder(
+                    ports,
+                    specs,
+                    type_id=self.cfg.shared_type_id,
+                    quantity=self.cfg.starter_item_qty,
                 )
 
-            # Capture baseline snapshots (RPC + SQLite journal watermark).
+            # Capture baseline snapshots (RPC + SQLite journal/transaction watermarks).
             pre_worker_snaps: Dict[str, Dict[str, Any]] = {}
             for spec in specs:
                 snap_res = self._call_worker(
@@ -2793,10 +3416,10 @@ class MultiClientStressRunner:
                 while not stop_sampler.is_set():
                     try:
                         ops = server.fetch_ops(timeout=2.0)
-                        if isinstance(ops, dict):
-                            all_ops_snapshots.append(ops)
                         sample = self._sample_telemetry(server)
                         with self._lock:
+                            if isinstance(ops, dict):
+                                all_ops_snapshots.append(ops)
                             self._telemetry_samples.append(sample)
                         self._check_non_killed_liveness()
                     except Exception:
@@ -2807,31 +3430,31 @@ class MultiClientStressRunner:
             sampler_thread.start()
 
             # Soak workload loop (zero _advance_clock).
-            soak_deadline = time.monotonic() + self.cfg.duration_sec
+            soak_deadline = self._clock() + self.cfg.duration_sec
             next_churn_at = (
-                time.monotonic() + self.cfg.churn_interval_sec
+                self._clock() + self.cfg.churn_interval_sec
                 if self.cfg.churn_interval_sec > 0.0
                 else float("inf")
             )
             round_idx = 0
             churn_cursor = 0
-            while time.monotonic() < soak_deadline:
+            while self._clock() < soak_deadline:
                 round_idx += 1
                 active_ids = [s.worker_id for s in specs]
                 self._run_space_grid_phase(active_ids, specs_by_id)
                 self._check_non_killed_liveness()
-                if time.monotonic() >= soak_deadline and round_idx >= 1:
+                if self._clock() >= soak_deadline and round_idx >= 1:
                     break
 
                 self._run_economy_phase(active_ids, specs_by_id, round_idx)
                 self._run_comms_fleet_mail_phase(active_ids, specs_by_id, round_idx)
                 self._run_mass_transitions_phase(active_ids)
 
-                if time.monotonic() >= next_churn_at and len(specs) >= 2:
+                if self._clock() >= next_churn_at and len(specs) >= 2:
                     churn_spec = specs[churn_cursor % len(specs)]
                     churn_cursor += 1
                     self._run_churn_disconnect_and_reconnect(churn_spec, ports)
-                    next_churn_at = time.monotonic() + self.cfg.churn_interval_sec
+                    next_churn_at = self._clock() + self.cfg.churn_interval_sec
 
                 self._check_non_killed_liveness()
 
@@ -2843,9 +3466,11 @@ class MultiClientStressRunner:
 
             # Final ops + post-soak client snapshots + guard hits.
             final_ops = server.fetch_ops(timeout=2.0)
-            if isinstance(final_ops, dict):
-                all_ops_snapshots.append(final_ops)
-            self._telemetry_samples.append(self._sample_telemetry(server))
+            final_sample = self._sample_telemetry(server)
+            with self._lock:
+                if isinstance(final_ops, dict):
+                    all_ops_snapshots.append(final_ops)
+                self._telemetry_samples.append(final_sample)
 
             post_worker_snaps: Dict[str, Dict[str, Any]] = {}
             for spec in specs:
@@ -2900,11 +3525,13 @@ class MultiClientStressRunner:
         if world_db_path.exists() and len(char_ids) == len(specs):
             try:
                 since_seq = int((pre_sqlite_snapshot or {}).get("max_journal_seq_idx", 0))
+                since_tx_id = int((pre_sqlite_snapshot or {}).get("max_market_tx_id", 0))
                 post_sqlite_snapshot = read_sqlite_conservation_snapshot(
                     world_db_path,
                     char_ids,
                     [self.cfg.shared_type_id],
                     since_seq_idx=since_seq,
+                    since_market_tx_id=since_tx_id,
                 )
             except sqlite3.Error:
                 post_sqlite_snapshot = None
@@ -2941,6 +3568,7 @@ class MultiClientStressRunner:
             worker_log_dirs,
             lifecycle_dir=lifecycle_dir,
             churned_workers=self._churned_workers,
+            churn_drop_line_watermarks=self._churn_drop_line_watermarks,
         )
 
         resource_res = evaluate_resource_stability(
@@ -3066,7 +3694,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Prefix for isolated per-worker /settingsprofile=<prefix>_w<n> profiles",
     )
     parser.add_argument("--shared-type-id", type=int, default=DEFAULT_SHARED_TYPE_ID)
-    parser.add_argument("--starter-isk", type=float, default=DEFAULT_STARTER_BALANCE_ISK)
+    parser.add_argument("--starter-isk", type=int, default=DEFAULT_STARTER_BALANCE_ISK)
     parser.add_argument("--starter-item-qty", type=int, default=DEFAULT_STARTER_ITEM_QTY)
     parser.add_argument(
         "--churn-interval",
@@ -3118,8 +3746,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> StressRunConfig:
         parser.error(f"--churn-interval must be >= 0, got {ns.churn_interval}")
     if ns.shared_type_id <= 0:
         parser.error(f"--shared-type-id must be positive, got {ns.shared_type_id}")
-    if ns.starter_isk <= 0.0 or not math.isfinite(ns.starter_isk):
-        parser.error(f"--starter-isk must be positive finite, got {ns.starter_isk}")
+    try:
+        starter_isk_whole = validate_whole_isk_amount(ns.starter_isk, "--starter-isk")
+    except ValueError as exc:
+        parser.error(str(exc))
     if ns.max_rss_mb <= 0.0 or ns.max_rss_growth_mb < 0.0:
         parser.error("RSS limits must be positive/non-negative")
 
@@ -3133,7 +3763,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> StressRunConfig:
         client_app=Path(ns.client_app) if ns.client_app is not None else None,
         settings_profile_prefix=str(ns.settings_profile_prefix),
         shared_type_id=int(ns.shared_type_id),
-        starter_isk=float(ns.starter_isk),
+        starter_isk=starter_isk_whole,
         starter_item_qty=int(ns.starter_item_qty),
         churn_interval_sec=float(ns.churn_interval),
         poll_interval_sec=float(ns.poll_interval),
