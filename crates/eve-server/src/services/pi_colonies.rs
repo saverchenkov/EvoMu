@@ -2215,9 +2215,6 @@ fn apply_move_extractor_head(
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "pi_colonies_tests.rs"]
-mod pi_colonies_tests;
 
 #[cfg(test)]
 #[path = "pi_colonies_edges_tests.rs"]

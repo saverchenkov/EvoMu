@@ -2,16 +2,198 @@
 
 #![forbid(unsafe_code)]
 
-use super::structure_lifecycle_rpc_tests::{
-    clone_type_with, make_session, seed_astrahus_type, seed_char_corp_ship, seed_structure,
-    test_ctx,
+use eve_db::{
+    corp_roles, CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents,
+    UpwellStructureRecord,
 };
-use super::*;
-use crate::services::station_structure::structure_upwell_ops::load_ext_state;
-use eve_db::{corp_roles, InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
+use eve_machonet::SessionState;
 use eve_proto::PyRep;
+use eve_sde::{InvType, SdeRegistry};
+use eve_server::router::ServerContext;
+use eve_server::services::station_structure::structure_lifecycle as life;
+use eve_server::services::station_structure::structure_lifecycle_rpc::*;
+use eve_server::services::station_structure::structure_upwell_ops::load_ext_state;
 use glam::DVec3;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
+
+static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+
+fn test_ctx() -> ServerContext {
+    if let Some(sde) = SHARED_SDE.get() {
+        ServerContext::with_sde_and_repository(
+            Arc::clone(sde),
+            Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+    } else {
+        let ctx = ServerContext::new();
+        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
+        ctx
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clone_type_with(
+    sde: &mut Arc<SdeRegistry>,
+    base_tid: u32,
+    new_tid: u32,
+    group_id: u32,
+    category_id: u32,
+    volume: f64,
+    capacity: f64,
+    attrs: &[(u16, f64)],
+) {
+    let reg = Arc::make_mut(sde);
+    let mut rec: InvType = reg.types.values().next().cloned().expect("base sde type");
+    if let Some(b) = reg.types.get(&base_tid) {
+        rec = b.clone();
+    }
+    rec.type_id = new_tid;
+    rec.group_id = group_id;
+    rec.category_id = category_id;
+    rec.name = format!("StructRpc_{new_tid}");
+    rec.volume = volume;
+    rec.capacity = capacity;
+    rec.radius = 5_000.0;
+    rec.mass = 1.0e11;
+    rec.default_attributes.clear();
+    for &(k, v) in attrs {
+        rec.default_attributes.insert(k, v);
+    }
+    reg.types.insert(new_tid, rec);
+}
+
+fn seed_astrahus_type(ctx: &mut ServerContext, tid: u32, disallow_highsec: bool) {
+    let mut attrs = vec![
+        (life::ATTR_RIG_SIZE, 2.0),
+        (life::ATTR_SHIELD_CAPACITY, 500_000.0),
+        (life::ATTR_ARMOR_HP, 500_000.0),
+        (life::ATTR_HP, 500_000.0),
+        (life::ATTR_HI_SLOTS, 4.0),
+        (life::ATTR_MED_SLOTS, 4.0),
+        (life::ATTR_LOW_SLOTS, 4.0),
+        (life::ATTR_RIG_SLOTS, 3.0),
+        (life::ATTR_SERVICE_SLOTS, 3.0),
+        (life::ATTR_SHIELD_DAMAGE_LIMIT, 5_000.0),
+        (life::ATTR_ARMOR_DAMAGE_LIMIT, 5_000.0),
+        (life::ATTR_STRUCTURE_DAMAGE_LIMIT, 5_000.0),
+    ];
+    if disallow_highsec {
+        attrs.push((life::ATTR_DISALLOW_IN_HIGHSEC, 1.0));
+    }
+    clone_type_with(
+        &mut ctx.sde,
+        35832,
+        tid,
+        1657,
+        life::CATEGORY_STRUCTURE,
+        80_000.0,
+        0.0,
+        &attrs,
+    );
+}
+
+fn make_session(char_id: i64, corp_id: i64, sys_id: u32, ship_id: Option<i64>, role: u64) -> SessionState {
+    let mut s = SessionState::new(710);
+    s.user_id = Some(char_id as u64);
+    s.character_id = Some(char_id);
+    s.corporation_id = Some(corp_id);
+    s.solar_system_id = Some(sys_id);
+    s.ship_id = ship_id;
+    s.corp_role = role;
+    s
+}
+
+fn seed_char_corp_ship(
+    ctx: &ServerContext,
+    char_id: i64,
+    corp_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+    is_ceo: bool,
+) {
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = {
+            let mut __corp = CorporationRecord::default();
+            __corp.corporation_id = corp_id;
+            __corp.name = format!("Corp {corp_id}");
+            __corp.ticker = "TST".into();
+            __corp.ceo_id = if is_ceo { char_id } else { char_id + 999 };
+            __corp.hq_station_id = Some(60003760);
+            __corp.tax_rate = 0.05;
+            __corp.members = HashSet::from([char_id]);
+            __corp.set_division_balance(1, IskCents(10_000_000));
+            __corp
+        };
+        if !is_ceo {
+            corp.member_roles
+                .insert(char_id, eve_db::corp_roles::ROLE_STATION_MANAGER);
+        }
+        snap.corporations.insert(corp_id, corp);
+        let mut ch = snap.characters.values().next().cloned().expect("demo char");
+        ch.character_id = char_id;
+        ch.name = format!("Pilot {char_id}");
+        ch.corporation_id = corp_id;
+        ch.alliance_id = None;
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.active_ship_id = ship_id;
+        ch.home_station_id = 60003760;
+        ch.balance = IskCents(10_000_000);
+        snap.characters.insert(char_id, ch);
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 670,
+                owner_id: char_id,
+                location_id: sys_id as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+}
+
+fn seed_structure(
+    ctx: &ServerContext,
+    structure_id: i64,
+    type_id: u32,
+    corp_id: i64,
+    sys_id: u32,
+    state: &str,
+    fuel_blocks: u32,
+) {
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            structure_id,
+            UpwellStructureRecord {
+                structure_id,
+                type_id,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: format!("Citadel {structure_id}"),
+                position: [2_000_000_000.0, 0.0, 0.0],
+                state: state.to_string(),
+                quantum_core_installed: true,
+                fuel_blocks,
+                shield_hp: 500_000.0,
+                armor_hp: 500_000.0,
+                hull_hp: 500_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+    });
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anchor_errors_pochven_flex_ansiblex_and_coordinate_forms() {
@@ -240,7 +422,7 @@ async fn anchor_errors_pochven_flex_ansiblex_and_coordinate_forms() {
         let mut ext = load_ext_state(snap);
         ext.profiles_by_id.insert(
             901,
-            crate::services::station_structure::structure_upwell_ops::StructureAccessProfile {
+            eve_server::services::station_structure::structure_upwell_ops::StructureAccessProfile {
                 profile_id: 901,
                 owner_corp_id: corp_id,
                 name: "Corp Default".into(),
@@ -248,7 +430,7 @@ async fn anchor_errors_pochven_flex_ansiblex_and_coordinate_forms() {
                 ..Default::default()
             },
         );
-        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+        eve_server::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
     });
     assert_eq!(
         handle_anchor(
@@ -408,7 +590,7 @@ async fn attack_precheck_special_types_damage_and_ball_sync_edges() {
     seed_structure(
         &ctx,
         sky_id,
-        crate::services::sov_services::TYPE_ORBITAL_SKYHOOK,
+        eve_server::services::sov_services::TYPE_ORBITAL_SKYHOOK,
         def_corp,
         lowsec_sys,
         "ArmorReinforced",

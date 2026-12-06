@@ -1,9 +1,6 @@
-use super::*;
-use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
-
-#[cfg(test)]
-#[path = "wormhole_pve_seeding_extra_unit_tests.rs"]
-mod wormhole_pve_seeding_extra_unit_tests;
+use eve_server::services::wormhole_pve_seeding::*;
+use glam::DVec3;
+use crate::service_test_fixtures::make_fighter_ctx_and_session;
 
 #[tokio::test]
 async fn test_wormhole_pve_seeding_sentries_loot_and_special_systems() {

@@ -1,9 +1,9 @@
 //! Extra branch-coverage and mutation-killing unit tests for `pve_dungeon_cache`.
 
-use crate::services::pve_dungeon_cache::*;
-use crate::router::ServerContext;
-use crate::services::pve_exploration::{PveSiteInstance, with_pve_exploration_reg};
-use crate::services::pve_special_sites_abyssal::{
+use eve_server::services::pve_dungeon_cache::*;
+use eve_server::router::ServerContext;
+use eve_server::services::pve_exploration::{PveSiteInstance, with_pve_exploration_reg};
+use eve_server::services::pve_special_sites_abyssal::{
     with_abyssal_state, AbyssalPocketSession, AbyssalRoomRecord, AbyssalWeatherKind,
 };
 use eve_db::clock::VirtualServerClock;
@@ -498,7 +498,7 @@ async fn bulwark_fw_instances_range_bfs_and_signature_filtering() {
     assert!(matches!(range_1, PyRep::Dict(ref e) if e.len() >= 2));
 
     with_pve_exploration_reg(&ctx, |reg| {
-        let now_reg = crate::services::pve_exploration::now_sec(reg);
+        let now_reg = eve_server::services::pve_exploration::now_sec(reg);
         reg.sites_by_system.entry(sys_a).or_default().push(PveSiteInstance {
             site_id: "EXP-SITE-1".into(),
             dungeon_id: 999_111,

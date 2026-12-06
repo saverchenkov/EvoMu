@@ -1,6 +1,8 @@
-use super::*;
-use crate::router::ServerContext;
-use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord, WorldRepository};
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use eve_server::services::industry_pi::pi_colonies::*;
+use eve_server::router::ServerContext;
+use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, PlanetaryColonyRecord, TrainedSkillRecord, WorldRepository};
 use eve_sde::{PlanetSchematicInfo, PlanetSchematicTypeEntry, SdeRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -264,9 +266,9 @@ fn test_pi_colonies_user_update_network_queries_and_abandon() {
 
 #[test]
 fn install_program_depletes_prior_program_heads_instead_of_new_heads() {
-    use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
-    use crate::services::industry_pi::load_planet_depletion;
-    use crate::services::industry_pi::pi_helpers::load_pi_network;
+    use crate::service_test_fixtures::{auth_session, test_ctx};
+    use eve_server::services::industry_pi::load_planet_depletion;
+    use eve_server::services::industry_pi::pi_helpers::load_pi_network;
 
     let clock = std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_776_000_000));
     let ctx = test_ctx();
@@ -417,7 +419,7 @@ fn install_program_depletes_prior_program_heads_instead_of_new_heads() {
 
 #[test]
 fn rejects_non_finite_and_out_of_bounds_extractor_head_coords_without_corrupting_colony() {
-    use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+    use crate::service_test_fixtures::{auth_session, test_ctx};
 
     let ctx = test_ctx();
     let (char_id, ship_id, planet_id, sys_id) =
@@ -678,12 +680,10 @@ fn rejects_non_finite_and_out_of_bounds_extractor_head_coords_without_corrupting
 fn user_update_network_rejects_ambiguous_cmd10_duplicate_heads_and_enforces_geodesic_range() {
     let ctx = make_ctx();
     let (char_id, planet_id, sys_id) = (90_000_001_i64, 40_009_080_i64, 30_000_142_u32);
-    let mut sess = SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        solar_system_id: Some(sys_id),
-        ..Default::default()
-    };
+    let mut sess = SessionState::default();
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(sys_id);
     let kw = HashMap::new();
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -838,12 +838,10 @@ fn extractor_head_mutations_reject_non_ecu_and_settle_before_head_change() {
     let ctx = make_ctx();
     ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
     let (char_id, planet_id, sys_id) = (90_000_001_i64, 40_009_080_i64, 30_000_142_u32);
-    let mut sess = SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        solar_system_id: Some(sys_id),
-        ..Default::default()
-    };
+    let mut sess = SessionState::default();
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(sys_id);
     let kw = HashMap::new();
 
     ctx.db.with_mut_snapshot(|snap| {

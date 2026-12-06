@@ -1,10 +1,88 @@
 //! Semantic unit tests split from `pve_incursion_sites_tests`.
 
-use super::*;
-use crate::services::pve_special_sites::with_pve_special_reg;
+use eve_db::clock::VirtualServerClock;
+use eve_db::{CharacterRecord, IskCents, NeuralAttributes, WorldRepository};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
+use eve_sde::{SdeRegistry, SolarSystemId};
+use eve_server::router::ServerContext;
+use eve_server::services::pve_incursion_sites::*;
+use eve_server::services::pve_special_sites::with_pve_special_reg;
+use glam::DVec3;
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+fn shared_sde() -> Arc<SdeRegistry> {
+    static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+    SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed()))
+        .clone()
+}
+
+fn build_test_ctx() -> Arc<ServerContext> {
+    let db = Arc::new(WorldRepository::new_empty());
+    db.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db))
+}
+
+fn insert_in_space_pilot(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    fleet_id: Option<i64>,
+    pos: DVec3,
+    sec_status: f64,
+) -> i64 {
+    let sys_rec = ctx.sde.solar_systems.get(&sys_id).unwrap();
+    let ship_id = 500_000 + char_id;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            CharacterRecord {
+                activity_status: None,
+                character_id: char_id,
+                user_id: char_id as u64,
+                name: format!("Pilot-{char_id}"),
+                corporation_id: 1_000_006,
+                alliance_id: None,
+                war_faction_id: None,
+                station_id: None,
+                structure_id: None,
+                solar_system_id: sys_id,
+                constellation_id: sys_rec.constellation_id,
+                region_id: sys_rec.region_id,
+                active_ship_id: ship_id,
+                balance: IskCents::from_isk(1_000_000),
+                plex_balance: 0,
+                loyalty_points: HashMap::new(),
+                standings: HashMap::new(),
+                security_status: sec_status,
+                clone_grade: 2,
+                home_station_id: 60_003_760,
+                race_id: 1,
+                bloodline_id: 1,
+                ancestry_id: 11,
+                school_id: 17,
+                neural: NeuralAttributes::default(),
+                skill_points: 10_000_000.0,
+                free_skill_points: 0.0,
+                last_clone_jump_unix: 0,
+                jump_fatigue_minutes: 0.0,
+                jump_cooldown_until_unix: 0,
+                jump_fatigue_until_unix: 0,
+                description: String::new(),
+                title: String::new(),
+                gender: 0,
+                create_date_unix: 1_700_000_000,
+                fleet_id,
+                autopilot_waypoints: Vec::new(),
+                version: 1,
+                system_epoch: 1,
+            },
+        );
+        snap.item_positions.insert(ship_id, [pos.x, pos.y, pos.z]);
+    });
+    ship_id
+}
 
 #[tokio::test]
 async fn test_incursion_rpc_handlers() {

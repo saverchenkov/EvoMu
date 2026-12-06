@@ -1640,5 +1640,3 @@ pub(crate) use super::structure_ansiblex_navigation::*;
 pub(crate) use crate::services::station_structure_handlers::{handle_get_structure_info, handle_get_structures};
 #[cfg(test)] #[path = "structure_lifecycle_rpc_tests.rs"]
 mod structure_lifecycle_rpc_tests;
-#[cfg(test)] #[path = "structure_lifecycle_rpc_edges2_tests.rs"]
-mod structure_lifecycle_rpc_edges2_tests;

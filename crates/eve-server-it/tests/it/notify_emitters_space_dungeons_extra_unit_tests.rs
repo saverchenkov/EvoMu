@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::router::ServerContext;
-use crate::services::notify_emitters_space_dungeons::*;
+use eve_server::router::ServerContext;
+use eve_server::services::notify_emitters_space_dungeons::*;
 use eve_db::clock::VirtualServerClock;
 use eve_db::{FleetRecord, InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_dogma::{DogmaItemState, ProjectedEwarEffect};
