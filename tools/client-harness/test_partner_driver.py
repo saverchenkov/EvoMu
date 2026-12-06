@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import struct
 import sys
@@ -43,7 +45,7 @@ class _FakeWorldRouter(object):
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.sessions: Dict_or_Any = {}  # session_id -> session dict
+        self.sessions: dict = {}  # session_id -> session dict
         self.char_to_session: dict = {}
         self.next_id = 500000
         self.accounts = {
@@ -981,7 +983,7 @@ class PartnerDriverUnitAndWireTests(unittest.TestCase):
         # Verify run_journeys embeds partner account in evomu_harness.toml (normal player by default).
         rj = _load_run_journeys()
         tmp = tempfile.mkdtemp(prefix="evomu_1203_cfg_")
-        self.addCleanup(lambda: os.system("rm -rf %s" % tmp))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
         journeys_file = os.path.join(tmp, "j.json")
         with open(journeys_file, "w") as jf:
             json.dump({"journeys": [{"id": "launch_login", "title": "Launch"}]}, jf)
@@ -996,18 +998,82 @@ class PartnerDriverUnitAndWireTests(unittest.TestCase):
         self.assertIn('username = "other"', cfg_txt)
         self.assertNotIn("[[admin_accounts]]", cfg_txt)
 
-        # Explicit --gm-partner writes [[admin_accounts]] instead of second [[player_accounts]]
+        # Explicit --gm-partner must first seed fresh SQLite WITHOUT [[admin_accounts]] so
+        # `seed_demo` is NEVER suppressed, stop cleanly, then rewrite TOML with [[admin_accounts]].
         tmp_gm = tempfile.mkdtemp(prefix="evomu_1203_gm_")
-        self.addCleanup(lambda: os.system("rm -rf %s" % tmp_gm))
+        self.addCleanup(lambda: shutil.rmtree(tmp_gm, ignore_errors=True))
+        observed_tomls = []
+
+        class _SeedProc(object):
+            pid = 424242
+
+            def poll(self):
+                return None
+
+        def _capture_spawn(**kwargs):
+            with open(kwargs["cfg_path"], "r") as f:
+                observed_tomls.append(f.read())
+            if len(observed_tomls) == 1:
+                return _SeedProc()
+            raise RuntimeError("stop-after-live-cfg")
+
         with mock.patch.object(rj, "find_server_binary", return_value="/fake/eve-server"), \
-             mock.patch.object(rj, "spawn_eve_server", side_effect=RuntimeError("stop-after-cfg")):
+             mock.patch.object(rj, "spawn_eve_server", side_effect=_capture_spawn), \
+             mock.patch.object(rj, "stop_eve_server", return_value=0) as stop_mock:
             with self.assertRaises(RuntimeError):
                 rj.main(["--out", tmp_gm, "--journeys", journeys_file, "--skip-real-client", "--gm-partner"])
-        with open(os.path.join(tmp_gm, "evomu_harness.toml"), "r") as cf:
-            gm_cfg_txt = cf.read()
-        self.assertEqual(gm_cfg_txt.count("[[player_accounts]]"), 1)
-        self.assertEqual(gm_cfg_txt.count("[[admin_accounts]]"), 1)
-        self.assertIn('username = "partner_gm"', gm_cfg_txt)
+        self.assertEqual(len(observed_tomls), 2)
+        self.assertEqual(stop_mock.call_count, 1)
+        # Pass 1 (fresh DB seed): seed_demo=true and zero [[admin_accounts]]
+        self.assertIn("seed_demo = true", observed_tomls[0])
+        self.assertNotIn("[[admin_accounts]]", observed_tomls[0])
+        self.assertIn('username = "demo"', observed_tomls[0])
+        # Pass 2 (live run): retains seed_demo=true and appends [[admin_accounts]] for partner_gm
+        self.assertIn("seed_demo = true", observed_tomls[1])
+        self.assertEqual(observed_tomls[1].count("[[player_accounts]]"), 1)
+        self.assertEqual(observed_tomls[1].count("[[admin_accounts]]"), 1)
+        self.assertIn('username = "partner_gm"', observed_tomls[1])
+        self.assertIn("character_id = 90000004", observed_tomls[1])
+
+        # Seed-init non-zero exit must fail closed before live spawn.
+        tmp_gm_fail = tempfile.mkdtemp(prefix="evomu_1203_gm_fail_")
+        self.addCleanup(lambda: shutil.rmtree(tmp_gm_fail, ignore_errors=True))
+        with mock.patch.object(rj, "find_server_binary", return_value="/fake/eve-server"), \
+             mock.patch.object(rj, "spawn_eve_server", return_value=_SeedProc()) as sp_fail, \
+             mock.patch.object(rj, "stop_eve_server", return_value=2):
+            with self.assertRaises(RuntimeError) as seed_err:
+                rj.main(["--out", tmp_gm_fail, "--journeys", journeys_file, "--skip-real-client", "--gm-partner"])
+        self.assertIn("Seed-init eve-server exited", str(seed_err.exception))
+        self.assertEqual(sp_fail.call_count, 1)
+
+        # Parallel worker spawning forwards --gm-partner only when enabled.
+        worker_spec = {
+            "worker_id": "worker_1",
+            "out_dir": os.path.join(tmp_gm, "w1"),
+            "stage_root": os.path.join(tmp_gm, "stage"),
+            "settings_profile": "evomu_w1",
+            "ports": {k: 27000 + i for i, k in enumerate(rj.WORKER_PORT_KEYS)},
+            "journey_ids": ["launch_login"],
+        }
+        base_args = types.SimpleNamespace(
+            journeys=journeys_file,
+            host="127.0.0.1",
+            client_app=rj.DEFAULT_CLIENT_APP,
+            client_login="demo:demo-secret",
+            auto_select_character=90000001,
+            client_wait=60.0,
+            server_bin="",
+            gm_partner=False,
+            launch_real_client=False,
+            skip_real_client=True,
+            bridge_harness_test=False,
+            silent=False,
+        )
+        cmd_no_gm, _ = rj.build_worker_command_and_env(base_args, worker_spec)
+        self.assertNotIn("--gm-partner", cmd_no_gm)
+        base_args.gm_partner = True
+        cmd_gm, _ = rj.build_worker_command_and_env(base_args, worker_spec)
+        self.assertIn("--gm-partner", cmd_gm)
 
     def test_hollow_checks_eliminated_and_fail_closed_in_partner_and_ipc(self):
         sm1, _ = self._connect_client1()
@@ -1061,12 +1127,16 @@ class PartnerDriverUnitAndWireTests(unittest.TestCase):
         read_ok = partner.mail_read(mail_id, expected_substring="Secret Body", expected_sender_id=90000001)
         self.assertTrue(read_ok["ok"], read_ok)
         self.assertEqual(read_ok["body"], "Secret Body")
+        self.assertEqual(read_ok["body_text"], "Secret Body")
+        # server_reply must preserve raw mailMgr.GetBody payload (hex-encoded zlib bytes), not decompressed text
+        self.assertIsInstance(read_ok["server_reply"], dict)
+        self.assertIn("__bytes_hex__", read_ok["server_reply"])
         self.assertEqual(read_ok["header"]["senderID"], 90000001)
 
         # Verify run_journeys IpcCoordinator delegates to PartnerDriver & fails closed on hollow cases
         rj = _load_run_journeys()
         tmp = tempfile.mkdtemp(prefix="evomu_1203_ipc_")
-        self.addCleanup(lambda: os.system("rm -rf %s" % tmp))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
         ipc = rj.IpcCoordinator("127.0.0.1", self.srv.port, os.path.join(tmp, "c2.log"), {})
         self.addCleanup(ipc.close)
         ipc._ensure_c2()
@@ -1446,6 +1516,447 @@ class PartnerDriverUnitAndWireTests(unittest.TestCase):
         res_ov = pd.verify_two_party_conservation(a_b, a_b, b_b, b_ov)
         self.assertFalse(res_ov["ok"])
         self.assertIn("Duplicate itemID", res_ov["errors"][0])
+
+    def test_consecutive_incoming_trades_without_disconnect_or_bound_id_and_conflict_guard(self):
+        sm1, _ = self._connect_client1()
+        partner = self._make_partner()
+        self.assertTrue(partner.ensure_ready()["ok"])
+
+        # Trade 1: incoming trade WITHOUT passing bound_id to partner methods
+        a_before_1 = pd.capture_party_inventory_and_wallet(sm1, station_id=60003760)
+        b_before_1 = pd.capture_party_inventory_and_wallet(partner.sm, station_id=60003760)
+        cur1 = partner.sm.mark_cursor()
+        mon_a1 = sm1.RemoteSvc("trademgr").InitiateTrade(90000002, 60003760)
+        bound_a1 = evomu_bridge.RemoteServiceShim(
+            sm1.RemoteSvc("trademgr")._bridge, "trademgr", bound_id=pd.extract_bound_id(mon_a1)
+        )
+        tid1 = pd.extract_int_id(bound_a1.List(), ("tradeContainerID",))
+        self.assertIsNotNone(partner.sm.wait_for_event(cur1, "OnTradeInitiate", timeout=1.0))
+        bound_a1.OfferMoney(1000.0)
+        bound_a1.MakeOffer(True)
+        add1 = partner.trade_add_item(trade_id=tid1, item_id=200000003, qty=5)
+        self.assertTrue(add1["ok"], add1)
+        bound_a1.MakeOffer(True)
+        acc1 = partner.trade_accept(trade_id=tid1, station_id=60003760, expect_complete=True)
+        self.assertTrue(acc1["ok"], acc1)
+        self.assertTrue(acc1["completed"])
+        self.assertEqual(partner.sm.pending_trade_sessions, {})
+
+        # Trade 2 on the SAME session (no disconnect, no bound_id passed!)
+        cur2 = partner.sm.mark_cursor()
+        mon_a2 = sm1.RemoteSvc("trademgr").InitiateTrade(90000002, 60003760)
+        bound_a2 = evomu_bridge.RemoteServiceShim(
+            sm1.RemoteSvc("trademgr")._bridge, "trademgr", bound_id=pd.extract_bound_id(mon_a2)
+        )
+        tid2 = pd.extract_int_id(bound_a2.List(), ("tradeContainerID",))
+        self.assertNotEqual(tid1, tid2)
+        self.assertIsNotNone(partner.sm.wait_for_event(cur2, "OnTradeInitiate", timeout=1.0))
+        bound_a2.OfferMoney(2500.0)
+        bound_a2.MakeOffer(True)
+        add2 = partner.trade_add_item(trade_id=tid2, item_id=200000003, qty=7)
+        self.assertTrue(add2["ok"], add2)
+        bound_a2.MakeOffer(True)
+        acc2 = partner.trade_accept(trade_id=tid2, station_id=60003760, expect_complete=True)
+        self.assertTrue(acc2["ok"], acc2)
+        self.assertTrue(acc2["completed"])
+        self.assertEqual(partner.sm.pending_trade_sessions, {})
+
+        a_after_2 = pd.capture_party_inventory_and_wallet(sm1, station_id=60003760)
+        b_after_2 = pd.capture_party_inventory_and_wallet(partner.sm, station_id=60003760)
+        cons = pd.verify_two_party_conservation(
+            a_before_1, a_after_2, b_before_1, b_after_2,
+            stated_fees_isk=0.0, expected_a_isk_delta=-3500.0, expected_b_isk_delta=3500.0,
+        )
+        self.assertTrue(cons["ok"], cons)
+        self.assertEqual(cons["item_deltas_by_type"][35]["a_delta"], 12)
+        self.assertEqual(cons["item_deltas_by_type"][35]["b_delta"], -12)
+
+        # Untouched incoming trade cancelled by Client 1 is evicted when next trade resolves
+        cur3 = partner.sm.mark_cursor()
+        mon_a3 = sm1.RemoteSvc("trademgr").InitiateTrade(90000002, 60003760)
+        bound_a3 = evomu_bridge.RemoteServiceShim(
+            sm1.RemoteSvc("trademgr")._bridge, "trademgr", bound_id=pd.extract_bound_id(mon_a3)
+        )
+        tid3 = pd.extract_int_id(bound_a3.List(), ("tradeContainerID",))
+        self.assertIsNotNone(partner.sm.wait_for_event(cur3, "OnTradeInitiate", timeout=1.0))
+        bound_a3.Abort()
+        self.assertIsNotNone(partner.sm.wait_for_event(cur3, "OnTradeCancel", timeout=1.0))
+
+        cur4 = partner.sm.mark_cursor()
+        mon_a4 = sm1.RemoteSvc("trademgr").InitiateTrade(90000002, 60003760)
+        bound_a4 = evomu_bridge.RemoteServiceShim(
+            sm1.RemoteSvc("trademgr")._bridge, "trademgr", bound_id=pd.extract_bound_id(mon_a4)
+        )
+        tid4 = pd.extract_int_id(bound_a4.List(), ("tradeContainerID",))
+        self.assertIsNotNone(partner.sm.wait_for_event(cur4, "OnTradeInitiate", timeout=1.0))
+        bound_a4.MakeOffer(True)
+        acc4 = partner.trade_accept(trade_id=tid4, station_id=60003760, expect_complete=True)
+        self.assertTrue(acc4["ok"], acc4)
+        self.assertEqual(partner.sm.pending_trade_sessions, {})
+
+        # Conflicting single-entry trade_id MUST NOT fall back to an unrelated bound_id
+        cur5 = partner.sm.mark_cursor()
+        mon_a5 = sm1.RemoteSvc("trademgr").InitiateTrade(90000002, 60003760)
+        bound_a5 = evomu_bridge.RemoteServiceShim(
+            sm1.RemoteSvc("trademgr")._bridge, "trademgr", bound_id=pd.extract_bound_id(mon_a5)
+        )
+        tid5 = pd.extract_int_id(bound_a5.List(), ("tradeContainerID",))
+        ev5 = partner.sm.wait_for_event(cur5, "OnTradeInitiate", timeout=1.0)
+        self.assertIsNotNone(ev5)
+        bid5 = pd.extract_bound_id(ev5[1][1])
+        partner.sm.record_trade_bound_id(bid5, tid5)
+        wrong_res = partner.trade_offer_money(trade_id=tid5 + 999, amount_isk=10.0)
+        self.assertFalse(wrong_res["ok"])
+        self.assertIn("TradeNotFound", wrong_res["error"])
+        self.assertTrue(partner.trade_cancel(trade_id=tid5)["ok"])
+        self.assertEqual(partner.sm.pending_trade_sessions, {})
+
+    def test_chat_watermark_and_channel_filter_prevent_false_positives(self):
+        sm1, _ = self._connect_client1()
+        partner = self._make_partner()
+        self.assertTrue(partner.ensure_ready()["ok"])
+
+        chan_a = sm1.RemoteSvc("XmppChatMgr").CreatePlayerOwnedChannel("RoomAlpha", None, "A")
+        chan_b = sm1.RemoteSvc("XmppChatMgr").CreatePlayerOwnedChannel("RoomBeta", None, "B")
+        sm1.RemoteSvc("XmppChatMgr").AddCharacterToChannel(chan_a, 90000002, 1)
+        sm1.RemoteSvc("XmppChatMgr").AddCharacterToChannel(chan_b, 90000002, 1)
+
+        # 1. Partner's own prior send (zero-arg OnClientEvent_ChatMessageSent echo) must NOT satisfy expect_incoming=True
+        self.assertTrue(partner.chat_send(chan_a, "echo-only")["ok"])
+        echo_fail = partner.test_chat_with_partner(chan_a, "second", expect_incoming=True, wait_timeout=0.05)
+        self.assertFalse(echo_fail["ok"])
+        self.assertIn("Expected incoming chat notification", echo_fail["error"])
+
+        # 2. Zero-arg OnClientEvent_ChatMessageSent must NOT bypass chat_get_received(channel_id=...)
+        rcv_filtered = partner.chat_get_received(channel_id=chan_a)
+        self.assertTrue(rcv_filtered["ok"], rcv_filtered)
+        self.assertEqual(rcv_filtered["messages"], [])
+        self.assertGreaterEqual(rcv_filtered["unattributed_count"], 1)
+
+        # 3. Cross-channel OnLSC notification for chan_a must NOT match chan_b in either helper
+        partner.sm.ScatterEvent("OnLSC", "channel:roomalpha", "from room alpha")
+        cross_fail = partner.test_chat_with_partner(chan_b, "in beta", expect_incoming=True, wait_timeout=0.05)
+        self.assertFalse(cross_fail["ok"])
+        self.assertEqual(partner.chat_get_received(channel_id=chan_b)["messages"], [])
+        self.assertEqual(len(partner.chat_get_received(channel_id=chan_a)["messages"]), 1)
+
+        # 4. Explicit since_cursor ignores pre-cursor events and accepts subsequent incoming messages
+        partner.sm.ScatterEvent("OnLSC", "channel:roombeta", "stale beta msg")
+        cur = partner.mark_chat_cursor()
+        stale_fail = partner.test_chat_with_partner(
+            chan_b, "after stale", expect_incoming=True, wait_timeout=0.05, since_cursor=cur
+        )
+        self.assertFalse(stale_fail["ok"])
+        cur2 = partner.mark_chat_cursor()
+        sm1.RemoteSvc("LSC").SendMessage(chan_b, "fresh from c1")
+        ok_inc = partner.test_chat_with_partner(
+            chan_b, "ack", expect_incoming=True, wait_timeout=0.5, since_cursor=cur2
+        )
+        self.assertTrue(ok_inc["ok"], ok_inc)
+
+    def test_invalid_coercions_fail_closed_and_ipc_errors_preserve_reply_and_notifications(self):
+        sm1, _ = self._connect_client1()
+        partner = self._make_partner()
+        self.assertTrue(partner.ensure_ready()["ok"])
+
+        # 1. execute_command with None / non-numeric / bool args always returns ok=False without raising
+        bad_exec_cases = [
+            ("partner_place_buy_order", {"order_range": None}),
+            ("partner_place_buy_order", {"station_id": "bad"}),
+            ("partner_place_buy_order", {"price": "bad"}),
+            ("partner_place_buy_order", {"price": float("nan")}),
+            ("partner_place_buy_order", {"min_volume": None}),
+            ("partner_place_sell_order", {"station_id": 60003760, "type_id": 34, "item_id": 1, "price": "bad", "quantity": 1}),
+            ("partner_move_to_station", {"station_id": "bad"}),
+            ("partner_move_to_station", {"station_id": None}),
+            ("c2_check_ball_and_dock", {"target_ball_id": "bad"}),
+            ("c2_check_ball_and_dock", {"target_ball_id": True}),
+            ("partner_chat_add_character", {"channel_id": "ch:1", "target_char_id": "bad"}),
+            ("partner_send_mail", {"recipient_ids": ["bad"], "subject": "s", "body": "b"}),
+            ("c2_read_mail", {"mail_id": "bad"}),
+            ("partner_fleet_warp", {"destination_id": "bad"}),
+            ("partner_trade_initiate", {"target_char_id": "bad"}),
+            ("partner_trade_cancel", {"trade_id": "bad"}),
+            ("partner_contract_accept", {"contract_id": "bad"}),
+            ("partner_contract_bid", {"contract_id": 1, "bid_amount": "bad"}),
+            ("c2_process_contracts", {"c_ex": "bad"}),
+            ("partner_give_cash", {"target_id": 90000001, "amount_isk": "bad"}),
+            ("partner_add_to_bounty", {"target_id": "bad", "amount_isk": 100000.0}),
+            ("partner_cancel_order", {"order_id": "bad"}),
+        ]
+        for cmd, payload in bad_exec_cases:
+            res = partner.execute_command(cmd, payload)
+            self.assertFalse(res["ok"], msg="%s(%r) unexpectedly returned ok=True: %r" % (cmd, payload, res))
+            self.assertIn("server_reply", res)
+            self.assertIn("notifications", res)
+            self.assertTrue(res.get("error"))
+
+        # 2. Direct method calls with None / non-numeric args fail closed too
+        direct_bad = [
+            partner.check_ball_and_dock("bad"),  # type: ignore[arg-type]
+            partner.check_ball_and_dock(None),  # type: ignore[arg-type]
+            partner.chat_add_character("ch:1", "bad"),  # type: ignore[arg-type]
+            partner.mail_send(None, "s", "b"),  # type: ignore[arg-type]
+            partner.mail_read("bad"),  # type: ignore[arg-type]
+            partner.fleet_warp("bad"),  # type: ignore[arg-type]
+            partner.trade_initiate("bad"),  # type: ignore[arg-type]
+            partner.trade_cancel("bad"),  # type: ignore[arg-type]
+            partner.market_place_buy_order(order_range=None),  # type: ignore[arg-type]
+            partner.market_place_sell_order(60003760, 34, 1, "bad", 1),  # type: ignore[arg-type]
+            partner.market_cancel_order("bad"),  # type: ignore[arg-type]
+            partner.give_cash("bad", 10.0),  # type: ignore[arg-type]
+            partner.add_to_bounty(90000001, "bad"),  # type: ignore[arg-type]
+        ]
+        for res in direct_bad:
+            self.assertFalse(res["ok"], msg="Expected fail-closed dict, got %r" % (res,))
+            self.assertIn("server_reply", res)
+            self.assertIn("notifications", res)
+
+        # 3. verify_two_party_conservation handles non-numeric deltas/maps/item keys cleanly
+        valid = {"isk": 100.0, "items_by_type": {34: 1}, "items_by_id": {}}
+        for kwargs in (
+            {"expected_a_isk_delta": "bad"},
+            {"expected_b_isk_delta": "bad"},
+            {"escrowed_items_by_type": {34: "bad"}},
+        ):
+            r_bad = pd.verify_two_party_conservation(valid, valid, valid, valid, **kwargs)
+            self.assertFalse(r_bad["ok"])
+            self.assertTrue(r_bad["errors"])
+        r_bad_id = pd.verify_two_party_conservation(
+            valid, {"isk": 100.0, "items_by_type": {}, "items_by_id": {"bad_key": {}}}, valid, valid
+        )
+        self.assertFalse(r_bad_id["ok"])
+        self.assertTrue(r_bad_id["errors"])
+
+        # 4. Real IPC socket _serve_loop preserves server_reply & notifications on propagated errors
+        rj = _load_run_journeys()
+        tmp = tempfile.mkdtemp(prefix="evomu_1203_ipcerr_")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        ipc = rj.IpcCoordinator("127.0.0.1", self.srv.port, os.path.join(tmp, "c2.log"), {})
+        self.addCleanup(ipc.close)
+
+        def _ipc_send(obj):
+            with socket.create_connection(("127.0.0.1", ipc.port), timeout=5.0) as s:
+                s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                return json.loads(buf.decode("utf-8"))
+
+        # Ensure client2 is ready and verify non-exception failure returns server_reply + notifications
+        self.assertTrue(_ipc_send({"cmd": "ensure_client2_ready"})["ok"])
+        sent_mail_id = sm1.RemoteSvc("mailMgr").SendMail(
+            [90000002], None, None, "Notice", "PingBodyText", False, False
+        )
+        self.assertIsNotNone(ipc.partner.sm.wait_for_event(0, "OnMailSent", timeout=1.0))
+
+        miss_text_resp = _ipc_send(
+            {"cmd": "c2_read_mail", "mail_id": sent_mail_id, "expected_substring": "NOT_IN_BODY"}
+        )
+        self.assertFalse(miss_text_resp["ok"])
+        self.assertIsNotNone(miss_text_resp["server_reply"])
+        self.assertIn("notifications", miss_text_resp)
+
+        # Emit an event *during* the failing RPC call so notifications since command cursor contain OnMailSent
+        orig_remote_svc = ipc.partner.sm.RemoteSvc
+
+        class _EventDuringMailGetBodyProxy:
+            def __init__(self, inner):
+                self._inner = inner
+                self._fired = False
+
+            def __getattr__(self, attr):
+                fn = getattr(self._inner, attr)
+                if attr != "GetBody":
+                    return fn
+
+                def _wrapped(*args, **kwargs):
+                    if not self._fired:
+                        self._fired = True
+                        ev_cursor = ipc.partner._mark_cursor()
+                        sm1.RemoteSvc("mailMgr").SendMail(
+                            [90000002], None, None, "MidError", "DuringGetBody", False, False
+                        )
+                        ipc.partner.sm.wait_for_event(ev_cursor, "OnMailSent", timeout=1.0)
+                    return fn(*args, **kwargs)
+
+                return _wrapped
+
+        ipc.partner.sm.RemoteSvc = (
+            lambda name: _EventDuringMailGetBodyProxy(orig_remote_svc(name))
+            if name == "mailMgr"
+            else orig_remote_svc(name)
+        )
+        try:
+            err_resp = _ipc_send({"cmd": "c2_read_mail", "mail_id": 88888888, "require_header": False})
+        finally:
+            ipc.partner.sm.RemoteSvc = orig_remote_svc
+        self.assertFalse(err_resp["ok"])
+        self.assertIn("MailNotFound", err_resp["error"])
+        self.assertIn("server_reply", err_resp)
+        self.assertIn("notifications", err_resp)
+        self.assertTrue(any(n["event"] == "OnMailSent" for n in err_resp["notifications"]))
+
+        # Trigger propagated TypeError from order_range=None over IPC
+        type_err_resp = _ipc_send({"cmd": "partner_place_buy_order", "order_range": None})
+        self.assertFalse(type_err_resp["ok"])
+        self.assertIn("TypeError", type_err_resp["error"])
+        self.assertIn("server_reply", type_err_resp)
+        self.assertIn("notifications", type_err_resp)
+
+    def test_ensure_ready_closes_bridge_on_failure_and_ipc_gates_commands(self):
+        # 1. Empty GetCharactersToSelect() closes bridge, clears authenticated, fails closed
+        def _mk_fake_bridge(chars_reply, login_exc=None):
+            closed_flag = [False]
+            bridge_obj = types.SimpleNamespace(
+                connected=True,
+                close=lambda: (closed_flag.__setitem__(0, True), setattr(bridge_obj, "connected", False)),
+            )
+
+            class _FakeSM(pd.PartnerServiceManager):
+                def RemoteSvc(self, svc):
+                    if svc == "authentication":
+                        def _login(*_a):
+                            if login_exc is not None:
+                                raise login_exc
+                            return {"userID": 99}
+                        return types.SimpleNamespace(Login=_login)
+                    if svc == "charUnboundMgr":
+                        return types.SimpleNamespace(
+                            GetCharactersToSelect=lambda: chars_reply,
+                            SelectCharacterID=lambda cid: {"characterID": cid},
+                        )
+                    raise AssertionError("Unexpected service %s" % svc)
+
+            return bridge_obj, closed_flag, _FakeSM
+
+        b_empty, empty_closed, sm_empty_cls = _mk_fake_bridge([])
+        p_empty = pd.PartnerDriver(
+            config=pd.PartnerConfig(bridge_port=self.srv.port),
+            sm=sm_empty_cls(),
+            bridge_installer=lambda *_a, **_kw: b_empty,
+        )
+        res_empty = p_empty.ensure_ready(propagate_exceptions=False)
+        self.assertFalse(res_empty["ok"])
+        self.assertTrue(empty_closed[0])
+        self.assertIsNone(p_empty.bridge)
+        self.assertFalse(p_empty.authenticated)
+
+        # propagate_exceptions=True must raise RuntimeError on non-exception failure too
+        b_empty2, empty_closed2, sm_empty2_cls = _mk_fake_bridge([])
+        p_empty2 = pd.PartnerDriver(
+            config=pd.PartnerConfig(bridge_port=self.srv.port),
+            sm=sm_empty2_cls(),
+            bridge_installer=lambda *_a, **_kw: b_empty2,
+        )
+        with self.assertRaises(RuntimeError):
+            p_empty2.ensure_ready(propagate_exceptions=True)
+        self.assertTrue(empty_closed2[0])
+        self.assertIsNone(p_empty2.bridge)
+        self.assertFalse(p_empty2.authenticated)
+
+        # 2. Invalid characterID (<= 0) closes bridge and fails closed
+        b_badid, badid_closed, sm_badid_cls = _mk_fake_bridge([{"characterID": 0}])
+        p_badid = pd.PartnerDriver(
+            config=pd.PartnerConfig(bridge_port=self.srv.port),
+            sm=sm_badid_cls(),
+            bridge_installer=lambda *_a, **_kw: b_badid,
+        )
+        with self.assertRaises(RuntimeError):
+            p_badid.ensure_ready(propagate_exceptions=True)
+        self.assertTrue(badid_closed[0])
+        self.assertIsNone(p_badid.bridge)
+        self.assertFalse(p_badid.authenticated)
+
+        # 3. P2-01: explicit config.character_id absent from chars fails closed instead of falling back to chars[0]
+        b_miss, miss_closed, sm_miss_cls = _mk_fake_bridge([{"characterID": 90000001}])
+        p_miss = pd.PartnerDriver(
+            config=pd.PartnerConfig(bridge_port=self.srv.port, character_id=90000004),
+            sm=sm_miss_cls(),
+            bridge_installer=lambda *_a, **_kw: b_miss,
+        )
+        res_miss = p_miss.ensure_ready(propagate_exceptions=False)
+        self.assertFalse(res_miss["ok"])
+        self.assertIn("90000004", res_miss["error"])
+        self.assertTrue(miss_closed[0])
+        self.assertIsNone(p_miss.bridge)
+        self.assertFalse(p_miss.authenticated)
+
+        # 4. Login exception closes bridge and keeps authenticated=False
+        b_lexc, lexc_closed, sm_lexc_cls = _mk_fake_bridge([], login_exc=RuntimeError("bad login"))
+        p_lexc = pd.PartnerDriver(
+            config=pd.PartnerConfig(bridge_port=self.srv.port),
+            sm=sm_lexc_cls(),
+            bridge_installer=lambda *_a, **_kw: b_lexc,
+        )
+        res_lexc = p_lexc.ensure_ready(propagate_exceptions=False)
+        self.assertFalse(res_lexc["ok"])
+        self.assertTrue(lexc_closed[0])
+        self.assertIsNone(p_lexc.bridge)
+        self.assertFalse(p_lexc.authenticated)
+
+        # 5. _require_ready_sm checks self.authenticated (open bridge with authenticated=False triggers ensure_ready)
+        b_unauth = types.SimpleNamespace(connected=True, close=lambda: None)
+        p_unauth = pd.PartnerDriver(
+            config=pd.PartnerConfig(bridge_port=self.srv.port),
+            sm=pd.PartnerServiceManager(),
+            bridge=b_unauth,
+            bridge_installer=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("reauth attempted")),
+        )
+        p_unauth.authenticated = False
+        with self.assertRaises(RuntimeError) as reauth_err:
+            p_unauth._require_ready_sm()
+        self.assertIn("reauth attempted", str(reauth_err.exception))
+
+        # 6. IpcCoordinator._ensure_c2 checks non-exception return dict and _handle_cmd skips _ensure_c2 for disconnect/reconnect/unknown
+        rj = _load_run_journeys()
+        tmp = tempfile.mkdtemp(prefix="evomu_1203_ipcgates_")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        ipc = rj.IpcCoordinator("127.0.0.1", self.srv.port, os.path.join(tmp, "c2.log"), {})
+        self.addCleanup(ipc.close)
+
+        with mock.patch.object(ipc.partner, "ensure_ready", return_value={"ok": False, "error": "empty chars"}):
+            with self.assertRaises(RuntimeError) as c2_err:
+                ipc._ensure_c2()
+            self.assertIn("empty chars", str(c2_err.exception))
+            with self.assertRaises(RuntimeError):
+                ipc._handle_cmd({"cmd": "chat_get_received"})
+
+        ensure_spy = []
+        with mock.patch.object(ipc, "_ensure_c2", side_effect=lambda force=False: ensure_spy.append(force)):
+            self.assertTrue(ipc._handle_cmd({"cmd": "disconnect"})["ok"])
+            self.assertEqual(ensure_spy, [])
+            unk_res = ipc._handle_cmd({"cmd": "totally_unknown_cmd"})
+            self.assertFalse(unk_res["ok"])
+            self.assertEqual(ensure_spy, [])
+            reconn_res = ipc._handle_cmd({"cmd": "reconnect"})
+            self.assertTrue(reconn_res["ok"], reconn_res)
+            self.assertEqual(ensure_spy, [])
+            self.assertTrue(ipc._handle_cmd({"cmd": "partner_chat_received"})["ok"])
+            self.assertEqual(ensure_spy, [False])
+
+    def test_p2_destiny_removal_sell_order_id_and_decimal_isk_cents(self):
+        # P2-02: RemoveBall and RemoveBalls must return False in destiny_update_contains_ball
+        self.assertFalse(pd.destiny_update_contains_ball([1, ("RemoveBall", (100000001,))], 100000001))
+        self.assertFalse(pd.destiny_update_contains_ball([1, ("RemoveBalls", ([100000001],))], 100000001))
+        self.assertTrue(pd.destiny_update_contains_ball([1, ("SetState", ({"ego": 100000001},))], 100000001))
+        self.assertTrue(pd.destiny_update_contains_ball([1, ("AddBall", (({"itemID": 100000001},),))], 100000001))
+
+        # P2-03: market_place_sell_order returns top-level order_id and order_ids
+        partner = self._make_partner()
+        self.assertTrue(partner.ensure_ready()["ok"])
+        sell_res = partner.market_place_sell_order(60003760, 34, 200000002, 50.0, 5)
+        self.assertTrue(sell_res["ok"], sell_res)
+        self.assertGreater(sell_res["order_id"], 0)
+        self.assertEqual(sell_res["order_ids"], [sell_res["order_id"]])
+
+        # P2-04: Decimal precision in isk_to_cents above 2^53 / 100 and exact string/Decimal conversion
+        self.assertEqual(pd.isk_to_cents(Decimal("100000000000000.01")), 10000000000000001)
+        self.assertEqual(pd.isk_to_cents(Decimal("12345.675")), 1234568)
+        self.assertEqual(pd.isk_to_cents(100000000), 10000000000)
 
 
 if __name__ == "__main__":

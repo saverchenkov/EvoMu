@@ -800,7 +800,15 @@ class IpcCoordinator(object):
 
     def _ensure_c2(self, force=False):
         partner = self._get_or_create_partner()
-        partner.ensure_ready(force=force, propagate_exceptions=True)
+        res = partner.ensure_ready(force=force, propagate_exceptions=True)
+        if not isinstance(res, dict) or not res.get("ok"):
+            err_msg = (
+                res.get("error")
+                if isinstance(res, dict) and res.get("error")
+                else "Partner session ensure_ready failed"
+            )
+            raise RuntimeError(err_msg)
+        return res
 
     def _ensure_gm(self, force=False):
         if not force and self.b_gm is not None and getattr(self.b_gm, "connected", False):
@@ -1060,6 +1068,23 @@ class IpcCoordinator(object):
                     )
                 except Exception as exc:
                     return {"ok": False, "handled": True, "via": "gm_bridge", "error": repr(exc)}
+            if cmd in ("partner_disconnect", "disconnect"):
+                return self._run_c2_cmd(cmd, req)
+            if cmd in (
+                "partner_reconnect",
+                "reconnect",
+                "ensure_client2_ready",
+                "partner_ready",
+                "ensure_ready",
+            ):
+                for attempt in range(2):
+                    try:
+                        return self._run_c2_cmd(cmd, req)
+                    except (OSError, EOFError, RuntimeError) as exc:
+                        if not _is_gm_transport_error(exc) or attempt > 0:
+                            raise
+            if cmd not in partner_driver.KNOWN_PARTNER_COMMANDS:
+                return self._run_c2_cmd(cmd, req)
             for attempt in range(2):
                 try:
                     self._ensure_c2(force=(attempt > 0))
@@ -1076,22 +1101,59 @@ class IpcCoordinator(object):
                 continue
             except Exception:
                 break
+            rfile = None
             try:
                 rfile = conn.makefile("r", encoding="utf-8", errors="replace")
                 while not self._stop:
                     line = rfile.readline()
                     if not line:
                         break
+                    partner_ref = self.__dict__.get("partner")
+                    cursor_before = partner_ref._mark_cursor() if partner_ref is not None else 0
+                    if partner_ref is not None:
+                        partner_ref._last_error_payload = None
                     try:
                         req = json.loads(line)
                         resp = self._handle_cmd(req)
                     except Exception as exc:
                         self.log2.info("IPC command error: %r" % (exc,))
-                        resp = {"ok": False, "error": repr(exc)}
+                        partner_ref = self.__dict__.get("partner")
+                        last_err = (
+                            getattr(partner_ref, "_last_error_payload", None)
+                            if partner_ref is not None
+                            else None
+                        )
+                        if isinstance(last_err, dict):
+                            resp = dict(last_err)
+                            resp["ok"] = False
+                            resp["error"] = repr(exc)
+                            resp.setdefault("server_reply", None)
+                            if "notifications" not in resp:
+                                resp["notifications"] = (
+                                    partner_ref._collect_notifications(cursor_before)
+                                    if partner_ref is not None
+                                    else []
+                                )
+                        else:
+                            resp = {
+                                "ok": False,
+                                "error": repr(exc),
+                                "server_reply": None,
+                                "notifications": (
+                                    partner_ref._collect_notifications(cursor_before)
+                                    if partner_ref is not None
+                                    else []
+                                ),
+                            }
                     conn.sendall((json.dumps(resp, default=str) + "\n").encode("utf-8"))
             except Exception:
                 pass
             finally:
+                if rfile is not None:
+                    try:
+                        rfile.close()
+                    except Exception:
+                        pass
                 try:
                     conn.close()
                 except Exception:
@@ -2487,6 +2549,8 @@ def build_worker_command_and_env(
     ]
     if getattr(args, "server_bin", ""):
         cmd.extend(["--server-bin", os.path.abspath(os.path.expanduser(str(args.server_bin)))])
+    if getattr(args, "gm_partner", False):
+        cmd.append("--gm-partner")
     if getattr(args, "launch_real_client", False):
         cmd.append("--launch-real-client")
     if getattr(args, "skip_real_client", False):
@@ -3112,6 +3176,44 @@ def run_parallel_workers(
     )
 
 
+def _write_harness_server_toml(
+    cfg_path,
+    macho_port,
+    bridge_port,
+    esi_port,
+    quasar_grpc_port,
+    xmpp_port,
+    sde_path,
+    db_path,
+    partner_spec=None,
+):
+    """Writes `evomu_harness.toml` with canonical `seed_demo` + `demo` account and optional partner block."""
+    with open(cfg_path, "w") as cf:
+        cf.write(
+            'bind_address = "127.0.0.1"\nmacho_port = %d\nbridge_port = %d\n'
+            'esi_port = %d\nquasar_grpc_port = %d\nxmpp_port = %d\nsde_path = %s\nworld_db_path = %s\n\n'
+            '[feature_flags]\nenable_quasar_gateway = true\nenable_esi_http = true\n'
+            'enable_living_world = true\nseed_demo = true\nfree_fast_checkout_plex = true\n'
+            'starter_plex_balance = 50000\n\n'
+            '[[player_accounts]]\nusername = "demo"\npassword_token = "demo-secret"\n'
+            '[player_accounts.starter_character]\nname = "Demo Pilot"\n'
+            'bloodline_id = 1\ngender = 0\nancestry_id = 11\nschool_id = 17\n'
+            'solar_system_id = 30000142\nstation_id = 60003760\n'
+            'initial_balance_isk = 1000000000\ninitial_balance_plex = 50000\n\n'
+            % (
+                macho_port,
+                bridge_port,
+                esi_port,
+                quasar_grpc_port,
+                xmpp_port,
+                json.dumps(str(sde_path)),
+                json.dumps(str(db_path)),
+            )
+        )
+        if partner_spec is not None:
+            cf.write(partner_driver.format_partner_server_config_toml(partner_spec))
+
+
 def spawn_eve_server(
     srv_bin,
     cfg_path,
@@ -3390,7 +3492,8 @@ def main(argv=None):
     signal.signal(signal.SIGINT, _raise_exit)
     out_dir = os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
-    journeys_spec = json.load(open(args.journeys, "r"))
+    with open(args.journeys, "r") as jf:
+        journeys_spec = json.load(jf)
     raw_journey_list = journeys_spec.get("journeys", [])
     only_ids = _parse_only_ids(args.only)
     if only_ids:
@@ -3512,24 +3615,60 @@ def main(argv=None):
             for stale in (db_path, db_path + "-wal", db_path + "-shm"):
                 if os.path.exists(stale):
                     os.remove(stale)
-            with open(cfg_path, "w") as cf:
-                cf.write(
-                    'bind_address = "127.0.0.1"\nmacho_port = %d\nbridge_port = %d\n'
-                    'esi_port = %d\nquasar_grpc_port = %d\nxmpp_port = %d\nsde_path = "%s"\nworld_db_path = "%s"\n\n'
-                    '[feature_flags]\nenable_quasar_gateway = true\nenable_esi_http = true\n'
-                    'enable_living_world = true\nseed_demo = true\nfree_fast_checkout_plex = true\n'
-                    'starter_plex_balance = 50000\n\n'
-                    '[[player_accounts]]\nusername = "demo"\npassword_token = "demo-secret"\n'
-                    '[player_accounts.starter_character]\nname = "Demo Pilot"\n'
-                    'bloodline_id = 1\ngender = 0\nancestry_id = 11\nschool_id = 17\n'
-                    'solar_system_id = 30000142\nstation_id = 60003760\n'
-                    'initial_balance_isk = 1000000000\ninitial_balance_plex = 50000\n\n'
-                    % (macho_port, bridge_port, esi_port, quasar_grpc_port, xmpp_port, sde_path, db_path)
-                )
-                cf.write(partner_driver.format_partner_server_config_toml(partner_spec))
             srv_bin = find_server_binary(args.server_bin)
             if srv_bin is None:
                 raise RuntimeError("Could not locate compiled eve-server binary")
+            if partner_spec.is_gm:
+                # GM admin_accounts entries run `provision_gm_account` before `seed_demo_world_fixtures()`
+                # (`snap.characters.is_empty()`), which would skip `populate_demo_snapshot_with_sde`
+                # on a fresh DB. Seed the fresh SQLite world first without an admin account block,
+                # stop cleanly so demo fixtures persist, then rewrite TOML with `partner_spec`.
+                _write_harness_server_toml(
+                    cfg_path=cfg_path,
+                    macho_port=macho_port,
+                    bridge_port=bridge_port,
+                    esi_port=esi_port,
+                    quasar_grpc_port=quasar_grpc_port,
+                    xmpp_port=xmpp_port,
+                    sde_path=sde_path,
+                    db_path=db_path,
+                    partner_spec=None,
+                )
+                seed_proc = None
+                try:
+                    seed_proc = spawn_eve_server(
+                        srv_bin=srv_bin,
+                        cfg_path=cfg_path,
+                        sde_path=sde_path,
+                        qdesc_path=qdesc_path,
+                        xmpp_port=xmpp_port,
+                        server_log_path=server_log_path,
+                        host=args.host,
+                        bridge_port=bridge_port,
+                        macho_port=macho_port,
+                        truncate_log=True,
+                    )
+                    seed_rc = stop_eve_server(seed_proc, timeout_sec=15.0)
+                    seed_proc = None
+                    if seed_rc != 0:
+                        raise RuntimeError(
+                            "Seed-init eve-server exited rc=%r during --gm-partner bootstrap"
+                            % (seed_rc,)
+                        )
+                finally:
+                    if seed_proc is not None:
+                        stop_eve_server(seed_proc, timeout_sec=5.0)
+            _write_harness_server_toml(
+                cfg_path=cfg_path,
+                macho_port=macho_port,
+                bridge_port=bridge_port,
+                esi_port=esi_port,
+                quasar_grpc_port=quasar_grpc_port,
+                xmpp_port=xmpp_port,
+                sde_path=sde_path,
+                db_path=db_path,
+                partner_spec=partner_spec,
+            )
             server_proc = spawn_eve_server(
                 srv_bin=srv_bin,
                 cfg_path=cfg_path,

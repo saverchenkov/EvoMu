@@ -21,6 +21,7 @@ Key guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import math
 import os
@@ -250,16 +251,73 @@ def is_numeric(val: Any) -> bool:
     """Returns True only for finite real numbers (excluding `bool` and `None`)."""
     if val is None or isinstance(val, bool):
         return False
+    if isinstance(val, Decimal):
+        return val.is_finite()
     if isinstance(val, (int, float)):
         return math.isfinite(float(val))
     return False
 
 
 def isk_to_cents(amount: Any) -> int:
-    """Converts finite ISK value to integer `IskCents`; rejects bool, None, NaN, inf."""
+    """Converts finite ISK value to integer `IskCents` via `Decimal`; rejects bool, None, NaN, inf."""
     if not is_numeric(amount):
         raise ValueError("Invalid non-numeric ISK value: %r" % (amount,))
-    return int(round(float(amount) * 100.0))
+    dec = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+    return int((dec * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _coerce_int(val: Any, field_name: str = "value") -> int:
+    """Converts non-bool integer/string/integral-float to `int`, failing closed on None/bool/non-numeric."""
+    if val is None:
+        raise TypeError("Missing/None integer for %s" % field_name)
+    if isinstance(val, bool):
+        raise TypeError("Boolean not allowed for integer %s: %r" % (field_name, val))
+    if isinstance(val, int):
+        return int(val)
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError("Non-integer float for %s: %r" % (field_name, val))
+        return int(val)
+    if isinstance(val, str):
+        return int(val.strip())
+    raise TypeError("Invalid integer for %s: %r" % (field_name, val))
+
+
+def _coerce_float(val: Any, field_name: str = "value") -> float:
+    """Converts finite non-bool real number/numeric string to `float`, failing closed on invalid input."""
+    if val is None:
+        raise TypeError("Missing/None float for %s" % field_name)
+    if isinstance(val, bool):
+        raise TypeError("Boolean not allowed for float %s: %r" % (field_name, val))
+    if isinstance(val, (int, float, Decimal)):
+        out = float(val)
+    elif isinstance(val, str):
+        out = float(val.strip())
+    else:
+        raise TypeError("Invalid float for %s: %r" % (field_name, val))
+    if not math.isfinite(out):
+        raise ValueError("Non-finite float for %s: %r" % (field_name, val))
+    return out
+
+
+def _chat_notification_matches_channel(
+    ev_name: str,
+    ev_args: Any,
+    channel_id: str,
+    require_attributed: bool = False,
+) -> bool:
+    """Matches chat notifications against `channel_id` while separating zero-arg server events."""
+    chan = str(channel_id or "").strip()
+    if not chan:
+        return False
+    chan_base = chan.split("@", 1)[0]
+    args_list = list(ev_args) if isinstance(ev_args, (list, tuple)) else ([] if ev_args is None else [ev_args])
+    if not args_list:
+        if require_attributed:
+            return False
+        return ev_name == "OnClientEvent_ChatMessageSent"
+    blob = json.dumps(to_json_safe(args_list))
+    return (chan in blob) or (bool(chan_base) and chan_base in blob)
 
 
 def decompress_mail_body(raw_body: Any) -> str:
@@ -342,8 +400,10 @@ def destiny_update_contains_ball(update_entry: Any, target_ball_id: int) -> bool
             slim = extra[0] if isinstance(extra, (tuple, list)) and len(extra) > 0 else extra
             if _slim_item_id(slim) == target_ball_id:
                 return True
+    elif action_name in ("RemoveBall", "RemoveBalls"):
+        return False
     elif isinstance(action_args, (tuple, list)) and len(action_args) > 0:
-        if action_args[0] == target_ball_id:
+        if not isinstance(action_args[0], bool) and action_args[0] == target_ball_id:
             return True
     return False
 
@@ -466,93 +526,95 @@ def verify_two_party_conservation(
         b_a_c = isk_to_cents(party_b_after.get("isk"))
         fees_c = isk_to_cents(stated_fees_isk)
         tol_c = max(0, isk_to_cents(tolerance_isk))
-    except ValueError as exc:
+
+        total_before_c = a_b_c + b_b_c
+        total_after_c = a_a_c + b_a_c
+        # `(before - after) - fees` should be zero; positive discrepancy means ISK was lost/excess fee,
+        # negative discrepancy means ISK was created out of thin air.
+        isk_discrepancy_c = (total_before_c - total_after_c) - fees_c
+        isk_conserved = abs(isk_discrepancy_c) <= tol_c
+        if not isk_conserved:
+            errors.append(
+                "ISK conservation violated: before=%.2f after=%.2f stated_fees=%.2f discrepancy=%.2f"
+                % (
+                    total_before_c / 100.0,
+                    total_after_c / 100.0,
+                    fees_c / 100.0,
+                    isk_discrepancy_c / 100.0,
+                )
+            )
+
+        a_delta_c = a_a_c - a_b_c
+        b_delta_c = b_a_c - b_b_c
+        if expected_a_isk_delta is not None:
+            exp_a_c = isk_to_cents(expected_a_isk_delta)
+            if abs(a_delta_c - exp_a_c) > tol_c:
+                isk_conserved = False
+                errors.append(
+                    "Party A ISK delta %.2f != expected %.2f" % (a_delta_c / 100.0, exp_a_c / 100.0)
+                )
+        if expected_b_isk_delta is not None:
+            exp_b_c = isk_to_cents(expected_b_isk_delta)
+            if abs(b_delta_c - exp_b_c) > tol_c:
+                isk_conserved = False
+                errors.append(
+                    "Party B ISK delta %.2f != expected %.2f" % (b_delta_c / 100.0, exp_b_c / 100.0)
+                )
+
+        a_it_b = _normalize_type_qty_map(party_a_before.get("items_by_type"))
+        a_it_a = _normalize_type_qty_map(party_a_after.get("items_by_type"))
+        b_it_b = _normalize_type_qty_map(party_b_before.get("items_by_type"))
+        b_it_a = _normalize_type_qty_map(party_b_after.get("items_by_type"))
+        esc_it = _normalize_type_qty_map(escrowed_items_by_type)
+        con_it = _normalize_type_qty_map(consumed_items_by_type)
+
+        all_tids = sorted(
+            set(a_it_b.keys())
+            | set(a_it_a.keys())
+            | set(b_it_b.keys())
+            | set(b_it_a.keys())
+            | set(esc_it.keys())
+            | set(con_it.keys())
+        )
+        items_conserved = True
+        item_deltas_by_type: Dict[int, Dict[str, int]] = {}
+        for tid in all_tids:
+            tot_b = a_it_b.get(tid, 0) + b_it_b.get(tid, 0)
+            tot_a = a_it_a.get(tid, 0) + b_it_a.get(tid, 0)
+            expected_a = tot_b - esc_it.get(tid, 0) - con_it.get(tid, 0)
+            disc = tot_a - expected_a
+            item_deltas_by_type[tid] = {
+                "before_total": tot_b,
+                "after_total": tot_a,
+                "expected_after_total": expected_a,
+                "a_delta": a_it_a.get(tid, 0) - a_it_b.get(tid, 0),
+                "b_delta": b_it_a.get(tid, 0) - b_it_b.get(tid, 0),
+                "discrepancy": disc,
+            }
+            if disc != 0:
+                items_conserved = False
+                kind = "duplicated" if disc > 0 else "lost"
+                errors.append(
+                    "Item typeID=%d %s (before=%d expected_after=%d actual_after=%d diff=%+d)"
+                    % (tid, kind, tot_b, expected_a, tot_a, disc)
+                )
+
+        a_ids_after = party_a_after.get("items_by_id") or {}
+        b_ids_after = party_b_after.get("items_by_id") or {}
+        if isinstance(a_ids_after, dict) and isinstance(b_ids_after, dict):
+            a_id_set = set(_coerce_int(k, "items_by_id key") for k in a_ids_after.keys())
+            b_id_set = set(_coerce_int(k, "items_by_id key") for k in b_ids_after.keys())
+            overlap_ids = sorted(a_id_set & b_id_set)
+            if overlap_ids:
+                items_conserved = False
+                errors.append("Duplicate itemID(s) owned by both parties after action: %r" % overlap_ids)
+    except (ValueError, TypeError, AttributeError) as exc:
         return {
             "ok": False,
             "isk_conserved": False,
             "items_conserved": False,
-            "errors": [str(exc)],
+            "errors": errors + [str(exc)],
         }
-
-    total_before_c = a_b_c + b_b_c
-    total_after_c = a_a_c + b_a_c
-    # `(before - after) - fees` should be zero; positive discrepancy means ISK was lost/excess fee,
-    # negative discrepancy means ISK was created out of thin air.
-    isk_discrepancy_c = (total_before_c - total_after_c) - fees_c
-    isk_conserved = abs(isk_discrepancy_c) <= tol_c
-    if not isk_conserved:
-        errors.append(
-            "ISK conservation violated: before=%.2f after=%.2f stated_fees=%.2f discrepancy=%.2f"
-            % (
-                total_before_c / 100.0,
-                total_after_c / 100.0,
-                fees_c / 100.0,
-                isk_discrepancy_c / 100.0,
-            )
-        )
-
-    a_delta_c = a_a_c - a_b_c
-    b_delta_c = b_a_c - b_b_c
-    if expected_a_isk_delta is not None:
-        exp_a_c = isk_to_cents(expected_a_isk_delta)
-        if abs(a_delta_c - exp_a_c) > tol_c:
-            isk_conserved = False
-            errors.append(
-                "Party A ISK delta %.2f != expected %.2f" % (a_delta_c / 100.0, exp_a_c / 100.0)
-            )
-    if expected_b_isk_delta is not None:
-        exp_b_c = isk_to_cents(expected_b_isk_delta)
-        if abs(b_delta_c - exp_b_c) > tol_c:
-            isk_conserved = False
-            errors.append(
-                "Party B ISK delta %.2f != expected %.2f" % (b_delta_c / 100.0, exp_b_c / 100.0)
-            )
-
-    a_it_b = _normalize_type_qty_map(party_a_before.get("items_by_type"))
-    a_it_a = _normalize_type_qty_map(party_a_after.get("items_by_type"))
-    b_it_b = _normalize_type_qty_map(party_b_before.get("items_by_type"))
-    b_it_a = _normalize_type_qty_map(party_b_after.get("items_by_type"))
-    esc_it = _normalize_type_qty_map(escrowed_items_by_type)
-    con_it = _normalize_type_qty_map(consumed_items_by_type)
-
-    all_tids = sorted(
-        set(a_it_b.keys())
-        | set(a_it_a.keys())
-        | set(b_it_b.keys())
-        | set(b_it_a.keys())
-        | set(esc_it.keys())
-        | set(con_it.keys())
-    )
-    items_conserved = True
-    item_deltas_by_type: Dict[int, Dict[str, int]] = {}
-    for tid in all_tids:
-        tot_b = a_it_b.get(tid, 0) + b_it_b.get(tid, 0)
-        tot_a = a_it_a.get(tid, 0) + b_it_a.get(tid, 0)
-        expected_a = tot_b - esc_it.get(tid, 0) - con_it.get(tid, 0)
-        disc = tot_a - expected_a
-        item_deltas_by_type[tid] = {
-            "before_total": tot_b,
-            "after_total": tot_a,
-            "expected_after_total": expected_a,
-            "a_delta": a_it_a.get(tid, 0) - a_it_b.get(tid, 0),
-            "b_delta": b_it_a.get(tid, 0) - b_it_b.get(tid, 0),
-            "discrepancy": disc,
-        }
-        if disc != 0:
-            items_conserved = False
-            kind = "duplicated" if disc > 0 else "lost"
-            errors.append(
-                "Item typeID=%d %s (before=%d expected_after=%d actual_after=%d diff=%+d)"
-                % (tid, kind, tot_b, expected_a, tot_a, disc)
-            )
-
-    a_ids_after = party_a_after.get("items_by_id") or {}
-    b_ids_after = party_b_after.get("items_by_id") or {}
-    if isinstance(a_ids_after, dict) and isinstance(b_ids_after, dict):
-        overlap_ids = sorted(set(int(k) for k in a_ids_after.keys()) & set(int(k) for k in b_ids_after.keys()))
-        if overlap_ids:
-            items_conserved = False
-            errors.append("Duplicate itemID(s) owned by both parties after action: %r" % overlap_ids)
 
     return {
         "ok": bool(isk_conserved and items_conserved and not errors),
@@ -587,6 +649,7 @@ class PartnerServiceManager(object):
         self.pending_fleet_invites: Dict[int, Dict[str, Any]] = {}
         self.pending_trade_sessions: Dict[int, Dict[str, Any]] = {}
         self.trade_sessions_by_id: Dict[int, Dict[str, Any]] = {}
+        self.closed_trade_ids: set = set()
         self.pending_duel_challenges: Dict[int, Dict[str, Any]] = {}
         self.corp_applications: Dict[int, Dict[str, Any]] = {}
         self.chat_messages_received: List[Dict[str, Any]] = []
@@ -625,6 +688,7 @@ class PartnerServiceManager(object):
             entry = {
                 "from_char_id": from_cid,
                 "bound_id": bound_id,
+                "trade_id": None,
                 "trade_items": to_json_safe(args[2]) if len(args) > 2 else [],
                 "ts": ts,
             }
@@ -632,10 +696,9 @@ class PartnerServiceManager(object):
                 self.pending_trade_sessions[bound_id] = entry
         elif event_name in ("OnTradeComplete", "OnTradeCancel") and len(args) >= 1:
             cid = int(args[0]) if is_numeric(args[0]) else 0
-            self.trade_sessions_by_id.pop(cid, None)
-            for bid in list(self.pending_trade_sessions.keys()):
-                if self.pending_trade_sessions[bid].get("trade_id") == cid:
-                    self.pending_trade_sessions.pop(bid, None)
+            if cid > 0:
+                self.closed_trade_ids.add(cid)
+            self.evict_trade_session_locked(trade_id=cid)
         elif event_name == "OnDuelChallenge" and len(args) >= 1:
             from_cid = int(args[0]) if is_numeric(args[0]) else 0
             if from_cid > 0:
@@ -677,6 +740,55 @@ class PartnerServiceManager(object):
             )
         elif event_name == "DoDestinyUpdate":
             self.destiny_updates.append(args)
+
+    def record_trade_bound_id(self, bound_id: Optional[int], trade_id: int) -> None:
+        if trade_id <= 0:
+            return
+        with self._lock:
+            if trade_id in self.closed_trade_ids:
+                if bound_id is not None:
+                    self.pending_trade_sessions.pop(bound_id, None)
+                return
+            if bound_id is not None:
+                entry = self.pending_trade_sessions.setdefault(
+                    bound_id,
+                    {
+                        "from_char_id": 0,
+                        "bound_id": bound_id,
+                        "trade_id": trade_id,
+                        "trade_items": [],
+                        "ts": time.time(),
+                    },
+                )
+                entry["trade_id"] = trade_id
+            self.trade_sessions_by_id[trade_id] = {
+                "trade_id": trade_id,
+                "bound_id": bound_id,
+                "ts": time.time(),
+            }
+
+    def evict_trade_session_locked(
+        self, trade_id: int = 0, bound_id: Optional[int] = None
+    ) -> None:
+        if trade_id > 0:
+            self.trade_sessions_by_id.pop(trade_id, None)
+            for bid in list(self.pending_trade_sessions.keys()):
+                if self.pending_trade_sessions[bid].get("trade_id") == trade_id:
+                    self.pending_trade_sessions.pop(bid, None)
+        if bound_id is not None:
+            meta = self.pending_trade_sessions.pop(bound_id, None)
+            if isinstance(meta, dict):
+                mtid = meta.get("trade_id")
+                if mtid:
+                    self.trade_sessions_by_id.pop(mtid, None)
+
+    def evict_trade_session(
+        self, trade_id: int = 0, bound_id: Optional[int] = None
+    ) -> None:
+        with self._lock:
+            if trade_id > 0:
+                self.closed_trade_ids.add(trade_id)
+            self.evict_trade_session_locked(trade_id=trade_id, bound_id=bound_id)
 
     def mark_cursor(self) -> int:
         with self._lock:
@@ -742,6 +854,8 @@ class PartnerDriver(object):
         self._allow_injected_sm = bool(allow_injected_sm)
         self._trade_proxies: Dict[int, Any] = {}
         self._last_exception: Optional[BaseException] = None
+        self._last_error_payload: Optional[Dict[str, Any]] = None
+        self._chat_incoming_cursor: int = 0
         self._lock = threading.RLock()
 
     def _log(self, msg: str) -> None:
@@ -842,6 +956,7 @@ class PartnerDriver(object):
             "notifications": self._collect_notifications(cursor),
         }
         out.update(extra)
+        self._last_error_payload = dict(out)
         return out
 
     def _install_bridge(self) -> Any:
@@ -858,7 +973,12 @@ class PartnerDriver(object):
     def _require_ready_sm(self) -> Any:
         if self._allow_injected_sm and self.sm is not None:
             return self.sm
-        if self.sm is None or self.bridge is None or not getattr(self.bridge, "connected", False):
+        if (
+            self.sm is None
+            or self.bridge is None
+            or not getattr(self.bridge, "connected", False)
+            or not self.authenticated
+        ):
             res = self.ensure_ready()
             if not res.get("ok"):
                 if self._last_exception is not None:
@@ -919,13 +1039,14 @@ class PartnerDriver(object):
             rep = action_fn()
             b_after = self._snapshot_own_economy(station_id=station_id)
             if expected_b_isk_delta is not None:
-                actual_b_delta = b_after["isk"] - b_before["isk"]
-                if abs(actual_b_delta - float(expected_b_isk_delta)) > 0.01:
+                actual_b_delta_c = isk_to_cents(b_after["isk"]) - isk_to_cents(b_before["isk"])
+                exp_b_c = isk_to_cents(expected_b_isk_delta)
+                if abs(actual_b_delta_c - exp_b_c) > 1:
                     return self._fail(
                         command,
                         cursor,
                         "Partner wallet delta %.2f != expected %.2f"
-                        % (actual_b_delta, float(expected_b_isk_delta)),
+                        % (actual_b_delta_c / 100.0, exp_b_c / 100.0),
                         server_reply=rep,
                         b_before=b_before,
                         b_after=b_after,
@@ -968,14 +1089,28 @@ class PartnerDriver(object):
 
     def _clear_connection_bound_state(self) -> None:
         self._trade_proxies.clear()
+        self._chat_incoming_cursor = 0
         if isinstance(self.sm, PartnerServiceManager):
             with self.sm._lock:
                 self.sm.pending_trade_sessions.clear()
+                self.sm.trade_sessions_by_id.clear()
+                self.sm.closed_trade_ids.clear()
+
+    def _close_bridge_quietly(self) -> None:
+        if self.bridge is not None:
+            try:
+                self.bridge.close()
+            except Exception:
+                pass
+            self.bridge = None
+        self.authenticated = False
+        self._clear_connection_bound_state()
 
     def ensure_ready(self, force: bool = False, propagate_exceptions: bool = False) -> Dict[str, Any]:
         """Connects, authenticates, and selects the partner character."""
         with self._lock:
             self._last_exception = None
+            self._last_error_payload = None
             cursor = self._mark_cursor()
             if not force and self.bridge is not None and getattr(self.bridge, "connected", False) and self.authenticated:
                 return self._ok(
@@ -984,14 +1119,7 @@ class PartnerDriver(object):
                     server_reply={"char_id": self.char_id, "already_connected": True},
                     char2_id=self.char_id,
                 )
-            if self.bridge is not None:
-                try:
-                    self.bridge.close()
-                except Exception:
-                    pass
-                self.bridge = None
-            self._clear_connection_bound_state()
-            self.authenticated = False
+            self._close_bridge_quietly()
             try:
                 self.bridge = self._install_bridge()
                 login_res = self.sm.RemoteSvc("authentication").Login(
@@ -999,28 +1127,42 @@ class PartnerDriver(object):
                 )
                 chars = self.sm.RemoteSvc("charUnboundMgr").GetCharactersToSelect()
                 if not chars:
-                    return self._fail(
-                        "ensure_ready",
-                        cursor,
-                        "GetCharactersToSelect returned no characters for %r" % (self.config.username,),
-                        server_reply=login_res,
-                    )
+                    self._close_bridge_quietly()
+                    msg = "GetCharactersToSelect returned no characters for %r" % (self.config.username,)
+                    fail_res = self._fail("ensure_ready", cursor, msg, server_reply=login_res)
+                    self._last_exception = RuntimeError(msg)
+                    if propagate_exceptions:
+                        raise self._last_exception
+                    return fail_res
                 chosen_id = 0
-                if self.config.character_id:
+                if self.config.character_id is not None:
+                    req_cid = _coerce_int(self.config.character_id, "character_id")
                     for ch in chars:
                         cid = extract_int_id(ch, ("characterID", "charID", "id"), default=0)
-                        if cid == int(self.config.character_id):
+                        if cid == req_cid:
                             chosen_id = cid
                             break
-                if chosen_id <= 0:
+                    if chosen_id <= 0:
+                        self._close_bridge_quietly()
+                        msg = "Requested character_id=%d not found in GetCharactersToSelect() for %r" % (
+                            req_cid,
+                            self.config.username,
+                        )
+                        fail_res = self._fail("ensure_ready", cursor, msg, server_reply=chars)
+                        self._last_exception = RuntimeError(msg)
+                        if propagate_exceptions:
+                            raise self._last_exception
+                        return fail_res
+                else:
                     chosen_id = extract_int_id(chars[0], ("characterID", "charID", "id"), default=0)
                 if chosen_id <= 0:
-                    return self._fail(
-                        "ensure_ready",
-                        cursor,
-                        "Selected character has invalid characterID in %r" % (to_json_safe(chars),),
-                        server_reply=chars,
-                    )
+                    self._close_bridge_quietly()
+                    msg = "Selected character has invalid characterID in %r" % (to_json_safe(chars),)
+                    fail_res = self._fail("ensure_ready", cursor, msg, server_reply=chars)
+                    self._last_exception = RuntimeError(msg)
+                    if propagate_exceptions:
+                        raise self._last_exception
+                    return fail_res
                 self.char_id = chosen_id
                 sel_res = self.sm.RemoteSvc("charUnboundMgr").SelectCharacterID(self.char_id)
                 self.authenticated = True
@@ -1033,10 +1175,11 @@ class PartnerDriver(object):
                     login_reply=to_json_safe(login_res),
                 )
             except Exception as exc:
-                self.authenticated = False
+                self._close_bridge_quietly()
+                fail_res = self._fail("ensure_ready", cursor, exc)
                 if propagate_exceptions:
                     raise
-                return self._fail("ensure_ready", cursor, exc)
+                return fail_res
 
     def disconnect(self) -> Dict[str, Any]:
         """Disconnects the partner bridge socket cleanly (also supports mid-trade disconnect)."""
@@ -1215,15 +1358,19 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         """Moves partner to `station_id` (undocking/warping/docking in-system, or GM `/tr` if allowed)."""
         cursor = self._mark_cursor()
-        target_st = int(station_id or 0)
-        if target_st <= 0:
-            return self._fail("move_to_station", cursor, "Invalid target station_id=%r" % (station_id,))
         try:
+            target_st = _coerce_int(station_id, "station_id")
+            if target_st <= 0:
+                return self._fail("move_to_station", cursor, "Invalid target station_id=%r" % (station_id,))
             sm = self._require_ready_sm()
             info = sm.RemoteSvc("charMgr").GetCharacterInfo(self.char_id)
             cur_st = extract_int_id(info, ("stationID", "structureID"), default=0)
             cur_sys = extract_int_id(info, ("solarSystemID",), default=0)
-            target_sys = int(solar_system_id or cur_sys or self.config.home_solar_system_id)
+            target_sys = (
+                _coerce_int(solar_system_id, "solar_system_id")
+                if solar_system_id is not None
+                else int(cur_sys or self.config.home_solar_system_id)
+            )
             if cur_st == target_st:
                 return self._ok(
                     "move_to_station",
@@ -1406,18 +1553,20 @@ class PartnerDriver(object):
         or if `stationSvc.Dock` raises.
         """
         cursor = self._mark_cursor()
-        target_id = int(target_ball_id or 0)
-        if target_id <= 0:
-            return self._fail(
-                "check_ball_and_dock",
-                cursor,
-                "Invalid target_ball_id=%r" % (target_ball_id,),
-                saw_ship=False,
-                updates=0,
-            )
         try:
+            target_id = _coerce_int(target_ball_id, "target_ball_id")
+            if target_id <= 0:
+                return self._fail(
+                    "check_ball_and_dock",
+                    cursor,
+                    "Invalid target_ball_id=%r" % (target_ball_id,),
+                    saw_ship=False,
+                    updates=0,
+                )
+            sys_id = _coerce_int(solar_system_id, "solar_system_id")
+            st_id = _coerce_int(station_id, "station_id")
             sm = self._require_ready_sm()
-            b2_nav, _ = sm.RemoteSvc("beyonce").MachoBindObject(int(solar_system_id), None)
+            b2_nav, _ = sm.RemoteSvc("beyonce").MachoBindObject(sys_id, None)
             state_rep = b2_nav.UpdateStateRequest()
             saw, num_updates = self._poll_for_ball(
                 b2_nav, cursor, target_id, wait_timeout=wait_timeout
@@ -1428,9 +1577,9 @@ class PartnerDriver(object):
                     self._gm_slash_fn("/heal", target_char_id=self.char_id)
                 except Exception:
                     pass
-            self._warp_best_effort(b2_nav, int(station_id), warp_range=0.0)
+            self._warp_best_effort(b2_nav, st_id, warp_range=0.0)
             self._clear_own_session_timer()
-            dock_rep = sm.RemoteSvc("stationSvc").Dock(int(station_id))
+            dock_rep = sm.RemoteSvc("stationSvc").Dock(st_id)
             self._advance_own_clock(60)
             self._clear_own_session_timer()
             if not saw:
@@ -1494,14 +1643,15 @@ class PartnerDriver(object):
 
     def chat_add_character(self, channel_id: str, target_char_id: int, mode: int = 1) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        if not str(channel_id or "").strip() or int(target_char_id or 0) <= 0:
-            return self._fail("chat_add_character", cursor, "Invalid channel_id or target_char_id")
         try:
+            chan = str(channel_id or "").strip()
+            tid = _coerce_int(target_char_id, "target_char_id")
+            m_int = _coerce_int(mode, "mode")
+            if not chan or tid <= 0:
+                return self._fail("chat_add_character", cursor, "Invalid channel_id or target_char_id")
             sm = self._require_ready_sm()
-            rep = sm.RemoteSvc("XmppChatMgr").AddCharacterToChannel(
-                str(channel_id), int(target_char_id), int(mode)
-            )
-            return self._ok("chat_add_character", cursor, server_reply=rep, channel_id=str(channel_id))
+            rep = sm.RemoteSvc("XmppChatMgr").AddCharacterToChannel(chan, tid, m_int)
+            return self._ok("chat_add_character", cursor, server_reply=rep, channel_id=chan)
         except Exception as exc:
             return self._fail("chat_add_character", cursor, exc)
 
@@ -1556,6 +1706,7 @@ class PartnerDriver(object):
             sm = self._require_ready_sm()
             if join_if_needed:
                 sm.RemoteSvc("LSC").JoinChannel(chan)
+            send_cursor = self._mark_cursor()
             rep = sm.RemoteSvc("LSC").SendMessage(chan, text)
             if not bool(get_field(rep, "sent", False)):
                 return self._fail(
@@ -1573,10 +1724,14 @@ class PartnerDriver(object):
                     server_reply=rep,
                 )
             ev = self._wait_for_notifications(
-                cursor,
+                send_cursor,
                 ("OnClientEvent_ChatMessageSent", "OnLSC"),
                 timeout=wait_timeout,
+                predicate=lambda ev_name, ev_args: _chat_notification_matches_channel(
+                    ev_name, ev_args, chan, require_attributed=False
+                ),
             )
+            self._chat_incoming_cursor = max(self._chat_incoming_cursor, self._mark_cursor())
             if ev is None:
                 return self._fail(
                     "chat_send",
@@ -1594,36 +1749,58 @@ class PartnerDriver(object):
         except Exception as exc:
             return self._fail("chat_send", cursor, exc)
 
+    def mark_chat_cursor(self) -> int:
+        """Advances and returns the partner chat watermark so prior echoes are excluded."""
+        self._chat_incoming_cursor = self._mark_cursor()
+        return self._chat_incoming_cursor
+
     def chat_get_received(
         self,
         channel_id: Optional[str] = None,
         clear: bool = False,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        msgs: List[Dict[str, Any]] = []
-        if isinstance(self.sm, PartnerServiceManager):
-            with self.sm._lock:
-                msgs = list(self.sm.chat_messages_received)
-                if clear:
-                    self.sm.chat_messages_received.clear()
-        else:
-            msgs = [
-                {"event": ev[0], "args": to_json_safe(list(ev[1]))}
-                for ev in self._raw_events_since(0)
-                if ev[0] in ("OnClientEvent_ChatMessageSent", "OnChannelJoined", "OnLSC")
-            ]
-        if channel_id:
-            filtered = [
-                m for m in msgs if str(channel_id) in json.dumps(m) or m.get("event") == "OnClientEvent_ChatMessageSent"
-            ]
-        else:
-            filtered = msgs
-        return self._ok(
-            "chat_get_received",
-            cursor,
-            server_reply={"count": len(filtered)},
-            messages=to_json_safe(filtered),
-        )
+        try:
+            self._require_ready_sm()
+            msgs: List[Dict[str, Any]] = []
+            if isinstance(self.sm, PartnerServiceManager):
+                with self.sm._lock:
+                    msgs = list(self.sm.chat_messages_received)
+                    if clear:
+                        self.sm.chat_messages_received.clear()
+            else:
+                msgs = [
+                    {"event": ev[0], "args": to_json_safe(list(ev[1]))}
+                    for ev in self._raw_events_since(0)
+                    if ev[0] in ("OnClientEvent_ChatMessageSent", "OnChannelJoined", "OnLSC")
+                ]
+            if clear:
+                self._chat_incoming_cursor = self._mark_cursor()
+            unattributed = [m for m in msgs if not (m.get("args") or [])]
+            chan_filter = str(channel_id or "").strip()
+            if chan_filter:
+                filtered = [
+                    m
+                    for m in msgs
+                    if _chat_notification_matches_channel(
+                        str(m.get("event") or ""),
+                        m.get("args") or [],
+                        chan_filter,
+                        require_attributed=True,
+                    )
+                ]
+            else:
+                filtered = msgs
+            return self._ok(
+                "chat_get_received",
+                cursor,
+                server_reply={"count": len(filtered), "unattributed_count": len(unattributed)},
+                messages=to_json_safe(filtered),
+                unattributed_events=to_json_safe(unattributed),
+                unattributed_count=len(unattributed),
+            )
+        except Exception as exc:
+            return self._fail("chat_get_received", cursor, exc)
 
     def test_chat_with_partner(
         self,
@@ -1631,6 +1808,7 @@ class PartnerDriver(object):
         msg: str,
         expect_incoming: bool = False,
         wait_timeout: Optional[float] = None,
+        since_cursor: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Replaces the hollow `test_chat_with_c2`: verifies channel membership, sends/receives chat, and checks notifications."""
         cursor = self._mark_cursor()
@@ -1657,20 +1835,32 @@ class PartnerDriver(object):
                     server_reply=members_rep,
                 )
             if expect_incoming:
+                eff_cursor = (
+                    self._chat_incoming_cursor
+                    if since_cursor is None
+                    else max(0, _coerce_int(since_cursor, "since_cursor"))
+                )
                 incoming = self._wait_for_notifications(
-                    0,
+                    eff_cursor,
                     ("OnClientEvent_ChatMessageSent", "OnLSC"),
                     timeout=wait_timeout,
+                    predicate=lambda ev_name, ev_args: _chat_notification_matches_channel(
+                        ev_name, ev_args, chan, require_attributed=False
+                    ),
                 )
                 if incoming is None:
                     return self._fail(
                         "test_chat_with_c2",
                         cursor,
-                        "Expected incoming chat notification on %s, none received" % chan,
+                        "Expected incoming chat notification on %s after cursor %d, none received"
+                        % (chan, eff_cursor),
                         server_reply=members_rep,
                     )
+                self._chat_incoming_cursor = max(self._chat_incoming_cursor, self._mark_cursor())
+            send_cursor = self._mark_cursor()
             send_rep = sm.RemoteSvc("LSC").SendMessage(chan, text)
             if not bool(get_field(send_rep, "sent", False)) or get_field(send_rep, "text", None) != text:
+                self._chat_incoming_cursor = max(self._chat_incoming_cursor, self._mark_cursor())
                 return self._fail(
                     "test_chat_with_c2",
                     cursor,
@@ -1678,10 +1868,14 @@ class PartnerDriver(object):
                     server_reply=send_rep,
                 )
             notif = self._wait_for_notifications(
-                cursor,
+                send_cursor,
                 ("OnClientEvent_ChatMessageSent", "OnLSC"),
                 timeout=wait_timeout,
+                predicate=lambda ev_name, ev_args: _chat_notification_matches_channel(
+                    ev_name, ev_args, chan, require_attributed=False
+                ),
             )
+            self._chat_incoming_cursor = max(self._chat_incoming_cursor, self._mark_cursor())
             if notif is None:
                 return self._fail(
                     "test_chat_with_c2",
@@ -1713,13 +1907,24 @@ class PartnerDriver(object):
         to_corp_or_alliance_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        recs = [int(recipient_ids)] if isinstance(recipient_ids, int) else [int(x) for x in recipient_ids]
-        if not recs and not to_list_id and not to_corp_or_alliance_id:
-            return self._fail("mail_send", cursor, "mail_send requires at least one recipient")
         try:
+            if recipient_ids is None:
+                recs: List[int] = []
+            elif isinstance(recipient_ids, (int, bool)):
+                recs = [_coerce_int(recipient_ids, "recipient_ids")]
+            else:
+                recs = [_coerce_int(x, "recipient_id") for x in recipient_ids]
+            list_id = _coerce_int(to_list_id, "to_list_id") if to_list_id is not None else None
+            corp_or_all_id = (
+                _coerce_int(to_corp_or_alliance_id, "to_corp_or_alliance_id")
+                if to_corp_or_alliance_id is not None
+                else None
+            )
+            if not recs and not list_id and not corp_or_all_id:
+                return self._fail("mail_send", cursor, "mail_send requires at least one recipient")
             sm = self._require_ready_sm()
             rep = sm.RemoteSvc("mailMgr").SendMail(
-                recs, to_list_id, to_corp_or_alliance_id, str(subject), str(body), False, False
+                recs, list_id, corp_or_all_id, str(subject), str(body), False, False
             )
             mail_id = extract_int_id(rep, ("messageID", "mailID", "id"), default=0)
             if mail_id <= 0:
@@ -1742,10 +1947,16 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         """Replaces the hollow `c2_read_mail`: never swallows errors, decompresses and verifies body & header."""
         cursor = self._mark_cursor()
-        mid = int(mail_id or 0)
-        if mid <= 0:
-            return self._fail("c2_read_mail", cursor, "Invalid mail_id=%r" % (mail_id,))
+        mid: Any = mail_id
         try:
+            mid = _coerce_int(mail_id, "mail_id")
+            if mid <= 0:
+                return self._fail("c2_read_mail", cursor, "Invalid mail_id=%r" % (mail_id,))
+            exp_sender = (
+                _coerce_int(expected_sender_id, "expected_sender_id")
+                if expected_sender_id is not None
+                else None
+            )
             sm = self._require_ready_sm()
             header_row = None
             if require_header:
@@ -1762,14 +1973,13 @@ class PartnerDriver(object):
                         "Mail header %d not found in GetMailHeaders([%d])" % (mid, mid),
                         server_reply=headers,
                     )
-                if expected_sender_id is not None:
+                if exp_sender is not None:
                     actual_sender = extract_int_id(header_row, ("senderID",), default=0)
-                    if actual_sender != int(expected_sender_id):
+                    if actual_sender != exp_sender:
                         return self._fail(
                             "c2_read_mail",
                             cursor,
-                            "Mail %d senderID %d != expected %d"
-                            % (mid, actual_sender, int(expected_sender_id)),
+                            "Mail %d senderID %d != expected %d" % (mid, actual_sender, exp_sender),
                             server_reply=header_row,
                         )
             raw_body = sm.RemoteSvc("mailMgr").GetBody(mid)
@@ -1786,14 +1996,17 @@ class PartnerDriver(object):
                     "c2_read_mail",
                     cursor,
                     "Mail %d body missing expected text %r" % (mid, expected_substring),
-                    server_reply=body_text,
+                    server_reply=raw_body,
+                    body=body_text,
+                    body_text=body_text,
                 )
             return self._ok(
                 "c2_read_mail",
                 cursor,
-                server_reply=body_text,
+                server_reply=raw_body,
                 mail_id=mid,
                 body=body_text,
+                body_text=body_text,
                 header=to_json_safe(header_row),
             )
         except Exception as exc:
@@ -1844,12 +2057,15 @@ class PartnerDriver(object):
         role: int = 4,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid = int(target_char_id or 0)
-        if tid <= 0:
-            return self._fail("fleet_invite", cursor, "Invalid target_char_id=%r" % (target_char_id,))
         try:
+            tid = _coerce_int(target_char_id, "target_char_id")
+            role_i = _coerce_int(role, "role")
+            wid = _coerce_int(wing_id, "wing_id") if wing_id is not None else None
+            sid = _coerce_int(squad_id, "squad_id") if squad_id is not None else None
+            if tid <= 0:
+                return self._fail("fleet_invite", cursor, "Invalid target_char_id=%r" % (target_char_id,))
             sm = self._require_ready_sm()
-            rep = sm.RemoteSvc("fleetMgr").Invite(tid, wing_id, squad_id, int(role))
+            rep = sm.RemoteSvc("fleetMgr").Invite(tid, wid, sid, role_i)
             fid = extract_int_id(rep, ("fleetID",), default=0)
             return self._ok(
                 "fleet_invite",
@@ -1954,10 +2170,10 @@ class PartnerDriver(object):
 
     def fleet_kick_member(self, target_char_id: int) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid = int(target_char_id or 0)
-        if tid <= 0:
-            return self._fail("fleet_kick_member", cursor, "Invalid target_char_id")
         try:
+            tid = _coerce_int(target_char_id, "target_char_id")
+            if tid <= 0:
+                return self._fail("fleet_kick_member", cursor, "Invalid target_char_id")
             sm = self._require_ready_sm()
             rep = sm.RemoteSvc("fleetObjectHandler").KickMember(tid)
             return self._ok("fleet_kick_member", cursor, server_reply=rep, kicked_char_id=tid)
@@ -1973,10 +2189,12 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
         try:
+            tid = _coerce_int(target_char_id, "target_char_id")
+            wid = _coerce_int(wing_id, "wing_id")
+            sid = _coerce_int(squad_id, "squad_id")
+            role_i = _coerce_int(role, "role")
             sm = self._require_ready_sm()
-            rep = sm.RemoteSvc("fleetObjectHandler").MoveMember(
-                int(target_char_id), int(wing_id), int(squad_id), int(role)
-            )
+            rep = sm.RemoteSvc("fleetObjectHandler").MoveMember(tid, wid, sid, role_i)
             return self._ok("fleet_move_member", cursor, server_reply=rep)
         except Exception as exc:
             return self._fail("fleet_move_member", cursor, exc)
@@ -1998,8 +2216,9 @@ class PartnerDriver(object):
     def fleet_create_squad(self, wing_id: int, name: str = "New Squad") -> Dict[str, Any]:
         cursor = self._mark_cursor()
         try:
+            wid = _coerce_int(wing_id, "wing_id")
             sm = self._require_ready_sm()
-            rep = sm.RemoteSvc("fleetObjectHandler").CreateSquad(int(wing_id), str(name))
+            rep = sm.RemoteSvc("fleetObjectHandler").CreateSquad(wid, str(name))
             return self._ok(
                 "fleet_create_squad",
                 cursor,
@@ -2011,12 +2230,13 @@ class PartnerDriver(object):
 
     def fleet_warp(self, destination_id: int, min_range: float = 0.0) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        dest = int(destination_id or 0)
-        if dest <= 0:
-            return self._fail("fleet_warp", cursor, "Invalid destination_id=%r" % (destination_id,))
         try:
+            dest = _coerce_int(destination_id, "destination_id")
+            rng = _coerce_float(min_range, "min_range")
+            if dest <= 0:
+                return self._fail("fleet_warp", cursor, "Invalid destination_id=%r" % (destination_id,))
             sm = self._require_ready_sm()
-            rep = sm.RemoteSvc("fleetMgr").FleetWarp(dest, float(min_range))
+            rep = sm.RemoteSvc("fleetMgr").FleetWarp(dest, rng)
             return self._ok("fleet_warp", cursor, server_reply=rep, destination_id=dest)
         except Exception as exc:
             return self._fail("fleet_warp", cursor, exc)
@@ -2051,24 +2271,89 @@ class PartnerDriver(object):
         args: Tuple[Any, ...],
         bound_id: Optional[int] = None,
     ) -> Any:
-        eff_bid = bound_id
-        if eff_bid is None and trade_id > 0 and isinstance(self.sm, PartnerServiceManager):
+        eff_bid = _coerce_int(bound_id, "bound_id") if bound_id is not None else None
+        tid_arg = _coerce_int(trade_id, "trade_id")
+        if eff_bid is None and isinstance(self.sm, PartnerServiceManager):
+            unresolved_bids: List[int] = []
             with self.sm._lock:
-                for bid, meta in self.sm.pending_trade_sessions.items():
-                    if meta.get("trade_id") == trade_id:
-                        eff_bid = bid
-                        break
-                if eff_bid is None and len(self.sm.pending_trade_sessions) == 1:
-                    only_bid = next(iter(self.sm.pending_trade_sessions.keys()))
-                    eff_bid = only_bid
-        if int(trade_id or 0) > 0 and int(trade_id) in self._trade_proxies:
-            return getattr(self._trade_proxies[int(trade_id)], method_name)(*args)
-        if eff_bid is not None and self.bridge is not None and hasattr(self.bridge, "call_remote"):
+                if tid_arg > 0:
+                    for bid, meta in self.sm.pending_trade_sessions.items():
+                        if meta.get("trade_id") == tid_arg:
+                            eff_bid = bid
+                            break
+                if eff_bid is None:
+                    unresolved_bids = [
+                        bid
+                        for bid, meta in self.sm.pending_trade_sessions.items()
+                        if meta.get("trade_id") is None
+                    ]
+            if (
+                eff_bid is None
+                and tid_arg > 0
+                and unresolved_bids
+                and self.bridge is not None
+                and hasattr(self.bridge, "call_remote")
+            ):
+                for bid in unresolved_bids:
+                    try:
+                        info = self._bound_proxy("trademgr", int(bid)).List()
+                        resolved_tid = extract_int_id(
+                            info, ("tradeContainerID", "tradeID", "id"), default=0
+                        )
+                        if resolved_tid > 0:
+                            is_closed = bool(
+                                get_field(info, "completed", False)
+                                or get_field(info, "cancelled", False)
+                                or (resolved_tid in self.sm.closed_trade_ids)
+                            )
+                            if is_closed:
+                                self.sm.evict_trade_session(
+                                    trade_id=resolved_tid, bound_id=int(bid)
+                                )
+                            else:
+                                self.sm.record_trade_bound_id(int(bid), resolved_tid)
+                                if resolved_tid == tid_arg and eff_bid is None:
+                                    eff_bid = int(bid)
+                    except Exception as exc:
+                        low = str(exc).lower()
+                        if (
+                            "tradenotfound" in low
+                            or "already closed" in low
+                            or "closed" in low
+                        ):
+                            self.sm.evict_trade_session(bound_id=int(bid))
+            if eff_bid is None:
+                with self.sm._lock:
+                    if len(self.sm.pending_trade_sessions) == 1:
+                        only_bid, only_meta = next(
+                            iter(self.sm.pending_trade_sessions.items())
+                        )
+                        only_tid = only_meta.get("trade_id")
+                        if tid_arg <= 0 or only_tid in (None, tid_arg):
+                            eff_bid = only_bid
+        if tid_arg > 0 and tid_arg in self._trade_proxies:
+            rep = getattr(self._trade_proxies[tid_arg], method_name)(*args)
+        elif eff_bid is not None and self.bridge is not None and hasattr(self.bridge, "call_remote"):
             proxy = self._bound_proxy("trademgr", int(eff_bid))
-            return getattr(proxy, method_name)(*args)
-        if int(trade_id or 0) > 0:
-            return getattr(self.sm.RemoteSvc("trademgr"), method_name)(int(trade_id), *args)
-        return getattr(self.sm.RemoteSvc("trademgr"), method_name)(*args)
+            rep = getattr(proxy, method_name)(*args)
+        elif tid_arg > 0:
+            rep = getattr(self.sm.RemoteSvc("trademgr"), method_name)(tid_arg, *args)
+        else:
+            rep = getattr(self.sm.RemoteSvc("trademgr"), method_name)(*args)
+
+        rep_tid = extract_int_id(rep, ("tradeContainerID", "tradeID", "id"), default=tid_arg)
+        if isinstance(self.sm, PartnerServiceManager) and eff_bid is not None and rep_tid > 0:
+            self.sm.record_trade_bound_id(int(eff_bid), rep_tid)
+        if (
+            method_name == "Abort"
+            or bool(get_field(rep, "completed", False))
+            or bool(get_field(rep, "cancelled", False))
+        ):
+            if isinstance(self.sm, PartnerServiceManager):
+                self.sm.evict_trade_session(trade_id=rep_tid, bound_id=eff_bid)
+            if rep_tid > 0:
+                self._trade_proxies.pop(rep_tid, None)
+        return rep
 
     def trade_initiate(
         self,
@@ -2076,12 +2361,14 @@ class PartnerDriver(object):
         station_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid_target = int(target_char_id or 0)
-        if tid_target <= 0:
-            return self._fail("trade_initiate", cursor, "Invalid target_char_id")
         try:
+            tid_target = _coerce_int(target_char_id, "target_char_id")
+            if tid_target <= 0:
+                return self._fail("trade_initiate", cursor, "Invalid target_char_id")
             sm = self._require_ready_sm()
-            st_id = self._resolve_station_id(station_id)
+            st_id = self._resolve_station_id(
+                _coerce_int(station_id, "station_id") if station_id is not None else None
+            )
             moniker = sm.RemoteSvc("trademgr").InitiateTrade(tid_target, st_id)
             bound_id = extract_bound_id(moniker)
             if bound_id is not None and self.bridge is not None and hasattr(self.bridge, "call_remote"):
@@ -2101,6 +2388,11 @@ class PartnerDriver(object):
                         "bound_id": bound_id,
                         "trade_id": trade_id,
                     }
+                    if trade_id > 0:
+                        sm.trade_sessions_by_id[trade_id] = {
+                            "trade_id": trade_id,
+                            "bound_id": bound_id,
+                        }
             return self._ok(
                 "trade_initiate",
                 cursor,
@@ -2119,18 +2411,20 @@ class PartnerDriver(object):
         bound_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        iid = int(item_id or 0)
-        if iid <= 0:
-            return self._fail("trade_add_item", cursor, "Invalid item_id=%r" % (item_id,))
         try:
+            tid = _coerce_int(trade_id, "trade_id")
+            iid = _coerce_int(item_id, "item_id")
+            if iid <= 0:
+                return self._fail("trade_add_item", cursor, "Invalid item_id=%r" % (item_id,))
+            qty_i = _coerce_int(qty, "qty") if qty is not None else None
             self._require_ready_sm()
-            args: Tuple[Any, ...] = (iid, int(qty)) if qty is not None else (iid,)
-            rep = self._call_trade_method(int(trade_id or 0), "AddItem", args, bound_id=bound_id)
+            args: Tuple[Any, ...] = (iid, qty_i) if qty_i is not None else (iid,)
+            rep = self._call_trade_method(tid, "AddItem", args, bound_id=bound_id)
             return self._ok(
                 "trade_add_item",
                 cursor,
                 server_reply=rep,
-                trade_id=extract_int_id(rep, ("tradeContainerID",), default=int(trade_id or 0)),
+                trade_id=extract_int_id(rep, ("tradeContainerID",), default=tid),
             )
         except Exception as exc:
             return self._fail("trade_add_item", cursor, exc)
@@ -2142,18 +2436,18 @@ class PartnerDriver(object):
         bound_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        if not is_numeric(amount_isk) or float(amount_isk) < 0.0:
-            return self._fail("trade_offer_money", cursor, "Invalid amount_isk=%r" % (amount_isk,))
         try:
+            tid = _coerce_int(trade_id, "trade_id")
+            amt = _coerce_float(amount_isk, "amount_isk")
+            if amt < 0.0:
+                return self._fail("trade_offer_money", cursor, "Invalid amount_isk=%r" % (amount_isk,))
             self._require_ready_sm()
-            rep = self._call_trade_method(
-                int(trade_id or 0), "OfferMoney", (float(amount_isk),), bound_id=bound_id
-            )
+            rep = self._call_trade_method(tid, "OfferMoney", (amt,), bound_id=bound_id)
             return self._ok(
                 "trade_offer_money",
                 cursor,
                 server_reply=rep,
-                trade_id=extract_int_id(rep, ("tradeContainerID",), default=int(trade_id or 0)),
+                trade_id=extract_int_id(rep, ("tradeContainerID",), default=tid),
             )
         except Exception as exc:
             return self._fail("trade_offer_money", cursor, exc)
@@ -2174,17 +2468,21 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         """Stages optional partner items/ISK, calls `MakeOffer`, checks notifications & conservation."""
         cursor = self._mark_cursor()
-        tid = int(trade_id or 0)
-        if tid <= 0 and bound_id is None:
-            return self._fail("c2_complete_trade", cursor, "missing trade_id")
+        tid: Any = trade_id
         try:
+            tid = _coerce_int(trade_id, "trade_id")
+            eff_bid = _coerce_int(bound_id, "bound_id") if bound_id is not None else None
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
+            fees_f = _coerce_float(fees_isk, "fees_isk")
+            if tid <= 0 and eff_bid is None:
+                return self._fail("c2_complete_trade", cursor, "missing trade_id")
             self._require_ready_sm()
-            b_before = self._snapshot_own_economy(station_id=station_id)
+            b_before = self._snapshot_own_economy(station_id=st_opt)
             for item_spec in (add_items or ()):
-                iid = int(item_spec.get("item_id") or 0)
+                iid = _coerce_int(item_spec.get("item_id"), "item_id")
                 qty = item_spec.get("qty")
                 add_res = self.trade_add_item(
-                    trade_id=tid, item_id=iid, qty=qty, bound_id=bound_id
+                    trade_id=tid, item_id=iid, qty=qty, bound_id=eff_bid
                 )
                 if not add_res.get("ok"):
                     return self._fail(
@@ -2195,7 +2493,9 @@ class PartnerDriver(object):
                     )
             if offer_isk is not None:
                 mon_res = self.trade_offer_money(
-                    trade_id=tid, amount_isk=float(offer_isk), bound_id=bound_id
+                    trade_id=tid,
+                    amount_isk=_coerce_float(offer_isk, "offer_isk"),
+                    bound_id=eff_bid,
                 )
                 if not mon_res.get("ok"):
                     return self._fail(
@@ -2204,9 +2504,10 @@ class PartnerDriver(object):
                         "trade_offer_money failed: %s" % mon_res.get("error"),
                         server_reply=mon_res.get("server_reply"),
                     )
-            trade_rep = self._call_trade_method(tid, "MakeOffer", (manifest,), bound_id=bound_id)
+            trade_rep = self._call_trade_method(tid, "MakeOffer", (manifest,), bound_id=eff_bid)
             if trade_rep is None:
                 return self._fail("c2_complete_trade", cursor, "trademgr.MakeOffer returned None")
+            resolved_tid = extract_int_id(trade_rep, ("tradeContainerID",), default=tid)
             completed = bool(get_field(trade_rep, "completed", False))
             if expect_complete is True and not completed:
                 return self._fail(
@@ -2214,11 +2515,15 @@ class PartnerDriver(object):
                     cursor,
                     "Expected trade completion but completed=False",
                     server_reply=trade_rep,
-                    trade_id=tid,
+                    trade_id=resolved_tid,
                 )
             if completed:
                 self._wait_for_notifications(cursor, ("OnTradeComplete",), timeout=wait_timeout)
-            b_after = self._snapshot_own_economy(station_id=station_id)
+                if isinstance(self.sm, PartnerServiceManager):
+                    self.sm.evict_trade_session(trade_id=resolved_tid, bound_id=eff_bid)
+                if resolved_tid > 0:
+                    self._trade_proxies.pop(resolved_tid, None)
+            b_after = self._snapshot_own_economy(station_id=st_opt)
             conservation = None
             if party_a_before is not None and party_a_after is not None:
                 conservation = verify_two_party_conservation(
@@ -2226,7 +2531,7 @@ class PartnerDriver(object):
                     party_a_after,
                     b_before,
                     b_after,
-                    stated_fees_isk=float(fees_isk or 0.0),
+                    stated_fees_isk=fees_f,
                 )
                 if not conservation.get("ok"):
                     return self._fail(
@@ -2234,7 +2539,7 @@ class PartnerDriver(object):
                         cursor,
                         "; ".join(conservation.get("errors") or ["conservation check failed"]),
                         server_reply=trade_rep,
-                        trade_id=tid,
+                        trade_id=resolved_tid,
                         b_before=b_before,
                         b_after=b_after,
                         conservation=conservation,
@@ -2243,7 +2548,7 @@ class PartnerDriver(object):
                 "c2_complete_trade",
                 cursor,
                 server_reply=trade_rep,
-                trade_id=extract_int_id(trade_rep, ("tradeContainerID",), default=tid),
+                trade_id=resolved_tid,
                 completed=completed,
                 b_before=b_before,
                 b_after=b_after,
@@ -2261,18 +2566,28 @@ class PartnerDriver(object):
         party_a_after: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid = int(trade_id or 0)
+        try:
+            tid = _coerce_int(trade_id, "trade_id")
+            eff_bid = _coerce_int(bound_id, "bound_id") if bound_id is not None else None
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
+        except Exception as exc:
+            return self._fail("trade_cancel", cursor, exc)
 
         def _do_abort() -> Any:
-            rep = self._call_trade_method(tid, "Abort", (), bound_id=bound_id)
+            rep = self._call_trade_method(tid, "Abort", (), bound_id=eff_bid)
             self._wait_for_notifications(cursor, ("OnTradeCancel",), timeout=0.5)
+            resolved_tid = extract_int_id(rep, ("tradeContainerID",), default=tid)
+            if isinstance(self.sm, PartnerServiceManager):
+                self.sm.evict_trade_session(trade_id=resolved_tid, bound_id=eff_bid)
+            if resolved_tid > 0:
+                self._trade_proxies.pop(resolved_tid, None)
             return rep
 
         return self._run_conserved_action(
             "trade_cancel",
             cursor,
             _do_abort,
-            station_id=station_id,
+            station_id=st_opt,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
             fees_isk=0.0,
@@ -2285,16 +2600,18 @@ class PartnerDriver(object):
         """Snapshots partner economy and disconnects mid-trade without accepting or aborting."""
         cursor = self._mark_cursor()
         try:
+            tid = _coerce_int(trade_id, "trade_id")
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
             self._require_ready_sm()
-            b_before = self._snapshot_own_economy(station_id=station_id)
+            b_before = self._snapshot_own_economy(station_id=st_opt)
             disc = self.disconnect()
             if not disc.get("ok"):
                 return self._fail("trade_disconnect", cursor, disc.get("error", "disconnect failed"))
             return self._ok(
                 "trade_disconnect",
                 cursor,
-                server_reply={"disconnected_mid_trade": True, "trade_id": int(trade_id or 0)},
-                trade_id=int(trade_id or 0),
+                server_reply={"disconnected_mid_trade": True, "trade_id": tid},
+                trade_id=tid,
                 b_before=b_before,
             )
         except Exception as exc:
@@ -2306,10 +2623,11 @@ class PartnerDriver(object):
 
     def contract_get_info(self, contract_id: int) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        cid = int(contract_id or 0)
-        if cid <= 0:
-            return self._fail("contract_get_info", cursor, "Invalid contract_id")
+        cid: Any = contract_id
         try:
+            cid = _coerce_int(contract_id, "contract_id")
+            if cid <= 0:
+                return self._fail("contract_get_info", cursor, "Invalid contract_id")
             sm = self._require_ready_sm()
             rep = sm.RemoteSvc("contractProxy").GetContract(cid)
             return self._ok("contract_get_info", cursor, server_reply=rep, contract_id=cid)
@@ -2327,17 +2645,22 @@ class PartnerDriver(object):
         escrowed_items_by_type: Optional[Dict[Any, Any]] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        cid = int(contract_id or 0)
-        if cid <= 0:
-            return self._fail("contract_accept", cursor, "Invalid contract_id")
+        try:
+            cid = _coerce_int(contract_id, "contract_id")
+            if cid <= 0:
+                return self._fail("contract_accept", cursor, "Invalid contract_id")
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
+            fees_f = _coerce_float(fees_isk, "fees_isk")
+        except Exception as exc:
+            return self._fail("contract_accept", cursor, exc)
         return self._run_conserved_action(
             "contract_accept",
             cursor,
             lambda: self.sm.RemoteSvc("contractProxy").AcceptContract(cid, bool(for_corp)),
-            station_id=station_id,
+            station_id=st_opt,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
-            fees_isk=fees_isk,
+            fees_isk=fees_f,
             escrowed_items_by_type=escrowed_items_by_type,
             extra_fn=lambda _r, _bb, _ba: {"contract_id": cid},
         )
@@ -2353,17 +2676,23 @@ class PartnerDriver(object):
         fees_isk: float = 0.0,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        cid = int(contract_id or 0)
-        if cid <= 0 or not is_numeric(bid_amount) or float(bid_amount) <= 0.0:
-            return self._fail("contract_place_bid", cursor, "Invalid contract_id or bid_amount")
+        try:
+            cid = _coerce_int(contract_id, "contract_id")
+            bid_f = _coerce_float(bid_amount, "bid_amount")
+            if cid <= 0 or bid_f <= 0.0:
+                return self._fail("contract_place_bid", cursor, "Invalid contract_id or bid_amount")
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
+            fees_f = _coerce_float(fees_isk, "fees_isk")
+        except Exception as exc:
+            return self._fail("contract_place_bid", cursor, exc)
         return self._run_conserved_action(
             "contract_place_bid",
             cursor,
-            lambda: self.sm.RemoteSvc("contractProxy").PlaceBid(cid, float(bid_amount), bool(for_corp)),
-            station_id=station_id,
+            lambda: self.sm.RemoteSvc("contractProxy").PlaceBid(cid, bid_f, bool(for_corp)),
+            station_id=st_opt,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
-            fees_isk=fees_isk,
+            fees_isk=fees_f,
             extra_fn=lambda _r, _bb, _ba: {"contract_id": cid},
         )
 
@@ -2376,17 +2705,22 @@ class PartnerDriver(object):
         fees_isk: float = 0.0,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        cid = int(contract_id or 0)
-        if cid <= 0:
-            return self._fail("contract_complete", cursor, "Invalid contract_id")
+        try:
+            cid = _coerce_int(contract_id, "contract_id")
+            if cid <= 0:
+                return self._fail("contract_complete", cursor, "Invalid contract_id")
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
+            fees_f = _coerce_float(fees_isk, "fees_isk")
+        except Exception as exc:
+            return self._fail("contract_complete", cursor, exc)
         return self._run_conserved_action(
             "contract_complete",
             cursor,
             lambda: self.sm.RemoteSvc("contractProxy").CompleteContract(cid),
-            station_id=station_id,
+            station_id=st_opt,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
-            fees_isk=fees_isk,
+            fees_isk=fees_f,
             extra_fn=lambda _r, _bb, _ba: {"contract_id": cid},
         )
 
@@ -2398,14 +2732,18 @@ class PartnerDriver(object):
         party_a_after: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        cid = int(contract_id or 0)
-        if cid <= 0:
-            return self._fail("contract_reject", cursor, "Invalid contract_id")
+        try:
+            cid = _coerce_int(contract_id, "contract_id")
+            if cid <= 0:
+                return self._fail("contract_reject", cursor, "Invalid contract_id")
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
+        except Exception as exc:
+            return self._fail("contract_reject", cursor, exc)
         return self._run_conserved_action(
             "contract_reject",
             cursor,
             lambda: self.sm.RemoteSvc("contractProxy").RejectContract(cid),
-            station_id=station_id,
+            station_id=st_opt,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
             fees_isk=0.0,
@@ -2426,28 +2764,32 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         """Processes exchange, auction bid, and courier contracts with before/after ISK and item telemetry."""
         cursor = self._mark_cursor()
-        ex_id = int(c_ex or 0)
-        auc_id = int(c_auc or 0)
-        cour_id = int(c_cour or 0)
-        if ex_id <= 0 and auc_id <= 0 and cour_id <= 0:
-            return self._fail(
-                "c2_process_contracts",
-                cursor,
-                "c2_process_contracts requires at least one positive contract ID",
-            )
         try:
+            ex_id = _coerce_int(c_ex, "c_ex")
+            auc_id = _coerce_int(c_auc, "c_auc")
+            cour_id = _coerce_int(c_cour, "c_cour")
+            bid_f = _coerce_float(bid_amount, "bid_amount")
+            st_id = _coerce_int(station_id, "station_id")
+            trit_tid = _coerce_int(tritanium_type_id, "tritanium_type_id")
+            fees_f = _coerce_float(fees_isk, "fees_isk")
+            if ex_id <= 0 and auc_id <= 0 and cour_id <= 0:
+                return self._fail(
+                    "c2_process_contracts",
+                    cursor,
+                    "c2_process_contracts requires at least one positive contract ID",
+                )
             sm = self._require_ready_sm()
-            b_before = self._snapshot_own_economy(station_id=station_id)
+            b_before = self._snapshot_own_economy(station_id=st_id)
             cp = sm.RemoteSvc("contractProxy")
             replies: Dict[str, Any] = {}
             if ex_id > 0:
                 replies["exchange"] = cp.AcceptContract(ex_id, False)
             if auc_id > 0:
-                replies["auction_bid"] = cp.PlaceBid(auc_id, float(bid_amount), False)
+                replies["auction_bid"] = cp.PlaceBid(auc_id, bid_f, False)
             if cour_id > 0:
                 replies["courier_accept"] = cp.AcceptContract(cour_id, False)
                 replies["courier_complete"] = cp.CompleteContract(cour_id)
-            b_after = self._snapshot_own_economy(station_id=station_id)
+            b_after = self._snapshot_own_economy(station_id=st_id)
 
             conservation = None
             if party_a_before is not None and party_a_after is not None:
@@ -2456,7 +2798,7 @@ class PartnerDriver(object):
                     party_a_after,
                     b_before,
                     b_after,
-                    stated_fees_isk=float(fees_isk or 0.0),
+                    stated_fees_isk=fees_f,
                 )
                 if not conservation.get("ok"):
                     return self._fail(
@@ -2466,8 +2808,8 @@ class PartnerDriver(object):
                         server_reply=replies,
                         c2_bal_before=b_before["isk"],
                         c2_bal_after=b_after["isk"],
-                        c2_trit_before=b_before["items_by_type"].get(int(tritanium_type_id), 0),
-                        c2_trit_after=b_after["items_by_type"].get(int(tritanium_type_id), 0),
+                        c2_trit_before=b_before["items_by_type"].get(trit_tid, 0),
+                        c2_trit_after=b_after["items_by_type"].get(trit_tid, 0),
                         b_before=b_before,
                         b_after=b_after,
                         conservation=conservation,
@@ -2479,8 +2821,8 @@ class PartnerDriver(object):
                 server_reply=replies,
                 c2_bal_before=b_before["isk"],
                 c2_bal_after=b_after["isk"],
-                c2_trit_before=b_before["items_by_type"].get(int(tritanium_type_id), 0),
-                c2_trit_after=b_after["items_by_type"].get(int(tritanium_type_id), 0),
+                c2_trit_before=b_before["items_by_type"].get(trit_tid, 0),
+                c2_trit_after=b_after["items_by_type"].get(trit_tid, 0),
                 b_before=b_before,
                 b_after=b_after,
                 conservation=conservation,
@@ -2494,10 +2836,10 @@ class PartnerDriver(object):
 
     def duel_challenge(self, target_char_id: int) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid = int(target_char_id or 0)
-        if tid <= 0:
-            return self._fail("duel_challenge", cursor, "Invalid target_char_id")
         try:
+            tid = _coerce_int(target_char_id, "target_char_id")
+            if tid <= 0:
+                return self._fail("duel_challenge", cursor, "Invalid target_char_id")
             sm = self._require_ready_sm()
             rep = sm.RemoteSvc("crimewatch").StartDuelChallenge(tid)
             if not bool(get_field(rep, "challengeIssued", False)):
@@ -2521,8 +2863,8 @@ class PartnerDriver(object):
         cursor = self._mark_cursor()
         try:
             sm = self._require_ready_sm()
-            cid = int(challenger_id or 0)
-            exp_ft = expiry_time
+            cid = _coerce_int(challenger_id, "challenger_id") if challenger_id is not None else 0
+            exp_ft = _coerce_int(expiry_time, "expiry_time") if expiry_time is not None else None
             if (cid <= 0 or exp_ft is None) and isinstance(sm, PartnerServiceManager):
                 with sm._lock:
                     if cid > 0 and cid in sm.pending_duel_challenges:
@@ -2576,10 +2918,10 @@ class PartnerDriver(object):
 
     def corp_apply(self, corp_id: int, message: str = "Partner corp application") -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        cid = int(corp_id or 0)
-        if cid <= 0:
-            return self._fail("corp_apply", cursor, "Invalid corp_id")
         try:
+            cid = _coerce_int(corp_id, "corp_id")
+            if cid <= 0:
+                return self._fail("corp_apply", cursor, "Invalid corp_id")
             sm = self._require_ready_sm()
             rep = sm.RemoteSvc("corpRegistry").InsertApplication(cid, str(message))
             app_id = extract_int_id(rep, ("applicationID",), default=0)
@@ -2598,10 +2940,10 @@ class PartnerDriver(object):
 
     def corp_invite(self, target_char_id: int) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid = int(target_char_id or 0)
-        if tid <= 0:
-            return self._fail("corp_invite", cursor, "Invalid target_char_id")
         try:
+            tid = _coerce_int(target_char_id, "target_char_id")
+            if tid <= 0:
+                return self._fail("corp_invite", cursor, "Invalid target_char_id")
             sm = self._require_ready_sm()
             rep = sm.RemoteSvc("corpRegistry").InsertInvitation(tid)
             app_id = extract_int_id(rep, ("applicationID",), default=0)
@@ -2613,10 +2955,10 @@ class PartnerDriver(object):
 
     def corp_respond_application(self, application_id: int, action: str = "Accepted") -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        app_id = int(application_id or 0)
-        if app_id <= 0:
-            return self._fail("corp_respond_application", cursor, "Invalid application_id")
         try:
+            app_id = _coerce_int(application_id, "application_id")
+            if app_id <= 0:
+                return self._fail("corp_respond_application", cursor, "Invalid application_id")
             sm = self._require_ready_sm()
             self._clear_own_session_timer()
             rep = sm.RemoteSvc("corpRegistry").UpdateApplicationOffer(app_id, str(action))
@@ -2643,10 +2985,10 @@ class PartnerDriver(object):
 
     def corp_kick_member(self, target_char_id: int) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid = int(target_char_id or 0)
-        if tid <= 0:
-            return self._fail("corp_kick_member", cursor, "Invalid target_char_id")
         try:
+            tid = _coerce_int(target_char_id, "target_char_id")
+            if tid <= 0:
+                return self._fail("corp_kick_member", cursor, "Invalid target_char_id")
             sm = self._require_ready_sm()
             self._clear_own_session_timer()
             rep = sm.RemoteSvc("corpRegistry").KickOutMember(tid)
@@ -2657,6 +2999,19 @@ class PartnerDriver(object):
     # ------------------------------------------------------------------
     # Market (`marketProxy`)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_sell_order_meta(rep: Any) -> Dict[str, Any]:
+        oid = extract_int_id(rep, ("orderID",), default=0)
+        raw_oids = get_field(rep, "orderIDs", None)
+        order_ids = [
+            int(x)
+            for x in (raw_oids if isinstance(raw_oids, (list, tuple)) else ())
+            if is_numeric(x) and int(x) > 0
+        ]
+        if oid <= 0 and order_ids:
+            oid = order_ids[0]
+        return {"order_id": oid, "order_ids": order_ids or ([oid] if oid > 0 else [])}
 
     def market_place_buy_order(
         self,
@@ -2673,28 +3028,40 @@ class PartnerDriver(object):
         fees_isk: float = 0.0,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        st_id = int(station_id or self._resolve_station_id())
-        tid = int(type_id or 0)
-        qty = int(quantity or 0)
-        if st_id <= 0 or tid <= 0 or qty <= 0 or not is_numeric(price) or float(price) <= 0.0:
-            return self._fail("c2_buy_tritanium", cursor, "Invalid market buy order parameters")
+        try:
+            st_in = _coerce_int(station_id, "station_id")
+            tid = _coerce_int(type_id, "type_id")
+            price_f = _coerce_float(price, "price")
+            qty = _coerce_int(quantity, "quantity")
+            rng = _coerce_int(order_range, "order_range")
+            mvol = _coerce_int(min_volume, "min_volume")
+            dur = _coerce_int(duration, "duration")
+            fees_f = _coerce_float(fees_isk, "fees_isk")
+            if tid <= 0 or qty <= 0 or price_f <= 0.0 or mvol <= 0 or dur <= 0:
+                return self._fail("c2_buy_tritanium", cursor, "Invalid market buy order parameters")
+            self._require_ready_sm()
+            st_id = st_in if st_in > 0 else self._resolve_station_id()
+            if st_id <= 0:
+                return self._fail("c2_buy_tritanium", cursor, "Invalid market buy order station_id")
+        except Exception as exc:
+            return self._fail("c2_buy_tritanium", cursor, exc)
         return self._run_conserved_action(
             "c2_buy_tritanium",
             cursor,
             lambda: self.sm.RemoteSvc("marketProxy").PlaceBuyOrder(
                 st_id,
                 tid,
-                float(price),
+                price_f,
                 qty,
-                int(order_range),
-                int(min_volume),
-                int(duration),
+                rng,
+                mvol,
+                dur,
                 bool(use_corp),
             ),
             station_id=st_id,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
-            fees_isk=fees_isk,
+            fees_isk=fees_f,
             extra_fn=lambda rep, _bb, _ba: {"order_id": extract_int_id(rep, ("orderID",), default=0)},
         )
 
@@ -2713,29 +3080,45 @@ class PartnerDriver(object):
         fees_isk: float = 0.0,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        st_id = int(station_id or self._resolve_station_id())
-        tid = int(type_id or 0)
-        iid = int(item_id or 0)
-        qty = int(quantity or 0)
-        if st_id <= 0 or tid <= 0 or iid <= 0 or qty <= 0 or not is_numeric(price) or float(price) <= 0.0:
-            return self._fail("market_place_sell_order", cursor, "Invalid market sell order parameters")
+        try:
+            st_in = _coerce_int(station_id, "station_id")
+            tid = _coerce_int(type_id, "type_id")
+            iid = _coerce_int(item_id, "item_id")
+            price_f = _coerce_float(price, "price")
+            qty = _coerce_int(quantity, "quantity")
+            dur = _coerce_int(duration, "duration")
+            exp_fee = (
+                _coerce_float(expected_brokers_fee, "expected_brokers_fee")
+                if expected_brokers_fee is not None
+                else None
+            )
+            fees_f = _coerce_float(fees_isk, "fees_isk")
+            if tid <= 0 or iid <= 0 or qty <= 0 or price_f <= 0.0 or dur <= 0:
+                return self._fail("market_place_sell_order", cursor, "Invalid market sell order parameters")
+            self._require_ready_sm()
+            st_id = st_in if st_in > 0 else self._resolve_station_id()
+            if st_id <= 0:
+                return self._fail("market_place_sell_order", cursor, "Invalid market sell order station_id")
+        except Exception as exc:
+            return self._fail("market_place_sell_order", cursor, exc)
         entry = {
             "stationID": st_id,
             "typeID": tid,
             "itemID": iid,
-            "price": float(price),
+            "price": price_f,
             "quantity": qty,
         }
         return self._run_conserved_action(
             "market_place_sell_order",
             cursor,
             lambda: self.sm.RemoteSvc("marketProxy").PlaceMultiSellOrder(
-                [entry], bool(use_corp), int(duration), expected_brokers_fee
+                [entry], bool(use_corp), dur, exp_fee
             ),
             station_id=st_id,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
-            fees_isk=fees_isk,
+            fees_isk=fees_f,
+            extra_fn=lambda rep, _bb, _ba: self._extract_sell_order_meta(rep),
         )
 
     def market_cancel_order(
@@ -2744,12 +3127,13 @@ class PartnerDriver(object):
         region_id: int = DEFAULT_FORGE_REGION_ID,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        oid = int(order_id or 0)
-        if oid <= 0:
-            return self._fail("market_cancel_order", cursor, "Invalid order_id")
         try:
+            oid = _coerce_int(order_id, "order_id")
+            reg_id = _coerce_int(region_id, "region_id")
+            if oid <= 0:
+                return self._fail("market_cancel_order", cursor, "Invalid order_id")
             sm = self._require_ready_sm()
-            rep = sm.RemoteSvc("marketProxy").CancelCharOrder(oid, int(region_id))
+            rep = sm.RemoteSvc("marketProxy").CancelCharOrder(oid, reg_id)
             return self._ok("market_cancel_order", cursor, server_reply=rep, order_id=oid)
         except Exception as exc:
             return self._fail("market_cancel_order", cursor, exc)
@@ -2768,15 +3152,19 @@ class PartnerDriver(object):
         party_a_after: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid = int(target_id or 0)
-        if tid <= 0 or not is_numeric(amount_isk) or float(amount_isk) <= 0.0:
-            return self._fail("give_cash", cursor, "Invalid target_id or amount_isk")
-        amt = float(amount_isk)
+        try:
+            tid = _coerce_int(target_id, "target_id")
+            amt = _coerce_float(amount_isk, "amount_isk")
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
+            if tid <= 0 or amt <= 0.0:
+                return self._fail("give_cash", cursor, "Invalid target_id or amount_isk")
+        except Exception as exc:
+            return self._fail("give_cash", cursor, exc)
         return self._run_conserved_action(
             "give_cash",
             cursor,
             lambda: self.sm.RemoteSvc("account").GiveCash(tid, amt, str(reason)),
-            station_id=station_id,
+            station_id=st_opt,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
             fees_isk=0.0,
@@ -2793,17 +3181,21 @@ class PartnerDriver(object):
         party_a_after: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
-        tid = int(target_id or 0)
-        if tid <= 0 or not is_numeric(amount_isk) or float(amount_isk) < 100000.0:
-            return self._fail(
-                "add_to_bounty", cursor, "Invalid target_id or amount_isk (minimum 100000.0 ISK)"
-            )
-        amt = float(amount_isk)
+        try:
+            tid = _coerce_int(target_id, "target_id")
+            amt = _coerce_float(amount_isk, "amount_isk")
+            st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
+            if tid <= 0 or amt < 100000.0:
+                return self._fail(
+                    "add_to_bounty", cursor, "Invalid target_id or amount_isk (minimum 100000.0 ISK)"
+                )
+        except Exception as exc:
+            return self._fail("add_to_bounty", cursor, exc)
         return self._run_conserved_action(
             "add_to_bounty",
             cursor,
             lambda: self.sm.RemoteSvc("bountyProxy").AddToBounty(tid, amt),
-            station_id=station_id,
+            station_id=st_opt,
             party_a_before=party_a_before,
             party_a_after=party_a_after,
             fees_isk=amt,
@@ -2824,9 +3216,23 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         """Executes a structured partner command dict and always fails closed on error."""
         self._last_exception = None
-        res = self._execute_command_inner(cmd, req)
-        if propagate_exceptions and not res.get("ok") and self._last_exception is not None:
-            raise self._last_exception
+        self._last_error_payload = None
+        cursor = self._mark_cursor()
+        cmd_name = (
+            str(cmd or (req.get("cmd") if isinstance(req, dict) else "") or "").strip()
+            or "unknown"
+        )
+        try:
+            res = self._execute_command_inner(cmd, req)
+        except Exception as exc:
+            res = self._fail(cmd_name, cursor, exc)
+            if propagate_exceptions:
+                raise
+            return res
+        if not res.get("ok"):
+            self._last_error_payload = dict(res)
+            if propagate_exceptions and self._last_exception is not None:
+                raise self._last_exception
         return res
 
     def _execute_command_inner(
@@ -2849,7 +3255,7 @@ class PartnerDriver(object):
             )
         if name in ("partner_move_to_station", "move_to_station"):
             return self.move_to_station(
-                station_id=int(payload.get("station_id", 0) or 0),
+                station_id=payload.get("station_id", 0),
                 solar_system_id=payload.get("solar_system_id"),
                 allow_gm_travel=bool(payload.get("allow_gm_travel", False)),
             )
@@ -2857,7 +3263,7 @@ class PartnerDriver(object):
             return self.move_to_grid(
                 solar_system_id=payload.get("solar_system_id"),
                 target_item_id=payload.get("target_item_id"),
-                warp_range=float(payload.get("warp_range", 0.0) or 0.0),
+                warp_range=_coerce_float(payload.get("warp_range", 0.0), "warp_range"),
                 target_ball_id=payload.get("target_ball_id"),
                 allow_gm_travel=bool(payload.get("allow_gm_travel", False)),
                 wait_timeout=payload.get("wait_timeout"),
@@ -2866,9 +3272,9 @@ class PartnerDriver(object):
             return self.undock(solar_system_id=payload.get("solar_system_id"))
         if name in ("c2_check_ball_and_dock", "partner_check_ball_and_dock", "check_ball_and_dock"):
             return self.check_ball_and_dock(
-                target_ball_id=int(payload.get("target_ball_id", 0) or 0),
-                solar_system_id=int(payload.get("solar_system_id", DEFAULT_JITA_SYSTEM_ID) or DEFAULT_JITA_SYSTEM_ID),
-                station_id=int(payload.get("station_id", DEFAULT_JITA_STATION_ID) or DEFAULT_JITA_STATION_ID),
+                target_ball_id=payload.get("target_ball_id", 0),
+                solar_system_id=payload.get("solar_system_id", DEFAULT_JITA_SYSTEM_ID),
+                station_id=payload.get("station_id", DEFAULT_JITA_STATION_ID),
                 wait_timeout=payload.get("wait_timeout"),
             )
         if name in ("test_chat_with_c2", "test_chat_with_partner"):
@@ -2877,7 +3283,11 @@ class PartnerDriver(object):
                 msg=str(payload.get("msg") or ""),
                 expect_incoming=bool(payload.get("expect_incoming", False)),
                 wait_timeout=payload.get("wait_timeout"),
+                since_cursor=payload.get("since_cursor"),
             )
+        if name in ("partner_mark_chat_cursor", "mark_chat_cursor"):
+            cur = self.mark_chat_cursor()
+            return self._ok("mark_chat_cursor", cursor, server_reply={"cursor": cur}, cursor=cur)
         if name in ("partner_chat_create_channel", "chat_create_channel"):
             return self.chat_create_channel(
                 name=str(payload.get("name") or ""),
@@ -2887,8 +3297,8 @@ class PartnerDriver(object):
         if name in ("partner_chat_add_character", "chat_add_character"):
             return self.chat_add_character(
                 channel_id=str(payload.get("channel_id") or ""),
-                target_char_id=int(payload.get("target_char_id", 0) or 0),
-                mode=int(payload.get("mode", 1) or 1),
+                target_char_id=payload.get("target_char_id", 0),
+                mode=payload.get("mode", 1),
             )
         if name in ("partner_chat_join", "chat_join"):
             return self.chat_join(channel_id=str(payload.get("channel_id") or ""))
@@ -2908,7 +3318,7 @@ class PartnerDriver(object):
             )
         if name in ("partner_send_mail", "mail_send"):
             return self.mail_send(
-                recipient_ids=payload.get("recipient_ids") or [],
+                recipient_ids=payload.get("recipient_ids") if "recipient_ids" in payload else [],
                 subject=str(payload.get("subject") or ""),
                 body=str(payload.get("body") or ""),
                 to_list_id=payload.get("to_list_id"),
@@ -2916,7 +3326,7 @@ class PartnerDriver(object):
             )
         if name in ("c2_read_mail", "partner_read_mail", "mail_read"):
             return self.mail_read(
-                mail_id=int(payload.get("mail_id", 0) or 0),
+                mail_id=payload.get("mail_id", 0),
                 expected_substring=payload.get("expected_substring"),
                 expected_sender_id=payload.get("expected_sender_id"),
                 require_header=bool(payload.get("require_header", True)),
@@ -2930,10 +3340,10 @@ class PartnerDriver(object):
             )
         if name in ("partner_fleet_invite", "fleet_invite"):
             return self.fleet_invite(
-                target_char_id=int(payload.get("target_char_id", 0) or 0),
+                target_char_id=payload.get("target_char_id", 0),
                 wing_id=payload.get("wing_id"),
                 squad_id=payload.get("squad_id"),
-                role=int(payload.get("role", 4) or 4),
+                role=payload.get("role", 4),
             )
         if name in ("c2_accept_fleet", "partner_fleet_accept", "fleet_accept_invite"):
             return self.fleet_accept_invite(
@@ -2949,49 +3359,49 @@ class PartnerDriver(object):
         if name in ("partner_fleet_leave", "fleet_leave"):
             return self.fleet_leave()
         if name in ("partner_fleet_kick", "fleet_kick_member"):
-            return self.fleet_kick_member(target_char_id=int(payload.get("target_char_id", 0) or 0))
+            return self.fleet_kick_member(target_char_id=payload.get("target_char_id", 0))
         if name in ("partner_fleet_move_member", "fleet_move_member"):
             return self.fleet_move_member(
-                target_char_id=int(payload.get("target_char_id", 0) or 0),
-                wing_id=int(payload.get("wing_id", 0) or 0),
-                squad_id=int(payload.get("squad_id", 0) or 0),
-                role=int(payload.get("role", 4) or 4),
+                target_char_id=payload.get("target_char_id", 0),
+                wing_id=payload.get("wing_id", 0),
+                squad_id=payload.get("squad_id", 0),
+                role=payload.get("role", 4),
             )
         if name in ("partner_fleet_create_wing", "fleet_create_wing"):
             return self.fleet_create_wing(name=str(payload.get("name") or "New Wing"))
         if name in ("partner_fleet_create_squad", "fleet_create_squad"):
             return self.fleet_create_squad(
-                wing_id=int(payload.get("wing_id", 0) or 0),
+                wing_id=payload.get("wing_id", 0),
                 name=str(payload.get("name") or "New Squad"),
             )
         if name in ("partner_fleet_warp", "fleet_warp"):
             return self.fleet_warp(
-                destination_id=int(payload.get("destination_id", 0) or 0),
-                min_range=float(payload.get("min_range", 0.0) or 0.0),
+                destination_id=payload.get("destination_id", 0),
+                min_range=payload.get("min_range", 0.0),
             )
         if name in ("partner_fleet_state", "fleet_get_state"):
             return self.fleet_get_state()
         if name in ("partner_trade_initiate", "trade_initiate"):
             return self.trade_initiate(
-                target_char_id=int(payload.get("target_char_id", 0) or 0),
+                target_char_id=payload.get("target_char_id", 0),
                 station_id=payload.get("station_id"),
             )
         if name in ("partner_trade_add_item", "trade_add_item"):
             return self.trade_add_item(
-                trade_id=int(payload.get("trade_id", 0) or 0),
-                item_id=int(payload.get("item_id", 0) or 0),
+                trade_id=payload.get("trade_id", 0),
+                item_id=payload.get("item_id", 0),
                 qty=payload.get("qty"),
                 bound_id=payload.get("bound_id"),
             )
         if name in ("partner_trade_offer_money", "trade_offer_money"):
             return self.trade_offer_money(
-                trade_id=int(payload.get("trade_id", 0) or 0),
-                amount_isk=float(payload.get("amount_isk", 0.0) or 0.0),
+                trade_id=payload.get("trade_id", 0),
+                amount_isk=payload.get("amount_isk", 0.0),
                 bound_id=payload.get("bound_id"),
             )
         if name in ("c2_complete_trade", "partner_trade_accept", "trade_accept"):
             return self.trade_accept(
-                trade_id=int(payload.get("trade_id", 0) or 0),
+                trade_id=payload.get("trade_id", 0),
                 manifest=payload.get("manifest", True),
                 bound_id=payload.get("bound_id"),
                 station_id=payload.get("station_id"),
@@ -3000,12 +3410,12 @@ class PartnerDriver(object):
                 expect_complete=payload.get("expect_complete"),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
-                fees_isk=float(payload.get("fees_isk", 0.0) or 0.0),
+                fees_isk=payload.get("fees_isk", 0.0),
                 wait_timeout=payload.get("wait_timeout"),
             )
         if name in ("partner_trade_cancel", "trade_cancel"):
             return self.trade_cancel(
-                trade_id=int(payload.get("trade_id", 0) or 0),
+                trade_id=payload.get("trade_id", 0),
                 bound_id=payload.get("bound_id"),
                 station_id=payload.get("station_id"),
                 party_a_before=payload.get("party_a_before"),
@@ -3013,60 +3423,60 @@ class PartnerDriver(object):
             )
         if name in ("partner_trade_disconnect", "trade_disconnect"):
             return self.trade_disconnect(
-                trade_id=int(payload.get("trade_id", 0) or 0),
+                trade_id=payload.get("trade_id", 0),
                 station_id=payload.get("station_id"),
             )
         if name in ("partner_contract_get_info", "contract_get_info"):
-            return self.contract_get_info(contract_id=int(payload.get("contract_id", 0) or 0))
+            return self.contract_get_info(contract_id=payload.get("contract_id", 0))
         if name in ("partner_contract_accept", "contract_accept"):
             return self.contract_accept(
-                contract_id=int(payload.get("contract_id", 0) or 0),
+                contract_id=payload.get("contract_id", 0),
                 for_corp=bool(payload.get("for_corp", False)),
                 station_id=payload.get("station_id"),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
-                fees_isk=float(payload.get("fees_isk", 0.0) or 0.0),
+                fees_isk=payload.get("fees_isk", 0.0),
                 escrowed_items_by_type=payload.get("escrowed_items_by_type"),
             )
         if name in ("partner_contract_bid", "contract_place_bid"):
             return self.contract_place_bid(
-                contract_id=int(payload.get("contract_id", 0) or 0),
-                bid_amount=float(payload.get("bid_amount", 0.0) or 0.0),
+                contract_id=payload.get("contract_id", 0),
+                bid_amount=payload.get("bid_amount", 0.0),
                 for_corp=bool(payload.get("for_corp", False)),
                 station_id=payload.get("station_id"),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
-                fees_isk=float(payload.get("fees_isk", 0.0) or 0.0),
+                fees_isk=payload.get("fees_isk", 0.0),
             )
         if name in ("partner_contract_complete", "contract_complete"):
             return self.contract_complete(
-                contract_id=int(payload.get("contract_id", 0) or 0),
+                contract_id=payload.get("contract_id", 0),
                 station_id=payload.get("station_id"),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
-                fees_isk=float(payload.get("fees_isk", 0.0) or 0.0),
+                fees_isk=payload.get("fees_isk", 0.0),
             )
         if name in ("partner_contract_reject", "contract_reject"):
             return self.contract_reject(
-                contract_id=int(payload.get("contract_id", 0) or 0),
+                contract_id=payload.get("contract_id", 0),
                 station_id=payload.get("station_id"),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
             )
         if name in ("c2_process_contracts", "partner_process_contracts", "process_contracts"):
             return self.process_contracts(
-                c_ex=int(payload.get("c_ex", 0) or 0),
-                c_auc=int(payload.get("c_auc", 0) or 0),
-                c_cour=int(payload.get("c_cour", 0) or 0),
-                bid_amount=float(payload.get("bid_amount", 15000.0) or 15000.0),
-                station_id=int(payload.get("station_id", DEFAULT_JITA_STATION_ID) or DEFAULT_JITA_STATION_ID),
-                tritanium_type_id=int(payload.get("tritanium_type_id", DEFAULT_TRITANIUM_TYPE_ID) or DEFAULT_TRITANIUM_TYPE_ID),
+                c_ex=payload.get("c_ex", 0),
+                c_auc=payload.get("c_auc", 0),
+                c_cour=payload.get("c_cour", 0),
+                bid_amount=payload.get("bid_amount", 15000.0),
+                station_id=payload.get("station_id", DEFAULT_JITA_STATION_ID),
+                tritanium_type_id=payload.get("tritanium_type_id", DEFAULT_TRITANIUM_TYPE_ID),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
-                fees_isk=float(payload.get("fees_isk", 0.0) or 0.0),
+                fees_isk=payload.get("fees_isk", 0.0),
             )
         if name in ("partner_duel_challenge", "duel_challenge"):
-            return self.duel_challenge(target_char_id=int(payload.get("target_char_id", 0) or 0))
+            return self.duel_challenge(target_char_id=payload.get("target_char_id", 0))
         if name in ("partner_duel_respond", "duel_respond"):
             return self.duel_respond(
                 challenger_id=payload.get("challenger_id"),
@@ -3076,57 +3486,59 @@ class PartnerDriver(object):
             )
         if name in ("partner_corp_apply", "corp_apply"):
             return self.corp_apply(
-                corp_id=int(payload.get("corp_id", 0) or 0),
+                corp_id=payload.get("corp_id", 0),
                 message=str(payload.get("message") or "Partner corp application"),
             )
         if name in ("partner_corp_invite", "corp_invite"):
-            return self.corp_invite(target_char_id=int(payload.get("target_char_id", 0) or 0))
+            return self.corp_invite(target_char_id=payload.get("target_char_id", 0))
         if name in ("partner_corp_respond_application", "corp_respond_application"):
             return self.corp_respond_application(
-                application_id=int(payload.get("application_id", 0) or 0),
+                application_id=payload.get("application_id", 0),
                 action=str(payload.get("action") or "Accepted"),
             )
         if name in ("partner_corp_leave", "corp_leave"):
             return self.corp_leave(clear_timer=bool(payload.get("clear_timer", True)))
         if name in ("partner_corp_kick", "corp_kick_member"):
-            return self.corp_kick_member(target_char_id=int(payload.get("target_char_id", 0) or 0))
+            return self.corp_kick_member(target_char_id=payload.get("target_char_id", 0))
         if name in ("c2_buy_tritanium", "partner_place_buy_order", "market_place_buy_order"):
+            qty_val = payload["qty"] if "qty" in payload else payload.get("quantity", 5)
             return self.market_place_buy_order(
-                station_id=int(payload.get("station_id", DEFAULT_JITA_STATION_ID) or DEFAULT_JITA_STATION_ID),
-                type_id=int(payload.get("type_id", DEFAULT_TRITANIUM_TYPE_ID) or DEFAULT_TRITANIUM_TYPE_ID),
-                price=float(payload.get("price", 100.0) or 0.0),
-                quantity=int(payload.get("qty", payload.get("quantity", 5)) or 0),
-                order_range=int(payload.get("order_range", -1)),
-                min_volume=int(payload.get("min_volume", 1) or 1),
-                duration=int(payload.get("duration", 90) or 90),
+                station_id=payload.get("station_id", DEFAULT_JITA_STATION_ID),
+                type_id=payload.get("type_id", DEFAULT_TRITANIUM_TYPE_ID),
+                price=payload.get("price", 100.0),
+                quantity=qty_val,
+                order_range=payload.get("order_range", -1),
+                min_volume=payload.get("min_volume", 1),
+                duration=payload.get("duration", 90),
                 use_corp=bool(payload.get("use_corp", False)),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
-                fees_isk=float(payload.get("fees_isk", 0.0) or 0.0),
+                fees_isk=payload.get("fees_isk", 0.0),
             )
         if name in ("partner_place_sell_order", "market_place_sell_order"):
+            qty_val = payload["qty"] if "qty" in payload else payload.get("quantity", 0)
             return self.market_place_sell_order(
-                station_id=int(payload.get("station_id", DEFAULT_JITA_STATION_ID) or DEFAULT_JITA_STATION_ID),
-                type_id=int(payload.get("type_id", 0) or 0),
-                item_id=int(payload.get("item_id", 0) or 0),
-                price=float(payload.get("price", 0.0) or 0.0),
-                quantity=int(payload.get("qty", payload.get("quantity", 0)) or 0),
-                duration=int(payload.get("duration", 90) or 90),
+                station_id=payload.get("station_id", DEFAULT_JITA_STATION_ID),
+                type_id=payload.get("type_id", 0),
+                item_id=payload.get("item_id", 0),
+                price=payload.get("price", 0.0),
+                quantity=qty_val,
+                duration=payload.get("duration", 90),
                 use_corp=bool(payload.get("use_corp", False)),
                 expected_brokers_fee=payload.get("expected_brokers_fee"),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
-                fees_isk=float(payload.get("fees_isk", 0.0) or 0.0),
+                fees_isk=payload.get("fees_isk", 0.0),
             )
         if name in ("partner_cancel_order", "market_cancel_order"):
             return self.market_cancel_order(
-                order_id=int(payload.get("order_id", 0) or 0),
-                region_id=int(payload.get("region_id", DEFAULT_FORGE_REGION_ID) or DEFAULT_FORGE_REGION_ID),
+                order_id=payload.get("order_id", 0),
+                region_id=payload.get("region_id", DEFAULT_FORGE_REGION_ID),
             )
         if name in ("partner_give_cash", "give_cash"):
             return self.give_cash(
-                target_id=int(payload.get("target_id", 0) or 0),
-                amount_isk=float(payload.get("amount_isk", 0.0) or 0.0),
+                target_id=payload.get("target_id", 0),
+                amount_isk=payload.get("amount_isk", 0.0),
                 reason=str(payload.get("reason") or ""),
                 station_id=payload.get("station_id"),
                 party_a_before=payload.get("party_a_before"),
@@ -3134,10 +3546,68 @@ class PartnerDriver(object):
             )
         if name in ("partner_add_to_bounty", "add_to_bounty"):
             return self.add_to_bounty(
-                target_id=int(payload.get("target_id", 0) or 0),
-                amount_isk=float(payload.get("amount_isk", 0.0) or 0.0),
+                target_id=payload.get("target_id", 0),
+                amount_isk=payload.get("amount_isk", 0.0),
                 station_id=payload.get("station_id"),
                 party_a_before=payload.get("party_a_before"),
                 party_a_after=payload.get("party_a_after"),
             )
         return self._fail(name or "unknown", cursor, "unknown cmd %s" % name)
+
+
+KNOWN_PARTNER_COMMANDS = frozenset({
+    "ensure_client2_ready", "partner_ready", "ensure_ready",
+    "partner_disconnect", "disconnect",
+    "partner_reconnect", "reconnect",
+    "partner_get_state", "partner_state", "get_state",
+    "partner_move_to_station", "move_to_station",
+    "partner_move_to_grid", "move_to_grid",
+    "c2_undock_jita", "partner_undock", "undock",
+    "c2_check_ball_and_dock", "partner_check_ball_and_dock", "check_ball_and_dock",
+    "test_chat_with_c2", "test_chat_with_partner",
+    "partner_mark_chat_cursor", "mark_chat_cursor",
+    "partner_chat_create_channel", "chat_create_channel",
+    "partner_chat_add_character", "chat_add_character",
+    "partner_chat_join", "chat_join",
+    "partner_chat_send", "chat_send",
+    "partner_chat_get_members", "chat_get_members",
+    "partner_chat_received", "chat_get_received",
+    "partner_send_mail", "mail_send",
+    "c2_read_mail", "partner_read_mail", "mail_read",
+    "partner_list_unread_mail", "mail_list_unread",
+    "partner_fleet_create", "fleet_create",
+    "partner_fleet_invite", "fleet_invite",
+    "c2_accept_fleet", "partner_fleet_accept", "fleet_accept_invite",
+    "partner_fleet_reject", "fleet_reject_invite",
+    "partner_fleet_leave", "fleet_leave",
+    "partner_fleet_kick", "fleet_kick_member",
+    "partner_fleet_move_member", "fleet_move_member",
+    "partner_fleet_create_wing", "fleet_create_wing",
+    "partner_fleet_create_squad", "fleet_create_squad",
+    "partner_fleet_warp", "fleet_warp",
+    "partner_fleet_state", "fleet_get_state",
+    "partner_trade_initiate", "trade_initiate",
+    "partner_trade_add_item", "trade_add_item",
+    "partner_trade_offer_money", "trade_offer_money",
+    "c2_complete_trade", "partner_trade_accept", "trade_accept",
+    "partner_trade_cancel", "trade_cancel",
+    "partner_trade_disconnect", "trade_disconnect",
+    "partner_contract_get_info", "contract_get_info",
+    "partner_contract_accept", "contract_accept",
+    "partner_contract_bid", "contract_place_bid",
+    "partner_contract_complete", "contract_complete",
+    "partner_contract_reject", "contract_reject",
+    "c2_process_contracts", "partner_process_contracts", "process_contracts",
+    "partner_duel_challenge", "duel_challenge",
+    "partner_duel_respond", "duel_respond",
+    "partner_corp_apply", "corp_apply",
+    "partner_corp_invite", "corp_invite",
+    "partner_corp_respond_application", "corp_respond_application",
+    "partner_corp_leave", "corp_leave",
+    "partner_corp_kick", "corp_kick_member",
+    "c2_buy_tritanium", "partner_place_buy_order", "market_place_buy_order",
+    "partner_place_sell_order", "market_place_sell_order",
+    "partner_cancel_order", "market_cancel_order",
+    "partner_give_cash", "give_cash",
+    "partner_add_to_bounty", "add_to_bounty",
+})
