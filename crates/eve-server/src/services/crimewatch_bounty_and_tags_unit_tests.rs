@@ -132,28 +132,46 @@ fn bounty_leaderboards_aggregation_searches_and_gm_actions_kill_mutations() {
     let top_corps = call_bounty_rpc(&ctx, &mut session, "bountyProxy", "GetTopCorpBounties", &[PyRep::Integer(1)])
         .unwrap()
         .unwrap();
-    if let PyRep::List(rows) = top_corps {
+    if let PyRep::Tuple(parts) = top_corps {
+        assert_eq!(parts.len(), 2);
+        assert!(parts[1].as_i64().unwrap_or(0) > 0);
+        let PyRep::List(rows) = &parts[0] else {
+            panic!("expected List in tuple[0]");
+        };
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].dict_get("targetID"), Some(&PyRep::Integer(corp_direct)));
+        assert_eq!(rows[0].dict_get("bounty"), Some(&PyRep::Real(400_000.0)));
         assert_eq!(rows[0].dict_get("bountyISK"), Some(&PyRep::Real(400_000.0)));
+        assert_eq!(rows[0].dict_get("rowNumber"), Some(&PyRep::Integer(1)));
         assert_eq!(rows[1].dict_get("targetID"), Some(&PyRep::Integer(corp_agg)));
+        assert_eq!(rows[1].dict_get("bounty"), Some(&PyRep::Real(350_000.0)));
         assert_eq!(rows[1].dict_get("bountyISK"), Some(&PyRep::Real(350_000.0)));
+        assert_eq!(rows[1].dict_get("rowNumber"), Some(&PyRep::Integer(2)));
     } else {
-        panic!("expected List");
+        panic!("expected (rows, ticks) Tuple");
     }
 
     // GetTopAllianceBounties: ally_direct stays 500k, ally_agg aggregates pilot_a + pilot_b = 350k
     let top_allies = call_bounty_rpc(&ctx, &mut session, "bountyProxy", "GetTopAllianceBounties", &[PyRep::Integer(1)])
         .unwrap()
         .unwrap();
-    if let PyRep::List(rows) = top_allies {
+    if let PyRep::Tuple(parts) = top_allies {
+        assert_eq!(parts.len(), 2);
+        assert!(parts[1].as_i64().unwrap_or(0) > 0);
+        let PyRep::List(rows) = &parts[0] else {
+            panic!("expected List in tuple[0]");
+        };
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].dict_get("targetID"), Some(&PyRep::Integer(ally_direct)));
+        assert_eq!(rows[0].dict_get("bounty"), Some(&PyRep::Real(500_000.0)));
         assert_eq!(rows[0].dict_get("bountyISK"), Some(&PyRep::Real(500_000.0)));
+        assert_eq!(rows[0].dict_get("rowNumber"), Some(&PyRep::Integer(1)));
         assert_eq!(rows[1].dict_get("targetID"), Some(&PyRep::Integer(ally_agg)));
+        assert_eq!(rows[1].dict_get("bounty"), Some(&PyRep::Real(350_000.0)));
         assert_eq!(rows[1].dict_get("bountyISK"), Some(&PyRep::Real(350_000.0)));
+        assert_eq!(rows[1].dict_get("rowNumber"), Some(&PyRep::Integer(2)));
     } else {
-        panic!("expected List");
+        panic!("expected (rows, ticks) Tuple");
     }
 
     // Search by exact ID vs substring across Pilot, Corp, Alliance

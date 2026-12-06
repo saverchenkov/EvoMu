@@ -3106,3 +3106,166 @@ async fn cold_system_ensure_mission_asteroid_spawned_on_pocket_entry_stays_cold(
     });
 }
 
+#[tokio::test]
+async fn agent_mission_accept_emits_v24_accepted_and_populates_journal_bookmark() {
+    // Regression (#1784): accepting a mission must emit V24 appConst.agentMissionAccepted ("accepted"),
+    // never "offer_accepted", and populate the accepted journal row + dungeon pocket bookmark.
+    let mut sde = (*shared_sde()).clone();
+    let sec_ag = sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.level == 1
+                && a.agent_type_id == 2
+                && a.division_id == 24
+                && a.solar_system_id.is_some()
+                && a.station_id.is_some()
+        })
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut ag = sde
+                .agents
+                .values()
+                .find(|a| a.station_id.is_some() && a.solar_system_id.is_some())
+                .expect("stationed agent")
+                .clone();
+            ag.agent_id = 3_990_201;
+            ag.level = 1;
+            ag.agent_type_id = 2;
+            ag.division_id = 24;
+            sde.agents.insert(ag.agent_id, ag.clone());
+            ag
+        });
+    let sec_sys = sec_ag.solar_system_id.unwrap();
+    let sec_st = sec_ag.station_id.unwrap();
+    let combat_mid = sde
+        .missions
+        .values()
+        .filter(|m| {
+            eve_db::decide_mission_kind(Some(m), Some(&sec_ag))
+                == eve_db::MissionKind::Encounter
+                && !is_storyline_template(m)
+        })
+        .map(|m| m.mission_id)
+        .min()
+        .unwrap_or_else(|| {
+            let tmpl = eve_sde::MissionTemplate {
+                mission_id: 98_109,
+                title: "Encounter Regression Mission".into(),
+                is_courier: false,
+                lp_alpha: 10,
+                lp_omega: 20,
+                has_standing_rewards: true,
+                content_template: Some("BasicKill".into()),
+                dungeon_id: None,
+            };
+            sde.missions.insert(tmpl.mission_id, tmpl);
+            98_109
+        });
+
+    let ctx = ServerContext::with_sde_and_repository(
+        Arc::new(sde),
+        Arc::new(WorldRepository::with_demo_seed()),
+    )
+    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+
+    let char_id = 90_000_001_i64;
+    let now = ctx.now_unix();
+    move_demo_character(&ctx, char_id, sec_sys, Some(sec_st));
+    ctx.db
+        .acquire_online_lock(1, 504, Some(char_id), true, now)
+        .expect("online lock");
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.standings.insert(sec_ag.corporation_id, 2.0);
+        }
+        mission_fixture::clear_character(snap, char_id);
+        mission_fixture::insert_with_sde(
+            snap,
+            &ctx.sde,
+            MissionFixture::offered(char_id, combat_mid, sec_ag.agent_id, sec_sys)
+                .origin_station_id(Some(sec_st))
+                .offered_at_unix(now)
+                .offer_expiry_unix(now + 86_400)
+                .npcs_remaining(2),
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let kw = HashMap::new();
+    let mut sess = docked_session(char_id, sec_sys, Some(sec_st));
+    sess.session_id = 504;
+    let acc_res = handle(
+        &ctx,
+        &mut sess,
+        "agentMgr",
+        "DoAction",
+        &[
+            PyRep::Integer(3),
+            PyRep::Integer(sec_ag.agent_id),
+            PyRep::Integer(i64::from(combat_mid)),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("accept combat mission");
+    let bookmark_id = agent_action_info(&acc_res)
+        .dict_get("bookmarkID")
+        .and_then(PyRep::as_i64)
+        .expect("bookmarkID allocated on accept");
+
+    let notes = ctx.drain_notifications_for_char(char_id);
+    let mission_events: Vec<_> = notes
+        .iter()
+        .filter(|n| n.event == "OnAgentMissionChange")
+        .collect();
+    assert!(
+        mission_events.iter().any(|n| {
+            n.args == vec![PyRep::String("accepted".into()), PyRep::Integer(sec_ag.agent_id)]
+        }),
+        "DoAction(3) must emit OnAgentMissionChange(\"accepted\", agent_id), got: {mission_events:?}"
+    );
+    assert!(
+        !mission_events.iter().any(|n| {
+            matches!(n.args.first(), Some(PyRep::String(s)) if s == "offer_accepted")
+        }),
+        "DoAction(3) must never emit invalid legacy \"offer_accepted\" string"
+    );
+
+    let journal = handle(&ctx, &mut sess, "agentMgr", "GetMyJournalDetails", &[], &kw)
+        .await
+        .unwrap()
+        .expect("GetMyJournalDetails");
+    let PyRep::Tuple(sections) = journal else {
+        panic!("expected tuple from GetMyJournalDetails");
+    };
+    let PyRep::List(missions) = &sections[0] else {
+        panic!("expected missions list");
+    };
+    let PyRep::Tuple(entry) = missions
+        .iter()
+        .find(|m| {
+            matches!(
+                m,
+                PyRep::Tuple(t) if t.get(9).and_then(PyRep::as_i64) == Some(i64::from(combat_mid))
+            )
+        })
+        .expect("accepted mission present in journal")
+    else {
+        panic!("expected 10-tuple mission row");
+    };
+    assert_eq!(entry[0].as_i64(), Some(2));
+    let PyRep::List(bms) = &entry[6] else {
+        panic!("expected bookmarks list in journal entry");
+    };
+    assert!(
+        bms.iter().any(|bm| {
+            bm.dict_get("bookmarkID").and_then(PyRep::as_i64) == Some(bookmark_id)
+                && bm.dict_get("locationType") == Some(&PyRep::String("dungeon".into()))
+        }),
+        "journal entry must expose dungeon bookmark {bookmark_id} for Locations -> Agent Missions"
+    );
+}
+

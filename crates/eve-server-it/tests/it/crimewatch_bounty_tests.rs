@@ -183,7 +183,17 @@ fn bounty_proxy_kill_right_sales_placement_searches_leaderboards_and_gm_tools() 
         let top = handle_bounty_proxy(&ctx, &mut session, "bountyProxy", m, &[PyRep::Integer(1)])
             .unwrap()
             .unwrap();
-        assert!(matches!(top, PyRep::List(ref v) if !v.is_empty()));
+        let PyRep::Tuple(ref parts) = top else {
+            panic!("expected (rows, ticks) tuple from {m}");
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(parts[1], PyRep::Integer(t) if t > 0));
+        let PyRep::List(ref rows) = parts[0] else {
+            panic!("expected List in {m} tuple[0]");
+        };
+        assert!(!rows.is_empty(), "{m} should return rows");
+        assert!(rows[0].dict_get("bounty").is_some(), "{m} row must contain .bounty");
+        assert!(rows[0].dict_get("bountyISK").is_some(), "{m} row must contain .bountyISK");
     }
     for m in [
         "GetTopPilotBountyHunters",
@@ -194,7 +204,18 @@ fn bounty_proxy_kill_right_sales_placement_searches_leaderboards_and_gm_tools() 
         let top_h = handle_bounty_proxy(&ctx, &mut session, "bountyProxy", m, &[PyRep::Integer(1)])
             .unwrap()
             .unwrap();
-        assert!(matches!(top_h, PyRep::Tuple(ref v) if v.len() == 2));
+        let PyRep::Tuple(ref parts) = top_h else {
+            panic!("expected (rows, ticks) tuple from {m}");
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(parts[1], PyRep::Integer(t) if t > 0));
+        let PyRep::List(ref rows) = parts[0] else {
+            panic!("expected List in {m} tuple[0]");
+        };
+        assert!(!rows.is_empty(), "{m} should return hunter rows");
+        assert!(rows[0].dict_get("bountyHunterID").is_some());
+        assert!(rows[0].dict_get("bountiesClaimed").is_some());
+        assert!(rows[0].dict_get("numberOfKills").is_some());
     }
 
     assert_eq!(

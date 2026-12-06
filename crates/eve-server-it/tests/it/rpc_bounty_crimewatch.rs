@@ -176,15 +176,22 @@ async fn test_bounty_proxy_operations() {
         )
         .await
         .expect("GetTopPilotBounties");
-    let PyRep::List(top_pilot_rows) = top_pilots else {
-        panic!("Expected PyList from GetTopPilotBounties");
+    let PyRep::Tuple(top_pilot_tuple) = top_pilots else {
+        panic!("Expected 2-tuple from GetTopPilotBounties");
+    };
+    assert_eq!(top_pilot_tuple.len(), 2);
+    assert!(top_pilot_tuple[1].as_i64().unwrap_or(0) > 0);
+    let PyRep::List(top_pilot_rows) = &top_pilot_tuple[0] else {
+        panic!("Expected PyList in GetTopPilotBounties tuple[0]");
     };
     assert!(
         top_pilot_rows
             .iter()
             .map(kv_map)
-            .any(|m| m.get("targetID") == Some(&PyRep::Integer(P2))),
-        "P2 must be in top pilot bounties"
+            .any(|m| m.get("targetID") == Some(&PyRep::Integer(P2))
+                && m.get("bounty").and_then(PyRep::as_f64) == m.get("bountyISK").and_then(PyRep::as_f64)
+                && m.get("bounty").and_then(PyRep::as_f64).unwrap_or(0.0) > 0.0),
+        "P2 must be in top pilot bounties with V24 .bounty field"
     );
 
     // 7. GetTopCorpBounties
@@ -200,15 +207,21 @@ async fn test_bounty_proxy_operations() {
         )
         .await
         .expect("GetTopCorpBounties");
-    let PyRep::List(top_corp_rows) = top_corps else {
-        panic!("Expected PyList from GetTopCorpBounties");
+    let PyRep::Tuple(top_corp_tuple) = top_corps else {
+        panic!("Expected 2-tuple from GetTopCorpBounties");
+    };
+    assert_eq!(top_corp_tuple.len(), 2);
+    assert!(top_corp_tuple[1].as_i64().unwrap_or(0) > 0);
+    let PyRep::List(top_corp_rows) = &top_corp_tuple[0] else {
+        panic!("Expected PyList in GetTopCorpBounties tuple[0]");
     };
     assert!(
         top_corp_rows
             .iter()
             .map(kv_map)
-            .any(|m| m.get("targetID") == Some(&PyRep::Integer(CORP_ID))),
-        "CORP_ID must be in top corp bounties"
+            .any(|m| m.get("targetID") == Some(&PyRep::Integer(CORP_ID))
+                && m.get("bounty").and_then(PyRep::as_f64).unwrap_or(0.0) > 0.0),
+        "CORP_ID must be in top corp bounties with V24 .bounty field"
     );
 
     // 8. GetTopPilotBountyHunters
@@ -229,8 +242,11 @@ async fn test_bounty_proxy_operations() {
         hunter_rows
             .iter()
             .map(kv_map)
-            .any(|m| m.get("targetID") == Some(&PyRep::Integer(P1))),
-        "P1 must be in top pilot bounty hunters"
+            .any(|m| m.get("targetID") == Some(&PyRep::Integer(P1))
+                && m.get("bountyHunterID") == Some(&PyRep::Integer(P1))
+                && m.get("bountiesClaimed").and_then(PyRep::as_f64).unwrap_or(0.0) > 0.0
+                && m.get("numberOfKills").and_then(PyRep::as_i64).unwrap_or(0) >= 1),
+        "P1 must be in top pilot bounty hunters with V24 hunter fields"
     );
 
     // Verify hunter leaderboard persists across snapshot reload
@@ -263,7 +279,10 @@ async fn test_bounty_proxy_operations() {
         corp_hunter_rows
             .iter()
             .map(kv_map)
-            .any(|m| m.get("targetID") == Some(&PyRep::Integer(CORP_ID)) && m.get("bountyISK") == Some(&PyRep::Real(claimed_isk))),
+            .any(|m| m.get("targetID") == Some(&PyRep::Integer(CORP_ID))
+                && m.get("bountyHunterID") == Some(&PyRep::Integer(CORP_ID))
+                && m.get("bountiesClaimed") == Some(&PyRep::Real(claimed_isk))
+                && m.get("bountyISK") == Some(&PyRep::Real(claimed_isk))),
         "CORP_ID must be in top corp bounty hunters with claimed_isk from pilot kill"
     );
 
@@ -285,7 +304,10 @@ async fn test_bounty_proxy_operations() {
         all_hunter_rows
             .iter()
             .map(kv_map)
-            .any(|m| m.get("targetID") == Some(&PyRep::Integer(ALLIANCE_ID)) && m.get("bountyISK") == Some(&PyRep::Real(claimed_isk))),
+            .any(|m| m.get("targetID") == Some(&PyRep::Integer(ALLIANCE_ID))
+                && m.get("bountyHunterID") == Some(&PyRep::Integer(ALLIANCE_ID))
+                && m.get("bountiesClaimed") == Some(&PyRep::Real(claimed_isk))
+                && m.get("bountyISK") == Some(&PyRep::Real(claimed_isk))),
         "ALLIANCE_ID must be in top alliance bounty hunters with claimed_isk from pilot kill"
     );
 
