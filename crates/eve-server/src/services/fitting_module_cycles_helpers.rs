@@ -969,10 +969,6 @@ pub(crate) fn evaluate_ship_dogma_attributes(
     Ok((ship_type_id, active_stance, entries, module_entries))
 }
 
-/// Builds the `godma` item-info entry map for a docked Upwell structure so `StateManager.UpdateItem`
-/// primes `itemsByLocationID[structure_id]` before priming ships located inside the structure.
-/// Returns `None` when `struct_id` cannot be resolved from persisted structures/items or lacks an
-/// authoritative persisted solar system ID (never fabricating from caller session state).
 /// Builds the canonical 9-column V24 `invItem` `DBRow` for an Upwell structure (`#1782`).
 pub(crate) fn build_structure_inv_item_dbrow(
     ctx: &ServerContext,
@@ -1002,6 +998,10 @@ pub(crate) fn build_structure_inv_item_dbrow(
     ])
 }
 
+/// Builds the `godma` item-info entry map for a docked Upwell structure so `StateManager.UpdateItem`
+/// primes `itemsByLocationID[structure_id]` before priming ships located inside the structure.
+/// Returns `None` when `struct_id` cannot be resolved from persisted structures/items or lacks an
+/// authoritative persisted solar system ID (never fabricating from caller session state).
 fn build_structure_info_entries(
     ctx: &ServerContext,
     struct_id: i64,
@@ -1038,7 +1038,7 @@ fn build_structure_info_entries(
             None
         }
     })?;
-    let (grp, cat, default_attrs) = ctx
+    let default_attrs = ctx
         .sde
         .types
         .get(&type_id)
@@ -1049,10 +1049,9 @@ fn build_structure_info_entries(
                 .map(|(&k, &v)| (PyRep::Integer(i64::from(k)), PyRep::Real(v)))
                 .collect();
             attrs.sort_by_key(|(k, _)| k.as_i64().unwrap_or(0));
-            (i64::from(t.group_id), i64::from(t.category_id), attrs)
+            attrs
         })
-        .unwrap_or_else(|| (1657, 65, Vec::new()));
-    let _ = (grp, cat);
+        .unwrap_or_default();
     let struct_inv_row = build_structure_inv_item_dbrow(
         ctx,
         header,

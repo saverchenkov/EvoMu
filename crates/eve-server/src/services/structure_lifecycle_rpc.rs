@@ -1510,6 +1510,7 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
         Ok((structure_id, fitted_id, src.type_id, src.flag as i64, false, will_online, is_service, released))
     })?;
     let (structure_id, fitted_id, type_id, _old_flag, destroyed, is_online, service_changed, released) = res;
+    ctx.invalidate_ship_fitting_cache_only(structure_id);
     crate::services::structure_control_ops::notify_released_structure_controllers(ctx, &released);
     if service_changed {
         ctx.emit_typed(
@@ -1618,6 +1619,7 @@ pub fn handle_structure_module_online(ctx: &ServerContext, session: &mut Session
         }
         Ok((item.type_id, is_service, released))
     })?;
+    ctx.invalidate_ship_fitting_cache_only(structure_id);
     crate::services::structure_control_ops::notify_released_structure_controllers(ctx, &released);
     if is_service {
         ctx.emit_typed(

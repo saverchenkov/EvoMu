@@ -205,7 +205,22 @@ fn char_granted_by_defense_acl(
         })
 }
 
-fn can_gunner_access_structure_combat(
+pub(crate) fn is_active_structure_controller_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    structure_id: i64,
+    char_id: i64,
+) -> bool {
+    snap.characters
+        .get(&char_id)
+        .is_some_and(|c| c.active_ship_id == structure_id)
+        || crate::services::station_structure::structure_upwell_ops::load_ext_state(snap)
+            .active_pilot_by_structure
+            .get(&structure_id)
+            .copied()
+            == Some(char_id)
+}
+
+pub(crate) fn can_gunner_access_structure_combat(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     st: &eve_db::UpwellStructureRecord,
@@ -794,6 +809,7 @@ fn handle_item_get_info(
                 .get(&raw_id)
                 .filter(|st| st.state != "Destroyed")?;
             let allowed = is_gm_session(session)
+                || is_active_structure_controller_in_snap(snap, raw_id, char_id)
                 || session.ship_id == Some(raw_id)
                 || can_gunner_access_structure_combat(ctx, snap, st, char_id);
             Some((st.clone(), allowed))
@@ -1021,8 +1037,24 @@ fn handle_item_get_info(
         } else if (item_cat == 6 && item_opt.is_some())
             || (item_cat == 65 && (item_opt.is_some() || structure_opt.is_some()))
         {
-            let fit_owner = item_opt.as_ref().map(|it| it.owner_id).unwrap_or(char_id);
-            if let Ok(fit) = ctx.fit(fit_owner, raw_id) {
+            let fit_res = if item_cat == 65 {
+                let eval_char_id = ctx
+                    .db
+                    .with_snapshot(|snap| {
+                        crate::services::station_structure::structure_upwell_ops::load_ext_state(
+                            snap,
+                        )
+                        .active_pilot_by_structure
+                        .get(&raw_id)
+                        .copied()
+                    })
+                    .unwrap_or(char_id);
+                ctx.fit_structure_for_authorized_inspector(eval_char_id, raw_id)
+            } else {
+                let fit_owner = item_opt.as_ref().map(|it| it.owner_id).unwrap_or(char_id);
+                ctx.fit(fit_owner, raw_id)
+            };
+            if let Ok(fit) = fit_res {
                 let all_aids: std::collections::BTreeSet<u16> = fit
                     .ship
                     .base_attributes
@@ -1398,21 +1430,13 @@ fn handle_dogma_set_session_check(
 
     let ship_in_db = session.ship_id.is_some_and(|sid| {
         ctx.db.with_snapshot(|snap| {
+            if let Some(st) = snap.structures.get(&sid) {
+                return st.state != "Destroyed"
+                    && is_active_structure_controller_in_snap(snap, sid, char_id);
+            }
             snap.items
                 .get(&sid)
                 .is_some_and(|it| it.owner_id == char_id)
-                || (snap.structures.get(&sid).is_some_and(|st| st.state != "Destroyed")
-                    && (snap
-                        .characters
-                        .get(&char_id)
-                        .is_some_and(|c| c.active_ship_id == sid)
-                        || crate::services::station_structure::structure_upwell_ops::load_ext_state(
-                            snap,
-                        )
-                        .active_pilot_by_structure
-                        .get(&sid)
-                        .copied()
-                            == Some(char_id)))
         })
     });
     let fitting_valid = match session.ship_id {
@@ -1518,24 +1542,15 @@ pub(crate) async fn handle_dogma_im(
             let Some(ship_id) = bound_entry
                 .map(|b| b.object_id)
                 .filter(|&id| {
-                    ctx.db.get_item(id).is_some()
-                        || ctx.db.with_snapshot(|snap| {
-                            snap.structures
-                                .get(&id)
-                                .is_some_and(|st| st.state != "Destroyed")
-                                && (session.ship_id == Some(id)
-                                    || snap
-                                        .characters
-                                        .get(&char_id)
-                                        .is_some_and(|c| c.active_ship_id == id)
-                                    || crate::services::station_structure::structure_upwell_ops::load_ext_state(
-                                        snap,
-                                    )
-                                    .active_pilot_by_structure
-                                    .get(&id)
-                                    .copied()
-                                        == Some(char_id))
-                        })
+                    ctx.db.with_snapshot(|snap| {
+                        // Check `snap.structures` BEFORE `snap.items` so dual-represented structures
+                        // never bypass the active-controller check via `get_item(id).is_some()`.
+                        if let Some(st) = snap.structures.get(&id) {
+                            return st.state != "Destroyed"
+                                && is_active_structure_controller_in_snap(snap, id, char_id);
+                        }
+                        snap.items.get(&id).is_some()
+                    })
                 })
                 .or(session.ship_id)
             else {
@@ -2496,99 +2511,169 @@ pub(crate) async fn handle_dogma_im(
             // `DoSimClockRebase` never push `time` into the client's future and overflow `math.exp`.
             let (secs, nanos) = eve_db::clock::host_wall_unix_secs_and_nanos();
             let sim_ft = (secs as i64 + 11_644_473_600) * 10_000_000 + (nanos as i64 / 100);
+            // Resolve on-grid structure visibility BEFORE acquiring the DB snapshot lock to uphold
+            // lock hierarchy (`Systems -> Ballpark -> Database`).
+            let on_grid_visible: std::collections::HashSet<i64> = if session.station_id.is_none()
+                && session.structure_id.is_none()
+                && session.ship_id.is_some()
+                && session.solar_system_id.is_some()
+            {
+                let struct_candidates: Vec<(i64, u32)> = ctx.db.with_snapshot(|snap| {
+                    item_ids
+                        .iter()
+                        .filter_map(|&iid| {
+                            snap.structures
+                                .get(&iid)
+                                .filter(|st| st.state != "Destroyed")
+                                .map(|st| (iid, st.solar_system_id))
+                        })
+                        .collect()
+                });
+                struct_candidates
+                    .into_iter()
+                    .filter(|&(iid, sys_id)| is_on_grid_visible_ball(ctx, session, iid, sys_id))
+                    .map(|(iid, _)| iid)
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            let now_unix = ctx.now_unix();
             let entries: Vec<(PyRep, PyRep)> = ctx.db.with_snapshot(|snap| {
+                let ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
                 item_ids
                     .into_iter()
                     .map(|iid| {
-                        let (armor_dmg, hull_dmg, shield_cur, shield_cap, recharge_ms) = snap
-                            .items
-                            .get(&iid)
-                            .filter(|it| it.owner_id == char_id || session.has_gm_role())
-                            .map(|it| {
-                                let state = crate::sp6_lifecycle::read_unified_ship_damage_state(
-                                    ctx,
-                                    snap,
-                                    iid,
-                                    it.type_id,
-                                    None,
-                                );
-                                let recharge = it
-                                    .dynamic_attributes
-                                    .get(&479)
-                                    .copied()
-                                    .or_else(|| {
-                                        ctx.sde
-                                            .types
-                                            .get(&it.type_id)
-                                            .and_then(|t| t.default_attributes.get(&479).copied())
-                                    })
-                                    .filter(|&v| v > 0.0)
-                                    .unwrap_or(100_000.0);
-                                (
-                                    state.armor_damage,
-                                    state.hull_damage,
-                                    state.shield_hp,
-                                    state.max_shield,
-                                    recharge,
-                                )
-                            })
-                            .or_else(|| {
-                                snap.structures
-                                    .get(&iid)
-                                    .filter(|st| {
-                                        st.state != "Destroyed"
-                                            && (session.has_gm_role()
-                                                || session.ship_id == Some(iid)
-                                                || can_gunner_access_structure_combat(
-                                                    ctx,
-                                                    snap,
-                                                    st,
-                                                    char_id,
-                                                ))
-                                    })
-                                    .map(|st| {
-                                        let t_opt = ctx.sde.types.get(&st.type_id);
-                                        let def_armor = t_opt
-                                            .and_then(|t| {
+                        // Check `snap.structures` BEFORE `snap.items` so live structure HP and
+                        // FullPower shield scaling apply even for item-backed structure records (#1782).
+                        let (armor_dmg, hull_dmg, shield_cur, shield_cap, recharge_ms) =
+                            if let Some(st) = snap.structures.get(&iid) {
+                                let authorized = st.state != "Destroyed"
+                                    && (session.has_gm_role()
+                                        || is_active_structure_controller_in_snap(snap, iid, char_id)
+                                        || session.ship_id == Some(iid)
+                                        || session.structure_id == Some(iid)
+                                        || on_grid_visible.contains(&iid)
+                                        || can_gunner_access_structure_combat(ctx, snap, st, char_id));
+                                if authorized {
+                                    let t_opt = ctx.sde.types.get(&st.type_id);
+                                    let prof_opt =
+                                        crate::services::station_structure::structure_lifecycle::structure_profile(
+                                            ctx,
+                                            st.type_id,
+                                        );
+                                    let def_armor = prof_opt
+                                        .as_ref()
+                                        .map(|p| p.armor_hp)
+                                        .filter(|&v| v > 0.0)
+                                        .or_else(|| {
+                                            t_opt.and_then(|t| {
                                                 t.default_attributes
                                                     .get(&eve_sde::attr_ids::ARMOR_HP)
                                                     .copied()
                                             })
-                                            .unwrap_or(0.0);
-                                        let def_hull = t_opt
-                                            .and_then(|t| {
+                                        })
+                                        .unwrap_or(0.0);
+                                    let def_hull = prof_opt
+                                        .as_ref()
+                                        .map(|p| p.hull_hp)
+                                        .filter(|&v| v > 0.0)
+                                        .or_else(|| {
+                                            t_opt.and_then(|t| {
                                                 t.default_attributes
                                                     .get(&eve_sde::attr_ids::HP_STRUCT)
                                                     .copied()
                                             })
-                                            .unwrap_or(0.0);
-                                        let def_shield = t_opt
-                                            .and_then(|t| {
+                                        })
+                                        .unwrap_or(0.0);
+                                    let def_shield = prof_opt
+                                        .as_ref()
+                                        .map(|profile| {
+                                            let power_now =
+                                                crate::services::station_structure::structure_lifecycle::power_state(
+                                                    ctx,
+                                                    snap,
+                                                    &ext,
+                                                    st,
+                                                    now_unix,
+                                                );
+                                            crate::services::station_structure::structure_lifecycle::effective_max_shield(
+                                                ctx,
+                                                snap,
+                                                profile,
+                                                iid,
+                                                power_now,
+                                            )
+                                        })
+                                        .filter(|&v| v > 0.0)
+                                        .or_else(|| {
+                                            t_opt.and_then(|t| {
                                                 t.default_attributes
                                                     .get(&eve_sde::attr_ids::SHIELD_CAPACITY)
                                                     .copied()
                                             })
-                                            .unwrap_or(400.0);
-                                        let recharge = t_opt
-                                            .and_then(|t| t.default_attributes.get(&479).copied())
+                                        })
+                                        .unwrap_or(400.0);
+                                    let recharge = t_opt
+                                        .and_then(|t| t.default_attributes.get(&479).copied())
+                                        .filter(|&v| v > 0.0)
+                                        .unwrap_or(100_000.0);
+                                    let armor_dmg = if def_armor > 0.0 {
+                                        (def_armor - st.armor_hp).max(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let hull_dmg = if def_hull > 0.0 {
+                                        (def_hull - st.hull_hp).max(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    (
+                                        armor_dmg,
+                                        hull_dmg,
+                                        st.shield_hp.max(0.0),
+                                        def_shield.max(1.0),
+                                        recharge,
+                                    )
+                                } else {
+                                    (0.0, 0.0, 400.0, 400.0, 100_000.0)
+                                }
+                            } else {
+                                snap.items
+                                    .get(&iid)
+                                    .filter(|it| it.owner_id == char_id || session.has_gm_role())
+                                    .map(|it| {
+                                        let state =
+                                            crate::sp6_lifecycle::read_unified_ship_damage_state(
+                                                ctx,
+                                                snap,
+                                                iid,
+                                                it.type_id,
+                                                None,
+                                            );
+                                        let recharge = it
+                                            .dynamic_attributes
+                                            .get(&479)
+                                            .copied()
+                                            .or_else(|| {
+                                                ctx.sde
+                                                    .types
+                                                    .get(&it.type_id)
+                                                    .and_then(|t| {
+                                                        t.default_attributes.get(&479).copied()
+                                                    })
+                                            })
                                             .filter(|&v| v > 0.0)
                                             .unwrap_or(100_000.0);
-                                        let armor_dmg = if def_armor > 0.0 {
-                                            (def_armor - st.armor_hp).max(0.0)
-                                        } else {
-                                            0.0
-                                        };
-                                        let hull_dmg = if def_hull > 0.0 {
-                                            (def_hull - st.hull_hp).max(0.0)
-                                        } else {
-                                            0.0
-                                        };
-                                        let shield_cap = def_shield.max(st.shield_hp);
-                                        let shield_cur = st.shield_hp.max(0.0);
-                                        (armor_dmg, hull_dmg, shield_cur, shield_cap, recharge)
+                                        (
+                                            state.armor_damage,
+                                            state.hull_damage,
+                                            state.shield_hp,
+                                            state.max_shield,
+                                            recharge,
+                                        )
                                     })
-                            })
-                            .unwrap_or((0.0, 0.0, 400.0, 400.0, 100_000.0));
+                                    .unwrap_or((0.0, 0.0, 400.0, 400.0, 100_000.0))
+                            };
                         let shield_ratio = (shield_cur / shield_cap.max(1.0)).clamp(0.0, 1.0);
                         let tau_ms = (recharge_ms / 5.0).max(1.0);
                         let kv = PyRep::keyval([

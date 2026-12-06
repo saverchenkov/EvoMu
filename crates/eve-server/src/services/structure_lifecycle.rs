@@ -1682,18 +1682,26 @@ pub fn sync_all_structures(ctx: &ServerContext) -> Vec<(i64, DisposalOutcome)> {
         return Vec::new();
     }
     let mut sov_claims: Vec<(u32, i64, i64, i64)> = Vec::new();
-    let (gone, released, state_transitions) = ctx.db.with_mut_snapshot(|snap| {
+    let (gone, released, state_transitions, invalidated_fit_ids) = ctx.db.with_mut_snapshot(|snap| {
         let mut ids: Vec<i64> = snap.structures.keys().copied().collect();
         ids.sort_unstable();
         let mut ext = load_ext_state(snap);
         let mut gone = Vec::new();
         let mut released = Vec::new();
         let mut state_transitions = Vec::new();
+        let mut invalidated_fit_ids = Vec::new();
         for id in ids {
             let before = snap
                 .structures
                 .get(&id)
                 .map(|st| (st.solar_system_id, st.owner_corp_id, st.state.clone()));
+            let mut mods_before: Vec<(i64, bool)> = snap
+                .items
+                .items_in_location(id)
+                .filter(|it| is_fitting_slot(it.flag))
+                .map(|it| (it.item_id, snap.module_online_states.get(&it.item_id).copied().unwrap_or(false)))
+                .collect();
+            mods_before.sort_unstable();
             if let Some(st) = snap.structures.get(&id).cloned() {
                 if crate::services::fw_gameplay::is_fw_or_insurgency_structure_in_snap(snap, &ctx.sde, id, st.type_id)
                     || st.type_id == crate::services::sov_gameplay::TYPE_MERCENARY_DEN || st.type_id == crate::services::sov_services::TYPE_ORBITAL_SKYHOOK
@@ -1717,24 +1725,44 @@ pub fn sync_all_structures(ctx: &ServerContext) -> Vec<(i64, DisposalOutcome)> {
                         st.owner_corp_id,
                         STATE_SHIELD_VULNERABLE.into(),
                     ));
+                    invalidated_fit_ids.push(id);
                     continue;
                 }
             }
+            let mut left_space = false;
             if let Some(out) = sync_structure_with_released(ctx, snap, &mut ext, id, now, &mut released) {
+                left_space = true;
                 gone.push((id, out));
             }
-            if let Some((sys_id, corp_id, old_state)) = before {
-                if let Some(after_state) = snap.structures.get(&id).map(|s| s.state.clone()) {
-                    if after_state != old_state {
-                        state_transitions.push((sys_id, id, corp_id, after_state));
+            let after_state = snap.structures.get(&id).map(|s| s.state.clone());
+            if let Some((sys_id, corp_id, old_state)) = before.as_ref() {
+                if let Some(ref next_state) = after_state {
+                    if next_state != old_state {
+                        state_transitions.push((*sys_id, id, *corp_id, next_state.clone()));
                     }
                 }
+            }
+            let mut mods_after: Vec<(i64, bool)> = snap
+                .items
+                .items_in_location(id)
+                .filter(|it| is_fitting_slot(it.flag))
+                .map(|it| (it.item_id, snap.module_online_states.get(&it.item_id).copied().unwrap_or(false)))
+                .collect();
+            mods_after.sort_unstable();
+            if left_space
+                || before.map(|b| b.2) != after_state
+                || mods_before != mods_after
+            {
+                invalidated_fit_ids.push(id);
             }
         }
         save_ext_state(snap, &ext);
         super::structure_lifecycle_rpc::sync_industry_job_pause_states(snap, now);
-        (gone, released, state_transitions)
+        (gone, released, state_transitions, invalidated_fit_ids)
     });
+    for sid in invalidated_fit_ids {
+        ctx.invalidate_ship_fitting_cache_only(sid);
+    }
     emit_structure_state_transition_notifs(ctx, state_transitions);
     crate::services::structure_control_ops::notify_released_structure_controllers(ctx, &released);
     for (_, out) in &gone {

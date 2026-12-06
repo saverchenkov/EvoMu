@@ -611,6 +611,7 @@ pub fn apply_forced_session_ship_sync(ctx: &ServerContext, session: &mut Session
 /// whose structure control was revoked asynchronously, and queues `forced_session_ship_sync`.
 pub fn notify_released_structure_controllers(ctx: &ServerContext, released: &[(i64, i64, u32, i64)]) {
     for &(structure_id, pilot_id, sys_id, restored_ship) in released {
+        ctx.invalidate_ship_fitting_cache_only(structure_id);
         ensure_in_space_capsule_ball_spawned(ctx, sys_id, pilot_id, restored_ship);
         let new_ship_opt = (restored_ship > 0).then_some(restored_ship);
         set_forced_ship_sync(ctx, pilot_id, (structure_id, new_ship_opt));
@@ -681,6 +682,7 @@ pub fn release_structure_control_on_undock(ctx: &ServerContext, session: &mut Se
         Some(disengage_structure_control_in_snap(Some(ctx), snap, structure_id, char_id, None))
     });
     if let Some((_, restored_ship)) = released {
+        ctx.invalidate_ship_fitting_cache_only(structure_id);
         sync_released_ship_on_session(ctx, session, char_id, structure_id, restored_ship);
     }
 }

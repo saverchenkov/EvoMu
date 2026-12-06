@@ -2596,15 +2596,229 @@ impl ServerContext {
             client_error: None,
         }
     }
+}
+
+const STRUCT_EXT_STATE_KEY_RUNTIME: i64 = -7_700_001;
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct StructureLifecycleRuntimeView {
+    online_modules: Vec<i64>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct StructureExtRuntimeView {
+    active_pilot_by_structure: HashMap<i64, i64>,
+    lifecycle: HashMap<i64, StructureLifecycleRuntimeView>,
+    access_profiles: HashMap<i64, crate::router::binding::binding_helpers::StructureAccessProfile>,
+    profiles_by_id: HashMap<i64, crate::router::binding::binding_helpers::StructureAccessProfile>,
+    owner_groups: HashMap<i64, crate::router::binding::binding_helpers::AccessGroupRecord>,
+    pending_profile_applications: HashMap<i64, (i64, u64)>,
+}
+
+impl StructureExtRuntimeView {
+    fn load(snap: &eve_db::WorldStateSnapshot) -> Self {
+        snap.item_custom_names
+            .get(&STRUCT_EXT_STATE_KEY_RUNTIME)
+            .and_then(|raw| serde_json::from_str::<Self>(raw).ok())
+            .unwrap_or_default()
+    }
+}
+
+fn is_structure_fitting_slot_flag_runtime(flag: eve_db::InventoryFlag) -> bool {
+    matches!(
+        eve_sde::classification::classify_slot_flag(flag as u16),
+        eve_sde::classification::SlotKind::Low
+            | eve_sde::classification::SlotKind::Med
+            | eve_sde::classification::SlotKind::High
+            | eve_sde::classification::SlotKind::Rig
+            | eve_sde::classification::SlotKind::Service
+    )
+}
+
+fn defense_groups_match_role(
+    owner_groups: &HashMap<i64, crate::router::binding::binding_helpers::AccessGroupRecord>,
+    group_ids: &HashSet<i64>,
+    char_id: i64,
+    caller_corp: i64,
+    caller_ally: i64,
+    include_public_wildcard: bool,
+    predicate: fn(i64) -> bool,
+) -> bool {
+    group_ids.iter().any(|gid| {
+        owner_groups.get(gid).is_some_and(|grp| {
+            (include_public_wildcard && grp.members.get(&0).copied().is_some_and(predicate))
+                || grp.members.get(&char_id).copied().is_some_and(predicate)
+                || (caller_corp > 0 && grp.members.get(&caller_corp).copied().is_some_and(predicate))
+                || (caller_ally > 0 && grp.members.get(&caller_ally).copied().is_some_and(predicate))
+        })
+    })
+}
+
+impl ServerContext {
+    fn can_char_access_structure_fit_in_snap(
+        &self,
+        s: &eve_db::WorldStateSnapshot,
+        st: &eve_db::UpwellStructureRecord,
+        char_id: i64,
+    ) -> bool {
+        if st.state == "Destroyed" {
+            return false;
+        }
+        let ext = StructureExtRuntimeView::load(s);
+        let is_active_ctrl = s
+            .characters
+            .get(&char_id)
+            .is_some_and(|c| c.active_ship_id == st.structure_id)
+            || ext.active_pilot_by_structure.get(&st.structure_id).copied() == Some(char_id);
+        if is_active_ctrl {
+            return true;
+        }
+
+        let now_unix = self.now_unix();
+        let caller_corp = s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
+        let caller_ally = s
+            .characters
+            .get(&char_id)
+            .and_then(|c| c.alliance_id)
+            .or_else(|| s.corporations.get(&caller_corp).and_then(|c| c.alliance_id))
+            .unwrap_or(0);
+
+        let defense_acl_allowed = crate::router::binding::binding_helpers::effective_profile_for_structure_maps(
+            &ext.access_profiles,
+            &ext.profiles_by_id,
+            &ext.pending_profile_applications,
+            st.structure_id,
+            Some(now_unix),
+        )
+        .is_some_and(|p| {
+            if p.blocked_characters.contains(&char_id)
+                || p.defense_blocked_characters.contains(&char_id)
+                || (caller_corp > 0 && p.blocked_corporations.contains(&caller_corp))
+                || (caller_ally > 0 && p.blocked_alliances.contains(&caller_ally))
+            {
+                return false;
+            }
+            if defense_groups_match_role(
+                &ext.owner_groups,
+                &p.defense_group_ids,
+                char_id,
+                caller_corp,
+                caller_ally,
+                false,
+                crate::router::binding::binding_helpers::is_acl_role_excluded,
+            ) {
+                return false;
+            }
+            p.defense_allowed_characters.contains(&char_id)
+                || defense_groups_match_role(
+                    &ext.owner_groups,
+                    &p.defense_group_ids,
+                    char_id,
+                    caller_corp,
+                    caller_ally,
+                    true,
+                    crate::router::binding::binding_helpers::is_acl_role_allowed,
+                )
+        });
+        if defense_acl_allowed {
+            return true;
+        }
+
+        // DB-authoritative corp director / station-manager role check without upward service deps.
+        caller_corp == st.owner_corp_id
+            && !eve_db::corp_actor::is_npc_corporation(&self.sde, st.owner_corp_id)
+            && s.corporations.get(&st.owner_corp_id).is_some_and(|corp| {
+                !eve_db::corp_actor::is_excluded_corp_member(corp, char_id) && {
+                    let (is_ceo, eff_roles) = s.effective_corp_roles_at_db(
+                        st.owner_corp_id,
+                        char_id,
+                        Some(st.structure_id),
+                        now_unix,
+                    );
+                    corp.ceo_id == char_id
+                        || is_ceo
+                        || (eff_roles
+                            & (eve_db::corp_roles::ROLE_DIRECTOR
+                                | eve_db::corp_roles::ROLE_STATION_MANAGER))
+                            != 0
+                }
+            })
+    }
+
+    fn resolve_structure_module_want_online(
+        snap: &eve_db::WorldStateSnapshot,
+        ext_state: &StructureExtRuntimeView,
+        structure_id: i64,
+        item: &eve_db::InventoryItemRecord,
+    ) -> bool {
+        let flag_u16 = item.flag as u16;
+        if eve_sde::classification::classify_slot_flag(flag_u16)
+            == eve_sde::classification::SlotKind::Rig
+        {
+            return true;
+        }
+        if item.flag.is_service_slot() {
+            snap.module_online_states
+                .get(&item.item_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    ext_state
+                        .lifecycle
+                        .get(&structure_id)
+                        .is_some_and(|lf| lf.online_modules.contains(&item.item_id))
+                })
+        } else {
+            snap.module_online_states
+                .get(&item.item_id)
+                .copied()
+                .unwrap_or(true)
+        }
+    }
+
+    fn collect_structure_slot_module_fingerprint(
+        &self,
+        snap: &eve_db::WorldStateSnapshot,
+        structure_id: i64,
+    ) -> Vec<(i64, u32, u16, bool)> {
+        let ext_state = StructureExtRuntimeView::load(snap);
+        let mut mods: Vec<(i64, u32, u16, bool)> = snap
+            .items
+            .items_in_location(structure_id)
+            .filter(|item| {
+                is_structure_fitting_slot_flag_runtime(item.flag)
+                    && self.sde.types.get(&item.type_id).is_some_and(|t| {
+                        matches!(
+                            t.category_id,
+                            eve_sde::classification::cat_ids::STRUCTURE_MODULE
+                                | eve_sde::classification::cat_ids::MODULE
+                        )
+                    })
+            })
+            .map(|item| {
+                (
+                    item.item_id,
+                    item.type_id,
+                    item.flag as u16,
+                    Self::resolve_structure_module_want_online(snap, &ext_state, structure_id, item),
+                )
+            })
+            .collect();
+        mods.sort_unstable();
+        mods
+    }
 
     fn verify_ship_fit_access(&self, char_id: i64, ship_id: i64) -> Result<(), BridgeRpcError> {
         let allowed = self.db.with_snapshot(|s| {
-            // Anchored Upwell structures live in `s.structures` with no `s.items` row (#1782).
-            if s.structures
-                .get(&ship_id)
-                .is_some_and(|st| st.state != "Destroyed")
-            {
-                return true;
+            // Live Upwell structures require active control, Defense/gunner ACL, corp manager role,
+            // or personal hull ownership (when item-backed); never grant wildcard cross-corp access (#1782).
+            if let Some(st) = s.structures.get(&ship_id) {
+                if self.can_char_access_structure_fit_in_snap(s, st, char_id) {
+                    return true;
+                }
+                return st.state != "Destroyed"
+                    && s.items.get(&ship_id).is_some_and(|it| it.owner_id == char_id);
             }
             let Some(item) = s.items.get(&ship_id) else {
                 return false;
@@ -2696,10 +2910,29 @@ impl ServerContext {
         ship_id: i64,
         external: &ShipFittingExternalInputs,
     ) -> Result<(ShipFittingEngine, Vec<i64>), BridgeRpcError> {
+        self.build_ship_fitting_from_snapshot_inner(snap, char_id, ship_id, external, false)
+    }
+
+    fn build_ship_fitting_from_snapshot_inner(
+        &self,
+        snap: &eve_db::WorldStateSnapshot,
+        char_id: i64,
+        ship_id: i64,
+        external: &ShipFittingExternalInputs,
+        bypass_structure_auth: bool,
+    ) -> Result<(ShipFittingEngine, Vec<i64>), BridgeRpcError> {
         let structure_opt = snap
             .structures
             .get(&ship_id)
-            .filter(|st| st.state != "Destroyed");
+            .filter(|st| {
+                st.state != "Destroyed"
+                    && (bypass_structure_auth
+                        || self.can_char_access_structure_fit_in_snap(snap, st, char_id)
+                        || snap.items.get(&ship_id).is_some_and(|it| it.owner_id == char_id))
+            });
+        if snap.structures.contains_key(&ship_id) && structure_opt.is_none() {
+            return Err(Self::ship_not_found_err(char_id, ship_id));
+        }
         let ship_item_opt = snap.items.get(&ship_id).filter(|it| {
             it.owner_id == char_id
                 || structure_opt.is_some()
@@ -2741,15 +2974,16 @@ impl ServerContext {
             }
         }
 
-        // Upwell structure slots and fighter bays hold corp/controller equipment while docked
-        // players keep personal ships and cargo in `Hangar` at the same `location_id` (#1782).
+        // Upwell structure fitting slots hold corp or manager-fitted Standup equipment regardless
+        // of which manager dragged a personal module onto the structure, while docked players keep
+        // personal ships and cargo in `Hangar` at the same `location_id` (#1782).
         let mut owned_ship_items: Vec<&eve_db::InventoryItemRecord> = if let Some(st) = structure_opt {
             snap.items
                 .items_in_location(ship_id)
                 .filter(|item| {
-                    (item.owner_id == st.owner_corp_id || item.owner_id == char_id)
-                        && (crate::domain::fitting::is_structure_fitting_slot_flag(item.flag)
-                            || item.flag == eve_db::InventoryFlag::FighterBay)
+                    is_structure_fitting_slot_flag_runtime(item.flag)
+                        || (item.flag == eve_db::InventoryFlag::FighterBay
+                            && (item.owner_id == st.owner_corp_id || item.owner_id == char_id))
                 })
                 .collect()
         } else {
@@ -2764,13 +2998,18 @@ impl ServerContext {
             .iter()
             .copied()
             .filter(|item| {
-                (item.flag as u16) >= 11 && {
-                    let cat = self.sde.types.get(&item.type_id).map(|t| t.category_id);
-                    if structure_opt.is_some() {
-                        cat == Some(66) || cat == Some(7)
-                    } else {
-                        cat == Some(7) || cat == Some(32)
-                    }
+                let cat = self.sde.types.get(&item.type_id).map(|t| t.category_id);
+                if structure_opt.is_some() {
+                    is_structure_fitting_slot_flag_runtime(item.flag)
+                        && matches!(
+                            cat,
+                            Some(
+                                eve_sde::classification::cat_ids::STRUCTURE_MODULE
+                                    | eve_sde::classification::cat_ids::MODULE
+                            )
+                        )
+                } else {
+                    (item.flag as u16) >= 11 && (cat == Some(7) || cat == Some(32))
                 }
             })
             .collect();
@@ -2816,34 +3055,17 @@ impl ServerContext {
         if structure_opt.is_some() {
             // Standup modules (category 66) and service slots (164..=171) are rejected by
             // ship-oriented `fit_module_with_state`; populate `fit.modules` directly so Dogma
-            // evaluates structure hull + fitted module/rig/service modifiers cleanly.
-            let ext_state =
-                crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+            // evaluates structure `CPU_LOAD`, `POWER_LOAD`, `UPGRADE_CAPACITY`, and `shipID` attrs.
+            let ext_state = StructureExtRuntimeView::load(snap);
             for item in fittable_items {
                 let flag_u16 = item.flag as u16;
                 if fit.modules.values().any(|m| m.flag_id == flag_u16) {
                     continue;
                 }
-                let is_service = item.flag.is_service_slot();
-                let is_rig = (92..=94).contains(&flag_u16);
-                let want_online = if is_rig {
-                    true
-                } else if is_service {
-                    snap.module_online_states
-                        .get(&item.item_id)
-                        .copied()
-                        .unwrap_or_else(|| {
-                            ext_state
-                                .lifecycle
-                                .get(&ship_id)
-                                .is_some_and(|lf| lf.online_modules.contains(&item.item_id))
-                        })
-                } else {
-                    snap.module_online_states
-                        .get(&item.item_id)
-                        .copied()
-                        .unwrap_or(true)
-                };
+                let is_rig = eve_sde::classification::classify_slot_flag(flag_u16)
+                    == eve_sde::classification::SlotKind::Rig;
+                let want_online =
+                    Self::resolve_structure_module_want_online(snap, &ext_state, ship_id, item);
                 let state = if !want_online {
                     eve_dogma::ModuleState::Offline
                 } else if active_states.contains(&item.item_id) && !is_rig {
@@ -3008,6 +3230,33 @@ impl ServerContext {
         Ok((fit, auto_offlined))
     }
 
+    /// Evaluates or retrieves the fitting for a live Upwell structure on behalf of an
+    /// already-authorized GM or inspector caller without bypassing `verify_ship_fit_access` elsewhere.
+    pub(crate) fn fit_structure_for_authorized_inspector(
+        &self,
+        char_id: i64,
+        structure_id: i64,
+    ) -> Result<ShipFittingEngine, BridgeRpcError> {
+        if let Ok(fit) = self.fit(char_id, structure_id) {
+            return Ok(fit);
+        }
+        let ship_type_id = self
+            .db
+            .with_snapshot(|s| {
+                s.structures
+                    .get(&structure_id)
+                    .filter(|st| st.state != "Destroyed")
+                    .map(|st| st.type_id)
+            })
+            .ok_or_else(|| Self::ship_not_found_err(char_id, structure_id))?;
+        let external =
+            self.collect_ship_fitting_external_inputs(char_id, structure_id, ship_type_id, &[]);
+        let (fit, _) = self.db.with_snapshot(|snap| {
+            self.build_ship_fitting_from_snapshot_inner(snap, char_id, structure_id, &external, true)
+        })?;
+        Ok(fit)
+    }
+
     pub fn fit(
         &self,
         char_id: i64,
@@ -3066,87 +3315,113 @@ impl ServerContext {
             ));
             desired_gang_bursts.extend(active_ship_dbuffs);
             let mut drones_changed = false;
-            // Keep cached slot charge types synchronized with live inventory items in case charges
-            // were swapped or depleted without invalidating `ship_fittings`.
-            let charges_changed = !existing.modules.is_empty()
-                && self.db.with_snapshot(|s| {
-                    let mut slot_charges: HashMap<u16, (u32, u32)> = HashMap::new();
-                    for it in s.items.items_in_location(ship_id) {
-                        if (11..=34).contains(&(it.flag as u16))
-                            && it.quantity > 0
-                            && self.sde.types.get(&it.type_id).is_some_and(|t| t.category_id == 8)
-                        {
-                            slot_charges.insert(it.flag as u16, (it.type_id, it.quantity as u32));
-                        }
+            // Verify structure module sets / online states and synchronize loaded slot charges in
+            // one snapshot read so refit, online/offline, fuel burn, and destruction never serve stale cache.
+            let (structure_modules_stale, charges_changed) = self.db.with_snapshot(|s| {
+                if let Some(st) = s.structures.get(&ship_id) {
+                    if st.state == "Destroyed" {
+                        return (true, false);
                     }
-                    let mut changed = false;
-                    for m in existing.modules.values_mut() {
-                        let (want_tid, want_qty) =
-                            if let Some(&(ctid, cqty)) = slot_charges.get(&m.flag_id) {
-                                (Some(ctid), cqty)
-                            } else if let Some(&act_tid) = s.module_active_charges.get(&m.item_id) {
-                                (Some(act_tid), m.charge_quantity.max(1))
-                            } else {
-                                (None, 0)
-                            };
-                        if m.charge_type_id != want_tid || m.charge_quantity != want_qty {
-                            m.charge_type_id = want_tid;
-                            m.charge_quantity = want_qty;
-                            changed = true;
-                        }
-                    }
-                    changed
-                });
-            for (_, d) in self.systems.all_active_drones() {
-                if d.ball_id > 0 && d.parent_ship_id == ship_id && !d.is_abandoned {
-                    for id in [d.drone_item_id, d.ball_id] {
-                        if !existing.drones.iter().any(|&(eid, _)| eid == id) {
-                            existing.drones.push((id, d.type_id));
-                            drones_changed = true;
-                        }
+                    let live_mods = self.collect_structure_slot_module_fingerprint(s, ship_id);
+                    let mut cached_mods: Vec<(i64, u32, u16, bool)> = existing
+                        .modules
+                        .values()
+                        .map(|m| {
+                            (
+                                m.item_id,
+                                m.type_id,
+                                m.flag_id,
+                                m.state != eve_dogma::ModuleState::Offline,
+                            )
+                        })
+                        .collect();
+                    cached_mods.sort_unstable();
+                    if live_mods != cached_mods {
+                        return (true, false);
                     }
                 }
-            }
-            for &(probe_id, probe_type_id) in &active_probes {
-                if !existing.drones.iter().any(|&(id, _)| id == probe_id) {
-                    existing.drones.push((probe_id, probe_type_id));
-                    drones_changed = true;
+                if existing.modules.is_empty() {
+                    return (false, false);
                 }
-            }
-            let mut ship_dyn_changed = false;
-            if let Some(ship_dyn) = self
-                .db
-                .with_snapshot(|s| s.items.get(&ship_id).map(|it| it.dynamic_attributes.clone()))
-            {
-                for (attr_id, val) in ship_dyn {
-                    if !matches!(attr_id, 3 | 18 | 264 | 265 | 266)
-                        && existing.ship.base_attributes.get(&attr_id).copied() != Some(val)
+                let mut slot_charges: HashMap<u16, (u32, u32)> = HashMap::new();
+                for it in s.items.items_in_location(ship_id) {
+                    if (11..=34).contains(&(it.flag as u16))
+                        && it.quantity > 0
+                        && self.sde.types.get(&it.type_id).is_some_and(|t| t.category_id == 8)
                     {
-                        existing.ship.base_attributes.insert(attr_id, val);
-                        ship_dyn_changed = true;
+                        slot_charges.insert(it.flag as u16, (it.type_id, it.quantity as u32));
                     }
                 }
+                let mut changed = false;
+                for m in existing.modules.values_mut() {
+                    let (want_tid, want_qty) =
+                        if let Some(&(ctid, cqty)) = slot_charges.get(&m.flag_id) {
+                            (Some(ctid), cqty)
+                        } else if let Some(&act_tid) = s.module_active_charges.get(&m.item_id) {
+                            (Some(act_tid), m.charge_quantity.max(1))
+                        } else {
+                            (None, 0)
+                        };
+                    if m.charge_type_id != want_tid || m.charge_quantity != want_qty {
+                        m.charge_type_id = want_tid;
+                        m.charge_quantity = want_qty;
+                        changed = true;
+                    }
+                }
+                (false, changed)
+            });
+            if !structure_modules_stale {
+                for (_, d) in self.systems.all_active_drones() {
+                    if d.ball_id > 0 && d.parent_ship_id == ship_id && !d.is_abandoned {
+                        for id in [d.drone_item_id, d.ball_id] {
+                            if !existing.drones.iter().any(|&(eid, _)| eid == id) {
+                                existing.drones.push((id, d.type_id));
+                                drones_changed = true;
+                            }
+                        }
+                    }
+                }
+                for &(probe_id, probe_type_id) in &active_probes {
+                    if !existing.drones.iter().any(|&(id, _)| id == probe_id) {
+                        existing.drones.push((probe_id, probe_type_id));
+                        drones_changed = true;
+                    }
+                }
+                let mut ship_dyn_changed = false;
+                if let Some(ship_dyn) = self
+                    .db
+                    .with_snapshot(|s| s.items.get(&ship_id).map(|it| it.dynamic_attributes.clone()))
+                {
+                    for (attr_id, val) in ship_dyn {
+                        if !matches!(attr_id, 3 | 18 | 264 | 265 | 266)
+                            && existing.ship.base_attributes.get(&attr_id).copied() != Some(val)
+                        {
+                            existing.ship.base_attributes.insert(attr_id, val);
+                            ship_dyn_changed = true;
+                        }
+                    }
+                }
+                let needs_recalc = existing.persisted_context().is_none()
+                    || existing.character_skills != skill_levels
+                    || existing.implants != active_implants
+                    || existing.projected_ewar != active_projected
+                    || existing.gang_bursts != desired_gang_bursts
+                    || drones_changed
+                    || ship_dyn_changed
+                    || charges_changed;
+                existing.gang_bursts = desired_gang_bursts;
+                existing.set_character_skills(skill_levels);
+                existing.set_implants(active_implants);
+                if needs_recalc {
+                    existing.projected_ewar = active_projected;
+                    existing.recalculate_stats(&self.sde);
+                    self.ship_fittings
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(ship_id, existing.clone());
+                }
+                return Ok(existing);
             }
-            let needs_recalc = existing.persisted_context().is_none()
-                || existing.character_skills != skill_levels
-                || existing.implants != active_implants
-                || existing.projected_ewar != active_projected
-                || existing.gang_bursts != desired_gang_bursts
-                || drones_changed
-                || ship_dyn_changed
-                || charges_changed;
-            existing.gang_bursts = desired_gang_bursts;
-            existing.set_character_skills(skill_levels);
-            existing.set_implants(active_implants);
-            if needs_recalc {
-                existing.projected_ewar = active_projected;
-                existing.recalculate_stats(&self.sde);
-                self.ship_fittings
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(ship_id, existing.clone());
-            }
-            return Ok(existing);
         }
 
         let ship_type_id = self
@@ -3155,8 +3430,15 @@ impl ServerContext {
                 let structure_type = s
                     .structures
                     .get(&ship_id)
-                    .filter(|st| st.state != "Destroyed")
+                    .filter(|st| {
+                        st.state != "Destroyed"
+                            && (self.can_char_access_structure_fit_in_snap(s, st, char_id)
+                                || s.items.get(&ship_id).is_some_and(|it| it.owner_id == char_id))
+                    })
                     .map(|st| st.type_id);
+                if s.structures.contains_key(&ship_id) && structure_type.is_none() {
+                    return None;
+                }
                 s.items
                     .get(&ship_id)
                     .filter(|it| {
@@ -3171,9 +3453,9 @@ impl ServerContext {
             })
             .ok_or_else(|| Self::ship_not_found_err(char_id, ship_id))?;
         let external = self.collect_ship_fitting_external_inputs(char_id, ship_id, ship_type_id, &[]);
-        let (fit, auto_offlined) = self
-            .db
-            .with_snapshot(|snap| self.build_ship_fitting_from_snapshot(snap, char_id, ship_id, &external))?;
+        let (fit, auto_offlined) = self.db.with_snapshot(|snap| {
+            self.build_ship_fitting_from_snapshot_inner(snap, char_id, ship_id, &external, false)
+        })?;
         if !auto_offlined.is_empty() {
             self.db.with_mut_snapshot(|snap| {
                 for mid in auto_offlined {

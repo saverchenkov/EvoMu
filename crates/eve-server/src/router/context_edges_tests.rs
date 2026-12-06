@@ -474,19 +474,21 @@ fn get_or_rebuild_ship_fitting_cache_drones_structure_and_auto_offline() {
     let rebuilt = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).unwrap();
     assert_eq!(rebuilt.boosters, vec![90002]);
 
-    // Structure fallback: Upwell structure owned by corp resolves even when owner_id != char_id
+    // Structure fallback: Upwell structure owned by corp resolves for authorized corp/controller
+    // even when owner_id != char_id, while non-corp outsiders are rejected (#1782).
     let struct_id = 1_000_555_001;
+    let struct_corp = 98_000_001_i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
             struct_id,
-            make_item(struct_id, 587, 98_000_001, 30_000_142, InventoryFlag::None),
+            make_item(struct_id, 587, struct_corp, 30_000_142, InventoryFlag::None),
         );
         snap.structures.insert(
             struct_id,
             UpwellStructureRecord {
                 structure_id: struct_id,
                 type_id: 587,
-                owner_corp_id: 98_000_001,
+                owner_corp_id: struct_corp,
                 solar_system_id: 30_000_142,
                 name: "TestCitadel".into(),
                 position: [0.0, 0.0, 0.0],
@@ -502,6 +504,21 @@ fn get_or_rebuild_ship_fitting_cache_drones_structure_and_auto_offline() {
                 self_destruct_at_unix: None,
             },
         );
+    });
+    let err = ctx
+        .get_or_rebuild_ship_fitting(char_id, struct_id)
+        .expect_err("unrelated outsider must not access corp-owned structure fit");
+    assert_eq!(err.code, "ShipNotFound");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = struct_corp;
+        corp.ceo_id = char_id;
+        corp.members.insert(char_id);
+        snap.corporations.insert(struct_corp, corp);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = struct_corp;
+        }
     });
     let sfit = ctx.get_or_rebuild_ship_fitting(char_id, struct_id).unwrap();
     assert_eq!(sfit.ship.item_id, struct_id);
@@ -695,9 +712,14 @@ fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_
     let sys_id = 30_000_142_u32;
     let struct_id = 1_000_782_001_i64;
     let hi_mod_id = 200_782_010_i64;
+    let manager_hi_mod_id = 200_782_014_i64;
     let rig_mod_id = 200_782_011_i64;
     let svc_online_id = 200_782_012_i64;
     let svc_offline_id = 200_782_013_i64;
+    let fighter_bay_standup_id = 200_782_015_i64;
+    let extra_med_mod_id = 200_782_016_i64;
+    let manager_char_id = 90_000_077_i64;
+    let outsider_id = 90_000_088_i64;
     let hangar_drone_id = 200_782_020_i64;
     let hangar_mod_id = 200_782_021_i64;
     let core_id = 200_782_022_i64;
@@ -711,6 +733,13 @@ fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_
             ch.structure_id = Some(struct_id);
             ch.active_ship_id = struct_id;
         }
+        // Seed unrelated outsider character in a different corp.
+        let mut outsider = snap.characters.get(&char_id).cloned().unwrap();
+        outsider.character_id = outsider_id;
+        outsider.corporation_id = 98_999_999;
+        outsider.active_ship_id = 0;
+        snap.characters.insert(outsider_id, outsider);
+
         // Seed Upwell structure ONLY in `snap.structures` (no `snap.items` row).
         snap.structures.insert(
             struct_id,
@@ -733,10 +762,14 @@ fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_
                 self_destruct_at_unix: None,
             },
         );
-        // Fitted Standup hi-slot weapon, rig, and services (owned by corp or pilot).
+        // Fitted Standup hi-slot weapons (corp-owned + another manager's personal item), rig, and services.
         snap.items.insert(
             hi_mod_id,
             make_item(hi_mod_id, 35_926, corp_id, struct_id, InventoryFlag::HiSlot0),
+        );
+        snap.items.insert(
+            manager_hi_mod_id,
+            make_item(manager_hi_mod_id, 35_926, manager_char_id, struct_id, InventoryFlag::HiSlot1),
         );
         snap.items.insert(
             rig_mod_id,
@@ -751,12 +784,17 @@ fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_
             make_item(svc_offline_id, 35_894, corp_id, struct_id, InventoryFlag::ServiceSlot1),
         );
         snap.module_online_states.insert(hi_mod_id, true);
+        snap.module_online_states.insert(manager_hi_mod_id, true);
         snap.module_online_states.insert(rig_mod_id, false);
         snap.module_online_states.insert(svc_online_id, true);
         snap.module_online_states.insert(svc_offline_id, false);
 
-        // Non-fitting items at `location_id = struct_id` (docked Hangar / QuantumCore / CorpSAG1)
-        // must never be included in the structure's active fit or drone list.
+        // Non-fitting items at `location_id = struct_id` (docked Hangar / QuantumCore / CorpSAG1 /
+        // Standup module stored in FighterBay) must never enter `fit.modules` or `fit.drones`.
+        snap.items.insert(
+            fighter_bay_standup_id,
+            make_item(fighter_bay_standup_id, 35_926, corp_id, struct_id, InventoryFlag::FighterBay),
+        );
         snap.items.insert(
             hangar_drone_id,
             make_item(hangar_drone_id, 2454, char_id, struct_id, InventoryFlag::Hangar),
@@ -775,14 +813,24 @@ fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_
         );
     });
 
+    let outsider_err = ctx
+        .get_or_rebuild_ship_fitting(outsider_id, struct_id)
+        .expect_err("outsider must not resolve structure-only fit");
+    assert_eq!(outsider_err.code, "ShipNotFound");
+
     let fit = ctx
         .get_or_rebuild_ship_fitting(char_id, struct_id)
         .expect("structure-only Upwell hull must resolve in ctx.fit");
     assert_eq!(fit.ship.item_id, struct_id);
     assert_eq!(fit.ship.type_id, 35_832);
-    assert_eq!(fit.modules.len(), 4);
+    assert_eq!(fit.modules.len(), 5);
+    assert!(!fit.modules.contains_key(&fighter_bay_standup_id));
     assert_eq!(
         fit.modules.get(&hi_mod_id).map(|m| m.state),
+        Some(eve_dogma::ModuleState::Online)
+    );
+    assert_eq!(
+        fit.modules.get(&manager_hi_mod_id).map(|m| m.state),
         Some(eve_dogma::ModuleState::Online)
     );
     assert_eq!(
@@ -812,11 +860,28 @@ fn fit_resolves_structure_record_without_items_entry_and_isolates_docked_hangar_
         fit.ship.get_attribute(eve_sde::attr_ids::POWER_OUTPUT, &ctx.sde) >= 1_500_000.0
     );
 
-    // Destroyed structures must still be rejected with ShipNotFound.
+    // Warm cache must detect snapshot module additions and online/offline state changes (F-02).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            extra_med_mod_id,
+            make_item(extra_med_mod_id, 35_924, corp_id, struct_id, InventoryFlag::MedSlot0),
+        );
+        snap.module_online_states.insert(extra_med_mod_id, true);
+        snap.module_online_states.insert(svc_online_id, false);
+    });
+    let refreshed = ctx
+        .get_or_rebuild_ship_fitting(char_id, struct_id)
+        .expect("warm cache must detect module/online changes");
+    assert_eq!(refreshed.modules.len(), 6);
+    assert_eq!(
+        refreshed.modules.get(&svc_online_id).map(|m| m.state),
+        Some(eve_dogma::ModuleState::Offline)
+    );
+
+    // Destroyed structures must still be rejected with ShipNotFound even when cached.
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&struct_id).unwrap().state = "Destroyed".into();
     });
-    ctx.invalidate_ship_fitting(struct_id);
     let err = ctx
         .get_or_rebuild_ship_fitting(char_id, struct_id)
         .expect_err("destroyed structure without items entry must fail");

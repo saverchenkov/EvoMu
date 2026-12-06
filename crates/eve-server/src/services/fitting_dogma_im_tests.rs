@@ -5425,3 +5425,455 @@ async fn take_control_of_structure_only_hull_succeeds_in_dogma_prime_set_session
     };
     assert!(post_ship_info.iter().any(|(k, _)| k.as_i64() == Some(player_ship_id)));
 }
+
+#[tokio::test]
+async fn dogma_im_dual_item_structure_authz_warm_refit_cache_and_full_power_layer_damage() {
+    use crate::services::station_structure::{structure_lifecycle as life, structure_lifecycle_rpc as life_rpc, structure_upwell_ops as ops};
+    use crate::services::structure_control_ops::{handle_take_control, release_structure_control_on_undock};
+    use eve_db::corp_roles::ROLE_DIRECTOR;
+    use eve_db::{CorporationRecord, UpwellStructureRecord};
+
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let sys_id = 30_000_142u32;
+    let corp_id = 98_600_001i64;
+    let other_corp_id = 98_600_002i64;
+    let director_id = 96_600_001i64;
+    let member_id = 96_600_002i64;
+    let outsider_id = 96_600_003i64;
+    let outsider_off_grid_id = 96_600_005i64;
+    let outsider_podless_in_sys_id = 96_600_006i64;
+    let gm_id = 96_600_004i64;
+
+    let dir_ship_id = 96_600_100i64;
+    let member_ship_id = 96_600_101i64;
+    let outsider_ship_id = 96_600_102i64;
+    let struct_id = 1_000_200_782_099i64;
+    let hi_mod_id = 96_600_201i64;
+    let svc_mod_id = 96_600_202i64;
+    let hangar_med_mod_id = 96_600_203i64;
+    let fuel_item_id = 96_600_204i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, c_corp, c_sys, dock_sid, ship_id) in [
+            (director_id, corp_id, sys_id, Some(struct_id), dir_ship_id),
+            (member_id, corp_id, sys_id, Some(struct_id), member_ship_id),
+            (outsider_id, other_corp_id, sys_id, None, outsider_ship_id),
+            (outsider_off_grid_id, other_corp_id, 30_000_144, None, 0),
+            (outsider_podless_in_sys_id, other_corp_id, sys_id, None, 0),
+            (gm_id, other_corp_id, sys_id, None, 0),
+        ] {
+            snap.accounts.insert(
+                format!("user_{cid}"),
+                AccountRecord {
+                    user_id: cid as u64,
+                    username: format!("user_{cid}"),
+                    password_token: String::new(),
+                    role: 0,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+            let mut ch = snap.characters.values().next().cloned().expect("seed char");
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.name = format!("Pilot {cid}");
+            ch.corporation_id = c_corp;
+            ch.station_id = None;
+            ch.structure_id = dock_sid;
+            ch.solar_system_id = c_sys;
+            ch.active_ship_id = ship_id;
+            snap.characters.insert(cid, ch);
+        }
+
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = director_id;
+        corp.members.insert(director_id);
+        corp.members.insert(member_id);
+        corp.member_roles.insert(director_id, ROLE_DIRECTOR);
+        snap.corporations.insert(corp_id, corp);
+
+        // Dual-represented structure (present in BOTH `snap.structures` and `snap.items`).
+        snap.items.insert(
+            struct_id,
+            InventoryItemRecord {
+                item_id: struct_id,
+                type_id: 35_832,
+                owner_id: corp_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "DualRepAstrahus".into(),
+                position: [15_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 3_600_000.0,
+                armor_hp: 1_800_000.0,
+                hull_hp: 1_800_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+
+        for (sid, owner, loc) in [
+            (dir_ship_id, director_id, struct_id),
+            (member_ship_id, member_id, struct_id),
+            (outsider_ship_id, outsider_id, i64::from(sys_id)),
+        ] {
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        snap.items.insert(
+            hi_mod_id,
+            InventoryItemRecord {
+                item_id: hi_mod_id,
+                type_id: 35_926,
+                owner_id: corp_id,
+                location_id: struct_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            svc_mod_id,
+            InventoryItemRecord {
+                item_id: svc_mod_id,
+                type_id: 35_892,
+                owner_id: corp_id,
+                location_id: struct_id,
+                flag: InventoryFlag::ServiceSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            hangar_med_mod_id,
+            InventoryItemRecord {
+                item_id: hangar_med_mod_id,
+                type_id: 35_924,
+                owner_id: corp_id,
+                location_id: struct_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            fuel_item_id,
+            InventoryItemRecord {
+                item_id: fuel_item_id,
+                type_id: 4247,
+                owner_id: corp_id,
+                location_id: struct_id,
+                flag: InventoryFlag::StructureFuel,
+                quantity: 500,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(hi_mod_id, true);
+        snap.module_online_states.insert(svc_mod_id, true);
+
+        let mut ext = ops::load_ext_state(snap);
+        let lf = ext.lifecycle.entry(struct_id).or_default();
+        lf.last_fuel_tick_unix = Some(ctx.now_unix());
+        lf.online_modules.push(svc_mod_id);
+        ops::save_ext_state(snap, &ext);
+
+        let profile = life::structure_profile(&ctx, 35_832).expect("Astrahus profile");
+        let max_full_shield =
+            life::effective_max_shield(&ctx, snap, &profile, struct_id, life::PowerState::FullPower);
+        let st_mut = snap.structures.get_mut(&struct_id).expect("structure");
+        st_mut.shield_hp = max_full_shield;
+        st_mut.armor_hp = profile.armor_hp;
+        st_mut.hull_hp = profile.hull_hp;
+    });
+
+    // Place structure and outsider ship in space on-grid.
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    for (bid, tid, grp, cat, owner, pos) in [
+        (struct_id, 35_832u32, 1657u32, 65u32, corp_id, DVec3::new(15_000.0, 0.0, 0.0)),
+        (outsider_ship_id, 587u32, 25u32, 6u32, outsider_id, DVec3::new(16_000.0, 0.0, 0.0)),
+    ] {
+        let _ = sys
+            .spawn_ball_with_meta(
+                Ball {
+                    id: bid,
+                    type_id: tid,
+                    position: pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 300.0,
+                    inertia: 1.0,
+                    mass: 1_000_000.0,
+                    radius: 100.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                CombatState::default(),
+                SlimItemMeta {
+                    group_id: grp,
+                    category_id: cat,
+                    owner_id: owner,
+                    corp_id: if bid == struct_id { corp_id } else { other_corp_id },
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let mk_sess = |cid: i64, corp: i64, c_sys: u32, sid: Option<i64>, dock: Option<i64>, role: u64| {
+        let mut s = SessionState::new(cid as u64);
+        s.user_id = Some(cid as u64);
+        s.character_id = Some(cid);
+        s.corporation_id = Some(corp);
+        s.solar_system_id = Some(c_sys);
+        s.structure_id = dock;
+        s.ship_id = sid;
+        s.role = role;
+        ctx.sync_session(&mut s);
+        s
+    };
+
+    let mut dir_sess = mk_sess(director_id, corp_id, sys_id, Some(dir_ship_id), Some(struct_id), 0);
+    let mut member_sess = mk_sess(member_id, corp_id, sys_id, Some(member_ship_id), Some(struct_id), 0);
+    let mut outsider_no_ship_sess =
+        mk_sess(outsider_off_grid_id, other_corp_id, 30_000_144, None, None, 0);
+    outsider_no_ship_sess.ship_id = None;
+    let mut outsider_podless_in_sys_sess =
+        mk_sess(outsider_podless_in_sys_id, other_corp_id, sys_id, None, None, 0);
+    let mut outsider_on_grid_sess =
+        mk_sess(outsider_id, other_corp_id, sys_id, Some(outsider_ship_id), None, 0);
+    let mut gm_sess =
+        mk_sess(gm_id, other_corp_id, sys_id, None, None, eve_machonet::service_roles::ROLE_GML);
+    gm_sess.ship_id = None;
+    let kw = HashMap::new();
+
+    // F-01: Docked non-controlling pilot binding dogmaIM to dual-rep `struct_id` still gets `member_ship_id` (not structure!).
+    let mem_bind = ctx
+        .dispatch_rpc(
+            &mut member_sess,
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true), PyRep::Integer(struct_id)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("docked member GetAllInfo resolves personal ship");
+    let PyRep::Tuple(mem_pair) = mem_bind else {
+        panic!("expected tuple");
+    };
+    let PyRep::Dict(mem_ship_info) = mem_pair[1].dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected shipInfo");
+    };
+    assert!(mem_ship_info.iter().any(|(k, _)| k.as_i64() == Some(member_ship_id)));
+    assert!(!mem_ship_info.iter().any(|(k, _)| k.as_i64() == Some(hi_mod_id)));
+
+    // F-01: Cross-corp outsider binding dogmaIM to dual-rep `struct_id` with an active personal ship gets
+    // their own ship (never the structure), with no personal ship fails NoActiveShip, and direct `ctx.fit` fails `ShipNotFound`.
+    let out_on_grid_bind = ctx
+        .dispatch_rpc(
+            &mut outsider_on_grid_sess,
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("outsider with personal ship gets own ship");
+    let PyRep::Tuple(out_pair) = out_on_grid_bind else {
+        panic!("expected tuple");
+    };
+    let PyRep::Dict(out_ship_info) = out_pair[1].dict_get("shipInfo").expect("shipInfo") else {
+        panic!("expected shipInfo");
+    };
+    assert!(out_ship_info.iter().any(|(k, _)| k.as_i64() == Some(outsider_ship_id)));
+    assert!(!out_ship_info.iter().any(|(k, _)| k.as_i64() == Some(struct_id)));
+    assert!(!out_ship_info.iter().any(|(k, _)| k.as_i64() == Some(hi_mod_id)));
+
+    let out_off_grid_err = ctx
+        .dispatch_rpc(
+            &mut outsider_no_ship_sess,
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("off-grid outsider cannot bind dogmaIM to structure");
+    assert_eq!(out_off_grid_err.code, "BindAuthorizationDenied");
+
+    let out_in_sys_err = ctx
+        .dispatch_rpc(
+            &mut outsider_podless_in_sys_sess,
+            "dogmaIM",
+            None,
+            "MachoBindObject",
+            &[
+                PyRep::Tuple(vec![PyRep::Integer(struct_id), PyRep::Integer(5)]),
+                PyRep::Tuple(vec![
+                    PyRep::String("GetAllInfo".into()),
+                    PyRep::Tuple(vec![PyRep::Bool(false), PyRep::Bool(true)]),
+                    PyRep::Dict(Vec::new()),
+                ]),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("in-system outsider with no ship cannot hijack dual-rep structure fit");
+    assert_eq!(out_in_sys_err.code, "NoActiveShip");
+    assert_eq!(ctx.fit(outsider_id, struct_id).expect_err("ShipNotFound").code, "ShipNotFound");
+    assert_eq!(ctx.fit(outsider_off_grid_id, struct_id).expect_err("ShipNotFound").code, "ShipNotFound");
+    assert_eq!(ctx.fit(outsider_podless_in_sys_id, struct_id).expect_err("ShipNotFound").code, "ShipNotFound");
+
+    // F-02: Controller takes control, warms `ship_fittings`, then mutates online state and refits.
+    handle_take_control(&ctx, &mut dir_sess, &[PyRep::Integer(struct_id)])
+        .await
+        .expect("director TakeControl");
+    let _ = ctx.fit(director_id, struct_id).expect("warm fit");
+
+    life_rpc::handle_structure_module_online(&ctx, &mut dir_sess, struct_id, hi_mod_id, false)
+        .expect("offline hi_mod_id");
+    assert_eq!(
+        ctx.fit(director_id, struct_id).unwrap().modules[&hi_mod_id].state,
+        eve_dogma::ModuleState::Offline
+    );
+
+    life_rpc::handle_structure_fit_move(
+        &ctx,
+        &mut dir_sess,
+        hangar_med_mod_id,
+        struct_id,
+        InventoryFlag::MedSlot0,
+        Some(true),
+    )
+    .expect("fit hangar_med_mod_id into MedSlot0");
+    assert_eq!(
+        ctx.fit(director_id, struct_id).unwrap().modules.get(&hangar_med_mod_id).map(|m| m.state),
+        Some(eve_dogma::ModuleState::Online)
+    );
+
+    // F-03: Damage a FullPower structure above bare SDE shield capacity (still < FullPower max shield).
+    let (base_shield, full_power_max) = ctx.db.with_snapshot(|snap| {
+        let profile = life::structure_profile(&ctx, 35_832).expect("Astrahus profile");
+        let max_full = life::effective_max_shield(&ctx, snap, &profile, struct_id, life::PowerState::FullPower);
+        (profile.shield_hp, max_full)
+    });
+    assert!(full_power_max > base_shield, "FullPower Astrahus with service module must scale shield capacity");
+    let damaged_shield = (base_shield + full_power_max) * 0.5;
+    let expected_ratio = damaged_shield / full_power_max;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.get_mut(&struct_id).unwrap().shield_hp = damaged_shield;
+    });
+
+    for viewer_sess in [&mut dir_sess, &mut gm_sess, &mut outsider_on_grid_sess] {
+        let rep = handle_dogma_im(
+            &ctx,
+            viewer_sess,
+            None,
+            "dogmaIM",
+            "GetLayerDamageValuesByItems",
+            &[PyRep::Tuple(vec![PyRep::Integer(struct_id)])],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("GetLayerDamageValuesByItems succeeds");
+        let PyRep::Dict(rows) = rep else { panic!("expected Dict") };
+        let (_, entry) = rows.iter().find(|(k, _)| k.as_i64() == Some(struct_id)).expect("struct_id row");
+        let PyRep::Tuple(s_info) = entry.dict_get("shieldInfo").expect("shieldInfo") else { panic!() };
+        let ratio = s_info[0].as_f64().expect("shieldRatio");
+        assert!(
+            (ratio - expected_ratio).abs() < 1e-4 && ratio < 0.99,
+            "damaged FullPower structure must report {expected_ratio:.4} (< 1.0), got {ratio:.4}"
+        );
+    }
+
+    // Off-grid outsider does not inspect live structure damage (silent default ratio 1.0).
+    let off_grid_rep = handle_dogma_im(
+        &ctx,
+        &mut outsider_no_ship_sess,
+        None,
+        "dogmaIM",
+        "GetLayerDamageValuesByItems",
+        &[PyRep::Tuple(vec![PyRep::Integer(struct_id)])],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("off-grid default fallback");
+    let PyRep::Dict(off_rows) = off_grid_rep else { panic!() };
+    let (_, off_entry) = off_rows.iter().find(|(k, _)| k.as_i64() == Some(struct_id)).expect("off-grid row");
+    let PyRep::Tuple(off_s_info) = off_entry.dict_get("shieldInfo").expect("shieldInfo") else { panic!() };
+    assert_eq!(off_s_info[0].as_f64(), Some(1.0));
+
+    // Releasing control on undock invalidates cached `ship_fittings[struct_id]`.
+    release_structure_control_on_undock(&ctx, &mut dir_sess, struct_id, director_id);
+    assert!(!ctx.ship_fittings.read().unwrap().contains_key(&struct_id));
+}
