@@ -2,8 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::quasar_gateway::{PublicGatewayRouter, STATUS_FORBIDDEN, STATUS_OK};
+use eve_proto::quasar::DynamicValue;
+use eve_server::quasar_gateway::{STATUS_BAD_REQUEST, STATUS_NOT_FOUND, STATUS_UNAUTHORIZED};
+use eve_server::services::quasar_social_corp::corp_projects;
+use eve_server::services::quasar_freelance_defs::*;
+use eve_server::quasar_gateway::{PublicGatewayRouter, STATUS_FORBIDDEN, STATUS_OK};
 use eve_db::{CorpProjectRecord, InventoryFlag, InventoryItemRecord, PersistedProjectDetails, WorldRepository};
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::pb;

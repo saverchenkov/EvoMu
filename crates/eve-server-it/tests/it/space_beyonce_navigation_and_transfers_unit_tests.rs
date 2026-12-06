@@ -3,10 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use super::*;
-use crate::services::combat_crimewatch::{ContainerLifetimeEntry, DroneSpaceState};
-use crate::services::npc_runtime_test_helpers::seed_container_lifetime;
+use eve_sde::SdeRegistry;
+use eve_server::router::ServerContext;
+use eve_server::services::space_entity_ops::handle;
+use std::sync::{Arc, OnceLock};
+use eve_server::services::combat_crimewatch::{ContainerLifetimeEntry, DroneSpaceState};
+use eve_server::services::npc_runtime_test_helpers::seed_container_lifetime;
 use eve_db::types::{FleetMemberRecord, FleetRecord, FleetRole};
 use eve_db::{
     corp_roles, BookmarkRecord, CorporationRecord, InventoryFlag, InventoryItemRecord,
@@ -17,6 +19,65 @@ use eve_machonet::{service_roles, SessionState};
 use eve_proto::{BridgeRpcError, PyRep};
 use glam::DVec3;
 use std::collections::HashMap;
+
+static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+
+fn test_ctx() -> ServerContext {
+    if let Some(sde) = SHARED_SDE.get() {
+        ServerContext::with_sde_and_repository(
+            Arc::clone(sde),
+            Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+    } else {
+        let ctx = ServerContext::new();
+        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
+        ctx
+    }
+}
+
+fn make_session(
+    char_id: i64,
+    corp_id: i64,
+    sys_id: Option<u32>,
+    ship_id: Option<i64>,
+    role: u64,
+) -> SessionState {
+    let mut s = SessionState::new(601);
+    s.user_id = Some(9);
+    s.character_id = Some(char_id);
+    s.corporation_id = Some(corp_id);
+    s.solar_system_id = sys_id;
+    s.ship_id = ship_id;
+    s.role = role;
+    s
+}
+
+async fn call_ops(
+    ctx: &ServerContext,
+    sess: &mut SessionState,
+    svc: &str,
+    method: &str,
+    args: &[PyRep],
+) -> Result<PyRep, BridgeRpcError> {
+    let kw = HashMap::new();
+    handle(ctx, sess, None, svc, method, args, &kw).await.unwrap()
+}
+
+fn make_ball(id: i64, type_id: u32, pos: DVec3) -> Ball {
+    Ball {
+        id,
+        type_id,
+        position: pos,
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn beyonce_regroup_tag_target_and_goto_bookmark_validation_and_partial_warp() {

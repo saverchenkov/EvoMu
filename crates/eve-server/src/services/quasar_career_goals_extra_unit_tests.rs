@@ -15,16 +15,6 @@ use eve_sde::SdeRegistry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "quasar_career_goals_gateway_unit_tests.rs"]
-mod quasar_career_goals_gateway_unit_tests;
-
-pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-
-pub(super) fn shared_sde() -> Arc<SdeRegistry> {
-    Arc::clone(SHARED_SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())))
-}
-
 pub(super) fn make_def(career_id: u32, activity_name: &str, activity_kind: &str) -> CareerGoalDef {
     CareerGoalDef {
         uuid: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5],
@@ -42,15 +32,6 @@ pub(super) fn make_def(career_id: u32, activity_name: &str, activity_kind: &str)
         threat: 0,
         ..Default::default()
     }
-}
-
-pub(super) fn uuid_req(field: u32, uuid: &[u8; 16]) -> DynamicQuasarMessage {
-    let mut id_msg = DynamicQuasarMessage::new("Identifier");
-    id_msg.fields.insert(1, DynamicValue::Bytes(uuid.to_vec()));
-    let mut req = DynamicQuasarMessage::new("Req");
-    req.fields
-        .insert(field, DynamicValue::Message(Box::new(id_msg)));
-    req
 }
 
 #[test]

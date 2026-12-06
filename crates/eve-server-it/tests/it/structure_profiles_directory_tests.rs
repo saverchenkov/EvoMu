@@ -2,8 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::context_test_helpers_tests::{
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use std::collections::HashMap;
+use eve_server::services::station_structure::structure_profiles_directory::*;
+use crate::service_test_fixtures::{
     clone_char_with, test_ctx_with_clock,
 };
 use eve_db::UpwellStructureRecord;

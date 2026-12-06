@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use crate::services::quasar_social_corp::corp_projects as social_corp_projects;
-use crate::quasar_gateway::{
+use eve_server::services::quasar_social_freelance::*;
+use eve_server::services::quasar_social_corp::corp_projects as social_corp_projects;
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
     STATUS_UNAUTHORIZED,
 };

@@ -1,5 +1,7 @@
-use super::*;
-use crate::router::ServerContext;
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use eve_server::services::industry_pi::pi_orbital_registry::*;
+use eve_server::router::ServerContext;
 use eve_db::{CorporationRecord, WorldRepository};
 use eve_sde::SdeRegistry;
 use std::collections::HashMap;
@@ -238,17 +240,16 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
 
     // 3. Bound object resolution rules:
     // - planetOrbitalRegistryBroker bound to solar_system_id (is_sys = true) -> ignored -> InvalidPlanetID
-    let sys_bound = crate::router::BoundObjectEntry {
-        bound_id: 1,
-        session_id: 501,
-        user_id: 1,
-        character_id: char_id,
-        service: "planetOrbitalRegistryBroker".into(),
-        object_id: sys_id,
-        oid_str: String::new(),
-        ref_id: 1,
-        is_simulated_stub: false,
-    };
+    let sys_bound = eve_server::router::BoundObjectEntry::new(
+        1,
+        501,
+        1,
+        char_id,
+        "planetOrbitalRegistryBroker".into(),
+        sys_id,
+        String::new(),
+        1,
+    );
     assert_eq!(
         handle_pi_orbital_registry(
             &ctx,
@@ -296,28 +297,26 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
     );
 
     // - planetOrbitalRegistryBroker bound to non-system planet_id works, as does planetMgr bound
-    let planet_bound = crate::router::BoundObjectEntry {
-        bound_id: 2,
-        session_id: 501,
-        user_id: 1,
-        character_id: char_id,
-        service: "planetOrbitalRegistryBroker".into(),
-        object_id: planet_id,
-        oid_str: String::new(),
-        ref_id: 1,
-        is_simulated_stub: false,
-    };
-    let mgr_bound = crate::router::BoundObjectEntry {
-        bound_id: 3,
-        session_id: 501,
-        user_id: 1,
-        character_id: char_id,
-        service: "planetMgr".into(),
-        object_id: planet_id,
-        oid_str: String::new(),
-        ref_id: 1,
-        is_simulated_stub: false,
-    };
+    let planet_bound = eve_server::router::BoundObjectEntry::new(
+        2,
+        501,
+        1,
+        char_id,
+        "planetOrbitalRegistryBroker".into(),
+        planet_id,
+        String::new(),
+        1,
+    );
+    let mgr_bound = eve_server::router::BoundObjectEntry::new(
+        3,
+        501,
+        1,
+        char_id,
+        "planetMgr".into(),
+        planet_id,
+        String::new(),
+        1,
+    );
     let r1 = handle_pi_orbital_registry(
         &ctx,
         &mut sess,

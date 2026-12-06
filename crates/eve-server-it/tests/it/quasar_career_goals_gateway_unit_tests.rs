@@ -3,11 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use super::*;
 
-use super::super::quasar_career_goals::*;
-use crate::quasar_gateway::{
+use eve_sde::SdeRegistry;
+use eve_server::services::quasar_career_goals::*;
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
 };
 use eve_db::{IskCents, WorldRepository};
@@ -16,6 +15,21 @@ use eve_proto::quasar::{
     WireField, WireMessage, WireValue,
 };
 use std::sync::{Arc, OnceLock};
+
+static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+
+fn shared_sde() -> Arc<SdeRegistry> {
+    Arc::clone(SHARED_SDE.get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed())))
+}
+
+fn uuid_req(field: u32, uuid: &[u8; 16]) -> DynamicQuasarMessage {
+    let mut id_msg = DynamicQuasarMessage::new("Identifier");
+    id_msg.fields.insert(1, DynamicValue::Bytes(uuid.to_vec()));
+    let mut req = DynamicQuasarMessage::new("Req");
+    req.fields
+        .insert(field, DynamicValue::Message(Box::new(id_msg)));
+    req
+}
 
 #[test]
 fn gateway_handlers_all_endpoints_aliases_and_wire_fallbacks() {

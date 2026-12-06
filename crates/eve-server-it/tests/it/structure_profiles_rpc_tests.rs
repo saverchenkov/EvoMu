@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::router::ServerContext;
-use crate::services::structure_acl_defense_rules::ACL_ROLE_ADMIN;
+use eve_server::services::station_structure::structure_profiles_rpc::*;
+use eve_server::router::ServerContext;
+use eve_server::services::structure_acl_defense_rules::ACL_ROLE_ADMIN;
 use eve_db::{CorporationRecord, UpwellStructureRecord};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
@@ -20,7 +20,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -359,10 +359,10 @@ async fn create_duplicate_update_default_save_change_and_delete_profiles() {
     .unwrap()
     .expect("queue change to dup");
     ctx.db.with_mut_snapshot(|snap| {
-        let mut ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        let mut ext = eve_server::services::station_structure::structure_upwell_ops::load_ext_state(snap);
         ext.structure_profile_id.insert(sid, pid_dup);
         ext.pending_profile_applications.remove(&sid);
-        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+        eve_server::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
     });
 
     assert_eq!(
@@ -396,7 +396,3 @@ async fn create_duplicate_update_default_save_change_and_delete_profiles() {
         .await
         .is_none());
 }
-
-#[cfg(test)]
-#[path = "structure_profiles_rpc_extra_unit_tests.rs"]
-mod extra_unit_tests;

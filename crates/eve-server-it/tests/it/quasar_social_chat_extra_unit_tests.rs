@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     GatewaySubscriber, NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
     STATUS_NOT_FOUND,
 };
-use crate::services::quasar_social_chat::{
+use eve_server::services::quasar_social_chat::{
     check_active_chat_mute, ctx_now_unix, encode_chat_member, get_solar_system_members,
     is_delayed_local_system, is_wormhole_system, load_mutes_from_db,
     load_wormhole_speakers_from_db, on_character_enter_local_chat, on_character_leave_local_chat,
@@ -454,7 +454,7 @@ fn presence_handlers_and_local_chat_lifecycle_edge_cases() {
             STATUS_NOT_FOUND
         );
     }
-    let _ = (NoticeScope::Broadcast, crate::quasar_gateway::queue_notice, corp_roles::ROLE_DIRECTOR);
+    let _ = (NoticeScope::Broadcast, eve_server::quasar_gateway::queue_notice, corp_roles::ROLE_DIRECTOR);
 
     // Direct check for `save_wormhole_speakers_to_db` and `load_wormhole_speakers_from_db`
     let mut speakers = std::collections::HashSet::from([(wh_sys, cid)]);

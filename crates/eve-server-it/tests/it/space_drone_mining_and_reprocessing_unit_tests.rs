@@ -3,9 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use super::*;
-use crate::services::space_entity_mining::handle;
+use eve_machonet::{service_roles, SessionState};
+use eve_server::router::ServerContext;
+use eve_server::services::space_entity_mining::handle;
 use eve_db::types::TrainedSkillRecord;
 use eve_db::{
     AsteroidRecord, CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents,
@@ -17,6 +17,112 @@ use eve_sde::{InvType, SdeRegistry, TypeMaterialEntry};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+
+static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
+
+fn test_ctx() -> ServerContext {
+    if let Some(sde) = SHARED_SDE.get() {
+        ServerContext::with_sde_and_repository(
+            Arc::clone(sde),
+            Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
+    } else {
+        let ctx = ServerContext::new();
+        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
+        ctx
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_type(
+    sde: &mut Arc<SdeRegistry>,
+    tid: u32,
+    group_id: u32,
+    category_id: u32,
+    name: &str,
+    volume: f64,
+    capacity: f64,
+    portion_size: u64,
+    attrs: &[(u16, f64)],
+) {
+    let reg = Arc::make_mut(sde);
+    let mut rec: InvType = reg.types.values().next().cloned().expect("base type");
+    rec.type_id = tid;
+    rec.group_id = group_id;
+    rec.category_id = category_id;
+    rec.name = name.into();
+    rec.volume = volume;
+    rec.capacity = capacity;
+    rec.portion_size = portion_size;
+    rec.base_price = 1_000.0;
+    rec.default_attributes.clear();
+    if category_id == 6 {
+        rec.default_attributes.insert(14, 8.0);
+        rec.default_attributes.insert(13, 8.0);
+        rec.default_attributes.insert(12, 8.0);
+        rec.default_attributes.insert(1137, 3.0);
+        rec.default_attributes.insert(11, 10_000.0);
+        rec.default_attributes.insert(48, 10_000.0);
+    } else if category_id == 7 {
+        rec.effect_ids = if group_id == 778 { vec![2663] } else { vec![11, 12, 13, 16] };
+    }
+    for &(k, v) in attrs {
+        rec.default_attributes.insert(k, v);
+    }
+    reg.types.insert(tid, rec);
+}
+
+fn make_session(
+    char_id: i64,
+    corp_id: i64,
+    sys_id: Option<u32>,
+    ship_id: Option<i64>,
+) -> SessionState {
+    let mut s = SessionState::new(701);
+    s.user_id = Some(11);
+    s.character_id = Some(char_id);
+    s.corporation_id = Some(corp_id);
+    s.solar_system_id = sys_id;
+    s.ship_id = ship_id;
+    s.role = service_roles::ROLE_PLAYER_DEFAULT;
+    s
+}
+
+fn make_item(
+    item_id: i64,
+    type_id: u32,
+    owner_id: i64,
+    location_id: i64,
+    flag: InventoryFlag,
+    quantity: i32,
+) -> InventoryItemRecord {
+    InventoryItemRecord {
+        item_id,
+        type_id,
+        owner_id,
+        location_id,
+        flag,
+        quantity,
+        singleton: false,
+        ..Default::default()
+    }
+}
+
+fn make_ship_ball(ship_id: i64, type_id: u32, pos: DVec3) -> Ball {
+    Ball {
+        id: ship_id,
+        type_id,
+        position: pos,
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_discovered_drones_ownership_and_ice_drone_harvesting() {
@@ -106,9 +212,9 @@ async fn auto_discovered_drones_ownership_and_ice_drone_harvesting() {
             CombatState::default(),
         )
         .await;
-    crate::services::drone_test_helpers::seed_active_drone(
+    eve_server::services::drone_test_helpers::seed_active_drone(
         &ctx,
-        crate::system_actor::DroneSpaceState {
+        eve_server::system_actor::DroneSpaceState {
             ball_id: ice_drone_id, drone_item_id: ice_drone_id, type_id: 997_002, group_id: 101,
             owner_char_id: char_id, original_owner_char_id: char_id,
             parent_ship_id: ship_id, solar_system_id: sys_id, ..Default::default()

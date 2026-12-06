@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
     STATUS_UNAUTHORIZED,
 };
-use crate::services::quasar_social_corp::*;
+use eve_server::services::quasar_social_corp::*;
 use eve_db::{corp_roles, CorporationRecord, IskCents, WorldRepository};
 use eve_proto::quasar::{
     AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, QuasarDescriptorRegistry,

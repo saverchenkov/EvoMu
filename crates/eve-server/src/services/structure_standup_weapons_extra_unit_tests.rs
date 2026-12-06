@@ -589,7 +589,7 @@ fn consume_structure_charge_direct_true_false_locked_and_ammo_bay_edges() {
     let charge_tid = 40_001_u32;
 
     // 1. No ammo items seeded -> false.
-    assert!(!super::super::consume_structure_charge(
+    assert!(!super::consume_structure_charge(
         &ctx,
         sid,
         st_corp,
@@ -616,7 +616,7 @@ fn consume_structure_charge_direct_true_false_locked_and_ammo_bay_edges() {
             },
         );
     });
-    assert!(!super::super::consume_structure_charge(
+    assert!(!super::consume_structure_charge(
         &ctx,
         sid,
         st_corp,
@@ -640,7 +640,7 @@ fn consume_structure_charge_direct_true_false_locked_and_ammo_bay_edges() {
             },
         );
     });
-    assert!(!super::super::consume_structure_charge(
+    assert!(!super::consume_structure_charge(
         &ctx,
         sid,
         st_corp,
@@ -655,7 +655,7 @@ fn consume_structure_charge_direct_true_false_locked_and_ammo_bay_edges() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.contracts.clear();
     });
-    assert!(super::super::consume_structure_charge(
+    assert!(super::consume_structure_charge(
         &ctx,
         sid,
         st_corp,
@@ -684,7 +684,7 @@ fn consume_structure_charge_direct_true_false_locked_and_ammo_bay_edges() {
             },
         );
     });
-    assert!(super::super::consume_structure_charge(
+    assert!(super::consume_structure_charge(
         &ctx,
         sid,
         st_corp,
