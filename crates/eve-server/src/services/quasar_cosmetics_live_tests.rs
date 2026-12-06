@@ -595,9 +595,6 @@ fn structure_paintwork_get_handles_empty_simulated_and_valid_requests() {
     assert_eq!(call(&fallback_router, &player, GET_REQ, bad_req, now).status_code, STATUS_BAD_REQUEST);
 }
 
-#[cfg(test)]
-#[path = "quasar_cosmetics_live_extra_unit_tests.rs"]
-mod quasar_cosmetics_live_extra_unit_tests;
 
 mod gateway_with_db_cosmetics_tests {
     use crate::quasar_gateway::{PublicGatewayRouter, STATUS_OK};

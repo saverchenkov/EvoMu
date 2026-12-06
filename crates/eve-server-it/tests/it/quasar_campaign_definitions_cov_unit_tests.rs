@@ -2,12 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-use crate::quasar_gateway::{PublicGatewayRouter, STATUS_INTERNAL_ERROR};
-use crate::router::ServerContext;
+use eve_server::services::quasar_campaign_definitions::*;
+use eve_server::services::quasar_progression_extra::ProgressionExtraManager;
+use eve_server::quasar_gateway::{PublicGatewayRouter, STATUS_INTERNAL_ERROR};
+use eve_server::router::ServerContext;
 use eve_db::WorldRepository;
 use eve_proto::quasar::{
-    AuthoritativeContext, DynamicQuasarMessage, DynamicValue, QuasarDescriptorRegistry,
+    AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, QuasarDescriptorRegistry,
 };
 use eve_sde::{SdeRegistry, SdeResourceInfo};
 use std::path::PathBuf;
@@ -348,7 +349,7 @@ fn gateway_handlers_missing_sde_error_paths_and_blank_trigger_name_fallback() {
 
 #[test]
 fn authentic_methods_uniqueness_and_trigger_encoder_param_ordering() {
-    use super::{
+    use eve_server::services::quasar_campaign_definitions::{
         encode_contribution_method_definition, encode_trigger_eventmatch_definition,
         AUTHENTIC_CONTRIBUTION_METHODS,
     };

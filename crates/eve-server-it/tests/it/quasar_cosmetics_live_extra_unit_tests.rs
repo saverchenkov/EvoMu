@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::*;
-use crate::quasar_gateway::{
+use eve_server::services::quasar_cosmetics_live::*;
+use eve_server::quasar_gateway::{
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_OK,
 };
-use crate::router::{NotificationTarget, ServerContext};
+use eve_server::router::{NotificationTarget, ServerContext};
 use eve_db::{
     corp_roles, InventoryFlag, InventoryItemRecord, UpwellStructureRecord, WorldRepository,
 };
@@ -155,7 +155,7 @@ fn macho_notify_sink_alliance_logos_and_ship_skin_state_branches() {
     db.with_mut_snapshot(|s| s.characters.get_mut(&cid).unwrap().alliance_id = Some(99_000_001));
     assert_code(router, &player, disp_ep, alliance_disp.clone(), now, STATUS_FORBIDDEN);
 
-    crate::services::quasar_auth_user::with_identity_store(&db, |id| {
+    eve_server::services::quasar_auth_user::with_identity_store(&db, |id| {
         id.char_alliance_logo_ships.entry(cid as u64).or_default().push(ship_tid as u64);
     });
     assert_code(router, &player, disp_ep, alliance_disp.clone(), now, STATUS_OK);
@@ -189,10 +189,10 @@ fn macho_notify_sink_alliance_logos_and_ship_skin_state_branches() {
 
     db.with_mut_snapshot(|s| {
         s.applied_ship_skins.remove(&(ship_id as i64));
-        let mut skinr_data = crate::services::quasar_cosmetics_skinr::SkinrCosmeticsData::default();
+        let mut skinr_data = eve_server::services::quasar_cosmetics_skinr::SkinrCosmeticsData::default();
         skinr_data.skin_licenses.insert(
-            crate::services::quasar_cosmetics_skinr::SkinrCosmeticsState::skin_lic_key(cid as u32, "custom_hex_123"),
-            crate::services::quasar_cosmetics_skinr::ThirdPartySkinLicense {
+            eve_server::services::quasar_cosmetics_skinr::SkinrCosmeticsState::skin_lic_key(cid as u32, "custom_hex_123"),
+            eve_server::services::quasar_cosmetics_skinr::ThirdPartySkinLicense {
                 character_id: cid as u32,
                 skin_hex: "custom_hex_123".into(),
                 activated: true,
@@ -203,7 +203,7 @@ fn macho_notify_sink_alliance_logos_and_ship_skin_state_branches() {
         );
         skinr_data.applied_thirdparty_skins.insert(ship_id, "custom_hex_123".into());
         s.quasar_state_blobs.insert(
-            crate::services::quasar_cosmetics_skinr::SKINR_BLOB_KEY.into(),
+            eve_server::services::quasar_cosmetics_skinr::SKINR_BLOB_KEY.into(),
             serde_json::to_string(&skinr_data).unwrap(),
         );
     });

@@ -1197,8 +1197,8 @@ pub fn build_specialized_npc_components(
 }
 
 #[cfg(test)]
-#[path = "wormhole_pve_seeding_tests.rs"]
-mod wormhole_pve_seeding_tests;
+#[path = "wormhole_pve_seeding_extra_unit_tests.rs"]
+mod wormhole_pve_seeding_extra_unit_tests;
 
 #[cfg(test)]
 mod qty_tests {

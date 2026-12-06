@@ -494,9 +494,6 @@ async fn on_godma_prime_item_skipped_for_fitted_online_and_ship_prime_preserves_
     assert_eq!(attrs.get(&2), Some(&1.0), "online attr preserved");
 }
 
-#[cfg(test)]
-#[path = "notify_emitters_space_dungeons_extra_unit_tests.rs"]
-mod notify_emitters_space_dungeons_extra_unit_tests;
 
 #[test]
 fn build_damage_state_tuple_clamps_bounds_and_formats_tuple() {

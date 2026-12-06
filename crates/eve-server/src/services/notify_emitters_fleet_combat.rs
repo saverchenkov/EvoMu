@@ -718,7 +718,4 @@ pub fn clear_destroyed_target_tag(ctx: &ServerContext, target_id: i64) {
     }
 }
 
-#[cfg(test)]
-#[path = "notify_emitters_fleet_combat_tests.rs"]
-mod notify_emitters_fleet_combat_tests;
 
