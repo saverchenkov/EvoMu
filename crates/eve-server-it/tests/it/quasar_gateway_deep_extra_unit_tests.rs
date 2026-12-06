@@ -1,6 +1,6 @@
 //! Deep branch-coverage and mutation-killing unit tests for `quasar_gateway`.
 
-use crate::quasar_gateway::{
+use eve_server::quasar_gateway::{
     BoundedIdempotencyCache, CachedIdempotentResponse, MAX_GATEWAY_SUBSCRIBERS,
     MAX_IDEMPOTENCY_ENTRIES, NoticeRoutingCache, NoticeScope,
     PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_INTERNAL_ERROR, STATUS_OK,
@@ -403,7 +403,7 @@ fn gateway_persistence_hooks_cow_abort_hijack_and_subscriber_boundaries() {
 
     // 2. CoW abort keeps published snapshot clean and leaves commit count untouched; rehydrate_all_from_db restores DB
     router.set_server_hijack_mode(false, None, None);
-    *router.server_hijack_state.write().unwrap() = crate::quasar_gateway::QuasarHijackState {
+    *router.server_hijack_state.write().unwrap() = eve_server::quasar_gateway::QuasarHijackState {
         enabled: true,
         error_code: Some(502),
         latency_sec: None,

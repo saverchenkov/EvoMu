@@ -860,7 +860,4 @@ mod world_seeder_tests;
 #[path = "world_seeder_extra_tests.rs"]
 mod world_seeder_extra_tests;
 
-#[cfg(test)]
-#[path = "world_seeder_edges2_tests.rs"]
-mod world_seeder_edges2_tests;
 

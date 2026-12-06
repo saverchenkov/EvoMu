@@ -1,10 +1,10 @@
-use super::*;
+use eve_server::quasar_gateway::*;
 use eve_db::WorldRepository;
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::quasar::{
     AuthoritativeContext, DescriptorProto, EvePublicEvent, EvePublicRequest, FieldDescriptorProto,
     FieldLabel, FieldType, GoogleAny, GoogleTimestamp, QuasarDescriptorRegistry, WireField,
-    WireMessage, WireValue, TYPE_GOOGLEAPIS_PREFIX,
+    QuasarMessage, WireMessage, WireValue, TYPE_GOOGLEAPIS_PREFIX,
 };
 use eve_proto::PyRep;
 use eve_sde::SdeRegistry;

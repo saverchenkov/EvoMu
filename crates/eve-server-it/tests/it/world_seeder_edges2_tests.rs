@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use eve_server::world_seeder::*;
 use eve_db::{IskCents, MarketOrderRecord, WorldRepository};
 use eve_sde::{BlueprintMaterial, SdeRegistry};
 use std::collections::HashMap;

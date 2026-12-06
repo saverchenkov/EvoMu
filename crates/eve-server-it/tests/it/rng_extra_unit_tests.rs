@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::rng::*;
-use crate::router::ServerContext;
+use eve_server::rng::*;
+use eve_server::router::ServerContext;
 use eve_sde::SdeRegistry;
 use std::sync::{Arc, OnceLock};
 

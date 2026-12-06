@@ -1,7 +1,7 @@
 //! Deep branch-coverage and mutation-killing unit tests for `flight_recorder`, `log_ring_buffer`, `sso`, and `formulas`.
 
-use crate::flight_recorder::FlightRecorder;
-use crate::formulas::{
+use eve_server::flight_recorder::FlightRecorder;
+use eve_server::formulas::{
     abyssal_attribute_roll, apply_security_tag_repair, apply_standing_decrease,
     booster_side_effect_check, breacher_pod_tick_damage, command_burst_aggregate,
     compute_daily_research_points, compute_ecm_jam_chance,
@@ -18,9 +18,9 @@ use crate::formulas::{
     turret_chance_to_hit, turret_chance_to_hit_with_res, turret_shot_damage,
     vorton_arc_targets_with_cap,
 };
-use crate::log_ring_buffer::{LogRingBuffer, LogRingLayer, global_log_ring};
-use crate::router::ServerContext;
-use crate::sso::{HttpResponse, handle_http_connection, handle_http_request};
+use eve_server::log_ring_buffer::{LogRingBuffer, LogRingLayer, global_log_ring};
+use eve_server::router::ServerContext;
+use eve_server::sso::{HttpResponse, handle_http_connection, handle_http_request};
 use eve_destiny::{AU_METERS, DamageVector};
 use eve_proto::PyRep;
 use eve_sde::SdeRegistry;
