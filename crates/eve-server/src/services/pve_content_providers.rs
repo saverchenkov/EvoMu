@@ -974,6 +974,19 @@ fn seasons_tactical_break_gate_cloak<'a>(
     })
 }
 
+fn dispatch_ensure_zarzakh_patrols_and_gate_guns<'a>(
+    ctx: &'a ServerContext,
+    solar_system_id: u32,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let _ = super::combat_crimewatch::combat_npc_ai::ensure_zarzakh_patrols_and_gate_guns(
+            ctx,
+            solar_system_id,
+        )
+        .await;
+    })
+}
+
 /// Registers default PvE, Homefront, resource, exploration, and wormhole [`SystemContentProvider`]
 /// hooks on `registry` in deterministic activation order (`#1542`). Safe to invoke idempotently.
 pub(crate) fn register_default_pve_content_providers(
@@ -1121,6 +1134,19 @@ pub(crate) fn register_default_pve_content_providers(
         &sde,
         crate::services::jump_clone_names::JumpCloneWorldSimHooks {
             leave_space_in_snap: crate::sp6_lifecycle::leave_space_in_snap,
+        },
+    );
+    crate::router::dispatch::register_dispatch_world_sim_hooks(
+        &sde,
+        crate::router::dispatch::DispatchWorldSimHooks {
+            ensure_zarzakh_patrols_and_gate_guns: dispatch_ensure_zarzakh_patrols_and_gate_guns,
+        },
+    );
+    crate::system_actor::register_system_actor_persistence_hooks(
+        &sde,
+        crate::system_actor::SystemActorPersistenceHooks {
+            populate_persisted_space_objects_with_warps:
+                crate::sp6_lifecycle::populate_persisted_space_objects_with_warps,
         },
     );
     let providers: [Arc<dyn SystemContentProvider>; 5] = [

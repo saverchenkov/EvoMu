@@ -2418,5 +2418,206 @@ async fn dsg_dungeon_asteroids_seed_mineable_and_rehydrate_skipping_depleted() {
     assert_eq!(v2.asteroids.get(&ast_ids[1]).map(|a| a.remaining_units), Some(400));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn world_sim_dispatch_and_system_actor_persistence_hooks_wire_and_execute_end_to_end() {
+    use crate::router::dispatch::{
+        ensure_zarzakh_patrols_and_gate_guns_via_hook, try_dispatch_world_sim_hooks,
+    };
+    use crate::services::combat_crimewatch::extended_npcs_in_system;
+    use crate::system_actor::{
+        populate_persisted_space_objects_with_warps_via_hook, try_system_actor_persistence_hooks,
+        ActorWarpState,
+    };
+    use eve_db::{PersistedSpaceObjectMeta, UpwellStructureRecord};
+    use eve_destiny::Ballpark;
+
+    const ZARZAKH_SYS: u32 = 30_100_000;
+    const HYDRATE_SYS: u32 = 30_000_144;
+    let t0 = 1_775_200_000_u64;
+
+    // 1. Fresh bare SdeRegistry without ServerContext wiring has neither hook and falls back cleanly.
+    let bare_sde = Arc::new(SdeRegistry::default());
+    assert!(try_dispatch_world_sim_hooks(&bare_sde).is_none());
+    assert!(try_system_actor_persistence_hooks(&bare_sde).is_none());
+    let bare_db = Arc::new(WorldRepository::new_empty());
+    let bare_struct_id = 998_300_000_i64;
+    bare_db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            bare_struct_id,
+            UpwellStructureRecord {
+                structure_id: bare_struct_id,
+                type_id: 35_832,
+                owner_corp_id: 1_000_170,
+                solar_system_id: HYDRATE_SYS,
+                name: "BareFallbackCitadel".into(),
+                position: [1_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                fuel_blocks: 100,
+                quantum_core_installed: true,
+                ..Default::default()
+            },
+        );
+    });
+    let mut bare_bp = Ballpark::new(HYDRATE_SYS);
+    let mut bare_warps = ActorWarpState::default();
+    let bare_pending = populate_persisted_space_objects_with_warps_via_hook(
+        &mut bare_bp,
+        HYDRATE_SYS,
+        &bare_sde,
+        &bare_db,
+        &mut bare_warps,
+    );
+    assert!(bare_pending.is_empty());
+    assert!(!bare_bp.balls.contains_key(&bare_struct_id));
+
+    // 2. ServerContext installs both hooks automatically via register_default_pve_content_providers,
+    //    and re-running registration is idempotent.
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let ctx = ServerContext::with_repository(db);
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0)));
+    assert!(try_dispatch_world_sim_hooks(&ctx.sde).is_some());
+    assert!(try_system_actor_persistence_hooks(&ctx.sde).is_some());
+    register_default_pve_content_providers(
+        &ctx.systems,
+        Arc::clone(&ctx.sde),
+        Arc::clone(&ctx.db),
+        Arc::clone(&ctx.mechanic_rng),
+    )
+    .expect("idempotent re-registration succeeds");
+    assert!(try_dispatch_world_sim_hooks(&ctx.sde).is_some());
+    assert!(try_system_actor_persistence_hooks(&ctx.sde).is_some());
+
+    // 3. Hook 1 (router/dispatch.rs): cold Zarzakh stays cold, while live MachoBindObject("beyonce")
+    //    spawns Zarzakh gate guns and patrols through DispatchWorldSimHooks.
+    assert!(ctx.systems.get_handle(ZARZAKH_SYS).is_none());
+    ensure_zarzakh_patrols_and_gate_guns_via_hook(&ctx, ZARZAKH_SYS).await;
+    assert!(ctx.systems.get_handle(ZARZAKH_SYS).is_none());
+
+    let char_id = 90_000_001_i64;
+    let ship_id = ctx.db.with_snapshot(|snap| snap.characters[&char_id].active_ship_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = ZARZAKH_SYS;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = i64::from(ZARZAKH_SYS);
+            ship.flag = InventoryFlag::None;
+        }
+    });
+    let zarzakh_handle = ctx.systems.get_or_spawn(ZARZAKH_SYS);
+    assert!(
+        extended_npcs_in_system(&ctx, ZARZAKH_SYS)
+            .iter()
+            .all(|n| !matches!(n.archetype.as_str(), "ZarzakhGateGun" | "ZarzakhPatrol")),
+        "expected no Zarzakh gate guns/patrols before beyonce bind"
+    );
+    let mut sess = SessionState::new(7_701);
+    sess.user_id = Some(1001);
+    sess.character_id = Some(char_id);
+    sess.ship_id = Some(ship_id);
+    sess.solar_system_id = Some(ZARZAKH_SYS);
+    sess.role = service_roles::ROLE_PLAYER_DEFAULT;
+    ctx.dispatch_rpc(
+        &mut sess,
+        "beyonce",
+        None,
+        "MachoBindObject",
+        &[PyRep::Integer(i64::from(ZARZAKH_SYS)), PyRep::None],
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("beyonce MachoBindObject in Zarzakh must succeed");
+    let zarzakh_npcs = extended_npcs_in_system(&ctx, ZARZAKH_SYS);
+    let zarzakh_balls = zarzakh_handle.view();
+    assert!(
+        zarzakh_npcs
+            .iter()
+            .any(|n| n.archetype == "ZarzakhGateGun" && zarzakh_balls.balls.contains_key(&n.ball_id)),
+        "dispatch beyonce bind hook must spawn ZarzakhGateGun in live Zarzakh"
+    );
+    assert!(
+        zarzakh_npcs
+            .iter()
+            .any(|n| n.archetype == "ZarzakhPatrol" && zarzakh_balls.balls.contains_key(&n.ball_id)),
+        "dispatch beyonce bind hook must spawn ZarzakhPatrol in live Zarzakh"
+    );
+
+    // 4. Hook 2 (system_actor.rs): get_or_spawn hydrates persisted space objects and pending
+    //    anchoring disruptors through SystemActorPersistenceHooks.
+    let mwd_type_id = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| t.group_id == 361)
+        .map(|t| t.type_id)
+        .expect("mobile warp disruptor type (group 361) in canonical SDE");
+    let struct_id = 998_300_101_i64;
+    let mwd_id = 998_300_102_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: 1_000_170,
+                solar_system_id: HYDRATE_SYS,
+                name: "HookHydratedCitadel".into(),
+                position: [15_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                fuel_blocks: 100,
+                quantum_core_installed: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mwd_id,
+            InventoryItemRecord {
+                item_id: mwd_id,
+                type_id: mwd_type_id,
+                owner_id: char_id,
+                location_id: i64::from(HYDRATE_SYS),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                dynamic_attributes: Default::default(),
+                source_mutaplasmid_id: None,
+                insured_payout_isk: 0.0,
+                is_blueprint_copy: false,
+                blueprint_runs_remaining: None,
+            },
+        );
+        snap.item_positions.insert(mwd_id, [25_000.0, 0.0, 0.0]);
+        snap.sp6_lifecycle.space_object_meta.insert(
+            mwd_id,
+            PersistedSpaceObjectMeta {
+                anchor_start_unix: Some(t0),
+                anchoring_delay_secs: 120.0,
+                anchor_completed: false,
+                bubble_radius_m: Some(20_000.0),
+                ..Default::default()
+            },
+        );
+    });
+    let hydrated_handle = ctx.systems.get_or_spawn(HYDRATE_SYS);
+    let hydrated_view = hydrated_handle.view();
+    assert!(
+        hydrated_view.balls.contains_key(&struct_id),
+        "system_actor persistence hook must restore persisted Upwell structure ball"
+    );
+    assert!(
+        hydrated_view.balls.contains_key(&mwd_id),
+        "system_actor persistence hook must restore persisted anchoring warp disruptor ball"
+    );
+    assert_eq!(
+        hydrated_view.pending_anchoring_disruptor_count, 1,
+        "system_actor persistence hook must wire returned PendingAnchoringDisruptor into actor state"
+    );
+}
+
+
 
 

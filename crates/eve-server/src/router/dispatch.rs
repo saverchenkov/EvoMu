@@ -15,6 +15,49 @@ pub use dispatch_social_helpers::{
     register_dispatch_social_hooks, DispatchPauseMilestonePlaytimeFn, DispatchSocialHooks,
 };
 
+/// World-sim async callback ensuring Zarzakh gate guns and patrol fleets on `beyonce` bind (`#1681`, `#1682`).
+pub type DispatchEnsureZarzakhPatrolsAndGateGunsFn = for<'a> fn(
+    &'a ServerContext,
+    u32,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = ()> + Send + 'a>,
+>;
+
+/// World-sim runtime hooks injected into `router/dispatch` via [`eve_sde::SdeRegistry`] during
+/// `ServerContext` initialization (`#1681`, `#1682`).
+#[derive(Clone, Copy)]
+pub struct DispatchWorldSimHooks {
+    /// Ensures Zarzakh gate guns and patrol fleets are spawned on live `beyonce` bind.
+    pub ensure_zarzakh_patrols_and_gate_guns: DispatchEnsureZarzakhPatrolsAndGateGunsFn,
+}
+
+/// Registers world-sim `router/dispatch` hooks onto `sde` during `ServerContext` initialization.
+pub fn register_dispatch_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+    hooks: DispatchWorldSimHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+/// Returns the registered [`DispatchWorldSimHooks`] for `sde`, if installed.
+pub fn try_dispatch_world_sim_hooks(
+    sde: &eve_sde::SdeRegistry,
+) -> Option<std::sync::Arc<DispatchWorldSimHooks>> {
+    sde.get_runtime_hook::<DispatchWorldSimHooks>()
+}
+
+/// Invokes the injected Zarzakh patrol/gate-gun ensure hook when [`DispatchWorldSimHooks`]
+/// has been installed on `ctx.sde`, or returns cleanly when absent.
+pub(crate) async fn ensure_zarzakh_patrols_and_gate_guns_via_hook(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+) {
+    let Some(hooks) = try_dispatch_world_sim_hooks(&ctx.sde) else {
+        return;
+    };
+    (hooks.ensure_zarzakh_patrols_and_gate_guns)(ctx, solar_system_id).await;
+}
+
 /// Returns `true` when `method` is a strictly read-only inspection RPC allowed on a bound
 /// simulated fitting inventory stub (`GH #1631`).
 pub(crate) fn is_read_only_simulated_stub_method(method: &str) -> bool {
@@ -1401,10 +1444,7 @@ impl ServerContext {
                     .filter(|&id| self.sde.solar_systems.contains_key(&id));
                 if let Some(sys_id) = session.solar_system_id {
                     if requested_sys.is_none_or(|req_id| req_id == sys_id) {
-                        crate::services::combat_crimewatch::combat_npc_ai::ensure_zarzakh_patrols_and_gate_guns(
-                            self, sys_id,
-                        )
-                        .await;
+                        ensure_zarzakh_patrols_and_gate_guns_via_hook(self, sys_id).await;
                     }
                 }
                 let has_piggybacked_update_state = matches!(
