@@ -1,7 +1,7 @@
 //! Unit and mutation-killing tests for `services::industry_facilities_bps`.
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::industry_pi::industry_facilities_bps::*;
+use eve_server::router::ServerContext;
 use eve_db::{
     CorporationRecord, IndustryJobRecord, InventoryFlag, InventoryItemRecord,
     UpwellStructureRecord, WorldRepository, corp_roles,
@@ -20,7 +20,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -29,15 +29,14 @@ fn test_ctx() -> ServerContext {
 }
 
 fn char_session(char_id: i64, st_id: i64) -> SessionState {
-    SessionState {
-        user_id: Some(1),
-        character_id: Some(char_id),
-        corporation_id: Some(1_000_009),
-        solar_system_id: Some(30_000_142),
-        station_id: Some(st_id),
-        ship_id: Some(100_000_001),
-        ..Default::default()
-    }
+    let mut s = SessionState::default();
+    s.user_id = Some(1);
+    s.character_id = Some(char_id);
+    s.corporation_id = Some(1_000_009);
+    s.solar_system_id = Some(30_000_142);
+    s.station_id = Some(st_id);
+    s.ship_id = Some(100_000_001);
+    s
 }
 
 #[test]
@@ -538,7 +537,7 @@ fn call_ind_wire_roundtrip(
         .build()
         .expect("tokio test runtime");
     let mut wire_sess = sess.clone();
-    let outcome = rt.block_on(crate::router::client_wire::dispatch_call_on_wire(
+    let outcome = rt.block_on(eve_server::router::client_wire::dispatch_call_on_wire(
         ctx,
         &mut wire_sess,
         service,

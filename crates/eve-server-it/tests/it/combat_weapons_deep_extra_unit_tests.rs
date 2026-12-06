@@ -3,21 +3,21 @@
 
 #![forbid(unsafe_code)]
 
-use super::crimewatch::{
+use eve_server::combat::crimewatch::{
     compute_sec_status_loss, concord_delay_for_security,
     credit_specialized_npc_bounty_and_sec_status, AggressionEvaluation, CrimeWatchDirector,
     CrimeWatchLock,
 };
-use super::death_pipeline::{execute_death_pipeline_sync, SelfDestructManager};
-use super::drones_salvage_tractor::{
+use eve_server::combat::death_pipeline::{execute_death_pipeline_sync, SelfDestructManager};
+use eve_server::combat::drones_salvage_tractor::{
     step_tractor_beam, validate_drone_bandwidth, ActiveDrone, DroneController,
 };
-use super::npc_ai::{
+use eve_server::combat::npc_ai::{
     clone_soldier_tier_for_security, clone_soldier_type_for_security,
     clone_soldier_type_for_security_and_faction, compute_sec_status_gain, faction_damage_vector,
     regional_pirate_faction_id, NpcAiState, NpcCombatEntity, NpcSpawnManager,
 };
-use crate::router::ServerContext;
+use eve_server::router::ServerContext;
 use eve_db::{CorpWalletDivisionRecord, CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_sde::SdeRegistry;
@@ -33,7 +33,7 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
         let ctx = ServerContext::new();
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
@@ -265,7 +265,7 @@ async fn npc_ai_vectors_clone_tiers_sec_math_and_crimewatch_rules() {
     // CrimeWatchLock push_concord_reports caps at 32 entries
     let lock = CrimeWatchLock::new(Arc::clone(&ctx.db));
     for idx in 1..=35_i64 {
-        lock.push_concord_reports(&[super::crimewatch::ConcordExecutionReport {
+        lock.push_concord_reports(&[eve_server::combat::crimewatch::ConcordExecutionReport {
             criminal_char_id: ch_id,
             victim_char_id: 90_000_002,
             concord_ball_id: 95_000_000 + idx,
@@ -462,7 +462,7 @@ async fn tractor_stop_distance_drone_bandwidth_multi_ship_drones_and_death_pipel
 
 #[tokio::test(flavor = "current_thread")]
 async fn weapons_projectile_zero_cap_safety_green_yellow_and_spool_banks() {
-    use crate::services::combat_crimewatch::{set_char_safety_level, SafetyLevel};
+    use eve_server::services::combat_crimewatch::{set_char_safety_level, SafetyLevel};
     use eve_proto::PyRep;
 
     let ctx = test_ctx();
@@ -532,7 +532,7 @@ async fn weapons_projectile_zero_cap_safety_green_yellow_and_spool_banks() {
 
     // 1. SafetyLevel::Green blocks suspect engagement in low-sec
     set_char_safety_level(&ctx, shooter_char, SafetyLevel::Green);
-    let green_err = crate::services::combat_weapons::handle_weapons(
+    let green_err = eve_server::services::combat_weapons::handle_weapons(
         &ctx, &mut session, "dogmaIM", "Activate", &activate_args, &HashMap::new(),
     )
     .await
@@ -543,7 +543,7 @@ async fn weapons_projectile_zero_cap_safety_green_yellow_and_spool_banks() {
 
     // 2. SafetyLevel::Yellow allows suspect engagement with 0.0 capacitor and consumes 1 ammo round
     set_char_safety_level(&ctx, shooter_char, SafetyLevel::Yellow);
-    crate::services::combat_weapons::handle_weapons(
+    eve_server::services::combat_weapons::handle_weapons(
         &ctx, &mut session, "dogmaIM", "Activate", &activate_args, &HashMap::new(),
     )
     .await
@@ -557,32 +557,32 @@ async fn weapons_projectile_zero_cap_safety_green_yellow_and_spool_banks() {
     entropic_mod_type.default_attributes.remove(&2734);
     let spool_mod: i64 = 150_200_001;
     let base_dmg = eve_destiny::DamageVector::new(0.0, 100.0, 0.0, 50.0);
-    let (_, m0) = crate::services::combat_weapons_spool::handle_entropic_activation(
+    let (_, m0) = eve_server::services::combat_weapons_spool::handle_entropic_activation(
         &ctx, shooter_char, shooter_ship, low_sys, spool_mod, target_ship, &entropic_mod_type, None, base_dmg, 20.0, 4.0,
     ).unwrap();
     assert!((m0 - 1.0).abs() < 1e-9);
     ctx.db.with_mut_snapshot(|snap| {
         snap.module_active_states.insert(spool_mod);
     });
-    assert!(crate::services::combat_weapons_spool::handle_entropic_activation(
+    assert!(eve_server::services::combat_weapons_spool::handle_entropic_activation(
         &ctx, shooter_char, shooter_ship, low_sys, spool_mod, target_ship, &entropic_mod_type, None, base_dmg, 20.0, 4.0,
     ).is_err());
 
-    let (cyc1, m1) = crate::services::combat_weapons_spool::advance_entropic_spool_cycle(&ctx, shooter_ship, spool_mod);
+    let (cyc1, m1) = eve_server::services::combat_weapons_spool::advance_entropic_spool_cycle(&ctx, shooter_ship, spool_mod);
     assert_eq!(cyc1, 1);
     assert!((m1 - 1.07).abs() < 1e-9);
 
-    crate::services::combat_weapons_spool::clear_entropic_spools_on_target_unlock(&ctx, shooter_ship, shooter_char, Some(target_ship));
-    assert!((crate::services::combat_weapons_spool::get_entropic_spool_multiplier(&ctx, shooter_ship, spool_mod) - 1.0).abs() < 1e-9);
+    eve_server::services::combat_weapons_spool::clear_entropic_spools_on_target_unlock(&ctx, shooter_ship, shooter_char, Some(target_ship));
+    assert!((eve_server::services::combat_weapons_spool::get_entropic_spool_multiplier(&ctx, shooter_ship, spool_mod) - 1.0).abs() < 1e-9);
 
     // 4. Weapon linking: ownership error, 1 turret leaves empty banks, >= 2 turrets linked & build_weapon_banks_dict populated
-    assert!(crate::services::combat_weapons_spool::handle_link_all_weapons(&ctx, shooter_char + 999, shooter_ship).is_err());
-    let empty_banks = crate::services::combat_weapons_spool::handle_link_all_weapons(&ctx, shooter_char, shooter_ship).unwrap();
+    assert!(eve_server::services::combat_weapons_spool::handle_link_all_weapons(&ctx, shooter_char + 999, shooter_ship).is_err());
+    let empty_banks = eve_server::services::combat_weapons_spool::handle_link_all_weapons(&ctx, shooter_char, shooter_ship).unwrap();
     assert!(matches!(empty_banks, PyRep::Dict(ref d) if d.is_empty()));
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(150_300_002, make_item(150_300_002, proj_mod_tid, shooter_char, shooter_ship, InventoryFlag::HiSlot1, 1));
     });
-    let banks = crate::services::combat_weapons_spool::handle_link_all_weapons(&ctx, shooter_char, shooter_ship).unwrap();
+    let banks = eve_server::services::combat_weapons_spool::handle_link_all_weapons(&ctx, shooter_char, shooter_ship).unwrap();
     assert!(matches!(banks, PyRep::Dict(ref d) if d.len() == 1));
 }

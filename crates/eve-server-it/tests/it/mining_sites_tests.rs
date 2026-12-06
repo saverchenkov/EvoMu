@@ -1,5 +1,7 @@
-use super::*;
-use crate::router::ServerContext;
+use eve_server::services::mining_sites::*;
+use eve_machonet::SessionState;
+use eve_proto::PyRep;
+use eve_server::router::ServerContext;
 use eve_db::{
     CorporationRecord, InventoryFlag, InventoryItemRecord, SystemDynamicState,
     UpwellStructureRecord, WorldRepository,
@@ -669,7 +671,7 @@ async fn mining_sites_handle_passthrough_locks_existing_sov_guard_and_hub_select
 async fn sov_prospecting_respawn_and_system_mining_site_seeding() {
     use eve_db::{CosmicAnomalyRecord, CosmicSignatureRecord};
 
-    let ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+    let ctx = ServerContext::new().with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     let sys_id = 30_000_144; // Low-sec system
     let hub_id = 1_090_000_001;
     let upgrade_id = 1_090_000_002;

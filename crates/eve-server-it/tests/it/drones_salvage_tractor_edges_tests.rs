@@ -1,7 +1,7 @@
 //! Additional edge-case unit tests for `combat::drones_salvage_tractor`.
 
-use super::*;
-use crate::router::ServerContext;
+use eve_server::combat::drones_salvage_tractor::*;
+use eve_server::router::ServerContext;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_sde::SdeRegistry;
@@ -17,9 +17,9 @@ fn test_ctx() -> ServerContext {
             Arc::clone(sde),
             Arc::new(WorldRepository::with_demo_seed()),
         )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
+        .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
-        let ctx = ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        let ctx = ServerContext::new().with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
     }

@@ -2,7 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
+use eve_server::formulas::*;
+use eve_destiny::{DamageVector, AU_METERS};
 use eve_sde::SdeRegistry;
 use glam::DVec3;
 use std::collections::HashMap;
