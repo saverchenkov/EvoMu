@@ -1455,6 +1455,62 @@ pub(crate) fn handle_deployable_ball_damage_via_hook(
     )
 }
 
+/// World-sim callback restoring persisted space objects and mid-warp tracking when
+/// activating a solar system actor (`#1681`, `#1682`).
+pub(crate) type PopulatePersistedSpaceObjectsWithWarpsFn = fn(
+    &mut eve_destiny::Ballpark,
+    SolarSystemId,
+    &SdeRegistry,
+    &Arc<eve_db::WorldRepository>,
+    &mut ActorWarpState,
+) -> Vec<PendingAnchoringDisruptor>;
+
+/// World-sim persistence hydration hooks injected into `system_actor` via [`SdeRegistry`]
+/// during `ServerContext` initialization (`#1681`, `#1682`).
+#[derive(Clone, Copy)]
+pub(crate) struct SystemActorPersistenceHooks {
+    /// Persisted space-object and mid-warp restoration handler invoked on actor activation.
+    pub(crate) populate_persisted_space_objects_with_warps:
+        PopulatePersistedSpaceObjectsWithWarpsFn,
+}
+
+/// Registers world-sim `system_actor` persistence hooks onto `sde` during `ServerContext` initialization.
+pub(crate) fn register_system_actor_persistence_hooks(
+    sde: &SdeRegistry,
+    hooks: SystemActorPersistenceHooks,
+) {
+    sde.set_runtime_hook(hooks);
+}
+
+/// Returns the registered [`SystemActorPersistenceHooks`] for `sde`, if installed.
+pub(crate) fn try_system_actor_persistence_hooks(
+    sde: &SdeRegistry,
+) -> Option<Arc<SystemActorPersistenceHooks>> {
+    sde.get_runtime_hook::<SystemActorPersistenceHooks>()
+}
+
+/// Invokes the injected persisted space-object restoration hook when
+/// [`SystemActorPersistenceHooks`] has been installed on `sde`, or returns an empty
+/// pending-disruptor list for bare [`SdeRegistry`] instances without `ServerContext` wiring.
+pub(crate) fn populate_persisted_space_objects_with_warps_via_hook(
+    ballpark: &mut eve_destiny::Ballpark,
+    solar_system_id: SolarSystemId,
+    sde: &SdeRegistry,
+    db: &Arc<eve_db::WorldRepository>,
+    warp_state: &mut ActorWarpState,
+) -> Vec<PendingAnchoringDisruptor> {
+    let Some(hooks) = try_system_actor_persistence_hooks(sde) else {
+        return Vec::new();
+    };
+    (hooks.populate_persisted_space_objects_with_warps)(
+        ballpark,
+        solar_system_id,
+        sde,
+        db,
+        warp_state,
+    )
+}
+
 /// DERIVED: Default active-entity + module-cycle load units per worker node before load-induced Time Dilation engages.
 pub const DEFAULT_NODE_LOAD_TIDI_THRESHOLD: usize = 80;
 

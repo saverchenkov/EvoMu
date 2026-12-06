@@ -5319,7 +5319,7 @@ impl SystemRegistry {
                         &mut initial_post_unlock_ops,
                     );
                 }
-                let pending = crate::sp6_lifecycle::populate_persisted_space_objects_with_warps(
+                let pending = types::populate_persisted_space_objects_with_warps_via_hook(
                     &mut initial_ballpark,
                     solar_system_id,
                     sde,
