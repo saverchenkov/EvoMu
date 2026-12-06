@@ -851,14 +851,33 @@ async fn bounty_proxy_full_rpc_suite_add_search_leaderboards_clear_and_gm_tools(
         let top_rep = dispatch_combat_rpc(&ctx, &mut session, "bountyProxy", top_m, &[PyRep::Integer(1)], &kw)
             .await
             .unwrap();
+        let PyRep::Tuple(parts) = top_rep else {
+            panic!("{top_m} should return (rows, ticks) tuple, got {top_rep:?}");
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(list_len(&parts[0]) > 0, "{top_m} should return non-empty list");
+        assert!(matches!(parts[1], PyRep::Integer(t) if t > 0));
+        let PyRep::List(rows) = &parts[0] else {
+            panic!("{top_m} tuple[0] should be a List");
+        };
+        assert!(rows[0].dict_get("bounty").is_some(), "{top_m} rows must include .bounty");
+        assert!(rows[0].dict_get("bountyISK").is_some(), "{top_m} rows must include .bountyISK");
+        assert_eq!(rows[0].dict_get("rowNumber"), Some(&PyRep::Integer(1)));
         if is_hunters {
-            let PyRep::Tuple(parts) = top_rep else {
-                panic!("{top_m} should return (rows, ticks) tuple, got {top_rep:?}");
-            };
-            assert!(list_len(&parts[0]) > 0, "{top_m} should return non-empty hunter list");
-            assert!(matches!(parts[1], PyRep::Integer(t) if t > 0));
-        } else {
-            assert!(list_len(&top_rep) > 0, "{top_m} should return non-empty list");
+            assert_eq!(
+                rows[0].dict_get("bountyHunterID"),
+                rows[0].dict_get("targetID"),
+                "{top_m} hunter rows must include .bountyHunterID"
+            );
+            assert_eq!(
+                rows[0].dict_get("bountiesClaimed"),
+                rows[0].dict_get("bounty"),
+                "{top_m} hunter rows must include .bountiesClaimed"
+            );
+            assert!(
+                rows[0].dict_get("numberOfKills").and_then(PyRep::as_i64).unwrap_or(0) >= 1,
+                "{top_m} hunter rows must include .numberOfKills >= 1"
+            );
         }
     }
 

@@ -38,77 +38,131 @@ fn handle_get_top_bounties(
     _page: i64,
 ) -> Result<PyRep, BridgeRpcError> {
     ServerContext::require_character(session)?;
-    let mut entries: Vec<(i64, f64)> = ctx.db.with_snapshot(|snap| {
-        let rt = &snap.combat_crimewatch_state;
-        let src = if is_hunters {
-            &rt.bounty_hunter_claimed
-        } else {
-            &rt.player_bounty_pool
-        };
-        let raw: Vec<(i64, f64)> = src
-            .iter()
-            .filter(|(_, &a)| a > 0.0)
-            .map(|(&id, &amt)| (id, amt))
-            .collect();
-        let mut agg: HashMap<i64, f64> = HashMap::new();
-        for &(id, amt) in &raw {
-            let include = match target_type {
-                BountyTargetType::Pilot => snap.characters.contains_key(&id),
-                BountyTargetType::Corporation => snap.corporations.contains_key(&id),
-                BountyTargetType::Alliance => snap.alliances.contains_key(&id),
-                BountyTargetType::All => true,
+    // Enrich top-50 leaderboard rows in a single snapshot so corp/alliance IDs and hunter
+    // kill counts match V24 BountyService/BountyWindow contracts.
+    let entries: Vec<(i64, f64, Option<i64>, Option<i64>, Option<i64>)> =
+        ctx.db.with_snapshot(|snap| {
+            let rt = &snap.combat_crimewatch_state;
+            let src = if is_hunters {
+                &rt.bounty_hunter_claimed
+            } else {
+                &rt.player_bounty_pool
             };
-            if include {
-                agg.insert(id, amt);
-            }
-        }
-        if matches!(
-            target_type,
-            BountyTargetType::Corporation | BountyTargetType::Alliance
-        ) {
-            let is_corp = target_type == BountyTargetType::Corporation;
-            let direct: std::collections::HashSet<i64> = agg.keys().copied().collect();
+            let raw: Vec<(i64, f64)> = src
+                .iter()
+                .filter(|(_, &a)| a > 0.0)
+                .map(|(&id, &amt)| (id, amt))
+                .collect();
+            let mut agg: HashMap<i64, f64> = HashMap::new();
             for &(id, amt) in &raw {
-                if let Some(ch) = snap.characters.get(&id) {
-                    let target = if is_corp {
-                        Some(ch.corporation_id).filter(|c| snap.corporations.contains_key(c))
-                    } else {
-                        ch.alliance_id
+                let include = match target_type {
+                    BountyTargetType::Pilot => snap.characters.contains_key(&id),
+                    BountyTargetType::Corporation => snap.corporations.contains_key(&id),
+                    BountyTargetType::Alliance => snap.alliances.contains_key(&id),
+                    BountyTargetType::All => true,
+                };
+                if include {
+                    agg.insert(id, amt);
+                }
+            }
+            if matches!(
+                target_type,
+                BountyTargetType::Corporation | BountyTargetType::Alliance
+            ) {
+                let is_corp = target_type == BountyTargetType::Corporation;
+                let direct: std::collections::HashSet<i64> = agg.keys().copied().collect();
+                for &(id, amt) in &raw {
+                    if let Some(ch) = snap.characters.get(&id) {
+                        let target = if is_corp {
+                            Some(ch.corporation_id).filter(|c| snap.corporations.contains_key(c))
+                        } else {
+                            ch.alliance_id
+                                .or_else(|| {
+                                    snap.corporations
+                                        .get(&ch.corporation_id)
+                                        .and_then(|c| c.alliance_id)
+                                })
+                                .filter(|a| snap.alliances.contains_key(a))
+                        };
+                        if let Some(tid) = target.filter(|t| !direct.contains(t)) {
+                            *agg.entry(tid).or_insert(0.0) += amt;
+                        }
+                    }
+                }
+            }
+            let mut sorted: Vec<(i64, f64)> = agg.into_iter().collect();
+            sorted.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            sorted.truncate(50);
+            sorted
+                .into_iter()
+                .map(|(id, amt)| {
+                    let (corp_id, alli_id) = if let Some(ch) = snap.characters.get(&id) {
+                        let corp = Some(ch.corporation_id).filter(|&c| c > 0);
+                        let alli = ch
+                            .alliance_id
                             .or_else(|| {
                                 snap.corporations
                                     .get(&ch.corporation_id)
                                     .and_then(|c| c.alliance_id)
                             })
-                            .filter(|a| snap.alliances.contains_key(a))
+                            .filter(|&a| a > 0);
+                        (corp, alli)
+                    } else if let Some(corp) = snap.corporations.get(&id) {
+                        (Some(id), corp.alliance_id.filter(|&a| a > 0))
+                    } else if snap.alliances.contains_key(&id) {
+                        (None, Some(id))
+                    } else {
+                        (None, None)
                     };
-                    if let Some(tid) = target.filter(|t| !direct.contains(t)) {
-                        *agg.entry(tid).or_insert(0.0) += amt;
-                    }
-                }
-            }
-        }
-        agg.into_iter().collect()
-    });
-    entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    let kills = if is_hunters {
+                        let count = snap
+                            .killmails
+                            .values()
+                            .filter(|km| {
+                                km.attacker_character_id == id
+                                    || km.attacker_corp_id == id
+                                    || km.attacker_alliance_id == Some(id)
+                            })
+                            .count() as i64;
+                        Some(count.max(1))
+                    } else {
+                        None
+                    };
+                    (id, amt, corp_id, alli_id, kills)
+                })
+                .collect()
+        });
     let rows: Vec<PyRep> = entries
         .into_iter()
-        .take(50)
-        .map(|(id, amt)| {
-            PyRep::keyval([
+        .enumerate()
+        .map(|(idx, (id, amt, corp_id, alli_id, kills))| {
+            let mut fields = vec![
                 ("targetID", PyRep::Integer(id)),
+                // V24 BountyService.GetTopBounties / GetBountyFromCache read `row.bounty`.
+                ("bounty", PyRep::Real(amt)),
                 ("bountyISK", PyRep::Real(amt)),
-            ])
+                ("corporationID", corp_id.map_or(PyRep::None, PyRep::Integer)),
+                ("allianceID", alli_id.map_or(PyRep::None, PyRep::Integer)),
+                ("rowNumber", PyRep::Integer((idx + 1) as i64)),
+            ];
+            if is_hunters {
+                fields.push(("bountyHunterID", PyRep::Integer(id)));
+                fields.push(("bountiesClaimed", PyRep::Real(amt)));
+                fields.push(("numberOfKills", PyRep::Integer(kills.unwrap_or(1))));
+            }
+            PyRep::keyval(fields)
         })
         .collect();
-    if is_hunters {
-        let ticks = ctx.now_blueos_filetime_ticks();
-        Ok(PyRep::Tuple(vec![
-            PyRep::List(rows),
-            PyRep::Integer(ticks),
-        ]))
-    } else {
-        Ok(PyRep::List(rows))
-    }
+    // Both top-bounty and top-hunter fetchers unpack `(rows, lastFetchingTime)` in V24 bountySvc.py.
+    let ticks = ctx.now_blueos_filetime_ticks();
+    Ok(PyRep::Tuple(vec![
+        PyRep::List(rows),
+        PyRep::Integer(ticks),
+    ]))
 }
 
 fn handle_search_bounties(

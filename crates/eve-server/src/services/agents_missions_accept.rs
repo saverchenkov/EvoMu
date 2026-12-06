@@ -403,10 +403,11 @@ pub(super) async fn handle_mission_accept_action(
         .get(&active_agent_id)
         .map(|a| a.agent_type_id)
         .unwrap_or(AGENT_TYPE_BASIC);
+    // V24 missionObjectivesTracker / jobboard / JournalSvc expect appConst.agentMissionAccepted ("accepted").
     ctx.emit_typed(
         NotificationTarget::Character(char_id),
         OnAgentMissionChange {
-            action: "offer_accepted".into(),
+            action: "accepted".into(),
             agent_id: active_agent_id,
         },
     );

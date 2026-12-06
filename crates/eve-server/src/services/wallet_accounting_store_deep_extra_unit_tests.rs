@@ -554,9 +554,23 @@ async fn fast_checkout_activity_mgr_and_bounties_taxes_kill_mutations() {
     let single = bounty(&ctx, &mut sess2, "GetBounty", &[PyRep::Integer(char2)]).await.unwrap();
     assert_eq!(single.dict_get("bountyISK"), Some(&PyRep::Real(100_000.0)));
     let top_corps = bounty(&ctx, &mut sess1, "GetTopCorpBounties", &[]).await.unwrap();
-    assert_eq!(top_corps.as_list().unwrap()[0].dict_get("targetID"), Some(&PyRep::Integer(corp2)));
+    let PyRep::Tuple(top_corps_parts) = top_corps else {
+        panic!("expected (rows, ticks) tuple from GetTopCorpBounties");
+    };
+    assert_eq!(top_corps_parts.len(), 2);
+    assert!(top_corps_parts[1].as_i64().unwrap_or(0) > 0);
+    let top_corp_rows = top_corps_parts[0].as_list().unwrap();
+    assert_eq!(top_corp_rows[0].dict_get("targetID"), Some(&PyRep::Integer(corp2)));
+    assert_eq!(top_corp_rows[0].dict_get("bounty"), Some(&PyRep::Real(250_000.0)));
     let top_allies = bounty(&ctx, &mut sess1, "GetTopAllianceBounties", &[]).await.unwrap();
-    assert_eq!(top_allies.as_list().unwrap()[0].dict_get("targetID"), Some(&PyRep::Integer(ally1)));
+    let PyRep::Tuple(top_allies_parts) = top_allies else {
+        panic!("expected (rows, ticks) tuple from GetTopAllianceBounties");
+    };
+    assert_eq!(top_allies_parts.len(), 2);
+    assert!(top_allies_parts[1].as_i64().unwrap_or(0) > 0);
+    let top_ally_rows = top_allies_parts[0].as_list().unwrap();
+    assert_eq!(top_ally_rows[0].dict_get("targetID"), Some(&PyRep::Integer(ally1)));
+    assert_eq!(top_ally_rows[0].dict_get("bounty"), Some(&PyRep::Real(500_000.0)));
     let search_pilot = bounty(&ctx, &mut sess1, "SearchBounties", &[PyRep::Integer(char2)]).await.unwrap();
     assert_eq!(search_pilot.as_list().map(|l| l.len()), Some(1));
 
