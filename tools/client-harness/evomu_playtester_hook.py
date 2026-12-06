@@ -2406,6 +2406,910 @@ def _find_directional_scanner_surface(uicore=None, include_minimized=False):
     return (None, None, None, False)
 
 
+_ISK_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_QTY_NUM_RE = re.compile(r"^\d+$")
+
+
+def _parse_eve_isk_text(raw_val):
+    """Parse an EVE-formatted ISK string (e.g. '15,300.00 ISK', '-100.00 ISK') into a rounded float."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, (float, _PY_INT_TYPES)):
+        fv = float(raw_val)
+        if math.isnan(fv) or math.isinf(fv):
+            return None
+        return round(fv, 2)
+    s = _strip_tags(_safe_str(raw_val, 160)).strip()
+    if not s:
+        return None
+    # FmtISKWithDescription appends "(Sixteen thousand ...)" after the numeric amount.
+    if "(" in s:
+        s = s.split("(", 1)[0].strip()
+    s_low = s.lower()
+    if s_low.endswith("isk"):
+        s = s[:-3].strip()
+    # Normalize NBSP / thin-space / grouping commas safely in both Py2.7 and Py3.
+    s = _to_utf8(s)
+    s = s.replace("\xc2\xa0", "").replace("\xe2\x80\x89", "").replace(" ", "").replace(",", "")
+    if not s or not _ISK_NUM_RE.match(s):
+        return None
+    try:
+        fv = float(s)
+        if math.isnan(fv) or math.isinf(fv):
+            return None
+        return round(fv, 2)
+    except Exception:
+        return None
+
+
+def _parse_eve_qty_text(raw_val):
+    """Parse an EVE-formatted integer stack quantity label (e.g. '200', '1,000') into an int."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, _PY_INT_TYPES):
+        iv = int(raw_val)
+        return iv if iv >= 0 else None
+    s = _strip_tags(_safe_str(raw_val, 64)).strip()
+    if not s:
+        return None
+    s = _to_utf8(s)
+    s = s.replace("\xc2\xa0", "").replace("\xe2\x80\x89", "").replace(" ", "").replace(",", "")
+    if not s or not _QTY_NUM_RE.match(s):
+        return None
+    try:
+        return int(s)
+    except Exception:
+        return None
+
+
+def _iter_visible_ui_windows(uicore):
+    """Return deduplicated visible non-destroyed top-level windows from uicore."""
+    if uicore is None:
+        return []
+    wins = []
+    seen = set()
+
+    def _add_win(w):
+        if w is None or id(w) in seen or getattr(w, "destroyed", False):
+            return
+        if not _is_visible(w):
+            return
+        seen.add(id(w))
+        wins.append(w)
+
+    reg = getattr(uicore, "registry", None)
+    if reg is not None and hasattr(reg, "GetWindows"):
+        try:
+            for w in list(reg.GetWindows() or []):
+                _add_win(w)
+        except Exception:
+            pass
+    layers_root = getattr(uicore, "layer", None)
+    if layers_root is not None:
+        for lname in ("modal", "abovemain", "main"):
+            lobj = getattr(layers_root, lname, None)
+            for ch in list(getattr(lobj, "children", []) or []):
+                cls_n = ch.__class__.__name__
+                if (
+                    hasattr(ch, "windowID")
+                    or "Window" in cls_n
+                    or "Wnd" in cls_n
+                    or "Dialog" in cls_n
+                    or "MessageBox" in cls_n
+                    or "Panel" in cls_n
+                ):
+                    _add_win(ch)
+    return wins
+
+
+def _read_widget_text_safe(node, max_len=160):
+    if node is None or getattr(node, "destroyed", False):
+        return ""
+    raw = getattr(node, "text", None)
+    if raw is None or callable(raw) or isinstance(raw, (bool, int, float)):
+        return ""
+    return _strip_tags(_safe_str(raw, max_len)).strip()
+
+
+def _is_station_items_hangar_window(w):
+    """Identify an open Station Item Hangar UI window/view (excluding Ship Hangar & Ship Cargo)."""
+    wid_raw = getattr(w, "windowID", None)
+    if isinstance(wid_raw, tuple) and wid_raw:
+        wid_raw = wid_raw[0]
+    toks = (
+        _safe_str(wid_raw or "", 64)
+        + " "
+        + _safe_str(getattr(w, "name", "") or "", 64)
+        + " "
+        + w.__class__.__name__
+    ).lower()
+    if "stationships" in toks or "shiphangar" in toks or "shipcargo" in toks or "activeshipcargo" in toks:
+        return False
+    if "stationitems" in toks or "itemhangar" in toks:
+        return True
+    inv_ctrl = getattr(w, "invController", None)
+    if inv_ctrl is not None:
+        ctrl_tok = (
+            inv_ctrl.__class__.__name__
+            + " "
+            + _safe_str(getattr(inv_ctrl, "name", "") or "", 64)
+        ).lower()
+        if "stationitems" in ctrl_tok or "itemhangar" in ctrl_tok:
+            return True
+        if "stationships" in ctrl_tok or "shipcargo" in ctrl_tok or "shiphangar" in ctrl_tok:
+            return False
+    for id_attr in ("currInvID", "invID"):
+        inv_id = getattr(w, id_attr, None)
+        if isinstance(inv_id, (tuple, list)) and inv_id:
+            if _safe_str(inv_id[0], 64).lower() == "stationitems":
+                return True
+        elif isinstance(inv_id, _TEXT_TYPES) and _safe_str(inv_id, 64).lower() == "stationitems":
+            return True
+    return False
+
+
+def _extract_rendered_invitem_qty(entry, sr_node=None):
+    """Read the stack quantity displayed by a rendered hangar InvItem UI widget without querying invCache."""
+    # Priority 1: explicit visible quantity badge label rendered inside the InvItem widget (Icon/Cards view).
+    # Check the full ancestor chain up to `entry` so a hidden `qtypar` parent (e.g. stack dropped to 1)
+    # suppresses stale child `quantity_label` text.
+    sr = getattr(entry, "sr", None)
+    qtypar = getattr(entry, "qtypar", None) or (getattr(sr, "qtypar", None) if sr is not None else None)
+    qtypar_vis = (
+        qtypar is not None
+        and not getattr(qtypar, "destroyed", False)
+        and _is_ancestor_chain_visible(qtypar, entry)
+    )
+    qtypar_children = list(getattr(qtypar, "children", []) or []) if qtypar is not None else []
+    lbl_cands = [
+        getattr(entry, "quantity_label", None),
+        getattr(sr, "qtylabel", None) if sr is not None else None,
+        getattr(sr, "quantity_label", None) if sr is not None else None,
+    ]
+    if qtypar_vis:
+        for ch in qtypar_children:
+            lbl_cands.append(ch)
+    for lc in lbl_cands:
+        if lc is None or getattr(lc, "destroyed", False):
+            continue
+        if qtypar is not None and not qtypar_vis and lc in qtypar_children:
+            continue
+        if not _is_ancestor_chain_visible(lc, entry):
+            continue
+        q_txt = _read_widget_text_safe(lc, 64)
+        parsed = _parse_eve_qty_text(q_txt)
+        if parsed is not None:
+            return parsed
+
+    # Priority 2a: rendered list/details view `columnLabels` widgets (EVE Details view: Name | Quantity | ...).
+    col_lbls = getattr(entry, "columnLabels", None)
+    if isinstance(col_lbls, (list, tuple)) and col_lbls:
+        # Prefer any visible column explicitly named qty/quantity, then standard column 1 (Quantity).
+        ordered_cols = []
+        for cl in col_lbls:
+            cl_name = _safe_str(getattr(cl, "name", "") or "", 64).lower()
+            if "qty" in cl_name or "quantity" in cl_name:
+                ordered_cols.append(cl)
+        if len(col_lbls) >= 2 and col_lbls[1] not in ordered_cols:
+            ordered_cols.append(col_lbls[1])
+        for cl in ordered_cols:
+            if cl is None or getattr(cl, "destroyed", False) or not _is_ancestor_chain_visible(cl, entry):
+                continue
+            parsed_col = _parse_eve_qty_text(_read_widget_text_safe(cl, 64))
+            if parsed_col is not None:
+                return parsed_col
+
+    # Priority 2b: rendered list/details view `<t>` tab-separated label widget (`sr.label` / `entry.label`)
+    # or virtualized node `<t>` label string (`sr_node.label` when no live widget panel is materialized).
+    tab_raw_cands = []
+    for wl in (
+        getattr(sr, "label", None) if sr is not None else None,
+        getattr(entry, "label", None),
+        getattr(entry, "itemNameLabel", None),
+    ):
+        if wl is None or isinstance(wl, _TEXT_TYPES):
+            continue
+        if getattr(wl, "destroyed", False) or not _is_ancestor_chain_visible(wl, entry):
+            continue
+        raw_t = getattr(wl, "text", None)
+        if isinstance(raw_t, _TEXT_TYPES):
+            tab_raw_cands.append(raw_t)
+    if sr_node is not None and entry is sr_node:
+        raw_node_lbl = getattr(sr_node, "label", None)
+        if isinstance(raw_node_lbl, _TEXT_TYPES):
+            tab_raw_cands.append(raw_node_lbl)
+    for raw_t in tab_raw_cands:
+        raw_s = _safe_str(raw_t, 512)
+        if "<t>" in raw_s.lower():
+            parts = raw_s.replace("<T>", "<t>").split("<t>")
+            if len(parts) >= 2:
+                col1_txt = _strip_tags(parts[1]).strip()
+                parsed_tab = _parse_eve_qty_text(col1_txt)
+                if parsed_tab is not None:
+                    return parsed_tab
+
+    # Priority 3: widget-bound `rec` stacksize fallback (for icon-view qty == 1 where EVE intentionally hides
+    # `qtypar`, or virtualized scroll nodes without a rendered label).
+    rec = getattr(entry, "rec", None)
+    if rec is None and sr_node is not None:
+        rec = getattr(sr_node, "rec", None) or getattr(sr_node, "item", None)
+    if rec is not None:
+        raw_ss = getattr(rec, "stacksize", None)
+        if raw_ss is not None and not isinstance(raw_ss, bool):
+            ss_i = _coerce_optional_int(raw_ss)
+            if ss_i is not None:
+                return 1 if ss_i < 0 else ss_i
+        raw_q = getattr(rec, "quantity", None)
+        if raw_q is not None and not isinstance(raw_q, bool):
+            q_i = _coerce_optional_int(raw_q)
+            if q_i is not None:
+                return 1 if q_i < 0 else q_i
+    return 1
+
+
+def _inspect_hangar_ui_view(uicore):
+    """Read visible item stacks directly from the open StationItems hangar UI view (never server/invCache)."""
+    res = {
+        "hangar_view_open": False,
+        "hangar_view_window_id": None,
+        "hangar_view_item_count": 0,
+        "hangar_view_quantities": {},
+        "hangar_view_type_ids": [],
+    }
+    if uicore is None:
+        return res
+
+    hangar_win = None
+    for w in _iter_visible_ui_windows(uicore):
+        try:
+            if _is_window_minimized(w):
+                continue
+        except Exception:
+            pass
+        if _is_station_items_hangar_window(w):
+            hangar_win = w
+            break
+    if hangar_win is None:
+        return res
+
+    wid_raw = getattr(hangar_win, "windowID", None) or getattr(hangar_win, "name", None)
+    if isinstance(wid_raw, tuple) and wid_raw:
+        wid_raw = wid_raw[0]
+    res["hangar_view_open"] = True
+    res["hangar_view_window_id"] = _safe_str(wid_raw or hangar_win.__class__.__name__, 64)
+
+    qty_by_type = {}
+    seen_nodes = set()
+    seen_item_ids = set()
+    seen_entry_count = [0]
+    scrolls = []
+
+    queue = []
+    inv_cont = getattr(hangar_win, "invCont", None)
+    if inv_cont is not None and not getattr(inv_cont, "destroyed", False) and _is_visible(inv_cont):
+        queue.append((inv_cont, 1))
+    queue.append((hangar_win, 0))
+    bfs_seen = set()
+    visited = 0
+    while queue and visited < 600:
+        node, depth = queue.pop(0)
+        if node is None or id(node) in bfs_seen or getattr(node, "destroyed", False):
+            continue
+        bfs_seen.add(id(node))
+        if node is not hangar_win and not _is_visible(node):
+            continue
+        visited += 1
+
+        if hasattr(node, "GetNodes"):
+            scrolls.append(node)
+
+        sr_obj = getattr(node, "sr", None)
+        sr_node = getattr(sr_obj, "node", None) if sr_obj is not None else None
+        inv_info = _extract_inventory_entry_info(node, sr_node=sr_node)
+        if inv_info is not None:
+            tid = inv_info.get("type_id")
+            iid = inv_info.get("item_id")
+            dedup_key = ("item", iid) if iid is not None else ("widget", id(node))
+            if dedup_key not in seen_item_ids:
+                seen_item_ids.add(dedup_key)
+                if sr_node is not None:
+                    seen_nodes.add(id(sr_node))
+                qty_val = _extract_rendered_invitem_qty(node, sr_node=sr_node)
+                if tid is not None and qty_val is not None and qty_val > 0:
+                    tkey = str(int(tid))
+                    qty_by_type[tkey] = qty_by_type.get(tkey, 0) + int(qty_val)
+                    seen_entry_count[0] += 1
+            continue
+
+        if depth < 16:
+            for ch in list(getattr(node, "children", []) or [])[:80]:
+                if id(ch) not in bfs_seen:
+                    queue.append((ch, depth + 1))
+
+    # Include any virtualized scroll nodes inside the open hangar window not materialized as live widgets.
+    for sc in scrolls[:8]:
+        try:
+            sc_nodes = list(sc.GetNodes() or [])[:200]
+        except Exception:
+            sc_nodes = []
+        for snode in sc_nodes:
+            if snode is None or id(snode) in seen_nodes:
+                continue
+            panel = getattr(snode, "panel", None)
+            if panel is not None and not getattr(panel, "destroyed", False) and _is_visible(panel):
+                inv_info = _extract_inventory_entry_info(panel, sr_node=snode)
+                qty_src = panel
+            else:
+                rec = getattr(snode, "rec", None) or getattr(snode, "item", None)
+                if rec is None:
+                    continue
+                tid_n = _coerce_optional_int(getattr(rec, "typeID", None))
+                if tid_n is None or tid_n <= 0:
+                    continue
+                inv_info = {
+                    "type_id": tid_n,
+                    "item_id": _coerce_optional_int(getattr(rec, "itemID", None)),
+                }
+                qty_src = snode
+            if inv_info is None:
+                continue
+            tid = inv_info.get("type_id")
+            iid = inv_info.get("item_id")
+            dedup_key = ("item", iid) if iid is not None else ("snode", id(snode))
+            if dedup_key in seen_item_ids:
+                continue
+            seen_item_ids.add(dedup_key)
+            seen_nodes.add(id(snode))
+            qty_val = _extract_rendered_invitem_qty(qty_src, sr_node=snode)
+            if tid is not None and qty_val is not None and qty_val > 0:
+                tkey = str(int(tid))
+                qty_by_type[tkey] = qty_by_type.get(tkey, 0) + int(qty_val)
+                seen_entry_count[0] += 1
+
+    res["hangar_view_item_count"] = seen_entry_count[0]
+    res["hangar_view_quantities"] = qty_by_type
+    res["hangar_view_type_ids"] = sorted([int(k) for k in qty_by_type.keys() if k.isdigit()])
+    return res
+
+
+def _inspect_market_ui_state(uicore, sm):
+    """Read live open market dialogs (SellItems, ModifyOrder, MultiBuy), My Orders, and Price History UI."""
+    out = {
+        "sell_dialog": {"open": False},
+        "modify_dialog": {"open": False},
+        "multibuy_dialog": {"open": False},
+        "my_orders_ui": {
+            "open": False,
+            "sell_count": 0,
+            "buy_count": 0,
+            "total_count": 0,
+            "sell_orders": [],
+            "buy_orders": [],
+            "sell_by_type": {},
+            "buy_by_type": {},
+            "sell_type_ids": [],
+            "buy_type_ids": [],
+        },
+        "price_history_ui": {
+            "open": False,
+            "type_id": None,
+            "has_graph": False,
+            "data_point_count": 0,
+        },
+    }
+    if uicore is None:
+        return out
+
+    for w in _iter_visible_ui_windows(uicore):
+        try:
+            if _is_window_minimized(w):
+                continue
+        except Exception:
+            pass
+        wid_raw = getattr(w, "windowID", None) or getattr(w, "name", None)
+        if isinstance(wid_raw, tuple) and wid_raw:
+            wid_raw = wid_raw[0]
+        wid_s = _safe_str(wid_raw or "", 64)
+        wid_l = wid_s.lower()
+        cls_l = w.__class__.__name__.lower()
+        sr = getattr(w, "sr", None)
+
+        # 1. Multi-Sell dialog (`SellItems`)
+        if cls_l == "sellitems" or wid_l in ("sellitems", "sellitemswindow"):
+            dur_val = None
+            dur_combo = getattr(w, "durationCombo", None)
+            if dur_combo is not None and hasattr(dur_combo, "GetValue"):
+                try:
+                    dur_val = _coerce_optional_int(dur_combo.GetValue())
+                except Exception:
+                    dur_val = None
+            bf_node = getattr(w, "brokersFeeAmt", None) or (getattr(sr, "brokersFeeAmt", None) if sr is not None else None)
+            st_node = getattr(w, "salesTaxAmt", None) or (getattr(sr, "salesTaxAmt", None) if sr is not None else None)
+            scc_node = getattr(w, "sccSurchargeAmtLabel", None) or (getattr(sr, "sccSurchargeAmtLabel", None) if sr is not None else None)
+            tot_node = getattr(w, "totalAmt", None) or (getattr(sr, "totalAmt", None) if sr is not None else None)
+
+            bf_parsed = _parse_eve_isk_text(_read_widget_text_safe(bf_node)) if bf_node is not None else None
+            st_parsed = _parse_eve_isk_text(_read_widget_text_safe(st_node)) if st_node is not None else None
+            scc_parsed = _parse_eve_isk_text(_read_widget_text_safe(scc_node)) if (scc_node is not None and _is_visible(scc_node)) else None
+            tot_parsed = _parse_eve_isk_text(_read_widget_text_safe(tot_node)) if tot_node is not None else None
+
+            bf_isk = round(abs(bf_parsed), 2) if bf_parsed is not None else (0.0 if dur_val == 0 else None)
+            st_isk = round(abs(st_parsed), 2) if st_parsed is not None else None
+            scc_isk = round(abs(scc_parsed), 2) if scc_parsed is not None else 0.0
+
+            sell_items = []
+            raw_entries = list(getattr(w, "itemList", None) or [])
+            if not raw_entries:
+                iscr = getattr(w, "itemsScroll", None)
+                if iscr is not None:
+                    raw_entries = list(getattr(iscr, "children", None) or [])
+            for ent in raw_entries[:30]:
+                if ent is None or getattr(ent, "destroyed", False):
+                    continue
+                tid_e = _coerce_optional_int(getattr(ent, "typeID", None))
+                if tid_e is None:
+                    it_obj = getattr(ent, "item", None)
+                    tid_e = _coerce_optional_int(getattr(it_obj, "typeID", None)) if it_obj is not None else None
+                if tid_e is None:
+                    continue
+                qty_e = None
+                if callable(getattr(ent, "GetQty", None)):
+                    try:
+                        qty_e = _coerce_optional_int(ent.GetQty())
+                    except Exception:
+                        qty_e = None
+                if qty_e is None:
+                    qe_w = getattr(ent, "qtyEdit", None)
+                    if qe_w is not None and callable(getattr(qe_w, "GetValue", None)):
+                        try:
+                            qty_e = _coerce_optional_int(qe_w.GetValue())
+                        except Exception:
+                            qty_e = None
+                price_e = None
+                if callable(getattr(ent, "GetPrice", None)):
+                    try:
+                        price_e = _parse_eve_isk_text(ent.GetPrice())
+                    except Exception:
+                        price_e = None
+                if price_e is None:
+                    pe_w = getattr(ent, "priceEdit", None)
+                    if pe_w is not None and callable(getattr(pe_w, "GetValue", None)):
+                        try:
+                            price_e = _parse_eve_isk_text(pe_w.GetValue())
+                        except Exception:
+                            price_e = None
+                best_bid_e = None
+                bb_obj = getattr(ent, "bestBid", None)
+                if bb_obj is not None:
+                    best_bid_e = _parse_eve_isk_text(getattr(bb_obj, "price", bb_obj))
+                line_tot = None
+                if callable(getattr(ent, "GetTotalSum", None)):
+                    try:
+                        line_tot = _parse_eve_isk_text(ent.GetTotalSum())
+                    except Exception:
+                        line_tot = None
+                if line_tot is None and price_e is not None and qty_e is not None:
+                    line_tot = round(float(price_e) * int(qty_e), 2)
+                sell_items.append({
+                    "type_id": tid_e,
+                    "quantity": qty_e,
+                    "price": price_e,
+                    "best_bid": best_bid_e,
+                    "line_total_isk": line_tot,
+                })
+
+            gross_isk = None
+            if sell_items and all(it.get("line_total_isk") is not None for it in sell_items):
+                gross_isk = round(sum(float(it["line_total_isk"]) for it in sell_items), 2)
+            elif tot_parsed is not None:
+                gross_isk = round(
+                    float(tot_parsed)
+                    + float(bf_isk or 0.0)
+                    + float(st_isk or 0.0)
+                    + float(scc_isk or 0.0),
+                    2,
+                )
+
+            total_qty_sell = sum(int(it.get("quantity") or 0) for it in sell_items) if sell_items else 0
+            first_price_sell = sell_items[0].get("price") if sell_items else None
+            out["sell_dialog"] = {
+                "open": True,
+                "window_id": wid_s or "SellItems",
+                "duration": dur_val,
+                "broker_fee_isk": bf_isk,
+                "sales_tax_isk": st_isk,
+                "scc_surcharge_isk": scc_isk,
+                "total_isk": tot_parsed,
+                "gross_isk": gross_isk,
+                "total_quantity": total_qty_sell,
+                "first_price": first_price_sell,
+                "item_count": len(sell_items),
+                "items": sell_items,
+            }
+            continue
+
+        # 2. Modify Order dialog (`marketmodifyaction` / `MarketActionWindow`)
+        cur_ord = getattr(w, "currentOrder", None) or (getattr(sr, "currentOrder", None) if sr is not None else None)
+        if wid_l == "marketmodifyaction" or (cls_l == "marketactionwindow" and cur_ord is not None):
+            fee_node = (getattr(sr, "fee", None) if sr is not None else None) or getattr(w, "fee", None)
+            scc_node = (getattr(sr, "sccSurcharge", None) if sr is not None else None) or getattr(w, "sccSurcharge", None)
+            tot_node = (
+                (getattr(sr, "totalModifyOrder", None) if sr is not None else None)
+                or (getattr(sr, "totalModifyOrderLabel", None) if sr is not None else None)
+                or getattr(w, "totalModifyOrder", None)
+            )
+            price_edit = (getattr(sr, "price", None) if sr is not None else None) or getattr(w, "price", None)
+            new_p = None
+            if price_edit is not None and callable(getattr(price_edit, "GetValue", None)):
+                try:
+                    new_p = _parse_eve_isk_text(price_edit.GetValue())
+                except Exception:
+                    new_p = None
+            fee_p = _parse_eve_isk_text(_read_widget_text_safe(fee_node)) if fee_node is not None else None
+            scc_p = _parse_eve_isk_text(_read_widget_text_safe(scc_node)) if (scc_node is not None and _is_visible(scc_node)) else None
+            tot_p = _parse_eve_isk_text(_read_widget_text_safe(tot_node)) if tot_node is not None else None
+            out["modify_dialog"] = {
+                "open": True,
+                "window_id": wid_s or "marketmodifyaction",
+                "order_id": _coerce_optional_int(getattr(cur_ord, "orderID", None)) if cur_ord is not None else None,
+                "type_id": _coerce_optional_int(getattr(cur_ord, "typeID", None)) if cur_ord is not None else None,
+                "old_price": _parse_eve_isk_text(getattr(cur_ord, "price", None)) if cur_ord is not None else None,
+                "new_price": new_p,
+                "vol_remaining": _coerce_optional_int(getattr(cur_ord, "volRemaining", None)) if cur_ord is not None else None,
+                "relist_fee_isk": round(abs(fee_p), 2) if fee_p is not None else None,
+                "scc_surcharge_isk": round(abs(scc_p), 2) if scc_p is not None else 0.0,
+                "total_modify_isk": round(abs(tot_p), 2) if tot_p is not None else None,
+            }
+            continue
+
+        # 3. MultiBuy dialog (`MultiBuy`)
+        if cls_l == "multibuy" or wid_l in ("multibuy", "multibuywnd"):
+            mb_items = []
+            raw_mb = list(getattr(w, "itemList", None) or [])
+            if not raw_mb:
+                by_tid = getattr(w, "entriesInScrollByTypeID", None)
+                if isinstance(by_tid, dict):
+                    raw_mb = list(by_tid.values())
+            for ent in raw_mb[:50]:
+                if ent is None or getattr(ent, "destroyed", False):
+                    continue
+                tid_m = _coerce_optional_int(getattr(ent, "typeID", None))
+                if tid_m is None:
+                    continue
+                qty_m = None
+                for qattr in ("GetTotalQty", "GetQty"):
+                    qfn = getattr(ent, qattr, None)
+                    if callable(qfn):
+                        try:
+                            qty_m = _coerce_optional_int(qfn())
+                            if qty_m is not None:
+                                break
+                        except Exception:
+                            pass
+                if qty_m is None:
+                    qty_m = _coerce_optional_int(getattr(ent, "qty", None))
+                price_m = None
+                if callable(getattr(ent, "GetPrice", None)):
+                    try:
+                        price_m = _parse_eve_isk_text(ent.GetPrice())
+                    except Exception:
+                        price_m = None
+                line_m = None
+                if callable(getattr(ent, "GetTotalSum", None)):
+                    try:
+                        line_m = _parse_eve_isk_text(ent.GetTotalSum())
+                    except Exception:
+                        line_m = None
+                if line_m is None and price_m is not None and qty_m is not None:
+                    line_m = round(float(price_m) * int(qty_m), 2)
+                mb_items.append({
+                    "type_id": tid_m,
+                    "quantity": qty_m,
+                    "price": price_m,
+                    "line_total_isk": line_m,
+                })
+            tot_mb_node = getattr(w, "totalAmt", None)
+            tot_mb = _parse_eve_isk_text(_read_widget_text_safe(tot_mb_node)) if tot_mb_node is not None else None
+            if tot_mb is None and callable(getattr(w, "GetSum", None)):
+                try:
+                    tot_mb = _parse_eve_isk_text(w.GetSum())
+                except Exception:
+                    tot_mb = None
+            out["multibuy_dialog"] = {
+                "open": True,
+                "window_id": wid_s or "MultiBuy",
+                "item_count": len(mb_items),
+                "type_ids": sorted(list(set(it["type_id"] for it in mb_items if it.get("type_id") is not None))),
+                "total_isk": round(abs(tot_mb), 2) if tot_mb is not None else None,
+                "items": mb_items,
+            }
+            continue
+
+        # 4. My Orders window (`MarketOrdersWnd` / `PersonalMarketOrders` / `MarketOrders`)
+        if cls_l in ("marketorderswnd", "personalmarketorders", "marketorders") or wid_l in ("marketorders", "personalmarketorders"):
+            sell_rows = []
+            buy_rows = []
+            q_mo = [(w, 0)]
+            seen_mo = set()
+            vis_mo = 0
+            while q_mo and vis_mo < 400:
+                nd, dp = q_mo.pop(0)
+                if nd is None or id(nd) in seen_mo or getattr(nd, "destroyed", False):
+                    continue
+                seen_mo.add(id(nd))
+                if nd is not w and not _is_visible(nd):
+                    continue
+                vis_mo += 1
+                nd_name = _safe_str(getattr(nd, "name", "") or "", 64).lower()
+                if hasattr(nd, "GetNodes") and nd_name in ("sellscroll", "buyscroll", "orderssellscroll", "ordersbuyscroll"):
+                    try:
+                        nodes = list(nd.GetNodes() or [])[:100]
+                    except Exception:
+                        nodes = []
+                    target_list = sell_rows if "sell" in nd_name else buy_rows
+                    for onode in nodes:
+                        ord_obj = getattr(onode, "order", None)
+                        if ord_obj is None:
+                            continue
+                        oid = _coerce_optional_int(getattr(ord_obj, "orderID", None))
+                        tid_o = _coerce_optional_int(getattr(ord_obj, "typeID", None))
+                        pr_o = _parse_eve_isk_text(getattr(ord_obj, "price", None))
+                        vr_o = _coerce_optional_int(getattr(ord_obj, "volRemaining", None))
+                        ve_o = _coerce_optional_int(getattr(ord_obj, "volEntered", None))
+                        st_o = _coerce_optional_int(getattr(ord_obj, "stationID", None))
+                        es_o = _parse_eve_isk_text(getattr(ord_obj, "escrow", None))
+                        target_list.append({
+                            "order_id": oid,
+                            "type_id": tid_o,
+                            "price": pr_o,
+                            "vol_remaining": vr_o,
+                            "vol_entered": ve_o,
+                            "station_id": st_o,
+                            "escrow": es_o,
+                            "is_bid": bool(getattr(ord_obj, "bid", False)),
+                        })
+                    continue
+                if dp < 12:
+                    for ch in list(getattr(nd, "children", []) or [])[:40]:
+                        if id(ch) not in seen_mo:
+                            q_mo.append((ch, dp + 1))
+
+            def _index_orders_by_type(rows):
+                by_t = {}
+                for r in rows:
+                    tid_r = r.get("type_id")
+                    if tid_r is None:
+                        continue
+                    tk = str(int(tid_r))
+                    if tk not in by_t:
+                        by_t[tk] = {
+                            "count": 0,
+                            "price": r.get("price"),
+                            "vol_remaining": 0,
+                            "order_id": r.get("order_id"),
+                        }
+                    by_t[tk]["count"] += 1
+                    by_t[tk]["vol_remaining"] += int(r.get("vol_remaining") or 0)
+                return by_t
+
+            sell_by_type = _index_orders_by_type(sell_rows)
+            buy_by_type = _index_orders_by_type(buy_rows)
+            out["my_orders_ui"] = {
+                "open": True,
+                "sell_count": len(sell_rows),
+                "buy_count": len(buy_rows),
+                "total_count": len(sell_rows) + len(buy_rows),
+                "sell_orders": sell_rows[:30],
+                "buy_orders": buy_rows[:30],
+                "sell_by_type": sell_by_type,
+                "buy_by_type": buy_by_type,
+                "sell_type_ids": sorted([int(k) for k in sell_by_type.keys() if k.isdigit()]),
+                "buy_type_ids": sorted([int(k) for k in buy_by_type.keys() if k.isdigit()]),
+            }
+            continue
+
+        # 5. Regional Market window (`RegionalMarket` / `MarketBase` -> `PriceHistory`)
+        if cls_l in ("regionalmarket", "marketbase") or wid_l in ("market", "regionalmarket"):
+            ph_open = False
+            ph_has_graph = False
+            ph_points = 0
+            ph_tid = _coerce_optional_int(getattr(w, "detailTypeID", None) or getattr(w, "typeID", None))
+            mkt_inner = getattr(w, "market", None)
+            if ph_tid is None and mkt_inner is not None:
+                m_sr = getattr(mkt_inner, "sr", None)
+                ph_tid = _coerce_optional_int(
+                    getattr(m_sr, "detailTypeID", None) if m_sr is not None else None
+                )
+            q_mk = [(w, 0)]
+            seen_mk = set()
+            vis_mk = 0
+            while q_mk and vis_mk < 450:
+                nd, dp = q_mk.pop(0)
+                if nd is None or id(nd) in seen_mk or getattr(nd, "destroyed", False):
+                    continue
+                seen_mk.add(id(nd))
+                if nd is not w and not _is_visible(nd):
+                    continue
+                vis_mk += 1
+                nd_cls = nd.__class__.__name__.lower()
+                nd_name = _safe_str(getattr(nd, "name", "") or "", 64).lower()
+                if ph_tid is None:
+                    cand_tid = _coerce_optional_int(getattr(nd, "typeID", None) or getattr(nd, "detailTypeID", None))
+                    if cand_tid is not None and cand_tid > 0:
+                        ph_tid = cand_tid
+                if nd_cls in ("pricehistory", "pricehistoryparent") or nd_name in ("pricehistory", "pricehistoryparent"):
+                    ph_open = True
+                    cur_g = getattr(nd, "currentGraph", None)
+                    if cur_g is not None and not getattr(cur_g, "destroyed", False) and _is_visible(cur_g):
+                        ph_has_graph = True
+                    hdata = getattr(nd, "historyData", None) or getattr(nd, "data", None)
+                    if isinstance(hdata, (list, tuple)):
+                        ph_points = max(ph_points, len(hdata))
+                if nd_cls == "marketgraph" or "marketgraph" in nd_cls:
+                    ph_open = True
+                    ph_has_graph = True
+                    gdata = getattr(nd, "data", None) or getattr(nd, "historyData", None)
+                    if isinstance(gdata, (list, tuple)):
+                        ph_points = max(ph_points, len(gdata))
+                if nd_name == "pricehistoryscroll" and hasattr(nd, "GetNodes"):
+                    ph_open = True
+                    ph_has_graph = True
+                    try:
+                        ph_points = max(ph_points, len(list(nd.GetNodes() or [])))
+                    except Exception:
+                        pass
+                if dp < 14:
+                    for ch in list(getattr(nd, "children", []) or [])[:50]:
+                        if id(ch) not in seen_mk:
+                            q_mk.append((ch, dp + 1))
+
+            out["price_history_ui"] = {
+                "open": bool(ph_open),
+                "type_id": ph_tid,
+                "has_graph": bool(ph_has_graph),
+                "data_point_count": int(ph_points),
+            }
+
+    return out
+
+
+def _inspect_wallet_ui_state(uicore):
+    """Read visible Market Transactions and Wallet Journal rows rendered inside WalletWindow."""
+    res = {
+        "ui_open": False,
+        "ui_market_transactions_count": 0,
+        "ui_market_transaction_type_ids": [],
+        "ui_market_transactions": [],
+        "ui_journal_count": 0,
+        "ui_journal_entry_types": [],
+        "ui_journal_has_sales_tax": False,
+        "ui_journal_has_broker_fee": False,
+    }
+    if uicore is None:
+        return res
+
+    wallet_win = None
+    for w in _iter_visible_ui_windows(uicore):
+        try:
+            if _is_window_minimized(w):
+                continue
+        except Exception:
+            pass
+        wid_raw = getattr(w, "windowID", None) or getattr(w, "name", None)
+        if isinstance(wid_raw, tuple) and wid_raw:
+            wid_raw = wid_raw[0]
+        tok = (_safe_str(wid_raw or "", 64) + " " + w.__class__.__name__).lower()
+        if "walletwindow" in tok or wid_raw == "wallet":
+            wallet_win = w
+            break
+    if wallet_win is None:
+        return res
+
+    res["ui_open"] = True
+    mkt_txs = []
+    mkt_tids = set()
+    jrn_count = 0
+    jrn_types = set()
+    has_tax = False
+    has_broker = False
+
+    queue = [(wallet_win, 0, "")]
+    seen = set()
+    visited = 0
+    while queue and visited < 500:
+        node, depth, panel_kind = queue.pop(0)
+        if node is None or id(node) in seen or getattr(node, "destroyed", False):
+            continue
+        seen.add(id(node))
+        if node is not wallet_win and not _is_visible(node):
+            continue
+        visited += 1
+        cls_l = node.__class__.__name__.lower()
+        cur_kind = panel_kind
+        if "markettransactionspanel" in cls_l:
+            cur_kind = "market_tx"
+        elif "transactionspanel" in cls_l and "market" not in cls_l:
+            cur_kind = "journal"
+
+        if hasattr(node, "GetNodes"):
+            try:
+                nodes = list(node.GetNodes() or [])[:100]
+            except Exception:
+                nodes = []
+            for row in nodes:
+                if row is None:
+                    continue
+                rname = _safe_str(getattr(row, "name", "") or "", 64).lower()
+                rec = getattr(row, "rec", None)
+                rdata = getattr(row, "data", None)
+                lbl_txt = _strip_tags(_safe_str(getattr(row, "label", "") or "", 200)).lower()
+
+                is_mkt_row = (
+                    cur_kind == "market_tx"
+                    or rname.startswith("markettransaction_")
+                    or (rec is not None and getattr(rec, "typeID", None) is not None and getattr(rec, "transactionID", None) is not None)
+                )
+                is_jrn_row = (
+                    not is_mkt_row
+                    and (
+                        cur_kind == "journal"
+                        or rname.startswith("transaction_")
+                        or (rec is not None and getattr(rec, "entryTypeID", None) is not None)
+                        or (rdata is not None and getattr(rdata, "entryTypeID", None) is not None)
+                    )
+                )
+                if is_mkt_row:
+                    src = rec if rec is not None else (rdata if rdata is not None else row)
+                    tid_t = _coerce_optional_int(getattr(src, "typeID", None) or getattr(row, "typeID", None))
+                    qty_t = _coerce_optional_int(getattr(src, "quantity", None) or getattr(row, "quantity", None))
+                    pr_t = _parse_eve_isk_text(getattr(src, "price", None) or getattr(row, "price", None))
+                    tx_id = _coerce_optional_int(getattr(src, "transactionID", None) or getattr(row, "transactionID", None))
+                    is_buy_t = getattr(rdata, "isBuyTransaction", None) if rdata is not None else None
+                    if is_buy_t is None:
+                        is_buy_t = getattr(src, "isBuy", None)
+                    if tid_t is not None and tid_t > 0:
+                        mkt_tids.add(tid_t)
+                    if len(mkt_txs) < 25:
+                        mkt_txs.append({
+                            "type_id": tid_t,
+                            "quantity": qty_t,
+                            "price": pr_t,
+                            "is_buy": bool(is_buy_t) if is_buy_t is not None else None,
+                            "transaction_id": tx_id,
+                        })
+                elif is_jrn_row:
+                    jrn_count += 1
+                    et_id = _coerce_optional_int(
+                        (getattr(rec, "entryTypeID", None) if rec is not None else None)
+                        or (getattr(rdata, "entryTypeID", None) if rdata is not None else None)
+                        or getattr(row, "entryTypeID", None)
+                    )
+                    if et_id is not None:
+                        jrn_types.add(et_id)
+                    type_str = _strip_tags(_safe_str(getattr(rdata, "typeString", "") if rdata is not None else "", 80)).lower()
+                    desc_str = _strip_tags(_safe_str(getattr(rdata, "descriptionString", "") if rdata is not None else "", 160)).lower()
+                    hay = type_str + " " + desc_str + " " + lbl_txt
+                    # EVE journal refTypeID 54 = Transaction Tax, 46 = Brokers Fee.
+                    if et_id == 54 or "transaction tax" in hay or "sales tax" in hay:
+                        has_tax = True
+                    if et_id == 46 or "broker" in hay:
+                        has_broker = True
+
+        if depth < 14:
+            for ch in list(getattr(node, "children", []) or [])[:50]:
+                if id(ch) not in seen:
+                    queue.append((ch, depth + 1, cur_kind))
+
+    res["ui_market_transactions_count"] = len(mkt_txs)
+    res["ui_market_transaction_type_ids"] = sorted(list(mkt_tids))
+    res["ui_market_transactions"] = mkt_txs
+    res["ui_journal_count"] = int(jrn_count)
+    res["ui_journal_entry_types"] = sorted(list(jrn_types))
+    res["ui_journal_has_sales_tax"] = bool(has_tax)
+    res["ui_journal_has_broker_fee"] = bool(has_broker)
+    return res
+
+
 def _inspect_uicore_tree():
     uicore = _get_uicore()
     if uicore is None:
@@ -2779,6 +3683,13 @@ def _find_widget(target, layers_root, hint_x=None, hint_y=None):
     if uicore is None or not target:
         return None
     t_low = _to_utf8(target).lower()
+    t_head = ""
+    t_tail = ""
+    t_tail_segs = 0
+    if "/" in t_low and not t_low.startswith("/"):
+        t_head, t_tail = t_low.split("/", 1)
+        if t_head and t_tail:
+            t_tail_segs = t_tail.count("/") + 1
     best = [None, -1]
     fallback = [None, -1]
     cur_modal = None
@@ -2791,7 +3702,23 @@ def _find_widget(target, layers_root, hint_x=None, hint_y=None):
     except Exception:
         cur_modal = None
 
-    def _search(node, cur_path, depth):
+    def _node_scope_tokens(nd, nd_name_low):
+        toks = set()
+        if nd_name_low:
+            toks.add(nd_name_low)
+        cls_low = _safe_str(getattr(getattr(nd, "__class__", None), "__name__", ""), 64).lower()
+        if cls_low:
+            toks.add(cls_low)
+        wid_raw = getattr(nd, "windowID", None)
+        if isinstance(wid_raw, tuple) and wid_raw:
+            wid_raw = wid_raw[0]
+        if wid_raw is not None:
+            wid_low = _safe_str(wid_raw, 64).lower()
+            if wid_low:
+                toks.add(wid_low)
+        return toks
+
+    def _search(node, cur_path, depth, anc_scopes=()):
         if depth > 19 or not _is_pickable(node):
             return
         name = _safe_str(getattr(node, "name", ""), 64) or node.__class__.__name__
@@ -2801,8 +3728,17 @@ def _find_widget(target, layers_root, hint_x=None, hint_y=None):
         lbl = _extract_widget_label(node)
         l_low = lbl.lower() if lbl else ""
         base_score = 0
-        if p_low == t_low or ( "/" in t_low and p_low.endswith(t_low)):
+        if p_low == t_low or ("/" in t_low and p_low.endswith(t_low)):
             base_score = 100
+        elif t_head and t_tail and (p_low == t_tail or p_low.endswith("/" + t_tail)):
+            # Support window/container-qualified selectors like
+            # `marketOrders/sellParent/sellscroll/.../entry_0` even when intermediate
+            # CarbonUI layout containers sit between the window root and `sellParent`.
+            max_anc_depth = depth - t_tail_segs
+            for anc_d, anc_toks in anc_scopes:
+                if anc_d <= max_anc_depth and t_head in anc_toks:
+                    base_score = 100
+                    break
         elif n_low == t_low or p_low.endswith("/" + t_low):
             base_score = 90
         elif l_low and l_low == t_low:
@@ -2831,14 +3767,15 @@ def _find_widget(target, layers_root, hint_x=None, hint_y=None):
                     fallback[1] = score
         children = getattr(node, "children", None)
         if children:
+            next_anc_scopes = anc_scopes + ((depth, _node_scope_tokens(node, n_low)),)
             try:
                 for ch in list(children):
-                    _search(ch, path, depth + 1)
+                    _search(ch, path, depth + 1, next_anc_scopes)
             except Exception:
                 pass
 
     for lname, lobj in _iter_visible_layers(uicore):
-        _search(lobj, lname, 0)
+        _search(lobj, lname, 0, ())
         if best[0] is not None and best[1] >= 140:
             return best[0]
     if best[0] is not None:
@@ -3119,6 +4056,12 @@ def _write_editable_widget_text(edit_node, u_txt, reg=None, preserve_existing=Fa
         if hasattr(edit_node, "OnChange"):
             try:
                 edit_node.OnChange(u_txt)
+            except Exception:
+                pass
+        if edit_node.__class__.__name__ in ("SingleLineEditMarketPrice", "SingleLineEditInteger") and hasattr(edit_node, "OnFocusLost"):
+            # Market price/quantity fields recompute broker fees, relist fees, and totals on focus loss.
+            try:
+                edit_node.OnFocusLost()
             except Exception:
                 pass
         return True, None
@@ -8182,7 +9125,36 @@ def _get_state_snapshot(sm):
                 inventory_state["quick_filter"] = _win["quick_filter"]
             if _win.get("active_filters") and not inventory_state.get("active_filters"):
                 inventory_state["active_filters"] = list(_win["active_filters"])
-    desktop = getattr(_get_uicore(), "desktop", None)
+    _uicore_obj = _get_uicore()
+    try:
+        _hangar_ui = _inspect_hangar_ui_view(_uicore_obj)
+        inventory_state.update(_hangar_ui)
+    except Exception:
+        inventory_state.setdefault("hangar_view_open", False)
+        inventory_state.setdefault("hangar_view_window_id", None)
+        inventory_state.setdefault("hangar_view_item_count", 0)
+        inventory_state.setdefault("hangar_view_quantities", {})
+        inventory_state.setdefault("hangar_view_type_ids", [])
+
+    try:
+        _mkt_ui = _inspect_market_ui_state(_uicore_obj, sm)
+        if isinstance(_mkt_ui, dict):
+            market_state.update(_mkt_ui)
+            if market_state.get("char_orders_count") is None:
+                _mo_ui = _mkt_ui.get("my_orders_ui")
+                if isinstance(_mo_ui, dict) and _mo_ui.get("open"):
+                    market_state["char_orders_count"] = int(_mo_ui.get("total_count", 0) or 0)
+    except Exception:
+        pass
+
+    try:
+        _wal_ui = _inspect_wallet_ui_state(_uicore_obj)
+        if isinstance(_wal_ui, dict):
+            wallet_state.update(_wal_ui)
+    except Exception:
+        pass
+
+    desktop = getattr(_uicore_obj, "desktop", None)
     desktop_info = {
         "width": int(getattr(desktop, "width", 1280) or 1280),
         "height": int(getattr(desktop, "height", 800) or 800),
@@ -9200,8 +10172,10 @@ _WINDOW_TARGET_ALIASES = {
     "shiphangar": ("shiphangar", "inventory", "stationships"),
     "itemhangar": ("itemhangar", "inventory", "stationitems"),
     "market": ("market", "regionalmarket"),
-    "marketorders": ("marketorders", "personalmarketorders"),
+    "marketorders": ("marketorders", "marketorderswnd", "personalmarketorders"),
     "multibuy": ("multibuy", "multibuywnd"),
+    "sellitems": ("sellitems", "sellitemswindow"),
+    "marketmodifyaction": ("marketmodifyaction", "marketactionwindow"),
     "charsheet": ("charsheet", "charactersheet"),
     "charactersheet": ("charsheet", "charactersheet"),
     "character": ("charsheet", "charactersheet"),
@@ -12135,6 +13109,37 @@ def _execute_action(sm, action):
                 else:
                     result["ok"] = False
                     result["error"] = "no editable input widget found for target=%r" % (raw_target,)
+
+            elif atype == "set_clipboard":
+                raw_clip = action.get("text")
+                if raw_clip in (None, ""):
+                    raw_clip = action.get("command")
+                if raw_clip is None or not isinstance(raw_clip, _TEXT_TYPES):
+                    result["ok"] = False
+                    result["error"] = "set_clipboard requires non-empty string 'text'"
+                    return
+                u_clip = _to_unicode(raw_clip)
+                if not u_clip.strip():
+                    result["ok"] = False
+                    result["error"] = "set_clipboard requires non-empty string 'text'"
+                    return
+                clip_set = False
+                try:
+                    import blue as _blue_clip
+                    pyos_mod = getattr(_blue_clip, "pyos", None)
+                    set_fn = getattr(pyos_mod, "SetClipboardData", None) if pyos_mod is not None else None
+                    if callable(set_fn):
+                        set_fn(u_clip)
+                        clip_set = True
+                except Exception as clip_exc:
+                    result["ok"] = False
+                    result["error"] = "set_clipboard failed: %r" % (clip_exc,)
+                    return
+                if not clip_set:
+                    result["ok"] = False
+                    result["error"] = "blue.pyos.SetClipboardData unavailable"
+                    return
+                result["clipboard_chars"] = len(u_clip)
 
             elif atype == "run_slash":
                 scmd = _to_utf8(
