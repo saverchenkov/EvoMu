@@ -89,23 +89,64 @@ def _load_helpers_and_hook():
 class OverviewTab:
     """Fake V24 OverviewTab widget matching live clickable_widgets layout."""
 
-    def __init__(self, name: str, label: str, on_select=None):
+    def __init__(self, name: str, label: str, on_select=None, *, state=0, disabled=False, is_disabled=False, track_selected=False, initial_selected=False, flip_selected_on_click=True):
         self.name = name
         self.label = label
         self.display = True
         self.destroyed = False
         self.enabled = True
+        self.state = state
+        self.disabled = disabled
+        self.isDisabled = is_disabled
         self.children = []
         self._on_select = on_select
         self.click_count = 0
+        self._track_selected = track_selected
+        self._flip_selected_on_click = flip_selected_on_click
+        if track_selected:
+            self.isSelected = bool(initial_selected)
+
+    def IsSelected(self):
+        if self._track_selected:
+            return bool(self.isSelected)
+        return True
 
     def HasEventHandler(self, evt: str) -> bool:
         return evt in ("OnClick", "OnMouseDown")
 
     def OnClick(self, *_args):
         self.click_count += 1
+        if self._track_selected and self._flip_selected_on_click:
+            self.isSelected = True
         if self._on_select is not None:
             self._on_select(self)
+
+
+class OverviewTabContainer:
+    def __init__(self, children, name="OverviewTabContainer", state=3):
+        self.name = name
+        self.display = True
+        self.destroyed = False
+        self.state = state
+        self.children = list(children)
+
+
+class OverviewTabBar:
+    def __init__(self, children, name="OverviewTabBar", state=3):
+        self.name = name
+        self.display = True
+        self.destroyed = False
+        self.state = state
+        self.children = list(children)
+
+
+class OverviewTabLabel:
+    def __init__(self, text="General", name="OverviewTabLabel"):
+        self.name = name
+        self.text = text
+        self.display = True
+        self.destroyed = False
+        self.children = []
 
 
 class OverviewTabGroup:
@@ -113,17 +154,19 @@ class OverviewTabGroup:
         self.name = "OverviewTabGroup"
         self.display = True
         self.destroyed = False
+        self.state = 3
         self.children = list(tabs)
 
 
 class OverviewWindow:
-    def __init__(self, tabs, caption="Overview (Mining: Mining)"):
-        self.windowID = "overview"
-        self.name = "overview"
+    def __init__(self, tabs, caption="Overview (Mining: Mining)", window_id="overview", children_override=None):
+        self.windowID = window_id
+        self.name = window_id
         self.caption = caption
         self.display = True
         self.destroyed = False
-        self.children = [OverviewTabGroup(tabs)]
+        self.state = 3
+        self.children = list(children_override) if children_override is not None else [OverviewTabGroup(tabs)]
 
 
 class InventoryPrimary:
@@ -272,6 +315,58 @@ class TestPreCharSelectStateCollectorGuard(unittest.TestCase):
         self.assertEqual(bm_calls, [])
         self.assertIn("session.charid", str(res2.get("error") or ""))
 
+    def test_save_location_fails_closed_without_charid_and_skips_bookmark_svc(self):
+        _, hook = _load_helpers_and_hook()
+        svc_lookups = []
+        bm_calls = []
+        bm_svc = types.SimpleNamespace(
+            bookmarkMap=None,
+            GetBookmarks=lambda: bm_calls.append("GetBookmarks") or {},
+            BookmarkLocation=lambda *a: bm_calls.append(("BookmarkLocation", a)),
+        )
+
+        def _get_svc(name):
+            svc_lookups.append(name)
+            return {"bookmarkSvc": bm_svc}.get(name)
+
+        fake_sm = types.SimpleNamespace(services={"bookmarkSvc": bm_svc}, GetService=_get_svc)
+        sess_charsel = types.SimpleNamespace(userid=1, charid=None, stationid=None, solarsystemid=None)
+        snap = {"open_windows": [], "modals": [], "ui": {}, "space": {}, "skills_state": {}, "wallet_state": {}, "active_view": "charsel"}
+
+        # Case 1: Normal charsel block
+        with mock.patch.dict(sys.modules, {"uthread": None}), \
+             mock.patch.dict(builtins.__dict__, {"session": sess_charsel, "sm": fake_sm}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_charsel, sm=fake_sm)), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_get_uicore", return_value=None), \
+             mock.patch.object(hook, "_wait_session_settled"), \
+             mock.patch.object(hook, "_get_state_snapshot", return_value=snap), \
+             mock.patch.object(hook, "_settle_after_action", return_value=0):
+            res1 = hook._execute_action(fake_sm, {"type": "save_location", "target": "Spot"})
+        self.assertFalse(res1.get("ok"))
+        self.assertEqual(bm_calls, [])
+        self.assertEqual(svc_lookups, [])
+
+        # Case 2: Direct save_location guard with _world_action_block_error cleared
+        with mock.patch.dict(sys.modules, {"uthread": None}), \
+             mock.patch.dict(builtins.__dict__, {"session": sess_charsel, "sm": fake_sm}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_charsel, sm=fake_sm)), \
+             mock.patch.object(hook.H, "_sleep_ms", create=True), \
+             mock.patch.object(hook, "_world_action_block_error", return_value=""), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_get_uicore", return_value=None), \
+             mock.patch.object(hook, "_wait_session_settled"), \
+             mock.patch.object(hook, "_get_state_snapshot", return_value=snap), \
+             mock.patch.object(hook, "_settle_after_action", return_value=0):
+            res2 = hook._execute_action(fake_sm, {"type": "save_location", "target": "Spot"})
+        self.assertFalse(res2.get("ok"))
+        self.assertIn("session.charid", str(res2.get("error") or ""))
+        self.assertEqual(bm_calls, [])
+        self.assertEqual(svc_lookups, [])
+
 
 class TestOverviewTabSwitchingAndUndockNavigate(unittest.TestCase):
     """Fix 2: Overview tab switching away from Mining + undock_navigate.json schema validation."""
@@ -400,6 +495,179 @@ class TestOverviewTabSwitchingAndUndockNavigate(unittest.TestCase):
         self.assertTrue(cat_res["ok"], cat_res["errors"])
         self.assertEqual(cat_res["scenario_count"], 6)
         self.assertEqual(cat_res["total_steps"], 359)
+
+    def test_select_overview_tab_rejects_non_click_outcomes_and_retries_tooltip_once(self):
+        _, hook = _load_helpers_and_hook()
+        gen_tab = OverviewTab("OverviewTab_DefaultPreset_639452", "General", track_selected=True, initial_selected=True)
+        ov_win = OverviewWindow([gen_tab], caption="Overview (Mining: Mining)")
+        fake_uc = types.SimpleNamespace(
+            registry=types.SimpleNamespace(GetWindows=lambda: [ov_win]),
+            layer=types.SimpleNamespace(main=types.SimpleNamespace(children=[])),
+            uilib=None,
+        )
+
+        # Every non-activating click result must fail closed
+        for bad_click in (
+            "noop",
+            "disabled_widget(OverviewTab_DefaultPreset_639452)",
+            "disabled_selected_item_button(OverviewTab_DefaultPreset_639452)",
+            "RaiseWindow(overview)",
+        ):
+            with mock.patch.object(hook, "_invoke_widget_click", return_value=bad_click) as clk_m, \
+                 mock.patch.object(hook.H, "_sleep_ms", create=True):
+                res = hook._select_overview_tab(fake_uc, "General")
+            self.assertFalse(res.get("ok"), f"Expected fail-closed for {bad_click!r}, got {res!r}")
+            self.assertIn("OverviewTab click rejected", str(res.get("error") or ""))
+            self.assertEqual(clk_m.call_count, 1)
+
+        # CloseTooltipPanel(...) retries once; if retry STILL closes tooltip, fail closed
+        with mock.patch.object(
+            hook,
+            "_invoke_widget_click",
+            side_effect=[
+                "CloseTooltipPanel(OverviewTab_DefaultPreset_639452)",
+                "CloseTooltipPanel(OverviewTab_DefaultPreset_639452)",
+            ],
+        ) as clk_tt_fail, mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_tt_fail = hook._select_overview_tab(fake_uc, "General")
+        self.assertFalse(res_tt_fail.get("ok"), res_tt_fail)
+        self.assertEqual(clk_tt_fail.call_count, 2)
+        self.assertIn("CloseTooltipPanel(", str(res_tt_fail.get("error") or ""))
+
+        # CloseTooltipPanel(...) retries once and succeeds when retry activates the tab
+        with mock.patch.object(
+            hook,
+            "_invoke_widget_click",
+            side_effect=[
+                "CloseTooltipPanel(OverviewTab_DefaultPreset_639452)",
+                "OnClick(OverviewTab_DefaultPreset_639452)",
+            ],
+        ) as clk_tt_ok, mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_tt_ok = hook._select_overview_tab(fake_uc, "General")
+        self.assertTrue(res_tt_ok.get("ok"), res_tt_ok)
+        self.assertEqual(clk_tt_ok.call_count, 2)
+        self.assertEqual(res_tt_ok.get("selected_overview_tab"), "General")
+
+    def test_collect_overview_tab_widgets_descends_wrappers_and_skips_non_pickable(self):
+        _, hook = _load_helpers_and_hook()
+        disabled_general = OverviewTab("OverviewTab_DefaultPreset_639452", "General", state=1)
+        is_disabled_targets = OverviewTab("OverviewTab_DefaultPreset_639437", "Targets", is_disabled=True)
+        disabled_flag_mining = OverviewTab("OverviewTab_DefaultPreset_639442", "Mining", disabled=True)
+        pickable_warpto = OverviewTab("OverviewTab_DefaultPreset_639448", "WarpTo", state=0)
+        pickable_all = OverviewTab("OverviewTab_DefaultPreset_639443", "All", state=0)
+        decoy_label = OverviewTabLabel("General", name="OverviewTabLabel")
+
+        nested_tree = [
+            OverviewTabContainer(
+                [
+                    OverviewTabBar(
+                        [
+                            decoy_label,
+                            disabled_general,
+                            is_disabled_targets,
+                            disabled_flag_mining,
+                            pickable_warpto,
+                            pickable_all,
+                        ],
+                        name="OverviewTabBar",
+                        state=3,
+                    )
+                ],
+                name="OverviewTabContainer",
+                state=3,
+            )
+        ]
+        ov_win = OverviewWindow([], caption="Overview (Mining: Mining)", children_override=nested_tree)
+        collected = hook._collect_overview_tab_widgets(ov_win)
+        self.assertEqual(collected, [pickable_warpto, pickable_all])
+
+        # With General disabled (non-pickable), ordered fallback selects pickable WarpTo
+        fake_uc = types.SimpleNamespace(
+            registry=types.SimpleNamespace(GetWindows=lambda: [ov_win]),
+            layer=types.SimpleNamespace(main=types.SimpleNamespace(children=[])),
+            uilib=None,
+        )
+        with mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res = hook._select_overview_tab(fake_uc, "General", fallback_targets=["WarpTo", "All"])
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res.get("selected_overview_tab"), "WarpTo")
+        self.assertEqual(pickable_warpto.click_count, 1)
+        self.assertEqual(disabled_general.click_count, 0)
+
+    def test_select_overview_tab_verifies_post_click_selection_state_and_non_ascii_labels(self):
+        _, hook = _load_helpers_and_hook()
+
+        # Tab exposes isSelected/IsSelected and remains False after click -> MUST fail closed
+        stuck_tab = OverviewTab(
+            "OverviewTab_DefaultPreset_639452",
+            "General",
+            track_selected=True,
+            initial_selected=False,
+            flip_selected_on_click=False,
+        )
+        ov_stuck = OverviewWindow([stuck_tab], caption="Overview (Mining: Mining)")
+        uc_stuck = types.SimpleNamespace(
+            registry=types.SimpleNamespace(GetWindows=lambda: [ov_stuck]),
+            layer=types.SimpleNamespace(main=types.SimpleNamespace(children=[])),
+            uilib=None,
+        )
+        with mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_stuck = hook._select_overview_tab(uc_stuck, "General")
+        self.assertFalse(res_stuck.get("ok"), res_stuck)
+        self.assertEqual(stuck_tab.click_count, 1)
+        self.assertIn("did not become selected", str(res_stuck.get("error") or ""))
+
+        # Tab exposes isSelected/IsSelected and flips to True on click + non-ASCII windowID and label
+        unicode_tab = OverviewTab(
+            "OverviewTab_Custom_Fr",
+            "G\u00e9n\u00e9ral",
+            track_selected=True,
+            initial_selected=False,
+            flip_selected_on_click=True,
+        )
+        ov_uni = OverviewWindow(
+            [unicode_tab],
+            caption="Overview (G\u00e9n\u00e9ral)",
+            window_id="overview_\u00fcbersicht",
+        )
+        uc_uni = types.SimpleNamespace(
+            registry=types.SimpleNamespace(GetWindows=lambda: [ov_uni]),
+            layer=types.SimpleNamespace(main=types.SimpleNamespace(children=[])),
+            uilib=None,
+        )
+        with mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_uni = hook._select_overview_tab(uc_uni, "g\u00e9n\u00e9ral")
+        self.assertTrue(res_uni.get("ok"), res_uni)
+        self.assertTrue(unicode_tab.IsSelected())
+        self.assertEqual(res_uni.get("selected_overview_tab"), "G\u00e9n\u00e9ral")
+
+        # Tab exposing only bool attribute `isSelected=False` (no IsSelected method) also fails closed
+        class _AttrOnlyTab:
+            name = "OverviewTab_DefaultPreset_639452"
+            label = "General"
+            display = True
+            destroyed = False
+            enabled = True
+            state = 0
+            children = []
+            isSelected = False
+
+            def HasEventHandler(self, evt):
+                return evt == "OnClick"
+
+            def OnClick(self, *_a):
+                pass
+
+        ov_attr = OverviewWindow([_AttrOnlyTab()], caption="Overview (Mining: Mining)")
+        uc_attr = types.SimpleNamespace(
+            registry=types.SimpleNamespace(GetWindows=lambda: [ov_attr]),
+            layer=types.SimpleNamespace(main=types.SimpleNamespace(children=[])),
+            uilib=None,
+        )
+        with mock.patch.object(hook.H, "_sleep_ms", create=True):
+            res_attr = hook._select_overview_tab(uc_attr, "General")
+        self.assertFalse(res_attr.get("ok"), res_attr)
+        self.assertIn("did not become selected", str(res_attr.get("error") or ""))
 
 
 class TestShipHoldCapabilityAndWindowSweep(unittest.TestCase):
@@ -685,6 +953,25 @@ class TestInClientPy27SyntaxCompatibility(unittest.TestCase):
                     if any(isinstance(sub, ast.Starred) for sub in ast.walk(tgt)):
                         forbidden.append(f"starred unpack assignment at line {node.lineno}")
         self.assertEqual(forbidden, [], f"Py3-only syntax in {path.name}: {forbidden[:10]}")
+
+        # Ensure Overview tab helpers never invoke raw str(...) (Py2.7 UnicodeEncodeError hazard)
+        raw_str_calls = []
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "_normalize_overview_tab_tok",
+                "_is_overview_tab_non_leaf_node",
+                "_overview_tab_click_rejection",
+                "_collect_overview_tab_widgets",
+                "_select_overview_tab",
+            ):
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id == "str"
+                    ):
+                        raw_str_calls.append(f"{node.name}:{sub.lineno}")
+        self.assertEqual(raw_str_calls, [], f"Raw str() calls in Overview tab helpers: {raw_str_calls}")
 
 
 if __name__ == "__main__":

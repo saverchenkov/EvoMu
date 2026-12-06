@@ -10603,12 +10603,96 @@ _WORLD_SESSION_ACTION_TYPES = frozenset(
 )
 
 
+_OVERVIEW_TAB_NON_LEAF_CLASS_TOKENS = (
+    "TabGroup",
+    "Container",
+    "Group",
+    "Bar",
+    "Label",
+    "Panel",
+    "Holder",
+    "List",
+    "Wrapper",
+    "Scroll",
+)
+_OVERVIEW_TAB_NON_LEAF_EXACT_CLASSES = (
+    "Transform",
+    "Sprite",
+    "Fill",
+    "Frame",
+)
+_OVERVIEW_TAB_NON_LEAF_NAME_SUFFIXES = (
+    "tabgroup",
+    "container",
+    "group",
+    "bar",
+    "label",
+    "panel",
+    "holder",
+    "list",
+    "wrapper",
+    "cont",
+)
+
+
 def _normalize_overview_tab_tok(val):
-    return _strip_tags(_safe_str(val or "", 64)).strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+    cleaned = _strip_tags(_safe_str(val or "", 64))
+    u = _to_unicode(cleaned).strip().lower()
+    u = u.replace(u"_", u"").replace(u"-", u"").replace(u" ", u"")
+    return _to_utf8(u)
+
+
+def _is_overview_tab_non_leaf_node(cls_name, w_name):
+    if not cls_name:
+        return True
+    if cls_name in _OVERVIEW_TAB_NON_LEAF_EXACT_CLASSES or cls_name.endswith("Cont"):
+        return True
+    for tok in _OVERVIEW_TAB_NON_LEAF_CLASS_TOKENS:
+        if tok in cls_name:
+            return True
+    if "Tab" not in cls_name:
+        w_low = _to_utf8(_to_unicode(w_name or "").strip().lower())
+        if w_low and w_low.endswith(_OVERVIEW_TAB_NON_LEAF_NAME_SUFFIXES):
+            return True
+    return False
+
+
+def _overview_tab_click_rejection(click_res):
+    err = _click_rejection_error(click_res)
+    if err:
+        return err
+    s = _safe_str(click_res or "", 160).strip()
+    if (
+        not s
+        or s == "noop"
+        or s.startswith((
+            "disabled_widget(",
+            "disabled_selected_item_button(",
+            "RaiseWindow(",
+            "CloseTooltipPanel(",
+        ))
+    ):
+        return "OverviewTab click rejected (%s)" % (s or "empty",)
+    return ""
+
+
+def _read_overview_tab_selected_state(tab_w):
+    """Return True/False if tab_w exposes IsSelected/isSelected, or None when absent."""
+    fn = getattr(tab_w, "IsSelected", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            pass
+    for attr_n in ("isSelected", "_isSelected"):
+        val = getattr(tab_w, attr_n, None)
+        if isinstance(val, bool):
+            return val
+    return None
 
 
 def _collect_overview_tab_widgets(ov_w):
-    """Collect visible OverviewTab widgets inside an OverviewWindow in display order."""
+    """Collect pickable OverviewTab leaf widgets inside an OverviewWindow in display order."""
     tabs = []
     seen = set()
 
@@ -10620,19 +10704,21 @@ def _collect_overview_tab_widgets(ov_w):
         seen.add(id(node))
         cls_name = node.__class__.__name__
         w_name = _safe_str(getattr(node, "name", ""), 64)
-        is_group = ("OverviewTabGroup" in cls_name) or ("TabGroup" in cls_name and "overview" in w_name.lower())
-        is_tab = (
-            ("OverviewTab" in cls_name and "TabGroup" not in cls_name)
-            or (w_name.startswith("OverviewTab") and "TabGroup" not in cls_name)
-            or (
-                inside_tab_group
-                and "Tab" in cls_name
-                and "TabGroup" not in cls_name
-                and not cls_name.endswith("Container")
-            )
+        w_low = _to_utf8(_to_unicode(w_name).lower())
+        is_group = (
+            ("OverviewTabGroup" in cls_name)
+            or ("TabGroup" in cls_name and "overview" in w_low)
+            or ("OverviewTab" in cls_name and _is_overview_tab_non_leaf_node(cls_name, w_name))
+        )
+        is_non_leaf = _is_overview_tab_non_leaf_node(cls_name, w_name)
+        is_tab = (not is_non_leaf) and (
+            ("OverviewTab" in cls_name)
+            or w_name.startswith("OverviewTab")
+            or (inside_tab_group and "Tab" in cls_name)
         )
         if is_tab:
-            tabs.append(node)
+            if _is_pickable(node):
+                tabs.append(node)
             return
         children = getattr(node, "children", None)
         if children:
@@ -10652,7 +10738,7 @@ def _collect_overview_tab_widgets(ov_w):
 
 
 def _select_overview_tab(uicore, target, fallback_targets=None):
-    """Click a visible Overview tab matching target or fallback_targets in priority order."""
+    """Click a pickable Overview tab matching target or fallback_targets in priority order."""
     candidates = []
     raw_list = []
     if isinstance(target, (list, tuple)):
@@ -10677,7 +10763,8 @@ def _select_overview_tab(uicore, target, fallback_targets=None):
             for rw in list(reg.GetWindows() or []):
                 if rw is None or getattr(rw, "destroyed", False) or not _is_visible(rw):
                     continue
-                if "Overview" in rw.__class__.__name__ or "overview" in str(getattr(rw, "windowID", "") or getattr(rw, "name", "") or "").lower():
+                rw_id = _safe_str(getattr(rw, "windowID", "") or getattr(rw, "name", ""), 96)
+                if "Overview" in rw.__class__.__name__ or "overview" in _to_utf8(_to_unicode(rw_id).lower()):
                     ov_wins.append(rw)
         except Exception:
             pass
@@ -10687,7 +10774,8 @@ def _select_overview_tab(uicore, target, fallback_targets=None):
         for ch in list(getattr(main_l, "children", []) or []):
             if ch is None or getattr(ch, "destroyed", False) or not _is_visible(ch):
                 continue
-            if "Overview" in ch.__class__.__name__ or "overview" in str(getattr(ch, "windowID", "") or getattr(ch, "name", "") or "").lower():
+            ch_id = _safe_str(getattr(ch, "windowID", "") or getattr(ch, "name", ""), 96)
+            if "Overview" in ch.__class__.__name__ or "overview" in _to_utf8(_to_unicode(ch_id).lower()):
                 ov_wins.append(ch)
     if not ov_wins:
         return {"ok": False, "error": "no visible Overview window found for select_overview_tab", "_retryable": True}
@@ -10695,22 +10783,31 @@ def _select_overview_tab(uicore, target, fallback_targets=None):
     all_tabs = []
     for ov_w in ov_wins:
         for tab in _collect_overview_tab_widgets(ov_w):
-            lbl = _strip_tags(_extract_widget_label(tab)).strip()
+            lbl = _strip_tags(_safe_str(_extract_widget_label(tab), 64)).strip()
             wname = _safe_str(getattr(tab, "name", ""), 64).strip()
-            all_tabs.append((ov_w, tab, lbl, wname, _normalize_overview_tab_tok(lbl), _normalize_overview_tab_tok(wname)))
+            all_tabs.append((
+                ov_w,
+                tab,
+                lbl,
+                wname,
+                _to_utf8(_to_unicode(lbl).lower()),
+                _to_utf8(_to_unicode(wname).lower()),
+                _normalize_overview_tab_tok(lbl),
+                _normalize_overview_tab_tok(wname),
+            ))
 
     if not all_tabs:
-        return {"ok": False, "error": "no visible OverviewTab widgets found in Overview window", "_retryable": True}
+        return {"ok": False, "error": "no pickable OverviewTab widgets found in Overview window", "_retryable": True}
 
     matched = None
     for cand in candidates:
-        cand_low = cand.lower()
+        cand_low = _to_utf8(_to_unicode(cand).lower())
         cand_norm = _normalize_overview_tab_tok(cand)
         for entry in all_tabs:
-            _, _, lbl, wname, lbl_n, wname_n = entry
+            _, _, lbl, wname, lbl_low, wname_low, lbl_n, wname_n = entry
             if (
-                (lbl and (lbl.lower() == cand_low or (cand_norm and lbl_n == cand_norm)))
-                or (wname and (wname.lower() == cand_low or (cand_norm and wname_n == cand_norm)))
+                (lbl and (lbl_low == cand_low or (cand_norm and lbl_n == cand_norm)))
+                or (wname and (wname_low == cand_low or (cand_norm and wname_n == cand_norm)))
             ):
                 matched = entry
                 break
@@ -10718,18 +10815,33 @@ def _select_overview_tab(uicore, target, fallback_targets=None):
             break
 
     if matched is None:
-        avail = [lbl or wname for _, _, lbl, wname, _, _ in all_tabs]
+        avail = [lbl or wname for _, _, lbl, wname, _, _, _, _ in all_tabs]
         return {
             "ok": False,
             "error": "no matching Overview tab found for %r (available=%r)" % (candidates, avail),
         }
 
-    ov_w, tab_w, lbl, wname, _, _ = matched
+    ov_w, tab_w, lbl, wname, _, _, _, _ = matched
     click_res = _invoke_widget_click(tab_w)
-    click_err = _click_rejection_error(click_res)
+    if _safe_str(click_res or "", 160).strip().startswith("CloseTooltipPanel("):
+        H._sleep_ms(120)
+        click_res = _invoke_widget_click(tab_w)
+    click_err = _overview_tab_click_rejection(click_res)
     if click_err:
         return {"ok": False, "error": click_err, "clicked_widget": click_res}
-    H._sleep_ms(300)
+    H._sleep_ms(150)
+    sel_state = _read_overview_tab_selected_state(tab_w)
+    if sel_state is False:
+        H._sleep_ms(150)
+        sel_state = _read_overview_tab_selected_state(tab_w)
+    else:
+        H._sleep_ms(150)
+    if sel_state is False:
+        return {
+            "ok": False,
+            "error": "OverviewTab %r did not become selected after click (clicked_widget=%r)" % (lbl or wname, click_res),
+            "clicked_widget": click_res,
+        }
     ov_cap = _strip_tags(_safe_str(getattr(ov_w, "caption", "") or "", 96))
     return {
         "ok": True,
