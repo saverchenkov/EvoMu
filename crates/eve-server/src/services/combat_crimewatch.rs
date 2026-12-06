@@ -170,14 +170,7 @@ pub use eve_db::{DetailedKillmail, KillmailAttackerEntry, KillmailItemEntry};
 
 pub use eve_db::durable_domain_types::PersistedContainerLifetimeEntry as ContainerLifetimeEntry;
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct SelfDestructCountdown {
-    pub ship_id: i64,
-    pub char_id: i64,
-    pub solar_system_id: u32,
-    pub started_unix: u64,
-    pub detonate_at_unix: u64,
-}
+pub use crate::router::service_runtime_state::SelfDestructCountdown;
 
 pub use eve_db::PersistedSecStatusTransaction as SecStatusTransaction;
 

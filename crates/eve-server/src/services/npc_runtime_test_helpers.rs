@@ -8,8 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+use crate::router::service_runtime_state::SelfDestructCountdown;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::SelfDestructCountdown;
 use crate::system_actor::actor_state_types::{GmDeadwarpState, GmLogiSoakState};
 use crate::system_actor::npc_tactical_state_types::SentryAggressionState;
 use eve_db::durable_domain_types::{
