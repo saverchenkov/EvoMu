@@ -1,6 +1,6 @@
 //! Semantic unit tests split from `downtime_cleanup_tests`.
 
-use super::*;
+use super::cluster_tick_downtime_extra_tests::test_ctx;
 use crate::services::npc_runtime_test_helpers::seed_self_destruct;
 use crate::sp6_lifecycle::with_sp6_state;
 use eve_db::{InventoryFlag, InventoryItemRecord};

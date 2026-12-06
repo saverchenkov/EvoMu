@@ -1,13 +1,33 @@
 //! Semantic unit tests split from `drone_recovery_tests`.
 
-use super::*;
-use super::super::step_repeating_drone_mining;
-use crate::services::combat_crimewatch::{DroneMiningState, DroneSpaceState};
-use crate::services::drone_test_helpers;
+use crate::service_test_fixtures::test_ctx;
+use eve_server::router::ServerContext;
+use eve_server::services::combat_crimewatch::{DroneMiningState, DroneSpaceState};
+use eve_server::services::drone_test_helpers;
+use eve_server::sp6_lifecycle::step_repeating_drone_mining;
 use eve_db::{AsteroidRecord, InventoryFlag, InventoryItemRecord};
-use eve_destiny::{Ball, DamageVector, MovementMode};
+use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
 use std::collections::HashMap;
+
+fn spawn_ball(ctx: &ServerContext, sys_id: u32, id: i64, type_id: u32, pos: DVec3) {
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle.try_spawn_ball_with_combat(
+        Ball {
+            id,
+            type_id,
+            position: pos,
+            velocity: DVec3::ZERO,
+            max_velocity: 500.0,
+            inertia: 1.5,
+            mass: 5_000.0,
+            radius: 15.0,
+            speed_fraction: 1.0,
+            mode: MovementMode::Stop,
+        },
+        CombatState::default(),
+    );
+}
 
 #[tokio::test]
 async fn repeating_drone_mining_extracts_ore_and_stops_on_depletion_or_full_hold() {
@@ -61,7 +81,7 @@ async fn repeating_drone_mining_extracts_ore_and_stops_on_depletion_or_full_hold
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let _ = sys_handle
         .spawn_asteroid(
-            crate::system_actor::AsteroidState {
+            eve_server::system_actor::AsteroidState {
                 asteroid_id,
                 belt_id: 40_009_079,
                 type_id: 1230,
@@ -201,7 +221,7 @@ async fn step_repeating_drone_mining_handles_out_of_range_and_full_cargo() {
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let _ = sys_handle
         .spawn_asteroid(
-            crate::system_actor::AsteroidState {
+            eve_server::system_actor::AsteroidState {
                 asteroid_id: ast_id,
                 belt_id: 40_009_079,
                 type_id: 1230,
@@ -278,7 +298,7 @@ async fn step_repeating_drone_mining_handles_out_of_range_and_full_cargo() {
             .unwrap();
     }
 
-    super::step_repeating_drone_mining(&ctx, 1_000).await;
+    step_repeating_drone_mining(&ctx, 1_000).await;
     assert_eq!(sys_handle.active_drone_miner(far_drone_id), None);
     assert_eq!(sys_handle.active_drone_miner(full_drone_id), None);
     assert!(drone_test_helpers::active_drone(&ctx, far_drone_id)
@@ -350,7 +370,7 @@ async fn repeating_drone_mining_respects_mining_yield_multiplier() {
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let _ = sys_handle
         .spawn_asteroid(
-            crate::system_actor::AsteroidState {
+            eve_server::system_actor::AsteroidState {
                 asteroid_id,
                 belt_id: 40_009_079,
                 type_id: 1230,

@@ -1,45 +1,30 @@
 //! Unit tests covering CrimeWatch, death pipeline, drones/salvage/tractor, and NPC AI.
 
-use super::crimewatch::{
+use crate::service_test_fixtures::test_ctx;
+use eve_server::combat::crimewatch::{
     compute_sec_status_loss, concord_delay_for_security, credit_specialized_npc_bounty_and_sec_status,
     AggressionEvaluation, AggressionManager, ConcordExecutionReport, CrimeWatchDirector,
     CrimeWatchLock,
 };
-use super::death_pipeline::{
+use eve_server::combat::death_pipeline::{
     execute_death_pipeline_sync, execute_self_destruct, SelfDestructManager,
 };
-use super::drones_salvage_tractor::{
+use eve_server::combat::drones_salvage_tractor::{
     step_tractor_beam, validate_drone_bandwidth, validate_wreck_salvage_target,
     execute_wreck_salvage_cycle, execute_wreck_salvage_auto_repeat, DroneController,
 };
-use super::npc_ai::{
+use eve_server::combat::npc_ai::{
     clone_soldier_tier_for_security, clone_soldier_type_for_security,
     clone_soldier_type_for_security_and_faction, compute_sec_status_gain, faction_damage_vector,
     regional_pirate_faction_id, NpcAiState, NpcSpawnManager,
 };
-use crate::router::ServerContext;
+use eve_server::router::ServerContext;
 use eve_db::{ContractRecord, InventoryFlag, InventoryItemRecord, IskCents};
 use eve_destiny::{Ball, MovementMode};
-use eve_sde::{NpcSpawnGroupInfo, SdeRegistry};
+use eve_sde::NpcSpawnGroupInfo;
 use glam::DVec3;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-
-static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-
-fn test_ctx() -> ServerContext {
-    if let Some(sde) = SHARED_SDE.get() {
-        ServerContext::with_sde_and_repository(
-            Arc::clone(sde),
-            Arc::new(eve_db::WorldRepository::with_demo_seed()),
-        )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
-    } else {
-        let ctx = ServerContext::new();
-        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
-        ctx
-    }
-}
+use std::sync::Arc;
 
 fn spawn_test_ship(ctx: &ServerContext, sys_id: u32, ship_id: i64, owner_id: i64, type_id: u32, pos: DVec3) {
     ctx.db.with_mut_snapshot(|snap| {
@@ -529,7 +514,7 @@ async fn npc_ai_spawn_belt_rats_step_machine_and_destruction() {
         .systems
         .wake_for_session_arrival(
             belt_sys_id,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake belt system");
     let hi_rats = mgr
@@ -541,7 +526,7 @@ async fn npc_ai_spawn_belt_rats_step_machine_and_destruction() {
         .systems
         .wake_for_session_arrival(
             31_000_005,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
         )
         .expect("wake wormhole system");
     let wh_rats = mgr.spawn_belt_rats_for_system(&ctx_mut, 31_000_005).await.unwrap();
@@ -556,11 +541,11 @@ async fn npc_ai_spawn_belt_rats_step_machine_and_destruction() {
 
 #[tokio::test]
 async fn crimewatch_step_concord_guards_despawns_tick_and_kill_right_reuse() {
-    use super::crimewatch::{
+    use eve_server::combat::crimewatch::{
         tick_concord_responses, AggressionEvaluation, CharacterCrimeWatchState, CrimeWatchDirector,
     };
-    use super::crimewatch_tail_test_helpers::set_sec_status_txs;
-    use crate::services::combat_crimewatch::SecStatusTransaction;
+    use eve_server::combat::crimewatch_tail_test_helpers::set_sec_status_txs;
+    use eve_server::services::combat_crimewatch::SecStatusTransaction;
 
     let ctx = test_ctx();
     ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));

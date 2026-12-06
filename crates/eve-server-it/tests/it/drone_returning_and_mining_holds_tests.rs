@@ -2,19 +2,78 @@
 
 #![forbid(unsafe_code)]
 
-use super::*;
-
-use super::super::{
+use crate::service_test_fixtures::test_ctx;
+use eve_server::router::context::ActiveFighterSquadron;
+use eve_server::router::ServerContext;
+use eve_server::services::combat_crimewatch::{DroneMiningState, DroneSpaceState};
+use eve_server::services::drone_test_helpers;
+use eve_server::sp6_lifecycle::{
     abandon_drones_and_fighters_for_ship_sync, abandon_drones_on_warp_sync,
     disconnect_drones_for_ship_on_warp_sync, step_repeating_drone_mining,
     step_returning_drones,
 };
-use crate::router::context::ActiveFighterSquadron;
-use crate::services::combat_crimewatch::DroneMiningState;
-use crate::services::drone_test_helpers;
 use eve_db::{AsteroidRecord, InventoryFlag, InventoryItemRecord};
-use eve_destiny::{Ball, MovementMode};
+use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
+
+fn spawn_ball(ctx: &ServerContext, sys_id: u32, id: i64, type_id: u32, pos: DVec3) {
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle.try_spawn_ball_with_combat(
+        Ball {
+            id,
+            type_id,
+            position: pos,
+            velocity: DVec3::ZERO,
+            max_velocity: 500.0,
+            inertia: 1.5,
+            mass: 5_000.0,
+            radius: 15.0,
+            speed_fraction: 1.0,
+            mode: MovementMode::Stop,
+        },
+        CombatState::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_drone_state(
+    ball_id: i64,
+    drone_item_id: i64,
+    type_id: u32,
+    owner_char_id: i64,
+    parent_ship_id: i64,
+    solar_system_id: u32,
+    is_sentry: bool,
+    activity_state: i64,
+) -> DroneSpaceState {
+    DroneSpaceState {
+        ball_id,
+        drone_item_id,
+        type_id,
+        group_id: 100,
+        owner_char_id,
+        original_owner_char_id: owner_char_id,
+        parent_ship_id,
+        solar_system_id,
+        target_id: Some(777),
+        activity_state,
+        assist_char_id: None,
+        guard_char_id: None,
+        is_abandoned: false,
+        is_sentry,
+        bandwidth_used: 5.0,
+        max_velocity: 1_500.0,
+        optimal_range: 5_000.0,
+        damage_vector: DamageVector::default(),
+        shield_repair_amount: 0.0,
+        armor_repair_amount: 0.0,
+        hull_repair_amount: 0.0,
+        web_speed_factor: 1.0,
+        neut_amount: 0.0,
+        ecm_strength: 0.0,
+        tp_sig_bonus_pct: 0.0,
+    }
+}
 
 #[tokio::test]
 async fn step_returning_drones_and_abandon_fighters_cover_capacity_and_tube_cleanup() {
@@ -120,8 +179,8 @@ async fn step_returning_drones_and_abandon_fighters_cover_capacity_and_tube_clea
             },
         );
     });
-    crate::services::fighter_test_helpers::set_fighter_tube_load(&ctx, ship_id, 2, fighter_in_ship);
-    crate::services::fighter_test_helpers::insert_active_fighter(
+    eve_server::services::fighter_test_helpers::set_fighter_tube_load(&ctx, ship_id, 2, fighter_in_ship);
+    eve_server::services::fighter_test_helpers::insert_active_fighter(
         &ctx,
         fighter_in_ship,
         ActiveFighterSquadron {
@@ -137,7 +196,7 @@ async fn step_returning_drones_and_abandon_fighters_cover_capacity_and_tube_clea
             mwd_active: false,
         },
     );
-    crate::services::fighter_test_helpers::insert_active_fighter(
+    eve_server::services::fighter_test_helpers::insert_active_fighter(
         &ctx,
         fighter_other_sys,
         ActiveFighterSquadron {
@@ -155,15 +214,15 @@ async fn step_returning_drones_and_abandon_fighters_cover_capacity_and_tube_clea
     );
 
     abandon_drones_and_fighters_for_ship_sync(&ctx, char_id, ship_id, sys_id);
-    let in_ship_state = crate::services::fighter_test_helpers::active_fighter(&ctx, fighter_in_ship).unwrap();
+    let in_ship_state = eve_server::services::fighter_test_helpers::active_fighter(&ctx, fighter_in_ship).unwrap();
     assert!(in_ship_state.is_abandoned);
     assert_eq!(in_ship_state.parent_ship_id, 0);
     assert!(
-        !crate::services::fighter_test_helpers::active_fighter(&ctx, fighter_other_sys)
+        !eve_server::services::fighter_test_helpers::active_fighter(&ctx, fighter_other_sys)
             .unwrap()
             .is_abandoned
     );
-    assert!(!crate::services::fighter_test_helpers::has_fighter_tube_load(
+    assert!(!eve_server::services::fighter_test_helpers::has_fighter_tube_load(
         &ctx, ship_id, 2
     ));
 }
@@ -232,7 +291,7 @@ async fn step_repeating_drone_mining_covers_specialized_holds_waste_pct_and_inva
         .systems
         .get_or_spawn(sys_id)
         .spawn_asteroid(
-            crate::system_actor::AsteroidState {
+            eve_server::system_actor::AsteroidState {
                 asteroid_id: ast_id,
                 belt_id: 40_009_079,
                 type_id: 1230,

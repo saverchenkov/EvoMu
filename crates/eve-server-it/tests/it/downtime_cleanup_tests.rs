@@ -1,44 +1,17 @@
 //! Unit tests for downtime wreck purging and mission pocket respawn.
 
-use super::{
-    cleanup_npc_wrecks_and_reset_missions_on_downtime,
+use crate::service_test_fixtures::test_ctx;
+use eve_server::combat::npc_ai::npc_test_helpers::{has_npc_entity, seed_npc_entity};
+use eve_server::services::combat_crimewatch::ExtendedNpcEntity;
+use eve_server::services::mission_fixture::{self, MissionFixture};
+use eve_server::sp6_lifecycle::{
+    cleanup_npc_wrecks_and_reset_missions_on_downtime, record_wreck_or_container_meta_in_snap,
     spawn_mission_wave_on_pocket_entry_if_needed,
 };
-use crate::combat::npc_ai::npc_test_helpers::{has_npc_entity, seed_npc_entity};
-use crate::router::ServerContext;
-use crate::services::combat_crimewatch::ExtendedNpcEntity;
-use crate::services::mission_fixture::{self, MissionFixture};
-use crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap;
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
-use eve_sde::SdeRegistry;
 use glam::DVec3;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-
-#[cfg(test)]
-#[path = "cluster_advance_and_reload_tests.rs"]
-mod cluster_advance_and_reload_tests;
-
-#[cfg(test)]
-#[path = "downtime_cleanup_cov_edges_tests.rs"]
-mod downtime_cleanup_cov_edges_tests;
-
-pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-
-pub(super) fn test_ctx() -> ServerContext {
-    if let Some(sde) = SHARED_SDE.get() {
-        ServerContext::with_sde_and_repository(
-            Arc::clone(sde),
-            Arc::new(eve_db::WorldRepository::with_demo_seed()),
-        )
-        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED)
-    } else {
-        let ctx = ServerContext::new();
-        let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
-        ctx
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn downtime_purges_npc_wrecks_resets_missions_and_respawns_wave() {
@@ -138,7 +111,7 @@ async fn downtime_purges_npc_wrecks_resets_missions_and_respawns_wave() {
             .container_lifetimes
             .insert(
                 npc_wreck_id,
-                crate::services::combat_crimewatch::ContainerLifetimeEntry {
+                eve_server::services::combat_crimewatch::ContainerLifetimeEntry {
                     item_id: npc_wreck_id,
                     solar_system_id: sys_id,
                     type_id: 26557,
@@ -243,7 +216,7 @@ async fn populate_space_objects_decays_expired_containers_bubbles_and_deployable
         .find(|t| {
             t.effect_ids.contains(&649)
                 && t.capacity > 0.0
-                && !crate::services::mobile_deployables::is_mobile_structure(&ctx.sde, t.type_id)
+                && !eve_server::services::mobile_deployables::is_mobile_structure(&ctx.sde, t.type_id)
         })
         .map(|t| t.type_id)
         .unwrap_or(17_366);
@@ -287,7 +260,7 @@ async fn populate_space_objects_decays_expired_containers_bubbles_and_deployable
         let sp6 = &mut snap.sp6_lifecycle;
         sp6.space_object_meta.insert(
             expired_pi,
-            crate::sp6_lifecycle::PersistedSpaceObjectMeta {
+            eve_server::sp6_lifecycle::PersistedSpaceObjectMeta {
                 created_unix: Some(1),
                 planet_id: Some(40_009_049),
                 ..Default::default()
@@ -295,23 +268,23 @@ async fn populate_space_objects_decays_expired_containers_bubbles_and_deployable
         );
         sp6.space_object_meta.insert(
             expired_mwd,
-            crate::sp6_lifecycle::PersistedSpaceObjectMeta {
+            eve_server::sp6_lifecycle::PersistedSpaceObjectMeta {
                 anchor_start_unix: Some(1),
                 ..Default::default()
             },
         );
         sp6.space_object_meta.insert(
             expired_secure,
-            crate::sp6_lifecycle::PersistedSpaceObjectMeta {
+            eve_server::sp6_lifecycle::PersistedSpaceObjectMeta {
                 anchor_start_unix: Some(1),
                 ..Default::default()
             },
         );
 
-        crate::services::mobile_deployables::write_deployable_state_snap(snap, |dep_state| {
+        eve_server::services::mobile_deployables::write_deployable_state_snap(snap, |dep_state| {
             dep_state.deployables.insert(
                 expired_depot,
-                crate::services::mobile_deployables::MobileDeployableRecord {
+                eve_server::services::mobile_deployables::MobileDeployableRecord {
                     item_id: expired_depot,
                     type_id: 33_474,
                     group_id: 1246,
@@ -331,7 +304,7 @@ async fn populate_space_objects_decays_expired_containers_bubbles_and_deployable
             );
             dep_state.deployables.insert(
                 active_depot,
-                crate::services::mobile_deployables::MobileDeployableRecord {
+                eve_server::services::mobile_deployables::MobileDeployableRecord {
                     item_id: active_depot,
                     type_id: 33_474,
                     group_id: 1246,
@@ -353,7 +326,7 @@ async fn populate_space_objects_decays_expired_containers_bubbles_and_deployable
     });
 
     let mut ballpark = eve_destiny::Ballpark::new(sys_id);
-    crate::sp6_lifecycle::populate_persisted_space_objects(&mut ballpark, sys_id, &ctx.sde, &ctx.db);
+    eve_server::sp6_lifecycle::populate_persisted_space_objects(&mut ballpark, sys_id, &ctx.sde, &ctx.db);
 
     assert!(!ballpark.balls.contains_key(&expired_pi));
     assert!(!ballpark.balls.contains_key(&expired_mwd));
