@@ -1361,3 +1361,477 @@ fn credit_specialized_npc_bounty_bounds_credited_balls_and_corruption_initialize
         assert!((st.dbs_multiplier - 1.35).abs() < 1e-9);
     });
 }
+const JITA_SYSTEM_ID: u32 = 30_000_142;
+
+fn g3s2b_sample_soak(sys_id: u32, char_id: i64, ship_id: i64) -> crate::system_actor::actor_state_types::GmLogiSoakState {
+    crate::system_actor::actor_state_types::GmLogiSoakState {
+        soak_id: 0,
+        solar_system_id: sys_id,
+        target_char_id: char_id,
+        target_ship_id: ship_id,
+        npc_type_id: 29_768,
+        npc_ids: vec![901_001],
+        seed: 7,
+        cycle_count: 1,
+        cycle_interval_ticks: 2,
+        last_cycle_tick: 10,
+        started_unix: 1_000,
+        last_cycle_unix: 1_010,
+        total_shield_repaired: 120.0,
+        total_armor_repaired: 80.0,
+    }
+}
+
+fn g3s2b_sample_deadwarp(sys_id: u32, char_id: i64, ship_id: i64) -> crate::system_actor::actor_state_types::GmDeadwarpState {
+    crate::system_actor::actor_state_types::GmDeadwarpState {
+        deadwarp_id: 0,
+        char_id,
+        solar_system_id: sys_id,
+        ship_id,
+        origin_pos: [0.0, 0.0, 0.0],
+        anchor_pos: [300_000_000.0, 0.0, 0.0],
+        warp_speed_au_s: 3.0,
+        phase: crate::system_actor::actor_state_types::DeadwarpPhase::Outbound,
+        started_unix: 1_000,
+        reached_anchor_unix: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3s2b_view_reflects_every_sentry_soak_and_deadwarp_write_before_return() {
+    use crate::system_actor::{LogiSoakCycleActorInput, StepDeadwarpsActorInput, SystemActorState};
+    use crate::services::npc_runtime_test_helpers::{
+        mutate_sentry_gun_aggression, seed_gm_deadwarp, seed_gm_logi_soak,
+    };
+    use crate::system_actor::actor_state_types::DeadwarpPhase;
+
+    // 0. Per-actor ID allocators start at 1 and skip 0 on u64::MAX wrap.
+    let mut alloc_st = SystemActorState::default();
+    assert_eq!(alloc_st.allocate_gm_logi_soak_id(), 1);
+    assert_eq!(alloc_st.allocate_gm_logi_soak_id(), 2);
+    alloc_st.next_gm_logi_soak_id = u64::MAX;
+    assert_eq!(alloc_st.allocate_gm_logi_soak_id(), u64::MAX);
+    assert_eq!(alloc_st.allocate_gm_logi_soak_id(), 1);
+    assert_eq!(alloc_st.allocate_gm_deadwarp_id(), 1);
+    alloc_st.next_gm_deadwarp_id = u64::MAX;
+    assert_eq!(alloc_st.allocate_gm_deadwarp_id(), u64::MAX);
+    assert_eq!(alloc_st.allocate_gm_deadwarp_id(), 1);
+
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::with_demo_seed_in_memory(),
+    ));
+    let sys_id = JITA_SYSTEM_ID;
+    let h = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_g3s2b_view")
+        .await
+        .expect("wake sys_id");
+
+    // 1. Sentry gun aggression ops + TestAccessOp mutate immediately reflect in h.view().
+    let origin = glam::DVec3::new(10.0, 20.0, 30.0);
+    h.spawn_ball_with_combat_sync(
+        eve_destiny::Ball {
+            id: 1001,
+            type_id: 587,
+            position: origin,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 2.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        },
+        eve_destiny::CombatState::new(),
+    )
+    .expect("spawn sentry offender ship ball");
+    let (post_active, applied) = h
+        .apply_sentry_gun_aggression_step(
+            sys_id,
+            90_000_001,
+            1001,
+            origin,
+            500_000.0,
+            true,
+            eve_destiny::DamageVector::new(25.0, 25.0, 25.0, 25.0),
+        )
+        .await
+        .expect("apply_sentry_gun_aggression_step on live actor");
+    assert!(post_active);
+    assert!(applied > 0.0);
+    let view_s1 = h.view();
+    let s1 = view_s1
+        .sentry_gun_aggression
+        .get(&1001)
+        .expect("sentry entry in view immediately after apply_sentry_gun_aggression_step");
+    assert!(s1.active_on_grid);
+    assert!((s1.total_sentry_damage_dealt - applied).abs() < 1e-9);
+    assert_eq!(s1.sentry_origin, origin);
+
+    assert!(h.deactivate_sentry_gun_aggression_sync(Some(vec![1001])));
+    assert!(!h.view().sentry_gun_aggression[&1001].active_on_grid);
+
+    assert!(mutate_sentry_gun_aggression(&ctx, sys_id, 1001, |s| {
+        s.active_on_grid = true;
+    }));
+    assert!(h.view().sentry_gun_aggression[&1001].active_on_grid);
+
+    assert!(h.deactivate_sentry_gun_aggression_sync(None));
+    assert!(!h.view().sentry_gun_aggression[&1001].active_on_grid);
+
+    // 2. GM logi soak ops + atomic StepLogiSoakCycle + TestAccessOp seed immediately reflect in h.view().
+    let soak1 = g3s2b_sample_soak(sys_id, 90_000_001, 1001);
+    let soak_id = h
+        .set_gm_logi_soak(soak1.clone())
+        .await
+        .expect("set_gm_logi_soak returns assigned soak_id");
+    assert_eq!(soak_id, 1);
+    assert_eq!(
+        h.view().gm_logi_soak.as_ref().as_ref().map(|s| s.soak_id),
+        Some(soak_id)
+    );
+
+    assert!(!h.update_gm_logi_soak_npc_ids_sync(soak_id + 99, vec![9999]));
+    assert!(h.update_gm_logi_soak_npc_ids_sync(soak_id, vec![9001, 9002]));
+    assert_eq!(
+        h.view().gm_logi_soak.as_ref().as_ref().map(|s| &s.npc_ids),
+        Some(&vec![9001, 9002])
+    );
+
+    // Mismatched expected_soak_id must return Ok(None) without mutating soak state.
+    assert_eq!(
+        h.step_logi_soak_cycle_sync(LogiSoakCycleActorInput {
+            expected_soak_id: soak_id + 99,
+            eligible_npcs: vec![9001],
+            live_ids: vec![9001],
+            target_ship_id: 1001,
+            orbit_range_m: 12_000.0,
+            shield_total: 100.0,
+            armor_total: 100.0,
+            mod_type_ids: [3_596, 11_357],
+            fx_duration_ms: 2_000.0,
+            fx_parity: 0,
+            wire_dbuffs: vec![],
+            cycle_tick: 12,
+            cycle_unix: 1_020,
+        })
+        .expect("mismatched soak step reply"),
+        None
+    );
+    assert_eq!(
+        h.view().gm_logi_soak.as_ref().as_ref().map(|s| s.cycle_count),
+        Some(1)
+    );
+
+    assert!(h
+        .step_logi_soak_cycle_sync(LogiSoakCycleActorInput {
+            expected_soak_id: soak_id,
+            eligible_npcs: vec![9001],
+            live_ids: vec![9001, 9002],
+            target_ship_id: 1001,
+            orbit_range_m: 12_000.0,
+            shield_total: 100.0,
+            armor_total: 100.0,
+            mod_type_ids: [3_596, 11_357],
+            fx_duration_ms: 2_000.0,
+            fx_parity: 0,
+            wire_dbuffs: vec![],
+            cycle_tick: 12,
+            cycle_unix: 1_020,
+        })
+        .expect("matching soak step reply")
+        .is_some());
+    assert_eq!(
+        h.view().gm_logi_soak.as_ref().as_ref().map(|s| s.cycle_count),
+        Some(2)
+    );
+
+    assert!(h.take_gm_logi_soak(Some(soak_id + 99)).await.is_none());
+    assert!(h.view().gm_logi_soak.is_some());
+    assert_eq!(
+        h.take_gm_logi_soak(Some(soak_id)).await.map(|s| s.soak_id),
+        Some(soak_id)
+    );
+    assert!(h.view().gm_logi_soak.is_none());
+
+    seed_gm_logi_soak(&ctx, sys_id, soak1.clone());
+    assert_eq!(
+        h.view().gm_logi_soak.as_ref().as_ref().map(|s| s.soak_id),
+        Some(2)
+    );
+    assert_eq!(h.take_gm_logi_soak_sync(None).map(|s| s.soak_id), Some(2));
+    assert!(h.view().gm_logi_soak.is_none());
+
+    // 3. GM deadwarp ops + atomic StepDeadwarps + TestAccessOp seed immediately reflect in h.view().
+    let dw_ship_id = 2001_i64;
+    let dw_ball = eve_destiny::Ball {
+        id: dw_ship_id,
+        type_id: 587,
+        position: glam::DVec3::new(300_000_000.0, 0.0, 0.0),
+        velocity: glam::DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+    h.spawn_ball_sync(dw_ball).expect("spawn deadwarp ship ball");
+
+    let dw1 = g3s2b_sample_deadwarp(sys_id, 90_000_001, dw_ship_id);
+    let dw_id = h
+        .insert_gm_deadwarp(dw_ship_id, dw1.clone())
+        .await
+        .expect("insert_gm_deadwarp returns assigned deadwarp_id");
+    assert_eq!(dw_id, 1);
+    assert_eq!(
+        h.view().gm_deadwarps.get(&dw_ship_id).map(|d| d.deadwarp_id),
+        Some(dw_id)
+    );
+
+    // Mismatched deadwarp_id must not mutate entry.
+    let stale_out = h
+        .step_deadwarps_sync(StepDeadwarpsActorInput {
+            to_delay: vec![(dw_ship_id, dw_id + 99, 1234)],
+            launch_returns: Vec::new(),
+            to_remove: Vec::new(),
+        })
+        .expect("stale step_deadwarps_sync");
+    assert!(!stale_out.applied);
+    assert_eq!(
+        h.view().gm_deadwarps.get(&dw_ship_id).map(|d| d.phase),
+        Some(DeadwarpPhase::Outbound)
+    );
+
+    let delay_out = h
+        .step_deadwarps_sync(StepDeadwarpsActorInput {
+            to_delay: vec![(dw_ship_id, dw_id, 1234)],
+            launch_returns: Vec::new(),
+            to_remove: Vec::new(),
+        })
+        .expect("delay step_deadwarps_sync");
+    assert!(delay_out.applied);
+    let dw_delay = h
+        .view()
+        .gm_deadwarps
+        .get(&dw_ship_id)
+        .cloned()
+        .expect("deadwarp after delay");
+    assert_eq!(dw_delay.phase, DeadwarpPhase::AtAnchorDelay);
+    assert_eq!(dw_delay.reached_anchor_unix, Some(1234));
+
+    let ret_out = h
+        .step_deadwarps_sync(StepDeadwarpsActorInput {
+            to_delay: Vec::new(),
+            launch_returns: vec![(
+                dw_ship_id,
+                dw_id,
+                90_000_001,
+                glam::DVec3::new(300_000_000.0, 0.0, 0.0),
+                glam::DVec3::ZERO,
+                3.0,
+            )],
+            to_remove: Vec::new(),
+        })
+        .expect("launch_returns step_deadwarps_sync");
+    assert_eq!(ret_out.returned_ok, vec![dw_ship_id]);
+    assert_eq!(
+        h.view().gm_deadwarps.get(&dw_ship_id).map(|d| d.phase),
+        Some(DeadwarpPhase::Returning)
+    );
+
+    let rem_out = h
+        .step_deadwarps_sync(StepDeadwarpsActorInput {
+            to_delay: Vec::new(),
+            launch_returns: Vec::new(),
+            to_remove: vec![(dw_ship_id, dw_id, DeadwarpPhase::Returning, Some([0.0; 3]))],
+        })
+        .expect("remove step_deadwarps_sync");
+    assert_eq!(rem_out.committed_arrivals.len(), 1);
+    assert!(!h.view().gm_deadwarps.contains_key(&dw_ship_id));
+
+    seed_gm_deadwarp(&ctx, dw_ship_id, dw1.clone());
+    assert_eq!(
+        h.view().gm_deadwarps.get(&dw_ship_id).map(|d| d.deadwarp_id),
+        Some(2)
+    );
+    assert_eq!(
+        h.remove_gm_deadwarp(dw_ship_id, None).await.map(|d| d.deadwarp_id),
+        Some(2)
+    );
+    assert!(h.view().gm_deadwarps.is_empty());
+
+    drop(h);
+    assert!(ctx.systems.stop_system(sys_id).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3s2b_stopped_actor_and_cold_system_return_none_or_false_without_spawning() {
+    use crate::system_actor::{LogiSoakCycleActorInput, StepDeadwarpsActorInput, SystemLifecycleState};
+    use crate::services::npc_runtime_test_helpers::{
+        get_gm_deadwarp, get_gm_logi_soak, get_sentry_gun_aggression, mutate_sentry_gun_aggression,
+        sentry_gun_aggression_count,
+    };
+
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::with_demo_seed_in_memory(),
+    ));
+    let stopped_sys = JITA_SYSTEM_ID;
+    let cold_sys: u32 = 30_000_144;
+    let h = ctx
+        .systems
+        .wake_for_gm_command_async(stopped_sys, "test_g3s2b_stopped")
+        .await
+        .expect("wake stopped_sys");
+    let stopped_handle = h.clone();
+    drop(h);
+    assert!(ctx.systems.stop_system(stopped_sys).await);
+    assert_eq!(ctx.systems.system_lifecycle_state(stopped_sys), SystemLifecycleState::Cold);
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+
+    let soak = g3s2b_sample_soak(stopped_sys, 90_000_001, 1001);
+    let dw = g3s2b_sample_deadwarp(stopped_sys, 90_000_001, 2001);
+
+    // Every mutating / taking actor op on a stopped SystemHandle returns None / false / Err promptly.
+    assert!(stopped_handle
+        .apply_sentry_gun_aggression_step(
+            stopped_sys,
+            90_000_001,
+            1001,
+            glam::DVec3::ZERO,
+            500_000.0,
+            true,
+            eve_destiny::DamageVector::new(10.0, 0.0, 0.0, 0.0),
+        )
+        .await
+        .is_none());
+    assert!(!stopped_handle.deactivate_sentry_gun_aggression_sync(None));
+    assert!(stopped_handle.set_gm_logi_soak(soak).await.is_none());
+    assert!(stopped_handle.take_gm_logi_soak(None).await.is_none());
+    assert!(stopped_handle.take_gm_logi_soak_sync(None).is_none());
+    assert!(!stopped_handle.update_gm_logi_soak_npc_ids_sync(1, vec![9001]));
+    assert!(stopped_handle
+        .step_logi_soak_cycle_sync(LogiSoakCycleActorInput {
+            expected_soak_id: 1,
+            eligible_npcs: vec![9001],
+            live_ids: vec![9001],
+            target_ship_id: 1001,
+            orbit_range_m: 12_000.0,
+            shield_total: 100.0,
+            armor_total: 100.0,
+            mod_type_ids: [3_596, 11_357],
+            fx_duration_ms: 2_000.0,
+            fx_parity: 0,
+            wire_dbuffs: vec![],
+            cycle_tick: 1,
+            cycle_unix: 1,
+        })
+        .is_err());
+    assert!(stopped_handle.insert_gm_deadwarp(2001, dw).await.is_none());
+    assert!(stopped_handle.remove_gm_deadwarp(2001, Some(90_000_001)).await.is_none());
+    assert!(stopped_handle
+        .step_deadwarps_sync(StepDeadwarpsActorInput {
+            to_delay: vec![(2001, 1, 10)],
+            launch_returns: Vec::new(),
+            to_remove: Vec::new(),
+        })
+        .is_err());
+
+    // Every service / registry / test-helper path on cold systems returns promptly without spawning.
+    for &sys in &[stopped_sys, cold_sys] {
+        assert_eq!(
+            crate::services::combat_crimewatch::crimewatch_timers::step_sentry_gun_grid_aggression(
+                &ctx,
+                sys,
+                90_000_001,
+                1001,
+                glam::DVec3::ZERO,
+                true,
+            )
+            .await,
+            (false, 0.0)
+        );
+        crate::services::security_mgr::sync_corruption_security_status_change(&ctx, sys, 4, 5);
+        assert!(get_sentry_gun_aggression(&ctx, sys, 1001).is_none());
+        assert!(!mutate_sentry_gun_aggression(&ctx, sys, 1001, |_| {}));
+        assert!(get_gm_logi_soak(&ctx, sys).is_none());
+        assert_eq!(ctx.systems.system_lifecycle_state(sys), SystemLifecycleState::Cold);
+        assert!(ctx.systems.get_handle(sys).is_none());
+        assert!(!ctx.systems.is_system_loaded(sys));
+    }
+    assert!(ctx.systems.find_live_gm_deadwarp_for_ship_or_char(2001, 90_000_001).is_none());
+    assert!(get_gm_deadwarp(&ctx, 2001).is_none());
+    assert_eq!(sentry_gun_aggression_count(&ctx), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3s2b_eviction_drops_all_three_and_rewake_starts_empty() {
+    use crate::system_actor::SystemLifecycleState;
+    use crate::system_actor::npc_tactical_state_types::SentryAggressionState;
+    use crate::services::npc_runtime_test_helpers::{
+        get_gm_deadwarp, get_gm_logi_soak, get_sentry_gun_aggression, seed_gm_deadwarp,
+        seed_gm_logi_soak, seed_sentry_gun_aggression, sentry_gun_aggression_count,
+    };
+
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::with_demo_seed_in_memory(),
+    ));
+    let sys_id = JITA_SYSTEM_ID;
+    let char_id = 90_000_001_i64;
+    let ship_id = 1001_i64;
+    let dw_ship_id = 2001_i64;
+
+    let h1 = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_g3s2b_evict")
+        .await
+        .expect("wake gen 1");
+    seed_sentry_gun_aggression(
+        &ctx,
+        sys_id,
+        ship_id,
+        SentryAggressionState {
+            solar_system_id: sys_id,
+            offender_char_id: char_id,
+            offender_ship_id: ship_id,
+            sentry_origin: glam::DVec3::ZERO,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 99.0,
+        },
+    );
+    seed_gm_logi_soak(&ctx, sys_id, g3s2b_sample_soak(sys_id, char_id, ship_id));
+    seed_gm_deadwarp(&ctx, dw_ship_id, g3s2b_sample_deadwarp(sys_id, char_id, dw_ship_id));
+
+    let v1 = h1.view();
+    assert_eq!(v1.sentry_gun_aggression.len(), 1);
+    assert!(v1.gm_logi_soak.is_some());
+    assert_eq!(v1.gm_deadwarps.len(), 1);
+    assert_eq!(sentry_gun_aggression_count(&ctx), 1);
+
+    drop(h1);
+    let evicted = ctx.systems.evict_idle_systems(0).await;
+    assert_eq!(evicted, vec![sys_id]);
+    assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+    assert!(get_sentry_gun_aggression(&ctx, sys_id, ship_id).is_none());
+    assert!(get_gm_logi_soak(&ctx, sys_id).is_none());
+    assert!(get_gm_deadwarp(&ctx, dw_ship_id).is_none());
+    assert_eq!(sentry_gun_aggression_count(&ctx), 0);
+
+    let h2 = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_g3s2b_rewake")
+        .await
+        .expect("wake gen 2");
+    let v2 = h2.view();
+    assert!(v2.sentry_gun_aggression.is_empty());
+    assert!(v2.gm_logi_soak.is_none());
+    assert!(v2.gm_deadwarps.is_empty());
+    assert!(get_sentry_gun_aggression(&ctx, sys_id, ship_id).is_none());
+    assert!(get_gm_logi_soak(&ctx, sys_id).is_none());
+    assert!(get_gm_deadwarp(&ctx, dw_ship_id).is_none());
+    assert_eq!(sentry_gun_aggression_count(&ctx), 0);
+
+    drop(h2);
+    assert!(ctx.systems.stop_system(sys_id).await);
+}

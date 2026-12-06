@@ -285,3 +285,182 @@ async fn entosis_link_warmup_contest_pause_and_command_burst_activation() {
             .any(|n| n.event == "OnDbuffUpdated"));
     }
 }
+
+#[test]
+fn bosonic_doomsday_and_fob_damage_reexport_shims_enforce_post_unlock_invariants() {
+    use crate::services::doomsday_aoe_ops::step_bosonic_doomsday_in_ballpark_collecting;
+    use crate::services::fw_gameplay::fw_gameplay_insurgency::{
+        apply_fob_ball_damage_in_snap, FobBallDamageDbOp,
+    };
+    use crate::system_actor::post_unlock::PostUnlockOps;
+    use eve_db::{
+        PersistedSuperweaponCycle, PersistedWarpSuppression, SuperweaponCycleKind,
+        UpwellStructureRecord, WorldRepository,
+    };
+    use eve_destiny::{Ballpark, CombatState};
+    use std::collections::HashMap;
+
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let sys_id = 30_000_142_u32;
+    let now = 1_800_000_500_u64;
+    let titan_id = 779_900_201_i64;
+    let supp_ship_id = 779_900_202_i64;
+    let fob_reinf_id = 1_897_099_001_i64;
+    let fob_dead_id = 1_897_099_002_i64;
+
+    db.with_mut_snapshot(|snap| {
+        snap.superweapon_runtime.active_cycles.push(PersistedSuperweaponCycle {
+            sys_id,
+            char_id: 90_000_001,
+            ship_id: titan_id,
+            ship_type_id: 11_567,
+            mod_type_id: 24_550,
+            kind: SuperweaponCycleKind::Cone {
+                origin_pos: [0.0; 3],
+                dir_vec: [1.0, 0.0, 0.0],
+                cone_len_m: 100.0,
+                tick_dmg: [0.0; 4],
+                sig_radius_m: 100.0,
+            },
+            started_at_unix: now - 20,
+            warmup_secs: 5,
+            total_ticks: 10,
+            ticks_applied: 10,
+            immobilize_until_unix: now - 1,
+            orig_max_velocity: 90.0,
+            orig_warp_scramble_strength: 0,
+            orig_disallow_assistance: false,
+            mobility_restored: false,
+        });
+        snap.superweapon_runtime.warp_suppressions.push(PersistedWarpSuppression {
+            sys_id,
+            ship_id: supp_ship_id,
+            orig_warp_scramble_strength: 1,
+            suppressed_until_unix: now - 1,
+        });
+        snap.structures.insert(
+            fob_reinf_id,
+            UpwellStructureRecord {
+                structure_id: fob_reinf_id,
+                solar_system_id: sys_id,
+                state: "ArmorReinforced".into(),
+                shield_hp: 0.0,
+                armor_hp: 0.0,
+                hull_hp: 3_500.0,
+                ..Default::default()
+            },
+        );
+        snap.structures.insert(
+            fob_dead_id,
+            UpwellStructureRecord {
+                structure_id: fob_dead_id,
+                solar_system_id: sys_id,
+                state: "Destroyed".into(),
+                shield_hp: 0.0,
+                armor_hp: 0.0,
+                hull_hp: 0.0,
+                ..Default::default()
+            },
+        );
+    });
+
+    // 1. Bosonic doomsday collecting path restores mobility & queues post-unlock DB prune without mutating DB inline.
+    let mut bp = Ballpark::new(sys_id);
+    let titan_ball = Ball {
+        id: titan_id,
+        type_id: 11_567,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 2.0,
+        mass: 1e9,
+        radius: 1_000.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    bp.add_ball(titan_ball);
+    bp.combat_states.insert(
+        titan_id,
+        CombatState {
+            warp_scramble_strength: 100,
+            disallow_assistance: true,
+            ..CombatState::default()
+        },
+    );
+    bp.add_ball(Ball {
+        id: supp_ship_id,
+        type_id: 587,
+        position: DVec3::new(500.0, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 2.0,
+        mass: 1e6,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    });
+    bp.combat_states.insert(
+        supp_ship_id,
+        CombatState {
+            warp_scramble_strength: 100,
+            ..CombatState::default()
+        },
+    );
+
+    let mut base_scramble = HashMap::new();
+    let mut destroyed = Vec::new();
+    let mut restored_cycles = HashMap::new();
+    let mut restored_supps = HashMap::new();
+    let mut ops = PostUnlockOps::default();
+    step_bosonic_doomsday_in_ballpark_collecting(
+        &mut bp,
+        &mut base_scramble,
+        None,
+        Some(&db),
+        sys_id,
+        now,
+        &mut destroyed,
+        Some((&mut restored_cycles, &mut restored_supps, 1)),
+        &mut ops,
+    );
+    assert!(!ops.is_empty(), "expired bosonic cycle and warp suppression must enqueue post-unlock prune ops");
+    assert!((bp.balls[&titan_id].max_velocity - 90.0).abs() < 1e-6);
+    assert_eq!(bp.combat_states[&titan_id].warp_scramble_strength, 0);
+    assert!(!bp.combat_states[&titan_id].disallow_assistance);
+    assert_eq!(bp.combat_states[&supp_ship_id].warp_scramble_strength, 1);
+    db.with_snapshot(|s| {
+        assert_eq!(s.superweapon_runtime.active_cycles.len(), 1);
+        assert_eq!(s.superweapon_runtime.warp_suppressions.len(), 1);
+    });
+
+    // 2. Stale ShieldPhase / ArmorPhase FOB ops cannot regress ArmorReinforced or Destroyed states.
+    db.with_mut_snapshot(|snap| {
+        apply_fob_ball_damage_in_snap(
+            snap,
+            &FobBallDamageDbOp::ShieldPhase {
+                camp_id: 99_001,
+                ball_id: fob_reinf_id,
+                new_s: 500.0,
+                new_a: 1_000.0,
+                hull: 3_500.0,
+                now_unix: now + 5,
+                became_reinf: false,
+                until: 0,
+            },
+        );
+        assert_eq!(snap.structures[&fob_reinf_id].state, "ArmorReinforced");
+        assert_eq!(snap.structures[&fob_reinf_id].shield_hp, 0.0);
+
+        apply_fob_ball_damage_in_snap(
+            snap,
+            &FobBallDamageDbOp::ArmorPhase {
+                ball_id: fob_dead_id,
+                destroyed: false,
+                new_h: 250.0,
+                now_unix: now + 5,
+            },
+        );
+        assert_eq!(snap.structures[&fob_dead_id].state, "Destroyed");
+        assert_eq!(snap.structures[&fob_dead_id].hull_hp, 0.0);
+    });
+}
