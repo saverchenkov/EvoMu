@@ -147,3 +147,128 @@ fn ccp_and_character_calendar_event_lifecycle() {
     let deleted = handle_calendar_mutate(&ctx, &mut session, "DeleteEvent", &[PyRep::Integer(eid)]).unwrap();
     assert_eq!(deleted.dict_get("deleted").and_then(|v| v.as_bool()), Some(true));
 }
+
+#[test]
+fn calendar_events_anchor_to_wallclock_across_advance_clock() {
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let char_id = 100_000_011;
+    let corp_id = 98_000_111;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            eve_db::CharacterRecord {
+                character_id: char_id,
+                user_id: 1,
+                name: "Calendar Wallclock Pilot".into(),
+                corporation_id: corp_id,
+                ..Default::default()
+            },
+        );
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "Wallclock Ops Corp".into();
+        corp.ticker = "WOC".into();
+        corp.ceo_id = char_id;
+        corp.members.insert(char_id);
+        corp.member_roles
+            .insert(char_id, eve_db::corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(corp_id, corp);
+    });
+    let mut session = make_session(char_id, corp_id);
+
+    // Simulate >21h of cumulative AdvanceClock offsets (`#1763`) while keeping wallclock fixed.
+    ctx.advance_secs_without_sim_clock_rebase(75_600);
+    let wall_ft = ctx.now_machonet_wallclock_filetime_ticks();
+    let sim_ft = (ctx.now_unix() as i64 + 11_644_473_600) * 10_000_000;
+    assert_eq!(sim_ft - wall_ft, 75_600 * 10_000_000);
+
+    // Client anchors `dateTime` to `machoNet.GetTime()` + 1h, which is 20h behind sim_ft.
+    let one_hour_future_wall = wall_ft + 3_600 * 10_000_000;
+    let two_hours_future_wall = wall_ft + 7_200 * 10_000_000;
+    let past_wall = wall_ft - 1;
+
+    let ccp_ev = create_ccp_calendar_event(
+        &ctx,
+        1,
+        one_hour_future_wall,
+        60,
+        1,
+        "CCP News",
+        "Anchored to wallclock",
+    )
+    .expect("create_ccp_calendar_event must accept GetTime()+1h after AdvanceClock");
+    assert!(ccp_ev.dict_get("eventID").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+
+    let personal_ev = handle_calendar_create(
+        &ctx,
+        &mut session,
+        "CreatePersonalEvent",
+        &[
+            PyRep::Integer(one_hour_future_wall),
+            PyRep::Integer(60),
+            PyRep::String("Personal Wallclock Op".into()),
+            PyRep::String("Anchored to GetTime".into()),
+            PyRep::Integer(1),
+        ],
+    )
+    .expect("CreatePersonalEvent must accept GetTime()+1h after AdvanceClock");
+    let personal_eid = personal_ev.dict_get("eventID").and_then(|v| v.as_i64()).expect("personal eid");
+
+    let corp_ev = handle_calendar_create(
+        &ctx,
+        &mut session,
+        "CreateCorporationEvent",
+        &[
+            PyRep::Integer(one_hour_future_wall),
+            PyRep::Integer(45),
+            PyRep::String("Corp Wallclock Op".into()),
+            PyRep::String("Anchored to GetTime".into()),
+            PyRep::Integer(0),
+        ],
+    )
+    .expect("CreateCorporationEvent must accept GetTime()+1h after AdvanceClock");
+    assert!(corp_ev.dict_get("eventID").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+
+    let edited = handle_calendar_mutate(
+        &ctx,
+        &mut session,
+        "EditPersonalEvent",
+        &[
+            PyRep::Integer(personal_eid),
+            PyRep::Integer(one_hour_future_wall),
+            PyRep::Integer(two_hours_future_wall),
+            PyRep::Integer(90),
+            PyRep::String("Personal Wallclock Op Edited".into()),
+            PyRep::String("Rescheduled".into()),
+            PyRep::Integer(1),
+        ],
+    )
+    .expect("EditPersonalEvent must accept GetTime()+2h after AdvanceClock");
+    assert_eq!(edited.dict_get("eventID").and_then(|v| v.as_i64()), Some(personal_eid));
+    let details = handle_calendar_get(
+        &ctx,
+        &mut session,
+        "calendarMgr",
+        "GetEventDetails",
+        &[PyRep::Integer(personal_eid)],
+    )
+    .unwrap()
+    .expect("GetEventDetails after edit");
+    assert_eq!(details.dict_get("dateTime").and_then(|v| v.as_i64()), Some(two_hours_future_wall));
+
+    let past_err = handle_calendar_create(
+        &ctx,
+        &mut session,
+        "CreatePersonalEvent",
+        &[
+            PyRep::Integer(past_wall),
+            PyRep::Integer(30),
+            PyRep::String("Past Event".into()),
+            PyRep::String("Before wallclock".into()),
+            PyRep::Integer(0),
+        ],
+    )
+    .expect_err("event before wallclock GetTime() must still be rejected");
+    assert_eq!(past_err.code, "UserError");
+    assert!(past_err.message.contains("in the past"));
+}

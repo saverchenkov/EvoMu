@@ -1947,6 +1947,146 @@ async fn clone_vat_bay_exact_stack_preserves_id_ship_not_in_space_and_claim_guar
     );
 }
 
+#[test]
+fn clone_jump_gates_godma_transition_completed_by_session_diff() {
+    let ctx = test_ctx();
+    let clone_stations: Vec<(u32, i64)> = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| s.solar_system_id < 31_000_000 && s.region_id != POCHVEN_REGION_ID)
+        .flat_map(|s| {
+            s.stations
+                .iter()
+                .filter(|st| st.has_clone_bay && st.station_id != 60_015_187)
+                .map(move |st| (s.solar_system_id, st.station_id))
+        })
+        .take(2)
+        .collect();
+    assert_eq!(clone_stations.len(), 2);
+    let (sys_a, st_a) = clone_stations[0];
+    let (_sys_b, st_b) = clone_stations[1];
+
+    let uid = ctx.db.provision_player_account("godma_clone_p", "gc-secret");
+    let cid = ctx
+        .db
+        .create_character(uid, "Godma Clone Pilot", 1, 1, 11, 17, &ctx.sde)
+        .expect("create pilot")
+        .character_id;
+
+    let (corp_id, cap_id) = ctx.db.with_mut_snapshot(|snap| {
+        let corp = {
+            let ch = snap.characters.get_mut(&cid).unwrap();
+            ch.solar_system_id = sys_a;
+            ch.station_id = Some(st_a);
+            ch.structure_id = None;
+            ch.balance = IskCents::from_isk(50_000_000);
+            ch.last_clone_jump_unix = 0;
+            ch.corporation_id
+        };
+        let cap = put_item(snap, 670, cid, st_a, InventoryFlag::Hangar, 1, true);
+        snap.characters.get_mut(&cid).unwrap().active_ship_id = cap;
+        snap.skills.entry(cid).or_default().insert(
+            24242,
+            TrainedSkillRecord {
+                type_id: 24242,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+        snap.jump_clones.insert(
+            cid,
+            vec![
+                JumpCloneRecord {
+                    jump_clone_id: 9701,
+                    character_id: cid,
+                    location_id: st_b,
+                    implants: vec![9899],
+                },
+                JumpCloneRecord {
+                    jump_clone_id: 9702,
+                    character_id: cid,
+                    location_id: st_b,
+                    implants: vec![9941],
+                },
+                JumpCloneRecord {
+                    jump_clone_id: 9703,
+                    character_id: cid,
+                    location_id: st_b,
+                    implants: vec![],
+                },
+            ],
+        );
+        (corp, cap)
+    });
+
+    ctx.db
+        .acquire_online_lock(uid, 97_778_001, Some(cid), true, ctx.now_unix())
+        .unwrap();
+    let _ = ctx.drain_notifications_for_char(cid);
+
+    let mut sess = make_session(uid, cid, corp_id, sys_a, Some(st_a), None, Some(cap_id));
+
+    // 1. Cross-station CloneJump (`st_a -> st_b`): updates session station/ship and suppresses
+    //    `OnJumpCloneTransitionCompleted` so `godma.StateManager.ProcessSessionChange` runs `Prime()` alone.
+    let cross = handle_clone_jump(&ctx, &mut sess, &[PyRep::Integer(9701)])
+        .unwrap()
+        .expect("cross-station jump ok");
+    assert_eq!(cross.dict_get("locationID"), Some(&PyRep::Integer(st_b)));
+    assert_eq!(sess.station_id, Some(st_b));
+    let cap_at_b = sess.ship_id.expect("capsule at st_b");
+    let cross_notifs = ctx.drain_notifications_for_char(cid);
+    assert!(
+        !cross_notifs.iter().any(|n| n.event == "OnJumpCloneTransitionCompleted"),
+        "cross-station CloneJump must not emit OnJumpCloneTransitionCompleted alongside SessionChangeNotification"
+    );
+    assert!(cross_notifs.iter().any(|n| n.event == "OnCloneJumpUpdate"));
+    assert!(cross_notifs.iter().any(|n| n.event == "OnServerImplantsChanged"));
+    assert_eq!(
+        cross_notifs
+            .iter()
+            .filter(|n| n.event == "OnStationJumpCloneCacheInvalidated")
+            .count(),
+        2
+    );
+
+    // 2. Same-station capsule-reused CloneJump at `st_b` (no location or shipid change):
+    //    MUST emit `OnJumpCloneTransitionCompleted` because no SessionChangeNotification wakes `godma`.
+    ctx.advance_secs(15);
+    let same_station = handle_clone_jump(&ctx, &mut sess, &[PyRep::Integer(9702)])
+        .unwrap()
+        .expect("same-station capsule swap ok");
+    assert_eq!(same_station.dict_get("locationID"), Some(&PyRep::Integer(st_b)));
+    assert_eq!(sess.ship_id, Some(cap_at_b));
+    let same_notifs = ctx.drain_notifications_for_char(cid);
+    assert!(
+        same_notifs.iter().any(|n| n.event == "OnJumpCloneTransitionCompleted"),
+        "same-station capsule-reused CloneJump must emit OnJumpCloneTransitionCompleted"
+    );
+    assert!(same_notifs.iter().any(|n| n.event == "OnCloneJumpUpdate"));
+
+    // 3. Same-station CloneJump when destination uses a different capsule (`cap_at_b` not in `st_b` hangar,
+    //    so a fresh capsule itemID is assigned to `sess.ship_id`): suppresses `OnJumpCloneTransitionCompleted`.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(pod) = snap.items.get_mut(&cap_at_b) {
+            pod.location_id = st_a;
+        }
+    });
+    let _ = ctx.drain_notifications_for_char(cid);
+    ctx.advance_secs(15);
+
+    let ship_swap = handle_clone_jump(&ctx, &mut sess, &[PyRep::Integer(9703)])
+        .unwrap()
+        .expect("same-station new-capsule swap ok");
+    assert_eq!(ship_swap.dict_get("locationID"), Some(&PyRep::Integer(st_b)));
+    assert_ne!(sess.ship_id, Some(cap_at_b));
+    let ship_swap_notifs = ctx.drain_notifications_for_char(cid);
+    assert!(
+        !ship_swap_notifs.iter().any(|n| n.event == "OnJumpCloneTransitionCompleted"),
+        "CloneJump that changes shipid on session must suppress OnJumpCloneTransitionCompleted"
+    );
+}
+
 #[cfg(test)]
 #[path = "character_clone_jump_rules_extra_unit_tests.rs"]
 mod character_clone_jump_rules_extra_unit_tests;

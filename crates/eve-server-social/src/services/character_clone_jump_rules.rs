@@ -841,7 +841,14 @@ pub fn handle_clone_jump(
             .with_cleanup_departing_space(false)
             .with_sync_local_chat(false)
             .with_emit_on_session_changed(false);
-            let _ = ctx.execute_session_transition_sync(Some(session), clone_spec);
+            let transition_res = ctx.execute_session_transition_sync(Some(session), clone_spec);
+            let emit_transition_completed =
+                crate::services::jump_clone_names::should_emit_jump_clone_transition_completed(
+                    transition_res.as_ref().ok().map(|res| &res.diff),
+                    departure_loc_id,
+                    dest_loc_id,
+                    ship_clone_spawn_pos.is_some(),
+                );
             crate::services::space_destiny::record_session_change_timer(
                 ctx,
                 char_id,
@@ -871,7 +878,7 @@ pub fn handle_clone_jump(
                 ctx,
                 char_id,
                 dest_loc_id,
-                true,
+                emit_transition_completed,
             );
             ctx.emit_typed(
                 NotificationTarget::Character(char_id),

@@ -95,6 +95,13 @@ fn emit_remove_calendar_event(
     );
 }
 
+/// Current calendar reference timestamp in Windows FILETIME ticks, anchored to
+/// wallclock time so event creation/editing matches `machoNet.GetTime()` across
+/// `AdvanceClock` simulation offsets (`#1763`).
+fn calendar_now_filetime_ticks(ctx: &ServerContext) -> i64 {
+    ctx.now_machonet_wallclock_filetime_ticks()
+}
+
 pub fn create_ccp_calendar_event(
     ctx: &ServerContext,
     creator_id: i64,
@@ -104,7 +111,7 @@ pub fn create_ccp_calendar_event(
     title: &str,
     desc: &str,
 ) -> Result<PyRep, BridgeRpcError> {
-    let now_ft = (ctx.now_unix() as i64 + 11_644_473_600) * 10_000_000;
+    let now_ft = calendar_now_filetime_ticks(ctx);
     if date_time < now_ft {
         return Err(BridgeRpcError {
             code: "UserError".into(),
@@ -241,7 +248,7 @@ pub(crate) fn handle_calendar_create(
             client_error: None,
         });
     };
-    let now_ft = (ctx.now_unix() as i64 + 11_644_473_600) * 10_000_000;
+    let now_ft = calendar_now_filetime_ticks(ctx);
     if date_time < now_ft {
         return Err(BridgeRpcError {
             code: "UserError".into(),
@@ -566,7 +573,7 @@ pub(crate) fn handle_calendar_mutate(
 
     let mut resp_val = 1i64;
     let mut edit_info = None;
-    let now_ft = (ctx.now_unix() as i64 + 11_644_473_600) * 10_000_000;
+    let now_ft = calendar_now_filetime_ticks(ctx);
     {
         let mut s = ctx.social_extras().lock().unwrap();
         let Some(ev) = s.calendar_events.get_mut(&eid) else {

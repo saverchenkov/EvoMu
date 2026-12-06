@@ -514,3 +514,95 @@ async fn test_wars_structure_allies_treaties_and_mutual_invites() {
     let mutual_war_id = field(&resp, "warID").as_i64().expect("warID");
     assert!(mutual_war_id > 0);
 }
+
+#[tokio::test]
+async fn war_registry_binds_departed_starter_npc_corp_after_join_faction_transition() {
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    let starter_npc_corp = 1_000_046_i64;
+    let caldari_militia_corp = 1_000_180_i64;
+    assert!(
+        ctx.sde.npc_corporations.contains_key(&starter_npc_corp),
+        "SDE must seed starter NPC corp 1000046"
+    );
+
+    let uid = ctx.db.provision_player_account("fw_starter_p", "fw-secret");
+    let char_id = ctx
+        .db
+        .create_character(uid, "FW Starter Pilot", 1, 1, 11, 17, &ctx.sde)
+        .expect("create starter pilot")
+        .character_id;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = starter_npc_corp;
+    });
+
+    let mut sess = select_pilot(&ctx, 66_001, "fw_starter_p", "fw-secret", char_id).await;
+    assert_eq!(sess.corporation_id, Some(starter_npc_corp));
+
+    // Repro #1764: JoinFactionAsCharacter(500001) switches session corporation from 1000046 -> 1000180.
+    // Client war_cso.OnSessionChanged immediately binds warRegistry to departing NPC corp 1000046.
+    rpc(&ctx, &mut sess, "facWarMgr", "JoinFactionAsCharacter", &[PyRep::Integer(500_001)])
+        .await
+        .expect("JoinFactionAsCharacter must succeed");
+    assert_eq!(sess.corporation_id, Some(caldari_militia_corp));
+
+    // Client binds `warRegistry` with `(1000046, 1)` (`war_cso.py:88 GetMoniker`) and invokes `GetWars`.
+    let bind_and_wars = rpc(
+        &ctx,
+        &mut sess,
+        "warRegistry",
+        "MachoBindObject",
+        &[
+            PyRep::Tuple(vec![PyRep::Integer(starter_npc_corp), PyRep::Integer(1)]),
+            PyRep::Tuple(vec![
+                PyRep::String("GetWars".into()),
+                PyRep::Tuple(vec![PyRep::Integer(starter_npc_corp)]),
+                PyRep::Dict(Vec::new()),
+            ]),
+        ],
+    )
+    .await
+    .expect("warRegistry MachoBindObject for departed NPC corp 1000046 must succeed after FW enlistment");
+    let PyRep::Tuple(bind_pair) = &bind_and_wars else {
+        panic!("expected MachoBindObject 2-tuple, got {bind_and_wars:?}");
+    };
+    assert_eq!(bind_pair.len(), 2);
+    assert!(
+        matches!(&bind_pair[1], PyRep::Dict(_)),
+        "piggybacked GetWars on departed NPC corp must return wars dict, got {:?}",
+        bind_pair[1]
+    );
+
+    // Non-existent corp/alliance ID must still be denied by BindAuthorizationDenied.
+    let unknown_err = rpc(
+        &ctx,
+        &mut sess,
+        "warRegistry",
+        "MachoBindObject",
+        &[PyRep::Tuple(vec![PyRep::Integer(999_999_888), PyRep::Integer(1)]), PyRep::None],
+    )
+    .await
+    .expect_err("warRegistry MachoBindObject for unknown corp ID must fail");
+    assert_eq!(
+        unknown_err.code, "BindAuthorizationDenied",
+        "unexpected error for unknown warRegistry ID: {unknown_err:?}"
+    );
+
+    // Public binding allows read-only GetWars, while mutating war actions remain gated by corp membership/role.
+    let declare_denied = rpc(
+        &ctx,
+        &mut sess,
+        "warRegistry",
+        "MachoBindObject",
+        &[
+            PyRep::Tuple(vec![PyRep::Integer(starter_npc_corp), PyRep::Integer(1)]),
+            PyRep::Tuple(vec![
+                PyRep::String("DeclareWarAgainst".into()),
+                PyRep::Tuple(vec![PyRep::Integer(caldari_militia_corp), PyRep::Integer(1)]),
+                PyRep::Dict(Vec::new()),
+            ]),
+        ],
+    )
+    .await
+    .expect_err("mutating DeclareWarAgainst must still fail for non-director FW member");
+    assert_ne!(declare_denied.code, "");
+}

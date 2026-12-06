@@ -497,3 +497,34 @@ async fn qa_move_me_to_preserves_db_ball_and_session_on_wake_failure() {
         assert_eq!(snap.items[&ship_id].location_id, i64::from(src_sys));
     });
 }
+
+#[test]
+fn jump_clone_transition_completed_gating_prevents_godma_prime_race() {
+    let empty_diff = HashMap::new();
+    assert!(
+        should_emit_jump_clone_transition_completed(Some(&empty_diff), 60_003_760, 60_003_760, false),
+        "same-station swap with unchanged ship/location must emit OnJumpCloneTransitionCompleted"
+    );
+
+    assert!(
+        !should_emit_jump_clone_transition_completed(Some(&empty_diff), 60_003_757, 60_003_760, false),
+        "cross-station jump relies on SessionChangeNotification -> ProcessSessionChange"
+    );
+    assert!(
+        !should_emit_jump_clone_transition_completed(Some(&empty_diff), 60_003_760, 60_003_760, true),
+        "space clone spawn transitions session location/ship"
+    );
+    assert!(
+        !should_emit_jump_clone_transition_completed(None, 60_003_760, 60_003_760, false),
+        "missing transition diff must suppress duplicate Prime trigger"
+    );
+
+    for key in ["shipid", "stationid", "stationid2", "structureid", "solarsystemid", "solarsystemid2"] {
+        let mut diff = HashMap::new();
+        diff.insert(key.to_string(), (PyRep::Integer(1), PyRep::Integer(2)));
+        assert!(
+            !should_emit_jump_clone_transition_completed(Some(&diff), 60_003_760, 60_003_760, false),
+            "session diff containing {key} triggers ProcessSessionChange -> Prime; must suppress OnJumpCloneTransitionCompleted"
+        );
+    }
+}

@@ -3371,3 +3371,71 @@ fn authz_55_all_36_bindable_services_invalidation_derived_from_descriptor() {
         "undock"
     ));
 }
+
+#[test]
+fn war_registry_binding_allows_public_and_departed_corps_while_denying_unknown_ids() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let departed_starter_npc = 1_000_046_i64;
+    let militia_npc = 1_000_180_i64;
+    let public_player_corp = 98_000_777_i64;
+    let public_alliance = 99_000_777_i64;
+    let other_npc_corp = *ctx
+        .sde
+        .npc_corporations
+        .keys()
+        .find(|&&id| id != departed_starter_npc && id != militia_npc)
+        .expect("SDE NPC corp");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = public_player_corp;
+        corp.name = "Public Test Corp".into();
+        corp.ticker = "PTC".into();
+        corp.ceo_id = char_id;
+        corp.hq_station_id = Some(60_003_760);
+        corp.alliance_id = Some(public_alliance);
+        snap.corporations.insert(public_player_corp, corp);
+        snap.alliances.insert(
+            public_alliance,
+            eve_db::AllianceRecord {
+                alliance_id: public_alliance,
+                name: "Public Test Alliance".into(),
+                short_name: "PTA".into(),
+                executor_corp_id: public_player_corp,
+                member_corp_ids: std::collections::HashSet::from([public_player_corp]),
+            },
+        );
+    });
+
+    let mut sess = SessionState::new(77_101);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(militia_npc);
+    sess.alliance_id = None;
+    sess.role = ROLE_PLAYER_DEFAULT;
+
+    // #1764: war_cso.OnSessionChanged binds warRegistry to departed starter NPC corp 1000046
+    // immediately after JoinFactionAsCharacter switched session.corporation_id to 1000180.
+    for valid_oid in [departed_starter_npc, militia_npc, other_npc_corp, public_player_corp, public_alliance] {
+        assert!(
+            authorize_service_binding(&ctx, &sess, char_id, "warRegistry", valid_oid),
+            "authorize_service_binding should allow WarRegistry for {valid_oid}"
+        );
+        assert!(
+            verify_service_binding_context(&ctx, &sess, &make_entry("warRegistry", valid_oid, char_id)),
+            "verify_service_binding_context should allow WarRegistry for {valid_oid}"
+        );
+    }
+
+    for invalid_oid in [0, -1, 999_999_888] {
+        assert!(
+            !authorize_service_binding(&ctx, &sess, char_id, "warRegistry", invalid_oid),
+            "authorize_service_binding must deny unknown WarRegistry id {invalid_oid}"
+        );
+        assert!(
+            !verify_service_binding_context(&ctx, &sess, &make_entry("warRegistry", invalid_oid, char_id)),
+            "verify_service_binding_context must deny unknown WarRegistry id {invalid_oid}"
+        );
+    }
+}

@@ -764,6 +764,46 @@ pub fn extract_skills(
     ]))
 }
 
+/// Returns `true` when `CloneJump` should emit `OnJumpCloneTransitionCompleted()`
+/// to drive `godma.StateManager.Prime()` directly (`#1778`).
+///
+/// In the V24 client (`godma.py`), both `StateManager.ProcessSessionChange` and
+/// `StateManager.OnJumpCloneTransitionCompleted` invoke `StateManager.Prime()`
+/// (`dogmaIM.GetAllInfo`) over a shared `self.primingChannel`. When a clone jump
+/// sends a `SessionChangeNotification` changing location or ship keys (or crosses
+/// stations/structures/space), emitting `OnJumpCloneTransitionCompleted()` in the
+/// same burst launches a concurrent `Prime()` that wakes after the first clears
+/// `self.primingChannel = None` and raises `AttributeError: 'NoneType' object has
+/// no attribute 'queue'` at `godma.py:2811`.
+///
+/// For same-station/same-structure swaps where the active capsule is reused and
+/// none of those session keys change, emitting `OnJumpCloneTransitionCompleted()`
+/// remains necessary so `godma` refreshes implants/brain without a session change.
+pub fn should_emit_jump_clone_transition_completed(
+    session_diff: Option<&HashMap<String, (PyRep, PyRep)>>,
+    departure_loc_id: i64,
+    dest_loc_id: i64,
+    spawns_in_space: bool,
+) -> bool {
+    if spawns_in_space || departure_loc_id != dest_loc_id {
+        return false;
+    }
+    const GODMA_PRIME_SESSION_KEYS: [&str; 6] = [
+        "stationid",
+        "stationid2",
+        "structureid",
+        "solarsystemid",
+        "solarsystemid2",
+        "shipid",
+    ];
+    match session_diff {
+        Some(diff) => !GODMA_PRIME_SESSION_KEYS
+            .iter()
+            .any(|key| diff.contains_key(*key)),
+        None => false,
+    }
+}
+
 /// Emits `OnStationJumpCloneCacheInvalidated(locationID, charID)`, `OnJumpCloneCacheInvalidated()`,
 /// and (when `is_jump` is true) `OnJumpCloneTransitionCompleted()`.
 pub fn emit_station_jump_clone_invalidated(

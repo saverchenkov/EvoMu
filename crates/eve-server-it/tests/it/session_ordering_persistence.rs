@@ -2177,3 +2177,174 @@ async fn test_1085_reconnect_do_sim_clock_rebase_and_attach_ordering() {
         .unwrap();
     assert!(sc_pos < rb_pos && rb_pos < ss_pos && ss_pos < rsp_pos && rsp_pos < trailing_pos);
 }
+
+#[tokio::test]
+async fn wire_cross_station_clone_jump_suppresses_godma_transition_completed() {
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    common::pin_clock(&ctx);
+    let kw = HashMap::new();
+    let clone_stations: Vec<(u32, i64)> = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| s.solar_system_id < 31_000_000 && s.region_id != 10_000_070)
+        .flat_map(|s| {
+            s.stations
+                .iter()
+                .filter(|st| st.has_clone_bay && st.station_id != 60_015_187)
+                .map(move |st| (s.solar_system_id, st.station_id))
+        })
+        .take(2)
+        .collect();
+    assert_eq!(clone_stations.len(), 2);
+    let (sys_a, st_a) = clone_stations[0];
+    let (_sys_b, st_b) = clone_stations[1];
+
+    let uid = ctx.db.provision_player_account("clone_wire_p", "cw-secret");
+    let char_id = ctx
+        .db
+        .create_character(uid, "Clone Wire Pilot", 1, 1, 11, 17, &ctx.sde)
+        .expect("create clone pilot")
+        .character_id;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.next_entity_id += 1;
+        let pod_id = snap.next_entity_id;
+        snap.items.insert(
+            pod_id,
+            InventoryItemRecord {
+                item_id: pod_id,
+                type_id: 670,
+                owner_id: char_id,
+                location_id: st_a,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = sys_a;
+        ch.station_id = Some(st_a);
+        ch.active_ship_id = pod_id;
+        ch.balance = eve_db::IskCents::from_isk(50_000_000);
+        snap.skills.entry(char_id).or_default().insert(
+            24242,
+            eve_db::TrainedSkillRecord {
+                type_id: 24242,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+        snap.jump_clones.insert(
+            char_id,
+            vec![
+                eve_db::JumpCloneRecord {
+                    jump_clone_id: 98_701,
+                    character_id: char_id,
+                    location_id: st_a,
+                    implants: vec![9899],
+                },
+                eve_db::JumpCloneRecord {
+                    jump_clone_id: 98_702,
+                    character_id: char_id,
+                    location_id: st_b,
+                    implants: vec![9941],
+                },
+            ],
+        );
+    });
+
+    let mut harness = common::wrap_wire_harness(&ctx, SessionState::new(85_778));
+    harness
+        .call_ok(
+            "authentication",
+            None,
+            "Login",
+            &[PyRep::String("clone_wire_p".into()), PyRep::String("cw-secret".into())],
+            &kw,
+        )
+        .await;
+    harness
+        .call_ok("charUnboundMgr", None, "SelectCharacterID", &[PyRep::Integer(char_id)], &kw)
+        .await;
+
+    // 1. Same-station capsule-reused CloneJump: zero SessionChange frames, so godma needs
+    //    `OnJumpCloneTransitionCompleted` in this burst.
+    ctx.advance_secs(15);
+    let same_out = harness
+        .call_exchange("jumpCloneSvc", None, "CloneJump", &[PyRep::Integer(98_701)], &kw)
+        .await;
+    assert!(same_out.result.is_ok(), "same-station CloneJump must succeed: {:?}", same_out.result);
+    assert!(
+        same_out
+            .frames
+            .iter()
+            .all(|f| !matches!(f.kind, ClientWireFrameKind::SessionChange { .. })),
+        "same-station capsule-reused CloneJump must not emit SessionChangeNotification"
+    );
+    assert!(
+        same_out.frames.iter().any(|f| matches!(
+            &f.kind,
+            ClientWireFrameKind::Notification { event, .. } if event == "OnJumpCloneTransitionCompleted"
+        )),
+        "same-station capsule-reused CloneJump must emit OnJumpCloneTransitionCompleted"
+    );
+
+    // 2. Cross-station CloneJump (`st_a -> st_b`): SessionChangeNotification transitions `stationid`
+    //    and `shipid`, so `OnJumpCloneTransitionCompleted` MUST NOT accompany it in the burst
+    //    (`godma.py:2811` `primingChannel` race `#1778`).
+    ctx.advance_secs(15);
+    let cross_out = harness
+        .call_exchange(
+            "jumpCloneSvc",
+            None,
+            "CloneJump",
+            &[
+                PyRep::Integer(st_b),
+                PyRep::Integer(98_702),
+                PyRep::None,
+                PyRep::Bool(true),
+            ],
+            &kw,
+        )
+        .await;
+    assert!(cross_out.result.is_ok(), "cross-station CloneJump must succeed: {:?}", cross_out.result);
+
+    let sc_packet = cross_out
+        .frames
+        .iter()
+        .find_map(|f| match &f.kind {
+            ClientWireFrameKind::SessionChange { packet } => Some(decode_session_change_map(packet)),
+            _ => None,
+        })
+        .expect("cross-station CloneJump must emit SessionChangeNotification");
+    assert_eq!(sc_packet.get("stationid"), Some(&(PyRep::Integer(st_a), PyRep::Integer(st_b))));
+    assert!(sc_packet.contains_key("shipid"), "cross-station CloneJump must swap shipid on wire");
+
+    let notif_events: Vec<&str> = cross_out
+        .frames
+        .iter()
+        .filter_map(|f| match &f.kind {
+            ClientWireFrameKind::Notification { event, .. } => Some(event.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !notif_events.contains(&"OnJumpCloneTransitionCompleted"),
+        "cross-station CloneJump must suppress OnJumpCloneTransitionCompleted to avoid godma Prime race: {notif_events:?}"
+    );
+    assert!(notif_events.contains(&"OnStationJumpCloneCacheInvalidated"));
+    assert!(notif_events.contains(&"OnJumpCloneCacheInvalidated"));
+    assert!(notif_events.contains(&"OnCloneJumpUpdate"));
+    assert!(notif_events.contains(&"OnServerImplantsChanged"));
+    assert!(notif_events.contains(&"OnServerBrainUpdated"));
+
+    // 3. Reproduce `#1778` post-jump follow-up RPC sequence on the transitioned session.
+    harness.call_ok("skillMgr2", None, "GetImplants", &[], &kw).await;
+    harness.call_ok("ship", None, "GetDirtTimestamp", &[], &kw).await;
+    let clone_state = harness.call_ok("jumpCloneSvc", None, "GetCloneState", &[], &kw).await;
+    assert!(clone_state.dict_get("timeLastJump").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    harness.call_ok("dogmaIM", None, "GetAllInfo", &[PyRep::Bool(true), PyRep::Bool(true), PyRep::None], &kw).await;
+}

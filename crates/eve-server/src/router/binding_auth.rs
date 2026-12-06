@@ -317,10 +317,19 @@ impl BindableService {
             Self::Structure => authorize_structure_binding(ctx, session, object_id),
             Self::PosMgr => authorize_pos_binding(ctx, session, object_id),
             Self::Trademgr => authorize_trade_binding(ctx, session, object_id),
+            // `warRegistry` serves public read-only `GetWars` lookups for any
+            // valid corp or alliance ID (for example during `war_cso.OnSessionChanged`
+            // right after `facWarMgr.JoinFactionAsCharacter` updates `corpid`),
+            // while mutating war actions check membership/roles inside the service.
             Self::WarRegistry => {
                 object_id > 0
                     && (session.corporation_id == Some(object_id)
-                        || session.alliance_id == Some(object_id))
+                        || session.alliance_id == Some(object_id)
+                        || ctx.sde.npc_corporations.contains_key(&object_id)
+                        || ctx.db.with_snapshot(|snap| {
+                            snap.corporations.contains_key(&object_id)
+                                || snap.alliances.contains_key(&object_id)
+                        }))
             }
             Self::WarStatisticMgr => authorize_war_stat_binding(ctx, session, char_id, object_id),
             Self::DevIndexManager => {

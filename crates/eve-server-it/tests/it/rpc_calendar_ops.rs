@@ -576,3 +576,168 @@ async fn test_calendar_manager_remediation_lifecycle() {
     assert!(ev2_reload_rows.iter().any(|r| r[0] == PyRep::Integer(pilot3) && r[1] == PyRep::Integer(3)), "Added participant Pilot 3 must persist across SQLite reload");
     assert!(!ev2_reload_rows.iter().any(|r| r[0] == PyRep::Integer(PILOT2)), "Removed participant Pilot 2 must remain absent after SQLite reload");
 }
+
+#[tokio::test]
+async fn calendar_create_and_edit_use_machonet_wallclock_after_advance_clock() {
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    common::pin_clock(&ctx);
+    let corp_id = 98_000_199_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&PILOT1) {
+            ch.corporation_id = corp_id;
+        }
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "Wallclock E2E Corp".into();
+        corp.ticker = "WEC".into();
+        corp.ceo_id = PILOT1;
+        corp.members.insert(PILOT1);
+        corp.member_roles
+            .insert(PILOT1, eve_db::corp_roles::ROLE_DIRECTOR);
+        corp.ensure_wallet_divisions();
+        snap.corporations.insert(corp_id, corp);
+    });
+    let mut sess = setup_pilot(&ctx, 2099, "demo", "demo-secret", PILOT1).await;
+    sess.corporation_id = Some(corp_id);
+    sess.role |= eve_machonet::service_roles::ROLE_GML;
+    sess.corp_role = u64::MAX;
+    let kw = HashMap::new();
+
+    // Advance virtual simulation clock by 21h without rebasing wallclock (`#1763` repro).
+    ctx.dispatch_rpc(
+        &mut sess,
+        "timeControl",
+        None,
+        "AdvanceClock",
+        &[PyRep::Integer(75_600)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("AdvanceClock +75600s");
+
+    let get_time_ticks = ctx
+        .dispatch_rpc(&mut sess, "machoNet", None, "GetTime", &[], &kw, None)
+        .await
+        .expect("machoNet.GetTime")
+        .as_i64()
+        .expect("GetTime i64");
+    let sim_ft = (ctx.now_unix() as i64 + 11_644_473_600) * 10_000_000;
+    assert!(
+        sim_ft - get_time_ticks >= 75_590 * 10_000_000,
+        "sim clock ({sim_ft}) must be ~21h ahead of machoNet.GetTime() ({get_time_ticks})"
+    );
+
+    let plus_one_hour = get_time_ticks + 3_600 * 10_000_000;
+    let plus_two_hours = get_time_ticks + 7_200 * 10_000_000;
+
+    let personal = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "calendarMgr",
+            None,
+            "CreatePersonalEvent",
+            &[
+                PyRep::Integer(plus_one_hour),
+                PyRep::Integer(60),
+                PyRep::String("Wallclock Anchored Fleet".into()),
+                PyRep::String("GetTime + 1h".into()),
+                PyRep::Integer(1),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("CreatePersonalEvent with GetTime()+1h must succeed after AdvanceClock");
+    let event_id = get_i64(&personal, "eventID").expect("eventID");
+    assert_eq!(get_i64(&personal, "ownerID"), Some(PILOT1));
+    let created_details = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "calendarMgr",
+            None,
+            "GetEventDetails",
+            &[PyRep::Integer(event_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetEventDetails after create");
+    assert_eq!(get_i64(&created_details, "dateTime"), Some(plus_one_hour));
+
+    let corp_ev = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "calendarMgr",
+            None,
+            "CreateCorporationEvent",
+            &[
+                PyRep::Integer(plus_one_hour),
+                PyRep::Integer(30),
+                PyRep::String("Corp Wallclock Event".into()),
+                PyRep::String("GetTime + 1h".into()),
+                PyRep::Integer(0),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("CreateCorporationEvent with GetTime()+1h must succeed after AdvanceClock");
+    assert!(get_i64(&corp_ev, "eventID").unwrap_or(0) > 0);
+
+    let edited = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "calendarMgr",
+            None,
+            "EditPersonalEvent",
+            &[
+                PyRep::Integer(event_id),
+                PyRep::Integer(plus_one_hour),
+                PyRep::Integer(plus_two_hours),
+                PyRep::Integer(90),
+                PyRep::String("Wallclock Anchored Fleet Moved".into()),
+                PyRep::String("GetTime + 2h".into()),
+                PyRep::Integer(1),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("EditPersonalEvent with GetTime()+2h must succeed after AdvanceClock");
+    assert_eq!(get_i64(&edited, "eventID"), Some(event_id));
+    let details = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "calendarMgr",
+            None,
+            "GetEventDetails",
+            &[PyRep::Integer(event_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetEventDetails after edit");
+    assert_eq!(get_i64(&details, "dateTime"), Some(plus_two_hours));
+
+    let past_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "calendarMgr",
+            None,
+            "CreatePersonalEvent",
+            &[
+                PyRep::Integer(get_time_ticks - 60 * 10_000_000),
+                PyRep::Integer(30),
+                PyRep::String("In The Past".into()),
+                PyRep::String("Before wallclock".into()),
+                PyRep::Integer(0),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("CreatePersonalEvent 60s before GetTime() must fail");
+    assert_eq!(past_err.code, "UserError");
+    assert!(past_err.message.contains("in the past"));
+}
