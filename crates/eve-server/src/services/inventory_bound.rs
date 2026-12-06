@@ -56,12 +56,6 @@ pub(crate) use crate::router::binding::binding_helpers::{
     resolve_foreign_ship_bay_pos_pair, simulated_ship_stub_residency, snapshot_contains_entity_id,
     snapshot_contains_live_entity_id, trade_note_id,
 };
-#[cfg(test)]
-pub(crate) use crate::router::binding::binding_helpers::{
-    is_simulated_ship_stub_id, is_stub_candidate_free_in_snap, lookup_simulated_ship_stub_type_id,
-    resolve_missing_ship_stub_type_id, resolve_simulated_ship_stub_type_id_for_session_location,
-    MAX_SIMULATED_STUBS_PER_SESSION, SIMULATED_STUB_ID_MIN,
-};
 
 #[allow(unused_imports)]
 pub(crate) use crate::router::dispatch::{
@@ -825,37 +819,6 @@ fn handle_simulated_compound_inventory_from_id(
 
 
 
-/// Session-aware wrapper around [`resolve_missing_ship_stub_type_id`] for bound inventory RPCs
-/// and `invbroker` binding verification.
-#[cfg(test)]
-pub(crate) fn resolve_missing_ship_stub_type_id_for_session(
-    ctx: &ServerContext,
-    session: &SessionState,
-    char_id: i64,
-    item_id: i64,
-) -> Option<u32> {
-    let authenticated = session.user_id.is_some() && Some(char_id) == session.character_id;
-    let is_docked = session.station_id.or(session.structure_id).is_some();
-    if let Some(tid) =
-        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
-            ctx, char_id, item_id,
-        )
-    {
-        return Some(tid);
-    }
-    if !authenticated {
-        return None;
-    }
-    let effective_loc = current_effective_inventory_location(session)?;
-    lookup_simulated_ship_stub_type_id(
-        ctx,
-        char_id,
-        item_id,
-        is_docked,
-        Some((session.session_id, effective_loc)),
-    )
-}
-
 /// `i2.IsPrimed(itemID)`: checks whether the requested inventory item or container entity
 /// is primed in `WorldStateSnapshot` or SDE static world tables (`svc_dgmattr.pyj`).
 pub fn handle_i2_is_primed(
@@ -1038,15 +1001,6 @@ pub fn item_to_packed_cells(ctx: &ServerContext, i: &eve_db::InventoryItemRecord
         PyRep::Integer(category_id),
         PyRep::String(custom_name),
     ]
-}
-
-#[cfg(test)]
-pub(crate) fn get_effective_corp_roles(
-    ctx: &ServerContext,
-    corp_id: i64,
-    char_id: i64,
-) -> (bool, u64) {
-    get_effective_corp_roles_at_location(ctx, corp_id, char_id, None)
 }
 
 pub(crate) fn get_effective_corp_roles_at_location_in_snap_at(
@@ -2409,6 +2363,53 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("invbroker", "GetSelfInvItem", RpcDispatchHandler::BoundSync(handle)),
     rpc_entry("invbroker", "GetAvailableTurretSlots", RpcDispatchHandler::BoundSync(handle)),
 ];
+
+#[cfg(test)]
+pub(crate) use crate::router::binding::binding_helpers::{
+    is_simulated_ship_stub_id, is_stub_candidate_free_in_snap, lookup_simulated_ship_stub_type_id,
+    resolve_missing_ship_stub_type_id, resolve_simulated_ship_stub_type_id_for_session_location,
+    MAX_SIMULATED_STUBS_PER_SESSION, SIMULATED_STUB_ID_MIN,
+};
+
+/// Session-aware wrapper around [`resolve_missing_ship_stub_type_id`] for bound inventory RPCs
+/// and `invbroker` binding verification.
+#[cfg(test)]
+pub(crate) fn resolve_missing_ship_stub_type_id_for_session(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    item_id: i64,
+) -> Option<u32> {
+    let authenticated = session.user_id.is_some() && Some(char_id) == session.character_id;
+    let is_docked = session.station_id.or(session.structure_id).is_some();
+    if let Some(tid) =
+        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+            ctx, char_id, item_id,
+        )
+    {
+        return Some(tid);
+    }
+    if !authenticated {
+        return None;
+    }
+    let effective_loc = current_effective_inventory_location(session)?;
+    lookup_simulated_ship_stub_type_id(
+        ctx,
+        char_id,
+        item_id,
+        is_docked,
+        Some((session.session_id, effective_loc)),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn get_effective_corp_roles(
+    ctx: &ServerContext,
+    corp_id: i64,
+    char_id: i64,
+) -> (bool, u64) {
+    get_effective_corp_roles_at_location(ctx, corp_id, char_id, None)
+}
 
 #[cfg(test)]
 #[path = "inventory_bound_tests.rs"]

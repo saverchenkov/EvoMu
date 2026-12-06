@@ -25,8 +25,6 @@ fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
 
 pub use crate::services::serverops_cluster::{CorpAutoPaySettings, CorpBillRecord};
 pub use crate::services::serverops_cluster::bill_note_id;
-#[cfg(test)]
-pub(super) use crate::services::serverops_cluster::autopay_note_id;
 
 pub use super::inventory_bound::initiate_trade_session;
 pub use super::inventory_bound::save_json_note;
@@ -1449,6 +1447,9 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("trademgr", "MakeOffer", RpcDispatchHandler::BoundAsync(dispatch_trademgr_rpc)),
     rpc_entry("trademgr", "Abort", RpcDispatchHandler::BoundAsync(dispatch_trademgr_rpc)),
 ];
+
+#[cfg(test)]
+pub(super) use crate::services::serverops_cluster::autopay_note_id;
 
 #[cfg(test)]
 #[path = "wallet_services_ext_tests.rs"]

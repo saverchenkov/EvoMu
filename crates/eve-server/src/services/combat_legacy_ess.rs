@@ -73,24 +73,6 @@ pub(crate) fn is_sleeper_or_drifter_npc_group(group_id: u32) -> bool {
     SLEEPER_OR_DRIFTER_NPC_GROUPS.contains(&group_id)
 }
 
-/// SDE-derived NPC attackability check combining `eve_sde::classification` HP/name rules
-/// with non-combatant and invulnerable-authority group sets.
-#[cfg(test)]
-pub(crate) fn is_attackable_npc_group_sde(sde: &eve_sde::SdeRegistry, group_id: u32) -> bool {
-    eve_sde::classification::is_attackable_npc_group(sde, group_id)
-        && !is_non_combat_npc_prop_group(group_id)
-        && !is_invulnerable_npc_authority_group(group_id)
-}
-
-#[cfg(test)]
-pub(crate) fn is_attackable_npc_type_sde(sde: &eve_sde::SdeRegistry, type_id: u32) -> bool {
-    let Some(ty) = sde.types.get(&type_id) else {
-        return false;
-    };
-    is_attackable_npc_group_sde(sde, ty.group_id)
-        && eve_sde::classification::is_attackable_npc_type(sde, type_id)
-}
-
 /// Ensures a solar system's [`SystemDynamicState`] exists in `snap` with valid default DBS
 /// (`1.35`) and sovereignty indices (`1`) so first-tick ESS deposits and DBS steps in
 /// uninitialized null-sec systems never silently drop ISK or collapse DBS to `0.50`.
@@ -247,6 +229,24 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("essMgr", "AttemptLinkToMainBank", RpcDispatchHandler::Async(dispatch_rpc)),
     rpc_entry("essMgr", "AttemptLinkToReserveBank", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
+
+/// SDE-derived NPC attackability check combining `eve_sde::classification` HP/name rules
+/// with non-combatant and invulnerable-authority group sets.
+#[cfg(test)]
+pub(crate) fn is_attackable_npc_group_sde(sde: &eve_sde::SdeRegistry, group_id: u32) -> bool {
+    eve_sde::classification::is_attackable_npc_group(sde, group_id)
+        && !is_non_combat_npc_prop_group(group_id)
+        && !is_invulnerable_npc_authority_group(group_id)
+}
+
+#[cfg(test)]
+pub(crate) fn is_attackable_npc_type_sde(sde: &eve_sde::SdeRegistry, type_id: u32) -> bool {
+    let Some(ty) = sde.types.get(&type_id) else {
+        return false;
+    };
+    is_attackable_npc_group_sde(sde, ty.group_id)
+        && eve_sde::classification::is_attackable_npc_type(sde, type_id)
+}
 
 #[cfg(test)]
 #[path = "combat_legacy_ess_tests.rs"] mod combat_legacy_ess_tests;

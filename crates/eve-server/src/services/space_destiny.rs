@@ -25,11 +25,6 @@ fn is_ess_eligible_nullsec(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
 
 const UPDATE_STATE_COOLDOWN_TICKS: u64 = 5;
 
-#[cfg(test)]
-pub(crate) use crate::router::service_runtime_state::reset_update_state_rate_limit;
-#[cfg(test)]
-pub(crate) use crate::router::service_runtime_state::take_pending_structure_set_state;
-
 pub use eve_db::EssReservePulseState;
 
 pub fn get_ess_reserve_pulses(snap: &eve_db::WorldStateSnapshot, sys_id: u32) -> EssReservePulseState {
@@ -1586,6 +1581,11 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("essMgr", "clear_cache", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
     rpc_entry("essMgr", "prime_cache_result", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
 ];
+
+#[cfg(test)]
+pub(crate) use crate::router::service_runtime_state::reset_update_state_rate_limit;
+#[cfg(test)]
+pub(crate) use crate::router::service_runtime_state::take_pending_structure_set_state;
 
 #[cfg(test)]
 #[path = "space_destiny_tests.rs"]
