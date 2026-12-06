@@ -139,6 +139,7 @@ class _ProbeLoopbackRouter(object):
 
         # Fault-injection switches (all False by default = healthy real-wire server)
         self.fault_omit_on_trade_initiate = False
+        self.fault_omit_on_trade_initiate_count = 0
         self.fault_duplicate_trade1_item = False
         self.fault_skip_cancel_on_disconnect = False
         self.fault_keep_stale_trade_open_on_disconnect = False
@@ -152,7 +153,9 @@ class _ProbeLoopbackRouter(object):
         self.fault_no_stop_action_on_force_stop = False  # Tests pure SetState #1175 detection without Stop action!
         self.fault_omit_partner_from_fleet_warp = False
         self.fault_omit_on_warp_finished = False
+        self.fault_accept_invite_session_timer_rejects = 0
         self.fault_move_member_session_delay_once = False
+        self.accept_invite_attempts = 0
         self.auto_land_after_mid_warp_probes = 0
 
         self.accounts = {
@@ -487,7 +490,11 @@ class _ProbeLoopbackRouter(object):
             bid_a = self._bind(session_id, "trademgr", tid)
             p_sess_id = self.char_to_session.get(partner_id)
             bid_b = self._bind(p_sess_id, "trademgr", tid) if p_sess_id else self._alloc_id()
-            if not self.fault_omit_on_trade_initiate:
+            omit_init = self.fault_omit_on_trade_initiate
+            if not omit_init and self.fault_omit_on_trade_initiate_count > 0:
+                self.fault_omit_on_trade_initiate_count -= 1
+                omit_init = True
+            if not omit_init:
                 self.emit_to_char(
                     partner_id,
                     "OnTradeInitiate",
@@ -652,10 +659,15 @@ class _ProbeLoopbackRouter(object):
             return {"fleetID": fl["fleetID"], "invitedCharacterID": target}
 
         if method == "AcceptInvite":
+            self.accept_invite_attempts += 1
             fid = int(args[0])
             fl = self.fleets.get(fid)
             if not fl or cid not in fl["invites"]:
                 raise ValueError("NoFleetInvite: no pending invite for %d" % fid)
+            if self.fault_accept_invite_session_timer_rejects > 0:
+                self.fault_accept_invite_session_timer_rejects -= 1
+                # Matches fleets.rs:949-961: reject BEFORE removing cid from fl["invites"]
+                raise ValueError("SessionChangeTimerActive: Session change timer is active")
             fl["invites"].discard(cid)
             self.fleet_invites.pop(cid, None)
             wid = next(iter(fl["wings"].keys()))
@@ -1089,6 +1101,18 @@ class TestProbeSpecsValidation(unittest.TestCase):
         m_dup_step["steps"][1]["id"] = m_dup_step["steps"][0]["id"]
         mutations.append(("duplicate step id", m_dup_step))
 
+        m_sys_drift = copy.deepcopy(base11)
+        m_sys_drift["oracles"]["staging_on_same_gate"]["same_solar_system_id"] = 30002187
+        mutations.append(("oracle staging same_solar_system_id != starting_state.solar_system_id", m_sys_drift))
+
+        m_bc_drift = copy.deepcopy(base11)
+        m_bc_drift["oracles"]["align_to_broadcast"]["broadcast_name"] = "Target"
+        mutations.append(("oracle align_to_broadcast.broadcast_name != parameters.broadcast_name", m_bc_drift))
+
+        m_nonzero_fee = copy.deepcopy(base10)
+        m_nonzero_fee["oracles"]["trade1_conservation"]["stated_fees_isk"] = 50.0
+        mutations.append(("non-zero stated_fees_isk on P2P trade", m_nonzero_fee))
+
         for label, bad_spec in mutations:
             with self.assertRaises(probes.ProbeSpecValidationError, msg=label):
                 probes.validate_probe_spec(bad_spec)
@@ -1292,6 +1316,18 @@ class TestProbe10Oracles(unittest.TestCase):
         self.assertFalse(r6["ok"])
         self.assertGreaterEqual(len(r6["errors"]), 2)
 
+        # Non-zero stated_fees_isk must fail consistently with zero-sum exp_a_isk_delta/exp_b_isk_delta
+        a_fee = copy.deepcopy(self.a_t1)
+        a_fee["isk"] -= 100.0
+        r7 = probes.verify_trade_completion_conservation(
+            self.a_t0, a_fee, self.b_t0, self.b_t1,
+            primary_offer_isk=10_000.0, partner_offer_isk=25_000.0,
+            stated_fees_isk=100.0, expected_a_to_b_by_type={34: 25},
+        )
+        self.assertFalse(r7["ok"])
+        self.assertFalse(r7["isk_conserved"])
+        self.assertTrue(any("stated_fees_isk" in e for e in r7["errors"]))
+
     def test_trade2_disconnect_rollback_pass_and_mutations(self):
         ok_res = probes.verify_trade_disconnect_rollback(
             self.a_t1, copy.deepcopy(self.a_t1),
@@ -1432,6 +1468,24 @@ class TestProbe11Oracles(unittest.TestCase):
         )
         self.assertFalse(bad_stage["ok"])
         self.assertTrue(any("did not reach gate" in e for e in bad_stage["errors"]))
+
+        # NaN coordinates in binary SetState must fail staging check safely without ValueError
+        nan_ships = [
+            {"id": 100000001, "mode": probes.DST_BALL_STOP, "position": (123456789.0, 0.0, 0.0)},
+            {"id": 100000002, "mode": probes.DST_BALL_STOP, "position": PERIMETER_GATE_POS},
+        ]
+        p_nan_kv = _build_real_set_state_kv(100000001, nan_ships, stamp=1)
+        p_nan_kv["state"] = p_nan_kv["state"].replace(
+            struct.pack("<d", 123456789.0), struct.pack("<d", float("nan")), 1
+        )
+        p_nan_ev = [("DoDestinyUpdate", ([[1, ("SetState", (p_nan_kv,))]],))]
+        b_nan_ev = [("DoDestinyUpdate", ([[1, ("SetState", (_build_real_set_state_kv(100000002, nan_ships, stamp=1),))]],))]
+        nan_stage = probes.verify_staging_on_gate(
+            p_nan_ev, b_nan_ev,
+            primary_ship_id=100000001, partner_ship_id=100000002, staging_gate_id=50001249,
+        )
+        self.assertFalse(nan_stage["ok"])
+        self.assertTrue(any("did not reach gate" in e for e in nan_stage["errors"]))
 
         # Genuine FleetWarp arrival with real binary SetState["state"] at SOBASEKI_GATE_POS
         fw_reply = {
@@ -1638,6 +1692,20 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         self.assertFalse(rep["ok"])
         self.assertIn("OnTradeInitiate", rep["error"])
 
+    def test_probe10_respects_require_on_trade_initiate_bound_session_false(self):
+        spec10_relaxed = probes.load_probe_spec(probes.PROBE_10_ID)
+        spec10_relaxed["oracles"]["trade1_conservation"]["require_on_trade_initiate_bound_session"] = False
+        self.router.fault_omit_on_trade_initiate_count = 1
+        rep = probes.run_probe_10_trade_and_disconnect_rollback(
+            self.primary, self.partner, spec=spec10_relaxed, event_wait_timeout=0.25,
+        )
+        self.assertTrue(rep["ok"], rep)
+        init1_step = rep["steps"][1]
+        self.assertEqual(init1_step["step_id"], "trade1_initiate")
+        self.assertTrue(init1_step["ok"])
+        self.assertIsNone(init1_step["detail"]["partner_bound_id"])
+        self.assertFalse(init1_step["detail"]["on_trade_initiate_received"])
+
     def test_probe10_fails_closed_on_trade1_item_duplication(self):
         self.router.fault_duplicate_trade1_item = True
         rep = probes.run_probe_10_trade_and_disconnect_rollback(
@@ -1686,6 +1754,7 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         self.assertEqual(rep["verdict"], "PASS")
         self.assertTrue(rep["oracles"]["fleet_hierarchy"]["ok"])
         self.assertTrue(rep["oracles"]["staging_on_same_gate"]["ok"])
+        self.assertEqual(rep["oracles"]["staging_on_same_gate"]["expected_solar_system_id"], 30000142)
         self.assertLessEqual(rep["oracles"]["staging_on_same_gate"]["distances_m"]["primary_to_staging_gate_m"], 250_000.0)
         self.assertTrue(rep["oracles"]["align_to_broadcast"]["ok"])
         fw_o = rep["oracles"]["fleet_warp_active_warps_contract"]
@@ -1711,6 +1780,61 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
             advance_fleet_warp_fn=self.router.complete_active_warps,
         )
         self.assertTrue(rep["ok"], rep)
+
+    def test_probe11_retries_session_change_timer_on_accept_invite_and_exhausts_budget(self):
+        # 1. Default session_change_retry_sec (15.0s) covers live 10s SelectCharacterID login timer out of the box
+        self.assertEqual(probes.parse_args([]).session_change_retry_sec, 15.0)
+        self.router.fault_accept_invite_session_timer_rejects = 3
+        self.router.accept_invite_attempts = 0
+        rep_ok = probes.run_probe_11_fleet_hierarchy_and_warp(
+            self.primary,
+            self.partner,
+            mid_warp_probes=1,
+            mid_warp_probe_delay_sec=0.0,
+            warp_completion_timeout_sec=2.0,
+            event_wait_timeout=1.0,
+            advance_fleet_warp_fn=self.router.complete_active_warps,
+        )
+        self.assertTrue(rep_ok["ok"], rep_ok)
+        self.assertEqual(self.router.accept_invite_attempts, 4)
+        self.assertEqual(rep_ok["steps"][1]["step_id"], "invite_and_accept_partner")
+        self.assertEqual(rep_ok["steps"][1]["detail"]["accept_attempts"], 4)
+
+        # 2. Exhausted retry budget fails cleanly at Step 2 with SessionChangeTimerActive
+        self.router.fault_accept_invite_session_timer_rejects = 10
+        self.router.accept_invite_attempts = 0
+        rep_exhausted = probes.run_probe_11_fleet_hierarchy_and_warp(
+            self.primary,
+            self.partner,
+            mid_warp_probes=1,
+            mid_warp_probe_delay_sec=0.0,
+            warp_completion_timeout_sec=1.0,
+            event_wait_timeout=0.5,
+            session_change_retry_sec=2.0,
+            advance_fleet_warp_fn=self.router.complete_active_warps,
+        )
+        self.assertFalse(rep_exhausted["ok"])
+        self.assertEqual(rep_exhausted["steps"][-1]["step_id"], "invite_and_accept_partner")
+        self.assertIn("SessionChangeTimerActive", rep_exhausted["error"])
+        self.assertEqual(self.router.accept_invite_attempts, 3)
+
+        # 3. Zero retry budget fails immediately without retrying
+        self.router.fault_accept_invite_session_timer_rejects = 5
+        self.router.accept_invite_attempts = 0
+        rep_zero = probes.run_probe_11_fleet_hierarchy_and_warp(
+            self.primary,
+            self.partner,
+            mid_warp_probes=1,
+            mid_warp_probe_delay_sec=0.0,
+            warp_completion_timeout_sec=1.0,
+            event_wait_timeout=0.5,
+            session_change_retry_sec=0.0,
+            advance_fleet_warp_fn=self.router.complete_active_warps,
+        )
+        self.assertFalse(rep_zero["ok"])
+        self.assertEqual(rep_zero["steps"][-1]["step_id"], "invite_and_accept_partner")
+        self.assertIn("SessionChangeTimerActive", rep_zero["error"])
+        self.assertEqual(self.router.accept_invite_attempts, 1)
 
     def test_probe11_catches_1175_mid_warp_force_stop_even_without_stop_action(self):
         # Pure binary SetState #1175 check with global static gates and NO Stop(sid) action!

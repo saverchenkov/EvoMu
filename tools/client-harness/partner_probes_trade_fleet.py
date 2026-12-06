@@ -74,6 +74,7 @@ DEFAULT_ALIGN_BROADCAST_NAME = "AlignTo"
 DEFAULT_LANDING_DISTANCE_MAX_M = 250_000.0
 DEFAULT_STAGING_DISTANCE_MAX_M = 250_000.0
 DEFAULT_FLEET_WARP_SPREAD_MAX_M = 250_000.0
+DEFAULT_SESSION_CHANGE_RETRY_SEC = 15.0
 
 # Exact Destiny wire constants (`crates/eve-destiny/src/wire.rs:12-47`).
 DST_BALL_GOTO = 0
@@ -292,6 +293,17 @@ def validate_probe_spec(
             for req_oracle in ("trade1_conservation", "trade2_disconnect_rollback"):
                 if not isinstance(oracles.get(req_oracle), dict):
                     raise ProbeSpecValidationError("Probe 10 missing oracle block %r" % (req_oracle,))
+            t1_oracle = oracles["trade1_conservation"]
+            if t1_oracle.get("stated_fees_isk") is not None:
+                t1_fees = _coerce_non_negative_float(
+                    t1_oracle.get("stated_fees_isk"),
+                    "oracles.trade1_conservation.stated_fees_isk",
+                )
+                if pd.isk_to_cents(t1_fees) != 0:
+                    raise ProbeSpecValidationError(
+                        "oracles.trade1_conservation.stated_fees_isk must be 0.0 for zero-sum P2P trade, got %r"
+                        % (t1_fees,)
+                    )
         else:
             if not str(params.get("fleet_name") or "").strip():
                 raise ProbeSpecValidationError("Probe 11 fleet_name must be non-empty")
@@ -335,6 +347,27 @@ def validate_probe_spec(
                 raise ProbeSpecValidationError(
                     "oracles.fleet_hierarchy.partner_role_equals (%r) != parameters.partner_target_role (%r)"
                     % (hier_role, role_i)
+                )
+            start_sys_id = _coerce_positive_int(
+                start.get("solar_system_id"),
+                "starting_state.solar_system_id",
+            )
+            stage_sys_id = oracles["staging_on_same_gate"].get("same_solar_system_id")
+            if stage_sys_id is not None:
+                coerced_stage_sys = _coerce_positive_int(
+                    stage_sys_id,
+                    "oracles.staging_on_same_gate.same_solar_system_id",
+                )
+                if coerced_stage_sys != start_sys_id:
+                    raise ProbeSpecValidationError(
+                        "oracles.staging_on_same_gate.same_solar_system_id (%r) != starting_state.solar_system_id (%r)"
+                        % (coerced_stage_sys, start_sys_id)
+                    )
+            bc_oracle_name = oracles["align_to_broadcast"].get("broadcast_name")
+            if bc_oracle_name is not None and str(bc_oracle_name).strip() != str(params.get("broadcast_name") or "").strip():
+                raise ProbeSpecValidationError(
+                    "oracles.align_to_broadcast.broadcast_name (%r) != parameters.broadcast_name (%r)"
+                    % (bc_oracle_name, params.get("broadcast_name"))
                 )
     except (TypeError, ValueError) as exc:
         if isinstance(exc, ProbeSpecValidationError):
@@ -466,6 +499,12 @@ def verify_trade_completion_conservation(
         p_offer = _coerce_non_negative_float(primary_offer_isk, "primary_offer_isk")
         b_offer = _coerce_non_negative_float(partner_offer_isk, "partner_offer_isk")
         fees_val = _coerce_non_negative_float(stated_fees_isk, "stated_fees_isk")
+        fees_cents = pd.isk_to_cents(fees_val)
+        if fees_cents != 0:
+            errors.append(
+                "P2P station trade requires zero fees (stated_fees_isk=%.2f != 0.0) for zero-sum ISK conservation"
+                % (fees_cents / 100.0)
+            )
         tol = _coerce_non_negative_float(tolerance_isk, "tolerance_isk")
         exp_a_isk_delta = (pd.isk_to_cents(b_offer) - pd.isk_to_cents(p_offer)) / 100.0
         exp_b_isk_delta = -exp_a_isk_delta
@@ -475,7 +514,7 @@ def verify_trade_completion_conservation(
             party_a_after,
             party_b_before,
             party_b_after,
-            stated_fees_isk=fees_val,
+            stated_fees_isk=0.0,
             tolerance_isk=tol,
             expected_a_isk_delta=exp_a_isk_delta,
             expected_b_isk_delta=exp_b_isk_delta,
@@ -623,7 +662,7 @@ def verify_trade_completion_conservation(
                 and item_ids_conserved
                 and not errors
             ),
-            "isk_conserved": bool(base.get("isk_conserved")),
+            "isk_conserved": bool(base.get("isk_conserved") and fees_cents == 0),
             "items_conserved": bool(base.get("items_conserved")),
             "item_ids_conserved": item_ids_conserved,
             "expected_transfer_verified": transfer_ok,
@@ -1668,24 +1707,27 @@ def verify_staging_on_gate(
 
     if gate_pos is not None and p_pos is not None:
         d_p = _distance_3d(p_pos, gate_pos)
-        distances_m["primary_to_staging_gate_m"] = round(d_p, 2)
-        if d_p > max_stage:
+        if math.isfinite(d_p):
+            distances_m["primary_to_staging_gate_m"] = round(d_p, 2)
+        if not (math.isfinite(d_p) and d_p <= max_stage):
             errors.append(
                 "Primary ship %d is %.1f m from staging gate %d (max %.1f m — did not reach gate)"
                 % (p_sid, d_p, gate_id, max_stage)
             )
     if gate_pos is not None and b_pos is not None:
         d_b = _distance_3d(b_pos, gate_pos)
-        distances_m["partner_to_staging_gate_m"] = round(d_b, 2)
-        if d_b > max_stage:
+        if math.isfinite(d_b):
+            distances_m["partner_to_staging_gate_m"] = round(d_b, 2)
+        if not (math.isfinite(d_b) and d_b <= max_stage):
             errors.append(
                 "Partner ship %d is %.1f m from staging gate %d (max %.1f m — did not reach gate)"
                 % (b_sid, d_b, gate_id, max_stage)
             )
     if p_pos is not None and b_pos is not None:
         spread = _distance_3d(p_pos, b_pos)
-        distances_m["staging_inter_ship_spread_m"] = round(spread, 2)
-        if spread > max_spread:
+        if math.isfinite(spread):
+            distances_m["staging_inter_ship_spread_m"] = round(spread, 2)
+        if not (math.isfinite(spread) and spread <= max_spread):
             errors.append(
                 "Staging inter-ship spread %.1f m exceeds max %.1f m" % (spread, max_spread)
             )
@@ -1909,24 +1951,27 @@ def verify_fleet_warp_and_arrival(
     within_spread = False
     if dest_pos is not None and p_pos is not None:
         d_p = _distance_3d(p_pos, dest_pos)
-        distances_m["primary_to_dest_m"] = round(d_p, 2)
-        p_within_dest = d_p <= max_land
+        if math.isfinite(d_p):
+            distances_m["primary_to_dest_m"] = round(d_p, 2)
+        p_within_dest = bool(math.isfinite(d_p) and d_p <= max_land)
         if not p_within_dest:
             errors.append(
                 "Primary landed %.1f m from destination %d (max %.1f m)" % (d_p, dest_id, max_land)
             )
     if dest_pos is not None and b_pos is not None:
         d_b = _distance_3d(b_pos, dest_pos)
-        distances_m["partner_to_dest_m"] = round(d_b, 2)
-        b_within_dest = d_b <= max_land
+        if math.isfinite(d_b):
+            distances_m["partner_to_dest_m"] = round(d_b, 2)
+        b_within_dest = bool(math.isfinite(d_b) and d_b <= max_land)
         if not b_within_dest:
             errors.append(
                 "Partner landed %.1f m from destination %d (max %.1f m)" % (d_b, dest_id, max_land)
             )
     if p_pos is not None and b_pos is not None:
         spread = _distance_3d(p_pos, b_pos)
-        distances_m["inter_ship_spread_m"] = round(spread, 2)
-        within_spread = spread <= max_spread
+        if math.isfinite(spread):
+            distances_m["inter_ship_spread_m"] = round(spread, 2)
+        within_spread = bool(math.isfinite(spread) and spread <= max_spread)
         if require_arrived_together and not within_spread:
             errors.append(
                 "Fleet arrival spread %.1f m exceeds max %.1f m (ships did not arrive together)"
@@ -2390,7 +2435,7 @@ def run_probe_10_trade_and_disconnect_rollback(
     partner_bound1_id, init1_ev = wait_for_trade_initiate_bound_id(
         partner, primary.char_id, partner_init1_cur, timeout=ev_timeout
     )
-    if init1_ev is None or partner_bound1_id is None:
+    if t1_require_init_bound and (init1_ev is None or partner_bound1_id is None):
         return _fail(
             "trade1_initiate",
             "Partner did not receive #1188 OnTradeInitiate with valid bound trade session",
@@ -2404,6 +2449,7 @@ def run_probe_10_trade_and_disconnect_rollback(
             "trade1_id": trade1_id,
             "primary_bound_id": primary_bound1_id,
             "partner_bound_id": partner_bound1_id,
+            "on_trade_initiate_received": init1_ev is not None,
         },
     )
 
@@ -2820,6 +2866,36 @@ def _is_session_change_delay_error(err_text: Any) -> bool:
     return "sessionchange" in low or "session change" in low
 
 
+def _call_with_session_change_retry(
+    call_fn: Callable[[], Dict[str, Any]],
+    sleep_fn: Callable[[float], None],
+    retry_sec: float,
+) -> Tuple[Dict[str, Any], int]:
+    """Retries transient `SessionChangeTimerActive` / `SessionChangeDelay` RPC errors.
+
+    Tracks both wall-clock deadline and cumulative requested sleep (`slept`) so
+    no-op `sleep_fn` stubs in fast unit tests terminate deterministically once
+    the virtual budget expires instead of spinning for wall-clock seconds.
+    """
+    budget = _coerce_non_negative_float(retry_sec, "session_change_retry_sec")
+    attempts = 1
+    res = call_fn()
+    if res.get("ok") or not _is_session_change_delay_error(res.get("error")) or budget <= 0.0:
+        return res, attempts
+    deadline = time.time() + budget
+    slept = 0.0
+    while not res.get("ok") and _is_session_change_delay_error(res.get("error")):
+        rem = min(deadline - time.time(), budget - slept)
+        if rem <= 0.0:
+            break
+        delay = min(1.0, rem)
+        sleep_fn(delay)
+        slept += delay
+        attempts += 1
+        res = call_fn()
+    return res, attempts
+
+
 def run_probe_11_fleet_hierarchy_and_warp(
     primary: pd.PartnerDriver,
     partner: pd.PartnerDriver,
@@ -2845,7 +2921,7 @@ def run_probe_11_fleet_hierarchy_and_warp(
     fleet_warp_spread_max_m: Optional[float] = None,
     require_on_warp_finished: Optional[bool] = None,
     cleanup_leave_fleet: Optional[bool] = None,
-    session_change_retry_sec: float = 0.0,
+    session_change_retry_sec: float = DEFAULT_SESSION_CHANGE_RETRY_SEC,
     advance_staging_warp_fn: Optional[Callable[[], None]] = None,
     advance_fleet_warp_fn: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
@@ -2890,9 +2966,25 @@ def run_probe_11_fleet_hierarchy_and_warp(
         bool(require_on_warp_finished) if require_on_warp_finished is not None else bool(spec_req_wf)
     )
 
+    stage_oracle_sys = stage_oracle_cfg.get("same_solar_system_id")
+    expected_stage_sys_id = (
+        _coerce_positive_int(stage_oracle_sys, "oracles.staging_on_same_gate.same_solar_system_id")
+        if stage_oracle_sys is not None
+        else None
+    )
     sys_id = _coerce_positive_int(
         solar_system_id if solar_system_id is not None else start_state["solar_system_id"],
         "solar_system_id",
+    )
+    if solar_system_id is None and expected_stage_sys_id is not None and expected_stage_sys_id != sys_id:
+        raise ProbeSpecValidationError(
+            "oracles.staging_on_same_gate.same_solar_system_id (%d) != starting_state.solar_system_id (%d)"
+            % (expected_stage_sys_id, sys_id)
+        )
+    stage_expected_sys_id = sys_id if solar_system_id is not None else (expected_stage_sys_id or sys_id)
+    session_retry = _coerce_non_negative_float(
+        DEFAULT_SESSION_CHANGE_RETRY_SEC if session_change_retry_sec is None else session_change_retry_sec,
+        "session_change_retry_sec",
     )
     gate_id = _coerce_positive_int(
         staging_gate_id if staging_gate_id is not None else params["staging_gate_id"],
@@ -3057,19 +3149,27 @@ def run_probe_11_fleet_hierarchy_and_warp(
                 "invite_and_accept_partner",
                 "Partner did not receive OnFleetInvite for fleet_id=%d from %d" % (fleet_id, primary.char_id),
             )
-        acc_res = partner.fleet_accept_invite(fleet_id=fleet_id, wait_timeout=ev_timeout)
+        # Retry boundedly on SessionChangeTimerActive: SelectCharacterID sets a 10s
+        # "login" timer and live accept_fleet_invite preserves fleet.invites on
+        # timer rejection (120s TTL), so retrying until expiry succeeds cleanly.
+        acc_res, acc_attempts = _call_with_session_change_retry(
+            lambda: partner.fleet_accept_invite(fleet_id=fleet_id, wait_timeout=ev_timeout),
+            partner._sleep,
+            session_retry,
+        )
         if not acc_res.get("ok"):
             return _fail(
                 "invite_and_accept_partner",
-                "Partner fleetMgr.AcceptInvite failed: %s" % acc_res.get("error"),
-                acc_res,
+                "Partner fleetMgr.AcceptInvite failed after %d attempt(s): %s"
+                % (acc_attempts, acc_res.get("error")),
+                dict(acc_res, accept_attempts=acc_attempts),
             )
         partner_joined = True
         _record_step(
             steps,
             "invite_and_accept_partner",
             True,
-            {"fleet_id": fleet_id, "partner_joined": True},
+            {"fleet_id": fleet_id, "partner_joined": True, "accept_attempts": acc_attempts},
         )
 
         # Step 3: Create Wing + Squad (verify OnFleetWingAdded / OnFleetSquadAdded)
@@ -3131,23 +3231,13 @@ def run_probe_11_fleet_hierarchy_and_warp(
 
         # Step 4: Move partner to Squad Commander (role 3) & verify OnFleetMove + hierarchy on both sessions
         mv_notif_cur = partner._mark_cursor()
-        move_res = primary.fleet_move_member(
-            partner.char_id, wing_id, squad_id, role=target_partner_role
+        move_res, _move_attempts = _call_with_session_change_retry(
+            lambda: primary.fleet_move_member(
+                partner.char_id, wing_id, squad_id, role=target_partner_role
+            ),
+            primary._sleep,
+            session_retry,
         )
-        if (
-            not move_res.get("ok")
-            and _is_session_change_delay_error(move_res.get("error"))
-            and session_change_retry_sec > 0.0
-        ):
-            retry_deadline = time.time() + float(session_change_retry_sec)
-            while not move_res.get("ok") and _is_session_change_delay_error(move_res.get("error")):
-                rem = retry_deadline - time.time()
-                if rem <= 0:
-                    break
-                primary._sleep(min(1.0, rem))
-                move_res = primary.fleet_move_member(
-                    partner.char_id, wing_id, squad_id, role=target_partner_role
-                )
         if not move_res.get("ok"):
             return _fail(
                 "promote_partner_to_squad_commander",
@@ -3249,8 +3339,11 @@ def run_probe_11_fleet_hierarchy_and_warp(
         stage_errors: List[str] = list(staging_gate_check["errors"])
         if bool(stage_oracle_cfg.get("both_undocked", True)) and (p_docked or b_docked):
             stage_errors.append("Expected both ships undocked (primary_docked=%r, partner_docked=%r)" % (p_docked, b_docked))
-        if p_cur_sys != sys_id or b_cur_sys != sys_id:
-            stage_errors.append("Ships not in expected system %d (primary=%d, partner=%d)" % (sys_id, p_cur_sys, b_cur_sys))
+        if p_cur_sys != stage_expected_sys_id or b_cur_sys != stage_expected_sys_id:
+            stage_errors.append(
+                "Ships not in expected system %d (primary=%d, partner=%d)"
+                % (stage_expected_sys_id, p_cur_sys, b_cur_sys)
+            )
         if not p_stage_ok and p_stage_rpc_err:
             stage_errors.append("Primary UpdateStateRequest last error: %s" % p_stage_rpc_err)
         if not b_stage_ok and b_stage_rpc_err:
@@ -3259,6 +3352,9 @@ def run_probe_11_fleet_hierarchy_and_warp(
         staging_oracle = dict(
             staging_gate_check,
             ok=not stage_errors,
+            expected_solar_system_id=stage_expected_sys_id,
+            primary_solar_system_id=p_cur_sys,
+            partner_solar_system_id=b_cur_sys,
             primary_docked=p_docked,
             partner_docked=b_docked,
             primary_last_rpc_error=p_stage_rpc_err,
@@ -3388,6 +3484,8 @@ def run_probe_11_fleet_hierarchy_and_warp(
                     {"probe_index": idx + 1, "primary": chk_p, "partner": chk_b},
                 )
 
+        if probe_delay > 0.0:
+            partner._sleep(min(0.1, probe_delay))
         p_mid_events = primary._raw_events_since(p_mid_cur)
         b_mid_events = partner._raw_events_since(b_mid_cur)
         _record_step(
@@ -3563,8 +3661,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--session-change-retry-sec",
         type=float,
-        default=12.0,
-        help="Bounded wait/retry for live session-change timer on fleet MoveMember (default: 12.0s).",
+        default=DEFAULT_SESSION_CHANGE_RETRY_SEC,
+        help=(
+            "Bounded wait/retry budget in seconds for live session-change timers "
+            "on fleet AcceptInvite (10s login timer) and MoveMember (default: 15.0s; 0 disables)."
+        ),
     )
     parser.add_argument(
         "--validate-specs-only",
