@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Canonical UI scenario catalog and dual-layer (RPC + UI) scorecard manager.
 
-Promotes all 6 existing scripted UI scenarios (358 clickable UI steps) under
+Promotes all 6 existing scripted UI scenarios (359 clickable UI steps) under
 `tools/client-harness/scenarios/` into the official `supervisor_journeys.json`
 scorecard alongside the `run_journeys` RPC driver:
 
   - `launch_login`    -> `launch_login.json`            (3 steps)
   - `station_ui`      -> `station_ui.json`              (34 steps)
-  - `undock_navigate` -> `undock_navigate.json`         (18 steps)
+  - `undock_navigate` -> `undock_navigate.json`         (19 steps)
   - `missions`        -> `agent_missions_lp_store.json` (61 steps)
   - `pve_combat`      -> `combat_aftermath.json`        (108 steps)
   - `window_sweep`    -> `window_sweep.json`            (134 steps, standalone UI sweep)
@@ -151,7 +151,7 @@ UI_SCENARIO_CATALOG: Tuple[UIScenarioSpec, ...] = (
         filename="undock_navigate.json",
         journey_id="undock_navigate",
         is_canonical_journey=True,
-        expected_steps=18,
+        expected_steps=19,
         title="Undock, Overview Maneuvers, Align, Warp Planet, Bookmark, Warp Away/Back, 3-Jump Autopilot & Dock",
         aliases=("undock_navigate",),
     ),
@@ -1104,7 +1104,7 @@ def summarize_scorecard(
 
 
 def format_coverage_summary_line(doc_or_summary: Mapping[str, Any]) -> str:
-    """Return concise single-line `rpc_passed: X/29, ui_passed: Y/6 (Z/358 steps)` summary."""
+    """Return concise single-line `rpc_passed: X/29, ui_passed: Y/6 (Z/359 steps)` summary."""
     if "formatted" in doc_or_summary and "rpc_total" in doc_or_summary:
         return str(doc_or_summary["formatted"])
     summary = (

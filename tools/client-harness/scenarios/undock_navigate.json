@@ -29,6 +29,21 @@
       }
     },
     {
+      "id": "switch_overview_navigation",
+      "description": "Switch Overview away from filtered presets (such as Mining) to a navigation tab showing stargates and stations",
+      "action": {
+        "type": "select_overview_tab",
+        "target": "General",
+        "fallback_targets": ["WarpTo", "All"],
+        "wait_ms": 800
+      },
+      "checks": {
+        "celestials_in_overview": true,
+        "no_client_exception": true,
+        "no_error_reply": true
+      }
+    },
+    {
       "id": "select_overview_station",
       "action": {"type": "select_overview", "target": "60003760", "item_id": 60003760},
       "checks": {

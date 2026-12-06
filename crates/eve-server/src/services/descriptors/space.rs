@@ -333,6 +333,16 @@ fn install_world_sim_system_step_hook(ctx: &ServerContext) {
     }));
 }
 
+fn install_world_sim_system_actor_hooks(ctx: &ServerContext) {
+    crate::system_actor::register_system_actor_hooks(
+        &ctx.sde,
+        crate::system_actor::SystemActorHooks {
+            handle_ball_damage_in_actor_collecting:
+                crate::services::mobile_deployables::handle_ball_damage_in_actor_collecting,
+        },
+    );
+}
+
 fn run_on_server_clock_advanced(ctx: &ServerContext, clock: ClockAdvanceContext) {
     crate::services::pve_special_sites::on_server_clock_advanced(ctx, clock.elapsed_secs);
 }
@@ -560,6 +570,10 @@ pub const WORLD_SIM_CONTEXT_STARTUP_HOOKS: &[ContextLifecycleHook] = &[
         name: "world_sim.install_system_step_hook",
         handler: install_world_sim_system_step_hook,
     },
+    ContextLifecycleHook {
+        name: "world_sim.install_system_actor_hooks",
+        handler: install_world_sim_system_actor_hooks,
+    },
 ];
 
 /// Ordered pre-skill clock-advancement hooks owned by the `world-sim` service layer.
@@ -671,6 +685,7 @@ mod tests {
                 "world_sim.register_pve_content_providers",
                 "world_sim.install_npc_death_hook",
                 "world_sim.install_system_step_hook",
+                "world_sim.install_system_actor_hooks",
             ]
         );
         assert_eq!(
@@ -862,5 +877,227 @@ mod tests {
         assert_eq!(session.corporation_id, Some(1_000_170));
         assert_eq!(session.solar_system_id, Some(30_000_142));
         assert_eq!(session.station_id, Some(60_003_760));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn world_sim_system_actor_hooks_wire_deployable_damage_for_cycles_and_tackle() {
+        use crate::services::mobile_deployables::{
+            read_deployable_state, register_mobile_deployable, MobileDeployableDbOp,
+            GROUP_MOBILE_DEPOT, TYPE_MOBILE_DEPOT,
+        };
+        use crate::system_actor::post_unlock::PostUnlockOps;
+        use crate::system_actor::{
+            apply_resolved_weapon_damage, handle_deployable_ball_damage_via_hook,
+            try_system_actor_hooks,
+        };
+        use eve_destiny::{Ball, Ballpark, CombatState, DamageVector, MovementMode};
+        use eve_sde::SdeRegistry;
+        use glam::DVec3;
+        use std::collections::HashMap;
+
+        // 1. Fresh SdeRegistry without ServerContext wiring has no SystemActorHooks and falls back cleanly.
+        let bare_sde = Arc::new(SdeRegistry::default());
+        assert!(try_system_actor_hooks(&bare_sde).is_none());
+        let bare_db = Arc::new(WorldRepository::new_empty());
+        let mut bare_bp = Ballpark::new(30_000_142);
+        let fallback_target = 998_100_001_i64;
+        bare_bp.add_ball(Ball {
+            id: fallback_target,
+            type_id: 587,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 2.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        });
+        bare_bp.combat_states.insert(
+            fallback_target,
+            CombatState {
+                shield_hp: 200.0,
+                max_shield_hp: 200.0,
+                armor_hp: 200.0,
+                max_armor_hp: 200.0,
+                structure_hp: 200.0,
+                max_structure_hp: 200.0,
+                shield_resonance: [1.0; 4],
+                armor_resonance: [1.0; 4],
+                structure_resonance: [1.0; 4],
+                ..Default::default()
+            },
+        );
+        let mut bare_ops = PostUnlockOps::default();
+        assert!(handle_deployable_ball_damage_via_hook(
+            &Some(Arc::clone(&bare_db)),
+            &Some(Arc::clone(&bare_sde)),
+            30_000_142,
+            fallback_target,
+            DamageVector::new(50.0, 0.0, 0.0, 0.0),
+            &mut bare_bp,
+            1_000,
+            None,
+            &mut bare_ops,
+        )
+        .is_none());
+        let mut bare_rah = HashMap::new();
+        let mut bare_actions = Vec::new();
+        let mut bare_destroyed = Vec::new();
+        apply_resolved_weapon_damage(
+            998_100_002,
+            None,
+            484,
+            fallback_target,
+            DamageVector::new(50.0, 0.0, 0.0, 0.0),
+            &mut bare_bp,
+            &mut bare_rah,
+            &Some(bare_sde),
+            &Some(bare_db),
+            &mut bare_actions,
+            &mut bare_destroyed,
+            None,
+            None,
+            &mut bare_ops,
+        );
+        assert!(bare_bp.combat_states[&fallback_target].shield_hp < 200.0);
+
+        // 2. ServerContext installs SystemActorHooks on ctx.sde via WORLD_SIM_CONTEXT_STARTUP_HOOKS.
+        let db = Arc::new(WorldRepository::with_demo_seed());
+        let ctx = ServerContext::with_repository(db);
+        assert!(try_system_actor_hooks(&ctx.sde).is_some());
+
+        let sys_id = 30_000_142_u32;
+        let owner_id = 90_000_001_i64;
+        let depot_actor = 998_200_001_i64;
+        let depot_cycles = 998_200_002_i64;
+        let mk_depot_item = |id: i64| InventoryItemRecord {
+            item_id: id,
+            type_id: TYPE_MOBILE_DEPOT,
+            owner_id,
+            location_id: i64::from(sys_id),
+            flag: InventoryFlag::None,
+            quantity: 1,
+            singleton: true,
+            version: 1,
+            dynamic_attributes: Default::default(),
+            source_mutaplasmid_id: None,
+            insured_payout_isk: 0.0,
+            is_blueprint_copy: false,
+            blueprint_runs_remaining: None,
+        };
+        let mk_depot_ball = |id: i64, x: f64| Ball {
+            id,
+            type_id: TYPE_MOBILE_DEPOT,
+            position: DVec3::new(x, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1_000.0,
+            radius: 1_000.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        };
+        let mk_depot_cs = || CombatState {
+            shield_hp: 1_000.0,
+            max_shield_hp: 1_000.0,
+            armor_hp: 1_000.0,
+            max_armor_hp: 1_000.0,
+            structure_hp: 1_000.0,
+            max_structure_hp: 1_000.0,
+            shield_resonance: [1.0; 4],
+            armor_resonance: [1.0; 4],
+            structure_resonance: [1.0; 4],
+            ..Default::default()
+        };
+
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(depot_actor, mk_depot_item(depot_actor));
+            snap.items.insert(depot_cycles, mk_depot_item(depot_cycles));
+        });
+        register_mobile_deployable(
+            &ctx,
+            depot_actor,
+            TYPE_MOBILE_DEPOT,
+            GROUP_MOBILE_DEPOT,
+            owner_id,
+            sys_id,
+            0,
+            DVec3::new(1_000.0, 0.0, 0.0),
+        );
+        register_mobile_deployable(
+            &ctx,
+            depot_cycles,
+            TYPE_MOBILE_DEPOT,
+            GROUP_MOBILE_DEPOT,
+            owner_id,
+            sys_id,
+            0,
+            DVec3::new(2_000.0, 0.0, 0.0),
+        );
+
+        // 3. Path A (cycles_tackle::apply_ball_damage_in_actor via SystemHandle::apply_damage):
+        // hitting an anchored Mobile Depot clamps shields at 25% and triggers reinforcement.
+        let sys = ctx.systems.get_or_spawn(sys_id);
+        sys.spawn_ball_with_combat(mk_depot_ball(depot_actor, 1_000.0), mk_depot_cs())
+            .await
+            .expect("spawn depot_actor");
+        let (applied, destroyed, _) = sys
+            .apply_damage(depot_actor, DamageVector::new(1_500.0, 0.0, 0.0, 0.0))
+            .await
+            .expect("apply_damage rpc")
+            .expect("depot damage outcome");
+        assert!(!destroyed);
+        assert!((applied - 750.0).abs() < 1e-6);
+        let state_after = read_deployable_state(&ctx);
+        assert!(
+            state_after
+                .deployables
+                .get(&depot_actor)
+                .and_then(|r| r.reinforced_until_unix)
+                .is_some(),
+            "cycles_tackle damage hook must reinforce anchored Mobile Depot"
+        );
+        let (reinf_applied, reinf_destroyed, _) = sys
+            .apply_damage(depot_actor, DamageVector::new(500.0, 0.0, 0.0, 0.0))
+            .await
+            .expect("follow-up apply_damage rpc")
+            .expect("reinforced depot damage outcome");
+        assert!(!reinf_destroyed);
+        assert_eq!(reinf_applied, 0.0);
+
+        // 4. Path B (cycles::apply_resolved_weapon_damage):
+        // hitting an anchored Mobile Depot stops at 25% shields and queues DepotReinforce.
+        let mut bp = Ballpark::new(sys_id);
+        bp.add_ball(mk_depot_ball(depot_cycles, 2_000.0));
+        bp.combat_states.insert(depot_cycles, mk_depot_cs());
+        let mut rah = HashMap::new();
+        let mut actions = Vec::new();
+        let mut destroyed_balls = Vec::new();
+        let mut depot_shadow = HashMap::new();
+        let mut ops = PostUnlockOps::default();
+        apply_resolved_weapon_damage(
+            998_200_003,
+            Some(owner_id),
+            484,
+            depot_cycles,
+            DamageVector::new(1_500.0, 0.0, 0.0, 0.0),
+            &mut bp,
+            &mut rah,
+            &Some(Arc::clone(&ctx.sde)),
+            &Some(Arc::clone(&ctx.db)),
+            &mut actions,
+            &mut destroyed_balls,
+            None,
+            Some((&mut depot_shadow, 1)),
+            &mut ops,
+        );
+        assert!(destroyed_balls.is_empty());
+        assert!((bp.combat_states[&depot_cycles].shield_hp - 250.0).abs() < 1e-6);
+        assert!(depot_shadow.contains_key(&depot_cycles));
+        assert!(ops.intents.iter().any(|intent| matches!(
+            intent.downcast_custom_ref::<MobileDeployableDbOp>(),
+            Some(MobileDeployableDbOp::DepotReinforce { ball_id, .. }) if *ball_id == depot_cycles
+        )));
     }
 }

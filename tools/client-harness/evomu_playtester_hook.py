@@ -6868,13 +6868,22 @@ def _get_state_snapshot(sm):
     except Exception:
         pass
 
+    _raw_charid = getattr(sess, "charid", None) if sess is not None else None
+    _charid_i = _coerce_optional_int(_raw_charid)
+    has_char = bool(
+        _charid_i is not None
+        and _charid_i > 0
+        and not (hasattr(sess, "userid") and not getattr(sess, "userid", None))
+    )
+
     locked_targets = []
-    try:
-        t_svc = getattr(sm, "services", {}).get("target")
-        if t_svc is not None and hasattr(t_svc, "GetTargets"):
-            locked_targets = [int(x) for x in list(t_svc.GetTargets() or [])[:20]]
-    except Exception:
-        pass
+    if has_char:
+        try:
+            t_svc = getattr(sm, "services", {}).get("target")
+            if t_svc is not None and hasattr(t_svc, "GetTargets"):
+                locked_targets = [int(x) for x in list(t_svc.GetTargets() or [])[:20]]
+        except Exception:
+            pass
 
     space_info = {"in_space": False}
     bp_structures = {}
@@ -7234,75 +7243,76 @@ def _get_state_snapshot(sm):
         "total_trained_skills": 0,
         "total_sp": 0.0,
     }
-    has_char = bool(sess_dict.get("charid"))
-    try:
-        sq_svc = (
-            getattr(sm, "services", {}).get("skillqueue")
-            or getattr(sm, "services", {}).get("skillQueue")
-            or (sm.GetService("skillqueue") if has_char else None)
-        )
-        if sq_svc is not None and hasattr(sq_svc, "GetQueue"):
-            q = list(sq_svc.GetQueue() or [])
-            q_entries = []
-            for qitem in q[:50]:
-                tid = getattr(qitem, "trainingTypeID", None)
-                lvl = getattr(qitem, "trainingToLevel", None)
-                if tid is not None:
-                    q_entries.append({"type_id": int(tid), "level": int(lvl or 0)})
-            skills_state["queue_len"] = len(q)
-            skills_state["queue_items"] = q_entries
-            skills_state["queue_loaded"] = True
-    except Exception:
-        pass
-    try:
-        sk_svc = getattr(sm, "services", {}).get("skills") or (sm.GetService("skills") if (has_char and hasattr(sm, "GetService")) else None)
-        if sk_svc is not None and hasattr(sk_svc, "GetSkills"):
-            smap = sk_svc.GetSkills() or {}
-            skills_state["total_trained_skills"] = len(smap)
-            tot_sp = 0.0
-            trained_levels = {}
-            for stid, srec in smap.items():
-                sp = getattr(srec, "trainedSkillPoints", None) or getattr(srec, "skillPoints", 0.0) or 0.0
-                tot_sp += float(sp)
-                lvl = getattr(srec, "trainedSkillLevel", None)
-                if lvl is None:
-                    lvl = getattr(srec, "skillLevel", None)
-                if lvl is None:
-                    lvl = getattr(srec, "effectiveSkillLevel", 0)
+    if has_char:
+        try:
+            sq_svc = (
+                getattr(sm, "services", {}).get("skillqueue")
+                or getattr(sm, "services", {}).get("skillQueue")
+                or (sm.GetService("skillqueue") if hasattr(sm, "GetService") else None)
+            )
+            if sq_svc is not None and hasattr(sq_svc, "GetQueue"):
+                q = list(sq_svc.GetQueue() or [])
+                q_entries = []
+                for qitem in q[:50]:
+                    tid = getattr(qitem, "trainingTypeID", None)
+                    lvl = getattr(qitem, "trainingToLevel", None)
+                    if tid is not None:
+                        q_entries.append({"type_id": int(tid), "level": int(lvl or 0)})
+                skills_state["queue_len"] = len(q)
+                skills_state["queue_items"] = q_entries
+                skills_state["queue_loaded"] = True
+        except Exception:
+            pass
+        try:
+            sk_svc = getattr(sm, "services", {}).get("skills") or (sm.GetService("skills") if hasattr(sm, "GetService") else None)
+            if sk_svc is not None and hasattr(sk_svc, "GetSkills"):
+                smap = sk_svc.GetSkills() or {}
+                skills_state["total_trained_skills"] = len(smap)
+                tot_sp = 0.0
+                trained_levels = {}
+                for stid, srec in smap.items():
+                    sp = getattr(srec, "trainedSkillPoints", None) or getattr(srec, "skillPoints", 0.0) or 0.0
+                    tot_sp += float(sp)
+                    lvl = getattr(srec, "trainedSkillLevel", None)
+                    if lvl is None:
+                        lvl = getattr(srec, "skillLevel", None)
+                    if lvl is None:
+                        lvl = getattr(srec, "effectiveSkillLevel", 0)
+                    try:
+                        trained_levels[str(int(stid))] = int(lvl or 0)
+                    except Exception:
+                        pass
+                skills_state["total_sp"] = round(tot_sp, 1)
+                skills_state["trained_skill_levels"] = trained_levels
+                skills_state["injected_skill_types"] = sorted(int(k) for k in trained_levels.keys())
                 try:
-                    trained_levels[str(int(stid))] = int(lvl or 0)
+                    g_svc_sk = getattr(sm, "services", {}).get("godma")
+                    g_mgr_sk = getattr(g_svc_sk, "stateManager", None) if g_svc_sk is not None else None
+                    if g_mgr_sk is not None and hasattr(g_mgr_sk, "GetType"):
+                        sk_reqs_map = {}
+                        cand_sk_ids = set(skills_state["injected_skill_types"][:40])
+                        for qi in (skills_state.get("queue_items") or ()):
+                            if qi.get("type_id"):
+                                cand_sk_ids.add(int(qi["type_id"]))
+                        for stid_r in sorted(cand_sk_ids)[:60]:
+                            reqs_r = _read_required_skills_for_source(None, g_mgr_sk, None, None, type_id=stid_r)
+                            if reqs_r:
+                                sk_reqs_map[str(stid_r)] = reqs_r
+                        if sk_reqs_map:
+                            skills_state["skill_required_skills"] = sk_reqs_map
                 except Exception:
                     pass
-            skills_state["total_sp"] = round(tot_sp, 1)
-            skills_state["trained_skill_levels"] = trained_levels
-            skills_state["injected_skill_types"] = sorted(int(k) for k in trained_levels.keys())
-            try:
-                g_svc_sk = getattr(sm, "services", {}).get("godma")
-                g_mgr_sk = getattr(g_svc_sk, "stateManager", None) if g_svc_sk is not None else None
-                if g_mgr_sk is not None and hasattr(g_mgr_sk, "GetType"):
-                    sk_reqs_map = {}
-                    cand_sk_ids = set(skills_state["injected_skill_types"][:40])
-                    for qi in (skills_state.get("queue_items") or ()):
-                        if qi.get("type_id"):
-                            cand_sk_ids.add(int(qi["type_id"]))
-                    for stid_r in sorted(cand_sk_ids)[:60]:
-                        reqs_r = _read_required_skills_for_source(None, g_mgr_sk, None, None, type_id=stid_r)
-                        if reqs_r:
-                            sk_reqs_map[str(stid_r)] = reqs_r
-                    if sk_reqs_map:
-                        skills_state["skill_required_skills"] = sk_reqs_map
-            except Exception:
-                pass
-    except Exception:
-        pass
+        except Exception:
+            pass
 
     wallet_state = {"isk_balance": None}
-    try:
-        w_svc = sm.GetService("wallet") if has_char else getattr(sm, "services", {}).get("wallet")
-        if w_svc is not None and hasattr(w_svc, "GetWealth"):
-            wallet_state["isk_balance"] = round(float(w_svc.GetWealth() or 0.0), 2)
-    except Exception:
-        pass
+    if has_char:
+        try:
+            w_svc = sm.GetService("wallet") if hasattr(sm, "GetService") else getattr(sm, "services", {}).get("wallet")
+            if w_svc is not None and hasattr(w_svc, "GetWealth"):
+                wallet_state["isk_balance"] = round(float(w_svc.GetWealth() or 0.0), 2)
+        except Exception:
+            pass
 
     inventory_state = {
         "hangar_item_count": None,
@@ -8047,91 +8057,95 @@ def _get_state_snapshot(sm):
         pass
 
     clone_state = {"home_station_id": None, "jump_clone_count": None}
-    try:
-        svcs_map = getattr(sm, "services", {}) if sm is not None else {}
-        jc_svc = svcs_map.get("jumpCloneSvc") or svcs_map.get("clonejump")
-        if jc_svc is not None:
-            for attr in ("homeStationID", "_homeStationID", "home_station_id"):
-                hv = getattr(jc_svc, attr, None)
-                if hv:
-                    clone_state["home_station_id"] = int(hv)
-                    break
-            c_state = getattr(jc_svc, "cloneState", None) or getattr(jc_svc, "_cloneState", None)
-            if c_state is not None:
-                if clone_state["home_station_id"] is None:
-                    hv = (
-                        c_state.get("homeStationID")
-                        if isinstance(c_state, dict)
-                        else getattr(c_state, "homeStationID", None)
-                    )
+    if has_char:
+        try:
+            svcs_map = getattr(sm, "services", {}) if sm is not None else {}
+            jc_svc = svcs_map.get("jumpCloneSvc") or svcs_map.get("clonejump")
+            if jc_svc is not None:
+                for attr in ("homeStationID", "_homeStationID", "home_station_id"):
+                    hv = getattr(jc_svc, attr, None)
                     if hv:
                         clone_state["home_station_id"] = int(hv)
-                jc_list = (
-                    c_state.get("clones")
-                    if isinstance(c_state, dict)
-                    else getattr(c_state, "clones", None)
-                )
-                if isinstance(jc_list, (list, tuple, dict, set)):
-                    clone_state["jump_clone_count"] = len(jc_list)
-            if clone_state["jump_clone_count"] is None:
-                for cattr in ("jumpClones", "_jumpClones", "clones", "_clones"):
-                    jc_val = getattr(jc_svc, cattr, None)
-                    if isinstance(jc_val, (list, tuple, dict, set)):
-                        clone_state["jump_clone_count"] = len(jc_val)
                         break
-    except Exception:
-        pass
+                c_state = getattr(jc_svc, "cloneState", None) or getattr(jc_svc, "_cloneState", None)
+                if c_state is not None:
+                    if clone_state["home_station_id"] is None:
+                        hv = (
+                            c_state.get("homeStationID")
+                            if isinstance(c_state, dict)
+                            else getattr(c_state, "homeStationID", None)
+                        )
+                        if hv:
+                            clone_state["home_station_id"] = int(hv)
+                    jc_list = (
+                        c_state.get("clones")
+                        if isinstance(c_state, dict)
+                        else getattr(c_state, "clones", None)
+                    )
+                    if isinstance(jc_list, (list, tuple, dict, set)):
+                        clone_state["jump_clone_count"] = len(jc_list)
+                if clone_state["jump_clone_count"] is None:
+                    for cattr in ("jumpClones", "_jumpClones", "clones", "_clones"):
+                        jc_val = getattr(jc_svc, cattr, None)
+                        if isinstance(jc_val, (list, tuple, dict, set)):
+                            clone_state["jump_clone_count"] = len(jc_val)
+                            break
+        except Exception:
+            pass
 
     market_state = {"char_orders_count": None}
-    try:
-        mq_svc = getattr(sm, "services", {}).get("marketQuote")
-        if mq_svc is not None:
-            for attr in ("myOrders", "_myOrders", "orders"):
-                val = getattr(mq_svc, attr, None)
-                if isinstance(val, (list, tuple, dict, set)):
-                    market_state["char_orders_count"] = len(val)
-                    break
-    except Exception:
-        pass
+    if has_char:
+        try:
+            mq_svc = getattr(sm, "services", {}).get("marketQuote")
+            if mq_svc is not None:
+                for attr in ("myOrders", "_myOrders", "orders"):
+                    val = getattr(mq_svc, attr, None)
+                    if isinstance(val, (list, tuple, dict, set)):
+                        market_state["char_orders_count"] = len(val)
+                        break
+        except Exception:
+            pass
 
     bookmarks_state = {"count": None, "names": [], "items": []}
-    try:
-        bm_svc = getattr(sm, "services", {}).get("bookmarkSvc")
-        if bm_svc is not None:
-            bmap = getattr(bm_svc, "bookmarkMap", None)
-            if not isinstance(bmap, dict) and hasattr(bm_svc, "GetBookmarks"):
-                bmap = bm_svc.GetBookmarks()
-            if isinstance(bmap, dict):
-                bm_items = []
-                for bmid, bm in list(bmap.items())[:200]:
-                    bm_memo = _safe_str(getattr(bm, "memo", None) or getattr(bm, "name", "") or "", 128)
-                    bm_items.append({"bookmark_id": int(bmid) if str(bmid).isdigit() else str(bmid), "name": bm_memo})
-                bookmarks_state["count"] = len(bmap)
-                bookmarks_state["items"] = bm_items
-                bookmarks_state["names"] = [b["name"] for b in bm_items if b.get("name")]
-                bookmarks_state["truncated"] = bool(len(bmap) > len(bm_items))
-    except Exception:
-        pass
+    if has_char:
+        try:
+            bm_svc = getattr(sm, "services", {}).get("bookmarkSvc")
+            if bm_svc is not None:
+                bmap = getattr(bm_svc, "bookmarkMap", None)
+                if not isinstance(bmap, dict) and hasattr(bm_svc, "GetBookmarks"):
+                    bmap = bm_svc.GetBookmarks()
+                if isinstance(bmap, dict):
+                    bm_items = []
+                    for bmid, bm in list(bmap.items())[:200]:
+                        bm_memo = _safe_str(getattr(bm, "memo", None) or getattr(bm, "name", "") or "", 128)
+                        bm_items.append({"bookmark_id": int(bmid) if str(bmid).isdigit() else str(bmid), "name": bm_memo})
+                    bookmarks_state["count"] = len(bmap)
+                    bookmarks_state["items"] = bm_items
+                    bookmarks_state["names"] = [b["name"] for b in bm_items if b.get("name")]
+                    bookmarks_state["truncated"] = bool(len(bmap) > len(bm_items))
+        except Exception:
+            pass
 
     autopilot_state = {"active": False, "waypoints": [], "route": [], "route_len": 0}
-    try:
-        ap_svc = getattr(sm, "services", {}).get("autoPilot")
-        if ap_svc is not None:
-            if hasattr(ap_svc, "GetState"):
-                autopilot_state["active"] = bool(ap_svc.GetState())
-            elif hasattr(ap_svc, "InAutoPilot"):
-                autopilot_state["active"] = bool(ap_svc.InAutoPilot())
-        starmap_svc = getattr(sm, "services", {}).get("starmap")
-        if starmap_svc is not None:
-            if hasattr(starmap_svc, "GetWaypoints"):
-                wps = list(starmap_svc.GetWaypoints() or [])
-                autopilot_state["waypoints"] = [int(w) for w in wps if str(w).isdigit()]
-            if hasattr(starmap_svc, "GetDestinationPath"):
-                path_ids = list(starmap_svc.GetDestinationPath() or [])
-                autopilot_state["route"] = [int(x) for x in path_ids if str(x).isdigit()]
-                autopilot_state["route_len"] = len(autopilot_state["route"])
-    except Exception:
-        pass
+    if has_char:
+        try:
+            ap_svc = getattr(sm, "services", {}).get("autoPilot")
+            if ap_svc is not None:
+                if hasattr(ap_svc, "GetState"):
+                    autopilot_state["active"] = bool(ap_svc.GetState())
+                elif hasattr(ap_svc, "InAutoPilot"):
+                    autopilot_state["active"] = bool(ap_svc.InAutoPilot())
+            starmap_svc = getattr(sm, "services", {}).get("starmap")
+            if starmap_svc is not None:
+                if hasattr(starmap_svc, "GetWaypoints"):
+                    wps = list(starmap_svc.GetWaypoints() or [])
+                    autopilot_state["waypoints"] = [int(w) for w in wps if str(w).isdigit()]
+                if hasattr(starmap_svc, "GetDestinationPath"):
+                    path_ids = list(starmap_svc.GetDestinationPath() or [])
+                    autopilot_state["route"] = [int(x) for x in path_ids if str(x).isdigit()]
+                    autopilot_state["route_len"] = len(autopilot_state["route"])
+        except Exception:
+            pass
 
     charsel_state = _inspect_charsel_state(sm)
 
@@ -8235,79 +8249,80 @@ def _get_state_snapshot(sm):
                 timers_state["session_change_remaining_s"] = nsc_rem
     except Exception:
         pass
-    try:
-        cw_svc = (getattr(sm, "services", {}) or {}).get("crimewatchSvc") if sm is not None else None
-        if cw_svc is not None:
-            wpn_act = None
-            wpn_state_val = None
-            idle_states = set([0, 100])
-            cw_idle_attr = getattr(cw_svc, "weaponsTimerStateIdle", None)
-            if cw_idle_attr is not None and not isinstance(cw_idle_attr, bool):
+    if has_char:
+        try:
+            cw_svc = (getattr(sm, "services", {}) or {}).get("crimewatchSvc") if sm is not None else None
+            if cw_svc is not None:
+                wpn_act = None
+                wpn_state_val = None
+                idle_states = set([0, 100])
+                cw_idle_attr = getattr(cw_svc, "weaponsTimerStateIdle", None)
+                if cw_idle_attr is not None and not isinstance(cw_idle_attr, bool):
+                    try:
+                        idle_states.add(int(cw_idle_attr))
+                    except Exception:
+                        pass
                 try:
-                    idle_states.add(int(cw_idle_attr))
+                    import crimewatch.const as _cw_const
+                    const_idle = getattr(_cw_const, "weaponsTimerStateIdle", None)
+                    if const_idle is not None and not isinstance(const_idle, bool):
+                        idle_states.add(int(const_idle))
                 except Exception:
                     pass
-            try:
-                import crimewatch.const as _cw_const
-                const_idle = getattr(_cw_const, "weaponsTimerStateIdle", None)
-                if const_idle is not None and not isinstance(const_idle, bool):
-                    idle_states.add(int(const_idle))
-            except Exception:
-                pass
-            if hasattr(cw_svc, "HaveWeaponsTimer"):
-                try:
-                    wpn_act = bool(cw_svc.HaveWeaponsTimer())
-                except Exception:
-                    wpn_act = None
-            if hasattr(cw_svc, "GetWeaponsTimers"):
-                try:
-                    wt_res = cw_svc.GetWeaponsTimers()
-                    if isinstance(wt_res, (tuple, list)) and len(wt_res) >= 1:
-                        wpn_state_val = wt_res[0]
-                        if wpn_act is None and wpn_state_val is not None:
-                            try:
-                                wpn_act = int(wpn_state_val) not in idle_states
-                            except Exception:
-                                wpn_act = "idle" not in str(wpn_state_val).lower()
-                except Exception:
-                    pass
-            if wpn_state_val is None:
-                wpn_state_val = getattr(cw_svc, "weaponsTimerState", None)
-            if wpn_act is None and wpn_state_val is not None:
-                try:
-                    wpn_act = int(wpn_state_val) not in idle_states
-                except Exception:
-                    wpn_act = "idle" not in str(wpn_state_val).lower()
-            if wpn_act is not None:
-                timers_state["weapons_timer_active"] = bool(wpn_act)
-            if wpn_state_val is not None:
-                try:
-                    timers_state["weapons_timer_state"] = int(wpn_state_val)
-                except Exception:
-                    timers_state["weapons_timer_state"] = _safe_str(wpn_state_val, 32)
-            crim_act = None
-            if hasattr(cw_svc, "IsCriminal"):
-                try:
-                    crim_act = bool(cw_svc.IsCriminal())
-                except Exception:
-                    crim_act = None
-            if crim_act is None and hasattr(cw_svc, "GetCriminalTimeRemaining"):
-                try:
-                    crem = cw_svc.GetCriminalTimeRemaining()
-                    if crem is not None and not isinstance(crem, bool):
-                        crim_act = float(crem) > 0.0
-                except Exception:
-                    crim_act = None
-            if crim_act is not None:
-                timers_state["criminal_timer_active"] = bool(crim_act)
-        if space_info.get("in_space"):
-            ego_lock = bool((space_info.get("ego") or {}).get("lance_caster_lock"))
-            sp_svc_t = (getattr(sm, "services", {}) or {}).get("space") if sm is not None else None
-            timers_state["lance_firing_lock_active"] = bool(
-                ego_lock or (sp_svc_t is not None and bool(getattr(sp_svc_t, "lanceFiringLockActive", False)))
-            )
-    except Exception:
-        pass
+                if hasattr(cw_svc, "HaveWeaponsTimer"):
+                    try:
+                        wpn_act = bool(cw_svc.HaveWeaponsTimer())
+                    except Exception:
+                        wpn_act = None
+                if hasattr(cw_svc, "GetWeaponsTimers"):
+                    try:
+                        wt_res = cw_svc.GetWeaponsTimers()
+                        if isinstance(wt_res, (tuple, list)) and len(wt_res) >= 1:
+                            wpn_state_val = wt_res[0]
+                            if wpn_act is None and wpn_state_val is not None:
+                                try:
+                                    wpn_act = int(wpn_state_val) not in idle_states
+                                except Exception:
+                                    wpn_act = "idle" not in str(wpn_state_val).lower()
+                    except Exception:
+                        pass
+                if wpn_state_val is None:
+                    wpn_state_val = getattr(cw_svc, "weaponsTimerState", None)
+                if wpn_act is None and wpn_state_val is not None:
+                    try:
+                        wpn_act = int(wpn_state_val) not in idle_states
+                    except Exception:
+                        wpn_act = "idle" not in str(wpn_state_val).lower()
+                if wpn_act is not None:
+                    timers_state["weapons_timer_active"] = bool(wpn_act)
+                if wpn_state_val is not None:
+                    try:
+                        timers_state["weapons_timer_state"] = int(wpn_state_val)
+                    except Exception:
+                        timers_state["weapons_timer_state"] = _safe_str(wpn_state_val, 32)
+                crim_act = None
+                if hasattr(cw_svc, "IsCriminal"):
+                    try:
+                        crim_act = bool(cw_svc.IsCriminal())
+                    except Exception:
+                        crim_act = None
+                if crim_act is None and hasattr(cw_svc, "GetCriminalTimeRemaining"):
+                    try:
+                        crem = cw_svc.GetCriminalTimeRemaining()
+                        if crem is not None and not isinstance(crem, bool):
+                            crim_act = float(crem) > 0.0
+                    except Exception:
+                        crim_act = None
+                if crim_act is not None:
+                    timers_state["criminal_timer_active"] = bool(crim_act)
+            if space_info.get("in_space"):
+                ego_lock = bool((space_info.get("ego") or {}).get("lance_caster_lock"))
+                sp_svc_t = (getattr(sm, "services", {}) or {}).get("space") if sm is not None else None
+                timers_state["lance_firing_lock_active"] = bool(
+                    ego_lock or (sp_svc_t is not None and bool(getattr(sp_svc_t, "lanceFiringLockActive", False)))
+                )
+        except Exception:
+            pass
 
     try:
         structures_state, corp_state = _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structures)
@@ -9837,7 +9852,131 @@ def _expand_list_group_widget(lg_widget, sr_node, expand_children=False):
     return out_res
 
 
-def _open_client_window(sm, target, require_open=False):
+_SHIP_SPECIAL_HOLD_SPECS = {
+    "OpenGeneralMiningHoldOfActiveShip": (
+        ("generalMiningHoldCapacity", "specialOreHoldCapacity"),
+        1556,
+        "General Mining Hold",
+    ),
+    "OpenMineralHoldOfActiveShip": (
+        ("specialMineralHoldCapacity",),
+        1558,
+        "Mineral Hold",
+    ),
+}
+
+
+def _active_ship_special_hold_status(sm, mname):
+    """Return (has_hold_or_None, ship_type_id_or_None, hold_label_or_None) for ship-hold commands.
+
+    Returns has_hold=None whenever active ship or dogma attributes cannot be positively resolved
+    so callers always fail closed on missing/broken dogma state.
+    """
+    spec = _SHIP_SPECIAL_HOLD_SPECS.get(mname)
+    if spec is None:
+        return (None, None, None)
+    attr_names, attr_id, hold_label = spec
+    sess = getattr(__builtin__, "session", None)
+    ship_id = _coerce_optional_int(getattr(sess, "shipid", None)) if sess is not None else None
+    if ship_id is None or ship_id <= 0 or sm is None:
+        return (None, None, hold_label)
+
+    services = getattr(sm, "services", None) or {}
+    godma = services.get("godma")
+    if godma is None and hasattr(sm, "GetService"):
+        try:
+            godma = sm.GetService("godma")
+        except Exception:
+            godma = None
+    state_mgr = getattr(godma, "stateManager", None) if godma is not None else None
+    inv_items = getattr(state_mgr, "invItems", None) if state_mgr is not None else None
+
+    dogma_loc = None
+    cdi = services.get("clientDogmaIM")
+    if cdi is None and hasattr(sm, "GetService"):
+        try:
+            cdi = sm.GetService("clientDogmaIM")
+        except Exception:
+            cdi = None
+    if cdi is not None and hasattr(cdi, "GetDogmaLocation"):
+        try:
+            dogma_loc = cdi.GetDogmaLocation()
+        except Exception:
+            dogma_loc = None
+
+    ship_item = inv_items.get(ship_id) if isinstance(inv_items, dict) else None
+    ship_type_id = _coerce_optional_int(getattr(ship_item, "typeID", None)) if ship_item is not None else None
+    if (ship_type_id is None or ship_type_id <= 0) and dogma_loc is not None:
+        try:
+            d_items = getattr(dogma_loc, "dogmaItems", None)
+            d_ship = d_items.get(ship_id) if isinstance(d_items, dict) else None
+            if d_ship is None and hasattr(dogma_loc, "GetDogmaItem"):
+                d_ship = dogma_loc.GetDogmaItem(ship_id)
+            if d_ship is not None:
+                ship_type_id = _coerce_optional_int(getattr(d_ship, "typeID", None))
+                if ship_item is None:
+                    ship_item = d_ship
+        except Exception:
+            pass
+    if (ship_type_id is None or ship_type_id <= 0) and services.get("michelle") is not None:
+        try:
+            mic = services.get("michelle")
+            bp = mic.GetBallpark() if hasattr(mic, "GetBallpark") else None
+            sb = bp.GetBall(ship_id) if (bp is not None and hasattr(bp, "GetBall")) else None
+            if sb is not None:
+                ship_type_id = _coerce_optional_int(getattr(sb, "typeID", None))
+            if (ship_type_id is None or ship_type_id <= 0) and bp is not None:
+                slims = getattr(bp, "slimItems", None)
+                slim_s = slims.get(ship_id) if hasattr(slims, "get") else None
+                if slim_s is not None:
+                    ship_type_id = _coerce_optional_int(getattr(slim_s, "typeID", None))
+                    if ship_item is None:
+                        ship_item = slim_s
+        except Exception:
+            pass
+
+    st_obj = None
+    if ship_type_id is not None and ship_type_id > 0 and state_mgr is not None and hasattr(state_mgr, "GetType"):
+        sup_ht = _push_hygiene_flight_suppress()
+        try:
+            st_obj = state_mgr.GetType(int(ship_type_id))
+        except Exception:
+            st_obj = None
+        finally:
+            _pop_hygiene_flight_suppress(sup_ht)
+
+    cap_val = None
+    for aname in attr_names:
+        cand = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, aname, attr_id)
+        if cand is not None:
+            cap_val = cand
+            break
+    if cap_val is None and st_obj is not None:
+        for aname in attr_names:
+            cand = _read_godma_attr(st_obj, state_mgr, None, None, aname, attr_id)
+            if cand is not None:
+                cap_val = cand
+                break
+    if cap_val is None and ship_type_id is not None and ship_type_id > 0 and dogma_loc is not None:
+        d_static = getattr(dogma_loc, "dogmaStaticMgr", None)
+        if d_static is not None:
+            for meth_s in ("GetTypeAttribute2", "GetTypeAttribute"):
+                fn_s = getattr(d_static, meth_s, None)
+                if callable(fn_s):
+                    try:
+                        cand = _coerce_finite_float(fn_s(int(ship_type_id), attr_id))
+                        if cand is not None:
+                            cap_val = cand
+                            break
+                    except Exception:
+                        pass
+
+    if cap_val is None:
+        return (None, ship_type_id, hold_label)
+    return (bool(cap_val > 0.0), ship_type_id, hold_label)
+
+
+def _open_client_window(sm, target, require_open=False, allow_missing_ship_hold=False):
     uicore = _get_uicore()
     layers = getattr(uicore, "layer", None) if uicore is not None else None
     menu_layer = getattr(layers, "menu", None) if layers is not None else None
@@ -10111,6 +10250,43 @@ def _open_client_window(sm, target, require_open=False):
                 }
 
         if require_open and not _verify_matching_surface_open(pre_sec_view=pre_sec_view, opened_vis_ids=opened_vis_ids):
+            if mname in _SHIP_SPECIAL_HOLD_SPECS:
+                has_hold, ship_tid, hold_label = _active_ship_special_hold_status(sm, mname)
+                if has_hold is False and allow_missing_ship_hold:
+                    return {
+                        "ok": True,
+                        "opened_via": "uicore.cmd.%s (no-op: active ship type %s has no %s)" % (
+                            mname,
+                            ship_tid if ship_tid is not None else "unknown",
+                            hold_label,
+                        ),
+                        "opened_window_count": 0,
+                        "ship_lacks_hold": True,
+                        "ship_type_id": ship_tid,
+                    }
+                if has_hold is False:
+                    return {
+                        "ok": False,
+                        "error": "open_window %r produced no visible window or secondary view (cmd=%s; active ship type %s has no %s)" % (
+                            raw_target,
+                            mname,
+                            ship_tid if ship_tid is not None else "unknown",
+                            hold_label,
+                        ),
+                        "ship_lacks_hold": True,
+                        "ship_type_id": ship_tid,
+                    }
+                if has_hold is True:
+                    return {
+                        "ok": False,
+                        "error": "open_window %r produced no visible window or secondary view (cmd=%s; active ship type %s has %s)" % (
+                            raw_target,
+                            mname,
+                            ship_tid if ship_tid is not None else "unknown",
+                            hold_label,
+                        ),
+                        "ship_type_id": ship_tid,
+                    }
             return {
                 "ok": False,
                 "error": "open_window %r produced no visible window or secondary view (cmd=%s)" % (raw_target, mname),
@@ -10415,6 +10591,8 @@ _WORLD_SESSION_ACTION_TYPES = frozenset(
         "station_command",
         "space_command",
         "select_overview",
+        "select_overview_tab",
+        "switch_overview_tab",
         "save_location",
         "warp_to_location",
         "warp_to_bookmark",
@@ -10423,6 +10601,255 @@ _WORLD_SESSION_ACTION_TYPES = frozenset(
         "toggle_autopilot",
     )
 )
+
+
+_OVERVIEW_TAB_NON_LEAF_CLASS_TOKENS = (
+    "TabGroup",
+    "Container",
+    "Group",
+    "Bar",
+    "Label",
+    "Panel",
+    "Holder",
+    "List",
+    "Wrapper",
+    "Scroll",
+)
+_OVERVIEW_TAB_NON_LEAF_EXACT_CLASSES = (
+    "Transform",
+    "Sprite",
+    "Fill",
+    "Frame",
+)
+_OVERVIEW_TAB_NON_LEAF_NAME_SUFFIXES = (
+    "tabgroup",
+    "container",
+    "group",
+    "bar",
+    "label",
+    "panel",
+    "holder",
+    "list",
+    "wrapper",
+    "cont",
+)
+
+
+def _normalize_overview_tab_tok(val):
+    cleaned = _strip_tags(_safe_str(val or "", 64))
+    u = _to_unicode(cleaned).strip().lower()
+    u = u.replace(u"_", u"").replace(u"-", u"").replace(u" ", u"")
+    return _to_utf8(u)
+
+
+def _is_overview_tab_non_leaf_node(cls_name, w_name):
+    if not cls_name:
+        return True
+    if cls_name in _OVERVIEW_TAB_NON_LEAF_EXACT_CLASSES or cls_name.endswith("Cont"):
+        return True
+    for tok in _OVERVIEW_TAB_NON_LEAF_CLASS_TOKENS:
+        if tok in cls_name:
+            return True
+    if "Tab" not in cls_name:
+        w_low = _to_utf8(_to_unicode(w_name or "").strip().lower())
+        if w_low and w_low.endswith(_OVERVIEW_TAB_NON_LEAF_NAME_SUFFIXES):
+            return True
+    return False
+
+
+def _overview_tab_click_rejection(click_res):
+    err = _click_rejection_error(click_res)
+    if err:
+        return err
+    s = _safe_str(click_res or "", 160).strip()
+    if (
+        not s
+        or s == "noop"
+        or s.startswith((
+            "disabled_widget(",
+            "disabled_selected_item_button(",
+            "RaiseWindow(",
+            "CloseTooltipPanel(",
+        ))
+    ):
+        return "OverviewTab click rejected (%s)" % (s or "empty",)
+    return ""
+
+
+def _read_overview_tab_selected_state(tab_w):
+    """Return True/False if tab_w exposes IsSelected/isSelected, or None when absent."""
+    fn = getattr(tab_w, "IsSelected", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            pass
+    for attr_n in ("isSelected", "_isSelected"):
+        val = getattr(tab_w, attr_n, None)
+        if isinstance(val, bool):
+            return val
+    return None
+
+
+def _collect_overview_tab_widgets(ov_w):
+    """Collect pickable OverviewTab leaf widgets inside an OverviewWindow in display order."""
+    tabs = []
+    seen = set()
+
+    def _walk(node, depth, inside_tab_group):
+        if node is None or depth > 14 or id(node) in seen:
+            return
+        if getattr(node, "destroyed", False) or not _is_visible(node):
+            return
+        seen.add(id(node))
+        cls_name = node.__class__.__name__
+        w_name = _safe_str(getattr(node, "name", ""), 64)
+        w_low = _to_utf8(_to_unicode(w_name).lower())
+        is_group = (
+            ("OverviewTabGroup" in cls_name)
+            or ("TabGroup" in cls_name and "overview" in w_low)
+            or ("OverviewTab" in cls_name and _is_overview_tab_non_leaf_node(cls_name, w_name))
+        )
+        is_non_leaf = _is_overview_tab_non_leaf_node(cls_name, w_name)
+        is_tab = (not is_non_leaf) and (
+            ("OverviewTab" in cls_name)
+            or w_name.startswith("OverviewTab")
+            or (inside_tab_group and "Tab" in cls_name)
+        )
+        if is_tab:
+            if _is_pickable(node):
+                tabs.append(node)
+            return
+        children = getattr(node, "children", None)
+        if children:
+            try:
+                for ch in list(children):
+                    _walk(ch, depth + 1, inside_tab_group or is_group)
+            except Exception:
+                pass
+        for t_attr in ("tabs", "tabList"):
+            t_list = getattr(node, t_attr, None)
+            if isinstance(t_list, (list, tuple)):
+                for ch in list(t_list):
+                    _walk(ch, depth + 1, True)
+
+    _walk(ov_w, 0, False)
+    return tabs
+
+
+def _select_overview_tab(uicore, target, fallback_targets=None):
+    """Click a pickable Overview tab matching target or fallback_targets in priority order."""
+    candidates = []
+    raw_list = []
+    if isinstance(target, (list, tuple)):
+        raw_list.extend(list(target))
+    elif target:
+        raw_list.append(target)
+    if isinstance(fallback_targets, (list, tuple)):
+        raw_list.extend(list(fallback_targets))
+    elif fallback_targets:
+        raw_list.append(fallback_targets)
+    for item in raw_list:
+        s = _to_utf8(item or "").strip()
+        if s and s not in candidates:
+            candidates.append(s)
+    if not candidates:
+        candidates = ["General", "WarpTo", "All"]
+
+    ov_wins = []
+    reg = getattr(uicore, "registry", None) if uicore is not None else None
+    if reg is not None and hasattr(reg, "GetWindows"):
+        try:
+            for rw in list(reg.GetWindows() or []):
+                if rw is None or getattr(rw, "destroyed", False) or not _is_visible(rw):
+                    continue
+                rw_id = _safe_str(getattr(rw, "windowID", "") or getattr(rw, "name", ""), 96)
+                if "Overview" in rw.__class__.__name__ or "overview" in _to_utf8(_to_unicode(rw_id).lower()):
+                    ov_wins.append(rw)
+        except Exception:
+            pass
+    if not ov_wins and uicore is not None:
+        layers_ov = getattr(uicore, "layer", None)
+        main_l = getattr(layers_ov, "main", None) if layers_ov is not None else None
+        for ch in list(getattr(main_l, "children", []) or []):
+            if ch is None or getattr(ch, "destroyed", False) or not _is_visible(ch):
+                continue
+            ch_id = _safe_str(getattr(ch, "windowID", "") or getattr(ch, "name", ""), 96)
+            if "Overview" in ch.__class__.__name__ or "overview" in _to_utf8(_to_unicode(ch_id).lower()):
+                ov_wins.append(ch)
+    if not ov_wins:
+        return {"ok": False, "error": "no visible Overview window found for select_overview_tab", "_retryable": True}
+
+    all_tabs = []
+    for ov_w in ov_wins:
+        for tab in _collect_overview_tab_widgets(ov_w):
+            lbl = _strip_tags(_safe_str(_extract_widget_label(tab), 64)).strip()
+            wname = _safe_str(getattr(tab, "name", ""), 64).strip()
+            all_tabs.append((
+                ov_w,
+                tab,
+                lbl,
+                wname,
+                _to_utf8(_to_unicode(lbl).lower()),
+                _to_utf8(_to_unicode(wname).lower()),
+                _normalize_overview_tab_tok(lbl),
+                _normalize_overview_tab_tok(wname),
+            ))
+
+    if not all_tabs:
+        return {"ok": False, "error": "no pickable OverviewTab widgets found in Overview window", "_retryable": True}
+
+    matched = None
+    for cand in candidates:
+        cand_low = _to_utf8(_to_unicode(cand).lower())
+        cand_norm = _normalize_overview_tab_tok(cand)
+        for entry in all_tabs:
+            _, _, lbl, wname, lbl_low, wname_low, lbl_n, wname_n = entry
+            if (
+                (lbl and (lbl_low == cand_low or (cand_norm and lbl_n == cand_norm)))
+                or (wname and (wname_low == cand_low or (cand_norm and wname_n == cand_norm)))
+            ):
+                matched = entry
+                break
+        if matched is not None:
+            break
+
+    if matched is None:
+        avail = [lbl or wname for _, _, lbl, wname, _, _, _, _ in all_tabs]
+        return {
+            "ok": False,
+            "error": "no matching Overview tab found for %r (available=%r)" % (candidates, avail),
+        }
+
+    ov_w, tab_w, lbl, wname, _, _, _, _ = matched
+    click_res = _invoke_widget_click(tab_w)
+    if _safe_str(click_res or "", 160).strip().startswith("CloseTooltipPanel("):
+        H._sleep_ms(120)
+        click_res = _invoke_widget_click(tab_w)
+    click_err = _overview_tab_click_rejection(click_res)
+    if click_err:
+        return {"ok": False, "error": click_err, "clicked_widget": click_res}
+    H._sleep_ms(150)
+    sel_state = _read_overview_tab_selected_state(tab_w)
+    if sel_state is False:
+        H._sleep_ms(150)
+        sel_state = _read_overview_tab_selected_state(tab_w)
+    else:
+        H._sleep_ms(150)
+    if sel_state is False:
+        return {
+            "ok": False,
+            "error": "OverviewTab %r did not become selected after click (clicked_widget=%r)" % (lbl or wname, click_res),
+            "clicked_widget": click_res,
+        }
+    ov_cap = _strip_tags(_safe_str(getattr(ov_w, "caption", "") or "", 96))
+    return {
+        "ok": True,
+        "selected_overview_tab": lbl or wname,
+        "matched_widget": "%s(%s)" % (tab_w.__class__.__name__, wname),
+        "clicked_widget": click_res,
+        "overview_caption": ov_cap,
+    }
 
 
 def _world_action_block_error(atype):
@@ -10626,9 +11053,15 @@ def _execute_action(sm, action):
             sess = getattr(__builtin__, "session", None)
             if atype == "open_window":
                 req_open = bool(action.get("require_window_open"))
-                open_res = _open_client_window(sm, target, require_open=req_open)
+                allow_missing_hold = bool(action.get("allow_missing_ship_hold"))
+                open_res = _open_client_window(
+                    sm,
+                    target,
+                    require_open=req_open,
+                    allow_missing_ship_hold=allow_missing_hold,
+                )
                 result.update(open_res)
-                if open_res.get("ok") and action.get("click_top_tabs"):
+                if open_res.get("ok") and action.get("click_top_tabs") and not open_res.get("ship_lacks_hold"):
                     tab_res = _click_top_tabs_in_window(
                         target,
                         max_tabs=int(action.get("max_tabs", 6) or 6),
@@ -12522,6 +12955,28 @@ def _execute_action(sm, action):
                             H._ensure_view(sm, "inflight")
                         H._sync_quasar_gateway(sm, int(matched_cid))
                         result["selected_character_id"] = int(matched_cid)
+            elif atype in ("select_overview_tab", "switch_overview_tab"):
+                sess_ovt = getattr(__builtin__, "session", None)
+                sys_ovt = int(getattr(sess_ovt, "solarsystemid", 0) or 0) if sess_ovt is not None else 0
+                if not sys_ovt or getattr(sess_ovt, "stationid", None) or getattr(sess_ovt, "structureid", None):
+                    result["ok"] = False
+                    result["error"] = "select_overview_tab requires being undocked in space"
+                else:
+                    raw_tab_tgt = action.get("target")
+                    if raw_tab_tgt in (None, "") and raw_cmd:
+                        raw_tab_tgt = raw_cmd
+                    fb_tabs = action.get("fallback_targets")
+                    if fb_tabs is None:
+                        fb_tabs = action.get("fallback_tabs")
+                    ovt_res = _select_overview_tab(uicore, raw_tab_tgt, fallback_targets=fb_tabs)
+                    if not ovt_res.get("ok") and ovt_res.get("_retryable"):
+                        for _ in range(5):
+                            H._sleep_ms(200)
+                            ovt_res = _select_overview_tab(uicore, raw_tab_tgt, fallback_targets=fb_tabs)
+                            if ovt_res.get("ok") or not ovt_res.get("_retryable"):
+                                break
+                    ovt_res.pop("_retryable", None)
+                    result.update(ovt_res)
             elif atype == "select_overview":
                 sess_ov = getattr(__builtin__, "session", None)
                 sys_ov = int(getattr(sess_ov, "solarsystemid", 0) or 0) if sess_ov is not None else 0
@@ -12612,60 +13067,78 @@ def _execute_action(sm, action):
                             result["selected_name"] = chosen_name
             elif atype == "save_location":
                 bm_name = _to_utf8(action.get("target") or raw_cmd or "Scenario Bookmark").strip()
+                sess_bm_s = getattr(__builtin__, "session", None)
+                bm_char_s = _coerce_optional_int(getattr(sess_bm_s, "charid", None)) if sess_bm_s is not None else None
+                has_explicit_no_char = bool(
+                    sess_bm_s is not None
+                    and (
+                        (hasattr(sess_bm_s, "charid") and not (bm_char_s is not None and bm_char_s > 0))
+                        or (
+                            not (bm_char_s is not None and bm_char_s > 0)
+                            and not getattr(sess_bm_s, "shipid", None)
+                            and not getattr(sess_bm_s, "solarsystemid", None)
+                        )
+                    )
+                )
                 cmd_svc_bm = getattr(uicore, "cmd", None) if uicore is not None else None
-                bm_svc = sm.GetService("bookmarkSvc") if sm is not None else None
+                bm_svc = sm.GetService("bookmarkSvc") if (sm is not None and not has_explicit_no_char) else None
                 created_bm = False
-                if cmd_svc_bm is not None and hasattr(cmd_svc_bm, "CmdCreateBookmark"):
-                    try:
-                        cmd_svc_bm.CmdCreateBookmark()
-                        H._sleep_ms(300)
-                        reg_bm = getattr(uicore, "registry", None)
-                        for bw in list(reg_bm.GetWindows() or []) if reg_bm is not None else []:
-                            if "bookmark" in bw.__class__.__name__.lower() and _is_visible(bw):
-                                ed = None
-                                for fld in ("locationName", "nameEdit", "labelEdit", "nameField", "edit", "name", "label"):
-                                    cand = getattr(bw, fld, None)
-                                    if cand is not None and (
-                                        _is_editable_input_node(cand)
-                                        or hasattr(cand, "SetValue")
-                                        or hasattr(cand, "SetText")
-                                    ):
-                                        ed = cand
-                                        break
-                                if ed is None:
-                                    ed = _find_first_descendant_editable(bw, max_depth=16)
-                                wrote_name, _ = _write_editable_widget_text(
-                                    ed, _to_unicode(bm_name), reg=reg_bm
-                                )
-                                if wrote_name:
-                                    for cbtn in ("Confirm", "Submit", "OnConfirm"):
-                                        fn_bm = getattr(bw, cbtn, None)
-                                        if callable(fn_bm):
-                                            fn_bm()
-                                            created_bm = True
-                                            break
-                                if not created_bm and hasattr(bw, "Close"):
-                                    try:
-                                        bw.Close()
-                                    except Exception:
-                                        pass
-                                break
-                    except Exception:
-                        created_bm = False
-                if not created_bm and bm_svc is not None and hasattr(bm_svc, "BookmarkLocation"):
-                    sess_bm = getattr(__builtin__, "session", None)
-                    loc_id_bm = int(getattr(sess_bm, "shipid", 0) or getattr(sess_bm, "solarsystemid", 0) or 0)
-                    bm_svc.BookmarkLocation(loc_id_bm, None, bm_name, "")
-                    created_bm = True
-                if not created_bm:
+                if has_explicit_no_char:
                     result["ok"] = False
-                    result["error"] = "save_location could not trigger BookmarkLocationWindow or bookmarkSvc"
+                    result["error"] = "save_location requires an active character session (session.charid is unset)"
                 else:
-                    H._sleep_ms(350)
-                    result["bookmark_name"] = bm_name
+                    if cmd_svc_bm is not None and hasattr(cmd_svc_bm, "CmdCreateBookmark"):
+                        try:
+                            cmd_svc_bm.CmdCreateBookmark()
+                            H._sleep_ms(300)
+                            reg_bm = getattr(uicore, "registry", None)
+                            for bw in list(reg_bm.GetWindows() or []) if reg_bm is not None else []:
+                                if "bookmark" in bw.__class__.__name__.lower() and _is_visible(bw):
+                                    ed = None
+                                    for fld in ("locationName", "nameEdit", "labelEdit", "nameField", "edit", "name", "label"):
+                                        cand = getattr(bw, fld, None)
+                                        if cand is not None and (
+                                            _is_editable_input_node(cand)
+                                            or hasattr(cand, "SetValue")
+                                            or hasattr(cand, "SetText")
+                                        ):
+                                            ed = cand
+                                            break
+                                    if ed is None:
+                                        ed = _find_first_descendant_editable(bw, max_depth=16)
+                                    wrote_name, _ = _write_editable_widget_text(
+                                        ed, _to_unicode(bm_name), reg=reg_bm
+                                    )
+                                    if wrote_name:
+                                        for cbtn in ("Confirm", "Submit", "OnConfirm"):
+                                            fn_bm = getattr(bw, cbtn, None)
+                                            if callable(fn_bm):
+                                                fn_bm()
+                                                created_bm = True
+                                                break
+                                    if not created_bm and hasattr(bw, "Close"):
+                                        try:
+                                            bw.Close()
+                                        except Exception:
+                                            pass
+                                    break
+                        except Exception:
+                            created_bm = False
+                    if not created_bm and bm_svc is not None and hasattr(bm_svc, "BookmarkLocation"):
+                        loc_id_bm = int(getattr(sess_bm_s, "shipid", 0) or getattr(sess_bm_s, "solarsystemid", 0) or 0)
+                        bm_svc.BookmarkLocation(loc_id_bm, None, bm_name, "")
+                        created_bm = True
+                    if not created_bm:
+                        result["ok"] = False
+                        result["error"] = "save_location could not trigger BookmarkLocationWindow or bookmarkSvc"
+                    else:
+                        H._sleep_ms(350)
+                        result["bookmark_name"] = bm_name
             elif atype in ("warp_to_location", "warp_to_bookmark"):
                 bm_q = _to_utf8(action.get("target") or raw_cmd or "").strip().lower()
-                bm_svc = sm.GetService("bookmarkSvc") if sm is not None else None
+                sess_bm = getattr(__builtin__, "session", None)
+                bm_char_id = _coerce_optional_int(getattr(sess_bm, "charid", None)) if sess_bm is not None else None
+                bm_svc = sm.GetService("bookmarkSvc") if (sm is not None and bm_char_id is not None and bm_char_id > 0) else None
                 found_bm = None
                 if bm_svc is not None:
                     bmap = getattr(bm_svc, "bookmarkMap", None)
@@ -12677,7 +13150,10 @@ def _execute_action(sm, action):
                             if not bm_q or bm_q in memo.lower() or str(bmid) == bm_q:
                                 found_bm = (bmid, bm_obj, memo)
                                 break
-                if found_bm is None:
+                if not (bm_char_id is not None and bm_char_id > 0):
+                    result["ok"] = False
+                    result["error"] = "warp_to_location requires an active character session (session.charid is unset)"
+                elif found_bm is None:
                     result["ok"] = False
                     result["error"] = "saved location %r not found in bookmarkSvc" % (action.get("target"),)
                 else:

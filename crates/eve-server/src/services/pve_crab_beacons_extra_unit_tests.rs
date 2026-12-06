@@ -702,8 +702,19 @@ mod w4_ops_pve_mut_extra_tests {
         let lowsec = find_lowsec(&sde);
         let dread = find_ship(&sde, 485);
         let mut other_sys = lowsec + 1;
-        if let Some(sys) = sde.solar_systems.keys().find(|&&id| id != lowsec && id < 31_000_000) {
-            other_sys = *sys;
+        if let Some(sys) = sde
+            .solar_systems
+            .values()
+            .filter(|s| {
+                s.solar_system_id != lowsec
+                    && s.solar_system_id < 31_000_000
+                    && s.solar_system_id != 30_100_000
+                    && s.region_id != 10_000_070
+            })
+            .map(|s| s.solar_system_id)
+            .min()
+        {
+            other_sys = sys;
         }
 
         let (ship_a, sess_a) = spawn_pilot(&ctx, 94_300_010, lowsec, dread, DVec3::ZERO, None);
@@ -836,7 +847,7 @@ mod w4_ops_pve_mut_extra_tests {
         let mut sde = (*shared_sde()).clone();
         let lowsec = find_lowsec(&sde);
         let carrier = find_ship(&sde, 547);
-        let tpl = sde.types.values().next().unwrap().clone();
+        let tpl = sde.types.values().min_by_key(|t| t.type_id).unwrap().clone();
         // Strip existing 4037/1964/60476/60477 so we control exact counts (10 primary, 2 mutaplasmids, 801 fallback)
         sde.types.retain(|&tid, t| {
             t.group_id != 4037
