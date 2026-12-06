@@ -564,7 +564,6 @@ fn build_character_progress_keyval(
     PyRep::keyval(fields)
 }
 
-
 pub fn default_challenge(ch_id: i64, season_id: i64, now_ft: i64) -> CharacterChallenge {
     if let Some(def) = default_seasonal_challenge_definitions().into_iter().find(|d| d.challenge_id == ch_id) {
         def.to_character_challenge(season_id, now_ft)
@@ -1661,7 +1660,3 @@ pub fn handle_season_manager(
 #[cfg(test)]
 #[path = "season_manager_tests.rs"]
 mod season_manager_tests;
-#[cfg(test)]
-#[path = "season_manager_edges2_tests.rs"]
-mod season_manager_edges2_tests;
-

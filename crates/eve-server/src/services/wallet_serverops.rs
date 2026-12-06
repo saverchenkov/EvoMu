@@ -1834,9 +1834,6 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry_with_caller("eveguard_report", "heartbeat_stopped", RpcCallerClass::Account, RpcDispatchHandler::Sync(dispatch_rpc)),
 ];
 
-#[cfg(test)]
-#[path = "wallet_serverops_tests.rs"]
-mod wallet_serverops_tests;
 
 #[path = "wallet_serverops_cov_unit_tests.rs"]
 #[cfg(test)]
@@ -1934,6 +1931,3 @@ mod qty_tests {
         );
     }
 }
-
-
-

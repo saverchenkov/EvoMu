@@ -497,3 +497,26 @@ async fn on_godma_prime_item_skipped_for_fitted_online_and_ship_prime_preserves_
 #[cfg(test)]
 #[path = "notify_emitters_space_dungeons_extra_unit_tests.rs"]
 mod notify_emitters_space_dungeons_extra_unit_tests;
+
+#[test]
+fn build_damage_state_tuple_clamps_bounds_and_formats_tuple() {
+    let ctx = crate::router::ServerContext::with_sde_and_repository(
+        std::sync::Arc::new(eve_sde::SdeRegistry::with_canonical_seed()),
+        std::sync::Arc::new(eve_db::WorldRepository::new_empty()),
+    );
+    let dmg = build_damage_state_tuple(&ctx, 700_001, -0.25, 1.5, 0.5);
+    let eve_proto::PyRep::Tuple(dmg_tuple) = dmg else {
+        panic!("expected damage state tuple");
+    };
+    let eve_proto::PyRep::Tuple(shield_tuple) = &dmg_tuple[0] else {
+        panic!("expected shield tuple");
+    };
+    assert_eq!(
+        (&shield_tuple[0], &dmg_tuple[1], &dmg_tuple[2]),
+        (
+            &eve_proto::PyRep::Real(0.0),
+            &eve_proto::PyRep::Real(1.0),
+            &eve_proto::PyRep::Real(0.5),
+        )
+    );
+}

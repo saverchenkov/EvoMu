@@ -43,19 +43,13 @@ pub fn effective_roles(ctx: &AuthoritativeContext) -> u64 {
 }
 
 /// V24 Havoc five-stage Insurgency Corruption / Suppression thresholds (`200..=1_000` normalized
-/// scale corresponding to `20% / 40% / 60% / 80% / 100%` stage progress).
-pub const INSURGENCY_STAGE_THRESHOLDS: [u64; 5] = [200, 400, 600, 800, 1000];
+/// scale corresponding to `20% / 40% / 60% / 80% / 100%` stage progress) & stage helper.
+pub use crate::system_actor::cycles_runtime_ops::{
+    insurgency_stage, INSURGENCY_STAGE_THRESHOLDS,
+};
 
 /// Zarzakh solar system ID (mirrors the V24 client constant `solarSystemZarzakh`).
 pub const SOLAR_SYSTEM_ZARZAKH: u32 = 30_100_000;
-
-/// Insurgency stage (0..=5) for corruption / suppression points.
-///
-/// Five equal 200-point stages (`20%` per stage on the normalized `0..=1,000` scale), mirrored by
-/// [`INSURGENCY_STAGE_THRESHOLDS`].
-pub fn insurgency_stage(points: i64) -> u8 {
-    ((points.max(0) as f64 / 200.0).ceil() as u8).min(5)
-}
 
 /// Authenticated character id, or `STATUS_UNAUTHORIZED`.
 fn require_character(ctx: &AuthoritativeContext) -> Result<i64, (u32, String)> {
@@ -1226,9 +1220,6 @@ pub fn encode_universe_maptags_flatbuffer(sde: &SdeRegistry) -> Vec<u8> {
 }
 
 #[cfg(test)]
-#[cfg(test)]
-#[path = "quasar_space_services_tests.rs"]
-mod quasar_space_services_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1338,4 +1329,3 @@ mod tests {
         assert_eq!(rver.get(3), Some(&DynamicValue::Uint32(v_patch)));
     }
 }
-

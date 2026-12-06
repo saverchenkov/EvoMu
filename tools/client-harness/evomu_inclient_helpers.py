@@ -711,6 +711,44 @@ def _detect_cluster_shutdown_modal_message():
     return ""
 
 
+def _is_charsel_layer_ready(sm, cs_layer):
+    """Return True when character selection UI has finished loading its slots/data."""
+    if cs_layer is None:
+        return True
+    ready_attr = getattr(cs_layer, "ready", None)
+    if ready_attr is not None:
+        return bool(ready_attr)
+    cs_data = getattr(cs_layer, "characterSelectionData", None)
+    if cs_data is not None:
+        return True
+    if sm is not None:
+        svcs = getattr(sm, "services", None)
+        cc_svc = svcs.get("cc") if isinstance(svcs, dict) else None
+        if cc_svc is not None and getattr(cc_svc, "characterSelectionData", None) is not None:
+            return True
+    if getattr(cs_layer, "slots", None):
+        return True
+    if getattr(cs_layer, "slotsByCharID", None):
+        return True
+    if getattr(cs_layer, "chars", None):
+        return True
+    slot_list = list(getattr(cs_layer, "characterSlotList", None) or [])
+    slots_by_idx = getattr(cs_layer, "slotsByIdx", None)
+    if isinstance(slots_by_idx, dict):
+        for sl in slots_by_idx.values():
+            if sl is not None and sl not in slot_list:
+                slot_list.append(sl)
+    for sl in slot_list:
+        if (
+            getattr(sl, "charID", None)
+            or getattr(sl, "characterID", None)
+            or getattr(sl, "characterDetails", None) is not None
+            or getattr(sl, "charDetails", None) is not None
+        ):
+            return True
+    return False
+
+
 def _wait_for_session(sm, user, password, target_char_id, timeout_sec=120.0, defer_char_select=False):
     deadline = time.time() + timeout_sec
     tried_manual_login, tried_manual_select = False, False
@@ -728,14 +766,20 @@ def _wait_for_session(sm, user, password, target_char_id, timeout_sec=120.0, def
                 vs = None
             cur = vs.GetCurrentViewInfo() if (vs is not None and hasattr(vs, "GetCurrentViewInfo")) else None
             cname = getattr(cur, "name", None) if cur is not None else None
-            if cname == "charsel" and not getattr(vs, "isOpeningView", None):
-                uc = _get_uicore()
-                cs_layer = getattr(getattr(uc, "layer", None), "charsel", None) if uc is not None else None
-                cs_data = getattr(cs_layer, "characterSelectionData", None) if cs_layer is not None else None
-                cs_slots = getattr(cs_layer, "slots", None) if cs_layer is not None else None
-                if cs_layer is None or cs_data is not None or cs_slots:
-                    _sleep_ms(200)
-                    return 0
+            is_opening = bool(getattr(vs, "isOpeningView", None)) if vs is not None else False
+            uc = _get_uicore()
+            cs_layer = getattr(getattr(uc, "layer", None), "charsel", None) if uc is not None else None
+            charsel_view_active = bool(
+                (cname == "charsel" and not is_opening)
+                or (
+                    vs is None
+                    and cs_layer is not None
+                    and bool(getattr(cs_layer, "isopen", False))
+                )
+            )
+            if charsel_view_active and _is_charsel_layer_ready(sm, cs_layer):
+                _sleep_ms(200)
+                return 0
         sess_busy = bool(
             sess is not None
             and (getattr(sess, "mutating", 0) or getattr(sess, "changing", None) is not None)
@@ -1505,6 +1549,21 @@ def _is_docking_perimeter_error(exc):
     return ("DockingApproach" in msg) or ("OutsideDockingPerimeter" in msg)
 
 
+def _dock_approach_step_secs(dist_m, attempt_idx=0):
+    """Adaptive sim-time advance per docking-perimeter approach step (covers slow freighters)."""
+    if dist_m is not None:
+        if dist_m > 20000.0:
+            return 90
+        if dist_m > 6000.0:
+            return 45
+        return 12
+    if attempt_idx >= 5:
+        return 90
+    if attempt_idx >= 2:
+        return 45
+    return 12
+
+
 def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
     sess = getattr(__builtin__, "session", None)
     sid = int(getattr(sess, "shipid", 0) or 0) if sess is not None else 0
@@ -1531,7 +1590,7 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
             else 30000142
         )
 
-    def _approach_within_dock_perimeter(max_steps=8):
+    def _approach_within_dock_perimeter(max_steps=16):
         cur_sys = _current_sys_id()
         b_dock = _get_beyonce(sm, cur_sys)
         bp_now = (
@@ -1555,9 +1614,10 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
                 b_dock.CmdSetSpeedFraction(1.0)
             if hasattr(b_dock, "CmdFollowBall"):
                 b_dock.CmdFollowBall(station_id, 0.0)
-        for _step in range(max_steps):
+        for step_idx in range(max_steps):
+            step_secs = _dock_approach_step_secs(dist_now, attempt_idx=step_idx)
             if allow_time_control:
-                _advance_clock(sm, ipc, 12, allow_time_control=True, raise_on_error=False)
+                _advance_clock(sm, ipc, step_secs, allow_time_control=True, raise_on_error=False)
                 _sleep_sim_ms(150)
             else:
                 _sleep_sim_ms(600)
@@ -1572,7 +1632,7 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
 
     surf_d = _dock_surface_dist_m(bp, sid, station_id)
     if surf_d is not None and surf_d > 2400.0:
-        _approach_within_dock_perimeter(max_steps=8)
+        _approach_within_dock_perimeter(max_steps=16)
 
     clear_ok = bool(
         _clear_session_timer(
@@ -1608,9 +1668,29 @@ def _dock_station(sm, station_id=60003760, allow_time_control=True, ipc=None):
                 b_retry.CmdSetSpeedFraction(1.0)
             if hasattr(b_retry, "CmdFollowBall"):
                 b_retry.CmdFollowBall(station_id, 0.0)
-        for _attempt in range(10):
+        for attempt_idx in range(16):
+            bp_retry = (
+                michelle.GetBallpark()
+                if (michelle is not None and hasattr(michelle, "GetBallpark"))
+                else bp_retry
+            )
+            dist_retry = _dock_surface_dist_m(bp_retry, sid, station_id)
+            if dist_retry is not None and dist_retry >= 150000.0:
+                _warp_full(sm, b_retry, station_id, allow_time_control=allow_time_control, ipc=ipc)
+                if b_retry is not None:
+                    if hasattr(b_retry, "CmdSetSpeedFraction"):
+                        b_retry.CmdSetSpeedFraction(1.0)
+                    if hasattr(b_retry, "CmdFollowBall"):
+                        b_retry.CmdFollowBall(station_id, 0.0)
+                bp_retry = (
+                    michelle.GetBallpark()
+                    if (michelle is not None and hasattr(michelle, "GetBallpark"))
+                    else bp_retry
+                )
+                dist_retry = _dock_surface_dist_m(bp_retry, sid, station_id)
+            step_secs = _dock_approach_step_secs(dist_retry, attempt_idx=attempt_idx)
             if allow_time_control:
-                _advance_clock(sm, ipc, 12, allow_time_control=True, raise_on_error=False)
+                _advance_clock(sm, ipc, step_secs, allow_time_control=True, raise_on_error=False)
                 _sleep_sim_ms(150)
                 clear_ok = bool(
                     _clear_session_timer(

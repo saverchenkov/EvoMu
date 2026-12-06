@@ -914,7 +914,7 @@ async fn pending_dock_and_docking_transition_asks_against_paused_actor_stay_boun
 
     // 1) `run_pending_dock_settle_destiny_sync` against paused actor stays bounded and sets
     //    `AwaitingSetState`, then recovers `SetState` on next tick after resume.
-    let plan = eve_server::services::space_warp_jump::DockWarpSettlePlan {
+    let plan = eve_server::router::binding::binding_helpers::DockWarpSettlePlan {
         sys_id,
         ship_id,
         stopped_now: true,

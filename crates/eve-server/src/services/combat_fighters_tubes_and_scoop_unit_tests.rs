@@ -295,3 +295,263 @@ async fn scoop_abandoned_fighter_corpmate_access_docked_and_bay_capacity_checks(
     assert_eq!(ok_scoop, PyRep::Bool(true));
     assert_eq!(ctx.db.get_item(f_item).unwrap().owner_id, char_id);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r6_f2_03_world_sim_live_callers_hydrate_unhydrated_fighters() {
+    use crate::router::ServerContext;
+    use eve_db::{InventoryItemRecord, SystemDynamicState, WorldRepository};
+    use std::sync::Arc;
+
+    let sde = Arc::new(
+        eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path())
+            .expect("default SDE must open"),
+    );
+    let (sys_a, ship_id, f1_id, f_ab, f_kill) = (
+        30_000_142_u32,
+        880_013_001_i64,
+        880_013_101_i64,
+        880_013_102_i64,
+        880_013_103_i64,
+    );
+    let sq = |ball_id: i64, tube_index: usize| ActiveFighterSquadron {
+        ball_id,
+        item_id: ball_id,
+        type_id: 23_057,
+        owner_char_id: 90_000_001,
+        parent_ship_id: ship_id,
+        tube_index,
+        squadron_size: 7,
+        target_id: None,
+        is_abandoned: false,
+        mwd_active: false,
+    };
+    let base_rows = vec![
+        (
+            format!("tl:{ship_id}:0"),
+            serde_json::json!({ "TubeLoadTyped": [[ship_id, 0], f1_id, 23_057] }),
+        ),
+        (
+            format!("sq:{f_ab}"),
+            serde_json::json!({ "Squadron": sq(f_ab, 1) }),
+        ),
+        (
+            format!("sq:{f_kill}"),
+            serde_json::json!({ "Squadron": sq(f_kill, 2) }),
+        ),
+    ];
+
+    for case in 0..4 {
+        let db = Arc::new(WorldRepository::with_demo_seed());
+        db.with_mut_snapshot(|s| {
+            s.system_states.insert(
+                sys_a,
+                SystemDynamicState {
+                    solar_system_id: sys_a,
+                    ..Default::default()
+                },
+            );
+            s.items.insert(
+                ship_id,
+                InventoryItemRecord {
+                    item_id: ship_id,
+                    type_id: 23_915,
+                    owner_id: 90_000_001,
+                    location_id: sys_a as i64,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            for (iid, loc_id, flag) in [
+                (f1_id, ship_id, InventoryFlag::FighterBay),
+                (f_ab, sys_a as i64, InventoryFlag::None),
+                (f_kill, sys_a as i64, InventoryFlag::None),
+            ] {
+                s.items.insert(
+                    iid,
+                    InventoryItemRecord {
+                        item_id: iid,
+                        type_id: 23_057,
+                        owner_id: 90_000_001,
+                        location_id: loc_id,
+                        flag,
+                        quantity: 9,
+                        singleton: false,
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+        db.with_sqlite_conn(|c| {
+            eve_db::sqlite_store::system_checkpoint::replace_system_checkpoints_for_kind(
+                c,
+                sys_a,
+                eve_db::sqlite_store::system_checkpoint::KIND_FIGHTERS,
+                &base_rows,
+                100,
+            )
+        })
+        .unwrap();
+        let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+
+        let ((htx, hrx), (rtx, rrx), d) = (
+            std::sync::mpsc::channel(),
+            std::sync::mpsc::channel(),
+            Arc::clone(&db),
+        );
+        let holder = std::thread::spawn(move || {
+            d.with_mut_snapshot(|_| {
+                htx.send(()).unwrap();
+                let _ = rrx.recv();
+            });
+        });
+        hrx.recv().unwrap();
+        let h = tokio::task::spawn_blocking({
+            let r = Arc::clone(&ctx.systems);
+            move || r.get_or_spawn(sys_a)
+        })
+        .await
+        .unwrap();
+        let _ = rtx.send(());
+        holder.join().unwrap();
+
+        assert!(
+            h.test_with_actor_state_async(|st| st.fighters_needs_sqlite_hydration)
+                .await
+        );
+        match case {
+            0 => assert!(
+                crate::services::inventory_stacking::inventory_stacking_ops::snapshot_loaded_tube_items(&ctx)
+                    .contains(&f1_id)
+            ),
+            1 => {
+                crate::sp6_lifecycle::drone_return::abandon_drones_and_fighters_for_ship_sync(
+                    &ctx, 90_000_001, ship_id, sys_a,
+                );
+                assert!(h
+                    .view()
+                    .fighters
+                    .active_fighters
+                    .get(&f_ab)
+                    .is_some_and(|s| s.is_abandoned));
+            }
+            2 => {
+                crate::combat::death_pipeline::cleanup_destroyed_non_ship_ball_sync(
+                    &ctx, sys_a, f_kill,
+                );
+                assert!(
+                    !h.view().fighters.active_fighters.contains_key(&f_kill)
+                        && h.view().fighters.tube_loads.get(&(ship_id, 0))
+                            == Some(&(f1_id, 23_057))
+                );
+            }
+            _ => assert_eq!(
+                crate::services::agents_missions::agents_standings_arcs::resolve_runtime_killer_char_id(&ctx, f_ab),
+                90_000_001
+            ),
+        }
+        assert!(
+            !h.test_with_actor_state_async(|st| st.fighters_needs_sqlite_hydration)
+                .await
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r7_f2_03_abandon_drones_and_fighters_cold_fallback_after_actor_shutdown() {
+    use crate::router::ServerContext;
+    use crate::system_actor::load_cold_fighters_for_system;
+    use eve_db::{InventoryItemRecord, SystemDynamicState, WorldRepository};
+    use std::sync::Arc;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "evomu_r7_f2_03_cold_abandon_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sde = Arc::new(eve_sde::SdeRegistry::with_canonical_seed());
+    let (sys_b, ship_id, f_ab) = (30_002_187_u32, 200_000_001_i64, 630_902_i64);
+    let db = Arc::new(
+        WorldRepository::open_sqlite(&dir.join("cold_abandon.sqlite")).expect("open sqlite"),
+    );
+    db.with_mut_snapshot(|s| {
+        s.system_states.insert(
+            sys_b,
+            SystemDynamicState {
+                solar_system_id: sys_b,
+                ..Default::default()
+            },
+        );
+        s.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 23_915,
+                owner_id: 90_000_001,
+                location_id: sys_b as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        s.items.insert(
+            f_ab,
+            InventoryItemRecord {
+                item_id: f_ab,
+                type_id: 23_057,
+                owner_id: 90_000_001,
+                location_id: sys_b as i64,
+                flag: InventoryFlag::None,
+                quantity: 9,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+
+    let h_dead = ctx.systems.get_or_spawn(sys_b);
+    fighter_test_helpers::insert_active_fighter_in_system(
+        &ctx,
+        sys_b,
+        f_ab,
+        ActiveFighterSquadron {
+            ball_id: f_ab,
+            item_id: f_ab,
+            type_id: 23_057,
+            owner_char_id: 90_000_001,
+            parent_ship_id: ship_id,
+            tube_index: 1,
+            squadron_size: 5,
+            target_id: None,
+            is_abandoned: false,
+            mwd_active: false,
+        },
+    );
+    h_dead.flush_fighter_checkpoint().await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h_dead
+        .cmd_tx
+        .send(crate::system_actor::SystemCommand::ShutdownActor { reply: tx })
+        .await
+        .unwrap();
+    let _ = rx.await;
+    h_dead.cmd_tx.closed().await;
+    drop(h_dead);
+
+    crate::sp6_lifecycle::drone_return::abandon_drones_and_fighters_for_ship_sync(
+        &ctx, 90_000_001, ship_id, sys_b,
+    );
+    assert!(load_cold_fighters_for_system(&db, Some(&sde), sys_b)
+        .unwrap()
+        .active_fighters
+        .get(&f_ab)
+        .is_some_and(|sq| sq.is_abandoned));
+    let _ = std::fs::remove_dir_all(&dir);
+}

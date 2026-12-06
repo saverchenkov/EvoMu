@@ -324,20 +324,7 @@ pub fn register_crab_beacon(
 }
 
 /// Returns `true` while `ship_id` has an active 4-minute CRAB beacon link (disallowing warp, cloak, and tether).
-pub fn is_ship_crab_linked(ctx: &ServerContext, ship_id: i64, now_unix: u64) -> bool {
-    if !has_any_crab_beacons(ctx) {
-        return false;
-    }
-    let effective_now = now_unix.max(ctx.now_unix());
-    ctx.db.with_snapshot(|snap| {
-        let now = effective_now.max(snap.pve_special_sites.sim_clock_sec).max(1_775_000_000);
-        snap.crab_beacons.beacons.values().any(|b| {
-            b.phase == CrabBeaconPhase::Linking
-                && b.linked_ship_id == Some(ship_id)
-                && now < b.link_completes_at_sec
-        })
-    })
-}
+pub use crate::router::binding::binding_helpers::is_ship_crab_linked;
 
 /// Returns the latest Unix completion timestamp of any active CRAB beacon link tied to `ship_id`.
 pub fn ship_crab_link_expiry_unix(ctx: &ServerContext, ship_id: i64) -> u64 {

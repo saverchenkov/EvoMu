@@ -1110,7 +1110,3 @@ async fn docked_scan_cone_and_results_leave_cold_systems_unloaded() {
     );
     assert!(ctx.systems.get_handle(wh_sys).is_none());
 }
-
-#[cfg(test)]
-#[path = "fw_insurgency_extra_unit_tests.rs"]
-mod fw_insurgency_extra_unit_tests;

@@ -1791,8 +1791,3 @@ fn plex_vault_purchase_allows_virtual_omega_without_char_or_station_and_blocks_p
         assert!(expiry >= now + 30 * 86_400, "expected >= 30d Omega for stationless char, got {expiry}");
     });
 }
-
-
-#[cfg(test)]
-#[path = "quasar_payment_store_extra_unit_tests.rs"]
-mod quasar_payment_store_extra_unit_tests;

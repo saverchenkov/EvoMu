@@ -43,7 +43,9 @@ from evomu_inclient_helpers import (
     _cleanup_corp_structures,
     _clear_session_timer,
     _configure_host_gm_bridge,
+    _dock_approach_step_secs,
     _dock_station,
+    _dock_surface_dist_m,
     _ensure_docked_jita,
     _ensure_home_ship,
     _ensure_view,
@@ -51,6 +53,7 @@ from evomu_inclient_helpers import (
     _get_beyonce,
     _get_field,
     _install_rpc_recorder,
+    _is_docking_perimeter_error,
     _leave_active_fleet,
     _live_session_attr,
     _reset_baseline_state,
@@ -64,6 +67,7 @@ from evomu_inclient_helpers import (
     _undock_ship,
     _wait_for_session,
     _wait_session_attr,
+    _wait_session_timer_clear,
     _wait_view_settled,
     _wait_warp_fx_settled,
     _warp_animated,
@@ -1818,6 +1822,7 @@ def _journey_pve_combat(ctx):
     bal_before = float(bal_before_raw) if _is_numeric(bal_before_raw) else 0.0
     _undock_ship(sm)
     rat_id = 0
+    rat_seen_in_ballpark = False
     rat_destroyed = False
     wreck_id = 0
     looted_count = 0
@@ -1835,7 +1840,36 @@ def _journey_pve_combat(ctx):
         sm.RemoteSvc("dogmaIM").AddTarget(rat_id)
         _advance_clock(sm, ipc, 6)
         _sleep_ms(150)
-        bp_pve = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
+
+        def _get_pve_bp():
+            michelle = sm.GetService("michelle")
+            if michelle is None:
+                return None
+            bp_obj = getattr(michelle, "_Michelle__bp", None)
+            if bp_obj is not None:
+                return bp_obj
+            if hasattr(michelle, "GetBallpark"):
+                try:
+                    return michelle.GetBallpark()
+                except Exception:
+                    return None
+            return None
+
+        # Wait for rat_id to materialize in michelle's ballpark BEFORE firing turrets so
+        # a fast 1-volley kill cannot race ahead of delayed AddBalls2 delivery.
+        bp_pve = None
+        for _mat_poll in range(20):
+            bp_pve = _get_pve_bp()
+            balls_pre = getattr(bp_pve, "balls", None) if bp_pve is not None else None
+            if bp_pve is not None and balls_pre is not None and rat_id in balls_pre:
+                rat_seen_in_ballpark = True
+                break
+            _sleep_ms(100)
+        if not rat_seen_in_ballpark:
+            raise RuntimeError(
+                "PvE NPC rat %d never appeared in client ballpark before firing turrets"
+                % (rat_id,)
+            )
         rat_dist = _ball_surface_distance_m(bp_pve, ship_id, rat_id)
         if rat_dist is not None and rat_dist > 4000.0:
             b_pve = _get_beyonce(sm, 30000142)
@@ -1850,19 +1884,24 @@ def _journey_pve_combat(ctx):
             combat_rounds = rnd + 1
             _advance_clock(sm, ipc, 6)
             _sleep_ms(80)
-            bp_pve = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
-            balls_now = getattr(bp_pve, "balls", {}) if bp_pve is not None else {}
-            if rat_id not in balls_now:
-                rat_destroyed = True
-                wreck_id = _find_wreck_in_ballpark(bp_pve, ship_id, rat_id)
-                if wreck_id > 0:
-                    break
-            else:
+            bp_pve = _get_pve_bp()
+            if bp_pve is None:
+                # Transient None ballpark must never be misread as rat destruction.
+                continue
+            balls_now = getattr(bp_pve, "balls", None)
+            if balls_now is None:
+                continue
+            if rat_id in balls_now:
                 for gun_id, _slot_flag in fitted_turrets:
                     try:
                         dogma_space.Activate(gun_id, "projectileFired", rat_id)
                     except Exception:
                         pass
+            elif rat_seen_in_ballpark and bp_pve is not None:
+                rat_destroyed = True
+                wreck_id = _find_wreck_in_ballpark(bp_pve, ship_id, rat_id)
+                if wreck_id > 0:
+                    break
         for gun_id, _slot_flag in fitted_turrets:
             try:
                 dogma_space.Deactivate(gun_id)
@@ -1871,10 +1910,10 @@ def _journey_pve_combat(ctx):
         if not rat_destroyed:
             raise RuntimeError("PvE NPC rat %d survived %d turret rounds" % (rat_id, combat_rounds))
         if wreck_id <= 0:
-            bp_pve = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
+            bp_pve = _get_pve_bp()
             wreck_id = _find_wreck_in_ballpark(bp_pve, ship_id, rat_id)
         if wreck_id > 0:
-            bp_pve = getattr(sm.GetService("michelle"), "_Michelle__bp", None)
+            bp_pve = _get_pve_bp()
             wreck_dist = _ball_surface_distance_m(bp_pve, ship_id, wreck_id)
             if wreck_dist is not None and wreck_dist > 2500.0:
                 b_pve = _get_beyonce(sm, 30000142)
@@ -1951,6 +1990,7 @@ def _journey_pve_combat(ctx):
         "npc_id": rat_id,
         "turrets_fitted": len(fitted_turrets),
         "combat_rounds": combat_rounds,
+        "rat_seen_in_ballpark": rat_seen_in_ballpark,
         "rat_destroyed": rat_destroyed,
         "wreck_id": wreck_id or None,
         "looted_items": looted_count,
@@ -2576,12 +2616,20 @@ def _journey_planetary(ctx):
     try:
         active_pi_ship = primary_ship_id
         if hauler_id:
-            _board_station_ship(sm, hauler_id, assemble=True)
+            _board_station_ship(sm, hauler_id, assemble=True, ipc=ipc)
             active_pi_ship = hauler_id
         if cc_id and active_pi_ship:
             inv_ship_pi, _ = sm.RemoteSvc("invbroker").MachoBindObject(active_pi_ship, None)
             inv_ship_pi.Add(cc_id, 60003760)
-        _undock_ship(sm)
+        _undock_ship(sm, ipc=ipc)
+        # Halt undock drift before advancing 1800s of PI extraction so a slow hauler stays
+        # near Jita 4-4's 2.5km docking perimeter (and _dock_station recovers any residual drift).
+        try:
+            b_pi = _get_beyonce(sm, 30000142)
+            if b_pi is not None and hasattr(b_pi, "CmdStop"):
+                b_pi.CmdStop()
+        except Exception:
+            pass
         sm.RemoteSvc("planetMgr").UserUpdateNetwork(
             40009077,
             [(1, 1, 2524, 0.25, 0.5), (1, 2, 2409, 0.26, 0.52), (3, 1, 2, 0), (5, 1, 2, 1)],
@@ -2696,6 +2744,140 @@ def _journey_fleet(ctx):
     }
 
 
+def _dock_structure(sm, struct_id, allow_time_control=True, ipc=None, solar_system_id=None):
+    """Docks at an Upwell structure, approaching/warping inside its 2.5km perimeter on DockingApproach."""
+    sess = getattr(__builtin__, "session", None)
+    sid = int(getattr(sess, "shipid", 0) or 0) if sess is not None else 0
+
+    def _get_bp():
+        michelle = None
+        if hasattr(sm, "services") and isinstance(getattr(sm, "services", None), dict):
+            michelle = sm.services.get("michelle")
+        if michelle is None and hasattr(sm, "GetService"):
+            try:
+                michelle = sm.GetService("michelle")
+            except Exception:
+                michelle = None
+        if michelle is None:
+            return None
+        if hasattr(michelle, "GetBallpark"):
+            try:
+                bp_obj = michelle.GetBallpark()
+                if bp_obj is not None:
+                    return bp_obj
+            except Exception:
+                pass
+        return getattr(michelle, "_Michelle__bp", None)
+
+    def _current_sys_id():
+        if solar_system_id:
+            return int(solar_system_id)
+        s_now = getattr(__builtin__, "session", None)
+        return int(
+            (getattr(s_now, "solarsystemid", None) or getattr(s_now, "solarsystemid2", None) or 30000144)
+            if s_now is not None
+            else 30000144
+        )
+
+    bp_now = _get_bp()
+    surf_d = _dock_surface_dist_m(bp_now, sid, struct_id)
+    if surf_d is not None and surf_d > 2400.0:
+        b_dock = _get_beyonce(sm, _current_sys_id())
+        if surf_d >= 150000.0:
+            _warp_full(sm, b_dock, struct_id, allow_time_control=allow_time_control, ipc=ipc)
+            bp_now = _get_bp()
+            surf_d = _dock_surface_dist_m(bp_now, sid, struct_id)
+        if surf_d is None or surf_d > 2400.0:
+            if b_dock is not None:
+                if hasattr(b_dock, "CmdSetSpeedFraction"):
+                    b_dock.CmdSetSpeedFraction(1.0)
+                if hasattr(b_dock, "CmdFollowBall"):
+                    b_dock.CmdFollowBall(struct_id, 0.0)
+            for step_idx in range(16):
+                step_secs = _dock_approach_step_secs(surf_d, attempt_idx=step_idx)
+                if allow_time_control:
+                    _advance_clock(sm, ipc, step_secs)
+                    _sleep_sim_ms(150)
+                else:
+                    _sleep_sim_ms(600)
+                bp_now = _get_bp()
+                surf_d = _dock_surface_dist_m(bp_now, sid, struct_id)
+                if surf_d is not None and surf_d <= 2200.0:
+                    break
+
+    clear_ok = bool(
+        _clear_session_timer(
+            sm,
+            ipc=ipc,
+            allow_time_control=allow_time_control,
+            raise_on_error=False,
+        )
+    )
+    if not clear_ok:
+        _wait_session_timer_clear(max_wait_sec=12.0)
+    try:
+        sm.RemoteSvc("structureDocking").Dock(struct_id)
+    except Exception as dock_exc:
+        if not _is_docking_perimeter_error(dock_exc):
+            raise
+        # Newly anchored Upwell structures spawn ~60km from the deploying ship (30-40km surface
+        # distance), so approach (or warp if >=150km) inside the 2.5km perimeter and retry Dock.
+        pending_exc = dock_exc
+        b_retry = _get_beyonce(sm, _current_sys_id())
+        bp_retry = _get_bp()
+        dist_retry = _dock_surface_dist_m(bp_retry, sid, struct_id)
+        if dist_retry is not None and dist_retry >= 150000.0:
+            _warp_full(sm, b_retry, struct_id, allow_time_control=allow_time_control, ipc=ipc)
+        if b_retry is not None:
+            if hasattr(b_retry, "CmdSetSpeedFraction"):
+                b_retry.CmdSetSpeedFraction(1.0)
+            if hasattr(b_retry, "CmdFollowBall"):
+                b_retry.CmdFollowBall(struct_id, 0.0)
+        for attempt_idx in range(16):
+            bp_retry = _get_bp()
+            dist_retry = _dock_surface_dist_m(bp_retry, sid, struct_id)
+            if dist_retry is not None and dist_retry >= 150000.0:
+                _warp_full(sm, b_retry, struct_id, allow_time_control=allow_time_control, ipc=ipc)
+                if b_retry is not None:
+                    if hasattr(b_retry, "CmdSetSpeedFraction"):
+                        b_retry.CmdSetSpeedFraction(1.0)
+                    if hasattr(b_retry, "CmdFollowBall"):
+                        b_retry.CmdFollowBall(struct_id, 0.0)
+                bp_retry = _get_bp()
+                dist_retry = _dock_surface_dist_m(bp_retry, sid, struct_id)
+            step_secs = _dock_approach_step_secs(dist_retry, attempt_idx=attempt_idx)
+            if allow_time_control:
+                _advance_clock(sm, ipc, step_secs)
+                _sleep_sim_ms(150)
+                clear_ok = bool(
+                    _clear_session_timer(
+                        sm,
+                        ipc=ipc,
+                        allow_time_control=True,
+                        raise_on_error=False,
+                    )
+                )
+                if not clear_ok:
+                    _wait_session_timer_clear(max_wait_sec=4.0)
+            else:
+                _sleep_sim_ms(600)
+                _wait_session_timer_clear(max_wait_sec=4.0)
+            try:
+                sm.RemoteSvc("structureDocking").Dock(struct_id)
+                pending_exc = None
+                break
+            except Exception as retry_exc:
+                if not _is_docking_perimeter_error(retry_exc):
+                    raise
+                pending_exc = retry_exc
+                if b_retry is not None and hasattr(b_retry, "CmdFollowBall"):
+                    b_retry.CmdFollowBall(struct_id, 0.0)
+        if pending_exc is not None:
+            raise pending_exc
+
+    _wait_session_attr("structureid", struct_id, timeout_sec=3.0, raise_on_timeout=True)
+
+
 def _journey_structures(ctx):
     sm = ctx["sm"]
     ipc = ctx["ipc"]
@@ -2773,9 +2955,7 @@ def _journey_structures(ctx):
                     "Failed to spawn Quantum Core for structure %d (rep=%r)" % (struct_id, core_rep)
                 )
             try:
-                _clear_session_timer(sm, ipc=ipc, raise_on_error=False)
-                sm.RemoteSvc("structureDocking").Dock(struct_id)
-                _wait_session_attr("structureid", struct_id, timeout_sec=3.0, raise_on_timeout=True)
+                _dock_structure(sm, struct_id, ipc=ipc, solar_system_id=30000144)
                 inv_st, _ = sm.RemoteSvc("invbroker").MachoBindObject(struct_id, None)
                 inv_st.Add(core_id, active_st_ship, flag=180)
                 for _ in range(2):
@@ -3280,7 +3460,7 @@ def _journey_esi_external(ctx):
         ty_code == 200 and isinstance(ty_json, dict) and ty_json.get("name") == "Rifter"
     )
 
-    mo_code, _, mo_json = _get_json("/latest/markets/10000002/orders")
+    mo_code, _, mo_json = _get_json("/latest/markets/10000002/orders?order_type=all")
     checks["market_orders"] = mo_code == 200 and isinstance(mo_json, list)
 
     # 2. Negative auth check: protected endpoint without Bearer token must return 401.

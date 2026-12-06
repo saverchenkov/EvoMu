@@ -61,6 +61,15 @@
     {
       "id": "orbit_station",
       "action": {"type": "orbit", "target": "60003760", "item_id": 60003760, "distance": 5000, "wait_ms": 3500},
+      "wait_until": {
+        "timeout_ms": 15000,
+        "poll_interval_ms": 600,
+        "checks": {
+          "ship_mode": 4,
+          "target_distance": {"target_id": 60003760, "changed": true},
+          "state_checks": [{"field": "ship_speed", "min": 1.0}]
+        }
+      },
       "checks": {
         "ship_mode": 4,
         "target_distance": {"target_id": 60003760, "changed": true},
@@ -72,6 +81,15 @@
     {
       "id": "keep_at_range_station",
       "action": {"type": "keep_at_range", "target": "60003760", "item_id": 60003760, "distance": 25000, "wait_ms": 4000},
+      "wait_until": {
+        "timeout_ms": 15000,
+        "poll_interval_ms": 600,
+        "checks": {
+          "ship_mode": 1,
+          "target_distance": {"target_id": 60003760, "increased": true},
+          "state_checks": [{"field": "ship_speed", "min": 1.0}]
+        }
+      },
       "checks": {
         "ship_mode": 1,
         "target_distance": {"target_id": 60003760, "increased": true},
@@ -83,6 +101,13 @@
     {
       "id": "stop_ship",
       "action": {"type": "stop", "wait_ms": 1500},
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "ship_mode": 2
+        }
+      },
       "checks": {
         "ship_mode": 2,
         "no_client_exception": true,
@@ -91,7 +116,15 @@
     },
     {
       "id": "align_planet_1",
-      "action": {"type": "align_to", "target": "40009077", "item_id": 40009077, "wait_ms": 1500},
+      "action": {"type": "align_to", "target": "40009077", "item_id": 40009077, "wait_ms": 1000},
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "ship_mode": [0, 1],
+          "state_checks": [{"field": "ship_speed", "min": 0.1}]
+        }
+      },
       "checks": {
         "ship_mode": [0, 1],
         "state_checks": [{"field": "ship_speed", "min": 0.1}],

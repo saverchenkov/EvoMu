@@ -15,16 +15,432 @@ use eve_sde::SdeRegistry;
 
 use super::context::{ActiveFighterSquadron, ActiveScannerProbe};
 use super::{BoundObjectEntry, ServerContext};
-use crate::services::combat_crimewatch::{
-    char_drone_settings, char_safety_level, char_safety_level_in_snap,
-    set_char_drone_settings, set_char_safety_level, DroneBehaviorSettings,
-    EncounterWaveDirector, SafetyLevel,
+use crate::router::session_transition::record_session_change_timer;
+use crate::system_actor::actor_state_types::{ActiveMiningCycle, MiningKind};
+use crate::system_actor::npc_tactical_state_types::{
+    EncounterWaveDirector, ExtendedNpcEntity, ExtendedNpcWeaponRuntime, NpcCombatProfile,
 };
-use crate::services::fighter_test_helpers;
-use crate::services::mining_cycle::{ActiveMiningCycle, MiningKind};
-use crate::services::quasar_daily_goals::DailyGoalTemplate;
-use crate::services::quasar_social_chat::load_wormhole_speakers_from_db;
-use crate::services::space_destiny::record_session_change_timer;
+
+const SAFETY_RED: i32 = 0;
+const SAFETY_YELLOW: i32 = 1;
+
+fn make_test_npc_entity(
+    ball_id: i64,
+    type_id: u32,
+    solar_system_id: u32,
+    archetype: &str,
+) -> ExtendedNpcEntity {
+    ExtendedNpcEntity {
+        ball_id,
+        type_id,
+        faction_id: 500_027,
+        archetype: archetype.to_string(),
+        solar_system_id,
+        spawn_group_id: 1,
+        target_id: None,
+        aggression_threat: std::collections::HashMap::new(),
+        threat_table: std::collections::HashMap::new(),
+        bounty_isk: 0.0,
+        optimal_range: 15_000.0,
+        orbit_range: 10_000.0,
+        damage_vector: eve_destiny::DamageVector::default(),
+        entropic_cycles: 0,
+        drifter_overshield_hp: 0.0,
+        drifter_doomsday_fired: false,
+        web_speed_factor: 0.0,
+        web_range: 0.0,
+        scram_strength: 0.0,
+        scram_range: 0.0,
+        neut_amount: 0.0,
+        ecm_jammed: false,
+        remote_shield_rep: 0.0,
+        remote_armor_rep: 0.0,
+        remote_rep_range: 0.0,
+        tag_drop_type_id: None,
+        spawn_position: glam::DVec3::ZERO,
+        sleeper_wh_class: 0,
+        custom_cargo_loot: None,
+    }
+}
+
+fn make_test_npc_weapon_runtime(npc_type_id: u32) -> ExtendedNpcWeaponRuntime {
+    ExtendedNpcWeaponRuntime {
+        npc_type_id,
+        profile: NpcCombatProfile {
+            bounty_isk: 0.0,
+            max_velocity: 0.0,
+            cruise_velocity: 0.0,
+            orbit_range: 0.0,
+            engagement_optimal_range: 0.0,
+            total_nominal_dps: 0.0,
+            nominal_damage_vector: eve_destiny::DamageVector::default(),
+            turret: None,
+            missile: None,
+            is_synthetic_fallback: true,
+        },
+        uses_synthetic_legacy: true,
+        baseline_damage_vector: eve_destiny::DamageVector::default(),
+        baseline_optimal_range: 0.0,
+        turret_cooldown_s: 3.0,
+        missile_cooldown_s: 0.0,
+    }
+}
+
+mod local_fighter_helpers {
+    use super::{ActiveFighterSquadron, ServerContext};
+    use crate::system_actor::{
+        apply_checkpoint_entry_if_absent, collect_fighter_checkpoint_rows, FighterCheckpointEntry,
+        FighterTestHelperOp, SystemFighterState,
+    };
+    use eve_db::sqlite_store::system_checkpoint::{
+        current_unix_secs, load_all_checkpoints_for_kind, load_system_checkpoints,
+        replace_system_checkpoints_for_kind, KIND_FIGHTERS,
+    };
+    use eve_sde::SolarSystemId;
+    use std::collections::{HashMap, HashSet};
+
+    fn read_cold_sqlite_states(
+        ctx: &ServerContext,
+        exclude_systems: &HashSet<SolarSystemId>,
+    ) -> HashMap<SolarSystemId, SystemFighterState> {
+        let mut out: HashMap<SolarSystemId, SystemFighterState> = HashMap::new();
+        let rows = ctx
+            .db
+            .try_with_sqlite_conn(|c| {
+                load_all_checkpoints_for_kind::<FighterCheckpointEntry>(c, KIND_FIGHTERS)
+            })
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        for (sys_id, _, entry) in rows {
+            if !exclude_systems.contains(&sys_id) {
+                apply_checkpoint_entry_if_absent(
+                    out.entry(sys_id).or_default(),
+                    entry,
+                    &HashMap::new(),
+                );
+            }
+        }
+        out
+    }
+
+    fn mutate_sqlite_system_state<R>(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        f: impl FnOnce(&mut SystemFighterState) -> R,
+    ) -> Option<R> {
+        ctx.db
+            .with_sqlite_conn(|conn| {
+                let rows =
+                    load_system_checkpoints::<FighterCheckpointEntry>(conn, sys_id, KIND_FIGHTERS)
+                        .unwrap_or_default();
+                let mut state = SystemFighterState::default();
+                for (_, entry) in rows {
+                    apply_checkpoint_entry_if_absent(&mut state, entry, &HashMap::new());
+                }
+                let out = f(&mut state);
+                let encoded = collect_fighter_checkpoint_rows(&state, &HashSet::new());
+                replace_system_checkpoints_for_kind(
+                    conn,
+                    sys_id,
+                    KIND_FIGHTERS,
+                    &encoded,
+                    current_unix_secs(),
+                )?;
+                Ok::<R, String>(out)
+            })
+            .ok()
+    }
+
+    fn query_all_systems<R>(
+        ctx: &ServerContext,
+        mut f: impl FnMut(SolarSystemId, &SystemFighterState) -> Option<R>,
+    ) -> Option<R> {
+        let handles = ctx.systems.active_system_handles();
+        let mut live = HashSet::with_capacity(handles.len());
+        for (sys_id, h) in handles {
+            let _ = ctx.systems.ensure_live_fighters_hydrated_sync(sys_id, &h);
+            live.insert(sys_id);
+            if let Some(res) = f(sys_id, &h.view().fighters) {
+                return Some(res);
+            }
+        }
+        read_cold_sqlite_states(ctx, &live)
+            .into_iter()
+            .find_map(|(sid, st)| f(sid, &st))
+    }
+
+    fn set_in_system(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        op: FighterTestHelperOp,
+        cold_fn: impl FnOnce(&mut SystemFighterState),
+    ) {
+        if let Some(h) = ctx.systems.get_handle(sys_id) {
+            let _ = h.test_helper_fighter_op_sync(op);
+        } else {
+            let _ = mutate_sqlite_system_state(ctx, sys_id, cold_fn);
+        }
+    }
+
+    fn clear_all_systems_part(
+        ctx: &ServerContext,
+        make_op: fn() -> FighterTestHelperOp,
+        clear_fn: fn(&mut SystemFighterState),
+    ) {
+        let handles = ctx.systems.active_system_handles();
+        let mut live = HashSet::with_capacity(handles.len());
+        for (sys_id, h) in handles {
+            live.insert(sys_id);
+            let _ = h.test_helper_fighter_op_sync(make_op());
+            let _ = ctx.systems.flush_system_fighter_checkpoint_sync(sys_id);
+        }
+        for sys_id in read_cold_sqlite_states(ctx, &live).into_keys() {
+            let _ = mutate_sqlite_system_state(ctx, sys_id, clear_fn);
+        }
+    }
+
+    pub fn insert_active_fighter_in_system(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        fighter_id: i64,
+        squadron: ActiveFighterSquadron,
+    ) {
+        let sq = squadron.clone();
+        set_in_system(
+            ctx,
+            sys_id,
+            FighterTestHelperOp::InsertActive(fighter_id, squadron),
+            |st| {
+                st.active_fighters.insert(fighter_id, sq);
+            },
+        );
+    }
+
+    pub fn insert_active_fighter(
+        ctx: &ServerContext,
+        fighter_id: i64,
+        squadron: ActiveFighterSquadron,
+    ) {
+        let sys_id = ctx.systems.resolve_fighter_entity_system_id(&[
+            squadron.item_id,
+            squadron.ball_id,
+            fighter_id,
+            squadron.parent_ship_id,
+        ]);
+        insert_active_fighter_in_system(ctx, sys_id, fighter_id, squadron);
+    }
+
+    pub fn active_fighter(ctx: &ServerContext, fighter_id: i64) -> Option<ActiveFighterSquadron> {
+        query_all_systems(ctx, |_, fg| fg.active_fighters.get(&fighter_id).cloned())
+    }
+
+    pub fn clear_active_fighters(ctx: &ServerContext) {
+        clear_all_systems_part(
+            ctx,
+            || FighterTestHelperOp::ClearAllActive,
+            |st| st.active_fighters.clear(),
+        );
+    }
+
+    pub fn loaded_fighter_in_tube(
+        ctx: &ServerContext,
+        ship_id: i64,
+        tube_index: usize,
+    ) -> Option<i64> {
+        query_all_systems(ctx, |_, fg| {
+            fg.tube_loads.get(&(ship_id, tube_index)).map(|&(fid, _)| fid)
+        })
+    }
+
+    pub fn set_fighter_tube_load_in_system(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        ship_id: i64,
+        tube_index: usize,
+        fighter_item_id: i64,
+    ) {
+        let ftype = ctx
+            .db
+            .with_snapshot(|snap| snap.items.get(&fighter_item_id).map(|it| it.type_id))
+            .unwrap_or(0);
+        set_in_system(
+            ctx,
+            sys_id,
+            FighterTestHelperOp::SetTubeLoad(ship_id, tube_index, fighter_item_id, ftype),
+            |st| {
+                st.tube_loads
+                    .insert((ship_id, tube_index), (fighter_item_id, ftype));
+            },
+        );
+    }
+
+    pub fn set_fighter_tube_load(
+        ctx: &ServerContext,
+        ship_id: i64,
+        tube_index: usize,
+        fighter_item_id: i64,
+    ) {
+        set_fighter_tube_load_in_system(
+            ctx,
+            ctx.systems
+                .resolve_fighter_entity_system_id(&[ship_id, fighter_item_id]),
+            ship_id,
+            tube_index,
+            fighter_item_id,
+        );
+    }
+
+    pub fn clear_all_fighter_tubes(ctx: &ServerContext) {
+        clear_all_systems_part(
+            ctx,
+            || FighterTestHelperOp::ClearAllTubes,
+            |st| st.tube_loads.clear(),
+        );
+    }
+
+    pub fn fighter_ability_cooldown(
+        ctx: &ServerContext,
+        fighter_id: i64,
+        slot_id: u32,
+    ) -> Option<u64> {
+        query_all_systems(ctx, |_, fg| {
+            fg.cooldown_state.get(&(fighter_id, slot_id)).copied()
+        })
+    }
+
+    pub fn set_fighter_ability_cooldown_in_system(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        fighter_id: i64,
+        slot_id: u32,
+        ready_at_unix: u64,
+    ) {
+        set_in_system(
+            ctx,
+            sys_id,
+            FighterTestHelperOp::SetCooldown(fighter_id, slot_id, ready_at_unix),
+            |st| {
+                st.cooldown_state
+                    .insert((fighter_id, slot_id), ready_at_unix);
+            },
+        );
+    }
+
+    pub fn set_fighter_ability_cooldown(
+        ctx: &ServerContext,
+        fighter_id: i64,
+        slot_id: u32,
+        ready_at_unix: u64,
+    ) {
+        set_fighter_ability_cooldown_in_system(
+            ctx,
+            ctx.systems.resolve_fighter_entity_system_id(&[fighter_id]),
+            fighter_id,
+            slot_id,
+            ready_at_unix,
+        );
+    }
+
+    pub fn clear_all_fighter_cooldowns(ctx: &ServerContext) {
+        clear_all_systems_part(
+            ctx,
+            || FighterTestHelperOp::ClearAllCooldowns,
+            |st| st.cooldown_state.clear(),
+        );
+    }
+
+    pub fn fighter_ability_charges_used(
+        ctx: &ServerContext,
+        fighter_id: i64,
+        slot_id: u32,
+    ) -> Option<u32> {
+        query_all_systems(ctx, |_, fg| {
+            fg.charge_state.get(&(fighter_id, slot_id)).copied()
+        })
+    }
+
+    pub fn set_fighter_ability_charges_used_in_system(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        fighter_id: i64,
+        slot_id: u32,
+        used: u32,
+    ) {
+        set_in_system(
+            ctx,
+            sys_id,
+            FighterTestHelperOp::SetCharge(fighter_id, slot_id, used),
+            |st| {
+                st.charge_state.insert((fighter_id, slot_id), used);
+            },
+        );
+    }
+
+    pub fn set_fighter_ability_charges_used(
+        ctx: &ServerContext,
+        fighter_id: i64,
+        slot_id: u32,
+        used: u32,
+    ) {
+        set_fighter_ability_charges_used_in_system(
+            ctx,
+            ctx.systems.resolve_fighter_entity_system_id(&[fighter_id]),
+            fighter_id,
+            slot_id,
+            used,
+        );
+    }
+
+    pub fn clear_all_fighter_charges(ctx: &ServerContext) {
+        clear_all_systems_part(
+            ctx,
+            || FighterTestHelperOp::ClearAllCharges,
+            |st| st.charge_state.clear(),
+        );
+    }
+
+    pub fn set_fighter_unit_damage_accum_in_system(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        fighter_ball_id: i64,
+        damage: f64,
+    ) {
+        set_in_system(
+            ctx,
+            sys_id,
+            FighterTestHelperOp::SetDamageAccum(fighter_ball_id, damage),
+            |st| {
+                st.unit_damage_accum.insert(fighter_ball_id, damage);
+            },
+        );
+    }
+
+    pub fn set_fighter_tube_rearm_until_in_system(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        ship_id: i64,
+        tube_index: usize,
+        ready_at_unix: u64,
+    ) {
+        set_in_system(
+            ctx,
+            sys_id,
+            FighterTestHelperOp::SetTubeRearm(ship_id, tube_index, ready_at_unix),
+            |st| {
+                st.tube_rearm_until
+                    .insert((ship_id, tube_index), ready_at_unix);
+            },
+        );
+    }
+
+    pub fn clear_all_fighter_state(ctx: &ServerContext) {
+        clear_all_systems_part(
+            ctx,
+            || FighterTestHelperOp::ClearAllState,
+            |st| st.clear_all(),
+        );
+    }
+}
 
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
@@ -154,7 +570,7 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
         );
         assert!(ctx.mark_signature_scanned(cid, sys_id, 55));
         ctx.record_character_scan_progress(cid, sys_id, "ABC-123", 0.75);
-        fighter_test_helpers::insert_active_fighter(
+        local_fighter_helpers::insert_active_fighter(
             &ctx,
             fighter_id,
             ActiveFighterSquadron {
@@ -170,9 +586,9 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
                 mwd_active: true,
             },
         );
-        fighter_test_helpers::set_fighter_ability_cooldown(&ctx, fighter_id, 1, 1_700_000_500);
-        fighter_test_helpers::set_fighter_ability_charges_used(&ctx, fighter_id, 2, 6);
-        fighter_test_helpers::set_fighter_tube_load(&ctx, ship_id, 0, fighter_id);
+        local_fighter_helpers::set_fighter_ability_cooldown(&ctx, fighter_id, 1, 1_700_000_500);
+        local_fighter_helpers::set_fighter_ability_charges_used(&ctx, fighter_id, 2, 6);
+        local_fighter_helpers::set_fighter_tube_load(&ctx, ship_id, 0, fighter_id);
         ctx.record_module_reactivation_delay(ship_id, mod_id, 12.5);
         ctx.systems.get_or_spawn(sys_id).insert_mining_cycle_for_test(
             ActiveMiningCycle {
@@ -270,7 +686,12 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
             );
             st.self_destruct_generations.insert(ship_id, 3);
         });
-        set_char_safety_level(&ctx, cid, SafetyLevel::Red);
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .safety_levels
+                .insert(cid, SAFETY_RED);
+        });
 
         // 3) QuasarGateway & managers
         let q_sess = make_quasar_session(cid, 1);
@@ -307,23 +728,35 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
             .unwrap()
             .insert((31_000_005, cid as u32));
         ctx.quasar_gateway.chat_moderation.sync_to_db(&db);
-        ctx.quasar_gateway.progression.daily_goals.configure_template(DailyGoalTemplate {
-            uuid: [0xAB; 16],
-            name_message: "Persistent Custom Goal".into(),
-            description_message: "Survives restart".into(),
-            category: 1,
-            career: 3,
-            target: 5,
-            isk_reward: 500_000,
-            evermarks_reward: 500,
-            sp_reward: 10_000.0,
-            completion_cost_isk: None,
-            completion_cost_evermarks: None,
-            name_message_id: 0,
-            description_message_id: 0,
-            help_text_message_id: 0,
-            assigner_corporation_id: 0,
-        });
+        let mut custom_tpl = ctx
+            .quasar_gateway
+            .progression
+            .daily_goals
+            .templates
+            .read()
+            .unwrap()
+            .first()
+            .expect("default daily goal templates seeded from SDE")
+            .clone();
+        custom_tpl.uuid = [0xAB; 16];
+        custom_tpl.name_message = "Persistent Custom Goal".into();
+        custom_tpl.description_message = "Survives restart".into();
+        custom_tpl.category = 1;
+        custom_tpl.career = 3;
+        custom_tpl.target = 5;
+        custom_tpl.isk_reward = 500_000;
+        custom_tpl.evermarks_reward = 500;
+        custom_tpl.sp_reward = 10_000.0;
+        custom_tpl.completion_cost_isk = None;
+        custom_tpl.completion_cost_evermarks = None;
+        custom_tpl.name_message_id = 0;
+        custom_tpl.description_message_id = 0;
+        custom_tpl.help_text_message_id = 0;
+        custom_tpl.assigner_corporation_id = 0;
+        ctx.quasar_gateway
+            .progression
+            .daily_goals
+            .configure_template(custom_tpl);
 
         ctx.sync_runtime_to_db();
     }
@@ -349,19 +782,19 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
             Some(0.75)
         );
         assert_eq!(
-            fighter_test_helpers::active_fighter(&ctx2, fighter_id).map(|f| f.squadron_size),
+            local_fighter_helpers::active_fighter(&ctx2, fighter_id).map(|f| f.squadron_size),
             Some(9)
         );
         assert_eq!(
-            fighter_test_helpers::fighter_ability_cooldown(&ctx2, fighter_id, 1),
+            local_fighter_helpers::fighter_ability_cooldown(&ctx2, fighter_id, 1),
             Some(1_700_000_500)
         );
         assert_eq!(
-            fighter_test_helpers::fighter_ability_charges_used(&ctx2, fighter_id, 2),
+            local_fighter_helpers::fighter_ability_charges_used(&ctx2, fighter_id, 2),
             Some(6)
         );
         assert_eq!(
-            fighter_test_helpers::loaded_fighter_in_tube(&ctx2, ship_id, 0),
+            local_fighter_helpers::loaded_fighter_in_tube(&ctx2, ship_id, 0),
             Some(fighter_id)
         );
         assert!(ctx2.has_any_reactivation_delays_for_test());
@@ -370,25 +803,30 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
         assert!(ctx2.systems.all_mining_cycles().is_empty());
         assert!(crate::router::session_transition::get_session_change_timer(&ctx2, cid).is_some());
         assert_eq!(
-            crate::services::tactical_modules::tactical_test_helpers::get_lance_caster_lock_until_for_scope(
-                &ctx2,
-                crate::services::tactical_modules::tactical_test_helpers::TacticalKeyScope::Db,
-                ship_id
-            ),
+            ctx2.db.with_snapshot(|snap| {
+                snap.combat_crimewatch_state
+                    .lance_caster_lock_until
+                    .get(&ship_id)
+                    .copied()
+            }),
             Some(1_700_000_120)
         );
         assert_eq!(
-            crate::services::tactical_modules::tactical_test_helpers::get_lance_victim_debuff_until_for_scope(
-                &ctx2,
-                crate::services::tactical_modules::tactical_test_helpers::TacticalKeyScope::Db,
-                ship_id
-            ),
+            ctx2.db.with_snapshot(|snap| {
+                snap.combat_crimewatch_state
+                    .lance_victim_debuff_until
+                    .get(&ship_id)
+                    .copied()
+            }),
             Some(1_700_000_240)
         );
         assert_eq!(
-            crate::services::tactical_modules::tactical_test_helpers::get_tsb_self_penalty_until(
-                &ctx2, ship_id
-            ),
+            ctx2.db.with_snapshot(|snap| {
+                snap.combat_crimewatch_state
+                    .tsb_self_penalty_until
+                    .get(&ship_id)
+                    .copied()
+            }),
             Some(1_700_000_300)
         );
         assert_eq!(
@@ -474,8 +912,9 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
             );
         });
         assert_eq!(
-            ctx2.db.with_snapshot(|snap| char_safety_level_in_snap(snap, cid)),
-            Some(SafetyLevel::Red)
+            ctx2.db
+                .with_snapshot(|snap| snap.combat_crimewatch_state.safety_levels.get(&cid).copied()),
+            Some(SAFETY_RED)
         );
 
         // 3) QuasarGateway persisted state restored
@@ -507,7 +946,16 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
             .read()
             .unwrap()
             .contains(&(31_000_005, cid as u32)));
-        assert!(load_wormhole_speakers_from_db(&db2).contains(&(31_000_005, cid as u32)));
+        let persisted_wh_speakers: std::collections::HashSet<(u32, u32)> = db2
+            .with_snapshot(|snap| {
+                snap.quasar_state_blobs
+                    .get("quasar_chat_wormhole_speakers")
+                    .and_then(|s| serde_json::from_str::<Vec<(u32, u32)>>(s).ok())
+                    .unwrap_or_default()
+            })
+            .into_iter()
+            .collect();
+        assert!(persisted_wh_speakers.contains(&(31_000_005, cid as u32)));
         assert!(ctx2
             .quasar_gateway
             .progression
@@ -571,45 +1019,31 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
             warp_end_ft: None,
         },
     );
-    set_char_safety_level(&ctx, cid, SafetyLevel::Yellow);
-    set_char_drone_settings(
-        &ctx,
-        cid,
-        DroneBehaviorSettings {
-            aggressive: false,
-            focus_fire: true,
-        },
-    );
     db.with_mut_snapshot(|snap| {
-        snap.combat_crimewatch_state
-            .pending_bounty_ticks
-            .insert((sys_id, cid), 10_000.0);
-        snap.combat_crimewatch_state
-            .disapproval_flags
-            .insert(cid, 555_555);
-        snap.combat_crimewatch_state
-            .clone_soldier_cooldown_until
-            .insert(sys_id, 555_555);
-        snap.combat_crimewatch_state
-            .sec_status_transactions
-            .insert(
-                cid,
-                vec![eve_db::PersistedSecStatusTransaction {
-                    timestamp_unix: 1_700_000_001,
-                    old_sec: 1.0,
-                    new_sec: 1.2,
-                    delta: 0.2,
-                    reason: "NPC Pirate Bounty".into(),
-                    solar_system_id: sys_id,
-                    event_type_id: 378,
-                    other_owner_id: None,
-                    other_type_id: None,
-                }],
-            );
+        let cw = snap.combat_crimewatch_state.as_inner_mut();
+        cw.safety_levels.insert(cid, SAFETY_YELLOW);
+        cw.drone_settings.insert(cid, (false, true));
+        cw.pending_bounty_ticks.insert((sys_id, cid), 10_000.0);
+        cw.disapproval_flags.insert(cid, 555_555);
+        cw.clone_soldier_cooldown_until.insert(sys_id, 555_555);
+        cw.sec_status_transactions.insert(
+            cid,
+            vec![eve_db::PersistedSecStatusTransaction {
+                timestamp_unix: 1_700_000_001,
+                old_sec: 1.0,
+                new_sec: 1.2,
+                delta: 0.2,
+                reason: "NPC Pirate Bounty".into(),
+                solar_system_id: sys_id,
+                event_type_id: 378,
+                other_owner_id: None,
+                other_type_id: None,
+            }],
+        );
     });
     ctx.systems
         .mutate_npc_runtime_for_system_sync(sys_id, move |rt| {
-        let mut ent = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+        let mut ent = make_test_npc_entity(
             880_001,
             10_001,
             sys_id,
@@ -677,7 +1111,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
     ctx.systems.clear_all_npc_runtime_sync();
     ctx.systems
         .mutate_npc_runtime_for_system_sync(sys_id, move |rt| {
-        let dirty_ent = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+        let dirty_ent = make_test_npc_entity(
             880_999,
             10_001,
             sys_id,
@@ -703,7 +1137,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
             .insert("quasar_community_state".into(), "{}".into());
         snap.combat_crimewatch_state
             .safety_levels
-            .insert(cid, SafetyLevel::Red as i32);
+            .insert(cid, SAFETY_RED);
         snap.combat_crimewatch_state
             .drone_settings
             .insert(cid, (true, false));
@@ -732,13 +1166,13 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
     // 3. Explicit rehydration restores persisted DB state across SystemNpcRuntime, PublicGatewayRouter & ServerContext
     ctx.quasar_gateway.rehydrate_all_from_db();
     ctx.rehydrate_runtime_from_db();
-    assert_eq!(char_safety_level(&ctx, cid), Some(SafetyLevel::Yellow));
     assert_eq!(
-        char_drone_settings(&ctx, cid),
-        DroneBehaviorSettings {
-            aggressive: false,
-            focus_fire: true,
-        }
+        db.with_snapshot(|snap| snap.combat_crimewatch_state.safety_levels.get(&cid).copied()),
+        Some(SAFETY_YELLOW)
+    );
+    assert_eq!(
+        db.with_snapshot(|snap| snap.combat_crimewatch_state.drone_settings.get(&cid).copied()),
+        Some((false, true))
     );
     db.with_snapshot(|snap| {
         assert_eq!(
@@ -832,7 +1266,9 @@ fn many_scanner_probes_persist_without_blowing_service_state_blob_cap() {
                 },
             );
         }
-        crate::services::space_probe_scanning::sync_scanner_probes_to_db(&ctx);
+        if ctx.sync_scanner_probes_into_sp6_state() {
+            ctx.persist_server_runtime_to_db();
+        }
         // Must not leave an oversized `server_runtime_state` blob in SQLite.
         let blob_len = db.with_snapshot(|s| {
             s.service_state_blobs
@@ -860,19 +1296,19 @@ fn many_scanner_probes_persist_without_blowing_service_state_blob_cap() {
 #[tokio::test]
 async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync() {
     use crate::router::context::{ActiveMoonSurveyProbe, ModuleCooldownEntry};
-    use crate::services::cluster_macho_misc_services::{
-        LandingPadRecord, LauncherRecord, StarterLauncherRecord,
+    use crate::router::service_runtime_state::{
+        FleetAdvertState, LandingPadRecord, LauncherRecord, StarterLauncherRecord,
     };
-    use crate::router::service_runtime_state::FleetAdvertState;
-    use crate::services::mining_cycle::{ActiveMiningCycle, MiningKind};
-    use crate::services::space_destiny::SessionChangeTimerState;
-    use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
-    use crate::services::tactical_module_mechanics::{ActiveInterdictionProbe, LauncherFireStamp};
-    use crate::services::tactical_modules::{ActiveEntosisLinkState, ProjectedRemoteAssistance};
-    use crate::services::tactical_modules_probes::{ActiveWubbleDebuff, PendingWubbleProbe};
+    use crate::router::session_transition::SessionChangeTimerState;
+    use crate::system_actor::actor_state_types::{
+        ActiveInterdictionProbe, ActiveMiningCycle, LauncherFireStamp, MiningKind,
+    };
+    use crate::system_actor::npc_tactical_state_types::{ActiveWubbleDebuff, PendingWubbleProbe};
+    use crate::system_actor::ProjectedRemoteAssistance;
+    use eve_db::service_domains::PhasedAsteroidFieldState;
     use eve_db::{
-        FleetSetupRecord, HorizonSiegePhase, OfferedLoadSlot, OwnerNoteRecord,
-        PendingZarzakhTollQuote,
+        ActiveEntosisLinkRecord, FleetSetupRecord, HorizonSiegePhase, OfferedLoadSlot,
+        OwnerNoteRecord, PendingZarzakhTollQuote,
     };
     use eve_dogma::{DogmaItemState, ProjectedEwarEffect};
     use eve_proto::PyRep;
@@ -890,10 +1326,10 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         let db = Arc::new(WorldRepository::open_sqlite(&p).expect("open sqlite"));
         let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
         crate::probe_test_helpers::clear_moon_probes(&ctx);
-        fighter_test_helpers::clear_active_fighters(&ctx);
-        fighter_test_helpers::clear_all_fighter_cooldowns(&ctx);
-        fighter_test_helpers::clear_all_fighter_charges(&ctx);
-        fighter_test_helpers::clear_all_fighter_tubes(&ctx);
+        local_fighter_helpers::clear_active_fighters(&ctx);
+        local_fighter_helpers::clear_all_fighter_cooldowns(&ctx);
+        local_fighter_helpers::clear_all_fighter_charges(&ctx);
+        local_fighter_helpers::clear_all_fighter_tubes(&ctx);
         ctx.clear_all_reactivation_delays();
         ctx.systems.clear_all_mining_cycles_sync();
         crate::router::session_transition::clear_all_session_change_timers(&ctx);
@@ -973,14 +1409,12 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         assert_tac_persists("system_sim_time_s", 30_000_142, 12.5);
         assert_tac_persists("system_sim_time_s_alt", 30_000_143, 15.0);
         {
-            use crate::services::tactical_modules::tactical_test_helpers::{
-                get_lance_caster_lock_until_for_scope, get_lance_victim_debuff_until_for_scope,
-                get_tsb_self_penalty_until, set_lance_caster_lock_until,
-                set_lance_victim_debuff_until, set_tsb_self_penalty_until, TacticalKeyScope,
-            };
-            set_lance_caster_lock_until(&ctx, 11, 500);
-            set_lance_victim_debuff_until(&ctx, 12, 600);
-            set_tsb_self_penalty_until(&ctx, 18, 700);
+            db.with_mut_snapshot(|snap| {
+                let cw = snap.combat_crimewatch_state.as_inner_mut();
+                cw.lance_caster_lock_until.insert(11, 500);
+                cw.lance_victim_debuff_until.insert(12, 600);
+                cw.tsb_self_penalty_until.insert(18, 700);
+            });
             ctx.persist_server_runtime_to_db();
             assert!(
                 !db.with_sqlite_conn(|conn| {
@@ -992,14 +1426,32 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
             let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
             ctx2.hydrate_server_runtime_from_db();
             assert_eq!(
-                get_lance_caster_lock_until_for_scope(&ctx2, TacticalKeyScope::Db, 11),
+                ctx2.db.with_snapshot(|snap| {
+                    snap.combat_crimewatch_state
+                        .lance_caster_lock_until
+                        .get(&11)
+                        .copied()
+                }),
                 Some(500)
             );
             assert_eq!(
-                get_lance_victim_debuff_until_for_scope(&ctx2, TacticalKeyScope::Db, 12),
+                ctx2.db.with_snapshot(|snap| {
+                    snap.combat_crimewatch_state
+                        .lance_victim_debuff_until
+                        .get(&12)
+                        .copied()
+                }),
                 Some(600)
             );
-            assert_eq!(get_tsb_self_penalty_until(&ctx2, 18), Some(700));
+            assert_eq!(
+                ctx2.db.with_snapshot(|snap| {
+                    snap.combat_crimewatch_state
+                        .tsb_self_penalty_until
+                        .get(&18)
+                        .copied()
+                }),
+                Some(700)
+            );
             db.with_mut_snapshot(|snap| {
                 let cw = snap.combat_crimewatch_state.as_inner_mut();
                 cw.lance_caster_lock_until.clear();
@@ -1009,9 +1461,8 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         }
 
         {
-            let _ = ctx.systems.get_or_spawn(30_000_142);
-            crate::services::tactical_modules::tactical_test_helpers::set_projected_remote_assistance(
-                &ctx,
+            let h = ctx.systems.get_or_spawn(30_000_142);
+            let _ = h.set_remote_assistance_for_target_sync(
                 10,
                 vec![ProjectedRemoteAssistance {
                     source_ship_id: 1,
@@ -1036,27 +1487,24 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
             assert!(ctx.systems.ship_remote_assistance(10).is_empty());
         }
         {
-            use crate::services::tactical_modules::tactical_test_helpers::{
-                has_active_entosis_link, has_any_entosis_target_cycles, insert_active_entosis_link,
-                set_entosis_target_cycles,
-            };
-            insert_active_entosis_link(
-                &ctx,
-                13,
-                ActiveEntosisLinkState {
-                    ship_id: 13,
-                    char_id: 1,
-                    side_id: 2,
-                    module_id: 3,
-                    target_id: 4,
-                    cycle_index: 1,
-                    cycle_duration_s: 300.0,
-                    started_unix: 100,
-                    expires_unix: 400,
-                    is_capital: false,
-                },
-            );
-            set_entosis_target_cycles(&ctx, 14, 15, 2);
+            db.with_mut_snapshot(|snap| {
+                snap.sov_runtime.entosis_active_links.insert(
+                    13,
+                    ActiveEntosisLinkRecord {
+                        ship_id: 13,
+                        char_id: 1,
+                        side_id: 2,
+                        module_id: 3,
+                        target_id: 4,
+                        cycle_index: 1,
+                        cycle_duration_s: 300.0,
+                        started_unix: 100,
+                        expires_unix: 400,
+                        is_capital: false,
+                    },
+                );
+                snap.sov_runtime.entosis_target_cycles.insert((14, 15), 2);
+            });
             ctx.persist_server_runtime_to_db();
             assert!(
                 !db.with_sqlite_conn(|conn| {
@@ -1067,10 +1515,10 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
             );
             let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
             ctx2.hydrate_server_runtime_from_db();
-            assert!(!has_active_entosis_link(&ctx2, 13));
-            assert!(!has_any_entosis_target_cycles(&ctx2));
-            assert!(!has_active_entosis_link(&ctx, 13));
-            assert!(!has_any_entosis_target_cycles(&ctx));
+            assert!(!ctx2.db.with_snapshot(|snap| snap.sov_runtime.entosis_active_links.contains_key(&13)));
+            assert!(!ctx2.db.with_snapshot(|snap| !snap.sov_runtime.entosis_target_cycles.is_empty()));
+            assert!(!ctx.db.with_snapshot(|snap| snap.sov_runtime.entosis_active_links.contains_key(&13)));
+            assert!(!ctx.db.with_snapshot(|snap| !snap.sov_runtime.entosis_target_cycles.is_empty()));
         }
         let sys_tac = ctx.systems.get_or_spawn(30_000_142);
         sys_tac
@@ -1713,7 +2161,7 @@ fn legacy_runtime_snapshot_with_location_change_invuln_fields_loads_cleanly() {
 
 #[test]
 fn legacy_phased_asteroid_fields_checkpoints_and_monolith_migrate_preserving_db() {
-    use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
+    use eve_db::service_domains::PhasedAsteroidFieldState;
     use eve_db::sqlite_store::system_checkpoint::KIND_PHASED_ASTEROID_FIELDS;
 
     let dir = TempTestDir::new("legacy_phased_fields");
@@ -2011,12 +2459,12 @@ async fn system_actor_fighters_persist_per_system_and_migrate_legacy_one_way() {
     {
         let (db, ctx) = f2_open_ctx(&sde, &dir, "actor_roundtrip.sqlite", |s| { s.system_states.insert(sys_jita, SystemDynamicState { solar_system_id: sys_jita, ..Default::default() }); });
         let sys_h = ctx.systems.get_or_spawn(sys_jita);
-        fighter_test_helpers::insert_active_fighter_in_system(&ctx, sys_jita, fid, f2_sq(fid, fid, ship_id, 1, 7, false, true));
-        fighter_test_helpers::set_fighter_tube_load_in_system(&ctx, sys_jita, ship_id, 1, fid);
-        fighter_test_helpers::set_fighter_ability_cooldown_in_system(&ctx, sys_jita, fid, 0, 4242);
-        fighter_test_helpers::set_fighter_ability_charges_used_in_system(&ctx, sys_jita, fid, 2, 3);
-        fighter_test_helpers::set_fighter_unit_damage_accum_in_system(&ctx, sys_jita, fid, 18.5);
-        fighter_test_helpers::set_fighter_tube_rearm_until_in_system(&ctx, sys_jita, ship_id, 1, 9_999);
+        local_fighter_helpers::insert_active_fighter_in_system(&ctx, sys_jita, fid, f2_sq(fid, fid, ship_id, 1, 7, false, true));
+        local_fighter_helpers::set_fighter_tube_load_in_system(&ctx, sys_jita, ship_id, 1, fid);
+        local_fighter_helpers::set_fighter_ability_cooldown_in_system(&ctx, sys_jita, fid, 0, 4242);
+        local_fighter_helpers::set_fighter_ability_charges_used_in_system(&ctx, sys_jita, fid, 2, 3);
+        local_fighter_helpers::set_fighter_unit_damage_accum_in_system(&ctx, sys_jita, fid, 18.5);
+        local_fighter_helpers::set_fighter_tube_rearm_until_in_system(&ctx, sys_jita, ship_id, 1, 9_999);
         assert!(sys_h.flush_fighter_checkpoint().await.expect("flush fighter cp") >= 6);
         ctx.sync_runtime_to_db();
         let cp_systems: Vec<u32> = db.with_sqlite_conn(|c| Ok::<Vec<u32>, String>(load_all_checkpoints_for_kind::<serde_json::Value>(c, KIND_FIGHTERS)?.into_iter().map(|(sid, _, _)| sid).collect())).unwrap();
@@ -2027,7 +2475,7 @@ async fn system_actor_fighters_persist_per_system_and_migrate_legacy_one_way() {
         let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db2));
         let fg = &ctx2.systems.get_or_spawn(sys_jita).view().fighters;
         assert_eq!((fg.active_fighters.get(&fid).map(|s| s.squadron_size), fg.tube_loads.get(&(ship_id, 1)).map(|&(id, _)| id), fg.cooldown_state.get(&(fid, 0)), fg.charge_state.get(&(fid, 2)), fg.unit_damage_accum.get(&fid), fg.tube_rearm_until.get(&(ship_id, 1))), (Some(7), Some(fid), Some(&4242), Some(&3), Some(&18.5), Some(&9_999)));
-        fighter_test_helpers::clear_all_fighter_state(&ctx2);
+        local_fighter_helpers::clear_all_fighter_state(&ctx2);
         assert_eq!(db2.with_sqlite_conn(|c| Ok::<usize, String>(load_all_checkpoints_for_kind::<serde_json::Value>(c, KIND_FIGHTERS)?.len())).unwrap(), 0);
     }
     {
@@ -2078,7 +2526,7 @@ async fn r2_f04_cluster_migration_ball_id_ne_item_id() {
         let fg = &sys_h.view().fighters;
         assert_eq!((fg.active_fighters.get(&ball_id).map(|s| s.item_id), fg.cooldown_state.get(&(ball_id, 0)), fg.charge_state.get(&(ball_id, 2)), fg.tube_loads.get(&(ship_id, 0)), fg.unit_damage_accum.get(&ball_id), fg.tube_rearm_until.get(&(ship_id, 1))), (Some(item_id), Some(&5_555), Some(&4), Some(&(item_id, 23_057)), Some(&19.25), Some(&77_777)));
         assert_eq!(f2_cluster_count(&db), 0);
-        fighter_test_helpers::clear_all_fighter_state(&ctx);
+        local_fighter_helpers::clear_all_fighter_state(&ctx);
     }
     let db2 = Arc::new(WorldRepository::open_sqlite(&dir.path().join("legacy_f04.sqlite")).expect("reopen f04 sqlite"));
     let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db2));
@@ -2196,7 +2644,7 @@ async fn r4_f2_02_serialized_rev_and_retired_gen_rejects_stale_and_post_stop_flu
     let (sde, dir, (sys_a, ship_id, f1_id, f2_id)) = (shared_sde(), TempTestDir::new("r4_f2_02"), (30_000_142_u32, 880_006_001_i64, 880_006_101_i64, 880_006_102_i64));
     let (db, ctx) = f2_open_ctx(&sde, &dir, "r4_f2_02.sqlite", |s| seed_fighter_system_snapshot(s, sys_a, ship_id, &[(f1_id, ship_id, eve_db::InventoryFlag::FighterBay, false), (f2_id, ship_id, eve_db::InventoryFlag::FighterBay, false)]));
     let h_a = ctx.systems.get_or_spawn(sys_a);
-    fighter_test_helpers::set_fighter_tube_load_in_system(&ctx, sys_a, ship_id, 0, f1_id);
+    local_fighter_helpers::set_fighter_tube_load_in_system(&ctx, sys_a, ship_id, 0, f1_id);
     let (snap1, coord) = h_a
         .test_with_actor_state_async(|st| {
             (
@@ -2205,7 +2653,7 @@ async fn r4_f2_02_serialized_rev_and_retired_gen_rejects_stale_and_post_stop_flu
             )
         })
         .await;
-    fighter_test_helpers::set_fighter_tube_load_in_system(&ctx, sys_a, ship_id, 1, f2_id);
+    local_fighter_helpers::set_fighter_tube_load_in_system(&ctx, sys_a, ship_id, 1, f2_id);
     let snap2 = h_a
         .test_with_actor_state_async(|st| st.take_fighter_checkpoint_snapshot().unwrap())
         .await;
@@ -2214,7 +2662,7 @@ async fn r4_f2_02_serialized_rev_and_retired_gen_rejects_stale_and_post_stop_flu
     assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap1, &h_a.fighter_ctx.dirty_stamp, false).unwrap(), 0);
     assert_eq!(crate::system_actor::load_cold_fighters_for_system(&db, Some(&sde), sys_a).unwrap().tube_loads.len(), 2);
 
-    fighter_test_helpers::set_fighter_unit_damage_accum_in_system(&ctx, sys_a, f1_id, 55.0);
+    local_fighter_helpers::set_fighter_unit_damage_accum_in_system(&ctx, sys_a, f1_id, 55.0);
     let stale_after_stop = h_a
         .test_with_actor_state_async(|st| st.take_fighter_checkpoint_snapshot().unwrap())
         .await;
@@ -2260,7 +2708,7 @@ async fn r5_f2_01_writer_contention_hydrates_lazily_without_deadlock_or_sqlite_w
     let held = f2_hold_db_writer(&db_mem);
     let sys_h = tokio::task::spawn_blocking({ let r = Arc::clone(&ctx_mem.systems); move || r.get_or_spawn(sys_a) }).await.unwrap();
     assert!(sys_h.test_with_actor_state_async(|st| st.fighters_needs_sqlite_hydration).await);
-    fighter_test_helpers::set_fighter_tube_rearm_until_in_system(&ctx_mem, sys_a, ship_id, 1, 77_777);
+    local_fighter_helpers::set_fighter_tube_rearm_until_in_system(&ctx_mem, sys_a, ship_id, 1, 77_777);
     assert_eq!(sys_h.flush_fighter_checkpoint().await.unwrap(), 0, "unhydrated actor must not wipe SQLite");
     let _ = held.0.send(());
     held.1.join().unwrap();
@@ -2287,7 +2735,7 @@ async fn r5_f2_03_live_legacy_migration_preserves_live_mutations_and_rejects_sta
     let (sde, dir, (sys_jita, ship_id, f1_id, f2_id)) = (shared_sde(), TempTestDir::new("r5_f2_03"), (30_000_142_u32, 880_010_001_i64, 880_010_101_i64, 880_010_102_i64));
     let (db, ctx) = f2_open_ctx(&sde, &dir, "r5_f2_03.sqlite", |s| seed_fighter_system_snapshot(s, sys_jita, ship_id, &[(f1_id, sys_jita as i64, eve_db::InventoryFlag::None, true), (f2_id, ship_id, eve_db::InventoryFlag::FighterBay, false)]));
     let h = ctx.systems.get_or_spawn(sys_jita);
-    fighter_test_helpers::set_fighter_tube_load_in_system(&ctx, sys_jita, ship_id, 1, f2_id);
+    local_fighter_helpers::set_fighter_tube_load_in_system(&ctx, sys_jita, ship_id, 1, f2_id);
     let (stale_snap, coord) = h
         .test_with_actor_state_async(|st| {
             (
@@ -2296,7 +2744,7 @@ async fn r5_f2_03_live_legacy_migration_preserves_live_mutations_and_rejects_sta
             )
         })
         .await;
-    fighter_test_helpers::set_fighter_unit_damage_accum_in_system(&ctx, sys_jita, f2_id, 99.0);
+    local_fighter_helpers::set_fighter_unit_damage_accum_in_system(&ctx, sys_jita, f2_id, 99.0);
 
     let mut legacy = std::collections::HashMap::new();
     legacy.insert(f1_id, f2_sq(f1_id, f1_id, ship_id, 0, 6, false, false));
@@ -2397,7 +2845,7 @@ async fn r6_f2_03_unhydrated_eviction_and_shutdown_preserve_mutations_and_live_p
         f2_seed_cp(&db, sys_ev, &[(format!("tl:{ship_id}:0"), serde_json::json!({ "TubeLoadTyped": [[ship_id, 0], f1_id, 23_057] }))], 100);
         let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
         let h = f2_spawn_unhydrated(&db, &ctx, sys_ev).await;
-        fighter_test_helpers::set_fighter_tube_rearm_until_in_system(&ctx, sys_ev, ship_id, 1, 77_777);
+        local_fighter_helpers::set_fighter_tube_rearm_until_in_system(&ctx, sys_ev, ship_id, 1, 77_777);
         let _ = h.step_with_output(1.0).await;
         assert!(h.is_hibernated());
         drop(h);
@@ -2412,28 +2860,19 @@ async fn r6_f2_03_unhydrated_eviction_and_shutdown_preserve_mutations_and_live_p
     {
         let (db, ctx) = spawn_unhydrated(base_rows.clone());
         let h = f2_spawn_unhydrated(&db, &ctx, sys_a).await;
-        fighter_test_helpers::set_fighter_tube_rearm_until_in_system(&ctx, sys_a, ship_id, 2, 66_666);
+        local_fighter_helpers::set_fighter_tube_rearm_until_in_system(&ctx, sys_a, ship_id, 2, 66_666);
         f2_shutdown(&h).await;
         let cold = load_cold_fighters_for_system(&db, Some(&sde), sys_a).unwrap();
         assert_eq!((cold.tube_loads.get(&(ship_id, 0)), cold.tube_rearm_until.get(&(ship_id, 2))), (Some(&(f1_id, 23_057)), Some(&66_666)));
     }
-    // 3. Live callers (snapshot_loaded_tube_items, abandon_drones_and_fighters_for_ship_sync, cleanup_destroyed_non_ship_ball_sync, resolve_runtime_killer_char_id) hydrate.
-    for case in 0..4 {
+    // 3. Direct runtime hydration check (world-sim caller hydration checks live in
+    //    `combat_fighters_tubes_and_scoop_unit_tests::r6_f2_03_world_sim_live_callers_hydrate_unhydrated_fighters`).
+    {
         let (db, ctx) = spawn_unhydrated(base_rows.clone());
         let h = f2_spawn_unhydrated(&db, &ctx, sys_a).await;
         assert!(h.test_with_actor_state_async(|st| st.fighters_needs_sqlite_hydration).await);
-        match case {
-            0 => assert!(crate::services::inventory_stacking::inventory_stacking_ops::snapshot_loaded_tube_items(&ctx).contains(&f1_id)),
-            1 => {
-                crate::sp6_lifecycle::drone_return::abandon_drones_and_fighters_for_ship_sync(&ctx, 90_000_001, ship_id, sys_a);
-                assert!(h.view().fighters.active_fighters.get(&f_ab).is_some_and(|s| s.is_abandoned));
-            }
-            2 => {
-                crate::combat::death_pipeline::cleanup_destroyed_non_ship_ball_sync(&ctx, sys_a, f_kill);
-                assert!(!h.view().fighters.active_fighters.contains_key(&f_kill) && h.view().fighters.tube_loads.get(&(ship_id, 0)) == Some(&(f1_id, 23_057)));
-            }
-            _ => assert_eq!(crate::services::agents_missions::agents_standings_arcs::resolve_runtime_killer_char_id(&ctx, f_ab), 90_000_001),
-        }
+        ctx.systems.ensure_live_fighters_hydrated_sync(sys_a, &h).expect("sync hydrate");
+        assert!(h.view().fighters.tube_loads.get(&(ship_id, 0)) == Some(&(f1_id, 23_057)));
         assert!(!h.test_with_actor_state_async(|st| st.fighters_needs_sqlite_hydration).await);
     }
     // 4. BF-01 & F2-R7-01: Pre-hydration ball removal (`remove_ball` & `try_remove_destroyed_ball`) marks dirty, blocks resurrection across hydration/eviction/shutdown, and persists deletion.
@@ -2479,15 +2918,18 @@ async fn r7_f2_03_transfer_restores_origin_on_dest_live_failure_and_retries_stop
         seed_fighter_system_snapshot(s, sys_b, ship_id, &[(f_ab, sys_b as i64, eve_db::InventoryFlag::None, true)]);
     });
 
-    // 1. Live actor dispatch Err propagation + cold fallback in abandon_drones_and_fighters_for_ship_sync.
+    // 1. Live actor dispatch Err propagation + cold fallback via SystemRegistry (world-sim
+    //    `abandon_drones_and_fighters_for_ship_sync` cold fallback lives in
+    //    `combat_fighters_tubes_and_scoop_unit_tests::r7_f2_03_abandon_drones_and_fighters_cold_fallback_after_actor_shutdown`).
     let h_dead = ctx.systems.get_or_spawn(sys_b);
-    fighter_test_helpers::insert_active_fighter_in_system(&ctx, sys_b, f_ab, f2_sq(f_ab, f_ab, ship_id, 1, 5, false, false));
+    local_fighter_helpers::insert_active_fighter_in_system(&ctx, sys_b, f_ab, f2_sq(f_ab, f_ab, ship_id, 1, 5, false, false));
     h_dead.flush_fighter_checkpoint().await.unwrap();
     f2_shutdown(&h_dead).await;
     assert!(h_dead.abandon_ship_fighters_sync(90_000_001, ship_id, std::collections::HashSet::from([f_ab])).is_err() && h_dead.extract_ship_fighter_tubes_sync(ship_id).is_err());
     assert!(h_dead.insert_ship_fighter_tubes_sync(ship_id, crate::system_actor::ShipFighterTubeTransfer { tube_loads: vec![(0, (f1_id, 23_057))], tube_rearm_until: vec![], cooldowns: vec![], charges: vec![] }).is_err() && h_dead.seed_abandoned_fighters_sync(vec![f2_sq(f_ab, f_ab, 0, 0, 5, true, false)]).is_err());
     drop(h_dead);
-    crate::sp6_lifecycle::drone_return::abandon_drones_and_fighters_for_ship_sync(&ctx, 90_000_001, ship_id, sys_b);
+    let _ = ctx.systems.stop_system(sys_b).await;
+    ctx.systems.abandon_fighters_in_cold_db(sys_b, 90_000_001, ship_id, &std::collections::HashSet::from([f_ab])).expect("cold abandon succeeds");
     assert!(load_cold_fighters_for_system(&db, Some(&sde), sys_b).unwrap().active_fighters.get(&f_ab).is_some_and(|sq| sq.is_abandoned));
 
     // 2. Destination live failure (same_live == true timeout on stalled actor) returns Err and restores origin tubes + rearm_until.
@@ -2497,7 +2939,7 @@ async fn r7_f2_03_transfer_restores_origin_on_dest_live_failure_and_retries_stop
     });
     let (h_a, h_b) = (ctx2.systems.get_or_spawn(sys_a), ctx2.systems.get_or_spawn(sys_b));
     h_a.load_or_unload_fighter_tube(f2_commit(ship_id, 0, f1_id, &sde)).await.unwrap();
-    fighter_test_helpers::set_fighter_tube_rearm_until_in_system(&ctx2, sys_a, ship_id, 1, 88_888);
+    local_fighter_helpers::set_fighter_tube_rearm_until_in_system(&ctx2, sys_a, ship_id, 1, 88_888);
     let block_gate = f2_make_hook_gate();
     let blocker = tokio::spawn({
         let (hb, bg) = (h_b.clone(), Arc::clone(&block_gate));
@@ -2545,7 +2987,7 @@ fn t1_npc_runtime_restart_roundtrip_preserves_npcs_and_encounters_and_clears_tra
     let sys_a = 30_000_142_u32;
     let sys_b = 30_000_144_u32;
 
-    let mut ent_a = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+    let mut ent_a = make_test_npc_entity(
         981_001,
         17_641,
         sys_a,
@@ -2560,7 +3002,7 @@ fn t1_npc_runtime_restart_roundtrip_preserves_npcs_and_encounters_and_clears_tra
     ent_a.custom_cargo_loot = Some((30_744, 3));
     ent_a.spawn_position = glam::DVec3::new(12_345.0, -678.0, 910.0);
 
-    let mut ent_b = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+    let mut ent_b = make_test_npc_entity(
         981_002,
         30_201,
         sys_b,
@@ -2586,27 +3028,26 @@ fn t1_npc_runtime_restart_roundtrip_preserves_npcs_and_encounters_and_clears_tra
     {
         let db1 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite 1"));
         let ctx1 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db1));
-        crate::services::combat_crimewatch::insert_extended_npc(&ctx1, sys_a, ent_a.clone());
-        crate::services::combat_crimewatch::insert_extended_npc(&ctx1, sys_b, ent_b.clone());
+        let (ent_a_ins, ent_b_ins) = (ent_a.clone(), ent_b.clone());
+        ctx1.systems
+            .mutate_npc_runtime_for_system_sync(sys_a, move |rt| {
+                rt.npc_entities.insert(ent_a_ins.ball_id, ent_a_ins);
+            });
+        ctx1.systems
+            .mutate_npc_runtime_for_system_sync(sys_b, move |rt| {
+                rt.npc_entities.insert(ent_b_ins.ball_id, ent_b_ins);
+            });
         let (enc_c, ent_a_c) = (enc.clone(), ent_a.clone());
+        let wrt = make_test_npc_weapon_runtime(ent_a.type_id);
+        let ent_a_ball = ent_a.ball_id;
         ctx1.systems
             .mutate_npc_runtime_for_system_sync(sys_a, move |rt| {
                 rt.encounter_waves.insert(enc_c.encounter_id, enc_c);
                 rt.behavior_debugging_active.insert(90_000_001);
                 rt.destroyed_npc_cache.insert(981_099, ent_a_c);
                 rt.npc_scrambled_ships.insert(100_000_001);
+                rt.extended_npc_weapon_runtime.insert(ent_a_ball, wrt);
             });
-        let wrt = crate::combat::npc_ai_weapons_loot::take_or_init_extended_npc_weapon_runtime(
-            &ctx1,
-            sys_a,
-            &ent_a,
-        );
-        crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime(
-            &ctx1,
-            sys_a,
-            ent_a.ball_id,
-            wrt,
-        );
         ctx1.sync_runtime_to_db();
     }
 
@@ -2641,7 +3082,7 @@ async fn t1_retired_extended_runtime_json_nov25_24_key_and_invalid_json_matches_
     let dir = TempTestDir::new("n3_t1_retired");
     let sys_id = 30_000_142_u32;
 
-    let legacy_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+    let legacy_npc = make_test_npc_entity(
         982_001,
         17_641,
         sys_id,
@@ -2754,7 +3195,11 @@ async fn t1_retired_extended_runtime_json_nov25_24_key_and_invalid_json_matches_
         let sys_h = ctx.systems.get_or_spawn(sys_id);
         let fresh_sys_h = fresh_ctx.systems.get_or_spawn(sys_id);
         assert!(sys_h.active_drone(300_001).is_none());
-        assert!(!crate::services::drone_test_helpers::has_active_drone(&ctx, 300_001));
+        assert!(!ctx
+            .systems
+            .active_system_handles()
+            .into_iter()
+            .any(|(_, h)| h.active_drone(300_001).is_some()));
         let (fg, fresh_fg) = (&sys_h.view().fighters, &fresh_sys_h.view().fighters);
         assert!(fg.active_fighters.is_empty() && fresh_fg.active_fighters.is_empty());
         assert_eq!(fg.cooldown_state, fresh_fg.cooldown_state);
@@ -2805,7 +3250,7 @@ fn t3_empty_checkpoint_clears_store_and_corrupt_row_skips_with_warning() {
     let ctx = ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
     let sys_id = 30_000_142_u32;
 
-    let ent = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+    let ent = make_test_npc_entity(
         983_001,
         17_641,
         sys_id,
@@ -2824,9 +3269,7 @@ fn t3_empty_checkpoint_clears_store_and_corrupt_row_skips_with_warning() {
         origin_position: glam::DVec3::ZERO,
         next_wave_pending: false,
     };
-    let wrt = crate::combat::npc_ai_weapons_loot::take_or_init_extended_npc_weapon_runtime(
-        &ctx, sys_id, &ent,
-    );
+    let wrt = make_test_npc_weapon_runtime(ent.type_id);
     let (ent_c, enc_c) = (ent.clone(), enc.clone());
     ctx.systems
         .mutate_npc_runtime_for_system_sync(sys_id, move |rt| {
@@ -2892,8 +3335,6 @@ fn t3_empty_checkpoint_clears_store_and_corrupt_row_skips_with_warning() {
 
 #[test]
 fn t2_npc_runtime_sqlite_checkpoint_disk_format_roundtrips_per_system() {
-    use crate::combat::npc_ai_weapons_loot::{ExtendedNpcWeaponRuntime, NpcCombatProfile};
-    use crate::services::combat_crimewatch::{EncounterWaveDirector, ExtendedNpcEntity};
     use eve_db::sqlite_store::system_checkpoint::{
         load_all_checkpoints_for_kind, KIND_ENCOUNTER_WAVES, KIND_EXTENDED_NPCS,
     };

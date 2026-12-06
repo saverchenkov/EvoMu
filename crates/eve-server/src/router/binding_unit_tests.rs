@@ -1127,7 +1127,7 @@ fn bf03_headless_disconnect_session_releases_online_lock_and_logs_off_sync() {
         "headless disconnect_session must run logoff_character_sync and clear pending notifications (#881)"
     );
     assert!(
-        !crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
+        !crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id),
         "headless disconnect_session without live ball must not fabricate an in-space ship hold"
     );
 }
@@ -1183,7 +1183,7 @@ async fn bf03_tokio_headless_disconnect_session_spawns_hold_and_logs_off_sync() 
     ctx.disconnect_session(sid, "EndAllGameSessions", "Headless Tokio session kill");
 
     assert!(ctx.db.get_online_session(user_id).is_none());
-    assert!(crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id));
+    assert!(crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id));
     let sys_handle = ctx
         .systems
         .get_handle(30_000_142)
@@ -1971,7 +1971,7 @@ async fn session_cleanup_guard_drop_runs_deferred_logoff_after_live_displacement
     ctx.disconnect_displaced_session(s2_id, &displaced);
     assert_eq!(rx.try_recv().ok().map(|(c, _)| c), Some("ACL_DISPLACED".into()));
     assert!(
-        !crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
+        !crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id),
         "disconnect_displaced_session must defer logoff while live closer received ACL_DISPLACED"
     );
 
@@ -1983,7 +1983,7 @@ async fn session_cleanup_guard_drop_runs_deferred_logoff_after_live_displacement
     done.await.expect("async guard cleanup completed");
 
     assert!(
-        crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
+        crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id),
         "SessionCleanupGuard async cleanup must execute deferred logoff_character_sync after live displacement"
     );
 
@@ -2011,14 +2011,14 @@ async fn session_cleanup_guard_drop_runs_deferred_logoff_after_live_displacement
     sess1.user_id = Some(uid);
     sess1.character_id = Some(char_id);
     ctx.cleanup_disconnected_client_session(&mut sess1).await;
-    assert!(crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id));
+    assert!(crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id));
     ctx.db.with_mut_snapshot(|snap| {
         snap.sp6_lifecycle.disconnected_ships.remove(&char_id);
     });
     drop(guard_normal);
     done_normal.await.expect("guard_normal async cleanup completed");
     assert!(
-        !crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
+        !crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id),
         "drop after cleanup_disconnected_client_session must not double-trigger logoff"
     );
 }
@@ -2073,7 +2073,7 @@ async fn disconnect_displaced_session_headless_runs_logoff_and_clears_pending_ob
     ctx.disconnect_displaced_session(s2_id, &displaced);
 
     assert!(
-        crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
+        crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id),
         "headless displacement (!sent_to_live) must synchronously trigger logoff_character_sync"
     );
     assert_eq!(
@@ -2146,7 +2146,7 @@ async fn disconnect_displaced_session_records_pending_logoff_before_concurrent_g
     unwinder.await.expect("unwinder task ok");
 
     assert!(
-        crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
+        crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id),
         "fast-unwinding guard woken immediately by ACL_DISPLACED must see pre-recorded pending logoff"
     );
     assert_eq!(
@@ -2757,7 +2757,7 @@ async fn session_cleanup_guard_drop_is_nonblocking_and_end_session_unifies_teard
     // After the spawned async cleanup completes, online lock is released and in-space ship hold is recorded.
     done.await.expect("spawned async cleanup completed");
     assert!(ctx.db.get_online_session(uid).is_none());
-    assert!(crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id));
+    assert!(crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id));
 
     // 2. Disarmed guard performs zero teardown on drop.
     let s_disarm = 92_302_u64;
@@ -2786,7 +2786,7 @@ async fn session_cleanup_guard_drop_is_nonblocking_and_end_session_unifies_teard
         ctx.db.get_online_session(uid).map(|os| os.session_id),
         Some(s_disarm)
     );
-    assert!(!crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id));
+    assert!(!crate::router::dispatch::dispatch_social_helpers::has_active_disconnected_ship(&ctx.db, char_id));
 
     // 4. Typed `session_revoked_error` attaches `SessionMismatch` strictly for kick/displacement variants.
     let kicked_err = super::session_revoked_error(eve_db::SessionRevocation::Kicked {

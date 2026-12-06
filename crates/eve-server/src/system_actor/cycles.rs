@@ -1000,14 +1000,14 @@ pub(crate) fn step_cycles_with_reservations_collecting(
             // 1c. Auto-Targeting System (`feat:modules.auto-targeting-system`)
             if cycle.is_auto_targeter {
                 let agg = auto_target_aggressors.get(&cycle.ship_id).map(|v| v.as_slice()).unwrap_or(&[]);
-                let fleet_ships = crate::services::mining_phased_autotarget::fleet_ship_ids_for_ship(db_opt.as_ref(), cycle.ship_id);
+                let fleet_ships = super::cycles_runtime_ops::fleet_ship_ids_for_ship(db_opt.as_ref(), cycle.ship_id);
                 let char_faction = db_opt.as_ref().and_then(|db| {
                     db.with_snapshot(|s| {
                         let owner = cycle.owner_char_id.or_else(|| s.items.get(&cycle.ship_id).map(|i| i.owner_id))?;
                         s.characters.get(&owner).and_then(|c| c.war_faction_id)
                     })
                 });
-                crate::services::mining_phased_autotarget::run_auto_targeter_ballpark_tick(
+                super::cycles_runtime_ops::run_auto_targeter_ballpark_tick(
                     ballpark, sde_opt.as_deref(), char_faction, cycle.ship_id, cycle.auto_target_max_range, cycle.auto_target_max_locks, cycle.auto_target_scan_res, agg, &fleet_ships,
                 );
             }

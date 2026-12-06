@@ -12,10 +12,11 @@ use crate::router::notify_registry::{
     OnInfluenceUpdate, OnRelinquishStructureControl, OnSessionChanged, OnTaleRemove,
 };
 use crate::router::session_transition::{
-    apply_character_transition_in_snap, build_session_state_keyval, SessionTransitionSpec,
-    TransitionKind, TransitionLocation,
+    apply_character_transition_in_snap, build_session_state_keyval,
+    check_session_change_timer_active, SessionTransitionSpec, TransitionKind, TransitionLocation,
 };
 use crate::router::{NotificationTarget, ServerContext};
+use crate::system_actor::space_hazard_actor_ops::find_attr_id_by_name;
 use crate::system_actor::{ModuleEwarFlushSnapshot, ProjectedRemoteAssistance, SystemHandle};
 use eve_db::clock::WallFileTime;
 use eve_db::snapshot_ext::{
@@ -23,14 +24,17 @@ use eve_db::snapshot_ext::{
 };
 use eve_db::{
     AbyssalWeatherKind, CrabBeaconPhase, InventoryFlag, InventoryItemRecord, Ns,
-    ShipAccessConfigRecord, WorldStateSnapshot,
+    ShipAccessConfigRecord, StructureDefenseSettings, WorldStateSnapshot,
 };
-use eve_destiny::{Ball, DestinyEvent, MovementMode, SlimItemMeta};
+use eve_destiny::{Ball, CombatState, DestinyEvent, MovementMode, SlimItemMeta, WarpPhase};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorKey};
+use eve_proto::{
+    BridgeRpcError, ClientError, PyRep, UserErrorKey, WarpCommand, WarpPhaseKind,
+    WarpPhaseOutcome, WarpPhaseToleranceContext,
+};
 use eve_sde::classification::{
-    cat_ids, classify_slot_flag, is_abyssal_system, is_solar_system_id_range, is_structure_id,
-    type_ids, SlotKind,
+    cat_ids, classify_slot_flag, is_abyssal_system, is_player_corp_id_range,
+    is_solar_system_id_range, is_structure_id, type_ids, SlotKind,
 };
 use eve_sde::{AttributeId, SdeRegistry, SolarSystemId, TypeId};
 use glam::DVec3;
@@ -3062,6 +3066,1069 @@ pub fn release_all_structure_control_for_character(
         }
     }
     released
+}
+
+// ---------------------------------------------------------------------------
+// Persisted Ship HP Restoration, Docking ACL, Navigation Locks & Warp Settle
+// ---------------------------------------------------------------------------
+
+/// Restores persisted shield/armor/hull HP from `snap.sp6_lifecycle.ship_combat_hp` (falling back
+/// to item `DAMAGE`/`ARMOR_DAMAGE` attributes if needed) onto `cs`.
+pub fn apply_persisted_hp_to_combat_state(
+    ctx: &ServerContext,
+    ship_id: i64,
+    cs: &mut CombatState,
+) {
+    ctx.db.with_snapshot(|snap| {
+        if let Some(hp) = snap.sp6_lifecycle.ship_combat_hp.get(&ship_id) {
+            cs.shield_hp = hp.shield_hp.clamp(0.0, cs.max_shield_hp);
+            cs.armor_hp = hp.armor_hp.clamp(0.0, cs.max_armor_hp);
+            if hp.hull_hp > 0.0 {
+                cs.structure_hp = hp.hull_hp.clamp(0.0, cs.max_structure_hp);
+            }
+        } else if let Some(it) = snap.items.get(&ship_id) {
+            if let Some(&ad) = it.dynamic_attributes.get(&eve_sde::attr_ids::ARMOR_DAMAGE) {
+                if ad > 0.0 {
+                    cs.armor_hp = (cs.max_armor_hp - ad).clamp(0.0, cs.max_armor_hp);
+                }
+            }
+            if let Some(&hd) = it.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE) {
+                if hd > 0.0 {
+                    cs.structure_hp = (cs.max_structure_hp - hd).clamp(0.0, cs.max_structure_hp);
+                }
+            }
+        }
+        if ship_id > 0 {
+            if let Some(meta) = snap.sp6_lifecycle.ship_combat_hp.get(&(-ship_id)) {
+                if meta.shield_hp >= 1.0 {
+                    let cap = (meta.shield_hp - 1.0).max(0.0);
+                    cs.capacitor = cap.clamp(0.0, cs.max_capacitor);
+                }
+            }
+        }
+    });
+}
+
+// ---- Structure Access Group / Profile ACL Evaluation ----
+
+pub const ACL_ROLE_NONE: i64 = -1;
+pub const ACL_ROLE_MEMBER: i64 = 0;
+pub const ACL_ROLE_MANAGER: i64 = 1;
+pub const ACL_ROLE_ADMIN: i64 = 2;
+pub const ACL_ROLE_EXCLUDED: i64 = 3;
+pub const ACL_ROLE_BLOCKED: i64 = ACL_ROLE_EXCLUDED;
+
+#[inline]
+pub fn is_acl_role_excluded(role: i64) -> bool {
+    role == ACL_ROLE_EXCLUDED || role < 0
+}
+
+#[inline]
+pub fn is_acl_role_allowed(role: i64) -> bool {
+    matches!(role, ACL_ROLE_MEMBER | ACL_ROLE_MANAGER | ACL_ROLE_ADMIN)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessGroupRecord {
+    pub group_id: i64,
+    pub creator_id: i64,
+    pub owner_corp_id: i64,
+    pub name: String,
+    pub description: String,
+    pub members: HashMap<i64, i64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StructureAccessProfile {
+    pub profile_id: i64,
+    pub owner_corp_id: i64,
+    pub name: String,
+    pub description: String,
+    pub access_group_ids: HashSet<i64>,
+    pub blocked_characters: HashSet<i64>,
+    pub allowed_characters: HashSet<i64>,
+    pub blocked_corporations: HashSet<i64>,
+    pub allowed_corporations: HashSet<i64>,
+    pub blocked_alliances: HashSet<i64>,
+    pub allowed_alliances: HashSet<i64>,
+    pub corp_only: bool,
+    pub service_settings: HashMap<i64, i64>,
+    pub general_settings: HashMap<i64, bool>,
+    #[serde(default)]
+    pub defense_group_ids: HashSet<i64>,
+    #[serde(default)]
+    pub defense_allowed_characters: HashSet<i64>,
+    #[serde(default)]
+    pub defense_blocked_characters: HashSet<i64>,
+    #[serde(default)]
+    pub defense_settings: Option<StructureDefenseSettings>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub service_acl_rules: HashMap<i64, Vec<(i64, i64)>>,
+    #[serde(default)]
+    pub service_acl_groups: HashMap<i64, HashSet<i64>>,
+    #[serde(default)]
+    pub has_defense_config: bool,
+    #[serde(default = "default_true")]
+    pub auto_defense_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_target_attackers: bool,
+    #[serde(default = "default_true")]
+    pub auto_target_war_targets: bool,
+    #[serde(default)]
+    pub defense_standing_threshold: f64,
+    #[serde(default = "default_true")]
+    pub target_blocked_acl: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct StructureDockingAclExtView {
+    access_profiles: HashMap<i64, StructureAccessProfile>,
+    profiles_by_id: HashMap<i64, StructureAccessProfile>,
+    owner_groups: HashMap<i64, AccessGroupRecord>,
+    pending_profile_applications: HashMap<i64, (i64, u64)>,
+}
+
+/// Resolves the active `StructureAccessProfile` for `structure_id` from extended-state maps,
+/// honoring due delayed `ChangeProfiles` transitions at `now_unix_opt`.
+pub fn effective_profile_for_structure_maps<'a>(
+    access_profiles: &'a HashMap<i64, StructureAccessProfile>,
+    profiles_by_id: &'a HashMap<i64, StructureAccessProfile>,
+    pending_profile_applications: &HashMap<i64, (i64, u64)>,
+    structure_id: i64,
+    now_unix_opt: Option<u64>,
+) -> Option<&'a StructureAccessProfile> {
+    now_unix_opt
+        .and_then(|now| {
+            pending_profile_applications
+                .get(&structure_id)
+                .filter(|&&(_, apply_at)| now >= apply_at)
+                .and_then(|&(pid, _)| profiles_by_id.get(&pid))
+        })
+        .or_else(|| access_profiles.get(&structure_id))
+}
+
+/// Shared Upwell structure docking ACL evaluation against pre-loaded profile/group maps.
+pub fn evaluate_character_structure_access_with_maps(
+    snap: &WorldStateSnapshot,
+    access_profiles: &HashMap<i64, StructureAccessProfile>,
+    profiles_by_id: &HashMap<i64, StructureAccessProfile>,
+    owner_groups: &HashMap<i64, AccessGroupRecord>,
+    pending_profile_applications: &HashMap<i64, (i64, u64)>,
+    structure_id: i64,
+    char_id: i64,
+    now_unix_opt: Option<u64>,
+) -> bool {
+    if snap
+        .structure_docking_acl_denied
+        .get(&structure_id)
+        .is_some_and(|s| s.contains(&char_id))
+    {
+        return false;
+    }
+    let (char_corp, char_ally) = snap
+        .characters
+        .get(&char_id)
+        .map(|c| (c.corporation_id, c.alliance_id.unwrap_or(0)))
+        .unwrap_or((0, 0));
+    let owner_corp = snap
+        .structures
+        .get(&structure_id)
+        .map(|s| s.owner_corp_id)
+        .unwrap_or(0);
+    let effective_prof = effective_profile_for_structure_maps(
+        access_profiles,
+        profiles_by_id,
+        pending_profile_applications,
+        structure_id,
+        now_unix_opt,
+    );
+    if let Some(prof) = effective_prof {
+        if prof.blocked_characters.contains(&char_id)
+            || prof.blocked_corporations.contains(&char_corp)
+            || (char_ally > 0 && prof.blocked_alliances.contains(&char_ally))
+        {
+            return false;
+        }
+        for &gid in &prof.access_group_ids {
+            if let Some(grp) = owner_groups.get(&gid) {
+                if grp.members.get(&char_id).copied().is_some_and(is_acl_role_excluded)
+                    || grp
+                        .members
+                        .get(&char_corp)
+                        .copied()
+                        .is_some_and(is_acl_role_excluded)
+                    || (char_ally > 0
+                        && grp
+                            .members
+                            .get(&char_ally)
+                            .copied()
+                            .is_some_and(is_acl_role_excluded))
+                {
+                    return false;
+                }
+            }
+        }
+        if prof.corp_only && owner_corp != 0 && char_corp != owner_corp {
+            return false;
+        }
+        let has_group_allows = prof.access_group_ids.iter().any(|gid| {
+            owner_groups
+                .get(gid)
+                .is_some_and(|g| g.members.values().copied().any(is_acl_role_allowed))
+        });
+        let in_group = prof.access_group_ids.iter().any(|gid| {
+            owner_groups.get(gid).is_some_and(|g| {
+                g.members.get(&char_id).copied().is_some_and(is_acl_role_allowed)
+                    || g.members.get(&char_corp).copied().is_some_and(is_acl_role_allowed)
+                    || (char_ally > 0
+                        && g.members.get(&char_ally).copied().is_some_and(is_acl_role_allowed))
+            })
+        });
+        let has_allow = !prof.allowed_characters.is_empty()
+            || !prof.allowed_corporations.is_empty()
+            || !prof.allowed_alliances.is_empty()
+            || has_group_allows;
+        if has_allow
+            && char_corp != owner_corp
+            && !prof.allowed_characters.contains(&char_id)
+            && !prof.allowed_corporations.contains(&char_corp)
+            && (char_ally <= 0 || !prof.allowed_alliances.contains(&char_ally))
+            && !in_group
+        {
+            return false;
+        }
+        return true;
+    }
+    let is_player_corp = is_player_corp_id_range(owner_corp)
+        || snap
+            .corporations
+            .get(&owner_corp)
+            .is_some_and(|c| c.ceo_id != 0 || !c.members.is_empty());
+    !is_player_corp || owner_corp == char_corp
+}
+
+/// Evaluates structure docking ACL directly from `snap` at `now_unix_opt`.
+pub fn evaluate_character_structure_access_in_snap_at(
+    snap: &WorldStateSnapshot,
+    structure_id: i64,
+    char_id: i64,
+    now_unix_opt: Option<u64>,
+) -> bool {
+    let ext = snap
+        .item_custom_names
+        .get(&STRUCT_EXT_STATE_KEY)
+        .and_then(|raw| serde_json::from_str::<StructureDockingAclExtView>(raw).ok())
+        .unwrap_or_default();
+    evaluate_character_structure_access_with_maps(
+        snap,
+        &ext.access_profiles,
+        &ext.profiles_by_id,
+        &ext.owner_groups,
+        &ext.pending_profile_applications,
+        structure_id,
+        char_id,
+        now_unix_opt,
+    )
+}
+
+// ---- Navigation Lock, Immobilizing Module & Crimewatch Action Predicates ----
+
+/// Returns `true` when `ship_id` refers to an anchored Upwell structure rather than a ship.
+pub fn is_structure_vessel(ctx: &ServerContext, ship_id: i64) -> bool {
+    ctx.db.with_snapshot(|snap| snap.structures.contains_key(&ship_id))
+}
+
+/// Returns `true` while `ship_id` has an active 10-minute Skyhook Reagent Silo link (`SkyhookLinkActive`).
+pub fn is_ship_skyhook_linked(ctx: &ServerContext, ship_id: i64, now_unix: u64) -> bool {
+    ctx.db.with_snapshot(|snap| {
+        snap.sov_runtime
+            .skyhook_silo_links
+            .values()
+            .any(|&(_, sid, completes_at, _)| sid == ship_id && now_unix < completes_at)
+    })
+}
+
+/// Returns `true` while `ship_id` has an active 4-minute CRAB beacon link (disallowing warp, cloak, and tether).
+pub fn is_ship_crab_linked(ctx: &ServerContext, ship_id: i64, now_unix: u64) -> bool {
+    let has_any = ctx.db.with_snapshot(|snap| !snap.crab_beacons.beacons.is_empty());
+    if !has_any {
+        return false;
+    }
+    let effective_now = now_unix.max(ctx.now_unix());
+    ctx.db.with_snapshot(|snap| {
+        let now = effective_now
+            .max(snap.pve_special_sites.sim_clock_sec)
+            .max(1_775_000_000);
+        snap.crab_beacons.beacons.values().any(|b| {
+            b.phase == CrabBeaconPhase::Linking
+                && b.linked_ship_id == Some(ship_id)
+                && now < b.link_completes_at_sec
+        })
+    })
+}
+
+/// Read-only check for an unexpired cynosural beacon or jump bridge tied to `ship_id`.
+pub(crate) fn is_ship_cyno_active_no_sweep(
+    ctx: &ServerContext,
+    ship_id: i64,
+    now_unix: u64,
+) -> bool {
+    if let Ok(state) = ctx.cyno_portal_state.state.read() {
+        for b in state.beacons.values() {
+            if b.ship_id == ship_id && b.expires_at_unix > now_unix {
+                return true;
+            }
+        }
+        for br in state.bridges.values() {
+            if br.bridger_ship_id == ship_id && br.expires_at_unix > now_unix {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Typed navigation lock reason evaluated by [`find_ship_navigation_lock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShipNavigationLockReason {
+    ControllingStructure,
+    LanceCasterLock { remaining_secs: u64 },
+    LanceVictimDebuff { remaining_secs: u64 },
+    EntosisLink { remaining_secs: u64 },
+    CynoActive,
+    SkyhookLinked,
+    CrabLinked,
+}
+
+/// Checks all ship navigation locks (structure control, lance locks/debuffs, entosis, cyno,
+/// skyhook silo link, and CRAB beacon link), optionally invoking `on_before_cyno` prior to the
+/// cyno state check.
+pub(crate) fn find_ship_navigation_lock(
+    ctx: &ServerContext,
+    ship_id: i64,
+    on_before_cyno: Option<fn(&ServerContext)>,
+) -> Option<ShipNavigationLockReason> {
+    if is_structure_vessel(ctx, ship_id) {
+        return Some(ShipNavigationLockReason::ControllingStructure);
+    }
+    let now_unix = ctx.now_unix_secs();
+    let (caster_until, victim_until, entosis_expires) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.combat_crimewatch_state
+                .lance_caster_lock_until
+                .get(&ship_id)
+                .copied(),
+            snap.combat_crimewatch_state
+                .lance_victim_debuff_until
+                .get(&ship_id)
+                .copied(),
+            snap.sov_runtime
+                .entosis_active_links
+                .get(&ship_id)
+                .map(|ent| ent.expires_unix),
+        )
+    });
+    if let Some(until) = caster_until {
+        if now_unix < until {
+            return Some(ShipNavigationLockReason::LanceCasterLock {
+                remaining_secs: until - now_unix,
+            });
+        }
+    }
+    if let Some(until) = victim_until {
+        if now_unix < until {
+            return Some(ShipNavigationLockReason::LanceVictimDebuff {
+                remaining_secs: until - now_unix,
+            });
+        }
+    }
+    if let Some(expires_unix) = entosis_expires {
+        if now_unix < expires_unix {
+            return Some(ShipNavigationLockReason::EntosisLink {
+                remaining_secs: expires_unix - now_unix,
+            });
+        }
+    }
+    if let Some(hook) = on_before_cyno {
+        hook(ctx);
+    }
+    if is_ship_cyno_active_no_sweep(ctx, ship_id, now_unix) {
+        return Some(ShipNavigationLockReason::CynoActive);
+    }
+    if is_ship_skyhook_linked(ctx, ship_id, now_unix) {
+        return Some(ShipNavigationLockReason::SkyhookLinked);
+    }
+    if is_ship_crab_linked(ctx, ship_id, now_unix) {
+        return Some(ShipNavigationLockReason::CrabLinked);
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NavDogmaAttrIds {
+    pub disallow_docking: Option<u16>,
+    pub disallow_tethering: Option<u16>,
+    pub siege_warp_status: Option<u16>,
+    pub disallow_drive_jump: Option<u16>,
+    pub cloaking_targeting_delay: Option<u16>,
+    pub covert_ops_stealth_bomber_delay: Option<u16>,
+    pub max_velocity_modifier: Option<u16>,
+}
+
+pub(crate) fn nav_attr_ids(sde: &SdeRegistry) -> NavDogmaAttrIds {
+    NavDogmaAttrIds {
+        disallow_docking: find_attr_id_by_name(sde, "disallowDocking"),
+        disallow_tethering: find_attr_id_by_name(sde, "disallowTethering"),
+        siege_warp_status: find_attr_id_by_name(sde, "siegeModeWarpStatus"),
+        disallow_drive_jump: find_attr_id_by_name(sde, "disallowDriveJumping"),
+        cloaking_targeting_delay: find_attr_id_by_name(sde, "cloakingTargetingDelay")
+            .or_else(|| find_attr_id_by_name(sde, "decloakTargetingDelay")),
+        covert_ops_stealth_bomber_delay: find_attr_id_by_name(
+            sde,
+            "covertOpsStealthBomberTargettingDelay",
+        ),
+        max_velocity_modifier: find_attr_id_by_name(sde, "maxVelocityModifier")
+            .or_else(|| find_attr_id_by_name(sde, "maxVelocityCloaked")),
+    }
+}
+
+/// Returns the `type_id` of any active immobilizing module (Bastion, Siege, Industrial Core, Triage)
+/// fitted on `ship_id` that restricts `action`.
+pub(crate) fn find_immobilizing_module_for_action(
+    ctx: &ServerContext,
+    ship_id: i64,
+    action: &str,
+) -> Option<i64> {
+    let ids = nav_attr_ids(&ctx.sde);
+    ctx.db.with_snapshot(|snap| {
+        snap.items.items_in_location(ship_id).find_map(|it| {
+            let is_fitted_slot = matches!(
+                classify_slot_flag(it.flag as u16),
+                SlotKind::Low | SlotKind::Med | SlotKind::High | SlotKind::Subsystem
+            );
+            let is_match = is_fitted_slot
+                && snap.is_module_active_state(it.item_id)
+                && ctx
+                    .sde
+                    .types
+                    .get(&it.type_id)
+                    .map(|t| {
+                        let has_attr = |aid_opt: Option<u16>| {
+                            aid_opt
+                                .and_then(|aid| t.default_attributes.get(&aid).copied())
+                                .unwrap_or(0.0)
+                                != 0.0
+                        };
+                        let is_siege_immobilized = has_attr(ids.siege_warp_status);
+                        match action {
+                            "dock" => is_siege_immobilized || has_attr(ids.disallow_docking),
+                            "tether" => is_siege_immobilized || has_attr(ids.disallow_tethering),
+                            "warp" => is_siege_immobilized,
+                            "jump" => {
+                                is_siege_immobilized
+                                    || has_attr(ids.disallow_docking)
+                                    || has_attr(ids.disallow_drive_jump)
+                            }
+                            _ => is_siege_immobilized,
+                        }
+                    })
+                    .unwrap_or(false);
+            is_match.then_some(it.type_id as i64)
+        })
+    })
+}
+
+/// Typed Crimewatch timer restriction classification evaluated by [`classify_crimewatch_action_restriction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrimewatchActionRestriction {
+    WormholeCriminalOrConcord,
+    HighsecCriminalWarp,
+    HighsecCriminalAction,
+    WeaponsTimerBlocked,
+    PvpTimerBlocksFilament,
+    PvpTimerBlocksSafeLogoff,
+}
+
+/// Evaluates whether an active Weapons, PvP, or High-Sec Criminal timer restricts `action`.
+pub(crate) fn classify_crimewatch_action_restriction(
+    ctx: &ServerContext,
+    char_id: i64,
+    ship_id: i64,
+    solar_system_id: u32,
+    action: &str,
+    now_unix: u64,
+) -> Option<CrimewatchActionRestriction> {
+    let sys_sec = ctx
+        .sde
+        .solar_systems
+        .get(&solar_system_id)
+        .map(|s| s.security_status)
+        .unwrap_or(0.0);
+    let is_capsule = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .get(&ship_id)
+            .map(|i| i.type_id == type_ids::CAPSULE)
+            .unwrap_or(false)
+    });
+    let st = ctx.crimewatch.state_of(char_id).unwrap_or_default();
+    let has_pending_concord = st.pending_concord_arrival.is_some();
+    let has_weapon_timer = st.is_weapon_timer_active(now_unix);
+    let has_pvp_timer = st.is_pvp_active(now_unix);
+    let has_criminal_timer = st.is_criminal(now_unix);
+
+    if matches!(action, "wormhole_jump" | "wh_jump")
+        && !is_capsule
+        && (has_pending_concord || (has_criminal_timer && sys_sec >= 0.45))
+    {
+        return Some(CrimewatchActionRestriction::WormholeCriminalOrConcord);
+    }
+
+    if has_criminal_timer && sys_sec >= 0.45 {
+        if action == "warp" && !is_capsule {
+            return Some(CrimewatchActionRestriction::HighsecCriminalWarp);
+        }
+        if matches!(
+            action,
+            "eject"
+                | "stargate_jump"
+                | "dock"
+                | "store_ship"
+                | "switch_ship"
+                | "wormhole_jump"
+                | "wh_jump"
+                | "jump_drive"
+                | "jump_bridge"
+                | "jump_portal"
+        ) && !is_capsule
+        {
+            return Some(CrimewatchActionRestriction::HighsecCriminalAction);
+        }
+    }
+
+    if has_weapon_timer {
+        // Cosmic wormhole jumping IS allowed under a weapons/PvP timer (unless criminal in high-sec above).
+        if matches!(action, "wormhole_jump" | "wh_jump") {
+            return None;
+        }
+        if matches!(
+            action,
+            "stargate_jump"
+                | "jump_drive"
+                | "jump_bridge"
+                | "jump_portal"
+                | "dock"
+                | "acceleration_gate"
+                | "eject"
+                | "store_ship"
+                | "refit"
+                | "refit_in_space"
+                | "switch_ship"
+                | "tether"
+                | "filament"
+                | "activate_filament"
+        ) {
+            return Some(CrimewatchActionRestriction::WeaponsTimerBlocked);
+        }
+    }
+
+    if has_pvp_timer && matches!(action, "activate_filament" | "filament") {
+        return Some(CrimewatchActionRestriction::PvpTimerBlocksFilament);
+    }
+
+    if has_pvp_timer && action == "safe_logoff" {
+        return Some(CrimewatchActionRestriction::PvpTimerBlocksSafeLogoff);
+    }
+
+    None
+}
+
+// ---- Warp Phase Tolerance, Physical Radius, Perimeter & Dock-Warp Settle ----
+
+/// Client/server warp-exit deceleration skew tolerance (`4.0 s`), matching `#1001` / `#1439`.
+pub(crate) const WARP_EXIT_APPROACH_HORIZON_SECS: f64 = 4.0;
+
+/// Maps destiny's internal [`WarpPhase`] to proto [`WarpPhaseKind`] (`#1454`).
+pub(crate) const fn warp_phase_kind(phase: WarpPhase) -> WarpPhaseKind {
+    match phase {
+        WarpPhase::Aligning => WarpPhaseKind::Aligning,
+        WarpPhase::Accelerating => WarpPhaseKind::Accelerating,
+        WarpPhase::Cruising => WarpPhaseKind::Cruising,
+        WarpPhase::Decelerating => WarpPhaseKind::Decelerating,
+    }
+}
+
+/// Extracts [`WarpPhaseKind`] from a [`MovementMode`], returning `None` for non-warp modes.
+pub(crate) const fn warp_phase_of_mode(mode: &MovementMode) -> Option<WarpPhaseKind> {
+    match mode {
+        MovementMode::Warp { phase, .. } => Some(warp_phase_kind(*phase)),
+        _ => None,
+    }
+}
+
+/// Builds a full [`WarpPhaseToleranceContext`] from a live [`Ball`] snapshot (`#1454`).
+pub(crate) fn warp_phase_context_for_ball(
+    ball: &Ball,
+    within_align_entry_1_tick: bool,
+    target_at_warp_destination: bool,
+    ship_within_target_perimeter: bool,
+    speed_fraction_nonzero: bool,
+) -> WarpPhaseToleranceContext {
+    let phase = warp_phase_of_mode(&ball.mode);
+    let (within_warp_exit_1_tick, within_warp_exit_decel_lead) =
+        if phase == Some(WarpPhaseKind::Decelerating) {
+            (
+                eve_destiny::physics::is_warp_finishing_within_1s(ball),
+                eve_destiny::physics::is_warp_finishing_within(
+                    ball,
+                    WARP_EXIT_APPROACH_HORIZON_SECS,
+                ),
+            )
+        } else {
+            (false, false)
+        };
+    WarpPhaseToleranceContext {
+        phase,
+        within_align_entry_1_tick,
+        within_warp_exit_1_tick,
+        within_warp_exit_decel_lead,
+        target_at_warp_destination,
+        ship_within_target_perimeter,
+        speed_fraction_nonzero,
+    }
+}
+
+const SURFACE_PERIMETER_METERS: f64 = 2_500.0;
+const DOGMA_ATTR_RADIUS: AttributeId = 162;
+pub const DEFAULT_PHYSICAL_RADIUS_METERS: f64 = 15_000.0;
+
+/// Provenance of a resolved entity physical radius in meters (`#1088`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RadiusSource {
+    ItemPhysicalRadius,
+    TypePhysicalRadius,
+    ItemRadius,
+    TypeRadius,
+    InteractionRadius,
+    FallbackDefault,
+}
+
+impl RadiusSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ItemPhysicalRadius => "item.physicalRadius",
+            Self::TypePhysicalRadius => "type.physicalRadius",
+            Self::ItemRadius => "item.radius",
+            Self::TypeRadius => "type.radius",
+            Self::InteractionRadius => "interactionRadius",
+            Self::FallbackDefault => "default_15000m",
+        }
+    }
+}
+
+/// Ordered candidate radii evaluated by [`physical_radius`] (`#1088`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhysicalRadiusInput {
+    pub item_physical_radius: Option<f64>,
+    pub type_physical_radius: Option<f64>,
+    pub item_radius: Option<f64>,
+    pub type_radius: Option<f64>,
+    pub interaction_radius: Option<f64>,
+}
+
+/// Resolves an entity's physical radius in meters using the priority chain:
+/// `item.physicalRadius -> type.physicalRadius -> item.radius -> type.radius -> interactionRadius -> 15_000.0`.
+pub fn physical_radius(input: &PhysicalRadiusInput) -> (f64, RadiusSource) {
+    let valid = |opt: Option<f64>| opt.filter(|&r| r.is_finite() && r > 0.0);
+    if let Some(r) = valid(input.item_physical_radius) {
+        return (r, RadiusSource::ItemPhysicalRadius);
+    }
+    if let Some(r) = valid(input.type_physical_radius) {
+        return (r, RadiusSource::TypePhysicalRadius);
+    }
+    if let Some(r) = valid(input.item_radius) {
+        return (r, RadiusSource::ItemRadius);
+    }
+    if let Some(r) = valid(input.type_radius) {
+        return (r, RadiusSource::TypeRadius);
+    }
+    if let Some(r) = valid(input.interaction_radius) {
+        return (r, RadiusSource::InteractionRadius);
+    }
+    (DEFAULT_PHYSICAL_RADIUS_METERS, RadiusSource::FallbackDefault)
+}
+
+/// Resolves physical radius from `sde` type metadata + caller-supplied item/ball inputs.
+pub(crate) fn resolve_physical_radius_from_sde(
+    sde: &SdeRegistry,
+    type_id: Option<u32>,
+    input: PhysicalRadiusInput,
+) -> (f64, RadiusSource) {
+    let type_rec = type_id.and_then(|tid| sde.types.get(&tid));
+    let sde_type_radius = type_rec.and_then(|t| {
+        if t.radius.is_finite() && t.radius > 0.0 {
+            Some(t.radius)
+        } else {
+            t.default_attributes
+                .get(&DOGMA_ATTR_RADIUS)
+                .copied()
+                .filter(|&r| r.is_finite() && r > 0.0)
+        }
+    });
+    physical_radius(&PhysicalRadiusInput {
+        type_radius: input.type_radius.or(sde_type_radius),
+        ..input
+    })
+}
+
+fn warn_fallback_radius(type_id: Option<u32>, item_id: Option<i64>, source: RadiusSource) {
+    tracing::warn!(
+        target: "eve_server::physical_radius",
+        type_id = ?type_id,
+        item_id = ?item_id,
+        source = source.as_str(),
+        fallback_m = DEFAULT_PHYSICAL_RADIUS_METERS,
+        "physical_radius hit 15,000 m fallback for type without item/type/interaction radius"
+    );
+}
+
+/// Ensures a ship `Ball` used in surface-perimeter checks has a positive resolved radius (`#1072`, `#1088`),
+/// invoking `on_fallback` if the `15,000 m` fallback default is reached.
+pub(crate) fn resolve_ship_ball_for_perimeter_with<F>(
+    sde: &SdeRegistry,
+    ball: &Ball,
+    on_fallback: F,
+) -> Ball
+where
+    F: FnOnce(Option<u32>, Option<i64>, RadiusSource),
+{
+    if ball.radius.is_finite() && ball.radius > 0.0 {
+        return ball.clone();
+    }
+    let tid = (ball.type_id > 0).then_some(ball.type_id);
+    let (ship_r, src) =
+        resolve_physical_radius_from_sde(sde, tid, PhysicalRadiusInput::default());
+    if src == RadiusSource::FallbackDefault {
+        on_fallback(tid, Some(ball.id), src);
+    }
+    let mut updated = ball.clone();
+    updated.radius = ship_r;
+    updated
+}
+
+/// Returns the maximum center-to-center distance (`target_radius + ball.radius + 2,500 m`)
+/// corresponding to a `2,500 m` ball-to-ball surface perimeter.
+#[inline]
+pub(crate) fn max_center_dist_for_perimeter(ball: &Ball, target_radius: f64) -> f64 {
+    target_radius.max(0.0) + ball.radius.max(0.0) + SURFACE_PERIMETER_METERS
+}
+
+/// Evaluates whether `ball` is inside the `2,500 m` ball-to-ball surface perimeter around
+/// `(target_pos, target_radius)`, including arriving `MovementMode::Warp` within `<= 4.0 s`
+/// of deceleration (`#1001`).
+pub(crate) fn evaluate_surface_perimeter(
+    command: WarpCommand,
+    action: &str,
+    warp_rejection_msg: &str,
+    ball: &Ball,
+    target_pos: DVec3,
+    target_radius: f64,
+    on_outside: impl FnOnce(f64, f64, f64) -> BridgeRpcError,
+) -> Result<bool, BridgeRpcError> {
+    let target_r = target_radius.max(0.0);
+    let ship_r = ball.radius.max(0.0);
+    let max_dist = max_center_dist_for_perimeter(ball, target_r);
+    let dist = ball.position.distance(target_pos);
+    match ball.mode {
+        MovementMode::Warp {
+            destination,
+            phase,
+            ..
+        } => {
+            let ctx = warp_phase_context_for_ball(
+                ball,
+                false,
+                destination.distance(target_pos) <= max_dist,
+                dist <= max_dist,
+                true,
+            );
+            match eve_proto::evaluate_warp_command_policy(command, ctx) {
+                WarpPhaseOutcome::Accept
+                | WarpPhaseOutcome::NoopSuccess
+                | WarpPhaseOutcome::DeferUntilWarpEnd => Ok(true),
+                WarpPhaseOutcome::Reject(kind) => Err(kind.into_bridge_error(
+                    Some(ball.id),
+                    action,
+                    warp_phase_kind(phase),
+                    warp_rejection_msg,
+                )),
+            }
+        }
+        _ => {
+            if dist > max_dist {
+                let surface_dist = (dist - ship_r - target_r).max(0.0);
+                Err(on_outside(dist, max_dist, surface_dist))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Evaluates the unconditional `gate_radius + ball.radius + 2,500 m` EVE stargate jump
+/// perimeter (`surface_dist <= 2,500 m`), mirroring `evaluate_dock_perimeter`.
+pub(crate) fn evaluate_stargate_jump_perimeter(
+    ball: &Ball,
+    gate_pos: DVec3,
+    gate_radius: f64,
+) -> Result<bool, BridgeRpcError> {
+    evaluate_surface_perimeter(
+        WarpCommand::StargateJump,
+        "stargate_jump",
+        "Cannot jump stargate while ship is still in warp",
+        ball,
+        gate_pos,
+        gate_radius,
+        |dist, max_dist, surface_dist| {
+            BridgeRpcError::not_close_enough_to_jump(
+                surface_dist,
+                dist,
+                max_dist,
+                SURFACE_PERIMETER_METERS,
+            )
+        },
+    )
+}
+
+/// Evaluates the unconditional `target_radius + ball.radius + 2,500 m` EVE docking perimeter
+/// (`surface_dist <= 2,500 m`, `SP-4`) across `beyonce.CmdDock`, `stationSvc.Dock`, and
+/// `structureDocking.Dock`.
+pub(crate) fn evaluate_dock_perimeter(
+    ball: &Ball,
+    target_pos: DVec3,
+    target_radius: f64,
+) -> Result<bool, BridgeRpcError> {
+    evaluate_surface_perimeter(
+        WarpCommand::Dock,
+        "dock",
+        "Cannot dock while ship is still in warp",
+        ball,
+        target_pos,
+        target_radius,
+        |dist, max_dock_dist, _surface_dist| {
+            BridgeRpcError::outside_docking_perimeter(dist, max_dock_dist)
+        },
+    )
+}
+
+/// Delay between flushing warp-stop Destiny updates and completing dock session change so
+/// V24 `Warp.WarpLoop` deceleration (`OnWarpDecelerate` + `blue.synchro.SleepSim(500)`) exits
+/// before `OnReleaseBallpark`, including when `stationSvc.Dock` arrives ~2.6s after `AdvanceClock`.
+pub const WARP_DOCK_SETTLE_DURATION: std::time::Duration =
+    std::time::Duration::from_millis(3_500);
+
+pub struct DockWarpSettlePlan {
+    pub sys_id: SolarSystemId,
+    pub ship_id: eve_destiny::BallId,
+    pub stopped_now: bool,
+    pub settle_deadline: tokio::time::Instant,
+}
+
+/// Terminates an arriving warp before docking and clears actor warp tracking, snapping the ball to
+/// the verified warp landing point when `is_warp_finishing_within(ball, 4.0)` accepted it outside
+/// the static `target_radius + ball.radius + 2,500 m` shell so post-settle perimeter checks
+/// remain valid.
+pub(crate) fn stop_arriving_warp_for_dock(
+    _ctx: &ServerContext,
+    handle: &SystemHandle,
+    ball: &Ball,
+    target_pos: DVec3,
+    target_radius: f64,
+) {
+    let max_dock_dist = max_center_dist_for_perimeter(ball, target_radius);
+    let landing_pos = match ball.mode {
+        MovementMode::Warp { destination, .. }
+            if ball.position.distance(target_pos) > max_dock_dist && destination.is_finite() =>
+        {
+            Some(destination)
+        }
+        _ => None,
+    };
+    let _ = handle.finish_warp_for_dock(ball.id, landing_pos);
+    handle.clear_warp_tracking(ball.id);
+}
+
+fn resolve_dock_target_for_settle(
+    ctx: &ServerContext,
+    sys_id: SolarSystemId,
+    service: &str,
+    method: &str,
+    target_id: i64,
+) -> Option<(DVec3, Option<u32>, bool)> {
+    let station_target = || {
+        let st = ctx.sde.stations.get(&target_id)?;
+        if st.solar_system_id != sys_id {
+            return None;
+        }
+        let pos = DVec3::new(st.position.x, st.position.y, st.position.z);
+        Some((pos, Some(st.station_type_id), false))
+    };
+    let structure_target = || {
+        ctx.db.with_snapshot(|snap| {
+            let st = snap.structures.get(&target_id)?;
+            if st.solar_system_id != sys_id || st.state == "Destroyed" || st.state == "Anchoring" {
+                return None;
+            }
+            let pos = DVec3::from_array(st.position);
+            Some((pos, Some(st.type_id), true))
+        })
+    };
+    match (service, method) {
+        ("stationSvc", "Dock") => station_target(),
+        ("structureDocking", "Dock") => structure_target(),
+        ("beyonce", "CmdDock") => station_target().or_else(structure_target),
+        _ => None,
+    }
+}
+
+/// Evaluates on the live TCP path whether a valid dock request needs a `DoDestinyUpdate(Stop)`
+/// flush and `WARP_DOCK_SETTLE_DURATION` wait before completing `OnReleaseBallpark`.
+///
+/// The V24 client's `Warp.WarpLoop` tasklet (`eve/client/script/environment/effects/Warp.py`)
+/// polls `ball.mode == DSTBALL_WARP` every `blue.synchro.SleepSim(500)` and invokes
+/// `LocationArrivalIndicationService.on_warp_finished` after loop exit; delaying the dock
+/// session transition until `Stop` has been delivered and settled prevents `OnReleaseBallpark`
+/// (`michelle.__bp = None`) from racing ahead of `on_warp_finished`.
+pub(crate) async fn prepare_dock_warp_settle(
+    ctx: &ServerContext,
+    session: &SessionState,
+    service: &str,
+    method: &str,
+    call_args: &[PyRep],
+) -> Option<DockWarpSettlePlan> {
+    let is_turbo = match (service, method) {
+        ("stationSvc", "Dock") | ("structureDocking", "Dock") | ("beyonce", "CmdDock") => false,
+        ("beyonce", "CmdTurboDock") => true,
+        _ => return None,
+    };
+    let char_id = session.character_id?;
+    let sys_id = session.solar_system_id?;
+    let ship_id = session.ship_id?;
+    if session.station_id.is_some() || session.structure_id.is_some() {
+        return None;
+    }
+    let (target_arg, ship_arg) = match call_args {
+        [] => (None, None),
+        [first] => (Some(first), None),
+        [first, second, ..] => (Some(first), Some(second)),
+    };
+    if !is_turbo
+        && ship_arg
+            .and_then(|a| a.as_i64())
+            .is_some_and(|req| req > 0 && req != ship_id)
+    {
+        return None;
+    }
+    if find_ship_navigation_lock(ctx, ship_id, None).is_some()
+        || find_immobilizing_module_for_action(ctx, ship_id, "dock").is_some()
+    {
+        return None;
+    }
+
+    let target_id = target_arg.and_then(|a| a.as_i64()).unwrap_or(0);
+    let handle = ctx.systems.get_handle(sys_id)?;
+    let (cur_tick, ball) = handle.get_ball_snapshot(ship_id).await.ok().flatten()?;
+
+    let stopped_now = if is_turbo {
+        if !session.has_gm_role() {
+            return None;
+        }
+        let target_exists = ctx.sde.stations.contains_key(&target_id)
+            || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&target_id));
+        if !target_exists {
+            return None;
+        }
+        if matches!(ball.mode, MovementMode::Warp { .. }) {
+            let _ = handle.force_stop_warp(ship_id);
+            handle.clear_warp_tracking(ship_id);
+            true
+        } else {
+            false
+        }
+    } else {
+        let now_unix = ctx.now_unix();
+        if check_session_change_timer_active(ctx, char_id, now_unix, Some((sys_id, cur_tick)))
+            .is_some()
+        {
+            return None;
+        }
+        let (target_pos, target_type_id, is_structure) =
+            resolve_dock_target_for_settle(ctx, sys_id, service, method, target_id)?;
+        let target_ball_radius = handle
+            .get_ball_snapshot(target_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, b)| b.radius);
+        let (target_radius, src) = resolve_physical_radius_from_sde(
+            &ctx.sde,
+            target_type_id,
+            PhysicalRadiusInput {
+                item_radius: target_ball_radius,
+                ..Default::default()
+            },
+        );
+        if src == RadiusSource::FallbackDefault {
+            warn_fallback_radius(target_type_id, Some(target_id), src);
+        }
+        let effective_ball = resolve_ship_ball_for_perimeter_with(
+            &ctx.sde,
+            &ball,
+            warn_fallback_radius,
+        );
+        let arrived_at_warp_dest =
+            evaluate_dock_perimeter(&effective_ball, target_pos, target_radius).ok()?;
+        if classify_crimewatch_action_restriction(ctx, char_id, ship_id, sys_id, "dock", now_unix)
+            .is_some()
+        {
+            return None;
+        }
+        if is_structure {
+            let acl_ok = ctx.db.with_snapshot(|snap| {
+                evaluate_character_structure_access_in_snap_at(
+                    snap,
+                    target_id,
+                    char_id,
+                    Some(now_unix),
+                )
+            });
+            if !acl_ok || handle.is_ball_scrambled(ship_id).await.unwrap_or(false) {
+                return None;
+            }
+        }
+        if arrived_at_warp_dest {
+            stop_arriving_warp_for_dock(ctx, &handle, &ball, target_pos, target_radius);
+            true
+        } else {
+            false
+        }
+    };
+
+    let settle_deadline = handle.warp_stop_settle_deadline(ship_id, WARP_DOCK_SETTLE_DURATION)?;
+    Some(DockWarpSettlePlan {
+        sys_id,
+        ship_id,
+        stopped_now,
+        settle_deadline,
+    })
 }
 
 #[cfg(test)]

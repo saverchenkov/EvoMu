@@ -1314,8 +1314,10 @@ class Tier1HollowJourneysDepthTests(_BaseDepthTest):
                     self._send_json(200, {"system_id": 30000142, "name": "Jita"})
                 elif self.path == "/latest/universe/types/587":
                     self._send_json(200, {"type_id": 587, "name": "Rifter"})
-                elif self.path == "/latest/markets/10000002/orders":
+                elif self.path == "/latest/markets/10000002/orders?order_type=all":
                     self._send_json(200, [{"order_id": 1, "type_id": 34}])
+                elif self.path.startswith("/latest/markets/10000002/orders"):
+                    self._send_json(400, {"error": "Missing required query parameter 'order_type'"})
                 elif self.path.startswith("/latest/characters/90000001/"):
                     if auth != "Bearer %s" % valid_token:
                         if config["enforce_401"]:
@@ -2440,6 +2442,7 @@ class PythonRuntimeSyntaxCompatibilityTests(unittest.TestCase):
             "test_journey_depth.py",
             "test_evomu_inclient_driver_journeys.py",
             "test_run_journeys_isolation.py",
+            "test_focus_and_live_polish.py",
         ):
             self._assert_py39_safe(fname)
 

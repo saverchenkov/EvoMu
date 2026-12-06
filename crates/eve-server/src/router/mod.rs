@@ -71,7 +71,8 @@ pub use eve_proto::{
 pub use reply_registry::{into_client_reply, ToClient};
 pub use rpc_args::{check_str_bounds, check_str_rep_max, RpcArgs};
 pub use service_layer_bundle::{
-    ContextGameplayEventHook, ContextLifecycleHook, ContextTickHook, ServiceGameplayEvent,
+    ClockAdvanceContext, ContextClockAdvanceHook, ContextGameplayEventHook, ContextLifecycleHook,
+    ContextSessionSyncHook, ContextShipGangBurstHook, ContextTickHook, ServiceGameplayEvent,
     ServiceLayerBundle, ServiceTeardownHook, ServiceTeardownTrigger,
 };
 pub use session_transition::*;

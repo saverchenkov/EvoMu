@@ -1672,7 +1672,20 @@ async fn fast_forward_and_sync_space_clock_recharges_cap_and_emits_cap_sync_with
             ch.structure_id = None;
             ch.active_ship_id = ship_id;
         }
-        crate::sp6_lifecycle::enter_space_in_snap(snap, ship_id, sys_id);
+        let prev_meta = snap.sp6_lifecycle.ship_combat_hp.get(&(-ship_id)).copied();
+        let cap_encoded = prev_meta.map(|m| m.shield_hp).unwrap_or(0.0);
+        let next_epoch = prev_meta
+            .map(|m| m.hull_hp.max(0.0).round() as u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        snap.sp6_lifecycle.ship_combat_hp.insert(
+            -ship_id,
+            eve_db::PersistedCombatHp {
+                shield_hp: cap_encoded,
+                armor_hp: sys_id as f64,
+                hull_hp: next_epoch as f64,
+            },
+        );
     });
     let sys_h = ctx.systems.get_or_spawn(sys_id);
     let mut cs = eve_destiny::CombatState::default();

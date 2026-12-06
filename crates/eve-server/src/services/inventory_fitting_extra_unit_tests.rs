@@ -3785,3 +3785,189 @@ async fn bf_1180_invbroker_add_partial_split_take_from_alsc_logs_orig_item_id() 
         assert!(dst_logs.iter().any(|l| l.action == "ALSCActionAdd" && l.item_id == dst_target_iid && l.quantity == 3));
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r6_t3_04_phenomena_generator_transient_dbuff_no_permanent_mutation_or_1unit_bypass() {
+    use eve_db::{IskCents, VirtualServerClock};
+    use eve_destiny::{Ball, CombatState, DVec3, MovementMode, SlimItemMeta};
+    use eve_dogma::{DogmaItemState, FittedModule, ModuleState, ShipFittingEngine};
+    use eve_sde::{DbuffCollectionInfo, SdeRegistry};
+    use std::sync::Arc;
+
+    let mut sde = SdeRegistry::with_canonical_seed();
+    sde.dbuff_collections.insert(
+        9901,
+        DbuffCollectionInfo {
+            dbuff_id: 9901,
+            name: "TestDbuff".into(),
+            operation: "PostPercent".into(),
+            aggregate_mode: "Maximum".into(),
+            display_name_id: None,
+            show_output_value_in_ui: None,
+            item_modifiers: vec![37],
+            location_modifiers: vec![],
+            location_group_modifiers: vec![],
+            location_required_skill_modifiers: vec![],
+            target_attribute_ids: vec![],
+        },
+    );
+    let sde = Arc::new(sde);
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), db);
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_700_000_000)));
+
+    let sys_id = 30_000_142u32;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let (t_pilot, v_pilot, titan, victim, mod_id, phen_tid) =
+        (90_500_030, 90_500_031, 77_300_001, 77_300_002, 77_300_003, 43554u32);
+    let fit = ShipFittingEngine::from_sde(titan, 587, &ctx.sde);
+
+    for (id, x) in [(titan, 0.0), (victim, 1000.0)] {
+        let ball = Ball {
+            id,
+            type_id: 587,
+            position: DVec3::new(x, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 50.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        };
+        let meta = SlimItemMeta {
+            group_id: 25,
+            category_id: 6,
+            owner_id: id,
+            ..Default::default()
+        };
+        let _ = sys.spawn_ball_with_meta(ball, CombatState::default(), meta).await;
+    }
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, sid, tid) in [(t_pilot, titan, 11567u32), (v_pilot, victim, 670u32)] {
+            let mut c_rec = snap.characters.values().next().unwrap().clone();
+            c_rec.character_id = cid;
+            c_rec.user_id = cid as u64;
+            c_rec.name = format!("Pilot_{cid}");
+            c_rec.corporation_id = 1_000_002;
+            c_rec.station_id = Some(60003760);
+            c_rec.home_station_id = 60003760;
+            c_rec.active_ship_id = sid;
+            c_rec.clone_grade = 2;
+            c_rec.balance = IskCents(1_000_000_000_00);
+            c_rec.solar_system_id = sys_id;
+            snap.characters.insert(cid, c_rec);
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: tid,
+                    owner_id: cid,
+                    location_id: sys_id as i64,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.items.insert(
+            77_300_004,
+            InventoryItemRecord {
+                item_id: 77_300_004,
+                type_id: 16274,
+                owner_id: t_pilot,
+                location_id: titan,
+                flag: InventoryFlag::SpecializedFuelBay,
+                quantity: 1,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+
+    let fm = FittedModule {
+        item_id: mod_id,
+        type_id: phen_tid,
+        flag_id: InventoryFlag::HiSlot0 as u16,
+        state: ModuleState::Online,
+        charge_type_id: None,
+        charge_quantity: 0,
+        damage_hp: 0.0,
+        max_hp: 40.0,
+        dynamic_attribute_overrides: std::collections::HashMap::new(),
+    };
+    let mut mod_st = DogmaItemState {
+        item_id: mod_id,
+        type_id: phen_tid,
+        group_id: None,
+        category_id: None,
+        base_attributes: std::collections::HashMap::new(),
+        modifiers: Vec::new(),
+        skill_levels: std::collections::HashMap::new(),
+    };
+    for (aid, v) in [(713, 16274.0), (714, 500.0), (2468, 9901.0), (2469, 25.0)] {
+        mod_st.base_attributes.insert(aid, v);
+    }
+    let mut mod_ty = sde.types.get(&587).unwrap().clone();
+    mod_ty.type_id = phen_tid;
+    mod_ty.group_id = 1815;
+    mod_ty.category_id = 7;
+    mod_ty.name = "PhenomenaGen".into();
+    mod_ty.effect_ids = vec![6753];
+    mod_ty.default_attributes.insert(713, 16274.0);
+    mod_ty.default_attributes.insert(714, 500.0);
+    let kw = std::collections::HashMap::new();
+
+    let err = crate::services::inventory_fitting::fitting_ewar_capital::prepare_ewar_and_capital_module(
+        &ctx, &sys, sys_id, t_pilot, titan, 30, mod_id, &fm, &mod_ty, &mod_st, &fit, None, false, false, false, &kw,
+    )
+    .await
+    .unwrap()
+    .err()
+    .unwrap();
+    assert_eq!(err.code, "InsufficientFuel");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            77_300_004,
+            InventoryItemRecord {
+                item_id: 77_300_004,
+                type_id: 16274,
+                owner_id: t_pilot,
+                location_id: titan,
+                flag: InventoryFlag::SpecializedFuelBay,
+                quantity: 1000,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+    for _ in 0..2 {
+        let prep =
+            crate::services::inventory_fitting::fitting_ewar_capital::prepare_ewar_and_capital_module(
+                &ctx, &sys, sys_id, t_pilot, titan, 30, mod_id, &fm, &mod_ty, &mod_st, &fit, None,
+                false, false, false, &kw,
+            )
+            .await
+            .expect("phenomena prep")
+            .expect("phenomena ok");
+        crate::services::inventory_fitting::fitting_ewar_capital::commit_post_cycle_activation_effects(
+            &ctx, &sys, t_pilot, titan, mod_id, &fm, &mod_ty, &mod_st, None, prep.deferred_post_cycle,
+        )
+        .await
+        .expect("phenomena commit");
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items[&victim].dynamic_attributes.is_empty());
+    });
+    assert!(
+        crate::router::binding::binding_helpers::get_aggregated_ship_dbuffs(
+            &ctx,
+            victim,
+            ctx.now_unix_secs()
+        )
+        .contains_key(&9901)
+    );
+}

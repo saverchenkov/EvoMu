@@ -148,51 +148,55 @@ pub fn has_lance_caster_lock(ctx: &ServerContext, ship_id: i64) -> bool {
     })
 }
 
+fn sweep_cyno_beacons_if_unlocked(ctx: &ServerContext) {
+    if eve_db::lock_rank::held_lock_ranks()
+        .iter()
+        .all(|&r| r < eve_db::lock_rank::RANK_SYSTEM_REGISTRY)
+    {
+        crate::services::inventory_fitting::fitting_cyno_portal::sweep_expired_cyno_beacons(ctx);
+    }
+}
+
 /// Returns `Err` if `ship_id` is an anchored Upwell structure or is under a Disruptive Lance 300s caster lock, 60s victim debuff, or active Entosis Link cycle.
 pub fn check_ship_navigation_lock(ctx: &ServerContext, ship_id: i64, action: &str) -> Result<(), BridgeRpcError> {
-    crate::services::structure_control_ops::reject_if_controlling_structure(ctx, ship_id, action)?;
-    let now_unix = ctx.now_unix_secs();
-    let (caster_until, victim_until, entosis_expires) = ctx.db.with_snapshot(|snap| {
-        (
-            snap.combat_crimewatch_state
-                .lance_caster_lock_until
-                .get(&ship_id)
-                .copied(),
-            snap.combat_crimewatch_state
-                .lance_victim_debuff_until
-                .get(&ship_id)
-                .copied(),
-            snap.sov_runtime
-                .entosis_active_links
-                .get(&ship_id)
-                .map(|ent| ent.expires_unix),
-        )
-    });
-    if let Some(until) = caster_until {
-        if now_unix < until {
-            return Err(BridgeRpcError { code: "LanceFiringLockActive".into(), message: format!("Cannot {action} while Disruptive Lance 5-minute firing lock is active ({}s remaining)", until - now_unix), client_error: None });
+    use crate::router::binding::binding_helpers::{find_ship_navigation_lock, ShipNavigationLockReason};
+
+    match find_ship_navigation_lock(ctx, ship_id, Some(sweep_cyno_beacons_if_unlocked)) {
+        None => Ok(()),
+        Some(ShipNavigationLockReason::ControllingStructure) => {
+            crate::services::structure_control_ops::reject_if_controlling_structure(ctx, ship_id, action)
         }
+        Some(ShipNavigationLockReason::LanceCasterLock { remaining_secs }) => Err(BridgeRpcError {
+            code: "LanceFiringLockActive".into(),
+            message: format!("Cannot {action} while Disruptive Lance 5-minute firing lock is active ({remaining_secs}s remaining)"),
+            client_error: None,
+        }),
+        Some(ShipNavigationLockReason::LanceVictimDebuff { remaining_secs }) => Err(BridgeRpcError {
+            code: "DisruptiveLanceDebuffActive".into(),
+            message: format!("Cannot {action} while Disruptive Lance debuff is active ({remaining_secs}s remaining)"),
+            client_error: None,
+        }),
+        Some(ShipNavigationLockReason::EntosisLink { remaining_secs }) => Err(BridgeRpcError {
+            code: "EntosisLinkActive".into(),
+            message: format!("Cannot {action} while Entosis Link cycle is active ({remaining_secs}s remaining)"),
+            client_error: None,
+        }),
+        Some(ShipNavigationLockReason::CynoActive) => Err(BridgeRpcError {
+            code: "CynosuralFieldActive".into(),
+            message: format!("Cannot {action} while Cynosural Field Generator is active"),
+            client_error: None,
+        }),
+        Some(ShipNavigationLockReason::SkyhookLinked) => Err(BridgeRpcError {
+            code: "SkyhookLinkActive".into(),
+            message: format!("Cannot {action} while linked to an Orbital Skyhook Reagent Silo"),
+            client_error: None,
+        }),
+        Some(ShipNavigationLockReason::CrabLinked) => Err(BridgeRpcError {
+            code: "CrabLinkActive".into(),
+            message: format!("Cannot {action} while linked to a CONCORD Rogue Analysis Beacon"),
+            client_error: None,
+        }),
     }
-    if let Some(until) = victim_until {
-        if now_unix < until {
-            return Err(BridgeRpcError { code: "DisruptiveLanceDebuffActive".into(), message: format!("Cannot {action} while Disruptive Lance debuff is active ({}s remaining)", until - now_unix), client_error: None });
-        }
-    }
-    if let Some(expires_unix) = entosis_expires {
-        if now_unix < expires_unix {
-            return Err(BridgeRpcError { code: "EntosisLinkActive".into(), message: format!("Cannot {action} while Entosis Link cycle is active ({}s remaining)", expires_unix - now_unix), client_error: None });
-        }
-    }
-    if crate::services::inventory_fitting::fitting_cyno_portal::is_ship_cyno_active(ctx, ship_id) {
-        return Err(BridgeRpcError { code: "CynosuralFieldActive".into(), message: format!("Cannot {action} while Cynosural Field Generator is active"), client_error: None });
-    }
-    if crate::services::sov_gameplay::is_ship_skyhook_linked(ctx, ship_id, now_unix) {
-        return Err(BridgeRpcError { code: "SkyhookLinkActive".into(), message: format!("Cannot {action} while linked to an Orbital Skyhook Reagent Silo"), client_error: None });
-    }
-    if crate::services::pve_crab_beacons::is_ship_crab_linked(ctx, ship_id, now_unix) {
-        return Err(BridgeRpcError { code: "CrabLinkActive".into(), message: format!("Cannot {action} while linked to a CONCORD Rogue Analysis Beacon"), client_error: None });
-    }
-    Ok(())
 }
 
 /// Returns the incoming remote repair multiplier for `target_ship_id` (`0.50` when under a Disruptive Lance victim debuff, `1.0` otherwise).

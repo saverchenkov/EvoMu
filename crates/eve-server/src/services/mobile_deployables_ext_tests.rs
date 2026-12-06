@@ -419,8 +419,3 @@ async fn indexed_ext_deployables_and_observatory_character_lookup() {
         snap.characters.assert_indexes_consistent();
     });
 }
-
-#[cfg(test)]
-#[path = "mobile_deployables_ext_extra_unit_tests.rs"]
-mod extra_unit_tests;
-

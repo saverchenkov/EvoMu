@@ -2612,65 +2612,15 @@ async fn handle_cmd_stargate_jump(
     ]))
 }
 
-const SURFACE_PERIMETER_METERS: f64 = 2_500.0;
-const DOGMA_ATTR_RADIUS: eve_sde::AttributeId = 162;
-pub const DEFAULT_PHYSICAL_RADIUS_METERS: f64 = 15_000.0;
-
-/// Provenance of a resolved entity physical radius in meters (`#1088`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RadiusSource {
-    ItemPhysicalRadius,
-    TypePhysicalRadius,
-    ItemRadius,
-    TypeRadius,
-    InteractionRadius,
-    FallbackDefault,
-}
-
-impl RadiusSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ItemPhysicalRadius => "item.physicalRadius",
-            Self::TypePhysicalRadius => "type.physicalRadius",
-            Self::ItemRadius => "item.radius",
-            Self::TypeRadius => "type.radius",
-            Self::InteractionRadius => "interactionRadius",
-            Self::FallbackDefault => "default_15000m",
-        }
-    }
-}
-
-/// Ordered candidate radii evaluated by [`physical_radius`] (`#1088`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PhysicalRadiusInput {
-    pub item_physical_radius: Option<f64>,
-    pub type_physical_radius: Option<f64>,
-    pub item_radius: Option<f64>,
-    pub type_radius: Option<f64>,
-    pub interaction_radius: Option<f64>,
-}
-
-/// Resolves an entity's physical radius in meters using the priority chain:
-/// `item.physicalRadius -> type.physicalRadius -> item.radius -> type.radius -> interactionRadius -> 15_000.0`.
-pub fn physical_radius(input: &PhysicalRadiusInput) -> (f64, RadiusSource) {
-    let valid = |opt: Option<f64>| opt.filter(|&r| r.is_finite() && r > 0.0);
-    if let Some(r) = valid(input.item_physical_radius) {
-        return (r, RadiusSource::ItemPhysicalRadius);
-    }
-    if let Some(r) = valid(input.type_physical_radius) {
-        return (r, RadiusSource::TypePhysicalRadius);
-    }
-    if let Some(r) = valid(input.item_radius) {
-        return (r, RadiusSource::ItemRadius);
-    }
-    if let Some(r) = valid(input.type_radius) {
-        return (r, RadiusSource::TypeRadius);
-    }
-    if let Some(r) = valid(input.interaction_radius) {
-        return (r, RadiusSource::InteractionRadius);
-    }
-    (DEFAULT_PHYSICAL_RADIUS_METERS, RadiusSource::FallbackDefault)
-}
+pub use crate::router::binding::binding_helpers::{
+    physical_radius, PhysicalRadiusInput, RadiusSource, DEFAULT_PHYSICAL_RADIUS_METERS,
+    WARP_DOCK_SETTLE_DURATION,
+};
+pub(crate) use crate::router::binding::binding_helpers::{
+    evaluate_dock_perimeter, evaluate_stargate_jump_perimeter, stop_arriving_warp_for_dock,
+};
+#[cfg(test)]
+pub(crate) use crate::router::binding::binding_helpers::prepare_dock_warp_settle;
 
 static LOGGED_FALLBACK_RADIUS_TYPES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
@@ -2708,21 +2658,9 @@ pub(crate) fn resolve_physical_radius(
     item_id: Option<i64>,
     input: PhysicalRadiusInput,
 ) -> (f64, RadiusSource) {
-    let type_rec = type_id.and_then(|tid| ctx.sde.types.get(&tid));
-    let sde_type_radius = type_rec.and_then(|t| {
-        if t.radius.is_finite() && t.radius > 0.0 {
-            Some(t.radius)
-        } else {
-            t.default_attributes
-                .get(&DOGMA_ATTR_RADIUS)
-                .copied()
-                .filter(|&r| r.is_finite() && r > 0.0)
-        }
-    });
-    let (radius, source) = physical_radius(&PhysicalRadiusInput {
-        type_radius: input.type_radius.or(sde_type_radius),
-        ..input
-    });
+    let (radius, source) = crate::router::binding::binding_helpers::resolve_physical_radius_from_sde(
+        &ctx.sde, type_id, input,
+    );
     if source == RadiusSource::FallbackDefault {
         log_fallback_radius_once(type_id, item_id, source);
     }
@@ -2734,117 +2672,11 @@ pub(crate) fn resolve_ship_ball_for_perimeter(
     ctx: &ServerContext,
     ball: &eve_destiny::Ball,
 ) -> eve_destiny::Ball {
-    if ball.radius.is_finite() && ball.radius > 0.0 {
-        return ball.clone();
-    }
-    let tid = (ball.type_id > 0).then_some(ball.type_id);
-    let (ship_r, _) =
-        resolve_physical_radius(ctx, tid, Some(ball.id), PhysicalRadiusInput::default());
-    let mut updated = ball.clone();
-    updated.radius = ship_r;
-    updated
-}
-
-/// Returns the maximum center-to-center distance (`target_radius + ball.radius + 2,500 m`)
-/// corresponding to a `2,500 m` ball-to-ball surface perimeter.
-#[inline]
-fn max_center_dist_for_perimeter(ball: &eve_destiny::Ball, target_radius: f64) -> f64 {
-    target_radius.max(0.0) + ball.radius.max(0.0) + SURFACE_PERIMETER_METERS
-}
-
-/// Evaluates whether `ball` is inside the `2,500 m` ball-to-ball surface perimeter around
-/// `(target_pos, target_radius)`, including arriving `MovementMode::Warp` within `<= 4.0 s`
-/// of deceleration (`#1001`).
-///
-/// Returns `Ok(true)` when an arriving warp must be terminated, `Ok(false)` when already inside
-/// the static perimeter in a non-warp mode, or builds the caller's error on mid-warp / out-of-range.
-fn evaluate_surface_perimeter(
-    command: eve_proto::WarpCommand,
-    action: &str,
-    warp_rejection_msg: &str,
-    ball: &eve_destiny::Ball,
-    target_pos: DVec3,
-    target_radius: f64,
-    on_outside: impl FnOnce(f64, f64, f64) -> BridgeRpcError,
-) -> Result<bool, BridgeRpcError> {
-    let target_r = target_radius.max(0.0);
-    let ship_r = ball.radius.max(0.0);
-    let max_dist = max_center_dist_for_perimeter(ball, target_r);
-    let dist = ball.position.distance(target_pos);
-    match ball.mode {
-        MovementMode::Warp { destination, phase, .. } => {
-            let ctx = crate::services::nav_warp_interdiction::warp_phase_context_for_ball(
-                ball,
-                false,
-                destination.distance(target_pos) <= max_dist,
-                dist <= max_dist,
-                true,
-            );
-            match eve_proto::evaluate_warp_command_policy(command, ctx) {
-                eve_proto::WarpPhaseOutcome::Accept => Ok(true),
-                eve_proto::WarpPhaseOutcome::NoopSuccess
-                | eve_proto::WarpPhaseOutcome::DeferUntilWarpEnd => Ok(true),
-                eve_proto::WarpPhaseOutcome::Reject(kind) => Err(kind.into_bridge_error(
-                    Some(ball.id),
-                    action,
-                    crate::services::nav_warp_interdiction::warp_phase_kind(phase),
-                    warp_rejection_msg,
-                )),
-            }
-        }
-        _ => {
-            if dist > max_dist {
-                let surface_dist = (dist - ship_r - target_r).max(0.0);
-                Err(on_outside(dist, max_dist, surface_dist))
-            } else {
-                Ok(false)
-            }
-        }
-    }
-}
-
-/// Evaluates the unconditional `gate_radius + ball.radius + 2,500 m` EVE stargate jump
-/// perimeter (`surface_dist <= 2,500 m`), mirroring `evaluate_dock_perimeter`.
-pub(crate) fn evaluate_stargate_jump_perimeter(
-    ball: &eve_destiny::Ball,
-    gate_pos: DVec3,
-    gate_radius: f64,
-) -> Result<bool, BridgeRpcError> {
-    evaluate_surface_perimeter(
-        eve_proto::WarpCommand::StargateJump,
-        "stargate_jump",
-        "Cannot jump stargate while ship is still in warp",
+    crate::router::binding::binding_helpers::resolve_ship_ball_for_perimeter_with(
+        &ctx.sde,
         ball,
-        gate_pos,
-        gate_radius,
-        |dist, max_dist, surface_dist| {
-            BridgeRpcError::not_close_enough_to_jump(
-                surface_dist,
-                dist,
-                max_dist,
-                SURFACE_PERIMETER_METERS,
-            )
-        },
-    )
-}
-
-/// Evaluates the unconditional `target_radius + ball.radius + 2,500 m` EVE docking perimeter
-/// (`surface_dist <= 2,500 m`, `SP-4`) across `beyonce.CmdDock`, `stationSvc.Dock`, and
-/// `structureDocking.Dock`.
-pub(crate) fn evaluate_dock_perimeter(
-    ball: &eve_destiny::Ball,
-    target_pos: DVec3,
-    target_radius: f64,
-) -> Result<bool, BridgeRpcError> {
-    evaluate_surface_perimeter(
-        eve_proto::WarpCommand::Dock,
-        "dock",
-        "Cannot dock while ship is still in warp",
-        ball,
-        target_pos,
-        target_radius,
-        |dist, max_dock_dist, _surface_dist| {
-            BridgeRpcError::outside_docking_perimeter(dist, max_dock_dist)
+        |tid, id, src| {
+            log_fallback_radius_once(tid, id, src);
         },
     )
 }
@@ -3203,201 +3035,6 @@ async fn handle_dock(
             })
         }
     }
-}
-
-/// Delay between flushing warp-stop Destiny updates and completing dock session change so
-/// V24 `Warp.WarpLoop` deceleration (`OnWarpDecelerate` + `blue.synchro.SleepSim(500)`) exits
-/// before `OnReleaseBallpark`, including when `stationSvc.Dock` arrives ~2.6s after `AdvanceClock`.
-pub const WARP_DOCK_SETTLE_DURATION: std::time::Duration =
-    std::time::Duration::from_millis(3_500);
-
-pub struct DockWarpSettlePlan {
-    pub sys_id: eve_sde::SolarSystemId,
-    pub ship_id: eve_destiny::BallId,
-    pub stopped_now: bool,
-    pub settle_deadline: tokio::time::Instant,
-}
-
-/// Terminates an arriving warp before docking and clears actor warp tracking, snapping the ball to
-/// the verified warp landing point when `is_warp_finishing_within(ball, 4.0)` accepted it outside
-/// the static `target_radius + ball.radius + 2,500 m` shell so post-settle perimeter checks
-/// remain valid.
-pub(crate) fn stop_arriving_warp_for_dock(
-    _ctx: &ServerContext,
-    handle: &crate::system_actor::SystemHandle,
-    ball: &eve_destiny::Ball,
-    target_pos: DVec3,
-    target_radius: f64,
-) {
-    let max_dock_dist = max_center_dist_for_perimeter(ball, target_radius);
-    let landing_pos = match ball.mode {
-        MovementMode::Warp { destination, .. }
-            if ball.position.distance(target_pos) > max_dock_dist && destination.is_finite() =>
-        {
-            Some(destination)
-        }
-        _ => None,
-    };
-    let _ = handle.finish_warp_for_dock(ball.id, landing_pos);
-    crate::services::space_destiny::clear_warp_tracking(handle, ball.id);
-}
-
-fn resolve_dock_target_for_settle(
-    ctx: &ServerContext,
-    sys_id: eve_sde::SolarSystemId,
-    service: &str,
-    method: &str,
-    target_id: i64,
-) -> Option<(DVec3, Option<u32>, bool)> {
-    let station_target = || {
-        let st = ctx.sde.stations.get(&target_id)?;
-        if st.solar_system_id != sys_id {
-            return None;
-        }
-        let pos = DVec3::new(st.position.x, st.position.y, st.position.z);
-        Some((pos, Some(st.station_type_id), false))
-    };
-    let structure_target = || {
-        ctx.db.with_snapshot(|snap| {
-            let st = snap.structures.get(&target_id)?;
-            if st.solar_system_id != sys_id || st.state == "Destroyed" || st.state == "Anchoring" {
-                return None;
-            }
-            let pos = DVec3::from_array(st.position);
-            Some((pos, Some(st.type_id), true))
-        })
-    };
-    match (service, method) {
-        ("stationSvc", "Dock") => station_target(),
-        ("structureDocking", "Dock") => structure_target(),
-        ("beyonce", "CmdDock") => station_target().or_else(structure_target),
-        _ => None,
-    }
-}
-
-/// Evaluates on the live TCP path whether a valid dock request needs a `DoDestinyUpdate(Stop)`
-/// flush and `WARP_DOCK_SETTLE_DURATION` wait before completing `OnReleaseBallpark`.
-///
-/// The V24 client's `Warp.WarpLoop` tasklet (`eve/client/script/environment/effects/Warp.py`)
-/// polls `ball.mode == DSTBALL_WARP` every `blue.synchro.SleepSim(500)` and invokes
-/// `LocationArrivalIndicationService.on_warp_finished` after loop exit; delaying the dock
-/// session transition until `Stop` has been delivered and settled prevents `OnReleaseBallpark`
-/// (`michelle.__bp = None`) from racing ahead of `on_warp_finished`.
-pub(crate) async fn prepare_dock_warp_settle(
-    ctx: &ServerContext,
-    session: &SessionState,
-    service: &str,
-    method: &str,
-    args: &[PyRep],
-) -> Option<DockWarpSettlePlan> {
-    let is_turbo = match (service, method) {
-        ("stationSvc", "Dock") | ("structureDocking", "Dock") | ("beyonce", "CmdDock") => false,
-        ("beyonce", "CmdTurboDock") => true,
-        _ => return None,
-    };
-    let char_id = session.character_id?;
-    let sys_id = session.solar_system_id?;
-    let ship_id = session.ship_id?;
-    if session.station_id.is_some() || session.structure_id.is_some() {
-        return None;
-    }
-    if !is_turbo
-        && args
-            .get(1)
-            .and_then(|a| a.as_i64())
-            .is_some_and(|req| req > 0 && req != ship_id)
-    {
-        return None;
-    }
-    if crate::services::tactical_modules::check_ship_navigation_lock(ctx, ship_id, "dock").is_err()
-        || crate::services::space_navigation_advanced::check_immobilizing_module_active(
-            ctx, ship_id, "dock",
-        )
-        .is_err()
-    {
-        return None;
-    }
-
-    let target_id = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
-    let handle = ctx.systems.get_handle(sys_id)?;
-    let (cur_tick, ball) = handle.get_ball_snapshot(ship_id).await.ok().flatten()?;
-
-    let stopped_now = if is_turbo {
-        if !session.has_gm_role() {
-            return None;
-        }
-        let target_exists = ctx.sde.stations.contains_key(&target_id)
-            || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&target_id));
-        if !target_exists {
-            return None;
-        }
-        if matches!(ball.mode, MovementMode::Warp { .. }) {
-            let _ = handle.force_stop_warp(ship_id);
-            crate::services::space_destiny::clear_warp_tracking(&handle, ship_id);
-            true
-        } else {
-            false
-        }
-    } else {
-        let now_unix = ctx.now_unix();
-        if check_session_change_timer_active(ctx, char_id, now_unix, Some((sys_id, cur_tick)))
-            .is_some()
-        {
-            return None;
-        }
-        let (target_pos, target_type_id, is_structure) =
-            resolve_dock_target_for_settle(ctx, sys_id, service, method, target_id)?;
-        let target_ball_radius = handle
-            .get_ball_snapshot(target_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, b)| b.radius);
-        let (target_radius, _) = resolve_physical_radius(
-            ctx,
-            target_type_id,
-            Some(target_id),
-            PhysicalRadiusInput {
-                item_radius: target_ball_radius,
-                ..Default::default()
-            },
-        );
-        let effective_ball = resolve_ship_ball_for_perimeter(ctx, &ball);
-        let arrived_at_warp_dest =
-            evaluate_dock_perimeter(&effective_ball, target_pos, target_radius).ok()?;
-        if crate::services::combat_crimewatch::check_crimewatch_action_restriction(
-            ctx, char_id, ship_id, sys_id, "dock", now_unix,
-        )
-        .is_err()
-        {
-            return None;
-        }
-        if is_structure {
-            let acl_ok = ctx.db.with_snapshot(|snap| {
-                crate::services::structure_acl_defense_rules::verify_structure_docking_acl(
-                    ctx, snap, target_id, char_id,
-                )
-                .is_ok()
-            });
-            if !acl_ok || handle.is_ball_scrambled(ship_id).await.unwrap_or(false) {
-                return None;
-            }
-        }
-        if arrived_at_warp_dest {
-            stop_arriving_warp_for_dock(ctx, &handle, &ball, target_pos, target_radius);
-            true
-        } else {
-            false
-        }
-    };
-
-    let settle_deadline = handle.warp_stop_settle_deadline(ship_id, WARP_DOCK_SETTLE_DURATION)?;
-    Some(DockWarpSettlePlan {
-        sys_id,
-        ship_id,
-        stopped_now,
-        settle_deadline,
-    })
 }
 
 pub use crate::services::space_navigation_advanced::deactivate_ship_modules_on_leave_space;

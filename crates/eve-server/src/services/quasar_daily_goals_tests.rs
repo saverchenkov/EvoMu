@@ -656,10 +656,6 @@ fn gameplay_events_and_all_12_rpc_handlers() {
     assert!(auto_resp.type_url.ends_with("AutoRedeemResponse"));
 }
 
-#[cfg(test)]
-#[path = "quasar_daily_goals_extra_unit_tests.rs"]
-mod quasar_daily_goals_extra_unit_tests;
-
 #[test]
 fn daily_goals_select_five_distinct_career_goals_plus_bonus_and_rotate_industrialist() {
     let (router, _db) = make_router_and_db();

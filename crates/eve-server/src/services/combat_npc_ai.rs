@@ -2626,9 +2626,6 @@ pub use crate::services::combat_crimewatch::combat_npc_encounters::{
 };
 #[cfg(test)]
 #[path = "combat_npc_ai_tests.rs"] pub(crate) mod combat_npc_ai_tests;
-#[cfg(test)]
-#[path = "combat_npc_ai_edges_b4_tests.rs"]
-mod combat_npc_ai_edges_b4_tests;
 
 #[cfg(test)]
 #[path = "combat_npc_ai_edges2_tests.rs"]

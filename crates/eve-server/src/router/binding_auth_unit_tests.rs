@@ -1729,7 +1729,7 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
             crab_beacon_id,
             InventoryItemRecord {
                 item_id: crab_beacon_id,
-                type_id: crate::services::pve_crab_beacons::TYPE_CRAB_BEACON,
+                type_id: crate::router::binding::binding_helpers::TYPE_CRAB_BEACON,
                 owner_id: guest_char,
                 location_id: i64::from(sys_id),
                 flag: InventoryFlag::None,
@@ -1742,7 +1742,7 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
             crab_beacon_id,
             CrabBeaconRecord {
                 beacon_id: crab_beacon_id,
-                type_id: crate::services::pve_crab_beacons::TYPE_CRAB_BEACON,
+                type_id: crate::router::binding::binding_helpers::TYPE_CRAB_BEACON,
                 deployer_char_id: guest_char,
                 solar_system_id: sys_id,
                 position: [0.0, 0.0, 0.0],
@@ -1787,23 +1787,23 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
         );
     });
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::fitting_containers_ships::set_ship_access_config_snap(
-            snap,
-            fleet_ship_id,
-            &crate::services::fitting_containers_ships::ShipAccessConfig {
-                allow_fleet_hangar: true,
-                password: None,
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap();
+        snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+            .set_with_unix(
+                fleet_ship_id,
+                "",
+                &eve_db::ShipAccessConfigRecord {
+                    allow_fleet_hangar: true,
+                    password: None,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .authorized_shipping_storage
+            .insert((storage_unit_id, guest_char));
     });
-    crate::combat::crimewatch_tail_test_helpers::authorize_shipping_storage(
-        &ctx,
-        storage_unit_id,
-        guest_char,
-    );
     {
         use eve_destiny::{Ball, DVec3, MovementMode};
         let sys_handle = ctx.systems.get_or_spawn(sys_id);
@@ -2463,17 +2463,18 @@ fn authz_46_52_verify_foreign_ship_bay_rejects_revoked_fleet_and_disabled_access
                 ..Default::default()
             },
         );
-        crate::services::fitting_containers_ships::set_ship_access_config_snap(
-            snap,
-            orca_id,
-            &crate::services::fitting_containers_ships::ShipAccessConfig {
-                allow_fleet_hangar: true,
-                allow_fleet_smb: false,
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap();
+        snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+            .set_with_unix(
+                orca_id,
+                "",
+                &eve_db::ShipAccessConfigRecord {
+                    allow_fleet_hangar: true,
+                    allow_fleet_smb: false,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
     });
 
     // Session carries stale fleet_id throughout to prove snap.fleets is authoritative (AUTHZ-52).
@@ -2522,17 +2523,18 @@ fn authz_46_52_verify_foreign_ship_bay_rejects_revoked_fleet_and_disabled_access
     assert!(verify_service_binding_context(&ctx, &guest_sess, &inv_entry));
 
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::fitting_containers_ships::set_ship_access_config_snap(
-            snap,
-            orca_id,
-            &crate::services::fitting_containers_ships::ShipAccessConfig {
-                allow_fleet_hangar: false,
-                allow_fleet_smb: false,
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap();
+        snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+            .set_with_unix(
+                orca_id,
+                "",
+                &eve_db::ShipAccessConfigRecord {
+                    allow_fleet_hangar: false,
+                    allow_fleet_smb: false,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
     });
     assert!(
         !verify_service_binding_context(&ctx, &guest_sess, &inv_entry),
@@ -2544,17 +2546,18 @@ fn authz_46_52_verify_foreign_ship_bay_rejects_revoked_fleet_and_disabled_access
     // `prune_offline_fleets_and_channels` clears `ch.fleet_id`, and `member_details`-only membership
     // is still recognized when the fleet is live.
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::fitting_containers_ships::set_ship_access_config_snap(
-            snap,
-            orca_id,
-            &crate::services::fitting_containers_ships::ShipAccessConfig {
-                allow_fleet_hangar: true,
-                allow_fleet_smb: false,
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap();
+        snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+            .set_with_unix(
+                orca_id,
+                "",
+                &eve_db::ShipAccessConfigRecord {
+                    allow_fleet_hangar: true,
+                    allow_fleet_smb: false,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
         snap.fleets.remove(&fleet_id);
         assert!(crate::router::binding_auth::character_fleet_id_in_snap(snap, guest_char).is_none());
         assert!(!crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
@@ -2638,14 +2641,9 @@ fn authz_47_verify_passworded_hangar_container_rejects_after_ownership_transfer(
                 ..Default::default()
             },
         );
-        crate::services::fitting_containers_ships::set_container_password_snap(
-            snap,
-            cont_id,
-            1,
-            "hangar-pw",
-            0,
-        )
-        .unwrap();
+        snap.kv_mut(eve_db::Ns::ContainerPassword)
+            .set_with_unix(cont_id, "1", &"hangar-pw", 0)
+            .unwrap();
     });
 
     let owner_sess = SessionState {
@@ -2677,8 +2675,8 @@ fn authz_47_verify_passworded_hangar_container_rejects_after_ownership_transfer(
     );
 }
 
-#[test]
-fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
+#[tokio::test]
+async fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
     let ctx = test_ctx();
     let sys_id = 30_000_142_u32;
     let st_id = 60_003_760_i64;
@@ -2774,8 +2772,8 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
         role: ROLE_PLAYER_DEFAULT,
         ..Default::default()
     };
-    let div1_sess = make_sess(div1_member);
-    let div7_sess = make_sess(div7_member);
+    let mut div1_sess = make_sess(div1_member);
+    let mut div7_sess = make_sess(div7_member);
     let roleless_sess = make_sess(roleless_member);
     let ceo_sess = make_sess(ceo_id);
 
@@ -2800,7 +2798,7 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
     assert!(!authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", deliveries_cont));
 
     // Excluded corp member & NPC corp character: DENIED on corp office and division containers (R2-03).
-    let excluded_sess = make_sess(excluded_member);
+    let mut excluded_sess = make_sess(excluded_member);
     let mut npc_sess = make_sess(npc_char);
     npc_sess.corporation_id = Some(npc_corp_id);
     for target in [office_id, sag7_cont, sag7_in_sag1_office] {
@@ -2819,106 +2817,111 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
     }
 
     // `GetInventoryFromId` enforces the exact same per-division and multi-hop chain rule.
+    let kw = std::collections::HashMap::new();
     let st_bid = ctx.bind_object(&div1_sess, "invbroker", st_id).expect("bind station");
-    let st_entry = ctx.verify_bound_object(&div1_sess, st_bid).expect("verify station");
     let st_bid_7 = ctx.bind_object(&div7_sess, "invbroker", st_id).expect("bind div7 station");
-    let st_entry_7 = ctx.verify_bound_object(&div7_sess, st_bid_7).expect("verify div7 station");
     assert!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &div1_sess,
-            Some(&st_entry),
+        ctx.dispatch_rpc(
+            &mut div1_sess,
             "invbroker",
+            Some(st_bid),
             "GetInventoryFromId",
             &[PyRep::Integer(sag1_cont), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok(),
         "Div 1 member must open CorpSAG1 container via GetInventoryFromId"
     );
     assert!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &div7_sess,
-            Some(&st_entry_7),
+        ctx.dispatch_rpc(
+            &mut div7_sess,
             "invbroker",
+            Some(st_bid_7),
             "GetInventoryFromId",
             &[PyRep::Integer(sag7_nested), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok(),
         "Div 7 member must open multi-hop nested container in CorpSAG7 via GetInventoryFromId"
     );
     assert_eq!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &div1_sess,
-            Some(&st_entry),
+        ctx.dispatch_rpc(
+            &mut div1_sess,
             "invbroker",
+            Some(st_bid),
             "GetInventoryFromId",
             &[PyRep::Integer(sag7_nested_sag1_flag), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap_err()
         .code,
         "InventoryNotAccessible",
         "AUTHZ-48: Div 1 member must be rejected on nested CorpSAG7 container even with inner CorpSAG1 flag"
     );
     assert_eq!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &div1_sess,
-            Some(&st_entry),
+        ctx.dispatch_rpc(
+            &mut div1_sess,
             "invbroker",
+            Some(st_bid),
             "GetInventoryFromId",
             &[PyRep::Integer(sag7_cont), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap_err()
         .code,
         "InventoryNotAccessible",
         "AUTHZ-48: Div 1 member must be rejected on CorpSAG7 via GetInventoryFromId"
     );
     assert!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &div7_sess,
-            Some(&st_entry_7),
+        ctx.dispatch_rpc(
+            &mut div7_sess,
             "invbroker",
+            Some(st_bid_7),
             "GetInventoryFromId",
             &[PyRep::Integer(sag7_in_sag1_office_nested), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok(),
         "R2-02: Div 7 member must open CorpSAG7 container inside CorpSAG1-flagged office"
     );
     assert_eq!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &div1_sess,
-            Some(&st_entry),
+        ctx.dispatch_rpc(
+            &mut div1_sess,
             "invbroker",
+            Some(st_bid),
             "GetInventoryFromId",
             &[PyRep::Integer(sag7_in_sag1_office), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap_err()
         .code,
         "InventoryNotAccessible",
         "R2-02: Div 1 member must be rejected on CorpSAG7 container inside CorpSAG1-flagged office"
     );
     let st_bid_excl = ctx.bind_object(&excluded_sess, "invbroker", st_id).expect("bind excluded station");
-    let st_entry_excl = ctx.verify_bound_object(&excluded_sess, st_bid_excl).expect("verify excluded station");
     assert_eq!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &excluded_sess,
-            Some(&st_entry_excl),
+        ctx.dispatch_rpc(
+            &mut excluded_sess,
             "invbroker",
+            Some(st_bid_excl),
             "GetInventoryFromId",
             &[PyRep::Integer(sag7_cont), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap_err()
         .code,
         "InventoryNotAccessible",
@@ -2940,7 +2943,7 @@ fn authz_49_crab_beacon_single_clock_and_pve_crab_beacons_rule() {
             beacon_id,
             InventoryItemRecord {
                 item_id: beacon_id,
-                type_id: crate::services::pve_crab_beacons::TYPE_CRAB_BEACON,
+                type_id: crate::router::binding::binding_helpers::TYPE_CRAB_BEACON,
                 owner_id: deployer_id,
                 location_id: i64::from(sys_id),
                 flag: InventoryFlag::None,
@@ -2955,7 +2958,7 @@ fn authz_49_crab_beacon_single_clock_and_pve_crab_beacons_rule() {
             beacon_id,
             CrabBeaconRecord {
                 beacon_id,
-                type_id: crate::services::pve_crab_beacons::TYPE_CRAB_BEACON,
+                type_id: crate::router::binding::binding_helpers::TYPE_CRAB_BEACON,
                 deployer_char_id: deployer_id,
                 solar_system_id: sys_id,
                 position: [0.0; 3],
@@ -3042,7 +3045,7 @@ async fn authz_53_ownerless_type23_jetcan_enforces_2500m_range() {
             jetcan_id,
             InventoryItemRecord {
                 item_id: jetcan_id,
-                type_id: crate::services::fitting_containers_ships::TYPE_CARGO_CONTAINER_JETCAN,
+                type_id: crate::router::binding::binding_helpers::TYPE_CARGO_CONTAINER_JETCAN,
                 owner_id: 0,
                 location_id: i64::from(sys_id),
                 flag: InventoryFlag::None,
@@ -3053,7 +3056,7 @@ async fn authz_53_ownerless_type23_jetcan_enforces_2500m_range() {
         );
     });
 
-    let space_sess = SessionState {
+    let mut space_sess = SessionState {
         session_id: 50_353,
         user_id: Some(1),
         character_id: Some(char_id),
@@ -3062,23 +3065,24 @@ async fn authz_53_ownerless_type23_jetcan_enforces_2500m_range() {
         role: ROLE_PLAYER_DEFAULT,
         ..Default::default()
     };
+    let kw = std::collections::HashMap::new();
     let sys_bid = ctx
         .bind_object(&space_sess, "invbroker", i64::from(sys_id))
         .expect("bind system invbroker");
-    let sys_entry = ctx.verify_bound_object(&space_sess, sys_bid).expect("verify sys");
 
     // 1. No ball/position -> denied everywhere (bind, verify, GetInventoryFromId).
     assert!(!authorize_service_binding(&ctx, &space_sess, char_id, "invbroker", jetcan_id));
     assert_eq!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &space_sess,
-            Some(&sys_entry),
+        ctx.dispatch_rpc(
+            &mut space_sess,
             "invbroker",
+            Some(sys_bid),
             "GetInventoryFromId",
             &[PyRep::Integer(jetcan_id), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap_err()
         .code,
         "InventoryNotAccessible"
@@ -3124,15 +3128,16 @@ async fn authz_53_ownerless_type23_jetcan_enforces_2500m_range() {
         &make_entry("invbroker", jetcan_id, char_id)
     ));
     assert!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &space_sess,
-            Some(&sys_entry),
+        ctx.dispatch_rpc(
+            &mut space_sess,
             "invbroker",
+            Some(sys_bid),
             "GetInventoryFromId",
             &[PyRep::Integer(jetcan_id), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .is_ok()
     );
 
@@ -3147,15 +3152,16 @@ async fn authz_53_ownerless_type23_jetcan_enforces_2500m_range() {
         &make_entry("invbroker", jetcan_id, char_id)
     ));
     assert_eq!(
-        crate::services::inventory_bound::handle(
-            &ctx,
-            &space_sess,
-            Some(&sys_entry),
+        ctx.dispatch_rpc(
+            &mut space_sess,
             "invbroker",
+            Some(sys_bid),
             "GetInventoryFromId",
             &[PyRep::Integer(jetcan_id), PyRep::Integer(0)],
+            &kw,
+            None,
         )
-        .unwrap()
+        .await
         .unwrap_err()
         .code,
         "InventoryNotAccessible"

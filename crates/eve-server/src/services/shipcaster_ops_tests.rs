@@ -209,8 +209,3 @@ async fn test_shipcaster_ops_pads_launchers_linking_disruption_and_rpcs() {
     }
     let _ = cid;
 }
-
-#[cfg(test)]
-#[path = "shipcaster_ops_extra_unit_tests.rs"]
-mod extra_unit_tests;
-

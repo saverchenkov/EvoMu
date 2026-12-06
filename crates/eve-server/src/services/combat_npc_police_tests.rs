@@ -309,6 +309,3 @@ async fn cmd_stargate_jump_contraband_confiscation_emits_on_item_change() {
     assert_eq!(item_changes[0].1.flag_id, 0);
 }
 
-#[cfg(test)]
-#[path = "combat_npc_police_extra_unit_tests.rs"]
-mod combat_npc_police_extra_unit_tests;

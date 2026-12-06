@@ -20,18 +20,15 @@ async fn test_authentication_and_ownership_enforcement() {
         .db
         .authenticate("capsuleer_op", "op-secret-999")
         .is_ok());
-    // Verify seed_dual_anchor_markets is idempotent across restarts and does not recreate consumed orders
+    // Verify startup market seeding is idempotent across restarts and does not recreate consumed orders
     assert!(prod_ctx.db.with_snapshot(|s| s.markets_seeded));
     prod_ctx.db.with_mut_snapshot(|s| {
         s.market_orders.remove(&700_000_001);
     });
     let orders_after_consume = prod_ctx.db.with_snapshot(|s| s.market_orders.len());
+    let restarted_ctx = ServerContext::with_repository(std::sync::Arc::clone(&prod_ctx.db));
     assert_eq!(
-        crate::world_seeder::seed_dual_anchor_markets(&prod_ctx.db, &prod_ctx.sde),
-        0
-    );
-    assert_eq!(
-        prod_ctx.db.with_snapshot(|s| s.market_orders.len()),
+        restarted_ctx.db.with_snapshot(|s| s.market_orders.len()),
         orders_after_consume
     );
 

@@ -5,7 +5,6 @@
 
 use super::{map_call_req_error_with_telemetry, FlightRecorder};
 use crate::router::ServerContext;
-use crate::services;
 use eve_db::{
     CorporationRecord, InventoryFlag, InventoryItemRecord, UpwellStructureRecord,
 };
@@ -17,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 static SHARED_SDE: OnceLock<Arc<eve_sde::SdeRegistry>> = OnceLock::new();
 
-fn test_ctx() -> ServerContext {
+pub(super) fn test_ctx() -> ServerContext {
     if let Some(sde) = SHARED_SDE.get() {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),
@@ -31,7 +30,7 @@ fn test_ctx() -> ServerContext {
     }
 }
 
-fn auth_session(uid: u64, cid: i64, corp_id: i64, sys_id: u32) -> SessionState {
+pub(super) fn auth_session(uid: u64, cid: i64, corp_id: i64, sys_id: u32) -> SessionState {
     let mut s = SessionState::new(100);
     s.user_id = Some(uid);
     s.character_id = Some(cid);
@@ -850,12 +849,21 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
 
     let mut player_sess = session.clone();
     player_sess.role = service_roles::ROLE_PLAYER_DEFAULT;
-    let fsd_err = services::notify_emitters_operations_nodegraph::reload_operations_fsd_data(
+    let op_inv = crate::router::slash_registry::SlashInvocation {
+        raw: "/operation reload_fsd",
+        head_raw: "operation",
+        head_lower: "operation".into(),
+        rest: "reload_fsd",
+        had_whitespace_after_head: true,
+    };
+    let fsd_err = crate::router::slash_registry::dispatch_registered_for_test(
         &ctx,
-        &player_sess,
-        char_id,
+        &mut player_sess,
+        &op_inv,
     )
-    .expect_err("ROLE_PLAYER_DEFAULT reload_operations_fsd_data must fail");
+    .await
+    .expect("operation slash registered")
+    .expect_err("ROLE_PLAYER_DEFAULT /operation reload_fsd must fail");
     let (facts, _) = assert_rejected_wire_facts(
         "operationsManager",
         "process_client_event",

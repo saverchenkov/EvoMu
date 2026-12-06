@@ -37,6 +37,7 @@ _BG_COCOA_GUARD_INSTALLED = False
 _BG_COCOA_GUARD_FAILED = False
 _BG_COCOA_INSTALLING = False
 _BG_COCOA_STATE = None
+_BG_COCOA_RETAINED_REFS = []
 _RECENT_EXCEPTIONS = []
 _EXC_SEQ = 0
 _EXC_LINE_RE = re.compile(
@@ -3506,8 +3507,19 @@ def _is_darwin_background_mode_enabled():
     return val in ("1", "true", "order_out", "background")
 
 
+def _coerce_darwin_background_activation_policy(policy):
+    """Force Accessory (1) instead of Regular (0) while macOS order_out mode is active."""
+    try:
+        eff_policy = int(policy)
+    except Exception:
+        eff_policy = 1
+    if _is_darwin_background_mode_enabled() and eff_policy not in (1, 2):
+        return 1
+    return eff_policy
+
+
 def _apply_darwin_background_cocoa_state():
-    """Re-enforce NSApplicationActivationPolicyAccessory, deactivate, and window orderOut."""
+    """Re-enforce NSApplicationActivationPolicyAccessory, deactivate, hide, and window orderOut."""
     if not _is_darwin_background_mode_enabled():
         return False
     with _GUARD_LOCK:
@@ -3536,6 +3548,15 @@ def _apply_darwin_background_cocoa_state():
             return False
         state["fn_set_long"](app, state["s_policy"], 1)
         state["fn_void"](app, state["s_deact"])
+        s_hide = state.get("s_hide")
+        s_responds = state.get("s_responds")
+        fn_bool_ptr = state.get("fn_bool_ptr")
+        if s_hide and s_responds and fn_bool_ptr is not None:
+            try:
+                if bool(fn_bool_ptr(app, s_responds, s_hide)):
+                    state["fn_void_ptr"](app, s_hide, None)
+            except Exception:
+                pass
         wins = state["fn_ptr"](app, state["s_wins"])
         if wins:
             count = int(state["fn_ulong"](wins, state["s_count"]) or 0)
@@ -3669,6 +3690,64 @@ def _install_darwin_background_cocoa_guard(
                 for run_sel in (b"activateWithOptions:", b"unhide"):
                     _set_imp(nsrunapp_cls, run_sel, noop_imp)
 
+        policy_swizzle_refs = []
+        policy_restore_fn = None
+        try:
+            policy_method = class_get_inst_m(nsapp_cls, sel_reg(b"setActivationPolicy:"))
+            orig_policy_imp = method_get_imp(policy_method) if policy_method else None
+            if policy_method and orig_policy_imp:
+                policy_imp_type = ctypes.CFUNCTYPE(
+                    ctypes.c_bool,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_long,
+                )
+                orig_policy_fn = policy_imp_type(orig_policy_imp)
+
+                def _guarded_set_activation_policy(self_ptr, cmd_sel, policy):
+                    eff_policy = _coerce_darwin_background_activation_policy(policy)
+                    try:
+                        return bool(orig_policy_fn(self_ptr, cmd_sel, eff_policy))
+                    except Exception:
+                        return False
+
+                policy_cb = policy_imp_type(_guarded_set_activation_policy)
+                policy_cb_ptr = ctypes.cast(policy_cb, ctypes.c_void_p).value
+                if policy_cb_ptr:
+                    restored = [False]
+
+                    def _restore_activation_policy_imp():
+                        with _GUARD_LOCK:
+                            if restored[0]:
+                                return False
+                            restored[0] = True
+                        try:
+                            method_set_imp(policy_method, orig_policy_imp)
+                            return True
+                        except Exception:
+                            return False
+
+                    refs = [
+                        policy_imp_type,
+                        orig_policy_fn,
+                        _guarded_set_activation_policy,
+                        policy_cb,
+                        _restore_activation_policy_imp,
+                    ]
+                    with _GUARD_LOCK:
+                        _BG_COCOA_RETAINED_REFS.extend(refs)
+                    policy_swizzle_refs.extend(refs)
+                    method_set_imp(policy_method, policy_cb_ptr)
+                    policy_restore_fn = _restore_activation_policy_imp
+                    try:
+                        import atexit
+
+                        atexit.register(_restore_activation_policy_imp)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
         new_state = {
             "nsapp_cls": nsapp_cls,
             "nsthread_cls": nsthread_cls,
@@ -3676,12 +3755,15 @@ def _install_darwin_background_cocoa_guard(
             "s_is_main_thread": sel_reg(b"isMainThread"),
             "s_policy": sel_reg(b"setActivationPolicy:"),
             "s_deact": sel_reg(b"deactivate"),
+            "s_responds": sel_reg(b"respondsToSelector:"),
+            "s_hide": sel_reg(b"hide:"),
             "s_wins": sel_reg(b"windows"),
             "s_count": sel_reg(b"count"),
             "s_obj": sel_reg(b"objectAtIndex:"),
             "s_order_out": sel_reg(b"orderOut:"),
             "fn_ptr": _bind(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
             "fn_bool": _bind(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p),
+            "fn_bool_ptr": _bind(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
             "fn_void": _bind(None, ctypes.c_void_p, ctypes.c_void_p),
             "fn_set_long": _bind(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long),
             "fn_void_ptr": _bind(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
@@ -3690,6 +3772,8 @@ def _install_darwin_background_cocoa_guard(
             "pthread_main_np": pthread_main_np,
             "pool_push": pool_push,
             "pool_pop": pool_pop,
+            "policy_swizzle_refs": policy_swizzle_refs,
+            "policy_restore_fn": policy_restore_fn,
         }
         success = True
         return True

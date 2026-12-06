@@ -10,10 +10,8 @@
 
 use crate::domain::DomainError;
 use crate::router::ServerContext;
-use eve_db::{StructureDefenseSettings, UpwellStructureRecord, WorldStateSnapshot};
-use eve_sde::classification::{
-    cat_ids, classify_slot_flag, is_npc_corp_id_range, is_player_corp_id_range,
-};
+use eve_db::{UpwellStructureRecord, WorldStateSnapshot};
+use eve_sde::classification::{cat_ids, classify_slot_flag, is_npc_corp_id_range};
 use eve_sde::SdeRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -91,22 +89,11 @@ const GROUP_METENOX_MOON_DRILL: u32 = 4_744;
 const UPWELL_DOCKABLE_GROUP_IDS: [u32; 3] = [1_404, 1_406, 1_657];
 
 // ---- ACL role constants ----
-pub const ACL_ROLE_NONE: i64 = -1;
-pub const ACL_ROLE_MEMBER: i64 = 0;
-pub const ACL_ROLE_MANAGER: i64 = 1;
-pub const ACL_ROLE_ADMIN: i64 = 2;
-pub const ACL_ROLE_EXCLUDED: i64 = 3;
-pub const ACL_ROLE_BLOCKED: i64 = ACL_ROLE_EXCLUDED;
-
-#[inline]
-pub fn is_acl_role_excluded(role: i64) -> bool {
-    role == ACL_ROLE_EXCLUDED || role < 0
-}
-
-#[inline]
-pub fn is_acl_role_allowed(role: i64) -> bool {
-    matches!(role, ACL_ROLE_MEMBER | ACL_ROLE_MANAGER | ACL_ROLE_ADMIN)
-}
+pub use crate::router::binding::binding_helpers::{
+    is_acl_role_allowed, is_acl_role_excluded, AccessGroupRecord, StructureAccessProfile,
+    ACL_ROLE_ADMIN, ACL_ROLE_BLOCKED, ACL_ROLE_EXCLUDED, ACL_ROLE_MANAGER, ACL_ROLE_MEMBER,
+    ACL_ROLE_NONE,
+};
 
 // ---- V24 `structures/settings.pyj` & `ownergroups/ownergroupConst.pyj` IDs ----
 pub const NO_GROUP_ID: i64 = 0;
@@ -200,66 +187,6 @@ pub struct StructureLifecycleState {
     pub armor_reinforce_secs_applied: Option<u64>,
     #[serde(default)]
     pub anchoring_duration_secs: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AccessGroupRecord {
-    pub group_id: i64,
-    pub creator_id: i64,
-    pub owner_corp_id: i64,
-    pub name: String,
-    pub description: String,
-    pub members: HashMap<i64, i64>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StructureAccessProfile {
-    pub profile_id: i64,
-    pub owner_corp_id: i64,
-    pub name: String,
-    pub description: String,
-    pub access_group_ids: HashSet<i64>,
-    pub blocked_characters: HashSet<i64>,
-    pub allowed_characters: HashSet<i64>,
-    pub blocked_corporations: HashSet<i64>,
-    pub allowed_corporations: HashSet<i64>,
-    pub blocked_alliances: HashSet<i64>,
-    pub allowed_alliances: HashSet<i64>,
-    pub corp_only: bool,
-    pub service_settings: HashMap<i64, i64>,
-    pub general_settings: HashMap<i64, bool>,
-    #[serde(default)]
-    pub defense_group_ids: HashSet<i64>,
-    #[serde(default)]
-    pub defense_allowed_characters: HashSet<i64>,
-    #[serde(default)]
-    pub defense_blocked_characters: HashSet<i64>,
-    #[serde(default)]
-    pub defense_settings: Option<StructureDefenseSettings>,
-    #[serde(default)]
-    pub is_default: bool,
-    #[serde(default)]
-    pub service_acl_rules: HashMap<i64, Vec<(i64, i64)>>,
-    #[serde(default)]
-    pub service_acl_groups: HashMap<i64, HashSet<i64>>,
-    #[serde(default)]
-    pub has_defense_config: bool,
-    #[serde(default = "default_true")]
-    pub auto_defense_enabled: bool,
-    #[serde(default = "default_true")]
-    pub auto_target_attackers: bool,
-    #[serde(default = "default_true")]
-    pub auto_target_war_targets: bool,
-    #[serde(default)]
-    pub defense_standing_threshold: f64,
-    #[serde(default = "default_true")]
-    pub target_blocked_acl: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -816,14 +743,13 @@ pub fn effective_profile_for_structure<'a>(
     structure_id: i64,
     now_unix_opt: Option<u64>,
 ) -> Option<&'a StructureAccessProfile> {
-    now_unix_opt
-        .and_then(|now| {
-            ext.pending_profile_applications
-                .get(&structure_id)
-                .filter(|&&(_, apply_at)| now >= apply_at)
-                .and_then(|&(pid, _)| ext.profiles_by_id.get(&pid))
-        })
-        .or_else(|| ext.access_profiles.get(&structure_id))
+    crate::router::binding::binding_helpers::effective_profile_for_structure_maps(
+        &ext.access_profiles,
+        &ext.profiles_by_id,
+        &ext.pending_profile_applications,
+        structure_id,
+        now_unix_opt,
+    )
 }
 
 pub fn evaluate_character_structure_access(
@@ -849,88 +775,17 @@ pub fn evaluate_character_structure_access_in_snap_at(
     char_id: i64,
     now_unix_opt: Option<u64>,
 ) -> bool {
-    if snap
-        .structure_docking_acl_denied
-        .get(&structure_id)
-        .is_some_and(|s| s.contains(&char_id))
-    {
-        return false;
-    }
-    let (char_corp, char_ally) = snap
-        .characters
-        .get(&char_id)
-        .map(|c| (c.corporation_id, c.alliance_id.unwrap_or(0)))
-        .unwrap_or((0, 0));
-    let owner_corp = snap
-        .structures
-        .get(&structure_id)
-        .map(|s| s.owner_corp_id)
-        .unwrap_or(0);
     let ext = load_ext_state(snap);
-    let effective_prof = effective_profile_for_structure(&ext, structure_id, now_unix_opt);
-    if let Some(prof) = effective_prof {
-        if prof.blocked_characters.contains(&char_id)
-            || prof.blocked_corporations.contains(&char_corp)
-            || (char_ally > 0 && prof.blocked_alliances.contains(&char_ally))
-        {
-            return false;
-        }
-        for &gid in &prof.access_group_ids {
-            if let Some(grp) = ext.owner_groups.get(&gid) {
-                if grp.members.get(&char_id).copied().is_some_and(is_acl_role_excluded)
-                    || grp
-                        .members
-                        .get(&char_corp)
-                        .copied()
-                        .is_some_and(is_acl_role_excluded)
-                    || (char_ally > 0
-                        && grp
-                            .members
-                            .get(&char_ally)
-                            .copied()
-                            .is_some_and(is_acl_role_excluded))
-                {
-                    return false;
-                }
-            }
-        }
-        if prof.corp_only && owner_corp != 0 && char_corp != owner_corp {
-            return false;
-        }
-        let has_group_allows = prof.access_group_ids.iter().any(|gid| {
-            ext.owner_groups
-                .get(gid)
-                .is_some_and(|g| g.members.values().copied().any(is_acl_role_allowed))
-        });
-        let in_group = prof.access_group_ids.iter().any(|gid| {
-            ext.owner_groups.get(gid).is_some_and(|g| {
-                g.members.get(&char_id).copied().is_some_and(is_acl_role_allowed)
-                    || g.members.get(&char_corp).copied().is_some_and(is_acl_role_allowed)
-                    || (char_ally > 0
-                        && g.members.get(&char_ally).copied().is_some_and(is_acl_role_allowed))
-            })
-        });
-        let has_allow = !prof.allowed_characters.is_empty()
-            || !prof.allowed_corporations.is_empty()
-            || !prof.allowed_alliances.is_empty()
-            || has_group_allows;
-        if has_allow
-            && char_corp != owner_corp
-            && !prof.allowed_characters.contains(&char_id)
-            && !prof.allowed_corporations.contains(&char_corp)
-            && (char_ally <= 0 || !prof.allowed_alliances.contains(&char_ally))
-            && !in_group
-        {
-            return false;
-        }
-        return true;
-    }
-    let is_player_corp = is_player_corp_id_range(owner_corp)
-        || snap
-            .corporations
-            .get(&owner_corp)
-            .is_some_and(|c| c.ceo_id != 0 || !c.members.is_empty());
-    !is_player_corp || owner_corp == char_corp
+    crate::router::binding::binding_helpers::evaluate_character_structure_access_with_maps(
+        snap,
+        &ext.access_profiles,
+        &ext.profiles_by_id,
+        &ext.owner_groups,
+        &ext.pending_profile_applications,
+        structure_id,
+        char_id,
+        now_unix_opt,
+    )
 }
 
 /// Evaluates `(char_id, char_corp, char_ally)` against a single `rules: &[(group_id, value_bps)]` slice.

@@ -975,9 +975,7 @@ async fn push_fit_projection_pushes_to_in_space_actor_and_bumps_rev_when_docked(
 
 #[tokio::test]
 async fn differential_in_space_fit_mutations_match_fresh_combat_state_and_projection() {
-    use crate::services::inventory_fitting::fitting_scanners_superweapons::{
-        purge_expired_ship_dbuffs_all, ActiveDbuffEntry,
-    };
+    use crate::router::service_runtime_state::ActiveDbuffEntry;
 
     let ctx = test_ctx();
     let char_id = 90_000_001_i64;
@@ -1118,7 +1116,14 @@ async fn differential_in_space_fit_mutations_match_fresh_combat_state_and_projec
             }
         }
     });
-    purge_expired_ship_dbuffs_all(&ctx, now_unix + 1);
+    let expired_ships = ctx
+        .scanners_superweapons
+        .retain_ship_dbuffs(now_unix + 1, |_| true);
+    crate::router::binding::binding_helpers::sync_ship_dbuffs_and_destiny_sync(
+        &ctx,
+        &expired_ships,
+        now_unix + 1,
+    );
     let actor_cs_3 = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
     let (_, ball_3) = sys_h.get_ball_snapshot(ship_id).await.unwrap().unwrap();
     assert_actor_matches_fresh(&ctx, &actor_cs_3, &ball_3);
@@ -1998,7 +2003,9 @@ async fn early_loading_transitions_before_prepare_survive_publish_and_abort_flus
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observatory_decloak_hook_records_cloak_cooldown_and_emits_on_godma_ship_effect_off_lock() {
-    use crate::services::mobile_deployables::{write_deployable_state_snap, MobileDeployableRecord, GROUP_MOBILE_OBSERVATORY, TYPE_MOBILE_OBSERVATORY};
+    use crate::system_actor::deployables_actor_ops::GROUP_MOBILE_OBSERVATORY;
+    use eve_db::MobileDeployableRecord;
+    const TYPE_MOBILE_OBSERVATORY: u32 = 58904;
     let ctx = test_ctx();
     ctx.wire_module_deactivation_hook();
     let (sys_id, char_id, ship_id, cloak_id, obs_id, now) = (30_000_142_u32, 90_000_001_i64, 100_996_001_i64, 100_996_002_i64, 100_996_003_i64, ctx.now_unix_secs());
@@ -2009,12 +2016,10 @@ async fn observatory_decloak_hook_records_cloak_cooldown_and_emits_on_godma_ship
         snap.items.insert(cloak_id, singleton_item(cloak_id, cloak_tid, char_id, ship_id, InventoryFlag::HiSlot0));
         snap.items.insert(obs_id, singleton_item(obs_id, TYPE_MOBILE_OBSERVATORY, char_id, sys_id as i64, InventoryFlag::Hangar));
         snap.module_active_states.insert(cloak_id);
-        write_deployable_state_snap(snap, |st| {
-            st.deployables.insert(obs_id, MobileDeployableRecord {
-                item_id: obs_id, type_id: TYPE_MOBILE_OBSERVATORY, group_id: GROUP_MOBILE_OBSERVATORY, owner_id: char_id, solar_system_id: sys_id,
-                anchor_start_unix: now.saturating_sub(1_000), anchor_duration_secs: 60, anchor_completed: true, is_unanchored: false,
-                expires_at_unix: now + 3_600, last_interaction_unix: now, reinforced_until_unix: None, last_ping_unix: None, position: [0.0; 3], deployed_fleet_id: None,
-            });
+        snap.deployable_state.deployables.insert(obs_id, MobileDeployableRecord {
+            item_id: obs_id, type_id: TYPE_MOBILE_OBSERVATORY, group_id: GROUP_MOBILE_OBSERVATORY, owner_id: char_id, solar_system_id: sys_id,
+            anchor_start_unix: now.saturating_sub(1_000), anchor_duration_secs: 60, anchor_completed: true, is_unanchored: false,
+            expires_at_unix: now + 3_600, last_interaction_unix: now, reinforced_until_unix: None, last_ping_unix: None, position: [0.0; 3], deployed_fleet_id: None,
         });
     });
     let handle = ctx.systems.get_or_spawn(sys_id);
@@ -2739,17 +2744,10 @@ fn scoped_server_context_preserves_weak_db_lifetimes_and_identity_ptr() {
         "scoped WorldRepository handle uses its own Arc wrapper"
     );
     assert_eq!(scoped.db.identity_ptr(), ctx.db.identity_ptr());
-    assert_eq!(
-        crate::services::pve_exploration::db_pve_key(&scoped.db),
-        crate::services::pve_exploration::db_pve_key(&ctx.db)
-    );
 
+    // World-sim `PveExplorationRegistry` weak-DB coverage lives in
+    // `pve_exploration_tests::scoped_server_context_preserves_pve_exploration_weak_db_key`.
     let weak_ctx_from_scoped = scoped.downgrade();
-    let weak_pve_db = crate::services::pve_exploration::with_pve_exploration_reg_db(
-        &scoped.db,
-        scoped.now_unix(),
-        |reg| reg.db_weak.clone(),
-    );
     drop(scoped);
 
     let upgraded_ctx = weak_ctx_from_scoped
@@ -2760,22 +2758,12 @@ fn scoped_server_context_preserves_weak_db_lifetimes_and_identity_ptr() {
         "upgraded ServerContextWeak must return unscoped handle without retaining RPC DispatchScope"
     );
     assert_eq!(upgraded_ctx.db.identity_ptr(), ctx.db.identity_ptr());
-    let upgraded_pve_db = weak_pve_db
-        .upgrade()
-        .expect("PveExplorationRegistry::db_weak taken from scoped WorldRepository must survive while root ctx lives");
-    assert!(upgraded_pve_db.dispatch_scope().is_none());
-    assert_eq!(upgraded_pve_db.identity_ptr(), ctx.db.identity_ptr());
     drop(upgraded_ctx);
-    drop(upgraded_pve_db);
     drop(ctx);
 
     assert!(
         weak_ctx_from_scoped.upgrade().is_none(),
         "ServerContextWeak must expire once root ServerContext and shared repos drop"
-    );
-    assert!(
-        weak_pve_db.upgrade().is_none(),
-        "WeakWorldRepository must expire once root WorldRepository drops"
     );
 }
 

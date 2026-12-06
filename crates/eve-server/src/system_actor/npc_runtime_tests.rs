@@ -849,7 +849,8 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
 
     let db = Arc::new(WorldRepository::new_empty());
     db.provision_gm_account("t6_r5_pilot", "pw", char_id, "T6R5Pilot");
-    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db))
+        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix)));
     let now_ft = ctx.now_blueos_filetime_ticks();
 
@@ -896,27 +897,65 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
         .await
         .expect("wake SYS_A");
 
-    // R5(a): death_pipeline::on_ball_destroyed_sync removes NPC + weapon runtime on Live actor and marks DB recently_destroyed_item_ids.
+    // R5(a): step_manual lethal turret shot routes destroyed_balls through death_pipeline::on_ball_destroyed_sync on Live actor.
+    // Suspend ServerContext's npc_death_hook for R5(a) (restored immediately before R5(b)) so
+    // handle_npc_destroyed_in_space_with_ctx does not pre-remove ent_a into destroyed_npc_cache
+    // before system_step_hook invokes death_pipeline::on_ball_destroyed_sync's ExtendedNpcEntity cleanup branch.
     let npc_a = 960_001_i64;
+    handle
+        .spawn_ball_with_meta(
+            make_test_ball(ship_id, ship_tid, DVec3::ZERO),
+            CombatState::default(),
+            SlimItemMeta {
+                owner_id: char_id,
+                char_id: Some(char_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn attacker ship ball");
     let ent_a = make_test_npc_entity(npc_a, 500_001, SYS_A, "Pirate");
     insert_extended_npc(&ctx, SYS_A, ent_a);
     store_extended_npc_weapon_runtime(&ctx, SYS_A, npc_a, make_test_weapon_runtime(500_001, 1.5));
     handle
         .spawn_ball_with_meta(
             make_test_ball(npc_a, 500_001, DVec3::new(2_000.0, 0.0, 0.0)),
-            CombatState::default(),
+            CombatState {
+                structure_hp: 100.0,
+                max_structure_hp: 100.0,
+                ..CombatState::default()
+            },
             SlimItemMeta::default(),
         )
         .await
         .expect("spawn npc_a ball");
-    crate::combat::death_pipeline::on_ball_destroyed_sync(
-        &ctx,
-        SYS_A,
-        npc_a,
-        Some(char_id),
-        DVec3::ZERO,
-    )
-    .expect("R5(a) death_pipeline on Live actor succeeds");
+    handle
+        .add_module_cycle(ActiveModuleCycle {
+            ship_id,
+            module_id: 760_001,
+            module_type_id: 484,
+            owner_char_id: Some(char_id),
+            effect_name: "targetAttack".into(),
+            target_id: Some(npc_a),
+            repeat: 0,
+            duration_s: 1.0,
+            elapsed_s: 0.99,
+            damage_vector: DamageVector::new(50_000.0, 50_000.0, 50_000.0, 50_000.0),
+            ..Default::default()
+        })
+        .await
+        .expect("queue lethal turret cycle");
+    let saved_npc_death_hook = handle
+        .npc_death_hook
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let step_a_res = handle.step_manual(1.0).await;
+    *handle
+        .npc_death_hook
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = saved_npc_death_hook;
+    let _ = step_a_res.expect("step lethal cycle");
     assert!(!handle.view().npc_runtime.npc_entities.contains_key(&npc_a));
     assert!(!handle
         .view()
@@ -927,18 +966,32 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
         s.combat_crimewatch_state.is_recently_destroyed_item_id(npc_a)
     }));
 
-    // R5(b): combat_npc_encounters::handle_npc_destroyed_in_space_with_ctx credits DB bounty + caches destroyed NPC on Live actor.
+    // R5(b): apply_damage_with_attacker invokes npc_death_hook (handle_npc_destroyed_in_space_with_ctx),
+    // crediting DB bounty + caching destroyed NPC on Live actor.
     let npc_b = 960_002_i64;
     let mut ent_b = make_test_npc_entity(npc_b, 500_001, SYS_A, "Pirate");
     ent_b.bounty_isk = 55_000.0;
     insert_extended_npc(&ctx, SYS_A, ent_b);
-    crate::services::combat_npc_encounters::handle_npc_destroyed_in_space_with_ctx(
-        &ctx,
-        SYS_A,
-        npc_b,
-        Some(char_id),
-    )
-    .await;
+    handle
+        .spawn_ball_with_meta(
+            make_test_ball(npc_b, 500_001, DVec3::new(2_500.0, 0.0, 0.0)),
+            CombatState {
+                structure_hp: 100.0,
+                max_structure_hp: 100.0,
+                ..CombatState::default()
+            },
+            SlimItemMeta::default(),
+        )
+        .await
+        .expect("spawn npc_b ball");
+    let _ = handle
+        .apply_damage_with_attacker(
+            npc_b,
+            DamageVector::new(1_000.0, 0.0, 0.0, 0.0),
+            Some(char_id),
+        )
+        .await
+        .expect("apply lethal damage to npc_b");
     assert!(!handle.view().npc_runtime.npc_entities.contains_key(&npc_b));
     assert!(handle.view().npc_runtime.destroyed_npc_cache.contains_key(&npc_b));
     ctx.db.with_snapshot(|s| {
@@ -953,13 +1006,23 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
         );
     });
 
-    // R5(c): combat_weapons_spool::handle_ship_or_npc_destruction credits DB bounty + clears destroyed_npc_cache on Live actor.
+    // R5(c): step_manual entropic spool destruction triggers handle_ship_or_npc_destruction,
+    // creating killmail, crediting DB bounty + clearing destroyed_npc_cache on Live actor.
     let npc_c = 960_003_i64;
+    let spool_mod_id = 760_003_i64;
+    let spool_charge_id = 760_004_i64;
+    const LIGHT_ENTROPIC_DISINTEGRATOR_I: u32 = 47_272;
+    const BARYON_EXOTIC_PLASMA_S: u32 = 47_924;
     let npc_c_ball = make_test_ball(npc_c, 500_001, DVec3::new(3_000.0, 0.0, 0.0));
     handle
         .spawn_ball_with_meta(
             npc_c_ball.clone(),
-            CombatState::default(),
+            CombatState {
+                structure_hp: 100.0,
+                max_structure_hp: 100.0,
+                signature_radius: 500.0,
+                ..CombatState::default()
+            },
             SlimItemMeta::default(),
         )
         .await
@@ -970,33 +1033,91 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
             part.destroyed_npc_cache.insert(npc_c, cached);
         });
     assert!(handle.view().npc_runtime.destroyed_npc_cache.contains_key(&npc_c));
-    let spool_res = crate::services::combat_weapons_spool::handle_ship_or_npc_destruction(
-        &ctx,
-        &handle,
-        char_id,
-        ship_id,
-        ship_tid,
-        47_240,
-        npc_c,
-        &npc_c_ball,
-        None,
-        SYS_A,
-        500.0,
-        ctx.now_unix(),
-    )
-    .await;
-    assert!(spool_res.kill_id > 0);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            spool_mod_id,
+            InventoryItemRecord {
+                item_id: spool_mod_id,
+                type_id: LIGHT_ENTROPIC_DISINTEGRATOR_I,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            spool_charge_id,
+            InventoryItemRecord {
+                item_id: spool_charge_id,
+                type_id: BARYON_EXOTIC_PLASMA_S,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 5,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_active_states.insert(spool_mod_id);
+    });
+    handle
+        .add_target_lock(
+            ship_id,
+            eve_destiny::TargetLock {
+                target_id: npc_c,
+                lock_time_ms: 0.0,
+                remaining_lock_ms: 0.0,
+                locked: true,
+                max_range_m: Some(50_000.0),
+            },
+        )
+        .await
+        .expect("lock npc_c");
+    handle
+        .upsert_entropic_spool_activation_sync(
+            crate::system_actor::weapon_effects::EntropicSpoolState {
+                target_id: npc_c,
+                solar_system_id: SYS_A,
+                attacker_char_id: char_id,
+                attacker_ship_id: ship_id,
+                module_id: spool_mod_id,
+                module_type_id: LIGHT_ENTROPIC_DISINTEGRATOR_I,
+                charge_item_id: Some(spool_charge_id),
+                base_damage: DamageVector::new(0.0, 5_000.0, 0.0, 5_000.0),
+                cap_need: 0.0,
+                duration_s: 1.0,
+                cycles: 0,
+                elapsed_in_cycle: 0.99,
+                per_cycle_bonus: 0.07,
+                max_bonus: 2.125,
+                current_multiplier: 1.0,
+            },
+            false,
+        )
+        .expect("upsert entropic spool targeting npc_c");
+    let kms_before = ctx.db.with_snapshot(|s| s.killmails.len());
+    let _ = handle.step_manual(1.0).await.expect("step entropic spool");
     assert!(ctx.db.with_snapshot(|s| {
-        s.combat_crimewatch_state.bounty_credited_balls.contains(&npc_c)
+        s.killmails.len() > kms_before
+            && s.combat_crimewatch_state.bounty_credited_balls.contains(&npc_c)
     }));
     assert!(!handle.view().npc_runtime.destroyed_npc_cache.contains_key(&npc_c));
 
-    // R5(e): Seasonal reconcile on Live actor rebuilds cleared seasonal NPC entries without deadlock.
-    let initial_sites =
-        crate::services::pve_special_sites_seasonal::ensure_seasonal_event_sites_for_system(
-            &ctx, SYS_A,
-        )
-        .await;
+    // R5(e): Seasonal reconcile on Live actor via content maintenance rebuilds cleared seasonal NPC entries without deadlock.
+    ctx.systems
+        .run_content_maintenance_for_handle(SYS_A, &handle, ctx.now_unix())
+        .expect("seasonal tick content maintenance");
+    let initial_sites = ctx.db.with_snapshot(|s| {
+        s.pve_special_sites
+            .seasonal_event_sites
+            .get(&SYS_A)
+            .cloned()
+            .unwrap_or_default()
+    });
     assert_eq!(initial_sites.len(), 1);
     let boss_id = initial_sites[0].boss_npc_ball_id;
     assert!(handle.view().npc_runtime.npc_entities.contains_key(&boss_id));
@@ -1004,11 +1125,16 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
     retain_extended_npcs_in_system(&ctx, SYS_A, |_, _| false);
     assert!(!handle.view().npc_runtime.npc_entities.contains_key(&boss_id));
 
-    let reconciled_sites =
-        crate::services::pve_special_sites_seasonal::ensure_seasonal_event_sites_for_system(
-            &ctx, SYS_A,
-        )
-        .await;
+    ctx.systems
+        .run_content_maintenance_for_handle(SYS_A, &handle, ctx.now_unix())
+        .expect("seasonal reconcile content maintenance");
+    let reconciled_sites = ctx.db.with_snapshot(|s| {
+        s.pve_special_sites
+            .seasonal_event_sites
+            .get(&SYS_A)
+            .cloned()
+            .unwrap_or_default()
+    });
     assert_eq!(reconciled_sites.len(), 1);
     assert!(
         handle.view().npc_runtime.npc_entities.contains_key(&boss_id),
@@ -1019,18 +1145,17 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(
         base_unix + 10 * 86_400,
     )));
-    let after_expire =
-        crate::services::pve_special_sites_seasonal::ensure_seasonal_event_sites_for_system(
-            &ctx, SYS_A,
-        )
-        .await;
-    assert!(after_expire.is_empty());
-    assert!(ctx.db.with_snapshot(|s| {
+    ctx.systems
+        .run_content_maintenance_for_handle(SYS_A, &handle, ctx.now_unix())
+        .expect("seasonal expire content maintenance");
+    let after_expire = ctx.db.with_snapshot(|s| {
         s.pve_special_sites
             .seasonal_event_sites
             .get(&SYS_A)
-            .is_none_or(Vec::is_empty)
-    }));
+            .cloned()
+            .unwrap_or_default()
+    });
+    assert!(after_expire.is_empty());
     assert!(
         !handle.view().npc_runtime.npc_entities.contains_key(&boss_id),
         "R5(d) seasonal expire on Live actor must remove expired boss NPC"

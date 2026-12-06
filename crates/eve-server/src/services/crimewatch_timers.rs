@@ -235,54 +235,23 @@ pub fn check_crimewatch_action_restriction(
     action: &str,
     now_unix: u64,
 ) -> Result<(), BridgeRpcError> {
-    let sys_sec = ctx
-        .sde
-        .solar_systems
-        .get(&solar_system_id)
-        .map(|s| s.security_status)
-        .unwrap_or(0.0);
-    let is_capsule = ctx
-        .db
-        .with_snapshot(|snap| snap.items.get(&ship_id).map(|i| i.type_id == 670).unwrap_or(false));
-    let st = ctx.crimewatch.state_of(char_id).unwrap_or_default();
-    let has_pending_concord = st.pending_concord_arrival.is_some();
-    let has_weapon_timer = st.is_weapon_timer_active(now_unix);
-    let has_pvp_timer = st.is_pvp_active(now_unix);
-    let has_criminal_timer = st.is_criminal(now_unix);
+    use crate::router::binding::binding_helpers::{
+        classify_crimewatch_action_restriction, CrimewatchActionRestriction,
+    };
 
-    if matches!(action, "wormhole_jump" | "wh_jump")
-        && !is_capsule
-        && (has_pending_concord || (has_criminal_timer && sys_sec >= 0.45))
-    {
-        return Err(BridgeRpcError {
+    match classify_crimewatch_action_restriction(ctx, char_id, ship_id, solar_system_id, action, now_unix) {
+        None => Ok(()),
+        Some(CrimewatchActionRestriction::WormholeCriminalOrConcord) => Err(BridgeRpcError {
             code: "CantEnterWormholeGlobalCriminalFlag".into(),
             message: "Mysterious technology prevents a criminal with a pending CONCORD response from entering this wormhole".into(),
             client_error: None,
-        });
-    }
-
-    if has_criminal_timer && sys_sec >= 0.45 {
-        if action == "warp" && !is_capsule {
-            return Err(BridgeRpcError {
-                code: "CantWarpAwayGlobalCriminalFlag".into(),
-                message: "Ships with an active criminal timer in high-security space cannot warp".into(),
-                client_error: None,
-            });
-        }
-        if matches!(
-            action,
-            "eject"
-                | "stargate_jump"
-                | "dock"
-                | "store_ship"
-                | "switch_ship"
-                | "wormhole_jump"
-                | "wh_jump"
-                | "jump_drive"
-                | "jump_bridge"
-                | "jump_portal"
-        ) && !is_capsule
-        {
+        }),
+        Some(CrimewatchActionRestriction::HighsecCriminalWarp) => Err(BridgeRpcError {
+            code: "CantWarpAwayGlobalCriminalFlag".into(),
+            message: "Ships with an active criminal timer in high-security space cannot warp".into(),
+            client_error: None,
+        }),
+        Some(CrimewatchActionRestriction::HighsecCriminalAction) => {
             const ERR_EJECT_CRIM: &str = "CannotEjectInvolvedInCrime";
             let mut code = match action {
                 "stargate_jump" => "CantJumpGlobalCriminalFlag",
@@ -295,68 +264,35 @@ pub fn check_crimewatch_action_restriction(
             if action == "eject" {
                 code = ERR_EJECT_CRIM;
             }
-            return Err(BridgeRpcError {
+            Err(BridgeRpcError {
                 code: code.into(),
                 message: format!(
                     "Action '{action}' is blocked by an active high-security criminal timer / CONCORD response"
                 ),
                 client_error: None,
-            });
+            })
         }
-    }
-
-    if has_weapon_timer {
-        // Cosmic wormhole jumping IS allowed under a weapons/PvP timer (unless criminal in high-sec above)
-        if matches!(action, "wormhole_jump" | "wh_jump") {
-            return Ok(());
-        }
-        if matches!(
-            action,
-            "stargate_jump"
-                | "jump_drive"
-                | "jump_bridge"
-                | "jump_portal"
-                | "dock"
-                | "acceleration_gate"
-                | "eject"
-                | "store_ship"
-                | "refit"
-                | "refit_in_space"
-                | "switch_ship"
-                | "tether"
-                | "filament"
-                | "activate_filament"
-        ) {
-            return Err(match action {
-                "eject" => BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CannotEjectActiveWeaponsTimer),
-                "store_ship" | "switch_ship" => BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CannotStoreShipActiveWeaponsTimer),
-                "refit" | "refit_in_space" => BridgeRpcError::user_error("CannotRefitInSpaceWithActiveWeaponsTimer"),
-                "dock" => BridgeRpcError::weapons_timer_active(char_id, action, "weapons", false, "Cannot dock while weapons timer is active"),
-                "stargate_jump" | "jump_drive" | "jump_bridge" | "jump_portal" | "acceleration_gate" => {
-                    BridgeRpcError::cannot_jump_with_weapons_timer(char_id, action, "weapons", "Cannot jump while weapons timer is active")
-                }
-                _ => BridgeRpcError::cannot_jump_with_weapons_timer(char_id, action, "weapons", "Weapons timer active"),
-            });
-        }
-    }
-
-    if has_pvp_timer && matches!(action, "activate_filament" | "filament") {
-        return Err(BridgeRpcError {
+        Some(CrimewatchActionRestriction::WeaponsTimerBlocked) => Err(match action {
+            "eject" => BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CannotEjectActiveWeaponsTimer),
+            "store_ship" | "switch_ship" => BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CannotStoreShipActiveWeaponsTimer),
+            "refit" | "refit_in_space" => BridgeRpcError::user_error("CannotRefitInSpaceWithActiveWeaponsTimer"),
+            "dock" => BridgeRpcError::weapons_timer_active(char_id, action, "weapons", false, "Cannot dock while weapons timer is active"),
+            "stargate_jump" | "jump_drive" | "jump_bridge" | "jump_portal" | "acceleration_gate" => {
+                BridgeRpcError::cannot_jump_with_weapons_timer(char_id, action, "weapons", "Cannot jump while weapons timer is active")
+            }
+            _ => BridgeRpcError::cannot_jump_with_weapons_timer(char_id, action, "weapons", "Weapons timer active"),
+        }),
+        Some(CrimewatchActionRestriction::PvpTimerBlocksFilament) => Err(BridgeRpcError {
             code: "PvpTimerBlocksFilament".into(),
             message: "Cannot activate a filament while a 15-minute PvP Logoff Timer is active".into(),
             client_error: None,
-        });
-    }
-
-    if has_pvp_timer && action == "safe_logoff" {
-        return Err(BridgeRpcError {
+        }),
+        Some(CrimewatchActionRestriction::PvpTimerBlocksSafeLogoff) => Err(BridgeRpcError {
             code: "PvpLogoffRestricted".into(),
             message: "Safe logoff is prohibited while a 15-minute PvP Logoff Timer is active".into(),
             client_error: None,
-        });
+        }),
     }
-
-    Ok(())
 }
 
 

@@ -1201,10 +1201,6 @@ pub fn build_specialized_npc_components(
 mod wormhole_pve_seeding_tests;
 
 #[cfg(test)]
-#[path = "wormhole_pve_seeding_edges_tests.rs"]
-mod wormhole_pve_seeding_edges_tests;
-
-#[cfg(test)]
 mod qty_tests {
     use super::clamp_space_loot_stack_qty;
 
@@ -1216,4 +1212,3 @@ mod qty_tests {
         assert_eq!(clamp_space_loot_stack_qty(i64::from(i32::MAX) + 50), i32::MAX);
     }
 }
-

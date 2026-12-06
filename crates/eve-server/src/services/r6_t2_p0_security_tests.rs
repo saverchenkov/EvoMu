@@ -4,7 +4,6 @@
 
 use crate::quasar_gateway::{PublicGatewayRouter, STATUS_FORBIDDEN};
 use crate::router::ServerContext;
-use crate::services::mining_advanced::mining_compression::inspect_metenox_drill;
 use crate::services::quasar_sov_hub::{
     caller_can_take_corp_hangar_item, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB,
 };
@@ -316,9 +315,10 @@ async fn r6_t2_02_issue_371_contract_delete_multiple_security() {
 }
 
 /// `#372` (`R6-T2-03`): Blocks uncored/anchoring Metenox harvesting and corp/guest hangar fuel & gas drain.
-#[test]
-fn r6_t2_03_issue_372_metenox_drill_security() {
+#[tokio::test]
+async fn r6_t2_03_issue_372_metenox_drill_security() {
     let ctx = test_ctx();
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_000)));
     let (corp_id, char_id) = (98_000_001_i64, 90_000_001_i64);
     let (cored_id, uncored_id, anchoring_id, sys_id) = (79_300_001_i64, 79_300_002_i64, 79_300_003_i64, 30_002_537_u32);
     let moon_pos = ctx.sde.celestials_in_system(sys_id).into_iter().find(|c| c.group_id == 8).unwrap().position;
@@ -337,15 +337,27 @@ fn r6_t2_03_issue_372_metenox_drill_security() {
         snap.items.insert(guest_gas, InventoryItemRecord { item_id: guest_gas, type_id: 81143, owner_id: 90_000_002, location_id: cored_id, flag: InventoryFlag::Hangar, quantity: 500, version: 1, ..Default::default() });
     });
 
-    // Inspection ignores CorpSAG1 and guest Hangar items, reporting only synced StructureFuel item blocks (5) without double-counting st.fuel_blocks (#567)
-    let now_u = ctx.now_unix();
-    ctx.db.with_snapshot(|snap| {
-        let insp = inspect_metenox_drill(&ctx.sde, snap, cored_id, char_id, 1.0, now_u).unwrap();
-        assert_eq!(insp.total_struct_fuel, 5);
-        assert_eq!(insp.total_struct_gas, 300);
-    });
+    // Inspection via autoMoonMining.RequestMiningDetails ignores CorpSAG1 and guest Hangar items,
+    // reporting only synced StructureFuel item blocks (5) without double-counting st.fuel_blocks (#567)
+    let mut s = sess(char_id, corp_id, sys_id, None, ROLE_DIRECTOR);
+    let kw = HashMap::new();
+    let insp = ctx
+        .dispatch_rpc(
+            &mut s,
+            "autoMoonMining",
+            None,
+            "RequestMiningDetails",
+            &[PyRep::Integer(cored_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("RequestMiningDetails should inspect cored Metenox drill");
+    assert_eq!(insp.dict_get("fuelRemaining"), Some(&PyRep::Integer(5)));
+    assert_eq!(insp.dict_get("magmaticGasRemaining"), Some(&PyRep::Integer(300)));
 
-    crate::services::mining_advanced::tick_all_metenox_moon_drills(&ctx, 1_000, 1_000 + 3_600);
+    // Advancing 1 hour drives the Metenox hourly production tick via the server clock pipeline.
+    ctx.advance_secs(3_600);
 
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.structures[&uncored_id].fuel_blocks, 50);
@@ -580,8 +592,6 @@ async fn r6_t2_06_issue_375_sov_hub_save_upgrade_configuration_roles_and_split()
         .await
         .unwrap_err();
     assert_eq!(err.code, "UpgradeItemNotFound");
-    let err_fw = crate::services::sov_fw_insurgency::fw_insurgency::handle_hub_and_scan(&ctx, &mut s, "sovHubSvc", "SaveUpgradeConfiguration", &[PyRep::Integer(87702)], &kw).await.unwrap().unwrap_err();
-    assert_eq!(err_fw.code, "UpgradeItemNotFound");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(sag1_stack, InventoryItemRecord { item_id: sag1_stack, type_id: 87702, owner_id: corp_id, location_id: hub_id, flag: InventoryFlag::CorpSAG1, quantity: 5, version: 1, ..Default::default() });

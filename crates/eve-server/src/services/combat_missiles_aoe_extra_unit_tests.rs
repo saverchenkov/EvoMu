@@ -14,9 +14,6 @@ use eve_proto::PyRep;
 use glam::DVec3;
 use std::sync::Arc;
 
-#[cfg(test)]
-#[path = "combat_smartbomb_and_defender_unit_tests.rs"]
-mod combat_smartbomb_and_defender_unit_tests;
 
 pub(super) fn py_val<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
     match rep {

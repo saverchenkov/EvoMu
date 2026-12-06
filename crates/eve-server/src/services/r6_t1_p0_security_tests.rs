@@ -732,3 +732,309 @@ async fn r6_t1_07_and_08_hacking_lockout_difficulty_and_keeper_on_grid_checks() 
     let done = with_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&sys_id].iter().any(|s| s.instance_id == 720_700 && s.completed));
     assert!(done, "on-grid gate activation must mark special site completed");
 }
+
+#[tokio::test]
+async fn cold_system_world_sim_predicates_and_movement_do_not_wake_system() {
+    use crate::services::inventory_fitting::fitting_ship_forcefield::is_pos_forcefield_protected;
+    use crate::services::pve_abyssal_hazards::check_not_in_deadspace_pocket;
+    use crate::services::pve_ess_reserve_banks::check_ess_warp_destination_allowed;
+    use crate::services::space_nav_movement_guard::MovementIntent;
+    use eve_db::StarbaseDetailSettings;
+
+    let mut sde = (*shared_sde()).clone();
+    let tower_tid = if let Some(tid) = sde
+        .types
+        .values()
+        .find(|t| t.group_id == 365)
+        .map(|t| t.type_id)
+    {
+        tid
+    } else {
+        let mut t = sde.types.get(&587).expect("seed ship type").clone();
+        t.type_id = 992_365;
+        t.group_id = 365;
+        t.category_id = 23;
+        t.default_attributes.insert(680, 35_000.0);
+        sde.types.insert(992_365, t);
+        992_365
+    };
+    let ctx = ServerContext::with_sde_and_repository(
+        Arc::new(sde),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let char_id = 90_000_001_i64;
+    let ship_id = 200_000_001_i64;
+    let cold_sys_id = 30_000_142_u32;
+    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
+
+    let cold_null_sys = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| s.solar_system_id < 31_000_000 && s.security_status <= 0.0)
+        .map(|s| s.solar_system_id)
+        .expect("canonical SDE must contain a k-space nullsec system");
+    assert!(!ctx.systems.is_system_loaded(cold_null_sys));
+
+    let tower_id = 9_190_102_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(cold_sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = cold_sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+        snap.items.insert(
+            tower_id,
+            InventoryItemRecord {
+                item_id: tower_id,
+                type_id: tower_tid,
+                owner_id: char_id,
+                location_id: i64::from(cold_sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.starbase_settings
+            .insert(tower_id, StarbaseDetailSettings::default());
+    });
+
+    // 1. is_pos_forcefield_protected skips ball lookup when cold, then honors DB item_positions.
+    assert!(!is_pos_forcefield_protected(&ctx, cold_sys_id, ship_id, DVec3::ZERO).await);
+    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.insert(tower_id, [1_000.0, 0.0, 0.0]);
+    });
+    assert!(
+        is_pos_forcefield_protected(&ctx, cold_sys_id, ship_id, DVec3::new(2_000.0, 0.0, 0.0))
+            .await
+    );
+    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
+
+    // 2. check_not_in_deadspace_pocket and check_ess_warp_destination_allowed stay cold.
+    assert!(check_not_in_deadspace_pocket(&ctx, cold_sys_id, DVec3::ZERO)
+        .await
+        .is_ok());
+    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
+
+    assert!(check_ess_warp_destination_allowed(
+        &ctx,
+        cold_null_sys,
+        DVec3::ZERO,
+        DVec3::new(100_000.0, 0.0, 0.0),
+    )
+    .await
+    .is_ok());
+    assert!(!ctx.systems.is_system_loaded(cold_null_sys));
+
+    // 3. validate_ship_movement_with_warp_arrival preserves both requires_ball_in_space branches.
+    let warp_err = ctx
+        .validate_ship_movement_with_warp_arrival(
+            char_id,
+            ship_id,
+            MovementIntent::Warp {
+                sys_id: cold_sys_id,
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(warp_err.code, "ShipNotInSpace");
+    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
+
+    let filament_ok = ctx
+        .validate_ship_movement_with_warp_arrival(
+            char_id,
+            ship_id,
+            MovementIntent::AbyssalOrVoidFilament {
+                from_sys: cold_sys_id,
+                reject_when_cloaked: false,
+                reject_when_tethered: false,
+            },
+            false,
+        )
+        .await
+        .expect("filament validation without ball-in-space requirement succeeds on cold system");
+    assert!(filament_ok.ball.is_none());
+    assert!(filament_ok.combat_state.is_none());
+    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
+}
+
+/// `#375` (`R6-T2-06`): Enforces division take roles and splits stacked upgrades (>1 qty) in `fw_insurgency::handle_hub_and_scan`.
+#[tokio::test]
+async fn fw_insurgency_handle_hub_and_scan_roles_and_split() {
+    use crate::services::sov_fw_insurgency::fw_insurgency::handle_hub_and_scan;
+    use crate::services::sov_services::TYPE_SOVEREIGNTY_HUB;
+    use eve_db::corp_roles::{ROLE_DIRECTOR, ROLE_HANGAR_CAN_TAKE, ROLE_STATION_MANAGER};
+    use eve_db::{
+        AllianceRecord, CorpMemberRoleAssignment, CorporationRecord, PersistedSovHubData,
+    };
+    use std::collections::HashSet;
+
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    )
+    .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+    let (corp_id, ceo_id, char_id, aid, hub_id) =
+        (98_000_001_i64, 90_000_001_i64, 90_000_002_i64, 99_600_001_i64, 79_600_001_i64);
+    let sys_id = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| s.security_status < 0.0)
+        .expect("canonical SDE must contain a null-sec solar system")
+        .solar_system_id;
+    let kw = HashMap::new();
+    let (div2_upg, sag1_stack) = (88_600_001_i64, 88_600_002_i64);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            aid,
+            AllianceRecord {
+                alliance_id: aid,
+                name: "Ally".into(),
+                short_name: "ALY".into(),
+                executor_corp_id: corp_id,
+                member_corp_ids: HashSet::from([corp_id]),
+            },
+        );
+        snap.system_states.entry(sys_id).or_default().sov_alliance_id = Some(aid);
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = format!("Corp {corp_id}");
+        corp.ticker = "TST".into();
+        corp.ceo_id = ceo_id;
+        corp.alliance_id = Some(aid);
+        corp.tax_rate = 0.1;
+        corp.members = HashSet::from([ceo_id, char_id]);
+        corp.member_roles = HashMap::from([
+            (ceo_id, ROLE_DIRECTOR),
+            (char_id, ROLE_STATION_MANAGER),
+        ]);
+        snap.corporations.insert(corp_id, corp);
+
+        let mut ch = make_char(char_id, corp_id, 0, sys_id);
+        ch.alliance_id = Some(aid);
+        snap.characters.insert(char_id, ch);
+        snap.corp_role_assignments.insert(
+            (corp_id, char_id),
+            CorpMemberRoleAssignment {
+                character_id: char_id,
+                roles: ROLE_HANGAR_CAN_TAKE[0],
+                grantable_roles: 0,
+                roles_at_hq: 0,
+                grantable_roles_at_hq: 0,
+                roles_at_base: 0,
+                grantable_roles_at_base: 0,
+                roles_at_other: 0,
+                grantable_roles_at_other: 0,
+            },
+        );
+        snap.structures.insert(
+            hub_id,
+            UpwellStructureRecord {
+                structure_id: hub_id,
+                type_id: TYPE_SOVEREIGNTY_HUB,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 100,
+                ..Default::default()
+            },
+        );
+        snap.sov_runtime
+            .sov_hubs
+            .insert(hub_id, PersistedSovHubData::default());
+        snap.items.insert(
+            div2_upg,
+            InventoryItemRecord {
+                item_id: div2_upg,
+                type_id: 87702,
+                owner_id: corp_id,
+                location_id: hub_id,
+                flag: InventoryFlag::CorpSAG2,
+                quantity: 1,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut s = make_session(char_id, corp_id, sys_id, None);
+    s.corp_role = ROLE_STATION_MANAGER;
+
+    let err_fw = handle_hub_and_scan(
+        &ctx,
+        &mut s,
+        "sovHubSvc",
+        "SaveUpgradeConfiguration",
+        &[PyRep::Integer(87702)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err_fw.code, "UpgradeItemNotFound");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            sag1_stack,
+            InventoryItemRecord {
+                item_id: sag1_stack,
+                type_id: 87702,
+                owner_id: corp_id,
+                location_id: hub_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 5,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let res_fw = handle_hub_and_scan(
+        &ctx,
+        &mut s,
+        "sovHubSvc",
+        "SaveUpgradeConfiguration",
+        &[PyRep::Integer(87702)],
+        &kw,
+    )
+    .await
+    .unwrap();
+    assert!(res_fw.is_ok(), "unexpected err: {res_fw:?}");
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&sag1_stack].quantity, 4);
+        assert_eq!(snap.items[&sag1_stack].flag, InventoryFlag::CorpSAG1);
+        let installed = snap
+            .items
+            .values()
+            .filter(|it| {
+                it.location_id == hub_id
+                    && it.flag == InventoryFlag::SubSystemSlot0
+                    && it.type_id == 87702
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].quantity, 1);
+        assert!(installed[0].singleton);
+    });
+}

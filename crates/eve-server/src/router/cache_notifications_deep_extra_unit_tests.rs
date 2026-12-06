@@ -489,15 +489,7 @@ fn notification_queue_eviction_login_dedup_local_chat_and_emitters() {
     let entry = as_tuple(&as_list(&offline_mod[0].args[0])[0]);
     assert_eq!((&entry[5], &entry[6]), (&PyRep::Real(0.0), &PyRep::Real(1.0)));
 
-    let dmg = crate::services::notify_emitters_space_dungeons::build_damage_state_tuple(
-        &ctx,
-        700_001,
-        -0.25,
-        1.5,
-        0.5,
-    );
-    let dmg_tuple = as_tuple(&dmg);
-    assert_eq!((&as_tuple(&dmg_tuple[0])[0], &dmg_tuple[1], &dmg_tuple[2]), (&PyRep::Real(0.0), &PyRep::Real(1.0), &PyRep::Real(0.5)));
+    // `build_damage_state_tuple` bounds test lives in `notify_emitters_space_dungeons_tests`.
 }
 
 #[test]

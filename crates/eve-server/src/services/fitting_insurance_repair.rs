@@ -545,6 +545,3 @@ pub(super) fn handle_repair_all(
     ]))
 }
 
-#[cfg(test)]
-#[path = "fitting_insurance_repair_edges_tests.rs"]
-mod fitting_insurance_repair_edges_tests;

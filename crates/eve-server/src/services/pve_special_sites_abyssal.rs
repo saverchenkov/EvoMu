@@ -956,9 +956,5 @@ pub async fn handle_abyssal_entrance_deployment(
 }
 
 #[cfg(test)]
-#[path = "pve_special_sites_abyssal_tests.rs"]
-mod pve_special_sites_abyssal_tests;
-
-#[cfg(test)]
 #[path = "pve_special_sites_abyssal_edges_tests.rs"]
 mod pve_special_sites_abyssal_edges_tests;

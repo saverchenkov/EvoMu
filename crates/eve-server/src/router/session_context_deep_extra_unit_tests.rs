@@ -356,8 +356,18 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
             snap.cluster_and_runtime
                 .omega_subscriptions
                 .insert(uid, base + 60);
-            let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
-            qstore.omega_subscriptions.insert(uid, base + 60);
+            let qstore_note = serde_json::json!({
+                "plex_balances": {},
+                "omega_subscriptions": { uid.to_string(): base + 60 },
+                "user_emails": {},
+                "user_tags": {},
+                "accepted_agreements": {},
+                "redeemed_codes": [],
+                "user_entitlements": {},
+                "payment_tokens": {},
+                "billing_schedules": {}
+            })
+            .to_string();
             snap.owner_notes.insert(
                 -8_500_000_000_000_i64,
                 OwnerNoteRecord {
@@ -365,7 +375,7 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
                     character_id: 0,
                     item_id: 0,
                     label: "quasar".into(),
-                    note: serde_json::to_string(&qstore).unwrap(),
+                    note: qstore_note,
                     timestamp_unix: base,
                 },
             );
@@ -432,7 +442,12 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
             dynamic_attributes: HashMap::new(), source_mutaplasmid_id: None,
             insured_payout_isk: 0.0, is_blueprint_copy: false, blueprint_runs_remaining: None,
         });
-        crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(snap, 930_001, base, false);
+        snap.sp6_lifecycle
+            .space_object_meta
+            .entry(930_001)
+            .or_default()
+            .created_unix
+            .get_or_insert(base);
 
         // Decaying moon extraction + asteroid
         snap.items.insert(930_003, InventoryItemRecord {

@@ -966,3 +966,32 @@ fn raffle_hypercore_math_create_arg_variants_escrow_and_multi_stack_seeding() {
         }
     });
 }
+
+#[test]
+fn compute_required_hypercores_floor_clamp_and_rejection_boundaries() {
+    for (val, tickets, exp) in [
+        (1.0, 8, 1),
+        (6_999_999.0, 16, 1),
+        (7_000_000.0, 48, 1),
+        (13_999_999.0, 512, 1),
+        (14_000_000.0, 8, 2),
+        (20_999_999.0, 16, 2),
+        (21_000_000.0, 48, 3),
+    ] {
+        assert_eq!(compute_required_hypercores(val, tickets).unwrap(), exp);
+    }
+    for bad_tickets in [0_u32, 1, 7, 9, 32, 513] {
+        assert_eq!(
+            compute_required_hypercores(14_000_000.0, bad_tickets)
+                .unwrap_err()
+                .code,
+            "InvalidRaffleTicketCount"
+        );
+    }
+    for bad_val in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            compute_required_hypercores(bad_val, 8).unwrap_err().code,
+            "InvalidRafflePrice"
+        );
+    }
+}

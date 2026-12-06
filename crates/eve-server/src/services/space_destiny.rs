@@ -25,20 +25,10 @@ fn is_ess_eligible_nullsec(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
 
 const UPDATE_STATE_COOLDOWN_TICKS: u64 = 5;
 
-pub(crate) fn take_pending_structure_set_state(
-    ctx: &ServerContext,
-    session_id: u64,
-    char_id: i64,
-) -> Option<i64> {
-    ctx.take_pending_structure_view_outside_set_state(session_id, char_id)
-}
-
-/// Clears any per-session `beyonce.UpdateStateRequest` cooldown for `(session_id, char_id)` so a
-/// lag-resync or re-attachment immediately delivers a fresh `SetState` snapshot (`#1169`).
-pub(crate) fn reset_update_state_rate_limit(ctx: &ServerContext, session_id: u64, char_id: i64) {
-    ctx.systems.clear_explicit_update_state_guard(session_id, char_id);
-    ctx.clear_pending_structure_view_outside_set_state(session_id, char_id);
-}
+#[cfg(test)]
+pub(crate) use crate::router::service_runtime_state::reset_update_state_rate_limit;
+#[cfg(test)]
+pub(crate) use crate::router::service_runtime_state::take_pending_structure_set_state;
 
 pub use eve_db::EssReservePulseState;
 

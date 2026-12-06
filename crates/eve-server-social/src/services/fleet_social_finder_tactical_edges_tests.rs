@@ -810,3 +810,69 @@ async fn watchlist_damage_updates_scope_on_damage_state_change_to_same_space_sys
     );
     assert!(!docked_notifs.iter().any(|n| n.event == "OnDamageStateChange"));
 }
+
+#[tokio::test]
+async fn t3a_docked_lock_from_broadcast_emits_typed_ship_not_in_space_facts() {
+    use eve_proto::{ClientError, RejectionFacts, UserErrorKey};
+
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let (_fleet_id, mut docked_fleet_sess) = seed_multi_member_fleet(&ctx).await;
+    let char_id = docked_fleet_sess.character_id.expect("caller char_id");
+    let sys_id = 30_000_142_u32;
+    let ship_id = 100_000_101_i64;
+    let target_cid = 90_000_002_i64;
+    docked_fleet_sess.station_id = Some(60_003_760);
+    docked_fleet_sess.structure_id = None;
+    docked_fleet_sess.solar_system_id = Some(sys_id);
+    docked_fleet_sess.ship_id = Some(ship_id);
+
+    let lock_err = handle_fleet_watchlist_ops(
+        &ctx,
+        &mut docked_fleet_sess,
+        "LockFromBroadcast",
+        &[PyRep::Integer(target_cid)],
+    )
+    .await
+    .expect("handled")
+    .expect_err("docked LockFromBroadcast must fail with ShipNotInSpace");
+
+    assert_eq!(lock_err.code, "ShipNotInSpace");
+    let mapping = lock_err
+        .to_client_error_mapped("fleet_social_finder_tactical", "handle_fleet_watchlist_ops");
+    assert!(
+        !mapping.used_unmapped_custom_info_fallback,
+        "LockFromBroadcast ShipNotInSpace must not fall back to unmapped CustomInfo"
+    );
+    let fr = crate::flight_recorder::FlightRecorder::new();
+    let (wire_err, used_fb) = crate::router::rpc_fault_policy::map_call_req_error_with_telemetry(
+        &fr,
+        Some(char_id),
+        "fleet_social_finder_tactical",
+        "handle_fleet_watchlist_ops",
+        &lock_err,
+    );
+    assert!(
+        !used_fb,
+        "LockFromBroadcast telemetry must not record unmapped CustomInfo fallback"
+    );
+    assert_eq!(fr.unmapped_custom_info_fallback_total(), 0);
+    assert_eq!(wire_err, mapping.client_error);
+    match mapping.client_error {
+        ClientError::Rejected { key, .. } => {
+            assert_eq!(key, UserErrorKey::CantShipNotPresent);
+        }
+        other => panic!("expected ClientError::Rejected(CantShipNotPresent), got {other:?}"),
+    }
+    let facts = lock_err
+        .rejection_facts()
+        .expect("migrated error must carry RejectionFacts");
+    assert_eq!(
+        facts,
+        &RejectionFacts::ShipNotInSpace {
+            ship_id,
+            char_id: Some(char_id),
+            solar_system_id: Some(sys_id),
+            action: "lock_broadcast_target".into(),
+        }
+    );
+}

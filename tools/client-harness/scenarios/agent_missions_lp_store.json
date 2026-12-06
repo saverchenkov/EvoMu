@@ -353,6 +353,17 @@
         "target": "locations",
         "wait_ms": 800
       },
+      "wait_until": {
+        "timeout_ms": 10000,
+        "poll_interval_ms": 500,
+        "checks": {
+          "expect_window_open": "locations",
+          "window_populated": {
+            "window": "locations",
+            "min_populated": 1
+          }
+        }
+      },
       "checks": {
         "expect_window_open": "locations",
         "no_client_exception": true,
@@ -360,12 +371,17 @@
       }
     },
     {
-      "id": "wait_for_locations_populate",
+      "id": "expand_agent_missions_locations",
+      "description": "Idempotently expand collapsed Agent Missions and active mission location ListGroups in Locations window",
       "action": {
-        "type": "wait",
-        "wait_ms": 2000
+        "type": "click_widget",
+        "target": "Agent Missions",
+        "expand_only": true,
+        "expand_children": true,
+        "wait_ms": 800
       },
       "checks": {
+        "expect_window_open": "locations",
         "no_client_exception": true,
         "no_error_reply": true
       }

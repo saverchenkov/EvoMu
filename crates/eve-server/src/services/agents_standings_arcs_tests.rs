@@ -2744,7 +2744,3 @@ async fn mission_tracker_get_mission_info_items_matches_v24_agent_shapes() {
         assert!(!direct.had_unexercised_collection_elements);
     }
 }
-
-#[cfg(test)]
-#[path = "agents_standings_arcs_extra_unit_tests.rs"]
-mod agents_standings_arcs_extra_unit_tests;

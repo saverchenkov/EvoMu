@@ -1042,7 +1042,7 @@ fn session_rpc_rate_bucket_evicts_idle_bootstrap_entries_past_ttl() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn time_control_target_char_id_routing_fail_closed_and_role_gates() {
-    use crate::services::space_destiny::{get_session_change_timer, record_session_change_timer};
+    use crate::router::session_transition::{get_session_change_timer, record_session_change_timer};
     use eve_destiny::{Ball, MovementMode};
     use glam::DVec3;
 
@@ -1261,9 +1261,8 @@ async fn client_has_released_objects_routes_through_macho_net_table_and_unlisted
         _kwargs: &HashMap<String, PyRep>,
     ) -> Option<Result<PyRep, BridgeRpcError>> {
         MACHO_RELEASE_HITS.fetch_add(1, Ordering::SeqCst);
-        Some(crate::services::macho_cluster_mgmt::handle_client_has_released_objects(
-            ctx, session, args,
-        ))
+        ctx.release_bound_objects_from_pyrep(session.session_id, &PyRep::List(args.to_vec()));
+        Some(Ok(PyRep::None))
     }
 
     // 1. Authenticated `ClientHasReleasedTheseObjects` under another service name (`stationSvc`)

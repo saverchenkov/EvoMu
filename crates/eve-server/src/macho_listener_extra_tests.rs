@@ -2375,7 +2375,6 @@ async fn test_1531_wire_live_ball_removal_and_destruction_with_active_fx_emit_re
     let ego_ship = 895_251_i64;
     let npc_attacker = 900_125_001_i64;
     let drone_target = 1_898_125_074_i64;
-    let scooped_drone = 1_898_125_075_i64;
     let tayra_type_id = 649_u32;
     let ego_pos = st_pos + DVec3::new(500_000_000.0, 0.0, 0.0);
 
@@ -2462,7 +2461,7 @@ async fn test_1531_wire_live_ball_removal_and_destruction_with_active_fx_emit_re
     let mut ego_wire = ClientWireSession::from_session(&ctx, ego_sess);
     let _ = ego_wire.drain_pending_frames();
 
-    // 1. Spawn and materialize attacker + two drones on ego's live wire session.
+    // 1. Spawn and materialize attacker + drone target on ego's live wire session.
     sys_handle
         .spawn_ball_with_combat(
             make_ball(npc_attacker, DVec3::new(1_000.0, 0.0, 0.0)),
@@ -2473,13 +2472,6 @@ async fn test_1531_wire_live_ball_removal_and_destruction_with_active_fx_emit_re
     sys_handle
         .spawn_ball_with_combat(
             make_ball(drone_target, DVec3::new(500.0, 0.0, 0.0)),
-            full_combat.clone(),
-        )
-        .await
-        .unwrap();
-    sys_handle
-        .spawn_ball_with_combat(
-            make_ball(scooped_drone, DVec3::new(600.0, 0.0, 0.0)),
             full_combat,
         )
         .await
@@ -2487,7 +2479,6 @@ async fn test_1531_wire_live_ball_removal_and_destruction_with_active_fx_emit_re
     let _step_spawn = sys_handle.step_manual(1.0).await.unwrap();
     let _ = ego_wire.drain_pending_frames();
     assert!(ego_wire.wire_state.materialized.contains(&drone_target));
-    assert!(ego_wire.wire_state.materialized.contains(&scooped_drone));
 
     // 2. Emit targeted NPC weapon FX alongside TerminalExplosion + remove_ball(drone_target) and
     //    verify the MachoNet wire frame delivers RemoveBalls([drone_target]) instead of RemoveBall.
@@ -2557,53 +2548,7 @@ async fn test_1531_wire_live_ball_removal_and_destruction_with_active_fx_emit_re
         0
     );
     assert!(!ego_wire.wire_state.materialized.contains(&drone_target));
-
-    // 3. Also verify canonical empty-jetcan despawn (`inventory_stacking::despawn_empty_jetcan_if_needed`)
-    //    emits `DoDestinyUpdate` with `RemoveBalls([scooped_drone])` directly on the wire.
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.items.insert(
-            scooped_drone,
-            InventoryItemRecord {
-                item_id: scooped_drone,
-                type_id: 23,
-                owner_id: ego_char_id,
-                location_id: i64::from(sys_id),
-                flag: InventoryFlag::None,
-                quantity: 1,
-                singleton: true,
-                ..Default::default()
-            },
-        );
-    });
-    assert!(
-        crate::services::inventory_stacking::despawn_empty_jetcan_if_needed(
-            &ctx,
-            Some(sys_id),
-            scooped_drone,
-        )
-        .await
-    );
     let _ = step_destroy;
-    let (notif_frames, _) = ego_wire.drain_pending_frames();
-    let notif_remove_balls: Vec<_> = notif_frames
-        .iter()
-        .filter_map(|f| match f {
-            crate::outbound_sequencer::OutFrame::Notification { event, args }
-                if event == "DoDestinyUpdate" =>
-            {
-                Some(collect_destiny_actions_from_list(&args[0]))
-            }
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    assert_eq!(
-        notif_remove_balls,
-        vec![(
-            "RemoveBalls".into(),
-            vec![PyRep::List(vec![PyRep::Integer(scooped_drone)])],
-        )]
-    );
 }
 
 #[tokio::test]

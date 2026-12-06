@@ -58,21 +58,11 @@ pub fn is_ship_cyno_active(ctx: &ServerContext, ship_id: i64) -> bool {
     {
         sweep_expired_cyno_beacons(ctx);
     }
-    let now_unix = ctx.now_unix_secs();
-    let slot = cyno_state(ctx);
-    if let Ok(state) = slot.state.read() {
-        for b in state.beacons.values() {
-            if b.ship_id == ship_id && b.expires_at_unix > now_unix {
-                return true;
-            }
-        }
-        for br in state.bridges.values() {
-            if br.bridger_ship_id == ship_id && br.expires_at_unix > now_unix {
-                return true;
-            }
-        }
-    }
-    false
+    crate::router::binding::binding_helpers::is_ship_cyno_active_no_sweep(
+        ctx,
+        ship_id,
+        ctx.now_unix_secs(),
+    )
 }
 
 

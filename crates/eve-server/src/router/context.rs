@@ -1,10 +1,9 @@
 //! Server execution context, runtime state caches, and simulation clock management.
 
-use super::notify_registry::{OnMoonScanComplete, OnRemoveMoonProbe, OnScanNoMaterials};
 use crate::living_world::LivingWorldDirector;
 use crate::system_actor::SystemRegistry;
 use crate::world_seeder;
-use eve_db::lock_rank::{AnyRwLock, RankedMutex, RankedRwLock, RANK_CLOCK, RANK_LEAF};
+use eve_db::lock_rank::{RankedMutex, RankedRwLock, RANK_CLOCK, RANK_LEAF};
 use eve_db::WorldRepository;
 use eve_dogma::ShipFittingEngine;
 use eve_proto::BridgeRpcError;
@@ -612,6 +611,14 @@ impl ServerContext {
             .invoke_periodic_tick_hooks(self, now_unix);
     }
 
+    /// Executes pre-skill clock-advancement callbacks registered by installed [`ServiceLayerBundle`]s.
+    pub fn run_service_layer_clock_advance_hooks(
+        &self,
+        clock: crate::router::service_layer_bundle::ClockAdvanceContext,
+    ) {
+        self.service_layers.invoke_clock_advance_hooks(self, clock);
+    }
+
     /// Emits a runtime [`ServiceGameplayEvent`](crate::router::service_layer_bundle::ServiceGameplayEvent)
     /// to callbacks registered by installed [`ServiceLayerBundle`]s.
     pub fn emit_service_layer_gameplay_event(
@@ -969,196 +976,6 @@ impl ServerContext {
                 crate::router::service_runtime_state::StargateJumpTestHooks::default(),
             ),
         };
-        if let Err(err) = crate::services::pve_content_providers::register_default_pve_content_providers(
-            &ctx.systems,
-            Arc::clone(&ctx.sde),
-            Arc::clone(&ctx.db),
-            Arc::clone(&ctx.mechanic_rng),
-        ) {
-            tracing::warn!(error = %err, "Failed to register default Track-2 content providers");
-        }
-        let npc_ctx_w = ctx.downgrade();
-        ctx.systems.set_npc_death_hook(Arc::new(move |sys_id, npc_id, killer_opt| {
-            let ctx_w = npc_ctx_w.clone();
-            Box::pin(async move {
-                let Some(ctx) = ctx_w.upgrade() else { return; };
-                if crate::services::pve_dungeon_runtime_hooks::is_destructible_dungeon_object(&ctx, sys_id, npc_id) {
-                    let _ = crate::combat::death_pipeline::on_ball_destroyed(&ctx, sys_id, npc_id, killer_opt, glam::DVec3::ZERO).await;
-                    return;
-                }
-                let is_capsuleer_or_corp_ship =
-                    !crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_id, npc_id)
-                        && ctx.db.with_snapshot(|snap| {
-                    crate::combat::death_pipeline::resolve_capsuleer_ship_char_in_snap(snap, &ctx.sde, npc_id).is_some()
-                        || crate::combat::death_pipeline::resolve_corp_ship_owner_in_snap(snap, &ctx.sde, npc_id).is_some()
-                });
-                if is_capsuleer_or_corp_ship {
-                    return;
-                }
-                let sys = &ctx.systems;
-                let db = &ctx.db;
-                let sde = &ctx.sde;
-                let tx = &ctx.notify_tx;
-                let pw_any: Option<&dyn AnyRwLock<_>> = Some(&*ctx.pending_notifications);
-                let inc = crate::services::pve_incursion_sites::on_incursion_boss_destroyed_core(sys, db, sde, sys_id, npc_id, killer_opt).await;
-                if let Some(Ok(r)) = &inc {
-                    crate::services::pve_incursion_sites::notify_incursion_site_completed(&ctx.quasar_gateway, db, sys_id, r);
-                    super::binding::binding_helpers::emit_incursion_completion_combat_notifications(
-                        db,
-                        sde,
-                        pw_any,
-                        Some(tx),
-                        r,
-                    );
-                }
-                let _ = crate::services::pve_special_sites::on_special_site_npc_destroyed_core(sys, db, sde, sys_id, npc_id, killer_opt).await;
-                let _ = crate::services::space_destiny::space_pochven_wormholes::on_pochven_wormhole_guard_destroyed_core(db, sde, sys_id, npc_id);
-                let _ = crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_core(sys, db, sys_id, npc_id).await;
-                crate::services::pve_special_sites_abyssal::on_abyssal_cache_destroyed_core(sys, db, sys_id, npc_id, killer_opt).await;
-                crate::services::agents_missions::on_mission_npc_destroyed_core(db, sys_id, npc_id, killer_opt);
-                crate::services::shipcaster_ops::on_landing_pad_ball_destroyed_core(
-                    &ctx.cluster_misc_state,
-                    sys,
-                    db,
-                    sde,
-                    pw_any,
-                    tx,
-                    npc_id,
-                )
-                .await;
-                crate::services::combat_npc_encounters::handle_npc_destroyed_in_space_with_ctx(&ctx, sys_id, npc_id, killer_opt).await;
-                crate::services::fw_gameplay::on_fw_complex_guard_destroyed(sys, db, sys_id, npc_id).await;
-                if let Some(kid) = killer_opt {
-                    let now_s = db.clock().now_unix_secs();
-                    let (clr, esc, step) = crate::services::pve_exploration::handle_pve_site_npc_destruction_core(sys, db, sde, &ctx.mechanic_rng, sys_id, npc_id, kid, true).await;
-                    crate::quasar_gateway::isolate_side_effect("router.context.npc_destroyed_progression", || {
-                        ctx.quasar_gateway.progression.achievements.on_gameplay_event_by_name(kid as u32, &["destroyHostileNPC"], 1, now_s, &ctx.quasar_gateway);
-                        if let Some(ref sid) = clr {
-                            let (cat, did) = crate::services::pve_exploration::pve_site_category_and_dungeon_id(db, now_s, sys_id, sid);
-                            ctx.quasar_gateway.progression.extra.on_system_tale_encounter_completed(sys_id, &cat, did, 1, now_s, &ctx.quasar_gateway);
-                            ctx.emit_service_layer_gameplay_event(
-                                crate::router::service_layer_bundle::ServiceGameplayEvent::CombatSiteCompleted {
-                                    char_id: kid,
-                                    solar_system_id: sys_id,
-                                    site_category: &cat,
-                                },
-                            );
-                        }
-                    });
-                    crate::services::pve_exploration::notify_pve_destruction_events(db, &*ctx.pending_notifications, tx, kid, clr, esc, step);
-                }
-                crate::services::pve_dungeon_runtime::on_dungeon_npc_killed(
-                    &ctx,
-                    sys_id,
-                    npc_id,
-                    killer_opt.unwrap_or(0),
-                )
-                .await;
-                if let Some((sh_info, res_opt)) = crate::services::insurgency_services::on_insurgency_stronghold_destroyed_with_sde(sys, db, Some(sde), sys_id, npc_id, killer_opt).await {
-                    if let Some(res) = res_opt {
-                        crate::services::fw_gameplay::fw_gameplay_insurgency::emit_campaign_resolution_effects_core(
-                            db,
-                            Some(&*ctx.quasar_gateway),
-                            pw_any,
-                            Some(tx),
-                            &res,
-                        );
-                    }
-                    crate::services::insurgency_services::notify_stronghold_destruction(
-                        db,
-                        Some(&*ctx.quasar_gateway),
-                        pw_any,
-                        Some(tx),
-                        &sh_info,
-                    );
-                }
-            })
-        }));
-        let step_ctx_w = ctx.downgrade();
-        ctx.systems.set_system_step_hook(Arc::new(move |sys_id, dt, destroyed_balls| {
-            let ctx_w = step_ctx_w.clone();
-            Box::pin(async move {
-                let Some(ctx) = ctx_w.upgrade() else { return; };
-                for &(tid, killer_opt) in &destroyed_balls {
-                    crate::services::fw_gameplay::on_space_entity_destroyed(&ctx, sys_id, killer_opt, tid, 0).await;
-                    crate::services::notify_emitters_seasons_tactical::on_deployable_deactivated(&ctx, None, tid);
-                    crate::services::shipcaster_ops::on_landing_pad_ball_destroyed(&ctx, tid).await;
-                    let _ = super::binding::binding_helpers::flush_ship_all_ewar_sync(&ctx, 0, Some(sys_id), tid);
-                    let _ = crate::services::wormhole_pve_escalations::on_decloaked_relay_attacked_sync(&ctx, sys_id, tid);
-                    match crate::combat::death_pipeline::on_ball_destroyed_sync(&ctx, sys_id, tid, killer_opt, glam::DVec3::ZERO) {
-                        Ok(Some(death_res)) => {
-                            if let Some(vcid) = ctx.db.with_snapshot(|s| {
-                                death_res
-                                    .ejected_capsule_id
-                                    .and_then(|cid_ship| s.items.get(&cid_ship).map(|it| it.owner_id))
-                                    .or_else(|| {
-                                        s.killmails
-                                            .get(&death_res.killmail_id)
-                                            .map(|km| km.victim_character_id)
-                                    })
-                            }) {
-                                crate::services::pve_abyssal_pylons::on_abyssal_boundary_death_hook(
-                                    &ctx,
-                                    sys_id,
-                                    vcid,
-                                    tid,
-                                    death_res.ejected_capsule_id,
-                                );
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::warn!(sys_id, ball_id = tid, error = %err, "Failed on_ball_destroyed_sync in system step hook");
-                        }
-                    }
-                }
-                crate::services::combat_crimewatch::step_system_weapon_effects_from_actor(&ctx, sys_id, dt).await;
-                crate::services::inventory_fitting::execute_pending_cycle_actions(&ctx, sys_id).await;
-                if !destroyed_balls.is_empty() {
-                    if let Some(handle) = ctx.systems.get_handle(sys_id) {
-                        let tracked_ids = handle.view().npc_spawn_entity_ids.clone();
-                        if !tracked_ids.is_empty() {
-                            let now_unix = ctx.now_unix();
-                            for (tid, killer_opt) in destroyed_balls {
-                                if tracked_ids.contains(&tid) {
-                                    let killer_char_id = killer_opt
-                                        .and_then(|kid| {
-                                            ctx.db.with_snapshot(|s| {
-                                                if s.characters.contains_key(&kid) {
-                                                    Some(kid)
-                                                } else {
-                                                    s.characters
-                                                        .character_by_active_ship(kid)
-                                                        .map(|c| c.character_id)
-                                                }
-                                            })
-                                        })
-                                        .unwrap_or(0);
-                                    let _ = crate::combat::npc_ai::handle_tracked_npc_destroyed_sync(
-                                        &ctx,
-                                        sys_id,
-                                        tid,
-                                        killer_char_id,
-                                        now_unix,
-                                        crate::combat::npc_ai::NpcDestroyedOptions::default(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                crate::services::structure_control_ops::step_structure_auto_defense(&ctx, sys_id, dt).await;
-                crate::services::pve_crab_beacons::tick_crab_beacons_in_system(&ctx, sys_id).await;
-                crate::services::wormhole_pve_escalations::step_wormhole_pve_system(&ctx, sys_id, dt).await;
-                crate::services::ice_heist_ops::step_ice_heist_system(&ctx, sys_id).await;
-                crate::services::doomsday_aoe_ops::step_bosonic_doomsday_system(&ctx, sys_id).await;
-                crate::services::structure_standup_weapons::step_guided_bombs_in_system(&ctx, sys_id, dt).await;
-                if let Some(h) = (dt > 0.0).then(|| ctx.systems.get_handle(sys_id)).flatten() {
-                    crate::services::combat_crimewatch::combat_npcs_drones::step_engaged_drones_in_system(&ctx, &h, ctx.now_unix()).await;
-                }
-                crate::services::pve_dungeon_runtime::tick_dungeon_runtime_system_step(&ctx, sys_id).await;
-            })
-        }));
         ctx.db.with_mut_snapshot(|snap| {
             snap.module_active_states.clear();
             for item in snap.items.values_mut() {
@@ -1244,7 +1061,7 @@ impl ServerContext {
         ship_id: i64,
         attrs: &mut HashMap<u16, f64>,
     ) {
-        crate::services::inventory_fitting::fitting_scanners_superweapons::apply_active_dbuffs_and_system_effects_to_ship_attrs(
+        super::binding::binding_helpers::apply_active_dbuffs_and_system_effects_to_ship_attrs(
             self,
             ship_id,
             attrs,
@@ -1440,7 +1257,7 @@ impl ServerContext {
                     is_blueprint_copy: false,
                     blueprint_runs_remaining: None,
                 });
-            } else if !crate::services::inventory_bound::snapshot_contains_entity_id(
+            } else if !super::binding::binding_helpers::snapshot_contains_entity_id(
                 snap,
                 100_000_001,
             ) {
@@ -1809,11 +1626,8 @@ impl ServerContext {
         }
         self.clear_space_ballpark_bootstrapped_for_session(os.session_id, cid);
         self.prune_bound_service_without_notify(os.session_id, "beyonce");
-        crate::services::space_destiny::reset_update_state_rate_limit(
-            self,
-            os.session_id,
-            cid,
-        );
+        self.systems.clear_explicit_update_state_guard(os.session_id, cid);
+        self.clear_pending_structure_view_outside_set_state(os.session_id, cid);
     }
 
     /// Marks `(session_id, char_id)` as having received its initial `OnServerBrainUpdated`;
@@ -1866,7 +1680,7 @@ impl ServerContext {
 
     /// Synchronizes a live `SessionState` with current DB character spatial and vessel state.
     pub fn sync_session(&self, session: &mut eve_machonet::SessionState) {
-        crate::services::structure_control_ops::sync_character_session(self, session);
+        self.service_layers.invoke_session_sync_hooks(self, session);
     }
 
     /// Advances virtual server time by `secs` seconds and runs time-driven skill queue,
@@ -1943,201 +1757,28 @@ impl ServerContext {
             emit_sim_clock_rebase,
             is_synthetic_jump,
         );
-        crate::services::pve_special_sites::on_server_clock_advanced(self, secs);
-        let prev_metenox = if is_synthetic_jump {
-            prev_unix
-        } else {
-            let now_u = self.now_unix_secs();
-            self.db.with_snapshot(|snap| {
-                if snap.mining_and_ess_state.metenox_last_tick_unix > 0 {
-                    snap.mining_and_ess_state.metenox_last_tick_unix
-                } else {
-                    now_u
-                }
-            })
-        };
-        crate::services::mining_advanced::tick_all_metenox_moon_drills(
-            self,
-            prev_metenox,
-            self.now_unix_secs(),
+        let now_after = self.now_unix_secs();
+        self.run_service_layer_clock_advance_hooks(
+            crate::router::service_layer_bundle::ClockAdvanceContext {
+                prev_unix,
+                now_unix: now_after,
+                elapsed_secs: secs,
+                is_synthetic_jump,
+            },
         );
         if is_synthetic_jump {
-            let now_after = self.now_unix_secs();
             let dt_sec = self.systems.downtime_utc_secs_of_day();
             if secs >= 86_400
                 || (prev_unix.saturating_sub(dt_sec) / 86_400)
                     < (now_after.saturating_sub(dt_sec) / 86_400)
             {
                 self.run_service_layer_downtime_hooks();
-                crate::services::fw_services::process_pending_fw_captures_on_downtime(self);
             }
         }
-        crate::services::inventory_fitting::fitting_scanners_superweapons::purge_expired_ship_dbuffs_all(
-            self,
-            self.now_unix_secs(),
-        );
         self.advance_skill_queues_for_clock(prev_unix, secs as f64, is_synthetic_jump);
-        crate::services::space_mining_harvest::tick_all_ice_belt_respawns_sync(self);
         let now = self.now_unix_secs();
         let _ = self.systems.run_content_maintenance_for_active_systems(now);
-        crate::sp6_lifecycle::sweep_expired_cosmic_anomalies_and_signatures(self, now);
-        self.decay_expired_jetcans_and_moon_extractions(now);
-        self.process_arrived_moon_survey_probes(now);
         self.run_service_layer_periodic_tick_hooks(i64::try_from(now).unwrap_or(i64::MAX));
-        crate::services::combat_crimewatch::combat_wrecks_killmails::sweep_expired_insurance_contracts(self, now);
-        let _ = crate::services::station_structure::structure_lifecycle::sync_all_structures(self);
-    }
-
-    fn decay_expired_jetcans_and_moon_extractions(&self, now: u64) {
-        let mut balls_to_remove: Vec<(u32, i64)> = Vec::new();
-        let has_space_decay = self.db.with_snapshot(|snap| {
-            snap.sp6_lifecycle
-                .space_object_meta
-                .iter()
-                .any(|(&obj_id, meta)| {
-                    meta.created_unix
-                        .is_some_and(|c| now >= c.saturating_add(3600))
-                        && snap.items.get(&obj_id).is_some_and(|it| {
-                            it.type_id == 23
-                                && it.flag == eve_db::InventoryFlag::None
-                                && (30_000_000..=33_000_000).contains(&it.location_id)
-                        })
-                        && !crate::services::pve_homefront_runtime::is_active_homefront_space_object_in_snap(
-                            snap,
-                            obj_id,
-                        )
-                })
-                || snap.moon_extractions.values().any(|e| {
-                    e.status != "Decayed" && e.status != "Cancelled" && now >= e.natural_decay_unix
-                })
-        });
-        if has_space_decay {
-            self.db.with_mut_snapshot(|snap| {
-                // Despawn Cargo Containers (`type_id = 23`) in space (`InventoryFlag::None`) after 3600s (`feat:mining.jetcan-mining`).
-                let expired_jetcans: Vec<(i64, u32)> = snap
-                    .sp6_lifecycle
-                    .space_object_meta
-                    .iter()
-                    .filter(|(_, meta)| {
-                        meta.created_unix
-                            .is_some_and(|created| now >= created.saturating_add(3600))
-                    })
-                    .filter_map(|(&obj_id, _)| {
-                        let item = snap.items.get(&obj_id)?;
-                        (item.type_id == 23
-                            && item.flag == eve_db::InventoryFlag::None
-                            && (30_000_000..=33_000_000).contains(&item.location_id)
-                            && !crate::services::pve_homefront_runtime::is_active_homefront_space_object_in_snap(
-                                snap,
-                                obj_id,
-                            ))
-                        .then_some((obj_id, item.location_id as u32))
-                    })
-                    .collect();
-
-                for (jetcan_id, sys_id) in expired_jetcans {
-                    snap.remove_system_cleanup_item(jetcan_id);
-                    snap.sp6_lifecycle.space_object_meta.remove(&jetcan_id);
-                    let child_ids: Vec<i64> = snap
-                        .items
-                        .items_in_location(jetcan_id)
-                        .map(|item| item.item_id)
-                        .collect();
-                    for child_id in child_ids {
-                        snap.remove_system_cleanup_item(child_id);
-                    }
-                    balls_to_remove.push((sys_id, jetcan_id));
-                }
-
-                // Expire moon extractions that have passed `natural_decay_unix` (`feat:mining.moon-field-decay`).
-                for ext in snap.moon_extractions.values_mut() {
-                    if ext.status != "Decayed"
-                        && ext.status != "Cancelled"
-                        && now >= ext.natural_decay_unix
-                    {
-                        let struct_sys = snap
-                            .structures
-                            .get(&ext.structure_id)
-                            .map(|s| s.solar_system_id);
-                        for &ast_id in &ext.spawned_asteroid_ids {
-                            let ast_sys = snap
-                                .asteroids
-                                .remove(&ast_id)
-                                .map(|a| a.solar_system_id)
-                                .or(struct_sys);
-                            if let Some(sys_id) = ast_sys {
-                                balls_to_remove.push((sys_id, ast_id));
-                            }
-                        }
-                        ext.spawned_asteroid_ids.clear();
-                        ext.status = "Decayed".to_string();
-                    }
-                }
-            });
-        }
-
-        for (sys_id, ball_id) in balls_to_remove {
-            if let Some(handle) = self.systems.get_handle(sys_id) {
-                handle.try_remove_ball(ball_id);
-            }
-        }
-    }
-
-    fn process_arrived_moon_survey_probes(&self, now: u64) {
-        let arrived_moon_probes = self.systems.drain_all_arrived_moon_probes_sync(now);
-        if arrived_moon_probes.is_empty() {
-            return;
-        }
-
-        for p in arrived_moon_probes {
-            let stay_in_space = self.db.with_snapshot(|snap| {
-                snap.characters.get(&p.owner_char_id).is_some_and(|c| {
-                    c.solar_system_id == p.solar_system_id
-                        && c.station_id.is_none()
-                        && c.structure_id.is_none()
-                })
-            });
-            if stay_in_space {
-                if let Some(moon_id) = p.hit_moon_id {
-                    let composition = crate::services::mining_advanced::derive_moon_ores_from_sde(
-                        &self.sde,
-                        p.solar_system_id,
-                        moon_id,
-                    );
-                    if composition.is_empty() {
-                        self.emit_typed(
-                            crate::router::NotificationTarget::Character(p.owner_char_id),
-                            OnScanNoMaterials { moon_id },
-                        );
-                    } else {
-                        let resources_dict = eve_proto::PyRep::Dict(
-                            composition
-                                .iter()
-                                .map(|&(tid, frac)| {
-                                    (
-                                        eve_proto::PyRep::Integer(tid as i64),
-                                        eve_proto::PyRep::Real(frac),
-                                    )
-                                })
-                                .collect(),
-                        );
-                        self.emit_typed(
-                            crate::router::NotificationTarget::Character(p.owner_char_id),
-                            OnMoonScanComplete {
-                                moon_id,
-                                results: resources_dict,
-                            },
-                        );
-                    }
-                }
-            }
-            self.emit_typed(
-                crate::router::NotificationTarget::Character(p.owner_char_id),
-                OnRemoveMoonProbe {
-                    probe_id: p.probe_id,
-                },
-            );
-        }
     }
 
     /// Advances the virtual server clock by `secs` seconds (`T-7`).
@@ -2687,7 +2328,7 @@ impl ServerContext {
         ]
         .into_iter()
         .collect();
-        crate::services::inventory_fitting::fitting_scanners_superweapons::apply_active_dbuffs_and_system_effects_to_ship_attrs_excluding(
+        super::binding::binding_helpers::apply_active_dbuffs_and_system_effects_to_ship_attrs_excluding(
             self,
             ship_id,
             &[2141],
@@ -3000,20 +2641,15 @@ impl ServerContext {
             .filter(|b| b.dbuff_id.is_none())
             .cloned()
             .collect();
+        gang_bursts.extend(self.service_layers.invoke_ship_gang_burst_hooks(
+            self,
+            char_id,
+            ship_id,
+            ship_type_id,
+        ));
         gang_bursts.extend(
-            crate::services::insurgency_complex_ops::active_insurgency_pocket_dbuffs(
-                self,
-                char_id,
-                ship_id,
-                ship_type_id,
-            ),
-        );
-        gang_bursts.extend(
-            crate::services::inventory_fitting::fitting_scanners_superweapons::active_ship_dbuff_gang_bursts(
-                self,
-                ship_id,
-                self.now_unix_secs(),
-            ),
+            self.scanners_superweapons
+                .active_ship_dbuff_gang_bursts(ship_id, self.now_unix_secs()),
         );
         let mut drones_and_probes = Vec::new();
         for (_, d) in self.systems.all_active_drones() {
@@ -3285,12 +2921,9 @@ impl ServerContext {
                 (implants, boosters)
             });
         let active_projected = self.systems.ship_ewar_projections(ship_id);
-        let active_ship_dbuffs =
-            crate::services::inventory_fitting::fitting_scanners_superweapons::active_ship_dbuff_gang_bursts(
-                self,
-                ship_id,
-                self.now_unix_secs(),
-            );
+        let active_ship_dbuffs = self
+            .scanners_superweapons
+            .active_ship_dbuff_gang_bursts(ship_id, self.now_unix_secs());
         let mut active_probes: Vec<(i64, u32)> = self
             .systems
             .active_scanner_probes_for_char(char_id)
@@ -3315,14 +2948,12 @@ impl ServerContext {
                 .filter(|b| b.dbuff_id.is_none())
                 .cloned()
                 .collect();
-            desired_gang_bursts.extend(
-                crate::services::insurgency_complex_ops::active_insurgency_pocket_dbuffs(
-                    self,
-                    char_id,
-                    ship_id,
-                    existing.ship.type_id,
-                ),
-            );
+            desired_gang_bursts.extend(self.service_layers.invoke_ship_gang_burst_hooks(
+                self,
+                char_id,
+                ship_id,
+                existing.ship.type_id,
+            ));
             desired_gang_bursts.extend(active_ship_dbuffs);
             let mut drones_changed = false;
             // Keep cached slot charge types synchronized with live inventory items in case charges

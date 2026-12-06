@@ -1664,7 +1664,7 @@ fn handle_remaining_actor_command(
                                             target_ball_id,
                                         );
                                         if let Some(db) = db_opt.as_ref() {
-                                            crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
+                                            space_hazard_actor_ops::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
                                                 ballpark, db, solar_system_id, target_ball_id, &mut *post_unlock_ops,
                                             );
                                         }
@@ -1964,6 +1964,14 @@ fn execute_one_actor_command(
         #[cfg(any(test, feature = "testkit"))]
         if should_panic {
             panic!("injected SystemActor command panic for #841 supervision test");
+        }
+        #[cfg(any(test, feature = "testkit"))]
+        let testkit_panic =
+            std::mem::take(&mut env.actor_state_actor.panic_next_command_for_testkit);
+        #[cfg(not(any(test, feature = "testkit")))]
+        let testkit_panic = false;
+        if testkit_panic {
+            panic!("injected SystemActor command panic for testkit transition rollback test");
         }
         let mut cmd_post_unlock_ops = post_unlock::PostUnlockOps::default();
         let mut cmd_slim_changed = false;
@@ -5281,7 +5289,7 @@ impl SystemRegistry {
         let db_read_safe = db_opt.is_some()
             && !held_lock_ranks().iter().any(|&r| r >= eve_db::lock_rank::RANK_WORLD_INNER);
         if db_read_safe {
-            crate::services::cluster_macho_misc_services::populate_shipcaster_balls_from_db(
+            belts::populate_shipcaster_balls_from_db(
                 solar_system_id,
                 &mut initial_ballpark,
                 db_opt.as_ref(),
@@ -5318,7 +5326,7 @@ impl SystemRegistry {
                     db,
                     &mut initial_warp_state,
                 );
-                crate::services::cluster_macho_misc_services::populate_shipcaster_balls_with_sde(
+                belts::populate_shipcaster_balls_with_sde(
                     solar_system_id,
                     &mut initial_ballpark,
                     Some(sde),

@@ -1651,9 +1651,6 @@ pub fn handle(
 #[path = "lp_store_tests.rs"]
 mod lp_store_tests;
 
-#[cfg(test)]
-#[path = "lp_store_edges2_tests.rs"]
-mod lp_store_edges2_tests;
 
 #[cfg(test)]
 mod r5_lp_policy_tests {

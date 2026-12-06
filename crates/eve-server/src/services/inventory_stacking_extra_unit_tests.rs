@@ -2295,3 +2295,163 @@ fn corp_hangar_stack_all_and_multimerge_enforce_take_roles_containers_offices_an
     });
 }
 
+#[tokio::test]
+async fn despawn_empty_jetcan_emits_remove_balls_on_client_wire_1531() {
+    use crate::outbound_sequencer::OutFrame;
+    use crate::router::client_wire::ClientWireSession;
+    use eve_db::VirtualServerClock;
+    use eve_destiny::{Ball, CombatState, MovementMode};
+    use glam::DVec3;
+    use std::sync::Arc;
+
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    crate::router::session_transition::clear_all_session_change_timers(&ctx);
+
+    let sys_id = 30_000_142_u32;
+    let st_pos = ctx.sde.stations[&60_003_760_i64].position;
+    let ego_char_id = 90_000_001_i64;
+    let ego_ship = 895_251_i64;
+    let jetcan_id = 1_898_125_075_i64;
+    let tayra_type_id = 649_u32;
+    let ego_pos = st_pos + DVec3::new(500_000_000.0, 0.0, 0.0);
+
+    let ego_corp_id = ctx.db.with_mut_snapshot(|snap| {
+        let corp_id = snap
+            .characters
+            .get_mut(&ego_char_id)
+            .map(|ch| {
+                ch.active_ship_id = ego_ship;
+                ch.solar_system_id = sys_id;
+                ch.station_id = None;
+                ch.structure_id = None;
+                ch.corporation_id
+            })
+            .expect("seeded character");
+        snap.items.insert(
+            ego_ship,
+            InventoryItemRecord {
+                item_id: ego_ship,
+                type_id: tayra_type_id,
+                owner_id: ego_char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            jetcan_id,
+            InventoryItemRecord {
+                item_id: jetcan_id,
+                type_id: 23,
+                owner_id: ego_char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        corp_id
+    });
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let full_combat = CombatState {
+        shield_hp: 1_000.0,
+        max_shield_hp: 1_000.0,
+        armor_hp: 1_000.0,
+        max_armor_hp: 1_000.0,
+        structure_hp: 1_000.0,
+        max_structure_hp: 1_000.0,
+        capacitor: 1_000.0,
+        max_capacitor: 1_000.0,
+        ..Default::default()
+    };
+    let make_ball = |id: i64, offset: DVec3| Ball {
+        id,
+        type_id: tayra_type_id,
+        position: ego_pos + offset,
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 2.0,
+        mass: 1_100_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+
+    sys_handle
+        .spawn_ball_with_combat(make_ball(ego_ship, DVec3::ZERO), full_combat.clone())
+        .await
+        .unwrap();
+    sys_handle.push_set_state(ego_ship).await.unwrap();
+    let _ = sys_handle.drain_observer_updates(ego_ship).await;
+    sys_handle.step_manual(1.0).await.unwrap();
+    let _ = sys_handle.drain_observer_updates(ego_ship).await;
+
+    let mut ego_sess = SessionState::new(15_312);
+    ego_sess.user_id = Some(1);
+    ego_sess.character_id = Some(ego_char_id);
+    ego_sess.corporation_id = Some(ego_corp_id);
+    ego_sess.solar_system_id = Some(sys_id);
+    ego_sess.ship_id = Some(ego_ship);
+    ego_sess.live_notify_listener = true;
+    ctx.db
+        .acquire_online_lock(1, ego_sess.session_id, Some(ego_char_id), true, ctx.now_unix_secs())
+        .unwrap();
+    ctx.sync_session(&mut ego_sess);
+
+    let mut ego_wire = ClientWireSession::from_session(&ctx, ego_sess);
+    let _ = ego_wire.drain_pending_frames();
+
+    sys_handle
+        .spawn_ball_with_combat(make_ball(jetcan_id, DVec3::new(600.0, 0.0, 0.0)), full_combat)
+        .await
+        .unwrap();
+    let _ = sys_handle.step_manual(1.0).await.unwrap();
+    let _ = ego_wire.drain_pending_frames();
+    assert!(ego_wire.wire_state.materialized.contains(&jetcan_id));
+
+    assert!(despawn_empty_jetcan_if_needed(&ctx, Some(sys_id), jetcan_id).await);
+    let (notif_frames, _) = ego_wire.drain_pending_frames();
+    let notif_remove_balls: Vec<(String, Vec<PyRep>)> = notif_frames
+        .iter()
+        .filter_map(|f| match f {
+            OutFrame::Notification { event, args } if event == "DoDestinyUpdate" => {
+                let PyRep::List(entries) = &args[0] else {
+                    return None;
+                };
+                Some(
+                    entries
+                        .iter()
+                        .filter_map(|entry| {
+                            let PyRep::Tuple(outer) = entry else {
+                                return None;
+                            };
+                            let PyRep::Tuple(action) = outer.get(1)? else {
+                                return None;
+                            };
+                            let name = action.first()?.as_str()?;
+                            let PyRep::Tuple(act_args) = action.get(1)? else {
+                                return None;
+                            };
+                            Some((name.to_string(), act_args.clone()))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        notif_remove_balls,
+        vec![(
+            "RemoveBalls".into(),
+            vec![PyRep::List(vec![PyRep::Integer(jetcan_id)])],
+        )]
+    );
+}
+

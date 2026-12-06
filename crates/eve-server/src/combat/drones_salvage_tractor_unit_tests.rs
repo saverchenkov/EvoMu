@@ -1432,3 +1432,108 @@ async fn salvaged_wreck_flushes_remove_ball_before_cross_pilot_sibling_deactivat
         "only the unrelated cycle targeting other_wreck_id may remain active"
     );
 }
+
+#[tokio::test]
+async fn wreck_salvage_executes_single_timed_cycle_with_cap_and_repeat_schedule_439() {
+    let ctx = ServerContext::new();
+    let (char_id, ship_id, sys_id) = ctx.db.with_snapshot(|snap| {
+        let ch = snap.characters.values().next().expect("seeded character");
+        (ch.character_id, ch.active_ship_id, ch.solar_system_id)
+    });
+    let wreck_id: i64 = 100_700_004;
+    let salvager_type_id: u32 = 25_861; // Salvager I
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills
+            .entry(char_id)
+            .or_default()
+            .entry(3438)
+            .and_modify(|s| s.level = 5)
+            .or_insert(TrainedSkillRecord {
+                type_id: 3438,
+                level: 5,
+                skill_points: 256_000.0,
+            });
+        snap.items.insert(
+            wreck_id,
+            InventoryItemRecord {
+                item_id: wreck_id,
+                type_id: 26_481,
+                owner_id: char_id,
+                location_id: sys_id as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let _ = sys
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 587,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    let _ = sys
+        .spawn_ball(Ball {
+            id: wreck_id,
+            type_id: 26_481,
+            position: DVec3::new(1_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 50_000.0,
+            radius: 30.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+
+    // 1. Insufficient capacitor blocks even a single salvage cycle.
+    let _ = sys.set_capacitor(ship_id, 0.0).await;
+    let no_cap_err = execute_wreck_salvage_auto_repeat(
+        &ctx,
+        sys_id,
+        char_id,
+        ship_id,
+        wreck_id,
+        Some(salvager_type_id),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(no_cap_err.code, "NotEnoughCapacitor");
+
+    // 2. With full capacitor and a failing roll, executes ONLY ONE attempt, consumes one cycle of cap,
+    //    leaves wreck in space, and queues an ActiveModuleCycle timer instead of running 32 loops.
+    let _ = sys.set_capacitor(ship_id, 500.0).await;
+    let rep = execute_wreck_salvage_auto_repeat(
+        &ctx,
+        sys_id,
+        char_id,
+        ship_id,
+        wreck_id,
+        Some(salvager_type_id),
+    )
+    .await
+    .expect("single cycle completes cleanly");
+    if rep.dict_get("salvaged").and_then(|v| v.as_bool()) == Some(false) {
+        assert_eq!(
+            rep.dict_get("reason").and_then(|v| v.as_str()),
+            Some("CycleRollFailed")
+        );
+        let cs = sys.get_combat_state(ship_id).await.unwrap().unwrap();
+        assert!(cs.capacitor < 500.0);
+        assert!(sys.has_active_module_cycle_sync(ship_id, wreck_id));
+    }
+}

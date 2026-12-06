@@ -1008,3 +1008,91 @@ async fn fw_tick_tug_of_war_zero_threshold_lp_command_vp_supply_cache_and_battle
         assert!(s.fw_runtime.battlefield_instances.iter().any(|b| b.instance_id == bf_tie));
     });
 }
+
+#[test]
+fn non_fw_killer_killing_fw_pilot_credits_career_goals_and_excludes_capsule() {
+    use crate::router::context_test_helpers_tests::test_ctx_and_clock;
+
+    let (ctx, _) = test_ctx_and_clock(1_700_000_000);
+    let buyer_id = 91_000_001_i64;
+    let seller_id = 91_000_002_i64;
+    let buyer_ship_id = 91_100_001_i64;
+    let seller_ship_id = 91_100_002_i64;
+    let non_starter_sys = 30_000_142_u32;
+    let genolution_pod_tid = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| t.group_id == 29 && t.type_id != 670)
+        .map(|t| t.type_id)
+        .unwrap_or(33_328);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut base = snap.characters.values().next().cloned().expect("seed char");
+        base.station_id = None;
+        base.structure_id = None;
+        base.solar_system_id = non_starter_sys;
+        base.clone_grade = 1;
+        for (cid, sid, wf) in [
+            (buyer_id, buyer_ship_id, None),
+            (seller_id, seller_ship_id, Some(500_001)),
+        ] {
+            let mut ch = base.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.name = format!("FwCareerPilot{cid}");
+            ch.active_ship_id = sid;
+            ch.war_faction_id = wf;
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                sid,
+                eve_db::InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: non_starter_sys as i64,
+                    flag: eve_db::InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let prog_of = |cid: i64, lbl: &str| -> u64 {
+        ctx.quasar_gateway
+            .progression
+            .career_goals
+            .get_or_init_goals(cid as u32)
+            .into_iter()
+            .find(|g| g.def.goal_label == lbl)
+            .unwrap_or_else(|| panic!("missing goal {lbl}"))
+            .progress
+    };
+
+    let enforcer_before = prog_of(buyer_id, "EnforcerDestroyNpc100");
+    fw_gameplay_rpc::on_player_ship_destroyed_in_combat_detailed(
+        &ctx,
+        non_starter_sys,
+        buyer_id,
+        seller_id,
+        genolution_pod_tid,
+        0.0,
+        0,
+    );
+    assert_eq!(prog_of(buyer_id, "SofKillFwCapsuleeer1"), 0);
+    fw_gameplay_rpc::on_player_ship_destroyed_in_combat_detailed(
+        &ctx,
+        non_starter_sys,
+        buyer_id,
+        seller_id,
+        587,
+        1_000_000.0,
+        0,
+    );
+    assert_eq!(prog_of(buyer_id, "SofKillFwCapsuleeer1"), 1);
+    assert_eq!(prog_of(buyer_id, "SofDestroyNpcInFrigate"), 1);
+    assert_eq!(prog_of(buyer_id, "EnforcerDestroyNpc100"), enforcer_before);
+}

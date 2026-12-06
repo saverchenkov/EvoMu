@@ -339,13 +339,13 @@
     },
     {
       "id": "open_plexvault",
-      "description": "Open Neocom/utility window 'plexvault' (OpenPlexVault) and click top-level tabs",
+      "description": "Open Neocom/utility surface 'plexvault' (OpenPlexVault) inside Inventory without clicking window TabGroup",
       "action": {
         "type": "open_window",
         "target": "plexvault",
-        "click_top_tabs": true,
+        "click_top_tabs": false,
         "wait_ms": 250,
-        "expected_ui_and_state_change": "Window 'plexvault' opens without client exception or RPC error",
+        "expected_ui_and_state_change": "PLEX Vault opens inside Inventory without client exception or RPC error",
         "require_window_open": true
       },
       "checks": {

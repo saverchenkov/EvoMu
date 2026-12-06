@@ -1822,7 +1822,7 @@ pub(crate) fn should_invalidate_simulated_stub_binding(
         InvbrokerTransitionDecision::KeepAlways => false,
         InvbrokerTransitionDecision::DropAlways => true,
         InvbrokerTransitionDecision::KeepIfLocationMatches => {
-            match crate::services::inventory_bound::simulated_ship_stub_residency(
+            match crate::router::binding::binding_helpers::simulated_ship_stub_residency(
                 ctx,
                 session_id,
                 char_id,

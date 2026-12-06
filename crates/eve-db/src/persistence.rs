@@ -1029,6 +1029,19 @@ impl WorldRepository {
         f(&mut writer.conn)
     }
 
+    /// Runs `f` with exclusive access to the backing SQLite connection when the current thread
+    /// does not already hold the repository write lock, preventing same-thread re-entrant
+    /// deadlocks during nested post-commit / checkpoint flushes.
+    pub fn with_sqlite_conn_if_unlocked<R>(
+        &self,
+        f: impl FnOnce(&mut rusqlite::Connection) -> R,
+    ) -> Option<R> {
+        if DB_WRITE_LOCK_DEPTH.with(|d| d.get() > 0) {
+            return None;
+        }
+        Some(self.with_sqlite_conn(f))
+    }
+
     /// Configures a single-use [`TxFaultPlan`] injected on the next non-empty commit (`#915`).
     #[doc(hidden)]
     pub fn set_fault_plan_for_test(&self, plan: TxFaultPlan) {

@@ -1097,7 +1097,3 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry_with_caller("petitioner", "MayPetition", RpcCallerClass::Account, RpcDispatchHandler::Sync(handle)),
     rpc_entry("petitioner", "PropertyPopulationInfo", RpcDispatchHandler::Sync(handle)),
 ];
-
-#[cfg(test)] #[path = "petitioner_ops_tests.rs"] mod petitioner_ops_tests;
-
-

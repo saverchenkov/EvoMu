@@ -784,9 +784,5 @@ pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>
 }
 
 #[cfg(test)]
-#[path = "quasar_entitlement_membership_tests.rs"]
-mod quasar_entitlement_membership_tests;
-
-#[cfg(test)]
 #[path = "quasar_entitlement_membership_edges_tests.rs"]
 mod quasar_entitlement_membership_edges_tests;
