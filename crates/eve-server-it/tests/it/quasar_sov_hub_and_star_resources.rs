@@ -66,7 +66,7 @@ fn bytes_field(m: &WireMessage, field: u32) -> Vec<u8> {
 
 #[tokio::test]
 async fn test_b22_quasar_sov_hub_and_star_resources() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.insert(HUB_A, make_structure(HUB_A, CORP, NULLSEC_A, TYPE_SOVEREIGNTY_HUB));
@@ -134,7 +134,7 @@ async fn test_b22_quasar_sov_hub_and_star_resources() {
 
 #[tokio::test]
 async fn test_b22_quasar_sov_hub_upgrades_and_workforce() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let nullsec_b = eve_server::services::quasar_sov_workforce::systems_within_jumps(&ctx.sde, NULLSEC_A, 1)
         .into_iter()
@@ -235,7 +235,7 @@ async fn test_b22_quasar_sov_hub_upgrades_and_workforce() {
 
 #[tokio::test]
 async fn test_b22_quasar_mercenary_den_and_b22_cosmetics() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (skyhook_id, den_id) = (1_000_000_050i64, 1_000_000_060i64);
     let mut s = sess(61_004, PILOT, CORP, NULLSEC_A, 0);

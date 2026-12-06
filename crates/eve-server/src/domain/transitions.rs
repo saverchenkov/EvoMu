@@ -282,7 +282,7 @@ async fn rollback_failed_destination(
 
 /// Clears all active, reconnect-return, deferred-finish, and actor warp provenance tracking for
 /// `ship_id` (`#1175`, `#1541`).
-pub(crate) fn clear_warp_tracking(sys_handle: &SystemHandle, ship_id: i64) {
+pub fn clear_warp_tracking(sys_handle: &SystemHandle, ship_id: i64) {
     sys_handle.clear_warp_tracking(ship_id);
 }
 
@@ -534,7 +534,13 @@ pub async fn relocate_character_in_space(
     session: Option<&mut SessionState>,
     req: RelocateInSpaceRequest,
 ) -> Result<RelocateInSpaceOutcome, DomainError> {
-    let (outcome, ()) = relocate_character_in_space_with_pre_spawn(ctx, session, req, || ()).await?;
+    let (outcome, ()) = Box::pin(relocate_character_in_space_with_pre_spawn(
+        ctx,
+        session,
+        req,
+        || (),
+    ))
+    .await?;
     Ok(outcome)
 }
 

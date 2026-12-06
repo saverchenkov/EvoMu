@@ -91,7 +91,7 @@ pub(crate) fn require_corp_market_order_role(
     Ok(())
 }
 
-pub(crate) use crate::services::inventory_fitting::fitting_saved_multifit::require_corp_accountant_spend_role;
+pub use crate::services::inventory_fitting::fitting_saved_multifit::require_corp_accountant_spend_role;
 
 /// Validates whether `item` can be liquidated via `PlaceMultiSellOrder` (`#489`).
 #[allow(clippy::too_many_arguments)]

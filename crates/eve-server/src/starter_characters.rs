@@ -14,7 +14,7 @@ use eve_proto::PyRep;
 use std::collections::HashMap;
 use tracing::{info, warn};
 
-pub(crate) use crate::router::service_runtime_state::StarterCharOptions;
+pub use crate::router::service_runtime_state::StarterCharOptions;
 
 /// Allocates a unique per-`ServerContext` synthetic session ID for startup character provisioning
 /// so concurrent startup or test sessions sharing `session_id == 0` never collide on
@@ -28,13 +28,13 @@ fn allocate_starter_provision_session_id(ctx: &ServerContext) -> u64 {
 
 /// Returns `true` when `CreateCharacterWithDoll` should apply `feature_flags.starter_plex_balance`
 /// directly (disabled while `provision_starter_characters` runs so `initial_balance_plex` wins).
-pub(crate) fn should_grant_default_starter_plex(options: StarterCharOptions) -> bool {
+pub fn should_grant_default_starter_plex(options: StarterCharOptions) -> bool {
     options.grant_default_starter_plex
 }
 
 /// Returns the active [`StarterCharOptions`] for `(session.session_id, session.user_id)` on `ctx`,
 /// defaulting to [`StarterCharOptions::default()`] when no startup provisioning scope is active.
-pub(crate) fn starter_char_options_for_session(
+pub fn starter_char_options_for_session(
     ctx: &ServerContext,
     session: &SessionState,
 ) -> StarterCharOptions {
@@ -97,7 +97,7 @@ impl Drop for StarterCharOptionsGuard<'_> {
 
 /// Credits `plex_grant` PLEX (if positive, once per `user_id`) to `(user_id, char_id)` inside an
 /// active world-state snapshot mutation and records a `"Starter PLEX Grant"` ledger entry.
-pub(crate) fn grant_starter_plex_in_snapshot(
+pub fn grant_starter_plex_in_snapshot(
     snap: &mut eve_db::WorldStateSnapshot,
     user_id: u64,
     char_id: i64,

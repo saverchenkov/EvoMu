@@ -93,7 +93,7 @@ async fn test_contracts_item_exchange_blueprints_metadata_bpo_and_bpc() {
     // parity: feat:contracts.item-exchange-blueprints-metadata
     eve_testkit::attest(&["feat:contracts.item-exchange-blueprints-metadata"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = select_pilot(&ctx, 77_001, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 77_002, "other", "other-secret", PILOT_2).await;
@@ -220,7 +220,7 @@ async fn test_contracts_blueprint_singleton_and_abyssal_preservation() {
     // parity: feat:contracts.blueprint-singleton-preservation
     eve_testkit::attest(&["feat:contracts.blueprint-singleton-preservation"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = select_pilot(&ctx, 77_003, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 77_004, "other", "other-secret", PILOT_2).await;
@@ -355,7 +355,7 @@ async fn test_courier_plastic_wrap_break_and_repackage_forfeits_collateral() {
     // parity: feat:contracts.courier-plastic-wrap-break
     eve_testkit::attest(&["feat:contracts.courier-plastic-wrap-break"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = select_pilot(&ctx, 77_005, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 77_006, "other", "other-secret", PILOT_2).await;
@@ -505,7 +505,7 @@ async fn test_courier_plastic_wrap_break_and_repackage_forfeits_collateral() {
 
 #[tokio::test]
 async fn test_contracts_fitted_ship_and_non_empty_container_lifecycle_and_locks() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = select_pilot(&ctx, 77_101, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 77_102, "other", "other-secret", PILOT_2).await;
@@ -750,7 +750,7 @@ async fn test_contracts_fitted_ship_and_non_empty_container_lifecycle_and_locks(
 
 #[tokio::test]
 async fn test_contracts_v24_container_blueprints_and_requested_items_fields() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess1 = select_pilot(&ctx, 77_011, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = select_pilot(&ctx, 77_012, "other", "other-secret", PILOT_2).await;

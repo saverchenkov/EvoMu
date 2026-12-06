@@ -29,7 +29,7 @@ use eve_testkit::client_harness::{ClientErrorResponse, ClientHarness};
 use eve_server::router::cache_notifications::PendingMachoNotification;
 use eve_server::router::test_context::run_staged_dispatch_commit;
 use eve_server::router::ServerContext;
-use eve_server::services::fleet_social::execute_pending_auto_kicks_on_downtime;
+use eve_server_social::services::fleet_social::execute_pending_auto_kicks_on_downtime;
 use eve_server::services::station_structure::structure_lifecycle as life;
 use glam::DVec3;
 
@@ -54,7 +54,7 @@ fn paused_ctx_with_sde(sde: Arc<SdeRegistry>) -> ServerContext {
     let ctx = ServerContext::with_sde_and_repository(
         sde,
         Arc::new(WorldRepository::with_demo_seed()),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     ctx
 }

@@ -18,13 +18,15 @@ use eve_esi::esi::char_social_routes::dispatch_char_social_route;
 use eve_server::router::{cache_notifications::PendingMachoNotification, ServerContext};
 use eve_server::services::{
     account_services::set_subscription_expiry,
+    wallet_serverops::run_daily_downtime_and_jobs,
+};
+use eve_server_social::services::{
     character_lifecycle::BIOMASS_DELAY_SECS,
     character_skills::{alpha_skill_cap_for_character, effective_character_attributes, lookup_effective_attr_from_tuple},
     fleet_social::fleet_social_notify::{
         handle_fleet_member_disconnect, tick_fleet_lifecycle, FLEET_DISCONNECT_GRACE_SECS,
         FLEET_INVITE_EXPIRY_SECS,
     },
-    wallet_serverops::run_daily_downtime_and_jobs,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -65,7 +67,7 @@ fn drain_events(ctx: &ServerContext, char_id: i64, event: &str) -> Vec<Vec<PyRep
 async fn test_fleet_logout_and_disconnect_grace_lifecycle() {
     // parity: feat:lifecycle.fleet-logout, feat:lifecycle.fleet-disconnect-grace
     eve_testkit::attest(&["feat:lifecycle.fleet-logout", "feat:lifecycle.fleet-disconnect-grace"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let uid3 = ctx.db.provision_player_account("fl_p3", "fl_p3_pass");
     let p3 = ctx.db.create_character(uid3, "Fleet Pilot 3", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
@@ -185,7 +187,7 @@ async fn test_fleet_login_consistency_kick_session_invite_offline_and_restart() 
         repo.with_mut_snapshot(|snap| {
             *snap = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         });
-        let ctx = ServerContext::with_repository(repo);
+        let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         let uid3 = ctx.db.provision_player_account("fl_c3", "fl_c3_pass");
@@ -340,7 +342,7 @@ async fn test_fleet_login_consistency_kick_session_invite_offline_and_restart() 
     // 6. Restart server (`feat:lifecycle.fleet-server-restart`): no fleet with offline members or pending invites survives.
     {
         let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite 2"));
-        let ctx = ServerContext::with_repository(repo);
+        let ctx = ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         ctx.db.with_snapshot(|snap| {
             assert!(!snap.fleets.contains_key(&fid_persisted) && snap.fleets.is_empty());
         });
@@ -370,7 +372,7 @@ fn mk_item(item_id: i64, type_id: u32, owner_id: i64, location_id: i64, flag: In
 async fn test_character_biomass_cleanup_and_economy() {
     // parity: feat:lifecycle.character-biomass-cleanup, feat:lifecycle.biomass-economy
     eve_testkit::attest(&["feat:lifecycle.character-biomass-cleanup", "feat:lifecycle.biomass-economy"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid = 1u64;
@@ -595,7 +597,7 @@ async fn test_character_biomass_cleanup_and_economy() {
 async fn test_skillqueue_omega_lapse_lifecycle() {
     // parity: feat:lifecycle.skillqueue-omega-lapse
     eve_testkit::attest(&["feat:lifecycle.skillqueue-omega-lapse"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let uid = ctx.db.provision_player_account("omega_lapse_u", "omega_lapse_p");

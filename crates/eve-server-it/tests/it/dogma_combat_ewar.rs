@@ -70,7 +70,7 @@ async fn test_dg5_web_grappler_neut_nos_burst_projector_and_targeters() {
         "feat:modules.auto-targeting-system",
         "feat:modules.passive-targeter",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(4150);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;

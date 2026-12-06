@@ -170,7 +170,7 @@ async fn bind_inv_id(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dogma_overheat_nanite_online_and_session_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = login_and_select(&ctx, 5201, "demo", "demo-secret", CHAR1_ID).await;
@@ -601,7 +601,7 @@ async fn dogma_overheat_nanite_online_and_session_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dogma_fitting_validation_charges_and_fitting_mgr_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = login_and_select(&ctx, 5202, "demo", "demo-secret", CHAR1_ID).await;
@@ -1123,7 +1123,7 @@ async fn dogma_fitting_validation_charges_and_fitting_mgr_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invbroker_split_multiadd_holds_and_item_ops_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = login_and_select(&ctx, 5203, "demo", "demo-secret", CHAR1_ID).await;
@@ -1576,7 +1576,7 @@ async fn invbroker_split_multiadd_holds_and_item_ops_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn containers_alsc_clear_charges_repackage_and_trash_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = login_and_select(&ctx, 5204, "demo", "demo-secret", CHAR1_ID).await;
@@ -1805,7 +1805,7 @@ async fn containers_alsc_clear_charges_repackage_and_trash_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn space_targeting_warp_gate_subwarp_and_component_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = login_and_select(&ctx, 5205, "demo", "demo-secret", CHAR1_ID).await;
@@ -2224,7 +2224,7 @@ async fn space_targeting_warp_gate_subwarp_and_component_edges() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bookmarks_crud_limits_folders_and_batch_transfer_edges() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess1 = login_and_select(&ctx, 5206, "demo", "demo-secret", CHAR1_ID).await;

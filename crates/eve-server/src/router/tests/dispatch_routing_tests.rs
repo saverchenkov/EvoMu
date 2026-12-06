@@ -69,7 +69,7 @@ async fn dispatch_gates_timecontrol_macho_bind_and_quasar_domains() {
         .expect("feature_flags lock poisoned")
         .enable_quasar_gateway = true;
 
-    // Non-GM denied on timeControl & slash
+    // Non-GM denied on timeControl & publicQaToolsServer.MoveMeTo (social slash.SlashCmd moved to `eve-server-social`).
     let err = ctx
         .dispatch_rpc(
             &mut session,
@@ -85,7 +85,7 @@ async fn dispatch_gates_timecontrol_macho_bind_and_quasar_domains() {
     assert_eq!(err.code, "InsufficientRole");
 
     let err = ctx
-        .dispatch_rpc(&mut session, "slash", None, "SlashCmd", &[], &HashMap::new(), None)
+        .dispatch_rpc(&mut session, "publicQaToolsServer", None, "MoveMeTo", &[PyRep::Integer(30_000_142)], &HashMap::new(), None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "InsufficientRole");
@@ -168,45 +168,7 @@ async fn dispatch_gates_timecontrol_macho_bind_and_quasar_domains() {
         .dispatch_rpc(&mut session, "invbroker", None, "MachoBindObject", &[], &HashMap::new(), None)
         .await
         .is_err());
-
-    if let Some(cid) = session.character_id {
-        eve_testkit::legal_fixture::seed_legal_corp_member(
-            &ctx.db,
-            cid,
-            98_000_001,
-            "Dispatch Test Corp",
-            "DSTC",
-            true,
-            eve_db::corp_roles::ROLE_DIRECTOR,
-            None,
-        );
-        ctx.sync_session(&mut session);
-    }
-    let bound = ctx
-        .dispatch_rpc(
-            &mut session,
-            "corpRegistry",
-            None,
-            "MachoBindObject",
-            &[PyRep::Integer(98_000_001)],
-            &HashMap::new(),
-            Some("machoNet:26000"),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(bound, PyRep::Tuple(_)));
-    assert!(ctx
-        .dispatch_rpc(
-            &mut session,
-            "corpRegistry",
-            None,
-            "MachoBindObject",
-            &[PyRep::Integer(98_000_002)],
-            &HashMap::new(),
-            Some("machoNet:26000"),
-        )
-        .await
-        .is_err());
+    // corpRegistry.MachoBindObject routing moved to `eve-server-social` (`social_router_dispatch_tests`).
 
     // Unimplemented RPC on an internal non-client service returns UnimplementedRPC
     let err = ctx

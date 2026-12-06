@@ -34,12 +34,6 @@ pub use crate::system_actor::space_hazard_actor_ops::{
 pub(crate) use crate::system_actor::space_hazard_actor_ops::{
     get_stats_source, with_sde_pvp_events_slice,
 };
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use crate::system_actor::space_hazard_actor_ops::{
-    load_sde_pvp_events, load_sde_pvp_match_specs, parse_ymd_utc_seconds, PVP_EVENT_DATES_RES,
-    PVP_MATCH_TYPES_RES,
-};
 
 #[inline]
 fn unix_to_filetime(ts: i64) -> i64 {
@@ -1327,6 +1321,13 @@ fn handle_get_next_event_date(ctx: &ServerContext, now_unix: u64) -> Option<Resu
         .map(|ts| PyRep::Integer(unix_to_filetime(ts)))
         .unwrap_or(PyRep::None)))
 }
+
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use crate::system_actor::space_hazard_actor_ops::{
+    load_sde_pvp_events, load_sde_pvp_match_specs, parse_ymd_utc_seconds, PVP_EVENT_DATES_RES,
+    PVP_MATCH_TYPES_RES,
+};
 
 #[cfg(test)] #[path = "pvp_filament_mgr_tests.rs"]
 mod pvp_filament_mgr_tests;

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use eve_server::router::ServerContext;
-use eve_server::services::character_energy::{consume_character_energy, DEFAULT_MAX_ENERGY};
+use eve_server_social::services::character_energy::{consume_character_energy, DEFAULT_MAX_ENERGY};
 use eve_server::services::pve_crab_beacons::{
     check_crab_loot_access, get_system_interference_level_decayed, handle_crab_component_call,
     is_crab_beacon_item, is_eligible_crab_ship, is_ship_crab_linked, on_crab_wave_npc_destroyed,
@@ -52,7 +52,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 
 fn test_ctx(now_unix: u64) -> ServerContext {
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db);
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }

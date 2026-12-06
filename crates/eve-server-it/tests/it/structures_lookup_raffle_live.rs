@@ -147,7 +147,7 @@ async fn anchor_online_astrahus(
 // parity: rpc:lookupSvc.LookupWarableCorporationsOrAlliances
 #[tokio::test]
 async fn test_lookup_warable_corporations_and_alliances_live() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     const PERIMETER: u32 = 30_000_144;
@@ -460,7 +460,7 @@ async fn test_raffle_proxy_create_raffle_hypercores_and_expiry_live() {
             })
     }
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     const PERIMETER: u32 = 30_000_144;

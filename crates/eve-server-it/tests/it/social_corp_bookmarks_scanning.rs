@@ -23,7 +23,7 @@ async fn test_so5_scanning_dscan_probes_and_acceleration_gates() {
         "feat:scanning.probe-recall",
         "feat:navigation.acceleration-gates",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -627,7 +627,7 @@ async fn test_so4_bookmarks_folders_shared_folders_and_scan_bookmarks() {
         "feat:bookmarks.shared-folders",
         "feat:scanning.scan-bookmark",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

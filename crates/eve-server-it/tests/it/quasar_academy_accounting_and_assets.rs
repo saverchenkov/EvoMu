@@ -258,7 +258,7 @@ async fn test_quasar_academy_agent_ancestry_and_acl() {
     // parity: feat:quasar.acl
     // parity: feat:quasar.agent
     // parity: feat:quasar.ancestry
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 10, 90_000_001, TEST_CORP_ID);
 
@@ -389,7 +389,7 @@ async fn test_quasar_accounting_asset_and_assetholding() {
     // parity: feat:quasar.accounting
     // parity: feat:quasar.asset
     // parity: feat:quasar.assetholding
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 11, 90_000_001, TEST_CORP_ID);
 
@@ -573,7 +573,7 @@ async fn test_quasar_alliance_ai_and_app() {
     // parity: feat:quasar.alliance
     // parity: feat:quasar.ai
     // parity: feat:quasar.app
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = make_session(&ctx, 12, 90_000_001, TEST_CORP_ID);
 

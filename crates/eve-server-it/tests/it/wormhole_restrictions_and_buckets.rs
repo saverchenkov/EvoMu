@@ -12,7 +12,7 @@ use std::collections::HashMap;
 #[tokio::test]
 async fn test_wormhole_restrictions_and_buckets() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -567,7 +567,7 @@ async fn test_wormhole_restrictions_and_buckets() {
 // parity: feat:navigation.wormhole-jump, feat:navigation.wormhole-lifetime
 #[tokio::test]
 async fn test_wormhole_expired_static_jump_commits_collapse_and_replacement_balls() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

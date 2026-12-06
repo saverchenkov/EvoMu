@@ -47,7 +47,7 @@ async fn test_standings_and_contacts_notifications() {
         "notify:OnOrganizationContactsUpdated",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 801, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 802, "other", "other-secret", P2).await;
 
@@ -282,7 +282,7 @@ async fn test_corp_enlistment_and_logo_notifications() {
         "notify:OnCorpLogoReady",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 803, "demo", "demo-secret", P1).await;
 
     let test_corp = 2_000_002;
@@ -350,7 +350,7 @@ async fn test_missions_and_mail_notifications() {
         "notify:OnMailTrashed",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select(&ctx, 805, "demo", "demo-secret", P1).await;
 
     // Locate an SDE Level 1 distribution agent for deterministic testing

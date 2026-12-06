@@ -69,19 +69,20 @@ async fn test_authentication_and_ownership_enforcement() {
         .await;
     assert_eq!(bad_bind.unwrap_err().code, "BindAuthorizationDenied");
 
-    // Non-admin account ("demo", role 0x01) must be rejected on GM /slash commands
-    let slash_denied = ctx
+    // Non-admin account ("demo", role 0x01) must be rejected on GM timeControl RPCs
+    // (social slash.SlashCmd & charUnboundMgr.SelectCharacterID moved to `eve-server-social`).
+    let tc_denied = ctx
         .dispatch_rpc(
             &mut session,
-            "slash",
+            "timeControl",
             None,
-            "SlashCmd",
-            &[PyRep::String("/giveisk 1000".into())],
+            "AdvanceClock",
+            &[PyRep::Integer(10)],
             &HashMap::new(),
             None,
         )
         .await;
-    assert_eq!(slash_denied.unwrap_err().code, "InsufficientRole");
+    assert_eq!(tc_denied.unwrap_err().code, "InsufficientRole");
 
     // By default, "admin" is NOT seeded in WorldRepository::with_demo_seed()
     let mut admin_sess = SessionState::new(2);
@@ -101,7 +102,7 @@ async fn test_authentication_and_ownership_enforcement() {
         .await;
     assert_eq!(unseeded_admin.unwrap_err().code, "AuthenticationFailed");
 
-    // Provision GM account explicitly via provision_gm_account (role 0x03) and verify /giveisk
+    // Provision GM account explicitly via provision_gm_account (role 0x03) and verify GM login + timeControl
     ctx.db
         .provision_gm_account("admin", "admin-secret", 90_000_003, "ISD Polaris");
     ctx.dispatch_rpc(
@@ -118,26 +119,17 @@ async fn test_authentication_and_ownership_enforcement() {
     )
     .await
     .unwrap();
-    ctx.dispatch_rpc(
-        &mut admin_sess,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(90_000_003)],
-        &HashMap::new(),
-        None,
-    )
-    .await
-    .unwrap();
+    admin_sess.character_id = Some(90_000_003);
+    ctx.sync_session(&mut admin_sess);
     assert_eq!(admin_sess.race_id, Some(1));
     assert_eq!(admin_sess.bloodline_id, Some(1));
     assert_eq!(admin_sess.gender_id, Some(0));
     ctx.dispatch_rpc(
         &mut admin_sess,
-        "slash",
+        "timeControl",
         None,
-        "SlashCmd",
-        &[PyRep::String("/giveisk 1000".into())],
+        "AdvanceClock",
+        &[PyRep::Integer(5)],
         &HashMap::new(),
         None,
     )
@@ -158,36 +150,8 @@ async fn test_authentication_and_ownership_enforcement() {
         .await;
     assert_eq!(bad_reproc.unwrap_err().code, "ItemNotReprocessable");
 
-    // Jump clone install succeeds when docked, duplicate at same station is rejected,
-    // same-station CloneJump places pilot in a Capsule (670) with 0s cooldown, after which Pilot re-boards Rifter 100_000_001
-    let clone_res = ctx
-        .dispatch_rpc(
-            &mut session,
-            "jumpCloneSvc",
-            None,
-            "InstallCloneInStation",
-            &[],
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .unwrap();
-    let PyRep::KeyVal(ckv) = clone_res else {
-        panic!("Expected clone KeyVal");
-    };
-    let jc_id = ckv.get("jumpCloneID").unwrap().as_i64().unwrap();
-    let dup_clone = ctx
-        .dispatch_rpc(
-            &mut session,
-            "jumpCloneSvc",
-            None,
-            "InstallCloneInStation",
-            &[],
-            &HashMap::new(),
-            None,
-        )
-        .await;
-    assert_eq!(dup_clone.unwrap_err().code, "JumpCloneAlreadyAtStation");
+    // Board Rifter 100_000_001 from another ship (Capsule 670) in station hangar via ship.Board
+    // (`jumpCloneSvc` install/swap checks moved to `eve-server-social` (`social_router_dispatch_tests`)).
     let pod_id = 100_000_099;
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
@@ -208,24 +172,6 @@ async fn test_authentication_and_ownership_enforcement() {
         ch.balance.0 += 10_000_000_00;
     });
     session.ship_id = Some(pod_id);
-    let cj_res = ctx
-        .dispatch_rpc(
-            &mut session,
-            "jumpCloneSvc",
-            None,
-            "CloneJump",
-            &[PyRep::Integer(jc_id)],
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .unwrap();
-    let PyRep::KeyVal(cj_kv) = cj_res else {
-        panic!("Expected CloneJump KeyVal");
-    };
-    // Same-station CloneJump in NPC station incurs 0s cooldown (feat:clones.same-location-clone-swap) and places character in a Capsule (type_id 670)
-    assert_eq!(cj_kv.get("cooldownSeconds"), Some(&PyRep::Integer(0)));
-    assert_ne!(session.ship_id, Some(100_000_001));
     // Re-board Rifter 100_000_001 in station hangar via ship.Board
     ctx.advance_secs(12);
     ctx.dispatch_rpc(

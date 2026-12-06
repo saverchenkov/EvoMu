@@ -60,7 +60,7 @@ async fn login_and_select(ctx: &ServerContext, session_id: u64, char_id: i64) ->
 
 #[tokio::test]
 async fn test_hypernet_hypercore_sizing_and_expiry_refund_lifecycle() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let p1 = 90_000_001_i64;
@@ -227,7 +227,7 @@ async fn test_hypernet_hypercore_sizing_and_expiry_refund_lifecycle() {
 // parity: feat:wallet.item-trader
 async fn test_item_trader_atomic_exchange_per_recipe() {
     eve_testkit::attest(&["feat:wallet.item-trader"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;
@@ -380,7 +380,7 @@ async fn test_item_trader_atomic_exchange_per_recipe() {
 
 #[tokio::test]
 async fn test_esi_corporation_structures_timers_and_online_services() {
-    let ctx = std::sync::Arc::new(ServerContext::new());
+    let ctx = std::sync::Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
 
     let corp_id = 98_700_001_i64;
@@ -490,7 +490,7 @@ async fn test_esi_corporation_structures_timers_and_online_services() {
 // parity: feat:ui.map-visited-systems
 async fn test_map_visited_systems_tracking_on_system_entry() {
     eve_testkit::attest(&["feat:ui.map-visited-systems"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001_i64;

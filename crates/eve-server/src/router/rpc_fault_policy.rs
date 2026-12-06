@@ -53,14 +53,14 @@ pub struct RpcFaultPolicyRule {
 }
 
 const ITEM_NOT_FOUND_CODES: &[&str] = &["ItemNotFound"];
-const WARP_IN_WARP_CODES: &[&str] = &["ShipAlreadyInWarp", "ShipInWarp"];
-const WARP_DOCKING_APPROACH_CODES: &[&str] = &["OutsideDockingPerimeter", "DockingApproach"];
-const WARP_TOO_SHORT_CODES: &[&str] = &["WarpDistanceTooShort", "WarpTooShort"];
-const WARP_DESTINATION_GONE_CODES: &[&str] = &["InvalidWarpDestination", "WarpDestinationGone"];
+pub const WARP_IN_WARP_CODES: &[&str] = &["ShipAlreadyInWarp", "ShipInWarp"];
+pub const WARP_DOCKING_APPROACH_CODES: &[&str] = &["OutsideDockingPerimeter", "DockingApproach"];
+pub const WARP_TOO_SHORT_CODES: &[&str] = &["WarpDistanceTooShort", "WarpTooShort"];
+pub const WARP_DESTINATION_GONE_CODES: &[&str] = &["InvalidWarpDestination", "WarpDestinationGone"];
 const CHAR_NOT_AT_STATION_CODES: &[&str] = &["CharacterNotAtStation"];
 const FAKE_ITEM_NOT_FOUND_CODES: &[&str] = &["FakeItemNotFound"];
 
-const fn quiet(
+pub const fn quiet(
     service: &'static str,
     method: &'static str,
     error_codes: &'static [&'static str],
@@ -111,14 +111,6 @@ pub const RPC_FAULT_POLICY_TABLE: &[RpcFaultPolicyRule] = &[
     quiet("agentMgr", "WarpToLocation", WARP_DOCKING_APPROACH_CODES, UserErrorKey::DockingApproach),
     quiet("agentMgr", "WarpToLocation", WARP_TOO_SHORT_CODES, UserErrorKey::WarpTooShort),
     quiet("agentMgr", "WarpToLocation", WARP_DESTINATION_GONE_CODES, UserErrorKey::WarpDestinationGone),
-    quiet("fleetMgr", "WarpToMember", WARP_IN_WARP_CODES, UserErrorKey::ShipInWarp),
-    quiet("fleetMgr", "WarpToMember", WARP_DOCKING_APPROACH_CODES, UserErrorKey::DockingApproach),
-    quiet("fleetMgr", "WarpToMember", WARP_TOO_SHORT_CODES, UserErrorKey::WarpTooShort),
-    quiet("fleetMgr", "WarpToMember", WARP_DESTINATION_GONE_CODES, UserErrorKey::WarpDestinationGone),
-    quiet("fleetObjectHandler", "WarpToMember", WARP_IN_WARP_CODES, UserErrorKey::ShipInWarp),
-    quiet("fleetObjectHandler", "WarpToMember", WARP_DOCKING_APPROACH_CODES, UserErrorKey::DockingApproach),
-    quiet("fleetObjectHandler", "WarpToMember", WARP_TOO_SHORT_CODES, UserErrorKey::WarpTooShort),
-    quiet("fleetObjectHandler", "WarpToMember", WARP_DESTINATION_GONE_CODES, UserErrorKey::WarpDestinationGone),
     // Late / cross-transition station & ship queries (#1163, #1150).
     quiet("ship", "GetDirtTimestamp", ITEM_NOT_FOUND_CODES, UserErrorKey::ItemNotFound),
     rule("invbroker", "GetInventory", CHAR_NOT_AT_STATION_CODES, RpcFaultAction::TypedInternal),
@@ -139,7 +131,7 @@ pub fn apply_rpc_fault_policy(
 ///
 /// Exposed at `pub(crate)` so unit tests can exercise all [`RpcFaultAction`] variants
 /// deterministically without adding test-only entries to [`RPC_FAULT_POLICY_TABLE`].
-pub(crate) fn apply_fault_policy_with_rules(
+pub fn apply_fault_policy_with_rules(
     rules: &[RpcFaultPolicyRule],
     service: &str,
     method: &str,
@@ -177,7 +169,7 @@ pub(crate) fn apply_fault_policy_with_rules(
 /// Maps a failed `CallReq` [`BridgeRpcError`] onto `:26000` [`ClientError`], applies context-bound
 /// argument enrichment, and records telemetry whenever the unmapped `_ => CustomInfo` fallback
 /// fires (`#1195`).
-pub(crate) fn map_call_req_error_with_telemetry(
+pub fn map_call_req_error_with_telemetry(
     flight_recorder: &FlightRecorder,
     character_id: Option<i64>,
     service: &str,

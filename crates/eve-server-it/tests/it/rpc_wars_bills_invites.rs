@@ -130,7 +130,7 @@ async fn setup_two_corps(
     c2_name: &str,
     c2_tick: &str,
 ) -> (ServerContext, SessionState, SessionState, i64, i64) {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = select_pilot(&ctx, sid_base + 1, "demo", "demo-secret", PILOT_1).await;
     let mut s2 = select_pilot(&ctx, sid_base + 2, "other", "other-secret", PILOT_2).await;
 

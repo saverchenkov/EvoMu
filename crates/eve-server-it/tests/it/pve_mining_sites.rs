@@ -55,7 +55,7 @@ async fn create_auth_session(ctx: &ServerContext, session_id: u64) -> SessionSta
 async fn test_d1_market_groups_and_show_info() {
     // parity: plan:D-1, feat:market.market-groups, feat:ui.show-info-types, rpc:marketProxy.GetRegionBest
     eve_testkit::attest(&["plan:D-1", "feat:market.market-groups", "feat:ui.show-info-types"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = create_auth_session(&ctx, 1001).await;
     let kw = HashMap::new();
@@ -198,7 +198,7 @@ async fn bind_service_oid(
 async fn test_mn18_mining_missions_market_and_goals() {
     // parity: plan:MN-18, feat:pve.mission-mining, feat:mining.mining-missions, rpc:agentMgr.GetAgents, rpc:marketProxy.GetOrders, rpc:seasonManager.claim_goal_reward, rpc:seasonManager.get_character_progress_by_character_id
     eve_testkit::attest(&["feat:pve.mission-mining", "feat:mining.mining-missions"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut sess = create_auth_session(&ctx, 1005).await;
     let kw = HashMap::new();

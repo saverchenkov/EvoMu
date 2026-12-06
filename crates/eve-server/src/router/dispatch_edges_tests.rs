@@ -113,111 +113,39 @@ async fn shutdown_gate_exemptions_gm_bypass_and_session_wipe() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slash_qa_and_gm_role_boundary_checks() {
+async fn qa_and_gm_role_boundary_checks() {
     let ctx = edge_ctx();
     let kw = HashMap::new();
 
-    // Non-GM/non-QA player can run slash.SlashCmd("/") (passes role check, returns SlashError "Commands: []")
-    // but NOT other slash commands (InsufficientRole)
+    // Non-GM/non-QA player is denied QA & GM RPCs while social slash checks live in `eve-server-social`
     let mut player = demo_session(&ctx, 20, service_roles::ROLE_PLAYER);
-    let slash_list = ctx
+    let qa_denied = ctx
         .dispatch_rpc(
             &mut player,
-            "slash",
+            "publicQaToolsServer",
             None,
-            "SlashCmd",
-            &[PyRep::String("/".into())],
+            "MoveMeTo",
+            &[PyRep::Integer(30_000_142)],
             &kw,
             None,
         )
         .await
         .unwrap_err();
-    assert_eq!(slash_list.code, "SlashError");
-    assert_eq!(slash_list.message, "Commands: []");
-    let slash_denied = ctx
-        .dispatch_rpc(
-            &mut player,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/help".into())],
-            &kw,
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(slash_denied.code, "InsufficientRole");
+    assert_eq!(qa_denied.code, "InsufficientRole");
 
-    // ROLE_QA passes central slash/QA gate (returns non-empty command list on '/' and is allowed past dispatch.rs),
-    // yet is still denied GM-only services like timeControl and GM-only /help
+    // ROLE_QA passes QA gate on publicQaToolsServer & serviceGatewayMgr.qa_*,
+    // yet is still denied GM-only services like timeControl.
     let mut qa = demo_session(&ctx, 21, service_roles::ROLE_PLAYER | service_roles::ROLE_QA);
-    let qa_list = ctx
-        .dispatch_rpc(
-            &mut qa,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/".into())],
-            &kw,
-            None,
-        )
+    let qa_hijack = ctx
+        .dispatch_rpc(&mut qa, "serviceGatewayMgr", None, "qa_is_hijack_mode_enabled", &[], &kw, None)
         .await
-        .unwrap_err();
-    assert_eq!(qa_list.code, "SlashError");
-    assert_ne!(
-        qa_list.message, "Commands: []",
-        "ROLE_QA should see QA commands in slash list, got: {qa_list:?}"
-    );
-    let qa_help_denied = ctx
-        .dispatch_rpc(
-            &mut qa,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/help".into())],
-            &kw,
-            None,
-        )
+        .expect("ROLE_QA must pass central QA gate");
+    assert_eq!(qa_hijack, PyRep::Bool(false));
+    let qa_can_give = ctx
+        .dispatch_rpc(&mut qa, "publicQaToolsServer", None, "CanGiveItemForMultifit", &[], &kw, None)
         .await
-        .unwrap_err();
-    assert_eq!(qa_help_denied.code, "InsufficientRole");
-
-    let mut gm = demo_session(&ctx, 22, service_roles::ROLE_PLAYER | service_roles::ROLE_GML);
-    let gm_help = ctx
-        .dispatch_rpc(
-            &mut gm,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/help".into())],
-            &kw,
-            None,
-        )
-        .await
-        .expect("ROLE_GML /help must succeed");
-    assert!(
-        gm_help
-            .as_str()
-            .is_some_and(|s| s.contains("Available slash commands")),
-        "ROLE_GML /help must return command summary string, got: {gm_help:?}"
-    );
-    let gm_unknown = ctx
-        .dispatch_rpc(
-            &mut gm,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/nonexistent_gm_cmd".into())],
-            &kw,
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        gm_unknown.code, "UnknownSlashCommand",
-        "ROLE_GML must pass role gate into slash dispatcher, got: {gm_unknown:?}"
-    );
-
+        .expect("ROLE_QA CanGiveItemForMultifit");
+    assert_eq!(qa_can_give, PyRep::Bool(true));
     let qa_gm_denied = ctx
         .dispatch_rpc(
             &mut qa,
@@ -234,7 +162,7 @@ async fn slash_qa_and_gm_role_boundary_checks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn macho_bind_validation_fleet_bound_wrap_quasar_and_location_transition() {
+async fn macho_bind_validation_quasar_and_location_transition() {
     let ctx = edge_ctx();
     let kw = HashMap::new();
     let mut player = demo_session(&ctx, 30, service_roles::ROLE_PLAYER);
@@ -287,28 +215,8 @@ async fn macho_bind_validation_fleet_bound_wrap_quasar_and_location_transition()
         .unwrap_err();
     assert_eq!(bad_quasar.code, "UnknownQuasarDomain");
 
-    // fleetObjectHandler.CreateFleet with machoNet:26000 wraps returned fleet_id as bound object
-    let bound_fleet = ctx
-        .dispatch_rpc(
-            &mut player,
-            "fleetObjectHandler",
-            None,
-            "CreateFleet",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("CreateFleet succeeds");
-    let has_bound = matches!(&bound_fleet, PyRep::SubStruct(_))
-        || matches!(&bound_fleet, PyRep::Tuple(t) if !t.is_empty())
-        || matches!(&bound_fleet, PyRep::Object { .. });
-    assert!(
-        has_bound,
-        "expected bound object wrapper from CreateFleet with machoNet:26000, got {bound_fleet:?}"
-    );
-
     // Location transition during sync_session invalidates previously bound objects
+    // (`fleetObjectHandler.CreateFleet` bound wrapping & `skillMgr2.GetSkills` moved to `eve-server-social`)
     let bind_id = ctx
         .bind_verified_sub_object(&player, "beyonce", 30_000_142)
         .expect("bind beyonce");
@@ -327,39 +235,6 @@ async fn macho_bind_validation_fleet_bound_wrap_quasar_and_location_transition()
         !ctx.bound_objects.read().unwrap().contains_key(&bind_id),
         "stale bound object should be invalidated across station change"
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn skill_mgr2_get_skills_live_machonet_converts_rowset_to_dict() {
-    let ctx = edge_ctx();
-    let kw = HashMap::new();
-    let mut player = demo_session(&ctx, 40, service_roles::ROLE_PLAYER);
-
-    let rep = ctx
-        .dispatch_rpc(
-            &mut player,
-            "skillMgr2",
-            None,
-            "GetSkills",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("GetSkills succeeds");
-    match rep {
-        PyRep::Dict(entries) => {
-            assert!(!entries.is_empty(), "expected non-empty skills dict");
-            let (_, first_val) = &entries[0];
-            assert!(
-                first_val.dict_get("skillLevel").is_some()
-                    && first_val.dict_get("skillRank").is_some()
-                    && first_val.dict_get("effectiveSkillLevel").is_some(),
-                "expected V24 client skill attributes in dict value, got {first_val:?}"
-            );
-        }
-        other => panic!("expected Dict for machoNet:26000 GetSkills, got {other:?}"),
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1033,71 +908,12 @@ async fn dispatch_rpc_login_and_select_char_charge_standard_bucket_and_gate_boot
         "repeat Login for unchanged user_id must not replenish bootstrap tokens"
     );
 
-    // Select a character so we can drain standard tokens cleanly with `account.GetCashBalance`
-    // while keeping bootstrap tokens full, then verify both `Login` and `SelectCharacterID`
-    // reject with `RateLimited` instead of consuming `bootstrap_tokens`.
-    let mut select_spam = SessionState::new(9_402);
-    ctx.dispatch_rpc(
-        &mut select_spam,
-        "authentication",
-        None,
-        "Login",
-        &[
-            PyRep::String("demo".into()),
-            PyRep::String("demo-secret".into()),
-        ],
-        &kw,
-        None,
-    )
-    .await
-    .expect("pre-select Login succeeds");
-    ctx.dispatch_rpc(
-        &mut select_spam,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(90_000_001)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("initial SelectCharacterID succeeds");
-    assert_eq!(
-        ctx.bootstrap_tokens_remaining(select_spam.session_id),
-        Some(RPC_BOOTSTRAP_BURST_ALLOWANCE),
-        "SelectCharacterID must charge standard bucket, leaving bootstrap_tokens untouched"
-    );
-    // Drain bootstrap tokens too, repeat `SelectCharacterID` on the same char, and verify it
-    // does NOT restore bootstrap_tokens.
-    for _ in 0..RPC_BOOTSTRAP_BURST_ALLOWANCE {
-        ctx.dispatch_rpc(&mut select_spam, "machoNet", None, "GetTime", &[], &kw, None)
-            .await
-            .expect("bootstrap call succeeds");
-    }
-    assert_eq!(ctx.bootstrap_tokens_remaining(select_spam.session_id), Some(0));
-    ctx.dispatch_rpc(
-        &mut select_spam,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(90_000_001)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("repeat SelectCharacterID within standard burst succeeds");
-    assert_eq!(
-        ctx.bootstrap_tokens_remaining(select_spam.session_id),
-        Some(0),
-        "repeat SelectCharacterID for same character must not replenish bootstrap tokens"
-    );
-
     // Fresh logged-in session with untouched 512 bootstrap tokens, standard burst drained:
-    // both `Login` and `SelectCharacterID` immediately fail with `RateLimited`.
+    // `Login` immediately fails with `RateLimited` (`charUnboundMgr.SelectCharacterID` checks live in `eve-server-social`).
     let ctx_std = edge_ctx();
     let mut empty_std = demo_session(&ctx_std, 9_405, service_roles::ROLE_PLAYER);
     // Drain at a future pinned timestamp so wall-clock elapsed time during slow
-    // parallel test runs cannot refill standard tokens before Login / SelectCharacterID.
+    // parallel test runs cannot refill standard tokens before Login.
     let t_pinned = std::time::Instant::now() + std::time::Duration::from_secs(60);
     for _ in 0..(burst + 20) {
         if !ctx_std.try_consume_rpc_token_at(empty_std.session_id, t_pinned, false) {
@@ -1130,22 +946,6 @@ async fn dispatch_rpc_login_and_select_char_charge_standard_bucket_and_gate_boot
     assert_eq!(
         login_err.code, "RateLimited",
         "Login must not bypass empty standard bucket via bootstrap_tokens"
-    );
-    let select_err = ctx_std
-        .dispatch_rpc(
-            &mut empty_std,
-            "charUnboundMgr",
-            None,
-            "SelectCharacterID",
-            &[PyRep::Integer(90_000_001)],
-            &kw,
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        select_err.code, "RateLimited",
-        "SelectCharacterID must not bypass empty standard bucket via bootstrap_tokens"
     );
 
     // Repeated `stationSvc.Undock` while already in space (`station_id: None`, `structure_id: None`

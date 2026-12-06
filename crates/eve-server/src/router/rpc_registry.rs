@@ -594,6 +594,15 @@ impl RpcRegistry {
         Ok(reg)
     }
 
+    /// Marks every `(service, method)` pair in `read_only` as [`RpcAccess::Read`], rejecting
+    /// missing entries, duplicates, and pairs already declared `.read_only()` in place.
+    pub fn try_apply_read_only_set(
+        &mut self,
+        read_only: &[(&'static str, &'static str)],
+    ) -> Result<(), String> {
+        Self::apply_read_only_set(self, read_only)
+    }
+
     fn apply_read_only_set(
         reg: &mut Self,
         read_only: &[(&'static str, &'static str)],

@@ -114,7 +114,7 @@ fn new_persistent_ctx() -> (TempDbGuard, PathBuf, ServerContext) {
     let demo_snap = eve_db::WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
     let db = Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("open_sqlite"));
     db.with_mut_snapshot(|s| *s = demo_snap);
-    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     eve_server::services::quasar_cosmetics_live::install_macho_notify_sink(&ctx);
     crate::common::pin_clock(&ctx);
     (TempDbGuard(db_path.clone()), db_path, ctx)
@@ -122,7 +122,7 @@ fn new_persistent_ctx() -> (TempDbGuard, PathBuf, ServerContext) {
 
 fn reload_ctx(db_path: &PathBuf, sde: Arc<eve_sde::SdeRegistry>) -> ServerContext {
     let db = Arc::new(eve_db::WorldRepository::open_sqlite(db_path).expect("reopen WorldRepository"));
-    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     eve_server::services::quasar_cosmetics_live::install_macho_notify_sink(&ctx);
     crate::common::pin_clock(&ctx);
     ctx
@@ -695,7 +695,7 @@ fn new_ctx() -> ServerContext {
             .expect("open evomu_sde.sqlite"),
     );
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let ctx = ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx
 }

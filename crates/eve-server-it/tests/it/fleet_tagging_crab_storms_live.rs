@@ -115,7 +115,7 @@ async fn lock_target(
 async fn test_live_fleet_target_tagging() {
     eve_testkit::attest(&["feat:fleet.target-tagging"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Boss in Archon, Wingman in Vexor in HIGHSEC
@@ -311,7 +311,7 @@ async fn test_live_fleet_target_tagging() {
 #[tokio::test]
 async fn test_live_crab_beacon_activation_interference_and_metaliminal_storms() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut cap_pilot = common::gm_pilot_in_space(&ctx, 301, 94_100_001, ARCHON, NULLSEC).await;
@@ -347,7 +347,7 @@ async fn test_live_crab_beacon_activation_interference_and_metaliminal_storms() 
 
     // --- Part 2: CRAB Beacon Link & Signal Interference (`feat:pve.crab-link-activation`, `feat:pve.crab-ceq-signal-interference`) ---
     // Initial CEQ energy is 100
-    let energy_before = eve_server::services::character_energy::get_character_energy(&ctx, cap_pilot.char_id).current_energy;
+    let energy_before = eve_server_social::services::character_energy::get_character_energy(&ctx, cap_pilot.char_id).current_energy;
     assert_eq!(energy_before, 100, "Pilot starts with 100 CEQ");
 
     // Create CRAB beacon item in capital pilot's ship cargo
@@ -419,7 +419,7 @@ async fn test_live_crab_beacon_activation_interference_and_metaliminal_storms() 
         is_ship_crab_linked(&ctx, cap_ship_id, ctx.now_unix()),
         "Capital ship must be active in CRAB link state"
     );
-    let energy_after = eve_server::services::character_energy::get_character_energy(&ctx, cap_pilot.char_id).current_energy;
+    let energy_after = eve_server_social::services::character_energy::get_character_energy(&ctx, cap_pilot.char_id).current_energy;
     assert_eq!(
         energy_after,
         100 - CRAB_CEQ_COST,

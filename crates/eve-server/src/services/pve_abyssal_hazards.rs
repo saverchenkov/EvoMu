@@ -16,7 +16,7 @@ use glam::DVec3;
 type CharacterId = i64;
 type ItemId = i64;
 
-pub(crate) use crate::services::map_service::check_abyssal_local_channel_access;
+pub use crate::services::map_service::check_abyssal_local_channel_access;
 pub use crate::services::map_service::{
     check_abyssal_in_pocket_rpc_restrictions, is_abyssal_local_channel_disabled, is_abyssal_system,
 };

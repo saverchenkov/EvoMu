@@ -1491,17 +1491,11 @@ async fn dispatch_rpc_market_read_getters_stay_pure_and_omit_expired_orders() {
     )
     .await
     .expect("Login");
-    ctx.dispatch_rpc(
-        &mut sess,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[PyRep::Integer(char_id)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("SelectCharacterID");
+    sess.character_id = Some(char_id);
+    ctx.sync_session(&mut sess);
+    ctx.db
+        .acquire_online_lock(sess.user_id.unwrap(), 77, Some(char_id), true, now)
+        .unwrap();
 
     let active_trit_ask = 9_610_001_i64;
     let expired_trit_bid = 9_610_002_i64;

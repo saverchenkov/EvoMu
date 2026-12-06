@@ -3,7 +3,7 @@
 use crate::router::ServerContext;
 use crate::services::{auth_cache, client_login, macho_cluster_mgmt};
 use eve_db::{IskCents, MarketOrderRecord, VirtualServerClock, WorldRepository};
-use eve_machonet::service_roles::{ROLE_ADMIN, ROLE_GML, ROLE_GMS, ROLE_PROGRAMMER};
+use eve_machonet::service_roles::{ROLE_ADMIN, ROLE_GML, ROLE_PROGRAMMER};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::SdeRegistry;
@@ -154,106 +154,6 @@ async fn auth_cache_machonet_config_and_notifications() {
         .unwrap(),
         PyRep::Bool(true)
     );
-}
-
-#[tokio::test]
-async fn auth_cache_login_shutdown_displacement_multilogin_and_slash() {
-    let ctx = test_ctx(1_800_000_000);
-    let kw = HashMap::new();
-    ctx.db.provision_player_account("pilot1", "secret123");
-    ctx.db.provision_player_account("pilot2", "secret123");
-
-    let mut s1 = make_session(None, None, 0, 101);
-    assert!(call_auth(&ctx, &mut s1, "authentication", "Login", &[PyRep::String("pilot1".into())], &kw).await.is_err());
-    assert!(call_auth(&ctx, &mut s1, "authentication", "Login", &[PyRep::String("pilot1".into()), PyRep::String("wrongpw".into())], &kw).await.is_err());
-
-    // Shutdown blocks non-GM logins but permits ROLE_GMS
-    ctx.cluster_state.write().unwrap().shutdown_in_progress = true;
-    assert_eq!(
-        call_auth(&ctx, &mut s1, "authentication", "Login", &[PyRep::String("pilot1".into()), PyRep::String("secret123".into())], &kw)
-            .await
-            .unwrap_err()
-            .code,
-        "ClusterShuttingDown"
-    );
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(acc) = snap.accounts.get_mut("pilot1") {
-            acc.role = ROLE_GMS;
-        }
-    });
-    assert!(call_auth(&ctx, &mut s1, "authentication", "Login", &[PyRep::String("pilot1".into()), PyRep::String("secret123".into())], &kw)
-        .await
-        .is_ok());
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(acc) = snap.accounts.get_mut("pilot1") {
-            acc.role = 0;
-        }
-    });
-    ctx.cluster_state.write().unwrap().shutdown_in_progress = false;
-
-    // Banned account check
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(acc) = snap.accounts.get_mut("pilot2") {
-            acc.banned_until_unix = Some(1_800_010_000);
-            acc.ban_reason = Some("RMT".into());
-        }
-    });
-    assert_eq!(
-        call_auth(&ctx, &mut s1, "authentication", "Login", &[PyRep::String("pilot2".into()), PyRep::String("secret123".into())], &kw)
-            .await
-            .unwrap_err()
-            .code,
-        "UserBanned"
-    );
-
-    // Valid login + second session displacement + SetLanguageID
-    s1.character_id = Some(999);
-    let ok1 = call_auth(&ctx, &mut s1, "authentication", "Login", &[PyRep::String("pilot1".into()), PyRep::String("secret123".into())], &kw).await.unwrap();
-    assert!(list_len(&ok1) >= 3 && s1.character_id.is_none() && s1.user_id.is_some());
-
-    let mut s2 = make_session(None, None, 0, 102);
-    assert!(call_auth(&ctx, &mut s2, "authentication", "Login", &[PyRep::String("pilot1".into()), PyRep::String("secret123".into())], &kw).await.is_ok());
-    assert!(call_auth(&ctx, &mut s2, "authentication", "SetLanguageID", &[PyRep::String("   ".into())], &kw).await.is_err());
-    assert_eq!(
-        call_auth(&ctx, &mut s2, "authentication", "SetLanguageID", &[PyRep::String("DE".into())], &kw).await.unwrap(),
-        PyRep::None
-    );
-    assert_eq!(s2.language_id, "DE");
-
-    // MultiLoginBlocker + Alpha computer-hash conflict vs Omega
-    assert!(call_auth(&ctx, &mut s2, "multiLoginBlocker", "Login", &[PyRep::String(" ".into())], &kw).await.is_err());
-    assert_eq!(
-        call_auth(&ctx, &mut s2, "multiLoginBlocker", "Login", &[PyRep::Bytes(b"pc-hash-xyz".to_vec())], &kw).await.unwrap(),
-        PyRep::Bool(true)
-    );
-    s2.character_id = Some(90_000_001);
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&90_000_001) {
-            ch.clone_grade = 1;
-        }
-    });
-    assert_eq!(call_auth(&ctx, &mut s2, "subscriptionMgr", "GetCloneGrade", &[], &kw).await.unwrap(), PyRep::Integer(0));
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&90_000_001) {
-            ch.clone_grade = 2;
-        }
-    });
-    assert_eq!(call_auth(&ctx, &mut s2, "loginRewardFacilities", "get_my_clone_grade", &[], &kw).await.unwrap(), PyRep::Integer(1));
-
-    // SlashCmd role gate + /tr + /createccpevent ROLE_GMH check
-    assert!(call_auth(&ctx, &mut s2, "slash", "SlashCmd", &[PyRep::String("/heal".into())], &kw).await.is_err());
-    s2.role = ROLE_GML;
-    s2.character_id = Some(90_000_001);
-    assert!(call_auth(&ctx, &mut s2, "slash", "SlashCmd", &[PyRep::String("/tr 30000142".into())], &kw).await.is_ok());
-    assert_eq!(s2.solar_system_id, Some(30_000_142));
-    assert_eq!(
-        call_auth(&ctx, &mut s2, "slash", "SlashCmd", &[PyRep::String("/createccpevent 1".into())], &kw)
-            .await
-            .unwrap_err()
-            .code,
-        "InsufficientRole"
-    );
-    assert!(call_auth(&ctx, &mut s2, "slash", "SlashCmd", &[PyRep::String("/heal".into())], &kw).await.is_ok());
 }
 
 #[test]

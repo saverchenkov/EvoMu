@@ -31,7 +31,7 @@ use std::sync::Arc;
 #[tokio::test]
 async fn test_action_plan_t_trade_market_escrow_codecs_time() {
     // parity: rpc:marketProxy.BuyMultipleItems, rpc:marketProxy.CancelCharOrder, rpc:marketProxy.GetCharEscrow, rpc:marketProxy.GetCharOrders, rpc:marketProxy.GetNewPriceHistory, rpc:marketProxy.GetOldPriceHistory, rpc:marketProxy.GetOrders, rpc:marketProxy.GetRegionBest, rpc:marketProxy.GetStationAsks, rpc:marketProxy.PlaceBuyOrder, rpc:marketProxy.PlaceMultiSellOrder
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let empty_kw = HashMap::new();
 
     // 1. plan:T-2: Data-driven sweeps over the real static data
@@ -288,7 +288,7 @@ async fn test_action_plan_t_trade_market_escrow_codecs_time() {
 #[tokio::test]
 async fn test_action_plan_s_space_structures_clones_mutations() {
     // parity: rpc:jumpCloneSvc.CloneJump, rpc:jumpCloneSvc.DestroyInstalledClone, rpc:jumpCloneSvc.GetCloneState, rpc:jumpCloneSvc.InstallCloneInStation, rpc:planetMgr.CancelInstallProgram, rpc:planetMgr.Flush, rpc:planetMgr.GetColony, rpc:planetMgr.GetCommandCenterLevel, rpc:planetMgr.GetPlanetInfo, rpc:planetMgr.GetPlanetResourceInfo, rpc:planetMgr.GetPlanetsForChar, rpc:planetMgr.UserAbandonPlanet, rpc:planetMgr.UserUpdateNetwork, rpc:posMgr.GetControlTowers
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let empty_kw = HashMap::new();
 

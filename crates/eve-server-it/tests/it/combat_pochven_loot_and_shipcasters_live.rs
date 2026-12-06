@@ -36,7 +36,7 @@ async fn test_combat_pochven_loot_drop_live() {
     // parity: feat:combat.pochven-loot-drop
     eve_testkit::attest(&["feat:combat.pochven-loot-drop"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // Otela (30000157) is located in Triglavian Pochven space (region 10000070).
@@ -241,7 +241,7 @@ async fn test_navigation_starter_and_interstellar_shipcasters_live() {
         "feat:navigation.shipcaster",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     // =========================================================================

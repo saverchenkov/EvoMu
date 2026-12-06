@@ -13,7 +13,7 @@ use std::collections::HashMap;
 async fn test_ch5_gm_command_dispatcher() {
     // parity: feat:admin.slash-dispatcher, feat:admin.gm-giveskill, feat:admin.gm-giveisk, feat:admin.gm-createitem, feat:admin.gm-tr, plan:CH-5, rpc:charUnboundMgr.SelectCharacterID, rpc:slash.SlashCmd
     eve_testkit::attest(&["feat:admin.slash-dispatcher", "feat:admin.gm-giveskill", "feat:admin.gm-giveisk", "feat:admin.gm-createitem", "feat:admin.gm-tr", "plan:CH-5"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Regular player session rejected on slash commands (feat:admin.slash-dispatcher)
@@ -221,7 +221,7 @@ async fn test_ch5_gm_command_dispatcher() {
 async fn test_ch3_ch4_paperdoll_contacts_blocklist_labels_and_watchlist() {
     // parity: feat:character.paperdoll-store, feat:social.contacts-add, feat:social.contacts-edit-delete, feat:social.contacts-block, feat:social.contacts-labels, feat:social.contacts-buddy-online, feat:character.sp-summary, rpc:charMgr.AddContact, rpc:charMgr.BlockOwners, rpc:charMgr.DeleteContacts, rpc:charMgr.GetContactList, rpc:charMgr.UnblockOwners, rpc:charUnboundMgr.SelectCharacterID, rpc:paperDollServer.GetMyPaperDollData, rpc:paperDollServer.UpdateExistingCharacterFull
     eve_testkit::attest(&["feat:character.paperdoll-store", "feat:social.contacts-add", "feat:social.contacts-edit-delete", "feat:social.contacts-block", "feat:social.contacts-labels", "feat:social.contacts-buddy-online", "feat:character.sp-summary"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(941);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -468,7 +468,7 @@ async fn test_ch3_ch4_paperdoll_contacts_blocklist_labels_and_watchlist() {
 async fn test_ch5_gm_spawn_attr_fit_kill_location_online_and_qa_tools() {
     // parity: plan:CH-5, feat:admin.gm-heal, feat:admin.gm-spawn, feat:admin.gm-attr, feat:admin.gm-fit, feat:admin.gm-kill, feat:admin.gm-location-online, feat:admin.gm-qa-tools, rpc:charUnboundMgr.SelectCharacterID, rpc:publicQaToolsServer.CanGiveItemForMultifit, rpc:publicQaToolsServer.MoveMeTo, rpc:slash.SlashCmd
     eve_testkit::attest(&["plan:CH-5", "feat:admin.gm-heal", "feat:admin.gm-spawn", "feat:admin.gm-attr", "feat:admin.gm-fit", "feat:admin.gm-kill", "feat:admin.gm-location-online", "feat:admin.gm-qa-tools"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut gm_sess = SessionState::new(943);
     common::login_pilot(&ctx, &mut gm_sess, "demo", "demo-secret").await;
@@ -684,7 +684,7 @@ async fn test_ch5_gm_spawn_attr_fit_kill_location_online_and_qa_tools() {
 async fn test_ch5_gm_spawn_veldspar_1230_in_space_delivers_add_balls2() {
     // parity: feat:admin.gm-spawn, feat:navigation.destiny-updates, plan:CH-5, rpc:slash.SlashCmd
     eve_testkit::attest(&["feat:admin.gm-spawn", "feat:navigation.destiny-updates", "plan:CH-5"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut gm_sess = SessionState::new(944);
     common::login_pilot(&ctx, &mut gm_sess, "demo", "demo-secret").await;
@@ -859,7 +859,7 @@ async fn test_ch5_gm_spawn_veldspar_1230_in_space_delivers_add_balls2() {
 async fn test_gm_role_gating_rejects_non_privileged_sessions() {
     // parity: feat:admin.gm-role-gating
     eve_testkit::attest(&["feat:admin.gm-role-gating"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Regular player session (`ROLE_PLAYER_DEFAULT`) is rejected across slash, QA tools,

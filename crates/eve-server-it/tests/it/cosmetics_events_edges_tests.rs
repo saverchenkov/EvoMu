@@ -282,7 +282,7 @@ async fn ship_cosmetics_mgr_give_and_activate_skin_edges() {
     let ctx = ServerContext::with_sde_and_repository(
         test_ctx().sde.clone(),
         Arc::new(WorldRepository::new_empty()),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_300_003_i64;
     let station_id = 60_003_760_i64;
     let ship_id = 1_000_300_003_i64;
@@ -578,7 +578,7 @@ async fn ship_cosmetics_mgr_give_and_activate_skin_edges() {
     let custom_ctx = ServerContext::with_sde_and_repository(
         Arc::new(custom_sde),
         Arc::new(WorldRepository::new_empty()),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert_eq!(
         handle(
             &custom_ctx,

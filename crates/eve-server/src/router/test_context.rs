@@ -102,6 +102,16 @@ impl TestContext {
         self
     }
 
+    /// Consumes `self`, installs one [`crate::router::service_layer_bundle::ServiceLayerBundle`]
+    /// onto the wrapped [`ServerContext`], and returns `self` (`#1682`).
+    pub fn with_service_layer_bundle(
+        mut self,
+        bundle: crate::router::service_layer_bundle::ServiceLayerBundle,
+    ) -> Self {
+        self.server = self.server.with_service_layer_bundle(bundle);
+        self
+    }
+
     /// Overrides (or disables with `None`) the teardown NDJSON census report path.
     pub fn set_fixture_census_report_path(&self, path: Option<std::path::PathBuf>) {
         self.server.fixture_census.set_report_path_override(path);

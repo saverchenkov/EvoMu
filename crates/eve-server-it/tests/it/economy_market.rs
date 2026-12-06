@@ -65,7 +65,7 @@ async fn rpc(
 async fn test_e1_broker_fee_and_sales_tax_skill_discounts() {
     // parity: feat:market.broker-fee, feat:market.sales-tax, plan:E-1
     eve_testkit::attest(&["feat:market.broker-fee", "feat:market.sales-tax"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 101, "demo", "demo-secret", 90_000_001).await;
     let mut s2 = setup_pilot(&ctx, 102, "other", "other-secret", 90_000_002).await;
@@ -261,7 +261,7 @@ async fn test_e1_broker_fee_and_sales_tax_skill_discounts() {
 async fn test_e2_market_order_matching_queries_and_cancellation() {
     // parity: feat:market.cancel-order, feat:market.price-history, plan:E-2
     eve_testkit::attest(&["feat:market.cancel-order", "feat:market.price-history"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 201, "demo", "demo-secret", 90_000_001).await;
     let mut s2 = setup_pilot(&ctx, 202, "other", "other-secret", 90_000_002).await;
 
@@ -616,7 +616,7 @@ pub(crate) mod market_instant_matching {
     async fn test_market_instant_matching() {
         // parity: feat:market.instant-buy, feat:market.instant-sell
         eve_testkit::attest(&["feat:market.instant-buy", "feat:market.instant-sell"]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let mut s1 = setup_pilot(&ctx, 203, "demo", "demo-secret", 90_000_001).await;
         let mut s2 = setup_pilot(&ctx, 204, "other", "other-secret", 90_000_002).await;
@@ -980,7 +980,7 @@ pub(crate) mod market_modify_relist_tick_size {
     async fn test_market_modify_relist_tick_size_corp_remote_expiry_sleeper_and_plex() {
         // parity: feat:market.modify-order, feat:market.remote-orders, feat:market.corp-orders, feat:market.plex-market, feat:market.npc-buy-orders-sleeper-loot, rpc:marketProxy.ModifyCharOrder, rpc:marketProxy.GetCorporationOrders, rpc:marketProxy.GetHistoryForManyTypeIDs, rpc:marketProxy.GetPlexBest, rpc:marketProxy.GetPlexHistory, rpc:marketProxy.GetPlexNewPriceHistory, rpc:marketProxy.GetPlexOldPriceHistory, rpc:marketProxy.GetPlexOrders, rpc:marketProxy.GetSystemAsks, rpc:marketProxy.StartupCheck
         eve_testkit::attest(&["feat:market.modify-order", "feat:market.remote-orders", "feat:market.corp-orders", "feat:market.plex-market", "feat:market.npc-buy-orders-sleeper-loot"]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         crate::common::pin_clock(&ctx);
         let mut s1 = setup_pilot(&ctx, 210, "demo", "demo-secret", 90_000_001).await;
         let mut s2 = setup_pilot(&ctx, 211, "other", "other-secret", 90_000_002).await;
@@ -1899,7 +1899,7 @@ pub(crate) mod market_modify_relist_tick_size {
     async fn test_e6_lp_store_offerings_and_exchange() {
         // parity: feat:lp.lp-balance
         eve_testkit::attest(&["feat:lp.lp-balance"]);
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let mut s1 = setup_pilot(&ctx, 601, "demo", "demo-secret", 90_000_001).await;
         let caldari_navy_corp_id = 1_000_035;
 
@@ -2014,7 +2014,7 @@ pub(crate) mod market_price_history_aggregates_empty {
     #[tokio::test]
     async fn test_market_price_history_authentic_aggregates_and_empty_untraded() {
         // parity: feat:market.price-history, rpc:marketProxy.GetHistoryForManyTypeIDs, rpc:marketProxy.GetNewPriceHistory, rpc:marketProxy.GetOldPriceHistory
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         let mut seller_sess = setup_pilot(&ctx, 1201, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -2233,7 +2233,7 @@ pub(crate) mod market_price_history_aggregates_empty {
 
     #[tokio::test]
     async fn test_market_price_history_buymultiple_and_modifyorder() {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         let mut seller_sess = setup_pilot(&ctx, 1301, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -2402,7 +2402,7 @@ pub(crate) mod market_price_history_aggregates_empty {
 
     #[tokio::test]
     async fn test_market_modify_sell_order_crossing() {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         let mut seller_sess = setup_pilot(&ctx, 1401, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -2511,7 +2511,7 @@ pub(crate) mod market_price_history_aggregates_empty {
 
     #[tokio::test]
     async fn test_market_modify_order_margin_shortfall() {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         common::pin_clock(&ctx);
 
         let mut seller_sess = setup_pilot(&ctx, 1501, "demo", "demo-secret", SELLER_CHAR_ID).await;
@@ -2666,7 +2666,7 @@ async fn test_e2_structure_market_service_and_order_expiry() {
         "feat:lifecycle.market_order-expiry-trigger",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let struct_id = 1_000_000_101i64;
@@ -3010,7 +3010,7 @@ async fn test_e4_structure_industry_service_pause_and_many_jobs() {
         "feat:structures.service-industry",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let struct_id = 1_000_000_201i64;
@@ -3369,7 +3369,7 @@ async fn test_e6_pi_extractor_expiry_and_launch_canister() {
         "feat:lifecycle.pi-launch-canister",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let planet_single = 40_009_082i64; // Jita IV (single-call colony)
@@ -3860,7 +3860,7 @@ async fn test_e6_pi_extractor_expiry_and_launch_canister() {
 async fn broker_fee_minimum_and_modify_discount_values() {
     // parity: feat:market.broker-fee, feat:market.modify-order, rpc:marketProxy.ModifyCharOrder
     eve_testkit::attest(&["feat:market.broker-fee", "feat:market.modify-order"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 7_717, "demo", "demo-secret", 90_000_001).await;
 

@@ -35,7 +35,7 @@ fn anchor_null_a_skyhooks(ctx: &ServerContext) {
 
 #[tokio::test]
 async fn test_sov_hub_and_star_resource_configurations() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = legal_sess(&ctx, 92_001, PILOT, CORP, NULL_A, corp_roles::ROLE_STATION_MANAGER);
 
     let hub_id = 1_020_000_051;
@@ -78,7 +78,7 @@ async fn test_sov_hub_and_star_resource_configurations() {
 
 #[tokio::test]
 async fn test_sov_hub_workforce_transit_relay_network() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (hub_a, hub_b, hub_c) = (1_020_000_061, 1_020_000_062, 1_020_000_063);
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&PILOT) {
@@ -240,7 +240,7 @@ async fn test_sov_hub_workforce_transit_relay_network() {
 #[tokio::test]
 async fn test_skinr_sequencing_job_natural_completion_notice() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&PILOT) {
             ch.plex_balance = 100;
@@ -364,7 +364,7 @@ async fn test_skinr_sequencing_job_natural_completion_notice() {
 
 #[tokio::test]
 async fn test_payment_schedule_omega_purchase_and_faction_activity_admin() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         let tokens = vec![
             eve_server::services::quasar_payment_store::PaymentTokenRecord {
@@ -489,7 +489,7 @@ async fn test_payment_schedule_omega_purchase_and_faction_activity_admin() {
 
 #[tokio::test]
 async fn test_ai_assistant_chat_sde_backed() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s = sess(92_007, PILOT, CORP, JITA, 0);
 
     let mut jita_req = Vec::new();

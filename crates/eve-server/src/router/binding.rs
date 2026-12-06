@@ -1,11 +1,12 @@
 //! Stateful object binding and moniker handles (`MachoBindObject`).
 
 #[path = "binding_helpers.rs"]
-pub(crate) mod binding_helpers;
+pub mod binding_helpers;
 
 pub(crate) use super::binding_transition_policy::{
-    AtomicSceneTransitionRecord, LateCallResolution, ReconnectHoldGuard,
+    AtomicSceneTransitionRecord, LateCallResolution,
 };
+pub use super::binding_transition_policy::ReconnectHoldGuard;
 
 use crate::router::context::{BoundObjectEntry, ServerContext};
 use crate::router::notify_registry::{
@@ -25,7 +26,7 @@ pub(crate) const ERR_BOUND_OWNERSHIP: &str = "BoundObjectOwnershipViolation";
 
 /// Constructs a typed session-displacement [`BridgeRpcError`] backed by
 /// [`eve_proto::ClientError::SessionMismatch`].
-pub(crate) fn session_kicked_error(message: impl Into<String>) -> BridgeRpcError {
+pub fn session_kicked_error(message: impl Into<String>) -> BridgeRpcError {
     let msg = message.into();
     BridgeRpcError::with_client_error(
         "SessionKicked",
@@ -36,7 +37,7 @@ pub(crate) fn session_kicked_error(message: impl Into<String>) -> BridgeRpcError
 
 /// Constructs a [`BridgeRpcError`] from a typed [`eve_db::SessionRevocation`], attaching
 /// [`eve_proto::ClientError::SessionMismatch`] for kick and multi-login displacement variants.
-pub(crate) fn session_revoked_error(revocation: eve_db::SessionRevocation) -> BridgeRpcError {
+pub fn session_revoked_error(revocation: eve_db::SessionRevocation) -> BridgeRpcError {
     let code = revocation.code().to_string();
     let message = revocation.message();
     if revocation.is_session_mismatch() {

@@ -143,7 +143,7 @@ fn make_structure(id: i64, type_id: u32, corp_id: i64, sys_id: u32) -> UpwellStr
 
 #[tokio::test]
 async fn disconnect_emergency_warp_blocked_for_nav_locks_immobilizers_and_structures() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
 
     let sys_id: u32 = 30_000_144;
@@ -310,7 +310,7 @@ async fn disconnect_emergency_warp_blocked_for_nav_locks_immobilizers_and_struct
 
 #[tokio::test]
 async fn mid_tunnel_warp_preservation_gatecamp_bubble_interception_and_active_cyno_hold() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
 
     let sys_id: u32 = 30_000_144;
@@ -501,7 +501,7 @@ async fn mid_tunnel_warp_preservation_gatecamp_bubble_interception_and_active_cy
 
 #[tokio::test]
 async fn clone_vat_bay_activation_refuses_safe_logoff_and_holds_disconnect_until_cycle_end() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     pin_clock(&ctx);
 
     let lowsec_sys = ctx

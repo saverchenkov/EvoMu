@@ -2677,7 +2677,7 @@ pub(crate) fn emit_godma_fitted_module_prime(
 /// order: `OnGodmaPrimeItem` -> `OnModuleFitted` -> `OnModuleAttributeChanges` (`isOnline`) ->
 /// optional `OnGodmaShipEffect(16)` -> optional ship fitting attribute delta changes (`#1193`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_module_fitted_notifications(
+pub fn emit_module_fitted_notifications(
     ctx: &ServerContext,
     char_id: i64,
     ship_id: i64,

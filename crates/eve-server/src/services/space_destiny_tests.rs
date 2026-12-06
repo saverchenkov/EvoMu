@@ -2837,38 +2837,6 @@ async fn pilot_commands_end_protection_while_non_pilot_movement_preserves_protec
     assert_eq!(cs_rest.undock_invulnerable_remaining_ticks, 25);
     assert!(cs_rest.is_protected());
 
-    // A3. Same-system in-space GM relocation via `slash.SlashCmd` (`/tr` / `/moveme`) moves
-    //     the player ship while preserving gate cloak & arrival protection; stationary no-op
-    //     `CmdStop` / `CmdSetSpeedFraction(0.0)` likewise leave cloak & protection intact.
-    let (b2, c2, m2) = spawn_player_protected(DVec3::ZERO, 0.0, MovementMode::Stop);
-    sys.spawn_ball_with_meta(b2, c2, m2).await.unwrap();
-    let mut gm_sess = sess.clone();
-    gm_sess.role = service_roles::ROLE_ADMIN | service_roles::ROLE_GMH;
-    for slash_cmd in [format!("/tr {target_ship}"), format!("/moveme {target_ship_obo}")] {
-        assert!(
-            crate::services::auth_cache::handle(
-                &ctx,
-                &mut gm_sess,
-                "slash",
-                "SlashCmd",
-                &[PyRep::String(slash_cmd.clone())],
-                &kw,
-            )
-            .await
-            .unwrap()
-            .is_ok(),
-            "same-system {slash_cmd} must succeed"
-        );
-        let (_, moved_ball) = sys.get_ball_snapshot(ship_id).await.unwrap().unwrap();
-        assert!(
-            moved_ball.position.length() > 1_000.0,
-            "same-system {slash_cmd} must relocate ship in Ballpark"
-        );
-        let cs_gm = sys.get_combat_state(ship_id).await.unwrap().unwrap();
-        assert!(cs_gm.is_cloaked && cs_gm.gate_cloak_remaining_ticks == 60);
-        assert_eq!(cs_gm.undock_invulnerable_remaining_ticks, 60);
-        assert!(cs_gm.is_protected());
-    }
     // Stationary pilot no-ops (`CmdStop` and `CmdSetSpeedFraction(0.0)`) run atomically in
     // SystemActor (clearing `is_emergency_warping` while leaving cloak/protection intact and
     // suppressing redundant offline `DoDestinyUpdate` notifications).
@@ -3077,33 +3045,6 @@ async fn pilot_commands_end_protection_while_non_pilot_movement_preserves_protec
         );
     }
 
-    // Cross-system GM `/tr <other_sys_id>` takes the ball and spawns a fresh uncloaked CombatState.
-    let (bx, cx, mx) = spawn_player_protected(DVec3::ZERO, 0.0, MovementMode::Stop);
-    sys.spawn_ball_with_meta(bx, cx, mx).await.unwrap();
-    let other_sys_id = ctx
-        .sde
-        .solar_systems
-        .keys()
-        .copied()
-        .find(|&sid| sid != sys_id)
-        .expect("secondary SDE solar system");
-    assert!(
-        crate::services::auth_cache::handle(
-            &ctx,
-            &mut gm_sess,
-            "slash",
-            "SlashCmd",
-            &[PyRep::String(format!("/tr {other_sys_id}"))],
-            &kw,
-        )
-        .await
-        .unwrap()
-        .is_ok()
-    );
-    assert!(sys.get_ball_snapshot(ship_id).await.unwrap().is_none());
-    let other_sys = ctx.systems.get_or_spawn(other_sys_id);
-    let cs_cross = other_sys.get_combat_state(ship_id).await.unwrap().unwrap();
-    assert!(!cs_cross.is_cloaked && cs_cross.gate_cloak_remaining_ticks == 0 && !cs_cross.is_protected());
 }
 
 #[tokio::test]

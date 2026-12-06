@@ -95,7 +95,7 @@ async fn test_esi4_character_agents_research_medals_roles_and_loyalty_offers() {
         "feat:esi.character.roles",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -359,7 +359,7 @@ async fn test_esi4_wallet_char_and_corp_journal_and_transactions() {
         "feat:esi.wallet.corp",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();

@@ -35,7 +35,7 @@ fn try_jump_clone_world_sim_hooks(
 }
 
 /// Private JSON side-store key in `item_custom_names` (jumpCloneID -> label).
-pub(crate) const JUMP_CLONE_NAMES_STORE_KEY: i64 = -10_000_006;
+pub const JUMP_CLONE_NAMES_STORE_KEY: i64 = -10_000_006;
 
 /// DERIVED: maximum label length accepted. The client UI limit is not available in the SDE;
 /// 100 characters is an assumption.
@@ -54,7 +54,7 @@ pub fn name_of(snap: &eve_db::WorldStateSnapshot, jump_clone_id: i64) -> String 
 }
 
 /// Deletes persisted custom names for destroyed jump clone IDs inside an open snapshot transaction.
-pub(crate) fn remove_jump_clone_names_in_snap(
+pub fn remove_jump_clone_names_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,
     clone_ids: &[i64],
 ) {
@@ -249,7 +249,7 @@ pub use crate::router::context_skills_boosters::{
     get_active_expert_system_skills, lookup_effective_attr_from_tuple,
     skill_queue_entry_duration_with_attrs,
 };
-pub(crate) use crate::router::context_skills_boosters::{
+pub use crate::router::context_skills_boosters::{
     effective_skill_queue_entry_duration_seconds, emit_server_skills_changed,
     is_trainable_injected_skill, skill_queue_rowset,
 };
@@ -324,7 +324,7 @@ pub(crate) fn emit_server_skills_removed(ctx: &ServerContext, char_id: i64, remo
 
 /// `skillMgr2.ExtractSkills(skills, itemID, token)`: extracts skill points/levels from `skills`
 /// and emits `OnServerSkillsRemoved(skillInfos, timeStamp)`.
-pub(crate) fn extract_skills(
+pub fn extract_skills(
     ctx: &ServerContext,
     session: &SessionState,
     args: &[PyRep],
@@ -766,7 +766,7 @@ pub(crate) fn extract_skills(
 
 /// Emits `OnStationJumpCloneCacheInvalidated(locationID, charID)`, `OnJumpCloneCacheInvalidated()`,
 /// and (when `is_jump` is true) `OnJumpCloneTransitionCompleted()`.
-pub(crate) fn emit_station_jump_clone_invalidated(
+pub fn emit_station_jump_clone_invalidated(
     ctx: &ServerContext,
     char_id: i64,
     location_id: i64,
@@ -867,7 +867,7 @@ pub(crate) fn emit_ship_clone_accepted(
 
 pub use crate::router::binding::binding_helpers::alpha_skill_cap_for_character;
 
-pub(crate) fn is_valid_doll_or_portrait_payload(rep: &PyRep) -> bool {
+pub fn is_valid_doll_or_portrait_payload(rep: &PyRep) -> bool {
     match rep {
         PyRep::KeyVal(map) => !map.is_empty(),
         PyRep::Dict(entries) => !entries.is_empty(),
@@ -886,7 +886,7 @@ pub(crate) fn is_valid_doll_or_portrait_payload(rep: &PyRep) -> bool {
     }
 }
 
-pub(crate) fn serialize_doll_pyrep(rep: &PyRep) -> String {
+pub fn serialize_doll_pyrep(rep: &PyRep) -> String {
     match rep {
         PyRep::String(s) => s.clone(),
         PyRep::Integer(v) => v.to_string(),
@@ -997,7 +997,7 @@ fn push_portrait_entry(out: &mut Vec<(String, String)>, key: &str, val: &PyRep) 
 
 /// Serializes client `portraitInfo` into canonical flat `k=v&...` pairs, preserving flat keys
 /// while unpacking nested `cameraPosition`/`cameraPoi`/`headLookTarget` tuples and `poseData`.
-pub(crate) fn serialize_portrait_pyrep(rep: &PyRep) -> String {
+pub fn serialize_portrait_pyrep(rep: &PyRep) -> String {
     match rep {
         PyRep::KeyVal(map) => {
             let mut entries: Vec<(&String, &PyRep)> = map.iter().collect();
@@ -1049,7 +1049,7 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("publicQaToolsServer", "CanGiveItemForMultifit", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
 
-pub(crate) async fn handle_public_qa_tools(
+pub async fn handle_public_qa_tools(
     ctx: &ServerContext,
     session: &mut SessionState,
     method: &str,

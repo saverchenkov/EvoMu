@@ -116,7 +116,7 @@ async fn test_structure_access_lists_and_docking_acl() {
         "feat:structures.docking-acl",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -451,7 +451,7 @@ async fn test_structure_access_lists_and_docking_acl() {
 
 #[tokio::test]
 async fn test_structure_board_eject_and_defense_acl_control() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -701,7 +701,7 @@ async fn test_structure_anchor_restrictions_and_fitting_state_locks() {
         "feat:structures.fitting-state-locks",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let astrahus_type = 35832;
@@ -775,7 +775,7 @@ async fn test_structure_ewar_immunity_and_mobile_cyno_inhibitor() {
         "feat:structures.ewar-immunity",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
 
     let struct_id = 100_005;
@@ -929,7 +929,7 @@ async fn test_station_standing_check_diplomacy_connections_and_corp_office_gates
         "rpc:corpStationMgr.DoStandingCheckForStationService",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let pilot1 = 90_000_001i64;
     let pilot2 = 90_000_002i64;
@@ -1038,7 +1038,7 @@ async fn test_station_standing_check_allows_when_no_fsd_entry() {
         "rpc:corpStationMgr.DoStandingCheckForStationService",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let pilot1 = 90_000_001i64;
     let mut s1 = login(&ctx, 903, "demo", "demo-secret", pilot1).await;
@@ -1071,7 +1071,7 @@ async fn test_station_standing_check_allows_when_no_fsd_entry() {
 
 #[tokio::test]
 async fn test_structure_auto_defense_round_robin_no_volley_multiplication() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut dir_sess = login(&ctx, 560, "demo", "demo-secret", 90_000_001).await;
     crate::common::sync_legal_corp_member(

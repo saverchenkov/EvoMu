@@ -63,7 +63,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 
 fn make_ctx() -> ServerContext {
     let db = Arc::new(WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(shared_sde(), db)
+    ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -520,7 +520,7 @@ async fn maybe_spawn_phased_field_fleet_ics_tether_and_sde_fallback_autotarget()
     let ctx = ServerContext::with_sde_and_repository(
         Arc::new(sde),
         Arc::new(WorldRepository::with_demo_seed()),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // Find a solar_system_id whose deterministic roll < 20 so maybe_spawn_phased_asteroid_field spawns.
     let mut spawned_sys = None;

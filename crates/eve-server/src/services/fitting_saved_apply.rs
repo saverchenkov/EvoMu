@@ -1362,7 +1362,7 @@ pub(crate) fn handle_invbroker_fit_fitting(
     ))
 }
 
-pub(crate) fn validate_and_apply_fitting(
+pub fn validate_and_apply_fitting(
     ctx: &ServerContext,
     char_id: i64,
     station_id: i64,

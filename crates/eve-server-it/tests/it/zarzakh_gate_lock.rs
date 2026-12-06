@@ -27,7 +27,7 @@ const ALSAVOINON_GATE_IN_ZARZAKH: i64 = 50_016_567;
 #[tokio::test]
 async fn test_zarzakh_gate_lock_resets_after_entering_through_different_gate() {
     // parity: feat:navigation.zarzakh-gate-lock
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
     let ship_id = 101_000_101_i64;
@@ -281,7 +281,7 @@ async fn test_zarzakh_gate_lock_resets_after_entering_through_different_gate() {
 #[tokio::test]
 async fn test_zarzakh_gate_lock_clearing_on_clone_jump() {
     // parity: feat:navigation.zarzakh-gate-lock
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001_i64;
     let fulcrum_station = 60_015_187_i64;
@@ -389,7 +389,7 @@ async fn test_zarzakh_gate_lock_clearing_on_clone_jump() {
 #[tokio::test]
 async fn test_zarzakh_gate_lock_clearing_on_pod_death() {
     // parity: feat:navigation.zarzakh-gate-lock
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 91_000_103_i64;
     let capsule_id = 101_000_103_i64;
     let jita_station = 60_003_760_i64;
@@ -589,7 +589,7 @@ async fn test_space_navigation_warp_landing_supercap_docking_and_zarzakh_gates()
         "feat:navigation.zarzakh-capital-gate-ban",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

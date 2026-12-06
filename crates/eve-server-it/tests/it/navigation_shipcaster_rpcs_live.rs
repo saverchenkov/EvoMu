@@ -145,7 +145,7 @@ async fn test_shipcaster_landing_pads_and_factions_live() {
         "rpc:shipCasterLauncherMgr.GetFactionsWithShipcaster",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut pilot = common::gm_pilot_in_space(&ctx, 71_001, 92_100_001, 648, 30_000_142).await;
@@ -259,7 +259,7 @@ async fn test_starter_shipcaster_eligibility_and_jump_live() {
         "rpc:starterShipcasterTravelMgr.CmdJumpThroughStarterShipcaster",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let starter_launchers = sde_starter_launchers(&ctx.sde);
@@ -413,7 +413,7 @@ async fn test_interstellar_shipcaster_war_hq_and_zarzakh_jump_live() {
     // parity: rpc:shipcasterTravelMgr.CmdJumpThroughShipcaster
     eve_testkit::attest(&["rpc:shipcasterTravelMgr.CmdJumpThroughShipcaster"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut pilot = common::gm_pilot_in_space(&ctx, 71_004, 92_300_001, 648, 30_000_142).await;

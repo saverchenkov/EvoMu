@@ -112,7 +112,7 @@ async fn test_quasar_debug_and_quasar() {
     assert_eq!(reg.files[*dbg_mono_idx].package, "eve.debug.monolith.event");
     assert!(reg.messages_by_full_name.contains_key("eve.debug.monolith.event.EventEmitted"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sess = make_session(101, 1001, 90_000_001, 1_000_001, true);
 
     // Call eve_public.debug.Request (echo data)
@@ -224,7 +224,7 @@ async fn test_quasar_race() {
     ]);
 
     let reg = QuasarDescriptorRegistry::open_default().expect("registry open");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sess = make_session(101, 1001, 90_000_001, 1_000_001, true);
 
     // Quasar Race: GetAllRequest for playable and all races
@@ -270,7 +270,7 @@ async fn test_quasar_raffle_and_region() {
     assert!(reg.messages_by_full_name.contains_key("eve.raffle.Finished"));
     assert!(reg.messages_by_full_name.contains_key("eve.raffle.Expired"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sess = make_session(102, 1002, 90_000_002, 1_000_002, false);
 
     subscribe_notices(
@@ -381,7 +381,7 @@ async fn test_quasar_school_and_search() {
     ]);
 
     let reg = QuasarDescriptorRegistry::open_default().expect("registry open");
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     // 1. Quasar School: Identifier & SDE school mapping
     assert!(reg.messages_by_full_name.contains_key("eve.school.Identifier"));
@@ -464,7 +464,7 @@ async fn test_quasar_seasonalevent_securitystatus_and_ship() {
     assert!(reg.messages_by_full_name.contains_key("eve.seasonalevent.challenge.GetChallengesForCharacterResponse"));
     assert!(reg.messages_by_full_name.contains_key("eve.seasonalevent.challenge.ChallengeProgressed"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sess = make_session(103, 1003, 90_000_003, 1_000_003, false);
 
     // Call GetChallengesForCharacterRequest

@@ -134,7 +134,7 @@ fn custom_sde() -> Arc<SdeRegistry> {
 fn build_ctx() -> ServerContext {
     let db = Arc::new(WorldRepository::new_empty());
     db.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_778_000_000)));
-    ServerContext::with_sde_and_repository(custom_sde(), db)
+    ServerContext::with_sde_and_repository(custom_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 #[test]

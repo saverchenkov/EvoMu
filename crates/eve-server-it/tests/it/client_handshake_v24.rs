@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 
 async fn spawn_listener() -> std::net::SocketAddr {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind macho");
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -263,7 +263,7 @@ async fn issue_25_macho_notification_3_layer_envelope_and_tcp_push() {
     );
 
     // 2. Verify handle_macho_client pushes asynchronous ctx.notify frames over TCP
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind macho");
     let addr = listener.local_addr().unwrap();
     let ctx_srv = Arc::clone(&ctx);

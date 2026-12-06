@@ -62,7 +62,7 @@ async fn login_pilot_char(
 // parity: rpc:corpRecProxy.GetRecruitmentAdsByCorpID
 // parity: rpc:corpRecProxy.GetRecruitmentAdsForCorporation
 async fn test_corprec_proxy_rpcs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let corp_id = 2_000_088;
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&PILOT_1) {
@@ -165,7 +165,7 @@ async fn test_corprec_proxy_rpcs() {
 // parity: rpc:fleetMgr.BroadcastToSystem
 // parity: rpc:fleetMgr.ForceLeaveFleet
 async fn test_fleet_proxy_and_fleet_mgr_rpcs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = login_pilot_char(&ctx, 28_002, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = login_pilot_char(&ctx, 28_003, "other", "other-secret", PILOT_2).await;
 
@@ -411,7 +411,7 @@ async fn test_fleet_proxy_advert_date_created_non_negative_across_advancetime_an
         );
     }
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess1 = login_pilot_char(&ctx, 28_012, "demo", "demo-secret", PILOT_1).await;
     let mut sess2 = login_pilot_char(&ctx, 28_013, "other", "other-secret", PILOT_2).await;
     sess1.role |= eve_machonet::service_roles::ROLE_GML;

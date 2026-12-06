@@ -3114,7 +3114,7 @@ async fn test_structure_control_release_and_flex_zero_arg_release() {
     // 5. Abrupt disconnect releases control & restores active_ship_id.
     rpc(&ctx, &mut owner_relogin, "structureControl", "TakeControl", &[PyRep::Integer(st_id)]).await.expect("owner TakeControl before disconnect");
     assert_eq!(ctx.db.with_snapshot(|s| s.characters[&OWNER].active_ship_id), st_id);
-    eve_server::services::fleet_social::fleet_social_notify::handle_character_disconnect(&ctx, OWNER);
+    eve_server_social::services::fleet_social::fleet_social_notify::handle_character_disconnect(&ctx, OWNER);
     assert_eq!(ctx.db.with_snapshot(|s| s.characters[&OWNER].active_ship_id), owner_orig_ship, "Disconnect must restore active_ship_id");
 
     // 6. 0-arg ReleaseControl() on a FLEX structure in space (session.structure_id == None) succeeds & restores ship_id!

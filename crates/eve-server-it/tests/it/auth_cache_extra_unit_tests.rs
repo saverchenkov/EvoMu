@@ -11,6 +11,8 @@ use std::collections::HashMap;
 
 #[test]
 fn required_slash_role_and_gm_audit_cap_cover_all_branches() {
+    let ctx = test_ctx();
+    let slash = ctx.slash_registry();
     let qa_gm = service_roles::ROLE_QA | service_roles::ROLE_GM_MASK;
     for cmd in [
         "/online",
@@ -22,13 +24,16 @@ fn required_slash_role_and_gm_audit_cap_cover_all_branches() {
         "/whoami",
         "   /whoami  ",
     ] {
-        assert_eq!(required_slash_role(cmd), qa_gm, "cmd {cmd}");
+        assert_eq!(slash.required_slash_role(cmd), qa_gm, "cmd {cmd}");
     }
-    assert_eq!(required_slash_role("/WHOAMI"), service_roles::ROLE_GM_MASK);
+    assert_eq!(
+        slash.required_slash_role("/WHOAMI"),
+        service_roles::ROLE_GM_MASK
+    );
 
     let spawn_gm = service_roles::ROLE_SPAWN | service_roles::ROLE_GM_MASK;
     for cmd in ["/spawn 587", "/unspawn 1", "/despawn 1", "/spawnnpc 587"] {
-        assert_eq!(required_slash_role(cmd), spawn_gm, "cmd {cmd}");
+        assert_eq!(slash.required_slash_role(cmd), spawn_gm, "cmd {cmd}");
     }
 
     let high_gm = service_roles::ROLE_GMH
@@ -36,26 +41,32 @@ fn required_slash_role_and_gm_audit_cap_cover_all_branches() {
         | service_roles::ROLE_ADMIN
         | service_roles::ROLE_ROLEADMIN;
     for cmd in ["/createccpevent 1 60 1 t", "/role u GMS"] {
-        assert_eq!(required_slash_role(cmd), high_gm, "cmd {cmd}");
+        assert_eq!(slash.required_slash_role(cmd), high_gm, "cmd {cmd}");
     }
 
-    assert_eq!(required_slash_role("/giveisk 500"), service_roles::ROLE_GM_MASK);
-    assert_eq!(required_slash_role(""), service_roles::ROLE_GM_MASK);
     assert_eq!(
-        required_slash_role("/"),
+        slash.required_slash_role("/giveisk 500"),
+        service_roles::ROLE_GM_MASK
+    );
+    assert_eq!(
+        slash.required_slash_role(""),
+        service_roles::ROLE_GM_MASK
+    );
+    assert_eq!(
+        slash.required_slash_role("/"),
         service_roles::ROLE_QA
             | service_roles::ROLE_SPAWN
             | service_roles::ROLE_ROLEADMIN
             | service_roles::ROLE_GM_MASK
     );
 
-    let qa_cmds = remote_slash_commands_for_role(service_roles::ROLE_QA);
+    let qa_cmds = slash.remote_slash_commands_for_role(service_roles::ROLE_QA);
     assert!(qa_cmds.contains(&"whoami") && qa_cmds.contains(&"online"));
     assert!(!qa_cmds.contains(&"giveisk"));
-    let spawn_cmds = remote_slash_commands_for_role(service_roles::ROLE_SPAWN);
+    let spawn_cmds = slash.remote_slash_commands_for_role(service_roles::ROLE_SPAWN);
     assert!(spawn_cmds.contains(&"spawn") && spawn_cmds.contains(&"unspawn"));
     assert!(!spawn_cmds.contains(&"giveisk"));
-    let gm_cmds = remote_slash_commands_for_role(service_roles::ROLE_GM_MASK);
+    let gm_cmds = slash.remote_slash_commands_for_role(service_roles::ROLE_GM_MASK);
     for expected in [
         "giveisk",
         "heal",
@@ -97,7 +108,7 @@ fn required_slash_role_and_gm_audit_cap_cover_all_branches() {
         "/cleartimers",
     ] {
         assert_eq!(
-            required_slash_role(timer_cmd),
+            slash.required_slash_role(timer_cmd),
             service_roles::ROLE_GM_MASK,
             "timer cmd {timer_cmd}"
         );
@@ -105,12 +116,11 @@ fn required_slash_role_and_gm_audit_cap_cover_all_branches() {
     assert!(!qa_cmds.contains(&"advancetime"));
     assert!(!qa_cmds.contains(&"cleartimers"));
     assert!(!spawn_cmds.contains(&"completeskills"));
-    let reason = format_remote_command_list_reason(service_roles::ROLE_GM_MASK);
+    let reason = slash.format_remote_command_list_reason(service_roles::ROLE_GM_MASK);
     assert!(reason.starts_with("Commands: ['"), "unexpected reason: {reason}");
     assert!(reason.ends_with("']"));
 
     // Verify append-only SQLite GM audit log persists >256 entries without truncation or snapshot churn (ECO-86)
-    let ctx = test_ctx();
     let cid = 90_000_001_i64;
     let commits_before = ctx.db.tx_commit_count();
     for i in 0..270 {
@@ -777,10 +787,12 @@ async fn rowset_login_global_config_and_teleport_kill_all_mutants() {
 
 #[tokio::test]
 async fn structure_slash_command_role_and_listing() {
+    let ctx = test_ctx();
+    let slash = ctx.slash_registry();
     let expected_mask =
         service_roles::ROLE_ADMIN | service_roles::ROLE_GMH | service_roles::ROLE_GML;
     assert_eq!(
-        required_slash_role("/structure state 1001 110"),
+        slash.required_slash_role("/structure state 1001 110"),
         expected_mask
     );
 
@@ -790,7 +802,7 @@ async fn structure_slash_command_role_and_listing() {
         service_roles::ROLE_GML,
     ] {
         assert!(
-            remote_slash_commands_for_role(role).contains(&"structure"),
+            slash.remote_slash_commands_for_role(role).contains(&"structure"),
             "role 0x{role:x} must see 'structure' command"
         );
     }
@@ -802,12 +814,11 @@ async fn structure_slash_command_role_and_listing() {
         service_roles::ROLE_PLAYER_DEFAULT,
     ] {
         assert!(
-            !remote_slash_commands_for_role(denied).contains(&"structure"),
+            !slash.remote_slash_commands_for_role(denied).contains(&"structure"),
             "role 0x{denied:x} must not see 'structure' command"
         );
     }
 
-    let ctx = test_ctx();
     let mut denied_sess = auth_session(1, 90_000_001, 98_000_001, 30_000_142);
     denied_sess.role =
         service_roles::ROLE_QA | service_roles::ROLE_SPAWN | service_roles::ROLE_GMS;

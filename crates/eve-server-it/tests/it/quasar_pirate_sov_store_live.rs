@@ -159,7 +159,7 @@ async fn test_quasar_pirate_insurgency_live() {
         "quasar:eveProto/generated/eve_public/pirate/suppression/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     common::pin_clock(&ctx);
 
@@ -227,7 +227,7 @@ async fn test_quasar_payment_and_store_catalog_live() {
         "quasar:eveProto/generated/eve_public/store/targetaudience/offer/api/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     common::pin_clock(&ctx);
 
@@ -389,7 +389,7 @@ async fn test_quasar_sov_hub_skyhook_mercden_and_space_cdn_live() {
         "quasar:eveProto/generated/eve_public/space/api/cdn/requests_pb2.pyj",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     common::pin_clock(&ctx);
 

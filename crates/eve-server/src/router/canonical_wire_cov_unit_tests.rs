@@ -221,43 +221,12 @@ async fn normalize_map_paperdoll_peacetreaty_petitioner_planet_pos_raffle_reproc
 }
 
 #[tokio::test]
-async fn c9_typed_handlers_corp_dev_fw_peace_emit_canonical_wire_shapes() {
+async fn c9_typed_handlers_dev_and_fw_emit_canonical_wire_shapes() {
     let ctx = crate::router::ServerContext::new();
     let fw_sys = 30_002_537_u32;
     let non_fw_sys = 30_000_142_u32;
-    let corp_id = 98_000_001_i64;
-    eve_testkit::legal_fixture::seed_legal_corp_member(
-        &ctx.db,
-        90_000_001,
-        corp_id,
-        "Alpha",
-        "ALPH",
-        false,
-        u64::MAX,
-        None,
-    );
-    eve_testkit::legal_fixture::seed_legal_corp_member(
-        &ctx.db,
-        90_000_002,
-        corp_id,
-        "Alpha",
-        "ALPH",
-        false,
-        0,
-        None,
-    );
     let uid = ctx.db.with_mut_snapshot(|snap| {
         let uid = snap.characters.get(&90_000_001).unwrap().user_id;
-        let gov = snap.corp_governance.entry(corp_id).or_default();
-        gov.reinforce_hour = 18;
-        gov.reinforce_weekday = 5;
-        gov.role_audit_log.push((
-            90_000_002,
-            90_000_001,
-            0,
-            8,
-            1_700_000_500,
-        ));
         let st = snap.system_states.entry(non_fw_sys).or_default();
         st.military_index = 5;
         st.industrial_index = 4;
@@ -282,81 +251,7 @@ async fn c9_typed_handlers_corp_dev_fw_peace_emit_canonical_wire_shapes() {
     sess.solar_system_id = Some(non_fw_sys);
     let kw = HashMap::new();
 
-    // corpRegistry.CanLeaveCurrentCorporation -> (bool, UserError KeyVal, Dict)
-    let leave = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpRegistry",
-            None,
-            "CanLeaveCurrentCorporation",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("CanLeaveCurrentCorporation");
-    let PyRep::Tuple(leave_parts) = leave else {
-        panic!("expected 3-tuple from CanLeaveCurrentCorporation");
-    };
-    assert_eq!(leave_parts.len(), 3);
-    assert_eq!(leave_parts[0], PyRep::Bool(false));
-    assert_eq!(
-        leave_parts[1].dict_get("msg").and_then(PyRep::as_str),
-        Some("CrpCantQuitNotInStasis")
-    );
-    assert_eq!(
-        leave_parts[1].dict_get("__class__").and_then(PyRep::as_str),
-        Some("UserError")
-    );
-
-    // corpRegistry.GetStructureReinforceDefault -> (hour, 0), or scalar weekday
-    let reinf = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpRegistry",
-            None,
-            "GetStructureReinforceDefault",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("GetStructureReinforceDefault");
-    assert_eq!(reinf, PyRep::Tuple(vec![PyRep::Integer(18), PyRep::Integer(0)]));
-    let reinf_day = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpRegistry",
-            None,
-            "GetStructureReinforceDefault",
-            &[PyRep::String("weekday".into())],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("GetStructureReinforceDefault weekday");
-    assert_eq!(reinf_day, PyRep::Integer(5));
-
-    // corpmgr.AuditMember -> (Rowset, Rowset)
-    let audit = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpmgr",
-            None,
-            "AuditMember",
-            &[PyRep::Integer(90_000_002)],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("AuditMember");
-    let PyRep::Tuple(audit_parts) = audit else {
-        panic!("expected 2-tuple from AuditMember");
-    };
-    assert_eq!(audit_parts.len(), 2);
-    assert_eq!(audit_parts[0], audit_parts[1]);
-    assert!(matches!(&audit_parts[0], PyRep::Rowset { rows, .. } if rows.len() == 1));
-
+    // corpRegistry/corpmgr checks moved to `eve-server-social` (`social_router_dispatch_tests`).
     // devIndexManager.GetAllDevelopmentIndices -> Dict keyed by solarSystemID
     let dev = ctx
         .dispatch_rpc(
@@ -445,24 +340,7 @@ async fn c9_typed_handlers_corp_dev_fw_peace_emit_canonical_wire_shapes() {
     assert_eq!(fw_entry.dict_get("contestedFraction"), Some(&PyRep::Real(0.5)));
     assert_eq!(fw_entry.dict_get("isContested"), Some(&PyRep::Bool(true)));
     assert_eq!(fw_entry.dict_get("isVulnerable"), Some(&PyRep::Bool(false)));
-
-    // peaceTreatyMgr.GetPeaceTreatiesForSession -> (outgoing, incoming) 2-tuple
-    let peace = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "peaceTreatyMgr",
-            None,
-            "GetPeaceTreatiesForSession",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("GetPeaceTreatiesForSession");
-    assert_eq!(
-        peace,
-        PyRep::Tuple(vec![PyRep::List(Vec::new()), PyRep::List(Vec::new())])
-    );
+    // peaceTreatyMgr.GetPeaceTreatiesForSession moved to `eve-server-social` (`social_router_dispatch_tests`).
 }
 
 #[test]
@@ -758,48 +636,8 @@ async fn arch_933_t5_direct_equals_wire_and_bound_dispatch() {
     let (ctx_wire, mut sess_wire) = setup_world();
     let kw = HashMap::new();
 
-    // 1. Migrated corpRegistry + ship RPCs emit identical native wire shapes for None and machoNet:26000.
-    let direct_corp = ctx_direct
-        .dispatch_rpc(&mut sess_direct, "corpRegistry", None, "GetCorporation", &[PyRep::Integer(corp_id)], &kw, None)
-        .await
-        .expect("direct GetCorporation");
-    let wire_corp = ctx_wire
-        .dispatch_rpc(&mut sess_wire, "corpRegistry", None, "GetCorporation", &[PyRep::Integer(corp_id)], &kw, Some("machoNet:26000"))
-        .await
-        .expect("wire GetCorporation");
-    assert_eq!(direct_corp, wire_corp);
-    assert!(matches!(&direct_corp, PyRep::Object { type_name, .. } if type_name == "util.Row"));
-
-    let upd_direct = ctx_direct
-        .dispatch_rpc(&mut sess_direct, "corpRegistry", None, "UpdateTitle", &[PyRep::Integer(1), PyRep::String("Fleet Ops".into()), PyRep::Integer(256)], &kw, None)
-        .await
-        .expect("direct UpdateTitle");
-    let upd_wire = ctx_wire
-        .dispatch_rpc(&mut sess_wire, "corpRegistry", None, "UpdateTitle", &[PyRep::Integer(1), PyRep::String("Fleet Ops".into()), PyRep::Integer(256)], &kw, Some("machoNet:26000"))
-        .await
-        .expect("wire UpdateTitle");
-    assert_eq!(upd_direct, upd_wire);
-    let direct_titles = ctx_direct
-        .dispatch_rpc(&mut sess_direct, "corpRegistry", None, "GetTitles", &[], &kw, None)
-        .await
-        .expect("direct GetTitles");
-    let wire_titles = ctx_wire
-        .dispatch_rpc(&mut sess_wire, "corpRegistry", None, "GetTitles", &[], &kw, Some("machoNet:26000"))
-        .await
-        .expect("wire GetTitles");
-    assert_eq!(direct_titles, wire_titles);
-    assert!(matches!(&direct_titles, PyRep::Dict(entries) if entries.len() == 16));
-
-    let direct_members = ctx_direct
-        .dispatch_rpc(&mut sess_direct, "corpRegistry", None, "GetMembersPaged", &[PyRep::Integer(corp_id)], &kw, None)
-        .await
-        .expect("direct GetMembersPaged");
-    let wire_members = ctx_wire
-        .dispatch_rpc(&mut sess_wire, "corpRegistry", None, "GetMembersPaged", &[PyRep::Integer(corp_id)], &kw, Some("machoNet:26000"))
-        .await
-        .expect("wire GetMembersPaged");
-    assert_eq!(direct_members, wire_members);
-
+    // 1. Core ship RPC emits identical native wire shapes for None and machoNet:26000
+    //    (corpRegistry/skillMgr2/fleetObjectHandler direct==wire checks moved to `eve-server-social`).
     let fit_args = [
         PyRep::Integer(587),
         PyRep::List(vec![PyRep::Tuple(vec![
@@ -827,27 +665,6 @@ async fn arch_933_t5_direct_equals_wire_and_bound_dispatch() {
         let PyRep::Bytes(raw) = parts.first()? else { return None };
         std::str::from_utf8(raw).ok()?.rsplit(':').next()?.parse::<u64>().ok()
     };
-
-    let direct_skill = ctx_direct
-        .dispatch_rpc(&mut sess_direct, "skillMgr2", None, "GetMySkillHandler", &[], &kw, None)
-        .await
-        .expect("direct skillMgr2.GetMySkillHandler");
-    let wire_skill = ctx_wire
-        .dispatch_rpc(&mut sess_wire, "skillMgr2", None, "GetMySkillHandler", &[], &kw, Some("machoNet:26000"))
-        .await
-        .expect("wire skillMgr2.GetMySkillHandler");
-    let d_skill_bid = extract_substruct_bound_id(&direct_skill)
-        .expect("direct GetMySkillHandler must return SubStruct bound ref");
-    assert!(ctx_direct.verify_bound_object(&sess_direct, d_skill_bid).is_ok());
-    assert_eq!(direct_skill, ctx_direct.bound_object_wire_rep(d_skill_bid));
-    let wire_skill_bid = extract_substruct_bound_id(&wire_skill)
-        .expect("wire GetMySkillHandler must return SubStruct bound ref");
-    assert!(ctx_wire.verify_bound_object(&sess_wire, wire_skill_bid).is_ok());
-    assert_eq!(wire_skill, ctx_wire.bound_object_wire_rep(wire_skill_bid));
-    assert_eq!(
-        ctx_direct.bound_object_rep(d_skill_bid, None),
-        ctx_direct.bound_object_rep(d_skill_bid, Some("machoNet:26000"))
-    );
 
     let direct_bind = ctx_direct
         .dispatch_rpc(&mut sess_direct, "invbroker", None, "MachoBindObject", &[PyRep::Tuple(vec![PyRep::Integer(station_id), PyRep::Integer(15)]), PyRep::None], &kw, None)
@@ -916,39 +733,6 @@ async fn arch_933_t5_direct_equals_wire_and_bound_dispatch() {
         .expect("wire trademgr.InitiateTrade must return SubStruct bound ref");
     assert!(ctx_wire.verify_bound_object(&sess_wire, w_trade_bid).is_ok());
     assert_eq!(wire_trade, ctx_wire.bound_object_wire_rep(w_trade_bid));
-
-    let direct_fleet = ctx_direct
-        .dispatch_rpc(&mut sess_direct, "fleetObjectHandler", None, "CreateFleet", &[], &kw, None)
-        .await
-        .expect("direct fleetObjectHandler.CreateFleet");
-    let wire_fleet = ctx_wire
-        .dispatch_rpc(&mut sess_wire, "fleetObjectHandler", None, "CreateFleet", &[], &kw, Some("machoNet:26000"))
-        .await
-        .expect("wire fleetObjectHandler.CreateFleet");
-    let d_fleet_bid = extract_substruct_bound_id(&direct_fleet)
-        .expect("direct fleetObjectHandler.CreateFleet must return SubStruct bound ref");
-    assert!(ctx_direct.verify_bound_object(&sess_direct, d_fleet_bid).is_ok());
-    assert_eq!(direct_fleet, ctx_direct.bound_object_wire_rep(d_fleet_bid));
-    let d_fid = sess_direct.fleet_id.expect("direct fleet_id");
-    assert_eq!(
-        ctx_direct
-            .dispatch_rpc(&mut sess_direct, "fleetObjectHandler", Some(d_fleet_bid), "GetFleetID", &[], &kw, None)
-            .await
-            .expect("direct GetFleetID"),
-        PyRep::Integer(d_fid)
-    );
-    let w_fleet_bid = extract_substruct_bound_id(&wire_fleet)
-        .expect("wire fleetObjectHandler.CreateFleet must return SubStruct bound ref");
-    assert!(ctx_wire.verify_bound_object(&sess_wire, w_fleet_bid).is_ok());
-    assert_eq!(wire_fleet, ctx_wire.bound_object_wire_rep(w_fleet_bid));
-    let w_fid = sess_wire.fleet_id.expect("wire fleet_id");
-    assert_eq!(
-        ctx_wire
-            .dispatch_rpc(&mut sess_wire, "fleetObjectHandler", Some(w_fleet_bid), "GetFleetID", &[], &kw, Some("machoNet:26000"))
-            .await
-            .expect("wire GetFleetID"),
-        PyRep::Integer(w_fid)
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1066,37 +850,8 @@ async fn arch_933_t6_migrated_rpc_families_emit_native_v24_without_compat() {
     let (ctx_wire, mut sess_wire) = setup_world();
     let kw = HashMap::new();
 
-    // 1. XmppChatMgr.ResyncSystemChannelAccess & CreatePlayerOwnedChannel
-    let resync_d = ctx_direct
-        .dispatch_rpc(&mut sess_direct, "XmppChatMgr", None, "ResyncSystemChannelAccess", &[], &kw, None)
-        .await
-        .expect("direct ResyncSystemChannelAccess");
-    let resync_w = ctx_wire
-        .dispatch_rpc(&mut sess_wire, "XmppChatMgr", None, "ResyncSystemChannelAccess", &[], &kw, Some("machoNet:26000"))
-        .await
-        .expect("wire ResyncSystemChannelAccess");
-    assert_eq!(resync_d, resync_w);
-    assert!(matches!(
-        resync_d,
-        PyRep::List(ref items)
-            if items.contains(&PyRep::String(format!("local_{sys_id}")))
-                && items.contains(&PyRep::String(format!("corp_{corp_id}")))
-                && items.iter().all(|r| matches!(r, PyRep::String(s) if !s.contains(':')))
-    ));
-
-    let poc_args = [PyRep::String("T6 Native Room".into())];
-    let poc_d = ctx_direct
-        .dispatch_rpc(&mut sess_direct, "XmppChatMgr", None, "CreatePlayerOwnedChannel", &poc_args, &kw, None)
-        .await
-        .expect("direct CreatePlayerOwnedChannel");
-    let poc_w = ctx_wire
-        .dispatch_rpc(&mut sess_wire, "XmppChatMgr", None, "CreatePlayerOwnedChannel", &poc_args, &kw, Some("machoNet:26000"))
-        .await
-        .expect("wire CreatePlayerOwnedChannel");
-    assert_eq!(poc_d, PyRep::String("player_t6_native_room".into()));
-    assert_eq!(poc_d, poc_w);
-
-    // 2. structureDirectory: GetJumpBridgesWithMyAccess + numeric wire state codes on all 5 directory/info RPCs
+    // XmppChatMgr direct==wire tests moved to `eve-server-social` (`social_router_dispatch_tests`).
+    // structureDirectory: GetJumpBridgesWithMyAccess + numeric wire state codes on all 5 directory/info RPCs
     let jb_d = ctx_direct
         .dispatch_rpc(&mut sess_direct, "structureDirectory", None, "GetJumpBridgesWithMyAccess", &[], &kw, None)
         .await

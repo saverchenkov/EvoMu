@@ -738,70 +738,6 @@ async fn combat_charge_depletion_corp_wallet_balance_and_role_authority_invarian
         "combat damage dict must include 'isBanked': Bool(false) for uilog.AddCombatMessageFromDict"
     );
 
-    // 5. #949: `/heal` in space restores ship HP and queues Destiny `OnDamageStateChange` (`[1.0, 1.0, 1.0]`)
-    //    in the ballpark observer queue so V24 clients receive `DoDestinyUpdate`.
-    let _ = sys
-        .apply_damage(
-            ship_id,
-            eve_destiny::DamageVector {
-                em: 400.0,
-                thermal: 400.0,
-                kinetic: 400.0,
-                explosive: 100.0,
-            },
-        )
-        .await;
-    let pre_heal_cs = sys.get_combat_state(ship_id).await.unwrap().unwrap();
-    assert!(pre_heal_cs.shield_hp < 500.0 || pre_heal_cs.armor_hp < 500.0);
-    let _ = sys.drain_observer_updates(ship_id).await;
-
-    ceo_sess.role = u64::MAX;
-    let heal_rep = ctx
-        .dispatch_rpc(
-            &mut ceo_sess,
-            "slash",
-            None,
-            "SlashCmd",
-            &[PyRep::String("/heal".into())],
-            &kw,
-            None,
-        )
-        .await
-        .expect("/heal slash command should succeed");
-    assert_eq!(heal_rep.dict_get("healed"), Some(&PyRep::Bool(true)));
-
-    let fit_armor_hp = ctx
-        .fit(ceo_id, ship_id)
-        .expect("fit for healed ship")
-        .ship
-        .get_attribute(eve_sde::attr_ids::ARMOR_HP, &ctx.sde);
-    let expected_armor_hp = 500.0_f64.max(fit_armor_hp);
-    assert_eq!(expected_armor_hp, 517.5);
-    let post_heal_cs = sys.get_combat_state(ship_id).await.unwrap().unwrap();
-    assert_eq!(post_heal_cs.shield_hp, 500.0);
-    assert_eq!(post_heal_cs.armor_hp, expected_armor_hp);
-    assert_eq!(post_heal_cs.structure_hp, 500.0);
-
-    let (_tick, heal_events, _pyrep) = sys
-        .drain_observer_updates(ship_id)
-        .await
-        .expect("drain observer updates after /heal");
-    assert!(
-        heal_events.iter().any(|ev| matches!(
-            ev,
-            eve_destiny::DestinyEvent::OnDamageStateChange {
-                ball_id,
-                shield_ratio,
-                armor_ratio,
-                structure_ratio,
-            } if *ball_id == ship_id
-                && (*shield_ratio - 1.0).abs() < 1e-9
-                && (*armor_ratio - 1.0).abs() < 1e-9
-                && (*structure_ratio - 1.0).abs() < 1e-9
-        )),
-        "expected DestinyEvent::OnDamageStateChange(1.0, 1.0, 1.0) in observer queue after /heal, got: {heal_events:?}"
-    );
-
     // 6. #951 & A5A-P1-02: `dogmaIM.GetAllInfo` populates `maxActiveDrones` (`352`) and `maxLockedTargets` (`192`)
     //    on `charInfo` (using Target Management `3429` & Advanced Target Management `3430`, NOT Long Range Targeting `3428`),
     //    and `ship.LaunchDrones([(droneID, 2)], None, False)` launches 2 drones from a stack and returns `{ droneID: [id1, id2] }` (`PyRep::Dict`).
@@ -969,24 +905,6 @@ async fn combat_charge_depletion_corp_wallet_balance_and_role_authority_invarian
         assert!(active_drone_ids.contains(&id), "returned drone ID {id} must be active in space");
     }
 
-    // 7. #953: `corpRegistry.GetCorporation` includes `memberLimit` on the returned KeyVal
-    let corp_kv = ctx
-        .dispatch_rpc(
-            &mut ceo_sess,
-            "corpRegistry",
-            None,
-            "GetCorporation",
-            &[PyRep::Integer(corp_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("corpRegistry.GetCorporation");
-    let member_limit = corp_kv
-        .dict_get("memberLimit")
-        .and_then(|v| v.as_i64())
-        .expect("GetCorporation must include integer memberLimit");
-    assert!(member_limit >= 1, "memberLimit must be positive, got {member_limit}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -256,7 +256,7 @@ async fn paragon_evermarks_store_and_component_licenses() {
     let db_path = std::env::temp_dir().join(format!("evomu_shard4_em_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("sqlite open"));
-    let ctx = ServerContext::with_repository(Arc::clone(&db));
+    let ctx = ServerContext::with_repository(Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_100_001i64;
@@ -382,7 +382,7 @@ async fn paragon_evermarks_store_and_component_licenses() {
 // parity: quasar:eveProto/generated/eve_public/cosmetic/market/component/listing/api/api_pb2.pyj
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skinr_designer_and_sequencing_studio_jobs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let cid = 2_115_100_021i64;
@@ -493,7 +493,7 @@ async fn skinr_designer_and_sequencing_studio_jobs() {
 // parity: quasar:eveProto/generated/eve_public/cosmetic/market/transaction/api/notices_pb2.pyj
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skinr_market_paragon_hub_skin_listings_and_trades() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let seller_id = 2_115_100_011i64;

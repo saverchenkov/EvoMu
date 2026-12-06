@@ -151,7 +151,7 @@ fn seed_test_orchestrator(ctx: &ServerContext) {
 #[tokio::test]
 // parity: quasar:eveProto/generated/eve/content/orchestrator/admin/api/requests_pb2.pyj, quasar:eveProto/generated/eve/content/orchestrator/api/requests_pb2.pyj, quasar:eveProto/generated/eve/content/orchestrator/deployment/api/requests_pb2.pyj
 async fn test_b29_orchestrator_version_and_deployment() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_orchestrator(&ctx);
     let mut sess = make_session(1, 1001, 2112000001, eve_machonet::service_roles::ROLE_GM_DEFAULT);
     let mut player = make_session(10, 2001, 2112000099, eve_machonet::service_roles::ROLE_PLAYER_DEFAULT);
@@ -266,7 +266,7 @@ async fn test_b29_orchestrator_version_and_deployment() {
 #[tokio::test]
 // parity: quasar:eveProto/generated/eve/content/orchestrator/deployment/contentgroup/api/requests_pb2.pyj, quasar:eveProto/generated/eve/content/orchestrator/deployment/contenttype/api/requests_pb2.pyj, quasar:eveProto/generated/eve/content/orchestrator/deployment/instance/api/requests_pb2.pyj, quasar:eveProto/generated/eve/content/orchestrator/deployment/instance/admin/api/requests_pb2.pyj
 async fn test_b29_orchestrator_content_and_instances() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_orchestrator(&ctx);
     let mut sess = make_session(2, 1002, 2112000002, eve_machonet::service_roles::ROLE_GM_DEFAULT);
     let mut player = make_session(20, 2002, 2112000099, eve_machonet::service_roles::ROLE_PLAYER_DEFAULT);
@@ -311,7 +311,7 @@ async fn test_b29_orchestrator_content_and_instances() {
 #[tokio::test]
 // parity: quasar:eveProto/generated/eve/cosmetic/market/component/listing/api/requests_pb2.pyj, quasar:eveProto/generated/eve/cosmetic/market/skin/listing/api/admin/requests_pb2.pyj
 async fn test_b29_cosmetic_market_and_payment_admin() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let seller_cid = 90_000_001u32;
     let listing_uuid = *b"TESTSKINLIST0001";
     ctx.db.with_mut_snapshot(|snap| {
@@ -402,7 +402,7 @@ async fn test_b29_cosmetic_market_and_payment_admin() {
 #[tokio::test]
 // parity: quasar:eveProto/generated/eve/store/sale/admin/requests_pb2.pyj, quasar:eveProto/generated/eve/store/targetaudience/offer/api/admin/requests_pb2.pyj
 async fn test_b29_store_sale_and_targeted_offer_admin() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| {
         snap.quasar_commerce.failed_fulfillments = vec![
             FailedFulfillmentRecord { id: 5001, user_id: 1004, plex_units: 250, retries: 0, fulfilled: false },

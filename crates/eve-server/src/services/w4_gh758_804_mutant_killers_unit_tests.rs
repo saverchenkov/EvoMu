@@ -8,7 +8,7 @@ use crate::router::{
     cache_notifications::NotificationTarget,
     ServerContext,
 };
-use eve_db::{CorporationRecord, KillmailRecord, PersistedPeaceTreaty};
+use eve_db::KillmailRecord;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_sde::{DogmaEffectType, EffectId, GroupId, InvType, SdeRegistry, TypeId};
@@ -585,212 +585,6 @@ async fn cycle_weapon_damage_flush_and_execute_pending_actions_boundaries() {
     );
 }
 
-#[tokio::test]
-async fn peace_treaties_expiry_alliance_and_client_compat_boundaries() {
-    let ctx = ServerContext::new();
-    ctx.set_clock(std::sync::Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000)));
-    let now = ctx.now_unix();
-    let char_id = 90_000_001_i64;
-    let my_corp = ctx
-        .db
-        .with_snapshot(|s| s.characters.get(&char_id).map(|c| c.corporation_id))
-        .unwrap_or(1_000_009);
-    let my_ally = 99_000_777_i64;
-    let peer_corp_1 = 98_000_801_i64;
-    let peer_corp_2 = 98_000_802_i64;
-
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.war_state.peace_treaties = vec![
-            // Exactly at `now`: must be skipped (`expiry_unix <= now`)
-            PersistedPeaceTreaty {
-                war_id: 1,
-                corp_a: my_corp,
-                corp_b: peer_corp_1,
-                expiry_unix: now,
-            },
-            // `now + 1` via alliance as aggressor -> outgoing
-            PersistedPeaceTreaty {
-                war_id: 2,
-                corp_a: my_ally,
-                corp_b: peer_corp_1,
-                expiry_unix: now + 1,
-            },
-            // `now + 1` via alliance as defender -> incoming
-            PersistedPeaceTreaty {
-                war_id: 3,
-                corp_a: peer_corp_2,
-                corp_b: my_ally,
-                expiry_unix: now + 1,
-            },
-            // Treaty with `corp_a == 0` must NOT match `session.alliance_id == Some(0)`
-            PersistedPeaceTreaty {
-                war_id: 4,
-                corp_a: 0,
-                corp_b: peer_corp_2,
-                expiry_unix: now + 100,
-            },
-        ];
-    });
-
-    // 1. session.alliance_id == Some(0) is filtered out (`filter(|&a| a > 0)`)
-    let mut sess_zero_ally = SessionState {
-        session_id: 1,
-        user_id: Some(char_id as u64),
-        character_id: Some(char_id),
-        corporation_id: Some(my_corp),
-        alliance_id: Some(0),
-        ..Default::default()
-    };
-    let res_zero = crate::services::social_corp_fleet::handle(
-        &ctx,
-        &mut sess_zero_ally,
-        "peaceTreatyMgr",
-        "GetPeaceTreatiesForSession",
-        &[],
-        &HashMap::new(),
-        None,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        res_zero,
-        PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::List(vec![])])
-    );
-
-    // 2. Forged `session.alliance_id == Some(my_ally)` without DB alliance membership returns empty;
-    //    real DB membership (`CorpActor::resolve`) matches war 2 (outgoing) and war 3 (incoming).
-    let mut sess_ally = SessionState {
-        alliance_id: Some(my_ally),
-        ..sess_zero_ally.clone()
-    };
-    let forged_ally = crate::services::social_corp_fleet::handle(
-        &ctx,
-        &mut sess_ally,
-        "peaceTreatyMgr",
-        "GetPeaceTreatiesForSession",
-        &[],
-        &HashMap::new(),
-        None,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        forged_ally,
-        PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::List(vec![])])
-    );
-
-    let real_corp_id = 98_758_001_i64;
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.corporation_id = real_corp_id;
-            ch.alliance_id = Some(my_ally);
-        }
-        snap.corporations.insert(
-            real_corp_id,
-            eve_db::CorporationRecord::new(real_corp_id, "PeaceCorp", "PEACE", char_id),
-        );
-        snap.alliances.insert(
-            my_ally,
-            eve_db::AllianceRecord {
-                alliance_id: my_ally,
-                name: "PeaceAlly".into(),
-                short_name: "PALLY".into(),
-                executor_corp_id: real_corp_id,
-                member_corp_ids: [real_corp_id].into_iter().collect(),
-                ..Default::default()
-            },
-        );
-    });
-    let res_ally = crate::services::social_corp_fleet::handle(
-        &ctx,
-        &mut sess_zero_ally,
-        "peaceTreatyMgr",
-        "GetPeaceTreatiesForSession",
-        &[],
-        &HashMap::new(),
-        None,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let PyRep::Tuple(parts) = res_ally else {
-        panic!("expected 2-tuple");
-    };
-    let PyRep::List(ref out_list) = parts[0] else {
-        panic!("expected outgoing list");
-    };
-    let PyRep::List(ref in_list) = parts[1] else {
-        panic!("expected incoming list");
-    };
-    assert_eq!(out_list.len(), 1);
-    assert_eq!(in_list.len(), 1);
-    assert_eq!(
-        out_list[0].dict_get("otherOwnerID"),
-        Some(&PyRep::Integer(peer_corp_1))
-    );
-    assert_eq!(
-        in_list[0].dict_get("otherOwnerID"),
-        Some(&PyRep::Integer(peer_corp_2))
-    );
-
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.set_corporation_alliance(real_corp_id, None);
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.corporation_id = my_corp;
-            ch.alliance_id = None;
-        }
-    });
-
-    // 3. Router dispatch with live-client caller_trace preserves the 2-tuple directly from the handler
-    let zero_macho = ctx
-        .dispatch_rpc(
-            &mut sess_zero_ally,
-            "peaceTreatyMgr",
-            None,
-            "GetPeaceTreatiesForSession",
-            &[],
-            &HashMap::new(),
-            Some("machoNet:26000"),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        zero_macho,
-        PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::List(vec![])])
-    );
-    eve_testkit::legal_fixture::seed_legal_corp_member(
-        &ctx.db,
-        char_id,
-        98_000_777,
-        "Peace Alliance Corp",
-        "PEAC",
-        true,
-        u64::MAX,
-        Some(my_ally),
-    );
-    ctx.sync_session(&mut sess_ally);
-    let ally_macho = ctx
-        .dispatch_rpc(
-            &mut sess_ally,
-            "peaceTreatyMgr",
-            None,
-            "GetPeaceTreatiesForSession",
-            &[],
-            &HashMap::new(),
-            Some("machoNet:26000"),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        &ally_macho,
-        PyRep::Tuple(parts) if parts.len() == 2
-            && matches!(&parts[0], PyRep::List(l) if l.len() == 1)
-            && matches!(&parts[1], PyRep::List(l) if l.len() == 1)
-    ));
-}
-
 #[test]
 fn on_module_attribute_changes_notify_and_client_compat_boundaries() {
     let ctx = ServerContext::new();
@@ -846,7 +640,7 @@ fn on_module_attribute_changes_notify_and_client_compat_boundaries() {
 }
 
 #[tokio::test]
-async fn agent_mission_objective_compat_and_aggression_settings_all_combinations() {
+async fn agent_mission_objective_compat_boundaries() {
     use crate::services::mission_fixture::{self, MissionFixture};
 
     // 1. Direct MachoNet dispatch (`agentMgr.GetMissionObjectiveInfo`) verifies combat deadspace
@@ -1030,79 +824,6 @@ async fn agent_mission_objective_compat_and_aggression_settings_all_combinations
             transport_data[4].dict_get("hasCargo"),
             Some(&PyRep::Bool(expected_has_cargo))
         );
-    }
-
-    // 2. AggressionSettings: test all 4 (ff, current_ff) combinations in RegisterNewAggressionSettings
-    //    and all (ff, pending_val) combinations in GetAggressionSettings / GetAggressionSettingsForCorps
-    let ctx = ServerContext::new();
-    let corp_id = 98_700_001_i64;
-    let ceo_id = 90_000_001_i64;
-    let now_unix = 1_800_050_000_u64;
-    eve_testkit::legal_fixture::seed_legal_corp_member(
-        &ctx.db,
-        ceo_id,
-        corp_id,
-        "Agg Test Corp",
-        "AGGT",
-        true,
-        u64::MAX,
-        None,
-    );
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(c) = snap.corporations.get_mut(&corp_id) {
-            c.hq_station_id = Some(60_003_760);
-        }
-    });
-    let mut sess = SessionState::new(94_601);
-    sess.user_id = Some(1);
-    sess.character_id = Some(ceo_id);
-    ctx.sync_session(&mut sess);
-    let eff_ft = crate::router::delta_projection::unix_to_filetime(now_unix + 86_400);
-
-    for (current_ff, new_ff, exp_en, exp_dis) in [
-        (false, true, PyRep::Integer(eff_ft), PyRep::Integer(0)),
-        (true, true, PyRep::Integer(eff_ft), PyRep::None),
-        (true, false, PyRep::Integer(0), PyRep::Integer(eff_ft)),
-        (false, false, PyRep::None, PyRep::Integer(eff_ft)),
-    ] {
-        ctx.db.with_mut_snapshot(|snap| {
-            let gov = snap.corp_governance.entry(corp_id).or_default();
-            gov.friendly_fire_legal = current_ff;
-            gov.pending_friendly_fire = None;
-        });
-        let reg = crate::services::fleet_social::fleet_social_corp_tail_dispatch::handle_corp_gov_tail(
-            &ctx,
-            &mut sess,
-            "corpRegistry",
-            "RegisterNewAggressionSettings",
-            &[PyRep::Bool(new_ff)],
-            corp_id,
-            ceo_id,
-            now_unix,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(reg.dict_get("_enableAfter"), Some(&exp_en));
-        assert_eq!(reg.dict_get("_disableAfter"), Some(&exp_dis));
-
-        let get_one = crate::services::fleet_social::fleet_social_corp_tail_dispatch::handle_corp_gov_tail(
-            &ctx,
-            &mut sess,
-            "corpmgr",
-            "GetAggressionSettingsForCorps",
-            &[PyRep::List(vec![PyRep::Integer(corp_id)])],
-            corp_id,
-            ceo_id,
-            now_unix,
-        )
-        .unwrap()
-        .unwrap();
-        let PyRep::Dict(entries) = get_one else {
-            panic!("expected Dict from GetAggressionSettingsForCorps");
-        };
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].1.dict_get("_enableAfter"), Some(&exp_en));
-        assert_eq!(entries[0].1.dict_get("_disableAfter"), Some(&exp_dis));
     }
 }
 
@@ -1599,105 +1320,32 @@ async fn issue_818_target_lost_notifications_in_step_manual_and_try_step_full_ti
 }
 
 #[test]
-fn title_bitmask_role_member_boundaries() {
-    use crate::services::{
-        corp_registry_ops::handle_get_member,
-        fleet_social::fleet_social_corp_tail::title_mask_grants_roles,
-    };
-    use eve_db::snapshot_ext::{title_id_to_bit, CorpTitleEntry};
+fn compute_required_hypercores_boundaries() {
+    use crate::services::hypernet_raffle_ops::compute_required_hypercores;
 
-    // 1. `title_id_to_bit` (`#787`): <= 0, powers of two, 1..=64 non-power-of-two, and > 64 non-power-of-two
-    for (tid, exp_bit) in [
-        (0_i64, 0_u64), (-1, 0), (i64::MIN, 0), (1_i64 << 40, 1_u64 << 40),
-        (3, 4), (5, 16), (63, 1_u64 << 62), (64, 64), (65, 0), (100, 0),
+    // 1. `compute_required_hypercores` (`#787`): exact `.floor()` & `.clamp(1.0, ...)` boundaries
+    for (val, tickets, exp) in [
+        (1.0, 8, 1), (6_999_999.0, 16, 1), (7_000_000.0, 48, 1), (13_999_999.0, 512, 1),
+        (14_000_000.0, 8, 2), (20_999_999.0, 16, 2), (21_000_000.0, 48, 3),
     ] {
-        assert_eq!(title_id_to_bit(tid), exp_bit);
+        assert_eq!(compute_required_hypercores(val, tickets).unwrap(), exp);
     }
-    for shift in 0..16 {
-        let bit = 1_i64 << shift;
-        assert_eq!(title_id_to_bit(bit), bit as u64);
+    for bad_tickets in [0_u32, 1, 7, 9, 32, 513] {
+        assert_eq!(compute_required_hypercores(14_000_000.0, bad_tickets).unwrap_err().code, "InvalidRaffleTicketCount");
     }
-
-    // 3. `title_mask_grants_roles`: tmask == 0, g.titles (0 vs non-zero), and each of the 5 CorpTitleEntry vectors
-    let ctx = ServerContext::new();
-    let (corp_id, ceo_id, member_id) = (98_880_001_i64, 90_000_001_i64, 90_000_002_i64);
-    ctx.db.with_mut_snapshot(|snap| {
-        assert!(!title_mask_grants_roles(snap, corp_id, 0));
-        {
-            let g = snap.corp_governance.entry(corp_id).or_default();
-            g.titles.insert(1, ("NoRoles".into(), 0));
-            g.titles.insert(2, ("HasRoles".into(), 128));
-        }
-        assert!(!title_mask_grants_roles(snap, corp_id, 1));
-        assert!(title_mask_grants_roles(snap, corp_id, 2));
-        snap.corp_governance.entry(corp_id).or_default().titles.clear();
-
-        for vec_idx in 0..5 {
-            let mut entry = CorpTitleEntry { title_id: 4, name: format!("TitleVec{vec_idx}"), ..Default::default() };
-            snap.corp_titles.insert(corp_id, vec![entry.clone()]);
-            assert!(!title_mask_grants_roles(snap, corp_id, 4));
-            match vec_idx {
-                0 => entry.roles.push("roleA".into()),
-                1 => entry.grantable_roles.push("roleB".into()),
-                2 => entry.roles_at_hq.push("roleC".into()),
-                3 => entry.roles_at_base.push("roleD".into()),
-                _ => entry.roles_at_other.push("roleE".into()),
-            }
-            snap.corp_titles.insert(corp_id, vec![entry]);
-            assert!(title_mask_grants_roles(snap, corp_id, 4));
-            assert!(!title_mask_grants_roles(snap, corp_id, 8));
-        }
-
-        // 4. Seed player corp + member titles for `handle_get_member` (`#781`, `#782`, `#787`)
-        let mut c = CorporationRecord::new(corp_id, "Title Bitmask Corp", "TBMK", ceo_id);
-        c.members = [ceo_id, member_id].into_iter().collect();
-        snap.corporations.insert(corp_id, c);
-        if let Some(ch) = snap.characters.get_mut(&member_id) { ch.corporation_id = corp_id; }
-        let g = snap.corp_governance.entry(corp_id).or_default();
-        g.titles.insert(1, ("Beta".into(), 0));
-        g.titles.insert(2, ("Alpha".into(), 0));
-        g.titles.insert(4, (String::new(), 0)); // empty title name must be skipped
-        g.member_titles.insert(member_id, 1 | 2 | 4);
-    });
-
-    let mut sess = SessionState::new(7870);
-    sess.user_id = Some(1);
-    sess.character_id = Some(member_id);
-    sess.corporation_id = Some(corp_id);
-    let member_rep = handle_get_member(&ctx, &mut sess, &[PyRep::Integer(member_id)]).expect("handled").expect("player corp member ok");
-    assert_eq!(member_rep.dict_get("title"), Some(&PyRep::String("Beta, Alpha".into())));
-    assert_eq!(member_rep.dict_get("titleMask"), Some(&PyRep::Integer(7)));
-    assert_eq!(member_rep.dict_get("blockRoles"), Some(&PyRep::Integer(0)));
-    assert_eq!(member_rep.dict_get("blocksRoles"), Some(&PyRep::Integer(0)));
-
-    let npc_corp_id = ctx
-        .sde
-        .npc_corporations
-        .keys()
-        .copied()
-        .min()
-        .expect("SDE NPC corp");
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&ceo_id) { ch.corporation_id = npc_corp_id; }
-    });
-    let mut npc_sess = SessionState::new(7871);
-    npc_sess.user_id = Some(1);
-    npc_sess.character_id = Some(ceo_id);
-    npc_sess.corporation_id = Some(npc_corp_id);
-    let npc_rep = handle_get_member(&ctx, &mut npc_sess, &[PyRep::Integer(ceo_id)]).expect("handled").expect("npc corp member ok");
-    assert_eq!(npc_rep.dict_get("corporationID"), Some(&PyRep::Integer(npc_corp_id)));
-    assert_eq!(npc_rep.dict_get("titleMask"), Some(&PyRep::Integer(0)));
-    assert_eq!(npc_rep.dict_get("blockRoles"), Some(&PyRep::Integer(0)));
-    assert_eq!(npc_rep.dict_get("blocksRoles"), Some(&PyRep::Integer(0)));
+    for bad_val in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(compute_required_hypercores(bad_val, 8).unwrap_err().code, "InvalidRafflePrice");
+    }
 }
 
 #[tokio::test]
 async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones() {
-    use crate::services::space_entity_mining::handle as handle_mining;
+    use crate::services::{
+        market_contracts::{JITA_STATION_ID, THE_FORGE_REGION_ID},
+        market_trading::handle_orders_escrow,
+        space_entity_mining::handle as handle_mining,
+    };
     use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
-
-    const JITA_STATION_ID: i64 = 60_003_760;
-    const THE_FORGE_REGION_ID: u32 = 10_000_002;
 
     // 1. `space_entity_mining::handle("reprocessingSvc", "Reprocess", ...)` (`#784`, `#788`, `#933`):
     let ctx = ServerContext::new();
@@ -1738,7 +1386,7 @@ async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones
     });
 
     let mut sess = SessionState::new(7840);
-    sess.user_id = Some(uid);
+    sess.user_id = Some(1);
     sess.character_id = Some(char_id);
     sess.corporation_id = Some(corp_id);
     sess.station_id = Some(station_id);
@@ -1833,32 +1481,17 @@ async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones
         ("itemID", PyRep::Integer(iid)), ("typeID", PyRep::Integer(tid)), ("price", PyRep::Real(price)),
         ("quantity", PyRep::Integer(qty)), ("stationID", PyRep::Integer(station_id)),
     ]);
-    let assembled_err = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "marketProxy",
-            None,
-            "PlaceMultiSellOrder",
-            &[PyRep::List(vec![mk_sell(sell_single_id, 587, 250_000.0, 1)]), PyRep::Bool(false), PyRep::Integer(14)],
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .unwrap_err();
+    let assembled_err = handle_orders_escrow(
+        &ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder",
+        &[PyRep::List(vec![mk_sell(sell_single_id, 587, 250_000.0, 1)]), PyRep::Bool(false), PyRep::Integer(14)],
+        &HashMap::new(),
+    ).unwrap().unwrap_err();
     assert_eq!(assembled_err.code, "RepackageBeforeSelling");
 
     let sell_entries = PyRep::List(vec![mk_sell(sell_stack_id, 34, 10.0, 50), mk_sell(sell_part_id, 34, 10.0, 8)]);
-    ctx.dispatch_rpc(
-        &mut sess,
-        "marketProxy",
-        None,
-        "PlaceMultiSellOrder",
-        &[sell_entries, PyRep::Bool(false), PyRep::Integer(14)],
-        &HashMap::new(),
-        None,
-    )
-    .await
-    .expect("PlaceMultiSellOrder ok");
+    handle_orders_escrow(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[sell_entries, PyRep::Bool(false), PyRep::Integer(14)], &HashMap::new())
+        .unwrap()
+        .expect("PlaceMultiSellOrder ok");
 
     let sell_notifs = ctx.drain_notifications_for_char(char_id);
     let change_get = |rep: &PyRep, k: i64| -> Option<i64> {

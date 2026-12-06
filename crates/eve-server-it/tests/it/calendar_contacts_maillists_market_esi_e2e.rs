@@ -52,7 +52,7 @@ async fn test_shard1_live_calendar_crud_responses_and_attendees_esi() {
 
     {
         let repo = reload_repo(&db_path);
-        let ctx = Arc::new(ServerContext::with_repository(repo));
+        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx);
 
         let mut s1 = login(&ctx, 9461, "demo", PILOT_1).await;
@@ -174,7 +174,7 @@ async fn test_shard1_live_calendar_crud_responses_and_attendees_esi() {
     // SQLite reload check
     {
         let repo2 = reload_repo(&db_path);
-        let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+        let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let router2 = EsiRouter::new(Arc::clone(&ctx2));
         let spec2 = OpenApiSpec::pinned();
         let tok2 = issue_token(&ctx2, PILOT_1, &["esi-calendar.read_calendar_events.v1"]);
@@ -218,7 +218,7 @@ async fn test_shard1_live_contacts_maillists_and_market_prices_structures_esi() 
 
     {
         let repo = reload_repo(&db_path);
-        let ctx = Arc::new(ServerContext::with_repository(repo));
+        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         common::pin_clock(&ctx);
         seed_full_market_catalog(&ctx.db, &ctx.sde);
         fund_pilots(&ctx, &[(PILOT_1, 80_000_000_000.0), (PILOT_2, 5_000_000_000.0)]).await;
@@ -402,7 +402,7 @@ async fn test_shard1_live_contacts_maillists_and_market_prices_structures_esi() 
     // SQLite reload check
     {
         let repo2 = reload_repo(&db_path);
-        let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+        let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let router2 = EsiRouter::new(Arc::clone(&ctx2));
         let spec2 = OpenApiSpec::pinned();
         let tok2 = issue_token(

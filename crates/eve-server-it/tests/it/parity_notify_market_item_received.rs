@@ -27,7 +27,7 @@ async fn test_market_buy_fulfillment_emits_on_market_item_received_and_never_cli
     // parity: notify:OnClientEvent_MarketItemReceived
     eve_testkit::attest(&["notify:OnClientEvent_MarketItemReceived"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s_seller = select(&ctx, 7701, "demo", "demo-secret", P1).await;
     let mut s_buyer = select(&ctx, 7702, "other", "other-secret", P2).await;
 

@@ -24,7 +24,7 @@ pub(crate) use crate::services::quasar_entitlement_ledger::{
     GROUP_FREIGHT_CONTAINER, GROUP_MOBILE_SIPHON_UNIT,
 };
 #[allow(unused_imports)]
-pub(crate) use crate::services::quasar_entitlement_ledger::{
+pub use crate::services::quasar_entitlement_ledger::{
     effective_item_unit_volume, is_container_group, matches_container_kind, ContainerKind,
     ATTR_FLEET_HANGAR_CAPACITY, ATTR_SHIP_MAINTENANCE_BAY_CAPACITY,
     GROUP_AUDIT_LOG_SECURE_CONTAINER, GROUP_CARGO_CONTAINER, GROUP_SECURE_CARGO_CONTAINER,
@@ -586,7 +586,7 @@ pub(crate) fn container_has_active_audit_log_snap(
 /// Hard-refuses moves/takes/strips involving `Impounded` (72), `Locked` (63), contract/job-locked,
 /// `AssetSafety` (36), `AssetSafetyWrap` (`type_id == 60`), or active `ext.asset_safety_wraps` items
 /// or any ancestor container in one of those states (`#549`).
-pub(crate) fn check_item_lock_impound_asset_safety_in_snap(
+pub fn check_item_lock_impound_asset_safety_in_snap(
     snap: &eve_db::WorldStateSnapshot,
     item: &eve_db::InventoryItemRecord,
 ) -> Result<(), BridgeRpcError> {

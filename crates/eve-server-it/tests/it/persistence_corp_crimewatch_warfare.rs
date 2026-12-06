@@ -47,7 +47,8 @@ pub(super) fn open_ctx(db_path: &Path, now_unix: u64) -> (ServerContext, Arc<Vir
     }
     let clock = Arc::new(VirtualServerClock::with_fixed_base(now_unix));
     repo.set_clock(clock.clone());
-    let ctx = ServerContext::with_sde_and_repository(ServerContext::new().sde.clone(), repo);
+    let ctx = ServerContext::with_sde_and_repository(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde.clone(), repo)
+        .with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     (ctx, clock)
 }
@@ -770,4 +771,403 @@ async fn test_d6_warfare_fw_sov_and_insurgency_persist_and_rollback() {
     let _ = std::fs::remove_file(&db_path);
 }
 
+}
+
+#[tokio::test]
+async fn e2e_12_crimewatch_highsec_attack_concord_response_and_kill_right_engagement() {
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
+    ctx.set_clock(std::sync::Arc::new(
+        eve_db::VirtualServerClock::with_fixed_base(1_800_000_000),
+    ));
+    // Seed the spare Rifters + loaded projectile charges that `seed_test_expansion_assets` provides.
+    ctx.db.with_mut_snapshot(|snap| {
+        for (item_id, type_id, owner_id, location_id, flag, quantity, singleton) in [
+            (100_000_029, 587, 90_000_001, 60_003_760, InventoryFlag::Hangar, 1, true),
+            (100_000_030, 2889, 90_000_001, 100_000_029, InventoryFlag::HiSlot0, 1, true),
+            (100_000_035, 587, 90_000_001, 60_003_760, InventoryFlag::Hangar, 1, true),
+            (100_000_040, 21924, 90_000_001, 100_000_001, InventoryFlag::HiSlot0, 120, false),
+            (100_000_041, 21924, 90_000_001, 100_000_029, InventoryFlag::HiSlot0, 120, false),
+            (100_000_042, 21924, 90_000_002, 100_000_002, InventoryFlag::HiSlot0, 120, false),
+        ] {
+            snap.items.insert(
+                item_id,
+                eve_db::InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id,
+                    location_id,
+                    flag,
+                    quantity,
+                    singleton,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let empty = HashMap::new();
+    let trace = Some("machoNet:26000");
+    let jita_handle = ctx.systems.get_or_spawn(30_000_142);
+
+    let mut session = eve_machonet::SessionState::new(1);
+    ctx.dispatch_rpc(
+        &mut session,
+        "authentication",
+        None,
+        "Login",
+        &[
+            PyRep::String("demo".into()),
+            PyRep::String("demo-secret".into()),
+        ],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    ctx.dispatch_rpc(
+        &mut session,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[PyRep::Integer(90_000_001)],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    ctx.advance_secs(60);
+    let undock_1 = ctx
+        .dispatch_rpc(&mut session, "stationSvc", None, "Undock", &[], &empty, trace)
+        .await
+        .unwrap();
+    let PyRep::KeyVal(u1_kv) = undock_1 else {
+        panic!("Expected Undock KeyVal");
+    };
+    let b1 = u1_kv.get("beyonceBoundID").unwrap().as_i64().unwrap() as u64;
+    ctx.dispatch_rpc(&mut session, "beyonce", Some(b1), "CmdStop", &[], &empty, trace)
+        .await
+        .unwrap();
+
+    // E2E-12: CrimeWatch Illegal High-Sec Attack (with rival capsuleer 90_000_002 undocked on grid in Jita 1.0), CONCORD Response, & Kill Right Activation
+    let mut sess2 = eve_machonet::SessionState::new(200);
+    ctx.dispatch_rpc(
+        &mut sess2,
+        "authentication",
+        None,
+        "Login",
+        &[
+            PyRep::String("other".into()),
+            PyRep::String("other-secret".into()),
+        ],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    ctx.dispatch_rpc(
+        &mut sess2,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[PyRep::Integer(90_000_002)],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    ctx.advance_secs(60);
+    let undock_s2 = ctx
+        .dispatch_rpc(&mut sess2, "stationSvc", None, "Undock", &[], &empty, trace)
+        .await
+        .unwrap();
+    let PyRep::KeyVal(us2_kv) = undock_s2 else {
+        panic!("Expected Undock KeyVal for sess2");
+    };
+    let bs2 = us2_kv.get("beyonceBoundID").unwrap().as_i64().unwrap() as u64;
+    ctx.dispatch_rpc(&mut sess2, "beyonce", Some(bs2), "CmdStop", &[], &empty, trace)
+        .await
+        .unwrap();
+    if let (Some(s1_ship), Some(s2_ship)) = (session.ship_id, sess2.ship_id) {
+        if let Ok(Some((_, s1_ball))) = jita_handle.get_ball_snapshot(s1_ship).await {
+            jita_handle
+                .set_ball_position(s2_ship, s1_ball.position + DVec3::new(1_000.0, 0.0, 0.0))
+                .await;
+        }
+        let _ = jita_handle
+            .add_target_lock(
+                s1_ship,
+                eve_destiny::TargetLock {
+                    target_id: s2_ship,
+                    lock_time_ms: 0.0,
+                    remaining_lock_ms: 0.0,
+                    locked: true,
+                    max_range_m: None,
+                },
+            )
+            .await;
+    }
+    let s2_target_ship = sess2.ship_id.expect("sess2 ship in Jita");
+
+    ctx.advance_secs(35);
+    for _ in 0..35 {
+        let _ = jita_handle.step_manual(1.0).await.unwrap();
+    }
+    let cw_res = ctx
+        .dispatch_rpc(
+            &mut session,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[
+                PyRep::Integer(100_000_005),
+                PyRep::String("projectileFired".into()),
+                PyRep::Integer(s2_target_ship),
+                PyRep::Integer(0),
+            ],
+            &empty,
+            trace,
+        )
+        .await
+        .unwrap();
+    let PyRep::KeyVal(_) = cw_res else {
+        panic!("Expected CrimeWatch KeyVal");
+    };
+    ctx.advance_secs(30);
+    eve_server::combat::crimewatch::tick_concord_responses(&ctx, ctx.now_unix()).await;
+    ctx.sync_session(&mut session);
+    assert_ne!(session.ship_id, Some(100_000_001));
+    assert!(ctx.db.get_item(100_000_001).is_none());
+    let kr_id = ctx
+        .db
+        .with_snapshot(|snap| {
+            snap.kill_rights
+                .values()
+                .find(|kr| kr.owner_id == 90_000_002 && kr.target_id == 90_000_001)
+                .map(|kr| kr.kill_right_id)
+        })
+        .expect("CONCORD response creates kill right for victim");
+
+    // CONCORD destroyed 100_000_001 and ejected 90_000_001 into an in-space Capsule;
+    // dock at Jita 4-4 (60_003_760), board spare Rifter 100_000_029 in hangar, undock via RPC, and verify legal kill right engagement by sess2
+    ctx.advance_secs(905);
+    ctx.dispatch_rpc(
+        &mut session,
+        "stationSvc",
+        None,
+        "Dock",
+        &[PyRep::Integer(60_003_760)],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    ctx.advance_secs(12);
+    ctx.dispatch_rpc(
+        &mut session,
+        "ship",
+        None,
+        "Board",
+        &[PyRep::Integer(100_000_029)],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    ctx.advance_secs(12);
+    let undock_29 = ctx
+        .dispatch_rpc(&mut session, "stationSvc", None, "Undock", &[], &empty, trace)
+        .await
+        .unwrap();
+    let PyRep::KeyVal(u29_kv) = undock_29 else {
+        panic!("Expected Undock KeyVal");
+    };
+    let b29 = u29_kv.get("beyonceBoundID").unwrap().as_i64().unwrap() as u64;
+    ctx.dispatch_rpc(&mut session, "beyonce", Some(b29), "CmdStop", &[], &empty, trace)
+        .await
+        .unwrap();
+    ctx.dispatch_rpc(
+        &mut sess2,
+        "killRightMgr",
+        None,
+        "ActivateKillRight",
+        &[PyRep::Integer(kr_id)],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    let b_sess2 = ctx.bind_object(&mut sess2, "beyonce", 30_000_142).unwrap();
+    ctx.dispatch_rpc(&mut sess2, "beyonce", Some(b_sess2), "CmdStop", &[], &empty, trace)
+        .await
+        .unwrap();
+    ctx.sync_session(&mut session);
+    ctx.sync_session(&mut sess2);
+    if let (Some(s1_ship), Some(s2_ship)) = (session.ship_id, sess2.ship_id) {
+        if let Ok(Some((_, s2_ball))) = jita_handle.get_ball_snapshot(s2_ship).await {
+            jita_handle
+                .set_ball_position(s1_ship, s2_ball.position - DVec3::new(1_000.0, 0.0, 0.0))
+                .await;
+        }
+        ctx.db.with_mut_snapshot(|snap| {
+            let kr_active = snap
+                .kill_rights
+                .get(&kr_id)
+                .map(|kr| kr.is_active_suspect)
+                .unwrap_or(false);
+            assert!(kr_active, "ActivateKillRight must activate suspect state");
+            if let Some(ch1) = snap.characters.get_mut(&90_000_001) {
+                ch1.security_status = -5.0;
+            }
+            if let Some(ch) = snap.characters.get_mut(&90_000_002) {
+                ch.clone_grade = 2;
+            }
+            let s1_skills = snap.skills.get(&90_000_001).cloned().unwrap_or_default();
+            let skills = snap.skills.entry(90_000_002).or_default();
+            skills.extend(s1_skills);
+            for (skill_id, level, sp) in [
+                (3300_u32, 5_u8, 256_000.0_f64),
+                (3311, 5, 256_000.0),
+                (3318, 5, 256_000.0),
+                (3388, 5, 256_000.0),
+                (3413, 5, 256_000.0),
+                (3418, 5, 256_000.0),
+                (3426, 5, 256_000.0),
+                (21611, 5, 256_000.0),
+            ] {
+                skills.insert(
+                    skill_id,
+                    eve_db::TrainedSkillRecord {
+                        type_id: skill_id,
+                        level,
+                        skill_points: sp,
+                    },
+                );
+            }
+            let hi_ids: Vec<i64> = snap
+                .items
+                .values()
+                .filter(|it| it.location_id == s2_ship && matches!(it.flag, InventoryFlag::HiSlot0))
+                .map(|it| it.item_id)
+                .collect();
+            for wid in hi_ids {
+                snap.module_online_states.insert(wid, true);
+            }
+        });
+        ctx.invalidate_ship_fitting(s2_ship);
+        let _ = ctx.get_or_rebuild_ship_fitting(90_000_002, s2_ship);
+    }
+    if let (Some(s1_ship), Some(s2_ship)) = (session.ship_id, sess2.ship_id) {
+        let _ = jita_handle
+            .add_target_lock(
+                s2_ship,
+                eve_destiny::TargetLock {
+                    target_id: s1_ship,
+                    lock_time_ms: 0.0,
+                    remaining_lock_ms: 0.0,
+                    locked: true,
+                    max_range_m: None,
+                },
+            )
+            .await;
+    }
+    let s1_target_ship = session.ship_id.expect("session ship 100_000_029 in Jita");
+    let mut legal_destroyed = false;
+    for _ in 0..120 {
+        for _ in 0..5 {
+            let _ = jita_handle.step_manual(1.0).await.unwrap();
+        }
+        let legal_res = ctx
+            .dispatch_rpc(
+                &mut sess2,
+                "dogmaIM",
+                None,
+                "Activate",
+                &[
+                    PyRep::Integer(100_000_006),
+                    PyRep::String("projectileFired".into()),
+                    PyRep::Integer(s1_target_ship),
+                    PyRep::Integer(0),
+                ],
+                &empty,
+                trace,
+            )
+            .await
+            .unwrap();
+        let PyRep::KeyVal(lkv) = legal_res else {
+            panic!("Expected legal kill KeyVal");
+        };
+        if lkv.get("destroyed") == Some(&PyRep::Bool(true)) {
+            let (is_crim, is_susp) = {
+                let cw = ctx.crimewatch.read().unwrap();
+                let now = ctx.now_unix();
+                cw.states
+                    .get(&90_000_002)
+                    .map_or((false, false), |st| (st.is_criminal(now), st.is_suspect(now)))
+            };
+            assert!(
+                !is_crim && !is_susp,
+                "Legal kill-right engagement must not flag attacker criminal or suspect"
+            );
+            legal_destroyed = true;
+            break;
+        }
+    }
+    ctx.sync_session(&mut session);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch1) = snap.characters.get_mut(&90_000_001) {
+            ch1.security_status = -1.0;
+        }
+    });
+    assert!(
+        legal_destroyed,
+        "Target ship should be destroyed across volley"
+    );
+    assert!(
+        ctx.db.get_item(100_000_029).is_none()
+            && ctx.db.get_item(100_000_030).is_none_or(|it| {
+                it.location_id != 100_000_029
+                    && ctx
+                        .db
+                        .get_item(it.location_id)
+                        .is_some_and(|w| w.location_id == 30_000_142)
+            }),
+        "PvP ship destruction must remove destroyed ship and either destroy or wreck-drop fitted modules"
+    );
+    // After 100_000_029 was destroyed in PvP, session is in an ejected Capsule in space; wait out the 10s ship_loss session-change timer, dock at 60_003_760, board 100_000_035, and undock
+    ctx.advance_secs(12);
+    ctx.dispatch_rpc(
+        &mut session,
+        "stationSvc",
+        None,
+        "Dock",
+        &[PyRep::Integer(60_003_760)],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    ctx.advance_secs(60);
+    ctx.dispatch_rpc(
+        &mut session,
+        "ship",
+        None,
+        "Board",
+        &[PyRep::Integer(100_000_035)],
+        &empty,
+        trace,
+    )
+    .await
+    .unwrap();
+    ctx.advance_secs(60);
+    let undock_1 = ctx
+        .dispatch_rpc(&mut session, "stationSvc", None, "Undock", &[], &empty, trace)
+        .await
+        .unwrap();
+    let PyRep::KeyVal(u1_kv) = undock_1 else {
+        panic!("Expected Undock KeyVal");
+    };
+    let b1 = u1_kv.get("beyonceBoundID").unwrap().as_i64().unwrap() as u64;
+    ctx.dispatch_rpc(&mut session, "beyonce", Some(b1), "CmdStop", &[], &empty, trace)
+        .await
+        .unwrap();
 }

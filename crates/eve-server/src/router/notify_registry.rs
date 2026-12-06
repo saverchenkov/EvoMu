@@ -254,7 +254,7 @@ impl ServerContext {
 }
 
 /// Emits a V24 4-argument `ProcessInventoryChange(items, change, isRemote, inventory2)` notice.
-pub(crate) fn emit_process_inventory_change(
+pub fn emit_process_inventory_change(
     ctx: &ServerContext,
     target_char_id: i64,
     item: &eve_db::InventoryItemRecord,

@@ -152,7 +152,7 @@ fn seed_structure(snap: &mut eve_db::WorldStateSnapshot, id: i64, owner: i64, sy
 
 #[tokio::test]
 async fn test_b33_faction_activity_admin_and_payment_schedule() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let fw_sys = 30_002_056u32; // Huola
     let mut admin_sess = crate::common::space_pilot_session(
         &ctx,
@@ -292,7 +292,7 @@ async fn test_b33_faction_activity_admin_and_payment_schedule() {
 
 #[tokio::test]
 async fn test_achievement_and_goal_admin() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_000_020i64;
     let mut admin_sess = crate::common::space_pilot_session(
         &ctx,
@@ -437,7 +437,7 @@ async fn test_achievement_and_goal_admin() {
 
 #[tokio::test]
 async fn test_sovereignty_hub_resources_and_fuel() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_000_030i64;
     let corp_id = 98_000_030i64;
     let hub_id = 1_050_000_001i64;
@@ -527,7 +527,7 @@ async fn test_sovereignty_hub_resources_and_fuel() {
 
 #[tokio::test]
 async fn test_mercenary_den_activities_and_notices() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let cid = 90_000_040i64;
     let corp_id = 1_000_009i64;
     let den_id = 1_060_000_001i64;
@@ -636,7 +636,7 @@ async fn test_mercenary_den_activities_and_notices() {
 
 #[tokio::test]
 async fn test_skyhook_admin() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (cid, corp_id, skyhook_id, sys_id) = (90_000_050i64, 98_000_001i64, 1_070_000_001i64, 30_000_142u32);
     let mut admin_sess = crate::common::ensure_legal_test_pilot(
         &ctx,

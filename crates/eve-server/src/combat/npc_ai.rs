@@ -2190,8 +2190,9 @@ pub mod npc_test_helpers {
         all_extended_npcs, clear_all_extended_npcs, extended_npc_ball_ids, extended_npc_count,
         extended_npcs_in_system, get_extended_npc_any_system, has_extended_npc_any_system,
         insert_extended_npc, mutate_extended_npc_any_system, remove_extended_npc_any_system,
-        retain_extended_npcs_in_system, ExtendedNpcEntity,
+        retain_extended_npcs_in_system,
     };
+    pub use crate::services::combat_crimewatch::ExtendedNpcEntity;
     use crate::services::pve_expeditions::EscalatingPathEntry;
     use eve_sde::{SdeRegistry, SolarSystemId};
     use glam::DVec3;

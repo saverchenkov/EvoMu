@@ -63,7 +63,7 @@ async fn test_crate_service_lifecycle_and_loot_claims() {
     // parity: rpc:crateService.GetCrateLocation
     // parity: rpc:crateService.OpenCrate
     // parity: rpc:crateService.PeekInsideFixedCrate
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
 
@@ -446,7 +446,7 @@ async fn test_contextual_offers_telemetry_tracking() {
     // parity: rpc:contextualOfferMgr.TrackOfferPurchased
     // parity: rpc:contextualOfferMgr.TrackOfferPurchasedSeen
     // parity: rpc:contextualOfferMgr.TrackOfferSeen
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
     let offer_id = 701i64;
@@ -548,7 +548,7 @@ async fn test_contextual_offers_telemetry_tracking() {
     // parity: rpc:FastCheckoutService.IsFastCheckoutEnabledForUser
 #[tokio::test]
 async fn test_fast_checkout_service_configuration_and_disablement() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = setup_pilot_session(&ctx).await;
     let user_id = sess.user_id.expect("user_id on pilot session");

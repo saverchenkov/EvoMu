@@ -23,7 +23,7 @@ use std::path::Path;
 #[tokio::test]
 async fn test_account_bans_real_enforcement_and_auto_clear() {
     // parity: feat:account.account-bans, rpc:authentication.Login
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let now = ctx.now_unix();
@@ -145,7 +145,7 @@ async fn test_account_bans_real_enforcement_and_auto_clear() {
 #[tokio::test]
 async fn test_account_roles_bitmask_checks() {
     // parity: plan:S-9, feat:account.account-roles, feat:admin.gm-role-gating, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:slash.SlashCmd
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Verify canonical CCP 64-bit role bitmasks from serviceConst.pyj
@@ -292,7 +292,7 @@ async fn test_account_roles_bitmask_checks() {
 #[tokio::test]
 async fn test_multi_login_block_enforcement() {
     // parity: feat:account.multi-login-block, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:multiLoginBlocker.Login
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
 
     // 1. Two sessions both call authentication.Login on the same account:
@@ -510,7 +510,7 @@ async fn test_multi_login_block_enforcement() {
 #[tokio::test]
 async fn test_gm_ban_slash_command() {
     // parity: feat:admin.gm-ban, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:slash.SlashCmd
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 
@@ -737,7 +737,7 @@ async fn test_serverops_lossless_static_data() {
     assert!(skin_mat_row.0 > 0);
 
     // 3. SdeRegistry in ServerContext verification
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert_eq!(ctx.sde.resources.len(), 215);
     assert!(ctx.sde.solar_systems.contains_key(&30_000_142)); // Jita
     assert!(ctx.sde.solar_systems.contains_key(&30_000_144)); // Perimeter
@@ -845,7 +845,7 @@ async fn test_s10_doc_reconciliation_and_labels() {
 #[tokio::test]
 async fn test_s7_structures_skyhooks_pi_range_checks() {
     // parity: plan:S-7, rpc:charUnboundMgr.SelectCharacterID, rpc:planetMgr.GetPlanetInfo, rpc:planetMgr.GetPlanetsForChar, rpc:planetMgr.UserUpdateNetwork, rpc:shipCosmeticsMgr.ApplySkinToShip, rpc:sovMgr.AcquireSkyhooks
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(20_701);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
@@ -1007,7 +1007,7 @@ async fn test_auditor_flagged_rows_verification_suite() {
     // - plan:S-10
     // - plan:S-7
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let now = ctx.now_unix();
@@ -1133,7 +1133,7 @@ async fn test_auditor_flagged_rows_verification_suite() {
 
 #[tokio::test]
 async fn test_p1_track_b_regressions_issues_26_28_30_32_33() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
 

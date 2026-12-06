@@ -98,7 +98,7 @@ async fn test_d6_single_source_of_truth_client_esi_quasar_and_restart() {
 
     let (mail_id_deleted, mail_id_kept, label_id) = {
         let repo = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite 1"));
-        let ctx = Arc::new(ServerContext::with_repository(repo));
+        let ctx = Arc::new(ServerContext::with_repository(repo).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
         let demo = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         ctx.db.with_mut_snapshot(|snap| {
             *snap = demo;
@@ -209,7 +209,7 @@ async fn test_d6_single_source_of_truth_client_esi_quasar_and_restart() {
 
     // Restart from SQLite on disk and verify client RPC, ESI, and Quasar all match
     let repo2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite 2"));
-    let ctx2 = Arc::new(ServerContext::with_repository(repo2));
+    let ctx2 = Arc::new(ServerContext::with_repository(repo2).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx2);
 
     let mut sess2 = SessionState::new(8102);
@@ -268,7 +268,7 @@ async fn test_t10_client_expectation_oracle_live_rpc_shapes() {
     assert!(methods.contains_key("charUnboundMgr.GetCharacterInfo"));
     assert!(methods.contains_key("marketProxy.GetCharOrders"));
 
-    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed()));
+    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(8201);
     common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let time_rep = rpc(&ctx, &mut sess, "machoNet", "GetTime", &[])

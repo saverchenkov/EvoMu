@@ -55,7 +55,7 @@ fn get_str<'a>(rep: &'a PyRep, key: &str) -> Option<&'a str> {
 #[tokio::test]
 async fn test_fleet_object_member_movement_and_leadership() {
     // parity: rpc:fleetObjectHandler.MoveMember, rpc:fleetObjectHandler.FinishMove, rpc:fleetObjectHandler.MassMoveMembers, rpc:fleetObjectHandler.MakeLeader, rpc:fleetObjectHandler.UpdateMemberInfo, rpc:fleetObjectHandler.Reconnect
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = setup_pilot(&ctx, 1031, "demo", "demo-secret", PILOT1).await;
@@ -308,7 +308,7 @@ async fn test_fleet_object_member_movement_and_leadership() {
 #[tokio::test]
 async fn test_fleet_object_broadcasts_motd_and_options() {
     // parity: rpc:fleetObjectHandler.SendBroadcast, rpc:fleetObjectHandler.GetMotd, rpc:fleetObjectHandler.SetMotdEx, rpc:fleetObjectHandler.SetOptions, rpc:fleetObjectHandler.SetAutoJoinSquadID, rpc:fleetObjectHandler.LoadFleetSetup
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = setup_pilot(&ctx, 1041, "demo", "demo-secret", PILOT1).await;
@@ -473,7 +473,7 @@ async fn test_fleet_object_broadcasts_motd_and_options() {
 #[tokio::test]
 async fn test_fleet_object_sizing_warp_and_composition() {
     // parity: rpc:fleetObjectHandler.SetFleetMaxSize, rpc:fleetObjectHandler.GetFleetMaxSize, rpc:fleetObjectHandler.SetTakesFleetWarp, rpc:fleetObjectHandler.SetAcceptsRegroupValue, rpc:fleetObjectHandler.SetAcceptsConduitJumpsValue, rpc:fleetObjectHandler.GetFleetComposition
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess1 = setup_pilot(&ctx, 1051, "demo", "demo-secret", PILOT1).await;

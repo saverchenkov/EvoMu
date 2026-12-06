@@ -115,7 +115,7 @@ async fn spawn_ship_ball(
 async fn test_safe_logout_emergency_warp_and_weapons_timer() {
     // parity: feat:account.logout
     eve_testkit::attest(&["feat:account.logout"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let sys_id = 30000142u32;
     let char_id = 90_000_001i64;
@@ -164,7 +164,7 @@ async fn test_safe_logout_emergency_warp_and_weapons_timer() {
 async fn test_market_order_expiry_persisted_and_swept() {
     // parity: feat:market.order-expiry
     eve_testkit::attest(&["feat:market.order-expiry"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let now_unix = ctx.now_unix();
     let char_id = 90_000_001i64;
     let order_id = 888_001i64;
@@ -214,7 +214,7 @@ async fn test_market_order_expiry_persisted_and_swept() {
 async fn test_fleet_cyno_jump() {
     // parity: feat:navigation.jump-drive
     eve_testkit::attest(&["feat:navigation.jump-drive"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let p1 = 90_000_001i64;
     let p2 = 90_000_002i64;
@@ -389,7 +389,7 @@ async fn test_fleet_cyno_jump() {
 async fn test_session_change_timer_10s_and_canonical_payload() {
     // parity: feat:navigation.session-change-timer
     eve_testkit::attest(&["feat:navigation.session-change-timer"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let char_id = 90_000_001i64;
     let now_unix = ctx.now_unix();
     let sys_id = 30000142u32;
@@ -416,7 +416,7 @@ async fn test_session_change_timer_10s_and_canonical_payload() {
 async fn test_corp_recruitment_ads_expiry_and_search_filters() {
     // parity: rpc:corpRecProxy.SearchCorpAds
     eve_testkit::attest(&["rpc:corpRecProxy.SearchCorpAds"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let corp_id = 98_066_002i64;
     let char_id = 90_000_001i64;
@@ -476,7 +476,7 @@ async fn test_corp_recruitment_ads_expiry_and_search_filters() {
 async fn test_fleet_finder_advert_keyval() {
     // parity: rpc:fleetProxy.AddFleetFinderAdvert
     eve_testkit::attest(&["rpc:fleetProxy.AddFleetFinderAdvert"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let char_id = 90_000_001i64;
     let fleet_id = 66_001i64;
@@ -535,7 +535,7 @@ async fn test_fleet_finder_advert_keyval() {
 async fn test_clone_vat_bay_target_only_and_psychology_cap() {
     // parity: rpc:jumpCloneSvc.AcceptShipCloneInstallation
     eve_testkit::attest(&["rpc:jumpCloneSvc.AcceptShipCloneInstallation"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let p1 = 90_000_001i64;
     let p2 = 90_000_002i64;

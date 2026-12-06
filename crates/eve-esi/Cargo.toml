@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 eve-server = { path = "../eve-server" }
+eve-server-social = { path = "../eve-server-social" }
 eve-db = { path = "../eve-db" }
 eve-sde = { path = "../eve-sde" }
 eve-machonet = { path = "../eve-machonet" }
@@ -22,14 +23,15 @@ tracing.workspace = true
 
 [features]
 default = []
-demo-seed = ["eve-server/demo-seed", "eve-db/demo-seed"]
-lock-rank = ["eve-server/lock-rank", "eve-db/lock-rank"]
-testkit = ["eve-server/testkit", "eve-db/testkit", "eve-proto/testkit", "dep:eve-testkit"]
+demo-seed = ["eve-server/demo-seed", "eve-server-social/demo-seed", "eve-db/demo-seed"]
+lock-rank = ["eve-server/lock-rank", "eve-server-social/lock-rank", "eve-db/lock-rank"]
+testkit = ["eve-server/testkit", "eve-server-social/testkit", "eve-db/testkit", "eve-proto/testkit", "dep:eve-testkit"]
 
 [dev-dependencies]
 eve-db = { path = "../eve-db", features = ["demo-seed", "testkit"] }
 eve-proto = { path = "../eve-proto", features = ["testkit"] }
 eve-server = { path = "../eve-server", features = ["demo-seed", "testkit"] }
+eve-server-social = { path = "../eve-server-social", features = ["demo-seed", "testkit"] }
 eve-testkit = { path = "../eve-testkit" }
 rusqlite.workspace = true
 tracing-subscriber.workspace = true

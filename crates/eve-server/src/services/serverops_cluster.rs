@@ -271,7 +271,7 @@ pub struct CorpAutoPaySettings {
     pub enabled_bill_types: BTreeMap<i64, bool>,
 }
 
-pub(crate) fn bill_note_id(bill_id: i64) -> i64 {
+pub fn bill_note_id(bill_id: i64) -> i64 {
     -(7_100_000_000_000_i64.saturating_add(bill_id.abs()))
 }
 
@@ -664,11 +664,11 @@ pub fn compute_industry_system_cost_indices(
         .collect()
 }
 
-pub(crate) fn unix_to_filetime_ticks(unix_secs: u64) -> i64 {
+pub fn unix_to_filetime_ticks(unix_secs: u64) -> i64 {
     eve_db::WallFileTime::from_unix_secs_saturating(unix_secs).as_ticks()
 }
 
-pub(crate) fn resolve_station_solar_system(
+pub fn resolve_station_solar_system(
     ctx: &ServerContext,
     snap: &WorldStateSnapshot,
     station_id: i64,
@@ -799,7 +799,7 @@ pub(crate) fn build_own_order_changed_payload(
     ]
 }
 
-pub(crate) fn notify_own_order_changed(
+pub fn notify_own_order_changed(
     ctx: &ServerContext,
     owner_id: i64,
     fallback_char_id: i64,

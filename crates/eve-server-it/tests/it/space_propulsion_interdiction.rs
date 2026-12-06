@@ -60,7 +60,7 @@ async fn test_sp2_grid_bubble_splitting_interdiction_and_nullifier() {
     // parity: feat:navigation.bubbles-grid, feat:modules.interdiction-sphere, feat:modules.mobile-warp-disruptor, feat:modules.interdiction-nullifier, feat:modules.mobile-warp-disruptor-anchoring-skill, rpc:beyonce.AdminGetBubbleID, rpc:charUnboundMgr.SelectCharacterID, rpc:posMgr.AnchorStructure
     eve_testkit::attest(&["plan:SP-2", "feat:navigation.bubbles-grid", "feat:modules.interdiction-sphere", "feat:modules.mobile-warp-disruptor", "feat:modules.interdiction-nullifier", "feat:modules.mobile-warp-disruptor-anchoring-skill"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(2001);
@@ -492,7 +492,7 @@ async fn test_sp3_propulsion_agility_mjd_mjfg_and_approach() {
     // parity: feat:navigation.approach, feat:dogma.velocity-agility, feat:modules.afterburner, feat:modules.microwarpdrive, feat:modules.micro-jump-drive, feat:modules.micro-jump-field-generator, feat:modules.micro-jump-field-boosh-limit, feat:modules.mjfg-fleet-jump, feat:modules.capital-micro-jump-drive, feat:navigation.directional-jump-drive, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["plan:SP-3", "feat:navigation.approach", "feat:dogma.velocity-agility", "feat:modules.afterburner", "feat:modules.microwarpdrive", "feat:modules.micro-jump-drive", "feat:modules.micro-jump-field-generator", "feat:modules.micro-jump-field-boosh-limit", "feat:modules.mjfg-fleet-jump", "feat:modules.capital-micro-jump-drive", "feat:navigation.directional-jump-drive"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(2002);
@@ -879,7 +879,7 @@ async fn test_sp3_cloaking_prototype_covert_decloak_and_stabilization() {
     // parity: feat:modules.cloak-prototype, feat:modules.cloak-decloak, feat:modules.covert-ops-cloak, feat:modules.cloak-stabilization-timer, rpc:beyonce.UpdateStateRequest, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["plan:SP-3", "feat:modules.cloak-prototype", "feat:modules.cloak-decloak", "feat:modules.covert-ops-cloak", "feat:modules.cloak-stabilization-timer"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(2099);
@@ -1105,7 +1105,7 @@ async fn test_sp3_subwarp_navigation_orbit_keep_at_range_align_goto_stop() {
     // parity: feat:navigation.orbit, feat:navigation.keep-at-range, feat:navigation.align-to, feat:navigation.goto-point, feat:navigation.stop-ship, rpc:charUnboundMgr.SelectCharacterID
     eve_testkit::attest(&["feat:navigation.orbit", "feat:navigation.keep-at-range", "feat:navigation.align-to", "feat:navigation.goto-point", "feat:navigation.stop-ship"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(3001);
@@ -1329,7 +1329,7 @@ async fn test_sp3_subwarp_navigation_orbit_keep_at_range_align_goto_stop() {
 
 #[tokio::test]
 async fn test_r2_track1_nullifier_skill_scaling_cyno_guards_and_ewarp_reconnect() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(3099);

@@ -349,7 +349,7 @@ async fn test_live_excavator_drones_mining_goals_and_market_supply_chain() {
     encode_varint_field(26, 50_000, &mut goal_msg);
     let goal_rsp = quasar_call(&ctx, &s1, "eve_public.goal.api.CreateRequest", goal_msg);
     assert_eq!(goal_rsp.status_code, STATUS_OK);
-    let pid_mine = eve_server::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id(&goal_rsp.payload.unwrap().value[4..20]).unwrap();
+    let pid_mine = eve_server::services::social_corp_projects::goal_uuid_to_project_id(&goal_rsp.payload.unwrap().value[4..20]).unwrap();
 
     let _ = rpc(&ctx, &mut s1, "seasonManager", "process_client_event", &[PyRep::String("totalMined".into()), PyRep::Integer(99_999)]).await;
     assert!(ctx.db.get_mining_ledger_with_waste(PILOT_1).is_empty());

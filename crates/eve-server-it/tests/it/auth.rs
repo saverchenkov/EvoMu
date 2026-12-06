@@ -20,7 +20,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[tokio::test]
 async fn test_phase_0_s9_service_roles_bitmask_and_production_account_seed() {
     // parity: feat:account.account-roles, rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:slash.SlashCmd
-    let prod_ctx = ServerContext::new_production();
+    let prod_ctx = ServerContext::new_production().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut prod_sess = SessionState::new(9090);
     let prod_login = prod_ctx
@@ -80,7 +80,7 @@ async fn test_phase_0_s9_service_roles_bitmask_and_production_account_seed() {
         eve_db::WorldRepository::open_sqlite(&tmp_roles_db)
             .expect("reopen SQLite world db for role persistence"),
     );
-    let ctx = Arc::new(ServerContext::with_repository(reopened_db));
+    let ctx = Arc::new(ServerContext::with_repository(reopened_db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
 
     // 1. Verify persisted player role over native machoNet handshake (CryptoHandshakeAck + SessionInitialStateNotification + SessionChangeNotification)
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind macho");
@@ -451,7 +451,7 @@ async fn connect_loopback_with_retry(addr: std::net::SocketAddr) -> TcpStream {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_phase_2_p6_native_machonet_handshake_state_machine() {
     // parity: plan:P-6, feat:account.native-handshake
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -791,7 +791,7 @@ async fn send_raw_http_request(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_phase_2_esi1_sso_oauth2_pkce_http_server_and_macho_sso_login() {
     // parity: plan:ESI-1, feat:account.sso-login, feat:esi.core.sso-tokens
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
 
     let http_listener = TcpListener::bind("127.0.0.1:0")

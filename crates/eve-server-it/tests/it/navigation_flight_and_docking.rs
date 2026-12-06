@@ -382,7 +382,7 @@ async fn test_navigation_structure_docking_and_tethering() {
 
 #[tokio::test]
 async fn test_navigation_warp_dock_emits_stop_warp_destiny_before_session_change_gh1051() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let kw = HashMap::new();
@@ -3726,7 +3726,7 @@ async fn test_navigation_waypoints_warp_vector_and_wormhole_statics() {
     .await
     .expect("SaveCharacterSetting waypoints");
 
-    let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&ctx.sde), Arc::clone(&ctx.db)));
+    let ctx2 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&ctx.sde), Arc::clone(&ctx.db)).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let mut sess2 = setup_pilot(&ctx2, 10_102, char_id, JITA_SYS, Some(JITA_STATION)).await;
     let settings2 = rpc(&ctx2, &mut sess2, "charMgr", "GetCharacterSettings", &[]).await.unwrap();
     assert_eq!(settings2.dict_get("waypoints"), Some(&PyRep::List(vec![PyRep::Integer(dest_sys as i64), PyRep::Integer(JITA_STATION)])));
@@ -4113,7 +4113,7 @@ async fn test_stargate_jump_observer_receives_on_client_controller_event_arrival
     eve_testkit::attest(&["destiny:OnClientControllerEvent"]);
     use eve_testkit::client_harness::ClientWireFrameKind;
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
 

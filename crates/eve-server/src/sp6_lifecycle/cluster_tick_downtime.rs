@@ -374,7 +374,7 @@ pub fn disconnect_safe_logoff_sessions(ctx: &crate::router::ServerContext, char_
 /// `OnSafeLogoffActivated`), flushes any notifications staged inside an enclosing `dispatch_rpc`
 /// scope (e.g. `timeControl.AdvanceClock`), and then delivers `"SafeLogoffCharsel"` on the live
 /// closer channel.
-pub(super) fn finalize_safe_logoff_sessions_with_hook<F>(
+pub fn finalize_safe_logoff_sessions_with_hook<F>(
     ctx: &crate::router::ServerContext,
     char_id: i64,
     before_charsel_signal: F,
@@ -456,9 +456,10 @@ fn finalize_safe_logoff_sessions_inner<F>(
         ctx.disconnect_session(sid, "SafeLogoff", "Safe logoff completed");
         ctx.release_session_bindings(sid);
     }
-    // Route social/watchlist/XMPP logoff cleanup through the pre-wired runtime teardown hooks
-    // (`DEFAULT_TEARDOWN_HOOKS`) so `sp6_lifecycle` avoids upward `world-sim -> social` edges (#1682).
-    let hooks = crate::default_teardown_hooks();
+    // Route social/watchlist/XMPP logoff cleanup through the context's installed teardown hooks
+    // (`ctx.teardown_hooks()`) so `sp6_lifecycle` invokes `eve-server-social` bundle hooks without
+    // upward `world-sim -> social` edges (#1682).
+    let hooks = ctx.teardown_hooks();
     (hooks.notify_watchlist_presence)(ctx, char_id, false);
     (hooks.fleet_social_on_character_logout)(ctx, char_id);
     (hooks.fleet_social_handle_character_disconnect)(ctx, char_id);

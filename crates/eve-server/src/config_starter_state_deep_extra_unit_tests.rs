@@ -88,9 +88,6 @@ fn config_load_default_or_env_and_cwd_toml_paths() {
     let _ = std::fs::remove_file(&tmp_toml);
 }
 
-// `starter_characters_plex_grants_feature_flag_fallback_and_error_paths` lives in
-// `crate::starter_characters_deep_extra_unit_tests::config_starter_plex_grant_tests`.
-
 #[tokio::test]
 async fn router_session_guards_and_context_state_clocks_and_skill_queues() {
     let base = 1_800_000_000_u64;
@@ -156,7 +153,7 @@ async fn router_session_guards_and_context_state_clocks_and_skill_queues() {
             dynamic_attributes: HashMap::new(), source_mutaplasmid_id: None,
             insured_payout_isk: 0.0, is_blueprint_copy: false, blueprint_runs_remaining: None,
         });
-        snap.sp6_lifecycle.space_object_meta.entry(920_001).or_default().created_unix.get_or_insert(1);
+        crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(snap, 920_001, 1, false);
 
         snap.items.insert(920_002, InventoryItemRecord {
             item_id: 920_002, type_id: 1230, owner_id: 0, location_id: sys_id as i64,

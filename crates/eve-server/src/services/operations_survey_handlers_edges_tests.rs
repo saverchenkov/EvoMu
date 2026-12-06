@@ -139,8 +139,8 @@ fn survey_dmy_catalog_eligibility_and_slash_parsing_edges() {
 
     // 6. survey slash routing & execution: non-matching via registry, invalid subcommand, bad schedule, complete without active
     assert_eq!(
-        crate::router::slash_registry::lookup_slash_entry("/help").map(|e| e.name),
-        Some("help")
+        crate::router::slash_registry::lookup_slash_entry("/survey").map(|e| e.name),
+        Some("survey")
     );
     assert_eq!(
         execute_survey_slash(&ctx, char_id, "/survey invalid", "invalid")

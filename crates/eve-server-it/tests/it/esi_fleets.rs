@@ -113,7 +113,7 @@ async fn test_esi_fleets_settings_members_invite_move_and_kick_roundtrip() {
         "feat:esi.fleets.member-move-kick",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
 
@@ -498,7 +498,7 @@ async fn test_esi_fleets_wings_and_squads_hierarchy_lifecycle() {
         "feat:esi.fleets.wings-squads",
     ]);
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
 

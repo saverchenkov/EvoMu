@@ -154,7 +154,7 @@ fn raw_msg(fields: &[(u32, RawField)], num: u32) -> Option<Vec<(u32, RawField)>>
 
 #[tokio::test]
 async fn test_payment_purchase_and_store_catalog() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = crate::common::gateway_session(&ctx, 1, 90_000_001, Some(1_000_009), true);
 
     // 1. Unseeded store catalog returns empty lists (no hardcoded default fixture)
@@ -452,7 +452,7 @@ async fn test_payment_purchase_and_store_catalog() {
 
 #[tokio::test]
 async fn test_achievements_sde_and_career_goals() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = crate::common::gateway_session(&ctx, 1, 90_000_001, Some(1_000_009), true);
     let mut unauth = SessionState::new(2);
 
@@ -516,7 +516,7 @@ async fn test_achievements_sde_and_career_goals() {
 
 #[tokio::test]
 async fn test_q5_q6_social_economy_and_ai_assistant_fail_closed() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = crate::common::gateway_session(&ctx, 1, 90_000_001, Some(1_000_009), true);
 
     // 1. AI assistant returns SDE-backed / fallback QueryResponse
@@ -566,7 +566,7 @@ async fn test_q5_q6_social_economy_and_ai_assistant_fail_closed() {
 
 #[tokio::test]
 async fn test_q7_q8_sovereignty_planet_resources_and_mercenary_den() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = crate::common::gateway_session(&ctx, 1, 90_000_001, Some(1_000_009), true);
     let mut unauth = SessionState::new(2);
 
@@ -627,7 +627,7 @@ async fn test_q7_q8_sovereignty_planet_resources_and_mercenary_den() {
 
 #[tokio::test]
 async fn test_cosmetics_market_and_skinr_sequencing() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = crate::common::gateway_session(&ctx, 1, 90_000_001, Some(1_000_009), true);
 
     // 1. Broker fees, tax rate, and buyer fees definition

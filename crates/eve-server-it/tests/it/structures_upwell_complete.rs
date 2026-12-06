@@ -124,7 +124,7 @@ async fn test_manual_asset_safety_personal_and_corp_with_delay_and_fee() {
     // parity: feat:structures.asset-safety-manual
     eve_testkit::attest(&["feat:structures.asset-safety-manual"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = login_with_corp(&ctx, 3001, char_id).await;
@@ -231,7 +231,7 @@ async fn test_structure_description_deliveries_cargo_dropoff_guests_and_hangar_v
         "feat:structures.hangar-view",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let other_id = 90_000_002;
@@ -324,7 +324,7 @@ async fn test_structure_unanchor_rename_control_and_schedule_regressions() {
     // parity: feat:structures.rename, feat:structures.vulnerability-schedule, feat:structures.structure-control
     eve_testkit::attest(&["feat:structures.rename", "feat:structures.vulnerability-schedule", "feat:structures.structure-control"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let mut sess = login_with_corp(&ctx, 3004, char_id).await;
@@ -370,7 +370,7 @@ async fn test_structure_unanchor_rename_control_and_schedule_regressions() {
 
 #[tokio::test]
 async fn test_r3_track2_structures_compression_special_sites_regressions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let other_id = 90_000_002;
@@ -502,7 +502,7 @@ async fn test_r3_track2_structures_compression_special_sites_regressions() {
 
 #[tokio::test]
 async fn test_lowsec_structure_hack_failure_does_not_explode_or_wipe() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001;
     let rancer_sys_id = 30_002_718; // Low-sec (< 0.45 sec)
@@ -814,7 +814,7 @@ async fn structure_control_take_and_release_wire_tcp_client_harness() {
         }
     }
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::ensure_quasar_tap_hook_installed(&ctx);
     crate::common::pin_clock(&ctx);
 

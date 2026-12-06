@@ -63,10 +63,26 @@ fn production_prefix(src: &str) -> &str {
     src
 }
 
+fn read_server_or_social_src(rel: &str) -> String {
+    let server_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let primary = server_root.join(rel);
+    if primary.exists() {
+        return fs::read_to_string(&primary).expect(rel);
+    }
+    let social = server_root
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates dir")
+        .join("eve-server-social")
+        .join("src")
+        .join(rel);
+    fs::read_to_string(&social).unwrap_or_else(|e| panic!("read {rel} from server or social: {e}"))
+}
+
 #[test]
 fn slash_registry_bijection_no_duplicates_and_handler_binding_ratchet() {
     let all = all_remote_slash_commands();
-    assert_eq!(all.len(), 72, "expected exact 72 advertised slash commands");
+    assert_eq!(all.len(), 27, "expected exact 27 built-in eve-server advertised slash commands");
     assert!(
         all.windows(2).all(|w| w[0] < w[1]),
         "advertised slash command list must remain sorted and strictly unique"
@@ -81,93 +97,48 @@ fn slash_registry_bijection_no_duplicates_and_handler_binding_ratchet() {
     for bound in [
         "achievements",
         "advancetime",
-        "autotidi",
-        "backintime",
-        "ban",
         "campaign",
         "chatban",
         "chatunban",
         "cleartimers",
         "completeindustry",
         "completeskills",
-        "contact",
-        "createccpevent",
-        "createitem",
-        "deadwarp",
-        "despawn",
-        "downtime",
-        "energy",
         "fastcheckout",
         "fastforward",
         "ff",
         "finishjobs",
         "finishskills",
         "finishstructure",
-        "fit",
         "fwcapture",
-        "getattr",
-        "giveisk",
-        "giveitem",
-        "giveskill",
-        "heal",
-        "help",
         "industrytimer",
-        "kick",
-        "kill",
-        "load",
-        "location",
-        "moveme",
-        "online",
         "operation",
         "pd",
-        "reinforce",
-        "role",
-        "season",
-        "secstatus",
-        "session",
-        "setattr",
         "setomega",
-        "setskill",
         "setunderage",
         "shutdown",
-        "soak",
-        "spawn",
         "spawnanomaly",
-        "spawnnpc",
-        "spawnwreck",
-        "standing",
         "structure",
         "structuretimer",
         "survey",
-        "suspend",
-        "sysjunkclear",
-        "teleport",
-        "tidi",
-        "tr",
         "trainskills",
-        "translocate",
-        "unban",
-        "unspawn",
-        "unsuspend",
         "upwelltimer",
-        "whoami",
     ] {
         assert!(
             lookup_slash_entry(bound).is_some(),
-            "Migrated command '/{bound}' must be registered in SLASH_COMMAND_REGISTRY"
+            "Built-in command '/{bound}' must be registered in SLASH_COMMAND_REGISTRY"
         );
     }
     assert!(matches!(
-        lookup_slash_entry("backintime").map(|e| e.handler),
+        lookup_slash_entry("pd").map(|e| e.handler),
         Some(SlashHandler::Sync(_))
     ));
-    for async_b4 in ["deadwarp", "soak", "sysjunkclear"] {
+    for async_core in ["advancetime", "fastforward", "ff"] {
         assert!(
             matches!(
-                lookup_slash_entry(async_b4).map(|e| e.handler),
+                lookup_slash_entry(async_core).map(|e| e.handler),
                 Some(SlashHandler::Async(_))
             ),
-            "Batch-4 command '/{async_b4}' must bind SlashHandler::Async"
+            "Built-in async command '/{async_core}' must bind SlashHandler::Async"
         );
     }
 
@@ -228,11 +199,6 @@ fn slash_registry_bijection_no_duplicates_and_handler_binding_ratchet() {
 #[test]
 fn slash_registry_role_enforcement_and_help_parity() {
     let qa_gm = service_roles::ROLE_QA | service_roles::ROLE_GM_MASK;
-    let spawn_gm = service_roles::ROLE_SPAWN | service_roles::ROLE_GM_MASK;
-    let high_gm = service_roles::ROLE_GMH
-        | service_roles::ROLE_GMS
-        | service_roles::ROLE_ADMIN
-        | service_roles::ROLE_ROLEADMIN;
     let structure_gm = service_roles::ROLE_ADMIN | service_roles::ROLE_GMH | service_roles::ROLE_GML;
 
     assert_eq!(
@@ -242,30 +208,12 @@ fn slash_registry_role_enforcement_and_help_parity() {
             | service_roles::ROLE_ROLEADMIN
             | service_roles::ROLE_GM_MASK
     );
-    assert_eq!(required_slash_role("/whoami"), qa_gm);
-    assert_eq!(required_slash_role("/WHOAMI"), service_roles::ROLE_GM_MASK);
-    assert_eq!(required_slash_role("whoami"), service_roles::ROLE_GM_MASK);
     assert_eq!(required_slash_role(""), service_roles::ROLE_GM_MASK);
-    assert_eq!(required_slash_role("/online"), qa_gm);
-    assert_eq!(
-        slash_command_usage("/online"),
-        Some("/online [moduleID|all] - Online fitted modules")
-    );
-    assert_eq!(required_slash_role("/location"), qa_gm);
-    assert_eq!(required_slash_role("/getattr me 37"), qa_gm);
     assert_eq!(required_slash_role("/survey status"), qa_gm);
-    assert_eq!(required_slash_role("/moveme 30000142"), qa_gm);
-    assert_eq!(required_slash_role("/translocate 30000142"), qa_gm);
-    assert_eq!(required_slash_role("/spawn 587 1"), spawn_gm);
-    assert_eq!(required_slash_role("/unspawn 123"), spawn_gm);
-    assert_eq!(required_slash_role("/despawn 123"), spawn_gm);
-    assert_eq!(required_slash_role("/spawnnpc 1001"), spawn_gm);
-    assert_eq!(required_slash_role("/role 1 GMH"), high_gm);
-    assert_eq!(required_slash_role("/createccpevent 1 2 3 hi"), high_gm);
     assert_eq!(required_slash_role("/structure state 1001 110"), structure_gm);
-    assert_eq!(required_slash_role("/giveisk 100"), service_roles::ROLE_GM_MASK);
-
-    assert_eq!(required_slash_role("/spawn 587"), spawn_gm);
+    assert_eq!(required_slash_role("/achievements reset"), service_roles::ROLE_GM_MASK);
+    assert_eq!(required_slash_role("/advancetime 60"), service_roles::ROLE_GM_MASK);
+    assert_eq!(required_slash_role("/pd config 100 200 100 10 5"), service_roles::ROLE_GM_MASK);
 
     assert_eq!(
         format_remote_command_list_reason(service_roles::ROLE_PLAYER),
@@ -273,17 +221,17 @@ fn slash_registry_role_enforcement_and_help_parity() {
     );
     let gm_reason = format_remote_command_list_reason(service_roles::ROLE_GM_MASK);
     assert!(gm_reason.starts_with("Commands: ['"));
-    assert!(gm_reason.contains("'giveisk'"));
-    assert!(gm_reason.contains("'heal'"));
-    assert!(!gm_reason.contains("'/giveisk'"));
+    assert!(gm_reason.contains("'achievements'"));
+    assert!(gm_reason.contains("'structure'"));
+    assert!(!gm_reason.contains("'/achievements'"));
 
     let help_all = format_slash_help(service_roles::ROLE_GM_MASK, None);
-    assert!(help_all.starts_with("Available slash commands (72): "));
+    assert!(help_all.starts_with("Available slash commands (27): "));
     assert!(!help_all.contains('\n'));
-    assert!(format_slash_help(service_roles::ROLE_GM_MASK, Some("/load")).contains("/load"));
-    assert!(format_slash_help(service_roles::ROLE_GM_MASK, Some("tidi"))
+    assert!(format_slash_help(service_roles::ROLE_GM_MASK, Some("/pd")).contains("/pd"));
+    assert!(format_slash_help(service_roles::ROLE_GM_MASK, Some("achievements"))
         .contains("no detailed usage entry"));
-    assert!(format_slash_help(service_roles::ROLE_GML, Some("role"))
+    assert!(format_slash_help(service_roles::ROLE_GMS, Some("structure"))
         .contains("requires a higher role"));
     assert!(format_slash_help(service_roles::ROLE_GM_MASK, Some("nonexistent_cmd"))
         .contains("Unknown slash command '/nonexistent_cmd'"));
@@ -349,22 +297,6 @@ fn slash_invocation_parser_and_central_dispatcher_routing() {
         assert_eq!(unk.code, "UnknownSlashCommand"); // rpc-lint: allow MachoNet error code assertion
     }
 
-    // Bound sync rows execute cleanly (including case-insensitive `cmd_icase!` heads and
-    // Batch-4 `/backintime`); async Batch-4 rows yield RequiresAsync on the sync fast-path.
-    let SlashDispatchOutcome::Handled(Ok(who_rep)) =
-        dispatch_slash_command(&ctx, &sess, "slash", &[PyRep::String("/whoami".into())])
-    else {
-        panic!("expected Handled Ok for /whoami");
-    };
-    assert!(who_rep.as_str().is_some_and(|s| s.contains("charID=")));
-
-    let SlashDispatchOutcome::Handled(Ok(back_rep)) =
-        dispatch_slash_command(&ctx, &sess, "slash", &[PyRep::String("/backintime".into())])
-    else {
-        panic!("expected Handled Ok for sync /backintime");
-    };
-    assert_eq!(back_rep.dict_get("queueLength"), Some(&PyRep::Integer(0)));
-
     let SlashDispatchOutcome::Handled(Err(struct_err)) = dispatch_slash_command(
         &ctx,
         &sess,
@@ -375,7 +307,7 @@ fn slash_invocation_parser_and_central_dispatcher_routing() {
     };
     assert_eq!(struct_err.code, "InvalidSlashArgument"); // rpc-lint: allow MachoNet error code assertion
 
-    for async_cmd in ["/soak logi status", "/deadwarp status", "/sysjunkclear"] {
+    for async_cmd in ["/advancetime 60", "/fastforward 60", "/ff 60"] {
         assert!(
             matches!(
                 dispatch_slash_command(
@@ -546,17 +478,15 @@ fn shrink_only_legacy_slash_prefix_parsing_outside_registry() {
 }
 
 #[test]
-fn slash_case_insensitive_role_policy_and_createccpevent_parity() {
+fn slash_case_insensitive_role_policy_and_structure_gm_parity() {
     assert_eq!(required_slash_role("/structure state 1001 110"), ROLE_STRUCTURE_GM);
     assert_eq!(required_slash_role("/STRUCTURE state 1001 110"), ROLE_STRUCTURE_GM);
     assert_eq!(required_slash_role("/Structure state 1001 110"), ROLE_STRUCTURE_GM);
     assert_ne!(ROLE_STRUCTURE_GM, service_roles::ROLE_GM_MASK);
-    assert_eq!(required_slash_role("/WHOAMI"), service_roles::ROLE_GM_MASK);
-    assert_eq!(required_slash_role("/createccpevent 1 test"), ROLE_HIGH_GM);
     assert_eq!(
         service_roles::ROLE_GML & ROLE_HIGH_GM,
         0,
-        "ROLE_GML must not satisfy /createccpevent ROLE_HIGH_GM gate"
+        "ROLE_GML must not satisfy ROLE_HIGH_GM gate"
     );
     assert_eq!(
         service_roles::ROLE_GMS & ROLE_STRUCTURE_GM,
@@ -580,273 +510,6 @@ async fn exec_slash_async(
 }
 
 #[tokio::test]
-async fn slash_registry_async_and_account_admin_dispatch_parity() {
-    let ctx = test_ctx();
-    let demo_uid = ctx
-        .db
-        .with_snapshot(|s| s.accounts.values().next().map(|a| a.user_id))
-        .expect("seeded account");
-    let cid = 90_000_001_i64;
-    let mut sess = auth_session(demo_uid, cid, 98_000_001, 30_000_142);
-
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.accounts.insert(
-            "slash_reg_target".into(),
-            eve_db::AccountRecord {
-                user_id: 77_701,
-                username: "slash_reg_target".into(),
-                password_token: String::new(),
-                role: eve_db::service_roles::ROLE_PLAYER_DEFAULT,
-                banned_until_unix: None,
-                ban_reason: None,
-            },
-        );
-    });
-
-    // 1. /help and /help <topic>
-    sess.role = service_roles::ROLE_GML;
-    let help_all = exec_slash_async(&ctx, &mut sess, "slash", "/help")
-        .await
-        .expect("/help succeeds");
-    assert!(help_all
-        .as_str()
-        .is_some_and(|s| s.contains("/giveisk") && s.contains("/heal")));
-    let help_role_denied = exec_slash_async(&ctx, &mut sess, "slash", "/help role")
-        .await
-        .expect("/help role succeeds");
-    assert!(help_role_denied
-        .as_str()
-        .is_some_and(|s| s.contains("/role: requires a higher role")));
-
-    // 2. /giveisk sync + async dispatch and bare usage parity
-    let giveisk_usage = exec_slash_async(&ctx, &mut sess, "slash", "/giveisk")
-        .await
-        .expect_err("bare /giveisk must return usage error");
-    assert_eq!(giveisk_usage.code, "InvalidSlashArgument"); // rpc-lint: allow MachoNet error code assertion
-    let SlashDispatchOutcome::Handled(Ok(sync_isk)) = dispatch_slash_command(
-        &ctx,
-        &sess,
-        "slash",
-        &[PyRep::String("/giveisk 250".into())],
-    ) else {
-        panic!("expected sync dispatch_slash_command Ok for /giveisk");
-    };
-    assert!(sync_isk.dict_get("newBalanceISK").is_some());
-
-    // 3. Account admin commands (/ban, /unban, /suspend, /unsuspend, /role, /kick)
-    sess.role = service_roles::ROLE_GMH
-        | service_roles::ROLE_GMS
-        | service_roles::ROLE_ADMIN
-        | service_roles::ROLE_ROLEADMIN
-        | service_roles::ROLE_SPAWN;
-
-    // Sync fast-path leaves SyncMut (/role) and Async (/tr, /spawnnpc, /heal) to async dispatcher.
-    assert!(matches!(
-        dispatch_slash_command(
-            &ctx,
-            &sess,
-            "slash",
-            &[PyRep::String("/role slash_reg_target GML".into())],
-        ),
-        SlashDispatchOutcome::RequiresAsync
-    ));
-    assert!(matches!(
-        dispatch_slash_command(
-            &ctx,
-            &sess,
-            "slash",
-            &[PyRep::String("/heal".into())],
-        ),
-        SlashDispatchOutcome::RequiresAsync
-    ));
-
-    // Bare commands that require trailing whitespace in legacy auth_cache still return UnknownSlashCommand.
-    for bare in [
-        "/ban",
-        "/unban",
-        "/suspend",
-        "/unsuspend",
-        "/role",
-        "/kick",
-        "/giveitem",
-        "/createitem",
-        "/spawnnpc",
-        "/createccpevent",
-    ] {
-        let err = exec_slash_async(&ctx, &mut sess, "slash", bare)
-            .await
-            .expect_err("bare command without args must preserve UnknownSlashCommand");
-        assert_eq!(err.code, "UnknownSlashCommand", "cmd={bare}: {err:?}"); // rpc-lint: allow MachoNet error code assertion
-    }
-
-    let ban_rep = exec_slash_async(&ctx, &mut sess, "slash", "/ban slash_reg_target 600 test")
-        .await
-        .expect("/ban ok");
-    assert_eq!(ban_rep.dict_get("userID"), Some(&PyRep::Integer(77_701)));
-    let unban_rep = exec_slash_async(&ctx, &mut sess, "slash", "/unban slash_reg_target")
-        .await
-        .expect("/unban ok");
-    assert_eq!(unban_rep.dict_get("unbanned"), Some(&PyRep::Bool(true)));
-    let susp_rep = exec_slash_async(&ctx, &mut sess, "slash", "/suspend slash_reg_target 300 wait")
-        .await
-        .expect("/suspend ok");
-    assert_eq!(susp_rep.dict_get("userID"), Some(&PyRep::Integer(77_701)));
-    let unsusp_rep = exec_slash_async(&ctx, &mut sess, "slash", "/unsuspend slash_reg_target")
-        .await
-        .expect("/unsuspend ok");
-    assert_eq!(unsusp_rep.dict_get("unsuspended"), Some(&PyRep::Bool(true)));
-
-    // /role updates target and mutates current session.role when targeting caller's own account.
-    let role_rep = exec_slash_async(&ctx, &mut sess, "slash", "/role slash_reg_target GML")
-        .await
-        .expect("/role target ok");
-    assert_eq!(
-        role_rep.dict_get("role"),
-        Some(&PyRep::Integer(
-            (eve_db::service_roles::ROLE_PLAYER_DEFAULT | eve_db::service_roles::ROLE_GML) as i64
-        ))
-    );
-    let kick_rep = exec_slash_async(&ctx, &mut sess, "slash", "/kick slash_reg_target bye")
-        .await
-        .expect("/kick ok");
-    assert_eq!(kick_rep.dict_get("userID"), Some(&PyRep::Integer(77_701)));
-
-    let saved_role = sess.role;
-    let self_role_rep = exec_slash_async(
-        &ctx,
-        &mut sess,
-        "slash",
-        &format!("/role {demo_uid} GMH"),
-    )
-    .await
-    .expect("/role self ok");
-    assert_eq!(
-        self_role_rep.dict_get("role"),
-        Some(&PyRep::Integer(
-            (eve_db::service_roles::ROLE_PLAYER_DEFAULT | eve_db::service_roles::ROLE_GMH) as i64
-        ))
-    );
-    assert_eq!(
-        sess.role,
-        eve_db::service_roles::ROLE_PLAYER_DEFAULT | eve_db::service_roles::ROLE_GMH
-    );
-    sess.role = saved_role;
-    ctx.db
-        .set_account_role(&demo_uid.to_string(), saved_role)
-        .expect("restore demo account role");
-
-    // 4. /giveitem, /createitem alias, /setskill, /giveskill alias
-    let item_rep = exec_slash_async(&ctx, &mut sess, "slash", "/giveitem 34 25")
-        .await
-        .expect("/giveitem ok");
-    let item_id = item_rep.dict_get("itemID").and_then(PyRep::as_i64).expect("itemID");
-    let ship_rep = exec_slash_async(&ctx, &mut sess, "slash", "/createitem 587 1")
-        .await
-        .expect("/createitem alias ok");
-    let ship_item_id = ship_rep.dict_get("itemID").and_then(PyRep::as_i64).expect("ship itemID");
-    ctx.db.with_snapshot(|snap| {
-        assert_eq!(snap.items.get(&item_id).map(|i| i.quantity), Some(25));
-        assert_eq!(snap.items.get(&ship_item_id).map(|i| i.singleton), Some(true));
-    });
-
-    let bare_skill_err = exec_slash_async(&ctx, &mut sess, "slash", "/setskill")
-        .await
-        .expect_err("bare /setskill returns usage error");
-    assert_eq!(bare_skill_err.code, "InvalidSlashArgument"); // rpc-lint: allow MachoNet error code assertion
-    let set_skill_rep = exec_slash_async(&ctx, &mut sess, "slash", "/setskill 3300 4")
-        .await
-        .expect("/setskill ok");
-    assert_eq!(set_skill_rep.dict_get("level"), Some(&PyRep::Integer(4)));
-    let give_skill_rep = exec_slash_async(&ctx, &mut sess, "slash", "/giveskill 3300 0")
-        .await
-        .expect("/giveskill alias ok");
-    assert_eq!(give_skill_rep.dict_get("level"), Some(&PyRep::Integer(0)));
-
-    // 5. Async space/gameplay commands: /spawnnpc, /tr, /teleport, /moveme, /translocate, /heal
-    let npc_rep = exec_slash_async(&ctx, &mut sess, "slash", "/spawnnpc 587")
-        .await
-        .expect("/spawnnpc ok");
-    assert!(npc_rep.dict_get("npcID").and_then(PyRep::as_i64).unwrap_or(0) > 0);
-
-    let bare_tr_err = exec_slash_async(&ctx, &mut sess, "slash", "/tr")
-        .await
-        .expect_err("bare /tr returns usage error");
-    assert_eq!(bare_tr_err.code, "InvalidSlashArgument"); // rpc-lint: allow MachoNet error code assertion
-
-    let tr_rep = exec_slash_async(&ctx, &mut sess, "slash", "/tr me 30000144")
-        .await
-        .expect("/tr me 30000144 ok");
-    assert_eq!(tr_rep.dict_get("solarSystemID"), Some(&PyRep::Integer(30_000_144)));
-    assert_eq!(sess.solar_system_id, Some(30_000_144));
-
-    let tp_rep = exec_slash_async(&ctx, &mut sess, "slash", "/teleport 30000142")
-        .await
-        .expect("/teleport 30000142 ok");
-    assert_eq!(tp_rep.dict_get("solarSystemID"), Some(&PyRep::Integer(30_000_142)));
-
-    // QA service parity: ROLE_QA can use /moveme and /translocate on publicQaToolsServer, not /tr.
-    let mut qa_sess = auth_session(demo_uid, cid, 98_000_001, 30_000_142);
-    qa_sess.role = service_roles::ROLE_QA;
-    let qa_tr_err = exec_slash_async(&ctx, &mut qa_sess, "publicQaToolsServer", "/tr me 30000144")
-        .await
-        .expect_err("ROLE_QA must be denied /tr");
-    assert_eq!(qa_tr_err.code, "InsufficientRole"); // rpc-lint: allow MachoNet error code assertion
-
-    let qa_move_rep =
-        exec_slash_async(&ctx, &mut qa_sess, "publicQaToolsServer", "/moveme 30000144")
-            .await
-            .expect("ROLE_QA /moveme ok on publicQaToolsServer");
-    assert_eq!(
-        qa_move_rep.dict_get("solarSystemID"),
-        Some(&PyRep::Integer(30_000_144))
-    );
-    let qa_trans_rep = exec_slash_async(
-        &ctx,
-        &mut qa_sess,
-        "publicQaToolsServer",
-        "/translocate 30000142",
-    )
-    .await
-    .expect("ROLE_QA /translocate ok on publicQaToolsServer");
-    assert_eq!(
-        qa_trans_rep.dict_get("solarSystemID"),
-        Some(&PyRep::Integer(30_000_142))
-    );
-
-    let heal_rep = exec_slash_async(&ctx, &mut sess, "publicQaToolsServer", "/heal")
-        .await
-        .expect("/heal ok on publicQaToolsServer");
-    assert_eq!(heal_rep.dict_get("healed"), Some(&PyRep::Bool(true)));
-
-    // 6. /createccpevent ROLE_GML vs ROLE_GMS vs ROLE_GMH parity
-    let future_ft = ((ctx.now_unix() as i64) + 11_644_473_600 + 3_600) * 10_000_000;
-    let ccp_cmd = format!("/createccpevent {future_ft} 60 1 Registry Event | Body");
-
-    let mut gml_sess = sess.clone();
-    gml_sess.role = service_roles::ROLE_GML;
-    let gml_err = exec_slash_async(&ctx, &mut gml_sess, "slash", &ccp_cmd)
-        .await
-        .expect_err("ROLE_GML must fail /createccpevent");
-    assert_eq!(gml_err.code, "InsufficientRole"); // rpc-lint: allow MachoNet error code assertion
-
-    let mut gms_sess = sess.clone();
-    gms_sess.role = service_roles::ROLE_GMS;
-    let gms_bare_err = exec_slash_async(&ctx, &mut gms_sess, "slash", "/createccpevent")
-        .await
-        .expect_err("bare /createccpevent with ROLE_GMS returns UnknownSlashCommand");
-    assert_eq!(gms_bare_err.code, "UnknownSlashCommand"); // rpc-lint: allow MachoNet error code assertion
-    let gms_args_err = exec_slash_async(&ctx, &mut gms_sess, "slash", &ccp_cmd)
-        .await
-        .expect_err("ROLE_GMS /createccpevent with args requires ROLE_GMH");
-    assert_eq!(gms_args_err.code, "InsufficientRole"); // rpc-lint: allow MachoNet error code assertion
-
-    let ccp_rep = exec_slash_async(&ctx, &mut sess, "slash", &ccp_cmd)
-        .await
-        .expect("ROLE_GMH /createccpevent ok");
-    assert!(ccp_rep.dict_get("eventID").and_then(PyRep::as_i64).unwrap_or(0) > 0);
-}
-
-#[tokio::test]
 async fn slash_registry_batch3_gm_tools_and_notify_emitters_parity() {
     let ctx = test_ctx();
     let demo_uid = ctx
@@ -867,43 +530,54 @@ async fn slash_registry_batch3_gm_tools_and_notify_emitters_parity() {
         | service_roles::ROLE_QA
         | service_roles::ROLE_ADMIN;
 
-    // 1. Derived role matches legacy auth_cache policy + case/whitespace gates.
+    // 1. Derived role matches legacy auth_cache policy + case/whitespace gates for eve-server commands.
     for cmd in [
-        "/achievements reset", "/advancetime 60", "/autotidi 50", "/campaign enroll 1",
-        "/chatban 90000001 60", "/chatunban 90000001", "/cleartimers", "/completeindustry",
-        "/completeskills", "/contact 90000002 5.0", "/despawn 1", "/downtime", "/energy 100",
-        "/fastcheckout 1", "/FastCheckout 1", "/fastforward 60", "/ff 60", "/finishjobs",
-        "/finishskills", "/finishstructure", "/fit me 2048", "/fwcapture 30000142 100",
-        "/getattr me 37", "/industrytimer", "/kill me", "/load me 2048 1", "/location",
-        "/online", "/reinforce", "/season reset_goals", "/secstatus 2.0", "/session",
-        "/setattr me 37 500.0", "/shutdown cancel", "/spawn 606 1", "/spawnanomaly",
-        "/spawnwreck 606 1", "/standing 90000002 5.0", "/structure state 1001 110",
-        "/STRUCTURE state 1001 110", "/structuretimer", "/tidi status", "/trainskills",
-        "/unspawn 1", "/upwelltimer", "/whoami", "/WHOAMI",
+        "/achievements reset",
+        "/advancetime 60",
+        "/campaign enroll 1",
+        "/chatban 90000001 60",
+        "/chatunban 90000001",
+        "/cleartimers",
+        "/completeindustry",
+        "/completeskills",
+        "/fastcheckout 1",
+        "/FastCheckout 1",
+        "/fastforward 60",
+        "/ff 60",
+        "/finishjobs",
+        "/finishskills",
+        "/finishstructure",
+        "/fwcapture 30000142 100",
+        "/industrytimer",
+        "/shutdown cancel",
+        "/spawnanomaly",
+        "/structure state 1001 110",
+        "/STRUCTURE state 1001 110",
+        "/structuretimer",
+        "/trainskills",
+        "/upwelltimer",
     ] {
         assert_ne!(required_slash_role(cmd), 0, "expected non-zero role for '{cmd}'");
     }
-    for bad in [
-        "/WHOAMI", "/FIT me 2048", "/LOAD me 2048 1", "/spawn", "/unspawn", "/despawn",
-        "/setattr", "/getattr", "/fit", "/kill", "/contact", "/standing", "/energy",
-        "/secstatus", "/achievements", "/campaign", "/shutdown",
-    ] {
+    for bad in ["/achievements", "/campaign", "/shutdown"] {
         let err = exec_slash_async(&ctx, &mut sess, "slash", bad)
             .await
             .expect_err("must return UnknownSlashCommand");
         assert_eq!(err.code, "UnknownSlashCommand", "{bad}"); // rpc-lint: allow MachoNet error code assertion
     }
 
-    // 2. Narrower role gates: ROLE_QA, ROLE_SPAWN, ROLE_STRUCTURE_GM.
+    // 2. Narrower role gates: ROLE_QA and ROLE_STRUCTURE_GM.
     let mut qa_sess = auth_session(demo_uid, cid, 98_000_001, 30_000_142);
     qa_sess.role = service_roles::ROLE_QA;
-    for ok_cmd in ["/whoami", "/online", "/location"] {
-        assert!(exec_slash_async(&ctx, &mut qa_sess, "publicQaToolsServer", ok_cmd).await.is_ok());
-    }
-    let qa_spawn_err = exec_slash_async(&ctx, &mut qa_sess, "publicQaToolsServer", "/spawn 606 1")
+    assert!(
+        exec_slash_async(&ctx, &mut qa_sess, "publicQaToolsServer", "/survey schedule 99001 300")
+            .await
+            .is_ok()
+    );
+    let qa_ff_err = exec_slash_async(&ctx, &mut qa_sess, "publicQaToolsServer", "/ff 10")
         .await
-        .expect_err("ROLE_QA must be denied /spawn");
-    assert_eq!(qa_spawn_err.code, "InsufficientRole"); // rpc-lint: allow MachoNet error code assertion
+        .expect_err("ROLE_QA must be denied /ff");
+    assert_eq!(qa_ff_err.code, "InsufficientRole"); // rpc-lint: allow MachoNet error code assertion
 
     let mut gms_sess = auth_session(demo_uid, cid, 98_000_001, 30_000_142);
     gms_sess.role = service_roles::ROLE_GMS;
@@ -912,7 +586,7 @@ async fn slash_registry_batch3_gm_tools_and_notify_emitters_parity() {
         .expect_err("ROLE_GMS must be denied /STRUCTURE");
     assert_eq!(struct_role_err.code, "InsufficientRole"); // rpc-lint: allow MachoNet error code assertion
 
-    // 3. End-to-end registry execution for Batch 3 character_gm_tools & notify_emitters handlers.
+    // 3. End-to-end registry execution for eve-server non-social slash handlers.
     let campaign_id = ctx
         .sde
         .load_cfsd_nested("res:/staticdata/seasonalcampaignsloginrewards.fsdbinary")
@@ -921,302 +595,30 @@ async fn slash_registry_batch3_gm_tools_and_notify_emitters_parity() {
         .unwrap_or(1);
     let enroll_cmd = format!("/Campaign Enroll {campaign_id}");
     for ok_cmd in [
-        "/setattr me 37 450.5", "/getattr me 37", "/fit me 2048", "/load me 2048 1",
-        "/contact 90000002 6.0", "/standing 90000002 4.0", "/downtime", "/tidi status",
-        "/reinforce", "/autotidi off", "/energy 500", "/secstatus 3.5", "/season reset_goals",
-        "/session", "/Achievements Reset", "/ChatBan 90000002 60", "/ChatUnban 90000002",
-        enroll_cmd.as_str(), "/Shutdown Cancel", "/FastCheckout 1", "/SpawnAnomaly",
-        "/FwCapture 30000142 100", "/AdvanceTime 30", "/FastForward 15", "/FF 10",
-        "/CompleteSkills", "/TrainSkills", "/FinishSkills", "/UpwellTimer",
-        "/StructureTimer", "/FinishStructure", "/CompleteIndustry", "/FinishJobs",
-        "/IndustryTimer", "/ClearTimers",
+        "/Achievements Reset",
+        "/ChatBan 90000002 60",
+        "/ChatUnban 90000002",
+        enroll_cmd.as_str(),
+        "/Shutdown Cancel",
+        "/FastCheckout 1",
+        "/SpawnAnomaly",
+        "/FwCapture 30000142 100",
+        "/AdvanceTime 30",
+        "/FastForward 15",
+        "/FF 10",
+        "/CompleteSkills",
+        "/TrainSkills",
+        "/FinishSkills",
+        "/UpwellTimer",
+        "/StructureTimer",
+        "/FinishStructure",
+        "/CompleteIndustry",
+        "/FinishJobs",
+        "/IndustryTimer",
+        "/ClearTimers",
     ] {
         assert!(exec_slash_async(&ctx, &mut sess, "slash", ok_cmd).await.is_ok(), "{ok_cmd}");
     }
-
-    let s1 = exec_slash_async(&ctx, &mut sess, "slash", "/spawn 606 1").await.expect("/spawn 1");
-    let id1 = s1.dict_get("spawnedID").and_then(PyRep::as_i64).expect("spawnedID 1");
-    assert!(exec_slash_async(&ctx, &mut sess, "slash", &format!("/despawn {id1}")).await.is_ok());
-
-    let s2 = exec_slash_async(&ctx, &mut sess, "slash", "/spawn 606 1").await.expect("/spawn 2");
-    let id2 = s2.dict_get("spawnedID").and_then(PyRep::as_i64).expect("spawnedID 2");
-    let k2 = exec_slash_async(&ctx, &mut sess, "slash", &format!("/kill {id2}")).await.expect("/kill");
-    assert_eq!(k2.dict_get("destroyed"), Some(&PyRep::Bool(true)));
-
-    let miss = exec_slash_async(&ctx, &mut sess, "slash", "/unspawn 999999991")
-        .await
-        .expect_err("missing entity returns EntityNotFound");
-    assert_eq!(miss.code, "EntityNotFound"); // rpc-lint: allow MachoNet error code assertion
-
-    let sw_err = exec_slash_async(&ctx, &mut sess, "slash", "/spawnwreck")
-        .await
-        .expect_err("bare /spawnwreck returns InvalidArguments");
-    assert_eq!(sw_err.code, "InvalidArguments"); // rpc-lint: allow MachoNet error code assertion
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&cid) {
-            ch.station_id = None;
-            ch.structure_id = None;
-        }
-    });
-    if ship_id > 0 {
-        let _ = ctx
-            .systems
-            .get_or_spawn(30_000_142)
-            .spawn_ball_with_combat(
-                eve_destiny::Ball {
-                    id: ship_id,
-                    type_id: 606,
-                    position: glam::DVec3::ZERO,
-                    velocity: glam::DVec3::ZERO,
-                    max_velocity: 300.0,
-                    inertia: 1.0,
-                    mass: 1_000_000.0,
-                    radius: 30.0,
-                    speed_fraction: 0.0,
-                    mode: eve_destiny::MovementMode::Stop,
-                },
-                eve_destiny::CombatState::default(),
-            )
-            .await;
-    }
-    assert!(exec_slash_async(&ctx, &mut sess, "slash", "/spawnwreck 606 1").await.is_ok());
-}
-
-#[tokio::test]
-async fn slash_registry_batch4_gm_soak_commands_final_cutover_parity() {
-    let ctx = test_ctx();
-    let demo_uid = ctx
-        .db
-        .with_snapshot(|s| s.accounts.values().next().map(|a| a.user_id))
-        .expect("seeded account");
-    let cid = 90_000_001_i64;
-    let sys_id = 30_000_142_u32;
-    let ship_id = ctx
-        .db
-        .with_snapshot(|s| s.characters.get(&cid).map(|c| c.active_ship_id))
-        .filter(|&id| id > 0)
-        .unwrap_or(100_000_001);
-    let target_race = ctx
-        .sde
-        .races
-        .iter()
-        .find(|(_, r)| r.starter_skills.values().any(|&lvl| lvl > 0))
-        .map(|(&rid, _)| rid)
-        .or_else(|| ctx.sde.races.keys().next().copied())
-        .unwrap_or(1);
-
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&cid) {
-            ch.race_id = target_race;
-            ch.station_id = None;
-            ch.structure_id = None;
-            ch.solar_system_id = sys_id;
-            ch.active_ship_id = ship_id;
-        }
-        snap.skills.entry(cid).or_default().insert(
-            99_999_999,
-            eve_db::TrainedSkillRecord {
-                type_id: 99_999_999,
-                level: 5,
-                skill_points: 256_000.0,
-            },
-        );
-        snap.set_skill_queue(
-            cid,
-            vec![eve_db::SkillQueueEntry {
-                type_id: 3300,
-                target_level: 5,
-                start_sp: 0.0,
-                end_sp: 1_000.0,
-                duration_seconds: 60.0,
-                started_at_unix: None,
-            }],
-        );
-    });
-
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let _ = sys_handle
-        .spawn_ball_with_combat(
-            eve_destiny::Ball {
-                id: ship_id,
-                type_id: 606,
-                position: glam::DVec3::ZERO,
-                velocity: glam::DVec3::ZERO,
-                max_velocity: 300.0,
-                inertia: 1.0,
-                mass: 1_000_000.0,
-                radius: 30.0,
-                speed_fraction: 0.0,
-                mode: eve_destiny::MovementMode::Stop,
-            },
-            eve_destiny::CombatState::default(),
-        )
-        .await;
-
-    // 1. 72/72 mandatory handlers & exact-case role parity.
-    assert_eq!(PENDING_SLASH_HANDLER_COUNT, 0);
-    assert_eq!(SLASH_COMMAND_REGISTRY.len(), 72);
-    assert_eq!(all_remote_slash_commands().len(), 72);
-    for cmd in [
-        "/backintime",
-        "/backintime me",
-        "/deadwarp",
-        "/deadwarp status",
-        "/deadwarp stop",
-        "/soak logi status",
-        "/soak logi 2",
-        "/sysjunkclear",
-    ] {
-        assert_eq!(required_slash_role(cmd), service_roles::ROLE_GM_MASK, "{cmd}");
-    }
-
-    // 2. Role gate rejection on both slash and publicQaToolsServer without mutating state.
-    for role in [service_roles::ROLE_PLAYER, service_roles::ROLE_QA] {
-        let mut denied_sess = auth_session(demo_uid, cid, 98_000_001, sys_id);
-        denied_sess.ship_id = Some(ship_id);
-        denied_sess.role = role;
-        for svc in ["slash", "publicQaToolsServer"] {
-            for cmd in ["/backintime", "/deadwarp status", "/soak logi status", "/sysjunkclear"] {
-                let err = exec_slash_async(&ctx, &mut denied_sess, svc, cmd)
-                    .await
-                    .expect_err("unprivileged caller must be rejected");
-                assert_eq!(err.code, "InsufficientRole", "{svc} {cmd}"); // rpc-lint: allow MachoNet error code assertion
-            }
-        }
-    }
-    ctx.db.with_snapshot(|snap| {
-        assert!(snap.skills.get(&cid).is_some_and(|m| m.contains_key(&99_999_999)));
-        assert!(snap.skill_queues.contains_key(&cid));
-    });
-
-    // 3. Exact-case enforcement & prefix collision rejection.
-    let mut sess = auth_session(demo_uid, cid, 98_000_001, sys_id);
-    sess.ship_id = Some(ship_id);
-    sess.role = service_roles::ROLE_GM_MASK;
-    for bad in [
-        "/BACKINTIME",
-        "/BackInTime",
-        "/backintime2",
-        "/DEADWARP status",
-        "/deadwarpextra",
-        "/SOAK logi status",
-        "/soakextra logi status",
-        "/SYSJUNKCLEAR",
-        "/sysjunkclearall",
-        "/SEASON reset_goals",
-        "/seasonextra",
-    ] {
-        let err = exec_slash_async(&ctx, &mut sess, "slash", bad)
-            .await
-            .expect_err("uppercase or prefix-colliding command must fail");
-        assert_eq!(err.code, "UnknownSlashCommand", "{bad}"); // rpc-lint: allow MachoNet error code assertion
-    }
-
-    // 4. Whitespace handling, argument forwarding, and end-to-end execution for all 4 commands.
-    let back_bad = exec_slash_async(&ctx, &mut sess, "slash", "/backintime extra")
-        .await
-        .expect_err("extra arg to /backintime must fail");
-    assert_eq!(back_bad.code, "InvalidArguments"); // rpc-lint: allow MachoNet error code assertion
-
-    let back_rep = exec_slash_async(&ctx, &mut sess, "slash", "  /backintime   me  ")
-        .await
-        .expect("/backintime me succeeds with whitespace");
-    assert_eq!(back_rep.dict_get("command"), Some(&PyRep::String("/backintime   me".into())));
-    assert_eq!(back_rep.dict_get("characterID"), Some(&PyRep::Integer(cid)));
-    assert_eq!(back_rep.dict_get("queueLength"), Some(&PyRep::Integer(0)));
-    assert!(
-        back_rep
-            .dict_get("removedSkillCount")
-            .and_then(PyRep::as_i64)
-            .unwrap_or(0)
-            >= 1
-    );
-    ctx.db.with_snapshot(|snap| {
-        assert!(!snap.skills.get(&cid).is_some_and(|m| m.contains_key(&99_999_999)));
-        assert!(!snap.skill_queues.contains_key(&cid));
-    });
-
-    // /soak status, spawn ring, stop, and argument errors.
-    let soak_bare = exec_slash_async(&ctx, &mut sess, "slash", "/soak")
-        .await
-        .expect_err("bare /soak returns InvalidArguments");
-    assert_eq!(soak_bare.code, "InvalidArguments"); // rpc-lint: allow MachoNet error code assertion
-    let soak_status = exec_slash_async(&ctx, &mut sess, "slash", "  /soak   logi   status  ")
-        .await
-        .expect("/soak logi status succeeds");
-    assert_eq!(
-        soak_status.dict_get("command"),
-        Some(&PyRep::String("/soak   logi   status".into()))
-    );
-    assert_eq!(soak_status.dict_get("active"), Some(&PyRep::Bool(false)));
-    let soak_spawn = exec_slash_async(&ctx, &mut sess, "slash", "/soak logi 2")
-        .await
-        .expect("/soak logi 2 spawns ring");
-    assert_eq!(soak_spawn.dict_get("active"), Some(&PyRep::Bool(true)));
-    assert_eq!(soak_spawn.dict_get("npcCount"), Some(&PyRep::Integer(2)));
-    let soak_stop = exec_slash_async(&ctx, &mut sess, "publicQaToolsServer", "/soak   stop")
-        .await
-        .expect("/soak stop succeeds");
-    assert_eq!(soak_stop.dict_get("active"), Some(&PyRep::Bool(false)));
-    assert_eq!(soak_stop.dict_get("stoppedCount"), Some(&PyRep::Integer(2)));
-
-    // /deadwarp status, start, stop, and argument errors.
-    let dw_bad = exec_slash_async(&ctx, &mut sess, "slash", "/deadwarp bogus")
-        .await
-        .expect_err("/deadwarp bogus fails");
-    assert_eq!(dw_bad.code, "InvalidArguments"); // rpc-lint: allow MachoNet error code assertion
-    let dw_idle = exec_slash_async(&ctx, &mut sess, "slash", "  /deadwarp   status ")
-        .await
-        .expect("/deadwarp status idle");
-    assert_eq!(dw_idle.dict_get("command"), Some(&PyRep::String("/deadwarp   status".into())));
-    assert_eq!(dw_idle.dict_get("active"), Some(&PyRep::Bool(false)));
-    let dw_start = exec_slash_async(&ctx, &mut sess, "slash", "/deadwarp")
-        .await
-        .expect("/deadwarp starts outbound warp");
-    assert_eq!(dw_start.dict_get("active"), Some(&PyRep::Bool(true)));
-    assert_eq!(dw_start.dict_get("phase"), Some(&PyRep::String("Outbound".into())));
-    let dw_stop = exec_slash_async(&ctx, &mut sess, "slash", "/deadwarp stop")
-        .await
-        .expect("/deadwarp stop cancels");
-    assert_eq!(dw_stop.dict_get("active"), Some(&PyRep::Bool(false)));
-    assert_eq!(dw_stop.dict_get("stopped"), Some(&PyRep::Bool(true)));
-
-    // /sysjunkclear argument check, live jetcan purge, and /season whitespace parity.
-    let sj_bad = exec_slash_async(&ctx, &mut sess, "slash", "/sysjunkclear extra")
-        .await
-        .expect_err("/sysjunkclear extra fails");
-    assert_eq!(sj_bad.code, "InvalidArguments"); // rpc-lint: allow MachoNet error code assertion
-    let jetcan_id = 880_999_113_i64;
-    sys_handle
-        .spawn_ball_with_combat(
-            eve_destiny::Ball {
-                id: jetcan_id,
-                type_id: 23,
-                position: glam::DVec3::new(2_500.0, 0.0, 0.0),
-                velocity: glam::DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: 1_000.0,
-                radius: 20.0,
-                speed_fraction: 0.0,
-                mode: eve_destiny::MovementMode::Stop,
-            },
-            eve_destiny::CombatState::default(),
-        )
-        .await
-        .expect("spawn test jetcan");
-    let sj_ok = exec_slash_async(&ctx, &mut sess, "slash", "  /sysjunkclear  ")
-        .await
-        .expect("/sysjunkclear succeeds");
-    assert_eq!(sj_ok.dict_get("command"), Some(&PyRep::String("/sysjunkclear".into())));
-    assert_eq!(sj_ok.dict_get("jetcansPurged"), Some(&PyRep::Integer(1)));
-    assert_eq!(sj_ok.dict_get("totalPurged"), Some(&PyRep::Integer(1)));
-    assert!(sys_handle.view().ball(jetcan_id).is_none());
-
-    let season_rep = exec_slash_async(&ctx, &mut sess, "slash", "  /season   reset_goals  ")
-        .await
-        .expect("/season reset_goals succeeds with whitespace");
-    assert_eq!(season_rep.dict_get("reset"), Some(&PyRep::Bool(true)));
 }
 
 #[test]
@@ -1365,10 +767,9 @@ fn track2_wallet_and_skill_domain_parity_source_guard() {
         );
     }
 
-    // 2. `auth_cache.rs` delegates `/giveisk` and `/giveskill`/`/setskill` to shared domain ops
+    // 2. `character_gm_auth_slash.rs` delegates `/giveisk` and `/giveskill`/`/setskill` to shared domain ops
     //    and retains zero direct wallet balance or trained-skill table mutations.
-    let auth_raw = fs::read_to_string(src_root.join("services/character_gm_auth_slash.rs"))
-        .expect("character_gm_auth_slash.rs");
+    let auth_raw = read_server_or_social_src("services/character_gm_auth_slash.rs");
     let auth_prod = production_prefix(&auth_raw);
     for forbidden in [
         "reconcile_skill_queue_after_set_skill",
@@ -1404,8 +805,7 @@ fn track2_wallet_and_skill_domain_parity_source_guard() {
         );
     }
 
-    let char_skills_raw =
-        fs::read_to_string(src_root.join("services/character_skills.rs")).expect("character_skills.rs");
+    let char_skills_raw = read_server_or_social_src("services/character_skills.rs");
     let char_skills_prod = production_prefix(&char_skills_raw);
     assert!(
         char_skills_prod.contains("apply_free_skill_points_to_skill("),
@@ -1420,7 +820,7 @@ fn track2_wallet_and_skill_domain_parity_source_guard() {
         "services/character_skills_helpers.rs",
         "services/character_skill_ops.rs",
     ] {
-        let raw = fs::read_to_string(src_root.join(rel)).expect(rel);
+        let raw = read_server_or_social_src(rel);
         assert!(
             production_prefix(&raw).contains("apply_character_skill_update_in_snap("),
             "{rel} must call shared domain::skills::apply_character_skill_update_in_snap"
@@ -1553,10 +953,9 @@ fn typed_giveitem_argument_parser_enforces_contract() {
 fn track2_items_domain_parity_source_guard() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
-    // 1. `auth_cache.rs` routes `/giveitem` and `/createitem` through `domain::items`
+    // 1. `character_gm_auth_slash.rs` routes `/giveitem` and `/createitem` through `domain::items`
     //    with zero raw `snap.items.insert` or `InventoryItemRecord` construction.
-    let auth_raw = fs::read_to_string(src_root.join("services/character_gm_auth_slash.rs"))
-        .expect("character_gm_auth_slash.rs");
+    let auth_raw = read_server_or_social_src("services/character_gm_auth_slash.rs");
     let auth_prod = production_prefix(&auth_raw);
     for forbidden in [
         "handle_slash_give_item",
@@ -1777,8 +1176,7 @@ fn typed_teleport_argument_parser_enforces_contract() {
 fn track2_combat_domain_parity_source_guard() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
-    let helpers_raw =
-        fs::read_to_string(src_root.join("services/character_gm_helpers.rs")).expect("helpers");
+    let helpers_raw = read_server_or_social_src("services/character_gm_helpers.rs");
     let helpers_prod = production_prefix(&helpers_raw);
     assert!(helpers_prod.contains("restore_ship_vital_state("));
     for forbidden in ["get_or_spawn", "snap.items.values_mut", "heal_combat_state("] {
@@ -1788,8 +1186,7 @@ fn track2_combat_domain_parity_source_guard() {
         );
     }
 
-    let tools_raw =
-        fs::read_to_string(src_root.join("services/character_gm_tools.rs")).expect("tools");
+    let tools_raw = read_server_or_social_src("services/character_gm_tools.rs");
     let tools_prod = production_prefix(&tools_raw);
     let kill_start = tools_prod
         .find("pub(crate) fn dispatch_kill_slash")
@@ -1823,9 +1220,7 @@ fn track2_combat_domain_parity_source_guard() {
 #[test]
 fn track2_transition_domain_parity_source_guard() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-
-    let auth_raw = fs::read_to_string(src_root.join("services/character_gm_auth_slash.rs"))
-        .expect("services/character_gm_auth_slash.rs");
+    let auth_raw = read_server_or_social_src("services/character_gm_auth_slash.rs");
     let auth_prod = production_prefix(&auth_raw);
     let tp_start = auth_prod
         .find("async fn handle_slash_teleport(")
@@ -2093,8 +1488,7 @@ fn track2_fitting_domain_parity_source_guard() {
 
     // 2. `/fit` and `/load` delegate to `parse_fit_slash_args` / `parse_load_slash_args` and
     // shared domain primitives without raw `snap.items.insert` or `module_online_states.insert`.
-    let gm_raw = fs::read_to_string(src_root.join("services/character_gm_tools.rs"))
-        .expect("services/character_gm_tools.rs");
+    let gm_raw = read_server_or_social_src("services/character_gm_tools.rs");
     let gm_prod = production_prefix(&gm_raw);
     let fit_start = gm_prod
         .find("pub(crate) fn dispatch_fit_slash(")
@@ -2215,9 +1609,13 @@ fn slash_registry_matches_advertised_commands_and_roles() {
         );
     }
 
-    let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let guard_report = eve_testkit::slash_domain_guard::verify_slash_domain_closure(&src_root)
-        .expect("slash-domain closure guard must report 0 violations and 0 outside slash strip_prefix");
+    let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf();
+    let guard_report = eve_testkit::slash_domain_guard::verify_workspace_slash_domain_closure(&ws_root)
+        .expect("workspace slash-domain closure guard must report 0 violations and 0 outside slash strip_prefix");
     assert!(
         guard_report.scanned_slash_files >= 6,
         "expected all monitored slash files scanned, got {}",
@@ -2456,28 +1854,6 @@ fn typed_parsers_validate_spawn_unspawn_setattr_soak_deadwarp_wreck_sysjunk_back
     }
 }
 
-#[tokio::test]
-async fn spawn_and_spawnwreck_three_arg_unknown_char_returns_character_not_found() {
-    let ctx = test_ctx();
-    let demo_uid = ctx
-        .db
-        .with_snapshot(|s| s.accounts.values().next().map(|a| a.user_id))
-        .expect("seeded account");
-    let cid = 90_000_001_i64;
-    let mut sess = auth_session(demo_uid, cid, 98_000_001, 30_000_142);
-    sess.role = service_roles::ROLE_GM_MASK | service_roles::ROLE_SPAWN;
-
-    let spawn_err = exec_slash_async(&ctx, &mut sess, "slash", "/spawn 99999999 587 2")
-        .await
-        .expect_err("unknown 3-arg /spawn target must reject");
-    assert_eq!(spawn_err.code, "CharacterNotFound"); // rpc-lint: allow MachoNet error code assertion
-
-    let wreck_err = exec_slash_async(&ctx, &mut sess, "slash", "/spawnwreck 99999999 587 2")
-        .await
-        .expect_err("unknown 3-arg /spawnwreck target must reject");
-    assert_eq!(wreck_err.code, "CharacterNotFound"); // rpc-lint: allow MachoNet error code assertion
-}
-
 fn dummy_slash_sync_handler(
     _ctx: &crate::router::ServerContext,
     _session: &eve_machonet::SessionState,
@@ -2500,7 +1876,6 @@ async fn slash_family_descriptors_assemble_identical_registry_and_route_every_fa
             "structures",
             "space",
             "economy",
-            "social",
         ]
     );
 
@@ -2508,7 +1883,7 @@ async fn slash_family_descriptors_assemble_identical_registry_and_route_every_fa
         .expect("default slash family descriptors must assemble cleanly");
     let reg_default = SlashRegistry::default_compiled();
     assert_eq!(reg.all_entries().len(), SLASH_COMMAND_REGISTRY.len());
-    assert_eq!(reg_default.all_entries().len(), 72);
+    assert_eq!(reg_default.all_entries().len(), 27);
     assert_eq!(reg.all_remote_slash_commands(), all_remote_slash_commands());
 
     for role_mask in [
@@ -2536,7 +1911,7 @@ async fn slash_family_descriptors_assemble_identical_registry_and_route_every_fa
             format_slash_help(role_mask, None),
             "format_slash_help(None) parity mismatch for 0x{role_mask:x}"
         );
-        for topic in ["giveisk", "role", "structure", "nonexistent"] {
+        for topic in ["advancetime", "structure", "pd", "nonexistent"] {
             assert_eq!(
                 reg.format_slash_help(role_mask, Some(topic)),
                 format_slash_help(role_mask, Some(topic)),
@@ -2558,7 +1933,7 @@ async fn slash_family_descriptors_assemble_identical_registry_and_route_every_fa
         );
     }
 
-    // Route commands from every slash-owning family (foundation, meta, social) via SlashRegistry
+    // Route commands from core eve-server slash families (foundation, meta) via SlashRegistry
     // and confirm exact parity with module-level dispatch_slash_command / _async.
     let ctx = test_ctx();
     let demo_uid = ctx
@@ -2575,9 +1950,6 @@ async fn slash_family_descriptors_assemble_identical_registry_and_route_every_fa
         ("slash", "/cleartimers"),
         // meta family
         ("slash", "/survey schedule 9902 3600 34:5"),
-        // social family
-        ("slash", "/whoami"),
-        ("slash", "/help giveisk"),
     ] {
         let args = [PyRep::String(cmd.into())];
         let SlashDispatchOutcome::Handled(reg_sync) =
@@ -2603,12 +1975,17 @@ async fn slash_family_descriptors_assemble_identical_registry_and_route_every_fa
         assert!(reg_async.is_ok(), "expected async Ok for {cmd}, got {reg_async:?}");
     }
 
-    // Case-insensitive vs exact-case and unknown command parity on SlashRegistry.
-    let upper_whoami_err = reg
-        .dispatch_slash_command_async(&ctx, &mut sess, "slash", &[PyRep::String("/WHOAMI".into())])
+    // Exact-case vs case-insensitive and unknown command parity on SlashRegistry.
+    let upper_structure_err = reg
+        .dispatch_slash_command_async(
+            &ctx,
+            &mut sess,
+            "slash",
+            &[PyRep::String("/STRUCTURE state".into())],
+        )
         .await
-        .expect_err("/WHOAMI must remain exact-case rejected");
-    assert_eq!(upper_whoami_err.code, "UnknownSlashCommand"); // rpc-lint: allow MachoNet error code assertion
+        .expect_err("/STRUCTURE state without args returns InvalidSlashArgument");
+    assert_eq!(upper_structure_err.code, "InvalidSlashArgument"); // rpc-lint: allow MachoNet error code assertion
 
     let unknown_err = reg
         .dispatch_slash_command_async(

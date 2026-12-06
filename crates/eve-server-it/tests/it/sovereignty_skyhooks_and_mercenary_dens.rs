@@ -29,7 +29,7 @@ async fn test_mercenary_den_anchoring_skill_cap_distance_and_sov_tax() {
     // parity: feat:sovereignty.mercenary-den-anchoring
     eve_testkit::attest(&["feat:sovereignty.mercenary-den-anchoring"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (null_sys, temp_planet, _, _, non_temp_planet) = find_nullsec_planets(&ctx);
     let hub_id = 1_050_000_001i64;
@@ -187,7 +187,7 @@ async fn test_mercenary_den_development_anarchy_mto_workforce_siphon() {
         "feat:sovereignty.mercenary-den-anarchy-evolution",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (null_sys, temp_planet, _, _, _) = find_nullsec_planets(&ctx);
     let hub_id = 1_060_000_001i64;
@@ -321,7 +321,7 @@ async fn test_mercenary_den_reinforcement_repair_and_destruction_loot() {
     // parity: feat:sovereignty.mercenary-den-reinforcement-loot
     eve_testkit::attest(&["feat:sovereignty.mercenary-den-reinforcement-loot"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (null_sys, temp_planet, _, _, _) = find_nullsec_planets(&ctx);
     let hub_id = 1_070_000_001i64;
@@ -501,7 +501,7 @@ async fn test_mercenary_den_reinforcement_repair_and_destruction_loot() {
 
 #[tokio::test]
 async fn test_skyhook_reagent_maturity_split_and_theft() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let (sys_id, _, lava_planet, ice_planet, _) = find_nullsec_planets(&ctx);
     let cels = ctx.sde.celestials_in_system(sys_id);

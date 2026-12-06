@@ -364,21 +364,21 @@ pub async fn ensure_system_signatures_and_anomalies(
         })
         .unwrap();
 
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+    crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
         ctx,
         sys_id,
         &added_sigs,
         &expired_sig_ids,
     );
     for (m_sys, m_sig_id) in collapsed_mirror_deltas {
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+        crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
             ctx,
             m_sys,
             &[],
             &[m_sig_id],
         );
     }
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+    crate::services::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
         ctx,
         sys_id,
         &[],
@@ -621,7 +621,7 @@ async fn sweep_expired_wormholes(
     });
 
     for (d_sys, added, removed) in sig_deltas {
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+        crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
             ctx, d_sys, &added, &removed,
         );
     }
@@ -1604,7 +1604,7 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
                 .map(|(_, r)| r.clone())
                 .into_iter()
                 .collect();
-            crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+            crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
                 ctx,
                 host_sys,
                 &added_vec,
@@ -1612,7 +1612,7 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
             );
         }
         if let Some((m_sys, m_id)) = collapsed_mirror_delta {
-            crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+            crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
                 ctx,
                 m_sys,
                 &[],
@@ -1645,7 +1645,7 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
                     .await;
                 }
             }
-            crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+            crate::services::fleet_social_scanning::emit_signal_tracker_signature_delta(
                 ctx,
                 d_sys,
                 &[k_rec],

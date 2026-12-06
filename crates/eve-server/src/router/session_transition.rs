@@ -828,7 +828,7 @@ fn apply_character_transition_in_snap_with_trades_opt_sde(
 
 /// Resolves a valid `(bloodline_id, race_id)` pair for `ch`, deriving/falling back via `sde` if
 /// `bloodline_id == 0` or unknown in a populated SDE.
-pub(crate) fn resolve_character_bloodline_and_race(
+pub fn resolve_character_bloodline_and_race(
     ch: &CharacterRecord,
     sde: Option<&SdeRegistry>,
 ) -> (u32, u32) {

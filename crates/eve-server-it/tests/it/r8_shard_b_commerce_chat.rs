@@ -84,7 +84,7 @@ fn encode_entitlement_id(holder: u32, asset_uuid: &[u8; 16], group_name: &str) -
 
 #[tokio::test]
 async fn r8b_475_quasar_entitlement_redeem_atomic_rmw_and_rollback() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let holder_id = 90_000_001_i64;
     let gm_id = 90_000_002_i64;
 
@@ -205,7 +205,7 @@ async fn r8b_481_521_global_mute_persistence_and_chat_channel_acl_security() {
         .save_to_sqlite(&db_path)
         .expect("seed sqlite");
     let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
-    let ctx = ServerContext::with_repository(Arc::clone(&db));
+    let ctx = ServerContext::with_repository(Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     let (c1, c2, corp1, corp2) = (90_000_001_i64, 90_000_002_i64, 98_481_001_i64, 98_481_002_i64);
     ctx.db.with_mut_snapshot(|s| {
@@ -325,7 +325,7 @@ async fn r8b_481_521_global_mute_persistence_and_chat_channel_acl_security() {
         assert!(!s.chat_channels.contains_key("global"));
         assert!(s.chat_channel_acl["global"].muted_until.contains_key(&c2));
     });
-    let ctx2 = ServerContext::with_repository(reloaded_db);
+    let ctx2 = ServerContext::with_repository(reloaded_db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     assert_eq!(
         call(&ctx2, &mut s2, "LSC", "SendMessage", &[PyRep::String(amarr_local.into()), PyRep::String("still muted".into())])
             .await.unwrap_err().code,
@@ -339,7 +339,7 @@ async fn r8b_481_521_global_mute_persistence_and_chat_channel_acl_security() {
 
 #[tokio::test]
 async fn r8b_484_486_lp_bpc_minting_and_lootall_range_mtu_alsc_locks() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let (char_id, rival_id, station_id, sys_id, lp_corp) =
         (90_000_001_i64, 90_000_002_i64, 60_003_760_i64, 30_000_142_u32, 1_000_035_i64);
     let bp_offer = ctx.db.with_snapshot(|s| {

@@ -391,7 +391,7 @@ async fn login_and_select_aura(ctx: &ServerContext, session: &mut SessionState) 
 
 #[tokio::test]
 async fn test_all_18_e2e_journeys_and_catalog_coverage() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     // Deterministic virtual time (T-7): time only moves via advance_virtual_clock.
     ctx.set_clock(std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
     ctx.seed_demo_world_fixtures();
@@ -1864,7 +1864,7 @@ async fn run_e2e_09_to_12(ctx: &ServerContext, session: &mut SessionState) {
 
 #[tokio::test]
 async fn test_e2e_journeys_13_to_18_and_catalog_coverage() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     // Deterministic virtual time (T-7): time only moves via advance_virtual_clock.
     ctx.set_clock(std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
     ctx.seed_demo_world_fixtures();

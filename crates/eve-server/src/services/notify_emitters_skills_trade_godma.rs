@@ -142,7 +142,7 @@ pub(crate) fn snapshot_ship_fitting_attrs(
 }
 
 /// Rebuilds `ship_id`'s fitting and snapshots its ship attributes when accessible.
-pub(crate) fn snapshot_ship_fitting_attrs_for_ship(
+pub fn snapshot_ship_fitting_attrs_for_ship(
     ctx: &ServerContext,
     char_id: i64,
     ship_id: i64,
@@ -239,7 +239,7 @@ pub(crate) fn emit_ship_fitting_attr_changes_from_fit(
 }
 
 /// Rebuilds `ship_id`'s fitting, diffs against `before_opt`, and emits `OnModuleAttributeChanges`.
-pub(crate) fn emit_ship_fitting_attr_changes_for_ship(
+pub fn emit_ship_fitting_attr_changes_for_ship(
     ctx: &ServerContext,
     char_id: i64,
     ship_id: i64,

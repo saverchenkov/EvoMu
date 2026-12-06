@@ -12,7 +12,3 @@ pub mod context_and_charges_tests;
 pub mod dispatch_routing_tests;
 #[cfg(test)]
 pub mod fixtures;
-#[cfg(test)]
-pub mod journeys_and_catalog;
-#[cfg(test)]
-pub mod journeys_and_catalog_rpc_tests;

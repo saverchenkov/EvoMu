@@ -79,7 +79,7 @@ async fn test_petitioner_lifecycle_and_gm_escalation() {
     // parity: rpc:petitioner.GetClaimedPetitions, rpc:petitioner.GetPetitionMessages, rpc:petitioner.HasOpenTickets
     // parity: rpc:petitioner.MarkAsRead, rpc:petitioner.MayPetition, rpc:petitioner.PetitioneeChat
     // parity: rpc:petitioner.PetitionerChat, rpc:petitioner.UnClaimPetition, rpc:petitioner.UpdatePetitionRating
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 60_001, "demo", "demo-secret", P1).await;
 
     // 1. MayPetition and HasOpenTickets checks
@@ -202,7 +202,7 @@ async fn test_petitioner_meta_and_client_configuration() {
     // parity: rpc:petitioner.GetClientPickerInfo, rpc:petitioner.GetQueues, rpc:petitioner.GetUnreadMessages
     // parity: rpc:petitioner.GetUserCatalogCountry, rpc:petitioner.GetZendeskJwtLink, rpc:petitioner.IsSerenity
     // parity: rpc:petitioner.IsZendeskEnabled, rpc:petitioner.IsZendeskSwapEnabled, rpc:petitioner.PropertyPopulationInfo
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 60_003, "demo", "demo-secret", P1).await;
 
     // 1. GetCategories returns canonical petition category choices with exact IDs and names
@@ -285,7 +285,7 @@ async fn test_raffle_lifecycle_creation_and_ticket_sales() {
     // parity: rpc:raffleProxy.AmIBanned, rpc:raffleProxy.AwardItem, rpc:raffleProxy.BuyRandomTickets
     // parity: rpc:raffleProxy.BuyTicket, rpc:raffleProxy.GetActiveHistoricPrices
     // parity: rpc:raffleProxy.GetMyActiveTickets, rpc:raffleProxy.GetRaffle
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 60_004, "demo", "demo-secret", P1).await;
     let mut p2 = select(&ctx, 60_005, "other", "other-secret", P2).await;
 
@@ -480,7 +480,7 @@ async fn test_raffle_lifecycle_creation_and_ticket_sales() {
 
 #[tokio::test]
 async fn test_raffle_npc_station_only_random_tickets_and_historic_prices() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 60_008, "demo", "demo-secret", P1).await;
     let mut p2 = select(&ctx, 60_009, "other", "other-secret", P2).await;
 
@@ -685,7 +685,7 @@ async fn test_raffle_queries_and_subscriptions() {
     // parity: rpc:raffleProxy.FilteredGrab, rpc:raffleProxy.GetCreatedParticipated, rpc:raffleProxy.GetMyRaffleHistory
     // parity: rpc:raffleProxy.Grab, rpc:raffleProxy.SubscribeToRaffle, rpc:raffleProxy.SubscribeToTickets
     // parity: rpc:raffleProxy.UnSubscribeFromTickets, rpc:raffleProxy.UnsubscribeFromRaffle
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 60_006, "demo", "demo-secret", P1).await;
     let mut p2 = select(&ctx, 60_007, "other", "other-secret", P2).await;
 

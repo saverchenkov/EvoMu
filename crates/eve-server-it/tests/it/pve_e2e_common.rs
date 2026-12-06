@@ -14,7 +14,7 @@ pub const LOWSEC_NOURVUKAIKEN_SYS: SolarSystemId = 30_002_757;
 fn shared_base_world() -> &'static (Arc<eve_sde::SdeRegistry>, eve_db::WorldStateSnapshot) {
     static BASE: std::sync::OnceLock<(Arc<eve_sde::SdeRegistry>, eve_db::WorldStateSnapshot)> = std::sync::OnceLock::new();
     BASE.get_or_init(|| {
-        let base_ctx = ServerContext::new();
+        let base_ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let _ = eve_server::world_seeder::seed_full_market_catalog(&base_ctx.db, &base_ctx.sde);
         let mut keep: HashSet<u32> = HashSet::from([
             608, 623, 642, 644, 2006, 11_567, 11_963, 19_720, 19_722, 22_428, 23_911, 23_915, 28_352, 28_659, 28_665, 178, 181, 183, 184, 185, 193,
@@ -52,7 +52,7 @@ pub fn fresh_player_ctx() -> ServerContext {
     let (sde, base_snap) = shared_base_world();
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = base_snap.clone());
-    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db)
+    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     ctx.feature_flags
         .write()
@@ -83,7 +83,7 @@ fn reload_ctx_with_blob(ctx: &ServerContext, blob: Option<(&str, &str)>) -> Serv
     }
     let db2 = Arc::new(eve_db::WorldRepository::open_sqlite(&_g.0).expect("open_sqlite reload"));
     db2.set_clock(ctx.db.clock());
-    let ctx2 = ServerContext::with_sde_and_repository(ctx.sde.clone(), db2);
+    let ctx2 = ServerContext::with_sde_and_repository(ctx.sde.clone(), db2).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx2.feature_flags
         .write()
         .expect("feature_flags lock poisoned")
@@ -414,7 +414,7 @@ pub async fn ensure_skills_for_types(ctx: &ServerContext, sess: &mut SessionStat
         }
     }
     let race_id = ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.race_id).unwrap_or(1));
-    if needs_omega || req.iter().any(|(&sid, &lvl)| lvl > eve_server::services::character_skills::alpha_skill_cap_for_character(&ctx.sde, race_id, sid)) {
+    if needs_omega || req.iter().any(|(&sid, &lvl)| lvl > eve_server_social::services::character_skills::alpha_skill_cap_for_character(&ctx.sde, race_id, sid)) {
         upgrade_to_omega(ctx, sess).await;
     }
     for _ in 0..24 {

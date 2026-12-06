@@ -15,8 +15,6 @@ pub use crate::domain::structure_acl::{
     InFlightGuidedBombRecord, StructureAccessProfile, StructureExtendedState,
     StructureLifecycleState,
 };
-#[cfg(test)]
-pub(crate) use crate::domain::structure_acl::STRUCT_EXT_STATE_KEY;
 /// Asset safety: wraps become deliverable 5 days after creation (ledger acceptance text).
 pub const ASSET_SAFETY_DELIVERY_DELAY_SECS: u64 = 5 * 86_400;
 /// Asset safety: wraps not delivered within 20 days are auto-delivered to nearest NPC station (`feat:lifecycle.asset_safety-auto_delivery`).
@@ -1024,21 +1022,6 @@ fn handle_structure_clear_memoized(
     Ok(PyRep::None)
 }
 
-#[cfg(test)]
-pub(crate) fn require_structure_control_role_at(
-    snap: &WorldStateSnapshot,
-    char_id: i64,
-    st: &UpwellStructureRecord,
-    now_unix: u64,
-) -> Result<(), BridgeRpcError> {
-    if let Some(reason) = crate::domain::structure_acl::structure_control_role_denial_reason(
-        snap, char_id, st, now_unix,
-    ) {
-        return Err(err("CorpRoleDenied", reason));
-    }
-    Ok(())
-}
-
 pub(crate) use crate::router::binding::binding_helpers::emit_ship_session_change;
 
 fn handle_set_structure_description(ctx: &ServerContext, session: &mut SessionState, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
@@ -1530,9 +1513,6 @@ pub fn modify_structure_access_node(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) use crate::domain::structure_acl::is_structure_service_online;
-
 pub fn sync_pending_profiles_in_ctx(ctx: &ServerContext) {
     let now_unix = ctx.now_unix();
     let has_due = ctx.db.with_snapshot(|snap| {
@@ -1828,6 +1808,26 @@ fn is_structure_bay_or_slot_flag(flag: eve_db::InventoryFlag) -> bool {
             | eve_db::InventoryFlag::SpecializedAmmoHold
             | eve_db::InventoryFlag::StructureDeedBay
     ) || (159..=163).contains(&(flag as u16))
+}
+
+#[cfg(test)]
+pub(crate) use crate::domain::structure_acl::STRUCT_EXT_STATE_KEY;
+#[cfg(test)]
+pub(crate) use crate::domain::structure_acl::is_structure_service_online;
+
+#[cfg(test)]
+pub(crate) fn require_structure_control_role_at(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    st: &UpwellStructureRecord,
+    now_unix: u64,
+) -> Result<(), BridgeRpcError> {
+    if let Some(reason) = crate::domain::structure_acl::structure_control_role_denial_reason(
+        snap, char_id, st, now_unix,
+    ) {
+        return Err(err("CorpRoleDenied", reason));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

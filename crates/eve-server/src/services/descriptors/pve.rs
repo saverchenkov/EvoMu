@@ -43,6 +43,10 @@ pub const RPC_MODULES: &[CompiledRpcModule] = &[
         file: "services/pve_dungeon_cache.rs",
         rpcs: crate::services::pve_dungeon_cache::RPCS,
     },
+    CompiledRpcModule {
+        file: "services/fleet_social_scanning.rs",
+        rpcs: crate::services::fleet_social_scanning::RPCS,
+    },
 ];
 
 /// RPC family descriptor for `pve`.

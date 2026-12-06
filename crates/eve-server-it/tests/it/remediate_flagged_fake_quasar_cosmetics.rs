@@ -65,7 +65,7 @@ impl Drop for TempSqliteDb {
 
 fn boot_sqlite_ctx(path: &Path, now_unix: u64) -> Arc<ServerContext> {
     let db = Arc::new(WorldRepository::open_sqlite(path).expect("open_sqlite"));
-    let ctx = ServerContext::with_repository(db);
+    let ctx = ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(now_unix)));
     Arc::new(ctx)
 }

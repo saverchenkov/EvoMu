@@ -92,7 +92,7 @@ async fn test_plan_c7_sentry_scoop_and_same_grid_recall_and_abandon() {
         "feat:lifecycle.drones-recall-same-grid",
         "feat:lifecycle.drones-leave-grid-abandon",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142u32;
@@ -197,7 +197,7 @@ async fn test_plan_c7_drones_stargate_jump_reconnect_dock_logoff_death() {
         "feat:lifecycle.drones-leave-grid-abandon",
         "feat:lifecycle.drones-recall-same-grid",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let jita_sys = 30_000_142u32;
@@ -323,7 +323,7 @@ async fn test_plan_c7_gecko_augmented_mutated_subverted_drones() {
         "feat:drones.gecko-augmented-mutated-drones",
         "feat:drones.gecko-subverted-bandwidth",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142u32;
@@ -491,7 +491,7 @@ async fn test_plan_c7_gecko_augmented_mutated_subverted_drones() {
 #[tokio::test]
 async fn test_plan_c7_salvage_with_loot_and_tractor_beams() {
     eve_testkit::attest(&["plan:C-7", "feat:lifecycle.wreck-salvage_with_loot"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142u32;
@@ -572,7 +572,7 @@ use std::collections::HashMap;
 #[tokio::test]
 async fn test_fighters_left_in_space_abandon_persist_and_scoop() {
     eve_testkit::attest(&["feat:lifecycle.fighters-left-in-space"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142u32;
@@ -620,7 +620,7 @@ async fn test_fighters_left_in_space_abandon_persist_and_scoop() {
     assert!(sys_handle.get_ball_snapshot(f_ball_id).await.unwrap().is_some());
 
     // 3. Server restart: `get_or_spawn` populates the persisted fighter ball into the ballpark, and another carrier scoops, loads, and re-launches it.
-    let reloaded_ctx = ServerContext::with_sde_and_repository(ctx.sde.clone(), ctx.db.clone());
+    let reloaded_ctx = ServerContext::with_sde_and_repository(ctx.sde.clone(), ctx.db.clone()).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     eve_server::sp6_lifecycle::seed_persisted_abandoned_drones(&reloaded_ctx);
     assert!(fighter_test_helpers::has_active_fighter(&reloaded_ctx, f_ball_id));
     let reloaded_sys = reloaded_ctx.systems.get_or_spawn(sys_id);
@@ -701,7 +701,7 @@ async fn test_fighters_left_in_space_abandon_persist_and_scoop() {
 #[tokio::test]
 async fn test_war_targets_mutual_allies_and_retraction_crimewatch() {
     eve_testkit::attest(&["feat:war.war-targets"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142u32;
@@ -768,7 +768,7 @@ async fn test_crimewatch_highsec_criminal_movement_and_wormhole_exemption() {
     eve_testkit::attest(&[
         "feat:navigation.wormhole-aggression-exemption",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let (sys_id, char_id, ship_id) = (30_000_142u32, 90_000_001i64, 600_000_001i64);
@@ -919,7 +919,7 @@ async fn test_crimewatch_highsec_criminal_movement_and_wormhole_exemption() {
 #[tokio::test]
 async fn test_wreck_take_item_add_multiadd_lootall_crimewatch() {
     eve_testkit::attest(&["feat:lifecycle.wreck-take_item"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142u32;
@@ -1140,7 +1140,7 @@ fn spawn_ship(
 
 #[tokio::test]
 async fn test_crimewatch_sec_status_loss_and_kill_rights_e2e() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
 
@@ -1431,7 +1431,7 @@ async fn test_crimewatch_sec_status_loss_and_kill_rights_e2e() {
 
 #[tokio::test]
 async fn test_crimewatch_sec_status_gain_caps_and_tag_tier_bands_e2e() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let now = ctx.now_unix();
 
@@ -1683,7 +1683,7 @@ async fn test_crimewatch_sec_status_gain_caps_and_tag_tier_bands_e2e() {
 
 #[tokio::test]
 async fn test_crimewatch_binding_scope_and_v24_two_float_apply_tags_rpc() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(71_201);
     crate::common::login_pilot(&ctx, &mut sess, "demo", "demo-secret").await;
     let kw = HashMap::new();

@@ -57,7 +57,7 @@ async fn test_space_cyno_and_inventory_vault_containers() {
     // parity: rpc:invbroker.ValidateItemListCanBeOpened
     // parity: rpc:invbroker.WithdrawPlexFromVault
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(40_001);
     let char_id = 90_000_001;
@@ -440,7 +440,7 @@ async fn test_entity_drone_space_commands() {
     // parity: rpc:entity.CmdSalvage
     // parity: rpc:entity.CmdUnanchor
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(40_002);
     let char_id = 90_000_001;
@@ -939,7 +939,7 @@ async fn test_entity_grid_ai_behavior_and_shipping() {
     // parity: rpc:entity.GetExtraFleetMembers
     // parity: rpc:entity.OpenShippingUnitStorage
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(40_003);
     let char_id = 90_000_001;

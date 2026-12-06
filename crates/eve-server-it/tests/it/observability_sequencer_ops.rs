@@ -35,7 +35,7 @@ fn parse_response_json(resp: &HttpResponse) -> serde_json::Value {
 
 #[tokio::test]
 async fn observability_login_undock_bootstrap_outbound_ledger_and_destiny_stamps() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut pilot = gm_pilot_in_space(&ctx, 50_001, 90_107_701, 587, 30_000_142).await;
     let mut update_harness = ClientHarness::new(SessionBorrowWireTransport {
         ctx: &ctx,
@@ -99,7 +99,7 @@ async fn observability_login_undock_bootstrap_outbound_ledger_and_destiny_stamps
 
 #[tokio::test]
 async fn observability_bug_report_attaches_outbound_ledger_and_destiny_stamps() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut pilot = gm_pilot_in_space(&ctx, 50_002, 90_107_702, 587, 30_000_142).await;
     let mut update_harness = ClientHarness::new(SessionBorrowWireTransport {
         ctx: &ctx,
@@ -135,7 +135,7 @@ async fn observability_bug_report_attaches_outbound_ledger_and_destiny_stamps() 
 
 #[tokio::test]
 async fn observability_gm_slash_session_ledger_and_negative_paths() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut pilot = gm_pilot_in_space(&ctx, 50_003, 90_107_703, 587, 30_000_142).await;
 
     // Happy path via `me` and character ID
@@ -242,7 +242,7 @@ async fn observability_ops_endpoint_gm_and_loopback_enforcement() {
     assert!(!ServerConfig::parse_cli_gm_flag(["eve-server"]));
     assert!(!ServerConfig::parse_cli_gm_flag(["eve-server", "--", "--gm"]));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
     let loopback_v6: IpAddr = "::1".parse().unwrap();
     let remote_v4: IpAddr = "203.0.113.10".parse().unwrap();
@@ -329,7 +329,7 @@ async fn observability_ops_endpoint_gm_and_loopback_enforcement() {
 
 #[test]
 fn observability_sequencer_monotonicity_and_coalesce_integration() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut wire = SessionWireState::new(88_001, 901);
     wire.note_client_tick(199);
     let epoch = wire.enter_space(Some(30_000_142));
@@ -460,7 +460,7 @@ fn observability_sequencer_monotonicity_and_coalesce_integration() {
 
 #[tokio::test]
 async fn wire_login_undock_bootstrap_burst_passes_and_tight_loop_isolates_sessions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();
@@ -546,7 +546,7 @@ async fn wire_login_undock_bootstrap_burst_passes_and_tight_loop_isolates_sessio
 
 #[tokio::test]
 async fn wire_bounded_rpc_args_reject_oversized_strings_without_mutation() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     pin_clock(&ctx);
     let _guard = teardown_guard(&ctx);
     let kw = HashMap::new();

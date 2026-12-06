@@ -538,7 +538,7 @@ pub async fn handle_anchor(ctx: &ServerContext, session: &mut SessionState, args
     })?;
     ensure_structure_ball_in_space(ctx, sys_id, structure_id).await;
     if let Some(st_rec) = ctx.db.with_snapshot(|snap| snap.structures.get(&structure_id).cloned()) {
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_structure_delta(ctx, sys_id, &[st_rec], &[]);
+        crate::services::fleet_social_scanning::emit_signal_tracker_structure_delta(ctx, sys_id, &[st_rec], &[]);
     }
     ctx.emit_typed(
         crate::router::NotificationTarget::SolarSystem(sys_id),
@@ -956,7 +956,7 @@ pub async fn apply_live_combat_damage_to_upwell_structure(
         ))
     })?;
     if let Some(ref destr) = out.destruction {
-        crate::services::fleet_social::fleet_social_scanning::dispatch_signal_tracker_notifications(ctx, destr.pending_signal_tracker_notifs.clone());
+        crate::services::fleet_social_scanning::dispatch_signal_tracker_notifications(ctx, destr.pending_signal_tracker_notifs.clone());
         life::flush_disposal_quasar_notices(ctx, destr, now_unix);
     }
     let destroyed = out.state == life::STATE_DESTROYED;

@@ -18,7 +18,7 @@ const THE_FORGE: u32 = 10_000_002;
 
 fn test_ctx() -> ServerContext {
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    ServerContext::with_repository(db)
+    ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn ensure_test_char(

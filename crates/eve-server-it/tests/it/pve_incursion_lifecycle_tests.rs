@@ -24,7 +24,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn build_test_ctx() -> Arc<ServerContext> {
     let db = Arc::new(WorldRepository::new_empty());
     db.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
-    Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db))
+    Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()))
 }
 
 #[test]

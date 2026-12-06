@@ -6,8 +6,7 @@
 use super::{map_call_req_error_with_telemetry, FlightRecorder};
 use crate::router::ServerContext;
 use eve_db::{
-    CorporationRecord, FleetMemberRecord, FleetRecord, FleetRole, InventoryFlag,
-    InventoryItemRecord, UpwellStructureRecord,
+    CorporationRecord, InventoryFlag, InventoryItemRecord, UpwellStructureRecord,
 };
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::{BridgeRpcError, ClientError, PyRep, RejectionFacts, UserErrorKey};
@@ -534,12 +533,22 @@ fn assert_rejected_wire_facts<'a>(
 
 #[test]
 fn t3a_migrated_files_have_zero_raw_amended_error_sites() {
-    let services_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/services");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let social_services_dir = manifest_dir
+        .parent()
+        .expect("crates dir")
+        .join("eve-server-social/src/services");
+    let services_dir = manifest_dir.join("src/services");
     assert_eq!(T3A_SERVICE_FILES.len(), 26);
 
     let mut violations = Vec::new();
     for rel_file in T3A_SERVICE_FILES {
-        let path = services_dir.join(rel_file);
+        let primary_path = services_dir.join(rel_file);
+        let path = if primary_path.is_file() {
+            primary_path
+        } else {
+            social_services_dir.join(rel_file)
+        };
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         violations.extend(collect_raw_amended_sites_in_production_src(rel_file, &src));
@@ -693,41 +702,6 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
         } if *required_role_mask == service_roles::ROLE_GM_MASK && *actual_role_mask == session.role
     ));
 
-    let mut qa_session = session.clone();
-    qa_session.role = service_roles::ROLE_QA;
-    let qa_err = ctx
-        .dispatch_rpc(
-            &mut qa_session,
-            "charUnboundMgr",
-            None,
-            "GetQAStarterSystemIDs",
-            &[],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("QA role must not pass privileged charUnboundMgr GM gate");
-    let (facts, _) = assert_rejected_wire_facts(
-        "charUnboundMgr",
-        "GetQAStarterSystemIDs",
-        Some(char_id),
-        &qa_err,
-        CODE_INSUFFICIENT_ROLE,
-        UserErrorKey::InsufficientRoles,
-    );
-    let expected_priv_mask = service_roles::ROLE_GMH
-        | service_roles::ROLE_GML
-        | service_roles::ROLE_GMS
-        | service_roles::ROLE_ADMIN;
-    assert_eq!(
-        facts,
-        &RejectionFacts::InsufficientRole {
-            required_role_mask: expected_priv_mask,
-            actual_role_mask: service_roles::ROLE_QA,
-            action: "charUnboundMgr.GetQAStarterSystemIDs".into(),
-        }
-    );
-
     let macho_err = ctx
         .dispatch_rpc(
             &mut session,
@@ -783,35 +757,6 @@ async fn t3a_insufficient_role_handlers_emit_typed_facts() {
             required_role_mask: service_roles::ROLE_GM_MASK | eve_db::service_roles::ROLE_ADMIN,
             actual_role_mask: session.role,
             action: "sessionMgr.EndAllGameSessions".into(),
-        }
-    );
-
-    let war_err = ctx
-        .dispatch_rpc(
-            &mut session,
-            "warRegistry",
-            None,
-            "GMJoinDefender",
-            &[],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("non-GM warRegistry.GMJoinDefender must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "warRegistry",
-        "GMJoinDefender",
-        Some(char_id),
-        &war_err,
-        CODE_INSUFFICIENT_ROLE,
-        UserErrorKey::InsufficientRoles,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::InsufficientRole {
-            required_role_mask: expected_priv_mask,
-            actual_role_mask: session.role,
-            action: "warRegistry.GMJoinDefender".into(),
         }
     );
 
@@ -944,9 +889,6 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
     let ctx = test_ctx();
     let uid = 91_201_u64;
     let char_id = 91_201_001_i64;
-    let burst_uid = 91_202_u64;
-    let burst_char_id = 91_201_003_i64;
-    let target_cid = 91_201_002_i64;
     let corp_id = 98_201_001_i64;
     let enemy_corp_id = 98_201_002_i64;
     let sys_id = 30_000_142_u32;
@@ -954,10 +896,7 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
     let other_ship_id = 1_912_000_101_i64;
     let host_ship_id = 1_912_000_102_i64;
     let analyzer_id = 1_912_000_200_i64;
-    let burst_mod_id = 1_912_000_201_i64;
-    let burst_only_ship_id = 1_912_000_103_i64;
     let enemy_struct_id = 1_912_000_300_i64;
-    let fleet_id = 512_001_i64;
     let kw = HashMap::new();
 
     let analyzer_tid = ctx
@@ -965,15 +904,10 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
         .lowest_matching_type(|t| t.group_id == 538)
         .map(|t| t.type_id)
         .unwrap_or(22_586);
-    let burst_tid = ctx
-        .sde
-        .lowest_matching_type(|t| t.group_id == 1770)
-        .map(|t| t.type_id)
-        .unwrap_or(42_990);
 
     ctx.db.with_mut_snapshot(|snap| {
         let seed = snap.characters.values().next().cloned().expect("seed char");
-        let mut ch = seed.clone();
+        let mut ch = seed;
         ch.character_id = char_id;
         ch.user_id = uid;
         ch.corporation_id = corp_id;
@@ -982,16 +916,6 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
         ch.structure_id = None;
         ch.active_ship_id = ship_id;
         snap.characters.insert(char_id, ch);
-
-        let mut bch = seed;
-        bch.character_id = burst_char_id;
-        bch.user_id = burst_uid;
-        bch.corporation_id = corp_id;
-        bch.solar_system_id = sys_id;
-        bch.station_id = None;
-        bch.structure_id = None;
-        bch.active_ship_id = burst_only_ship_id;
-        snap.characters.insert(burst_char_id, bch);
 
         for (sid, tid) in [
             (ship_id, 587_u32),
@@ -1025,19 +949,6 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
                 ..Default::default()
             },
         );
-        snap.items.insert(
-            burst_mod_id,
-            InventoryItemRecord {
-                item_id: burst_mod_id,
-                type_id: burst_tid,
-                owner_id: burst_char_id,
-                location_id: burst_only_ship_id,
-                flag: InventoryFlag::HiSlot0,
-                quantity: 1,
-                singleton: true,
-                ..Default::default()
-            },
-        );
         snap.structures.insert(
             enemy_struct_id,
             UpwellStructureRecord {
@@ -1053,76 +964,9 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
                 ..Default::default()
             },
         );
-        snap.fleets.insert(
-            fleet_id,
-            FleetRecord {
-                fleet_id,
-                boss_id: char_id,
-                members: vec![char_id, burst_char_id],
-                member_details: HashMap::from([
-                    (
-                        char_id,
-                        FleetMemberRecord {
-                            character_id: char_id,
-                            role: FleetRole::FleetCommander,
-                            job: 2,
-                            ..Default::default()
-                        },
-                    ),
-                    (
-                        burst_char_id,
-                        FleetMemberRecord {
-                            character_id: burst_char_id,
-                            role: FleetRole::SquadMember,
-                            job: 0,
-                            ..Default::default()
-                        },
-                    ),
-                ]),
-                ..Default::default()
-            },
-        );
     });
 
-    // 1. fleet_social_fleet_ops: fleetMgr.FleetWarp while docked
-    //    (direct `handle_fleet_watchlist_ops(..., "LockFromBroadcast", ...)` typed
-    //    `ShipNotInSpace { action: "lock_broadcast_target" }` coverage lives in
-    //    `fleet_social_finder_tactical_edges_tests::t3a_docked_lock_from_broadcast_emits_typed_ship_not_in_space_facts`)
-    let mut docked_fleet_sess = auth_session(uid, char_id, corp_id, sys_id);
-    docked_fleet_sess.station_id = Some(60_003_760);
-    docked_fleet_sess.ship_id = Some(ship_id);
-    docked_fleet_sess.fleet_id = Some(fleet_id);
-    let lock_err = ctx
-        .dispatch_rpc(
-            &mut docked_fleet_sess,
-            "fleetMgr",
-            None,
-            "FleetWarp",
-            &[PyRep::Integer(target_cid)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("docked FleetWarp must fail with ShipNotInSpace");
-    let (facts, _) = assert_rejected_wire_facts(
-        "fleetMgr",
-        "FleetWarp",
-        Some(char_id),
-        &lock_err,
-        CODE_SHIP_NOT_IN_SPACE,
-        UserErrorKey::CantShipNotPresent,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::ShipNotInSpace {
-            ship_id,
-            char_id: Some(char_id),
-            solar_system_id: Some(sys_id),
-            action: "FleetWarp".into(),
-        }
-    );
-
-    // 2. pve_hacking_sites: StartNewGameInstance with ship ball absent (must NOT emit CustomInfo!)
+    // pve_hacking_sites: StartNewGameInstance with ship ball absent (must NOT emit CustomInfo!)
     let mut space_sess = auth_session(uid, char_id, corp_id, sys_id);
     space_sess.ship_id = Some(ship_id);
     ctx.sync_session(&mut space_sess);
@@ -1160,38 +1004,7 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
         }
     );
 
-    // 3. fleet_social_bookmarks: BookmarkLocation when ship ball is absent
-    let bm_err = ctx
-        .dispatch_rpc(
-            &mut space_sess,
-            "bookmark",
-            None,
-            "BookmarkLocation",
-            &[PyRep::String("Safe Spot".into())],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("in-space BookmarkLocation without ship ball must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "bookmark",
-        "BookmarkLocation",
-        Some(char_id),
-        &bm_err,
-        CODE_SHIP_NOT_IN_SPACE,
-        UserErrorKey::CantShipNotPresent,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::ShipNotInSpace {
-            ship_id,
-            char_id: Some(char_id),
-            solar_system_id: Some(sys_id),
-            action: "bookmark_in_space".into(),
-        }
-    );
-
-    // 4. fitting_ship_bays_store_ops: StoreVessel when active/host balls are absent
+    // fitting_ship_bays_store_ops: StoreVessel when active/host balls are absent
     let store_err = ctx
         .dispatch_rpc(
             &mut space_sess,
@@ -1221,41 +1034,6 @@ async fn t3a_ship_not_in_space_handlers_emit_typed_facts() {
             action: "ship_bay_access".into(),
         }
     );
-
-    // 5. corp_registry_burst_fallback: dogmaIM.Activate burst fallback when ball absent
-    let mut burst_sess = auth_session(burst_uid, burst_char_id, corp_id, sys_id);
-    burst_sess.ship_id = Some(burst_only_ship_id);
-    burst_sess.fleet_id = Some(fleet_id);
-    ctx.sync_session(&mut burst_sess);
-    let burst_err = ctx
-        .dispatch_rpc(
-            &mut burst_sess,
-            "dogmaIM",
-            None,
-            "Activate",
-            &[PyRep::Integer(burst_mod_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("burst fallback without ship ball must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "Activate",
-        Some(burst_char_id),
-        &burst_err,
-        CODE_SHIP_NOT_IN_SPACE,
-        UserErrorKey::CantShipNotPresent,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::ShipNotInSpace {
-            ship_id: burst_only_ship_id,
-            char_id: Some(burst_char_id),
-            solar_system_id: Some(sys_id),
-            action: "command_burst".into(),
-        }
-    );
 }
 
 #[tokio::test]
@@ -1266,7 +1044,6 @@ async fn t3a_module_not_found_handlers_emit_typed_facts() {
     let corp_id = 98_301_001_i64;
     let sys_id = 30_000_142_u32;
     let ship_id = 1_913_000_100_i64;
-    let titan_ship_id = 1_913_000_101_i64;
     let weapon_id = 1_913_000_200_i64;
     let missing_mod_id = 999_888_777_i64;
     let kw = HashMap::new();
@@ -1294,19 +1071,6 @@ async fn t3a_module_not_found_handlers_emit_typed_facts() {
                 owner_id: char_id,
                 location_id: 60_003_760,
                 flag: InventoryFlag::Hangar,
-                quantity: 1,
-                singleton: true,
-                ..Default::default()
-            },
-        );
-        snap.items.insert(
-            titan_ship_id,
-            InventoryItemRecord {
-                item_id: titan_ship_id,
-                type_id: 671, // Erebus Titan
-                owner_id: char_id,
-                location_id: i64::from(sys_id),
-                flag: InventoryFlag::None,
                 quantity: 1,
                 singleton: true,
                 ..Default::default()
@@ -1359,45 +1123,6 @@ async fn t3a_module_not_found_handlers_emit_typed_facts() {
         &RejectionFacts::ModuleNotFound {
             module_id: missing_mod_id,
             owner_entity_id: Some(ship_id),
-            type_id: None,
-        }
-    );
-
-    // 2. dogmaIM.Activate unknown module on Titan (direct activate_clone_vat_bay check relocated to fitting_scanners_superweapons_tests)
-    let mut titan_sess = auth_session(uid, char_id, corp_id, sys_id);
-    titan_sess.ship_id = Some(titan_ship_id);
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.station_id = None;
-            ch.active_ship_id = titan_ship_id;
-        }
-    });
-    ctx.sync_session(&mut titan_sess);
-    let act_err = ctx
-        .dispatch_rpc(
-            &mut titan_sess,
-            "dogmaIM",
-            None,
-            "Activate",
-            &[PyRep::Integer(missing_mod_id)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("dogmaIM.Activate with missing module on Titan must fail");
-    let (facts, _) = assert_rejected_wire_facts(
-        "dogmaIM",
-        "Activate",
-        Some(char_id),
-        &act_err,
-        CODE_MODULE_NOT_FOUND,
-        UserErrorKey::ItemNotFound,
-    );
-    assert_eq!(
-        facts,
-        &RejectionFacts::ModuleNotFound {
-            module_id: missing_mod_id,
-            owner_entity_id: Some(titan_ship_id),
             type_id: None,
         }
     );

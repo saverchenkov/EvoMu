@@ -2361,7 +2361,7 @@ pub struct SystemHandle {
     pub(in crate::system_actor) completed_post_unlock_seq: Arc<std::sync::atomic::AtomicU64>,
     pub(in crate::system_actor) fighters_needs_hydration: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) fighter_ctx: Arc<super::fighters_persistence::FighterHandleCtx>,
-    pub(crate) event_tx: broadcast::Sender<TickBroadcast>,
+    pub event_tx: broadcast::Sender<TickBroadcast>,
     pub(crate) ball_positions: Arc<BallPositionSyncCache>,
     pub(crate) scrambled_balls: Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
     pub(crate) tethered_balls: Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
@@ -2387,10 +2387,10 @@ pub struct SystemHandle {
     pub(crate) pending_destroyed_balls: super::PendingDestroyedOutbox,
     pub(in crate::system_actor) pending_cold_probes:
         Arc<std::sync::Mutex<super::types::ColdProbeHandoffState>>,
-    #[cfg(test)]
-    pub(crate) panic_next_command_for_test: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(test)]
-    pub(crate) panic_on_command_countdown_for_test: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(any(test, feature = "testkit"))]
+    pub panic_next_command_for_test: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(any(test, feature = "testkit"))]
+    pub panic_on_command_countdown_for_test: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     pub(crate) panic_after_destruction_for_test: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only switch that panics inside the actor command loop after the command handler runs (`#1173`).

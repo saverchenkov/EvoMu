@@ -18,10 +18,10 @@ fn test_ctx() -> ServerContext {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),
             Arc::new(eve_db::WorldRepository::with_demo_seed()),
-        )
+        ).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
     } else {
-        let ctx = ServerContext::new();
+        let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
         let _ = SHARED_SDE.set(Arc::clone(&ctx.sde));
         ctx
     }
@@ -419,7 +419,7 @@ fn notification_mgr_lifecycle_and_unknown_dispatch() {
 
 #[test]
 fn config_corp_ticker_names_includes_governance_logo_fields() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut sess = SessionState::new(102);
     sess.user_id = Some(1);
     sess.character_id = Some(90_000_001);

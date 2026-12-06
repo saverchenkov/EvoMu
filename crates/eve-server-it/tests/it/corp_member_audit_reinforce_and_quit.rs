@@ -36,7 +36,7 @@ pub(crate) async fn found_corp_with_member(ctx: &ServerContext, s1: &mut eve_mac
 
 #[tokio::test]
 async fn test_live_member_audit_history_and_corp_quit_cleanup() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     fund_pilots(&ctx, &[(PILOT_1, 5_000_000_000.0), (PILOT_2, 100_000_000.0)]).await;
     let mut s1 = login(&ctx, 8901, "demo", PILOT_1).await;
@@ -125,7 +125,7 @@ async fn test_live_member_audit_history_and_corp_quit_cleanup() {
 #[tokio::test]
 async fn test_live_structure_reinforce_default_adopted_by_new_structure() {
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
     fund_pilots(&ctx, &[(PILOT_1, 60_000_000_000.0), (PILOT_2, 100_000_000.0)]).await;

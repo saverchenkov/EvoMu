@@ -2829,7 +2829,7 @@ impl SystemHandle {
     }
 
     /// Commits spawned belt/GM NPC entities into this live system's actor (`false` if stopped/closed).
-    pub(crate) async fn npc_spawns_commit_entities(
+    pub async fn npc_spawns_commit_entities(
         &self,
         entities: Vec<(i64, crate::system_actor::npc_tactical_state_types::NpcCombatEntity)>,
     ) -> bool {
@@ -3038,7 +3038,7 @@ impl SystemHandle {
     }
 
     /// Sets or replaces `/soak logi` state on this live actor, returning `Some(soak_id)` or `None` if stopped/closed.
-    pub(crate) async fn set_gm_logi_soak(
+    pub async fn set_gm_logi_soak(
         &self,
         state: crate::system_actor::actor_state_types::GmLogiSoakState,
     ) -> Option<u64> {
@@ -3056,7 +3056,7 @@ impl SystemHandle {
     }
 
     /// Removes and returns `/soak logi` state when `expected_soak_id` matches (`None` on `expected_soak_id` clears unconditionally; `None` return if absent, mismatched, or stopped).
-    pub(crate) async fn take_gm_logi_soak(
+    pub async fn take_gm_logi_soak(
         &self,
         expected_soak_id: Option<u64>,
     ) -> Option<crate::system_actor::actor_state_types::GmLogiSoakState> {
@@ -3075,7 +3075,7 @@ impl SystemHandle {
     }
 
     /// Removes and returns `/soak logi` state synchronously when `expected_soak_id` matches (`None` if absent, mismatched, or stopped).
-    pub(crate) fn take_gm_logi_soak_sync(
+    pub fn take_gm_logi_soak_sync(
         &self,
         expected_soak_id: Option<u64>,
     ) -> Option<crate::system_actor::actor_state_types::GmLogiSoakState> {
@@ -3095,7 +3095,7 @@ impl SystemHandle {
     }
 
     /// Updates live `npc_ids` on an existing `/soak logi` state matching `expected_soak_id` without resurrecting a stopped soak.
-    pub(crate) fn update_gm_logi_soak_npc_ids_sync(
+    pub fn update_gm_logi_soak_npc_ids_sync(
         &self,
         expected_soak_id: u64,
         npc_ids: Vec<i64>,
@@ -3116,7 +3116,7 @@ impl SystemHandle {
     }
 
     /// Inserts or replaces a `/deadwarp` state on this live actor, returning `Some(deadwarp_id)` or `None` if stopped/closed.
-    pub(crate) async fn insert_gm_deadwarp(
+    pub async fn insert_gm_deadwarp(
         &self,
         ship_id: i64,
         state: crate::system_actor::actor_state_types::GmDeadwarpState,
@@ -3136,7 +3136,7 @@ impl SystemHandle {
     }
 
     /// Removes a `/deadwarp` state matching `ship_id` first or `char_id` (`None` if absent or stopped/closed).
-    pub(crate) async fn remove_gm_deadwarp(
+    pub async fn remove_gm_deadwarp(
         &self,
         ship_id: i64,
         char_id: Option<i64>,

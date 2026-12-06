@@ -607,7 +607,7 @@ fn push_service_acl_row(
     }
 }
 
-pub(crate) fn handle_save_profile_settings(
+pub fn handle_save_profile_settings(
     ctx: &ServerContext,
     session: &SessionState,
     args: &[PyRep],
@@ -1208,5 +1208,5 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 ];
 
 #[cfg(test)]
-#[path = "structure_profiles_rpc_tests.rs"]
-mod structure_profiles_rpc_tests;
+#[path = "structure_profiles_rpc_extra_unit_tests.rs"]
+mod structure_profiles_rpc_extra_unit_tests;

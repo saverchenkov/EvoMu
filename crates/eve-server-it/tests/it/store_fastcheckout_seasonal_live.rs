@@ -218,7 +218,7 @@ async fn test_store_manager_categories_and_products_live() {
         "rpc:storeManager.get_products",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|s| {
         s.quasar_commerce.nes_store_catalog = None;
@@ -311,7 +311,7 @@ async fn test_fast_checkout_offers_and_buy_live() {
         "rpc:FastCheckoutService.BuyOffer",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     ctx.db.with_mut_snapshot(|s| {
         s.quasar_commerce.nes_store_catalog = None;
@@ -496,7 +496,7 @@ async fn test_fast_checkout_offers_and_buy_live() {
 
 #[tokio::test]
 async fn test_seasonal_login_campaign_lifecycle_live() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = SessionState::new(96_301);
@@ -602,7 +602,7 @@ async fn test_fast_checkout_excludes_weekly_sp_and_aligns_dual_price_billing_liv
         "rpc:storeManager.buy_offer",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut sess = SessionState::new(96_401);

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 #[tokio::test]
 async fn r6_t4_02_certificate_activation_enforces_locks_escrow_trades_location_and_replay() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let uid = ctx.db.provision_player_account("r6_t4_mct_user", "pass_m");
     let char_id = 91_000_201i64;
     let corp_id = 98_000_201i64;
@@ -150,7 +150,7 @@ fn domain_market_acl_structure_access_market_visibility_and_industry_activity() 
     };
     use eve_db::{WarRecord, WorldStateSnapshot};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let owner_corp = 1_500_001_i64; // < 98_000_000 so public unless access profile denies
     let ally_corp = 98_500_002_i64;
     let neutral_corp = 98_500_003_i64;
@@ -651,4 +651,505 @@ fn domain_market_acl_contract_visibility_party_and_region_resolution() {
     assert!(contract_in_region(&sde, &snap, struct_id, sys_region));
     assert!(!contract_in_region(&sde, &snap, struct_id, sys_region + 99));
     assert!(!contract_in_region(&sde, &snap, 77_777_777, forge_region));
+}
+
+mod quasar_sso_switch_and_c9_wire_tests {
+    use bytes::{Buf, Bytes, BytesMut};
+    use eve_db::accounts::{hmac_sha256, sha256_bytes};
+    use eve_db::base64url_encode_no_pad;
+    use eve_esi::esi::{EsiHttpRequest, EsiRouter};
+    use eve_machonet::SessionState;
+    use eve_proto::quasar::{
+        AuthoritativeContext, EvePublicEvent, EvePublicNotice, EvePublicRequest,
+        EvePublicResponse, GoogleAny, QuasarMessage, WireField, WireMessage, WireValue,
+        TYPE_GOOGLEAPIS_PREFIX,
+    };
+    use eve_proto::PyRep;
+    use eve_server::quasar_gateway::{NoticeScope, STATUS_FORBIDDEN, STATUS_OK};
+    use eve_server::router::ServerContext;
+    use eve_server::sso::handle_http_request;
+    use eve_quasar_grpc::quasar_grpc::{frame_grpc_message, handle_quasar_grpc_connection};
+    use http::{Request, StatusCode};
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn sign_hs256(header_json: &str, payload_json: &str, secret: &[u8]) -> String {
+        let signing_input = format!(
+            "{}.{}",
+            base64url_encode_no_pad(header_json.as_bytes()),
+            base64url_encode_no_pad(payload_json.as_bytes())
+        );
+        let sig = hmac_sha256(secret, signing_input.as_bytes());
+        format!("{signing_input}.{}", base64url_encode_no_pad(&sig))
+    }
+
+    fn auth_ctx_opt(
+        uid: u64,
+        cid: Option<i64>,
+        corp_id: Option<i64>,
+        now_u: u64,
+    ) -> AuthoritativeContext {
+        AuthoritativeContext::for_session_at(
+            Some(uid as i32),
+            cid.map(|c| c as u32),
+            corp_id.map(|c| c as u32),
+            0,
+            "tranquility",
+            vec![7; 16],
+            now_u,
+        )
+    }
+
+    async fn spawn_grpc_server(ctx: Arc<ServerContext>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let c = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    let _ = handle_quasar_grpc_connection(sock, c).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn wire_rpc(
+        ctx: &ServerContext,
+        sess: &mut SessionState,
+        service: &str,
+        method: &str,
+        args: &[PyRep],
+        kwargs: &HashMap<String, PyRep>,
+    ) -> Result<PyRep, eve_proto::BridgeRpcError> {
+        let mut harness = crate::common::borrow_wire_harness(ctx, sess)
+            .with_mode(eve_testkit::client_harness::ContractValidationMode::ReportOnly);
+        harness.transport_mut().preserve_char_notifications = true;
+        harness
+            .call_exchange(service, None, method, args, kwargs)
+            .await
+            .result
+            .map_err(|err| eve_proto::BridgeRpcError::new(err.code, err.message))
+    }
+
+    async fn read_single_grpc_response(rsp: http::Response<h2::RecvStream>) -> EvePublicResponse {
+        let mut body = rsp.into_body();
+        let mut buf = BytesMut::new();
+        while let Some(chunk) = body.data().await {
+            buf.extend_from_slice(&chunk.expect("data chunk"));
+        }
+        let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+        buf.advance(5);
+        EvePublicResponse::decode_proto(&buf.split_to(len)).expect("decode EvePublicResponse")
+    }
+
+    #[tokio::test]
+    async fn c9_audit_member_and_dev_index_direct_handler_wire_shapes() {
+        let ctx = ServerContext::new()
+            .with_service_layer_bundle(eve_server_social::service_layer_bundle());
+        let corp_id = 98_000_001_i64;
+        eve_testkit::legal_fixture::seed_legal_corp_member(
+            &ctx.db,
+            90_000_001,
+            corp_id,
+            "C9 Audit Corp",
+            "C9AC",
+            false,
+            u64::MAX,
+            None,
+        );
+        eve_testkit::legal_fixture::seed_legal_corp_member(
+            &ctx.db,
+            90_000_002,
+            corp_id,
+            "C9 Audit Corp",
+            "C9AC",
+            false,
+            0,
+            None,
+        );
+        let uid = ctx.db.with_mut_snapshot(|snap| {
+            let uid = snap.characters.get(&90_000_001).unwrap().user_id;
+            snap.corp_governance.entry(corp_id).or_default().role_audit_log.push((
+                90_000_002,
+                90_000_001,
+                0,
+                1,
+                1_800_025_000,
+            ));
+            let st = snap.system_states.entry(30_000_144).or_default();
+            st.military_index = 4;
+            st.industrial_index = 5;
+            st.strategic_index = 1;
+            uid
+        });
+        let mut sess = SessionState::new(93_601);
+        sess.user_id = Some(uid);
+        sess.character_id = Some(90_000_001);
+        ctx.sync_session(&mut sess);
+        let kw = HashMap::new();
+
+        let audit = wire_rpc(
+            &ctx,
+            &mut sess,
+            "corpmgr",
+            "AuditMember",
+            &[PyRep::Integer(90_000_002)],
+            &kw,
+        )
+        .await
+        .expect("corpmgr.AuditMember");
+        let PyRep::Tuple(parts) = audit else {
+            panic!("expected 2-tuple from AuditMember");
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], parts[1]);
+        assert!(matches!(&parts[0], PyRep::Rowset { rows, .. } if rows.len() == 1));
+
+        let dev = wire_rpc(
+            &ctx,
+            &mut sess,
+            "devIndexManager",
+            "GetAllDevelopmentIndices",
+            &[],
+            &kw,
+        )
+        .await
+        .expect("devIndexManager.GetAllDevelopmentIndices");
+        let PyRep::Dict(entries) = dev else {
+            panic!("expected Dict from GetAllDevelopmentIndices");
+        };
+        let (_, entry) = entries
+            .iter()
+            .find(|(k, _)| *k == PyRep::Integer(30_000_144))
+            .expect("system 30000144 dev index entry");
+        assert_eq!(entry.dict_get("militaryPoints"), Some(&PyRep::Integer(4_000)));
+        assert_eq!(entry.dict_get("industrialPoints"), Some(&PyRep::Integer(5_000)));
+        assert_eq!(entry.dict_get("claimedFor"), Some(&PyRep::Integer(1)));
+    }
+
+    #[tokio::test]
+    async fn quasar_sso_zero_char_and_multichar_switching_work_while_blocking_impersonation() {
+        let ctx = Arc::new(
+            ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()),
+        );
+        let now_u = ctx.now_unix();
+        let zero_uid = ctx.db.provision_player_account("zero_char_acct", "pass_zero");
+        let multi_uid = ctx.db.provision_player_account("multi_char_acct", "pass_multi");
+        let other_uid = ctx.db.provision_player_account("other_char_acct", "pass_other");
+        let (char_a, char_b, victim_char, new_cid) =
+            (92_100_001i64, 92_100_002i64, 92_100_003i64, 92_100_004i64);
+
+        ctx.db.with_mut_snapshot(|snap| {
+            for (cid, name, uid) in [
+                (char_a, "MultiAlpha", multi_uid),
+                (char_b, "MultiBeta", multi_uid),
+                (victim_char, "OtherPilot", other_uid),
+            ] {
+                let mut ch = snap.characters[&90_000_001].clone();
+                ch.character_id = cid;
+                ch.name = name.into();
+                ch.user_id = uid;
+                ch.corporation_id = 1_000_009;
+                snap.characters.insert(cid, ch);
+            }
+        });
+
+        let verifier = "pkce_zero_char_verifier_0123456789abcdef_xyz";
+        let challenge = base64url_encode_no_pad(&sha256_bytes(verifier.as_bytes()));
+        let mut json_hdrs = HashMap::new();
+        json_hdrs.insert("content-type".into(), "application/json".into());
+        let auth_resp = handle_http_request(
+            &ctx,
+            "POST",
+            "/v2/oauth/authorize",
+            &json_hdrs,
+            serde_json::to_vec(&serde_json::json!({
+                "client_id": "eveLauncherTQ",
+                "redirect_uri": "http://127.0.0.1/cb",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "scope": ["esi-wallet.read_character_wallet.v1"],
+                "username": "zero_char_acct",
+                "password": "pass_zero"
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(auth_resp.status_code, 302);
+        let loc = auth_resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        let code = loc.split("code=").nth(1).unwrap().split('&').next().unwrap();
+
+        let tok_resp = handle_http_request(
+            &ctx,
+            "POST",
+            "/v2/oauth/token",
+            &json_hdrs,
+            serde_json::to_vec(&serde_json::json!({
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": "eveLauncherTQ",
+                "redirect_uri": "http://127.0.0.1/cb",
+                "code_verifier": verifier
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(tok_resp.status_code, 200);
+        let tok_json: Value = serde_json::from_slice(&tok_resp.body).unwrap();
+        let zero_jwt = tok_json["access_token"].as_str().unwrap().to_string();
+
+        let mut bearer_hdrs = HashMap::new();
+        bearer_hdrs.insert("authorization".into(), format!("Bearer {zero_jwt}"));
+        let verify_resp = handle_http_request(&ctx, "GET", "/v2/oauth/verify", &bearer_hdrs, b"");
+        assert_eq!(verify_resp.status_code, 200);
+        let verify_json: Value = serde_json::from_slice(&verify_resp.body).unwrap();
+        assert_eq!(verify_json["TokenType"], "User");
+        assert_eq!(verify_json["CharacterID"], 0);
+
+        let esi = EsiRouter::new(Arc::clone(&ctx));
+        let mut esi_req = EsiHttpRequest::new("GET", "/latest/characters/90000001/wallet/");
+        esi_req
+            .headers
+            .insert("authorization".into(), format!("Bearer {zero_jwt}"));
+        assert_eq!(esi.handle_request(&esi_req).status_code, 403);
+
+        let secret_check = sign_hs256(
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            &format!(r#"{{"sub":"CHARACTER:EVE:0","exp":{}}}"#, now_u + 600),
+            b"dev",
+        );
+        assert!(ctx.db.verify_quasar_bearer_jwt(&secret_check, now_u).is_err());
+
+        let addr = spawn_grpc_server(Arc::clone(&ctx)).await;
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let uid_payload = WireMessage {
+            fields: vec![WireField {
+                field_number: 1,
+                value: WireValue::Varint(zero_uid),
+            }],
+        }
+        .encode();
+        let user_req = EvePublicRequest {
+            authoritative_context: Some(auth_ctx_opt(zero_uid, None, None, now_u)),
+            payload: Some(GoogleAny {
+                type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}eve_public.character.GetNamesByUserRequest"),
+                value: uid_payload.clone(),
+            }),
+            ..Default::default()
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri("http://127.0.0.1/eve_public.gateway.Requests/Send")
+            .header("content-type", "application/grpc")
+            .header("authorization", format!("Bearer {zero_jwt}"))
+            .body(())
+            .unwrap();
+        let (rsp_fut, mut send_body) = client.send_request(req, false).unwrap();
+        send_body
+            .send_data(frame_grpc_message(&user_req.encode_proto()), true)
+            .unwrap();
+        assert_eq!(
+            read_single_grpc_response(rsp_fut.await.unwrap()).await.status_code,
+            STATUS_OK
+        );
+
+        let notice_req = Request::builder()
+            .method("POST")
+            .uri("http://127.0.0.1/eve_public.gateway.Notices/Consume")
+            .header("content-type", "application/grpc")
+            .header("authorization", format!("Bearer {zero_jwt}"))
+            .body(())
+            .unwrap();
+        let (notice_rsp_fut, mut notice_send) = client.send_request(notice_req, false).unwrap();
+        notice_send
+            .send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+            .unwrap();
+        let notice_rsp = notice_rsp_fut.await.unwrap();
+        assert_eq!(notice_rsp.status(), StatusCode::OK);
+        let mut notice_body = notice_rsp.into_body();
+
+        ctx.db.with_mut_snapshot(|snap| {
+            let mut ch = snap.characters[&90_000_001].clone();
+            ch.character_id = new_cid;
+            ch.name = "FreshlyCreated".into();
+            ch.user_id = zero_uid;
+            ch.corporation_id = 1_000_009;
+            snap.characters.insert(new_cid, ch);
+        });
+        let mut macho_sess = SessionState::new(99_472);
+        macho_sess.user_id = Some(zero_uid);
+        ctx.db
+            .acquire_online_lock(zero_uid, 99_472, Some(new_cid), true, now_u)
+            .unwrap();
+        let sel_res = wire_rpc(
+            &ctx,
+            &mut macho_sess,
+            "charUnboundMgr",
+            "SelectCharacterID",
+            &[PyRep::Integer(new_cid)],
+            &HashMap::new(),
+        )
+        .await
+        .expect("charUnboundMgr.SelectCharacterID");
+        assert!(matches!(sel_res, PyRep::KeyVal(_)));
+
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let _ = ctx.quasar_gateway.publish_notice(
+            NoticeScope::Character(new_cid as u32),
+            GoogleAny {
+                type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}eve_public.test.NewCharNotice"),
+                value: vec![0x08, 0x2A],
+            },
+            now_u,
+        );
+        let mut saw_new_char_notice = false;
+        for _ in 0..8 {
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), notice_body.data())
+                .await
+                .expect("notice timeout")
+                .expect("notice stream open")
+                .expect("notice frame");
+            let mut offset = 0usize;
+            while offset + 5 <= chunk.len() {
+                let n_len = u32::from_be_bytes([
+                    chunk[offset + 1],
+                    chunk[offset + 2],
+                    chunk[offset + 3],
+                    chunk[offset + 4],
+                ]) as usize;
+                let end = offset + 5 + n_len;
+                if end > chunk.len() {
+                    break;
+                }
+                let decoded_notice = EvePublicNotice::decode_proto(&chunk[offset + 5..end]).unwrap();
+                if decoded_notice
+                    .payload
+                    .as_ref()
+                    .is_some_and(|p| p.type_url.ends_with("eve_public.test.NewCharNotice"))
+                {
+                    saw_new_char_notice = true;
+                    break;
+                }
+                offset = end;
+            }
+            if saw_new_char_notice {
+                break;
+            }
+        }
+        assert!(
+            saw_new_char_notice,
+            "expected eve_public.test.NewCharNotice on upgraded stream"
+        );
+
+        let code_m = ctx
+            .db
+            .authorize_pkce(
+                "multi_char_acct",
+                "pass_multi",
+                char_a,
+                "eveLauncherTQ",
+                "http://127.0.0.1/cb",
+                Vec::new(),
+                &challenge,
+                "S256",
+                now_u,
+            )
+            .unwrap();
+        let multi_jwt = ctx
+            .db
+            .exchange_pkce_code(&code_m, "eveLauncherTQ", verifier, now_u)
+            .unwrap()
+            .access_token;
+
+        let multi_uid_payload = WireMessage {
+            fields: vec![WireField {
+                field_number: 1,
+                value: WireValue::Varint(multi_uid),
+            }],
+        }
+        .encode();
+        let switch_to_b_req = EvePublicRequest {
+            authoritative_context: Some(auth_ctx_opt(multi_uid, Some(char_b), Some(1_000_009), now_u)),
+            payload: Some(GoogleAny {
+                type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}eve_public.character.GetNamesByUserRequest"),
+                value: multi_uid_payload,
+            }),
+            ..Default::default()
+        };
+        let req_b = Request::builder()
+            .method("POST")
+            .uri("http://127.0.0.1/eve_public.gateway.Requests/Send")
+            .header("content-type", "application/grpc")
+            .header("authorization", format!("Bearer {multi_jwt}"))
+            .body(())
+            .unwrap();
+        let (rsp_b_fut, mut send_b) = client.send_request(req_b, false).unwrap();
+        send_b
+            .send_data(frame_grpc_message(&switch_to_b_req.encode_proto()), true)
+            .unwrap();
+        assert_eq!(
+            read_single_grpc_response(rsp_b_fut.await.unwrap()).await.status_code,
+            STATUS_OK
+        );
+
+        let ev_b = EvePublicEvent {
+            authoritative_context: Some(auth_ctx_opt(multi_uid, Some(char_b), Some(1_000_009), now_u)),
+            ..Default::default()
+        };
+        let req_ev_b = Request::builder()
+            .method("POST")
+            .uri("http://127.0.0.1/eve_public.gateway.Events/Publish")
+            .header("content-type", "application/grpc")
+            .header("authorization", format!("Bearer {multi_jwt}"))
+            .body(())
+            .unwrap();
+        let (rsp_ev_b_fut, mut send_ev_b) = client.send_request(req_ev_b, false).unwrap();
+        send_ev_b
+            .send_data(frame_grpc_message(&ev_b.encode_proto()), true)
+            .unwrap();
+        let ev_b_rsp = rsp_ev_b_fut.await.unwrap();
+        assert_eq!(ev_b_rsp.status(), StatusCode::OK);
+        let ev_ack = ev_b_rsp.into_body().data().await.unwrap().unwrap();
+        assert_eq!(&ev_ack[..5], &[0, 0, 0, 0, 0]);
+
+        let spoof_req = EvePublicRequest {
+            authoritative_context: Some(auth_ctx_opt(
+                multi_uid,
+                Some(victim_char),
+                Some(1_000_009),
+                now_u,
+            )),
+            payload: switch_to_b_req.payload.clone(),
+            ..Default::default()
+        };
+        let req_spoof = Request::builder()
+            .method("POST")
+            .uri("http://127.0.0.1/eve_public.gateway.Requests/Send")
+            .header("content-type", "application/grpc")
+            .header("authorization", format!("Bearer {multi_jwt}"))
+            .body(())
+            .unwrap();
+        let (rsp_sp_fut, mut send_sp) = client.send_request(req_spoof, false).unwrap();
+        send_sp
+            .send_data(frame_grpc_message(&spoof_req.encode_proto()), true)
+            .unwrap();
+        assert_eq!(
+            read_single_grpc_response(rsp_sp_fut.await.unwrap()).await.status_code,
+            STATUS_FORBIDDEN
+        );
+    }
 }

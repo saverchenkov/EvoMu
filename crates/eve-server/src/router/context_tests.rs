@@ -781,7 +781,6 @@ async fn unified_clock_tick_pipeline_syncs_ballpark_stats_and_preserves_ice_belt
     let char_id = 90_000_001_i64;
     let sys_id = 30_000_142_u32;
     let ship_id = 100_000_777_i64;
-    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
 
     ctx.db.acquire_online_lock(1, 501, Some(char_id), true, base_now).unwrap();
     let sys_h = ctx.systems.get_or_spawn(sys_id);
@@ -817,7 +816,7 @@ async fn unified_clock_tick_pipeline_syncs_ballpark_stats_and_preserves_ice_belt
         )
         .await;
 
-    let now_ft = ctx.now_blueos_filetime_ticks();
+    let _now_ft = ctx.now_blueos_filetime_ticks();
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.station_id = None;
@@ -829,15 +828,18 @@ async fn unified_clock_tick_pipeline_syncs_ballpark_stats_and_preserves_ice_belt
             ship_id,
             make_item(ship_id, 587, char_id, sys_id as i64, InventoryFlag::None, 1),
         );
-        // Expired Expert System
-        snap.node_graph_state.expert_systems.entry(char_id).or_default().insert(
-            1001,
-            eve_db::service_domains::ExpertSystemRecord {
-                type_id: 1001,
-                inserted_at_ft: now_ft - 10_000_000,
-                expires_at_ft: now_ft,
-                skills_granted: [(3300, 3)].into_iter().collect(),
-            },
+        // Complete a tiny skill queue entry on the 1s tick so core `advance_skill_queues_for_clock`
+        // invalidates & projects ship stats into the active ballpark (`#735`, `#922`).
+        snap.set_skill_queue(
+            char_id,
+            vec![eve_db::SkillQueueEntry {
+                type_id: 3402,
+                target_level: 1,
+                start_sp: 249.99,
+                end_sp: 250.0,
+                duration_seconds: 0.01,
+                started_at_unix: Some(base_now),
+            }],
         );
         // IceBelt anomaly past generic TTL must survive, while normal Combat anomaly expires.
         let anoms = snap.cosmic_anomalies.entry(sys_id).or_default();
@@ -867,10 +869,6 @@ async fn unified_clock_tick_pipeline_syncs_ballpark_stats_and_preserves_ice_belt
             lifetime_seconds: 3_600,
             cleared: false,
         });
-        // Matured pending friendly-fire toggle on corp governance.
-        let gov = snap.corp_governance.entry(corp_id).or_default();
-        gov.friendly_fire_legal = false;
-        gov.pending_friendly_fire = Some((true, base_now + 1));
     });
     let _ = ctx.drain_notifications_for_char(char_id);
 
@@ -880,14 +878,10 @@ async fn unified_clock_tick_pipeline_syncs_ballpark_stats_and_preserves_ice_belt
     assert_eq!(ctx.tick_wall_second(), 0);
     clock.set_paused(false);
 
-    // Stepping 1s wall tick triggers unified pipeline: sweeps expert systems, syncs ballpark stats,
-    // expires CombatAnomaly while preserving IceBelt, and promotes matured corp grants.
-    let expected = ctx.build_ship_combat_state(char_id, ship_id, 587);
+    // Stepping 1s wall tick syncs ballpark stats and expires CombatAnomaly while preserving IceBelt
+    // (social expert-system & corp-governance tick hooks are tested in `eve-server-social`).
     assert_eq!(ctx.tick_wall_second(), 1);
-
-    let notifs = ctx.drain_notifications_for_char(char_id);
-    assert!(notifs.iter().any(|n| n.event == "OnExpertSystemsUpdated"));
-    assert!(notifs.iter().any(|n| n.event == "OnServerSkillsChanged"));
+    let expected = ctx.build_ship_combat_state(char_id, ship_id, 587);
 
     let (_, ball) = sys_h.get_ball_snapshot(ship_id).await.unwrap().unwrap();
     let exp_vel = expected.base_max_velocity.expect("build_ship_combat_state sets base_max_velocity");
@@ -903,12 +897,9 @@ async fn unified_clock_tick_pipeline_syncs_ballpark_stats_and_preserves_ice_belt
     assert!((cs.max_shield_hp - expected.max_shield_hp).abs() < 1e-3);
 
     ctx.db.with_snapshot(|snap| {
-        assert!(snap.node_graph_state.expert_systems.get(&char_id).map_or(true, |m| m.is_empty()));
         let anoms = &snap.cosmic_anomalies[&sys_id];
         assert!(anoms.iter().any(|a| a.anomaly_id == "ICE-1"));
         assert!(!anoms.iter().any(|a| a.anomaly_id == "COMB-1"));
-        assert!(snap.corp_governance[&corp_id].friendly_fire_legal);
-        assert!(snap.corp_governance[&corp_id].pending_friendly_fire.is_none());
     });
 }
 

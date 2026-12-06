@@ -49,7 +49,7 @@ async fn move_ship_near_gate(ctx: &ServerContext, sys_id: u32, ship_id: i64, gat
 
 #[tokio::test]
 async fn test_abyssal_entry_client_is_ready_and_exit_sync() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let kw = HashMap::new();
     let mut sess = SessionState::new(9_801);
@@ -219,7 +219,7 @@ async fn test_abyssal_entry_client_is_ready_and_exit_sync() {
 
 #[tokio::test]
 async fn capsule_inventory_is_accessible_after_ship_loss() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut sess = SessionState::new(9_302);
     let kw = HashMap::new();
@@ -311,7 +311,7 @@ async fn capsule_inventory_is_accessible_after_ship_loss() {
 
 #[tokio::test]
 async fn reentrant_db_read_snapshot_and_container_list_never_deadlock() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let nested = ctx.db.with_snapshot(|outer| {
         ctx.db.with_snapshot(|inner| {

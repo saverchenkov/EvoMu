@@ -1067,7 +1067,8 @@ impl TwoServerContexts {
             let server = ServerContext::with_sde_and_repository(
                 std::sync::Arc::clone(sde),
                 std::sync::Arc::clone(repo),
-            );
+            )
+            .with_service_layer_bundle(eve_server_social::service_layer_bundle());
             let server = if seed_rng {
                 server.with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
             } else {

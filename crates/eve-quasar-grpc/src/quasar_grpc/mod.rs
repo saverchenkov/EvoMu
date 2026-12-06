@@ -1157,45 +1157,8 @@ mod tests {
         AuthoritativeContext, EvePublicNotice, EvePublicResponse, GoogleAny, GoogleTimestamp,
         TYPE_GOOGLEAPIS_PREFIX,
     };
-    use eve_proto::PyRep;
     use std::collections::HashMap;
     use tokio::net::TcpListener;
-
-    #[tokio::test]
-    async fn test_skill_mgr2_get_skill_changes_for_isis_bound_and_unbound() {
-        let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
-        let mut sess = SessionState::new(88_101);
-        sess.user_id = Some(1);
-        let kw = HashMap::new();
-        ctx.dispatch_rpc(
-            &mut sess,
-            "charUnboundMgr",
-            None,
-            "SelectCharacterID",
-            &[PyRep::Integer(90_000_001)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("SelectCharacterID");
-
-        let bound_id = ctx
-            .bind_object(&sess, "skillMgr2", 90_000_001)
-            .expect("bind skillMgr2");
-        let res = ctx
-            .dispatch_rpc(
-                &mut sess,
-                "skillMgr2",
-                Some(bound_id),
-                "GetSkillChangesForISIS",
-                &[],
-                &kw,
-                Some("machoNet:26000"),
-            )
-            .await
-            .expect("GetSkillChangesForISIS");
-        assert_eq!(res, PyRep::List(Vec::new()));
-    }
 
     #[tokio::test]
     async fn test_quasar_grpc_h2c_e2e_requests_notices_events_and_pings() {
@@ -1208,18 +1171,9 @@ mod tests {
         ctx.db
             .acquire_online_lock(1, 88_200, Some(90_000_001), true, ctx.now_unix())
             .expect("online lock");
-        let _ = ctx
-            .dispatch_rpc(
-                &mut macho_sess,
-                "charUnboundMgr",
-                None,
-                "SelectCharacterID",
-                &[PyRep::Integer(90_000_001)],
-                &HashMap::new(),
-                None,
-            )
-            .await
-            .expect("SelectCharacterID");
+        macho_sess.character_id = Some(90_000_001);
+        macho_sess.corporation_id = Some(1_000_009);
+        ctx.sync_session(&mut macho_sess);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");

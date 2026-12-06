@@ -130,11 +130,20 @@ async fn assembled_rpc_registry_matches_rpc_service_catalog_completeness() {
         .as_object()
         .expect("rpc_service_catalog.json root must be a JSON object");
 
-    let ctx = TestContext::with_sde_and_repository(
-        Arc::new(SdeRegistry::default()),
-        Arc::new(WorldRepository::with_demo_seed()),
+    let ctx = TestContext::from_server(
+        eve_server::router::ServerContext::with_sde_and_repository(
+            Arc::new(SdeRegistry::default()),
+            Arc::new(WorldRepository::with_demo_seed()),
+        )
+        .with_service_layer_bundle(eve_server_social::service_layer_bundle()),
     );
-    let default_registry = RpcRegistry::default_compiled();
+    let mut combined_modules = COMPILED_RPC_MODULES.to_vec();
+    combined_modules.extend_from_slice(eve_server_social::compiled_rpc_modules());
+    let mut combined_read_only = eve_server::router::rpc_read_set::READ_ONLY_RPCS.to_vec();
+    combined_read_only.extend_from_slice(eve_server_social::SOCIAL_READ_ONLY_RPCS);
+    let expected_registry =
+        RpcRegistry::try_from_modules_with_reads(&combined_modules, &combined_read_only)
+            .expect("zero duplicate entries");
 
     // 1. ServerContext::cataloged_services must equal the full key set of rpc_service_catalog.json.
     let catalog_services: BTreeSet<String> = catalog_map.keys().cloned().collect();
@@ -145,19 +154,19 @@ async fn assembled_rpc_registry_matches_rpc_service_catalog_completeness() {
         "ServerContext::cataloged_services drifted from rpc_service_catalog.json"
     );
 
-    // 2. Assembled ServerContext::rpc_registry must equal RpcRegistry::default_compiled() and
-    //    every slice in COMPILED_RPC_MODULES without dropping or duplicating entries.
+    // 2. Assembled ServerContext::rpc_registry must equal the combined compiled registries from
+    //    `eve-server` + `eve-server-social` without dropping or duplicating entries.
     let ctx_entries = ctx.rpc_registry.all_entries();
-    let default_entries = default_registry.all_entries();
+    let expected_entries = expected_registry.all_entries();
     assert_eq!(
         ctx_entries.len(),
-        default_entries.len(),
-        "ServerContext::rpc_registry entry count differs from RpcRegistry::default_compiled()"
+        expected_entries.len(),
+        "ServerContext::rpc_registry entry count differs from combined compiled registries"
     );
 
     let mut compiled_pairs_from_modules: BTreeSet<(String, String)> = BTreeSet::new();
     let server_src_root = root.join("crates/eve-server/src");
-    for module in COMPILED_RPC_MODULES {
+    for module in &combined_modules {
         assert!(
             !module.rpcs.is_empty(),
             "COMPILED_RPC_MODULES entry {} has an empty RPCS slice",
@@ -185,9 +194,9 @@ async fn assembled_rpc_registry_matches_rpc_service_catalog_completeness() {
                         entry.service, entry.method, module.file
                     )
                 });
-            let def_entry = default_registry
+            let def_entry = expected_registry
                 .lookup(entry.service, entry.method)
-                .expect("default_compiled lookup");
+                .expect("expected_registry lookup");
             assert_eq!(ctx_entry.caller, def_entry.caller);
             assert_eq!(ctx_entry.scene, def_entry.scene);
             assert_eq!(ctx_entry.access, def_entry.access);

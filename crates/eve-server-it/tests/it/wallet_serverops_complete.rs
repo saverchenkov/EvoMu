@@ -114,7 +114,7 @@ fn own_orders_changed(ctx: &ServerContext, char_id: i64, order_id: i64) -> bool 
 async fn test_partial_fill_min_volume_notifications_and_cancel_refund() {
     // parity: feat:market.partial-fill, feat:market.cancel-order
     eve_testkit::attest(&["feat:market.partial-fill", "feat:market.cancel-order"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 701, "demo", "demo-secret", P1).await;
     let mut s2 = setup_pilot(&ctx, 702, "other", "other-secret", P2).await;
     set_skill(&ctx, P2, 16_597, 0);
@@ -195,7 +195,7 @@ async fn test_partial_fill_min_volume_notifications_and_cancel_refund() {
 async fn test_modify_order_relist_fee_and_five_minute_cooldown() {
     // parity: feat:market.modify-order
     eve_testkit::attest(&["feat:market.modify-order"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 711, "demo", "demo-secret", P1).await;
     let ask = rpc(&ctx, &mut s1, "marketProxy", "PlaceMultiSellOrder", &sell_args(TRITANIUM, 50.0, 100))
@@ -243,7 +243,7 @@ async fn test_modify_order_relist_fee_and_five_minute_cooldown() {
 async fn test_order_limits_from_trade_retail_wholesale_tycoon() {
     // parity: feat:market.order-limits
     eve_testkit::attest(&["feat:market.order-limits"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 721, "demo", "demo-secret", P1).await;
     let names: Vec<(TypeId, &str)> =
         vec![(3443, "Trade"), (3444, "Retail"), (16_596, "Wholesale"), (18_580, "Tycoon")];
@@ -300,7 +300,7 @@ async fn test_order_limits_from_trade_retail_wholesale_tycoon() {
 async fn test_get_char_orders_lists_active_orders_across_regions() {
     // parity: feat:market.char-orders
     eve_testkit::attest(&["feat:market.char-orders"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 731, "demo", "demo-secret", P1).await;
     let jita = rpc(&ctx, &mut s1, "marketProxy", "PlaceMultiSellOrder", &sell_args(TRITANIUM, 77.0, 5))
         .await
@@ -353,7 +353,7 @@ async fn test_get_char_orders_lists_active_orders_across_regions() {
 async fn test_wallet_balance_give_cash_journal_and_account_change() {
     // parity: feat:wallet.balance, feat:wallet.give-cash
     eve_testkit::attest(&["feat:wallet.balance", "feat:wallet.give-cash"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 741, "demo", "demo-secret", P1).await;
     let mut s2 = setup_pilot(&ctx, 742, "other", "other-secret", P2).await;
     ctx.db.with_mut_snapshot(|snap| {
@@ -422,7 +422,7 @@ async fn test_wallet_balance_give_cash_journal_and_account_change() {
 async fn test_cspa_contact_cost_set_get_and_charged_to_strangers() {
     // parity: feat:wallet.cspa-cost
     eve_testkit::attest(&["feat:wallet.cspa-cost"]);
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     crate::common::pin_clock(&ctx);
     let mut s2 = setup_pilot(&ctx, 752, "other", "other-secret", P2).await;
     assert_eq!(rpc(&ctx, &mut s2, "account", "GetDefaultContactCost", &[]).await.unwrap(), PyRep::None);
@@ -493,7 +493,7 @@ fn issue_mail_token(ctx: &ServerContext) -> String {
 async fn test_machonet_time_and_ping_are_authoritative_blue_time() {
     // parity: feat:serverops.machonet-time, feat:serverops.ping
     eve_testkit::attest(&["feat:serverops.machonet-time", "feat:serverops.ping"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 761, "demo", "demo-secret", P1).await;
     let blue = |unix: u64| (unix as i64 + 11_644_473_600) * 10_000_000;
@@ -510,7 +510,7 @@ async fn test_machonet_time_and_ping_are_authoritative_blue_time() {
 async fn test_cluster_statistics_count_online_pilots() {
     // parity: feat:serverops.cluster-stats
     eve_testkit::attest(&["feat:serverops.cluster-stats"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 771, "demo", "demo-secret", P1).await;
     let mut s2 = setup_pilot(&ctx, 772, "other", "other-secret", P2).await;
     ctx.db.with_mut_snapshot(|snap| {
@@ -547,7 +547,7 @@ async fn test_cluster_statistics_count_online_pilots() {
 async fn test_client_telemetry_sinks_and_localization_server() {
     // parity: feat:serverops.client-telemetry, feat:serverops.localization-server
     eve_testkit::attest(&["feat:serverops.client-telemetry", "feat:serverops.localization-server"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 781, "demo", "demo-secret", P1).await;
     let s = |v: &str| PyRep::String(v.into());
     let calls: Vec<(&str, &str, Vec<PyRep>)> = vec![
@@ -588,7 +588,7 @@ async fn test_client_telemetry_sinks_and_localization_server() {
 async fn test_fast_checkout_served_as_disabled() {
     // parity: feat:wallet.fast-checkout
     eve_testkit::attest(&["feat:wallet.fast-checkout"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut s1 = setup_pilot(&ctx, 791, "demo", "demo-secret", P1).await;
     let enabled = rpc(&ctx, &mut s1, "FastCheckoutService", "IsFastCheckoutEnabledForUser", &[]).await;
     assert_eq!(enabled, Ok(PyRep::Bool(false)));

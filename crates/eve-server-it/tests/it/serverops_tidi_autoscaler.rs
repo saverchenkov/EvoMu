@@ -229,7 +229,7 @@ async fn tidi_sim_clock_governs_missiles_locks_and_reloads() {
         "feat:dogma.reactivation-delay",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut pilot = common::gm_pilot_in_space(&ctx, 81_001, 90_081_001, FRIGATE_TYPE_ID, JITA_SYSTEM_ID).await;
@@ -500,7 +500,7 @@ async fn tidi_advance_notice_then_apply_after_2s() {
     // parity: feat:serverops.time-dilation, notify:DoSimClockRebase
     eve_testkit::attest(&["feat:serverops.time-dilation", "notify:DoSimClockRebase"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let pilot = common::gm_pilot_in_space(&ctx, 81_002, 90_081_002, FRIGATE_TYPE_ID, JITA_SYSTEM_ID).await;
     let _ = collect_rebase_events(&ctx, pilot.char_id);
@@ -557,7 +557,7 @@ async fn tidi_autoscaler_hysteresis() {
     // parity: feat:serverops.time-dilation, notify:DoSimClockRebase
     eve_testkit::attest(&["feat:serverops.time-dilation", "notify:DoSimClockRebase"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut pilot = common::gm_pilot_in_space(&ctx, 81_003, 90_081_003, FRIGATE_TYPE_ID, JITA_SYSTEM_ID).await;
 
@@ -648,7 +648,7 @@ async fn sim_clock_rebase_only_on_factor_change() {
         "rpc:beyonce.UpdateStateRequest",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let sys_jita = ctx.systems.get_or_spawn(JITA_SYSTEM_ID);
@@ -766,7 +766,7 @@ async fn fx_stamps_never_backstep_under_tidi() {
     // parity: feat:serverops.time-dilation, destiny:OnSpecialFX
     eve_testkit::attest(&["feat:serverops.time-dilation", "destiny:OnSpecialFX"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let pilot = common::gm_pilot_in_space(&ctx, 81_006, 90_081_006, FRIGATE_TYPE_ID, JITA_SYSTEM_ID).await;
     let sys = ctx.systems.get_or_spawn(JITA_SYSTEM_ID);
@@ -894,7 +894,7 @@ async fn destruction_timers_follow_sim_clock_under_tidi() {
         "rpc:ship.SelfDestruct",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut pilot = common::gm_pilot_in_space(&ctx, 81_007, 90_081_007, FRIGATE_TYPE_ID, JITA_SYSTEM_ID).await;
     let sys = ctx.systems.get_or_spawn(JITA_SYSTEM_ID);
@@ -1011,7 +1011,7 @@ async fn seeded_60_ship_engagement_tidi_autoscaler_hysteresis() {
         "feat:combat.ship-destruction",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let sys = ctx.systems.get_or_spawn(PERIMETER_SYSTEM_ID);
     let base_balls = sys.list_balls().await.unwrap().len();

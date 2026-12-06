@@ -6,7 +6,7 @@
 use super::*;
 use crate::quasar_gateway::STATUS_OK;
 use eve_db::service_domains::quasar_and_social::{ComponentListingRecord, CosmeticsMarketData};
-use eve_db::{MailingListRecord, StoreCatalog, StoreCategory, StoreOffer, StoreProduct};
+use eve_db::{StoreCatalog, StoreCategory, StoreOffer, StoreProduct};
 
 const ROOKIE_HELP_CHANNEL_ID: &str = "rookie_help";
 const ROOKIE_OVERVIEW_PRESET_NAME: &str = "EvoMu Rookie Overview";
@@ -73,9 +73,7 @@ fn startup_seed_registries_preserve_expected_entries_and_reject_duplicates() {
         global_names,
         vec![
             "shipcaster_sde_launchers",
-            "legacy_corp_recruitment_ads",
             "legacy_omega_subscriptions",
-            "social_extras_mailing_lists",
             "rookie_overview",
         ]
     );
@@ -143,7 +141,6 @@ fn startup_global_seeds_populate_fresh_server_and_preserve_custom_state_on_resta
     // and add a legacy corp recruitment ad before restarting on the same WorldRepository.
     let custom_motd = "Custom Rookie Help MOTD";
     let custom_listing_key = "custom-listing-restart-preserve".to_string();
-    let custom_corp_id = 9_800_123_i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.quasar_commerce.nes_store_catalog = Some(StoreCatalog {
             categories: vec![StoreCategory {
@@ -192,23 +189,6 @@ fn startup_global_seeds_populate_fresh_server_and_preserve_custom_state_on_resta
         if let Some(chan) = snap.chat_channels.get_mut(ROOKIE_HELP_CHANNEL_ID) {
             chan.motd = custom_motd.to_string();
         }
-
-        snap.fleet_and_social_ops.corp_recruitment_ads.clear();
-        snap.corp_governance
-            .entry(custom_corp_id)
-            .or_default()
-            .recruitment_ads
-            .push((4242, "Legacy Startup Ad".into(), "Migrated once".into(), 1, 90_000_001));
-
-        snap.mailing_lists.insert(
-            7_100_001,
-            MailingListRecord {
-                list_id: 7_100_001,
-                name: "Startup Synced List".into(),
-                owner_id: 90_000_001,
-                ..Default::default()
-            },
-        );
     });
 
     let ctx_restarted =
@@ -235,17 +215,7 @@ fn startup_global_seeds_populate_fresh_server_and_preserve_custom_state_on_resta
                 .map(|c| c.motd.as_str()),
             Some(custom_motd)
         );
-
-        assert_eq!(snap.fleet_and_social_ops.corp_recruitment_ads.len(), 1);
-        assert_eq!(snap.fleet_and_social_ops.corp_recruitment_ads[0].ad_id, 4242);
-        assert_eq!(
-            snap.fleet_and_social_ops.corp_recruitment_ads[0].corp_id,
-            custom_corp_id
-        );
     });
-
-    let se = ctx_restarted.social_extras.lock().unwrap();
-    assert!(se.mailing_lists.contains_key(&7_100_001));
 }
 
 #[tokio::test]
@@ -305,39 +275,6 @@ async fn read_rpcs_and_misc_reads_do_not_lazily_seed_or_mutate_snapshot() {
     );
     assert_eq!(admin_comp_rsp.status_code, STATUS_OK);
 
-    let corp_id = sess.corporation_id.unwrap_or(1_000_009);
-    assert!(ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpRecProxy",
-            None,
-            "GetRecruitmentAdsByCorpID",
-            &[PyRep::Integer(corp_id)],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(&mut sess, "mailMgr", None, "GetMailHeaders", &[], &kw, None)
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(&mut sess, "mailMgr", None, "SyncMail", &[], &kw, None)
-        .await
-        .is_ok());
-    assert!(ctx
-        .dispatch_rpc(
-            &mut sess,
-            "mailingListsMgr",
-            None,
-            "GetJoinedLists",
-            &[],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
     let rookie_preset_id: i64 = ctx
         .db
         .with_snapshot(|snap| {

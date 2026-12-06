@@ -324,7 +324,7 @@ const MAX_LEDGER_ENTRIES: usize = 10_000;
 /// Maximum station / Upwell personal item hangar capacity (`m³`).
 pub use crate::router::binding::binding_helpers::{GROUP_CRAB_BEACON, GROUP_MOBILE_DEPOT};
 #[allow(unused_imports)]
-pub(crate) use crate::router::binding::binding_helpers::{
+pub use crate::router::binding::binding_helpers::{
     is_container_group, matches_container_kind, ContainerKind, ATTR_FLEET_HANGAR_CAPACITY,
     ATTR_SHIP_MAINTENANCE_BAY_CAPACITY, GROUP_AUDIT_LOG_SECURE_CONTAINER, GROUP_CARGO_CONTAINER,
     GROUP_FREIGHT_CONTAINER, GROUP_MOBILE_SIPHON_UNIT, GROUP_SECURE_CARGO_CONTAINER, GROUP_WRECK,
@@ -332,7 +332,7 @@ pub(crate) use crate::router::binding::binding_helpers::{
     TYPE_CORP_OFFICE,
 };
 
-pub(crate) use crate::system_actor::deployables_actor_ops::effective_item_unit_volume;
+pub use crate::system_actor::deployables_actor_ops::effective_item_unit_volume;
 
 pub const MAX_STATION_HANGAR_CAPACITY_M3: f64 = 9_000_000_000_000_000.0;
 

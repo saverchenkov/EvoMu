@@ -61,7 +61,7 @@ fn assert_sent_date(args: &[PyRep], before: i64, after: i64) {
 async fn test_mail_sent_updated_deleted_notifications() {
     // parity: notify:OnMailSent, notify:OnMailUpdatedByExternal, notify:OnMailDeleted
     eve_testkit::attest(&["notify:OnMailSent", "notify:OnMailUpdatedByExternal", "notify:OnMailDeleted"]);
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let mut s1 = select(&ctx, 701, "demo", "demo-secret", P1).await;
     let _s2 = select(&ctx, 702, "other", "other-secret", P2).await;
     let uid3 = ctx.db.provision_player_account("mailp3", "mailp3-secret");
@@ -176,7 +176,7 @@ async fn test_mailing_list_and_external_label_notifications() {
         "notify:OnMailingListDeleted",
         "notify:OnLabelsCreatedByExternal",
     ]);
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let mut s1 = select(&ctx, 711, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 712, "other", "other-secret", P2).await;
     let uid3 = ctx.db.provision_player_account("ml_p3", "ml_p3-secret");
@@ -323,7 +323,7 @@ async fn test_calendar_event_and_external_response_notifications() {
         "notify:OnRemoveCalendarEvent",
         "notify:OnEventResponseByExternal",
     ]);
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let mut s1 = select(&ctx, 721, "demo", "demo-secret", P1).await;
     let _s2 = select(&ctx, 722, "other", "other-secret", P2).await;
     let uid3 = ctx.db.provision_player_account("cal_p3", "cal_p3-secret");
@@ -477,7 +477,7 @@ async fn test_calendar_event_and_external_response_notifications() {
 #[tokio::test]
 async fn test_mail_management_read_labels_trash_and_iteration() {
     // parity: rpc:mailMgr.MarkAllAsRead, rpc:mailMgr.MarkAllAsUnread, rpc:mailMgr.MarkAsReadByLabel, rpc:mailMgr.MarkAsReadByList, rpc:mailMgr.MarkAsUnreadByLabel, rpc:mailMgr.MarkAsUnreadByList, rpc:mailMgr.MoveAllToTrash, rpc:mailMgr.MoveAllFromTrash, rpc:mailMgr.MoveToTrashByLabel, rpc:mailMgr.MoveToTrashByList, rpc:mailMgr.ReplaceLabels, rpc:mailMgr.keys, rpc:mailMgr.iteritems, rpc:mailMgr.itervalues, rpc:mailMgr.PokePlayerAboutChatMsgGm
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut s1 = select(&ctx, 701, "demo", "demo-secret", P1).await;
     let mut s2 = select(&ctx, 702, "other", "other-secret", P2).await;

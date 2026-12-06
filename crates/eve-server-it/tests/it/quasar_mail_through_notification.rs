@@ -236,7 +236,7 @@ async fn test_quasar_mail_and_notification() {
     assert_eq!(get_str(&dyn_list, 1), Some("Alliance Combat Command"));
 
     // Live server context for mail RPC dispatch
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = crate::common::session_for_character(&ctx, 501, 90_000_001);
 
@@ -310,7 +310,7 @@ async fn test_quasar_market_and_moon() {
     assert!(reg.messages_by_full_name.contains_key("eve.market.price.history.GetForRegionAndTypeRequest"));
     assert!(reg.messages_by_full_name.contains_key("eve.market.character.sellorder.Attributes"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = crate::common::session_for_character(&ctx, 502, 90_000_001);
 
@@ -420,7 +420,7 @@ async fn test_quasar_medal_and_membership() {
     let dyn_graphics = reg.decode_dynamic("eve.medal.Graphics", &graphics_buf).expect("decode medal.Graphics");
     assert!(dyn_graphics.get(1).is_some());
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = crate::common::session_for_character(&ctx, 503, 90_000_001);
 
@@ -496,7 +496,7 @@ async fn test_quasar_mission_module_monolith_narrative() {
     assert!(reg.messages_by_full_name.contains_key("eve.mission.api.GetCompletedCountRequest"));
     assert!(reg.messages_by_full_name.contains_key("eve.mission.api.GetCompletedCountResponse"));
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     seed_test_fixtures(&ctx);
     let mut sess = crate::common::session_for_character(&ctx, 504, 90_000_001);
 

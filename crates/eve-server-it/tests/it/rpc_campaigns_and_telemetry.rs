@@ -70,7 +70,7 @@ async fn login_pilot_char(
 
 #[tokio::test]
 async fn test_login_and_seasonal_campaigns() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let mut auth_sess = SessionState::new(31_001);
@@ -354,7 +354,7 @@ async fn test_login_and_seasonal_campaigns() {
 // parity: rpc:infoGatheringMgr.GetStateAndConfig
 // parity: rpc:infoGatheringMgr.LogInfoEventsFromClient
 async fn test_info_gathering_telemetry_rpcs() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     let mut unauth_sess = SessionState::new(31_003);
 
@@ -479,7 +479,7 @@ async fn test_milestones_and_community_tracks() {
         "rpc:communityTrackMgr.get_instance_attributes_public",
         "feat:ui.community-track",
     ]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     let mut sess = login_pilot_char(&ctx, 31_005, "demo", "demo-secret", PILOT_1).await;
 

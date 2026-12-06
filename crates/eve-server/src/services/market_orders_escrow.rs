@@ -18,7 +18,7 @@ use eve_sde::TypeId;
 use std::collections::HashMap;
 
 #[path = "market_orders_corp_auth.rs"]
-pub(crate) mod market_orders_corp_auth;
+pub mod market_orders_corp_auth;
 
 fn is_container_item(ctx: &ServerContext, snap: &eve_db::WorldStateSnapshot, item: &InventoryItemRecord) -> bool {
     snap.items.get(&item.location_id).is_some_and(|p| {
@@ -43,7 +43,7 @@ fn checked_order_total_fault(order_price: IskCents, quantity_i32: i32) -> Result
 /// Settles escrow refund (buy order) or remaining sell-order stock return inside an open
 /// transaction, marking the order closed (`remove_order_entry == false`) or removing the order
 /// record (`remove_order_entry == true`, for character biomass).
-pub(crate) fn settle_cancelled_market_order_in_snap(
+pub fn settle_cancelled_market_order_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,
     order_id: i64,
     is_corp_order: bool,

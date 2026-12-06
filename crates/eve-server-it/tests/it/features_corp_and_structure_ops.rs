@@ -22,7 +22,7 @@ use eve_server::router::ServerContext;
 async fn test_cluster_session_localization_qa_rpcs_e2e() {
     // parity: rpc:DB2.CallProc
     // parity: rpc:sessionMgr.EndAllGameSessions, rpc:sessionMgr.RemoveSessionsFromServer, rpc:userSvc.ProcessEVESessionCreated
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
 
@@ -202,7 +202,7 @@ async fn test_cluster_session_localization_qa_rpcs_e2e() {
 
 #[tokio::test]
 async fn test_lookup_warable_and_sov_structures_e2e() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
 
@@ -360,7 +360,7 @@ async fn test_lookup_warable_and_sov_structures_e2e() {
 #[tokio::test]
 async fn test_homefront_sites_and_hypernet_raffle_e2e() {
     // parity: rpc:raffleProxy.BuyRandomTickets, rpc:raffleProxy.GetActiveHistoricPrices
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
 
@@ -495,7 +495,7 @@ async fn test_homefront_sites_and_hypernet_raffle_e2e() {
 #[tokio::test]
 async fn test_navigation_jump_fatigue_cloak_and_thera_e2e() {
     // parity: feat:navigation.jump-fatigue-formula, feat:navigation.thera-npc-stations
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
     let char_id = 90_000_001i64;
@@ -709,7 +709,7 @@ fn keyval_get<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
 
 #[tokio::test]
 async fn test_milestones_seasons_and_cache_setting_e2e() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
 
@@ -897,7 +897,7 @@ async fn test_milestones_seasons_and_cache_setting_e2e() {
 #[tokio::test]
 async fn test_search_and_paperdoll_apparel_e2e() {
     // parity: feat:ui.search, feat:cosmetics.apparel
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
 
@@ -1141,7 +1141,7 @@ async fn test_search_and_paperdoll_apparel_e2e() {
 
 #[tokio::test]
 async fn test_insurance_void_expiry_and_mission_rewards_e2e() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     let kw = HashMap::new();
 
@@ -1320,7 +1320,7 @@ async fn test_insurance_void_expiry_and_mission_rewards_e2e() {
 #[tokio::test]
 async fn test_jump_fatigue_decay_bridges_and_hulls_e2e() {
     // parity: feat:navigation.jump-fatigue-formula
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.seed_demo_world_fixtures();
     for tid in [28606_u32, 42244, 670, 672, 648, 12729, 12753, 20185, 28846, 28352] {
         assert!((eve_server::services::space_destiny::space_nav_travel::ship_fatigue_reduction_bonus(&ctx, tid) - 0.90).abs() < 1e-6);

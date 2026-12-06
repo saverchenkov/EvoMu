@@ -22,7 +22,7 @@ pub(crate) fn test_ctx() -> ServerContext {
     let sde = SHARED_SDE
         .get_or_init(|| Arc::new(SdeRegistry::with_canonical_seed()))
         .clone();
-    ServerContext::with_sde_and_repository(sde, Arc::new(WorldRepository::with_demo_seed()))
+    ServerContext::with_sde_and_repository(sde, Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
@@ -352,7 +352,7 @@ async fn sync_all_structures_sovhub_tenebrex_core_and_repair_timeout_matrix() {
 
     let mut sde = Arc::clone(&ctx.sde);
     insert_custom_type(&mut sde, 999_570, 1657, 65, 1_000_000.0, &[(5701, 56_748.0)]);
-    let ctx = ServerContext::with_sde_and_repository(sde, Arc::clone(&ctx.db));
+    let ctx = ServerContext::with_sde_and_repository(sde, Arc::clone(&ctx.db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     let sys_hub = 30_000_144_u32;
     let sys_unanchor = 30_000_145_u32;

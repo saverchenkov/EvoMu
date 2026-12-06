@@ -87,7 +87,7 @@ pub fn is_abyssal_local_channel_disabled(chan_id: &str, session_sys: Option<u32>
 
 /// Returns `Err(LocalChannelDisabledInAbyssalSpace)` when either the raw wire channel ID
 /// or its resolved internal key targets a disabled Abyssal Deadspace local chat channel.
-pub(crate) fn check_abyssal_local_channel_access(
+pub fn check_abyssal_local_channel_access(
     chan_id: &str,
     resolved_chan_key: &str,
     session_sys: Option<u32>,

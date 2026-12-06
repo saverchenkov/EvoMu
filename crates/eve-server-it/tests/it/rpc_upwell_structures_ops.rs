@@ -106,7 +106,7 @@ async fn test_structure_control_and_unanchoring() {
     // parity: rpc:structureDeployment.CancelUnanchor
     // parity: rpc:structureDeployment.Unanchor
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let struct_id = 991_000_101;
@@ -237,7 +237,7 @@ async fn test_structure_jumpbridge_safety_and_deliveries() {
     // parity: rpc:structureCargoDelivery.DropOffItems
     // parity: rpc:structureDeliveries.Deliver
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let sys_a = 30_004_712u32; // NOL-M9 (Delve sov null-sec)
@@ -833,7 +833,7 @@ async fn structure_control_wire_tcp_rejects_unauthorized_and_roundtrips_authoriz
         (harness, reader_task)
     }
 
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::ensure_quasar_tap_hook_installed(&ctx);
     common::pin_clock(&ctx);
 

@@ -51,7 +51,7 @@ async fn login_and_select(ctx: &ServerContext, sess: &mut SessionState, char_id:
 
 #[tokio::test]
 async fn test_esi_loyalty_store_offers_route() {
-    let ctx = Arc::new(ServerContext::new());
+    let ctx = Arc::new(ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
@@ -211,7 +211,7 @@ async fn test_esi_loyalty_store_offers_route() {
 // parity: rpc:communityTrackMgr.change_qa_mode
 // parity: rpc:populationCap.MoveCharacterToNewSystem
 async fn test_chat_community_track_and_population_cap() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(31_001);
     login_and_select(&ctx, &mut sess, 90_000_001).await;
@@ -352,7 +352,7 @@ async fn test_chat_community_track_and_population_cap() {
 // parity: rpc:epicArcStatus.AgentHasEpicMissionsForCharacter
 // parity: rpc:rewardMgr.GetDelayedRewardsByGroupIDs
 async fn test_epic_arc_status_and_delayed_rewards() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(31_002);
     login_and_select(&ctx, &mut sess, 90_000_001).await;
@@ -451,7 +451,7 @@ async fn test_epic_arc_status_and_delayed_rewards() {
 // parity: rpc:keeper.PlayDungeon
 // parity: rpc:keeper.GotoRoom
 async fn test_keeper_play_and_goto_room() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(31_003);
     login_and_select(&ctx, &mut sess, 90_000_001).await;
@@ -498,7 +498,7 @@ async fn test_keeper_play_and_goto_room() {
 #[tokio::test]
 // Exercises seasonManager.get_season_end_time, select_season, and get_season_data_for_character.
 async fn test_season_manager_rpc_suite() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let kw = HashMap::new();
     let mut sess = SessionState::new(31_004);
     login_and_select(&ctx, &mut sess, 90_000_001).await;

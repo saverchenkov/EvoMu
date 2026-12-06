@@ -467,7 +467,3 @@ fn freelance_builders_decode_strictly_with_descriptors() {
         roundtrip(short_type, &any_msg.value);
     }
 }
-
-#[cfg(test)]
-#[path = "quasar_social_freelance_extra_unit_tests.rs"]
-mod quasar_social_freelance_extra_unit_tests;

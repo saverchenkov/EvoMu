@@ -8,6 +8,13 @@
 #[allow(unused_imports)]
 pub(crate) use eve_server::*;
 
+#[allow(unused_imports)]
+pub(crate) mod services {
+    pub(crate) use eve_server::services::*;
+    pub(crate) use eve_server_social::services::character_skills::character_contacts;
+    pub(crate) use eve_server_social::services::{character_skills, fleet_social, mail_notify};
+}
+
 pub mod esi;
 
 /// Returns the default ESI HTTP delegation hook wiring [`esi::handle_sso_delegated_esi_request`]

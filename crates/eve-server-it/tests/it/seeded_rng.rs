@@ -23,7 +23,7 @@ fn fast_demo_ctx() -> ServerContext {
     });
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = snap.clone());
-    ServerContext::with_sde_and_repository(Arc::clone(sde), db)
+    ServerContext::with_sde_and_repository(Arc::clone(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED)
 }
 
@@ -146,20 +146,20 @@ async fn test_c5_same_seed_replays_identical_mining_sequence() {
 #[tokio::test]
 async fn test_c5_production_constructors_stay_on_os_csprng() {
     let db = Arc::new(eve_db::WorldRepository::new_empty());
-    let prod = ServerContext::with_repository(db);
+    let prod = ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&prod);
     assert!(!prod.mechanic_rng.is_seeded(), "production context must use the OS CSPRNG");
     let first = prod.mechanic_rng.try_next_u64().expect("OS CSPRNG readable");
     let second = prod.mechanic_rng.try_next_u64().expect("OS CSPRNG readable");
     assert_ne!(first, second);
 
-    let test_ctx = ServerContext::new();
+    let test_ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&test_ctx);
     assert!(test_ctx.mechanic_rng.is_seeded(), "test constructor is seeded");
     let reference = MechanicRng::seeded(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     assert_eq!(test_ctx.mechanic_rng.try_next_u64(), reference.try_next_u64());
 
-    let seeded = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::new_empty()))
+    let seeded = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::new_empty())).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(77);
     common::pin_clock(&seeded);
     assert_eq!(seeded.mechanic_rng.try_next_u64(), MechanicRng::seeded(77).try_next_u64());
@@ -167,7 +167,7 @@ async fn test_c5_production_constructors_stay_on_os_csprng() {
     assert!(!seeded.mechanic_rng.is_seeded());
 
     // Invention rolls share the stream; the explicit override still wins.
-    let inv = ServerContext::new().with_seeded_rng(5);
+    let inv = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).with_seeded_rng(5);
     common::pin_clock(&inv);
     let expected = MechanicRng::seeded(5).try_unit_f64().expect("unit f64 draw");
     assert_eq!(inv.next_invention_roll(1, 2, 3), expected);

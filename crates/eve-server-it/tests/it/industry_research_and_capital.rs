@@ -43,7 +43,7 @@ fn fast_full_market_ctx_with_rate_limit(
             Arc::clone(sde),
             db,
             policy,
-        )
+        ).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .into_server()
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED),
     );

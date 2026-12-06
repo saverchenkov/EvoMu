@@ -321,7 +321,7 @@ async fn test_sleeper_mechanics_infinite_capacitor_spawn_leash_and_ewar_by_class
         "feat:npc.sleeper-capacitor-immunity-and-leash",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let c3_system_id = 31_001_123; // J-space C3 wormhole
     let char_id = 90_000_001i64;
     let ship_id = 103_000_101i64;
@@ -496,7 +496,7 @@ async fn test_zarzakh_gate_guns_and_deathless_patrols() {
     // parity: feat:npc.zarzakh-gate-guns-patrols
     eve_testkit::attest(&["feat:npc.zarzakh-gate-guns-patrols"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let zarzakh_sys_id = 30_100_000_u32; // Zarzakh solar system
 
@@ -849,7 +849,7 @@ async fn test_pochven_hypnosian_sleepers_and_60pct_loot_drop() {
         "feat:combat.pochven-loot-drop",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let pochven_sys_id = 30_000_157_u32; // Otela in Pochven (region 10_000_070)
     ctx.db.with_mut_snapshot(|snap| {
@@ -1604,7 +1604,7 @@ async fn test_insurance_voiding_and_12_week_expiry() {
         delta
     }
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     seed_full_market_catalog(&ctx.db, &ctx.sde);
 
@@ -2324,7 +2324,7 @@ async fn test_abyssal_filament_highsec_restrictions_and_suspect_flag() {
     // parity: feat:crimewatch.abyssal-suspect-flag-tier
     eve_testkit::attest(&["feat:crimewatch.abyssal-suspect-flag-tier"]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let char_id = 90_000_001i64;
     let ship_id = 103_000_501i64;

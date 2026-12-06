@@ -38,7 +38,7 @@ async fn test_project_discovery_state_and_tasks() {
         "rpc:ProjectDiscovery.get_project_id",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 61_001, "demo", "demo-secret", P1).await;
 
     // 1. get_project_id (`projectdiscovery/common/const.pyj`: `ACTIVE_PROJECT_ID = "mcgill-polyseg"`)
@@ -191,7 +191,7 @@ async fn test_project_discovery_tutorial_and_rewards() {
 
     let db_path = std::env::temp_dir().join(format!("evomu_pd_tut_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
-    let ctx = ServerContext::with_repository(std::sync::Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("open_sqlite")));
+    let ctx = ServerContext::with_repository(std::sync::Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("open_sqlite"))).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.db.with_mut_snapshot(|snap| *snap = eve_db::WorldRepository::with_demo_seed().with_snapshot(Clone::clone));
 
     // Fresh character skip test before any reward claim (R-BF3-01 / R-BF4-02)
@@ -251,7 +251,7 @@ async fn test_project_discovery_tutorial_and_rewards() {
 
     // Verify tutorial_level (5) and experience (250.0) persist across SQLite reload
     drop(ctx);
-    let ctx = ServerContext::with_repository(std::sync::Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("reopen_sqlite")));
+    let ctx = ServerContext::with_repository(std::sync::Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("reopen_sqlite"))).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p2 = select(&ctx, 61_012, "other", "other-secret", P2).await;
     assert_eq!(rpc(&ctx, &mut p2, "ProjectDiscovery", "get_tutorial_level", &[]).await.expect("lvl reloaded"), PyRep::Integer(5));
     let st_reloaded = rpc(&ctx, &mut p2, "ProjectDiscovery", "get_player_state", &[]).await.expect("state reloaded");
@@ -273,7 +273,7 @@ async fn test_season_manager_rpc_suite() {
         "rpc:seasonManager.get_loot_table_by_typeID",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let mut p1 = select(&ctx, 61_003, "demo", "demo-secret", P1).await;
 
@@ -501,7 +501,7 @@ async fn test_season_manager_rpc_suite() {
     let tmp_db = std::env::temp_dir().join(format!("evomu_seasons_roundtrip_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&tmp_db);
     ctx.db.save_to_sqlite(&tmp_db).expect("save_to_sqlite");
-    let ctx_reloaded = ServerContext::from_sqlite(&tmp_db).expect("from_sqlite");
+    let ctx_reloaded = ServerContext::from_sqlite(&tmp_db).expect("from_sqlite").with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx_reloaded);
     let _ = std::fs::remove_file(&tmp_db);
 
@@ -530,7 +530,7 @@ async fn test_pvp_filament_mgr_queue_and_stats() {
         "rpc:pvpFilamentMgr.LeavePVPQueue",
     ]);
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(std::sync::Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_673_092_800))); // 2023-01-07T12:00:00Z (SDE event 170)
     let mut p1 = select(&ctx, 61_004, "demo", "demo-secret", P1).await;
     let mut p2 = select(&ctx, 61_006, "other", "other-secret", P2).await;
@@ -693,7 +693,7 @@ async fn test_pvp_filament_mgr_queue_and_stats() {
 
 #[tokio::test]
 async fn test_employment_history_and_transfers() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let mut p1 = select(&ctx, 61_005, "demo", "demo-secret", P1).await;
 
     ctx.db.with_mut_snapshot(|snap| {

@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 
 fn shared_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
-    Arc::clone(SDE.get_or_init(|| ServerContext::new().sde))
+    Arc::clone(SDE.get_or_init(|| ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle()).sde))
 }
 
 fn all_scopes() -> Vec<String> {
@@ -92,7 +92,7 @@ fn seed_rich_ctx() -> (Arc<ServerContext>, String, String, i64, i64, i64, i64, i
         ServerContext::with_sde_and_repository(
             shared_sde(),
             Arc::new(WorldRepository::with_demo_seed()),
-        )
+        ).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED),
     );
     let char_id = 90_000_001_i64;
@@ -1577,7 +1577,7 @@ async fn lock_rank_enforcement_across_fixed_subsystems_and_inversion_panic() {
     let ctx = ServerContext::with_sde_and_repository(
         shared_sde(),
         Arc::new(WorldRepository::with_demo_seed()),
-    );
+    ).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let now = ctx.now_unix();
 
     // 1. Auth runtime prune + empty lock stack.
@@ -1642,7 +1642,7 @@ async fn lock_rank_enforcement_across_fixed_subsystems_and_inversion_panic() {
         eve_server::services::fighter_test_helpers::loaded_fighter_in_tube(&ctx, ship_id, 0),
         Some(980_001_002)
     );
-    eve_server::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(
+    eve_server_social::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(
         &ctx, ship_id,
     );
     {
@@ -1696,7 +1696,7 @@ fn tx_multi_player_isolation_on_fault_and_panic() {
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("world.sqlite");
     let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open_sqlite"));
-    let ctx = ServerContext::with_sde_and_repository(shared_sde(), Arc::clone(&db));
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), Arc::clone(&db)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
 
     let (cid_a, uid_a, bal_a_init) = (90_000_001i64, 101u64, IskCents(1_000_000));
     let (cid_b, uid_b, bal_b_init) = (90_000_002i64, 102u64, IskCents(2_000_000));

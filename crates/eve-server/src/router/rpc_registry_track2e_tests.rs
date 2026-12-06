@@ -12,8 +12,6 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
     let expected_track_2e = [
         ("services/client_login.rs", 28usize),
         ("services/inventory_bound.rs", 7),
-        ("services/character_skills.rs", 15),
-        ("services/character_gm_tools.rs", 7),
         ("services/pve_special_sites.rs", 8),
         ("services/industry_pi.rs", 4),
         ("services/industry_job_queries.rs", 5),
@@ -25,7 +23,6 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
         ("services/fitting_scanners_superweapons.rs", 12),
         ("services/agents_missions_rpc.rs", 21),
         ("services/inventory_fitting_rpc.rs", 26),
-        ("services/fleet_social_corps.rs", 47),
         ("services/fleet_social_scanning.rs", 6),
         ("services/sov_fw_insurgency.rs", 6),
         ("services/sov_services.rs", 10),
@@ -47,18 +44,12 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
         );
         track_2e_total += expected_len;
     }
-    assert_eq!(track_2e_total, 254);
-
-    let clone_entry = COMPILED_RPC_MODULES
-        .iter()
-        .find(|m| m.file == "services/character_clones_implants.rs")
-        .expect("character_clones_implants module exists");
-    assert_eq!(clone_entry.rpcs.len(), 23);
+    assert_eq!(track_2e_total, 185);
 
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
-    assert!(COMPILED_RPC_MODULES.len() >= 107);
-    assert!(registry.all_entries().len() >= 1721);
+    assert!(COMPILED_RPC_MODULES.len() >= 84);
+    assert!(registry.all_entries().len() >= 1110);
 
     let unique_pairs: BTreeSet<(&str, &str)> = registry
         .all_entries()
@@ -69,16 +60,7 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
 
     for (svc, method) in [
         ("operationsManager", "can_character_play_the_tutorial"),
-        ("publicQaToolsServer", "SlashCmd"),
-        ("charUnboundMgr", "CreateCharacterWithDoll"),
-        ("jumpCloneSvc", "GetShipCloneState"),
-        ("skillMgr2", "GetRespecInfo"),
-        ("skillMgr2", "AbortTraining"),
         ("map", "GetAllRoamingWeatherSystems"),
-        ("corpmgr", "allianceID"),
-        ("corpRegistry", "UpdateLogo"),
-        ("corpmgr", "createcorporation"),
-        ("corpmgr", "getwalletdivisions"),
         ("industryManager", "InstallJob"),
         ("industryManager", "CancelJob"),
         ("industryManager", "CompleteManyJobs"),
@@ -96,18 +78,12 @@ fn track_2e_registry_registers_all_modules_without_duplicates() {
         ("map", "GetCurrentSovData"),
         ("superWeaponMgr", "ActivateSlashModule"),
         ("beyonce", "GetCynoJammerState"),
-        ("fleetObjectHandler", "MakeLeader"),
-        ("fleetObjectHandler", "CreateFleet"),
-        ("slash", "SlashCmd"),
-        ("charUnboundMgr", "SelectCharacterID"),
-        ("skillMgr2", "GetSkills"),
         ("stationSvc", "Dock"),
         ("structureDocking", "Dock"),
         ("dungeonInstanceCacheMgr", "GetSignatureInstances"),
         ("dungeonInstanceCacheMgr", "GetHomefrontSiteInstances"),
         ("dungeonInstanceCacheMgr", "GetFactionWarfareBattlefieldInstances"),
         ("agentMgr", "GetMessagesForEpicArcMissions"),
-        ("beyonce", "GetFormations"),
         ("wormholeMgr", "GetWormholePolarization"),
         ("keeper", "Bind"),
         ("scanMgr", "ConeScan"),
@@ -146,42 +122,10 @@ async fn track_2e_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
     sess.role = ServerContext::ROLE_GM_CANONICAL_MASK;
     let kw = HashMap::new();
 
-    // `skillMgr2.GetSkills` emits identical V24 Dict with and without `machoNet:26000` trace.
-    let raw_skills = ctx
-        .dispatch_rpc(&mut sess, "skillMgr2", None, "GetSkills", &[], &kw, None)
-        .await
-        .expect("skillMgr2.GetSkills succeeds");
-    assert!(matches!(raw_skills, PyRep::Dict(_)));
-    let dict_skills = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "skillMgr2",
-            None,
-            "GetSkills",
-            &[],
-            &kw,
-            Some("machoNet:26000"),
-        )
-        .await
-        .expect("skillMgr2.GetSkills with machoNet:26000 trace succeeds");
-    assert!(matches!(dict_skills, PyRep::Dict(_)));
-    assert_eq!(raw_skills, dict_skills);
-
-    // `charUnboundMgr.SelectCharacterID` fallback + secondary login hooks remain active.
-    assert!(ctx
-        .dispatch_rpc(
-            &mut sess,
-            "charUnboundMgr",
-            None,
-            "SelectCharacterID",
-            &[PyRep::Integer(90_000_001)],
-            &kw,
-            None,
-        )
-        .await
-        .is_ok());
-
-    // `stationSvc.Dock` and `structureDocking.Dock` route to station_structure (not UnimplementedRPC).
+    // Track 2e core non-social RPC routing (`stationSvc.Dock`, `structureDocking.Dock`,
+    // `agentMgr.GetMessagesForEpicArcMissions`, `dungeonInstanceCacheMgr`, `scanMgr.GetSignatures`, etc.;
+    // social Track 2e RPCs `skillMgr2.GetSkills`, `charUnboundMgr.SelectCharacterID`, `beyonce.GetFormations`,
+    // `fleetObjectHandler`, `corpmgr` are tested with `eve-server-social`).
     for svc in ["stationSvc", "structureDocking"] {
         let dock_err = ctx
             .dispatch_rpc(&mut sess, svc, None, "Dock", &[], &kw, None)
@@ -227,73 +171,6 @@ async fn track_2e_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
         )
         .await
         .is_ok());
-
-    // Fleet/corp fallbacks & PascalCase aliases work alongside compiled lowercase entries.
-    let formations = ctx
-        .dispatch_rpc(&mut sess, "beyonce", None, "GetFormations", &[], &kw, None)
-        .await
-        .expect("beyonce.GetFormations succeeds");
-    assert!(matches!(formations, PyRep::Tuple(_)));
-
-    let leader_err = ctx
-        .dispatch_rpc(&mut sess, "fleetObjectHandler", None, "MakeLeader", &[], &kw, None)
-        .await
-        .expect_err("MakeLeader without fleet must return NotInFleet");
-    assert_eq!(leader_err.code, "NotInFleet");
-    let legacy_leader_err = ctx
-        .dispatch_rpc(&mut sess, "fleetMgr", None, "MakeLeader", &[], &kw, None) // rpc-lint: allow non-client alias rejection check
-        .await
-        .expect_err("legacy fleetMgr.MakeLeader alias must stay rejected");
-    assert_eq!(legacy_leader_err.code, "UnimplementedRPC"); // rpc-lint: allow MachoNet error code assertion
-
-    let create_fleet_res = ctx
-        .dispatch_rpc(&mut sess, "fleetObjectHandler", None, "CreateFleet", &[], &kw, None)
-        .await;
-    if let Err(err) = create_fleet_res {
-        assert_ne!(err.code, "UnimplementedRPC"); // rpc-lint: allow MachoNet error code assertion
-    }
-
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.corporations.entry(98_000_001).or_insert_with(|| {
-            eve_db::CorporationRecord::new(98_000_001, "Track2E Test Corp", "T2ET", 90_000_001)
-        });
-    });
-    let wdiv_pascal_err = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpmgr",
-            None,
-            "GetWalletDivisions", // rpc-lint: allow legacy PascalCase fallback alias check
-            &[PyRep::Integer(98_000_001)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("legacy PascalCase corpmgr.GetWalletDivisions alias must be rejected");
-    assert_eq!(wdiv_pascal_err.code, "UnimplementedRPC"); // rpc-lint: allow MachoNet error code assertion
-    let wdiv_lower = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "corpmgr",
-            None,
-            "getwalletdivisions",
-            &[PyRep::Integer(98_000_001)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("corpmgr.getwalletdivisions succeeds");
-    assert!(matches!(wdiv_lower, PyRep::Rowset { .. }));
-    let create_corp_pascal_err = ctx
-        .dispatch_rpc(&mut sess, "corpmgr", None, "CreateCorporation", &[], &kw, None) // rpc-lint: allow legacy PascalCase fallback alias check
-        .await
-        .expect_err("legacy PascalCase corpmgr.CreateCorporation alias must be rejected");
-    assert_eq!(create_corp_pascal_err.code, "UnimplementedRPC"); // rpc-lint: allow MachoNet error code assertion
-    let create_corp_err = ctx
-        .dispatch_rpc(&mut sess, "corpmgr", None, "createcorporation", &[], &kw, None)
-        .await
-        .expect_err("createcorporation without args must return domain error");
-    assert_ne!(create_corp_err.code, "UnimplementedRPC"); // rpc-lint: allow MachoNet error code assertion
 
     let give_cash_res = ctx
         .dispatch_rpc(

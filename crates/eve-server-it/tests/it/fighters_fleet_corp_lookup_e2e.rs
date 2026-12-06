@@ -10,7 +10,7 @@ use eve_destiny::DVec3;
 use eve_machonet::{service_roles, SessionState};
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
-use eve_server::services::fleet_social::fleet_social_notify::handle_fleet_member_disconnect;
+use eve_server_social::services::fleet_social::fleet_social_notify::handle_fleet_member_disconnect;
 use eve_server::world_seeder::seed_full_market_catalog;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,7 +49,7 @@ fn open_ctx(path: &Path, now_unix: u64) -> Arc<ServerContext> {
             *snap = WorldRepository::with_demo_seed().with_snapshot(|s| s.clone());
         }
     });
-    let ctx = Arc::new(ServerContext::with_repository(db));
+    let ctx = Arc::new(ServerContext::with_repository(db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
     ctx
 }

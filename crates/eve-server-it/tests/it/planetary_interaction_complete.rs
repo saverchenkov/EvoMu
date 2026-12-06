@@ -90,7 +90,7 @@ fn get_i64(rep: &PyRep, key: &str) -> Option<i64> {
 #[tokio::test]
 async fn test_planetary_interaction_expedited_transfer() {
     // parity: feat:pi.expedited-transfer, rpc:planetMgr.UserTransferCommodities
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -323,7 +323,7 @@ async fn test_planetary_interaction_expedited_transfer() {
 #[tokio::test]
 async fn test_planetary_interaction_launch_commodities_v24() {
     // parity: feat:pi.launch, rpc:planetMgr.UserLaunchCommodities
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;
@@ -796,7 +796,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
 
 #[tokio::test]
 async fn test_command_center_rocket_launch_bypasses_hostile_poco_acl_and_charges_flat_15pct_npc_fee() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
 
     let char_id = 90_000_001;

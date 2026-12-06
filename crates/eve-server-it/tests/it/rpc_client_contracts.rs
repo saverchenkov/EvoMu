@@ -48,7 +48,7 @@ async fn shared_comprehensive_ctx() -> Arc<ServerContext> {
         .get_or_init(|| async {
             let sde = shared_sde();
             let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-            let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), db);
+            let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
             common::ensure_quasar_tap_hook_installed(&ctx);
             isolate_bug_queue_dir(&ctx);
             let mut gm = SessionState::new(99_998);
@@ -69,7 +69,7 @@ async fn shared_comprehensive_ctx() -> Arc<ServerContext> {
         .await;
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = snap.clone());
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(sde), db));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::ensure_quasar_tap_hook_installed(&ctx);
     isolate_bug_queue_dir(&ctx);
     ctx
@@ -83,7 +83,7 @@ fn shared_demo_ctx() -> Arc<ServerContext> {
         .clone();
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = snap);
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(sde, db));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     isolate_bug_queue_dir(&ctx);
     ctx
 }
@@ -3167,7 +3167,7 @@ async fn test_world_invariants_and_persist_reload_equivalence_guard_908() {
     }
     let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let corrupted_sync = eve_db::WorldRepository::with_demo_seed();
-        let ctx_p = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::new(corrupted_sync));
+        let ctx_p = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::new(corrupted_sync)).with_service_layer_bundle(eve_server_social::service_layer_bundle());
         isolate_bug_queue_dir(&ctx_p);
         let _guard = common::teardown_guard(&ctx_p);
         ctx_p.db.inject_unpersisted_mutation_for_test(|snap| {

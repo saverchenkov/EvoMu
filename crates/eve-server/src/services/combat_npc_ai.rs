@@ -392,7 +392,7 @@ pub(crate) fn resolve_npc_corp_id_for_sde_faction(
 }
 
 /// ServerContext convenience wrapper for [`resolve_npc_corp_id_for_sde_faction`].
-pub(crate) fn resolve_npc_corp_id_for_faction(ctx: &ServerContext, faction_id: i64) -> i64 {
+pub fn resolve_npc_corp_id_for_faction(ctx: &ServerContext, faction_id: i64) -> i64 {
     resolve_npc_corp_id_for_sde_faction(&ctx.sde, faction_id)
 }
 
@@ -408,7 +408,7 @@ pub async fn spawn_npc_entity_from_sde(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_specialized_npc_spawn_item<F>(
+pub fn build_specialized_npc_spawn_item<F>(
     sde: &eve_sde::SdeRegistry,
     solar_system_id: u32,
     ball_id: i64,

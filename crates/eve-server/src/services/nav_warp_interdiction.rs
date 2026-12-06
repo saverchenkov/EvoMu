@@ -712,7 +712,7 @@ pub fn resolve_warp_landing_point(
 }
 
 /// Shared pre-warp restrictions for `CmdWarpToStuff`, `WarpToStuffAutopilot`, and `warpVectorMgr.UseVector`.
-pub(crate) async fn validate_pre_warp_common(
+pub async fn validate_pre_warp_common(
     ctx: &ServerContext,
     char_id: i64,
     ship_id: i64,
@@ -955,7 +955,7 @@ pub(crate) fn enforce_ship_warp_command_sync_in_system(
 }
 
 /// `#1454`: Rejects mid-warp trajectory redirection once a ship has exited `WarpPhase::Aligning`.
-pub(crate) fn ensure_not_in_active_warp(mode: &MovementMode) -> Result<(), BridgeRpcError> {
+pub fn ensure_not_in_active_warp(mode: &MovementMode) -> Result<(), BridgeRpcError> {
     check_mode_warp_command(WarpCommand::WarpTo, mode, None, "NavigationCommand").map(|_| ())
 }
 
@@ -977,7 +977,7 @@ pub(crate) fn check_warp_exit_approach_or_reject(
 
 /// Shared warp-initiation side effects: aborts pending safe logoff, halts active non-warp
 /// module cycles, and abandons drones.
-pub(crate) async fn on_warp_initiated_hooks(
+pub async fn on_warp_initiated_hooks(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
     char_id: i64,
@@ -996,7 +996,7 @@ pub(crate) async fn on_warp_initiated_hooks(
 /// Evaluates origin/destination warp-disruption bubbles in `sys_handle` (`#520`):
 /// - Rejects warp initiation if a non-bubble-immune ship is inside a warp bubble at `origin`.
 /// - Adjusts `dest_pos` to the earliest bubble drag/stop intercept point along `(origin, dest_pos)`.
-pub(crate) fn check_warp_interdiction_and_adjust_dest(
+pub fn check_warp_interdiction_and_adjust_dest(
     sys_handle: &crate::system_actor::SystemHandle,
     ship_id: i64,
     origin: DVec3,

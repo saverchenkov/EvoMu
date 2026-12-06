@@ -25,7 +25,7 @@ fn new_ctx() -> Arc<ServerContext> {
         eve_sde::SdeRegistry::open(&eve_sde::SdeRegistry::default_db_path()).expect("open sde"),
     );
     let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(sde, db));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     common::pin_clock(&ctx);
     ctx.set_clock_paused(true);
     ctx

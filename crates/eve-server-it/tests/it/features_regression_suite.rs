@@ -12,7 +12,7 @@ async fn test_blocking_findings_b01_to_b15_regressions() {
     // parity: rpc:authentication.Login, rpc:charUnboundMgr.SelectCharacterID, rpc:industryManager.CompleteJob, rpc:industryManager.InstallJob, rpc:planetMgr.Flush, rpc:planetMgr.UserUpdateNetwork, rpc:shipCosmeticsMgr.ActivateSkinLicense, rpc:shipCosmeticsMgr.ApplySkinToShip
     use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
     let mut sess = SessionState::new(1);
@@ -495,7 +495,7 @@ async fn test_blocking_findings_b01_to_b15_tama_structure_and_clone_regressions(
     // parity: rpc:fighterMgr.CmdActivateAbilitySlots, rpc:fighterMgr.GetFightersForShip, rpc:home_station.set_home_station, rpc:jumpCloneSvc.CloneJump, rpc:jumpCloneSvc.InstallCloneInStation, rpc:jumpCloneSvc.InstallCloneInStructure, rpc:ship.Board, rpc:structureCynoBeaconMgr.CmdJumpToStructureBeacon, rpc:structureDeployment.Anchor, rpc:structureDocking.Dock, rpc:structureDocking.Undock
     use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
     let mut sess = SessionState::new(1);

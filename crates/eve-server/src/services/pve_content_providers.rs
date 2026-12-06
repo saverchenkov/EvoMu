@@ -232,7 +232,7 @@ impl<'a, 'b> ActivationBallSink<'a, 'b> {
             Self::SeedCtx(s) => s.registry,
             Self::LiveHandle { registry, .. } => registry,
         };
-        super::fleet_social::fleet_social_scanning::emit_signal_tracker_deltas_with_db(
+        super::fleet_social_scanning::emit_signal_tracker_deltas_with_db(
             db,
             sde,
             registry

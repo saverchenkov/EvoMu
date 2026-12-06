@@ -30,7 +30,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 fn make_ctx() -> ServerContext {
     let sde = shared_sde();
     let db = Arc::new(WorldRepository::with_demo_seed());
-    ServerContext::with_sde_and_repository(sde, db)
+    ServerContext::with_sde_and_repository(sde, db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
 }
 
 fn make_type(type_id: u32, group_id: u32, base_price: f64, attrs: &[(u16, f64)]) -> InvType {

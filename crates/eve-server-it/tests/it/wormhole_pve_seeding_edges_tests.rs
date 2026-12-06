@@ -15,7 +15,7 @@ use std::sync::Arc;
 fn make_wh_ctx() -> (ServerContext, Arc<VirtualServerClock>) {
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_785_000_000));
     let db = Arc::new(WorldRepository::new_empty());
-    let ctx = ServerContext::with_sde_and_repository(test_ctx().sde.clone(), db);
+    let ctx = ServerContext::with_sde_and_repository(test_ctx().sde.clone(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     ctx.set_clock(clock.clone());
     (ctx, clock)
 }
@@ -185,7 +185,7 @@ fn build_specialized_npc_components_archetypes_attributes_and_fallbacks() {
     custom_sde.types.insert(9_700_008, custom_drifter);
 
     let db = Arc::new(WorldRepository::new_empty());
-    let ctx = ServerContext::with_sde_and_repository(Arc::new(custom_sde), db);
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(custom_sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let wh_c3 = *ctx
         .sde
         .solar_systems
@@ -246,7 +246,7 @@ fn build_specialized_npc_components_archetypes_attributes_and_fallbacks() {
 
 #[tokio::test]
 async fn spawn_sleeper_sentry_tower_and_drop_site_loot_into_space_core_work() {
-    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed()));
+    let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed())).with_service_layer_bundle(eve_server_social::service_layer_bundle());
     let sys_id = 31_000_005_u32;
     let _ = ctx.systems.get_or_spawn(sys_id);
     let sentry_bid = spawn_sleeper_sentry_tower(&ctx, sys_id, 3, DVec3::new(1_000.0, 0.0, 0.0)).await;

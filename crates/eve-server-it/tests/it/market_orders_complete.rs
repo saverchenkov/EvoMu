@@ -59,7 +59,7 @@ async fn rpc(
 async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() {
     // parity: feat:market.tick-size-four-significant-digits, feat:market.relist-fee-formula, feat:market.broker-fee-minimum-and-scc-surcharge, feat:market.order-duration-options, feat:market.structure-markets, feat:market.modify-order, rpc:marketProxy.PlacePlexSellOrder, rpc:marketProxy.ModifyPlexCharOrder
     eve_testkit::attest(&["feat:market.tick-size-four-significant-digits", "feat:market.relist-fee-formula", "feat:market.broker-fee-minimum-and-scc-surcharge", "feat:market.order-duration-options", "feat:market.structure-markets", "feat:market.modify-order"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 1101, "demo", "demo-secret", 90_000_001).await;
 
@@ -594,7 +594,7 @@ async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() 
 async fn test_ranged_buy_orders_corp_divisions_multisell_multibuy_expiry_and_history() {
     // parity: feat:market.buy-order-range-fill, feat:market.corp-order-wallet-hangar-divisions, feat:market.multisell-quote-fees, feat:market.multibuy-import-order-matching, feat:market.order-expiry, feat:market.order-history, feat:market.remote-orders, feat:market.corp-orders, feat:market.price-history, rpc:marketProxy.GetMarketOrderHistory
     eve_testkit::attest(&["feat:market.buy-order-range-fill", "feat:market.corp-order-wallet-hangar-divisions", "feat:market.multisell-quote-fees", "feat:market.multibuy-import-order-matching", "feat:market.order-expiry", "feat:market.order-history", "feat:market.remote-orders", "feat:market.corp-orders", "feat:market.price-history"]);
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 1102, "demo", "demo-secret", 90_000_001).await;
     let mut s2 = setup_pilot(&ctx, 1103, "other", "other-secret", 90_000_002).await;
@@ -1220,7 +1220,7 @@ async fn get_orders_dbrow_descriptor_types() {
     eve_testkit::attest(&["feat:market.get-orders", "feat:serverops.packed-rows"]);
     use eve_proto::{marshal, DBRowDescriptor, DbColumnType};
 
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     let mut s1 = setup_pilot(&ctx, 1104, "demo", "demo-secret", 90_000_001).await;
     let mut s2 = setup_pilot(&ctx, 1105, "other", "other-secret", 90_000_002).await;
@@ -1552,7 +1552,7 @@ async fn get_orders_dbrow_descriptor_types() {
 
 #[tokio::test]
 async fn test_v24_withdraw_plex_then_place_plex_sell_and_multisell_prefer_hangar_over_vault() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     common::pin_clock(&ctx);
     let char_id = 90_000_001_i64;
     let buyer_char_id = 90_000_002_i64;

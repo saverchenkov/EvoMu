@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Character slots per account in V24 (three characters per account).
-pub(crate) const MAX_CHARACTERS_PER_ACCOUNT: usize = 3;
+pub const MAX_CHARACTERS_PER_ACCOUNT: usize = 3;
 const ACCOUNT_CHARACTER_SLOTS: i64 = MAX_CHARACTERS_PER_ACCOUNT as i64;
 
 /// Private JSON side-store key in `item_custom_names`.
-pub(crate) const CHARACTER_LIFECYCLE_STORE_KEY: i64 = -10_000_005;
+pub const CHARACTER_LIFECYCLE_STORE_KEY: i64 = -10_000_005;
 
 /// DERIVED: delay between `PrepareCharacterForDelete` and an allowed `DeleteCharacter`.
 /// The live value is not present in the client or SDE; 10 hours is an assumption.

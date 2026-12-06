@@ -31,7 +31,7 @@ fn shared_sde() -> Arc<SdeRegistry> {
 
 fn test_ctx_at(base_unix: u64) -> (Arc<ServerContext>, Arc<VirtualServerClock>) {
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(shared_sde(), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(base_unix));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
     (ctx, clock)
@@ -185,7 +185,7 @@ async fn issue_364_fighter_mwd_enforces_sde_ability_cooldown_and_charges() {
     sde.fighter_abilities_by_type.insert(23_061, vec![]);
 
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::new(sde), db));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_700_002_000));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
 
@@ -324,7 +324,7 @@ async fn issue_365_fighter_point_bomb_parses_ints_rejects_nan_and_activates_all_
     );
 
     let db = Arc::new(WorldRepository::with_demo_seed());
-    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::new(sde), db));
+    let ctx = Arc::new(ServerContext::with_sde_and_repository(Arc::new(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle()));
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_700_003_000));
     ctx.set_clock(Arc::clone(&clock) as Arc<dyn ServerClock>);
 

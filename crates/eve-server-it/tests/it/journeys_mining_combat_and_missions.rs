@@ -30,7 +30,7 @@ async fn call_rpc(
 
 #[tokio::test]
 async fn test_journey_mining_loop() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -177,7 +177,7 @@ async fn test_journey_mining_loop() {
 
 #[tokio::test]
 async fn test_journey_pve_combat() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -297,7 +297,7 @@ async fn test_journey_pve_combat() {
 
 #[tokio::test]
 async fn test_journey_missions() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -379,7 +379,7 @@ async fn test_journey_missions() {
 
 #[tokio::test]
 async fn test_journey_exploration() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 
@@ -461,7 +461,7 @@ async fn test_journey_exploration() {
 
 #[tokio::test]
 async fn test_journey_wormholes_filaments() {
-    let ctx = ServerContext::new();
+    let ctx = ServerContext::new().with_service_layer_bundle(eve_server_social::service_layer_bundle());
     crate::common::pin_clock(&ctx);
     ctx.seed_demo_world_fixtures();
 

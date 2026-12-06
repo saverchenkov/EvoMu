@@ -25,7 +25,7 @@ use eve_server::formulas::compute_manufacturing_material_qty;
 use eve_server::quasar_gateway::STATUS_FORBIDDEN;
 use eve_server::router::ServerContext;
 use eve_server::services::mission_fixture;
-use eve_server::services::social_corp_fleet::social_corp_projects::goal_uuid_to_project_id;
+use eve_server::services::social_corp_projects::goal_uuid_to_project_id;
 use eve_server::world_seeder::seed_full_market_catalog;
 use std::sync::{Arc, OnceLock};
 
@@ -40,7 +40,7 @@ fn fast_full_market_ctx() -> ServerContext {
     });
     let db = Arc::new(eve_db::WorldRepository::new_empty());
     db.with_mut_snapshot(|s| *s = snap.clone());
-    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), db)
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), db).with_service_layer_bundle(eve_server_social::service_layer_bundle())
         .with_seeded_rng(eve_server::rng::TEST_MODE_DEFAULT_SEED);
     common::pin_clock(&ctx);
     ctx
