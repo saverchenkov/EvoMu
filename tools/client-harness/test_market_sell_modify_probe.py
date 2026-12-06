@@ -256,6 +256,27 @@ class TestMarketProbeSchemaAndCatalogIsolation(unittest.TestCase):
             f"Missing notification assertions: {seen_notifs}",
         )
 
+        # P1-OWN-1: My Orders sell-order right-click selectors must be window-qualified (`marketOrders/...`)
+        # so they never collide with RegionalMarket's `sellParent/sellscroll` Buyers table.
+        by_id = {s["id"]: s for s in loaded["steps"]}
+        for step_id in (
+            "rclick_sell_order_for_modify",
+            "rclick_sell_order_for_cooldown_modify",
+            "rclick_sell_order_for_cancel",
+        ):
+            tgt = str(by_id[step_id]["action"].get("target") or "")
+            self.assertTrue(
+                tgt.startswith("marketOrders/"),
+                f"Step {step_id!r} must qualify My Orders selector with 'marketOrders/', got {tgt!r}",
+            )
+
+        # P1-OWN-2: Step 3b cooldown modal tokens must not include overly broad generic 'modify'
+        cd_step = by_id["confirm_modify_order_expect_cooldown_refusal"]
+        self.assertEqual(cd_step["action"].get("settle_mode"), "fixed")
+        cd_modal_toks = [t.lower() for t in cd_step["checks"]["expect_error_reply"]["modal_contains"]]
+        self.assertNotIn("modify", cd_modal_toks)
+        self.assertIn("ordermodificationcooldown", cd_modal_toks)
+
     def test_validator_rejects_undeclared_gm_bad_capture_bad_delta_terms_and_bad_error_spec(self):
         # Undeclared GM slash command outside setup
         with self.assertRaises(playtester.ScenarioValidationError):
@@ -301,6 +322,29 @@ class TestMarketProbeSchemaAndCatalogIsolation(unittest.TestCase):
                     "checks": {"expect_error_reply": {"require_modal": True}},
                 }],
             })
+        # P1-OWN-4: Invalid tolerance and non-finite numeric bounds must be rejected at validation time
+        for bad_rule in (
+            {"field": "wallet_isk", "equals": 100.0, "tolerance": -0.01},
+            {"field": "wallet_isk", "equals": 100.0, "tolerance": float("nan")},
+            {"field": "wallet_isk", "equals": 100.0, "tolerance": float("inf")},
+            {"field": "wallet_isk", "equals": 100.0, "tolerance": True},
+            {"field": "wallet_isk", "equals": 100.0, "tolerance": "0.01"},
+            {"field": "wallet_isk", "equals": float("nan")},
+            {"field": "wallet_isk", "min": float("nan")},
+            {"field": "wallet_isk", "max": float("inf")},
+            {"field": "wallet_isk", "delta": float("nan")},
+            {"field": "wallet_isk", "increased": float("nan")},
+            {"field": "wallet_isk", "decreased": float("inf")},
+        ):
+            with self.assertRaises(playtester.ScenarioValidationError, msg=f"Should reject {bad_rule!r}"):
+                playtester.validate_scenario({
+                    "id": "bad_num_rule",
+                    "steps": [{
+                        "id": "s1",
+                        "action": {"type": "wait", "wait_ms": 10},
+                        "checks": {"state_checks": [bad_rule]},
+                    }],
+                })
 
 
 class TestHookMarketHangarAndWalletUIInspectors(unittest.TestCase):
@@ -358,6 +402,149 @@ class TestHookMarketHangarAndWalletUIInspectors(unittest.TestCase):
         stale_entry.quantity_label.text = "100"
         snap_updated = self.hook._inspect_hangar_ui_view(uic)
         self.assertEqual(snap_updated["hangar_view_quantities"]["40"], 100)
+
+    def test_hangar_ui_view_hidden_qtypar_ancestor_and_list_details_columns(self):
+        # P1-OWN-3a: Hidden `qtypar` parent (`display=False`) must suppress visible child `quantity_label`
+        # retaining stale text "200" when stack dropped to 1 (`rec.stacksize=1`).
+        hidden_qtypar = _UIStub("Container", name="qtypar", display=False)
+        stale_child_lbl = _LabelStub("200", name="quantity_label", display=True, parent=hidden_qtypar)
+        hidden_qtypar.children = [stale_child_lbl]
+        rec_one = types.SimpleNamespace(itemID=5101, typeID=40, stacksize=1, quantity=1, categoryID=4, groupID=18)
+        icon_entry_hidden_badge = _UIStub(
+            "InvItem",
+            name="ItemEntry_40",
+            rec=rec_one,
+            qtypar=hidden_qtypar,
+            quantity_label=stale_child_lbl,
+            children=[hidden_qtypar],
+        )
+        hidden_qtypar.parent = icon_entry_hidden_badge
+        self.assertEqual(self.hook._extract_rendered_invitem_qty(icon_entry_hidden_badge), 1)
+
+        # When `qtypar` IS visible, the stale rendered badge text "200" MUST still be surfaced over rec.stacksize=100.
+        vis_qtypar = _UIStub("Container", name="qtypar", display=True)
+        vis_child_lbl = _LabelStub("200", name="quantity_label", display=True, parent=vis_qtypar)
+        vis_qtypar.children = [vis_child_lbl]
+        rec_100 = types.SimpleNamespace(itemID=5102, typeID=40, stacksize=100, quantity=100, categoryID=4, groupID=18)
+        icon_entry_vis_badge = _UIStub(
+            "InvItem",
+            name="ItemEntry_40",
+            rec=rec_100,
+            qtypar=vis_qtypar,
+            quantity_label=vis_child_lbl,
+            children=[vis_qtypar],
+        )
+        vis_qtypar.parent = icon_entry_vis_badge
+        self.assertEqual(self.hook._extract_rendered_invitem_qty(icon_entry_vis_badge), 200)
+
+        # P1-OWN-3b: Details view `columnLabels` must surface stale rendered column text ("200") over rec.stacksize=100.
+        col_name = _LabelStub("Megacyte", name="nameLabel")
+        col_qty = _LabelStub("200", name="qtyLabel")
+        col_grp = _LabelStub("Mineral", name="groupLabel")
+        details_entry = _UIStub(
+            "InvItem",
+            name="ItemEntry_40",
+            rec=rec_100,
+            columnLabels=[col_name, col_qty, col_grp],
+        )
+        for cl in (col_name, col_qty, col_grp):
+            cl.parent = details_entry
+        self.assertEqual(self.hook._extract_rendered_invitem_qty(details_entry), 200)
+        col_qty.text = "100"
+        self.assertEqual(self.hook._extract_rendered_invitem_qty(details_entry), 100)
+
+        # Hidden ancestor on columnLabels[1] must be skipped cleanly.
+        hidden_col_holder = _UIStub("Container", name="colHolder", display=False, parent=details_entry)
+        col_qty.parent = hidden_col_holder
+        col_qty.text = "999"
+        self.assertEqual(self.hook._extract_rendered_invitem_qty(details_entry), 100)
+
+        # P1-OWN-3c: List/Details view `<t>` tab-separated `sr.label` must surface stale rendered quantity over rec.stacksize=100.
+        list_lbl = _LabelStub("Megacyte<t>200<t>Mineral<t>1.00 m3", name="entryLabel")
+        list_entry = _UIStub(
+            "InvItem",
+            name="ItemEntry_40",
+            rec=rec_100,
+            sr=types.SimpleNamespace(label=list_lbl),
+        )
+        list_lbl.parent = list_entry
+        self.assertEqual(self.hook._extract_rendered_invitem_qty(list_entry), 200)
+        list_lbl.text = "Megacyte<t>100<t>Mineral<t>1.00 m3"
+        self.assertEqual(self.hook._extract_rendered_invitem_qty(list_entry), 100)
+
+        # Plain icon-view label without `<t>` must not be misparsed and falls through to rec.stacksize.
+        plain_lbl = _LabelStub("Megacyte", name="itemNameLabel")
+        plain_entry = _UIStub(
+            "InvItem",
+            name="ItemEntry_40",
+            rec=rec_one,
+            sr=types.SimpleNamespace(label=plain_lbl),
+        )
+        plain_lbl.parent = plain_entry
+        self.assertEqual(self.hook._extract_rendered_invitem_qty(plain_entry), 1)
+
+    def test_find_widget_disambiguates_marketorders_from_deeper_regional_market_buyers_scroll(self):
+        # P1-OWN-1: Both RegionalMarket (with a DEEPER `sellParent/sellscroll/.../entry_0` Buyers scroll)
+        # and MarketOrdersWnd (with a SHALLOWER `sellParent/sellscroll/.../entry_0` Sell Orders scroll)
+        # are visibly open simultaneously.
+        def _chain(names, leaf_cls="MarketOrder", leaf_tag="leaf"):
+            leaf = _UIStub(leaf_cls, name=names[-1], state=3, OnClick=lambda *_a: None, Click=lambda *_a: None, tag=leaf_tag)
+            cur = leaf
+            for nm in reversed(names[:-1]):
+                parent = _UIStub("Container", name=nm, state=4, children=[cur])
+                cur.parent = parent
+                cur = parent
+            return cur, leaf
+
+        # RegionalMarket Buyers scroll sits DEEPER (depth +1 more container) and appears FIRST in layer.main.
+        rm_inner, rm_buyers_entry = _chain(
+            ["main", "marketbase", "detail", "ordersCont", "sellParent", "sellscroll", "maincontainer", "__clipper", "__content", "entry_0"],
+            leaf_cls="MarketOrder",
+            leaf_tag="regional_market_buyers_entry_0",
+        )
+        rm_win = _UIStub("RegionalMarket", windowID="market", name="market", state=4, children=[rm_inner])
+        rm_inner.parent = rm_win
+
+        # MarketOrdersWnd Sell Orders scroll sits SHALLOWER with realistic intermediate containers and
+        # `windowID="marketOrders"` (even when `name` is class-like `"MarketOrdersWnd"`).
+        mo_inner, mo_sell_entry = _chain(
+            ["main", "__maincontent", "personalOrders", "sellParent", "sellscroll", "maincontainer", "__clipper", "__content", "entry_0"],
+            leaf_cls="OrderEntry",
+            leaf_tag="market_orders_sell_entry_0",
+        )
+        mo_win = _UIStub("MarketOrdersWnd", windowID="marketOrders", name="MarketOrdersWnd", state=4, children=[mo_inner])
+        mo_inner.parent = mo_win
+
+        uic = _make_uicore_with_windows([rm_win, mo_win])
+        uic.layer.main.name = "l_main"
+        uic.layer.main.display = True
+        uic.layer.main.state = 4
+        uic.layer.modal.name = "l_modal"
+        uic.layer.modal.display = True
+        uic.layer.modal.state = 4
+        uic.layer.abovemain.name = "l_abovemain"
+        uic.layer.abovemain.display = True
+        uic.layer.abovemain.state = 4
+
+        unqualified_target = "sellParent/sellscroll/maincontainer/__clipper/__content/entry_0"
+        qualified_target = "marketOrders/sellParent/sellscroll/maincontainer/__clipper/__content/entry_0"
+        with mock.patch.object(self.hook, "_get_uicore", return_value=uic):
+            # Reproduce the collision: unqualified selector picks RegionalMarket's deeper Buyers scroll.
+            self.assertIs(self.hook._find_widget(unqualified_target, None), rm_buyers_entry)
+
+            # Qualified `marketOrders/...` selector unambiguously selects MarketOrdersWnd's sell entry.
+            matched = self.hook._find_widget(qualified_target, None)
+            self.assertIs(
+                matched,
+                mo_sell_entry,
+                f"Expected MarketOrdersWnd sell entry, got {getattr(matched, 'tag', matched)!r}",
+            )
+
+            # Fail closed: if MarketOrdersWnd is hidden/closed while RegionalMarket stays open,
+            # the qualified target MUST return None rather than clicking RegionalMarket's Buyers scroll.
+            mo_win.display = False
+            matched_closed = self.hook._find_widget(qualified_target, None)
+            self.assertIsNone(matched_closed)
 
     def test_market_ui_inspector_extracts_sell_modify_multibuy_orders_and_history(self):
         # 1. SellItems window
@@ -914,6 +1101,172 @@ class TestMarketProbeStepMutationsAndAccounting(unittest.TestCase):
         self.assertFalse(ok8_m)
         self.assertEqual(fk8_m, "state_checks.wallet_isk")
 
+    def test_expect_error_reply_modal_scope_params_and_action_ok_false(self):
+        # P1-OWN-2: Verify `_find_matching_error_modal` ignores stale session-wide `recent_modal_messages`,
+        # matches `params` in step-scoped `flight_recorder.modals_opened` (real `CustomInfo` shape),
+        # rejects generic unrelated "modify" modals, and handles `action_ok=False` fail-closed.
+        chk_cd = self.by_id["confirm_modify_order_expect_cooldown_refusal"]["checks"]
+        pre_cd = {
+            "wallet_state": {"isk_balance": 109980110.0},
+            "market_state": {"my_orders_ui": {"sell_by_type": {"40": {"price": 8200.0, "vol_remaining": 100}}}},
+        }
+        err_call = {
+            "service": "marketProxy",
+            "method": "ModifyCharOrder",
+            "status": "ERR",
+            "error": "UserError('OrderModificationCooldown', {})",
+        }
+
+        # Negative 1: Stale `recent_modal_messages` (top-level and nested under `ui`) MUST NOT satisfy require_modal.
+        post_stale_only = {
+            "wallet_state": {"isk_balance": 109980110.0},
+            "market_state": {"my_orders_ui": {"sell_by_type": {"40": {"price": 8200.0, "vol_remaining": 100}}}},
+            "modals": [],
+            "recent_modal_messages": [
+                {"ts": 1.0, "msg_key": "OrderModificationCooldown", "params": "{'info': 'cooldown 5 minutes'}"}
+            ],
+            "ui": {
+                "modals": [],
+                "recent_modal_messages": [
+                    {"ts": 1.0, "msg_key": "OrderModificationCooldown", "params": "{'info': 'cooldown 5 minutes'}"}
+                ],
+            },
+        }
+        fr_no_step_modal = _exec_res(calls=[err_call], macho_exceptions=[err_call], modals_opened=[])
+        ok_stale, fk_stale, _ = playtester.evaluate_scenario_checks(chk_cd, pre_cd, post_stale_only, fr_no_step_modal)
+        self.assertFalse(ok_stale, "Stale recent_modal_messages must NOT satisfy expect_error_reply require_modal")
+        self.assertEqual(fk_stale, "expect_error_reply")
+
+        # Negative 2: Unrelated modal containing only the generic word "modify" MUST NOT satisfy Step 3b.
+        post_unrelated_modify = {
+            "wallet_state": {"isk_balance": 109980110.0},
+            "market_state": {"my_orders_ui": {"sell_by_type": {"40": {"price": 8200.0, "vol_remaining": 100}}}},
+            "modals": [{"window_id": "modal", "msg_key": "CustomInfo", "message_text": "Unable to modify fitting now."}],
+        }
+        ok_unrel, fk_unrel, _ = playtester.evaluate_scenario_checks(chk_cd, pre_cd, post_unrelated_modify, fr_no_step_modal)
+        self.assertFalse(ok_unrel, "Generic unrelated 'modify' modal must NOT satisfy Step 3b")
+        self.assertEqual(fk_unrel, "expect_error_reply")
+
+        # Positive 1: Real `_wrap_message_owner` record in step-scoped `modals_opened` with `msg_key="CustomInfo"`
+        # and cooldown payload inside `params` MUST PASS!
+        post_empty_modals = {
+            "wallet_state": {"isk_balance": 109980110.0},
+            "market_state": {"my_orders_ui": {"sell_by_type": {"40": {"price": 8200.0, "vol_remaining": 100}}}},
+            "modals": [],
+        }
+        fr_custom_info_params = _exec_res(
+            calls=[err_call],
+            macho_exceptions=[err_call],
+            modals_opened=[{
+                "ts": 42.1,
+                "msg_key": "CustomInfo",
+                "params": "{'info': 'OrderModificationCooldown: Orders cannot be modified within 5 minutes'}",
+            }],
+        )
+        ok_params, fk_params, msg_params = playtester.evaluate_scenario_checks(
+            chk_cd, pre_cd, post_empty_modals, fr_custom_info_params
+        )
+        self.assertTrue(ok_params, (fk_params, msg_params))
+
+        # Positive 2: `action_ok=False` caused by the expected cooldown error passes when error & modal match.
+        fr_act_false_ok = _exec_res(
+            action_ok=False,
+            action_error="UserError('OrderModificationCooldown', {'info': '5 minutes'})",
+            calls=[err_call],
+            macho_exceptions=[err_call],
+            modals_opened=fr_custom_info_params["flight_recorder"]["modals_opened"],
+        )
+        ok_af, fk_af, msg_af = playtester.evaluate_scenario_checks(chk_cd, pre_cd, post_empty_modals, fr_act_false_ok)
+        self.assertTrue(ok_af, (fk_af, msg_af))
+
+        # Negative 3: `action_ok=False` caused by widget-not-found MUST FAIL CLOSED even with expect_error_reply.
+        fr_act_false_missing = _exec_res(
+            action_ok=False,
+            action_error="Widget 'OK' not found",
+            calls=[err_call],
+            modals_opened=fr_custom_info_params["flight_recorder"]["modals_opened"],
+        )
+        ok_af_bad, fk_af_bad, _ = playtester.evaluate_scenario_checks(chk_cd, pre_cd, post_empty_modals, fr_act_false_missing)
+        self.assertFalse(ok_af_bad)
+        self.assertEqual(fk_af_bad, "no_error_reply")
+
+        # Positive 3 & Negative 4: rpc-only `expect_error_reply` (without `error_contains`) with `action_ok=False`.
+        rpc_only_chk = {"expect_error_reply": {"rpc": "marketProxy.ModifyCharOrder"}, "no_error_reply": True}
+        fr_rpc_only_ok = _exec_res(
+            action_ok=False,
+            action_error="RPC marketProxy.ModifyCharOrder returned UserError",
+            calls=[err_call],
+        )
+        ok_ro, fk_ro, msg_ro = playtester.evaluate_scenario_checks(rpc_only_chk, pre_cd, post_empty_modals, fr_rpc_only_ok)
+        self.assertTrue(ok_ro, (fk_ro, msg_ro))
+
+        fr_rpc_only_widget_missing = _exec_res(
+            action_ok=False,
+            action_error="Widget 'OK' not found",
+            calls=[err_call],
+        )
+        ok_ro_bad, fk_ro_bad, _ = playtester.evaluate_scenario_checks(
+            rpc_only_chk, pre_cd, post_empty_modals, fr_rpc_only_widget_missing
+        )
+        self.assertFalse(ok_ro_bad)
+        self.assertEqual(fk_ro_bad, "no_error_reply")
+
+    def test_value_rule_rejects_nan_inf_and_invalid_tolerance_fail_closed(self):
+        # P1-OWN-4: Every numeric operator in `_evaluate_value_rule` must fail closed on NaN, +/-inf,
+        # and negative/non-finite/non-numeric tolerance.
+        nan = float("nan")
+        inf = float("inf")
+        ninf = float("-inf")
+        bad_cases = [
+            ("equals_nan_post", 0.0, nan, {"equals": 100.0}, None),
+            ("equals_inf_post", 0.0, inf, {"equals": 100.0}, None),
+            ("equals_nan_exp", 0.0, 100.0, {"equals": nan}, None),
+            ("equals_neg_tol", 0.0, 100.0, {"equals": 100.0, "tolerance": -0.01}, None),
+            ("equals_nan_tol", 0.0, 100.0, {"equals": 100.0, "tolerance": nan}, None),
+            ("equals_str_tol", 0.0, 100.0, {"equals": 100.0, "tolerance": "0.01"}, None),
+            ("equals_bool_tol", 0.0, 100.0, {"equals": 100.0, "tolerance": True}, None),
+            ("equals_var_nan_post", 0.0, nan, {"equals_var": "v"}, {"v": 100.0}),
+            ("equals_var_inf_post", 0.0, ninf, {"equals_var": "v"}, {"v": 100.0}),
+            ("equals_var_nan_var", 0.0, 100.0, {"equals_var": "v"}, {"v": nan}),
+            ("equals_var_inf_var", 0.0, 100.0, {"equals_var": "v"}, {"v": inf}),
+            ("equals_var_neg_tol", 0.0, 100.0, {"equals_var": "v", "tolerance": -1.0}, {"v": 100.0}),
+            ("equals_var_nan_tol", 0.0, 100.0, {"equals_var": "v", "tolerance": nan}, {"v": 100.0}),
+            ("equals_var_str_tol", 0.0, 100.0, {"equals_var": "v", "tolerance": "bad"}, {"v": 100.0}),
+            ("min_nan_post", 0.0, nan, {"min": 10.0}, None),
+            ("min_inf_post", 0.0, inf, {"min": 10.0}, None),
+            ("min_nan_bound", 0.0, 10.0, {"min": nan}, None),
+            ("max_nan_post", 0.0, nan, {"max": 10.0}, None),
+            ("max_ninf_post", 0.0, ninf, {"max": 10.0}, None),
+            ("max_nan_bound", 0.0, 10.0, {"max": nan}, None),
+            ("increased_bool_nan", 10.0, nan, {"increased": True}, None),
+            ("increased_num_nan", 10.0, nan, {"increased": 5.0}, None),
+            ("increased_num_inf", 10.0, inf, {"increased": 5.0}, None),
+            ("decreased_bool_nan", 10.0, nan, {"decreased": True}, None),
+            ("decreased_num_nan", 10.0, nan, {"decreased": 5.0}, None),
+            ("decreased_pre_nan", nan, 5.0, {"decreased": 5.0}, None),
+            ("delta_nan_post", 10.0, nan, {"delta": 0.0}, None),
+            ("delta_neg_tol", 10.0, 10.0, {"delta": 0.0, "tolerance": -0.01}, None),
+            ("delta_terms_nan_post", 10.0, nan, {"delta_terms": [{"var": "fee", "sign": -1}]}, {"fee": 5.0}),
+            ("delta_terms_nan_var", 10.0, 5.0, {"delta_terms": [{"var": "fee", "sign": -1}]}, {"fee": nan}),
+            ("delta_terms_neg_tol", 10.0, 5.0, {"delta_terms": [{"var": "fee", "sign": -1}], "tolerance": -0.01}, {"fee": 5.0}),
+            ("delta_terms_nan_tol", 10.0, 5.0, {"delta_terms": [{"var": "fee", "sign": -1}], "tolerance": nan}, {"fee": 5.0}),
+            ("delta_terms_str_tol", 10.0, 5.0, {"delta_terms": [{"var": "fee", "sign": -1}], "tolerance": "0.01"}, {"fee": 5.0}),
+        ]
+        for case_name, pre_v, post_v, rule, cap in bad_cases:
+            err = playtester._evaluate_value_rule(case_name, pre_v, post_v, rule, captured_vars=cap)
+            self.assertIsNotNone(err, f"Case {case_name!r} MUST fail closed, but returned None")
+
+        # Valid finite sanity checks still pass cleanly (including tolerance=0.0).
+        self.assertIsNone(playtester._evaluate_value_rule("ok_eq", 0.0, 100.0, {"equals": 100.0, "tolerance": 0.0}))
+        self.assertIsNone(
+            playtester._evaluate_value_rule("ok_eqv", 0.0, 100.005, {"equals_var": "v", "tolerance": 0.01}, {"v": 100.0})
+        )
+        self.assertIsNone(
+            playtester._evaluate_value_rule(
+                "ok_dt", 100.0, 95.0, {"delta_terms": [{"var": "fee", "sign": -1}], "tolerance": 0.01}, {"fee": 5.0}
+            )
+        )
+
 
 class _MockMarketProbeBridge:
     """Stateful deterministic in-client RPC mock replaying all 43 steps of #1205."""
@@ -1118,7 +1471,7 @@ class _MockMarketProbeBridge:
                     scatters.extend(["OnAccountChange", "OnItemChange"])
                     self.multibuy_dialog = {"open": False}
                     self._close_win("MultiBuy")
-            elif tgt.endswith("entry_0") and "sellscroll" in tgt and act.get("right_click"):
+            elif tgt.startswith("marketOrders/") and tgt.endswith("entry_0") and "sellscroll" in tgt and act.get("right_click"):
                 self.context_menu = [{"label": "Modify Order"}, {"label": "Cancel Order"}]
             elif tgt == "context_menu_Modify Order":
                 self._ensure_win("marketmodifyaction", "MarketActionWindow")
@@ -1327,10 +1680,7 @@ class TestMarketProbeEndToEndScenarioRunnerReplay(unittest.TestCase):
 
 
 class TestMarketProbePythonSyntaxCompatibility(unittest.TestCase):
-    def test_inclient_hook_is_strictly_python27_ast_compatible(self):
-        hook_path = HARNESS_DIR / "evomu_playtester_hook.py"
-        src = hook_path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(hook_path))
+    def test_inclient_modules_are_strictly_python27_ast_compatible(self):
         forbidden = (
             ast.JoinedStr,
             ast.FormattedValue,
@@ -1343,19 +1693,45 @@ class TestMarketProbePythonSyntaxCompatibility(unittest.TestCase):
             ast.YieldFrom,
             ast.NamedExpr,
         )
-        violations = []
-        for node in ast.walk(tree):
-            if isinstance(node, forbidden):
-                violations.append((getattr(node, "lineno", 0), type(node).__name__))
-            elif isinstance(node, ast.FunctionDef):
-                if node.returns is not None or node.args.kwonlyargs:
-                    violations.append((node.lineno, "FunctionDef(py3_sig)"))
-                for arg in node.args.args + ([node.args.vararg] if node.args.vararg else []) + ([node.args.kwarg] if node.args.kwarg else []):
-                    if getattr(arg, "annotation", None) is not None:
-                        violations.append((node.lineno, "arg_annotation"))
-            elif isinstance(node, ast.Raise) and node.cause is not None:
-                violations.append((node.lineno, "raise_from"))
-        self.assertEqual(violations, [], f"Python 2.7 violations in evomu_playtester_hook.py: {violations[:10]}")
+        for fname in (
+            "evomu_playtester_hook.py",
+            "evomu_inclient_helpers.py",
+            "evomu_inclient_driver.py",
+            "evomu_site.py",
+        ):
+            mod_path = HARNESS_DIR / fname
+            self.assertTrue(mod_path.is_file(), f"Missing in-client module {mod_path}")
+            src = mod_path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(mod_path))
+            # Allow a single trailing `*args` inside `Call.args` (valid Python 2.7),
+            # while rejecting Py3-only starred unpacking (`[*a]`, `a, *b = ...`, multiple `*a, *b`).
+            valid_call_starred = set()
+            violations = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    starred_idxs = [i for i, a in enumerate(node.args) if isinstance(a, ast.Starred)]
+                    if len(starred_idxs) == 1 and starred_idxs[0] == len(node.args) - 1:
+                        valid_call_starred.add(id(node.args[starred_idxs[0]]))
+                    elif starred_idxs:
+                        violations.append((node.lineno, "Call(py3_starred)"))
+            for node in ast.walk(tree):
+                if isinstance(node, forbidden):
+                    violations.append((getattr(node, "lineno", 0), type(node).__name__))
+                elif isinstance(node, ast.Starred) and id(node) not in valid_call_starred:
+                    violations.append((getattr(node, "lineno", 0), "Starred(py3_unpack)"))
+                elif isinstance(node, ast.Dict) and any(k is None for k in node.keys):
+                    violations.append((getattr(node, "lineno", 0), "Dict(py3_unpack)"))
+                elif isinstance(node, ast.FunctionDef):
+                    if node.returns is not None or node.args.kwonlyargs:
+                        violations.append((node.lineno, "FunctionDef(py3_sig)"))
+                    for arg in node.args.args + ([node.args.vararg] if node.args.vararg else []) + ([node.args.kwarg] if node.args.kwarg else []):
+                        if getattr(arg, "annotation", None) is not None:
+                            violations.append((node.lineno, "arg_annotation"))
+                elif isinstance(node, ast.Raise) and node.cause is not None:
+                    violations.append((node.lineno, "raise_from"))
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "super" and not node.args:
+                    violations.append((node.lineno, "zero_arg_super"))
+            self.assertEqual(violations, [], f"Python 2.7 violations in {fname}: {violations[:10]}")
 
     def test_host_modules_are_python39_ast_compatible(self):
         for fname in ("playtester.py", "test_market_sell_modify_probe.py"):

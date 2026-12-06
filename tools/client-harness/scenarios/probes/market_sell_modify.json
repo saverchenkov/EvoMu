@@ -310,7 +310,7 @@
       "description": "Step 3: Right-click active sell order in My Orders",
       "action": {
         "type": "click_widget",
-        "target": "sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
+        "target": "marketOrders/sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
         "right_click": true,
         "wait_ms": 800
       },
@@ -420,7 +420,7 @@
       "description": "Step 3b: Immediately right-click order inside 300s cooldown without advancing clock",
       "action": {
         "type": "click_widget",
-        "target": "sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
+        "target": "marketOrders/sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
         "right_click": true,
         "wait_ms": 800
       },
@@ -477,13 +477,14 @@
       "action": {
         "type": "click_widget",
         "target": "OK",
-        "wait_ms": 1800
+        "wait_ms": 1800,
+        "settle_mode": "fixed"
       },
       "checks": {
         "expect_error_reply": {
           "rpc": "marketProxy.ModifyCharOrder",
-          "error_contains": ["OrderModificationCooldown", "cooldown", "5 minutes", "MktOrderDelay"],
-          "modal_contains": ["OrderModificationCooldown", "cooldown", "5 minutes", "modify", "MktOrderDelay"],
+          "error_contains": ["OrderModificationCooldown", "cooldown", "5 minutes", "300 seconds", "MktOrderDelay"],
+          "modal_contains": ["OrderModificationCooldown", "cooldown", "5 minutes", "300 seconds", "MktOrderDelay"],
           "require_modal": true
         },
         "state_checks": [
@@ -656,7 +657,7 @@
       "description": "Step 5: Right-click the first resting sell order in My Orders",
       "action": {
         "type": "click_widget",
-        "target": "sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
+        "target": "marketOrders/sellParent/sellscroll/maincontainer/__clipper/__content/entry_0",
         "right_click": true,
         "wait_ms": 800
       },

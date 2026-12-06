@@ -2550,27 +2550,86 @@ def _is_station_items_hangar_window(w):
 
 def _extract_rendered_invitem_qty(entry, sr_node=None):
     """Read the stack quantity displayed by a rendered hangar InvItem UI widget without querying invCache."""
-    # Priority 1: explicit visible quantity badge label rendered inside the InvItem widget.
+    # Priority 1: explicit visible quantity badge label rendered inside the InvItem widget (Icon/Cards view).
+    # Check the full ancestor chain up to `entry` so a hidden `qtypar` parent (e.g. stack dropped to 1)
+    # suppresses stale child `quantity_label` text.
     sr = getattr(entry, "sr", None)
+    qtypar = getattr(entry, "qtypar", None) or (getattr(sr, "qtypar", None) if sr is not None else None)
+    qtypar_vis = (
+        qtypar is not None
+        and not getattr(qtypar, "destroyed", False)
+        and _is_ancestor_chain_visible(qtypar, entry)
+    )
+    qtypar_children = list(getattr(qtypar, "children", []) or []) if qtypar is not None else []
     lbl_cands = [
         getattr(entry, "quantity_label", None),
         getattr(sr, "qtylabel", None) if sr is not None else None,
         getattr(sr, "quantity_label", None) if sr is not None else None,
     ]
-    qtypar = getattr(entry, "qtypar", None) or (getattr(sr, "qtypar", None) if sr is not None else None)
-    if qtypar is not None and not getattr(qtypar, "destroyed", False) and _is_visible(qtypar):
-        for ch in list(getattr(qtypar, "children", []) or []):
+    if qtypar_vis:
+        for ch in qtypar_children:
             lbl_cands.append(ch)
     for lc in lbl_cands:
-        if lc is None or getattr(lc, "destroyed", False) or not _is_visible(lc):
+        if lc is None or getattr(lc, "destroyed", False):
+            continue
+        if qtypar is not None and not qtypar_vis and lc in qtypar_children:
+            continue
+        if not _is_ancestor_chain_visible(lc, entry):
             continue
         q_txt = _read_widget_text_safe(lc, 64)
         parsed = _parse_eve_qty_text(q_txt)
         if parsed is not None:
             return parsed
 
-    # Priority 2: list/details view tab-separated label column or widget-bound rec stacksize
-    # (for qty == 1 EVE hides the quantity badge on icon-view InvItem widgets).
+    # Priority 2a: rendered list/details view `columnLabels` widgets (EVE Details view: Name | Quantity | ...).
+    col_lbls = getattr(entry, "columnLabels", None)
+    if isinstance(col_lbls, (list, tuple)) and col_lbls:
+        # Prefer any visible column explicitly named qty/quantity, then standard column 1 (Quantity).
+        ordered_cols = []
+        for cl in col_lbls:
+            cl_name = _safe_str(getattr(cl, "name", "") or "", 64).lower()
+            if "qty" in cl_name or "quantity" in cl_name:
+                ordered_cols.append(cl)
+        if len(col_lbls) >= 2 and col_lbls[1] not in ordered_cols:
+            ordered_cols.append(col_lbls[1])
+        for cl in ordered_cols:
+            if cl is None or getattr(cl, "destroyed", False) or not _is_ancestor_chain_visible(cl, entry):
+                continue
+            parsed_col = _parse_eve_qty_text(_read_widget_text_safe(cl, 64))
+            if parsed_col is not None:
+                return parsed_col
+
+    # Priority 2b: rendered list/details view `<t>` tab-separated label widget (`sr.label` / `entry.label`)
+    # or virtualized node `<t>` label string (`sr_node.label` when no live widget panel is materialized).
+    tab_raw_cands = []
+    for wl in (
+        getattr(sr, "label", None) if sr is not None else None,
+        getattr(entry, "label", None),
+        getattr(entry, "itemNameLabel", None),
+    ):
+        if wl is None or isinstance(wl, _TEXT_TYPES):
+            continue
+        if getattr(wl, "destroyed", False) or not _is_ancestor_chain_visible(wl, entry):
+            continue
+        raw_t = getattr(wl, "text", None)
+        if isinstance(raw_t, _TEXT_TYPES):
+            tab_raw_cands.append(raw_t)
+    if sr_node is not None and entry is sr_node:
+        raw_node_lbl = getattr(sr_node, "label", None)
+        if isinstance(raw_node_lbl, _TEXT_TYPES):
+            tab_raw_cands.append(raw_node_lbl)
+    for raw_t in tab_raw_cands:
+        raw_s = _safe_str(raw_t, 512)
+        if "<t>" in raw_s.lower():
+            parts = raw_s.replace("<T>", "<t>").split("<t>")
+            if len(parts) >= 2:
+                col1_txt = _strip_tags(parts[1]).strip()
+                parsed_tab = _parse_eve_qty_text(col1_txt)
+                if parsed_tab is not None:
+                    return parsed_tab
+
+    # Priority 3: widget-bound `rec` stacksize fallback (for icon-view qty == 1 where EVE intentionally hides
+    # `qtypar`, or virtualized scroll nodes without a rendered label).
     rec = getattr(entry, "rec", None)
     if rec is None and sr_node is not None:
         rec = getattr(sr_node, "rec", None) or getattr(sr_node, "item", None)
@@ -2625,7 +2684,11 @@ def _inspect_hangar_ui_view(uicore):
     seen_entry_count = [0]
     scrolls = []
 
-    queue = [(hangar_win, 0)]
+    queue = []
+    inv_cont = getattr(hangar_win, "invCont", None)
+    if inv_cont is not None and not getattr(inv_cont, "destroyed", False) and _is_visible(inv_cont):
+        queue.append((inv_cont, 1))
+    queue.append((hangar_win, 0))
     bfs_seen = set()
     visited = 0
     while queue and visited < 600:
@@ -3620,6 +3683,13 @@ def _find_widget(target, layers_root, hint_x=None, hint_y=None):
     if uicore is None or not target:
         return None
     t_low = _to_utf8(target).lower()
+    t_head = ""
+    t_tail = ""
+    t_tail_segs = 0
+    if "/" in t_low and not t_low.startswith("/"):
+        t_head, t_tail = t_low.split("/", 1)
+        if t_head and t_tail:
+            t_tail_segs = t_tail.count("/") + 1
     best = [None, -1]
     fallback = [None, -1]
     cur_modal = None
@@ -3632,7 +3702,23 @@ def _find_widget(target, layers_root, hint_x=None, hint_y=None):
     except Exception:
         cur_modal = None
 
-    def _search(node, cur_path, depth):
+    def _node_scope_tokens(nd, nd_name_low):
+        toks = set()
+        if nd_name_low:
+            toks.add(nd_name_low)
+        cls_low = _safe_str(getattr(getattr(nd, "__class__", None), "__name__", ""), 64).lower()
+        if cls_low:
+            toks.add(cls_low)
+        wid_raw = getattr(nd, "windowID", None)
+        if isinstance(wid_raw, tuple) and wid_raw:
+            wid_raw = wid_raw[0]
+        if wid_raw is not None:
+            wid_low = _safe_str(wid_raw, 64).lower()
+            if wid_low:
+                toks.add(wid_low)
+        return toks
+
+    def _search(node, cur_path, depth, anc_scopes=()):
         if depth > 19 or not _is_pickable(node):
             return
         name = _safe_str(getattr(node, "name", ""), 64) or node.__class__.__name__
@@ -3642,8 +3728,17 @@ def _find_widget(target, layers_root, hint_x=None, hint_y=None):
         lbl = _extract_widget_label(node)
         l_low = lbl.lower() if lbl else ""
         base_score = 0
-        if p_low == t_low or ( "/" in t_low and p_low.endswith(t_low)):
+        if p_low == t_low or ("/" in t_low and p_low.endswith(t_low)):
             base_score = 100
+        elif t_head and t_tail and (p_low == t_tail or p_low.endswith("/" + t_tail)):
+            # Support window/container-qualified selectors like
+            # `marketOrders/sellParent/sellscroll/.../entry_0` even when intermediate
+            # CarbonUI layout containers sit between the window root and `sellParent`.
+            max_anc_depth = depth - t_tail_segs
+            for anc_d, anc_toks in anc_scopes:
+                if anc_d <= max_anc_depth and t_head in anc_toks:
+                    base_score = 100
+                    break
         elif n_low == t_low or p_low.endswith("/" + t_low):
             base_score = 90
         elif l_low and l_low == t_low:
@@ -3672,14 +3767,15 @@ def _find_widget(target, layers_root, hint_x=None, hint_y=None):
                     fallback[1] = score
         children = getattr(node, "children", None)
         if children:
+            next_anc_scopes = anc_scopes + ((depth, _node_scope_tokens(node, n_low)),)
             try:
                 for ch in list(children):
-                    _search(ch, path, depth + 1)
+                    _search(ch, path, depth + 1, next_anc_scopes)
             except Exception:
                 pass
 
     for lname, lobj in _iter_visible_layers(uicore):
-        _search(lobj, lname, 0)
+        _search(lobj, lname, 0, ())
         if best[0] is not None and best[1] >= 140:
             return best[0]
     if best[0] is not None:

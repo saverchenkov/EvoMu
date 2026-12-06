@@ -22317,6 +22317,40 @@ def _validate_value_rule_dict(rule: Dict[str, Any], ctx_label: str, *, allow_fie
         if vk in rule:
             if not isinstance(rule[vk], str) or not rule[vk].strip():
                 raise ScenarioValidationError(f"{ctx_label}: {vk!r} must be a non-empty variable name string")
+    if "tolerance" in rule:
+        tol_raw = rule["tolerance"]
+        if (
+            isinstance(tol_raw, bool)
+            or not isinstance(tol_raw, (int, float))
+            or not math.isfinite(float(tol_raw))
+            or float(tol_raw) < 0.0
+        ):
+            raise ScenarioValidationError(
+                f"{ctx_label}: 'tolerance' must be a finite non-negative number"
+            )
+    for num_k in ("min", "max", "delta"):
+        if num_k in rule:
+            num_raw = rule[num_k]
+            if (
+                isinstance(num_raw, bool)
+                or not isinstance(num_raw, (int, float))
+                or not math.isfinite(float(num_raw))
+            ):
+                raise ScenarioValidationError(
+                    f"{ctx_label}: {num_k!r} must be a finite number"
+                )
+    for num_or_bool_k in ("increased", "decreased"):
+        if num_or_bool_k in rule:
+            nb_raw = rule[num_or_bool_k]
+            if not isinstance(nb_raw, bool):
+                if not isinstance(nb_raw, (int, float)) or not math.isfinite(float(nb_raw)):
+                    raise ScenarioValidationError(
+                        f"{ctx_label}: {num_or_bool_k!r} must be a boolean or finite number"
+                    )
+    if "equals" in rule:
+        eq_raw = rule["equals"]
+        if isinstance(eq_raw, float) and not math.isfinite(eq_raw):
+            raise ScenarioValidationError(f"{ctx_label}: 'equals' numeric value must be finite")
     if "delta_terms" in rule:
         terms = rule["delta_terms"]
         if not isinstance(terms, list) or not terms:
@@ -22768,6 +22802,31 @@ def _extract_state_value(
     return cur
 
 
+def _coerce_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except Exception:
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _parse_rule_tolerance(rule: Dict[str, Any], default: float = 1e-6) -> Optional[float]:
+    if "tolerance" not in rule:
+        return default
+    tol_raw = rule["tolerance"]
+    if tol_raw is None or isinstance(tol_raw, bool) or not isinstance(tol_raw, (int, float)):
+        return None
+    try:
+        tf = float(tol_raw)
+    except Exception:
+        return None
+    if not math.isfinite(tf) or tf < 0.0:
+        return None
+    return tf
+
+
 def _evaluate_value_rule(
     label: str,
     pre_val: Any,
@@ -22785,13 +22844,15 @@ def _evaluate_value_rule(
     if "equals" in rule:
         exp = rule["equals"]
         if isinstance(exp, (int, float)) and not isinstance(exp, bool):
-            try:
-                tol_eq = float(rule.get("tolerance", 1e-6))
-                if post_val is None or isinstance(post_val, bool) or abs(float(post_val) - float(exp)) > tol_eq:
-                    return f"{label} expected {exp!r}, got {post_val!r}"
-            except Exception:
-                if post_val != exp:
-                    return f"{label} expected {exp!r}, got {post_val!r}"
+            exp_f = _coerce_finite_float(exp)
+            if exp_f is None:
+                return f"{label} expected numeric value {exp!r} is non-finite"
+            tol_eq = _parse_rule_tolerance(rule)
+            if tol_eq is None:
+                return f"{label} invalid tolerance {rule.get('tolerance')!r}"
+            post_f = _coerce_finite_float(post_val)
+            if post_f is None or abs(post_f - exp_f) > tol_eq:
+                return f"{label} expected {exp!r}, got {post_val!r}"
         elif isinstance(exp, bool):
             if bool(post_val) is not exp:
                 return f"{label} expected {exp!r}, got {post_val!r}"
@@ -22805,12 +22866,17 @@ def _evaluate_value_rule(
             return f"{label} missing captured variable {eq_var!r} for equals_var check"
         exp_v = captured_vars[eq_var]
         if isinstance(exp_v, (int, float)) and not isinstance(exp_v, bool):
-            tol_v = float(rule.get("tolerance", 1e-6))
-            try:
-                if post_val is None or isinstance(post_val, bool) or abs(float(post_val) - float(exp_v)) > tol_v:
-                    return f"{label} expected {eq_var}={exp_v!r} (+/- {tol_v}), got {post_val!r}"
-            except Exception:
-                return f"{label} non-numeric comparison against {eq_var}={exp_v!r}: got {post_val!r}"
+            exp_f = _coerce_finite_float(exp_v)
+            if exp_f is None:
+                return f"{label} captured variable {eq_var}={exp_v!r} is non-finite"
+            tol_v = _parse_rule_tolerance(rule)
+            if tol_v is None:
+                return f"{label} invalid tolerance {rule.get('tolerance')!r}"
+            post_f = _coerce_finite_float(post_val)
+            if post_f is None:
+                return f"{label} non-numeric or non-finite comparison against {eq_var}={exp_v!r}: got {post_val!r}"
+            if abs(post_f - exp_f) > tol_v:
+                return f"{label} expected {eq_var}={exp_v!r} (+/- {tol_v}), got {post_val!r}"
         elif isinstance(exp_v, bool):
             if bool(post_val) is not exp_v:
                 return f"{label} expected {eq_var}={exp_v!r}, got {post_val!r}"
@@ -22833,18 +22899,21 @@ def _evaluate_value_rule(
         needle_l = str(needle).strip().lower()
         if isinstance(post_val, (list, tuple, set)):
             if needle_is_num:
+                needle_f = _coerce_finite_float(needle)
+                if needle_f is None:
+                    return f"{label} non-finite contains needle {needle!r}"
                 matched_c = False
                 for item in post_val:
                     if isinstance(item, bool):
                         continue
-                    try:
-                        if abs(float(item) - float(needle)) <= 1e-6:
+                    item_f = _coerce_finite_float(item)
+                    if item_f is not None:
+                        if abs(item_f - needle_f) <= 1e-6:
                             matched_c = True
                             break
-                    except Exception:
-                        if str(item).strip().lower() == needle_l:
-                            matched_c = True
-                            break
+                    elif str(item).strip().lower() == needle_l:
+                        matched_c = True
+                        break
                 if not matched_c:
                     return f"{label} ({post_val!r}) does not contain {needle!r}"
             elif not any(needle_l == str(item).strip().lower() or needle_l in str(item).lower() for item in post_val):
@@ -22863,15 +22932,18 @@ def _evaluate_value_rule(
         needle_l = str(needle).strip().lower()
         if isinstance(post_val, (list, tuple, set)):
             if needle_is_num:
+                needle_f = _coerce_finite_float(needle)
+                if needle_f is None:
+                    return f"{label} non-finite not_contains needle {needle!r}"
                 for item in post_val:
                     if isinstance(item, bool):
                         continue
-                    try:
-                        if abs(float(item) - float(needle)) <= 1e-6:
+                    item_f = _coerce_finite_float(item)
+                    if item_f is not None:
+                        if abs(item_f - needle_f) <= 1e-6:
                             return f"{label} ({post_val!r}) unexpectedly contains {needle!r}"
-                    except Exception:
-                        if str(item).strip().lower() == needle_l:
-                            return f"{label} ({post_val!r}) unexpectedly contains {needle!r}"
+                    elif str(item).strip().lower() == needle_l:
+                        return f"{label} ({post_val!r}) unexpectedly contains {needle!r}"
             elif any(needle_l == str(item).strip().lower() or needle_l in str(item).lower() for item in post_val):
                 return f"{label} ({post_val!r}) unexpectedly contains {needle!r}"
         elif isinstance(post_val, dict):
@@ -22909,66 +22981,73 @@ def _evaluate_value_rule(
                 return f"{label} ({post_val!r}) does not start with prefix {pfx!r}"
 
     if "min" in rule:
-        try:
-            if post_val is None or isinstance(post_val, bool) or float(post_val) < float(rule["min"]):
-                return f"{label} expected >= {rule['min']}, got {post_val!r}"
-        except Exception:
-            return f"{label} non-numeric for min check: {post_val!r}"
+        min_f = _coerce_finite_float(rule["min"])
+        if min_f is None:
+            return f"{label} invalid non-finite min bound: {rule['min']!r}"
+        post_f = _coerce_finite_float(post_val)
+        if post_f is None:
+            return f"{label} non-numeric or non-finite for min check: {post_val!r}"
+        if post_f < min_f:
+            return f"{label} expected >= {rule['min']}, got {post_val!r}"
 
     if "max" in rule:
-        try:
-            if post_val is None or isinstance(post_val, bool) or float(post_val) > float(rule["max"]):
-                return f"{label} expected <= {rule['max']}, got {post_val!r}"
-        except Exception:
-            return f"{label} non-numeric for max check: {post_val!r}"
+        max_f = _coerce_finite_float(rule["max"])
+        if max_f is None:
+            return f"{label} invalid non-finite max bound: {rule['max']!r}"
+        post_f = _coerce_finite_float(post_val)
+        if post_f is None:
+            return f"{label} non-numeric or non-finite for max check: {post_val!r}"
+        if post_f > max_f:
+            return f"{label} expected <= {rule['max']}, got {post_val!r}"
 
     if "increased" in rule:
         inc_spec = rule["increased"]
-        try:
-            if isinstance(eff_pre_val, bool) or isinstance(post_val, bool):
-                raise TypeError("bool not numeric")
-            pre_f = float(eff_pre_val)
-            post_f = float(post_val)
-        except Exception:
-            return f"{label} missing numeric pre/post values for increased check (pre={eff_pre_val!r}, post={post_val!r})"
+        pre_f = _coerce_finite_float(eff_pre_val)
+        post_f = _coerce_finite_float(post_val)
+        if pre_f is None or post_f is None:
+            return f"{label} missing finite numeric pre/post values for increased check (pre={eff_pre_val!r}, post={post_val!r})"
         if isinstance(inc_spec, bool):
             if inc_spec and not (post_f > pre_f):
                 return f"{label} did not increase (pre={eff_pre_val!r}, post={post_val!r})"
         else:
-            if (post_f - pre_f) + 1e-6 < float(inc_spec):
-                return f"{label} increased by {post_f - pre_f:.3f}, expected >= {inc_spec}"
+            inc_f = _coerce_finite_float(inc_spec)
+            diff_inc = post_f - pre_f
+            if inc_f is None or not math.isfinite(diff_inc) or (diff_inc + 1e-6) < inc_f:
+                return f"{label} increased by {diff_inc:.3f}, expected >= {inc_spec}"
 
     if "decreased" in rule:
         dec_spec = rule["decreased"]
-        try:
-            if isinstance(eff_pre_val, bool) or isinstance(post_val, bool):
-                raise TypeError("bool not numeric")
-            pre_f = float(eff_pre_val)
-            post_f = float(post_val)
-        except Exception:
-            return f"{label} missing numeric pre/post values for decreased check (pre={eff_pre_val!r}, post={post_val!r})"
+        pre_f = _coerce_finite_float(eff_pre_val)
+        post_f = _coerce_finite_float(post_val)
+        if pre_f is None or post_f is None:
+            return f"{label} missing finite numeric pre/post values for decreased check (pre={eff_pre_val!r}, post={post_val!r})"
         if isinstance(dec_spec, bool):
             if dec_spec and not (post_f < pre_f):
                 return f"{label} did not decrease (pre={eff_pre_val!r}, post={post_val!r})"
         else:
-            if (pre_f - post_f) + 1e-6 < float(dec_spec):
-                return f"{label} decreased by {pre_f - post_f:.3f}, expected >= {dec_spec}"
+            dec_f = _coerce_finite_float(dec_spec)
+            diff_dec = pre_f - post_f
+            if dec_f is None or not math.isfinite(diff_dec) or (diff_dec + 1e-6) < dec_f:
+                return f"{label} decreased by {diff_dec:.3f}, expected >= {dec_spec}"
 
     if rule.get("changed"):
         if eff_pre_val == post_val:
             return f"{label} did not change (remained {post_val!r})"
 
     if "delta" in rule:
-        exp_delta = float(rule["delta"])
-        try:
-            if isinstance(eff_pre_val, bool) or isinstance(post_val, bool):
-                raise TypeError("bool not numeric")
-            actual_delta = float(post_val) - float(eff_pre_val)
-            if not math.isfinite(actual_delta):
-                raise ValueError("non-finite delta")
-        except Exception:
-            return f"{label} missing numeric pre/post values for delta check (pre={eff_pre_val!r}, post={post_val!r})"
-        tol = float(rule.get("tolerance", 1e-6))
+        exp_delta = _coerce_finite_float(rule["delta"])
+        if exp_delta is None:
+            return f"{label} invalid non-finite delta expectation: {rule['delta']!r}"
+        tol = _parse_rule_tolerance(rule)
+        if tol is None:
+            return f"{label} invalid tolerance {rule.get('tolerance')!r}"
+        pre_f = _coerce_finite_float(eff_pre_val)
+        post_f = _coerce_finite_float(post_val)
+        if pre_f is None or post_f is None:
+            return f"{label} missing finite numeric pre/post values for delta check (pre={eff_pre_val!r}, post={post_val!r})"
+        actual_delta = post_f - pre_f
+        if not math.isfinite(actual_delta):
+            return f"{label} non-finite delta (pre={eff_pre_val!r}, post={post_val!r})"
         if abs(actual_delta - exp_delta) > tol:
             return f"{label} delta was {actual_delta}, expected {exp_delta} (pre={eff_pre_val!r}, post={post_val!r})"
 
@@ -22976,32 +23055,34 @@ def _evaluate_value_rule(
         terms = rule["delta_terms"]
         if not isinstance(captured_vars, dict):
             return f"{label} missing captured_vars context for delta_terms check"
+        tol = _parse_rule_tolerance(rule)
+        if tol is None:
+            return f"{label} invalid tolerance {rule.get('tolerance')!r}"
         exp_delta = 0.0
         term_summary: List[str] = []
         for term in terms:
             vname = str(term.get("var") or "").strip()
-            sgn = float(term.get("sign", 1))
-            scl = float(term.get("scale", 1.0))
+            sgn_f = _coerce_finite_float(term.get("sign", 1))
+            scl_f = _coerce_finite_float(term.get("scale", 1.0))
+            if sgn_f is None or scl_f is None:
+                return f"{label} invalid non-finite sign/scale in delta_terms for {vname!r}"
             if vname not in captured_vars or captured_vars[vname] is None or isinstance(captured_vars[vname], bool):
                 return f"{label} missing numeric captured variable {vname!r} for delta_terms"
-            try:
-                vf = float(captured_vars[vname])
-                if not math.isfinite(vf):
-                    raise ValueError("non-finite")
-            except Exception:
-                return f"{label} non-numeric captured variable {vname!r}={captured_vars[vname]!r} for delta_terms"
-            exp_delta += sgn * scl * vf
-            sign_ch = "+" if sgn >= 0 else "-"
+            vf = _coerce_finite_float(captured_vars[vname])
+            if vf is None:
+                return f"{label} non-numeric or non-finite captured variable {vname!r}={captured_vars[vname]!r} for delta_terms"
+            exp_delta += sgn_f * scl_f * vf
+            sign_ch = "+" if sgn_f >= 0 else "-"
             term_summary.append(f"{sign_ch}{vname}({vf:.2f})")
-        try:
-            if isinstance(eff_pre_val, bool) or isinstance(post_val, bool):
-                raise TypeError("bool not numeric")
-            actual_delta = float(post_val) - float(eff_pre_val)
-            if not math.isfinite(actual_delta):
-                raise ValueError("non-finite")
-        except Exception:
-            return f"{label} missing numeric pre/post values for delta_terms (pre={eff_pre_val!r}, post={post_val!r})"
-        tol = float(rule.get("tolerance", 1e-6))
+        if not math.isfinite(exp_delta):
+            return f"{label} non-finite expected delta_terms sum"
+        pre_f = _coerce_finite_float(eff_pre_val)
+        post_f = _coerce_finite_float(post_val)
+        if pre_f is None or post_f is None:
+            return f"{label} missing finite numeric pre/post values for delta_terms (pre={eff_pre_val!r}, post={post_val!r})"
+        actual_delta = post_f - pre_f
+        if not math.isfinite(actual_delta):
+            return f"{label} non-finite delta for delta_terms (pre={eff_pre_val!r}, post={post_val!r})"
         if abs(actual_delta - exp_delta) > tol:
             return (
                 f"{label} delta was {actual_delta:.2f}, expected {exp_delta:.2f} "
@@ -23103,18 +23184,18 @@ def _find_matching_error_modal(
     spec: Dict[str, Any],
     flight_recorder: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Return matched modal message text when a client modal matches `expect_error_reply`."""
+    """Return matched modal message text when a current or step-scoped client modal matches `expect_error_reply`."""
     want_tokens = [t.lower() for t in _normalize_str_tokens(spec.get("modal_contains"))]
     if not want_tokens:
         want_tokens = [t.lower() for t in _normalize_str_tokens(spec.get("error_contains"))]
     ui_sub = post_state.get("ui") if isinstance(post_state.get("ui"), dict) else {}
     fr_sub = flight_recorder if isinstance(flight_recorder, dict) else {}
     candidates: List[str] = []
+    # Check ONLY currently active modals and step-scoped `flight_recorder.modals_opened`.
+    # Never scan cumulative session-wide `recent_modal_messages`, which could match stale modals from earlier steps.
     for src in (
         post_state.get("modals"),
         ui_sub.get("modals"),
-        post_state.get("recent_modal_messages"),
-        ui_sub.get("recent_modal_messages"),
         fr_sub.get("modals_opened"),
     ):
         if not isinstance(src, list):
@@ -23123,7 +23204,7 @@ def _find_matching_error_modal(
             if isinstance(item, dict):
                 parts = [
                     str(item.get(k) or "")
-                    for k in ("msg_key", "message_text", "caption", "title", "name", "text")
+                    for k in ("msg_key", "params", "message_text", "caption", "title", "name", "text")
                     if item.get(k)
                 ]
                 samples = item.get("sample_texts")
@@ -23182,9 +23263,31 @@ def evaluate_scenario_checks(
         raw_act_err = str(res.get("action_error") or "unknown error")
         exp_act_ok = False
         if exp_err_spec is not None:
+            raw_act_low = raw_act_err.lower()
             exp_toks = [t.lower() for t in _normalize_str_tokens(exp_err_spec.get("error_contains"))]
-            if exp_toks and any(t in raw_act_err.lower() for t in exp_toks):
-                exp_act_ok = True
+            exp_rpc = str(exp_err_spec.get("rpc") or "").strip().lower()
+            if exp_toks:
+                if any(t in raw_act_low for t in exp_toks):
+                    exp_act_ok = True
+            elif exp_rpc:
+                dispatch_fail = any(
+                    k in raw_act_low
+                    for k in ("not found", "missing widget", "timed out", "timeout", "unknown action")
+                )
+                if not dispatch_fail and (
+                    exp_rpc in raw_act_low
+                    or any(
+                        isinstance(c, dict)
+                        and str(c.get("status") or "").upper() == "ERR"
+                        and _matches_expected_error_spec(c, exp_err_spec)
+                        for c in (fr.get("macho_calls") or [])
+                    )
+                    or any(
+                        _matches_expected_error_spec(e, exp_err_spec)
+                        for e in (fr.get("macho_exceptions") or [])
+                    )
+                ):
+                    exp_act_ok = True
         if not exp_act_ok:
             act_err_msg = f"action_ok is False: {raw_act_err}"
             base_ok_pre, base_msg_pre = _evaluate_step_assertions(chk, res, post)
@@ -23269,7 +23372,7 @@ def evaluate_scenario_checks(
                     False,
                     "expect_error_reply",
                     f"expected client error modal matching {exp_err_spec!r} not found "
-                    f"(modals={post.get('modals')!r}, recent_modal_messages={(post.get('ui') or {}).get('recent_modal_messages')!r})",
+                    f"(modals={post.get('modals')!r}, modals_opened={fr.get('modals_opened')!r})",
                 )
 
     # 3. No client Python exception
@@ -24768,6 +24871,7 @@ class ScenarioRunner(PlaytesterRunner):
         all_log_excs: List[Any] = list(init_fr.get("log_exceptions") or [])
         all_quasar_errs: List[Any] = list(init_fr.get("quasar_errors") or [])
         all_macho_excs: List[Any] = list(init_fr.get("macho_exceptions") or [])
+        all_modals_opened: List[Any] = list(init_fr.get("modals_opened") or [])
         all_guard_hits: List[Dict[str, Any]] = []
         seen_guard_keys: set = set()
         latest_guard_summary: Optional[Dict[str, Any]] = None
@@ -24837,6 +24941,7 @@ class ScenarioRunner(PlaytesterRunner):
                 "log_exceptions": all_log_excs,
                 "quasar_errors": all_quasar_errs,
                 "macho_exceptions": all_macho_excs,
+                "modals_opened": list(all_modals_opened),
                 "guard_hits": list(all_guard_hits),
                 "sim_time_injections": list(sim_wait_tracker.events),
             }
@@ -24930,6 +25035,7 @@ class ScenarioRunner(PlaytesterRunner):
             all_log_excs.extend(fr.get("log_exceptions") or [])
             all_quasar_errs.extend(fr.get("quasar_errors") or [])
             all_macho_excs.extend(fr.get("macho_exceptions") or [])
+            all_modals_opened.extend(fr.get("modals_opened") or [])
             _absorb_wait_guard_telemetry(tick_res)
             sim_wait_tracker.absorb_payload(tick_res)
             if isinstance(tick_res.get("post_state"), dict):
