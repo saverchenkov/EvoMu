@@ -868,7 +868,9 @@ fn xmpp_acl_enforces_scoped_rooms_muc_admin_owner_and_token_revocation() {
     );
     assert!(sys_admin.contains("not-authorized"));
 
-    // 4. `logoff_character_sync` revokes the CSPRNG XMPP token (fail-closed) and clears fleet membership.
+    // 4. `logoff_character_sync` (disconnect) revokes the CSPRNG XMPP token (fail-closed) and
+    //    denies XMPP `fleetid:` joins/queries while disconnected, while preserving 120s fleet grace
+    //    until reconnect; `logout_character_sync` (explicit logout) clears fleet membership too.
     ctx.logoff_character_sync(owner_cid, None);
     let mut post_logoff_auth = XmppStreamAuth::default();
     assert!(xmpp_authenticate_sasl_plain(
@@ -882,6 +884,77 @@ fn xmpp_acl_enforces_scoped_rooms_muc_admin_owner_and_token_revocation() {
         Some(&owner_auth),
         "fleetid:700001@conference.chat.evomu.local",
     ));
+    let dc_fleet_info = xmpp_iq_reply_with_auth(
+        Some(&ctx),
+        Some(&owner_auth),
+        "<iq type='get' id='di-dc-fleet' to='fleetid:700001@conference.chat.evomu.local'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>",
+        "di-dc-fleet",
+    );
+    assert!(dc_fleet_info.contains("item-not-found"));
+    let dc_fleet_admin = xmpp_iq_reply_with_auth(
+        Some(&ctx),
+        Some(&owner_auth),
+        "<iq type='get' id='ma-dc-fleet' to='fleetid:700001@conference.chat.evomu.local'><query xmlns='http://jabber.org/protocol/muc#admin'/></iq>",
+        "ma-dc-fleet",
+    );
+    assert!(dc_fleet_admin.contains("not-authorized"));
+    assert!(
+        ctx.db
+            .with_snapshot(|snap| snap.fleets.get(&700_001).is_some_and(|f| f.members.contains(&owner_cid))),
+        "disconnect teardown must preserve fleet membership during 120s grace window"
+    );
+
+    // Reconnecting via SelectCharacterID restores fleet XMPP room access and mints a fresh token.
+    let mut recon_sess = SessionState::new(78);
+    recon_sess.user_id = Some(owner_uid);
+    crate::services::character_skills::character_gm_tools::handle_char_unbound(
+        &ctx,
+        &mut recon_sess,
+        "charUnboundMgr",
+        "SelectCharacterID",
+        &[PyRep::Integer(owner_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect("SelectCharacterID reconnect");
+    let recon_tok = handle_chat_and_social(
+        &ctx,
+        &mut recon_sess,
+        "chatAuthenticationService",
+        "GetAuthenticationToken",
+        &[],
+        &kw,
+    )
+    .unwrap()
+    .unwrap()
+    .as_str()
+    .unwrap()
+    .to_string();
+    assert_ne!(recon_tok, tok_1);
+    assert!(xmpp_can_join_room(
+        &ctx,
+        Some(&owner_auth),
+        "fleetid:700001@conference.chat.evomu.local",
+    ));
+
+    // Explicit logout revokes the new XMPP token and clears fleet membership immediately.
+    ctx.logout_character_sync(owner_cid, None);
+    let recon_b64 = encode_xmpp_base64_for_test(format!("\0char_{owner_cid}\0{recon_tok}").as_bytes());
+    let mut post_logout_auth = XmppStreamAuth::default();
+    assert!(xmpp_authenticate_sasl_plain(
+        &ctx,
+        &format!("<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='PLAIN'>{recon_b64}</auth>"),
+        &mut post_logout_auth,
+    )
+    .is_err());
+    assert!(!xmpp_can_join_room(
+        &ctx,
+        Some(&owner_auth),
+        "fleetid:700001@conference.chat.evomu.local",
+    ));
+    assert!(ctx
+        .db
+        .with_snapshot(|snap| !snap.fleets.get(&700_001).is_some_and(|f| f.members.contains(&owner_cid))));
 }
 
 #[test]

@@ -2205,6 +2205,37 @@ fn xmpp_is_service_jid(target_ref: &str) -> bool {
             || trimmed.eq_ignore_ascii_case("chat.evomu.local"))
 }
 
+fn xmpp_is_disconnected_fleet_member(ctx: &ServerContext, caller_cid: i64) -> bool {
+    ctx.fleet_extras()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .disconnected_members
+        .contains_key(&caller_cid)
+}
+
+fn xmpp_check_scoped_channel_access(
+    ctx: &ServerContext,
+    caller_cid: i64,
+    target_ref: &str,
+    allow_service_jid: bool,
+) -> Result<Option<String>, ()> {
+    let (blocked_in_channels, owners_blocking_caller) =
+        xmpp_social_block_snapshot(ctx, caller_cid);
+    let is_disconnected_fleet_member = xmpp_is_disconnected_fleet_member(ctx, caller_cid);
+    ctx.db.with_snapshot(|snap| {
+        xmpp_scoped_channel_allowed(
+            ctx,
+            snap,
+            caller_cid,
+            target_ref,
+            &blocked_in_channels,
+            &owners_blocking_caller,
+            is_disconnected_fleet_member,
+            allow_service_jid,
+        )
+    })
+}
+
 fn xmpp_scoped_channel_allowed(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
@@ -2212,6 +2243,7 @@ fn xmpp_scoped_channel_allowed(
     target_ref: &str,
     blocked_in_channels: &HashSet<String>,
     owners_blocking_caller: &HashSet<i64>,
+    is_disconnected_fleet_member: bool,
     allow_service_jid: bool,
 ) -> Result<Option<String>, ()> {
     let trimmed = target_ref.trim();
@@ -2270,10 +2302,14 @@ fn xmpp_scoped_channel_allowed(
     } else if let Some(rest) = scope_key.strip_prefix("fleetid:") {
         is_scoped = true;
         let req_fleet = rest.parse::<i64>().map_err(|_| ())?;
-        if !snap
-            .fleets
-            .get(&req_fleet)
-            .is_some_and(|f| f.members.contains(&caller_cid))
+        // Disconnect teardown (`#1760`) preserves fleet membership and `fleetid:*` across the
+        // 120s reconnect grace window, but a disconnected member must not join/query `fleetid:*`
+        // over an orphaned XMPP stream until they reconnect (`SelectCharacterID`).
+        if is_disconnected_fleet_member
+            || !snap
+                .fleets
+                .get(&req_fleet)
+                .is_some_and(|f| f.members.contains(&caller_cid))
         {
             return Err(());
         }
@@ -2371,20 +2407,7 @@ pub fn xmpp_can_join_room(
     let Some((_, caller_cid)) = xmpp_authenticated_active_caller(ctx, auth) else {
         return false;
     };
-    let (blocked_in_channels, owners_blocking_caller) =
-        xmpp_social_block_snapshot(ctx, caller_cid);
-    ctx.db.with_snapshot(|snap| {
-        xmpp_scoped_channel_allowed(
-            ctx,
-            snap,
-            caller_cid,
-            room_jid,
-            &blocked_in_channels,
-            &owners_blocking_caller,
-            false,
-        )
-        .is_ok()
-    })
+    xmpp_check_scoped_channel_access(ctx, caller_cid, room_jid, false).is_ok()
 }
 
 /// Build an XMPP `<iq type='result'>` stanza matching the client's IQ query namespace.
@@ -2623,18 +2646,7 @@ pub fn xmpp_iq_reply_with_auth_mut(
             } else {
                 node_attr.unwrap_or(to_attr)
             };
-            let (blocked_in_channels, owners_blocking_caller) = xmpp_social_block_snapshot(c, cid);
-            let info_res = c.db.with_snapshot(|snap| {
-                xmpp_scoped_channel_allowed(
-                    c,
-                    snap,
-                    cid,
-                    target_ref,
-                    &blocked_in_channels,
-                    &owners_blocking_caller,
-                    true,
-                )
-            });
+            let info_res = xmpp_check_scoped_channel_access(c, cid, target_ref, true);
             match info_res {
                 Ok(Some(name)) => display_name = name,
                 Ok(None) => {}
@@ -2654,6 +2666,7 @@ pub fn xmpp_iq_reply_with_auth_mut(
             if localpart.is_empty() || xmpp_is_service_jid(target_ref) {
                 return xmpp_not_authorized_iq(stanza_id);
             }
+            let is_disconnected_fleet_member = xmpp_is_disconnected_fleet_member(c, cid);
             let allowed_admin = c.db.with_snapshot(|snap| {
                 let resolved_key = find_existing_channel_key(snap, localpart)
                     .or_else(|| {
@@ -2668,6 +2681,11 @@ pub fn xmpp_iq_reply_with_auth_mut(
                     return false;
                 }
                 if is_org_channel(&key) {
+                    if is_disconnected_fleet_member
+                        && key.to_ascii_lowercase().starts_with("fleetid:")
+                    {
+                        return false;
+                    }
                     let dummy_sess = SessionState::new(0);
                     return has_dynamic_org_operator_role(snap, &dummy_sess, cid, &key);
                 }
