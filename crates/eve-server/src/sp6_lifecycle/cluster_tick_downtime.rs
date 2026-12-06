@@ -561,8 +561,12 @@ pub(super) async fn step_system_ai_and_combat_bounded(
 }
 
 #[cfg(test)]
-#[path = "downtime_cleanup_tests.rs"]
-mod downtime_cleanup_tests;
+#[path = "cluster_advance_and_reload_tests.rs"]
+mod cluster_advance_and_reload_tests;
+
+#[cfg(test)]
+#[path = "downtime_cleanup_cov_edges_tests.rs"]
+mod downtime_cleanup_cov_edges_tests;
 
 #[cfg(test)]
 #[path = "cluster_tick_downtime_extra_tests.rs"]

@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
-fn test_ctx() -> ServerContext {
+pub(super) fn test_ctx() -> ServerContext {
     if let Some(sde) = SHARED_SDE.get() {
         ServerContext::with_sde_and_repository(
             Arc::clone(sde),

@@ -15,10 +15,6 @@ use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
-#[path = "drone_returning_and_mining_holds_tests.rs"]
-mod drone_returning_and_mining_holds_tests;
-
 pub(super) static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
 
 pub(super) fn test_ctx() -> ServerContext {

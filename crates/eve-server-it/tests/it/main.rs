@@ -789,3 +789,7 @@ mod quasar_campaign_definitions_cov_unit_tests;
 mod quasar_cosmetics_live_extra_unit_tests;
 mod structure_lifecycle_rpc_edges2_tests;
 mod wormhole_pve_seeding_tests;
+mod combat_mechanics_tests;
+mod downtime_cleanup_tests;
+mod drone_mining_extraction_tests;
+mod drone_returning_and_mining_holds_tests;
