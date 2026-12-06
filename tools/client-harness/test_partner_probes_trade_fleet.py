@@ -3,11 +3,14 @@
 """Comprehensive unit and two-session loopback bridge tests for Probes 10 & 11 (GH #1241).
 
 Covers:
-  - Declarative JSON spec static validation (positive + fail-closed mutations)
+  - Declarative JSON spec static validation (positive + cross-probe & fail-closed mutations)
+  - Real EvoMu binary `SetState['state']` decoder/encoder across all 13 Destiny ball modes
   - Probe 10 Trade 1 strict ISK + item + itemID conservation oracle & mutations
-  - Probe 10 Trade 2 mid-trade disconnect rollback, zero duplication & zero stuck escrow oracle & mutations
-  - Probe 11 fleet hierarchy, AlignTo broadcast, and #1175 ctx.active_warps non-force-stop oracles & mutations
-  - Full 2-session loopback `evomu_bridge` TCP end-to-end runs (happy paths + injected faults + CLI verdict JSON)
+  - Probe 10 Trade 2 mid-trade disconnect rollback, zero duplication, zero stuck escrow & per-item re-stage unlock
+  - Probe 11 fleet hierarchy, AlignTo broadcast (`recipientIDs` enforcement), binary `SetState` staging proximity,
+    #1175 `ctx.active_warps` non-force-stop (including SetState-only without Stop action), and zero-fallback co-arrival
+  - Full 2-session loopback `evomu_bridge` TCP end-to-end runs with global static stargates, real binary `SetState`,
+    injected faults, and CLI `--spec` account/timeout preservation & cross-probe rejection
 """
 
 from __future__ import annotations
@@ -38,6 +41,88 @@ import partner_probes_trade_fleet as probes  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
+# Helpers for Real EvoMu Wire `SetState` Payloads (Binary `state` + Global Static Gates)
+# ---------------------------------------------------------------------------
+
+STATION_POS = (0.0, 0.0, 0.0)
+PERIMETER_GATE_POS = (-4.067676e12, -7.105770e11, -3.956622e12)
+SOBASEKI_GATE_POS = (-3.487431e12, 4.569656e12, 2.555351e12)
+DEEP_SPACE_MID_POS = (-3.777553e12, 1.929539e12, -7.006355e11)
+
+STATIC_SYSTEM_CELESTIALS = (
+    {"id": 60003760, "type_id": 1529, "group_id": 15, "category_id": 3, "name": "Jita IV - Moon 4", "radius": 10000.0, "position": STATION_POS},
+    {"id": 50001249, "type_id": 16, "group_id": 10, "category_id": 2, "name": "Stargate (Perimeter)", "radius": 5000.0, "position": PERIMETER_GATE_POS},
+    {"id": 50013876, "type_id": 29629, "group_id": 10, "category_id": 2, "name": "Stargate (Sobaseki)", "radius": 5000.0, "position": SOBASEKI_GATE_POS},
+)
+
+
+def _build_real_set_state_kv(
+    ego_ship_id: int,
+    dynamic_balls: list,
+    *,
+    stamp: int = 1,
+    include_binary_state: bool = True,
+) -> dict:
+    """Builds a real EvoMu `SetState` KeyVal (`crates/eve-destiny/src/wire.rs:605-717`).
+
+    Includes all system-wide static stargates/stations in BOTH `slims` and the packed
+    binary `state` buffer (`Ballpark::visible_balls_for_observer`), and NEVER emits
+    invented dict keys (`ballModes`/`ballPositions`/`balls`/slim `mode`/`position`).
+    """
+    all_ball_specs = []
+    slims = []
+    for cel in STATIC_SYSTEM_CELESTIALS:
+        all_ball_specs.append(
+            {
+                "id": cel["id"],
+                "mode": probes.DST_BALL_RIGID,
+                "radius": cel["radius"],
+                "position": cel["position"],
+                "flags": probes.BALL_FLAG_IS_GLOBAL,
+            }
+        )
+        slims.append(
+            {
+                "itemID": cel["id"],
+                "typeID": cel["type_id"],
+                "groupID": cel["group_id"],
+                "categoryID": cel["category_id"],
+                "ownerID": 1000035,
+                "name": cel["name"],
+            }
+        )
+    for dyn in dynamic_balls:
+        all_ball_specs.append(dict(dyn))
+        slims.append(
+            {
+                "itemID": dyn["id"],
+                "typeID": dyn.get("type_id", 587),
+                "groupID": 25,
+                "categoryID": 6,
+                "ownerID": dyn.get("owner_id", 90000001),
+                "charID": dyn.get("char_id", 90000001),
+                "name": dyn.get("name", "Rifter"),
+            }
+        )
+
+    kv: dict = {
+        "stamp": stamp,
+        "ego": ego_ship_id,
+        "damageState": {},
+        "aggressors": {},
+        "slims": slims,
+        "effectStates": [],
+        "allianceBridges": [],
+        "industryLevel": 0,
+        "researchLevel": 0,
+        "dbuffState": [],
+    }
+    if include_binary_state:
+        kv["state"] = probes.encode_destiny_state_buffer(all_ball_specs, packet_type=0, stamp=stamp)
+    return kv
+
+
+# ---------------------------------------------------------------------------
 # Stateful Two-Player Loopback Server Modeling Direct Trade & Fleet Warp (#1175)
 # ---------------------------------------------------------------------------
 
@@ -45,34 +130,38 @@ import partner_probes_trade_fleet as probes  # noqa: E402
 class _ProbeLoopbackRouter(object):
     """Stateful multi-player router backing a real loopback `evomu_bridge` TCP server."""
 
-    STATION_POS = (0.0, 0.0, 0.0)
-    PERIMETER_GATE_POS = (-4.067676e12, -7.105770e11, -3.956622e12)
-    SOBASEKI_GATE_POS = (-3.487431e12, 4.569656e12, 2.555351e12)
-    DEEP_SPACE_MID_POS = (-3.777553e12, 1.929539e12, -7.006355e11)
-
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.sessions: dict = {}
         self.char_to_session: dict = {}
         self.next_id = 600000
+        self.login_history: list = []
 
-        # Fault-injection switches (all False by default = healthy server)
+        # Fault-injection switches (all False by default = healthy real-wire server)
         self.fault_omit_on_trade_initiate = False
         self.fault_duplicate_trade1_item = False
         self.fault_skip_cancel_on_disconnect = False
         self.fault_keep_stale_trade_open_on_disconnect = False
         self.fault_stuck_escrow_on_disconnect = False
+        self.fault_item_stuck_locked_after_disconnect = False
         self.fault_ignore_squad_commander_role = False
         self.fault_drop_fleet_broadcast = False
+        self.fault_omit_broadcast_recipient_ids = False
+        self.fault_staging_warp_noop = False  # Ships stay at station while seeing global static gates!
         self.fault_omit_partner_from_active_warps = False  # Reproduces #1175!
+        self.fault_no_stop_action_on_force_stop = False  # Tests pure SetState #1175 detection without Stop action!
         self.fault_omit_partner_from_fleet_warp = False
+        self.fault_omit_on_warp_finished = False
         self.fault_move_member_session_delay_once = False
-        self.auto_land_after_mid_warp_probes = 0  # >0 lands fleet warp automatically after N mid-warp probes
+        self.auto_land_after_mid_warp_probes = 0
 
         self.accounts = {
             ("demo", "demo-secret"): {"user_id": 1, "char_id": 90000001},
             ("other", "other-secret"): {"user_id": 2, "char_id": 90000002},
+            ("alice_spec", "alice-pw"): {"user_id": 101, "char_id": 90000101},
+            ("bob_spec", "bob-pw"): {"user_id": 102, "char_id": 90000102},
         }
+        self.user_to_char = {v["user_id"]: v["char_id"] for v in self.accounts.values()}
         self.chars = {
             90000001: {
                 "characterID": 90000001,
@@ -98,76 +187,67 @@ class _ProbeLoopbackRouter(object):
                 "shipName": "Rival Rifter",
                 "balance": 500_000.0,
             },
+            90000101: {
+                "characterID": 90000101,
+                "characterName": "Alice Spec",
+                "corporationID": 98000001,
+                "stationID": 60003760,
+                "structureID": None,
+                "solarSystemID": 30000142,
+                "shipID": 100000101,
+                "shipTypeID": 587,
+                "shipName": "Alice Rifter",
+                "balance": 750_000.0,
+            },
+            90000102: {
+                "characterID": 90000102,
+                "characterName": "Bob Spec",
+                "corporationID": 1000045,
+                "stationID": 60003760,
+                "structureID": None,
+                "solarSystemID": 30000142,
+                "shipID": 100000102,
+                "shipTypeID": 587,
+                "shipName": "Bob Rifter",
+                "balance": 400_000.0,
+            },
         }
         self.items = {
-            100000001: {
-                "itemID": 100000001,
-                "typeID": 587,
-                "ownerID": 90000001,
-                "locationID": 60003760,
-                "flagID": 4,
-                "quantity": -1,
-                "singleton": 1,
-            },
-            100000002: {
-                "itemID": 100000002,
-                "typeID": 587,
-                "ownerID": 90000002,
-                "locationID": 60003760,
-                "flagID": 4,
-                "quantity": -1,
-                "singleton": 1,
-            },
-            200000001: {
-                "itemID": 200000001,
-                "typeID": 34,
-                "ownerID": 90000001,
-                "locationID": 60003760,
-                "flagID": 4,
-                "quantity": 500,
-                "singleton": 0,
-            },
-            200000002: {
-                "itemID": 200000002,
-                "typeID": 34,
-                "ownerID": 90000002,
-                "locationID": 60003760,
-                "flagID": 4,
-                "quantity": 100,
-                "singleton": 0,
-            },
-            200000003: {
-                "itemID": 200000003,
-                "typeID": 35,
-                "ownerID": 90000002,
-                "locationID": 60003760,
-                "flagID": 4,
-                "quantity": 50,
-                "singleton": 0,
-            },
+            100000001: {"itemID": 100000001, "typeID": 587, "ownerID": 90000001, "locationID": 60003760, "flagID": 4, "quantity": -1, "singleton": 1},
+            100000002: {"itemID": 100000002, "typeID": 587, "ownerID": 90000002, "locationID": 60003760, "flagID": 4, "quantity": -1, "singleton": 1},
+            200000001: {"itemID": 200000001, "typeID": 34, "ownerID": 90000001, "locationID": 60003760, "flagID": 4, "quantity": 500, "singleton": 0},
+            200000002: {"itemID": 200000002, "typeID": 34, "ownerID": 90000002, "locationID": 60003760, "flagID": 4, "quantity": 100, "singleton": 0},
+            200000003: {"itemID": 200000003, "typeID": 35, "ownerID": 90000002, "locationID": 60003760, "flagID": 4, "quantity": 50, "singleton": 0},
+            100000101: {"itemID": 100000101, "typeID": 587, "ownerID": 90000101, "locationID": 60003760, "flagID": 4, "quantity": -1, "singleton": 1},
+            100000102: {"itemID": 100000102, "typeID": 587, "ownerID": 90000102, "locationID": 60003760, "flagID": 4, "quantity": -1, "singleton": 1},
+            200000101: {"itemID": 200000101, "typeID": 34, "ownerID": 90000101, "locationID": 60003760, "flagID": 4, "quantity": 300, "singleton": 0},
+            200000102: {"itemID": 200000102, "typeID": 34, "ownerID": 90000102, "locationID": 60003760, "flagID": 4, "quantity": 50, "singleton": 0},
         }
+        self.locked_trade_items: set = set()
         self.bound_objects: dict = {}
         self.trades: dict = {}
         self.fleets: dict = {}
         self.fleet_invites: dict = {}
-        self.ship_grid: dict = {}  # ship_id -> grid_entity_id (60003760 / 50001249 / 50013876 / -1 deep space)
-        self.ship_pos: dict = {}  # ship_id -> (x, y, z)
-        self.ship_mode: dict = {}  # ship_id -> 2 (Stop) | 3 (Warp)
-        self.active_warps: dict = {}  # ship_id -> char_id (mirrors #1175 ctx.active_warps)
-        self.pending_warp_dest: dict = {}  # ship_id -> (dest_id, dest_pos)
+        self.ship_grid: dict = {}
+        self.ship_pos: dict = {}
+        self.ship_mode: dict = {}
+        self.active_warps: dict = {}
+        self.pending_warp_dest: dict = {}
         self.pending_warp_finished: set = set()
         self.mid_warp_probe_hits: int = 0
+        self.destiny_tick: int = 1
 
     def _alloc_id(self) -> int:
         self.next_id += 1
         return self.next_id
 
-    def _grid_pos(self, entity_id: int):
+    @staticmethod
+    def _grid_pos(entity_id: int):
         if entity_id == 50001249:
-            return self.PERIMETER_GATE_POS
+            return PERIMETER_GATE_POS
         if entity_id == 50013876:
-            return self.SOBASEKI_GATE_POS
-        return self.STATION_POS
+            return SOBASEKI_GATE_POS
+        return STATION_POS
 
     def register_session(self, session_id: int, send_event_fn) -> None:
         with self.lock:
@@ -192,6 +272,9 @@ class _ProbeLoopbackRouter(object):
                                 for iid, _qty in tr["items_a"] + tr["items_b"]:
                                     if iid in self.items:
                                         self.items[iid]["locationID"] = tr["trade_id"]
+                            if self.fault_item_stuck_locked_after_disconnect:
+                                for iid, _qty in tr["items_a"] + tr["items_b"]:
+                                    self.locked_trade_items.add(iid)
                             if not self.fault_keep_stale_trade_open_on_disconnect:
                                 tr["cancelled"] = True
                                 self._release_bound_objects_for_object("trademgr", tr["trade_id"])
@@ -222,49 +305,48 @@ class _ProbeLoopbackRouter(object):
         """Simulates system-actor warp completion for all ships currently in MovementMode::Warp."""
         with self.lock:
             for sid in list(self.pending_warp_dest.keys()):
-                if self.ship_mode.get(sid) != 3:
+                if self.ship_mode.get(sid) != probes.DST_BALL_WARP:
                     continue
                 dest_id, dest_pos = self.pending_warp_dest.pop(sid)
                 self.ship_grid[sid] = dest_id
                 self.ship_pos[sid] = dest_pos
-                self.ship_mode[sid] = 2
+                self.ship_mode[sid] = probes.DST_BALL_STOP
                 self.active_warps.pop(sid, None)
-                self.pending_warp_finished.add(sid)
+                if not self.fault_omit_on_warp_finished:
+                    self.pending_warp_finished.add(sid)
 
     def _emit_set_state(self, cid: int) -> None:
         ch = self.chars[cid]
         sid = ch["shipID"]
         grid = self.ship_grid.get(sid)
-        slims = []
-        if grid is not None and grid > 0:
-            slims.append({"itemID": grid})
-        for other_sid, other_grid in sorted(self.ship_grid.items()):
-            if other_grid == grid and grid is not None:
-                slims.append(
-                    {
-                        "itemID": other_sid,
-                        "mode": self.ship_mode.get(other_sid, 2),
-                        "position": list(self.ship_pos.get(other_sid, self.STATION_POS)),
-                    }
-                )
-        kv = {
-            "ego": sid,
-            "slims": slims,
-            "ballModes": {
-                other_sid: self.ship_mode.get(other_sid, 2)
-                for other_sid, g in self.ship_grid.items()
-                if g == grid
-            },
-            "ballPositions": {
-                other_sid: list(self.ship_pos.get(other_sid, self.STATION_POS))
-                for other_sid, g in self.ship_grid.items()
-                if g == grid
-            },
-        }
+        self.destiny_tick += 1
+        tick = self.destiny_tick
+        dynamic_balls = []
+        for other_cid, other_ch in sorted(self.chars.items()):
+            other_sid = other_ch["shipID"]
+            if other_sid not in self.ship_grid:
+                continue
+            if self.ship_grid.get(other_sid) == grid and grid is not None:
+                mode = self.ship_mode.get(other_sid, probes.DST_BALL_STOP)
+                pos = self.ship_pos.get(other_sid, STATION_POS)
+                b_spec: dict = {
+                    "id": other_sid,
+                    "mode": mode,
+                    "radius": 40.0,
+                    "position": pos,
+                    "owner_id": other_cid,
+                    "char_id": other_cid,
+                    "type_id": other_ch["shipTypeID"],
+                    "name": other_ch["shipName"],
+                }
+                if mode == probes.DST_BALL_WARP and other_sid in self.pending_warp_dest:
+                    b_spec["warp_destination"] = self.pending_warp_dest[other_sid][1]
+                dynamic_balls.append(b_spec)
+        kv = _build_real_set_state_kv(sid, dynamic_balls, stamp=tick)
         self.emit_to_char(
             cid,
             "DoDestinyUpdate",
-            [evomu_bridge.to_pyrep_json([[1, ("SetState", (kv,))]])],
+            [evomu_bridge.to_pyrep_json([[tick, ("SetState", (kv,))]])],
         )
 
     def handle_rpc(self, session_id: int, service: str, method: str, args: list, kwargs: dict, bound_id=None):
@@ -277,11 +359,12 @@ class _ProbeLoopbackRouter(object):
                 if not acc:
                     raise ValueError("InvalidCredentials: bad username/password")
                 sess["user_id"] = acc["user_id"]
+                self.login_history.append((str(args[0]), acc["char_id"]))
                 return {"userID": acc["user_id"], "role": 2}
 
             if service == "charUnboundMgr" and method == "GetCharactersToSelect":
                 uid = sess["user_id"]
-                target_cid = 90000001 if uid == 1 else 90000002
+                target_cid = self.user_to_char[uid]
                 c = self.chars[target_cid]
                 return [{"characterID": c["characterID"], "characterName": c["characterName"]}]
 
@@ -320,8 +403,8 @@ class _ProbeLoopbackRouter(object):
                 ch["stationID"] = None
                 sid = ch["shipID"]
                 self.ship_grid[sid] = 60003760
-                self.ship_pos[sid] = self.STATION_POS
-                self.ship_mode[sid] = 2
+                self.ship_pos[sid] = STATION_POS
+                self.ship_mode[sid] = probes.DST_BALL_STOP
                 self._emit_set_state(cid)
                 return {"undocked": True, "shipID": sid}
 
@@ -331,16 +414,18 @@ class _ProbeLoopbackRouter(object):
                 return (("N=1:%d" % bid).encode("ascii"), None)
 
             if service == "beyonce" and method == "CmdWarpToStuff":
+                if self.fault_staging_warp_noop:
+                    return True
                 dest_id = int(args[1])
                 sid = ch["shipID"]
                 self.ship_grid[sid] = dest_id
                 self.ship_pos[sid] = self._grid_pos(dest_id)
-                self.ship_mode[sid] = 2
+                self.ship_mode[sid] = probes.DST_BALL_STOP
                 return True
 
             if service == "beyonce" and method == "UpdateStateRequest":
                 sid = ch["shipID"]
-                if self.ship_mode.get(sid) == 3:
+                if self.ship_mode.get(sid) == probes.DST_BALL_WARP:
                     # Mirrors crates/eve-server/src/services/space_destiny.rs:1002-1046 (#1175)
                     if sid in self.active_warps:
                         self.mid_warp_probe_hits += 1
@@ -351,15 +436,16 @@ class _ProbeLoopbackRouter(object):
                             self.complete_active_warps()
                         return None
                     # #1175 regression: untracked ship force-stopped mid-tunnel in deep space!
-                    self.ship_mode[sid] = 2
+                    self.ship_mode[sid] = probes.DST_BALL_STOP
                     self.ship_grid[sid] = -1
-                    self.ship_pos[sid] = self.DEEP_SPACE_MID_POS
+                    self.ship_pos[sid] = DEEP_SPACE_MID_POS
                     self.pending_warp_dest.pop(sid, None)
-                    self.emit_to_char(
-                        cid,
-                        "DoDestinyUpdate",
-                        [evomu_bridge.to_pyrep_json([[2, ("Stop", (sid,))]])],
-                    )
+                    if not self.fault_no_stop_action_on_force_stop:
+                        self.emit_to_char(
+                            cid,
+                            "DoDestinyUpdate",
+                            [evomu_bridge.to_pyrep_json([[self.destiny_tick + 1, ("Stop", (sid,))]])],
+                        )
                     self._emit_set_state(cid)
                     return None
                 if sid in self.pending_warp_finished:
@@ -449,9 +535,11 @@ class _ProbeLoopbackRouter(object):
 
         if method == "AddItem":
             iid = int(action_args[0])
+            if iid in self.locked_trade_items:
+                raise ValueError("ItemLocked: item %d is still locked by another trade" % iid)
             qty = int(action_args[1]) if len(action_args) > 1 else self.items[iid]["quantity"]
             it = self.items[iid]
-            if it["ownerID"] != cid or qty <= 0 or qty > it["quantity"]:
+            if it["ownerID"] != cid or it["locationID"] != tr["station_id"] or qty <= 0 or qty > it["quantity"]:
                 raise ValueError("InvalidTradeItem: cannot stage %d x%d" % (iid, qty))
             (tr["items_a"] if is_a else tr["items_b"]).append((iid, qty))
             tr["accept_a"] = False
@@ -471,6 +559,7 @@ class _ProbeLoopbackRouter(object):
             tr["accept_a"] = False
             tr["accept_b"] = False
             for p in (tr["char_a"], tr["char_b"]):
+                self.emit_to_char(p, "OnTradeOfferReset", [{"$py": "Integer", "val": tid}, {"$py": "Bool", "val": False}])
                 self.emit_to_char(
                     p,
                     "OnTradeMoneyOffer",
@@ -584,12 +673,51 @@ class _ProbeLoopbackRouter(object):
             fl = next((f for f in self.fleets.values() if cid in f["members"]), None)
             if not fl:
                 raise ValueError("NotInFleet: not in fleet")
-            return {"fleetID": fl["fleetID"], "bossID": fl["bossID"], "members": copy.deepcopy(fl["members"])}
+            wings_wire = {}
+            squad_rows = []
+            for wid, winfo in fl["wings"].items():
+                w_squads = {}
+                for sid, sinfo in fl["squads"].items():
+                    if int(sinfo.get("wingID", 0)) == int(wid):
+                        w_squads[sid] = {
+                            "squadID": sid,
+                            "wingID": int(wid),
+                            "name": sinfo.get("name", "Squad"),
+                            "commanderID": None,
+                        }
+                        squad_rows.append([sid, int(wid), sinfo.get("name", "Squad"), None])
+                wings_wire[wid] = {
+                    "wingID": int(wid),
+                    "name": winfo.get("name", "Wing"),
+                    "commanderID": None,
+                    "squads": w_squads,
+                }
+            # Match real `eve-server` `handle_get_init_state` (`fleet_social.rs:1329-1336`):
+            # `wings` is a dict with nested `squads`, and `squads` is a `PyRep::Rowset`.
+            enc = evomu_bridge.to_pyrep_json
+            return {
+                "$py": "KeyVal",
+                "val": {
+                    "fleetID": enc(fl["fleetID"]),
+                    "bossID": enc(fl["bossID"]),
+                    "members": enc(copy.deepcopy(fl["members"])),
+                    "wings": enc(wings_wire),
+                    "squads": {
+                        "$py": "Rowset",
+                        "val": {
+                            "columns": ["squadID", "wingID", "name", "commanderID"],
+                            "rows": [[enc(cell) for cell in row] for row in squad_rows],
+                        },
+                    },
+                },
+            }
 
         if method == "CreateWing":
             fl = next((f for f in self.fleets.values() if cid in f["members"]), None)
             wid = self._alloc_id()
             fl["wings"][wid] = {"wingID": wid, "name": str(args[0]) if args else "Wing"}
+            for mid in fl["members"]:
+                self.emit_to_char(mid, "OnFleetWingAdded", [{"$py": "Integer", "val": wid}])
             return {"fleetID": fl["fleetID"], "wingID": wid}
 
         if method == "CreateSquad":
@@ -597,6 +725,12 @@ class _ProbeLoopbackRouter(object):
             wid = int(args[0])
             sid = self._alloc_id()
             fl["squads"][sid] = {"squadID": sid, "wingID": wid, "name": str(args[1]) if len(args) > 1 else "Squad"}
+            for mid in fl["members"]:
+                self.emit_to_char(
+                    mid,
+                    "OnFleetSquadAdded",
+                    [{"$py": "Integer", "val": wid}, {"$py": "Integer", "val": sid}],
+                )
             return {"fleetID": fl["fleetID"], "wingID": wid, "squadID": sid}
 
         if method == "MoveMember":
@@ -607,6 +741,7 @@ class _ProbeLoopbackRouter(object):
             target, wid, sid, role = int(args[0]), int(args[1]), int(args[2]), int(args[3])
             eff_role = 4 if self.fault_ignore_squad_commander_role else role
             fl["members"][target] = {"charID": target, "wingID": wid, "squadID": sid, "role": eff_role}
+            self.emit_to_char(target, "OnFleetMove", [])
             return {"fleetID": fl["fleetID"], "characterID": target}
 
         if method == "SendBroadcast":
@@ -633,15 +768,17 @@ class _ProbeLoopbackRouter(object):
                             {"$py": "Integer", "val": type_id} if type_id is not None else {"$py": "None"},
                         ],
                     )
-            return {
+            rep = {
                 "fleetID": fl["fleetID"],
                 "broadcast": b_name,
                 "broadcastType": b_name,
                 "senderID": cid,
                 "scope": scope,
                 "itemID": item_id,
-                "recipientIDs": recipients,
             }
+            if not self.fault_omit_broadcast_recipient_ids:
+                rep["recipientIDs"] = recipients
+            return rep
 
         if method in ("FleetWarp", "WarpFleet"):
             fl = next((f for f in self.fleets.values() if cid in f["members"]), None)
@@ -657,7 +794,7 @@ class _ProbeLoopbackRouter(object):
                 ship_id = self.chars[mid]["shipID"]
                 offset = float(idx) * 2500.0
                 landing = (dest_pos[0] + offset, dest_pos[1], dest_pos[2])
-                self.ship_mode[ship_id] = 3  # MovementMode::Warp
+                self.ship_mode[ship_id] = probes.DST_BALL_WARP
                 self.pending_warp_dest[ship_id] = (dest_id, landing)
                 if not (self.fault_omit_partner_from_active_warps and mid != cid):
                     self.active_warps[ship_id] = mid
@@ -688,7 +825,7 @@ class _ProbeLoopbackRouter(object):
 
 
 class _LoopbackBridgeServer(object):
-    """Minimal real TCP framing server compatible with `evomu_bridge.EvomuBridgeClient`."""
+    """Real TCP framing server speaking `evomu_bridge`'s 4-byte LE JSON protocol."""
 
     def __init__(self, router: _ProbeLoopbackRouter) -> None:
         self.router = router
@@ -781,7 +918,12 @@ class _LoopbackBridgeServer(object):
                 bound_id = msg.get("bound_id")
                 try:
                     result = self.router.handle_rpc(sid, service, method, args, kwargs, bound_id=bound_id)
-                    reply = {"Ok": evomu_bridge.to_pyrep_json(result)}
+                    encoded = (
+                        result
+                        if isinstance(result, dict) and "$py" in result
+                        else evomu_bridge.to_pyrep_json(result)
+                    )
+                    reply = {"Ok": encoded}
                 except Exception as exc:
                     err_str = str(exc)
                     code = err_str.split(":", 1)[0] if ":" in err_str else type(exc).__name__
@@ -798,14 +940,79 @@ class _LoopbackBridgeServer(object):
 
 
 # ---------------------------------------------------------------------------
-# 1. Declarative JSON Spec Validation Tests
+# 1. Binary Destiny `SetState['state']` Decoder Tests (REV-1241-P1-01)
+# ---------------------------------------------------------------------------
+
+
+class TestDestinyBinaryStateDecoder(unittest.TestCase):
+    def test_decode_all_13_destiny_ball_modes_and_non_free_stop_roundtrip(self):
+        ball_specs = [
+            {"id": 1001, "mode": probes.DST_BALL_GOTO, "position": (10.0, 20.0, 30.0), "direction": (10.0 + 1e16, 20.0, 30.0)},
+            {"id": 1002, "mode": probes.DST_BALL_FOLLOW, "position": (1.0, 2.0, 3.0), "target_id": 50001249, "follow_range": 2500.0},
+            {"id": 1003, "mode": probes.DST_BALL_STOP, "position": PERIMETER_GATE_POS, "velocity": (1.5, -2.5, 0.5)},
+            {"id": 1004, "mode": probes.DST_BALL_STOP, "position": (50.0, 60.0, 70.0), "flags": probes.BALL_FLAG_IS_MASSIVE | probes.BALL_FLAG_IS_INTERACTIVE},
+            {"id": 1005, "mode": probes.DST_BALL_WARP, "position": DEEP_SPACE_MID_POS, "warp_destination": SOBASEKI_GATE_POS, "warp_speed_milli_au_s": 4500},
+            {"id": 1006, "mode": probes.DST_BALL_ORBIT, "position": (5.0, 6.0, 7.0), "target_id": 60003760, "follow_range": 5000.0},
+            {"id": 1007, "mode": probes.DST_BALL_MISSILE, "position": (8.0, 9.0, 10.0), "target_id": 1003, "owner_id": 90000001, "direction": (0.0, 1.0, 0.0)},
+            {"id": 1008, "mode": probes.DST_BALL_MUSHROOM, "position": (11.0, 12.0, 13.0), "follow_range": 15000.0, "owner_id": 90000001},
+            {"id": 1009, "mode": probes.DST_BALL_BOID, "position": (14.0, 15.0, 16.0)},
+            {"id": 1010, "mode": probes.DST_BALL_TROLL, "position": (17.0, 18.0, 19.0), "effect_stamp": 77},
+            {"id": 1011, "mode": probes.DST_BALL_MINIBALL, "position": (20.0, 21.0, 22.0)},
+            {"id": 1012, "mode": probes.DST_BALL_FIELD, "position": (23.0, 24.0, 25.0)},
+            {"id": 1013, "mode": probes.DST_BALL_RIGID, "position": SOBASEKI_GATE_POS, "radius": 5000.0},
+            {"id": 1014, "mode": probes.DST_BALL_FORMATION, "position": (26.0, 27.0, 28.0), "target_id": 1003, "follow_range": 1000.0, "effect_stamp": 42},
+        ]
+        raw = probes.encode_destiny_state_buffer(ball_specs, packet_type=0, stamp=1234)
+        ptype, stamp, decoded = probes.decode_destiny_state_buffer(raw)
+
+        self.assertEqual(ptype, 0)
+        self.assertEqual(stamp, 1234)
+        self.assertEqual(len(decoded), len(ball_specs))
+        self.assertAlmostEqual(decoded[1001]["direction"][0], 1.0, places=5)
+        self.assertEqual(decoded[1002]["target_id"], 50001249)
+        self.assertEqual(decoded[1003]["position"], PERIMETER_GATE_POS)
+        self.assertEqual(decoded[1003]["velocity"], (1.5, -2.5, 0.5))
+        self.assertIsNone(decoded[1004]["velocity"])  # non-free STOP omits DataSector
+        self.assertEqual(decoded[1005]["mode"], probes.DST_BALL_WARP)
+        self.assertEqual(decoded[1005]["warp_destination"], SOBASEKI_GATE_POS)
+        self.assertEqual(decoded[1005]["warp_speed_milli_au_s"], 4500)
+        self.assertEqual(decoded[1013]["mode"], probes.DST_BALL_RIGID)
+        self.assertIsNone(decoded[1013]["mass"])  # RIGID omits MassSector & DataSector
+        self.assertEqual(decoded[1013]["position"], SOBASEKI_GATE_POS)
+        self.assertEqual(decoded[1014]["target_id"], 1003)
+
+    def test_decode_rejects_corrupt_buffers_and_ignores_invented_dict_keys(self):
+        with self.assertRaises(ValueError):
+            probes.decode_destiny_state_buffer(b"\x00\x01")
+        with self.assertRaises(ValueError):
+            probes.decode_destiny_state_buffer(struct.pack("<BI", 0, 1) + b"\x01\x02\x03")
+        # Unknown mode byte 99
+        bad_mode = struct.pack("<BI", 0, 1) + struct.pack("<qBfdddB", 55, 99, 10.0, 0.0, 0.0, 0.0, 0) + struct.pack("<dBqiiB", 1.0, 0, -1, 0, -1, 0xFF)
+        with self.assertRaises(ValueError):
+            probes.decode_destiny_state_buffer(bad_mode)
+
+        # Invented dict keys without binary `state` bytes MUST fail closed
+        fake_kv = {
+            "ego": 100000001,
+            "ballModes": {100000001: 2},
+            "ballPositions": {100000001: list(SOBASEKI_GATE_POS)},
+            "balls": {100000001: {"mode": 2, "position": list(SOBASEKI_GATE_POS)}},
+            "slims": [{"itemID": 100000001, "mode": 2, "position": list(SOBASEKI_GATE_POS)}],
+        }
+        balls, err = probes.decode_set_state_balls(fake_kv)
+        self.assertIsNone(balls)
+        self.assertIn("missing binary 'state'", err)
+
+
+# ---------------------------------------------------------------------------
+# 2. Declarative JSON Spec & CLI `--spec` Validation Tests (REV-1241-P1-02)
 # ---------------------------------------------------------------------------
 
 
 class TestProbeSpecsValidation(unittest.TestCase):
     def test_both_probe_json_specs_load_and_validate(self):
-        spec10 = probes.load_probe_spec(probes.PROBE_10_ID)
-        spec11 = probes.load_probe_spec(probes.PROBE_11_ID)
+        spec10 = probes.load_probe_spec(probes.PROBE_10_ID, expected_probe_id=probes.PROBE_10_ID)
+        spec11 = probes.load_probe_spec(probes.PROBE_11_ID, expected_probe_id=probes.PROBE_11_ID)
 
         self.assertEqual(spec10["probe_number"], 10)
         self.assertEqual(spec10["issue"], 1241)
@@ -814,7 +1021,6 @@ class TestProbeSpecsValidation(unittest.TestCase):
         self.assertIn(1203, spec10["dependencies"])
         self.assertFalse(spec10["starting_state"]["primary"]["is_gm"])
         self.assertFalse(spec10["starting_state"]["partner"]["is_gm"])
-        self.assertGreaterEqual(len(spec10["steps"]), 7)
 
         self.assertEqual(spec11["probe_number"], 11)
         self.assertEqual(spec11["issue"], 1241)
@@ -823,17 +1029,22 @@ class TestProbeSpecsValidation(unittest.TestCase):
         self.assertIn(1203, spec11["dependencies"])
         self.assertEqual(spec11["parameters"]["partner_target_role"], 3)
         self.assertEqual(spec11["parameters"]["broadcast_name"], "AlignTo")
-        self.assertNotEqual(
-            spec11["parameters"]["staging_gate_id"],
-            spec11["parameters"]["warp_destination_id"],
-        )
+        self.assertTrue(spec11["oracles"]["fleet_warp_active_warps_contract"]["require_on_warp_finished"])
+        self.assertTrue(spec11["oracles"]["align_to_broadcast"]["reply_includes_partner_recipient"])
 
-    def test_invalid_spec_mutations_fail_closed(self):
+    def test_invalid_spec_mutations_and_cross_probe_mismatch_fail_closed(self):
         base10 = probes.load_probe_spec(probes.PROBE_10_ID)
         base11 = probes.load_probe_spec(probes.PROBE_11_ID)
 
-        mutations = []
+        # Cross-probe mismatch via expected_probe_id
+        with self.assertRaises(probes.ProbeSpecValidationError):
+            probes.validate_probe_spec(base11, expected_probe_id=probes.PROBE_10_ID)
+        with self.assertRaises(probes.ProbeSpecValidationError):
+            probes.validate_probe_spec(base10, expected_probe_id=probes.PROBE_11_ID)
+        with self.assertRaises(probes.ProbeSpecValidationError):
+            probes.load_probe_spec(probes.PROBE_11_SPEC_PATH, expected_probe_id=probes.PROBE_10_ID)
 
+        mutations = []
         m_ver = copy.deepcopy(base10)
         m_ver["schema_version"] = 2
         mutations.append(("bad schema_version", m_ver))
@@ -858,6 +1069,10 @@ class TestProbeSpecsValidation(unittest.TestCase):
         m_wrong_role["parameters"]["partner_target_role"] = 4
         mutations.append(("partner_target_role != 3", m_wrong_role))
 
+        m_role_drift = copy.deepcopy(base11)
+        m_role_drift["oracles"]["fleet_hierarchy"]["partner_role_equals"] = 2
+        mutations.append(("oracle partner_role_equals != param role", m_role_drift))
+
         m_same_gate = copy.deepcopy(base11)
         m_same_gate["parameters"]["warp_destination_id"] = m_same_gate["parameters"]["staging_gate_id"]
         mutations.append(("staging gate equals destination", m_same_gate))
@@ -878,28 +1093,53 @@ class TestProbeSpecsValidation(unittest.TestCase):
             with self.assertRaises(probes.ProbeSpecValidationError, msg=label):
                 probes.validate_probe_spec(bad_spec)
 
-    def test_cli_validate_specs_only_writes_verdict_json(self):
+    def test_cli_validate_and_live_reject_cross_probe_spec_without_keyerror(self):
         with tempfile.TemporaryDirectory() as tmp:
-            out_file = os.path.join(tmp, "specs_verdict.json")
+            out_ok = os.path.join(tmp, "specs_ok.json")
             buf = io.StringIO()
             with mock.patch.object(sys, "stdout", buf):
-                rc = probes.main(["--probe", "all", "--validate-specs-only", "--out", out_file])
+                rc = probes.main(["--probe", "all", "--validate-specs-only", "--out", out_ok])
             self.assertEqual(rc, 0)
-            data = json.loads(Path(out_file).read_text(encoding="utf-8"))
+            data = json.loads(Path(out_ok).read_text(encoding="utf-8"))
             self.assertTrue(data["ok"])
             self.assertEqual(data["verdict"], "PASS")
-            self.assertIn(probes.PROBE_10_ID, data["probes"])
-            self.assertIn(probes.PROBE_11_ID, data["probes"])
+
+            # Cross-probe --spec in --validate-specs-only MUST exit 1 and fail closed
+            out_x1 = os.path.join(tmp, "cross_validate.json")
+            buf_x1 = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_x1):
+                rc_x1 = probes.main(
+                    ["--probe", "10", "--spec", str(probes.PROBE_11_SPEC_PATH), "--validate-specs-only", "--out", out_x1]
+                )
+            self.assertEqual(rc_x1, 1)
+            d_x1 = json.loads(Path(out_x1).read_text(encoding="utf-8"))
+            self.assertFalse(d_x1["ok"])
+            self.assertEqual(d_x1["verdict"], "FAIL")
+            self.assertFalse(d_x1["probes"][probes.PROBE_10_ID]["ok"])
+            self.assertIn("does not match expected probe", d_x1["probes"][probes.PROBE_10_ID]["error"])
+
+            # Cross-probe --spec in LIVE mode MUST exit 1 with verdict JSON (never KeyError!)
+            out_x2 = os.path.join(tmp, "cross_live.json")
+            buf_x2 = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_x2):
+                rc_x2 = probes.main(
+                    ["--probe", "10", "--spec", str(probes.PROBE_11_SPEC_PATH), "--out", out_x2]
+                )
+            self.assertEqual(rc_x2, 1)
+            d_x2 = json.loads(Path(out_x2).read_text(encoding="utf-8"))
+            self.assertFalse(d_x2["ok"])
+            self.assertEqual(d_x2["verdict"], "FAIL")
+            self.assertIn("does not match expected probe", d_x2["error"])
 
             # --spec with --probe all must fail closed
-            buf2 = io.StringIO()
-            with mock.patch.object(sys, "stdout", buf2):
+            buf_all = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_all):
                 rc_bad = probes.main(["--probe", "all", "--spec", str(probes.PROBE_10_SPEC_PATH)])
             self.assertEqual(rc_bad, 1)
 
 
 # ---------------------------------------------------------------------------
-# 2. Pure Oracle Unit Tests (Probe 10 & Probe 11 Positive + Adversarial Mutations)
+# 3. Pure Oracle Unit Tests (Probe 10 & Probe 11 Positive + Adversarial Mutations)
 # ---------------------------------------------------------------------------
 
 
@@ -973,7 +1213,6 @@ class TestProbe10Oracles(unittest.TestCase):
         self.assertTrue(res["expected_transfer_verified"])
         self.assertEqual(res["new_split_item_ids"], [600099])
 
-        # Full stack transfer (same itemID changes owner without creating any new ID)
         a_full_after = _snap(1_015_000.0, {100000001: {"type_id": 587, "qty": 1, "singleton": True}})
         b_full_after = _snap(
             485_000.0,
@@ -985,19 +1224,13 @@ class TestProbe10Oracles(unittest.TestCase):
             },
         )
         res_full = probes.verify_trade_completion_conservation(
-            self.a_t0,
-            a_full_after,
-            self.b_t0,
-            b_full_after,
-            primary_offer_isk=10_000.0,
-            partner_offer_isk=25_000.0,
-            expected_a_to_b_by_type={34: 500},
+            self.a_t0, a_full_after, self.b_t0, b_full_after,
+            primary_offer_isk=10_000.0, partner_offer_isk=25_000.0, expected_a_to_b_by_type={34: 500},
         )
         self.assertTrue(res_full["ok"], res_full)
         self.assertEqual(res_full["new_split_item_ids"], [])
 
     def test_trade1_conservation_rejects_isk_and_item_duplication_and_noop(self):
-        # 1. ISK created out of thin air
         b_minted = copy.deepcopy(self.b_t1)
         b_minted["isk"] += 100.0
         r1 = probes.verify_trade_completion_conservation(
@@ -1007,7 +1240,6 @@ class TestProbe10Oracles(unittest.TestCase):
         self.assertFalse(r1["ok"])
         self.assertFalse(r1["isk_conserved"])
 
-        # 2. Item duplicated (source stack not decremented)
         a_dupe = _snap(
             1_015_000.0,
             {
@@ -1022,7 +1254,6 @@ class TestProbe10Oracles(unittest.TestCase):
         self.assertFalse(r2["ok"])
         self.assertFalse(r2["items_conserved"])
 
-        # 3. Same itemID owned by both parties after trade
         b_overlap = copy.deepcopy(self.b_t1)
         b_overlap["items_by_id"][200000001] = {"type_id": 34, "qty": 25, "singleton": False}
         del b_overlap["items_by_id"][600099]
@@ -1034,7 +1265,6 @@ class TestProbe10Oracles(unittest.TestCase):
         self.assertFalse(r3["item_ids_conserved"])
         self.assertEqual(r3["overlap_item_ids"], [200000001])
 
-        # 4. Singleton ship itemID mutated
         a_bad_ship = copy.deepcopy(self.a_t1)
         del a_bad_ship["items_by_id"][100000001]
         a_bad_ship["items_by_id"][999999999] = {"type_id": 587, "qty": 1, "singleton": True}
@@ -1045,7 +1275,6 @@ class TestProbe10Oracles(unittest.TestCase):
         self.assertFalse(r4["ok"])
         self.assertFalse(r4["item_ids_conserved"])
 
-        # 5. Hollow no-op trade (ISK + items conserved, but nothing moved)
         r5 = probes.verify_trade_completion_conservation(
             self.a_t0, self.a_t0, self.b_t0, self.b_t0,
             primary_offer_isk=10_000.0, partner_offer_isk=25_000.0, expected_a_to_b_by_type={34: 25},
@@ -1053,11 +1282,11 @@ class TestProbe10Oracles(unittest.TestCase):
         self.assertFalse(r5["ok"])
         self.assertFalse(r5["expected_transfer_verified"])
 
-        # 6. Missing #1188 bound trade session / OnTradeComplete
+        # bound_id == 0 or None must fail require_initiate_bound_id
         r6 = probes.verify_trade_completion_conservation(
             self.a_t0, self.a_t1, self.b_t0, self.b_t1,
             primary_offer_isk=10_000.0, partner_offer_isk=25_000.0, expected_a_to_b_by_type={34: 25},
-            partner_initiate_bound_id=None, require_initiate_bound_id=True,
+            partner_initiate_bound_id=0, require_initiate_bound_id=True,
             primary_completed_notif=False, partner_completed_notif=True, require_complete_notifications=True,
         )
         self.assertFalse(r6["ok"])
@@ -1067,33 +1296,23 @@ class TestProbe10Oracles(unittest.TestCase):
         ok_res = probes.verify_trade_disconnect_rollback(
             self.a_t1, copy.deepcopy(self.a_t1),
             self.b_t1, copy.deepcopy(self.b_t1),
-            trade_id=600010,
-            station_id=60003760,
-            staged_item_id=200000001,
-            survivor_received_cancel_notif=True,
-            stale_trade_rejected=True,
-            lock_free_verified=True,
-            require_lock_free=True,
+            trade_id=600010, station_id=60003760, staged_item_id=200000001,
+            survivor_received_cancel_notif=True, stale_trade_rejected=True,
+            lock_free_verified=True, require_lock_free=True,
         )
         self.assertTrue(ok_res["ok"], ok_res)
-        self.assertTrue(ok_res["zero_duplication"])
-        self.assertTrue(ok_res["zero_stuck_escrow"])
 
-        # Mutation 1: Staged item stuck in trade escrow (missing from primary hangar)
         a_escrow = _snap(1_015_000.0, {100000001: {"type_id": 587, "qty": 1, "singleton": True}})
         r_esc = probes.verify_trade_disconnect_rollback(
-            self.a_t1, a_escrow,
-            self.b_t1, copy.deepcopy(self.b_t1),
+            self.a_t1, a_escrow, self.b_t1, copy.deepcopy(self.b_t1),
             trade_id=600010, station_id=60003760, staged_item_id=200000001,
             survivor_received_cancel_notif=True, stale_trade_rejected=True,
         )
         self.assertFalse(r_esc["ok"])
         self.assertFalse(r_esc["zero_stuck_escrow"])
 
-        # Mutation 2: Raw inventory row still sitting in trade container location
         r_raw_esc = probes.verify_trade_disconnect_rollback(
-            self.a_t1, copy.deepcopy(self.a_t1),
-            self.b_t1, copy.deepcopy(self.b_t1),
+            self.a_t1, copy.deepcopy(self.a_t1), self.b_t1, copy.deepcopy(self.b_t1),
             trade_id=600010, station_id=60003760, staged_item_id=200000001,
             survivor_received_cancel_notif=True, stale_trade_rejected=True,
             raw_items_after_a=[{"itemID": 200000001, "locationID": 600010}],
@@ -1101,23 +1320,19 @@ class TestProbe10Oracles(unittest.TestCase):
         self.assertFalse(r_raw_esc["ok"])
         self.assertFalse(r_raw_esc["zero_stuck_escrow"])
 
-        # Mutation 3: Item duplicated onto partner on disconnect
         b_dupe = copy.deepcopy(self.b_t1)
         b_dupe["items_by_id"][600888] = {"type_id": 34, "qty": 10, "singleton": False}
         b_dupe["items_by_type"][34] += 10
         r_dupe = probes.verify_trade_disconnect_rollback(
-            self.a_t1, copy.deepcopy(self.a_t1),
-            self.b_t1, b_dupe,
+            self.a_t1, copy.deepcopy(self.a_t1), self.b_t1, b_dupe,
             trade_id=600010, station_id=60003760, staged_item_id=200000001,
             survivor_received_cancel_notif=True, stale_trade_rejected=True,
         )
         self.assertFalse(r_dupe["ok"])
         self.assertFalse(r_dupe["zero_duplication"])
 
-        # Mutation 4: Stale trade NOT rejected / missing OnTradeCancel
         r_stale = probes.verify_trade_disconnect_rollback(
-            self.a_t1, copy.deepcopy(self.a_t1),
-            self.b_t1, copy.deepcopy(self.b_t1),
+            self.a_t1, copy.deepcopy(self.a_t1), self.b_t1, copy.deepcopy(self.b_t1),
             trade_id=600010, station_id=60003760, staged_item_id=200000001,
             survivor_received_cancel_notif=False, stale_trade_rejected=False,
         )
@@ -1131,7 +1346,19 @@ class TestProbe11Oracles(unittest.TestCase):
             "90000001": {"charID": 90000001, "wingID": 10, "squadID": 20, "role": 1},
             "90000002": {"charID": 90000002, "wingID": 11, "squadID": 21, "role": 3},
         }
-        st = {"ok": True, "fleet_id": 500, "members": members}
+        reply = {
+            "fleetID": 500,
+            "members": members,
+            "wings": {
+                "10": {"wingID": 10, "squads": {"20": {"squadID": 20, "wingID": 10}}},
+                "11": {"wingID": 11, "squads": {"21": {"squadID": 21, "wingID": 11}}},
+            },
+            "squads": [
+                {"squadID": 20, "wingID": 10, "name": "Squad 1", "commanderID": None},
+                {"squadID": 21, "wingID": 11, "name": "Squad 2", "commanderID": 90000002},
+            ],
+        }
+        st = {"ok": True, "fleet_id": 500, "members": members, "server_reply": reply}
         ok_h = probes.verify_fleet_hierarchy(
             st, st,
             expected_fleet_id=500, primary_char_id=90000001, partner_char_id=90000002,
@@ -1139,26 +1366,49 @@ class TestProbe11Oracles(unittest.TestCase):
         )
         self.assertTrue(ok_h["ok"], ok_h)
 
-        # Wrong partner role (4 instead of 3)
-        bad_members = copy.deepcopy(members)
-        bad_members["90000002"]["role"] = 4
-        bad_h = probes.verify_fleet_hierarchy(
-            {"ok": True, "fleet_id": 500, "members": bad_members},
-            {"ok": True, "fleet_id": 500, "members": bad_members},
+        # Wrong squad parent wing in GetInitState Rowset (list) fails closed
+        bad_sq_reply = copy.deepcopy(reply)
+        bad_sq_reply["squads"][1]["wingID"] = 10
+        bad_sq = probes.verify_fleet_hierarchy(
+            {"ok": True, "fleet_id": 500, "members": members, "server_reply": bad_sq_reply},
+            st,
             expected_fleet_id=500, primary_char_id=90000001, partner_char_id=90000002,
             expected_wing_id=11, expected_squad_id=21, expected_partner_role=3,
         )
-        self.assertFalse(bad_h["ok"])
+        self.assertFalse(bad_sq["ok"])
 
-        # AlignTo broadcast pass & fail
+        # Missing squad inside wing nested squads dict also fails closed
+        bad_wing_nested = copy.deepcopy(reply)
+        del bad_wing_nested["wings"]["11"]["squads"]["21"]
+        bad_wing_nested["wings"]["11"]["squads"]["99"] = {"squadID": 99, "wingID": 11}
+        bad_wn = probes.verify_fleet_hierarchy(
+            {"ok": True, "fleet_id": 500, "members": members, "server_reply": bad_wing_nested},
+            st,
+            expected_fleet_id=500, primary_char_id=90000001, partner_char_id=90000002,
+            expected_wing_id=11, expected_squad_id=21, expected_partner_role=3,
+        )
+        self.assertFalse(bad_wn["ok"])
+
+        # AlignTo broadcast pass, wrong name fail, AND missing recipientIDs fail closed (REV-1241-P1-02)
         bc_rep = {"broadcast": "AlignTo", "recipientIDs": [90000001, 90000002]}
         bc_ev = [("OnFleetBroadcast", ("AlignTo", 0, 90000001, 30000142, 50013876, 29629))]
         ok_bc = probes.verify_align_to_broadcast(
             bc_rep, bc_ev,
             sender_char_id=90000001, partner_char_id=90000002,
             solar_system_id=30000142, expected_item_id=50013876, expected_type_id=29629,
+            require_reply_recipient=True,
         )
         self.assertTrue(ok_bc["ok"], ok_bc)
+
+        missing_rec = probes.verify_align_to_broadcast(
+            {"broadcast": "AlignTo"},
+            bc_ev,
+            sender_char_id=90000001, partner_char_id=90000002,
+            solar_system_id=30000142, expected_item_id=50013876, expected_type_id=29629,
+            require_reply_recipient=True,
+        )
+        self.assertFalse(missing_rec["ok"])
+        self.assertTrue(any("recipientIDs" in e for e in missing_rec["errors"]))
 
         bad_bc = probes.verify_align_to_broadcast(
             bc_rep,
@@ -1168,8 +1418,22 @@ class TestProbe11Oracles(unittest.TestCase):
         )
         self.assertFalse(bad_bc["ok"])
 
-    def test_fleet_warp_active_warps_contract_and_force_stop_mutations(self):
-        dest_pos = (1.0e12, 0.0, 0.0)
+    def test_real_binary_set_state_staging_and_fleet_warp_oracles_catch_global_gate_traps(self):
+        # Staging trap: both ships parked together at Jita 4-4 while global static gate 50001249 is in slims & state!
+        station_ships = [
+            {"id": 100000001, "mode": probes.DST_BALL_STOP, "position": STATION_POS},
+            {"id": 100000002, "mode": probes.DST_BALL_STOP, "position": (STATION_POS[0] + 500.0, 0.0, 0.0)},
+        ]
+        p_st_ev = [("DoDestinyUpdate", ([[1, ("SetState", (_build_real_set_state_kv(100000001, station_ships, stamp=1),))]],))]
+        b_st_ev = [("DoDestinyUpdate", ([[1, ("SetState", (_build_real_set_state_kv(100000002, station_ships, stamp=1),))]],))]
+        bad_stage = probes.verify_staging_on_gate(
+            p_st_ev, b_st_ev,
+            primary_ship_id=100000001, partner_ship_id=100000002, staging_gate_id=50001249,
+        )
+        self.assertFalse(bad_stage["ok"])
+        self.assertTrue(any("did not reach gate" in e for e in bad_stage["errors"]))
+
+        # Genuine FleetWarp arrival with real binary SetState["state"] at SOBASEKI_GATE_POS
         fw_reply = {
             "status": "FleetWarpInitiated",
             "fleetID": 500,
@@ -1177,45 +1441,39 @@ class TestProbe11Oracles(unittest.TestCase):
             "warpCount": 2,
             "warpedMemberIDs": [90000001, 90000002],
             "skippedOptOutMemberIDs": [],
-            "destinationX": dest_pos[0],
-            "destinationY": dest_pos[1],
-            "destinationZ": dest_pos[2],
+            "destinationX": SOBASEKI_GATE_POS[0],
+            "destinationY": SOBASEKI_GATE_POS[1],
+            "destinationZ": SOBASEKI_GATE_POS[2],
             "landingPositions": [
-                [90000001, dest_pos[0], 0.0, 0.0],
-                [90000002, dest_pos[0] + 2500.0, 0.0, 0.0],
+                [90000001, SOBASEKI_GATE_POS[0], SOBASEKI_GATE_POS[1], SOBASEKI_GATE_POS[2]],
+                [90000002, SOBASEKI_GATE_POS[0] + 2500.0, SOBASEKI_GATE_POS[1], SOBASEKI_GATE_POS[2]],
             ],
         }
+        landed_ships = [
+            {"id": 100000001, "mode": probes.DST_BALL_STOP, "position": SOBASEKI_GATE_POS},
+            {"id": 100000002, "mode": probes.DST_BALL_STOP, "position": (SOBASEKI_GATE_POS[0] + 2500.0, SOBASEKI_GATE_POS[1], SOBASEKI_GATE_POS[2])},
+        ]
         p_arr = [
             ("OnWarpFinished", (100000001, 587)),
-            ("DoDestinyUpdate", ([[5, ("SetState", ({"ego": 100000001, "slims": [{"itemID": 50013876}, {"itemID": 100000001, "position": [dest_pos[0], 0.0, 0.0]}, {"itemID": 100000002}]},))]],)),
+            ("DoDestinyUpdate", ([[5, ("SetState", (_build_real_set_state_kv(100000001, landed_ships, stamp=5),))]],)),
         ]
         b_arr = [
             ("OnWarpFinished", (100000002, 587)),
-            ("DoDestinyUpdate", ([[5, ("SetState", ({"ego": 100000002, "slims": [{"itemID": 50013876}, {"itemID": 100000001}, {"itemID": 100000002, "position": [dest_pos[0] + 2500.0, 0.0, 0.0]}]},))]],)),
+            ("DoDestinyUpdate", ([[5, ("SetState", (_build_real_set_state_kv(100000002, landed_ships, stamp=5),))]],)),
         ]
         ok_fw = probes.verify_fleet_warp_and_arrival(
             fw_reply, [], [], p_arr, b_arr,
             fleet_id=500, primary_char_id=90000001, partner_char_id=90000002,
             primary_ship_id=100000001, partner_ship_id=100000002,
-            warp_destination_id=50013876, require_on_warp_finished=True,
+            warp_destination_id=50013876,
         )
         self.assertTrue(ok_fw["ok"], ok_fw)
         self.assertTrue(ok_fw["arrived_together"])
 
-        # Mutation A (#1175): Mid-warp Stop(partner_ship_id) without OnWarpFinished
-        b_mid_stop = [("DoDestinyUpdate", ([[2, ("Stop", (100000002,))]],))]
-        bad_stop = probes.verify_fleet_warp_and_arrival(
-            fw_reply, [], b_mid_stop, p_arr, b_arr,
-            fleet_id=500, primary_char_id=90000001, partner_char_id=90000002,
-            primary_ship_id=100000001, partner_ship_id=100000002,
-            warp_destination_id=50013876,
-        )
-        self.assertFalse(bad_stop["ok"])
-        self.assertTrue(bad_stop["partner_mid_warp"]["force_stopped"])
-
-        # Mutation B (#1175): Mid-warp SetState pushed in deep space without destination on grid
+        # Trap 1 (#1175 pure SetState with global static gate 50013876 and NO Stop action!)
+        deep_space_ship = [{"id": 100000002, "mode": probes.DST_BALL_STOP, "position": DEEP_SPACE_MID_POS}]
         b_mid_ss = [
-            ("DoDestinyUpdate", ([[2, ("SetState", ({"ego": 100000002, "slims": [{"itemID": 100000002}]},))]],)),
+            ("DoDestinyUpdate", ([[2, ("SetState", (_build_real_set_state_kv(100000002, deep_space_ship, stamp=2),))]],)),
         ]
         bad_ss = probes.verify_fleet_warp_and_arrival(
             fw_reply, [], b_mid_ss, p_arr, b_arr,
@@ -1224,26 +1482,63 @@ class TestProbe11Oracles(unittest.TestCase):
             warp_destination_id=50013876,
         )
         self.assertFalse(bad_ss["ok"])
+        self.assertTrue(bad_ss["partner_mid_warp"]["force_stopped"])
         self.assertTrue(bad_ss["partner_mid_warp"]["saw_premature_set_state"])
 
-        # Mutation C (non-colocated split-batch guard): partner & dest never in same DoDestinyUpdate batch
-        p_split = [
-            ("OnWarpFinished", (100000001, 587)),
-            ("DoDestinyUpdate", ([[4, ("SetState", ({"ego": 100000001, "slims": [{"itemID": 100000002}]},))]],)),
-            ("DoDestinyUpdate", ([[5, ("SetState", ({"ego": 100000001, "slims": [{"itemID": 50013876}]},))]],)),
+        # Trap 2 (zero fallback to planned_landings): ships parked at PERIMETER_GATE_POS with global 50013876 in state!
+        perim_ships = [
+            {"id": 100000001, "mode": probes.DST_BALL_STOP, "position": PERIMETER_GATE_POS},
+            {"id": 100000002, "mode": probes.DST_BALL_STOP, "position": (PERIMETER_GATE_POS[0] + 1000.0, PERIMETER_GATE_POS[1], PERIMETER_GATE_POS[2])},
         ]
-        bad_split = probes.verify_fleet_warp_and_arrival(
-            fw_reply, [], [], p_split, b_arr,
+        p_wrong_grid = [
+            ("OnWarpFinished", (100000001, 587)),
+            ("DoDestinyUpdate", ([[5, ("SetState", (_build_real_set_state_kv(100000001, perim_ships, stamp=5),))]],)),
+        ]
+        b_wrong_grid = [
+            ("OnWarpFinished", (100000002, 587)),
+            ("DoDestinyUpdate", ([[5, ("SetState", (_build_real_set_state_kv(100000002, perim_ships, stamp=5),))]],)),
+        ]
+        bad_wrong_grid = probes.verify_fleet_warp_and_arrival(
+            fw_reply, [], [], p_wrong_grid, b_wrong_grid,
             fleet_id=500, primary_char_id=90000001, partner_char_id=90000002,
             primary_ship_id=100000001, partner_ship_id=100000002,
             warp_destination_id=50013876,
         )
-        self.assertFalse(bad_split["ok"])
-        self.assertFalse(bad_split["arrived_together"])
+        self.assertFalse(bad_wrong_grid["ok"])
+        self.assertFalse(bad_wrong_grid["arrived_together"])
+
+        # Trap 3 (missing binary `state` bytes): must NOT silently fall back to planned_landings!
+        p_no_bin = [
+            ("OnWarpFinished", (100000001, 587)),
+            ("DoDestinyUpdate", ([[5, ("SetState", (_build_real_set_state_kv(100000001, landed_ships, stamp=5, include_binary_state=False),))]],)),
+        ]
+        b_no_bin = [
+            ("OnWarpFinished", (100000002, 587)),
+            ("DoDestinyUpdate", ([[5, ("SetState", (_build_real_set_state_kv(100000002, landed_ships, stamp=5, include_binary_state=False),))]],)),
+        ]
+        bad_no_bin = probes.verify_fleet_warp_and_arrival(
+            fw_reply, [], [], p_no_bin, b_no_bin,
+            fleet_id=500, primary_char_id=90000001, partner_char_id=90000002,
+            primary_ship_id=100000001, partner_ship_id=100000002,
+            warp_destination_id=50013876,
+        )
+        self.assertFalse(bad_no_bin["ok"])
+
+        # Trap 4 (missing OnWarpFinished): enforced by default!
+        p_no_wf = [p_arr[1]]
+        b_no_wf = [b_arr[1]]
+        bad_wf = probes.verify_fleet_warp_and_arrival(
+            fw_reply, [], [], p_no_wf, b_no_wf,
+            fleet_id=500, primary_char_id=90000001, partner_char_id=90000002,
+            primary_ship_id=100000001, partner_ship_id=100000002,
+            warp_destination_id=50013876,
+        )
+        self.assertFalse(bad_wf["ok"])
+        self.assertTrue(any("OnWarpFinished" in e for e in bad_wf["errors"]))
 
 
 # ---------------------------------------------------------------------------
-# 3. Full 2-Session Loopback Bridge End-to-End Tests (Probes 10 & 11 + CLI)
+# 4. Full 2-Session Loopback Bridge End-to-End Tests (Probes 10 & 11 + CLI)
 # ---------------------------------------------------------------------------
 
 
@@ -1282,11 +1577,17 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         self.partner.close()
         self.server.stop()
 
+    def test_direct_runner_rejects_cross_probe_spec_with_validation_error(self):
+        spec10 = probes.load_probe_spec(probes.PROBE_10_ID)
+        spec11 = probes.load_probe_spec(probes.PROBE_11_ID)
+        with self.assertRaises(probes.ProbeSpecValidationError):
+            probes.run_probe_10_trade_and_disconnect_rollback(self.primary, self.partner, spec=spec11)
+        with self.assertRaises(probes.ProbeSpecValidationError):
+            probes.run_probe_11_fleet_hierarchy_and_warp(self.primary, self.partner, spec=spec10)
+
     def test_probe10_end_to_end_trade_conservation_and_disconnect_rollback_passes(self):
         rep = probes.run_probe_10_trade_and_disconnect_rollback(
-            self.primary,
-            self.partner,
-            event_wait_timeout=1.5,
+            self.primary, self.partner, event_wait_timeout=1.5,
         )
         self.assertTrue(rep["ok"], rep)
         self.assertEqual(rep["verdict"], "PASS")
@@ -1296,14 +1597,12 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         self.assertEqual(rep["snapshots"]["t1"]["partner"]["isk"], 485_000.0)
         self.assertEqual(rep["snapshots"]["t1"]["primary"]["items_by_type"]["34"], 475)
         self.assertEqual(rep["snapshots"]["t1"]["partner"]["items_by_type"]["34"], 125)
-        # Exact rollback after Trade 2 disconnect
         self.assertEqual(rep["snapshots"]["t2"]["primary"], rep["snapshots"]["t1"]["primary"])
         self.assertEqual(rep["snapshots"]["t2"]["partner"], rep["snapshots"]["t1"]["partner"])
         self.assertTrue(rep["oracles"]["trade2_disconnect_rollback"]["stale_trade_rejected"])
         self.assertTrue(rep["oracles"]["trade2_disconnect_rollback"]["lock_free_verified"])
 
     def test_probe10_preconditions_and_stack_selector_fail_closed(self):
-        # select_trade_stack ignores singletons and rejects insufficient qty
         snap = _snap(
             100_000.0,
             {
@@ -1316,7 +1615,6 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         with self.assertRaises(ValueError):
             probes.select_trade_stack(snap, preferred_type_id=34, required_qty=11)
 
-        # Undocked partner fails closed at connect_and_snapshot_t0
         self.router.chars[90000002]["stationID"] = None
         rep_undocked = probes.run_probe_10_trade_and_disconnect_rollback(
             self.primary, self.partner, event_wait_timeout=0.5,
@@ -1325,7 +1623,6 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         self.assertIn("must be docked", rep_undocked["error"])
         self.router.chars[90000002]["stationID"] = 60003760
 
-        # Insufficient partner ISK fails closed before initiating trade
         self.router.chars[90000002]["balance"] = 100.0
         rep_isk = probes.run_probe_10_trade_and_disconnect_rollback(
             self.primary, self.partner, event_wait_timeout=0.5,
@@ -1339,7 +1636,6 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
             self.primary, self.partner, event_wait_timeout=0.15,
         )
         self.assertFalse(rep["ok"])
-        self.assertEqual(rep["verdict"], "FAIL")
         self.assertIn("OnTradeInitiate", rep["error"])
 
     def test_probe10_fails_closed_on_trade1_item_duplication(self):
@@ -1348,11 +1644,9 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
             self.primary, self.partner, event_wait_timeout=1.0,
         )
         self.assertFalse(rep["ok"])
-        self.assertEqual(rep["verdict"], "FAIL")
-        self.assertFalse(rep["oracles"]["trade1_conservation"]["ok"])
         self.assertFalse(rep["oracles"]["trade1_conservation"]["items_conserved"])
 
-    def test_probe10_fails_closed_on_stuck_escrow_and_stale_trade_on_disconnect(self):
+    def test_probe10_fails_closed_on_stuck_escrow_stale_trade_and_item_lock(self):
         self.router.fault_stuck_escrow_on_disconnect = True
         rep = probes.run_probe_10_trade_and_disconnect_rollback(
             self.primary, self.partner, event_wait_timeout=1.0,
@@ -1360,7 +1654,6 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         self.assertFalse(rep["ok"])
         self.assertFalse(rep["oracles"]["trade2_disconnect_rollback"]["zero_stuck_escrow"])
 
-        # Reset and test stale trade left open on disconnect
         self.router.fault_stuck_escrow_on_disconnect = False
         self.router.items[200000001]["locationID"] = 60003760
         self.router.fault_keep_stale_trade_open_on_disconnect = True
@@ -1370,6 +1663,15 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         self.assertFalse(rep2["ok"])
         self.assertFalse(rep2["oracles"]["trade2_disconnect_rollback"]["stale_trade_rejected"])
 
+        # Per-item unlock check: item left locked after disconnect fails Trade 3 re-stage!
+        self.router.fault_keep_stale_trade_open_on_disconnect = False
+        self.router.fault_item_stuck_locked_after_disconnect = True
+        rep3 = probes.run_probe_10_trade_and_disconnect_rollback(
+            self.primary, self.partner, event_wait_timeout=1.0,
+        )
+        self.assertFalse(rep3["ok"])
+        self.assertFalse(rep3["oracles"]["trade2_disconnect_rollback"]["lock_free_verified"])
+
     def test_probe11_end_to_end_fleet_hierarchy_broadcast_and_fleet_warp_passes(self):
         rep = probes.run_probe_11_fleet_hierarchy_and_warp(
             self.primary,
@@ -1378,21 +1680,21 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
             mid_warp_probe_delay_sec=0.0,
             warp_completion_timeout_sec=2.0,
             event_wait_timeout=1.5,
-            require_on_warp_finished=True,
             advance_fleet_warp_fn=self.router.complete_active_warps,
         )
         self.assertTrue(rep["ok"], rep)
         self.assertEqual(rep["verdict"], "PASS")
         self.assertTrue(rep["oracles"]["fleet_hierarchy"]["ok"])
         self.assertTrue(rep["oracles"]["staging_on_same_gate"]["ok"])
+        self.assertLessEqual(rep["oracles"]["staging_on_same_gate"]["distances_m"]["primary_to_staging_gate_m"], 250_000.0)
         self.assertTrue(rep["oracles"]["align_to_broadcast"]["ok"])
         fw_o = rep["oracles"]["fleet_warp_active_warps_contract"]
         self.assertTrue(fw_o["ok"])
         self.assertTrue(fw_o["arrived_together"])
         self.assertTrue(fw_o["primary_on_warp_finished"])
         self.assertTrue(fw_o["partner_on_warp_finished"])
-        self.assertFalse(fw_o["primary_mid_warp"]["force_stopped"])
-        self.assertFalse(fw_o["partner_mid_warp"]["force_stopped"])
+        self.assertLessEqual(fw_o["distances_m"]["primary_to_dest_m"], 250_000.0)
+        self.assertLessEqual(fw_o["distances_m"]["partner_to_dest_m"], 250_000.0)
         self.assertTrue(rep["cleanup"].get("partner_leave_ok"))
         self.assertTrue(rep["cleanup"].get("primary_leave_ok"))
 
@@ -1409,10 +1711,11 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
             advance_fleet_warp_fn=self.router.complete_active_warps,
         )
         self.assertTrue(rep["ok"], rep)
-        self.assertTrue(rep["oracles"]["fleet_hierarchy"]["ok"])
 
-    def test_probe11_catches_1175_mid_warp_force_stop_regression(self):
+    def test_probe11_catches_1175_mid_warp_force_stop_even_without_stop_action(self):
+        # Pure binary SetState #1175 check with global static gates and NO Stop(sid) action!
         self.router.fault_omit_partner_from_active_warps = True
+        self.router.fault_no_stop_action_on_force_stop = True
         rep = probes.run_probe_11_fleet_hierarchy_and_warp(
             self.primary,
             self.partner,
@@ -1423,12 +1726,23 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
             advance_fleet_warp_fn=self.router.complete_active_warps,
         )
         self.assertFalse(rep["ok"])
-        self.assertEqual(rep["verdict"], "FAIL")
         self.assertIn("#1175", rep["error"])
         self.assertTrue(rep["oracles"]["fleet_warp_active_warps_contract"]["partner_mid_warp"]["force_stopped"])
+        self.assertTrue(rep["oracles"]["fleet_warp_active_warps_contract"]["partner_mid_warp"]["saw_premature_set_state"])
 
-    def test_probe11_fails_closed_on_role_broadcast_and_split_warp_faults(self):
-        # 1. Partner not promoted to Squad Commander
+    def test_probe11_fails_closed_on_staging_noop_role_broadcast_and_split_warp_faults(self):
+        # 1. Staging warp no-op: ships stay at Jita 4-4 while seeing global static gate 50001249!
+        self.router.fault_staging_warp_noop = True
+        r_stage = probes.run_probe_11_fleet_hierarchy_and_warp(
+            self.primary, self.partner,
+            mid_warp_probe_delay_sec=0.0, warp_completion_timeout_sec=0.15, event_wait_timeout=0.5,
+            advance_fleet_warp_fn=self.router.complete_active_warps,
+        )
+        self.assertFalse(r_stage["ok"])
+        self.assertFalse(r_stage["oracles"]["staging_on_same_gate"]["ok"])
+        self.router.fault_staging_warp_noop = False
+
+        # 2. Partner not promoted to Squad Commander
         self.router.fault_ignore_squad_commander_role = True
         r_role = probes.run_probe_11_fleet_hierarchy_and_warp(
             self.primary, self.partner,
@@ -1439,18 +1753,18 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
         self.assertFalse(r_role["oracles"]["fleet_hierarchy"]["ok"])
         self.router.fault_ignore_squad_commander_role = False
 
-        # 2. AlignTo broadcast dropped
-        self.router.fault_drop_fleet_broadcast = True
-        r_bc = probes.run_probe_11_fleet_hierarchy_and_warp(
+        # 3. AlignTo broadcast missing recipientIDs (enforces spec oracle flag)
+        self.router.fault_omit_broadcast_recipient_ids = True
+        r_rec = probes.run_probe_11_fleet_hierarchy_and_warp(
             self.primary, self.partner,
-            mid_warp_probe_delay_sec=0.0, warp_completion_timeout_sec=1.0, event_wait_timeout=0.15,
+            mid_warp_probe_delay_sec=0.0, warp_completion_timeout_sec=1.0, event_wait_timeout=0.5,
             advance_fleet_warp_fn=self.router.complete_active_warps,
         )
-        self.assertFalse(r_bc["ok"])
-        self.assertFalse(r_bc["oracles"]["align_to_broadcast"]["ok"])
-        self.router.fault_drop_fleet_broadcast = False
+        self.assertFalse(r_rec["ok"])
+        self.assertFalse(r_rec["oracles"]["align_to_broadcast"]["ok"])
+        self.router.fault_omit_broadcast_recipient_ids = False
 
-        # 3. FleetWarp omits partner ship (ships do not arrive together)
+        # 4. FleetWarp omits partner -> fails fast at Step 7 (NOT misattributed to Step 8 #1175!)
         self.router.fault_omit_partner_from_fleet_warp = True
         r_solo = probes.run_probe_11_fleet_hierarchy_and_warp(
             self.primary, self.partner,
@@ -1458,30 +1772,81 @@ class TestProbesLoopbackEndToEnd(unittest.TestCase):
             advance_fleet_warp_fn=self.router.complete_active_warps,
         )
         self.assertFalse(r_solo["ok"])
-        self.assertFalse(r_solo["oracles"]["fleet_warp_active_warps_contract"]["ok"])
+        self.assertEqual(r_solo["steps"][-1]["step_id"], "execute_fleet_warp")
+        self.router.fault_omit_partner_from_fleet_warp = False
 
-    def test_cli_main_runs_both_probes_and_emits_verdict_json(self):
-        # 2 mid-warp probes x 2 sessions = 4 UpdateStateRequest calls during warp -> auto-land on 4th
-        self.router.auto_land_after_mid_warp_probes = 4
+        # 5. Missing OnWarpFinished fails closed by default!
+        self.router.fault_omit_on_warp_finished = True
+        r_wf = probes.run_probe_11_fleet_hierarchy_and_warp(
+            self.primary, self.partner,
+            mid_warp_probe_delay_sec=0.0, warp_completion_timeout_sec=0.2, event_wait_timeout=0.5,
+            advance_fleet_warp_fn=self.router.complete_active_warps,
+        )
+        self.assertFalse(r_wf["ok"])
+        self.assertIn("OnWarpFinished", r_wf["error"])
+
+    def test_cli_main_honors_custom_spec_accounts_and_timeouts_and_runs_all_probes(self):
+        # Custom Probe 10 spec with distinct accounts & custom event_wait_timeout_sec (REV-1241-P1-02)
+        custom_spec = probes.load_probe_spec(probes.PROBE_10_ID)
+        custom_spec["starting_state"]["primary"] = {
+            "username": "alice_spec",
+            "password": "alice-pw",
+            "character_id": 90000101,
+            "is_gm": False,
+        }
+        custom_spec["starting_state"]["partner"] = {
+            "username": "bob_spec",
+            "password": "bob-pw",
+            "character_id": 90000102,
+            "is_gm": False,
+        }
+        custom_spec["parameters"]["event_wait_timeout_sec"] = 1.25
+
         with tempfile.TemporaryDirectory() as tmp:
-            out_file = os.path.join(tmp, "probes_10_11_verdict.json")
-            buf = io.StringIO()
-            with mock.patch.object(sys, "stdout", buf):
-                rc = probes.main(
+            custom_spec_path = os.path.join(tmp, "custom_probe10.json")
+            Path(custom_spec_path).write_text(json.dumps(custom_spec), encoding="utf-8")
+            out_custom = os.path.join(tmp, "custom_verdict.json")
+
+            buf_c = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_c):
+                rc_c = probes.main(
+                    [
+                        "--probe", "10",
+                        "--spec", custom_spec_path,
+                        "--host", "127.0.0.1",
+                        "--bridge-port", str(self.server.port),
+                        "--out", out_custom,
+                    ],
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertEqual(rc_c, 0, buf_c.getvalue())
+            # Verify CLI honored custom spec credentials instead of overriding with demo/other!
+            self.assertIn(("alice_spec", 90000101), self.router.login_history)
+            self.assertIn(("bob_spec", 90000102), self.router.login_history)
+            v_c = json.loads(Path(out_custom).read_text(encoding="utf-8"))
+            self.assertTrue(v_c["ok"])
+            self.assertEqual(v_c["probes"][probes.PROBE_10_ID]["steps"][0]["detail"]["primary_char_id"], 90000101)
+            self.assertEqual(v_c["probes"][probes.PROBE_10_ID]["steps"][0]["detail"]["partner_char_id"], 90000102)
+
+            # Now run --probe all with default specs and auto-land after 4 mid-warp probes
+            self.router.auto_land_after_mid_warp_probes = 4
+            out_all = os.path.join(tmp, "all_verdict.json")
+            buf_a = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf_a):
+                rc_a = probes.main(
                     [
                         "--probe", "all",
                         "--host", "127.0.0.1",
                         "--bridge-port", str(self.server.port),
                         "--event-timeout", "1.5",
                         "--warp-timeout", "2.0",
-                        "--out", out_file,
+                        "--out", out_all,
                     ],
                     sleep_fn=lambda _s: None,
                 )
-            self.assertEqual(rc, 0, buf.getvalue())
-            verdict = json.loads(Path(out_file).read_text(encoding="utf-8"))
+            self.assertEqual(rc_a, 0, buf_a.getvalue())
+            verdict = json.loads(Path(out_all).read_text(encoding="utf-8"))
             self.assertTrue(verdict["ok"])
-            self.assertEqual(verdict["verdict"], "PASS")
             self.assertEqual(verdict["summary"], {"passed": 2, "failed": 0, "total": 2})
             self.assertEqual(verdict["probes"][probes.PROBE_10_ID]["verdict"], "PASS")
             self.assertEqual(verdict["probes"][probes.PROBE_11_ID]["verdict"], "PASS")

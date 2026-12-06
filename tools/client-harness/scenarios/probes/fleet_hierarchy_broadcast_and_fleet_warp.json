@@ -41,6 +41,7 @@
     "mid_warp_probe_delay_sec": 0.5,
     "warp_completion_timeout_sec": 90.0,
     "event_wait_timeout_sec": 3.0,
+    "staging_distance_max_m": 250000.0,
     "landing_distance_max_m": 250000.0,
     "fleet_warp_spread_max_m": 250000.0,
     "cleanup_leave_fleet": true
@@ -69,7 +70,7 @@
       "both_chars_in_warped_member_ids": true,
       "mid_warp_update_state_no_force_stop": true,
       "both_ships_arrive_together": true,
-      "require_on_warp_finished_when_emitted": true
+      "require_on_warp_finished": true
     }
   },
   "steps": [

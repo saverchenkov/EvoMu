@@ -41,6 +41,7 @@ import json
 import math
 import os
 from pathlib import Path
+import struct
 import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
@@ -71,7 +72,28 @@ DEFAULT_WARP_DEST_ID = 50013876  # Stargate (Sobaseki) in Jita
 DEFAULT_WARP_DEST_TYPE_ID = 29629
 DEFAULT_ALIGN_BROADCAST_NAME = "AlignTo"
 DEFAULT_LANDING_DISTANCE_MAX_M = 250_000.0
+DEFAULT_STAGING_DISTANCE_MAX_M = 250_000.0
 DEFAULT_FLEET_WARP_SPREAD_MAX_M = 250_000.0
+
+# Exact Destiny wire constants (`crates/eve-destiny/src/wire.rs:12-47`).
+DST_BALL_GOTO = 0
+DST_BALL_FOLLOW = 1
+DST_BALL_STOP = 2
+DST_BALL_WARP = 3
+DST_BALL_ORBIT = 4
+DST_BALL_MISSILE = 5
+DST_BALL_MUSHROOM = 6
+DST_BALL_BOID = 7
+DST_BALL_TROLL = 8
+DST_BALL_MINIBALL = 9
+DST_BALL_FIELD = 10
+DST_BALL_RIGID = 11
+DST_BALL_FORMATION = 12
+
+BALL_FLAG_IS_FREE = 0x01
+BALL_FLAG_IS_GLOBAL = 0x02
+BALL_FLAG_IS_MASSIVE = 0x04
+BALL_FLAG_IS_INTERACTIVE = 0x08
 
 FORBIDDEN_PROBE_ACTIONS = frozenset(
     {
@@ -157,6 +179,18 @@ def _normalize_type_qty_map(raw: Optional[Dict[Any, Any]]) -> Dict[int, int]:
 # ---------------------------------------------------------------------------
 
 
+def normalize_probe_id(probe_ref: Optional[str]) -> Optional[str]:
+    """Normalizes `'10'`/`'11'` or full probe ID string into canonical probe ID."""
+    if probe_ref is None:
+        return None
+    raw = str(probe_ref).strip()
+    if raw in ("10", PROBE_10_ID):
+        return PROBE_10_ID
+    if raw in ("11", PROBE_11_ID):
+        return PROBE_11_ID
+    raise ProbeSpecValidationError("Unknown expected_probe_id: %r" % (probe_ref,))
+
+
 def resolve_probe_spec_path(path_or_id: Union[str, os.PathLike]) -> Path:
     raw = str(path_or_id).strip()
     if raw in ("10", PROBE_10_ID):
@@ -172,7 +206,10 @@ def resolve_probe_spec_path(path_or_id: Union[str, os.PathLike]) -> Path:
     raise ProbeSpecValidationError("Probe spec not found: %r" % (path_or_id,))
 
 
-def validate_probe_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
+def validate_probe_spec(
+    spec: Dict[str, Any],
+    expected_probe_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Validates a Probe 10 or Probe 11 declarative JSON contract fail-closed."""
     if not isinstance(spec, dict):
         raise ProbeSpecValidationError("Probe spec must be a JSON object")
@@ -181,6 +218,11 @@ def validate_probe_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
     probe_id = str(spec.get("id") or "").strip()
     if probe_id not in (PROBE_10_ID, PROBE_11_ID):
         raise ProbeSpecValidationError("Unsupported probe id: %r" % (probe_id,))
+    exp_id = normalize_probe_id(expected_probe_id)
+    if exp_id is not None and probe_id != exp_id:
+        raise ProbeSpecValidationError(
+            "Probe spec id %r does not match expected probe %r" % (probe_id, exp_id)
+        )
     probe_num = spec.get("probe_number")
     expected_num = 10 if probe_id == PROBE_10_ID else 11
     if probe_num != expected_num or isinstance(probe_num, bool):
@@ -277,6 +319,7 @@ def validate_probe_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
                 raise ProbeSpecValidationError("mid_warp_update_probes must be >= 1")
             _coerce_non_negative_float(params.get("mid_warp_probe_delay_sec", 0.5), "mid_warp_probe_delay_sec")
             _coerce_non_negative_float(params.get("warp_completion_timeout_sec", 90.0), "warp_completion_timeout_sec")
+            _coerce_non_negative_float(params.get("staging_distance_max_m", DEFAULT_STAGING_DISTANCE_MAX_M), "staging_distance_max_m")
             _coerce_non_negative_float(params.get("landing_distance_max_m", DEFAULT_LANDING_DISTANCE_MAX_M), "landing_distance_max_m")
             _coerce_non_negative_float(params.get("fleet_warp_spread_max_m", DEFAULT_FLEET_WARP_SPREAD_MAX_M), "fleet_warp_spread_max_m")
             for req_oracle in (
@@ -287,6 +330,12 @@ def validate_probe_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
             ):
                 if not isinstance(oracles.get(req_oracle), dict):
                     raise ProbeSpecValidationError("Probe 11 missing oracle block %r" % (req_oracle,))
+            hier_role = oracles["fleet_hierarchy"].get("partner_role_equals")
+            if hier_role is not None and pd._coerce_int(hier_role, "oracles.fleet_hierarchy.partner_role_equals") != role_i:
+                raise ProbeSpecValidationError(
+                    "oracles.fleet_hierarchy.partner_role_equals (%r) != parameters.partner_target_role (%r)"
+                    % (hier_role, role_i)
+                )
     except (TypeError, ValueError) as exc:
         if isinstance(exc, ProbeSpecValidationError):
             raise
@@ -320,13 +369,16 @@ def validate_probe_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
     return dict(spec)
 
 
-def load_probe_spec(path_or_id: Union[str, os.PathLike]) -> Dict[str, Any]:
+def load_probe_spec(
+    path_or_id: Union[str, os.PathLike],
+    expected_probe_id: Optional[str] = None,
+) -> Dict[str, Any]:
     path = resolve_probe_spec_path(path_or_id)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise ProbeSpecValidationError("Failed to load probe spec %s: %s" % (path, exc)) from exc
-    return validate_probe_spec(raw)
+    return validate_probe_spec(raw, expected_probe_id=expected_probe_id)
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +434,7 @@ def verify_trade_completion_conservation(
     *,
     primary_offer_isk: float = 0.0,
     partner_offer_isk: float = 0.0,
+    stated_fees_isk: float = 0.0,
     expected_a_to_b_by_type: Optional[Dict[Any, Any]] = None,
     expected_b_to_a_by_type: Optional[Dict[Any, Any]] = None,
     tolerance_isk: float = 0.01,
@@ -412,6 +465,7 @@ def verify_trade_completion_conservation(
     try:
         p_offer = _coerce_non_negative_float(primary_offer_isk, "primary_offer_isk")
         b_offer = _coerce_non_negative_float(partner_offer_isk, "partner_offer_isk")
+        fees_val = _coerce_non_negative_float(stated_fees_isk, "stated_fees_isk")
         tol = _coerce_non_negative_float(tolerance_isk, "tolerance_isk")
         exp_a_isk_delta = (pd.isk_to_cents(b_offer) - pd.isk_to_cents(p_offer)) / 100.0
         exp_b_isk_delta = -exp_a_isk_delta
@@ -421,7 +475,7 @@ def verify_trade_completion_conservation(
             party_a_after,
             party_b_before,
             party_b_after,
-            stated_fees_isk=0.0,
+            stated_fees_isk=fees_val,
             tolerance_isk=tol,
             expected_a_isk_delta=exp_a_isk_delta,
             expected_b_isk_delta=exp_b_isk_delta,
@@ -551,7 +605,7 @@ def verify_trade_completion_conservation(
 
         # 5) Optional #1188 & OnTradeComplete notification checks
         if require_initiate_bound_id:
-            if partner_initiate_bound_id is None or isinstance(partner_initiate_bound_id, bool) or int(partner_initiate_bound_id) < 0:
+            if partner_initiate_bound_id is None or isinstance(partner_initiate_bound_id, bool) or int(partner_initiate_bound_id) <= 0:
                 errors.append(
                     "Missing #1188 OnTradeInitiate bound session on partner (got %r)"
                     % (partner_initiate_bound_id,)
@@ -863,6 +917,64 @@ def verify_fleet_hierarchy(
                     "%s fleet state shows partner squadID=%r != expected %d"
                     % (label, b_sid, sid_exp)
                 )
+        # Cross-check wings/squads collections when present in GetInitState().
+        # Real `eve-server` returns `wings` as `Dict[wingID -> KeyVal(..., squads: Dict[squadID -> KeyVal])]`
+        # and `squads` as `PyRep::Rowset` (hydrated by `evomu_bridge.py` as `LocalRowset(list)` of KeyVals).
+        reply_obj = state.get("server_reply")
+        wings_obj = pd.get_field(reply_obj, "wings", None)
+        if isinstance(wings_obj, dict) and wings_obj:
+            wing_entry = wings_obj.get(wid_exp)
+            if wing_entry is None:
+                wing_entry = wings_obj.get(str(wid_exp))
+            if wing_entry is None:
+                errors.append("%s GetInitState wings missing expected wingID=%d" % (label, wid_exp))
+            else:
+                nested_squads = pd.get_field(wing_entry, "squads", None)
+                if isinstance(nested_squads, dict) and nested_squads:
+                    nsq = nested_squads.get(sid_exp)
+                    if nsq is None:
+                        nsq = nested_squads.get(str(sid_exp))
+                    if nsq is None:
+                        errors.append(
+                            "%s GetInitState wing %d nested squads missing expected squadID=%d"
+                            % (label, wid_exp, sid_exp)
+                        )
+                    else:
+                        nsq_wid = pd.extract_int_id(nsq, ("wingID",), default=0)
+                        if nsq_wid > 0 and nsq_wid != wid_exp:
+                            errors.append(
+                                "%s GetInitState wing %d nested squad %d parent wingID=%d != expected %d"
+                                % (label, wid_exp, sid_exp, nsq_wid, wid_exp)
+                            )
+        squads_obj = pd.get_field(reply_obj, "squads", None)
+        if isinstance(squads_obj, dict) and squads_obj:
+            sq_entry = squads_obj.get(sid_exp)
+            if sq_entry is None:
+                sq_entry = squads_obj.get(str(sid_exp))
+            if sq_entry is None:
+                errors.append("%s GetInitState squads missing expected squadID=%d" % (label, sid_exp))
+            elif isinstance(sq_entry, dict):
+                sq_wid = pd.extract_int_id(sq_entry, ("wingID",), default=0)
+                if sq_wid > 0 and sq_wid != wid_exp:
+                    errors.append(
+                        "%s GetInitState squad %d parent wingID=%d != expected %d"
+                        % (label, sid_exp, sq_wid, wid_exp)
+                    )
+        elif isinstance(squads_obj, (list, tuple)) and squads_obj:
+            matched_sq = None
+            for row in squads_obj:
+                if pd.extract_int_id(row, ("squadID",), default=0) == sid_exp:
+                    matched_sq = row
+                    break
+            if matched_sq is None:
+                errors.append("%s GetInitState squads rowset missing expected squadID=%d" % (label, sid_exp))
+            else:
+                sq_wid = pd.extract_int_id(matched_sq, ("wingID",), default=0)
+                if sq_wid > 0 and sq_wid != wid_exp:
+                    errors.append(
+                        "%s GetInitState squad %d parent wingID=%d != expected %d"
+                        % (label, sid_exp, sq_wid, wid_exp)
+                    )
 
     return {
         "ok": not errors,
@@ -908,6 +1020,8 @@ def verify_align_to_broadcast(
     expected_item_id: int,
     expected_type_id: Optional[int] = None,
     expected_name: str = DEFAULT_ALIGN_BROADCAST_NAME,
+    require_reply_recipient: bool = True,
+    require_partner_notification: bool = True,
 ) -> Dict[str, Any]:
     """Verifies `SendBroadcast('AlignTo', ...)` reply and partner's `OnFleetBroadcast` delivery."""
     errors: List[str] = []
@@ -925,11 +1039,16 @@ def verify_align_to_broadcast(
     recipient_ids: List[int] = []
     if isinstance(rec_raw, (list, tuple)):
         recipient_ids = [int(x) for x in rec_raw if pd.is_numeric(x)]
-        if partner_id not in recipient_ids:
+        if require_reply_recipient and partner_id not in recipient_ids:
             errors.append(
                 "SendBroadcast recipientIDs %r did not include partner char_id=%d"
                 % (recipient_ids, partner_id)
             )
+    elif require_reply_recipient:
+        errors.append(
+            "SendBroadcast reply missing required recipientIDs list (got %r)"
+            % (pd.to_json_safe(send_reply),)
+        )
 
     broadcasts = extract_fleet_broadcasts(partner_events)
     matched: Optional[Dict[str, Any]] = None
@@ -943,7 +1062,7 @@ def verify_align_to_broadcast(
         ):
             matched = bc
             break
-    if matched is None:
+    if require_partner_notification and matched is None:
         errors.append(
             "Partner did not receive matching OnFleetBroadcast(name=%r, char_id=%d, solar_system_id=%d, item_id=%d); observed=%r"
             % (exp_name, sender_id, sys_id, item_id, broadcasts)
@@ -1056,51 +1175,293 @@ def _extract_set_state_kv(action_args: Any) -> Any:
     return action_args
 
 
-def _extract_ball_state_from_set_state(
-    kv: Any, ship_id: int
-) -> Tuple[Optional[int], Optional[Tuple[float, float, float]]]:
-    """Extracts optional `(mode, position)` for `ship_id` from a `SetState` KeyVal/dict."""
-    mode: Optional[int] = None
-    pos: Optional[Tuple[float, float, float]] = None
+def _coerce_state_bytes(raw_state: Any) -> bytes:
+    """Normalizes real `SetState['state']` wire bytes (or serialized hex dict) to `bytes`."""
+    if isinstance(raw_state, bytes):
+        return raw_state
+    if isinstance(raw_state, bytearray):
+        return bytes(raw_state)
+    if isinstance(raw_state, memoryview):
+        return raw_state.tobytes()
+    if isinstance(raw_state, dict) and isinstance(raw_state.get("__bytes_hex__"), str):
+        try:
+            return bytes.fromhex(raw_state["__bytes_hex__"])
+        except ValueError as exc:
+            raise ValueError("Invalid __bytes_hex__ in SetState state buffer: %s" % exc) from exc
+    raise ValueError("SetState missing binary 'state' bytes buffer (got %s)" % type(raw_state).__name__)
 
-    ball_modes = pd.get_field(kv, "ballModes", None)
-    if isinstance(ball_modes, dict):
-        raw_mode = ball_modes.get(ship_id)
-        if raw_mode is None:
-            raw_mode = ball_modes.get(str(ship_id))
-        if pd.is_numeric(raw_mode):
-            mode = int(raw_mode)
 
-    ball_positions = pd.get_field(kv, "ballPositions", None)
-    if isinstance(ball_positions, dict):
-        raw_pos = ball_positions.get(ship_id)
-        if raw_pos is None:
-            raw_pos = ball_positions.get(str(ship_id))
-        pos = _extract_vec3(raw_pos)
+def _unpack_from_checked(fmt: str, buf: bytes, offset: int) -> Tuple[Tuple[Any, ...], int]:
+    size = struct.calcsize(fmt)
+    if offset + size > len(buf):
+        raise ValueError(
+            "Unexpected EOF decoding Destiny buffer (%s requires %d bytes at offset %d, len=%d)"
+            % (fmt, size, offset, len(buf))
+        )
+    return struct.unpack_from(fmt, buf, offset), offset + size
 
-    balls = pd.get_field(kv, "balls", None)
-    if isinstance(balls, dict):
-        b_meta = balls.get(ship_id)
-        if b_meta is None:
-            b_meta = balls.get(str(ship_id))
-        if isinstance(b_meta, dict):
-            if mode is None and pd.is_numeric(b_meta.get("mode")):
-                mode = int(b_meta["mode"])
-            if pos is None:
-                pos = _extract_vec3(b_meta.get("position") or b_meta.get("pos"))
 
-    slims = pd.get_field(kv, "slims", None) or []
-    for slim in slims:
-        if pd._slim_item_id(slim) == ship_id:
-            if mode is None:
-                smode = pd.get_field(slim, "mode", None)
-                if pd.is_numeric(smode):
-                    mode = int(smode)
-            if pos is None:
-                pos = _extract_vec3(pd.get_field(slim, "position", None) or pd.get_field(slim, "pos", None))
-            break
+def decode_destiny_state_buffer(raw_state: Any) -> Tuple[int, int, Dict[int, Dict[str, Any]]]:
+    """Decodes an EvoMu binary `SetState` / `AddBalls` buffer (`wire_decode.rs:40-255`).
 
-    return mode, pos
+    Returns `(packet_type, stamp, balls_by_id)` where every ball record contains
+    exact decoded `id`, `mode`, `radius`, `position`, `flags`, optional Mass/Data
+    sector fields, `formation_id`, and mode-specific tail fields.
+    """
+    buf = _coerce_state_bytes(raw_state)
+    if len(buf) < 5:
+        raise ValueError("Destiny buffer too short for 5-byte header: %d bytes" % len(buf))
+    (packet_type, stamp), offset = _unpack_from_checked("<BI", buf, 0)
+    balls: Dict[int, Dict[str, Any]] = {}
+
+    while offset < len(buf):
+        (ball_id, mode, radius, px, py, pz, flags), offset = _unpack_from_checked("<qBfdddB", buf, offset)
+        is_rigid = mode == DST_BALL_RIGID
+
+        mass = None
+        cloak = None
+        alliance_id = None
+        corp_id = None
+        harmonic = None
+        if not is_rigid:
+            (mass, cloak, alliance_id, corp_id, harmonic), offset = _unpack_from_checked("<dBqii", buf, offset)
+
+        max_velocity = None
+        velocity = None
+        inertia = None
+        speed_fraction = None
+        if not is_rigid and (flags & BALL_FLAG_IS_FREE) != 0:
+            (max_velocity, vx, vy, vz, inertia, speed_fraction), offset = _unpack_from_checked("<fdddff", buf, offset)
+            velocity = (vx, vy, vz)
+
+        (formation_id,), offset = _unpack_from_checked("<B", buf, offset)
+        direction = None
+        target_id = None
+        follow_range = None
+        owner_id = None
+        effect_stamp = None
+        warp_destination = None
+        warp_speed_milli_au_s = None
+
+        if mode == DST_BALL_GOTO:
+            (dx, dy, dz), offset = _unpack_from_checked("<ddd", buf, offset)
+            raw_len = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if (
+                math.isfinite(dx)
+                and math.isfinite(dy)
+                and math.isfinite(dz)
+                and math.isfinite(px)
+                and math.isfinite(py)
+                and math.isfinite(pz)
+                and (max(abs(dx), abs(dy), abs(dz)) > 2.0 or raw_len > 2.0)
+            ):
+                rx, ry, rz = dx - px, dy - py, dz - pz
+                rlen = math.sqrt(rx * rx + ry * ry + rz * rz)
+                direction = (rx / rlen, ry / rlen, rz / rlen) if rlen > 0.0 else (0.0, 0.0, 0.0)
+            else:
+                direction = (dx, dy, dz)
+        elif mode in (DST_BALL_FOLLOW, DST_BALL_ORBIT):
+            (target_id, follow_range), offset = _unpack_from_checked("<qf", buf, offset)
+        elif mode == DST_BALL_WARP:
+            (wx, wy, wz, effect_stamp, _total_dist, _stop_dist, ws_raw), offset = _unpack_from_checked(
+                "<dddiddq", buf, offset
+            )
+            warp_destination = (wx, wy, wz)
+            warp_speed_milli_au_s = int(ws_raw) & 0xFFFFFFFF
+        elif mode == DST_BALL_MISSILE:
+            (target_id, follow_range, owner_id, effect_stamp, mx, my, mz), offset = _unpack_from_checked(
+                "<qfqiddd", buf, offset
+            )
+            direction = (mx, my, mz)
+        elif mode == DST_BALL_MUSHROOM:
+            (follow_range, _u125, effect_stamp, owner_id), offset = _unpack_from_checked("<fdiq", buf, offset)
+        elif mode == DST_BALL_TROLL:
+            (effect_stamp,), offset = _unpack_from_checked("<i", buf, offset)
+        elif mode == DST_BALL_FORMATION:
+            (target_id, follow_range, effect_stamp), offset = _unpack_from_checked("<qfi", buf, offset)
+        elif mode in (DST_BALL_STOP, DST_BALL_BOID, DST_BALL_MINIBALL, DST_BALL_FIELD, DST_BALL_RIGID):
+            pass
+        else:
+            raise ValueError("Unknown Destiny ball mode byte %d" % mode)
+
+        balls[int(ball_id)] = {
+            "id": int(ball_id),
+            "mode": int(mode),
+            "radius": float(radius),
+            "position": (float(px), float(py), float(pz)),
+            "flags": int(flags),
+            "mass": mass,
+            "cloak": cloak,
+            "alliance_id": alliance_id,
+            "corp_id": corp_id,
+            "harmonic": harmonic,
+            "max_velocity": max_velocity,
+            "velocity": velocity,
+            "inertia": inertia,
+            "speed_fraction": speed_fraction,
+            "formation_id": int(formation_id),
+            "direction": direction,
+            "target_id": target_id,
+            "follow_range": follow_range,
+            "owner_id": owner_id,
+            "effect_stamp": effect_stamp,
+            "warp_destination": warp_destination,
+            "warp_speed_milli_au_s": warp_speed_milli_au_s,
+        }
+
+    return int(packet_type), int(stamp), balls
+
+
+def encode_destiny_state_buffer(
+    balls: Sequence[Dict[str, Any]],
+    *,
+    packet_type: int = 0,
+    stamp: int = 1,
+) -> bytes:
+    """Encodes ball specs into an EvoMu binary `SetState` / `AddBalls` buffer (`wire.rs:64-314`)."""
+    chunks: List[bytes] = [struct.pack("<BI", int(packet_type) & 0xFF, int(stamp) & 0xFFFFFFFF)]
+    for ball in balls:
+        ball_id = pd._coerce_int(ball["id"], "ball.id")
+        mode = pd._coerce_int(ball.get("mode", DST_BALL_STOP), "ball.mode")
+        radius = float(ball.get("radius", 50.0))
+        pos = _extract_vec3(ball.get("position"))
+        if pos is None:
+            raise ValueError("Ball %d missing valid 3D position" % ball_id)
+        is_rigid = mode == DST_BALL_RIGID
+        default_flags = (
+            BALL_FLAG_IS_GLOBAL
+            if mode in (DST_BALL_RIGID, DST_BALL_FIELD)
+            else (BALL_FLAG_IS_FREE | BALL_FLAG_IS_MASSIVE | BALL_FLAG_IS_INTERACTIVE)
+        )
+        flags = int(ball.get("flags", default_flags)) & 0xFF
+        chunks.append(struct.pack("<qBfdddB", ball_id, mode, radius, pos[0], pos[1], pos[2], flags))
+
+        if not is_rigid:
+            chunks.append(
+                struct.pack(
+                    "<dBqii",
+                    float(ball.get("mass", 1_000_000.0)),
+                    int(ball.get("cloak", 0)) & 0xFF,
+                    int(ball.get("alliance_id", -1)),
+                    int(ball.get("corp_id", 0)),
+                    int(ball.get("harmonic", -1)),
+                )
+            )
+        if not is_rigid and (flags & BALL_FLAG_IS_FREE) != 0:
+            vel = _extract_vec3(ball.get("velocity")) or (0.0, 0.0, 0.0)
+            chunks.append(
+                struct.pack(
+                    "<fdddff",
+                    float(ball.get("max_velocity", 300.0)),
+                    vel[0],
+                    vel[1],
+                    vel[2],
+                    float(ball.get("inertia", 1.0)),
+                    float(ball.get("speed_fraction", 0.0)),
+                )
+            )
+
+        formation_id = int(ball.get("formation_id", 0xFF)) & 0xFF
+        chunks.append(struct.pack("<B", formation_id))
+
+        if mode == DST_BALL_GOTO:
+            gdir = _extract_vec3(ball.get("direction")) or (1.0, 0.0, 0.0)
+            chunks.append(struct.pack("<ddd", gdir[0], gdir[1], gdir[2]))
+        elif mode in (DST_BALL_FOLLOW, DST_BALL_ORBIT):
+            chunks.append(struct.pack("<qf", int(ball.get("target_id", 0)), float(ball.get("follow_range", 0.0))))
+        elif mode == DST_BALL_WARP:
+            wdest = _extract_vec3(ball.get("warp_destination")) or pos
+            chunks.append(
+                struct.pack(
+                    "<dddiddq",
+                    wdest[0],
+                    wdest[1],
+                    wdest[2],
+                    int(ball.get("effect_stamp", stamp)),
+                    float(ball.get("total_distance", _distance_3d(pos, wdest))),
+                    float(ball.get("stop_distance", 0.0)),
+                    int(ball.get("warp_speed_milli_au_s", 3000)),
+                )
+            )
+        elif mode == DST_BALL_MISSILE:
+            mdir = _extract_vec3(ball.get("direction")) or (0.0, 0.0, 0.0)
+            chunks.append(
+                struct.pack(
+                    "<qfqiddd",
+                    int(ball.get("target_id", 0)),
+                    float(ball.get("follow_range", 0.0)),
+                    int(ball.get("owner_id", 1)),
+                    int(ball.get("effect_stamp", stamp)),
+                    mdir[0],
+                    mdir[1],
+                    mdir[2],
+                )
+            )
+        elif mode == DST_BALL_MUSHROOM:
+            chunks.append(
+                struct.pack(
+                    "<fdiq",
+                    float(ball.get("follow_range", radius)),
+                    float(ball.get("duration_s", 1.0)),
+                    int(ball.get("effect_stamp", stamp)),
+                    int(ball.get("owner_id", 1)),
+                )
+            )
+        elif mode == DST_BALL_TROLL:
+            chunks.append(struct.pack("<i", int(ball.get("effect_stamp", stamp))))
+        elif mode == DST_BALL_FORMATION:
+            chunks.append(
+                struct.pack(
+                    "<qfi",
+                    int(ball.get("target_id", 0)),
+                    float(ball.get("follow_range", 0.0)),
+                    int(ball.get("effect_stamp", stamp)),
+                )
+            )
+        elif mode in (DST_BALL_STOP, DST_BALL_BOID, DST_BALL_MINIBALL, DST_BALL_FIELD, DST_BALL_RIGID):
+            pass
+        else:
+            raise ValueError("Unsupported Destiny ball mode %d" % mode)
+    return b"".join(chunks)
+
+
+def decode_set_state_balls(kv: Any) -> Tuple[Optional[Dict[int, Dict[str, Any]]], Optional[str]]:
+    """Decodes real binary `SetState['state']` bytes strictly (never reading invented dict keys)."""
+    raw_state = pd.get_field(kv, "state", None)
+    try:
+        _ptype, _stamp, balls = decode_destiny_state_buffer(raw_state)
+        return balls, None
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def extract_latest_set_state_balls(
+    events: Sequence[Tuple[str, Tuple[Any, ...]]],
+    ego_ship_id: Optional[int] = None,
+) -> Tuple[Optional[Dict[int, Dict[str, Any]]], Optional[str]]:
+    """Extracts the latest decoded binary `SetState['state']` ball map from `DoDestinyUpdate` events."""
+    latest_balls: Optional[Dict[int, Dict[str, Any]]] = None
+    last_err: Optional[str] = None
+    saw_matching_set_state = False
+    for act in extract_destiny_actions(events):
+        if act["action"] != "SetState":
+            continue
+        kv = _extract_set_state_kv(act["args"])
+        ego = pd.get_field(kv, "ego", None)
+        if ego_ship_id is not None and pd.is_numeric(ego) and int(ego) != ego_ship_id:
+            continue
+        saw_matching_set_state = True
+        balls, err = decode_set_state_balls(kv)
+        if err is not None:
+            last_err = err
+        elif balls is not None:
+            latest_balls = balls
+            last_err = None
+    if latest_balls is not None:
+        return latest_balls, None
+    if saw_matching_set_state and last_err is not None:
+        return None, last_err
+    return None, "No SetState with binary state buffer observed"
 
 
 def inspect_mid_warp_destiny_events(
@@ -1118,8 +1479,9 @@ def inspect_mid_warp_destiny_events(
         `UpdateStateRequest` returns `None` without calling `force_stop_warp` or pushing
         a deep-space `SetState`.
       - When #1175 regresses (`ship_id` omitted from `active_warps`), `UpdateStateRequest`
-        calls `force_stop_warp(ship_id)` and pushes a `SetState` (or `Stop`) without
-        `OnWarpFinished` and without the ship having reached `warp_destination_id`.
+        calls `force_stop_warp(ship_id)` and pushes a `SetState` (with packed binary
+        `state` showing `mode != DST_BALL_WARP` at deep-space coordinates far from
+        `warp_destination_id`, and/or `Stop(ship_id)`) without `OnWarpFinished`.
     """
     sid = _coerce_positive_int(ship_id, "ship_id")
     dest_id = _coerce_positive_int(warp_destination_id, "warp_destination_id")
@@ -1135,7 +1497,6 @@ def inspect_mid_warp_destiny_events(
     for act in actions:
         name = act["action"]
         a_args = act["args"]
-        entry = act["raw_entry"]
 
         if name == "Stop":
             stop_ball = a_args[0] if isinstance(a_args, (list, tuple)) and a_args else a_args
@@ -1153,25 +1514,47 @@ def inspect_mid_warp_destiny_events(
             ego = pd.get_field(kv, "ego", None)
             if pd.is_numeric(ego) and int(ego) != sid:
                 continue
-            dest_on_grid = pd.destiny_update_contains_ball(entry, dest_id)
-            mode, pos = _extract_ball_state_from_set_state(kv, sid)
-            # Mode 3 is EVE DSTBALL_WARP; mode 2 is DSTBALL_STOP.
-            if pos is not None and destination_pos is not None and mode == 2:
-                dist_m = _distance_3d(pos, destination_pos)
+            balls, decode_err = decode_set_state_balls(kv)
+            if decode_err is not None or balls is None:
+                if sid not in warp_finished_ids:
+                    force_stopped = True
+                    saw_premature_set_state = True
+                    errors.append(
+                        "Mid-warp force-stop detected (#1175): SetState for ship %d had undecodable binary state (%s) without OnWarpFinished"
+                        % (sid, decode_err)
+                    )
+                continue
+            ship_ball = balls.get(sid)
+            if ship_ball is None:
+                force_stopped = True
+                saw_premature_set_state = True
+                errors.append(
+                    "Mid-warp SetState binary state missing ego ship %d" % sid
+                )
+                continue
+            mode = ship_ball["mode"]
+            pos = ship_ball["position"]
+            if mode == DST_BALL_WARP:
+                continue
+
+            dest_ball = balls.get(dest_id)
+            eff_dest_pos = dest_ball["position"] if dest_ball is not None else destination_pos
+            if eff_dest_pos is not None:
+                dist_m = _distance_3d(pos, eff_dest_pos)
                 if dist_m > max_dist:
                     force_stopped = True
                     saw_premature_set_state = True
                     errors.append(
-                        "Mid-warp force-stop detected (#1175): ship %d stopped in deep space %.1f m from destination (max %.1f m)"
-                        % (sid, dist_m, max_dist)
+                        "Mid-warp force-stop detected (#1175): ship %d in non-warp mode=%d at %.1f m from destination %d (max %.1f m)"
+                        % (sid, mode, dist_m, dest_id, max_dist)
                     )
                     continue
-            if sid not in warp_finished_ids and not dest_on_grid and mode != 3:
+            if sid not in warp_finished_ids:
                 force_stopped = True
                 saw_premature_set_state = True
                 errors.append(
-                    "Mid-warp force-stop detected (#1175): UpdateStateRequest pushed premature SetState for ship %d without OnWarpFinished or destination %d on grid (mode=%r)"
-                    % (sid, dest_id, mode)
+                    "Mid-warp force-stop detected (#1175): UpdateStateRequest pushed non-warp SetState (mode=%d) for ship %d without OnWarpFinished"
+                    % (mode, sid)
                 )
 
     return {
@@ -1212,19 +1595,167 @@ def _extract_landing_positions_from_reply(
     return dest_pos, landings
 
 
-def _extract_latest_ship_position(
-    events: Sequence[Tuple[str, Tuple[Any, ...]]],
-    ship_id: int,
-) -> Optional[Tuple[float, float, float]]:
-    latest: Optional[Tuple[float, float, float]] = None
-    for act in extract_destiny_actions(events):
-        if act["action"] != "SetState":
-            continue
-        kv = _extract_set_state_kv(act["args"])
-        _, pos = _extract_ball_state_from_set_state(kv, ship_id)
-        if pos is not None:
-            latest = pos
-    return latest
+def verify_staging_on_gate(
+    primary_events: Sequence[Tuple[str, Tuple[Any, ...]]],
+    partner_events: Sequence[Tuple[str, Tuple[Any, ...]]],
+    *,
+    primary_ship_id: int,
+    partner_ship_id: int,
+    staging_gate_id: int,
+    staging_distance_max_m: float = DEFAULT_STAGING_DISTANCE_MAX_M,
+    fleet_warp_spread_max_m: float = DEFAULT_FLEET_WARP_SPREAD_MAX_M,
+    require_mutual_visibility: bool = True,
+) -> Dict[str, Any]:
+    """Verifies BOTH ships actually warped onto `staging_gate_id` via decoded binary `SetState['state']`."""
+    p_sid = _coerce_positive_int(primary_ship_id, "primary_ship_id")
+    b_sid = _coerce_positive_int(partner_ship_id, "partner_ship_id")
+    gate_id = _coerce_positive_int(staging_gate_id, "staging_gate_id")
+    max_stage = _coerce_non_negative_float(staging_distance_max_m, "staging_distance_max_m")
+    max_spread = _coerce_non_negative_float(fleet_warp_spread_max_m, "fleet_warp_spread_max_m")
+
+    errors: List[str] = []
+    p_balls, p_err = extract_latest_set_state_balls(primary_events, ego_ship_id=p_sid)
+    b_balls, b_err = extract_latest_set_state_balls(partner_events, ego_ship_id=b_sid)
+    if p_balls is None:
+        errors.append("Primary staging SetState binary decode failed: %s" % p_err)
+    if b_balls is None:
+        errors.append("Partner staging SetState binary decode failed: %s" % b_err)
+
+    distances_m: Dict[str, float] = {}
+    p_pos = None
+    b_pos = None
+    gate_pos = None
+    p_saw_partner = False
+    b_saw_primary = False
+    p_mode = None
+    b_mode = None
+
+    if p_balls is not None:
+        p_ball = p_balls.get(p_sid)
+        p_gate = p_balls.get(gate_id)
+        p_saw_partner = b_sid in p_balls
+        if p_ball is None:
+            errors.append("Primary staging SetState missing own ship %d" % p_sid)
+        else:
+            p_pos = p_ball["position"]
+            p_mode = p_ball["mode"]
+            if p_mode == DST_BALL_WARP:
+                errors.append("Primary ship %d still in DST_BALL_WARP at staging gate %d" % (p_sid, gate_id))
+        if p_gate is None:
+            errors.append("Primary staging SetState missing staging gate %d" % gate_id)
+        else:
+            gate_pos = p_gate["position"]
+        if require_mutual_visibility and not p_saw_partner:
+            errors.append("Primary staging SetState missing partner ship %d in same bubble" % b_sid)
+
+    if b_balls is not None:
+        b_ball = b_balls.get(b_sid)
+        b_gate = b_balls.get(gate_id)
+        b_saw_primary = p_sid in b_balls
+        if b_ball is None:
+            errors.append("Partner staging SetState missing own ship %d" % b_sid)
+        else:
+            b_pos = b_ball["position"]
+            b_mode = b_ball["mode"]
+            if b_mode == DST_BALL_WARP:
+                errors.append("Partner ship %d still in DST_BALL_WARP at staging gate %d" % (b_sid, gate_id))
+        if b_gate is None:
+            errors.append("Partner staging SetState missing staging gate %d" % gate_id)
+        elif gate_pos is None:
+            gate_pos = b_gate["position"]
+        if require_mutual_visibility and not b_saw_primary:
+            errors.append("Partner staging SetState missing primary ship %d in same bubble" % p_sid)
+
+    if gate_pos is not None and p_pos is not None:
+        d_p = _distance_3d(p_pos, gate_pos)
+        distances_m["primary_to_staging_gate_m"] = round(d_p, 2)
+        if d_p > max_stage:
+            errors.append(
+                "Primary ship %d is %.1f m from staging gate %d (max %.1f m — did not reach gate)"
+                % (p_sid, d_p, gate_id, max_stage)
+            )
+    if gate_pos is not None and b_pos is not None:
+        d_b = _distance_3d(b_pos, gate_pos)
+        distances_m["partner_to_staging_gate_m"] = round(d_b, 2)
+        if d_b > max_stage:
+            errors.append(
+                "Partner ship %d is %.1f m from staging gate %d (max %.1f m — did not reach gate)"
+                % (b_sid, d_b, gate_id, max_stage)
+            )
+    if p_pos is not None and b_pos is not None:
+        spread = _distance_3d(p_pos, b_pos)
+        distances_m["staging_inter_ship_spread_m"] = round(spread, 2)
+        if spread > max_spread:
+            errors.append(
+                "Staging inter-ship spread %.1f m exceeds max %.1f m" % (spread, max_spread)
+            )
+
+    return {
+        "ok": not errors,
+        "staging_gate_id": gate_id,
+        "primary_mode": p_mode,
+        "partner_mode": b_mode,
+        "primary_saw_partner": p_saw_partner,
+        "partner_saw_primary": b_saw_primary,
+        "distances_m": distances_m,
+        "errors": errors,
+    }
+
+
+def validate_fleet_warp_reply(
+    fleet_warp_reply: Any,
+    *,
+    fleet_id: int,
+    primary_char_id: int,
+    partner_char_id: int,
+    expected_status: str = "FleetWarpInitiated",
+    require_both_chars_warped: bool = True,
+) -> Dict[str, Any]:
+    """Validates `fleetMgr.FleetWarp` reply immediately at Step 7 and in the Step 9 oracle."""
+    errors: List[str] = []
+    fid = _coerce_positive_int(fleet_id, "fleet_id")
+    p_cid = _coerce_positive_int(primary_char_id, "primary_char_id")
+    b_cid = _coerce_positive_int(partner_char_id, "partner_char_id")
+    exp_status = str(expected_status or "FleetWarpInitiated")
+
+    status = pd.get_field(fleet_warp_reply, "status", None)
+    fleet_warp_initiated = str(status or "") == exp_status
+    if not fleet_warp_initiated:
+        errors.append("FleetWarp reply status=%r != %r" % (status, exp_status))
+
+    rep_fid = pd.extract_int_id(fleet_warp_reply, ("fleetID",), default=0)
+    if rep_fid > 0 and rep_fid != fid:
+        errors.append("FleetWarp reply fleetID=%d != expected %d" % (rep_fid, fid))
+
+    raw_warped = pd.get_field(fleet_warp_reply, "warpedMemberIDs", None)
+    warped_ids: List[int] = []
+    if isinstance(raw_warped, (list, tuple)):
+        warped_ids = [int(x) for x in raw_warped if pd.is_numeric(x)]
+        if require_both_chars_warped:
+            if p_cid not in warped_ids:
+                errors.append("FleetWarp warpedMemberIDs %r missing primary char_id=%d" % (warped_ids, p_cid))
+            if b_cid not in warped_ids:
+                errors.append("FleetWarp warpedMemberIDs %r missing partner char_id=%d" % (warped_ids, b_cid))
+    elif require_both_chars_warped:
+        errors.append("FleetWarp reply missing warpedMemberIDs list: %r" % (pd.to_json_safe(fleet_warp_reply),))
+
+    warp_count = pd.get_field(fleet_warp_reply, "warpCount", None)
+    if require_both_chars_warped and warp_count is not None and (not pd.is_numeric(warp_count) or int(warp_count) < 2):
+        errors.append("FleetWarp warpCount=%r < 2" % (warp_count,))
+
+    raw_skipped = pd.get_field(fleet_warp_reply, "skippedOptOutMemberIDs", None)
+    if isinstance(raw_skipped, (list, tuple)):
+        skipped_ids = [int(x) for x in raw_skipped if pd.is_numeric(x)]
+        for cid_chk in (p_cid, b_cid):
+            if cid_chk in skipped_ids:
+                errors.append("FleetWarp unexpectedly skipped char_id=%d as opt-out" % cid_chk)
+
+    return {
+        "ok": not errors,
+        "fleet_warp_initiated": fleet_warp_initiated,
+        "warped_member_ids": warped_ids,
+        "errors": errors,
+    }
 
 
 def verify_fleet_warp_and_arrival(
@@ -1242,9 +1773,17 @@ def verify_fleet_warp_and_arrival(
     warp_destination_id: int,
     landing_distance_max_m: float = DEFAULT_LANDING_DISTANCE_MAX_M,
     fleet_warp_spread_max_m: float = DEFAULT_FLEET_WARP_SPREAD_MAX_M,
-    require_on_warp_finished: bool = False,
+    expected_status: str = "FleetWarpInitiated",
+    require_both_chars_warped: bool = True,
+    require_mid_warp_no_force_stop: bool = True,
+    require_arrived_together: bool = True,
+    require_on_warp_finished: bool = True,
 ) -> Dict[str, Any]:
-    """Full Probe 11 FleetWarp + #1175 `ctx.active_warps` + co-arrival oracle."""
+    """Full Probe 11 FleetWarp + #1175 `ctx.active_warps` + binary `SetState` co-arrival oracle.
+
+    Decodes actual post-warp `(mode, position)` strictly from `SetState['state']`
+    binary buffers and NEVER falls back silently to pre-warp `planned_landings`.
+    """
     errors: List[str] = []
     fid = _coerce_positive_int(fleet_id, "fleet_id")
     p_cid = _coerce_positive_int(primary_char_id, "primary_char_id")
@@ -1255,59 +1794,41 @@ def verify_fleet_warp_and_arrival(
     max_land = _coerce_non_negative_float(landing_distance_max_m, "landing_distance_max_m")
     max_spread = _coerce_non_negative_float(fleet_warp_spread_max_m, "fleet_warp_spread_max_m")
 
-    status = pd.get_field(fleet_warp_reply, "status", None)
-    fleet_warp_initiated = str(status or "") == "FleetWarpInitiated"
-    if not fleet_warp_initiated:
-        errors.append("FleetWarp reply status=%r != 'FleetWarpInitiated'" % (status,))
+    fw_check = validate_fleet_warp_reply(
+        fleet_warp_reply,
+        fleet_id=fid,
+        primary_char_id=p_cid,
+        partner_char_id=b_cid,
+        expected_status=expected_status,
+        require_both_chars_warped=require_both_chars_warped,
+    )
+    fleet_warp_initiated = fw_check["fleet_warp_initiated"]
+    warped_ids = fw_check["warped_member_ids"]
+    errors.extend(fw_check["errors"])
 
-    rep_fid = pd.extract_int_id(fleet_warp_reply, ("fleetID",), default=0)
-    if rep_fid > 0 and rep_fid != fid:
-        errors.append("FleetWarp reply fleetID=%d != expected %d" % (rep_fid, fid))
-
-    raw_warped = pd.get_field(fleet_warp_reply, "warpedMemberIDs", None)
-    warped_ids: List[int] = []
-    if isinstance(raw_warped, (list, tuple)):
-        warped_ids = [int(x) for x in raw_warped if pd.is_numeric(x)]
-        if p_cid not in warped_ids:
-            errors.append("FleetWarp warpedMemberIDs %r missing primary char_id=%d" % (warped_ids, p_cid))
-        if b_cid not in warped_ids:
-            errors.append("FleetWarp warpedMemberIDs %r missing partner char_id=%d" % (warped_ids, b_cid))
-    else:
-        errors.append("FleetWarp reply missing warpedMemberIDs list: %r" % (pd.to_json_safe(fleet_warp_reply),))
-
-    warp_count = pd.get_field(fleet_warp_reply, "warpCount", None)
-    if warp_count is not None and (not pd.is_numeric(warp_count) or int(warp_count) < 2):
-        errors.append("FleetWarp warpCount=%r < 2" % (warp_count,))
-
-    raw_skipped = pd.get_field(fleet_warp_reply, "skippedOptOutMemberIDs", None)
-    if isinstance(raw_skipped, (list, tuple)):
-        skipped_ids = [int(x) for x in raw_skipped if pd.is_numeric(x)]
-        for cid_chk in (p_cid, b_cid):
-            if cid_chk in skipped_ids:
-                errors.append("FleetWarp unexpectedly skipped char_id=%d as opt-out" % cid_chk)
-
-    dest_pos, planned_landings = _extract_landing_positions_from_reply(fleet_warp_reply)
+    reply_dest_pos, _planned_landings = _extract_landing_positions_from_reply(fleet_warp_reply)
 
     primary_mid = inspect_mid_warp_destiny_events(
         primary_mid_warp_events,
         ship_id=p_sid,
         warp_destination_id=dest_id,
-        destination_pos=dest_pos,
+        destination_pos=reply_dest_pos,
         landing_distance_max_m=max_land,
     )
     partner_mid = inspect_mid_warp_destiny_events(
         partner_mid_warp_events,
         ship_id=b_sid,
         warp_destination_id=dest_id,
-        destination_pos=dest_pos,
+        destination_pos=reply_dest_pos,
         landing_distance_max_m=max_land,
     )
-    if not primary_mid["ok"]:
-        errors.extend("primary: %s" % e for e in primary_mid["errors"])
-    if not partner_mid["ok"]:
-        errors.extend("partner: %s" % e for e in partner_mid["errors"])
+    if require_mid_warp_no_force_stop:
+        if not primary_mid["ok"]:
+            errors.extend("primary: %s" % e for e in primary_mid["errors"])
+        if not partner_mid["ok"]:
+            errors.extend("partner: %s" % e for e in partner_mid["errors"])
 
-    # Post-warp arrival checks
+    # Post-warp arrival checks from REAL binary SetState["state"] buffers
     p_all_post = list(primary_mid_warp_events) + list(primary_arrival_events)
     b_all_post = list(partner_mid_warp_events) + list(partner_arrival_events)
     p_wf = p_sid in extract_on_warp_finished_ship_ids(p_all_post)
@@ -1319,73 +1840,135 @@ def verify_fleet_warp_and_arrival(
         if not b_wf:
             errors.append("Partner ship %d did not receive OnWarpFinished" % b_sid)
 
-    p_saw_dest = destiny_events_contain_ball(primary_arrival_events, dest_id)
-    b_saw_dest = destiny_events_contain_ball(partner_arrival_events, dest_id)
-    p_saw_partner = destiny_events_contain_ball(primary_arrival_events, b_sid)
-    b_saw_primary = destiny_events_contain_ball(partner_arrival_events, p_sid)
-    p_co_located = destiny_events_co_locate_balls(primary_arrival_events, (dest_id, b_sid))
-    b_co_located = destiny_events_co_locate_balls(partner_arrival_events, (dest_id, p_sid))
+    p_balls, p_decode_err = extract_latest_set_state_balls(p_all_post, ego_ship_id=p_sid)
+    b_balls, b_decode_err = extract_latest_set_state_balls(b_all_post, ego_ship_id=b_sid)
+    if p_balls is None:
+        errors.append("Primary post-warp SetState binary decode failed: %s" % p_decode_err)
+    if b_balls is None:
+        errors.append("Partner post-warp SetState binary decode failed: %s" % b_decode_err)
 
-    if not p_saw_dest:
-        errors.append("Primary post-warp DoDestinyUpdate missing destination gate %d" % dest_id)
-    if not b_saw_dest:
-        errors.append("Partner post-warp DoDestinyUpdate missing destination gate %d" % dest_id)
-    if not p_saw_partner:
-        errors.append("Primary post-warp DoDestinyUpdate missing partner ship %d at destination" % b_sid)
-    if not b_saw_primary:
-        errors.append("Partner post-warp DoDestinyUpdate missing primary ship %d at destination" % p_sid)
-    if p_saw_dest and p_saw_partner and not p_co_located:
-        errors.append(
-            "Primary never observed destination %d and partner ship %d in the same DoDestinyUpdate grid snapshot"
-            % (dest_id, b_sid)
-        )
-    if b_saw_dest and b_saw_primary and not b_co_located:
-        errors.append(
-            "Partner never observed destination %d and primary ship %d in the same DoDestinyUpdate grid snapshot"
-            % (dest_id, p_sid)
-        )
+    p_saw_dest = bool(p_balls is not None and dest_id in p_balls)
+    b_saw_dest = bool(b_balls is not None and dest_id in b_balls)
+    p_saw_partner = bool(p_balls is not None and b_sid in p_balls)
+    b_saw_primary = bool(b_balls is not None and p_sid in b_balls)
+    p_co_located = bool(p_balls is not None and p_sid in p_balls and b_sid in p_balls and dest_id in p_balls)
+    b_co_located = bool(b_balls is not None and b_sid in b_balls and p_sid in b_balls and dest_id in b_balls)
 
-    # Coordinate checks (prefer actual post-warp SetState positions; fall back to planned landings only when absent)
-    p_pos = _extract_latest_ship_position(primary_arrival_events, p_sid) or planned_landings.get(p_cid)
-    b_pos = _extract_latest_ship_position(partner_arrival_events, b_sid) or planned_landings.get(b_cid)
+    p_pos: Optional[Tuple[float, float, float]] = None
+    b_pos: Optional[Tuple[float, float, float]] = None
+    p_mode: Optional[int] = None
+    b_mode: Optional[int] = None
+    dest_pos: Optional[Tuple[float, float, float]] = None
+
+    if p_balls is not None:
+        p_ball = p_balls.get(p_sid)
+        if p_ball is None:
+            errors.append("Primary post-warp SetState binary buffer missing own ship %d" % p_sid)
+        else:
+            p_pos = p_ball["position"]
+            p_mode = p_ball["mode"]
+            if p_mode == DST_BALL_WARP:
+                errors.append("Primary ship %d still in DST_BALL_WARP after arrival wait" % p_sid)
+        if dest_id in p_balls:
+            dest_pos = p_balls[dest_id]["position"]
+        else:
+            errors.append("Primary post-warp SetState binary buffer missing destination gate %d" % dest_id)
+        if require_arrived_together and not p_saw_partner:
+            errors.append("Primary post-warp SetState binary buffer missing partner ship %d in same bubble" % b_sid)
+
+    if b_balls is not None:
+        b_ball = b_balls.get(b_sid)
+        if b_ball is None:
+            errors.append("Partner post-warp SetState binary buffer missing own ship %d" % b_sid)
+        else:
+            b_pos = b_ball["position"]
+            b_mode = b_ball["mode"]
+            if b_mode == DST_BALL_WARP:
+                errors.append("Partner ship %d still in DST_BALL_WARP after arrival wait" % b_sid)
+        if dest_id in b_balls:
+            if dest_pos is None:
+                dest_pos = b_balls[dest_id]["position"]
+        else:
+            errors.append("Partner post-warp SetState binary buffer missing destination gate %d" % dest_id)
+        if require_arrived_together and not b_saw_primary:
+            errors.append("Partner post-warp SetState binary buffer missing primary ship %d in same bubble" % p_sid)
+
+    if dest_pos is None:
+        dest_pos = reply_dest_pos
+
     distances_m: Dict[str, float] = {}
+    if dest_pos is None:
+        errors.append("Unable to resolve destination %d coordinates from SetState or FleetWarp reply" % dest_id)
+    if p_pos is None:
+        errors.append("Missing actual post-warp position for primary ship %d from binary SetState" % p_sid)
+    if b_pos is None:
+        errors.append("Missing actual post-warp position for partner ship %d from binary SetState" % b_sid)
+
+    p_within_dest = False
+    b_within_dest = False
+    within_spread = False
     if dest_pos is not None and p_pos is not None:
         d_p = _distance_3d(p_pos, dest_pos)
         distances_m["primary_to_dest_m"] = round(d_p, 2)
-        if d_p > max_land:
+        p_within_dest = d_p <= max_land
+        if not p_within_dest:
             errors.append(
-                "Primary landed %.1f m from destination (max %.1f m)" % (d_p, max_land)
+                "Primary landed %.1f m from destination %d (max %.1f m)" % (d_p, dest_id, max_land)
             )
     if dest_pos is not None and b_pos is not None:
         d_b = _distance_3d(b_pos, dest_pos)
         distances_m["partner_to_dest_m"] = round(d_b, 2)
-        if d_b > max_land:
+        b_within_dest = d_b <= max_land
+        if not b_within_dest:
             errors.append(
-                "Partner landed %.1f m from destination (max %.1f m)" % (d_b, max_land)
+                "Partner landed %.1f m from destination %d (max %.1f m)" % (d_b, dest_id, max_land)
             )
     if p_pos is not None and b_pos is not None:
         spread = _distance_3d(p_pos, b_pos)
         distances_m["inter_ship_spread_m"] = round(spread, 2)
-        if spread > max_spread:
+        within_spread = spread <= max_spread
+        if require_arrived_together and not within_spread:
             errors.append(
                 "Fleet arrival spread %.1f m exceeds max %.1f m (ships did not arrive together)"
                 % (spread, max_spread)
             )
 
-    primary_arrived = bool(p_saw_dest and primary_mid["ok"] and (p_wf or not require_on_warp_finished))
-    partner_arrived = bool(b_saw_dest and partner_mid["ok"] and (b_wf or not require_on_warp_finished))
+    primary_arrived = bool(
+        p_saw_dest
+        and p_within_dest
+        and p_mode is not None
+        and p_mode != DST_BALL_WARP
+        and (primary_mid["ok"] or not require_mid_warp_no_force_stop)
+        and (p_wf or not require_on_warp_finished)
+    )
+    partner_arrived = bool(
+        b_saw_dest
+        and b_within_dest
+        and b_mode is not None
+        and b_mode != DST_BALL_WARP
+        and (partner_mid["ok"] or not require_mid_warp_no_force_stop)
+        and (b_wf or not require_on_warp_finished)
+    )
     arrived_together = bool(
-        primary_arrived and partner_arrived and p_co_located and b_co_located
+        primary_arrived and partner_arrived and p_co_located and b_co_located and within_spread
     )
 
     return {
-        "ok": bool(fleet_warp_initiated and arrived_together and not errors),
+        "ok": bool(
+            fleet_warp_initiated
+            and primary_arrived
+            and partner_arrived
+            and (arrived_together or not require_arrived_together)
+            and not errors
+        ),
         "fleet_warp_initiated": fleet_warp_initiated,
         "warped_member_ids": warped_ids,
         "primary_mid_warp": primary_mid,
         "partner_mid_warp": partner_mid,
         "primary_on_warp_finished": p_wf,
         "partner_on_warp_finished": b_wf,
+        "primary_mode": p_mode,
+        "partner_mode": b_mode,
         "primary_saw_dest": p_saw_dest,
         "partner_saw_dest": b_saw_dest,
         "primary_saw_partner_at_dest": p_saw_partner,
@@ -1497,35 +2080,55 @@ def send_fleet_broadcast(
         return driver._fail("fleet_send_broadcast", cursor, exc)
 
 
-def _poll_destiny_for_required_balls(
+def _poll_destiny_for_gate_arrival(
     driver: pd.PartnerDriver,
     beyonce_bound: Any,
     cursor: int,
-    required_ball_ids: Sequence[int],
+    *,
+    own_ship_id: int,
+    peer_ship_id: int,
+    gate_id: int,
+    max_distance_m: float,
     timeout: float = 3.0,
-) -> Tuple[bool, Set[int], List[Tuple[str, Tuple[Any, ...]]]]:
-    """Polls `UpdateStateRequest()` until all `required_ball_ids` co-locate in a `DoDestinyUpdate` batch."""
-    req_ids = [int(b) for b in required_ball_ids if int(b) > 0]
+    fallback_gate_pos: Optional[Tuple[float, float, float]] = None,
+    require_mutual_visibility: bool = True,
+    require_on_warp_finished: bool = False,
+    prior_events: Optional[Sequence[Tuple[str, Tuple[Any, ...]]]] = None,
+) -> Tuple[bool, List[Tuple[str, Tuple[Any, ...]]], Optional[str]]:
+    """Polls `UpdateStateRequest()` until decoded binary `SetState['state']` proves arrival at `gate_id`."""
     wait_s = _coerce_non_negative_float(timeout, "timeout")
     deadline = time.time() + wait_s
-    seen: Set[int] = set()
+    last_rpc_error: Optional[str] = None
     events: List[Tuple[str, Tuple[Any, ...]]] = []
     while True:
-        poll_cur = driver._mark_cursor()
         try:
             beyonce_bound.UpdateStateRequest()
-        except Exception:
-            pass
+        except Exception as exc:
+            last_rpc_error = "%s: %s" % (type(exc).__name__, exc)
         events = driver._raw_events_since(cursor)
-        poll_events = driver._raw_events_since(poll_cur)
-        for bid in req_ids:
-            if destiny_events_contain_ball(events, bid):
-                seen.add(bid)
-        if destiny_events_co_locate_balls(poll_events, req_ids) or destiny_events_co_locate_balls(events, req_ids):
-            return True, set(req_ids), events
+        balls, _err = extract_latest_set_state_balls(events, ego_ship_id=own_ship_id)
+        if balls is not None and own_ship_id in balls:
+            own_ball = balls[own_ship_id]
+            gate_ball = balls.get(gate_id)
+            g_pos = gate_ball["position"] if gate_ball is not None else fallback_gate_pos
+            peer_ok = (not require_mutual_visibility) or (
+                peer_ship_id in balls and balls[peer_ship_id]["mode"] != DST_BALL_WARP
+            )
+            wf_ok = True
+            if require_on_warp_finished:
+                all_ev = list(prior_events or ()) + list(events)
+                wf_ok = own_ship_id in extract_on_warp_finished_ship_ids(all_ev)
+            if (
+                own_ball["mode"] != DST_BALL_WARP
+                and g_pos is not None
+                and _distance_3d(own_ball["position"], g_pos) <= max_distance_m
+                and peer_ok
+                and wf_ok
+            ):
+                return True, events, last_rpc_error
         rem = deadline - time.time()
         if rem <= 0:
-            return False, seen, events
+            return False, events, last_rpc_error
         driver._sleep(min(max(driver.config.poll_interval, 0.05), max(0.01, rem)))
 
 
@@ -1612,9 +2215,23 @@ def run_probe_10_trade_and_disconnect_rollback(
     non-conservation, item duplication, or stuck escrow.
     """
     started = time.time()
-    loaded_spec = validate_probe_spec(spec) if spec is not None else load_probe_spec(PROBE_10_ID)
+    loaded_spec = (
+        validate_probe_spec(spec, expected_probe_id=PROBE_10_ID)
+        if spec is not None
+        else load_probe_spec(PROBE_10_ID, expected_probe_id=PROBE_10_ID)
+    )
     params = loaded_spec["parameters"]
     start_state = loaded_spec["starting_state"]
+    oracle_cfg = loaded_spec["oracles"]
+    t1_oracle_cfg = oracle_cfg.get("trade1_conservation") or {}
+    t2_oracle_cfg = oracle_cfg.get("trade2_disconnect_rollback") or {}
+
+    t1_stated_fees = _coerce_non_negative_float(t1_oracle_cfg.get("stated_fees_isk", 0.0), "oracles.trade1_conservation.stated_fees_isk")
+    t1_require_init_bound = bool(t1_oracle_cfg.get("require_on_trade_initiate_bound_session", True))
+    t1_require_complete_notifs = bool(t1_oracle_cfg.get("require_on_trade_complete_both_parties", True))
+    t2_require_cancel_notif = bool(t2_oracle_cfg.get("require_on_trade_cancel_for_survivor", True))
+    t2_require_stale_rejected = bool(t2_oracle_cfg.get("require_stale_trade_rejected", True))
+    t2_require_lock_free_oracle = bool(t2_oracle_cfg.get("require_post_rollback_lock_free", True))
 
     st_id = _coerce_positive_int(
         station_id if station_id is not None else start_state["station_id"],
@@ -1659,7 +2276,7 @@ def run_probe_10_trade_and_disconnect_rollback(
     check_lock_free = (
         bool(verify_post_rollback_trade_lock)
         if verify_post_rollback_trade_lock is not None
-        else bool(params.get("verify_post_rollback_trade_lock", True))
+        else bool(params.get("verify_post_rollback_trade_lock", True) or t2_require_lock_free_oracle)
     )
 
     steps: List[Dict[str, Any]] = []
@@ -1791,6 +2408,7 @@ def run_probe_10_trade_and_disconnect_rollback(
     )
 
     # Step 3: Primary offers stack + ISK
+    b_offer_cur = partner._mark_cursor()
     add1 = primary.trade_add_item(
         trade_id=trade1_id,
         item_id=t1_stack["item_id"],
@@ -1803,6 +2421,12 @@ def run_probe_10_trade_and_disconnect_rollback(
             "Primary Trade 1 AddItem failed: %s" % add1.get("error"),
             add1,
         )
+    reset_ev = wait_for_trade_event(partner, "OnTradeOfferReset", trade1_id, b_offer_cur, timeout=ev_timeout)
+    if reset_ev is None:
+        return _fail(
+            "trade1_primary_offer_stack_and_isk",
+            "Partner did not receive OnTradeOfferReset(%d) after primary AddItem" % trade1_id,
+        )
     mon1_p = primary.trade_offer_money(
         trade_id=trade1_id,
         amount_isk=t1_p_isk,
@@ -1814,6 +2438,12 @@ def run_probe_10_trade_and_disconnect_rollback(
             "Primary Trade 1 OfferMoney failed: %s" % mon1_p.get("error"),
             mon1_p,
         )
+    money_ev_p = wait_for_trade_event(partner, "OnTradeMoneyOffer", trade1_id, b_offer_cur, timeout=ev_timeout)
+    if money_ev_p is None:
+        return _fail(
+            "trade1_primary_offer_stack_and_isk",
+            "Partner did not receive OnTradeMoneyOffer(%d) after primary OfferMoney" % trade1_id,
+        )
     _record_step(
         steps,
         "trade1_primary_offer_stack_and_isk",
@@ -1823,10 +2453,13 @@ def run_probe_10_trade_and_disconnect_rollback(
             "type_id": t1_stack["type_id"],
             "qty": t1_stack["trade_qty"],
             "offer_isk": t1_p_isk,
+            "partner_received_on_trade_offer_reset": True,
+            "partner_received_on_trade_money_offer": True,
         },
     )
 
     # Step 4: Partner offers ISK via bound session
+    p_mon_cur = primary._mark_cursor()
     mon1_b = partner.trade_offer_money(
         trade_id=trade1_id,
         amount_isk=t1_b_isk,
@@ -1838,7 +2471,18 @@ def run_probe_10_trade_and_disconnect_rollback(
             "Partner Trade 1 OfferMoney failed: %s" % mon1_b.get("error"),
             mon1_b,
         )
-    _record_step(steps, "trade1_partner_offer_isk", True, {"offer_isk": t1_b_isk})
+    money_ev_b = wait_for_trade_event(primary, "OnTradeMoneyOffer", trade1_id, p_mon_cur, timeout=ev_timeout)
+    if money_ev_b is None:
+        return _fail(
+            "trade1_partner_offer_isk",
+            "Primary did not receive OnTradeMoneyOffer(%d) after partner OfferMoney" % trade1_id,
+        )
+    _record_step(
+        steps,
+        "trade1_partner_offer_isk",
+        True,
+        {"offer_isk": t1_b_isk, "primary_received_on_trade_money_offer": True},
+    )
 
     # Step 5: Both Accept (`MakeOffer`)
     p_comp_cur = primary._mark_cursor()
@@ -1877,7 +2521,7 @@ def run_probe_10_trade_and_disconnect_rollback(
 
     p_comp_ev = wait_for_trade_event(primary, "OnTradeComplete", trade1_id, p_comp_cur, timeout=ev_timeout)
     b_comp_ev = wait_for_trade_event(partner, "OnTradeComplete", trade1_id, b_comp_cur, timeout=ev_timeout)
-    if p_comp_ev is None or b_comp_ev is None:
+    if t1_require_complete_notifs and (p_comp_ev is None or b_comp_ev is None):
         return _fail(
             "trade1_both_accept",
             "Missing OnTradeComplete notification (primary=%r, partner=%r)"
@@ -1890,8 +2534,8 @@ def run_probe_10_trade_and_disconnect_rollback(
         {
             "trade1_id": trade1_id,
             "completed": True,
-            "primary_received_on_trade_complete": True,
-            "partner_received_on_trade_complete": True,
+            "primary_received_on_trade_complete": p_comp_ev is not None,
+            "partner_received_on_trade_complete": b_comp_ev is not None,
         },
     )
 
@@ -1910,13 +2554,14 @@ def run_probe_10_trade_and_disconnect_rollback(
         b_t1,
         primary_offer_isk=t1_p_isk,
         partner_offer_isk=t1_b_isk,
+        stated_fees_isk=t1_stated_fees,
         expected_a_to_b_by_type={t1_stack["type_id"]: t1_stack["trade_qty"]},
         tolerance_isk=tol_isk,
         partner_initiate_bound_id=partner_bound1_id,
-        require_initiate_bound_id=True,
+        require_initiate_bound_id=t1_require_init_bound,
         primary_completed_notif=(p_comp_ev is not None),
         partner_completed_notif=(b_comp_ev is not None),
-        require_complete_notifications=True,
+        require_complete_notifications=t1_require_complete_notifs,
     )
     oracles["trade1_conservation"] = trade1_oracle
     if not trade1_oracle["ok"]:
@@ -2012,7 +2657,7 @@ def run_probe_10_trade_and_disconnect_rollback(
             disc,
         )
     p_cancel_ev = wait_for_trade_event(primary, "OnTradeCancel", trade2_id, p_cancel_cur, timeout=ev_timeout)
-    if p_cancel_ev is None:
+    if t2_require_cancel_notif and p_cancel_ev is None:
         return _fail(
             "trade2_partner_disconnect_mid_trade",
             "Primary did not receive OnTradeCancel(%d) after partner mid-trade disconnect" % trade2_id,
@@ -2024,11 +2669,11 @@ def run_probe_10_trade_and_disconnect_rollback(
         {
             "trade2_id": trade2_id,
             "partner_disconnected": True,
-            "primary_received_on_trade_cancel": True,
+            "primary_received_on_trade_cancel": p_cancel_ev is not None,
         },
     )
 
-    # Step 9: Verify stale handle rejected, reconnect partner, snapshot t2, check zero escrow & lock-free
+    # Step 9: Verify stale handle rejected, reconnect partner, snapshot t2 immediately, check zero escrow & lock-free
     stale_attempt = primary.trade_accept(
         trade_id=trade2_id,
         manifest=True,
@@ -2046,6 +2691,19 @@ def run_probe_10_trade_and_disconnect_rollback(
             reconn,
         )
 
+    # Capture t2 immediately after reconnect (before Trade 3 lock-free probe)
+    try:
+        a_t2 = pd.capture_party_inventory_and_wallet(primary.sm, station_id=st_id)
+        b_t2 = pd.capture_party_inventory_and_wallet(partner.sm, station_id=st_id)
+    except Exception as exc:
+        return _fail("trade2_verify_rollback_and_zero_escrow", "Failed to capture t2 snapshots: %s" % exc)
+    snapshots["t2"] = {"primary": a_t2, "partner": b_t2}
+
+    p_state_post = primary.get_state(station_id=st_id)
+    b_state_post = partner.get_state(station_id=st_id)
+    raw_rows_a = ((p_state_post.get("state") or {}).get("items") or {}).get("hangar_rows") or []
+    raw_rows_b = ((b_state_post.get("state") or {}).get("items") or {}).get("hangar_rows") or []
+
     lock_free_ok = True
     lock_free_detail: Dict[str, Any] = {}
     if check_lock_free:
@@ -2060,28 +2718,40 @@ def run_probe_10_trade_and_disconnect_rollback(
             b_b3, _ = wait_for_trade_initiate_bound_id(
                 partner, primary.char_id, p_init3_cur, timeout=ev_timeout
             )
+            # Re-stage previously staged item to verify per-item unlock (`is_item_locked_excluding_trade`)
+            restage3 = primary.trade_add_item(
+                trade_id=trade3_id,
+                item_id=t2_stack["item_id"],
+                qty=1,
+                bound_id=p_b3,
+            )
             b_c3_cur = partner._mark_cursor()
             abort3 = primary.trade_cancel(trade_id=trade3_id, bound_id=p_b3, station_id=st_id)
             b_c3_ev = wait_for_trade_event(partner, "OnTradeCancel", trade3_id, b_c3_cur, timeout=ev_timeout)
-            lock_free_ok = bool(trade3_id > 0 and b_b3 is not None and abort3.get("ok") and b_c3_ev is not None)
+            lock_free_ok = bool(
+                trade3_id > 0
+                and b_b3 is not None
+                and restage3.get("ok")
+                and abort3.get("ok")
+                and b_c3_ev is not None
+            )
             lock_free_detail = {
                 "trade3_id": trade3_id,
                 "partner_bound_id": b_b3,
+                "restage_item_ok": bool(restage3.get("ok")),
+                "restage_item_error": restage3.get("error"),
                 "abort_ok": bool(abort3.get("ok")),
                 "partner_cancel_received": b_c3_ev is not None,
             }
-
-    try:
-        a_t2 = pd.capture_party_inventory_and_wallet(primary.sm, station_id=st_id)
-        b_t2 = pd.capture_party_inventory_and_wallet(partner.sm, station_id=st_id)
-    except Exception as exc:
-        return _fail("trade2_verify_rollback_and_zero_escrow", "Failed to capture t2 snapshots: %s" % exc)
-    snapshots["t2"] = {"primary": a_t2, "partner": b_t2}
-
-    p_state_post = primary.get_state(station_id=st_id)
-    b_state_post = partner.get_state(station_id=st_id)
-    raw_rows_a = ((p_state_post.get("state") or {}).get("items") or {}).get("hangar_rows") or []
-    raw_rows_b = ((b_state_post.get("state") or {}).get("items") or {}).get("hangar_rows") or []
+            try:
+                a_t2_after_probe = pd.capture_party_inventory_and_wallet(primary.sm, station_id=st_id)
+                b_t2_after_probe = pd.capture_party_inventory_and_wallet(partner.sm, station_id=st_id)
+                if a_t2_after_probe != a_t2 or b_t2_after_probe != b_t2:
+                    lock_free_ok = False
+                    lock_free_detail["post_trade3_drift"] = True
+            except Exception as exc:
+                lock_free_ok = False
+                lock_free_detail["post_trade3_snapshot_error"] = str(exc)
 
     trade2_oracle = verify_trade_disconnect_rollback(
         a_t1,
@@ -2094,11 +2764,11 @@ def run_probe_10_trade_and_disconnect_rollback(
         staged_by="primary",
         tolerance_isk=tol_isk,
         survivor_received_cancel_notif=(p_cancel_ev is not None),
-        require_cancel_notif=True,
+        require_cancel_notif=t2_require_cancel_notif,
         stale_trade_rejected=stale_trade_rejected,
-        require_stale_trade_rejected=True,
+        require_stale_trade_rejected=t2_require_stale_rejected,
         lock_free_verified=lock_free_ok if check_lock_free else None,
-        require_lock_free=check_lock_free,
+        require_lock_free=bool(check_lock_free and t2_require_lock_free_oracle),
         raw_items_after_a=raw_rows_a,
         raw_items_after_b=raw_rows_b,
     )
@@ -2170,9 +2840,10 @@ def run_probe_11_fleet_hierarchy_and_warp(
     mid_warp_probe_delay_sec: Optional[float] = None,
     warp_completion_timeout_sec: Optional[float] = None,
     event_wait_timeout: Optional[float] = None,
+    staging_distance_max_m: Optional[float] = None,
     landing_distance_max_m: Optional[float] = None,
     fleet_warp_spread_max_m: Optional[float] = None,
-    require_on_warp_finished: bool = False,
+    require_on_warp_finished: Optional[bool] = None,
     cleanup_leave_fleet: Optional[bool] = None,
     session_change_retry_sec: float = 0.0,
     advance_staging_warp_fn: Optional[Callable[[], None]] = None,
@@ -2181,15 +2852,43 @@ def run_probe_11_fleet_hierarchy_and_warp(
     """Executes Probe 11 end-to-end across two `PartnerDriver` sessions.
 
     Verifies fleet creation, invite/accept, wing + squad creation, promotion of
-    partner to Squad Commander (role 3), undocking both to the same staging gate,
-    `AlignTo` broadcast delivery, and `FleetWarp` with mid-warp `UpdateStateRequest`
-    probes confirming the `#1175` `ctx.active_warps` contract (zero force-stop
-    mid-tunnel and co-arrival on the destination gate grid).
+    partner to Squad Commander (role 3), undocking both to the same staging gate
+    (verified via real binary `SetState['state']` coordinates), `AlignTo` broadcast
+    delivery, and `FleetWarp` with mid-warp `UpdateStateRequest` probes confirming
+    the `#1175` `ctx.active_warps` contract (zero force-stop mid-tunnel and
+    co-arrival on the destination gate grid).
     """
     started = time.time()
-    loaded_spec = validate_probe_spec(spec) if spec is not None else load_probe_spec(PROBE_11_ID)
+    loaded_spec = (
+        validate_probe_spec(spec, expected_probe_id=PROBE_11_ID)
+        if spec is not None
+        else load_probe_spec(PROBE_11_ID, expected_probe_id=PROBE_11_ID)
+    )
     params = loaded_spec["parameters"]
     start_state = loaded_spec["starting_state"]
+    oracle_cfg = loaded_spec["oracles"]
+    hier_oracle_cfg = oracle_cfg.get("fleet_hierarchy") or {}
+    stage_oracle_cfg = oracle_cfg.get("staging_on_same_gate") or {}
+    bc_oracle_cfg = oracle_cfg.get("align_to_broadcast") or {}
+    fw_oracle_cfg = oracle_cfg.get("fleet_warp_active_warps_contract") or {}
+
+    target_partner_role = _coerce_positive_int(
+        hier_oracle_cfg.get("partner_role_equals", params.get("partner_target_role", FLEET_ROLE_SQUAD_COMMANDER)),
+        "partner_target_role",
+    )
+    require_mutual_staging = bool(stage_oracle_cfg.get("mutual_grid_visibility", True))
+    require_bc_partner_notif = bool(bc_oracle_cfg.get("partner_received_on_fleet_broadcast", True))
+    require_bc_reply_recipient = bool(bc_oracle_cfg.get("reply_includes_partner_recipient", True))
+    expected_fw_status = str(fw_oracle_cfg.get("status_equals", "FleetWarpInitiated"))
+    require_both_warped = bool(fw_oracle_cfg.get("both_chars_in_warped_member_ids", True))
+    require_mid_no_stop = bool(fw_oracle_cfg.get("mid_warp_update_state_no_force_stop", True))
+    require_arrived_together = bool(fw_oracle_cfg.get("both_ships_arrive_together", True))
+    spec_req_wf = fw_oracle_cfg.get("require_on_warp_finished")
+    if spec_req_wf is None:
+        spec_req_wf = fw_oracle_cfg.get("require_on_warp_finished_when_emitted", True)
+    eff_require_on_warp_finished = (
+        bool(require_on_warp_finished) if require_on_warp_finished is not None else bool(spec_req_wf)
+    )
 
     sys_id = _coerce_positive_int(
         solar_system_id if solar_system_id is not None else start_state["solar_system_id"],
@@ -2211,7 +2910,11 @@ def run_probe_11_fleet_hierarchy_and_warp(
     f_motd = str(fleet_motd if fleet_motd is not None else params.get("fleet_motd", ""))
     w_name = str(wing_name if wing_name is not None else params["wing_name"])
     s_name = str(squad_name if squad_name is not None else params["squad_name"])
-    bc_name = str(broadcast_name if broadcast_name is not None else params["broadcast_name"])
+    bc_name = str(
+        broadcast_name
+        if broadcast_name is not None
+        else (bc_oracle_cfg.get("broadcast_name") or params["broadcast_name"])
+    )
     bc_scope = pd._coerce_int(
         broadcast_scope if broadcast_scope is not None else params.get("broadcast_scope", 0),
         "broadcast_scope",
@@ -2235,6 +2938,12 @@ def run_probe_11_fleet_hierarchy_and_warp(
     ev_timeout = _coerce_non_negative_float(
         event_wait_timeout if event_wait_timeout is not None else params.get("event_wait_timeout_sec", 3.0),
         "event_wait_timeout",
+    )
+    max_stage = _coerce_non_negative_float(
+        staging_distance_max_m
+        if staging_distance_max_m is not None
+        else params.get("staging_distance_max_m", DEFAULT_STAGING_DISTANCE_MAX_M),
+        "staging_distance_max_m",
     )
     max_land = _coerce_non_negative_float(
         landing_distance_max_m if landing_distance_max_m is not None else params.get("landing_distance_max_m", DEFAULT_LANDING_DISTANCE_MAX_M),
@@ -2363,30 +3072,67 @@ def run_probe_11_fleet_hierarchy_and_warp(
             {"fleet_id": fleet_id, "partner_joined": True},
         )
 
-        # Step 3: Create Wing + Squad
+        # Step 3: Create Wing + Squad (verify OnFleetWingAdded / OnFleetSquadAdded)
+        ws_cur = partner._mark_cursor()
         wing_res = primary.fleet_create_wing(name=w_name)
         if not wing_res.get("ok"):
             return _fail("create_wing_and_squad", "CreateWing failed: %s" % wing_res.get("error"), wing_res)
         wing_id = pd.extract_int_id(wing_res.get("wing_id"), default=0)
         if wing_id <= 0:
             return _fail("create_wing_and_squad", "CreateWing returned invalid wing_id=%r" % (wing_id,), wing_res)
+        wing_ev = partner._wait_for_notifications(
+            ws_cur,
+            ("OnFleetWingAdded",),
+            timeout=ev_timeout,
+            predicate=lambda _n, args: len(args) >= 1 and pd.is_numeric(args[0]) and int(args[0]) == wing_id,
+        )
+        if wing_ev is None:
+            return _fail(
+                "create_wing_and_squad",
+                "Partner did not receive OnFleetWingAdded(%d)" % wing_id,
+            )
 
+        sq_cur = partner._mark_cursor()
         squad_res = primary.fleet_create_squad(wing_id=wing_id, name=s_name)
         if not squad_res.get("ok"):
             return _fail("create_wing_and_squad", "CreateSquad failed: %s" % squad_res.get("error"), squad_res)
         squad_id = pd.extract_int_id(squad_res.get("squad_id"), default=0)
         if squad_id <= 0:
             return _fail("create_wing_and_squad", "CreateSquad returned invalid squad_id=%r" % (squad_id,), squad_res)
+        squad_ev = partner._wait_for_notifications(
+            sq_cur,
+            ("OnFleetSquadAdded",),
+            timeout=ev_timeout,
+            predicate=lambda _n, args: (
+                len(args) >= 2
+                and pd.is_numeric(args[0])
+                and int(args[0]) == wing_id
+                and pd.is_numeric(args[1])
+                and int(args[1]) == squad_id
+            ),
+        )
+        if squad_ev is None:
+            return _fail(
+                "create_wing_and_squad",
+                "Partner did not receive OnFleetSquadAdded(%d, %d)" % (wing_id, squad_id),
+            )
         _record_step(
             steps,
             "create_wing_and_squad",
             True,
-            {"wing_id": wing_id, "wing_name": w_name, "squad_id": squad_id, "squad_name": s_name},
+            {
+                "wing_id": wing_id,
+                "wing_name": w_name,
+                "squad_id": squad_id,
+                "squad_name": s_name,
+                "partner_received_wing_and_squad_notifs": True,
+            },
         )
 
-        # Step 4: Move partner to Squad Commander (role 3) & verify hierarchy on both sessions
+        # Step 4: Move partner to Squad Commander (role 3) & verify OnFleetMove + hierarchy on both sessions
+        mv_notif_cur = partner._mark_cursor()
         move_res = primary.fleet_move_member(
-            partner.char_id, wing_id, squad_id, role=FLEET_ROLE_SQUAD_COMMANDER
+            partner.char_id, wing_id, squad_id, role=target_partner_role
         )
         if (
             not move_res.get("ok")
@@ -2400,13 +3146,23 @@ def run_probe_11_fleet_hierarchy_and_warp(
                     break
                 primary._sleep(min(1.0, rem))
                 move_res = primary.fleet_move_member(
-                    partner.char_id, wing_id, squad_id, role=FLEET_ROLE_SQUAD_COMMANDER
+                    partner.char_id, wing_id, squad_id, role=target_partner_role
                 )
         if not move_res.get("ok"):
             return _fail(
                 "promote_partner_to_squad_commander",
                 "MoveMember to Squad Commander failed: %s" % move_res.get("error"),
                 move_res,
+            )
+        move_ev = partner._wait_for_notifications(
+            mv_notif_cur,
+            ("OnFleetMove",),
+            timeout=ev_timeout,
+        )
+        if move_ev is None:
+            return _fail(
+                "promote_partner_to_squad_commander",
+                "Partner did not receive OnFleetMove notification after MoveMember",
             )
 
         p_fstate = primary.fleet_get_state()
@@ -2419,7 +3175,7 @@ def run_probe_11_fleet_hierarchy_and_warp(
             partner_char_id=partner.char_id,
             expected_wing_id=wing_id,
             expected_squad_id=squad_id,
-            expected_partner_role=FLEET_ROLE_SQUAD_COMMANDER,
+            expected_partner_role=target_partner_role,
         )
         oracles["fleet_hierarchy"] = hier_oracle
         if not hier_oracle["ok"]:
@@ -2430,7 +3186,7 @@ def run_probe_11_fleet_hierarchy_and_warp(
             )
         _record_step(steps, "promote_partner_to_squad_commander", True, hier_oracle)
 
-        # Step 5: Undock both to same staging gate and confirm mutual grid visibility
+        # Step 5: Undock both to same staging gate and verify actual binary SetState proximity + mutual visibility
         mv_p = primary.move_to_grid(solar_system_id=sys_id, target_item_id=gate_id, warp_range=0.0)
         if not mv_p.get("ok"):
             return _fail("undock_both_to_staging_gate", "Primary move_to_grid failed: %s" % mv_p.get("error"), mv_p)
@@ -2449,11 +3205,27 @@ def run_probe_11_fleet_hierarchy_and_warp(
 
         p_grid_cur = primary._mark_cursor()
         b_grid_cur = partner._mark_cursor()
-        p_stage_ok, p_stage_seen, _ = _poll_destiny_for_required_balls(
-            primary, b_nav_p, p_grid_cur, (gate_id, partner_ship_id), timeout=warp_timeout
+        p_stage_ok, p_stage_events, p_stage_rpc_err = _poll_destiny_for_gate_arrival(
+            primary,
+            b_nav_p,
+            p_grid_cur,
+            own_ship_id=primary_ship_id,
+            peer_ship_id=partner_ship_id,
+            gate_id=gate_id,
+            max_distance_m=max_stage,
+            timeout=warp_timeout,
+            require_mutual_visibility=require_mutual_staging,
         )
-        b_stage_ok, b_stage_seen, _ = _poll_destiny_for_required_balls(
-            partner, b_nav_b, b_grid_cur, (gate_id, primary_ship_id), timeout=warp_timeout
+        b_stage_ok, b_stage_events, b_stage_rpc_err = _poll_destiny_for_gate_arrival(
+            partner,
+            b_nav_b,
+            b_grid_cur,
+            own_ship_id=partner_ship_id,
+            peer_ship_id=primary_ship_id,
+            gate_id=gate_id,
+            max_distance_m=max_stage,
+            timeout=warp_timeout,
+            require_mutual_visibility=require_mutual_staging,
         )
 
         p_space_st = primary.get_state()
@@ -2463,31 +3235,42 @@ def run_probe_11_fleet_hierarchy_and_warp(
         p_cur_sys = pd.extract_int_id((p_space_st.get("state") or {}).get("location"), ("solar_system_id",), default=0)
         b_cur_sys = pd.extract_int_id((b_space_st.get("state") or {}).get("location"), ("solar_system_id",), default=0)
 
-        stage_errors: List[str] = []
-        if p_docked or b_docked:
+        staging_gate_check = verify_staging_on_gate(
+            p_stage_events,
+            b_stage_events,
+            primary_ship_id=primary_ship_id,
+            partner_ship_id=partner_ship_id,
+            staging_gate_id=gate_id,
+            staging_distance_max_m=max_stage,
+            fleet_warp_spread_max_m=max_spread,
+            require_mutual_visibility=require_mutual_staging,
+        )
+
+        stage_errors: List[str] = list(staging_gate_check["errors"])
+        if bool(stage_oracle_cfg.get("both_undocked", True)) and (p_docked or b_docked):
             stage_errors.append("Expected both ships undocked (primary_docked=%r, partner_docked=%r)" % (p_docked, b_docked))
         if p_cur_sys != sys_id or b_cur_sys != sys_id:
             stage_errors.append("Ships not in expected system %d (primary=%d, partner=%d)" % (sys_id, p_cur_sys, b_cur_sys))
-        if not p_stage_ok:
-            stage_errors.append("Primary missing required staging balls %r (saw %r)" % ([gate_id, partner_ship_id], sorted(p_stage_seen)))
-        if not b_stage_ok:
-            stage_errors.append("Partner missing required staging balls %r (saw %r)" % ([gate_id, primary_ship_id], sorted(b_stage_seen)))
+        if not p_stage_ok and p_stage_rpc_err:
+            stage_errors.append("Primary UpdateStateRequest last error: %s" % p_stage_rpc_err)
+        if not b_stage_ok and b_stage_rpc_err:
+            stage_errors.append("Partner UpdateStateRequest last error: %s" % b_stage_rpc_err)
 
-        staging_oracle = {
-            "ok": not stage_errors,
-            "staging_gate_id": gate_id,
-            "primary_docked": p_docked,
-            "partner_docked": b_docked,
-            "primary_saw_balls": sorted(p_stage_seen),
-            "partner_saw_balls": sorted(b_stage_seen),
-            "errors": stage_errors,
-        }
+        staging_oracle = dict(
+            staging_gate_check,
+            ok=not stage_errors,
+            primary_docked=p_docked,
+            partner_docked=b_docked,
+            primary_last_rpc_error=p_stage_rpc_err,
+            partner_last_rpc_error=b_stage_rpc_err,
+            errors=stage_errors,
+        )
         oracles["staging_on_same_gate"] = staging_oracle
         if not staging_oracle["ok"]:
             return _fail("undock_both_to_staging_gate", "; ".join(stage_errors), staging_oracle)
         _record_step(steps, "undock_both_to_staging_gate", True, staging_oracle)
 
-        # Step 6: Send AlignTo Broadcast & verify partner delivery
+        # Step 6: Send AlignTo Broadcast & verify partner delivery + recipientIDs
         bc_cur = partner._mark_cursor()
         bc_res = send_fleet_broadcast(
             primary,
@@ -2498,19 +3281,20 @@ def run_probe_11_fleet_hierarchy_and_warp(
         )
         if not bc_res.get("ok"):
             return _fail("send_align_to_broadcast", "SendBroadcast failed: %s" % bc_res.get("error"), bc_res)
-        partner._wait_for_notifications(
-            bc_cur,
-            ("OnFleetBroadcast",),
-            timeout=ev_timeout,
-            predicate=lambda _n, args: (
-                len(args) >= 5
-                and str(args[0]) == bc_name
-                and pd.is_numeric(args[2])
-                and int(args[2]) == primary.char_id
-                and pd.is_numeric(args[4])
-                and int(args[4]) == dest_id
-            ),
-        )
+        if require_bc_partner_notif:
+            partner._wait_for_notifications(
+                bc_cur,
+                ("OnFleetBroadcast",),
+                timeout=ev_timeout,
+                predicate=lambda _n, args: (
+                    len(args) >= 5
+                    and str(args[0]) == bc_name
+                    and pd.is_numeric(args[2])
+                    and int(args[2]) == primary.char_id
+                    and pd.is_numeric(args[4])
+                    and int(args[4]) == dest_id
+                ),
+            )
         bc_events = partner._raw_events_since(bc_cur)
         bc_oracle = verify_align_to_broadcast(
             bc_res.get("server_reply"),
@@ -2521,6 +3305,8 @@ def run_probe_11_fleet_hierarchy_and_warp(
             expected_item_id=dest_id,
             expected_type_id=dest_type_id,
             expected_name=bc_name,
+            require_reply_recipient=require_bc_reply_recipient,
+            require_partner_notification=require_bc_partner_notif,
         )
         oracles["align_to_broadcast"] = bc_oracle
         if not bc_oracle["ok"]:
@@ -2531,16 +3317,31 @@ def run_probe_11_fleet_hierarchy_and_warp(
             )
         _record_step(steps, "send_align_to_broadcast", True, bc_oracle)
 
-        # Step 7: Execute FleetWarp
+        # Step 7: Execute FleetWarp and validate FleetWarp reply fail-fast
         fw_res = primary.fleet_warp(destination_id=dest_id, min_range=min_rng)
         if not fw_res.get("ok"):
             return _fail("execute_fleet_warp", "fleetMgr.FleetWarp failed: %s" % fw_res.get("error"), fw_res)
         fw_reply = fw_res.get("server_reply")
+        fw_init_check = validate_fleet_warp_reply(
+            fw_reply,
+            fleet_id=fleet_id,
+            primary_char_id=primary.char_id,
+            partner_char_id=partner.char_id,
+            expected_status=expected_fw_status,
+            require_both_chars_warped=require_both_warped,
+        )
+        if not fw_init_check["ok"]:
+            oracles["fleet_warp_active_warps_contract"] = dict(fw_init_check, ok=False)
+            return _fail(
+                "execute_fleet_warp",
+                "; ".join(fw_init_check["errors"]),
+                {"destination_id": dest_id, "server_reply": fw_reply, "check": fw_init_check},
+            )
         _record_step(
             steps,
             "execute_fleet_warp",
             True,
-            {"destination_id": dest_id, "server_reply": fw_reply},
+            {"destination_id": dest_id, "server_reply": fw_reply, "warped_member_ids": fw_init_check["warped_member_ids"]},
         )
 
         # Step 8: Mid-warp UpdateStateRequest probes (#1175 ctx.active_warps contract)
@@ -2574,7 +3375,7 @@ def run_probe_11_fleet_hierarchy_and_warp(
                 destination_pos=dest_pos,
                 landing_distance_max_m=max_land,
             )
-            if not chk_p["ok"] or not chk_b["ok"]:
+            if require_mid_no_stop and (not chk_p["ok"] or not chk_b["ok"]):
                 oracles["fleet_warp_active_warps_contract"] = {
                     "ok": False,
                     "primary_mid_warp": chk_p,
@@ -2600,7 +3401,7 @@ def run_probe_11_fleet_hierarchy_and_warp(
             },
         )
 
-        # Step 9: Wait for warp completion and verify both arrive together at destination
+        # Step 9: Wait for warp completion and verify binary SetState arrival & co-location
         p_arr_cur = primary._mark_cursor()
         b_arr_cur = partner._mark_cursor()
         if advance_fleet_warp_fn is not None:
@@ -2609,19 +3410,51 @@ def run_probe_11_fleet_hierarchy_and_warp(
         deadline = time.time() + warp_timeout
         p_arr_events: List[Tuple[str, Tuple[Any, ...]]] = []
         b_arr_events: List[Tuple[str, Tuple[Any, ...]]] = []
+        p_last_arr_err: Optional[str] = None
+        b_last_arr_err: Optional[str] = None
         while True:
             try:
                 b_nav_p.UpdateStateRequest()
-            except Exception:
-                pass
+            except Exception as exc:
+                p_last_arr_err = "%s: %s" % (type(exc).__name__, exc)
             try:
                 b_nav_b.UpdateStateRequest()
-            except Exception:
-                pass
+            except Exception as exc:
+                b_last_arr_err = "%s: %s" % (type(exc).__name__, exc)
             p_arr_events = primary._raw_events_since(p_arr_cur)
             b_arr_events = partner._raw_events_since(b_arr_cur)
-            p_ready = destiny_events_co_locate_balls(p_arr_events, (dest_id, partner_ship_id))
-            b_ready = destiny_events_co_locate_balls(b_arr_events, (dest_id, primary_ship_id))
+            p_all_now = list(p_mid_events) + list(p_arr_events)
+            b_all_now = list(b_mid_events) + list(b_arr_events)
+            p_balls_now, _ = extract_latest_set_state_balls(p_all_now, ego_ship_id=primary_ship_id)
+            b_balls_now, _ = extract_latest_set_state_balls(b_all_now, ego_ship_id=partner_ship_id)
+            p_ready = False
+            b_ready = False
+            if p_balls_now is not None and primary_ship_id in p_balls_now:
+                pb = p_balls_now[primary_ship_id]
+                dp = p_balls_now[dest_id]["position"] if dest_id in p_balls_now else dest_pos
+                p_wf_now = (not eff_require_on_warp_finished) or (
+                    primary_ship_id in extract_on_warp_finished_ship_ids(p_all_now)
+                )
+                p_ready = bool(
+                    pb["mode"] != DST_BALL_WARP
+                    and dp is not None
+                    and _distance_3d(pb["position"], dp) <= max_land
+                    and (not require_arrived_together or partner_ship_id in p_balls_now)
+                    and p_wf_now
+                )
+            if b_balls_now is not None and partner_ship_id in b_balls_now:
+                bb = b_balls_now[partner_ship_id]
+                dp2 = b_balls_now[dest_id]["position"] if dest_id in b_balls_now else dest_pos
+                b_wf_now = (not eff_require_on_warp_finished) or (
+                    partner_ship_id in extract_on_warp_finished_ship_ids(b_all_now)
+                )
+                b_ready = bool(
+                    bb["mode"] != DST_BALL_WARP
+                    and dp2 is not None
+                    and _distance_3d(bb["position"], dp2) <= max_land
+                    and (not require_arrived_together or primary_ship_id in b_balls_now)
+                    and b_wf_now
+                )
             if p_ready and b_ready:
                 break
             rem = deadline - time.time()
@@ -2643,8 +3476,17 @@ def run_probe_11_fleet_hierarchy_and_warp(
             warp_destination_id=dest_id,
             landing_distance_max_m=max_land,
             fleet_warp_spread_max_m=max_spread,
-            require_on_warp_finished=require_on_warp_finished,
+            expected_status=expected_fw_status,
+            require_both_chars_warped=require_both_warped,
+            require_mid_warp_no_force_stop=require_mid_no_stop,
+            require_arrived_together=require_arrived_together,
+            require_on_warp_finished=eff_require_on_warp_finished,
         )
+        if not warp_oracle["ok"]:
+            if p_last_arr_err:
+                warp_oracle["errors"].append("Primary UpdateStateRequest last error: %s" % p_last_arr_err)
+            if b_last_arr_err:
+                warp_oracle["errors"].append("Partner UpdateStateRequest last error: %s" % b_last_arr_err)
         oracles["fleet_warp_active_warps_contract"] = warp_oracle
         if not warp_oracle["ok"]:
             return _fail(
@@ -2704,20 +3546,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--host", default="127.0.0.1", help="EvoMu bridge host (default: 127.0.0.1).")
     parser.add_argument("--bridge-port", type=int, default=26002, help="EvoMu bridge port (default: 26002).")
-    parser.add_argument("--primary-user", default="demo", help="Primary account username (default: demo).")
-    parser.add_argument("--primary-password", default="demo-secret", help="Primary account password.")
-    parser.add_argument("--primary-char-id", type=int, default=90000001, help="Primary character ID (default: 90000001).")
-    parser.add_argument("--partner-user", default="other", help="Partner account username (default: other).")
-    parser.add_argument("--partner-password", default="other-secret", help="Partner account password.")
-    parser.add_argument("--partner-char-id", type=int, default=90000002, help="Partner character ID (default: 90000002).")
+    parser.add_argument("--primary-user", default=None, help="Override primary account username from spec.")
+    parser.add_argument("--primary-password", default=None, help="Override primary account password from spec.")
+    parser.add_argument("--primary-char-id", type=int, default=None, help="Override primary character ID from spec.")
+    parser.add_argument("--partner-user", default=None, help="Override partner account username from spec.")
+    parser.add_argument("--partner-password", default=None, help="Override partner account password from spec.")
+    parser.add_argument("--partner-char-id", type=int, default=None, help="Override partner character ID from spec.")
     parser.add_argument("--station-id", type=int, default=None, help="Override trade station ID.")
     parser.add_argument("--solar-system-id", type=int, default=None, help="Override solar system ID.")
     parser.add_argument("--staging-gate-id", type=int, default=None, help="Override Probe 11 staging gate ID.")
     parser.add_argument("--warp-destination-id", type=int, default=None, help="Override Probe 11 warp destination ID.")
     parser.add_argument("--spec", default=None, help="Optional explicit JSON probe spec path (for single-probe runs).")
     parser.add_argument("--rpc-timeout", type=float, default=30.0, help="Bridge RPC timeout in seconds.")
-    parser.add_argument("--event-timeout", type=float, default=3.0, help="Notification wait timeout in seconds.")
-    parser.add_argument("--warp-timeout", type=float, default=90.0, help="Warp completion timeout in seconds.")
+    parser.add_argument("--event-timeout", type=float, default=None, help="Override notification wait timeout in seconds from spec.")
+    parser.add_argument("--warp-timeout", type=float, default=None, help="Override warp completion timeout in seconds from spec.")
     parser.add_argument(
         "--session-change-retry-sec",
         type=float,
@@ -2778,7 +3620,7 @@ def main(
         for pid in probe_ids:
             ref: Union[str, Path] = args.spec if args.spec else pid
             try:
-                loaded = load_probe_spec(ref)
+                loaded = load_probe_spec(ref, expected_probe_id=pid)
                 spec_results[pid] = {
                     "ok": True,
                     "probe_number": loaded["probe_number"],
@@ -2802,34 +3644,80 @@ def main(
         print(json.dumps(verdict, indent=2, sort_keys=True))
         return 0 if all_ok else 1
 
-    p_cfg = pd.PartnerConfig(
-        host=args.host,
-        bridge_port=args.bridge_port,
-        username=args.primary_user,
-        password=args.primary_password,
-        character_id=args.primary_char_id,
-        is_gm=False,
-        rpc_timeout=args.rpc_timeout,
-        event_wait_timeout=args.event_timeout,
-    )
-    b_cfg = pd.PartnerConfig(
-        host=args.host,
-        bridge_port=args.bridge_port,
-        username=args.partner_user,
-        password=args.partner_password,
-        character_id=args.partner_char_id,
-        is_gm=False,
-        rpc_timeout=args.rpc_timeout,
-        event_wait_timeout=args.event_timeout,
-    )
+    # Load and strictly validate every selected probe spec before connecting.
+    loaded_specs: Dict[str, Dict[str, Any]] = {}
+    spec_errors: Dict[str, str] = {}
+    for pid in probe_ids:
+        ref_live: Union[str, Path] = args.spec if args.spec else pid
+        try:
+            loaded_specs[pid] = load_probe_spec(ref_live, expected_probe_id=pid)
+        except Exception as exc:
+            spec_errors[pid] = str(exc)
 
-    primary = create_player_driver(p_cfg, bridge_installer=bridge_installer, sleep_fn=sleep_fn)
-    partner = create_player_driver(b_cfg, bridge_installer=bridge_installer, sleep_fn=sleep_fn)
+    if spec_errors:
+        err_probes = {
+            pid: {
+                "ok": False,
+                "verdict": "FAIL",
+                "error": msg,
+            }
+            for pid, msg in spec_errors.items()
+        }
+        verdict = {
+            "schema_version": 1,
+            "issue": 1241,
+            "mode": "live_probes",
+            "timestamp_utc": utc_now_iso(),
+            "ok": False,
+            "verdict": "FAIL",
+            "error": "; ".join("%s: %s" % (k, v) for k, v in sorted(spec_errors.items())),
+            "summary": {
+                "passed": 0,
+                "failed": len(probe_ids),
+                "total": len(probe_ids),
+            },
+            "probes": err_probes,
+        }
+        if args.out:
+            _write_json_report(args.out, verdict)
+        print(json.dumps(verdict, indent=2, sort_keys=True))
+        return 1
 
     probe_reports: Dict[str, Any] = {}
-    try:
-        for pid in probe_ids:
-            loaded_spec = load_probe_spec(args.spec if args.spec else pid)
+    for pid in probe_ids:
+        loaded_spec = loaded_specs[pid]
+        start_st = loaded_spec["starting_state"]
+        spec_params = loaded_spec["parameters"]
+        p_spec = start_st["primary"]
+        b_spec = start_st["partner"]
+        eff_ev_timeout = (
+            args.event_timeout
+            if args.event_timeout is not None
+            else float(spec_params.get("event_wait_timeout_sec", 3.0))
+        )
+        p_cfg = pd.PartnerConfig(
+            host=args.host,
+            bridge_port=args.bridge_port,
+            username=args.primary_user if args.primary_user is not None else str(p_spec["username"]),
+            password=args.primary_password if args.primary_password is not None else str(p_spec["password"]),
+            character_id=args.primary_char_id if args.primary_char_id is not None else int(p_spec["character_id"]),
+            is_gm=False,
+            rpc_timeout=args.rpc_timeout,
+            event_wait_timeout=eff_ev_timeout,
+        )
+        b_cfg = pd.PartnerConfig(
+            host=args.host,
+            bridge_port=args.bridge_port,
+            username=args.partner_user if args.partner_user is not None else str(b_spec["username"]),
+            password=args.partner_password if args.partner_password is not None else str(b_spec["password"]),
+            character_id=args.partner_char_id if args.partner_char_id is not None else int(b_spec["character_id"]),
+            is_gm=False,
+            rpc_timeout=args.rpc_timeout,
+            event_wait_timeout=eff_ev_timeout,
+        )
+        primary = create_player_driver(p_cfg, bridge_installer=bridge_installer, sleep_fn=sleep_fn)
+        partner = create_player_driver(b_cfg, bridge_installer=bridge_installer, sleep_fn=sleep_fn)
+        try:
             if pid == PROBE_10_ID:
                 probe_reports[pid] = run_probe_10_trade_and_disconnect_rollback(
                     primary,
@@ -2850,9 +3738,9 @@ def main(
                     warp_completion_timeout_sec=args.warp_timeout,
                     session_change_retry_sec=args.session_change_retry_sec,
                 )
-    finally:
-        primary.close()
-        partner.close()
+        finally:
+            primary.close()
+            partner.close()
 
     passed_count = sum(1 for r in probe_reports.values() if isinstance(r, dict) and r.get("ok"))
     total_count = len(probe_reports)
