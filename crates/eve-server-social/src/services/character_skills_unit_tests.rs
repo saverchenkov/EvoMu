@@ -890,3 +890,39 @@ async fn get_skills_emits_identical_v24_dict_with_and_without_caller_trace() {
     assert!(shape_outcome.paths_checked > 0);
     assert!(!shape_outcome.had_unexercised_collection_elements);
 }
+
+#[tokio::test]
+async fn test_skill_mgr2_get_skill_changes_for_isis_bound_and_unbound() {
+    let ctx = test_ctx();
+    let mut sess = SessionState::new(88_101);
+    sess.user_id = Some(1);
+    let kw = HashMap::new();
+    ctx.dispatch_rpc(
+        &mut sess,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[PyRep::Integer(90_000_001)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SelectCharacterID");
+
+    let bound_id = ctx
+        .bind_object(&sess, "skillMgr2", 90_000_001)
+        .expect("bind skillMgr2");
+    let res = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "skillMgr2",
+            Some(bound_id),
+            "GetSkillChangesForISIS",
+            &[],
+            &kw,
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("GetSkillChangesForISIS");
+    assert_eq!(res, PyRep::List(Vec::new()));
+}

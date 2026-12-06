@@ -3092,24 +3092,9 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
         .expect("healed tethered ship GetRepairQuotes");
     assert!(extract_ship_damage(&dmg2_rep).abs() < 1e-6);
 
-    // Path 4 (`charUnboundMgr.SelectCharacterID`): reconnects against the live actor ball position.
-    ctx.db.release_online_lock(1, 773_001);
-    let mut rec_sess = eve_machonet::SessionState::new(773_002);
-    rec_sess.user_id = Some(1);
-    rec_sess.role = eve_machonet::service_roles::ROLE_PLAYER;
-    ctx.dispatch_rpc(
-        &mut rec_sess,
-        "charUnboundMgr",
-        None,
-        "SelectCharacterID",
-        &[eve_proto::PyRep::Integer(char_id)],
-        &kw,
-        None,
-    )
-    .await
-    .expect("SelectCharacterID reconnects character in space");
-    assert_eq!(rec_sess.solar_system_id, Some(sys_id));
-    assert_eq!(rec_sess.ship_id, Some(ship_id));
+    // Path 4 (`reconnect_character_in_space_sync`): reconnects against the live actor ball position.
+    let reconnected = crate::sp6_lifecycle::reconnect_character_in_space_sync(&ctx, char_id);
+    assert_eq!(reconnected, Some((sys_id, ship_id, ship_pos)));
     let (_, reconnected_ball) = sys
         .get_ball_snapshot(ship_id)
         .await

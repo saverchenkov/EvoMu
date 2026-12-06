@@ -87,7 +87,7 @@ fn starter_cfg(name: &str, initial_balance_plex: Option<i64>) -> StarterCharacte
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provision_starter_characters_creates_overrides_and_skips_invalid_or_existing() {
-    let ctx = starter_test_context(None);
+    let ctx = starter_test_context(Some(1_800_000_000));
 
     let uid_custom = ctx.db.provision_player_account("pilot_custom", "pass_custom");
     let uid_default = ctx.db.provision_player_account("pilot_default", "pass_default");
@@ -212,7 +212,7 @@ async fn provision_starter_characters_creates_overrides_and_skips_invalid_or_exi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starter_plex_grant_is_one_time_per_account_across_creations_and_deletions() {
-    let ctx = starter_test_context(None);
+    let ctx = starter_test_context(Some(1_800_000_000));
     ctx.feature_flags
         .write()
         .expect("feature_flags lock poisoned")
@@ -283,7 +283,21 @@ async fn starter_plex_grant_is_one_time_per_account_across_creations_and_deletio
     .expect("char id");
     assert_eq!(ctx.db.with_snapshot(|s| s.plex_vault_balance(c2)), 500);
 
-    wire_rpc(
+    let prep_del = wire_rpc(
+        &ctx,
+        &mut session,
+        "charUnboundMgr",
+        None,
+        "PrepareCharacterForDelete",
+        &[PyRep::Integer(c2)],
+        &HashMap::new(),
+    )
+    .await
+    .expect("prepare second starter char delete");
+    assert!(prep_del.as_i64().is_some());
+    ctx.advance_virtual_clock(eve_server_social::services::character_lifecycle::BIOMASS_DELAY_SECS + 10);
+
+    let del_res = wire_rpc(
         &ctx,
         &mut session,
         "charUnboundMgr",
@@ -294,6 +308,7 @@ async fn starter_plex_grant_is_one_time_per_account_across_creations_and_deletio
     )
     .await
     .expect("delete second starter char");
+    assert_eq!(del_res.dict_get("deleted"), Some(&PyRep::Bool(true)));
     let c3 = wire_rpc(
         &ctx,
         &mut session,
@@ -329,7 +344,7 @@ async fn starter_plex_grant_is_one_time_per_account_across_creations_and_deletio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starter_station_transition_resolves_system_when_none_moves_ship_and_skips_validation() {
-    let ctx = starter_test_context(None);
+    let ctx = starter_test_context(Some(1_800_000_000));
 
     let target_station = ctx
         .sde
