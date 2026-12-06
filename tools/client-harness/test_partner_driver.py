@@ -149,8 +149,12 @@ class _FakeWorldRouter(object):
                 for tr in list(self.trades.values()):
                     if not tr["completed"] and not tr["cancelled"] and cid in (tr["char_a"], tr["char_b"]):
                         tr["cancelled"] = True
+                        self._release_bound_objects_for_object("trademgr", tr["trade_id"])
                         other = tr["char_b"] if tr["char_a"] == cid else tr["char_a"]
                         self.emit_to_char(other, "OnTradeCancel", [{"$py": "Integer", "val": tr["trade_id"]}])
+            for key in list(self.bound_objects.keys()):
+                if key[0] == session_id:
+                    self.bound_objects.pop(key, None)
 
     def emit_to_char(self, char_id: int, event_name: str, pyrep_args: list) -> None:
         sess_id = self.char_to_session.get(char_id)
@@ -163,6 +167,11 @@ class _FakeWorldRouter(object):
         bid = self._alloc_id()
         self.bound_objects[(session_id, bid)] = (service, object_id)
         return bid
+
+    def _release_bound_objects_for_object(self, service: str, object_id: int) -> None:
+        for key in list(self.bound_objects.keys()):
+            if self.bound_objects[key] == (service, object_id):
+                self.bound_objects.pop(key, None)
 
     def handle_rpc(self, session_id: int, service: str, method: str, args: list, kwargs: dict, bound_id=None):
         with self.lock:
@@ -537,8 +546,16 @@ class _FakeWorldRouter(object):
             )
             return ("N=1:%d" % bid_a).encode("ascii")
 
-        if bound_id is not None and (session_id, bound_id) in self.bound_objects:
-            _, tid = self.bound_objects[(session_id, bound_id)]
+        if bound_id is not None:
+            entry = self.bound_objects.get((session_id, bound_id))
+            if entry is None:
+                raise ValueError("InvalidBoundObject: Bound object %d does not exist" % bound_id)
+            if entry[0] != "trademgr":
+                raise ValueError(
+                    "BoundObjectOwnershipViolation: Bound object %d is no longer valid in current session context"
+                    % bound_id
+                )
+            _, tid = entry
             action_args = args
         elif args and isinstance(args[0], int) and args[0] in self.trades:
             tid = int(args[0])
@@ -593,6 +610,7 @@ class _FakeWorldRouter(object):
 
         if method == "Abort":
             tr["cancelled"] = True
+            self._release_bound_objects_for_object("trademgr", tid)
             for p in (tr["char_a"], tr["char_b"]):
                 self.emit_to_char(p, "OnTradeCancel", [{"$py": "Integer", "val": tid}])
             return {"tradeContainerID": tid, "cancelled": True, "completed": False}
@@ -629,6 +647,7 @@ class _FakeWorldRouter(object):
                         else:
                             it["ownerID"] = dst
                 tr["completed"] = True
+                self._release_bound_objects_for_object("trademgr", tid)
                 for p in (tr["char_a"], tr["char_b"]):
                     self.emit_to_char(p, "OnTradeComplete", [{"$py": "Integer", "val": tid}, {"$py": "List", "val": []}])
             return {"tradeContainerID": tid, "completed": tr["completed"], "cancelled": False}
@@ -1957,6 +1976,335 @@ class PartnerDriverUnitAndWireTests(unittest.TestCase):
         self.assertEqual(pd.isk_to_cents(Decimal("100000000000000.01")), 10000000000000001)
         self.assertEqual(pd.isk_to_cents(Decimal("12345.675")), 1234568)
         self.assertEqual(pd.isk_to_cents(100000000), 10000000000)
+
+    def test_stale_invalid_bound_object_trade_eviction_and_probe_fallback_guards(self):
+        sm1, _ = self._connect_client1()
+        partner = self._make_partner()
+        self.assertTrue(partner.ensure_ready()["ok"])
+
+        # 1. Initiate Trade A (server creates bid_a), abort it on server, and inject a stale
+        # unresolved entry (trade_id=None) whose bound object was deleted from router.bound_objects.
+        cur_a = partner.sm.mark_cursor()
+        mon_a = sm1.RemoteSvc("trademgr").InitiateTrade(90000002, 60003760)
+        bound_a = evomu_bridge.RemoteServiceShim(
+            sm1.RemoteSvc("trademgr")._bridge, "trademgr", bound_id=pd.extract_bound_id(mon_a)
+        )
+        ev_a = partner.sm.wait_for_event(cur_a, "OnTradeInitiate", timeout=1.0)
+        self.assertIsNotNone(ev_a)
+        bid_a = pd.extract_bound_id(ev_a[1][1])
+        self.assertIsNotNone(bid_a)
+        bound_a.Abort()
+        self.assertIsNotNone(partner.sm.wait_for_event(cur_a, "OnTradeCancel", timeout=1.0))
+
+        # Re-seed dead bid_a with trade_id=None to simulate missed OnTradeCancel / race
+        with partner.sm._lock:
+            partner.sm.pending_trade_sessions[bid_a] = {
+                "from_char_id": 90000001,
+                "bound_id": bid_a,
+                "trade_id": None,
+                "trade_items": [],
+                "ts": 0.0,
+            }
+
+        # Calling with tid_arg <= 0 while dead unresolved bid_a is sole entry must probe List(),
+        # get InvalidBoundObject, evict bid_a, and never fall back to dead bid_a.
+        res_dead_zero = partner.trade_offer_money(trade_id=0, amount_isk=10.0)
+        self.assertFalse(res_dead_zero["ok"])
+        self.assertNotIn(bid_a, partner.sm.pending_trade_sessions)
+
+        # Calling with a new trade_id while dead bid_a is sole entry also evicts bid_a and never misroutes.
+        with partner.sm._lock:
+            partner.sm.pending_trade_sessions[bid_a] = {
+                "from_char_id": 90000001,
+                "bound_id": bid_a,
+                "trade_id": None,
+                "trade_items": [],
+                "ts": 0.0,
+            }
+        cur_b = partner.sm.mark_cursor()
+        mon_b = sm1.RemoteSvc("trademgr").InitiateTrade(90000002, 60003760)
+        bound_b = evomu_bridge.RemoteServiceShim(
+            sm1.RemoteSvc("trademgr")._bridge, "trademgr", bound_id=pd.extract_bound_id(mon_b)
+        )
+        tid_b = pd.extract_int_id(bound_b.List(), ("tradeContainerID",))
+        ev_b = partner.sm.wait_for_event(cur_b, "OnTradeInitiate", timeout=1.0)
+        self.assertIsNotNone(ev_b)
+        bid_b = pd.extract_bound_id(ev_b[1][1])
+
+        # With BOTH stale unresolved bid_a and live unresolved bid_b, tid_arg=0 probes both,
+        # evicts bid_a via InvalidBoundObject, resolves bid_b, and routes cleanly to bid_b!
+        offer_b = partner.trade_offer_money(trade_id=0, amount_isk=25.0)
+        self.assertTrue(offer_b["ok"], offer_b)
+        self.assertEqual(offer_b["trade_id"], tid_b)
+        self.assertNotIn(bid_a, partner.sm.pending_trade_sessions)
+        self.assertIn(bid_b, partner.sm.pending_trade_sessions)
+        bound_b.MakeOffer(True)
+        acc_b = partner.trade_accept(trade_id=tid_b, station_id=60003760, expect_complete=True)
+        self.assertTrue(acc_b["ok"], acc_b)
+        self.assertEqual(partner.sm.pending_trade_sessions, {})
+
+        # 2. Non-stale List() probe failure on sole entry MUST prevent fallback to that failed bound_id
+        with partner.sm._lock:
+            partner.sm.pending_trade_sessions[777777] = {
+                "from_char_id": 90000001,
+                "bound_id": 777777,
+                "trade_id": None,
+                "trade_items": [],
+                "ts": 0.0,
+            }
+        routed_bids = []
+
+        def _fake_bound_proxy(svc, bid):
+            if int(bid) == 777777:
+                return types.SimpleNamespace(
+                    List=lambda: (_ for _ in ()).throw(RuntimeError("transient probe failure")),
+                    OfferMoney=lambda *_a: routed_bids.append(int(bid)),
+                )
+            return pd.PartnerDriver._bound_proxy(partner, svc, bid)
+
+        with mock.patch.object(partner, "_bound_proxy", side_effect=_fake_bound_proxy):
+            fail_probe = partner.trade_offer_money(trade_id=0, amount_isk=15.0)
+            self.assertFalse(fail_probe["ok"])
+            self.assertEqual(routed_bids, [])
+        partner.sm.evict_trade_session(bound_id=777777)
+
+        # 3. Verify all server stale-binding error signatures match
+        for msg in (
+            "EvoMu RPC Error [InvalidBoundObject]: Bound object 42 does not exist",
+            "EvoMu RPC Error [BoundObjectOwnershipViolation]: Bound object 42 is not owned by this session",
+            "Bound object 42 is no longer valid in current session context",
+        ):
+            self.assertTrue(pd.PartnerDriver._is_stale_trade_binding_error(RuntimeError(msg)), msg)
+
+        # 4. Explicitly passed bound_id takes precedence over _trade_proxies[tid_arg]
+        init_res = partner.trade_initiate(90000001, station_id=60003760)
+        self.assertTrue(init_res["ok"], init_res)
+        init_tid = init_res["trade_id"]
+        init_bid = init_res["bound_id"]
+        cached_calls = []
+        explicit_calls = []
+        partner._trade_proxies[init_tid] = types.SimpleNamespace(
+            OfferMoney=lambda amt: (cached_calls.append(amt), {"tradeContainerID": init_tid})[1],
+            MakeOffer=lambda *_a: {"tradeContainerID": init_tid},
+        )
+        orig_bound_proxy = partner._bound_proxy
+        with mock.patch.object(
+            partner,
+            "_bound_proxy",
+            side_effect=lambda svc, bid: (
+                types.SimpleNamespace(
+                    OfferMoney=lambda amt: (explicit_calls.append((bid, amt)), {"tradeContainerID": init_tid})[1]
+                )
+                if int(bid) == init_bid + 100
+                else orig_bound_proxy(svc, bid)
+            ),
+        ):
+            ov_res = partner.trade_offer_money(trade_id=init_tid, amount_isk=5.0, bound_id=init_bid + 100)
+            self.assertTrue(ov_res["ok"], ov_res)
+            self.assertEqual(cached_calls, [])
+            self.assertEqual(explicit_calls, [(init_bid + 100, 5.0)])
+        self.assertTrue(partner.trade_cancel(trade_id=init_tid, bound_id=init_bid)["ok"])
+
+    def test_post_connection_disconnect_and_reset_keep_require_ready_sm_fail_closed(self):
+        rj = _load_run_journeys()
+        tmp = tempfile.mkdtemp(prefix="evomu_1203_postdisc_")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        ipc = rj.IpcCoordinator("127.0.0.1", self.srv.port, os.path.join(tmp, "c2.log"), {})
+        self.addCleanup(ipc.close)
+
+        # Connect first so ipc.partner.sm becomes a real PartnerServiceManager
+        self.assertTrue(ipc._handle_cmd({"cmd": "reconnect"})["ok"])
+        self.assertIsInstance(ipc.partner.sm, pd.PartnerServiceManager)
+        self.assertFalse(ipc.partner._allow_injected_sm)
+
+        # Post-connection disconnect() must NOT enable _allow_injected_sm when _run_c2_cmd runs
+        self.assertTrue(ipc._handle_cmd({"cmd": "disconnect"})["ok"])
+        self.assertIsNone(ipc.partner.bridge)
+        self.assertFalse(ipc.partner.authenticated)
+        self.assertFalse(ipc.partner._allow_injected_sm)
+
+        # Block reconnection and verify both _run_c2_cmd and _require_ready_sm fail closed
+        with mock.patch.object(
+            ipc.partner, "_install_bridge", side_effect=RuntimeError("bridge unavailable after disconnect")
+        ):
+            with self.assertRaises(RuntimeError) as err1:
+                ipc._run_c2_cmd("partner_chat_received", {})
+            self.assertIn("bridge unavailable", str(err1.exception))
+            self.assertFalse(ipc.partner._allow_injected_sm)
+            with self.assertRaises(RuntimeError):
+                ipc.partner._require_ready_sm()
+
+        # Reconnect again, then reset_connections() -> must also fail closed
+        self.assertTrue(ipc._handle_cmd({"cmd": "reconnect"})["ok"])
+        ipc.reset_connections()
+        self.assertIsNone(ipc.partner.bridge)
+        self.assertFalse(ipc.partner.authenticated)
+        self.assertFalse(ipc.partner._allow_injected_sm)
+        with mock.patch.object(
+            ipc.partner, "_install_bridge", side_effect=RuntimeError("bridge unavailable after reset")
+        ):
+            with self.assertRaises(RuntimeError) as err2:
+                ipc._run_c2_cmd("partner_chat_received", {})
+            self.assertIn("bridge unavailable", str(err2.exception))
+            self.assertFalse(ipc.partner._allow_injected_sm)
+
+        # sm2 setter only sets _allow_injected_sm=True for non-PartnerServiceManager test fakes,
+        # and installing a real bridge resets _allow_injected_sm=False even if Login fails.
+        ipc.sm2 = pd.PartnerServiceManager()
+        self.assertFalse(ipc.partner._allow_injected_sm)
+
+        class _FakeInjectedSM(object):
+            events = []
+
+            def RemoteSvc(self, _name):
+                return types.SimpleNamespace(
+                    Login=lambda *_a: (_ for _ in ()).throw(RuntimeError("login denied"))
+                )
+
+        ipc.sm2 = _FakeInjectedSM()
+        self.assertTrue(ipc.partner._allow_injected_sm)
+        with mock.patch.object(
+            ipc.partner,
+            "_install_bridge",
+            side_effect=lambda: (
+                setattr(ipc.partner, "_allow_injected_sm", False),
+                types.SimpleNamespace(connected=True, close=lambda: None),
+            )[1],
+        ):
+            fail_ready = ipc.partner.ensure_ready(propagate_exceptions=False)
+            self.assertFalse(fail_ready["ok"])
+            self.assertFalse(ipc.partner._allow_injected_sm)
+
+    def test_reconnect_and_close_advance_chat_cursor_and_clear_state_safely(self):
+        sm1, _ = self._connect_client1()
+        partner = self._make_partner()
+        self.assertTrue(partner.ensure_ready()["ok"])
+
+        chan = sm1.RemoteSvc("XmppChatMgr").CreatePlayerOwnedChannel("ReconnectRoom", None, "R")
+        sm1.RemoteSvc("XmppChatMgr").AddCharacterToChannel(chan, 90000002, 1)
+
+        # Emit pre-disconnect self-echo in sm.events
+        self.assertTrue(partner.chat_send(chan, "before-disconnect")["ok"])
+        pre_events_len = len(partner.sm.events)
+        self.assertGreater(pre_events_len, 0)
+
+        # Reconnect preserves sm.events via _ensure_sm(), so _chat_incoming_cursor MUST NOT rewind to 0
+        self.assertTrue(partner.reconnect()["ok"])
+        self.assertGreaterEqual(partner._chat_incoming_cursor, pre_events_len)
+        stale_echo_res = partner.test_chat_with_partner(
+            chan, "post-reconnect", expect_incoming=True, wait_timeout=0.05
+        )
+        self.assertFalse(stale_echo_res["ok"])
+        self.assertIn("Expected incoming chat notification", stale_echo_res["error"])
+
+        # Prefix channel names must not collide in _chat_notification_matches_channel
+        self.assertFalse(pd._chat_notification_matches_channel("OnLSC", ("channel:room2", "hi"), "channel:room"))
+        self.assertTrue(pd._chat_notification_matches_channel("OnLSC", ("channel:room@conf", "hi"), "channel:room"))
+
+        # disconnect() must always clear bridge, authenticated, and connection state even if close() raises
+        partner.sm.pending_trade_sessions[999] = {"bound_id": 999, "trade_id": 123}
+        partner.bridge = types.SimpleNamespace(
+            connected=True,
+            close=lambda: (_ for _ in ()).throw(OSError("socket close fault")),
+        )
+        partner.authenticated = True
+        disc_err = partner.disconnect()
+        self.assertFalse(disc_err["ok"])
+        self.assertIn("socket close fault", disc_err["error"])
+        self.assertIsNone(partner.bridge)
+        self.assertFalse(partner.authenticated)
+        self.assertEqual(partner.sm.pending_trade_sessions, {})
+
+        # close() also clears connection-bound trade state and advances _chat_incoming_cursor
+        self.assertTrue(partner.reconnect()["ok"])
+        partner.sm.pending_trade_sessions[998] = {"bound_id": 998, "trade_id": 124}
+        pre_close_len = len(partner.sm.events)
+        partner.close()
+        self.assertIsNone(partner.bridge)
+        self.assertFalse(partner.authenticated)
+        self.assertEqual(partner.sm.pending_trade_sessions, {})
+        self.assertGreaterEqual(partner._chat_incoming_cursor, pre_close_len)
+
+    def test_timeout_nan_inf_bool_ids_and_non_integer_conservation_quantities_fail_closed(self):
+        sm1, _ = self._connect_client1()
+        partner = self._make_partner()
+        self.assertTrue(partner.ensure_ready()["ok"])
+
+        # 1. NaN / inf / -inf / negative / bool timeouts must fail immediately without hanging
+        bad_timeouts = (float("nan"), float("inf"), float("-inf"), -0.5, True, False, "bad")
+        for bad_t in bad_timeouts:
+            with self.assertRaises((TypeError, ValueError)):
+                partner.sm.wait_for_event(0, "OnTradeInitiate", timeout=bad_t)  # type: ignore[arg-type]
+            with self.assertRaises((TypeError, ValueError)):
+                partner._wait_for_notifications(0, ("OnTradeInitiate",), timeout=bad_t)  # type: ignore[arg-type]
+            with self.assertRaises((TypeError, ValueError)):
+                partner._poll_for_ball(None, 0, 100000001, wait_timeout=bad_t)  # type: ignore[arg-type]
+
+        for bad_t in bad_timeouts:
+            self.assertFalse(partner.move_to_grid(wait_timeout=bad_t)["ok"])  # type: ignore[arg-type]
+            self.assertFalse(partner.check_ball_and_dock(100000001, wait_timeout=bad_t)["ok"])  # type: ignore[arg-type]
+            self.assertFalse(partner.chat_send("solarsystemid2:30000142", "hi", wait_timeout=bad_t)["ok"])  # type: ignore[arg-type]
+            self.assertFalse(partner.test_chat_with_partner("solarsystemid2:30000142", "hi", wait_timeout=bad_t)["ok"])  # type: ignore[arg-type]
+            self.assertFalse(partner.fleet_accept_invite(fleet_id=1, wait_timeout=bad_t)["ok"])  # type: ignore[arg-type]
+            self.assertFalse(partner.trade_accept(trade_id=1, wait_timeout=bad_t)["ok"])  # type: ignore[arg-type]
+            self.assertFalse(partner.duel_respond(challenger_id=90000001, accept=False, wait_timeout=bad_t)["ok"])  # type: ignore[arg-type]
+
+        # 2. bool / invalid numeric coercions on get_state, move_to_grid, fleet_*, capture_*, _resolve_station_id, _run_conserved_action
+        self.assertFalse(partner.get_state(station_id=True)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(partner.move_to_grid(solar_system_id=True)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(partner.move_to_grid(target_item_id=True)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(partner.move_to_grid(target_ball_id=True)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(partner.move_to_grid(warp_range=True)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(partner.fleet_accept_invite(fleet_id=True)["ok"])  # type: ignore[arg-type]
+        self.assertFalse(partner.fleet_reject_invite(fleet_id=True)["ok"])  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            pd.capture_party_inventory_and_wallet(partner.sm, station_id=True)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            pd.capture_party_inventory_and_wallet(partner.sm, ship_id=True)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            partner._resolve_station_id(True)  # type: ignore[arg-type]
+        cons_bool_fee = partner._run_conserved_action(
+            "test_fee",
+            0,
+            lambda: None,
+            party_a_before={"isk": 100.0, "items_by_type": {}, "items_by_id": {}},
+            party_a_after={"isk": 100.0, "items_by_type": {}, "items_by_id": {}},
+            fees_isk=True,  # type: ignore[arg-type]
+        )
+        self.assertFalse(cons_bool_fee["ok"])
+
+        # fleet_reject_invite verifies rep_fid == fid when explicit fid > 0
+        with mock.patch.object(
+            partner.sm,
+            "RemoteSvc",
+            return_value=types.SimpleNamespace(
+                RejectInvite=lambda _arg: {"fleetID": 999, "rejected": True}
+            ),
+        ):
+            rej_mismatch = partner.fleet_reject_invite(fleet_id=123)
+            self.assertFalse(rej_mismatch["ok"])
+            self.assertIn("expected=123", rej_mismatch["error"])
+
+        # 3. Non-integer float / Decimal / bool quantities & type keys in verify_two_party_conservation fail closed
+        valid = {"isk": 100.0, "items_by_type": {34: 1}, "items_by_id": {}}
+        bad_maps = (
+            {34: 1.9},
+            {34: 34.7},
+            {34: Decimal("1.9")},
+            {34: True},
+            {34.5: 1},
+            {True: 1},
+        )
+        for bad_map in bad_maps:
+            bad_snap = {"isk": 100.0, "items_by_type": bad_map, "items_by_id": {}}
+            res = pd.verify_two_party_conservation(bad_snap, valid, valid, valid)
+            self.assertFalse(res["ok"], msg="Expected fail for items_by_type=%r" % (bad_map,))
+            self.assertFalse(res["items_conserved"])
+            self.assertTrue(res["errors"])
+            res_esc = pd.verify_two_party_conservation(
+                valid, valid, valid, valid, escrowed_items_by_type=bad_map
+            )
+            self.assertFalse(res_esc["ok"], msg="Expected fail for escrowed=%r" % (bad_map,))
 
 
 if __name__ == "__main__":

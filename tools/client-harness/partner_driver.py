@@ -267,7 +267,7 @@ def isk_to_cents(amount: Any) -> int:
 
 
 def _coerce_int(val: Any, field_name: str = "value") -> int:
-    """Converts non-bool integer/string/integral-float to `int`, failing closed on None/bool/non-numeric."""
+    """Converts non-bool integer/string/integral-float/Decimal to `int`, failing closed on None/bool/non-numeric."""
     if val is None:
         raise TypeError("Missing/None integer for %s" % field_name)
     if isinstance(val, bool):
@@ -278,12 +278,16 @@ def _coerce_int(val: Any, field_name: str = "value") -> int:
         if not math.isfinite(val) or not val.is_integer():
             raise ValueError("Non-integer float for %s: %r" % (field_name, val))
         return int(val)
+    if isinstance(val, Decimal):
+        if not val.is_finite() or val != val.to_integral_value():
+            raise ValueError("Non-integer Decimal for %s: %r" % (field_name, val))
+        return int(val)
     if isinstance(val, str):
         return int(val.strip())
     raise TypeError("Invalid integer for %s: %r" % (field_name, val))
 
 
-def _coerce_float(val: Any, field_name: str = "value") -> float:
+def _coerce_float(val: Any, field_name: str = "value", non_negative: bool = False) -> float:
     """Converts finite non-bool real number/numeric string to `float`, failing closed on invalid input."""
     if val is None:
         raise TypeError("Missing/None float for %s" % field_name)
@@ -297,7 +301,26 @@ def _coerce_float(val: Any, field_name: str = "value") -> float:
         raise TypeError("Invalid float for %s: %r" % (field_name, val))
     if not math.isfinite(out):
         raise ValueError("Non-finite float for %s: %r" % (field_name, val))
+    if non_negative and out < 0.0:
+        raise ValueError("Negative float not allowed for %s: %r" % (field_name, val))
     return out
+
+
+def _matches_channel_token(node: Any, chan: str, chan_base: str) -> bool:
+    if isinstance(node, str):
+        return node == chan or (bool(chan_base) and node.split("@", 1)[0] == chan_base)
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if _matches_channel_token(k, chan, chan_base) or _matches_channel_token(v, chan, chan_base):
+                return True
+        return False
+    if isinstance(node, (list, tuple)):
+        if len(node) == 2 and isinstance(node[0], str) and isinstance(node[1], (str, int)) and not isinstance(node[1], bool):
+            joined = "%s:%s" % (node[0], node[1])
+            if joined == chan or (bool(chan_base) and joined.split("@", 1)[0] == chan_base):
+                return True
+        return any(_matches_channel_token(item, chan, chan_base) for item in node)
+    return False
 
 
 def _chat_notification_matches_channel(
@@ -316,8 +339,7 @@ def _chat_notification_matches_channel(
         if require_attributed:
             return False
         return ev_name == "OnClientEvent_ChatMessageSent"
-    blob = json.dumps(to_json_safe(args_list))
-    return (chan in blob) or (bool(chan_base) and chan_base in blob)
+    return _matches_channel_token(to_json_safe(args_list), chan, chan_base)
 
 
 def decompress_mail_body(raw_body: Any) -> str:
@@ -465,10 +487,10 @@ def capture_party_inventory_and_wallet(
     bal = sm.RemoteSvc("account").GetCashBalance(0)
     if not is_numeric(bal):
         raise RuntimeError("account.GetCashBalance(0) returned non-numeric %r" % (bal,))
-    isk = float(bal)
-    loc_id = int(station_id or 0)
-    if loc_id <= 0 and ship_id and int(ship_id) > 0:
-        loc_id = int(ship_id)
+    isk = _coerce_float(bal, "balance")
+    st_id = _coerce_int(station_id, "station_id") if station_id is not None else 0
+    sh_id = _coerce_int(ship_id, "ship_id") if ship_id is not None else 0
+    loc_id = st_id if st_id > 0 else (sh_id if sh_id > 0 else 0)
     rows: List[Any] = []
     if loc_id > 0:
         _, inv_rows = sm.RemoteSvc("invbroker").MachoBindObject(loc_id, ("List", (), {}))
@@ -489,10 +511,8 @@ def _normalize_type_qty_map(raw_map: Optional[Dict[Any, Any]]) -> Dict[int, int]
     if not isinstance(raw_map, dict):
         return out
     for k, v in raw_map.items():
-        if isinstance(k, bool) or not is_numeric(v):
-            raise ValueError("Invalid type-qty entry (%r: %r)" % (k, v))
-        tid = int(k)
-        qty = int(v)
+        tid = _coerce_int(k, "type_id")
+        qty = _coerce_int(v, "quantity")
         if qty != 0:
             out[tid] = out.get(tid, 0) + qty
     return out
@@ -812,7 +832,8 @@ class PartnerServiceManager(object):
         predicate: Optional[Callable[[str, Tuple[Any, ...]], bool]] = None,
     ) -> Optional[Tuple[str, Tuple[Any, ...]]]:
         wanted = (event_names,) if isinstance(event_names, str) else tuple(event_names)
-        deadline = time.time() + max(0.0, float(timeout))
+        wait_s = _coerce_float(timeout, "timeout", non_negative=True)
+        deadline = time.time() + wait_s
         with self._event_cond:
             while True:
                 for ev_name, ev_args in self.events[cursor:]:
@@ -845,7 +866,11 @@ class PartnerDriver(object):
         self._bridge_installer = bridge_installer
         self.sm: Optional[Any] = sm
         self.bridge: Optional[Any] = bridge
-        self.char_id: int = int(self.config.character_id or 90000002)
+        self.char_id: int = (
+            _coerce_int(self.config.character_id, "character_id")
+            if self.config.character_id is not None
+            else 90000002
+        )
         self.authenticated: bool = False
         self._gm_clear_timer_fn = gm_clear_timer_fn
         self._gm_advance_clock_fn = gm_advance_clock_fn
@@ -901,10 +926,14 @@ class PartnerDriver(object):
         timeout: Optional[float] = None,
         predicate: Optional[Callable[[str, Tuple[Any, ...]], bool]] = None,
     ) -> Optional[Tuple[str, Tuple[Any, ...]]]:
-        wait_s = self.config.event_wait_timeout if timeout is None else float(timeout)
+        wait_s = _coerce_float(
+            self.config.event_wait_timeout if timeout is None else timeout,
+            "wait_timeout",
+            non_negative=True,
+        )
         if self.sm is not None and hasattr(self.sm, "wait_for_event"):
             return self.sm.wait_for_event(cursor, event_names, timeout=wait_s, predicate=predicate)
-        deadline = time.time() + max(0.0, wait_s)
+        deadline = time.time() + wait_s
         wanted = tuple(event_names)
         while True:
             for ev_name, ev_args in self._raw_events_since(cursor):
@@ -960,14 +989,19 @@ class PartnerDriver(object):
         return out
 
     def _install_bridge(self) -> Any:
+        # Installing a real bridge always restores real session/auth checks in `_require_ready_sm`.
+        self._allow_injected_sm = False
         sm = self._ensure_sm()
+        port = _coerce_int(self.config.bridge_port, "bridge_port")
         if self._bridge_installer is not None:
-            return self._bridge_installer(sm, host=self.config.host, port=int(self.config.bridge_port))
+            return self._bridge_installer(sm, host=self.config.host, port=port)
         import evomu_bridge  # noqa: E402
 
-        evomu_bridge.DEFAULT_RPC_TIMEOUT = float(self.config.rpc_timeout)
+        evomu_bridge.DEFAULT_RPC_TIMEOUT = _coerce_float(
+            self.config.rpc_timeout, "rpc_timeout", non_negative=True
+        )
         return evomu_bridge.install_service_manager_hook(
-            sm, host=self.config.host, port=int(self.config.bridge_port)
+            sm, host=self.config.host, port=port
         )
 
     def _require_ready_sm(self) -> Any:
@@ -992,7 +1026,7 @@ class PartnerDriver(object):
 
     def _advance_own_clock(self, secs: int) -> None:
         if self._gm_advance_clock_fn is not None:
-            self._gm_advance_clock_fn(int(secs), target_char_id=self.char_id)
+            self._gm_advance_clock_fn(_coerce_int(secs, "secs"), target_char_id=self.char_id)
 
     def _bound_proxy(self, service_name: str, bound_id: int) -> Any:
         if self.bridge is not None and hasattr(self.bridge, "call_remote"):
@@ -1002,8 +1036,10 @@ class PartnerDriver(object):
         raise RuntimeError("Bridge does not support bound_id call_remote for %s" % service_name)
 
     def _resolve_station_id(self, explicit_station_id: Optional[int] = None) -> int:
-        if explicit_station_id and int(explicit_station_id) > 0:
-            return int(explicit_station_id)
+        if explicit_station_id is not None:
+            st_exp = _coerce_int(explicit_station_id, "station_id")
+            if st_exp > 0:
+                return st_exp
         try:
             info = self.sm.RemoteSvc("charMgr").GetCharacterInfo(self.char_id)
             st = extract_int_id(info, ("stationID", "structureID"), default=0)
@@ -1011,7 +1047,7 @@ class PartnerDriver(object):
                 return st
         except Exception:
             pass
-        return int(self.config.home_station_id)
+        return _coerce_int(self.config.home_station_id, "home_station_id")
 
     def _snapshot_own_economy(self, station_id: Optional[int] = None) -> Dict[str, Any]:
         st_id = self._resolve_station_id(station_id)
@@ -1058,7 +1094,7 @@ class PartnerDriver(object):
                     party_a_after,
                     b_before,
                     b_after,
-                    stated_fees_isk=float(fees_isk or 0.0),
+                    stated_fees_isk=_coerce_float(0.0 if fees_isk is None else fees_isk, "fees_isk"),
                     escrowed_items_by_type=escrowed_items_by_type,
                     consumed_items_by_type=consumed_items_by_type,
                     expected_a_isk_delta=expected_a_isk_delta,
@@ -1089,7 +1125,9 @@ class PartnerDriver(object):
 
     def _clear_connection_bound_state(self) -> None:
         self._trade_proxies.clear()
-        self._chat_incoming_cursor = 0
+        # Advance the chat watermark past already-seen events instead of rewinding to 0,
+        # because `_ensure_sm()` keeps `self.sm.events` across reconnects.
+        self._chat_incoming_cursor = self._mark_cursor()
         if isinstance(self.sm, PartnerServiceManager):
             with self.sm._lock:
                 self.sm.pending_trade_sessions.clear()
@@ -1120,6 +1158,7 @@ class PartnerDriver(object):
                     char2_id=self.char_id,
                 )
             self._close_bridge_quietly()
+            self._allow_injected_sm = False
             try:
                 self.bridge = self._install_bridge()
                 login_res = self.sm.RemoteSvc("authentication").Login(
@@ -1185,14 +1224,19 @@ class PartnerDriver(object):
         """Disconnects the partner bridge socket cleanly (also supports mid-trade disconnect)."""
         with self._lock:
             cursor = self._mark_cursor()
-            if self.bridge is not None:
-                try:
-                    self.bridge.close()
-                except Exception as exc:
-                    return self._fail("disconnect", cursor, exc)
+            close_exc: Optional[Exception] = None
+            try:
+                if self.bridge is not None:
+                    try:
+                        self.bridge.close()
+                    except Exception as exc:
+                        close_exc = exc
+            finally:
                 self.bridge = None
-            self._clear_connection_bound_state()
-            self.authenticated = False
+                self.authenticated = False
+                self._clear_connection_bound_state()
+            if close_exc is not None:
+                return self._fail("disconnect", cursor, close_exc)
             return self._ok("disconnect", cursor, server_reply={"disconnected": True}, disconnected=True)
 
     def reconnect(self) -> Dict[str, Any]:
@@ -1202,13 +1246,16 @@ class PartnerDriver(object):
     def close(self) -> None:
         """Closes the underlying bridge connection during harness teardown."""
         with self._lock:
-            if self.bridge is not None:
-                try:
-                    self.bridge.close()
-                except Exception:
-                    pass
+            try:
+                if self.bridge is not None:
+                    try:
+                        self.bridge.close()
+                    except Exception:
+                        pass
+            finally:
                 self.bridge = None
-            self.authenticated = False
+                self.authenticated = False
+                self._clear_connection_bound_state()
 
     def get_state(
         self,
@@ -1218,6 +1265,7 @@ class PartnerDriver(object):
         """Queries and returns full partner state: location, ship, wallet, items, fleet, invites, trades, mail, chat."""
         cursor = self._mark_cursor()
         try:
+            st_in = _coerce_int(station_id, "station_id") if station_id is not None else 0
             sm = self._require_ready_sm()
             char_info = sm.RemoteSvc("charMgr").GetCharacterInfo(self.char_id)
             if char_info is None:
@@ -1236,7 +1284,7 @@ class PartnerDriver(object):
             cur_system_id = extract_int_id(char_info, ("solarSystemID",), default=0)
             cur_ship_id = extract_int_id(char_info, ("shipID",), default=0)
             cur_corp_id = extract_int_id(char_info, ("corporationID",), default=0)
-            dock_id = int(station_id or cur_station_id or cur_structure_id or 0)
+            dock_id = st_in if st_in > 0 else (cur_station_id or cur_structure_id or 0)
 
             hangar_items: List[Any] = []
             if dock_id > 0:
@@ -1283,7 +1331,7 @@ class PartnerDriver(object):
                     "ship_name": get_field(char_info, "shipName", ""),
                 },
                 "corporation_id": cur_corp_id or None,
-                "wallet_isk": float(cash),
+                "wallet_isk": _coerce_float(cash, "cash"),
                 "items": {
                     "location_id": dock_id or None,
                     "hangar_rows": to_json_safe(hangar_items),
@@ -1369,7 +1417,7 @@ class PartnerDriver(object):
             target_sys = (
                 _coerce_int(solar_system_id, "solar_system_id")
                 if solar_system_id is not None
-                else int(cur_sys or self.config.home_solar_system_id)
+                else _coerce_int(cur_sys or self.config.home_solar_system_id, "solar_system_id")
             )
             if cur_st == target_st:
                 return self._ok(
@@ -1427,8 +1475,10 @@ class PartnerDriver(object):
 
     def _warp_best_effort(self, beyonce_bound: Any, target_item_id: int, warp_range: float = 0.0) -> Any:
         """Warps to `target_item_id`; only ignores `TooClose`/`WarpTooClose` when already on grid."""
+        tid = _coerce_int(target_item_id, "target_item_id")
+        rng = _coerce_float(warp_range, "warp_range", non_negative=True)
         try:
-            res = beyonce_bound.CmdWarpToStuff("item", int(target_item_id), float(warp_range))
+            res = beyonce_bound.CmdWarpToStuff("item", tid, rng)
             self._advance_own_clock(240)
             return res
         except Exception as exc:
@@ -1449,11 +1499,21 @@ class PartnerDriver(object):
         """Undocks (if docked), optionally warps to `target_item_id`, and checks grid presence."""
         cursor = self._mark_cursor()
         try:
+            sys_in = _coerce_int(solar_system_id, "solar_system_id") if solar_system_id is not None else 0
+            item_in = _coerce_int(target_item_id, "target_item_id") if target_item_id is not None else 0
+            rng_in = _coerce_float(warp_range, "warp_range", non_negative=True)
+            ball_in = _coerce_int(target_ball_id, "target_ball_id") if target_ball_id is not None else 0
+            if wait_timeout is not None:
+                _coerce_float(wait_timeout, "wait_timeout", non_negative=True)
             sm = self._require_ready_sm()
             info = sm.RemoteSvc("charMgr").GetCharacterInfo(self.char_id)
             cur_st = extract_int_id(info, ("stationID", "structureID"), default=0)
             cur_sys = extract_int_id(info, ("solarSystemID",), default=0)
-            target_sys = int(solar_system_id or cur_sys or self.config.home_solar_system_id)
+            target_sys = (
+                sys_in
+                if sys_in > 0
+                else (cur_sys or _coerce_int(self.config.home_solar_system_id, "home_solar_system_id"))
+            )
             if cur_sys and target_sys and cur_sys != target_sys:
                 if not allow_gm_travel or self._gm_slash_fn is None:
                     return self._fail(
@@ -1476,22 +1536,22 @@ class PartnerDriver(object):
 
             b_nav, _ = sm.RemoteSvc("beyonce").MachoBindObject(target_sys, None)
             warp_rep = None
-            if target_item_id and int(target_item_id) > 0:
-                warp_rep = self._warp_best_effort(b_nav, int(target_item_id), warp_range=warp_range)
+            if item_in > 0:
+                warp_rep = self._warp_best_effort(b_nav, item_in, warp_range=rng_in)
             state_rep = b_nav.UpdateStateRequest()
 
             saw_ball = True
             updates_count = 0
-            if target_ball_id and int(target_ball_id) > 0:
+            if ball_in > 0:
                 saw_ball, updates_count = self._poll_for_ball(
-                    b_nav, cursor, int(target_ball_id), wait_timeout=wait_timeout
+                    b_nav, cursor, ball_in, wait_timeout=wait_timeout
                 )
                 if not saw_ball:
                     return self._fail(
                         "move_to_grid",
                         cursor,
                         "Target ball %d not observed in DoDestinyUpdate (%d updates)"
-                        % (int(target_ball_id), updates_count),
+                        % (ball_in, updates_count),
                         server_reply=state_rep,
                         saw_ship=False,
                         updates=updates_count,
@@ -1519,8 +1579,12 @@ class PartnerDriver(object):
         target_ball_id: int,
         wait_timeout: Optional[float] = None,
     ) -> Tuple[bool, int]:
-        wait_s = self.config.event_wait_timeout if wait_timeout is None else float(wait_timeout)
-        deadline = time.time() + max(0.0, wait_s)
+        wait_s = _coerce_float(
+            self.config.event_wait_timeout if wait_timeout is None else wait_timeout,
+            "wait_timeout",
+            non_negative=True,
+        )
+        deadline = time.time() + wait_s
         updates2: List[Tuple[str, Tuple[Any, ...]]] = []
         while True:
             events_now = self._raw_events_since(cursor)
@@ -1565,6 +1629,8 @@ class PartnerDriver(object):
                 )
             sys_id = _coerce_int(solar_system_id, "solar_system_id")
             st_id = _coerce_int(station_id, "station_id")
+            if wait_timeout is not None:
+                _coerce_float(wait_timeout, "wait_timeout", non_negative=True)
             sm = self._require_ready_sm()
             b2_nav, _ = sm.RemoteSvc("beyonce").MachoBindObject(sys_id, None)
             state_rep = b2_nav.UpdateStateRequest()
@@ -1703,6 +1769,8 @@ class PartnerDriver(object):
         if not chan or not text:
             return self._fail("chat_send", cursor, "chat_send requires non-empty channel_id and msg")
         try:
+            if wait_timeout is not None:
+                _coerce_float(wait_timeout, "wait_timeout", non_negative=True)
             sm = self._require_ready_sm()
             if join_if_needed:
                 sm.RemoteSvc("LSC").JoinChannel(chan)
@@ -1819,6 +1887,8 @@ class PartnerDriver(object):
         if not text:
             return self._fail("test_chat_with_c2", cursor, "Missing chat message text")
         try:
+            if wait_timeout is not None:
+                _coerce_float(wait_timeout, "wait_timeout", non_negative=True)
             sm = self._require_ready_sm()
             members_rep = sm.RemoteSvc("LSC").GetMembers(chan)
             members_raw = get_field(members_rep, "members", None)
@@ -2085,8 +2155,10 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
         try:
+            fid = _coerce_int(fleet_id, "fleet_id") if fleet_id is not None else 0
+            if wait_timeout is not None:
+                _coerce_float(wait_timeout, "wait_timeout", non_negative=True)
             sm = self._require_ready_sm()
-            fid = int(fleet_id or 0)
             if fid <= 0 and isinstance(sm, PartnerServiceManager):
                 with sm._lock:
                     if sm.pending_fleet_invites:
@@ -2123,8 +2195,8 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
         try:
+            fid = _coerce_int(fleet_id, "fleet_id") if fleet_id is not None else 0
             sm = self._require_ready_sm()
-            fid = int(fleet_id or 0)
             if fid <= 0 and isinstance(sm, PartnerServiceManager):
                 with sm._lock:
                     if sm.pending_fleet_invites:
@@ -2133,11 +2205,12 @@ class PartnerDriver(object):
             rep = sm.RemoteSvc("fleetObjectHandler").RejectInvite(arg)
             rep_fid = extract_int_id(rep, ("fleetID",), default=0)
             rejected = bool(get_field(rep, "rejected", False))
-            if not rejected or rep_fid <= 0:
+            if not rejected or rep_fid <= 0 or (fid > 0 and rep_fid != fid):
                 return self._fail(
                     "fleet_reject_invite",
                     cursor,
-                    "RejectInvite did not reject a valid fleet invite: %r" % (to_json_safe(rep),),
+                    "RejectInvite did not reject expected fleet invite (rep_fid=%r expected=%r): %r"
+                    % (rep_fid, fid, to_json_safe(rep)),
                     server_reply=rep,
                 )
             if isinstance(sm, PartnerServiceManager):
@@ -2264,6 +2337,23 @@ class PartnerDriver(object):
     # Direct Trade (`trademgr`)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_stale_trade_binding_error(exc: BaseException) -> bool:
+        low = str(exc).lower()
+        return any(
+            pat in low
+            for pat in (
+                "tradenotfound",
+                "already closed",
+                "closed",
+                "invalidboundobject",
+                "does not exist",
+                "boundobjectownershipviolation",
+                "not owned by this session",
+                "no longer valid",
+            )
+        )
+
     def _call_trade_method(
         self,
         trade_id: int,
@@ -2271,8 +2361,10 @@ class PartnerDriver(object):
         args: Tuple[Any, ...],
         bound_id: Optional[int] = None,
     ) -> Any:
-        eff_bid = _coerce_int(bound_id, "bound_id") if bound_id is not None else None
+        explicit_bid = _coerce_int(bound_id, "bound_id") if bound_id is not None else None
+        eff_bid = explicit_bid
         tid_arg = _coerce_int(trade_id, "trade_id")
+        failed_probe_bids: set = set()
         if eff_bid is None and isinstance(self.sm, PartnerServiceManager):
             unresolved_bids: List[int] = []
             with self.sm._lock:
@@ -2289,11 +2381,12 @@ class PartnerDriver(object):
                     ]
             if (
                 eff_bid is None
-                and tid_arg > 0
                 and unresolved_bids
                 and self.bridge is not None
                 and hasattr(self.bridge, "call_remote")
             ):
+                # Probe unresolved incoming trade bindings even when `tid_arg <= 0` so
+                # server-released stale bindings (`InvalidBoundObject`) evict before dispatch.
                 for bid in unresolved_bids:
                     try:
                         info = self._bound_proxy("trademgr", int(bid)).List()
@@ -2310,17 +2403,16 @@ class PartnerDriver(object):
                                 self.sm.evict_trade_session(
                                     trade_id=resolved_tid, bound_id=int(bid)
                                 )
+                                failed_probe_bids.add(int(bid))
                             else:
                                 self.sm.record_trade_bound_id(int(bid), resolved_tid)
-                                if resolved_tid == tid_arg and eff_bid is None:
+                                if tid_arg > 0 and resolved_tid == tid_arg and eff_bid is None:
                                     eff_bid = int(bid)
+                        else:
+                            failed_probe_bids.add(int(bid))
                     except Exception as exc:
-                        low = str(exc).lower()
-                        if (
-                            "tradenotfound" in low
-                            or "already closed" in low
-                            or "closed" in low
-                        ):
+                        failed_probe_bids.add(int(bid))
+                        if self._is_stale_trade_binding_error(exc):
                             self.sm.evict_trade_session(bound_id=int(bid))
             if eff_bid is None:
                 with self.sm._lock:
@@ -2329,17 +2421,31 @@ class PartnerDriver(object):
                             iter(self.sm.pending_trade_sessions.items())
                         )
                         only_tid = only_meta.get("trade_id")
-                        if tid_arg <= 0 or only_tid in (None, tid_arg):
+                        if (
+                            only_bid not in failed_probe_bids
+                            and (tid_arg <= 0 or only_tid in (None, tid_arg))
+                        ):
                             eff_bid = only_bid
-        if tid_arg > 0 and tid_arg in self._trade_proxies:
-            rep = getattr(self._trade_proxies[tid_arg], method_name)(*args)
-        elif eff_bid is not None and self.bridge is not None and hasattr(self.bridge, "call_remote"):
-            proxy = self._bound_proxy("trademgr", int(eff_bid))
-            rep = getattr(proxy, method_name)(*args)
-        elif tid_arg > 0:
-            rep = getattr(self.sm.RemoteSvc("trademgr"), method_name)(tid_arg, *args)
-        else:
-            rep = getattr(self.sm.RemoteSvc("trademgr"), method_name)(*args)
+        try:
+            if explicit_bid is not None:
+                proxy = self._bound_proxy("trademgr", int(explicit_bid))
+                rep = getattr(proxy, method_name)(*args)
+            elif tid_arg > 0 and tid_arg in self._trade_proxies:
+                rep = getattr(self._trade_proxies[tid_arg], method_name)(*args)
+            elif eff_bid is not None and self.bridge is not None and hasattr(self.bridge, "call_remote"):
+                proxy = self._bound_proxy("trademgr", int(eff_bid))
+                rep = getattr(proxy, method_name)(*args)
+            elif tid_arg > 0:
+                rep = getattr(self.sm.RemoteSvc("trademgr"), method_name)(tid_arg, *args)
+            else:
+                rep = getattr(self.sm.RemoteSvc("trademgr"), method_name)(*args)
+        except Exception as exc:
+            if self._is_stale_trade_binding_error(exc):
+                if isinstance(self.sm, PartnerServiceManager):
+                    self.sm.evict_trade_session(trade_id=tid_arg, bound_id=eff_bid)
+                if tid_arg > 0:
+                    self._trade_proxies.pop(tid_arg, None)
+            raise
 
         rep_tid = extract_int_id(rep, ("tradeContainerID", "tradeID", "id"), default=tid_arg)
         if isinstance(self.sm, PartnerServiceManager) and eff_bid is not None and rep_tid > 0:
@@ -2474,6 +2580,8 @@ class PartnerDriver(object):
             eff_bid = _coerce_int(bound_id, "bound_id") if bound_id is not None else None
             st_opt = _coerce_int(station_id, "station_id") if station_id is not None else None
             fees_f = _coerce_float(fees_isk, "fees_isk")
+            if wait_timeout is not None:
+                _coerce_float(wait_timeout, "wait_timeout", non_negative=True)
             if tid <= 0 and eff_bid is None:
                 return self._fail("c2_complete_trade", cursor, "missing trade_id")
             self._require_ready_sm()
@@ -2862,9 +2970,11 @@ class PartnerDriver(object):
     ) -> Dict[str, Any]:
         cursor = self._mark_cursor()
         try:
-            sm = self._require_ready_sm()
             cid = _coerce_int(challenger_id, "challenger_id") if challenger_id is not None else 0
             exp_ft = _coerce_int(expiry_time, "expiry_time") if expiry_time is not None else None
+            if wait_timeout is not None:
+                _coerce_float(wait_timeout, "wait_timeout", non_negative=True)
+            sm = self._require_ready_sm()
             if (cid <= 0 or exp_ft is None) and isinstance(sm, PartnerServiceManager):
                 with sm._lock:
                     if cid > 0 and cid in sm.pending_duel_challenges:
@@ -2884,7 +2994,7 @@ class PartnerDriver(object):
                     "No challenger_id provided and no pending OnDuelChallenge received",
                 )
             rep = sm.RemoteSvc("crimewatch").RespondToDuelChallenge(
-                cid, int(exp_ft or 0), bool(accept)
+                cid, _coerce_int(0 if exp_ft is None else exp_ft, "expiry_time"), bool(accept)
             )
             if accept:
                 ev = self._wait_for_notifications(

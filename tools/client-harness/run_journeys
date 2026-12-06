@@ -688,7 +688,6 @@ class IpcCoordinator(object):
                 gm_clear_timer_fn=getattr(self, "_gm_clear_session_timer", None),
                 gm_advance_clock_fn=getattr(self, "_gm_advance_clock", None),
                 gm_slash_fn=getattr(self, "_gm_slash_cmd", None),
-                allow_injected_sm=True,
             )
             self.__dict__["partner"] = p
         return p
@@ -699,7 +698,14 @@ class IpcCoordinator(object):
 
     @sm2.setter
     def sm2(self, value):
-        self._get_or_create_partner().sm = value
+        partner = self._get_or_create_partner()
+        partner.sm = value
+        # Allow unit tests to inject fake service managers (`_SimpleSM`), while never
+        # weakening auth/connection checks for real `PartnerServiceManager` sessions.
+        partner._allow_injected_sm = (
+            value is not None
+            and not isinstance(value, partner_driver.PartnerServiceManager)
+        )
 
     @property
     def b2(self):
@@ -984,8 +990,6 @@ class IpcCoordinator(object):
 
     def _run_c2_cmd(self, cmd, req):
         partner = self._get_or_create_partner()
-        if partner.sm is not None and partner.bridge is None:
-            partner._allow_injected_sm = True
         return partner.execute_command(cmd, req, propagate_exceptions=True)
 
     def _handle_cmd(self, req):
