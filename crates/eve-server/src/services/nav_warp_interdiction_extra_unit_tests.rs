@@ -31,7 +31,7 @@ fn test_ctx_with_warp_vector_type() -> (ServerContext, Arc<VirtualServerClock>) 
     let mut vec_type: InvType = reg
         .types
         .values()
-        .next()
+        .min_by_key(|t| t.type_id)
         .cloned()
         .expect("at least one type in SDE");
     vec_type.type_id = 77_825;
@@ -151,7 +151,14 @@ fn waypoints_login_sync_structure_destinations_and_route_dijkstra_flags_kill_mut
     );
 
     // Wormhole / disconnected system -> WaypointUnreachable when avoid_systems is empty
-    if let Some(&wh_sys) = ctx.sde.solar_systems.keys().find(|&&s| s >= 31_000_000) {
+    if let Some(wh_sys) = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .filter(|&s| (31_000_000..32_000_000).contains(&s))
+        .min()
+    {
         assert_eq!(
             calculate_route_with_waypoints(&ctx, 30_000_142, &[wh_sys as i64], &[], "shortest")
                 .unwrap_err()
@@ -191,7 +198,8 @@ fn resolve_warp_landing_point_for_gates_stations_structures_planets_moons_and_st
         .sde
         .jumps
         .iter()
-        .find(|(_, j)| j.from_solar_system_id == sys_id)
+        .filter(|(_, j)| j.from_solar_system_id == sys_id)
+        .min_by_key(|(&gate_id, _)| gate_id)
     {
         let gate_landing =
             resolve_warp_landing_point(&ctx, sys_id, gate_id, ship_pos, anchor_pos);

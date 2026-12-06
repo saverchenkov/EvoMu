@@ -24,13 +24,29 @@ async fn pos_mgr_anchor_structure_restriction_and_warp_disruptor_container_paths
         .sde
         .solar_systems
         .values()
-        .find(|s| s.security_status <= -0.5 && s.solar_system_id < 31_000_000)
+        // Exclude Zarzakh (30_100_000), Pochven (10_000_070), and non-k-space (>= 31_000_000),
+        // and select deterministically rather than relying on HashMap iteration order.
+        .filter(|s| {
+            s.security_status <= -0.5
+                && s.solar_system_id < 31_000_000
+                && s.solar_system_id != 30_100_000
+                && s.region_id != 10_000_070
+        })
         .map(|s| s.solar_system_id)
+        .min()
         .unwrap();
     let jita_sys = 30_000_142_u32;
     let kw = HashMap::new();
 
-    let find_grp = |grp: u32| ctx.sde.types.values().find(|t| t.group_id == grp).unwrap().type_id;
+    let find_grp = |grp: u32| {
+        ctx.sde
+            .types
+            .values()
+            .filter(|t| t.group_id == grp)
+            .map(|t| t.type_id)
+            .min()
+            .unwrap()
+    };
     let tower_tid = find_grp(365);
     let freight_cont_tid = find_grp(649);
     let bubble_tid = find_grp(361);
@@ -38,9 +54,10 @@ async fn pos_mgr_anchor_structure_restriction_and_warp_disruptor_container_paths
         .sde
         .types
         .values()
-        .find(|t| t.group_id == 340 && t.capacity > 0.0)
-        .unwrap()
-        .type_id;
+        .filter(|t| t.group_id == 340 && t.capacity > 0.0)
+        .map(|t| t.type_id)
+        .min()
+        .unwrap();
 
     let (tower_id, freight_id, trit_id, foreign_id, bubble_id, sec_cont_id) =
         (920_310, 920_311, 920_312, 920_313, 920_314, 920_315);
@@ -256,7 +273,7 @@ async fn station_owner_item_bits_fulcrum_undock_and_dock_guard_matrix() {
         .sde
         .stations
         .values()
-        .find(|st| {
+        .filter(|st| {
             npc_station_offers_service(&ctx.sde, st.station_id, 13)
                 && !ctx
                     .sde
@@ -264,11 +281,13 @@ async fn station_owner_item_bits_fulcrum_undock_and_dock_guard_matrix() {
                     .get(&st.operation_id)
                     .is_some_and(|o| o.services.contains(&13))
         })
+        .min_by_key(|st| st.station_id)
         .or_else(|| {
             ctx.sde
                 .stations
                 .values()
-                .find(|st| npc_station_offers_service(&ctx.sde, st.station_id, 13))
+                .filter(|st| npc_station_offers_service(&ctx.sde, st.station_id, 13))
+                .min_by_key(|st| st.station_id)
         })
         .expect("SDE station offering repair service 13")
         .clone();
